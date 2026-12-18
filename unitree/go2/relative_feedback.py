@@ -201,6 +201,7 @@ class RelativeController:
         self.settle_since = None
         self.position_settling = False
         self.angle_settling = False
+        self.last_settled_error = None
         self.turn_speed_floor = min_yaw_speed
         self.turn_speed_changed_at = now
         self.best = float('inf')
@@ -242,8 +243,6 @@ class RelativeController:
                 self.angle_settling = True
             self._progress(.2 * abs(ea), now, 'Rotation did not settle' if self.angle_settling else None)
             if self.angle_settling:
-                self.turn_speed_floor = self.min_yaw_speed
-                self.turn_speed_changed_at = now
                 if not self._settled(pose, now):
                     return (0., 0., 0.), False
                 if self._within_angle_tolerance(abs(ea)):
@@ -251,6 +250,17 @@ class RelativeController:
                         return (0., 0., 0.), True
                     self._transition('translate', now)
                     return (0., 0., 0.), False
+                # A brief torso twist can disappear after braking. Only carry
+                # speed into a retry when settled yaw barely changed and the
+                # correction direction is unchanged. Keep the stall deadline.
+                previous = self.last_settled_error
+                if (previous is not None and previous * ea > 0
+                        and abs(previous - ea) <= self.angle_tolerance * self.TURN_SETTLE_FRACTION):
+                    self.turn_speed_floor = min(self.yaw_speed, self.turn_speed_floor + self.TURN_SPEED_INCREMENT)
+                else:
+                    self.turn_speed_floor = self.min_yaw_speed
+                self.last_settled_error = ea
+                self.turn_speed_changed_at = now
                 self.angle_settling = False
             self.settle_since = None
             if now - max(self.progress_time, self.turn_speed_changed_at) >= self.TURN_PROGRESS_WINDOW:
@@ -324,6 +334,7 @@ class RelativeController:
         self.settle_since = None
         self.position_settling = False
         self.angle_settling = False
+        self.last_settled_error = None
         self.turn_speed_floor = self.min_yaw_speed
         self.turn_speed_changed_at = now
         self.best, self.progress_time = float('inf'), now

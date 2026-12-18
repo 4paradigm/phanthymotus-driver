@@ -336,6 +336,39 @@ class TestMotion(unittest.TestCase):
         self.assertEqual(command[2], 0.)
         self.assertFalse(done)
 
+    def test_recoil_uses_settled_yaw_for_bounded_retry(self):
+        for sign in (-1, 1):
+            initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+            target = dict(x=0., y=0., yaw=sign * math.radians(30))
+            ctrl = RelativeController(initial, target, .2, .38, 0.)
+
+            def settle(angle, t):
+                pose = dict(initial, yaw=sign * math.radians(28.75),
+                            speed=0., angular_speed=.1, odom_stamp=t)
+                self.assertEqual(ctrl.step(pose, t), ((0., 0., 0.), False))
+                pose.update(yaw=sign * math.radians(angle), angular_speed=0., odom_stamp=t+.2)
+                self.assertEqual(ctrl.step(pose, t+.2), ((0., 0., 0.), False))
+                pose['odom_stamp'] = t+.8
+                return ctrl.step(pose, t+.8)
+
+            # Go2 reached 28.6 degrees twice but retained almost no extra yaw.
+            for i, (angle, rate) in enumerate(((24.70, .30), (24.75, .35),
+                                               (24.70, .38), (26.5, .30), (33.5, -.30))):
+                cmd, done = settle(angle, i * 1.5)
+                self.assertFalse(done)
+                self.assertAlmostEqual(cmd[2], sign * rate)
+            self.assertEqual(settle(29., 8.), ((0., 0., 0.), True))
+
+    def test_repeated_recoil_does_not_extend_stall_deadline(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        ctrl = RelativeController(initial, dict(x=0., y=0., yaw=-.5), .2, .4, 0.)
+        for t in range(10):
+            for offset, yaw in ((0., -.49), (.1, -.4), (.7, -.4)):
+                pose = dict(initial, yaw=yaw, speed=0., angular_speed=0., odom_stamp=t+offset)
+                self.assertFalse(ctrl.step(pose, t+offset)[1])
+        with self.assertRaisesRegex(RuntimeError, "No progress"):
+            ctrl.step(dict(pose, odom_stamp=10.1), 10.1)
+
     def test_stalled_turn_increases_speed_within_configured_cap(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
         for direction in (1, -1):
