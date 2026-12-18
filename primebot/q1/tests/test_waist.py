@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+import joints
 import waist
 from acp import LocoAction, WaistAction
 from loco import LocoCard, WaistCard
@@ -55,12 +56,12 @@ class ParameterTest(unittest.TestCase):
 
 class JointTableTest(unittest.TestCase):
     def test_upper_joints_are_the_ten_custom_upper_joints(self):
-        self.assertEqual(waist.UPPER_JOINTS, (
-            "waist_roll_joint", "waist_yaw_joint",
-            "left_shoulder_pitch_joint", "left_shoulder_roll_joint",
-            "left_shoulder_yaw_joint", "left_elbow_joint",
-            "right_shoulder_pitch_joint", "right_shoulder_roll_joint",
-            "right_shoulder_yaw_joint", "right_elbow_joint"))
+        names = set(waist.UPPER_JOINTS)
+        self.assertEqual(len(waist.UPPER_JOINTS), 10)
+        self.assertEqual(len(names), 10)
+        self.assertTrue(names.issubset(joints.JOINT_NAMES))
+        prefixes = ("waist_", "left_shoulder", "left_elbow", "right_shoulder", "right_elbow")
+        self.assertEqual(names, {name for name in joints.JOINT_NAMES if name.startswith(prefixes)})
 
 
 class ProfileTest(unittest.TestCase):
@@ -109,14 +110,34 @@ class CardTest(unittest.TestCase):
         self.assertEqual((schema["properties"]["yaw_deg"]["minimum"], schema["properties"]["yaw_deg"]["maximum"]),
                          (-60, 60))
 
+    def test_only_turn_requires_explicit_confirmation(self):
+        schema = self.schema()
+        self.assertEqual(schema["properties"]["confirm"]["type"], "boolean")
+        rule, = schema["allOf"]
+        self.assertEqual(rule["if"]["properties"]["action"]["enum"], ["turn"])
+        self.assertEqual(rule["then"]["required"], ["confirm"])
+        self.assertIs(rule["then"]["properties"]["confirm"]["const"], True)
+
+    def test_unconfirmed_turn_never_reaches_worker(self):
+        link = Mock()
+        card = WaistCard(link)
+        for args in ({}, {"confirm": False}, {"confirm": "yes"}, {"confirm": 1}):
+            with self.subTest(args=args):
+                reply = card.dispatch("turn", {"yaw_deg": 20, **args})
+                self.assertIs(reply["accepted"], False)
+                self.assertIn("confirm=true", reply["error"])
+        self.assertIn("confirm=true", card.dispatch("turn", {"yaw_deg": 90})["error"])
+        link.request.assert_not_called()
+
     def test_accepted_turn_returns_a_waist_action_only_the_waist_card_reports(self):
         link = FakeLink({"accepted": True, "busy": True, "state": "preparing"})
         card = WaistCard(link)
-        reply = card.dispatch("turn", {"yaw_deg": 20, "_tool_name": "waist"})
+        reply = card.dispatch("turn", {"confirm": True, "yaw_deg": 20, "_tool_name": "waist"})
         kind, (action, payload), timeout = link.requests[0]
         self.assertEqual((kind, action, timeout), ("locomotion", "turn_waist", 2))
         self.assertEqual(payload["_tool_name"], "waist")
         self.assertEqual(payload["yaw_deg"], 20.0)
+        self.assertNotIn("confirm", payload)
         self.assertIsInstance(reply["action_id"], WaistAction)
         self.assertNotIsInstance(reply["action_id"], LocoAction)
         with patch.object(WaistAction, "notify_completion") as notify:
@@ -128,14 +149,14 @@ class CardTest(unittest.TestCase):
 
     def test_rejected_turn_has_no_action_id(self):
         link = FakeLink({"error": "上一条指令仍在执行", "busy": True})
-        reply = WaistCard(link).dispatch("turn", {"yaw_deg": 20, "_tool_name": "waist"})
+        reply = WaistCard(link).dispatch("turn", {"confirm": True, "yaw_deg": 20, "_tool_name": "waist"})
         self.assertNotIn("action_id", reply)
 
     def test_disabled_cards_report_their_own_message_without_internal_flag(self):
         link = Mock()
         link.request.return_value = {"error": "卡片已停用", "state": "idle", "disabled": True}
         for card, action, args in (
-            (WaistCard(link), "turn", {"_tool_name": "waist", "yaw_deg": 15}),
+            (WaistCard(link), "turn", {"confirm": True, "_tool_name": "waist", "yaw_deg": 15}),
             (LocoCard(link), "move", {"_tool_name": "loco", "vx": 0.2, "duration": 1}),
         ):
             with self.subTest(card=card.PREFIX):
@@ -151,7 +172,7 @@ class CardTest(unittest.TestCase):
                          [("stop_move", {"_tool_name": "waist"}), ("info", {"_tool_name": "waist"})])
         self.assertIsNone(card.dispatch("move", {"_tool_name": "waist"}))
         with self.assertRaises(ValueError):
-            card.dispatch("turn", {"yaw_deg": 90, "_tool_name": "waist"})
+            card.dispatch("turn", {"confirm": True, "yaw_deg": 90, "_tool_name": "waist"})
         self.assertEqual(len(link.requests), 2)
 
 

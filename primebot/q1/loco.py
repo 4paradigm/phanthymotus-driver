@@ -85,6 +85,7 @@ def move_parameters(args):
 class MotionCard:
     """What the cards on the one motion worker share: the link request and the lifecycle."""
 
+    ACTION_CLASS: type
     DISABLED_MESSAGE = "卡片已停用"
 
     def __init__(self, link):
@@ -106,14 +107,18 @@ class MotionCard:
             return {**result, "error": result["message"]}
         return result
 
-    def accept(self, action, values, tool_name, action_cls, label):
+    def response_sent(self, action_id):
+        if isinstance(action_id, self.ACTION_CLASS):
+            action_id.notify_completion()
+
+    def accept(self, action, values, tool_name, label):
         """Hand *action* to the worker with a completion pipe; an accepted one gets an ACP id."""
         receiver, sender = multiprocessing.Pipe(duplex=False)
         try:
             with sender:
                 reply = self.request(action, {**values, "_tool_name": tool_name, "_completion": sender})
             if reply.get("accepted"):
-                action_id = action_cls(f"q1_{tool_name}_{uuid4().hex}", receiver, tool_name, label)
+                action_id = self.ACTION_CLASS(f"q1_{tool_name}_{uuid4().hex}", receiver, tool_name, label)
                 return {**reply, "action_id": action_id}
         except BaseException:
             receiver.close()
@@ -124,6 +129,7 @@ class MotionCard:
 
 class LocoCard(MotionCard):
     PREFIX = "loco"
+    ACTION_CLASS = LocoAction
     DISABLED_MESSAGE = "移动卡已停用"
 
     def get_tools(self):
@@ -144,10 +150,6 @@ class LocoCard(MotionCard):
             schema["x-completion"] = {"actions": list(actions), "timeout": 90}
         return [tool("loco", "actuator", "Q1 速度与时间开环移动，收步后上报完成。", timed),
                 tool(RELATIVE_TOOL, "actuator", "Q1 里程计闭环平移与原地转向。", relative)]
-
-    def response_sent(self, action_id):
-        if isinstance(action_id, LocoAction):
-            action_id.notify_completion()
 
     def dispatch(self, action, args):
         tool_name = args["_tool_name"]
@@ -174,13 +176,21 @@ class LocoCard(MotionCard):
         else:
             return None
 
-        return self.accept(action, values, tool_name, LocoAction, action)
+        return self.accept(action, values, tool_name, action)
 
 
 class WaistCard(MotionCard):
     """Waist turns share the base's motion worker, so they exclude loco and presets."""
 
     PREFIX = waist.TOOL
+    ACTION_CLASS = WaistAction
+    CONTROLS = {
+        "stop_move": ([], "停止腰部转动并回正"),
+        "status": ([], "查看腰部转动状态"),
+        "info": ([], "查看腰部指令状态"),
+        "start": ([], "启用腰部卡"),
+        "stop": ([], "停用腰部卡并取消当前任务"),
+    }
     DISABLED_MESSAGE = "腰部卡已停用"
 
     def get_tools(self):
@@ -193,8 +203,12 @@ class WaistCard(MotionCard):
             "type": "number", "minimum": 0.5, "maximum": waist.MAX_DURATION_S,
             "default": waist.DEFAULT_DURATION_S,
             "description": "单程过渡时长（秒），只能放慢；角度大时按限速自动延长"}
-        controls = {**CONTROLS, "stop_move": ([], "提前结束并平滑回正")}
-        schema = action_schema({**waist.TURN, **controls}, properties)
+        properties["confirm"] = {"type": "boolean", "description": "确认现场条件后必须显式传 true；腰部和双臂会动"}
+        schema = action_schema({**waist.TURN, **self.CONTROLS}, properties)
+        schema["allOf"] = [{
+            "if": {"properties": {"action": {"enum": list(waist.TURN)}}, "required": ["action"]},
+            "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
+        }]
         # BIPED_CUSTOM_UPPER takes both arms as well, and the base must stand still.
         schema["x-resource"] = ["base", "waist", "arm_l", "arm_r"]
         schema["x-completion"] = {"actions": list(waist.TURN), "timeout": 120}
@@ -204,15 +218,14 @@ class WaistCard(MotionCard):
                      "Q1 腰部转动：切到官方二开上肢模式，手臂保持原位，腰部平滑转到目标后自动回正并恢复走跑模式。",
                      schema)]
 
-    def response_sent(self, action_id):
-        if isinstance(action_id, WaistAction):
-            action_id.notify_completion()
-
     def dispatch(self, action, args):
         if action in (waist.TOOL, "status"):
             action = "info"
-        if action in CONTROLS:
+        if action in self.CONTROLS:
             return self.request(action, {"_tool_name": waist.TOOL})
         if action != "turn":
             return None
-        return self.accept(waist.ACTION, waist.turn_parameters(args), waist.TOOL, WaistAction, waist.ACTION)
+        if args.get("confirm") is not True:
+            return {"state": "idle", "accepted": False,
+                    "error": "腰部转动需要显式传入布尔值 confirm=true；请先确认机器人周围无障碍，未发送任何指令"}
+        return self.accept(waist.ACTION, waist.turn_parameters(args), waist.TOOL, waist.ACTION)

@@ -82,6 +82,7 @@ class WaistRobotTest(unittest.TestCase):
             res.response.state.value = CommonState.SUCCESS
             return res
 
+        self.get_mode = get_mode
         self.set_mode = set_mode
 
         def source(req, res):
@@ -92,6 +93,8 @@ class WaistRobotTest(unittest.TestCase):
             created = self.robot.create_service(service, "/aimdk_5Fmsgs/srv/" + service.__name__, callback)
             if service is SetMcAction:
                 self.set_mode_service = created
+            elif service is GetMcAction:
+                self.get_mode_service = created
         for service in (SetMcMotion, SetMcPresetMotion):
             self.robot.create_service(service, "/aimdk_5Fmsgs/srv/" + service.__name__, lambda req, res: res)
 
@@ -169,8 +172,12 @@ class WaistRobotTest(unittest.TestCase):
         with self.lock:
             return list(self.commands)
 
+    def assert_smooth(self, yaw):
+        steps = [abs(b - a) * waist.RATE_HZ for a, b in zip(yaw, yaw[1:])]
+        self.assertLess(max(steps), waist.MAX_SPEED_RAD_S * 1.3)
+
     def test_turn_goes_out_holds_and_comes_back_with_arms_still(self):
-        reply = self.call("turn", yaw_deg=20, hold_s=.3, duration_s=.5)
+        reply = self.call("turn", confirm=True, yaw_deg=20, hold_s=.3, duration_s=.5)
         result = self.expect(reply, "completed")
         self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
         self.assertEqual(self.mode, WALK)
@@ -190,12 +197,11 @@ class WaistRobotTest(unittest.TestCase):
         yaw = [frame["waist_yaw_joint"] for _, frame, _ in frames]
         self.assertAlmostEqual(max(yaw), math.radians(20))
         self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
-        steps = [abs(b - a) * waist.RATE_HZ for a, b in zip(yaw, yaw[1:])]
-        self.assertLess(max(steps), waist.MAX_SPEED_RAD_S * 1.3)
+        self.assert_smooth(yaw)
         self.assertEqual(self.velocity, [])
 
     def test_stale_joint_state_at_the_end_of_the_hold_is_reported(self):
-        reply = self.call("turn", yaw_deg=15, hold_s=1.5, duration_s=.5)
+        reply = self.call("turn", confirm=True, yaw_deg=15, hold_s=1.5, duration_s=.5)
         self.wait(lambda: self.call("status")["state"] == "holding")
         self.publish_joints = False
         result = self.expect(reply, "completed")
@@ -206,17 +212,18 @@ class WaistRobotTest(unittest.TestCase):
         self.assertEqual(self.mode, WALK)
 
     def test_stop_during_hold_returns_smoothly_and_reports_cancelled(self):
-        reply = self.call("turn", yaw_deg=-30, hold_s=8)
+        reply = self.call("turn", confirm=True, yaw_deg=-30, hold_s=8)
         self.wait(lambda: self.call("status")["state"] == "holding")
         self.assertEqual(self.call("stop_move")["state"], "stopping")
         self.expect(reply, "stopped")
         yaw = [frame["waist_yaw_joint"] for _, frame, _ in self.frames()]
         self.assertAlmostEqual(min(yaw), -math.radians(30))
         self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
+        self.assert_smooth(yaw)
         self.assertEqual(self.mode, WALK)
 
     def test_stop_during_transition_halts_and_returns(self):
-        reply = self.call("turn", yaw_deg=-40, duration_s=4, hold_s=5)
+        reply = self.call("turn", confirm=True, yaw_deg=-40, duration_s=4, hold_s=5)
         self.wait(lambda: self.call("status")["state"] == "turning")
         time.sleep(1)
         self.assertEqual(self.call("stop_move")["state"], "stopping")
@@ -228,10 +235,11 @@ class WaistRobotTest(unittest.TestCase):
         self.assertLess(turned, STAND["waist_yaw_joint"] - math.radians(2))
         self.assertGreater(turned, -math.radians(40) + math.radians(5))
         self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
+        self.assert_smooth(yaw)
         self.assertEqual(self.mode, WALK)
 
     def test_lift_stops_commands_immediately(self):
-        reply = self.call("turn", yaw_deg=30, hold_s=8)
+        reply = self.call("turn", confirm=True, yaw_deg=30, hold_s=8)
         self.wait(lambda: self.call("status")["state"] == "holding")
         self.lifted = True
         result = self.expect(reply, "failed")
@@ -243,7 +251,7 @@ class WaistRobotTest(unittest.TestCase):
         self.assertEqual(self.mode_requests, [WALK, CUSTOM])
 
     def test_stale_mc_state_stops_the_ramp_within_a_tenth_of_a_second(self):
-        reply = self.call("turn", yaw_deg=-40, duration_s=4, hold_s=1)
+        reply = self.call("turn", confirm=True, yaw_deg=-40, duration_s=4, hold_s=1)
         self.wait(lambda: self.call("status")["state"] == "turning")
         time.sleep(.5)
         self.publish_mc = False
@@ -262,7 +270,7 @@ class WaistRobotTest(unittest.TestCase):
         self.assertEqual(len(self.frames()), count)
 
     def test_mode_taken_away_stops_without_fighting(self):
-        reply = self.call("turn", yaw_deg=30, hold_s=8)
+        reply = self.call("turn", confirm=True, yaw_deg=30, hold_s=8)
         self.wait(lambda: self.call("status")["state"] == "holding")
         self.mode = "DAMPING_DEFAULT"
         result = self.expect(reply, "failed")
@@ -274,7 +282,7 @@ class WaistRobotTest(unittest.TestCase):
 
     def test_missing_joint_state_sends_no_command_and_never_leaves_walk(self):
         self.publish_joints = False
-        reply = self.call("turn", yaw_deg=10)
+        reply = self.call("turn", confirm=True, yaw_deg=10)
         result = self.expect(reply, "failed")
         self.assertIn("关节状态", result["message"])
         self.assertEqual(self.frames(), [])
@@ -282,7 +290,7 @@ class WaistRobotTest(unittest.TestCase):
 
     def test_no_command_subscriber_fails_without_leaving_walk(self):
         self.robot.destroy_subscription(self.command_feed)
-        reply = self.call("turn", yaw_deg=10)
+        reply = self.call("turn", confirm=True, yaw_deg=10)
         result = self.expect(reply, "failed")
         self.assertIn("订阅者", result["message"])
         self.assertEqual(self.mode_requests, [WALK])
@@ -303,7 +311,7 @@ class WaistRobotTest(unittest.TestCase):
 
         set_mode = self.set_mode
         self.robot.create_service(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction", slow_set_mode)
-        result = self.expect(self.call("turn", yaw_deg=10, hold_s=.2), "completed")
+        result = self.expect(self.call("turn", confirm=True, yaw_deg=10, hold_s=.2), "completed")
         self.assertTrue(result["transition_completed"])
         with self.lock:
             sent = list(zip(self.stamps, (frame for _, frame, _ in self.commands)))
@@ -311,6 +319,37 @@ class WaistRobotTest(unittest.TestCase):
         pending = [frame for stamp, frame in sent if switched[0] <= stamp <= switched[0] + .3]
         self.assertGreater(len(pending), 20)
         for frame in pending:
+            for name in waist.UPPER_JOINTS:
+                self.assertAlmostEqual(frame[name], STAND[name])
+
+    def test_hold_frames_cover_slow_custom_upper_confirmation(self):
+        # Keep the MC state publisher and command recorder running during GetMcAction.
+        self.robot.destroy_service(self.get_mode_service)
+        node = Node("simulated_q1_slow_confirmation", context=self.ros.ctx_robot)
+        self.addCleanup(node.destroy_node)
+        executor = SingleThreadedExecutor(context=self.ros.ctx_robot)
+        executor.add_node(node)
+        pending = []
+        delayed = False
+
+        def slow_get_mode(req, res):
+            nonlocal delayed
+            if self.mode == CUSTOM and not delayed:
+                delayed = True
+                first = len(self.frames())
+                time.sleep(.3)
+                pending.extend(self.frames()[first:])
+            return self.get_mode(req, res)
+
+        node.create_service(GetMcAction, "/aimdk_5Fmsgs/srv/GetMcAction", slow_get_mode)
+        thread = threading.Thread(target=executor.spin, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(executor.shutdown)
+
+        self.expect(self.call("turn", confirm=True, yaw_deg=10, hold_s=.2), "completed")
+        self.assertGreater(len(pending), 20)
+        for _, frame, _ in pending:
             for name in waist.UPPER_JOINTS:
                 self.assertAlmostEqual(frame[name], STAND[name])
 
@@ -327,7 +366,7 @@ class WaistRobotTest(unittest.TestCase):
 
         self.robot.create_service(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction", accept_without_entry)
         began = time.monotonic()
-        reply = self.call("turn", yaw_deg=10)
+        reply = self.call("turn", confirm=True, yaw_deg=10)
         result = self.expect(reply, "failed")
         elapsed = time.monotonic() - began
         self.assertIn("超时", result["message"])
@@ -343,7 +382,7 @@ class WaistRobotTest(unittest.TestCase):
                 self.assertAlmostEqual(frame[name], STAND[name])
 
     def test_shutdown_mid_turn_returns_and_leaves_custom_upper_in_time(self):
-        self.call("turn", yaw_deg=-40, duration_s=10, hold_s=5)
+        self.call("turn", confirm=True, yaw_deg=-40, duration_s=10, hold_s=5)
         self.wait(lambda: self.call("status")["state"] == "turning")
         time.sleep(2)
         began = time.monotonic()
@@ -357,8 +396,7 @@ class WaistRobotTest(unittest.TestCase):
         self.assertLess(elapsed, 6)
         self.assertLess(min(yaw), STAND["waist_yaw_joint"] - math.radians(2))
         self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
-        steps = [abs(b - a) * waist.RATE_HZ for a, b in zip(yaw, yaw[1:])]
-        self.assertLess(max(steps), waist.MAX_SPEED_RAD_S * 1.3)
+        self.assert_smooth(yaw)
         self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
         self.assertEqual(self.mode, WALK)
 
@@ -386,7 +424,7 @@ class WaistRobotTest(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(executor.shutdown)
 
-        self.call("turn", yaw_deg=-40, duration_s=10, hold_s=5)
+        self.call("turn", confirm=True, yaw_deg=-40, duration_s=10, hold_s=5)
         self.wait(lambda: self.call("status")["state"] == "turning")
         time.sleep(2)
         began = time.monotonic()
@@ -396,22 +434,26 @@ class WaistRobotTest(unittest.TestCase):
         self.assertAlmostEqual(self.frames()[-1][1]["waist_yaw_joint"], STAND["waist_yaw_joint"])
 
     def test_waist_and_locomotion_exclude_each_other(self):
-        reply = self.call("turn", yaw_deg=15, hold_s=8)
+        reply = self.call("turn", confirm=True, yaw_deg=15, hold_s=8)
         self.wait(lambda: self.call("status")["state"] == "holding")
         self.assertIn("error", self.call("move", card="loco", vx=.25))
-        self.assertIn("error", self.call("turn", yaw_deg=-15))
+        self.assertIn("error", self.call("turn", confirm=True, yaw_deg=-15))
         self.call("stop_move")
         self.expect(reply, "stopped")
         self.assertEqual(self.velocity, [])
 
     def test_invalid_requests_send_nothing(self):
+        for args in ({}, {"confirm": "yes"}, {"confirm": 1}):
+            with self.subTest(args=args):
+                self.assertIn("error", self.call("turn", yaw_deg=10, **args))
+                self.assertEqual((self.mode_requests, self.frames()), ([], []))
         for args in ({"yaw_deg": 61}, {"roll_deg": 6}, {}, {"yaw_deg": 10, "hold_s": 20}):
             with self.subTest(args=args), self.assertRaises(ValueError):
-                self.call("turn", **args)
+                self.call("turn", confirm=True, **args)
         self.lifted = True
         self.wait(lambda: self.call("info").get("last_mode") == self.mode)
         time.sleep(.1)
-        self.assertIn("error", self.call("turn", yaw_deg=10))
+        self.assertIn("error", self.call("turn", confirm=True, yaw_deg=10))
         self.assertEqual((self.mode_requests, self.frames()), ([], []))
 
 

@@ -339,7 +339,11 @@ The Q1 SDK drives the two waist joints only through the custom upper-body mode
 all ten upper joints (both arms and the waist). Add **PrimeBot Q1 Explorer Bundle → waist**
 and run `turn` for one bounded excursion. Like `loco` and `preset_postures`, `waist` is
 enabled by default. You can disable it with the card toggle in the panel. While disabled,
-`turn` returns “腰部卡已停用”.
+a confirmed `turn` returns “腰部卡已停用”.
+
+As with `preset_postures` and `action_recording`, check that the waist and both arms
+have room to move and explicitly pass `confirm=true` for every `turn`. The controls
+`stop_move`, `status`, `info`, `start` and `stop` require no confirmation.
 
 | Parameter | Range | Meaning |
 |---|---|---|
@@ -375,7 +379,9 @@ matches the `on_interrupt_motion` and `on_interrupt_all` bindings.
 
 The card declares `x-resource`
 `base`, `waist`, `arm_l` and `arm_r`, and binds `on_interrupt_motion` / `on_interrupt_all`
-to `stop_move`, which ends the hold early and eases back before leaving the mode; a stopped
+to `stop_move`, which ends the turn or hold early and eases back to the starting pose
+at the 0.6 rad/s peak speed limit before leaving the mode. A stop during the return
+also uses this limit for the remaining distance, ignoring `duration_s`. A stopped
 turn reports `cancelled`. During the wait to enter `BIPED_CUSTOM_UPPER` (up to 2 s),
 `stop_move` cannot interrupt the wait. The pose stays unchanged. Once entry is
 confirmed, the card honors the stop and eases back to the starting pose.

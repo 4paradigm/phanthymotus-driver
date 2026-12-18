@@ -9,16 +9,18 @@ process (motion.py) runs the episode, and the card lives in loco.py.
 """
 import math
 
-from joints import JOINT_NAMES
-
 TOOL = "waist"
 ACTION = "turn_waist"
 CUSTOM_UPPER = ("BIPED_CUSTOM_UPPER", 1014)
 
-# Every frame carries all ten joints: the SDK treats a missing joint as 0 rad.
-# joints.JOINT_NAMES starts with 12 leg joints (6 per side). Update this slice if
-# the table is reordered. JointTableTest in test_waist.py pins the order.
-UPPER_JOINTS = tuple(JOINT_NAMES[12:])
+# List all ten joints by name in every frame. The SDK treats missing joints as 0 rad.
+UPPER_JOINTS = (
+    "waist_roll_joint", "waist_yaw_joint",
+    "left_shoulder_pitch_joint", "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint", "left_elbow_joint",
+    "right_shoulder_pitch_joint", "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint", "right_elbow_joint",
+)
 # Software limits inside the SDK's ±90° yaw and ±15° roll. Roll overshoots under
 # gravity (5° commanded measured 7.5° on the robot), so it stays at ±5° until a
 # larger roll has been measured.
@@ -33,7 +35,8 @@ WAIST = {
 # Gains of the SDK's upper_body_control example.
 STIFFNESS, DAMPING = 20.0, 3.0
 RATE_HZ = 100
-# Measured on the robot: the joints lag commands by 0.3–0.5 s.
+# Joints lag commands by 0.3–0.5 s, but the cosine return slows to zero at the end.
+# The measured residual was only 0.27–0.5° on the robot, so hold another 0.3 s to settle.
 SETTLE_S = 0.3
 # Peak speed of the cosine profile. An estimate, not a measured limit: chosen as a
 # conservative default, and the ±60° yaw sweep at this speed ran smoothly on the robot.
@@ -48,7 +51,7 @@ DEFAULT_HOLD_S, MAX_HOLD_S = 1.0, 10.0
 JOINT_FRESH_S = 0.3
 MC_FRESH_S = 0.1
 
-TURN = {"turn": (["yaw_deg", "roll_deg", "hold_s", "duration_s"],
+TURN = {"turn": (["yaw_deg", "roll_deg", "hold_s", "duration_s", "confirm"],
                  "转腰到目标角度，保持 hold_s 秒后自动回到起始角度并恢复走跑模式")}
 
 

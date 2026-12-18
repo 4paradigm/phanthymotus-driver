@@ -193,17 +193,17 @@ class MotionController:
             if not future.done():
                 client.remove_pending_request(future)
 
-    def read_mode(self):
-        response = self.call(self.mode, GetMcAction.Request())
+    def read_mode(self, keep=None):
+        response = self.call(self.mode, GetMcAction.Request(), keep)
         if response.header.code:
             raise RuntimeError(f"GetMcAction 返回 {response.header.code}")
         return response.info
 
-    def confirmed(self, live, desc):
+    def confirmed(self, live, desc, keep=None):
         """Telemetry and GetMcAction both show *desc* RUNNING."""
         if live.action_desc != desc or live.status.value != McActionStatus.RUNNING:
             return False
-        rpc = self.read_mode()
+        rpc = self.read_mode(keep)
         return rpc.action_desc == desc and rpc.status.value == McActionStatus.RUNNING
 
     def prepare_walking(self):
@@ -364,14 +364,15 @@ class MotionController:
             JointStateArray, "/aima/hal/joint/state",
             lambda msg: joints.update(sample=(time.monotonic(), waist.upper_pose(msg.joints))),
             qos_profile_sensor_data)
-        # SDK: Best Effort / Volatile / depth 10 at 100 Hz.
-        publisher = self.node.create_publisher(McCustomJointCommand, "/aima/mc/custom/joint/command",
-                                               QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
+        publisher = None
         stream = {"sequence": 0, "pose": None}
         keep = lambda: self.publish_upper(publisher, stream)
         error = None
         requested = False
         try:
+            # SDK: Best Effort / Volatile / depth 10 at 100 Hz.
+            publisher = self.node.create_publisher(McCustomJointCommand, "/aima/mc/custom/joint/command",
+                                                   QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
             # Pose and subscriber do not depend on the mode: get both while still walking, so
             # hold frames go out from the moment BIPED_CUSTOM_UPPER is requested.
             start = self.fresh_upper_pose(joints)
@@ -431,7 +432,8 @@ class MotionController:
                     raise RuntimeError(f"{error}；{recovery}") from error
             finally:
                 self.node.destroy_subscription(feed)
-                self.node.destroy_publisher(publisher)
+                if publisher is not None:
+                    self.node.destroy_publisher(publisher)
 
     def switch_mode(self, desc, value, origins, *, keep=None, timeout=15):
         """Request one SDK transition and wait until both telemetry and GetMcAction confirm it.
@@ -458,7 +460,7 @@ class MotionController:
                 keep()
             live = self.custom_state(origins + (desc,))
             self.budget(0)
-            if self.confirmed(live, desc):
+            if self.confirmed(live, desc, keep):
                 return
             delay = self.budget(1 / waist.RATE_HZ)
             if time.monotonic() - started >= timeout:
@@ -542,12 +544,12 @@ class MotionController:
             next_tick = self.tick(publisher, stream, next_tick)
 
     def return_to(self, publisher, stream, start, duration):
-        """Ease back to *start* over *duration*; on shutdown, the rest at the speed cap."""
+        """Ease back to *start* over *duration*; on cancellation, the rest at the speed cap."""
         while True:
-            fast = self.closing.is_set()
+            fast = self.cancel.is_set()
             span = waist.transition_time(stream["pose"], start, 0 if fast else duration)
             if self.ease(publisher, stream, dict(stream["pose"]), start, span,
-                         stop=None if fast else self.closing):
+                         stop=None if fast else self.cancel):
                 return
 
     @staticmethod
