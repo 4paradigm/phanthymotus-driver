@@ -210,9 +210,55 @@ and `stop` response makes that split explicit with `always_on=true`,
 `lifecycle=logical`, `stop_behavior=detach_only`, the independent
 `stream_state`, and `physical_shutdown=driver_bundle_stop`.
 
-For `led.set_color`, omitted or blank RGB fields use the schema default `0`.
-An effective `0,0,0` request is normalized to `off`, sent to the robot, and
-kept alive as black so firmware timeout cannot restore its default LED state.
+For `led.set_color`, omitted or blank RGB fields default to `0`; values are
+clamped to 0-255. The action takes only `red`, `green` and `blue` and holds the
+color in manual mode despite ordinary hooks; `0,0,0` is treated as `off` and
+kept alive as black. It does not change any interaction-state effects.
+An error hook can preempt either manual RGB or `off`.
+
+Automatic interaction feedback uses the platform's existing hooks:
+
+| Hook | State | Default effect (same as G1) | Timeout to idle |
+| --- | --- | --- | --- |
+| `on_idle` | `idle` | Release control (stop RGB refreshes) | None |
+| `on_hearing` | `hearing` | Green `(0, 255, 80)` | 1.2 seconds |
+| `on_thinking` | `thinking` | Breathing cyan/blue/purple/magenta gradient | 60 seconds |
+| `on_speaking` | `speaking` | Cyan `(129, 216, 208)` | 120 seconds |
+| `on_error` | `error` | Red `(255, 0, 0)` | 3 seconds |
+
+The default thinking effect follows G1's palette `(0,200,255)`, `(80,40,255)`,
+`(180,0,255)`, `(255,0,180)` and its interpolation and breathing timing. The
+existing worker refreshes this effect every 0.03 seconds; fixed colors keep the
+0.5-second keepalive. Default idle sends no RGB commands, leaving the firmware
+to restore its own effect. This differs from `off`, which keeps sending black.
+
+Feedback is enabled initially and starts with the first hook. State scheduling
+follows G1's priority order: `error > speaking > thinking > hearing > idle`.
+Lower-priority ordinary states and repeated ordinary states are ignored until
+the current state ends or expires; repeated events do not extend its timeout.
+`idle` ends a state except during the first second of `speaking` or the
+3-second error hold. Repeated errors within an active hold retain the first
+error's timestamp; an error received after expiry starts a new hold. Error
+preemption enables automatic feedback; after its hold the LED returns to idle.
+These are interaction states, not robot task success/failure indicators.
+
+Hook registration and invocation reuse the platform mechanism. Automatic
+`hearing`/`speaking` feedback requires the platform to emit those events; the
+driver declarations alone do not create speech events. Both states can also
+be selected through `state` in automatic mode.
+
+All interaction-state effects are preset in the driver. Use `state` or the
+corresponding hook to trigger them in automatic mode. `auto` resumes the
+unexpired interaction state after manual RGB control; `off` enters manual mode
+and keeps black alive unless an error preempts it. `stop` disables refreshing
+and all hooks, including errors, cannot restart it; `start`, `auto`, `set_color`,
+or `off` restores output.
+
+`info` reports mode, interaction state, preset palette, last selected color and
+the last SDK result. In the read-only `state_colors`, `null` for idle or thinking
+means the release or gradient effect; fixed colors are RGB arrays. Automatic
+updates are asynchronous and may skip intermediate states. After idle releases
+control, `color` retains the last selected command; it is not a physical readback.
 
 `vision_capture` subscribes to that existing
 `/<namespace>/camera/front` JPEG stream; it never creates another Unitree
