@@ -97,6 +97,49 @@ temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
+## HIKMICRO configuration
+
+The normal service fragment mounts a complete Driver YAML at `/run/secrets/m20_hikvision_driver.yaml`.
+When `CONFIG_PATH` is empty, the entry point selects that file only if it is a regular file;
+an explicit `M20_HIKVISION_CONFIG_PATH` takes precedence. Without a mount the image defaults remain active.
+Credential JSON and device certificate are separate read-only binds; never add credentials to YAML or Git.
+`deploy/service.yml` is the Agent Core single-service fragment. `hikvision.override.yml` is a standard
+Compose override for a generated project, consumed with `docker compose -f <generated.yml> -f
+deep_robotics/lynx_m20/deploy/hikvision.override.yml config` before an approved deployment.
+Use the same generated service key `deep-robotics-lynx-m20`; the override is not a standalone service fragment.
+
+## Microphone audio
+
+The default static card catalogue omits this disabled optional microphone;
+approved configuration registers it through the live MCP tool list.
+Building or switching the image alone does not grant access to the site microphone.
+The approved deployment must mount a complete Pro Driver configuration at
+`/run/secrets/m20_hikvision_driver.yaml` plus the credential JSON and device
+certificate at the read-only paths above. That configuration must retain
+`ros.robot_domain_id: 0` and `ros.core_domain_id: null`, set
+`microphone.enabled: true`, and select `audio.backend: hikvision`.
+Before treating the image as usable, verify the three mounts are regular files,
+`CONFIG_PATH` selects the mounted configuration, and the live MCP tool list
+contains `microphone`. A `/dev/null` fallback means the optional configuration
+was not supplied, so the microphone will be absent even if the image built.
+Capture is opt-in and starts only on explicit `start`. Choose `audio.backend: hikvision` on Pro,
+mount the approved complete YAML, credential JSON and device certificate, and set the separately
+authorized `audio.hikvision.exclusive: true`. The alternative ALSA backend needs approved `/dev/snd`
+mapping using the Compose override and a configured real capture device.
+HIKMICRO 20 ms frames are combined into 40 ms, 1280-byte mono S16_LE 16 kHz AudioChunk packets.
+Stop releases capture, discards partial packets and invalidates queued packets from the old session.
+The receive-only transport has bounded retry and configuration restoration. The
+TwoWayAudio channel setup is intended to select MicIn and Speaker while capture runs,
+then restore the original settings; confirm that behaviour during the commissioned
+physical acceptance. This PR has no Core inbound audio lane or device audio transmission.
+No recordings are saved. The speaker card remains in separate PR #754.
+
+ALSA utilities support the existing local-device backend; requests supports HTTPS/Digest streaming. These dependencies grow only this component image. apt recommendations and pip caches are disabled. The existing audio_msgs workspace is sourced for AudioChunk.
+
+`deploy/m20-audio.json` is the workbench deployment declaration. It is version 1 and
+its `card` value must match the live MCP card name (`microphone`). The workbench uses
+this declaration to select the approved M20 audio configuration; the file contains no
+credentials.
 ## Lights
 
 The standalone `lights` actuator card is registered on both Lynx M20 Standard

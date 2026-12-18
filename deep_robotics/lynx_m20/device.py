@@ -817,6 +817,19 @@ class M20ProNavigationPlugin:
 def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
+    audio_config = config.get("audio", {})
+    mic_config = config.get("microphone", {})
+    audio_enabled = mic_config.get("enabled") is True
+    backend = audio_config.get("backend", "alsa")
+    audio_error = None
+    if audio_enabled and backend not in ("alsa", "hikvision"):
+        audio_error = "unsupported audio backend"
+    elif audio_enabled and backend == "hikvision" and config["model_variant"] != "pro":
+        audio_error = "HIKMICRO audio requires model_variant: pro"
+    elif audio_enabled and backend == "alsa":
+        if os.environ.get("M20_ALSA_PASSTHROUGH") != "true" or not os.path.isdir("/dev/snd"):
+            audio_error = "ALSA needs approved /dev/snd mapping via deploy/alsa.override.yml"
+
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
@@ -827,6 +840,19 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if audio_enabled:
+            from microphone import HikvisionMicrophonePlugin, MicrophonePlugin
+            if audio_error:
+                microphone = MicrophonePlugin(nodes, namespace,
+                                              {"enabled": False, "_config_error": audio_error})
+            elif backend == "hikvision":
+                from hikvision_audio import AudioSession, HikvisionTransport
+                audio = AudioSession(HikvisionTransport(audio_config.get("hikvision", {})))
+                microphone = HikvisionMicrophonePlugin(nodes, namespace, mic_config, audio)
+            else:
+                microphone = MicrophonePlugin(nodes, namespace, mic_config)
+            microphone.prepare_core()
+            plugins.append(microphone)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
