@@ -46,12 +46,17 @@ def _diagnostics_snapshot(sample, now):
     if sample is not None:
         code, received_mono, received_ms = sample
         age = now - received_mono
-    fresh = age is not None and age < _DIAGNOSTICS_MAX_AGE_S
-    valid = fresh and type(code) is int and 0 <= code <= 0xFFFFFFFF
-    status = ("waiting" if age is None else "stale" if not fresh else
-              "fresh" if valid else "invalid")
+    if age is None:
+        status = "waiting"
+    elif age >= _DIAGNOSTICS_MAX_AGE_S:
+        status = "stale"
+    elif type(code) is int and 0 <= code <= 0xFFFFFFFF:
+        status = "fresh"
+    else:
+        status = "invalid"
+    fresh = status == "fresh"
     return {"status": status, "fresh": fresh,
-            "error_code": code if valid else None,
+            "error_code": code if fresh else None,
             "last_received_at_ms": received_ms, "age_s": age}
 
 
