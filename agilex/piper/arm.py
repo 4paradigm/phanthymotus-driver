@@ -45,6 +45,7 @@ class PiperDriver:
         self.gripper_limits_mm = (0., 70.)
         self.can_transport = "socketcan"
         self.usb_index = 0
+        self.usb_serial = None
         self.last_transport_diagnostics = {}
 
     def connect(self):
@@ -76,14 +77,14 @@ class PiperDriver:
             raise RuntimeError("CAN 接收线程仍在运行，请先关闭现有连接")
         if self.can_transport == "gs_usb":
             from agilex.piper.mac_can import port
-            self.arm._arm_can = port(self.arm.ParseCANFrame,self.usb_index)
+            self.arm._arm_can = port(self.arm.ParseCANFrame, self.usb_index, serial=self.usb_serial)
         elif self.can_transport != "socketcan":
             raise ValueError("can_transport 必须为 socketcan 或 gs_usb")
-        with self.arm.frame_lock:
-            self.arm.frame_times.clear()
-            self.arm.frame_counts.clear()
-        self.arm.ConnectPort(can_init=True, piper_init=False)
         try:
+            with self.arm.frame_lock:
+                self.arm.frame_times.clear()
+                self.arm.frame_counts.clear()
+            self.arm.ConnectPort(can_init=True, piper_init=False)
             deadline = time.monotonic() + 2
             while True:
                 try:
@@ -345,6 +346,14 @@ class PiperDriver:
         if not state.teach_status.startswith(("DISABLED", "STOP_RECORDING", "TERMINATE_EXECUTION")):
             raise RuntimeError("示教/轨迹状态未停止，拒绝初始化")
         target = self._bounded_target(base)
+        # Nudge boundary-exact targets 1500 mdeg inside the effective limits:
+        # control noise on a target clamped to exactly 0 deg read -0.017 to
+        # +0.031 deg on the bench and straddled the limit after enabling.
+        bounds = self.joint_bounds_deg()
+        target = tuple(
+            round(low * 1000) + 1500 if value == round(low * 1000) and (high - low) > 3 else
+            round(high * 1000) - 1500 if value == round(high * 1000) and (high - low) > 3 else value
+            for value, (low, high) in zip(target, bounds))
         adjustment = tuple((t-b)/1000 for t,b in zip(target,base))
         if max(map(abs, adjustment)) > 3:
             raise RuntimeError("当前角度超出 SDK 限位超过 3°，需先检查实物姿态")

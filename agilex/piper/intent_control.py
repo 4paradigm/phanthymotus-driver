@@ -373,12 +373,12 @@ class IntentControlPlugin(PiperPlugin):
         with self.lifecycle:
             with self.task_lock:
                 terminal = self.task['state'] in {'completed', 'cancelled', 'failed'}
-            affected = self.gate.locked() and self.active_card == CONTROL and not terminal
+            affected = self.gate.locked() and (self.active_card == 'motion_planner'
+                                               or self.active_card == CONTROL and not terminal)
             if affected:
-                self.cancel.set()
-                if self.driver is not None:
-                    self.driver.cancel_motion()
-                self._phase('stopping')
+                self._cancel_active()
+                if self.active_card == CONTROL:
+                    self._phase('stopping')
         return {'state': 'stopping' if affected else 'stopped', 'operation_stopping': affected,
                 'motor_torque_released': False}
 
