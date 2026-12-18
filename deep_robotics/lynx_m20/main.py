@@ -40,15 +40,7 @@ def configure_body_dds(path, config):
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(path)
 
 
-def select_hikvision_config():
-    """Do not replace the image defaults by mounting a complete driver YAML."""
-    if os.environ.get("CONFIG_PATH"):
-        return
-    os.environ.pop("CONFIG_PATH", None)
-
-
 def main():
-    select_hikvision_config()
     config = load_config(__file__)
     name = str(config.get("name", ""))
     if resolve_model_variant(config) == "pro" and name and not name.endswith(" Pro"):

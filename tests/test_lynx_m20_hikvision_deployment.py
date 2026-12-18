@@ -21,3 +21,8 @@ def test_service_has_explicit_hikvision_secrets():
         not key.startswith("CONFIG_PATH") and not key.startswith("M20_HIKVISION_CONFIG")
         for key in service["environment"]
     )
+    # Switches reach the container through env_file; an `environment` entry would override it.
+    assert "/opt/phanthy-motus/.env" in service["env_file"]
+    assert not any(key.split("=", 1)[0] in ("M20_INSPECTION_CAMERA_ENABLED", "M20_HIKVISION_ALLOW_INSECURE_RTSP",
+                                            "M20_HIKVISION_TLS_SERVER_NAME")
+                   for key in service["environment"])

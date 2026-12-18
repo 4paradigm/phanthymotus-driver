@@ -4,7 +4,7 @@ deep-robotics-lynx-m20:
   network_mode: host
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
-    # Optional HIKMICRO inputs are mounted read-only when configured on this host.
+    # Optional inspection_camera secrets; paths come from /opt/phanthy-motus/.env.
     - type: bind
       source: ${M20_HIKVISION_CREDENTIAL_FILE:-/dev/null}
       target: /run/secrets/m20_hikvision.json
@@ -23,7 +23,6 @@ deep-robotics-lynx-m20:
     - ROS_DOMAIN_ID=42
     - ROS_NAMESPACE=lynx_m20
     - M20_MODEL_VARIANT
-    # The driver selects its own robot-domain FastDDS profile before Core starts.
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
     - M20_CORE_FASTDDS_PROFILE=/opt/phanthy-motus/dds-local.xml
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp

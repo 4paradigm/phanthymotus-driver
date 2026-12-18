@@ -114,7 +114,14 @@ class Camera:
             age = time.monotonic() - self.last if self.last is not None else None
             duration = (self.metrics_last - self.metrics_start
                         if self.metrics_start is not None and self.metrics_last is not None else 0)
-            return {"state": "running" if running else "ready" if self.worker is None and not self.cancel.is_set() else "idle",
+            if running:
+                state = "running"
+            elif not self.cancel.is_set():
+                # A worker that exited without stop left a decoder it could not close.
+                state = "ready" if self.worker is None else "error"
+            else:
+                state = "idle"
+            return {"state": state,
                     "ready": running and age is not None and age <= 3,
                     "frames": self.count, "last_frame_age_s": age, "error": self.error,
                     "retries": self.retries, "preview_dimensions": self.dimensions,
@@ -255,7 +262,7 @@ class Camera:
                 if worker.is_alive():
                     return {"state": "error", "error": "preview worker did not stop"}
             with self.lock:
-                self.worker = None
+                self.worker = self.video = None
                 self.last = None
             return self.info()
 

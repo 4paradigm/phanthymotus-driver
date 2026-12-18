@@ -187,6 +187,28 @@ class VideoTests(unittest.TestCase):
             finally:
                 card.stop()
 
+    def test_decoder_close_failure_is_reported_and_stop_recovers(self):
+        card = self.card()
+        class Stuck(Stream):
+            attempts = 0
+            def next_frame(self):
+                raise RuntimeError("RTSP decoder exited")
+            def close(self):
+                Stuck.attempts += 1
+                if Stuck.attempts == 1:
+                    raise RuntimeError("RTSP reader did not stop")
+        with patch("hikvision_camera.Video", Stuck):
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            card.worker.join(1)
+        info = card.info()
+        self.assertEqual("error", info["state"])
+        self.assertEqual("RTSP decoder did not stop", info["error"])
+        self.assertIsNotNone(card.video)
+        self.assertEqual("idle", card.dispatch("stop", {})["state"])
+        self.assertEqual(2, Stuck.attempts)
+        self.assertIsNone(card.worker)
+        self.assertIsNone(card.video)
+
     def test_failed_stop_blocks_restart(self):
         card = self.card()
         with patch.object(card, "stop", return_value={"state": "error"}), patch("hikvision_camera.Video") as spawn:
