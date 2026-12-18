@@ -443,16 +443,35 @@ class PiperMotionPlanner:
         for axis in 'XYZ':
             title = f'{axis} (m, base frame)' if english else f'{axis}（m，相对基座）'
             props[axis.lower()] = dict(type='number', title=title, description=title)
-        for key, name in zip(POSE_FIELDS[3:], ('翻滚角', '俯仰角', '偏航角')):
-            title = f'{key.capitalize()} (deg)' if english else f'{key.capitalize()}（°）'
-            props[key] = dict(type='number', minimum=-180, maximum=180, title=title,
-                              description=f"{key.capitalize() if english else name} (°) −180 … 180")
+        # The pose is the gripper tip in the base frame, oriented by
+        # Rz(yaw)·Ry(pitch)·Rx(roll). At 0/0/0 the tip points along +Z, i.e.
+        # straight up, which puts the flange 135.8 mm *below* the requested
+        # point and is unreachable for most targets — the single most common
+        # cause of error_code=-27. Spell the convention out per field so an
+        # operator or decision core can aim without guessing.
+        rotation = {
+            'roll': ('Roll', '翻滚角', 'rotation about base X; +90° turns the tip toward −Y',
+                     '绕基座 X 轴；+90° 使指尖转向 −Y'),
+            'pitch': ('Pitch', '俯仰角', 'rotation about base Y; +90° points the tip forward (+X), '
+                                         '−90° points it backward (−X)',
+                      '绕基座 Y 轴；+90° 指尖朝前 (+X)，−90° 指尖朝后 (−X)'),
+            'yaw': ('Yaw', '偏航角', 'rotation about base Z; applied last, it swings the tip '
+                                     'direction toward +Y for positive angles',
+                    '绕基座 Z 轴；最后作用，正角把指尖方向摆向 +Y'),
+        }
+        for key in POSE_FIELDS[3:]:
+            label_en, label_zh, hint_en, hint_zh = rotation[key]
+            title = f'{label_en} (°)' if english else f'{label_zh}（°）'
+            props[key] = dict(type='number', minimum=-180, maximum=180, default=0, title=title,
+                              description=(f'{hint_en}. −180° … 180°' if english
+                                           else f'{hint_zh}；范围 −180° … 180°'))
         props['speed_percent'] = dict(type='integer', minimum=0, maximum=100, default=10,
             title='Speed (%)' if english else '速度（%）',
             description='Speed 0–100% (0 maps to 1%)' if english else '速度 0–100%（0 按 1% 执行）')
         actions['stop_motion'] = ([], 'Cancel the active MoveIt trajectory' if english else '取消当前 MoveIt 轨迹')
         labels = {
-            'run': 'Run · XYZ (m) · RPY (°) · Speed (%)' if english else 'run · 目标位置 (m) · 姿态 (°) · 速度 (%)',
+            'run': ('Run · tip XYZ (m) · RPY (°, 0/0/0 = tip up) · Speed (%)' if english
+                    else 'run · 指尖位置 (m) · 姿态 (°，0/0/0=指尖朝上) · 速度 (%)'),
             'reset': 'Reset · Speed (%)' if english else 'reset · 回正 · 速度 (%)',
             'stop_motion': 'Stop trajectory' if english else '停止轨迹 (stop)',
         }
@@ -470,8 +489,19 @@ class PiperMotionPlanner:
         schema.update({'additionalProperties': False, 'x-manual-execution': True, 'x-resource': 'arm',
                        'x-is-dangerous': True, 'x-completion': {'actions': ['run', 'reset'], 'timeout': math.ceil(timeout)},
                        'x-hooks': {h: {'action': 'stop_motion'} for h in ('on_interrupt_motion', 'on_interrupt_all')}})
-        description = ('Collision-aware planning through MoveIt 2; controls only explicitly configured PiPER arms.'
-                       if english else '使用 MoveIt 2 进行碰撞感知轨迹规划；只控制配置绑定的 PiPER 机械臂。')
+        description = (
+            'Collision-aware planning through MoveIt 2 for one PiPER selected by USB port. '
+            'XYZ is the gripper tip in metres in that arm\'s base frame; RPY are degrees '
+            'applied as Rz(yaw)·Ry(pitch)·Rx(roll). At roll=pitch=yaw=0 the tip points '
+            'straight up (+Z), which places the flange 135.8 mm below the target and is '
+            'often unreachable; pitch=90 aims the tip forward (+X), pitch=-90 backward. '
+            'A bench surface at Z=0 in front of the base (X>0) is part of the collision scene.'
+            if english else
+            '通过 MoveIt 2 对按 USB 端口选定的单台 PiPER 做碰撞感知轨迹规划。XYZ 为夹爪'
+            '指尖在该臂基座坐标系中的位置，单位米；RPY 为角度，按 Rz(yaw)·Ry(pitch)·Rx(roll) '
+            '作用。roll=pitch=yaw=0 时指尖垂直朝上 (+Z)，此时法兰在目标点下方 135.8 mm，'
+            '多数情况下不可达；pitch=90 指尖朝前 (+X)，pitch=-90 朝后 (−X)。'
+            '基座前方 (X>0) Z=0 处的桌面已计入碰撞场景。')
         definition = tool(self.NAME, 'actuator', description, schema)
         definition['title'] = 'PiPER motion planner' if english else 'PiPER 运动轨迹规划器'
         return [definition]
