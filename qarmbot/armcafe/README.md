@@ -42,3 +42,7 @@ python3 -B scripts/check_service_yml.py qarmbot/armcafe
 共享运行时的注册刷新由 ArmCafe 显式启用，用于在菜单选项变化后提前更新工具定义。ACP 回调显式启用挂载证书的校验，以适配容器内的 Agent Core HTTPS 地址。两项参数均为可选，其他驱动的默认行为保持不变。
 
 菜单默认每 3 秒轮询，连续失败会退避。短暂失败时保留最近一次成功的选项，实际下单仍重新检查库存与接单状态。价格文件损坏时状态和菜单仍可查询，下单暂停。恢复文件后重启，或由运维人员确认后清空全部覆盖。
+
+部署前须将 Agent Core 的有效证书挂载到容器内，默认路径为 `/opt/phanthy-motus/data/certs/cert.pem`。驱动启动和下单、试做前都会检查 HTTPS 地址及 `AGENT_CORE_CA_CERT`。
+
+`coffee_menu.status` 固定返回可制作菜单。查询在售或已下架饮品时使用 `coffee_maker.menu`。

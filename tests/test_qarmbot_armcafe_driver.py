@@ -24,9 +24,40 @@ def test_main_binds_mcp_to_loopback(monkeypatch):
     from qarmbot.armcafe import main
 
     calls = []
+    monkeypatch.setattr(main, "validate_acp_config", lambda: None)
     monkeypatch.setattr(main, "run_driver", lambda *args, **kwargs: calls.append(kwargs))
     main.main()
     assert calls[0]["listen_host"] == "127.0.0.1"
+
+
+def test_main_reports_missing_acp_certificate_before_running(monkeypatch):
+    from qarmbot.armcafe import main
+
+    monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    monkeypatch.setattr(main, "run_driver", lambda *args, **kwargs: pytest.fail("Driver started without a CA"))
+    with pytest.raises(SystemExit, match="ArmCafe startup failed:.*AGENT_CORE_CA_CERT"):
+        main.main()
+
+
+@pytest.mark.parametrize(("card", "args"), [
+    ("coffee_maker", {"action": "make", "goods_name": "拿铁"}),
+    ("coffee_maker", {"action": "make_latte_art", "art_goods_name": "艺术打印拿铁"}),
+    ("coffee_maker", {"action": "make_batch", "items": [{"goodsName": "拿铁"}]}),
+    ("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101}),
+])
+def test_invalid_acp_certificate_blocks_brew_before_cloud_calls(card, args, tmp_path, monkeypatch):
+    cert = tmp_path / "invalid.pem"
+    cert.write_text("not a certificate", encoding="utf-8")
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(cert))
+    monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
+    requester, calls = _make_fake_coffee_requester()
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester))
+    with pytest.raises(ValueError, match="valid AGENT_CORE_CA_CERT"):
+        DriverBundle([coffee]).dispatch(card, args)
+    assert calls == []
+    assert not coffee._order_in_progress
 
 
 def test_oversized_base64_rejected_before_decode(monkeypatch):
@@ -846,12 +877,17 @@ def test_available_menu_and_order_recheck_share_material_rules():
         return base_requester(url, payload, headers, timeout)
 
     cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
-    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester))
+    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester), notify=lambda *_: None)
     bundle = DriverBundle([coffee])
     available = ["冰美式", "玫瑰美式"]
 
     stream = bundle.dispatch("coffee_menu", {"action": "status", "state": ""})
     assert stream["filter"] == "available"
+    assert stream["state_filter"] == 2
+    assert bundle.dispatch("coffee_menu", {"action": "status", "state": "2"})["menu"] == stream["menu"]
+    for state in (0, "0", 1, "1"):
+        with pytest.raises(ValueError, match="only supports Available"):
+            bundle.dispatch("coffee_menu", {"action": "status", "state": state})
     assert [item["nameCn"] for item in stream["menu"]] == available
     assert coffee.get_tools()[2]["inputSchema"]["properties"]["goods_name"]["enum"] == ["", *available]
 

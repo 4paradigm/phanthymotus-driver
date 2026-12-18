@@ -7,6 +7,7 @@ import hmac
 import json
 import math
 import os
+import ssl
 import tempfile
 import threading
 import time
@@ -45,6 +46,20 @@ _CONFIG_KEYS = (
     "ops_password",
 )
 _START_FORBIDDEN_CONFIG_KEYS = (*_CONFIG_KEYS, "price_overrides_json")
+
+
+def validate_acp_config() -> None:
+    """Check the local prerequisites for verified ACP completion callbacks."""
+    url = urlsplit(os.environ.get("AGENT_CORE_URL", "https://localhost:15678"))
+    if url.scheme != "https" or not url.hostname:
+        raise ValueError("ACP completion requires an HTTPS AGENT_CORE_URL")
+    cert = os.environ.get("AGENT_CORE_CA_CERT", "").strip()
+    if not cert:
+        raise ValueError("ACP completion requires AGENT_CORE_CA_CERT")
+    try:
+        ssl.create_default_context(cafile=cert)
+    except (OSError, ValueError) as exc:
+        raise ValueError("ACP completion requires a readable, valid AGENT_CORE_CA_CERT") from exc
 
 
 class CoffeeBusyError(RuntimeError):
@@ -1160,6 +1175,9 @@ class CoffeePlugin:
         if timeout_s < 10.0 or timeout_s > self._order_timeout_s:
             raise ValueError(f"order_timeout_s must be within [10, {int(self._order_timeout_s)}]")
 
+        if self._notify is None:
+            validate_acp_config()
+
         with self._lock:
             if self._order_shutdown_event.is_set():
                 raise RuntimeError("coffee driver is shutting down")
@@ -1347,6 +1365,9 @@ class CoffeePlugin:
         timeout_s = float(args.get("order_timeout_s", self._order_timeout_s) or self._order_timeout_s)
         if timeout_s < 10.0 or timeout_s > self._order_timeout_s:
             raise ValueError(f"order_timeout_s must be within [10, {int(self._order_timeout_s)}]")
+
+        if self._notify is None:
+            validate_acp_config()
 
         with self._lock:
             if self._order_shutdown_event.is_set():
@@ -1611,12 +1632,9 @@ class CoffeePlugin:
             if action == "status":
                 eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
                 state = args.get("state")
-                state_filter = 1 if state in (None, "") else int(state)
-                snap = self._refresh_menu(
-                    corp_uuid=args.get("corp_uuid"),
-                    equipment_id=eq_id,
-                    state=state_filter,
-                )
+                if state not in (None, "", 2, "2"):
+                    raise ValueError("coffee_menu.status only supports Available; use coffee_maker.menu for other filters")
+                snap = self._refresh_menu(corp_uuid=args.get("corp_uuid"), equipment_id=eq_id)
                 return {"state": "ok", **snap}
             raise ValueError(f"unsupported coffee_menu action: {action}")
 

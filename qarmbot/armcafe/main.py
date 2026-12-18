@@ -16,10 +16,14 @@ from common import logsafe
 logsafe.install()
 
 from common.vendor_runtime import run_driver
-from qarmbot.armcafe.coffee_plugin import CoffeePlugin
+from qarmbot.armcafe.coffee_plugin import CoffeePlugin, validate_acp_config
 
 
 def main() -> None:
+    try:
+        validate_acp_config()
+    except ValueError as exc:
+        raise SystemExit(f"ArmCafe startup failed: {exc}") from None
     refresh = threading.Event()
 
     def build_plugins(config: dict, namespace: str, ros2):
