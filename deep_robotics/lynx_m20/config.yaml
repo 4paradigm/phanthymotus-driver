@@ -33,3 +33,20 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+audio:
+  backend: "alsa"
+  hikvision:
+    host: "10.21.31.64"
+    scheme: "https"
+    # Set the approved per-device certificate identity in the mounted YAML.
+    tls_server_name: null
+    tls_ca_file: "/run/secrets/m20_hikvision_device_cert.pem"
+    allow_http: false
+    exclusive: false
+    credential_file: "/run/secrets/m20_hikvision.json"
+    speaker_volume: 50
+
+speaker:
+  enabled: false
+  device: null

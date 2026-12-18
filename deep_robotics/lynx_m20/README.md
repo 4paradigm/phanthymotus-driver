@@ -97,6 +97,60 @@ temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
+## HIKMICRO configuration
+
+The normal service fragment mounts a complete Driver YAML at `/run/secrets/m20_hikvision_driver.yaml`.
+When `CONFIG_PATH` is empty, the entry point selects that file only if it is a regular file;
+an explicit `M20_HIKVISION_CONFIG_PATH` takes precedence. Without a mount the image defaults remain active.
+Credential JSON and device certificate are separate read-only binds; never add credentials to YAML or Git.
+`deploy/service.yml` is the Agent Core single-service fragment and owns the three optional
+read-only mounts. For an approved manual Compose deployment, set all three
+`M20_HIKVISION_{CREDENTIAL,CA,CONFIG}_FILE` paths to existing host files and inspect the
+resolved mounts before starting. The optional `hikvision.override.yml` supplies only
+`M20_MODEL_VARIANT=pro` and an explicit `CONFIG_PATH`; apply it with
+`docker compose -f <generated.yml> -f deep_robotics/lynx_m20/deploy/hikvision.override.yml config`
+when using that manual deployment path. Agent Core does not load this override.
+
+## Speaker audio
+
+Speaker is off by default. To test it on M20 Pro, use an approved complete YAML with
+`model_variant: pro`, `speaker.enabled: true`, `audio.backend: hikvision` and the
+authorized exclusive audio lease (`audio.hikvision.exclusive: true`). Mount the
+approved credential JSON and device certificate as described above. The complete
+per-robot YAML must supply the verified `audio.hikvision.tls_server_name`; the
+image default intentionally has no device-specific certificate identity. Alternatively,
+local ALSA playback needs an approved `/dev/snd` mapping and configured playback device.
+
+Connect a PCM source to `speaker` and start the project. The advertised input is
+`audio/pcm-16k` (16 kHz mono S16_LE); the previous Core file-playback label
+`pcm_16k_16bit_mono` is accepted for the same byte layout. Use a short clip
+from TTS or a successfully uploaded file to verify sound. In older Core versions,
+wait for upload to finish before executing `remote_audio`.
+
+On HIKMICRO use `set_volume` with an integer `volume` from 0 to 100, then
+`get_volume` to read it back. 0 mutes this playback stream; 100 preserves its
+original level. Changes apply to the next frame sent and reset to 100 when
+the Driver restarts. No hardware volume setting is changed by these actions.
+
+HIKMICRO TX sends raw G.711 bytes in the device's supported HTTP stream and retries
+a transient stream loss within the bounded retry policy. Stop releases the input
+subscription and playback lease. No microphone or other optional payload card
+is registered by this image. ALSA utilities and Requests are scoped to this image;
+`audio_msgs` comes from the shared `ros-base` workspace and is sourced at startup.
+The image removes temporary build, source and log artifacts from its own workspace.
+ALSA utilities add a small runtime dependency for the supported local `aplay`
+backend; their current M20 image installation is required by that optional path.
+
+If the Core audio subscription command times out or receives an unexpected reply,
+`speaker.info` reports `bridge_subscription_fault=true` and `restart_required=true`.
+The current Driver process cannot confirm whether the Core child subscribed.
+Stop playback, inspect the audio channel state, then restart the Driver under the
+approved deployment procedure before starting a new audio subscription.
+
+`deploy/m20-audio.json` is the workbench deployment declaration. It is version 1 and
+its `card` value must match the live MCP card name (`speaker`). The workbench uses
+this declaration to select the approved M20 audio configuration; the file contains no
+credentials.
 ## Lights
 
 The standalone `lights` actuator card is registered on both Lynx M20 Standard

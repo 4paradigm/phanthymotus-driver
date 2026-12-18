@@ -1,0 +1,466 @@
+"""Opt-in HIKMICRO speaker transport and playback lifecycle.
+
+The Driver owns one instance per configured device/channel. No network access
+occurs at construction. PCM is the existing Core mono 16 kHz S16_LE contract.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import queue
+import ssl
+import struct
+import threading
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path, PurePosixPath
+
+from requests import exceptions as http_errors
+from requests.adapters import HTTPAdapter
+
+from audio_common import FRAME_BYTES
+
+
+def credentials_from_config(cfg):
+    """Read the bounded mounted Speaker credential secret."""
+    secret = PurePosixPath(cfg.get("credential_file") or "/run/secrets/m20_hikvision.json")
+    if not secret.is_absolute() or secret.parent != PurePosixPath("/run/secrets"):
+        raise ValueError("mount credential file under /run/secrets")
+    with Path(str(secret)).open("rb") as stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("invalid credential file")
+    try:
+        auth = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise ValueError("invalid credential file") from None
+    if not isinstance(auth, dict) or any(
+            not isinstance(auth.get(key), str) or not auth[key]
+            for key in ("username", "password")):
+        raise ValueError("invalid credential file")
+    return auth["username"], auth["password"]
+
+
+def tls_settings(cfg):
+    """Require a per-device TLS name and a mounted trust certificate."""
+    ipaddress.IPv4Address(cfg.get("host", "10.21.31.64"))
+    name = cfg.get("tls_server_name")
+    if (not isinstance(name, str) or not name or len(name) > 253
+            or any(c in name for c in "/\\:@?#\r\n")):
+        raise ValueError("invalid TLS server name")
+    ca_file = cfg.get("tls_ca_file")
+    if not ca_file:
+        raise ValueError("custom TLS identity requires mounted trust certificate")
+    ca = PurePosixPath(ca_file)
+    if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets"):
+        raise ValueError("mount TLS trust certificate under /run/secrets")
+    return name, str(ca_file)
+
+
+class DeviceTLSAdapter(HTTPAdapter):
+    """Verify the mounted device certificate against its certificate CN."""
+
+    def __init__(self, server_name):
+        self.server_name = server_name
+        self.device_context = ssl.create_default_context()
+        # This verified device uses a CN-only certificate. urllib3 otherwise
+        # refuses commonName fallback even when an explicit CN is supplied.
+        self.device_context.hostname_checks_common_name = True
+        super().__init__()
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host, options = super().build_connection_pool_key_attributes(request, verify, cert)
+        options["server_hostname"] = self.server_name
+        options["assert_hostname"] = self.server_name
+        options["ssl_context"] = self.device_context
+        return host, options
+
+WIRE_BYTES = FRAME_BYTES // 4
+# Core TTS begins with five 100 ms frames; retain that bounded prebuffer.
+MAX_QUEUE_FRAMES = 40
+MAX_QUEUE_AGE = 0.8
+CHANNEL = "/ISAPI/System/TwoWayAudio/channels/1"
+
+
+class AudioStreamEnded(OSError):
+    """An established audio stream ended without an explicit stop."""
+
+
+def _encode(sample):
+    mask = 255 if sample >= 0 else 127
+    x = min(32767, abs(sample) + 132)
+    segment = min(7, max(0, x.bit_length() - 8))
+    return ((segment << 4) | ((x >> (segment + 3)) & 15)) ^ mask
+
+
+def pcm_to_ulaw(pcm, *, volume=100):
+    if len(pcm) != FRAME_BYTES:
+        raise ValueError("expected 20 ms Core PCM frame")
+    if volume == 0:
+        return b"\xff" * WIRE_BYTES
+    samples = struct.unpack("<320h", pcm)
+    mono = ((samples[i] + samples[i+1]) // 2 for i in range(0, 320, 2))
+    if volume != 100:
+        mono = (int(sample * volume / 100) for sample in mono)
+    return bytes(map(_encode, mono))
+
+
+def _name(node):
+    return node.tag.rsplit("}", 1)[-1]
+
+
+def _fields(root):
+    return {_name(n): (n.text or "").strip() for n in root}
+
+
+class HikvisionTransport:
+    """Device-specific ISAPI. Credentials are provided only via mounted secret."""
+
+    def __init__(self, config):
+        self.config = dict(config)
+        self.original = None
+        self.control = None
+        self.opened = False
+        self.cleanup_failures = []
+
+    def _session(self):
+        import requests
+        from requests.auth import HTTPDigestAuth
+        values = credentials_from_config(self.config)
+        session = requests.Session()
+        session.trust_env = False
+        session.auth = HTTPDigestAuth(*values)
+        if self.config.get("scheme", "https") == "https":
+            name, ca_file = tls_settings(self.config)
+            session.verify = str(ca_file)
+            host = str(ipaddress.IPv4Address(self.config.get("host", "10.21.31.64")))
+            session.mount(f"https://{host}/", DeviceTLSAdapter(name))
+        return session
+
+    def _request(self, session, method, path, **kwargs):
+        return session.request(method, self.base + path, timeout=(2, 3),
+                               allow_redirects=False, **kwargs)
+
+    def _xml(self, method, path, data=None):
+        headers = {"Content-Type": "application/xml"} if data is not None else {}
+        with self._request(self.control, method, path, data=data, headers=headers, stream=True) as response:
+            if response.status_code != 200:
+                raise OSError("ISAPI HTTP " + str(response.status_code))
+            raw = response.raw.read(65537, decode_content=True)
+        if len(raw) > 65536:
+            raise ValueError("oversize ISAPI response")
+        if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+            raise ValueError("unsupported ISAPI XML declaration")
+        root = ET.fromstring(raw)
+        if _fields(root).get("statusCode", "1") not in ("0", "1"):
+            raise OSError("ISAPI operation rejected")
+        return raw, root
+
+    def open(self):
+        if self.config.get("exclusive") is not True:
+            raise ValueError("exclusive device audio access must be explicitly configured")
+        host = ipaddress.IPv4Address(self.config.get("host", "10.21.31.64"))
+        scheme = self.config.get("scheme", "https")
+        if scheme not in ("http", "https") or (scheme == "http" and self.config.get("allow_http") is not True):
+            raise ValueError("HTTP requires explicit allow_http")
+        volume = self.config.get("speaker_volume", 50)
+        if type(volume) is not int or not 0 <= volume <= 70:
+            raise ValueError("speaker_volume must be an integer from 0 to 70")
+        self.base = f"{scheme}://{host}"
+        if self.original is not None:
+            raise RuntimeError("previous audio configuration restoration unresolved")
+        self.control = self._session()
+        try:
+            _, device = self._xml("GET", "/ISAPI/System/deviceInfo")
+            if _fields(device).get("model") != "HM-TD5767T-7/W":
+                raise ValueError("unexpected HIKMICRO model")
+            raw, root = self._xml("GET", CHANNEL)
+            original = _fields(root)
+            if (_name(root) != "TwoWayAudioChannel" or original.get("enabled") != "false"
+                    or original.get("audioCompressionType") != "G.711ulaw"):
+                raise ValueError("unexpected audio configuration or busy channel")
+            _, caps = self._xml("GET", CHANNEL + "/capabilities")
+            target = {"audioInputType": "MicIn", "audioOutputType": "Speaker", "speakerVolume": str(volume)}
+            for key, value in list(target.items())[:2]:
+                node = next((n for n in caps.iter() if _name(n) == key), None)
+                if node is None or value not in node.attrib.get("opt", "").split(","):
+                    raise ValueError("device does not advertise required audio mode")
+            self.original = raw
+            if root.tag.startswith("{"):
+                ET.register_namespace("", root.tag.split("}")[0][1:])
+            for node in root:
+                if _name(node) in target:
+                    node.text = target[_name(node)]
+            self._xml("PUT", CHANNEL, ET.tostring(root, encoding="utf-8", xml_declaration=True))
+            _, check = self._xml("GET", CHANNEL)
+            if any(_fields(check).get(k) != v for k, v in target.items()):
+                raise OSError("temporary audio configuration readback mismatch")
+            # The device may apply the open even if its response is lost.
+            self.opened = True
+            self._xml("PUT", CHANNEL + "/open", b"")
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        """Do not discard the original configuration unless readback confirms it."""
+        if self.control is None:
+            return
+        failures = []
+        if self.opened:
+            try:
+                self._xml("PUT", CHANNEL + "/close", b"")
+                self.opened = False
+            except Exception:
+                failures.append("close")
+        if self.original is not None:
+            try:
+                self._xml("PUT", CHANNEL, self.original)
+                _, current = self._xml("GET", CHANNEL)
+                if _fields(current) != _fields(ET.fromstring(self.original)):
+                    raise OSError("audio configuration restoration not verified")
+                self.original = None
+            except Exception:
+                failures.append("restore")
+        self.cleanup_failures = failures
+        if failures:
+            raise OSError("audio cleanup unconfirmed: " + ", ".join(failures))
+        self.control.close()
+        self.control = None
+
+    def transmit(self, stop, frame):
+        import requests
+        with self._session() as session:
+            # Obtain a Digest challenge before streaming the non-replayable body.
+            with self._request(session, "GET", CHANNEL) as response:
+                if response.status_code != 200:
+                    raise OSError("audio output authentication rejected")
+            def frames():
+                deadline = time.monotonic()
+                while not stop.is_set():
+                    if stop.wait(max(0, deadline - time.monotonic())):
+                        break
+                    yield frame()
+                    deadline = max(deadline + .02, time.monotonic())
+            request = requests.Request("PUT", self.base + CHANNEL + "/audioData", data=frames(),
+                                       headers={"Content-Type": "application/octet-stream",
+                                                "Content-Length": "0"})
+            prepared = session.prepare_request(request)
+            # This device consumes continuous G.711 bytes on its direct ISAPI
+            # connection. HTTP chunk delimiters would become audible payload.
+            # Retain the device's zero-length streaming header used in the
+            # physical playback probe on HM-TD5767T-7/W firmware V5.5.141
+            # build 250821. Never send both framing headers. Recheck this
+            # wire behaviour before upgrading Requests or urllib3.
+            prepared.headers.pop("Transfer-Encoding", None)
+            try:
+                with session.send(prepared, timeout=(2, 3), allow_redirects=False, stream=True) as response:
+                    if response.status_code != 200:
+                        raise OSError("audio output HTTP " + str(response.status_code))
+                    if not stop.is_set():
+                        raise AudioStreamEnded("audio output ended unexpectedly")
+            except (requests.ConnectionError, requests.Timeout):
+                if not stop.is_set():
+                    raise
+                # The real device has closed this streaming HTTP request without
+                # a final response. This is NOT proof that audio finished playing.
+                return "no_final_response_on_requested_stop"
+        return "http_200"
+
+
+class AudioSession:
+    """Single owner of the playback session; fail closed on cleanup errors."""
+
+    def __init__(self, transport):
+        self.transport = transport
+        self._api = threading.RLock()
+        self._lock = threading.RLock()
+        self._workers = {}
+        self._stats = self._initial()
+        self._tx_volume = 100
+        self._open = False
+        self._cleanup_error = None
+
+    @staticmethod
+    def _initial():
+        return {"state": "idle", "frames": 0, "frames_dropped": 0,
+                "last_frame_at": None, "last_error": None, "transport_end": None,
+                "buffer_frames": 0, "buffer_high_water_frames": 0,
+                "max_queue_wait_ms": 0, "frames_expired": 0, "chunks_rejected": 0,
+                "reconnect_attempts": 0}
+
+    def info(self, direction):
+        if direction != "tx":
+            raise ValueError("speaker playback only")
+        with self._lock:
+            return {**self._stats, "backend": "hikvision",
+                    "session_open": self._open, "session_error": self._cleanup_error,
+                    "cleanup_failures": list(getattr(self.transport, "cleanup_failures", []))}
+
+    def get_volume(self):
+        with self._lock:
+            return self._tx_volume
+
+    def set_volume(self, volume):
+        if type(volume) is not int or not 0 <= volume <= 100:
+            raise ValueError("音量必须是 0 到 100 的整数")
+        with self._lock:
+            self._tx_volume = volume
+            return self._tx_volume
+
+    def _close_if_idle(self):
+        if self._workers or not self._open:
+            return
+        try:
+            self.transport.close()
+            self._open = False
+            self._cleanup_error = None
+        except Exception as exc:
+            self._cleanup_error = type(exc).__name__
+
+    def start(self, direction, *, cancelled=None):
+        if direction != "tx":
+            raise ValueError("speaker playback only")
+        with self._api, self._lock:
+            if cancelled is not None and cancelled.is_set():
+                return self.info(direction)
+            if direction in self._workers:
+                return self.info(direction)
+            if self._cleanup_error:
+                self._close_if_idle()
+                if self._cleanup_error:
+                    raise RuntimeError("previous audio cleanup unresolved")
+            if not self._open:
+                try:
+                    self.transport.open()
+                    self._open = True
+                except Exception:
+                    # Transport.open is responsible for rolling back partial setup.
+                    # A retained original snapshot indicates cleanup is unresolved.
+                    if getattr(self.transport, "original", None) is not None or getattr(self.transport, "opened", False):
+                        self._open = True
+                        self._cleanup_error = "open_rollback_unconfirmed"
+                    raise
+            if cancelled is not None and cancelled.is_set():
+                self._close_if_idle()
+                return self.info(direction)
+            self._stats = self._initial()
+            self._stats["state"] = "starting"
+            cancel = threading.Event()
+            pending = queue.Queue(maxsize=MAX_QUEUE_FRAMES)
+            thread = threading.Thread(target=self._run,
+                                      args=(direction, cancel, pending),
+                                      name="m20-audio-"+direction, daemon=True)
+            self._workers[direction] = (thread, cancel, pending)
+            thread.start()
+            return self.info(direction)
+
+    def _run(self, direction, cancel, pending):
+        state = self._stats
+        def counted():
+            state["state"] = "running"
+            state["frames"] += 1
+            state["last_frame_at"] = time.time()
+
+        def frame():
+            with self._lock:
+                if not cancel.is_set():
+                    state["state"] = "running"
+                    while not pending.empty():
+                        queued_at, chunk = pending.get_nowait()
+                        state["buffer_frames"] = pending.qsize()
+                        age = time.monotonic() - queued_at
+                        if age > MAX_QUEUE_AGE:
+                            state["frames_expired"] += 1
+                            state["frames_dropped"] += 1
+                            continue
+                        state["max_queue_wait_ms"] = max(state["max_queue_wait_ms"], round(age * 1000))
+                        counted()
+                        return pcm_to_ulaw(chunk, volume=self._tx_volume)
+            return b"\xff" * WIRE_BYTES
+
+        try:
+            for attempt in range(3):
+                if cancel.is_set():
+                    break
+                try:
+                    end = self.transport.transmit(cancel, frame)
+                    if not cancel.is_set():
+                        raise AudioStreamEnded("audio worker ended unexpectedly")
+                    state["transport_end"] = end
+                    break
+                except (AudioStreamEnded, http_errors.ConnectionError, http_errors.Timeout,
+                        http_errors.ChunkedEncodingError):
+                    # The device may close an established TX stream without a reply.
+                    if cancel.is_set():
+                        break
+                    if attempt == 2:
+                        raise
+                    with self._lock:
+                        state["state"] = "reconnecting"
+                        state["reconnect_attempts"] += 1
+                        state["frames_dropped"] += pending.qsize()
+                        while not pending.empty():
+                            pending.get_nowait()
+                        state["buffer_frames"] = 0
+                    cancel.wait(0.5 * (attempt + 1))
+        except Exception as exc:
+            # Only the transport may classify an expected network termination
+            # during cancellation. An arbitrary worker error is never success.
+            state["last_error"] = type(exc).__name__
+        finally:
+            with self._lock:
+                state["state"] = "error" if state["last_error"] else "idle"
+                state["buffer_frames"] = 0
+                self._workers.pop(direction, None)
+                self._close_if_idle()
+                if self._cleanup_error:
+                    state["state"] = "error"
+
+    def offer(self, pcm):
+        with self._lock:
+            item = self._workers.get("tx")
+            if not item or item[1].is_set():
+                return False
+            state = self._stats
+            if not pcm or len(pcm) % 2 or len(pcm) > 6400:
+                state["chunks_rejected"] += 1
+                return False
+            frames = (len(pcm) + FRAME_BYTES - 1) // FRAME_BYTES
+            if state["state"] == "reconnecting":
+                state["frames_dropped"] += frames
+                return False
+            pending = item[2]
+            if pending.qsize() + frames > MAX_QUEUE_FRAMES:
+                state["frames_dropped"] += frames
+                return False
+            now = time.monotonic()
+            for offset in range(0, len(pcm), FRAME_BYTES):
+                frame = pcm[offset:offset + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")
+                pending.put_nowait((now, frame))
+            state["buffer_frames"] = pending.qsize()
+            state["buffer_high_water_frames"] = max(state["buffer_high_water_frames"], state["buffer_frames"])
+            return True
+
+    def stop(self, direction):
+        if direction != "tx":
+            raise ValueError("speaker playback only")
+        with self._api:
+            with self._lock:
+                item = self._workers.get(direction)
+                if item:
+                    item[1].set()
+                    self._stats["state"] = "stopping"
+            if item:
+                item[0].join(25)
+                if item[0].is_alive():
+                    with self._lock:
+                        self._stats["state"] = "error"
+                        self._stats["last_error"] = "worker_stop_timeout"
+                    return self.info(direction)
+            with self._lock:
+                if self._cleanup_error and item is None:
+                    self._close_if_idle()
+                if not self._cleanup_error and direction not in self._workers:
+                    self._stats["state"] = "idle"
+                return self.info(direction)
