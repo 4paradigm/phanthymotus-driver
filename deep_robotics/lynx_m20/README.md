@@ -40,18 +40,19 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - `basic_server` 原生协议：TCP `10.21.31.103:30001` 可靠指令与 1 Hz 心跳，UDP `10.21.31.103:30000` 高频运动指令；包含官方 16 字节帧头、JSON ASDU、响应关联与状态上报缓存。
 - ROS 2 / Fast DDS：`/MOTION_STATE`、`/GAIT`、`/NAV_CMD`、`/MOTION_INFO`、`/IMU`、前后雷达、硬急停、选配充电和 GNSS。
 - 运动：起立、趴下、软急停、4 种官方步态、归一化轴控制、导航速度与停止。`axis`/`velocity` 支持 `duration`：留空默认 1 秒，大于 0 时持续刷新并到期自动归零，明确设为 0 时持续到独立 `stop`；底层 0.5 秒失联看门狗保持生效。ROS 2 起立会按文档等待反馈后执行 `state=1 → state=17`。
-- 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
+- 只读 `motion_events` 展示实时反馈 `sample.data` 和本次启动的 `last_event`，查询时位于 `feedback` 下。摘要初始为 null，可能重复或跳过事件。原始事件流按 `seq` 递增，分别记录请求、接受、反馈变化和动作结果。重连首帧仅建立基线。
 - 选配自主充电：开始、退出和异常强制复位。
 - 设备与状态：前后灯、常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
-**四卡监控**　`hard_estop`、`charge_status`、`gps`、`motion_events` 各声明一个 `/<ns>/lynx_m20/monitor/<卡名>` 输出，每秒推送 JSON 快照，急停、充电或故障码变化时额外推送。原始 ROS 话题 `/<ns>/lynx_m20/<卡名>` 保持原格式。
-**升级前检查旧连线。** Agent Core 可能把旧端口重定向到唯一的监控输出。改用 `sample` 读取状态，逐条处理事件的程序应直接订阅原始 `motion_events`。以编辑身份刷新并保存画布，清除旧布局中的多余面板。
+### 四卡监控与升级兼容性
+
+`hard_estop`、`charge_status`、`gps`、`motion_events` 各声明一个 `/<ns>/lynx_m20/monitor/<卡名>` 输出，每秒推送 JSON 快照。DDS 急停、充电或故障码变化时立即推送，原生报告的变化在下一次快照按顺序送出。
+- **画布端口有破坏性变更**。Agent Core 按当前端口解析旧连线，原始话题不再出现在 `tools/list` 中。升级时将旧连线迁移至端口 0，改读 `sample`，刷新并保存画布。需要原始格式或逐条事件时，直接通过 ROS 2 订阅 `/<ns>/lynx_m20/<卡名>`。
 - 示例 `{"data_status":"received","source":"/HES_STATUS","publisher_count":1,"sample_age_sec":0.2,"sample":{"value":0}}`。充电读取 `sample.state` 和 `sample.error_code`。GPS 在 `sample.data` 中，仅 `fix_status=reported` 展示坐标，`no_fix` 和 `unknown` 时经纬度为 null。
-- `publisher_count` 仅统计 DDS 端点。与 `state` 共用 3 秒时效，优先实时 DDS，缺失或过期时可采用更新的 `basic_server:1002:6` 急停或充电报告及 `1002:5` GPS 报告。Pro 旧版 `a34940b` 实测 26 条基本报告间隔 0.940 至 1.061 秒。
-- 只将 `received` 视作近期数据。急停历史值标记为 `last_known`，保留样本年龄未知。无发布端、未收到样本、过期和图查询失败分别为 `no_publisher`、`waiting_for_sample`、`stale`、`graph_error`。以当前 JSON 为准，旧版“最新”面板可能残留字段。
-- 运动快照包含 `sample.data` 和本次启动的 `last_event`，查询时位于 `feedback` 下。摘要初始为 null，可能重复或跳过事件。真实事件按 `seq` 递增，重连后首帧仅建立基线。
+- `publisher_count` 仅统计 DDS 端点。与 `state` 共用 3 秒时效，优先实时 DDS，缺失或过期时可采用更新的 `basic_server:1002:6` 急停或充电报告及 `1002:5` GPS 报告。
+- 只将 `received` 视作近期数据。急停历史值标记为 `last_known`，保留样本年龄未知。无发布端、未收到样本、过期和图查询失败分别为 `no_publisher`、`waiting_for_sample`、`stale`、`graph_error`。`state` 在图查询失败或样本过期时保留已缓存的 DDS 字段，过期状态传感器标为 `last_known`，运动反馈标为 `stale`。以当前 JSON 为准，旧版“最新”面板可能残留字段。
 
 ## 型号边界
 

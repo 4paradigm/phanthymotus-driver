@@ -95,7 +95,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
-        self._status_reports, self._status_changes = {}, deque(maxlen=20)
+        self._status_reports = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -108,7 +108,7 @@ class BasicServerClient:
             self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
             self._tcp.settimeout(self.timeout)
 
-    def _remember(self, payload: dict, received_at: float | None = None) -> None:
+    def _remember(self, payload: dict, received_at: float) -> None:
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
@@ -116,7 +116,6 @@ class BasicServerClient:
             items = body.get("Items")
             if not isinstance(items, dict) or items.get("ErrorCode"):
                 return
-            now = time.monotonic() if received_at is None else received_at
             samples = {}
             basic, gps = items.get("BasicStatus"), items.get("GPS")
             if key == "1002:6" and isinstance(basic, dict):
@@ -127,21 +126,19 @@ class BasicServerClient:
             if key == "1002:5" and isinstance(gps, dict) and gps.keys() & GPS_FIELDS:
                 samples["gps"] = {"data": {k.lower(): gps[k] for k in GPS_FIELDS if k in gps}}
             for name, sample in samples.items():
-                report = now, f"basic_server:{key}", sample
-                self._status_reports[name] = report
-                if name != "gps":
-                    self._status_changes.append((name, report))
+                reports = self._status_reports.setdefault(name, deque(maxlen=1 if name == "gps" else 10))
+                if reports and reports[-1][2] == sample:
+                    reports.pop()
+                reports.append((received_at, f"basic_server:{key}", sample))
 
-    def take_status_changes(self):
-        # Read this queue on the ROS executor, never call ROS under _tcp_lock.
+    def status_reports(self, key, *, drain=False):
+        """Return the latest report, draining intermediate changes only on the ROS timer."""
         with self._state_lock:
-            changes = tuple(self._status_changes)
-            self._status_changes.clear()
-            return changes
-
-    def status_report(self, key: str):
-        with self._state_lock:
-            return self._status_reports.get(key)
+            reports = self._status_reports.get(key)
+            if drain and reports:
+                self._status_reports[key] = deque([reports[-1]], maxlen=reports.maxlen)
+                return reports
+            return (reports[-1] if reports else None,)
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -201,7 +198,6 @@ class BasicServerClient:
             self._decoder = StreamDecoder()
             with self._state_lock:
                 self._status_reports.clear()
-                self._status_changes.clear()
 
     def _close_udp(self):
         with self._udp_lock:
