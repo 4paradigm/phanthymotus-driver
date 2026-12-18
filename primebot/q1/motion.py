@@ -259,7 +259,7 @@ class MotionController:
             try:
                 self._servo_ready()
                 if not self.servo_active:
-                    self.input_source(McInputAction.INPUTACTION_ADD, timeout_ms=SERVO_LEASE_S * 1000,
+                    self.input_source(McInputAction.INPUTACTION_ADD, timeout_ms=int(SERVO_LEASE_S * 1000),
                                       call_timeout_sec=SERVO_SOURCE_RPC_TIMEOUT_S)
                     self.servo_active = True
                     # The frame may have expired while the RPC was in flight.

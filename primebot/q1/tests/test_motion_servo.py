@@ -144,6 +144,23 @@ class MotionServoOwnershipTest(unittest.TestCase):
         self.assertFalse(controller.servo_active)
         self.assertEqual(controller.servo_velocity, motion_module.ZERO)
 
+    def test_servo_source_lease_uses_an_int32_timeout(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        frame = {"seq": 11, "values": [0.2, 0.0, 0.2]}
+        with patch.object(controller, "_servo_ready"), \
+             patch.object(controller, "input_source") as input_source, \
+             patch.object(controller, "_publish_servo_locked"), \
+             patch.object(motion_module, "validate_frame", return_value=None):
+            result = controller.set_servo_velocity(frame)
+
+        self.assertTrue(result["accepted"])
+        input_source.assert_called_once_with(
+            motion_module.McInputAction.INPUTACTION_ADD, timeout_ms=300,
+            call_timeout_sec=motion_module.SERVO_SOURCE_RPC_TIMEOUT_S)
+        self.assertIs(type(input_source.call_args.kwargs["timeout_ms"]), int)
+
     def test_servo_source_cleanup_uses_a_short_rpc_timeout(self):
         motion_module = load_motion_module()
         controller = self.controller(motion_module)

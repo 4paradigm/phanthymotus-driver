@@ -162,6 +162,12 @@ class LocoServoCard:
             "stop": ([], 'Stop the velocity stream and send zero velocity.'),
             "info": ([], 'Get velocity-interface and output status.'),
         }, properties)
+        # start/stop are canvas lifecycle operations. Exposing either as an
+        # LLM action would let a model choose an arbitrary input topic or
+        # re-arm a stream after it stopped one. Keep only read-only info in
+        # x-action-params, as the R1 navigation servo does.
+        schema["x-action-params"].pop("start")
+        schema["x-action-params"].pop("stop")
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
                              "on_interrupt_all": {"action": "stop"}}
