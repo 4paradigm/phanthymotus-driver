@@ -100,27 +100,35 @@ class Q5CameraImuTests(unittest.TestCase):
 
     def test_independent_stream_ages_and_expiry_via_monotonic_clock(self):
         now = [100.0]
+        wall = [1700000000.0]
         client = q5_sdk_client.Q5SdkClient()
-        with mock.patch("q5_sdk_client.time.monotonic", side_effect=lambda: now[0]):
+        with mock.patch("q5_sdk_client.time.monotonic", side_effect=lambda: now[0]), \
+                mock.patch("q5_sdk_client.time.time", side_effect=lambda: wall[0]):
             client._on_imu_accel(_make_imu_msg(
                 frame_id="camera_accel_optical_frame",
                 accel=(0.1, -9.8, 0.2),
             ))
             now[0] = 100.5
+            wall[0] = 1700000000.5
             client._on_imu_gyro(_make_imu_msg(
                 frame_id="camera_gyro_optical_frame",
                 gyro=(0.01, 0.02, 0.03),
             ))
             now[0] = 100.75
+            wall[0] = 1700000000.75
 
             live_snap = client.sensor_snapshot("imu")
             self.assertTrue(live_snap["fresh"])
             self.assertEqual(live_snap["streams"]["linear_acceleration"]["age_ms"], 750)
             self.assertEqual(live_snap["streams"]["angular_velocity"]["age_ms"], 250)
             self.assertEqual(live_snap["age_ms"], 750)
+            # Top-level received_at_ms must match the oldest stream that produced age_ms.
+            self.assertEqual(live_snap["received_at_ms"], 1700000000000)
 
             # Advance past IMU_STALE_THRESHOLD_MS for accel while gyro keeps updating.
-            now[0] = 100.0 + (q5_sdk_client.IMU_STALE_THRESHOLD_MS / 1000.0) + 0.5
+            delta_s = (q5_sdk_client.IMU_STALE_THRESHOLD_MS / 1000.0) + 0.5
+            now[0] = 100.0 + delta_s
+            wall[0] = 1700000000.0 + delta_s
             client._on_imu_gyro(_make_imu_msg(
                 frame_id="camera_gyro_optical_frame",
                 gyro=(0.04, 0.05, 0.06),
@@ -132,6 +140,8 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertTrue(snap["available"])
         self.assertFalse(snap["fresh"])
         self.assertTrue(snap["stale"])
+        self.assertEqual(snap["received_at_ms"], 1700000000000)
+        self.assertEqual(data["received_at_ms"], 1700000000000)
         self.assertTrue(data["available"])
         self.assertFalse(data["fresh"])
         self.assertTrue(data["stale"])

@@ -16,7 +16,7 @@ import time
 
 # 消息新鲜度阈值（ms）
 STALE_THRESHOLD_MS = 5000
-# 10 Hz camera IMU stream expires after 1 s (~10 missed publish periods).
+# Estimated staleness threshold for the 10 Hz camera IMU card (~10 missed publish periods).
 IMU_STALE_THRESHOLD_MS = 1000
 
 _SENSOR_TOPICS = {
@@ -365,7 +365,7 @@ class Q5SdkClient:
             "fresh": fresh,
             "stale": stale,
             "age_ms": age_ms,
-            "received_at_ms": max(received_times) if received_times else None,
+            "received_at_ms": min(received_times) if received_times else None,
             "streams": streams,
         }
 
