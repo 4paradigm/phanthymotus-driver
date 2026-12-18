@@ -50,21 +50,37 @@ HEAD_PITCH_JOINT = "joint_head1"
 HEAD_JOINTS = (HEAD_YAW_JOINT, HEAD_PITCH_JOINT)
 
 HEAD_GESTURE_ACTIONS = ("nod", "shake", "scan", "reset")
+# Provisional gesture bounds (not yet measured on Panther hardware; head_gesture
+# ships disabled in config.yaml until on-robot verification is recorded in
+# VALIDATION.md). Every planned waypoint is still intersected with live URDF and
+# configured head limits before motion starts.
+# - cycles [1, 3] (default 2): keeps gestures short and easily interruptible.
 HEAD_GESTURE_CYCLES_MIN = 1
 HEAD_GESTURE_CYCLES_MAX = 3
 HEAD_GESTURE_CYCLES_DEFAULT = 2
+# - nod [5, 20] deg (default 12 deg): upper bound matches configured downward
+#   pitch_max_deg=20 deg from home_pitch=0 deg; non-zero home poses remain gated
+#   by validate_joint_target against the live URDF ∩ configured limit box.
 HEAD_GESTURE_NOD_MIN_DEG = 5.0
 HEAD_GESTURE_NOD_MAX_DEG = 20.0
 HEAD_GESTURE_NOD_DEFAULT_DEG = 12.0
+# - shake [5, 35] deg (default 20 deg) and scan [5, 45] deg (default 30 deg):
+#   provisional conservative sub-envelopes of Panther's +/-90 deg yaw range
+#   (<=39% and <=50% of full travel), pending hardware ergonomics verification.
 HEAD_GESTURE_SHAKE_MIN_DEG = 5.0
 HEAD_GESTURE_SHAKE_MAX_DEG = 35.0
 HEAD_GESTURE_SHAKE_DEFAULT_DEG = 20.0
 HEAD_GESTURE_SCAN_MIN_DEG = 5.0
 HEAD_GESTURE_SCAN_MAX_DEG = 45.0
 HEAD_GESTURE_SCAN_DEFAULT_DEG = 30.0
+# - scan_hold_s [0.2, 2.0] s (default 0.8 s): provisional idle pause window
+#   during which no setpoints are published; requires hardware confirmation that
+#   head_forward_position_controller holds its last setpoint without drift.
 HEAD_GESTURE_SCAN_HOLD_MIN_S = 0.2
 HEAD_GESTURE_SCAN_HOLD_MAX_S = 2.0
 HEAD_GESTURE_SCAN_HOLD_DEFAULT_S = 0.8
+# Delivery budget above worst-case motion duration: 5 s HTTP response barrier
+# (HEAD_GESTURE_RESPONSE_BARRIER_S) + 3 x 3 s _notify_completion attempts + 1 s slack.
 HEAD_GESTURE_COMPLETION_BUFFER_S = 15
 
 
@@ -165,11 +181,15 @@ def plan_head_gesture(
     if action not in HEAD_GESTURE_ACTIONS:
         raise ValueError(f"unsupported head_gesture action: {action}")
     home_yaw_deg, home_pitch_deg = head_home_pose_deg(head_cfg)
-    default_speed = "low" if action == "reset" else "high"
     raw_speed = args.get("speed")
-    speed_name = default_speed if raw_speed is None else str(raw_speed)
-    if speed_name not in ("low", "high"):
-        raise ValueError("speed must be low or high")
+    if action == "reset":
+        if raw_speed is not None and str(raw_speed) != "low":
+            raise ValueError("reset runs at low speed only")
+        speed_name = "low"
+    else:
+        speed_name = "high" if raw_speed is None else str(raw_speed)
+        if speed_name not in ("low", "high"):
+            raise ValueError("speed must be low or high")
 
     home_yaw = math.radians(home_yaw_deg)
     home_pitch = math.radians(home_pitch_deg)

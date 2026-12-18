@@ -151,8 +151,12 @@ plugins:
     publish_rate_hz: 20.0
     # Runtime-verified channel order: yaw -> joint_head0, pitch -> joint_head1.
     home_pose_deg: {yaw_deg: 0.0, pitch_deg: 0.0}
+  # Semantic head gestures remain disabled by default until nod, shake, scan
+  # (including controller hold stability across scan_hold_s), mid-gesture stop,
+  # and head preemption have been verified on Panther hardware and recorded in
+  # VALIDATION.md.
   head_gesture:
-    enabled: true
+    enabled: false
 
   # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
   # has been measured on Panther hardware.

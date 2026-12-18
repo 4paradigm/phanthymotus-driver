@@ -107,7 +107,8 @@ def _make_device(
 class PantherHeadGestureSchemaTest(unittest.TestCase):
     def test_schema_manifest_and_mcp_discovery(self):
         cfg = _real_config()
-        self.assertTrue(cfg["plugins"]["head_gesture"]["enabled"])
+        # Ships disabled by default until real-machine validation is recorded in VALIDATION.md.
+        self.assertFalse(cfg["plugins"]["head_gesture"]["enabled"])
         driver_yaml = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn({"name": "head_gesture", "type": "actuator"}, driver_yaml["cards"])
 
@@ -117,10 +118,22 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
             def __getattr__(self, _name):
                 return lambda *_args, **_kwargs: None
 
+        default_built = plugins.build_plugins(
+            {
+                "plugins": {
+                    "head": cfg["plugins"]["head"],
+                    "head_gesture": cfg["plugins"]["head_gesture"],
+                }
+            },
+            "test",
+            FakeDevice(),
+        )
+        self.assertNotIn("head_gesture", {p.name for p in default_built})
+
         minimal_cfg = {
             "plugins": {
                 "head": cfg["plugins"]["head"],
-                "head_gesture": cfg["plugins"]["head_gesture"],
+                "head_gesture": {**cfg["plugins"]["head_gesture"], "enabled": True},
             }
         }
         built = plugins.build_plugins(minimal_cfg, "test", FakeDevice())
@@ -229,6 +242,8 @@ class PantherHeadGesturePlanningTest(unittest.TestCase):
             ("scan", {"scan_hold_s": 0.1}),
             ("scan", {"scan_hold_s": 2.5}),
             ("nod", {"speed": "turbo"}),
+            ("reset", {"speed": "high"}),
+            ("reset", {"speed": "turbo"}),
         ]
         for action, args in bad_calls:
             with self.subTest(action=action, args=args), self.assertRaises(ValueError):
@@ -572,6 +587,73 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "still stopping"):
                 device.head({"action": "look", "yaw_deg": 10.0, "pitch_deg": 0.0})
         self.assertEqual(device._head_active["action_id"], "stuck")
+
+    def test_reset_rejects_high_speed_at_runtime(self):
+        device, published = _make_device()
+        with self.assertRaisesRegex(ValueError, "low speed only"):
+            device.head_gesture({"action": "reset", "speed": "high"})
+        self.assertEqual(published, [])
+        self.assertIsNone(device._head_active)
+
+    def test_scan_hold_elapses_before_advancing_and_completing(self):
+        device, published = _make_device(
+            head_cfg={"high_speed_deg_s": 2000.0, "publish_rate_hz": 500.0}
+        )
+        done = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            done.set()
+
+        hold_s = 0.25
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            t0 = time.monotonic()
+            started = device.head_gesture(
+                {"action": "scan", "cycles": 1, "scan_amplitude_deg": 10.0, "scan_hold_s": hold_s}
+            )
+            device.head_gesture_response_sent(started["action_id"])
+            self.assertTrue(done.wait(3.0))
+            elapsed = time.monotonic() - t0
+
+        self.assertEqual(completions[0][1], "completed")
+        self.assertEqual(completions[0][2]["completed_waypoints"], 3)
+        # Two held waypoints (left + right), each waiting hold_s.
+        self.assertGreaterEqual(elapsed, 2 * hold_s * 0.85)
+        self.assertGreater(len(published), 2)
+
+    def test_failed_thread_start_does_not_wedge_head_or_head_gesture(self):
+        device, _ = _make_device()
+        done = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            done.set()
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            with patch.object(
+                threading.Thread, "start", side_effect=RuntimeError("can't start new thread")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+                    device.head_gesture({"action": "nod", "cycles": 1})
+
+            # State must be rolled back cleanly so stop and subsequent head commands work.
+            self.assertIsNone(device._head_active)
+            self.assertEqual(device.head({"action": "stop"})["state"], "idle")
+
+            started = device.head_gesture({"action": "reset"})
+            device.head_gesture_response_sent(started["action_id"])
+            self.assertTrue(done.wait(2.0))
+            self.assertEqual(completions[0][1], "completed")
+
+            head_res = device.head({"action": "home"})
+            self.assertEqual(head_res["state"], "queued")
+            self.assertEqual(device.head({"action": "stop"})["state"], "idle")
 
     def test_acp_completion_waits_for_mcp_response_write_via_make_handler(self):
         # Fast one-step reset finishes before the HTTP response write completes;

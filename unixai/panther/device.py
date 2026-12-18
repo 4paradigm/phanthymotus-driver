@@ -37,6 +37,7 @@ from contracts import (
     fresh,
     head_gesture_duration_s,
     head_gesture_segment_steps,
+    head_home_pose_deg,
     head_target_from_degrees,
     intersect_joint_limits,
     json_float,
@@ -1672,42 +1673,87 @@ class PantherDevice:
                 "limits_m": [minimum, maximum], "limit_source": limit_source,
                 "joint_name": joint_name}
 
+    def _head_info(self, card_name: str) -> dict:
+        with self._head_lock:
+            active = ({key: self._head_active[key] for key in
+                       ("action_id", "action", "speed", "speed_deg_s")
+                       if key in self._head_active}
+                      if self._head_active else None)
+        states = self.controller_states()
+        self._require_states(states, {"head_forward_position_controller": "active"})
+        joint_msg, received = self._get("joints")
+        if joint_msg is None or not fresh(received):
+            raise RuntimeError(f"fresh /joint_states is required for {card_name}")
+        with self._lock:
+            live_limits = dict(self._joint_limits)
+        missing = [name for name in HEAD_JOINTS if name not in live_limits]
+        if missing:
+            raise RuntimeError("live URDF limits are required for: " + ", ".join(missing))
+        return {"state": "moving" if active else "ready", "active": active,
+                "limits_loaded": True, "controllers": states}
+
+    def _head_preflight(
+        self, plugin_name: str
+    ) -> tuple[dict[str, float], dict, dict[str, tuple[float, float]]]:
+        """Validate readiness, controller, fresh joints, and effective head limits."""
+        self._ensure_motion_ready()
+        self._require_controller("head_forward_position_controller")
+        joint_msg, received = self._get("joints")
+        if joint_msg is None or not fresh(received):
+            raise RuntimeError("fresh /joint_states is required")
+        current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
+        with self._lock:
+            live_limits = dict(self._joint_limits)
+        missing = [name for name in HEAD_JOINTS if name not in live_limits]
+        if missing:
+            raise RuntimeError("live URDF limits are required for: " + ", ".join(missing))
+        plugins_cfg = self._cfg.get("plugins", {})
+        cfg = dict(plugins_cfg.get("head", {}))
+        if plugin_name != "head":
+            cfg.update(plugins_cfg.get(plugin_name, {}))
+        configured_limits = {
+            HEAD_JOINTS[0]: (
+                math.radians(float(cfg.get("yaw_min_deg", -90.0))),
+                math.radians(float(cfg.get("yaw_max_deg", 90.0))),
+            ),
+            HEAD_JOINTS[1]: (
+                math.radians(float(cfg.get("pitch_min_deg", -86.0))),
+                math.radians(float(cfg.get("pitch_max_deg", 20.0))),
+            ),
+        }
+        effective_limits = intersect_joint_limits(HEAD_JOINTS, configured_limits, live_limits)
+        return current, cfg, effective_limits
+
+    @staticmethod
+    def _head_motion_timing(cfg: dict, speed_name: str) -> tuple[float, float]:
+        if speed_name not in ("low", "high"):
+            raise ValueError("speed must be low or high")
+        speed_deg_s = finite_number(
+            cfg.get(f"{speed_name}_speed_deg_s"),
+            f"{speed_name}_speed_deg_s",
+        )
+        if speed_deg_s <= 0:
+            raise ValueError(f"{speed_name}_speed_deg_s must be positive")
+        publish_rate_hz = finite_number(
+            cfg.get("publish_rate_hz", 20.0),
+            "publish_rate_hz",
+        )
+        if publish_rate_hz <= 0:
+            raise ValueError("publish_rate_hz must be positive")
+        return speed_deg_s, publish_rate_hz
+
     def head(self, args: dict) -> dict:
         action = args.get("action", "look")
         if action in ("start", "info"):
-            with self._head_lock:
-                active = ({key: self._head_active[key] for key in
-                           ("action_id", "action", "speed", "speed_deg_s")}
-                          if self._head_active else None)
-            states = self.controller_states()
-            self._require_states(states, {"head_forward_position_controller": "active"})
-            joint_msg, received = self._get("joints")
-            if joint_msg is None or not fresh(received):
-                raise RuntimeError("fresh /joint_states is required for head")
-            missing = [name for name in HEAD_JOINTS if name not in self._joint_limits]
-            if missing:
-                raise RuntimeError("live URDF limits are required for: " + ", ".join(missing))
-            return {"state": "moving" if active else "ready", "active": active,
-                    "limits_loaded": True, "controllers": states}
+            return self._head_info("head")
         if action in ("stop", "cancel"):
             return self._stop_head("cancelled_by_request", wait_s=5.0)
         if action not in ("look", "home"):
             raise ValueError(f"unsupported head action: {action}")
-        self._ensure_motion_ready()
-        self._require_controller("head_forward_position_controller")
-        joint_msg, received = self._get("joints")
-        if not fresh(received):
-            raise RuntimeError("fresh /joint_states is required")
-        current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
-        cfg = self._cfg["plugins"].get("head", {})
+        current, cfg, effective_limits = self._head_preflight("head")
         if action == "home":
-            home = cfg.get("home_pose_deg")
-            if not isinstance(home, dict) or not {"yaw_deg", "pitch_deg"} <= set(home):
-                raise RuntimeError(
-                    "head home_pose_deg must define yaw_deg and pitch_deg; refusing unverified home"
-                )
-            target = [math.radians(finite_number(home["yaw_deg"], "home_pose_deg.yaw_deg")),
-                      math.radians(finite_number(home["pitch_deg"], "home_pose_deg.pitch_deg"))]
+            home_yaw_deg, home_pitch_deg = head_home_pose_deg(cfg)
+            target = [math.radians(home_yaw_deg), math.radians(home_pitch_deg)]
         else:
             target = head_target_from_degrees(args, current)
         yaw_min = float(cfg.get("yaw_min_deg", -90.0))
@@ -1719,29 +1765,21 @@ class PantherDevice:
             raise ValueError(f"yaw_deg must be in [{yaw_min}, {yaw_max}]")
         if target_deg[1] is not None and not pitch_min <= target_deg[1] <= pitch_max:
             raise ValueError(f"pitch_deg must be in [{pitch_min}, {pitch_max}]")
-        missing = [name for name in HEAD_JOINTS if name not in self._joint_limits]
-        if missing:
-            raise RuntimeError("live URDF limits are required for: " + ", ".join(missing))
         for name, value in zip(HEAD_JOINTS, target):
             if value is None:
                 raise RuntimeError(f"fresh joint state is missing {name}")
-            lower, upper = self._joint_limits[name]
+            lower, upper = effective_limits[name]
             if not lower <= value <= upper:
                 raise ValueError(
                     f"{name} target {math.degrees(value):.2f} deg is outside URDF limit "
                     f"[{math.degrees(lower):.2f}, {math.degrees(upper):.2f}] deg"
                 )
+        for name in HEAD_JOINTS:
+            if name not in current:
+                raise RuntimeError(f"fresh joint state is missing {name}")
+        start_pos = [finite_number(current[name], f"current.{name}") for name in HEAD_JOINTS]
         speed_name = "low" if action == "home" else str(args.get("speed", "high"))
-        if speed_name not in ("low", "high"):
-            raise ValueError("speed must be low or high")
-        speed_deg_s = finite_number(cfg.get(f"{speed_name}_speed_deg_s"),
-                                    f"{speed_name}_speed_deg_s")
-        if speed_deg_s <= 0:
-            raise ValueError(f"{speed_name}_speed_deg_s must be positive")
-        publish_rate_hz = finite_number(cfg.get("publish_rate_hz", 20.0),
-                                        "publish_rate_hz")
-        if publish_rate_hz <= 0:
-            raise ValueError("publish_rate_hz must be positive")
+        speed_deg_s, publish_rate_hz = self._head_motion_timing(cfg, speed_name)
 
         action_id = str(args.get("action_id") or f"panther_head_{uuid4().hex[:12]}")
         active = {"action_id": action_id, "action": action, "speed": speed_name,
@@ -1750,7 +1788,7 @@ class PantherDevice:
         self._start_head_worker(
             active,
             self._run_head_motion,
-            (active, [float(current[name]) for name in HEAD_JOINTS], target),
+            (active, start_pos, target),
             f"panther_head_{action}",
         )
         return {"state": "queued", "action_id": action_id,
@@ -1795,12 +1833,16 @@ class PantherDevice:
             if stopped.get("state") == "stopping":
                 raise RuntimeError("previous head motion is still stopping; call stop and retry")
             with self._head_lock:
-                if self._head_active is not None:
-                    raise RuntimeError("a head motion is already active; call stop first")
-                self._head_active = active
                 thread = threading.Thread(target=target, args=args, daemon=True, name=name)
                 active["thread"] = thread
-                thread.start()
+                self._head_active = active
+                try:
+                    thread.start()
+                except Exception:
+                    if self._head_active is active:
+                        self._head_active = None
+                    active["thread"] = None
+                    raise
 
     def _stop_head(self, reason: str, wait_s: float) -> dict:
         with self._head_lock:
@@ -1818,54 +1860,18 @@ class PantherDevice:
     def head_gesture(self, args: dict) -> dict:
         action = args.get("action", "nod")
         if action in ("start", "info"):
-            with self._head_lock:
-                active = ({key: self._head_active[key] for key in
-                           ("action_id", "action", "speed", "speed_deg_s")
-                           if key in self._head_active}
-                          if self._head_active else None)
-            states = self.controller_states()
-            self._require_states(states, {"head_forward_position_controller": "active"})
-            joint_msg, received = self._get("joints")
-            if joint_msg is None or not fresh(received):
-                raise RuntimeError("fresh /joint_states is required for head_gesture")
-            missing = [name for name in HEAD_JOINTS if name not in self._joint_limits]
-            if missing:
-                raise RuntimeError("live URDF limits are required for: " + ", ".join(missing))
-            return {"state": "moving" if active else "ready", "active": active,
-                    "limits_loaded": True, "controllers": states}
+            return self._head_info("head_gesture")
         if action == "stop":
             return self._stop_head("cancelled_by_request", wait_s=5.0)
         if action not in HEAD_GESTURE_ACTIONS:
             raise ValueError(f"unsupported head_gesture action: {action}")
-        self._ensure_motion_ready()
-        self._require_controller("head_forward_position_controller")
-        joint_msg, received = self._get("joints")
-        if joint_msg is None or not fresh(received):
-            raise RuntimeError("fresh /joint_states is required")
-        current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
+        current, cfg, effective_limits = self._head_preflight("head_gesture")
         start_pos = []
         for name in HEAD_JOINTS:
             if name not in current:
                 raise RuntimeError(f"fresh joint state is missing {name}")
             start_pos.append(finite_number(current[name], f"current.{name}"))
-        missing = [name for name in HEAD_JOINTS if name not in self._joint_limits]
-        if missing:
-            raise RuntimeError("live URDF limits are required for: " + ", ".join(missing))
 
-        plugins_cfg = self._cfg.get("plugins", {})
-        cfg = {**plugins_cfg.get("head", {}), **plugins_cfg.get("head_gesture", {})}
-
-        yaw_min_rad = math.radians(float(cfg.get("yaw_min_deg", -90.0)))
-        yaw_max_rad = math.radians(float(cfg.get("yaw_max_deg", 90.0)))
-        pitch_min_rad = math.radians(float(cfg.get("pitch_min_deg", -86.0)))
-        pitch_max_rad = math.radians(float(cfg.get("pitch_max_deg", 20.0)))
-        configured_limits = {
-            HEAD_JOINTS[0]: (yaw_min_rad, yaw_max_rad),
-            HEAD_JOINTS[1]: (pitch_min_rad, pitch_max_rad),
-        }
-        effective_limits = intersect_joint_limits(
-            HEAD_JOINTS, configured_limits, self._joint_limits
-        )
         # Reject an out-of-limit starting pose before planning/replacing any
         # active motion so interpolated commands never leave the hard envelope
         # and completion-time bounds remain valid.
@@ -1885,14 +1891,7 @@ class PantherDevice:
             )
 
         speed_name = meta["speed"]
-        speed_deg_s = finite_number(cfg.get(f"{speed_name}_speed_deg_s"),
-                                    f"{speed_name}_speed_deg_s")
-        if speed_deg_s <= 0:
-            raise ValueError(f"{speed_name}_speed_deg_s must be positive")
-        publish_rate_hz = finite_number(cfg.get("publish_rate_hz", 20.0),
-                                        "publish_rate_hz")
-        if publish_rate_hz <= 0:
-            raise ValueError("publish_rate_hz must be positive")
+        speed_deg_s, publish_rate_hz = self._head_motion_timing(cfg, speed_name)
 
         estimated_s = head_gesture_duration_s(
             start_pos, waypoints, math.radians(speed_deg_s), publish_rate_hz
@@ -2004,9 +2003,15 @@ class PantherDevice:
             with self._head_lock:
                 if self._head_active is active:
                     self._head_active = None
-            self._head_gesture_gate.wait(
+            if not self._head_gesture_gate.wait(
                 active["action_id"], HEAD_GESTURE_RESPONSE_BARRIER_S
-            )
+            ):
+                print(
+                    f"[completion] head_gesture action_id={active['action_id']} "
+                    f"response barrier timed out after {HEAD_GESTURE_RESPONSE_BARRIER_S}s; "
+                    "sending completion anyway",
+                    flush=True,
+                )
             _notify_completion(active["action_id"], status, result, "head_gesture")
 
     def camera_info(self, kind):

@@ -423,20 +423,29 @@ rejected with `previous head motion is still stopping; call stop and retry`
 rather than launching a second concurrent trajectory publisher.
 
 `head_gesture` builds semantic 2-DOF head gestures (`nod`, `shake`, `scan`, and
-`reset`) on top of the same verified head controller and shared `head` resource
-gate as `head`. Every planned waypoint and the starting pose are validated
-against both the configured head bounds and live `/robot_description` limits
-before motion begins, segments use cosine easing scaled so peak velocity stays
-at or below the configured `low_speed_deg_s` / `high_speed_deg_s`, and
+`reset`, with `reset` enforced low-speed only) on top of the same verified head
+controller and shared `head` resource gate as `head`. It ships disabled by
+default (`plugins.head_gesture.enabled: false` in `config.yaml`) until
+real-machine verification of `nod`, `shake`, `scan` (specifically confirming
+that `head_forward_position_controller` holds its last setpoint without drift
+during idle `scan_hold_s` windows), mid-gesture `stop`, and `head` preemption is
+recorded in `VALIDATION.md`. Every planned waypoint and the starting pose are
+validated against both the configured head bounds and live `/robot_description`
+limits before motion begins, segments use cosine easing scaled so peak velocity
+stays at or below the configured `low_speed_deg_s` / `high_speed_deg_s`, and
 `/joint_states` freshness plus controller active state are re-checked during
-execution (failing closed if controller state goes stale). `x-completion.timeout`
-is derived from the configured worst-case duration so no accepted gesture can
-exceed its completion window, and ACP completion waits behind `CompletionGate`
-until the MCP HTTP response carrying `action_id` is written. Calling `stop` (or
-starting a new `head` / `head_gesture` motion) cancels any in-flight gesture
-cleanly. Offline unit tests cover planning, limits, arbitration, runtime aborts,
-response ordering, and cancellation; physical robot validation on the canvas is
-pending.
+execution (failing closed if controller state goes stale). Parameter ranges are
+provisional pending hardware verification: `nod` `5–20°` matches configured
+`pitch_max_deg=20°` from `home_pitch=0°`, `shake` `5–35°` and `scan` `5–45°` are
+conservative sub-envelopes of `±90°` yaw, and `scan_hold_s` `0.2–2.0 s` is
+provisional pending idle-hold measurement. `x-completion.timeout` is derived
+from the configured worst-case duration plus a 15 s delivery buffer (5 s HTTP
+response barrier + 3×3 s `_notify_completion` retries + 1 s slack), and ACP
+completion waits behind `CompletionGate` until the MCP HTTP response carrying
+`action_id` is written. Calling `stop` (or starting a new `head` /
+`head_gesture` motion) cancels any in-flight gesture cleanly. Offline unit tests
+cover planning, limits, arbitration, runtime aborts, response ordering, hold
+timing, and cancellation; physical robot validation on the canvas is pending.
 
 `arm_control move` exposes one eight-axis pose. `side=left` and `side=right`
 apply it directly to one arm; `side=both` mirrors it across the sagittal plane
