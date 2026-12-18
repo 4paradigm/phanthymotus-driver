@@ -177,9 +177,7 @@ class M20Nodes:
             topic = f"/{namespace}/lynx_m20/state/odom"
             self.odom_stream = {"robot_topic": self.streams["motion_info"]["robot_topic"],
                                 "topic": topic, "format": "state/odom"}
-            self.odom_interface = build_interface(
-                provides=["vx", "vy", "wz"], rate_hz=20, timing={"stamp_source": "received"},
-            )
+            self.odom_interface = build_interface(provides=["vx", "vy", "wz"])
             self.odom_publisher = self.core.create_publisher(String, topic, 10)
 
         self._native_publishers = {}
@@ -238,7 +236,7 @@ class M20Nodes:
 
         return publish
 
-    def _publish_json(self, key, publisher, string_type, value, received_at):
+    def _publish_json(self, key, publisher, string_type, value, received_at=None):
         # Serialization and enqueue can fail before the DDS worker sees a sample.
         try:
             payload = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -249,7 +247,9 @@ class M20Nodes:
             return
         with self.lock:
             self._publish_errors.pop(key, None)
-            self._received_at[key] = received_at
+            # Raw ROS streams already record receipt, even when forwarding fails.
+            if received_at is not None:
+                self._received_at[key] = received_at
             if key == "odom":
                 self.values[key] = value
 
@@ -278,18 +278,13 @@ class M20Nodes:
                     value.update(timestamp=received_ms / 1000, stamp_source="received")
             value = self._record_stream(key, value, received_at)
             if as_json:
-                if string_type is None:
-                    raise RuntimeError("JSON state streams require std_msgs/msg/String")
-                output = string_type()
-                output.data = json.dumps(value, ensure_ascii=False, allow_nan=False)
-                publisher.publish(output)
+                self._publish_json(key, publisher, string_type, value)
             else:
                 publisher.publish(msg)
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 if self.odom_publisher is not None:
-                    timing = resolve_stamp_ms(vendor_ms=_motion_stamp_ms(stamp), received_ms=received_ms)
-                    self._publish_odometry(data, string_type, received_at, timing)
+                    self._publish_odometry(data, string_type, received_at, received_ms, stamp)
                 motion_state = data.get("motion_state", {}).get("state")
                 gait = data.get("gait_state", {}).get("gait")
                 if motion_state is not None and motion_state != self._last_motion_state:
@@ -302,27 +297,25 @@ class M20Nodes:
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
         return callback
 
-    def _publish_odometry(self, motion, string_type, received_at, timing):
+    def _publish_odometry(self, motion, string_type, received_at, received_ms, stamp):
         vx, vy, wz = (_number(motion.get(key)) for key in ("vel_x", "vel_y", "vel_yaw"))
         if vx is None and vy is None and wz is None:
             return
 
-        stamp_ms, provenance = timing
-        report = self.native.report(7)
-        location = report["PatrolDevice"]["Items"]["LocationStatus"] if "PatrolDevice" in report else {}
-        localization = {
-            "code": location.get("Location"),
-            "confidence": _state_json_value(_number(location.get("Confidence"))),
-            "report_state": report.get("state", "received"),
-        }
+        stamp_ms, provenance = resolve_stamp_ms(vendor_ms=_motion_stamp_ms(stamp), received_ms=received_ms)
+        if stamp_ms > received_ms:  # common.odom.is_fresh rejects even a small future skew.
+            stamp_ms = received_ms
+            provenance.update(stamp_source="received", stamp_reason="robot stamp is ahead of receipt")
         sample = build_sample(
             stamp_ms=stamp_ms,
             twist=[vx, vy, None, None, None, wz],
             vendor={**provenance, "motion_state": motion.get("motion_state"), "gait_state": motion.get("gait_state"),
-                    "localization": localization},
+                    "localization": self.native.localization()},
         )
-        # Put velocity first so the monitor's short log preview shows it.
-        self._publish_json("odom", self.odom_publisher, string_type, {"twist": sample["twist"], **sample}, received_at)
+        # Keep the timestamp and velocity visible in the monitor's short preview.
+        for key in ("schema", "frame", "units"):
+            sample[key] = sample.pop(key)
+        self._publish_json("odom", self.odom_publisher, string_type, sample, received_at)
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String

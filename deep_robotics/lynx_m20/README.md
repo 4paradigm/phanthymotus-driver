@@ -44,14 +44,16 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
 - 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
-- 原生状态卡使用心跳触发的 `1002/4`、`1002/5`、`1002/6` 上报。直接查询读取缓存，保留原协议的 `PatrolDevice.Items` 结构，不额外发送 TCP 请求。画布只发布 `Items` 的内容。有效样本自接收起满 3 秒即过期。错误或全空上报记录在 `state.basic_server.report_errors` 中，不刷新有效样本。
+- 三张原生状态卡读取心跳触发的 `1002/4`、`1002/5`、`1002/6` 上报。直接查询返回缓存的原协议报文，画布只发布 `Items`。有效样本满 3 秒过期，错误或全空上报记入 `state.basic_server.report_errors`，不刷新有效样本。TCP 断开时清空缓存，重连后等待新上报。
 - 双路相机在启动卡片时拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。`info` 在启动前即可返回 `motus.camera/1` 声明，视场角未标定，`half_fov_rad` 为 `null`，`source` 为 `unknown`。查询中的 `source_url` 和 `source_format` 描述输入源，`topic_out` 只发布 `image/jpeg`。编码上限为 30 FPS，低帧率输入不补帧。断流后自动重连。重复启动不延长首帧等待时间，停止时工作线程尚未退出会返回 `stream_state=stopping`。
-- M20 Pro 额外开放里程计、定位初始化、单点导航、取消和状态查询。`odometry` 卡只声明 `/<ns>/lynx_m20/state/odom`（`state/odom`），以 `motus.odom/1` 发布 `/MOTION_INFO` 测得的机体前向、侧向和偏航速度。原始 `/ODOM` 仍转发至 `/<ns>/lynx_m20/odometry`，可在 `state.stream_status.odometry` 查看状态。原始话题故障不影响标准速度流的状态。
+- M20 Pro 额外开放里程计、定位初始化、单点导航、取消和状态查询。`odometry` 只声明 `/<ns>/lynx_m20/state/odom`（`motus.odom/1`）。驱动随 `/MOTION_INFO` 的有效样本逐帧发布前向、侧向和偏航速度，`rate_hz=0` 表示未指定固定频率。原始 `/ODOM` 仍独立转发至 `/<ns>/lynx_m20/odometry`，状态见 `state.stream_status.odometry`。
+- 标准速度流仅采用通过时钟偏差检查且不晚于接收时刻的机器人时间，否则使用回调入口的接收时间。每条样本的 `vendor.stamp_source` 标明来源。定位上报错误时，`vendor.localization.report_state` 标明异常，定位码和置信度置空，速度照常发布。
 
 ### 已有调用方迁移
 
-- 相机查询的 `url`、`format` 分别改为 `source_url`、`source_format`。直接拉流请读取 `source_url`。旧画布如绑定了 RTSP 地址，需将对应输出改绑到 `camera_front` 或 `camera_rear` 的 JPEG 话题。
-- 旧画布中使用 `data/odometry` 的连线需检查下游格式。只需速度且支持 `state/odom` 的消费者可改绑到唯一输出。依赖原始位姿的消费者仍需订阅原 ROS 话题。标准速度流优先使用通过时钟偏差检查的机器人时间，否则使用回调入口接收时间。每条样本的 `vendor.stamp_source` 标明时间来源。
+- **Standard 和 Pro** 的 `native_motion_status`、`native_device_status`、`native_basic_status` 由主动 TCP 查询改为读取心跳缓存。调用方需处理 `waiting`、`stale` 和错误状态。
+- **Standard 和 Pro** 的前后相机输出由 RTSP 地址改为 `image/jpeg`。旧画布需将原有连线改绑到 `camera_front` 或 `camera_rear` 的 JPEG 话题。直接拉流时，默认查询和 `action=read` 均用 `source_url`、`source_format` 取代原来的 `url`、`format`。
+- **仅 Pro** 的 `odometry` 卡变更了输出端口。旧画布中使用 `data/odometry` 的连线需检查下游格式。只需速度且支持 `state/odom` 的消费者可改绑到该输出。依赖原始位姿的消费者仍需订阅原 ROS 话题。
 
 ## 型号边界
 
@@ -65,7 +67,7 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 - 本体 ROS Domain 0 只启用 GOS 本机雷达使用的回环地址和经校验的机器人网卡地址（`10.21.31.0/24` 或 `10.21.33.0/24`）。父进程在创建 DDS 参与者前加载机器人配置，`ros.core_domain_id` 为 `null`。独立发布进程使用只读挂载的 `dds-local.xml` 接入 Core Domain 42。缺少该文件或机器人路由时启动失败。
 - 现场 M20 Pro 可通过持久环境变量 `M20_MODEL_VARIANT=pro` 或上文的宿主机配置选择型号。切换镜像后核对生效的型号，不要直接修改运行容器。
 - 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
-- 保留原有 Card、Topic 格式、原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
+- 保留原厂协议和控制路径。传感器接口变化见[已有调用方迁移](#已有调用方迁移)。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
 - Card 生命周期与业务动作分离：`info`/`start`/`stop` 分别按公司契约返回 `ready`、`ready`（流式可为 `running`）、`idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
 - 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
 - 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。

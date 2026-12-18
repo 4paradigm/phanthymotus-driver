@@ -166,6 +166,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                             core.create_publisher.assert_any_call(imports["nav_msgs.msg"].Odometry, f"{base}/odometry", 10)
                             core.create_publisher.assert_any_call(imports["std_msgs.msg"].String, port["topic"], 10)
                             query = bundle.dispatch("odometry", {})
+                            self.assertEqual(0, query["odom_interface"]["rate_hz"])
+                            self.assertNotIn("timing", query["odom_interface"])
                             self.assertEqual([port], query["topic_out"])
                             self.assertEqual(port, {k: query[k] for k in port})
                             self.assertEqual("/MOTION_INFO", query["robot_topic"])
@@ -176,6 +178,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                 with self.subTest(card=name):
                                     start = "running" if card.get("topic_out") else "ready"
                                     if name in cameras:
+                                        self.assertEqual(bundle.dispatch(name, {}), bundle.dispatch(name, {"action": "read"}))
                                         start = "loading"  # No first frame from the mocked camera worker.
                                     if name == "odometry":
                                         self.assertEqual([port], card["topic_out"])

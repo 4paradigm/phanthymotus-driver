@@ -87,7 +87,7 @@ class M20CameraPlugin:
             result["error"] = self._camera_error(result["error"])
         if action == "info":
             result["camera_info"] = self.camera_info
-        elif action == self.name:
+        elif action not in ("start", "stop"):
             result.update(source_url=self.url, source_format="video/h265")
         return result
 

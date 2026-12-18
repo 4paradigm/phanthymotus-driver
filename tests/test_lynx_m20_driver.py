@@ -252,26 +252,18 @@ class LynxM20ContractTests(unittest.TestCase):
                 self.assertEqual(2, worker.call_count)
 
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
-        class FakePublisher:
-            def __init__(self): self.messages = []
-            def publish(self, message): self.messages.append(message)
-
-        class FakeString:
-            def __init__(self): self.data = ""
-
         class FakeImu:
             def __init__(self):
                 self.orientation = {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}
 
         nodes = object.__new__(m20.M20Nodes)
         nodes.lock = threading.Lock()
-        nodes.values = {}
-        nodes._received_at = {}
-        publisher = FakePublisher()
-        callback = nodes._callback("imu", publisher, as_json=True, string_type=FakeString)
+        nodes.values, nodes._received_at, nodes._publish_errors = {}, {}, {}
+        publisher = Mock()
+        callback = nodes._callback("imu", publisher, as_json=True, string_type=SimpleNamespace)
         callback(FakeImu())
 
-        payload = json.loads(publisher.messages[0].data)
+        payload = json.loads(publisher.publish.call_args.args[0].data)
         self.assertEqual({"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, payload["orientation"])
         self.assertEqual(payload, nodes.values["imu"])
 
@@ -561,13 +553,36 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         source = Mock()
         receive = nodes._callback("motion_info", source, as_json=True, string_type=SimpleNamespace)
         now = 1_800_000_000_000
-        for sec, offset, origin in ((0, 0, "received"), (5, 0, "received"), (1_799_999_999, -1000, "robot")):
+        for sec, offset, origin in ((0, 0, "received"), (5, 0, "received"),
+                                    (1_799_999_999, -1000, "robot"), (1_800_000_001, 0, "received")):
             with patch.object(time, "time_ns", return_value=now * 1_000_000) as clock:
                 source.publish.side_effect = lambda _: setattr(clock, "return_value", (now + 4500) * 1_000_000)
                 receive({"header": {"stamp": {"sec": sec}}, "data": {"vel_x": 0}})
             sample = nodes.values["odom"]
             self.assertEqual((now + offset, origin), (sample["stamp_ms"], sample["vendor"]["stamp_source"]))
+            self.assertTrue(is_fresh(sample, now, 3000))
             self.assertFalse(is_fresh(sample, now + 4500, 3000))
+            if sec * 1000 > now:
+                self.assertEqual(-1000, sample["vendor"]["stamp_skew_ms"])
+                self.assertTrue(sample["vendor"]["stamp_reason"])
+
+    def test_motion_and_odom_publish_failures_are_independent(self):
+        nodes, source = self.nodes, Mock()
+        nodes.streams["motion_info"] = {"topic": "/core/motion_info", "robot_topic": "/MOTION_INFO"}
+        nodes.odom_stream = {"topic": "/core/state/odom", "robot_topic": "/MOTION_INFO"}
+        nodes.odom_publisher, nodes.publish_motion_event = Mock(), Mock()
+        nodes._last_motion_state = None
+        receive = nodes._callback("motion_info", source, as_json=True, string_type=SimpleNamespace)
+        source.publish.side_effect = [RuntimeError("queue failed"), None]
+        nodes.odom_publisher.publish.side_effect = [None, RuntimeError("queue failed")]
+        receive({"data": {"vel_x": 0.25, "motion_state": {"state": 4}}})
+        self.assertEqual("queue failed", nodes.stream_status("motion_info")["error"])
+        self.assertEqual(0.25, nodes.values["motion_info"]["data"]["vel_x"])
+        self.assertEqual(0.25, nodes.values["odom"]["twist"][0])
+        receive({"data": {"vel_x": 0, "motion_state": {"state": 0}}})
+        self.assertEqual("fresh", nodes.stream_status("motion_info")["state"])
+        self.assertEqual("publish_error", nodes.stream_status("odom")["state"])
+        self.assertEqual(2, nodes.publish_motion_event.call_count)
 
     def test_bad_localization_never_interrupts_motion_odometry(self):
         nodes = self.nodes
@@ -576,6 +591,10 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         nodes.odom_stream = {"robot_topic": "/MOTION_INFO", "topic": "/core/state/odom", "format": "state/odom"}
         nodes.odom_interface = m20.build_interface(provides=["vx", "vy", "wz"])
         receive = nodes._callback("motion_info", Mock(), as_json=True, string_type=SimpleNamespace)
+        valid = {"LocationStatus": {"Location": 1, "Confidence": 0.0}}
+        nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 7, "Items": valid}})
+        receive({"data": {"vel_x": 0}})
+        self.assertEqual(0.0, nodes.values["odom"]["vendor"]["localization"]["confidence"])
         for items in (None, [], {}, {"LocationStatus": None}, {"LocationStatus": {"Location": float("nan")}},
                       {"ErrorCode": 57347}, {"ErrorCode": "9", "LocationStatus": {"Location": 1}}):
             with self.subTest(items=items):
@@ -585,7 +604,9 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
                 nodes.odom_publisher.publish.assert_called_once()
                 sample = json.loads(nodes.odom_publisher.publish.call_args.args[0].data)
                 self.assertEqual([0.25, None, None, None, None, None], sample["twist"])
-                self.assertIn(sample["vendor"]["localization"]["report_state"], ("invalid", "error"))
+                location = sample["vendor"]["localization"]
+                self.assertIn(location["report_state"], ("invalid", "error"))
+                self.assertIsNone(location["code"])
         status = nodes.snapshot()["stream_status"]
         self.assertEqual(("fresh", "waiting"), (status["odom"]["state"], status["odometry"]["state"]))
         plugin = m20.M20StatePlugin(nodes)
@@ -600,12 +621,6 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             self.assertEqual("publish_error", result["stream_status"]["odom"]["state"])
         nodes.core.errors = dict
         self.assertEqual("running", plugin.dispatch("odometry", args)["state"])
-        nodes.odom_publisher.publish.side_effect = RuntimeError("queue failed")
-        nodes.publish_motion_event = Mock()
-        nodes._last_motion_state = None
-        receive({"data": {"vel_x": 0, "motion_state": {"state": 4}}})
-        nodes.publish_motion_event.assert_called_once()
-        self.assertEqual("publish_error", nodes.stream_status("odom")["state"])
 
     def test_native_errors_do_not_publish_or_refresh_last_good_sample(self):
         nodes, name = self.nodes, "native_motion_status"
@@ -646,6 +661,30 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             receive(good)
             self.assertEqual(2, publisher.publish.call_count)
             self.assertEqual({}, nodes.native.snapshot()["report_errors"])
+
+    def test_tcp_disconnect_invalidates_pending_reports_until_reconnected(self):
+        nodes, name, publisher = self.nodes, "native_basic_status", Mock()
+        nodes._native_publishers = {name: publisher}
+        client, first, second = nodes.native, Mock(), Mock()
+        frame = protocol.encode_frame
+        first.recv.side_effect = [frame(0, 1002, 6, {"BasicStatus": {"Gait": 1}}) +
+                                  frame(0, 1002, 5, {"ErrorCode": 9}), b""]
+        second.recv.side_effect = [frame(2, 100, 100),
+                                   frame(3, 100, 100) + frame(0, 1002, 6, {"BasicStatus": {"Gait": 0}})]
+        with (patch.object(protocol.socket, "create_connection", side_effect=[first, second]),
+              patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)})):
+            with self.assertRaises(ConnectionError):
+                client.request(100, 100)
+            self.assertEqual("waiting", client.report(6)["state"])
+            self.assertEqual({}, client.snapshot()["report_errors"])
+            nodes._publish_native_reports()
+            publisher.publish.assert_not_called()
+            client.request(100, 100)
+            self.assertEqual("waiting", client.report(6)["state"])
+            client.request(100, 100)
+            nodes._publish_native_reports()
+            publisher.publish.assert_called_once()
+            self.assertEqual({"BasicStatus": {"Gait": 0}}, json.loads(publisher.publish.call_args.args[0].data))
 
     def test_compose_model_selection(self):
         import yaml
