@@ -7,8 +7,8 @@ import secrets
 import tempfile
 import time
 
-from skill_workbench import TeachingPlugin
-from skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
+from common.skill_workbench import TeachingPlugin
+from common.skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
 from playback_speed import COMPLETION_TIMEOUT, ReplayTempo, validate_speed_scale
 from trajectory import SCHEMA as RECORDING_SCHEMA, UNITS, encode, read_recording
 
