@@ -211,12 +211,14 @@ stream over an isolated FastDDS domain-42 receiver shared with `base_servo` in
 Navi port 2 in `4paradigm/phanthymotus#476`; using `control/head_velocity`
 prevents canvas auto-wiring from binding the chassis `control/velocity` stream;
 `start(input_topic)` selects another canvas wire). Only `wy` (pitch angular
-velocity, `+down/-up`) and `wz` (yaw angular velocity, `+left/-right`) are
+velocity, provisional sign polarity pending hardware verification) and `wz` (yaw
+angular velocity, provisional sign polarity pending hardware verification) are
 actuated; nonzero `vx`/`vy`/`vz`/`wx` are rejected. Accepted velocities are
 integrated into bounded `[joint_head0, joint_head1]` position targets on
 `/head_forward_position_controller/commands`, clamped both to `max_lead_deg`
 (default `5.0°`) around live `/joint_states` feedback (requiring samples within
-`MAX_OBS_AGE_MS = 500 ms` in live mode) and to the intersection of configured
+provisional `FEEDBACK_MAX_AGE_S = 0.15 s` so lag stays strictly inside the lead
+window) and to the intersection of configured
 head bounds and live `/robot_description` URDF limits.
 
 `head_servo` ships **disabled by default** (`enabled: false`) and locked to
@@ -231,8 +233,9 @@ the hold path latches the measured pose **once** on entry (clamped to effective
 limits) and re-publishes that fixed setpoint so `head_forward_position_controller`
 maintains restoring torque rather than drifting with measured motion (and if
 `/joint_states` is stale on entry, publishes the last verified safe measured
-pose to pull the controller off any forward lead target while surfacing
-`stop_unconfirmed` and the feedback error). `head` and `head_servo` share
+pose from the current session to pull the controller off any forward lead target
+while surfacing `stop_unconfirmed` and the feedback error). `head` and
+`head_servo` share
 `_head_gate`: explicit `head` motion (`look`/`home`) pauses `head_servo` and
 refuses handover if hold confirmation fails, while explicit `head` `stop`/
 `cancel` always stops active `head` motion and reports `head_servo` hold state

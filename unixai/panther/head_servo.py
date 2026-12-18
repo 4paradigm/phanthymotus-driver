@@ -28,13 +28,16 @@ INPUT_FORMAT = "control/head_velocity"
 # machine name, controller/feedback latency, low-speed stop distance, and axis signs):
 # - MAX_INTEGRATION_S = 0.15 s: estimated upper bound on per-step integration dt
 #   (1.5x the default 10 Hz period) to prevent large jumps on scheduler stalls.
-# - FEEDBACK_MAX_AGE_S: derived directly from servo_stream.MAX_OBS_AGE_MS.
+# - FEEDBACK_MAX_AGE_S = 0.15 s: dedicated /joint_states freshness bound
+#   (independent of base_servo's MAX_OBS_AGE_MS = 500 ms). At max_wy/wz = 0.34
+#   rad/s (~19.5 deg/s), 0.15 s limits pose lag to ~2.9 deg, strictly inside
+#   DEFAULT_MAX_LEAD_DEG = 5.0 deg so lead clamping cannot invert behind the head.
 # - DEFAULT_MAX_LEAD_DEG = 5.0 deg: estimated conservative position lead ahead
 #   of /joint_states feedback (and descriptor defaults max_wy/wz = 0.34 rad/s
 #   <= head.high_speed_deg_s = 20 deg/s, angular_acceleration = 1.0 rad/s^2,
 #   WATCHDOG_MS are provisional pending hardware measurement).
 MAX_INTEGRATION_S = 0.15
-FEEDBACK_MAX_AGE_S = MAX_OBS_AGE_MS / 1000.0
+FEEDBACK_MAX_AGE_S = 0.15
 DEFAULT_MAX_LEAD_DEG = 5.0
 # Live head motion stays locked to dry_run=True until controller/feedback
 # latency, low-speed stop distance, and axis signs are measured on physical
@@ -68,7 +71,7 @@ def descriptor(config: dict, head_config: dict) -> dict:
         "dof": 6,
         "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"],
         "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
-        "frame": "link_head1",
+        "frame": "link_head0",
         "force_torque": None,
         "limits": {
             "lower": [0.0, 0.0, 0.0, 0.0, -max_wy, -max_wz],
@@ -104,7 +107,7 @@ class HeadServoPlugin(ControlStreamPlugin):
     stop_terminates_unconfirmed_thread = True
 
     def __init__(self, device, config: dict):
-        head_cfg = device._cfg["plugins"]["head"]
+        head_cfg = device._cfg.get("plugins", {}).get("head", {})
         raw = descriptor(config, head_cfg)
         super().__init__(device, device._head_gate, raw)
         self._expected_hz = self._raw["rate"]["expected_hz"]
@@ -120,6 +123,13 @@ class HeadServoPlugin(ControlStreamPlugin):
         if max_lead_deg > DEFAULT_MAX_LEAD_DEG:
             raise ValueError(f"head_servo.max_lead_deg must be <= {DEFAULT_MAX_LEAD_DEG:g}")
         self._max_lead_rad = math.radians(max_lead_deg)
+        upper = self._raw["limits"]["upper"]
+        max_angular_rad_s = max(abs(upper[4]), abs(upper[5]))
+        if max_angular_rad_s * FEEDBACK_MAX_AGE_S >= self._max_lead_rad:
+            raise ValueError(
+                "head_servo.max_lead_deg must exceed max speed * FEEDBACK_MAX_AGE_S "
+                "so /joint_states lag cannot invert the lead clamp"
+            )
         self._target = None
         self._hold_target = None
         self._last_safe_hold = None
@@ -181,7 +191,20 @@ class HeadServoPlugin(ControlStreamPlugin):
         self.device.head_check_available("head_servo")
 
     def _prepare(self):
-        self.device.head_servo_prepare(self._dry_run)
+        self.device.head_servo_prepare(self._dry_run, max_age_s=FEEDBACK_MAX_AGE_S)
+
+    def pause_for_explicit_command(self, *, require_confirmed: bool = True) -> dict:
+        result = super().pause_for_explicit_command(
+            require_confirmed=require_confirmed and not self._dry_run
+        )
+        if self._dry_run and self._reserved:
+            # Dry-run never published to hardware, so stale feedback during hold
+            # must release ownership for explicit head commands while preserving
+            # stop_confirmed=False and error on head_servo diagnostics.
+            self._reserved = False
+            self._stopped.set()
+            result["reserved"] = False
+        return result
 
     def _apply_config(self, args: dict):
         if "dry_run" not in args:
@@ -203,6 +226,8 @@ class HeadServoPlugin(ControlStreamPlugin):
     def _on_arm(self):
         self._target = None
         self._hold_target = None
+        self._last_safe_hold = None
+        self._measured_stale = False
         self._last_integrate = 0.0
 
     def _on_hold(self):
@@ -332,7 +357,7 @@ class HeadServoPlugin(ControlStreamPlugin):
                                 max_age_s=FEEDBACK_MAX_AGE_S,
                             )
                             self._target = self._last_safe_hold
-                            self._last_publish = time.monotonic()
+                        self._last_publish = time.monotonic()
                         return
                     self._hold_target = (
                         _clamp(meas_yaw, yaw_lim[0], yaw_lim[1]),
@@ -350,6 +375,7 @@ class HeadServoPlugin(ControlStreamPlugin):
             self._confirm_count = 0
             self._stop_confirmed = False
             self._error = str(exc)
+            self._last_publish = time.monotonic()
 
     def _republish_active(self, now: float):
         self._integrate_and_publish(self._values, now)

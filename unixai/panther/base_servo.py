@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import copy
 import math
-import threading  # noqa: F401 - patched by tests/test_base_servo.py:238
 import time
 
 from common.control import parse_descriptor
@@ -19,12 +18,9 @@ from servo_stream import (
     WATCHDOG_MS,
     ZERO,
     positive_finite,
-    receive,
 )
 
 INPUT_TOPIC = "/actucore/navi/cmd"
-# Compatibility alias for existing tests; new code imports servo_stream.receive.
-_receive = receive
 
 
 def descriptor(config, drive_config):

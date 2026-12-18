@@ -166,6 +166,7 @@ class HeadServoSchemaTest(unittest.TestCase):
         )
         iface = tool["control_interface"]
         self.assertEqual(iface["control_interface"], "motus.control/1")
+        self.assertEqual(iface["frame"], "link_head0")
         self.assertEqual(iface["mode"], "twist")
         self.assertEqual(iface["limits"]["lower"][:4], [0.0, 0.0, 0.0, 0.0])
         self.assertEqual(iface["limits"]["upper"][:4], [0.0, 0.0, 0.0, 0.0])
@@ -181,6 +182,13 @@ class HeadServoSchemaTest(unittest.TestCase):
         device = FakeHeadDevice()
         with self.assertRaisesRegex(ValueError, "max_lead_deg"):
             HeadServoPlugin(device, {"max_lead_deg": 25.0})
+        with self.assertRaisesRegex(ValueError, "FEEDBACK_MAX_AGE_S"):
+            HeadServoPlugin(device, {"max_lead_deg": 1.0})
+
+        device_no_head = FakeHeadDevice()
+        device_no_head._cfg = {"plugins": {}}
+        tolerated = HeadServoPlugin(device_no_head, {"dry_run": True})
+        self.assertIs(tolerated._dry_run, True)
 
     def test_live_motion_is_locked_to_dry_run_until_hardware_validation(self):
         self.assertFalse(head_servo_module.LIVE_MOTION_VALIDATED)
@@ -492,27 +500,6 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertGreater(len(self.device.published), before)
         self.assertFalse(self.device.published[-1][2])
 
-    def test_dry_run_hold_surfaces_feedback_error_and_stays_unconfirmed(self):
-        dry_servo = HeadServoPlugin(self.device, {"dry_run": True})
-        dry_servo._running = True
-        dry_servo._arm()
-        # Stale feedback in dry-run must NOT silently report stop_confirmed=True.
-        self.device.fail_state = True
-        with patch.object(dry_servo._stopped, "wait", return_value=False):
-            paused = dry_servo.dispatch("pause", {})
-        self.assertEqual(paused["state"], "stop_unconfirmed")
-        self.assertFalse(paused["stop_confirmed"])
-        self.assertTrue(paused["measured_stale"])
-        self.assertIn("/joint_states", paused["error"])
-
-        # Exception from head_servo_state in dry-run must also surface error and stay unconfirmed.
-        with patch.object(self.device, "head_servo_state", side_effect=RuntimeError("state boom")):
-            with patch.object(dry_servo._stopped, "wait", return_value=False):
-                paused2 = dry_servo.dispatch("pause", {})
-        self.assertEqual(paused2["state"], "stop_unconfirmed")
-        self.assertFalse(paused2["stop_confirmed"])
-        self.assertIn("state boom", paused2["error"])
-
         # Once hold is confirmed, resume must still be refused until stop+start.
         self.clock.advance(0.06); self.servo._step()
         self.clock.advance(0.06); self.servo._step()
@@ -556,7 +543,6 @@ class HeadServoStreamTest(unittest.TestCase):
         self.device.matched = False
         self.clock.advance(0.06)
         self.servo._thread_end.clear()
-        orig_wait = self.servo._thread_end.wait
         calls = 0
 
         def one_iteration(_timeout=None):
@@ -567,7 +553,6 @@ class HeadServoStreamTest(unittest.TestCase):
         before = len(self.device.published)
         with patch.object(self.servo._thread_end, "wait", side_effect=one_iteration):
             self.servo._loop()
-        del orig_wait
         self.assertTrue(self.servo._paused)
         self.assertIn("subscriber disappeared", self.servo.info()["error"])
         self.assertGreater(len(self.device.published), before)
@@ -593,6 +578,60 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertEqual(paused2["state"], "stop_unconfirmed")
         self.assertFalse(paused2["stop_confirmed"])
         self.assertIn("state boom", paused2["error"])
+
+    def test_restart_clears_last_safe_hold_and_never_republishes_previous_session_pose(self):
+        # Session 1 at (0.0, 0.0) records _last_safe_hold = (0.0, 0.0), then hands off to head.
+        self.device.measured = (0.0, 0.0)
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.0, 0.1]))
+        self.device.head({"action": "look", "yaw_deg": 30.0, "pitch_deg": 0.0})
+        self.assertEqual(self.servo._last_safe_hold, (0.0, 0.0))
+
+        # Session 2 arms after head moved away -> _last_safe_hold from session 1 must be cleared.
+        self.device.measured = (0.5, 0.0)
+        self.servo._arm()
+        self.assertIsNone(self.servo._last_safe_hold)
+
+        # If /joint_states stalls before any session 2 feedback is cached, _emit_stop
+        # must NOT republish the pre-restart (0.0, 0.0) hold pose.
+        self.device.fail_state = True
+        before = len(self.device.published)
+        with patch.object(self.servo._stopped, "wait", return_value=False):
+            paused = self.servo.dispatch("pause", {})
+        self.assertEqual(len(self.device.published), before)
+        self.assertEqual(paused["state"], "stop_unconfirmed")
+        self.assertFalse(paused["stop_confirmed"])
+        self.assertIn("/joint_states", paused["error"])
+
+    def test_no_fallback_stop_throttles_reentry_at_max_hz(self):
+        self.assertIsNone(self.servo._last_safe_hold)
+        self.device.fail_state = True
+        with patch.object(self.device, "head_servo_state", wraps=self.device.head_servo_state) as state_mock:
+            with patch.object(self.servo._stopped, "wait", return_value=False):
+                self.servo.dispatch("pause", {})
+            self.assertEqual(state_mock.call_count, 1)
+            # Inside 1/MAX_HZ (0.05 s), _step() must NOT re-enter _emit_stop() at 100 Hz loop rate.
+            self.clock.advance(0.01)
+            self.servo._step()
+            self.assertEqual(state_mock.call_count, 1)
+            # Once 1/MAX_HZ elapses, one retry occurs.
+            self.clock.advance(0.05)
+            self.servo._step()
+            self.assertEqual(state_mock.call_count, 2)
+
+    def test_dry_run_stale_feedback_does_not_block_explicit_head_handover(self):
+        dry_servo = HeadServoPlugin(self.device, {"dry_run": True})
+        self.device._head_servo = dry_servo
+        dry_servo._running = True
+        dry_servo._arm()
+        self.device.fail_state = True
+        with patch("servo_stream.time.sleep", self.clock.advance):
+            res = self.device.head({"action": "look", "yaw_deg": 5.0, "pitch_deg": 0.0})
+        self.assertEqual(res["state"], "queued")
+        self.assertFalse(dry_servo.reserved)
+        info = dry_servo.info()
+        self.assertFalse(info["stop_confirmed"])
+        self.assertTrue(info["measured_stale"])
+        self.assertIn("/joint_states", info["error"])
 
 
 class PantherDeviceHeadServoBridgeTest(unittest.TestCase):

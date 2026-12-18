@@ -102,9 +102,10 @@ class ControlStreamPlugin:
         self._lifecycle_lock = threading.RLock()
         self._raw = raw_descriptor
         self._descriptor = parse_descriptor(self._raw)
-        # Admit nonzero commands no faster than expected_hz so per-step
-        # acceleration clamps (derived from expected_hz) stay a hard ceiling.
-        self._admission_hz = float(self._raw["rate"]["expected_hz"])
+        # Preserve each card's declared max_hz as the admission ceiling: base_servo
+        # keeps its shipped 20 Hz cadence unchanged, while head_servo sets
+        # max_hz == expected_hz (10 Hz) so its acceleration ramp stays bounded.
+        self._admission_hz = float(self._raw["rate"]["max_hz"])
         self._dry_run = False
         self._ctx = mp.get_context("spawn")
         self._process = self._inbox = self._closing = None
