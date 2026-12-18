@@ -41,3 +41,7 @@ class PipeAction(str):
 
 class LocoAction(PipeAction):
     """A locomotion action (``loco`` or ``loco_relative_move``)."""
+
+
+class WaistAction(PipeAction):
+    """A ``waist`` turn, reported once the controller is back in BIPED_WALK_RUN."""
