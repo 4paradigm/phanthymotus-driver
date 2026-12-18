@@ -85,6 +85,8 @@ def move_parameters(args):
 class MotionCard:
     """What the cards on the one motion worker share: the link request and the lifecycle."""
 
+    DISABLED_MESSAGE = "卡片已停用"
+
     def __init__(self, link):
         self.link = link
 
@@ -96,6 +98,8 @@ class MotionCard:
 
     def request(self, action, values):
         result = self.link.request("locomotion", (action, values), 2)
+        if result.get("disabled"):
+            return {**result, "error": self.DISABLED_MESSAGE}
         if "message" in result and "error" not in result and result.get("state") in {"initializing", "unknown"}:
             return {**result, "error": result["message"]}
         return result
@@ -118,6 +122,7 @@ class MotionCard:
 
 class LocoCard(MotionCard):
     PREFIX = "loco"
+    DISABLED_MESSAGE = "移动卡已停用"
 
     def get_tools(self):
         timed = action_schema({**TIMED, **CONTROLS}, {
@@ -174,6 +179,7 @@ class WaistCard(MotionCard):
     """Waist turns share the base's motion worker, so they exclude loco and presets."""
 
     PREFIX = waist.TOOL
+    DISABLED_MESSAGE = "腰部卡已停用"
 
     def get_tools(self):
         properties = {key: {"type": "number", "description": label, "minimum": low, "maximum": high,
@@ -207,4 +213,4 @@ class WaistCard(MotionCard):
             return self.request(action, {"_tool_name": waist.TOOL})
         if action != "turn":
             return None
-        return self.accept(waist.ACTION, waist.turn_parameters(args), waist.TOOL, WaistAction, "turn")
+        return self.accept(waist.ACTION, waist.turn_parameters(args), waist.TOOL, WaistAction, waist.ACTION)

@@ -225,6 +225,7 @@ class WaistRobotTest(unittest.TestCase):
         self.lifted = True
         result = self.expect(reply, "failed")
         self.assertIn("提起", result["message"])
+        self.assertIn("遥控器", result["message"])
         count = len(self.frames())
         time.sleep(.4)
         self.assertEqual(len(self.frames()), count)

@@ -364,12 +364,15 @@ The card shares the locomotion worker, so a turn is refused while `loco`,
 `loco_relative_move`, a preset or an `action_recording` session is running, and the reverse. It declares `x-resource`
 `base`, `waist`, `arm_l` and `arm_r`, and binds `on_interrupt_motion` / `on_interrupt_all`
 to `stop_move`, which ends the hold early and eases back before leaving the mode; a stopped
-turn reports `cancelled`.
+turn reports `cancelled`. During the wait to enter `BIPED_CUSTOM_UPPER` (up to 2 s),
+`stop_move` cannot interrupt the wait. The pose stays unchanged. Once entry is
+confirmed, the card honors the stop and eases back to the starting pose.
 
 - If the robot falls, is lifted or another controller changes the mode, the card stops
   turning the waist within 0.1 s (MC state arrives at 50 Hz). It sends at most one more
-  frame, stops publishing and reports `error`. It sends no `SetMcAction`, so the robot
-  stays in `BIPED_CUSTOM_UPPER` or in the mode the other controller selected.
+  frame, then stops publishing and reports `error`. The upper body no longer receives
+  a command stream. The card sends no `SetMcAction`, so the robot stays in
+  `BIPED_CUSTOM_UPPER` or in the mode the other controller selected.
 - If the MC state goes stale, the card stops turning the waist. While the last sample is
   less than 0.5 s old, the card streams hold frames and requests `BIPED_WALK_RUN` once.
   It cannot confirm the mode switch until updates resume. If the sample reaches 0.5 s

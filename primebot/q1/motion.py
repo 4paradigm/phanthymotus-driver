@@ -116,7 +116,7 @@ class MotionController:
                     self.state = {**self.state, "state": "stopping"}
                 return dict(self.state)
             if tool_name in self.disabled_tools:
-                return {"error": "腰部卡已停用" if tool_name == waist.TOOL else "移动卡已停用", "state": "idle"}
+                return {"error": "卡片已停用", "state": "idle", "disabled": True}
             if self.state["busy"]:
                 return {"error": "上一条指令仍在执行", **self.state}
             self.active_tool = tool_name
@@ -199,6 +199,13 @@ class MotionController:
             raise RuntimeError(f"GetMcAction 返回 {response.header.code}")
         return response.info
 
+    def confirmed(self, live, desc):
+        """Telemetry and GetMcAction both show *desc* RUNNING."""
+        if live.action_desc != desc or live.status.value != McActionStatus.RUNNING:
+            return False
+        rpc = self.read_mode()
+        return rpc.action_desc == desc and rpc.status.value == McActionStatus.RUNNING
+
     def prepare_walking(self):
         rpc = self.read_mode()
         native = self.standing_mode()
@@ -221,10 +228,8 @@ class MotionController:
             live = self.standing_mode(transitioning=True)
             if live.action_desc not in (native.action_desc, WALK):
                 raise RuntimeError(f"机器人已切换到 {live.action_desc}，本次移动已终止")
-            if live.action_desc == WALK and live.status.value == McActionStatus.RUNNING:
-                rpc = self.read_mode()
-                if rpc.action_desc == WALK and rpc.status.value == McActionStatus.RUNNING:
-                    return
+            if self.confirmed(live, WALK):
+                return
             if time.monotonic() >= deadline:
                 raise RuntimeError("等待走跑模式就绪超时，请确认机器人状态后重试")
             self.cancel.wait(.1)
@@ -403,18 +408,22 @@ class MotionController:
                 if requested:
                     with self.lock:
                         self.state = {**self.state, "state": "leaving_custom_upper"}
-                    # Keep sending the last commanded pose until WALK is confirmed: the start
-                    # pose after a full return, the pose where the ramp stopped after a fall,
-                    # lift, stale state or lost mode. A few frames then reach the MC after it
-                    # left BIPED_CUSTOM_UPPER, where it ignores them.
+                    # After a full return, hold the start pose until WALK is confirmed.
+                    # On stale MC state, hold the stopped pose and request WALK once
+                    # only while the last sample is less than 0.5 s old.
+                    # A fall, lift or mode takeover trips custom_state before keep():
+                    # the upper body loses its command stream. Recover with the remote.
                     self.switch_mode(WALK, WALK_ACTION, (waist.CUSTOM_UPPER[0],), keep=keep)
             except Exception as exc:
+                recovery = "机器人可能仍在 BIPED_CUSTOM_UPPER 或另一控制者选择的模式，请用遥控器切回走跑模式"
                 if self.closing.is_set():
-                    print(f"[waist] 恢复走跑模式失败：{exc}。机器人可能仍在 BIPED_CUSTOM_UPPER，请用遥控器切回走跑模式", flush=True)
+                    print(f"[waist] 恢复走跑模式失败：{exc}。{recovery}", flush=True)
                 elif error is not None:
-                    print(f"[waist] leaving BIPED_CUSTOM_UPPER after an error failed: {exc}", flush=True)
+                    print(f"[waist] 故障后未能恢复走跑模式：{exc}。{recovery}", flush=True)
                 if error is None:
                     raise RuntimeError(f"腰部已回正，但未能恢复走跑模式：{exc}") from exc
+                if isinstance(error, Exception) and not isinstance(error, MotionCancelled):
+                    raise RuntimeError(f"{error}；{recovery}") from error
             finally:
                 self.node.destroy_subscription(feed)
                 self.node.destroy_publisher(publisher)
@@ -443,11 +452,9 @@ class MotionController:
             if keep is not None:
                 keep()
             live = self.custom_state(origins + (desc,))
-            if live.action_desc == desc and live.status.value == McActionStatus.RUNNING:
-                self.budget(0)
-                rpc = self.read_mode()
-                if rpc.action_desc == desc and rpc.status.value == McActionStatus.RUNNING:
-                    return
+            self.budget(0)
+            if self.confirmed(live, desc):
+                return
             delay = self.budget(1 / waist.RATE_HZ)
             if time.monotonic() - started >= timeout:
                 raise RuntimeError(f"等待 {desc} 就绪超时，请确认机器人状态")
@@ -560,7 +567,12 @@ class MotionController:
             while self.worker.is_alive() and time.monotonic() < deadline:
                 if spin is None or not spin():
                     self.worker.join(timeout=min(.02, max(0, deadline - time.monotonic())))
-            if self.worker.is_alive():
-                print("[loco] 关闭时工作线程仍在运行，机器人可能仍在 BIPED_CUSTOM_UPPER，请用遥控器切回走跑模式", flush=True)
+        running = self.worker is not None and self.worker.is_alive()
+        if running:
+            if self.state.get("action") == waist.ACTION:
+                print("[waist] 关闭时腰部动作仍在运行，机器人可能仍在 BIPED_CUSTOM_UPPER，请用遥控器切回走跑模式", flush=True)
+            else:
+                print("[loco] 关闭时运动线程仍在运行，机器人状态未知，请确认 Q1 已停稳", flush=True)
         self.executor.shutdown()
-        self.node.destroy_node()
+        if not running:
+            self.node.destroy_node()
