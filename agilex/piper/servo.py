@@ -23,8 +23,7 @@ SPEED_PERCENT = 1
 FIRST_FRAME_SECONDS = 10.  # Allow the VLA provider to produce its first chunk.
 
 
-def descriptor(driver):
-    bounds = driver.joint_bounds_deg()
+def descriptor(bounds):
     return {
         'control_interface': 'motus.control/1',
         'mode': 'joint_position',
@@ -72,6 +71,7 @@ class PiperServo:
             'x-resource': 'arm',
             'x-is-dangerous': True,
             'x-manual-execution': True,
+            'x-stop': {'failed_states': ['stop_unconfirmed']},
             'x-hooks': {event: {'action': 'disarm'}
                         for event in ('on_interrupt_motion', 'on_interrupt_all')},
         })
@@ -116,20 +116,25 @@ class PiperServo:
             if (not fresh(state.feedback_time) or len(state.joints_deg) != len(JOINT_NAMES)
                     or not all(math.isfinite(q) for q in state.joints_deg)):
                 return
-        except (RuntimeError, OSError):
+        except Exception:
+            # Drop broken feedback samples without terminating the shared ROS executor.
             return
         finally:
             self.runtime.connection_lock.release()
 
-        message = message_type()
-        message.data = json.dumps({
-            'schema': 'motus.control/1', 'kind': 'joint_state', 'dof': len(JOINT_NAMES),
-            'joint_names': list(JOINT_NAMES), 'values': list(map(math.radians, state.joints_deg)),
-            'stamp_ms': int(state.feedback_time * 1000),
-        })
-        with self._lock:
-            if self._feedback_node is node:
-                publisher.publish(message)
+        try:
+            message = message_type()
+            message.data = json.dumps({
+                'schema': 'motus.control/1', 'kind': 'joint_state', 'dof': len(JOINT_NAMES),
+                'joint_names': list(JOINT_NAMES), 'values': list(map(math.radians, state.joints_deg)),
+                'stamp_ms': int(state.feedback_time * 1000),
+            })
+            with self._lock:
+                if self._feedback_node is node:
+                    publisher.publish(message)
+        except Exception:
+            # A publish failure only drops this sample.
+            return
 
     def dispatch(self, action, args):
         if action in ('info', NAME):
@@ -153,7 +158,11 @@ class PiperServo:
         try:
             with self.runtime.connection_lock:
                 driver = self.runtime.driver
-                result['control_interface'] = descriptor(driver) if driver is not None else None
+                bounds = (driver.joint_bounds_deg() if driver is not None
+                          else self.runtime.config.get('joint_limits_deg'))
+                if bounds is None:
+                    raise ValueError('Configure joint_limits_deg to advertise limits before CAN connects.')
+                result['control_interface'] = descriptor(bounds)
         except (RuntimeError, ValueError) as exc:
             result.update(control_interface=None, descriptor_error=str(exc))
         return result
@@ -272,19 +281,31 @@ class PiperServo:
     def _stream(self, driver, initial):
         attempted = False
         applied = 0
+        last_target = initial.joints_deg
 
         def mark_attempted():
             nonlocal attempted
             self._active()
             attempted = True
 
-        contract = parse_descriptor(descriptor(driver))
+        contract = parse_descriptor(descriptor(driver.joint_bounds_deg()))
 
         def apply(values, _gripper):
-            target = tuple(round(math.degrees(value), 3) for value in values)
+            nonlocal last_target
+            measured = checked_state(driver, ready=True).joints_deg
+            target = []
+            for value, actual, previous in zip(values, measured, last_target):
+                # Bound both the stream's change and its lead over measured feedback.
+                lower = round(max(actual, previous) - STEP_DEG, 3)
+                upper = round(min(actual, previous) + STEP_DEG, 3)
+                if lower > upper:
+                    raise RuntimeError('Measured joints diverged from the last servo target.')
+                target.append(round(min(max(math.degrees(value), lower), upper), 3))
+            target = tuple(target)
             send_target(driver, target, SPEED_PERCENT, 'joints', self._active,
                         on_submission=mark_attempted, on_target_submission=self._active,
                         max_joint_error_deg=MAX_TRACKING_ERROR_DEG)
+            last_target = target
 
         started = time.monotonic()
         first_frame_deadline = started + FIRST_FRAME_SECONDS
@@ -293,7 +314,7 @@ class PiperServo:
                            min_stamp_ms=int(time.time() * 1000), future_tolerance_ms=10,
                            max_ttl_ms=WATCHDOG_MS, hold_on_command_expiry=True,
                            reject_out_of_range_targets=True)
-        sink.rebase(tuple(map(math.radians, initial.joints_deg)))
+        sink.rebase(tuple(map(math.radians, last_target)))
         self._set_status(state='armed')
         reason = 'disarmed'
         try:
@@ -313,8 +334,10 @@ class PiperServo:
                 if payload is not None:
                     outcome = self._submit(sink, payload)
                     if outcome is not None and outcome.applied:
+                        # The measured lead clamp may further narrow the sink's proposal.
+                        sink.rebase(tuple(map(math.radians, last_target)))
                         applied += 1
-                        next_frame = now + 1 / RATE_HZ
+                        next_frame = time.monotonic() + 1 / RATE_HZ
                         self._set_status(state='streaming', applied_frames=applied)
                 self._cancel.wait(.01)
         except Exception as exc:
@@ -329,10 +352,7 @@ class PiperServo:
                     raise RuntimeError('Servo no longer owns the arm.')
 
             try:
-                actual = checked_state(driver, ready=True).joints_deg
-                send_target(driver, actual, SPEED_PERCENT, 'joints',
-                            require_hold_owner, hold=True,
-                            max_joint_error_deg=MAX_TRACKING_ERROR_DEG)
+                send_target(driver, None, SPEED_PERCENT, 'joints', require_hold_owner, hold=True)
             except Exception as exc:
                 return {'state': 'stop_unconfirmed', 'hold_error': str(exc)}
         return {'state': 'disarmed', 'hold_submitted': attempted}

@@ -245,7 +245,9 @@ def build_plugins(config, namespace, ros2):
     if not isinstance(servo_config, dict) or type(servo_config.get('enabled', False)) is not bool:
         raise ValueError('servo.enabled must be a boolean.')
     if servo_config.get('enabled', False):
-        from agilex.piper.servo import PiperServo
+        from agilex.piper.intent_control import CONTROL
+        from agilex.piper.servo import NAME, PiperServo
 
+        runtime.stop_peers[CONTROL] = (NAME,)
         plugins.append(PiperServo(runtime, namespace))
     return plugins

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.device import PiperPlugin
-from agilex.piper.runtime import PiperRuntime, SERVO_CARD
+from agilex.piper.runtime import PiperRuntime
 from agilex.piper.intent_motion import (DIRECTIONS, JOG_SPEED_PERCENT, SMALL_STEP_MM,
     DirectionUnavailable, checked_state, end_pose, move_cartesian)
 from agilex.piper.intent_teaching import exit_teaching_and_hold
@@ -374,7 +374,7 @@ class IntentControlPlugin(PiperPlugin):
             with self.task_lock:
                 terminal = self.task['state'] in {'completed', 'cancelled', 'failed'}
             affected = self.gate.locked() and (
-                self.active_card == SERVO_CARD or (self.active_card == CONTROL and not terminal))
+                self.has_active_stop_peer(CONTROL) or (self.active_card == CONTROL and not terminal))
             if affected:
                 self._cancel_active_locked()
                 if self.active_card == CONTROL:

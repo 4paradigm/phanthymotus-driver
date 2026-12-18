@@ -82,6 +82,7 @@ class PiperRuntime:
         self.cancel = threading.Event()
         self.closed = False
         self.stopped_cards = set()
+        self.stop_peers = {}
         self.active_card = None
         self.active_object = None
         self.previews = Previews()
@@ -206,8 +207,7 @@ class PiperRuntime:
             if name not in {"piper_photo", "piper_status"}:
                 self.previews.invalidate()
             affected = self.gate.locked() and (
-                name is None or name == self.active_card
-                or (name == "arm_control" and self.active_card == SERVO_CARD))
+                name is None or name == self.active_card or self.has_active_stop_peer(name))
             if affected:
                 self.previews.invalidate()
                 self._cancel_active_locked()
@@ -228,11 +228,13 @@ class PiperRuntime:
             finally:
                 self.gate.release()
 
+    def has_active_stop_peer(self, name):
+        return self.active_card in self.stop_peers.get(name, ())
+
     def _cancel_active_locked(self):
-        if self.cancel.is_set():
-            return
         self.cancel.set()
-        if self.driver is not None and self.active_card != "piper_photo":
+        if (self.driver is not None and self.active_card != "piper_photo"
+                and not self.driver.cancelled.is_set()):
             self.driver.cancel_motion()
 
     @contextmanager

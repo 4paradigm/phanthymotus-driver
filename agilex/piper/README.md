@@ -52,8 +52,9 @@ Connect the card's `state/joint` output to the VLA state input. The
 `/<namespace>/piper_servo/state` topic publishes the same six measured joints
 in radians with their original feedback timestamp. Fresh feedback is available
 before arming and remains available after a canvas stop.
-Use `info` for the connected arm's SDK/deployment limit intersection and session
-status. Gripper commands are rejected.
+Before CAN connects, `info` advertises the configured `joint_limits_deg`.
+After connection, it reports the SDK/deployment intersection, which also
+governs command execution. Gripper commands are rejected.
 
 `start` binds the topic. To accept targets the arm must already be in CAN
 control, with all six motors enabled, healthy fresh feedback and a stationary
@@ -62,11 +63,18 @@ controller report. The existing motion permission must be on. Use `arm` with
 armed the servo holds the same operation reservation used by Arm control.
 
 The worker uses the SDK joint position path at 1% speed, up to 20 targets per
-second. It starts its step limit from measured angles, limits each target change
-to 0.1° per axis and aborts if a target is more than 0.5° from measured feedback.
-The first valid frame must arrive within ten seconds. An expired command lease,
-stream loss, interruption or device fault ends the session. `disarm` ends the
-session and keeps the topic bound. `stop` also removes the subscription.
+second. Each target stays within 0.1° per axis of both the previous target and
+fresh measured angles. If those ranges stop overlapping, the session ends.
+The send path also aborts if feedback moves more than 0.5° from the proposed
+target during submission. The step size and rate imply at most 2°/s of target
+change. Actual joint speed at the 1% SDK setting needs a hardware measurement.
+
+The first valid frame must arrive within ten seconds to give VLA time to
+produce its first chunk. At 20 Hz, the 250 ms command/watchdog budget and
+300 ms observation age correspond to five and six nominal periods. These
+are initial limits for supervised validation. An expired lease, stream loss,
+interruption or device fault ends the session. `disarm` keeps the topic bound.
+`stop` also removes the subscription.
 
 After a command write is attempted, the active session may replace its last target
 with a fresh measured hold when stopping, including after motion permission is

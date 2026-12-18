@@ -26,7 +26,8 @@ class Node:
         return object()
 
     def create_publisher(self, message_type, topic, qos):
-        return SimpleNamespace(publish=self.messages.append)
+        self.publisher = SimpleNamespace(publish=self.messages.append)
+        return self.publisher
 
     def create_timer(self, interval, callback):
         self.timer = callback
@@ -108,6 +109,18 @@ def test_bind_is_passive_and_explicit_arm_requires_permission(servo):
     assert sdk.calls == []
 
 
+def test_cold_info_advertises_configured_bounds_without_opening_can(tmp_path):
+    bounds = [(-30, 30)] * 6
+    plugins = build_plugins({'data_dir': str(tmp_path), 'servo': {'enabled': True},
+                             'joint_limits_deg': bounds}, 'test', None)
+    runtime = plugins[0]
+    with patch.object(runtime, 'connected', side_effect=AssertionError('Unexpected CAN open')):
+        info = plugins[-1].info()
+    assert runtime.driver is None
+    assert info['control_interface']['limits']['lower'] == [math.radians(-30)] * 6
+    assert info['control_interface']['limits']['upper'] == [math.radians(30)] * 6
+
+
 def test_feedback_is_available_without_an_armed_session_and_uses_packet_timestamp(servo):
     call, _, sdk, runtime, bundle = servo
     servo_plugin = bundle.plugins[-1]
@@ -140,6 +153,18 @@ def test_feedback_is_available_without_an_armed_session_and_uses_packet_timestam
     assert sdk.calls == []
 
 
+def test_feedback_callback_survives_bad_sdk_packet_and_publish_error(servo):
+    _, _, _, runtime, bundle = servo
+    node = bundle.plugins[-1]._feedback_node
+    with patch.object(runtime.driver, 'get_state', return_value=SimpleNamespace()):
+        node.timer()
+    with patch.object(node.publisher, 'publish', side_effect=RuntimeError('Publish failed')):
+        node.timer()
+    assert not node.messages
+    node.timer()
+    assert len(node.messages) == 1
+
+
 def test_stream_clamps_first_frame_then_holds_and_releases_ownership(servo):
     call, feed, sdk, runtime, _ = servo
     initial = sdk.raw
@@ -157,6 +182,34 @@ def test_stream_clamps_first_frame_then_holds_and_releases_ownership(servo):
     feed(seq=2)
     with runtime.operation('arm_control', 'set_joints'):
         assert len(joint_writes(sdk)) == 2
+
+
+def test_stream_does_not_accumulate_target_lead_when_feedback_stays_still(servo):
+    call, feed, sdk, _, _ = servo
+    initial = sdk.raw
+    sdk.follow = False
+    arm(call)
+    for seq in range(1, 8):
+        feed(seq=seq, increment_deg=2)
+        await_status(call, lambda result: result.get('applied_frames') == seq)
+    assert joint_writes(sdk) == [(initial[0] + 100, *initial[1:])] * 7
+    assert call('disarm')['hold_submitted']
+    assert joint_writes(sdk)[-1] == initial
+
+
+def test_stop_uses_feedback_sampled_after_mode_submission(servo):
+    call, feed, sdk, _, _ = servo
+    arm(call)
+    feed()
+    await_status(call, lambda result: result.get('applied_frames') == 1)
+    measured_on_hold = (sdk.raw[0] + 50, *sdk.raw[1:])
+
+    def mode_then_new_feedback(*args):
+        sdk.raw = measured_on_hold
+
+    with patch.object(sdk, 'MotionCtrl_2', side_effect=mode_then_new_feedback):
+        assert call('disarm')['hold_submitted']
+    assert joint_writes(sdk)[-1] == measured_on_hold
 
 
 @pytest.mark.parametrize('invalid', [
@@ -208,7 +261,9 @@ def test_permission_revocation_cancels_servo_and_still_holds(servo, stop_path):
 
 
 def test_lost_feedback_reports_hold_unconfirmed(servo):
-    call, feed, sdk, runtime, _ = servo
+    call, feed, sdk, runtime, bundle = servo
+    tool = next(tool for tool in bundle.get_all_tools() if tool['name'] == 'piper_servo')
+    assert tool['inputSchema']['x-stop']['failed_states'] == ['stop_unconfirmed']
     arm(call)
     feed()
     await_status(call, lambda result: result.get('applied_frames') == 1)
