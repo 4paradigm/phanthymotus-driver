@@ -28,6 +28,7 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 SERVICE_TIMEOUT = 10.0
 PLAYBACK_TIMEOUT = 120
+PLAYBACK_EARLY_EVENTS_MAX = 16
 PLAYBACK_TERMINAL_STATUS = {
     "SUCCEEDED": "completed",
     "FAILED": "error",
@@ -1421,12 +1422,15 @@ class SpeakerPlugin:
 class AudioPlugin:
     PREFIX = "tts"
 
-    def __init__(self, nodes: U1Nodes):
+    def __init__(self, nodes: U1Nodes, timer_factory=threading.Timer):
         self.nodes = nodes
         self.running = False
         self._lock = threading.Lock()
         self._active: dict | None = None
-        self._playback_timer: threading.Timer | None = None
+        self._active_uuid_confirmed = False
+        self._early_terminal_events: dict[str, tuple[str, str, dict]] = {}
+        self._playback_timer: Any = None
+        self._timer_factory = timer_factory
         self.nodes.add_playback_listener(self._on_playback_state)
 
     def get_tool(self):
@@ -1442,7 +1446,7 @@ class AudioPlugin:
             "action_id": {"type": "string", "description": "可选的调用关联 ID；未提供时自动生成 UUID。"},
         }
         schema = action_schema(actions, properties)
-        schema["x-completion"] = {"actions": ["speak"], "timeout": 120}
+        schema["x-completion"] = {"actions": ["speak"], "timeout": PLAYBACK_TIMEOUT}
         schema["x-resource"] = VENDOR_ACTION_RESOURCE
         return tool(self.PREFIX, "actuator", "U1 Pro 文本转语音输出。提交文本即可播报；本卡不提供预设动作或原始音频播放。", schema)
 
@@ -1467,6 +1471,8 @@ class AudioPlugin:
 
     def _clear_active_locked(self) -> None:
         self._active = None
+        self._active_uuid_confirmed = False
+        self._early_terminal_events.clear()
         if self._playback_timer is not None:
             self._playback_timer.cancel()
             self._playback_timer = None
@@ -1479,6 +1485,10 @@ class AudioPlugin:
         action_id = active["action_id"]
         safe_id = action_id.encode("unicode_escape").decode("ascii")[:128]
         print(f"[U1 playback] terminal event timed out for action_id={safe_id}", flush=True)
+        try:
+            self.nodes.trigger_call("interrupt")
+        except Exception:
+            pass
         _acp_notify(action_id, "error", {"state": "timeout", "action_id": action_id,
                                          "message": "U1 Pro playback terminal event timed out"},
                     active["tool_name"])
@@ -1492,6 +1502,8 @@ class AudioPlugin:
             vendor_payload["uuid"] = vendor_uuid
             active = {"action_id": action_id, "vendor_uuid": vendor_uuid, "kind": kind, "tool_name": tool_name}
             self._active = active
+            self._active_uuid_confirmed = False
+            self._early_terminal_events.clear()
         try:
             result = self.nodes.string_call(kind, vendor_payload)
         except Exception as exc:
@@ -1518,12 +1530,23 @@ class AudioPlugin:
         if kind == "play_text":
             # Match Agent Core's estimate (len(text) / 3 + 10) using the text sent to the SDK.
             timeout = len(payload["text"]) / 3 + 10
+        early_completion: tuple[str, str, dict] | None = None
         with self._lock:
             if self._active is active:
-                active["vendor_uuid"] = returned_uuid or vendor_uuid
-                self._playback_timer = threading.Timer(timeout, self._on_playback_timeout, args=(active,))
-                self._playback_timer.daemon = True
-                self._playback_timer.start()
+                resolved_uuid = returned_uuid or vendor_uuid
+                active["vendor_uuid"] = resolved_uuid
+                self._active_uuid_confirmed = True
+                early_completion = self._early_terminal_events.pop(resolved_uuid, None)
+                if early_completion is not None:
+                    self._clear_active_locked()
+                else:
+                    self._early_terminal_events.clear()
+                    self._playback_timer = self._timer_factory(timeout, self._on_playback_timeout, args=(active,))
+                    self._playback_timer.daemon = True
+                    self._playback_timer.start()
+        if early_completion is not None:
+            status, state_name, data = early_completion
+            _acp_notify(active["action_id"], status, {"state": state_name.lower() or status, "action_id": active["action_id"], "playback": _bounded_playback(data)}, active["tool_name"])
         return {"state": "queued", "action_id": action_id, "request": result}
 
     def _on_playback_state(self, event: dict) -> None:
@@ -1538,9 +1561,17 @@ class AudioPlugin:
             success = not failed and (data.get("success") is True or state_name == "COMPLETED")
             status = "completed" if success else "error"
         event_uuid = data.get("uuid")
+        if not event_uuid:
+            return
         with self._lock:
             active = self._active
-            if not active or not event_uuid or event_uuid != active["vendor_uuid"]:
+            if not active:
+                return
+            if event_uuid != active["vendor_uuid"]:
+                if not self._active_uuid_confirmed:
+                    self._early_terminal_events[event_uuid] = (status, state_name, data)
+                    while len(self._early_terminal_events) > PLAYBACK_EARLY_EVENTS_MAX:
+                        self._early_terminal_events.pop(next(iter(self._early_terminal_events)))
                 return
             self._clear_active_locked()
         _acp_notify(active["action_id"], status, {"state": state_name.lower() or status, "action_id": active["action_id"], "playback": _bounded_playback(data)}, active["tool_name"])
@@ -1912,7 +1943,7 @@ class ExpressionPlugin:
             "name": {"type": "string", "enum": sorted(self.EXPRESSIONS), "description": "Declared readable expression name, such as smile or blink."},
             "action_id": {"type": "string", "description": "Optional ACP action correlation ID."},
         })
-        schema["x-completion"] = {"actions": ["play"], "timeout": 120}
+        schema["x-completion"] = {"actions": ["play"], "timeout": PLAYBACK_TIMEOUT}
         schema["x-resource"] = VENDOR_ACTION_RESOURCE
         return tool(self.PREFIX, "actuator", "控制 U1 Pro 预设表情和轻量手势，例如微笑和眨眼；头部动作由 head 卡片提供。", schema)
 
@@ -2080,7 +2111,7 @@ class HeadPlugin:
                      "description": "Readable head motion name."},
             "action_id": {"type": "string", "description": "Optional ACP action correlation ID."},
         })
-        schema["x-completion"] = {"actions": ["play"], "timeout": 120}
+        schema["x-completion"] = {"actions": ["play"], "timeout": PLAYBACK_TIMEOUT}
         schema["x-resource"] = VENDOR_ACTION_RESOURCE
         return tool(self.PREFIX, "actuator",
                     "控制 U1 Pro 预设头部动作，不提供原始关节角度控制。",

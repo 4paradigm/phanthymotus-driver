@@ -1479,20 +1479,90 @@ class U1CardContractTests(unittest.TestCase):
     def test_missing_playback_event_releases_slot_and_ignores_late_completion(self):
         import device
 
-        plugin = device.AudioPlugin(FakeNodes())
-        with mock.patch.object(device.threading, "Timer") as timer, mock.patch.object(device, "_acp_notify") as notify:
+        timers = []
+
+        class FakeTimer:
+            def __init__(self, interval, callback, args=()):
+                self.interval = interval
+                self.callback = callback
+                self.args = args
+                self.daemon = False
+                self.started = False
+                self.cancelled = False
+                timers.append(self)
+
+            def start(self):
+                self.started = True
+
+            def cancel(self):
+                self.cancelled = True
+
+        nodes = FakeNodes()
+        plugin = device.AudioPlugin(nodes, timer_factory=FakeTimer)
+        with mock.patch.object(device, "_acp_notify") as notify:
             plugin.dispatch("speak", {"text": "hello", "action_id": "reused-id"})
             active = plugin._active
-            callback = timer.call_args.args[1]
-            callback(*timer.call_args.kwargs["args"])
+            first_timer = timers[-1]
+            self.assertTrue(first_timer.started)
+            first_timer.callback(*first_timer.args)
             self.assertIsNone(plugin._active)
+            self.assertEqual(nodes.interrupts, 1)
             self.assertEqual(notify.call_args.args[2]["state"], "timeout")
 
             plugin.dispatch("speak", {"text": "next", "action_id": "reused-id"})
-            callback(active)
+            second_timer = timers[-1]
+            first_timer.callback(active)
             plugin._on_playback_state({"uuid": active["vendor_uuid"], "state": "SUCCEEDED"})
             self.assertIsNotNone(plugin._active)
+            self.assertEqual(nodes.interrupts, 1)
+            self.assertFalse(second_timer.cancelled)
             notify.assert_called_once()
+
+            plugin._on_playback_state({"uuid": plugin._active["vendor_uuid"], "state": "SUCCEEDED"})
+            self.assertIsNone(plugin._active)
+            self.assertTrue(second_timer.cancelled)
+            self.assertEqual(notify.call_count, 2)
+
+            nodes.trigger_call = mock.Mock(side_effect=RuntimeError("interrupt unavailable"))
+            plugin.dispatch("speak", {"text": "again", "action_id": "timeout-after-interrupt-error"})
+            third_timer = timers[-1]
+            third_timer.callback(*third_timer.args)
+            self.assertIsNone(plugin._active)
+            self.assertEqual(notify.call_args.args[2]["state"], "timeout")
+
+    def test_early_terminal_event_before_vendor_uuid_return_completes_action(self):
+        import device
+
+        timers = []
+
+        class FakeTimer:
+            def __init__(self, interval, callback, args=()):
+                timers.append((interval, callback, args))
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+
+        nodes = FakeNodes()
+        plugin = device.AudioPlugin(nodes, timer_factory=FakeTimer)
+        original_string_call = nodes.string_call
+
+        def string_call_with_early_event(name, params):
+            response = original_string_call(name, params)
+            plugin._on_playback_state({"data": {"uuid": response["data"]["uuid"], "state": "SUCCEEDED"}})
+            return response
+
+        nodes.string_call = string_call_with_early_event
+        with mock.patch.object(device, "_acp_notify") as notify:
+            result = plugin.dispatch("speak", {"text": "hi", "action_id": "fast-1"})
+            self.assertEqual(result["state"], "queued")
+            self.assertIsNone(plugin._active)
+            self.assertEqual(timers, [])
+            notify.assert_called_once()
+            self.assertEqual(notify.call_args.args[0], "fast-1")
+            self.assertEqual(notify.call_args.args[1], "completed")
 
     def test_sdk_v1_state_takes_precedence_over_legacy_phase(self):
         import device
@@ -1517,17 +1587,30 @@ class U1CardContractTests(unittest.TestCase):
     def test_playback_timeout_uses_sent_text_length_without_floor(self):
         import device
 
+        intervals = []
+
+        class FakeTimer:
+            def __init__(self, interval, callback, args=()):
+                del callback, args
+                self.daemon = False
+                intervals.append(interval)
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+
         for text, expected in (("hello", 5 / 3 + 10), ("字" * 600, 210), ("字" * 5000, 4096 / 3 + 10)):
-            with self.subTest(length=len(text)), mock.patch.object(device.threading, "Timer") as timer:
-                plugin = device.AudioPlugin(FakeNodes())
+            with self.subTest(length=len(text)):
+                plugin = device.AudioPlugin(FakeNodes(), timer_factory=FakeTimer)
                 result = plugin.dispatch("speak", {"text": text})
                 self.assertEqual(set(result), {"state", "action_id", "request"})
-                self.assertEqual(timer.call_args.args[0], expected)
+                self.assertEqual(intervals[-1], expected)
 
-        with mock.patch.object(device.threading, "Timer") as timer:
-            head = device.HeadPlugin(device.AudioPlugin(FakeNodes()))
-            head.dispatch("play", {"name": "nod"})
-            self.assertEqual(timer.call_args.args[0], 120)
+        head = device.HeadPlugin(device.AudioPlugin(FakeNodes(), timer_factory=FakeTimer))
+        head.dispatch("play", {"name": "nod"})
+        self.assertEqual(intervals[-1], device.PLAYBACK_TIMEOUT)
 
     def test_speaker_callback_drops_audio_after_stop(self):
         import device
