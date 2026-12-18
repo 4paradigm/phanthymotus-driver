@@ -6656,15 +6656,33 @@ class VisionPlugin:
         z_values = raw[:, z_offset:z_offset + 4].view("<f4")
         z_values *= -1
 
+    @staticmethod
+    def _stamp_host_realtime(header) -> None:
+        """Replace non-Unix device/uptime stamps (e.g. Odin2 boot clock) with host Unix time."""
+        stamp = getattr(header, "stamp", None)
+        if stamp is None or not hasattr(stamp, "sec") or not hasattr(stamp, "nanosec"):
+            return
+        try:
+            sec = int(getattr(stamp, "sec", 0))
+        except Exception:
+            sec = 0
+        if sec < 1_500_000_000:
+            now = time.time()
+            whole = int(now)
+            stamp.sec = whole
+            stamp.nanosec = int((now - whole) * 1_000_000_000)
+
     def _on_camera_left(self, msg) -> None:
         if not self._running or "camera" not in self._enabled_tools:
             return
+        self._stamp_host_realtime(getattr(msg, "header", None))
         self._cam_left_pub.publish(msg)
         self._record_frame("camera_left")
 
     def _on_camera_right(self, msg) -> None:
         if not self._running or "camera" not in self._enabled_tools:
             return
+        self._stamp_host_realtime(getattr(msg, "header", None))
         self._cam_right_pub.publish(msg)
         self._record_frame("camera_right")
 
@@ -6732,6 +6750,7 @@ class VisionPlugin:
         import zlib as _zlib
         out = self._image_type()
         out.header = msg.header
+        self._stamp_host_realtime(out.header)
         out.format = "16UC1; compressedDepth zlib"
         out.data = _zlib.compress(depth_mm.tobytes(order="C"), 1)
         self._depth_pub.publish(out)
