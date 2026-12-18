@@ -1,4 +1,5 @@
 """Physical-source, secret transport and independent video lifecycle contracts."""
+import importlib.util
 import io
 import json
 import os
@@ -16,6 +17,14 @@ from hikvision_camera import Camera, jpeg_dimensions
 from hikvision_video import Video, video_settings
 
 JPEG = bytes.fromhex("ffd8ffc0000b080002000301011100ffd9")
+
+
+def m20_device():
+    # Other drivers' tests leave their own top-level `device` in sys.modules.
+    spec = importlib.util.spec_from_file_location("lynx_m20_camera_device", DRIVER / "device.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def config():
@@ -226,7 +235,7 @@ class VideoTests(unittest.TestCase):
 
     def test_camera_ports_register_before_bridge_only_when_enabled(self):
         import yaml
-        from device import build_plugins
+        device = m20_device()
 
         defaults = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         for enabled in (False, True):
@@ -238,10 +247,10 @@ class VideoTests(unittest.TestCase):
                 cfg["inspection_camera"] = {**cfg["inspection_camera"],
                                             "enabled": enabled}
                 image = SimpleNamespace(CompressedImage=type("CompressedImage", (), {}))
-                with patch("device.M20Nodes", return_value=nodes), \
+                with patch.object(device, "M20Nodes", return_value=nodes), \
                      patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), \
                      patch.dict(sys.modules, {"sensor_msgs.msg": image}):
-                    plugins = build_plugins(cfg, "test", Mock())
+                    plugins = device.build_plugins(cfg, "test", Mock())
                 ports = {call.args[1] for call in core.create_publisher.call_args_list}
                 self.assertEqual({"/test/lynx_m20/inspection_camera"} if enabled else set(), ports)
                 self.assertEqual({"inspection_camera"} if enabled else set(),
@@ -250,7 +259,7 @@ class VideoTests(unittest.TestCase):
 
     def test_pro_cameras_do_not_register_on_standard_model(self):
         import yaml
-        from device import build_plugins
+        device = m20_device()
 
         cfg = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         cfg["battery"] = {"enabled": False}
@@ -258,9 +267,9 @@ class VideoTests(unittest.TestCase):
         core = Mock()
         nodes = SimpleNamespace(core=core, core_bridge=core, is_pro=False,
                                 robot=Mock(), close=Mock())
-        with patch("device.M20Nodes", return_value=nodes), \
+        with patch.object(device, "M20Nodes", return_value=nodes), \
              patch.dict(os.environ, {"M20_MODEL_VARIANT": "standard"}, clear=True):
-            plugins = build_plugins(cfg, "test", Mock())
+            plugins = device.build_plugins(cfg, "test", Mock())
         self.assertFalse(any(isinstance(plugin, Camera) for plugin in plugins))
         core.create_publisher.assert_not_called()
         core.start.assert_called_once()

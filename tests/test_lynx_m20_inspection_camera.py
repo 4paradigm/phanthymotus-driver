@@ -1,9 +1,17 @@
-import os, sys, unittest, pathlib
+import importlib.util, os, sys, unittest, pathlib
 from unittest.mock import Mock,patch
 from types import SimpleNamespace as N
 DRIVER=pathlib.Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
 sys.path.insert(0,str(DRIVER))
 from inspection_camera import build, camera_config
+
+
+def m20_device():
+    # Other drivers' tests leave their own top-level `device` in sys.modules.
+    spec = importlib.util.spec_from_file_location("lynx_m20_camera_device", DRIVER/"device.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 class CardTest(unittest.TestCase):
     def test_registration(self):
@@ -48,7 +56,7 @@ class CardTest(unittest.TestCase):
 
     def test_standard_flow_registration_matrix(self):
         import yaml
-        from device import build_plugins
+        device=m20_device()
         image=yaml.safe_load((DRIVER/"config.yaml").read_text(encoding="utf-8"))
         for variant, env, registered in [
             ("pro", {}, False), ("pro", {"M20_INSPECTION_CAMERA_ENABLED": "true"}, True),
@@ -57,10 +65,10 @@ class CardTest(unittest.TestCase):
         ]:
             core=Mock()
             nodes=N(core=core, is_pro=variant == "pro", robot=Mock(), close=Mock())
-            with self.subTest(variant=variant, env=env), patch("device.M20Nodes", return_value=nodes), \
+            with self.subTest(variant=variant, env=env), patch.object(device, "M20Nodes", return_value=nodes), \
                     patch.dict(os.environ, {"M20_MODEL_VARIANT": variant, **env}, clear=True), \
                     patch.dict(sys.modules, {"sensor_msgs.msg": N(CompressedImage=type("CompressedImage", (), {}))}):
-                plugins=build_plugins({**image, "battery": {"enabled": False}}, "test", Mock())
+                plugins=device.build_plugins({**image, "battery": {"enabled": False}}, "test", Mock())
                 self.assertEqual(registered, any(getattr(p, "name", None) == "inspection_camera" for p in plugins))
                 self.assertEqual(registered, any(c.args[1] == "/test/lynx_m20/inspection_camera"
                                                  for c in core.create_publisher.call_args_list))
