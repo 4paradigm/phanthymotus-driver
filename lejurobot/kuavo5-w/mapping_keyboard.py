@@ -537,10 +537,7 @@ class UpperVelocityBridge:
                     if not stop_confirmed:
                         with self.bundle.tracker.lock:
                             self.bundle.state.motion_blocked = True
-                            if self.bundle.spatial._preparation is None:
-                                self.bundle.spatial._preparation = {'delivery_uncertain':False,
-                                    'stage':'upper_bridge_stop_unconfirmed'}
-                                self.bundle.spatial._persist()
+                            self.bundle.spatial.record_preparation_unresolved('upper_bridge_stop_unconfirmed')
                     stream.close()
 
     def info(self):

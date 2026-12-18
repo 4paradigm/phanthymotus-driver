@@ -434,6 +434,7 @@ SSH RPC 辅助源码随镜像构建，每次在底盘执行固定操作，使用
 导航的提交、查询和取消均核验为同一服务提供者。ACP 使用厂商返回的 task_id 跟踪，
 到达还需核对地图、位姿和零速反馈；不是“服务返回 success 就完成”。
 速度上限默认0.15m/s、可设范围0.05–0.5m/s，实际速度由厂商规划器和避障决定。直达导航避障距离为0.2m（仍待当前镜像完整真机运动验收）。
+工程护栏阈值说明：到达复核容差 `0.15 m / 0.15 rad` 是在厂商 `0.10` 目标阈值之上留出的停稳滑行与定位抖动余量；打点激光匹配分数阈值 `0.3`、速度桥限幅 `0.8 m/s` / `1.0 rad/s` 为工程保守阈值；正常导航完成后空闲 `10 s` 交回 G12 为已确认的产品约定。
 `base_drive` 和新卡共用内部 base 动作锁及 Agent Core 的 base 资源声明，中断走 `stop_nav`。地图流程每次ChangeMode均等待实际模式反馈再发下一条命令，不把接口应答当作模式已切换；载图若收到厂商8211模式前置条件拒绝，保留错误ACP但不遗留“远端仍在执行”的锁，允许重试。超时/断连仍保留未确认状态。
 停止会先请求全身禁用，不因旧导航提交阻塞这一步，再按顺序原生取消并核实停稳。
 
@@ -962,9 +963,12 @@ unrecognized planner or an unconfirmed restart aborts the submission.
 The factory YAML stays intact. The runtime parameter changes can remain in effect
 after a failed navigation or driver exit. If a later factory stack restart restores
 MCR, the next navigation can apply the fallback again. The adjacent
-`rollback.json` records the previous parameter values for manual recovery. The
-driver does not automatically restore those values if the switch fails or when
-the driver exits.
+`rollback.json` records the previous parameter values for manual recovery. If
+restart confirmation times out, the driver best-effort restores the ROS parameters
+before raising, though a respawned vendor node still needs a chassis reboot or
+manual restart to reload them; an operator can undo the private config by removing
+`~/.motus/driver-navigation/` and restoring `/lqr_path_track/global_planner_plugin`
+and `/lqr_path_track/startup_global_planner_yaml` (or `/leju_node/service_move_to_target_driver`).
 
 On 2026-11-27 the MCR optimizer failed again during the reported P1 request
 (02:22:20); the LQR process respawned and the driver could not confirm the new

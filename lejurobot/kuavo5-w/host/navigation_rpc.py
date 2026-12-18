@@ -792,6 +792,11 @@ def ensure_native_planner(rospy, source=None, directory=None):
         except (OSError,RuntimeError):
             pass
         time.sleep(.2)
+    try:
+        master.setParam(startup, rollback['previous_startup_yaml'])
+        master.setParam(key, current)
+    except Exception:
+        pass
     raise RuntimeError('native_navigation_planner_restart_unconfirmed')
 
 
@@ -967,6 +972,10 @@ def ensure_point_navigation(rospy, names, service_types):
         except Exception:
             pass  # ROS services disappear briefly while roslaunch respawns it.
         time.sleep(.1)
+    try:
+        master.setParam(key, previous)
+    except Exception:
+        pass
     raise RuntimeError('native_navigation_wrapper_restart_unconfirmed')
 
 

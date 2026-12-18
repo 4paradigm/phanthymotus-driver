@@ -1472,6 +1472,25 @@ class SpatialTests(unittest.TestCase):
         self.assertEqual(self.call('load_map', map_name='other')['state'], 'error')
         self.assertFalse(self.client.commands)
 
+    def test_rejected_navigate_does_not_defer_remote_return(self):
+        deferred = []
+        self.bundle.upper_bridge = types.SimpleNamespace(defer_return=lambda: deferred.append(True))
+        self.assertEqual(self.call('navigate_to_tag', tag_name='missing')['state'], 'error')
+        self.assertEqual(self.call('navigate_to_pose', x=1., y=0., yaw=0., speed=9.)['state'], 'error')
+        self.assertEqual(deferred, [])
+
+    def test_record_preparation_unresolved_marks_required_and_persists_once(self):
+        with self.bundle.tracker.lock:
+            self.plugin.record_preparation_unresolved('upper_bridge_stop_unconfirmed')
+        self.assertTrue(self.plugin.base_preparation_required)
+        self.assertEqual(self.plugin.pending_preparation(),
+                         {'delivery_uncertain': False, 'stage': 'upper_bridge_stop_unconfirmed'})
+        self.assertEqual(self.plugin.store.state('pending')['chassis_preparation'],
+                         {'delivery_uncertain': False, 'stage': 'upper_bridge_stop_unconfirmed'})
+        with self.bundle.tracker.lock:
+            self.plugin.record_preparation_unresolved('other_stage')
+        self.assertEqual(self.plugin.pending_preparation()['stage'], 'upper_bridge_stop_unconfirmed')
+
 
 class ClientTests(unittest.TestCase):
     def test_preview_releases_factory_socket_before_dispatch(self):

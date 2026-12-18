@@ -206,7 +206,7 @@ print(json.dumps({'state':'held'}),flush=True)
             with self.subTest(confirmed=confirmed):
                 bundle=types.SimpleNamespace(tracker=types.SimpleNamespace(lock=threading.RLock()),
                     state=types.SimpleNamespace(motion_blocked=False),
-                    spatial=types.SimpleNamespace(client=object(),_preparation=None,_persist=Mock()),
+                    spatial=types.SimpleNamespace(client=object(),record_preparation_unresolved=Mock()),
                     _upper_route_key=None)
                 bridge=UpperVelocityBridge(bundle)
                 replies=iter([{'state':'held','nonce':'n'}, {'state':'ready','nonce':'next','seq':0},
@@ -220,17 +220,16 @@ print(json.dumps({'state':'held'}),flush=True)
                         patch.object(bridge,'allowed',return_value=False), patch.object(bridge,'owner',return_value='hold'):
                     bridge._run()
                 if confirmed:
-                    self.assertIsNone(bundle.spatial._preparation)
+                    bundle.spatial.record_preparation_unresolved.assert_not_called()
                     self.assertFalse(bundle.state.motion_blocked)
                 else:
                     self.assertTrue(bundle.state.motion_blocked)
-                    self.assertEqual(bundle.spatial._preparation['stage'],'upper_bridge_stop_unconfirmed')
-                    bundle.spatial._persist.assert_called_once()
+                    bundle.spatial.record_preparation_unresolved.assert_called_once_with('upper_bridge_stop_unconfirmed')
 
     def test_close_failure_cannot_skip_persisting_unconfirmed_stop_fence(self):
         bundle=types.SimpleNamespace(tracker=types.SimpleNamespace(lock=threading.RLock()),
             state=types.SimpleNamespace(motion_blocked=False),
-            spatial=types.SimpleNamespace(client=object(),_preparation=None,_persist=Mock()),
+            spatial=types.SimpleNamespace(client=object(),record_preparation_unresolved=Mock()),
             _upper_route_key=None)
         bridge=UpperVelocityBridge(bundle)
         replies=iter([{'state':'held','nonce':'n'}, {'state':'ready','nonce':'next','seq':0},
@@ -246,8 +245,7 @@ print(json.dumps({'state':'held'}),flush=True)
             with self.assertRaisesRegex(OSError,'ssh pipe closed'):
                 bridge._run()
         self.assertTrue(bundle.state.motion_blocked)
-        self.assertEqual(bundle.spatial._preparation['stage'],'upper_bridge_stop_unconfirmed')
-        bundle.spatial._persist.assert_called_once()
+        bundle.spatial.record_preparation_unresolved.assert_called_once_with('upper_bridge_stop_unconfirmed')
 
     def remote_bundle(self):
         p=patch.object(UpperVelocityBridge,'ensure');p.start();self.addCleanup(p.stop)

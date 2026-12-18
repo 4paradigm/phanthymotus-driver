@@ -395,6 +395,13 @@ class ControlledSpatialPlugin:
         self._persist()
         self.base_preparation_required = False
 
+    def record_preparation_unresolved(self, stage):
+        """Caller holds tracker.lock: mark base preparation unresolved when stop is unconfirmed."""
+        self.base_preparation_required = True
+        if self._preparation is None:
+            self._preparation = {'delivery_uncertain': False, 'stage': stage}
+            self._persist()
+
     def unresolved(self):
         self._restore()
         return (self._uncertain or self._task is not None or self._map_pending is not None
@@ -951,8 +958,6 @@ class ControlledSpatialPlugin:
             return result
 
     def _navigate(self, action, args):
-        if hasattr(self.bundle,'upper_bridge'):
-            self.bundle.upper_bridge.defer_return()
         if self.store.state('mapping'):
             raise RuntimeError('stop_mapping_before_navigation')
         identity = self._identity()
@@ -986,6 +991,8 @@ class ControlledSpatialPlugin:
             raise RuntimeError('map_changed_during_navigation_preflight')
         # Explicit discrete commands have priority over the continuous stream.
         # Latch the stream paused so subsequent packets cannot retake the base.
+        if hasattr(self.bundle, 'upper_bridge'):
+            self.bundle.upper_bridge.defer_return()
         self.bundle.base_servo.preempt()
         aid, cancelled, generation, issued, preparation = self.bundle.start_motion(
             'base', self.PREFIX, (3,), lambda: None, validate, request_epoch=epoch)
@@ -1035,16 +1042,17 @@ class ControlledSpatialPlugin:
                         self.bundle.require_base_control(self.PREFIX)
                         if self.bundle.ros1.connection != (True, generation):
                             raise RuntimeError('navigation_control_connection_changed')
-                    self._uncertain = True
+                        self._uncertain = True
+                        record['submission_started'] = True
+                        self._persist()
                     submitted = True
-                    record['submission_started'] = True
-                    self._persist()
                     response = self.client.native('navigate', **target, speed=speed)
                     if response.get('success') is False:
-                        self._uncertain = bool(response.get('delivery_uncertain'))
-                        if not self._uncertain and not response.get('goal_submitted'):
-                            self._task = None
-                        self._persist()
+                        with self.bundle.tracker.lock:
+                            self._uncertain = bool(response.get('delivery_uncertain'))
+                            if not self._uncertain and not response.get('goal_submitted'):
+                                self._task = None
+                            self._persist()
                         if response.get('stage') == 'dispatch_handoff':
                             raise RuntimeError('native_navigation_dispatch_handoff_rejected')
                         stage = response.get('stage')
@@ -1126,6 +1134,8 @@ class ControlledSpatialPlugin:
                         error = math.hypot(pose['x'] - target['x'], pose['y'] - target['y'])
                         yaw_error = abs(math.atan2(math.sin(pose['yaw'] - target['yaw']),
                                                    math.cos(pose['yaw'] - target['yaw'])))
+                        # Allow 0.05 m/rad hysteresis above the factory 0.10 goal
+                        # thresholds to absorb stopping overshoot and localization jitter.
                         if error > .15 or yaw_error > .15:
                             raise RuntimeError('native_arrival_pose_mismatch')
                         stage = 'arrival_stationary'
