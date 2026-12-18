@@ -835,49 +835,58 @@ class FrankaServoPlugin:
                     return self._info()
                 return {"state": "error", "message": str(exc)}
 
+            cancelled = False
             with self._lock:
                 if self._lifecycle_epoch != epoch:
-                    self._release_sessions(robot_ip, session, gripper_session)
-                    return self._info()
-                self._session = session
-                self._gripper_session = gripper_session
-                self._last_gripper_width_m = None
-                self._uncollected_gripper_ids = []
-                self._robot_ip = robot_ip
-                self._sink = sink
-                self._input_topic = topic
-                self._running = True
-                self._starting = False
-                self._paused = False
-                self._hold_reason = None
-                self._last_outcome = None
-                self._rejects = []
-                self._last_native_end = None
-                self._last_rearm_at = float("-inf")
-                self._rearm_blocked_until = 0.0
-                self._quick_native_failures = 0
-                self._callback_error_count = 0
-                self._apply_error_count = 0
+                    cancelled = True
+                else:
+                    self._session = session
+                    self._gripper_session = gripper_session
+                    self._last_gripper_width_m = None
+                    self._uncollected_gripper_ids = []
+                    self._robot_ip = robot_ip
+                    self._sink = sink
+                    self._input_topic = topic
+                    self._running = True
+                    self._starting = False
+                    self._paused = False
+                    self._hold_reason = None
+                    self._last_outcome = None
+                    self._rejects = []
+                    self._last_native_end = None
+                    self._last_rearm_at = float("-inf")
+                    self._rearm_blocked_until = 0.0
+                    self._quick_native_failures = 0
+                    self._callback_error_count = 0
+                    self._apply_error_count = 0
+            if cancelled:
+                self._release_sessions(robot_ip, session, gripper_session)
+                return self._info()
 
             try:
-                self._open(topic)
+                self._open(topic, epoch)
                 committed = True
             except Exception as exc:
                 with self._lock:
-                    self._running = False
-                    self._sink = None
-                    self._input_topic = ""
-                    self._session = None
-                    self._gripper_session = None
-                self._release_sessions(robot_ip, session, gripper_session)
-                return {"state": "error", "message": str(exc)}
+                    still_mine = self._lifecycle_epoch == epoch
+                    if still_mine:
+                        self._running = False
+                        self._sink = None
+                        self._input_topic = ""
+                        self._session = None
+                        self._gripper_session = None
+                if still_mine:
+                    self._release_sessions(robot_ip, session, gripper_session)
+                    return {"state": "error", "message": str(exc)}
+                return self._info()
         finally:
             if not committed:
                 with self._lock:
-                    self._starting = False
+                    if self._lifecycle_epoch == epoch:
+                        self._starting = False
         return self._info()
 
-    def _open(self, topic: str):
+    def _open(self, topic: str, epoch: int | None = None):
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
@@ -892,14 +901,30 @@ class FrankaServoPlugin:
             f"franka_servo_{int(time.monotonic_ns() % 1_000_000_000)}",
             context=self._ros2.ctx_core,
         )
-        node.create_subscription(String, topic, self._on_ros_message, qos)
-        state_pub = node.create_publisher(String, self._state_topic, qos)
-        node.create_timer(max(0.02, WATCHDOG_MS / 2000.0), self._tick)
-        node.create_timer(max(1.0 / min(self._expected_hz, 30.0), 0.02), self._publish_state)
-        self._ros2.executor_core.add_node(node)
-        with self._lock:
-            self._node = node
-            self._state_pub = state_pub
+        added = False
+        try:
+            node.create_subscription(String, topic, self._on_ros_message, qos)
+            state_pub = node.create_publisher(String, self._state_topic, qos)
+            node.create_timer(max(0.02, WATCHDOG_MS / 2000.0), self._tick)
+            node.create_timer(max(1.0 / min(self._expected_hz, 30.0), 0.02), self._publish_state)
+            self._ros2.executor_core.add_node(node)
+            added = True
+            with self._lock:
+                if epoch is not None and self._lifecycle_epoch != epoch:
+                    raise RuntimeError("Servo start was cancelled")
+                self._node = node
+                self._state_pub = state_pub
+        except Exception:
+            if added:
+                try:
+                    self._ros2.executor_core.remove_node(node)
+                except Exception:
+                    pass
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+            raise
 
     def _tick(self):
         with self._command_lock:

@@ -148,7 +148,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=self.clock,
             wall_clock=self.clock,
         )
-        self.plugin._open = lambda _topic: None
+        self.plugin._open = lambda *_args: None
         self.addCleanup(self.plugin.stop)
         self.bundle = DriverBundle([self.plugin])
 
@@ -337,6 +337,67 @@ class FrankaServoTests(unittest.TestCase):
         fake_executor.remove_node.assert_called_once_with(fake_node)
         fake_node.destroy_node.assert_called_once()
 
+    def test_concurrent_stop_during_open_destroys_node_and_avoids_double_release(self):
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        fake_executor = mock.Mock()
+        fake_executor.add_node.side_effect = lambda _node: (entered.set(), release.wait(2))
+        fake_ros2 = mock.Mock(ctx_core=object(), executor_core=fake_executor)
+        fake_node = mock.Mock()
+        fake_node.create_publisher.return_value = mock.Mock()
+        rclpy_mod = types.ModuleType("rclpy")
+        rclpy_node_mod = types.ModuleType("rclpy.node")
+        rclpy_node_mod.Node = mock.Mock(return_value=fake_node)
+        rclpy_qos_mod = types.ModuleType("rclpy.qos")
+        rclpy_qos_mod.QoSProfile = mock.Mock(return_value=object())
+        rclpy_qos_mod.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1)
+        rclpy_qos_mod.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
+        rclpy_qos_mod.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
+        std_msgs_mod = types.ModuleType("std_msgs")
+        std_msgs_msg_mod = types.ModuleType("std_msgs.msg")
+        std_msgs_msg_mod.String = object
+        arm_mgr = _FakeMgr(self.arm_sess)
+        grip_mgr = _FakeMgr(self.grip_sess)
+        plugin = FrankaServoPlugin(
+            {},
+            namespace="franka",
+            ros2=fake_ros2,
+            manager=arm_mgr,
+            gripper_manager=grip_mgr,
+            clock=self.clock,
+            wall_clock=self.clock,
+        )
+        self.addCleanup(plugin.stop)
+        start_out = []
+        with mock.patch.dict(sys.modules, {
+            "rclpy": rclpy_mod,
+            "rclpy.node": rclpy_node_mod,
+            "rclpy.qos": rclpy_qos_mod,
+            "std_msgs": std_msgs_mod,
+            "std_msgs.msg": std_msgs_msg_mod,
+        }):
+            t = threading.Thread(
+                target=lambda: start_out.append(
+                    plugin.dispatch(
+                        "start",
+                        {"input_topic": "/vla/control/joint", "robot_ip": "172.16.0.3", "confirm_motion": True},
+                    )
+                )
+            )
+            t.start()
+            self.assertTrue(entered.wait(1))
+            stop_res = plugin.dispatch("stop", {})
+            release.set()
+            t.join(2)
+        self.assertEqual(stop_res["state"], "idle")
+        self.assertEqual(start_out[0]["state"], "idle")
+        self.assertIsNone(plugin._node)
+        fake_executor.remove_node.assert_called_once_with(fake_node)
+        fake_node.destroy_node.assert_called_once()
+        self.assertEqual(len(arm_mgr.released), 1)
+        self.assertEqual(len(grip_mgr.released), 1)
+
     def test_descriptor_conforms_to_motus_control_1(self):
         raw = build_descriptor(30.0, include_gripper=True)
         parsed = parse_descriptor(raw)
@@ -517,7 +578,7 @@ class FrankaServoTests(unittest.TestCase):
             wall_clock=clock,
         )
         # Allow unit test without ROS context by bypassing _subscribe directly.
-        plugin._open = lambda _topic: None
+        plugin._open = lambda *_args: None
         plugin._ros2 = object()
         self.addCleanup(plugin.stop)
 
@@ -607,7 +668,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        plugin._open = lambda _topic: None
+        plugin._open = lambda *_args: None
         self.addCleanup(plugin.stop)
 
         started = plugin.dispatch(
@@ -753,7 +814,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        failing._open = lambda _topic: None
+        failing._open = lambda *_args: None
         self.addCleanup(failing.stop)
         err = failing.dispatch(
             "start",
@@ -781,7 +842,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        ok_plugin._open = lambda _topic: None
+        ok_plugin._open = lambda *_args: None
         self.addCleanup(ok_plugin.stop)
         started = ok_plugin.dispatch(
             "start",
@@ -934,7 +995,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        plugin._open = lambda _topic: None
+        plugin._open = lambda *_args: None
         self.addCleanup(plugin.stop)
         started = plugin.dispatch(
             "start",
@@ -1093,7 +1154,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        plugin._open = lambda _topic: None
+        plugin._open = lambda *_args: None
         self.addCleanup(plugin.stop)
         started = plugin.dispatch(
             "start",
@@ -1179,7 +1240,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=self.clock,
             wall_clock=self.clock,
         )
-        pnp._open = lambda _topic: None
+        pnp._open = lambda *_args: None
         self.addCleanup(pnp.stop)
         spec = pnp.get_tools()[0]
         self.assertIn("arm", spec["inputSchema"]["properties"])
@@ -1343,7 +1404,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        plugin._open = lambda _topic: None
+        plugin._open = lambda *_args: None
         self.addCleanup(plugin.stop)
         self.assertEqual(
             plugin.dispatch("start", {"input_topic": "/vla/control/joint", "confirm_motion": True, "robot_ip": "172.16.0.3"})["state"],
@@ -1405,7 +1466,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        plugin._open = lambda _topic: None
+        plugin._open = lambda *_args: None
         start_result = []
         t = threading.Thread(
             target=lambda: start_result.append(
