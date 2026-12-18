@@ -72,6 +72,10 @@ class UnifiedTests(unittest.TestCase):
     def test_three_card_schema_topics_and_legacy_request_rejection(self):
         self.config['camera'] = {'live': {'enabled': True}}
         tools = {t['name']: t for t in self.bundle.get_all_tools()}
+        readiness = tools.pop('piper_start_readiness')
+        self.assertEqual(readiness['type'], 'sensor')
+        self.assertNotRegex(json.dumps(readiness, ensure_ascii=False), r'[\u3400-\u9fff]')
+        self.assertEqual([port['format'] for port in readiness['topic_out']], ['data/json', 'image/jpeg'])
         self.assertEqual(set(tools), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth'})
         arm = tools['arm_control']
         self.assertEqual(arm['title'], 'Arm control')
