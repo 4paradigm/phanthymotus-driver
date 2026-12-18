@@ -64,22 +64,22 @@ class UpperBodyTeleopBackend:
 
     def _check_standing(self, *, require_custom_upper=False):
         if require_custom_upper:
-            info = self._motion.standing_mode(target=CUSTOM_UPPER_MODE, following=True)
+            info = self._motion.teleop_standing_mode(target=CUSTOM_UPPER_MODE, following=True)
             if info.action_desc != CUSTOM_UPPER_MODE:
                 raise ValueError("Q1 已退出上肢遥操模式")
         else:
-            info = self._motion.confirmed_mode(CUSTOM_UPPER_MODE)
+            info = self._motion.teleop_confirmed_mode(CUSTOM_UPPER_MODE)
             if info.action_desc not in ALLOWED_ENTRY_MODES:
                 raise ValueError("当前模式不支持进入双臂遥操")
         return info
 
     def _input_source(self, action, *, missing_ok=False, timeout_ms=DEFAULT_SOURCE_TIMEOUT_MS):
-        self._motion.input_source(action, missing_ok, source=TELEOP_SOURCE, timeout_ms=timeout_ms)
+        self._motion.teleop_input_source(action, missing_ok, source=TELEOP_SOURCE, timeout_ms=timeout_ms)
 
     def _switch_mode(self, mode_desc: str, mode_code: int, timeout_s: float = 8.0):
         from aimdk_msgs.msg import McActionStatus
 
-        self._motion.request_mode(TELEOP_SOURCE, mode_desc, mode_code)
+        self._motion.teleop_request_mode(TELEOP_SOURCE, mode_desc, mode_code)
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             cur = self._motion.read_mode()

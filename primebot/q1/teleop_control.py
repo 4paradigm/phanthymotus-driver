@@ -61,6 +61,8 @@ from teleop_input import (
 )
 from common.vendor_runtime import action_schema
 from joints import JOINT_NAMES
+from common.control import ControlSink
+
 from teleop_kinematics import (
     DEFAULT_URDF_PATH,
     DUAL_ARM_INDICES,
@@ -109,17 +111,16 @@ def make_joints_reader(joints_card) -> Callable[[], tuple[list[float] | None, st
     from joints import STAMP_MAX_FUTURE
 
     def _read():
-        sample, err = joints_card.sample_snapshot()
-        if err:
-            return None, f"joint_reader_error:{err}", None
-        if sample is None:
+        data = joints_card.dispatch("status", {})["data"]
+        local_age = data.get("age_s")
+        if local_age is None:
             return None, "joint_state_waiting", None
-        received, data = sample
-        local_age = max(0.0, time.monotonic() - received)
+        # The status interface rounds receive age to milliseconds.
+        local_age += 0.0005
         if local_age > MAX_JOINT_FEEDBACK_AGE_S:
             return None, "joint_state_stale", local_age
-        if not isinstance(data, dict) or not data.get("stamp_valid", False):
-            return None, "joint_source_stamp_invalid", local_age
+        if data.get("stale") or not data.get("stamp_valid", False):
+            return None, data.get("error") or "joint_source_stamp_invalid", local_age
         stamp = data.get("stamp") or {}
         source_age = time.time() - (stamp.get("sec", 0) + stamp.get("nanosec", 0) / 1e9)
         if source_age < -STAMP_MAX_FUTURE:
@@ -144,7 +145,8 @@ def make_joints_reader(joints_card) -> Callable[[], tuple[list[float] | None, st
 def make_motion_reader(loco_state_card) -> Callable[[], dict]:
     """Read fresh motion/posture snapshot from Q1's LocoStateCard."""
     def _read() -> dict:
-        motion = loco_state_card.motion_snapshot()
+        status = loco_state_card.dispatch("info", {})
+        motion = (status.get("data") or {}).get("motion")
         if not isinstance(motion, dict):
             return {}
         stamp_ms = motion.get("stamp_ms")
@@ -281,7 +283,16 @@ class Q1TeleopControlCard:
         self._last_cmd_pub_ns = 0
         self._last_hold_ns = None
         # Refresh at least four times per configured lease, capped at 100 ms.
-        self._hold_interval_ns = min(100_000_000, int(cfg.get("source_timeout_ms", 500)) * 250_000)
+        self._source_timeout_ms = int(cfg.get("source_timeout_ms", 500))
+        self._hold_interval_ns = min(100_000_000, self._source_timeout_ms * 250_000)
+        self._sink_sequence = 0
+        self._sink = ControlSink(
+            self._control_descriptor(), self._apply_sink_position,
+            on_abort=lambda: self._fault("control_watchdog", "joint command lease expired"),
+            escalate_after=1, clock=self._control_clock_ms, wall_clock=self._control_clock_ms,
+            require_observation=True, require_live_lease=True, future_tolerance_ms=0,
+        )
+        self._sink_position = None
         self._joint_stamp_ns: int | None = None
 
         self._last_ik: dict | None = None
@@ -660,6 +671,7 @@ class Q1TeleopControlCard:
             self._position_scale = new_scale
             self._mapping.set_scale(new_scale)
             self._max_joint_speed_rad_s = new_speed
+            self._sink.reconfigure(self._control_descriptor())
             if need_release:
                 self._engaged = False
                 self._session_state = "hold" if self._started else "idle"
@@ -675,6 +687,38 @@ class Q1TeleopControlCard:
         if len(raw) == 3:
             return raw[0], raw[1], raw[2]
         return raw[0], raw[1], 0.0 if raw[0] is not None else None
+
+    def _control_clock_ms(self):
+        # These envelopes never leave the process. Both timestamps use the
+        # local monotonic clock, including the original PICO receive time.
+        return self._clock() / 1e6
+
+    def _control_descriptor(self):
+        limits = [self._kinematics.upper_body_limits[name] for name in UPPER_BODY_JOINTS]
+        speed = self._max_joint_speed_rad_s
+        return {
+            "control_interface": "motus.control/1",
+            "mode": "joint_position",
+            "dof": len(UPPER_BODY_JOINTS),
+            "joint_names": list(UPPER_BODY_JOINTS),
+            "units": {"angle": "rad", "time": "s"},
+            "frame": "base_link",
+            "limits": {
+                "lower": [lo for lo, _ in limits],
+                "upper": [hi for _, hi in limits],
+                "max_velocity": [speed + 1e-9] * len(limits),
+                "max_delta_per_step": [speed * 0.05 + 1e-10] * len(limits),
+            },
+            "rate": {
+                "expected_hz": self._rate_hz,
+                "watchdog_ms": self._source_timeout_ms,
+                "max_obs_age_ms": int(MAX_JOINT_FEEDBACK_AGE_S * 1000),
+            },
+            "force_torque": None,
+        }
+
+    def _apply_sink_position(self, values, _gripper):
+        self._sink_position = values
 
     def _check_live_admission(self, q_22: list[float] | None = None, *, probe=True) -> str | None:
         if q_22 is None:
@@ -834,6 +878,9 @@ class Q1TeleopControlCard:
             was_engaged = self._engaged
             was_live = self._live_authority
 
+        if was_live and self._sink.tick() is not None:
+            return None
+
         q_22, joint_err, joint_age_s = self._read_joints()
         self._joint_stamp_ns = (
             now_ns - int(1e9 * joint_age_s) if (q_22 is not None and joint_age_s is not None) else None
@@ -979,7 +1026,8 @@ class Q1TeleopControlCard:
         # PR #882 / P0-1: re-check joint feedback, live health, input deadline, AND
         # generation/input_pause AFTER IK solve so a release/tracking-loss frame or
         # fault arriving during IK or admission check can never emit motion.
-        current_q, current_err, _ = self._read_joints()
+        observation_read_ns = self._clock()
+        current_q, current_err, current_age = self._read_joints()
         post_problem = current_err or self._check_live_admission(current_q, probe=False)
         if post_problem is not None:
             self._fault("live_admission_lost", post_problem)
@@ -997,8 +1045,10 @@ class Q1TeleopControlCard:
             self._enter_hold("ik_stale", q_22=current_q, now_ns=now_ns)
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
+        self._joint_stamp_ns = observation_read_ns - round(current_age * 1e9)
         target_arms = np.array(ik_left.q_arm + ik_right.q_arm, dtype=np.float64)
-        self._emit_live_target(target_arms, current_q, now_ns, freshly_engaged=not was_engaged, generation=generation)
+        self._emit_live_target(target_arms, current_q, now_ns, freshly_engaged=not was_engaged, generation=generation,
+                               intent_ns=frame["received_monotonic_ns"])
         return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
     def _confirm_baseline(self, frame: dict, measured_fk: dict, q_22: list[float], now_ns: int, generation: int) -> None:
@@ -1032,11 +1082,13 @@ class Q1TeleopControlCard:
                     return
                 with self._lock:
                     self._live_authority = True
-            fresh_q, fresh_err, _ = self._read_joints()
+            observation_read_ns = self._clock()
+            fresh_q, fresh_err, fresh_age = self._read_joints()
             post_problem = fresh_err or self._check_live_admission(fresh_q, probe=False)
             if post_problem is not None:
                 self._fault("live_admission_lost", post_problem)
                 return
+            self._joint_stamp_ns = observation_read_ns - round(fresh_age * 1e9)
             use_q = fresh_q
             use_fk = self._kinematics.fk_dual_arm(fresh_q)
         with self._lock:
@@ -1047,6 +1099,7 @@ class Q1TeleopControlCard:
                 self._operator_session_id = secrets.token_hex(12)
                 self._commanded_arms = np.array([use_q[i] for i in DUAL_ARM_INDICES], dtype=np.float64)
                 self._held_waist = [float(use_q[i]) for i in WAIST_INDICES]
+                self._sink.rebase(self._held_waist + self._commanded_arms.tolist())
                 self._session_state, self._session_reason = "ready", "release_buttons_then_regrip"
         if interrupted:
             self._fault("calibration_interrupted", "input_changed_during_acquire")
@@ -1063,9 +1116,9 @@ class Q1TeleopControlCard:
         *,
         freshly_engaged: bool,
         generation: int,
+        intent_ns: int,
     ) -> None:
         measured_arms = np.array([q_22[i] for i in DUAL_ARM_INDICES], dtype=np.float64)
-        bounds = self._kinematics.arm_bounds
         with self._lock:
             if self._closed.is_set() or generation != self._generation or self._input_pause is not None:
                 return
@@ -1074,18 +1127,16 @@ class Q1TeleopControlCard:
             previous = self._commanded_arms if self._live_authority and self._commanded_arms is not None else measured_arms
             if freshly_engaged or not self._live_authority:
                 self._blend_start_ns = now_ns
-                self._held_waist = [float(q_22[i]) for i in WAIST_INDICES]
             dt = max(0.0, min(0.05, (now_ns - self._last_cmd_pub_ns) / 1e9)) if self._last_cmd_pub_ns else (1.0 / self._rate_hz)
             alpha = min(1.0, max(0.0, (now_ns - self._blend_start_ns) / (self._entry_blend_sec * 1e9)))
             smooth = alpha ** 3 * (10.0 + alpha * (-15.0 + 6.0 * alpha))
-            target = np.clip(target_arms, bounds[:, 0], bounds[:, 1])
             max_step = self._max_joint_speed_rad_s * dt
-            delta = np.clip(smooth * (target - previous), -max_step, max_step)
+            delta = np.clip(smooth * (target_arms - previous), -max_step, max_step)
             next_arms = previous + delta
             vel = delta / dt if dt > 0 else np.zeros_like(delta)
             waist = list(self._held_waist) if self._held_waist is not None else [float(q_22[i]) for i in WAIST_INDICES]
 
-        res = self._send_upper_body(waist, next_arms.tolist(), vel.tolist(), expected_generation=generation)
+        res = self._send_upper_body(waist, next_arms.tolist(), vel.tolist(), expected_generation=generation, intent_ns=intent_ns)
         if res.get("stale_generation"):
             return
         if not res.get("ok"):
@@ -1094,12 +1145,11 @@ class Q1TeleopControlCard:
         with self._lock:
             if self._closed.is_set() or generation != self._generation or self._input_pause is not None:
                 return
-            self._commanded_arms = next_arms
+            self._commanded_arms = np.array(self._sink_position[len(WAIST_INDICES):])
             self._live_authority = True
             self._engaged = True
             self._session_state = "active"
             self._session_reason = None
-            self._last_cmd_pub_ns = now_ns
             self._last_hold_ns = None
 
     def _refresh_live_hold(self, *, q_22: list[float] | None, now_ns: int) -> None:
@@ -1126,7 +1176,6 @@ class Q1TeleopControlCard:
                 self._fault("hold_command_failed", (res or {}).get("error") or "hold command failed")
                 return
             with self._lock:
-                self._last_cmd_pub_ns = now_ns
                 self._last_hold_ns = now_ns
 
     def _enter_hold(self, reason: str, *, q_22: list[float] | None, now_ns: int) -> None:
@@ -1143,6 +1192,7 @@ class Q1TeleopControlCard:
         arm_vel: Sequence[float],
         *,
         expected_generation: int | None = None,
+        intent_ns: int | None = None,
     ) -> dict:
         payload = {
             "waist_position": [float(v) for v in waist_pos],
@@ -1151,6 +1201,8 @@ class Q1TeleopControlCard:
             "stiffness": list(self._stiffness),
             "damping": list(self._damping),
         }
+        stamp_ms = self._control_clock_ms() if intent_ns is None else intent_ns / 1e6
+
         @contextmanager
         def send_guard():
             # Serialize invalidation with pipe submission, never with the response wait.
@@ -1162,7 +1214,26 @@ class Q1TeleopControlCard:
                 ):
                     yield {"ok": False, "stale_generation": True}
                 else:
-                    yield None
+                    self._sink_sequence += 1
+                    outcome = self._sink.submit({
+                        "schema": "motus.control/1",
+                        "mode": "joint_position",
+                        "dof": len(UPPER_BODY_JOINTS),
+                        "values": payload["waist_position"] + payload["arm_position"],
+                        "source": self._operator_session_id or self.PREFIX,
+                        "seq": self._sink_sequence,
+                        "stamp_ms": stamp_ms,
+                        "ttl_ms": MAX_INPUT_AGE_NS / 1e6,
+                        "obs_stamp_ms": self._joint_stamp_ns / 1e6 if self._joint_stamp_ns is not None else None,
+                    })
+                    if not outcome.applied:
+                        yield {"ok": False, "error": f"ControlSink: {outcome.reason}"}
+                    else:
+                        count = len(WAIST_INDICES)
+                        payload["waist_position"][:] = self._sink_position[:count]
+                        payload["arm_position"][:] = self._sink_position[count:]
+                        self._last_cmd_pub_ns = self._clock()
+                        yield None
 
         res = self._link.send_command(payload, send_guard)
         if isinstance(res, dict) and res.get("ok"):
@@ -1188,6 +1259,8 @@ class Q1TeleopControlCard:
                 self._session_state, self._session_reason = "ready", "authority_released"
 
     def _release_authority(self) -> bool:
+        self._sink.reset()
+        self._last_cmd_pub_ns = 0
         try:
             res = self._link.release(restore_walk=True)
             if not (isinstance(res, dict) and res.get("ok")):

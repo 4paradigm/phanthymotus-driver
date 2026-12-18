@@ -21,25 +21,6 @@ def common(player=PLAYER_IDLE, task_id=0, mode=1005, status=100, ready=True, fal
             "player": player, "motion": "", "steps": 0, "task_id": task_id}
 
 
-class TeleopLinkSessionTest(unittest.TestCase):
-    def test_expired_acquire_never_reaches_sdk(self):
-        backend = Mock()
-        send = Mock()
-        session = LinkSession(Mock(), send, teleop=backend)
-        session.handle("teleop", 1, ("acquire", {}), time.monotonic() - 1)
-        backend.acquire.assert_not_called()
-        self.assertFalse(send.call_args.args[0][2]["ok"])
-
-    def test_stop_motion_releases_active_teleop(self):
-        backend = Mock(active=True)
-        backend.release.return_value = {"ok": True}
-        send = Mock()
-        session = LinkSession(Mock(), send, teleop=backend)
-        session.handle("stop_motion", 1, None, time.monotonic() + 5)
-        backend.release.assert_called_once_with(restore_walk=True)
-        self.assertTrue(send.call_args.args[0][2]["accepted"])
-
-
 class TrackerTest(unittest.TestCase):
     def run_samples(self, tracker, samples, start=10.0, step=.1):
         now = start
@@ -236,17 +217,6 @@ class VendorLinkTest(unittest.TestCase):
         while not condition():
             self.assertLess(time.monotonic(), end)
             time.sleep(.05)
-
-    def test_invalidated_teleop_command_never_enters_pipe(self):
-        from contextlib import nullcontext
-        link = VendorLink(93)
-        link._ready, link._conn = True, Mock()
-        refused = {"ok": False, "stale_generation": True}
-        reply = link.request("teleop", ("command", {}), .35, send_guard=lambda: nullcontext(refused))
-        self.assertEqual(reply, refused)
-        link._conn.send.assert_not_called()
-        self.assertFalse(link._pending)
-        self.assertFalse(link._call.locked())
 
     def test_teaching_claim_serializes_admission_without_queueing_moves(self):
         link = VendorLink(93)

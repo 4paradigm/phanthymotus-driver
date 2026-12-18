@@ -539,8 +539,8 @@ The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base
 
 画布上的 `teleop_control` 由主服务入口 `main.py` 注册。独立入口 `deploy/jetson_main.py` 只组合关节与表情卡。执行 `status` 可以读取当前模式、控制权、输入及指令计数。
 
-本卡消费 `motus.teleop.command/1`，用 PICO 双手握持、标定和释放事件管理输入。Q1 的接管还依赖厂家模式切换、输入源注册与注销，以及腰部保持指令。目前这些检查与双臂发送共用同一个会话状态机。保留该实现、未接入通用 ControlSink 的方案仍需 reviewer 确认。NumPy 用于 FK/IK；基础镜像缺少系统 NumPy 时安装会增加镜像大小。
+本卡消费 `motus.teleop.command/1`，用 PICO 双手握持、标定和释放事件管理输入。Q1 的接管还依赖厂家模式切换、输入源注册与注销，以及腰部保持指令。PICO 会话负责手势和渐入，厂家适配层负责模式及控制权。每条 live 运动或保持指令在写入厂家进程前经过通用 ControlSink，检查时效、关节限位和限速；看门狗超时触发厂家控制权释放。NumPy 用于 FK/IK；基础镜像缺少系统 NumPy 时安装会增加镜像大小。
 
 **Live 合并验收待完成。** 现场已观察到手臂跟随。仍需在目标 Q1 探索版记录固件、实际关节与运控状态流频率和最大间隔，核对 200/300 ms 新鲜度门限；记录 50 Hz 指令间隔、1 rad/s 限速、0.4 s 渐入和 500 ms 输入源租约的实测结果。接管失败、正常退出和输入源注销也需要厂家状态回读，记录切换前后的模式及控制方。
 
-镜像构建会用系统 Python 运行遥操、Vendor Link 和入口注册专项。全量测试可在一次性 Q1 测试容器内运行：挂载与镜像同一提交的仓库，在仓库根目录执行 `bash primebot/q1/tests/run_in_image.sh`。脚本加载 ROS 和厂家工作空间，准备 pytest 和 JSON Schema 测试依赖，再运行整套 Q1 测试。首次安装依赖需要软件源网络和相应权限。
+全量测试可在一次性 Q1 测试容器内运行：挂载与镜像同一提交的仓库，在仓库根目录执行 `bash primebot/q1/tests/run_in_image.sh`。脚本加载 ROS 和厂家工作空间，准备 pytest 和 JSON Schema 测试依赖，再运行整套 Q1 测试。首次安装依赖需要软件源网络和相应权限。

@@ -24,8 +24,41 @@ from common.teleop_contract import (
     validate_feedback,
 )
 from joints import JOINT_NAMES
+from unittest.mock import Mock
+from teleop_vendor_link import TeleopLinkSession, TeleopVendorLink
 from teleop_control import Q1TeleopControlCard
 from teleop_kinematics import DUAL_ARM_INDICES, Q1ArmKinematics, RelativeMapping
+
+
+class TeleopLinkSessionTest(unittest.TestCase):
+    def test_invalidated_teleop_command_never_enters_pipe(self):
+        from contextlib import nullcontext
+        link = TeleopVendorLink(93)
+        link._ready, link._conn = True, Mock()
+        refused = {"ok": False, "stale_generation": True}
+        reply = link.request("teleop", ("command", {}), .35, send_guard=lambda: nullcontext(refused))
+        self.assertEqual(reply, refused)
+        link._conn.send.assert_not_called()
+        self.assertFalse(link._pending)
+        self.assertFalse(link._call.locked())
+
+
+    def test_expired_acquire_never_reaches_sdk(self):
+        backend = Mock()
+        send = Mock()
+        session = TeleopLinkSession(Mock(), send, teleop=backend)
+        session.handle("teleop", 1, ("acquire", {}), time.monotonic() - 1)
+        backend.acquire.assert_not_called()
+        self.assertFalse(send.call_args.args[0][2]["ok"])
+
+    def test_stop_motion_releases_active_teleop(self):
+        backend = Mock(active=True)
+        backend.release.return_value = {"ok": True}
+        send = Mock()
+        session = TeleopLinkSession(Mock(), send, teleop=backend)
+        session.handle("stop_motion", 1, None, time.monotonic() + 5)
+        backend.release.assert_called_once_with(restore_walk=True)
+        self.assertTrue(send.call_args.args[0][2]["accepted"])
 
 
 class _FakeClock:
@@ -288,6 +321,33 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertTrue(card.info()["engaged"])
         return card, clock, link
 
+    def test_control_sink_refuses_observation_expired_before_pipe_submission(self):
+        card, clock, link = self._engaged_session()
+        original_send = link.send_command
+
+        def delayed_send(payload, guard):
+            clock.advance_ms(201)
+            return original_send(payload, guard)
+
+        link.send_command = delayed_send
+        count = len(link.commands)
+        clock.advance_ms(20)
+        card.receive(_make_frame(9, clock(), left_grip=1, right_grip=1))
+        card.step()
+        self.assertEqual(len(link.commands), count)
+        self.assertEqual(link.releases, [True])
+        self.assertIn("observation", card.info()["first_fault"])
+
+    def test_control_sink_watchdog_releases_authority_without_refreshing_lease(self):
+        card, clock, link = self._engaged_session()
+        count = len(link.commands)
+        clock.advance_ms(500)
+        card.step()
+        self.assertEqual(card.info()["reason"], "control_watchdog")
+        self.assertFalse(card.info()["live_authority"])
+        self.assertEqual(link.releases, [True])
+        self.assertEqual(len(link.commands), count)
+
     def test_active_tick_only_sends_one_command(self):
         from unittest.mock import Mock
         card, clock, link = self._engaged_session()
@@ -354,7 +414,9 @@ class TestQ1TeleopControl(unittest.TestCase):
         with patch.dict(sys.modules, modules):
             sys.modules.pop("motion", None)
             motion = import_module("motion")
-        controller = motion.MotionController.__new__(motion.MotionController)
+        from teleop_vendor_link import teleop_motion_controller
+        controller_type = teleop_motion_controller(motion)
+        controller = object.__new__(controller_type)
         info = SimpleNamespace(action_desc=motion.WALK, switch_ready=False,
                                status=SimpleNamespace(value=motion.McActionStatus.RUNNING))
         controller.observe(SimpleNamespace(
@@ -365,20 +427,20 @@ class TestQ1TeleopControl(unittest.TestCase):
         ))
         controller.read_mode = Mock(return_value=info)
         with self.assertRaisesRegex(ValueError, "模式可切换"):
-            controller.confirmed_mode(CUSTOM_UPPER_MODE)
+            controller.teleop_confirmed_mode(CUSTOM_UPPER_MODE)
         info.switch_ready = True
-        self.assertIs(controller.confirmed_mode(CUSTOM_UPPER_MODE), info)
+        self.assertIs(controller.teleop_confirmed_mode(CUSTOM_UPPER_MODE), info)
         controller.read_mode.return_value = SimpleNamespace(
             action_desc=CUSTOM_UPPER_MODE, status=info.status)
         with self.assertRaisesRegex(RuntimeError, "模式正在变化"):
-            controller.confirmed_mode(CUSTOM_UPPER_MODE)
+            controller.teleop_confirmed_mode(CUSTOM_UPPER_MODE)
 
     def test_failed_delete_is_retried_on_next_admission(self):
         from threading import Lock
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
         from teleop_robot import UpperBodyTeleopBackend
-        from vendor_link import LinkSession
+        from teleop_vendor_link import TeleopLinkSession
 
         backend = UpperBodyTeleopBackend.__new__(UpperBodyTeleopBackend)
         backend._lock = Lock()
@@ -386,7 +448,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         backend._restore_mode = None
         backend._input_source = Mock(side_effect=[TimeoutError("delete"), None])
         replies = []
-        session = LinkSession(Mock(), replies.append, teleop=backend)
+        session = TeleopLinkSession(Mock(), replies.append, teleop=backend)
         msg = SimpleNamespace(McInputAction=SimpleNamespace(INPUTACTION_DELETE=2))
         with patch.dict(sys.modules, {"aimdk_msgs.msg": msg}):
             self.assertFalse(backend.release()["ok"])
@@ -473,7 +535,6 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertEqual(card.info()["reason"], "tracking_lost")
 
     def test_vendor_link_teleop_routing_and_arbitration(self):
-        import vendor_link
 
         class _FakeTransport:
             on_common = None
@@ -503,7 +564,7 @@ class TestQ1TeleopControl(unittest.TestCase):
 
         replies = []
         teleop = _FakeTeleop()
-        session = vendor_link.LinkSession(_FakeTransport(), lambda ev: replies.append(ev), teleop=teleop)
+        session = TeleopLinkSession(_FakeTransport(), lambda ev: replies.append(ev), teleop=teleop)
 
         session.handle("teleop", "t1", ("availability", {}), time.monotonic() + 1)
         self.assertEqual(replies[-1], ("reply", "t1", {"available": True}))
@@ -763,33 +824,25 @@ class TestQ1TeleopControl(unittest.TestCase):
 
     def test_p0_joints_reader_rejects_stale_and_invalid_source_stamp(self):
         """P0-2: make_joints_reader must enforce vendor header.stamp <= 200ms, not just local receive time."""
-        import threading
         from types import SimpleNamespace
         from teleop_control import make_joints_reader
 
         joints_rows = [{"name": n, "q": 0.0} for n in JOINT_NAMES]
         now_wall = time.time()
-        fake_card = SimpleNamespace(
-            lock=threading.Lock(),
-            error=None,
-            sample=(time.monotonic(), {
-                "joints": joints_rows,
-                "stamp": {"sec": int(now_wall - 5.0), "nanosec": 0},
-                "stamp_valid": True,
-            }),
-        )
-        fake_card.sample_snapshot = lambda: (fake_card.sample, fake_card.error)
+        report = {
+            "joints": joints_rows,
+            "stamp": {"sec": int(now_wall - 5.0), "nanosec": 0},
+            "stamp_valid": True,
+            "age_s": 0.0,
+        }
+        fake_card = SimpleNamespace(dispatch=lambda action, args: {"data": report})
         reader = make_joints_reader(fake_card)
         q, err, _ = reader()
         self.assertIsNone(q)
         self.assertEqual(err, "joint_source_stamp_stale")
 
         # Invalid source stamp rejected
-        fake_card.sample = (time.monotonic(), {
-            "joints": joints_rows,
-            "stamp": {"sec": 0, "nanosec": 0},
-            "stamp_valid": False,
-        })
+        report.update(stamp={"sec": 0, "nanosec": 0}, stamp_valid=False)
         q, err, _ = reader()
         self.assertIsNone(q)
         self.assertEqual(err, "joint_source_stamp_invalid")
@@ -798,11 +851,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         now_wall = time.time()
         sec = int(now_wall)
         nsec = int((now_wall - sec) * 1e9)
-        fake_card.sample = (time.monotonic(), {
-            "joints": joints_rows,
-            "stamp": {"sec": sec, "nanosec": nsec},
-            "stamp_valid": True,
-        })
+        report.update(stamp={"sec": sec, "nanosec": nsec}, stamp_valid=True)
         q, err, age = reader()
         self.assertIsNotNone(q)
         self.assertIsNone(err)

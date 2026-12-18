@@ -135,10 +135,6 @@ class JointsCard:
         self.enabled = True
         self.timer = None
 
-    def sample_snapshot(self):
-        with self.lock:
-            return self.sample, self.error
-
     def get_tools(self):
         from common.vendor_runtime import action_schema, tool
 
