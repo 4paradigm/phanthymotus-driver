@@ -8,10 +8,12 @@
 - Imported: 2026-11-17
 
 The file is **no longer a verbatim vendor copy**. Links, joints, limits,
-origins, axes, visual elements and inertial data remain the vendor model, but
-its collision elements were replaced for the runtime collision gate with 48
-conservative box envelopes. The current runtime SHA-256 is
-`489b8f7f03662c27aa899b7cd3801459e7430aed9faea5a6d771c6d5ada00b96`.
+origins, axes, visual elements and inertial data remain the vendor model. On
+the 34 links consumed by the runtime collision gate, the original collision
+elements were replaced with 48 conservative box envelopes; the other 15 links
+keep the vendor's original mesh collision elements untouched. The current
+runtime SHA-256 is
+`eb2de988c1d985a1bb6ee42d119544bdd1b835c78de71954984dcdf0dc78fba7`.
 
 Collision geometry provenance:
 
@@ -24,8 +26,8 @@ Collision geometry provenance:
 - Body, arms and grippers inherit the original URDF `body_joint`
   prismatic lift; the base and rear-column mesh remain fixed.
 - Mesh references in `<visual>` elements intentionally remain the vendor's
-  original `package://pmm_urdf/meshes/...` URIs. Collision elements are boxes
-  only; no vendor mesh collision references remain.
+  original `package://pmm_urdf/meshes/...` URIs.
 
 Collision boxes are present only on the links consumed by the collision and
-ground checks (48 boxes over 34 links).
+ground checks (48 boxes over 34 links). The remaining 15 links keep the
+vendor's original mesh collision references; the gate does not read them.

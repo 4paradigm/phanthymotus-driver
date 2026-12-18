@@ -442,15 +442,15 @@ put the degree range first so narrow cards show the safety limit. The old
 ## Kinematic collision gate
 
 Before publishing a lift command (`set_position` or `home`), the `lifting`
-card checks clearance at the target lift height using measured arm and
-gripper feedback. Gripper linkage
+card checks clearance along the lift path from the measured height to the
+target height, in steps of at most 5 mm, using measured arm and gripper
+feedback. Gripper linkage
 poses use the bundled URDF's mimic joints; missing or stale gripper feedback
 rejects the command. Out-of-range samples such as the observed `-32.767`
 are discarded without refreshing the last valid sample or contributing to
 gripper settling. The collision primitives are
 convex boxes, and the `lifting` card translates the moving assembly vertically
-with the arms held fixed. Target-only checking is the approved policy for this
-card and was validated on the real robot across the full lift range. An initial
+with the arms held fixed. An initial
 envelope overlap does not by itself prevent recovery.
 Both lift actions are mutually exclusive with arm and gripper commands. Each commanded
 gripper blocks lift reservation until fresh post-command feedback is stable
@@ -459,10 +459,13 @@ object). Missing feedback and `stop` do not clear this reservation. A new
 gripper command restarts the affected side's window. Arms and grippers can
 still work together when no lift is active.
 The lift reserves the interlock before checking clearance and releases it only
-after 0.5 s of fresh low-velocity feedback, even away from the target. The
-position span over the entire settling window must be at most 1.5 mm to
-allow the 1 mm quantization observed on the robot without accepting drift.
-A stationary request already within 1 mm of the target is a no-op. After
+after 0.5 s of fresh feedback within a 1.5 mm position span, even away from
+the target. The span over the entire settling window must be at most 1.5 mm
+to allow the 1 mm quantization observed on the robot without accepting drift
+(1.5 mm in 0.5 s is a mean rate of about 3 mm/s). The controller reports zero
+velocity in all 595 recorded stationary samples, so the driver does not rely
+on the velocity field: settling is derived from the position span alone.
+A request already within 1 mm of the measured height is a no-op. After
 publication, the driver checks for a stable stop regardless of target error.
 When motion has not been observed, it skips the first 3 s of feedback (the
 operator's measured startup bound) before starting the 0.5 s stability window.
@@ -476,7 +479,7 @@ feedback window. If a lift command was dropped and remains pending, isolate
 motion, confirm the controller has stopped and cleared its pending commands,
 then restart the Panther driver and check `info` for fresh feedback before
 resuming operation. Card `stop` does not cancel a physical position command.
-The collision check applies to lift targets; `arm_control` trajectories are
+The collision check applies to lift paths; `arm_control` trajectories are
 outside its scope.
 
 ### Model and validation
@@ -486,12 +489,13 @@ conservative envelopes generated from Panther Pro STL meshes in the robot's
 ROS 2 Humble `mh3_description` package (version `0.0.1`, installed under
 `/opt/ros/humble/share/mh3_description/meshes`). The file contains 48 boxes on
 the links consumed by the collision and ground checks, with the base split into
-100 mm horizontal slices. Joints, limits and mimic definitions exist only once
-in this file. The fixed base STL includes the rear lift column; the chest and
-both arms follow the bundled `body_joint` kinematic branch. Missing or non-box
-collision geometry rejects motion rather than falling back to inertial
-estimates. See `resource/SOURCE.md` for provenance and the exact modification
-of the vendor URDF.
+100 mm horizontal slices; the other 15 links keep the vendor's original mesh
+collision elements, which the gate does not read. Joints, limits and mimic
+definitions exist only once in this file. The fixed base STL includes the rear
+lift column; the chest and both arms follow the bundled `body_joint` kinematic
+branch. Missing or non-box collision geometry on a checked link rejects motion
+rather than falling back to inertial estimates. See `resource/SOURCE.md` for
+provenance and the exact modification of the vendor URDF.
 With
 `clearance_m: 0.005`, a lift command is refused when a checked pair falls below
 the margin or an arm, wrist, or gripper box extends below `floor_z_m`
@@ -503,16 +507,17 @@ clearance is a conservative lower bound from the separating axes. The
 designed shoulder/chest and same-arm gripper interfaces are excluded. Setting
 `plugins.collision.enabled: false` prevents new lift motion. Both
 `set_position` and `home` use the same fail-closed reservation, fresh-feedback
-checks, target collision check and settling interlock. Gripper card startup
+checks, lift-path collision check and settling interlock. Gripper card startup
 requires active controllers and returns `waiting_for_data` with
 `feedback_unavailable_sides` when feedback is unavailable, without treating
 either side as settled.
 
-The UniX AI Panther Pro controller and card both use 0.10–0.65 m.
-The gate evaluates the target
-only. For example, the base narrows below z≈0.064 m. A low target outside
-that narrow footprint can be clear even if a descent crosses a wider slab
-above it. A clear target does not certify intermediate clearance.
+The card and driver keep the 0.40–0.65 m range narrowed in `ca4511a3`. The
+UniX AI Panther Pro controller itself accepts 0.10 m, but 0.10–0.40 m has no
+hardware observation yet and stays disabled. The gate samples the segment
+between the measured height and the target at most 5 mm apart, so an
+intermediate collision (for example the wider base above z≈0.064 m) is caught
+even when the target itself is clear.
 
 Recorded observations (2026-12-16, UTC+8): Canvas accepted a 0.64 m target
 at 16:00:25. At 16:01:00 the lift was rejected while the right gripper was
@@ -530,10 +535,11 @@ Threshold basis:
   used during hardware validation (the floor reference is not a calibrated
   measurement).
 - Lift settle span `1.5 mm`: chosen above the measured `1 mm` encoder
-  quantization observed at rest on the robot.
-- Lift settle velocity `1 mm/s`, gripper position epsilon `0.002` and gripper
-  velocity epsilon `0.005` (normalized travel): implementation guard thresholds
-  exercised during hardware validation, not measured physical constants.
+  quantization observed at rest on the robot; with the 0.5 s window this
+  bounds the mean drift at about 3 mm/s.
+- Gripper position epsilon `0.002` and gripper velocity epsilon `0.005`
+  (normalized travel): implementation guard thresholds exercised during
+  hardware validation, not measured physical constants.
 
 Verification example (joint angles in radians, lift in metres):
 
@@ -543,8 +549,8 @@ from collision import PantherCollision
 checker = PantherCollision(Path('resource/panther.urdf').read_text(encoding='utf-8'))
 joints = dict.fromkeys(checker.ARM_JOINT_NAMES + checker.GRIPPER_JOINT_NAMES, 0.0)
 lifting_m, target_m = 0.60, 0.65
-checker.check_state(joints, lifting_m)          # None or list of violations
-checker.check_lifting_target(joints, target_m)  # raises on a clearance violation
+checker.check_state(joints, lifting_m)                    # None or list of violations
+checker.check_lifting_target(joints, lifting_m, target_m)  # raises on a path violation
 ```
 
 Run the example in `/work` inside the image. From the repository root, use

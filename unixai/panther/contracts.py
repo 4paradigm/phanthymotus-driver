@@ -27,6 +27,7 @@ def odom_interface(topic: str) -> dict:
 
 LEFT_ARM_JOINTS = tuple(f"joint_la{i}" for i in range(8))
 RIGHT_ARM_JOINTS = tuple(f"joint_ra{i}" for i in range(8))
+GRIPPER_JOINT_NAMES = ("joint_lf", "joint_rf")
 # Short canvas/API field names. Values remain degrees; the range description
 # carries the unit so the narrow card does not waste label width on ``_deg``.
 ARM_JOINT_FIELDS = (
@@ -352,3 +353,4 @@ def populate_switch_request(request, activate, deactivate) -> None:
     request.strictness = 2
     setattr(request, asap_field, True)
     request.timeout.sec = 5
+

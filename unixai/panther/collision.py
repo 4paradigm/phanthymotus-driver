@@ -9,7 +9,7 @@ Usage:
 
     checker = PantherCollision(urdf_text)
     checker.check_state(joints, lifting_m)          # None or list of violations
-    checker.check_lifting_target(joints, target_m)  # raises on target violations
+    checker.check_lifting_target(joints, current_m, target_m)  # raises on path violations
 """
 
 from __future__ import annotations
@@ -20,14 +20,16 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 if __package__:
-    from .contracts import rpy_rotation
+    from . import contracts
 else:
-    from contracts import rpy_rotation
+    import contracts
 
 JointMap = Dict[str, float]
 
 # Configured 5 mm clearance guard; validated on the real robot.
 CLEARANCE_DEFAULT = 0.005
+# The lift path is sampled at most this far apart between measured and target.
+LIFT_PATH_STEP_M = 0.005
 # Configured floor reference in base_link; validated on the real robot, not a
 # calibrated height measurement. Override with floor_z_m after calibration.
 FLOOR_Z_DEFAULT = 0.0
@@ -135,14 +137,9 @@ def _box_box(prim_a: Primitive, center_a: Tuple[float, float, float],
 class PantherCollision:
     """Kinematic collision checker for the Panther platform."""
 
-    ARM_JOINT_NAMES = (
-        "joint_la0", "joint_la1", "joint_la2", "joint_la3",
-        "joint_la4", "joint_la5", "joint_la6", "joint_la7",
-        "joint_ra0", "joint_ra1", "joint_ra2", "joint_ra3",
-        "joint_ra4", "joint_ra5", "joint_ra6", "joint_ra7",
-    )
+    ARM_JOINT_NAMES = contracts.LEFT_ARM_JOINTS + contracts.RIGHT_ARM_JOINTS
     BODY_JOINT_NAME = "body_joint"
-    GRIPPER_JOINT_NAMES = ("joint_lf", "joint_rf")
+    GRIPPER_JOINT_NAMES = contracts.GRIPPER_JOINT_NAMES
     LEFT_ARM_LINKS = frozenset(f"link_la{i}" for i in range(8))
     RIGHT_ARM_LINKS = frozenset(f"link_ra{i}" for i in range(8))
     LEFT_HAND_LINKS = frozenset({
@@ -170,7 +167,6 @@ class PantherCollision:
         }
         self.mesh_boxes: Dict[str, List[Tuple[Primitive, Tuple[float, float, float],
                                                 Tuple[Tuple[float, float, float], ...]]]] = {}
-        self._load_box_collisions()
         self.nodes: Dict[str, LinkNode] = {}
         self.joint_for_child: Dict[str, str] = {}
         self._build_model()
@@ -179,15 +175,23 @@ class PantherCollision:
         self._select_pairs()
         required = {link for pair in self.moveable_pairs for link in pair}
         required.update(link for link, _ in self.ground_links)
+        required.add("base_link")
+        self._load_box_collisions(required)
         missing = required - self.mesh_boxes.keys()
         if missing:
             raise ValueError("mesh collision model missing required box geometry: "
                              + ", ".join(sorted(missing)))
 
-    def _load_box_collisions(self) -> None:
-        """Load box envelopes directly from the single runtime URDF."""
+    def _load_box_collisions(self, required) -> None:
+        """Load box envelopes for the checked links from the single runtime URDF.
+
+        Links outside ``required`` keep the vendor's original collision
+        elements and are not read by the gate.
+        """
         for link in self.root.findall("link"):
             name = link.get("name")
+            if name not in required:
+                continue
             for collision in link.findall("collision"):
                 box = collision.find("geometry/box")
                 if box is None:
@@ -202,7 +206,7 @@ class PantherCollision:
                     raise ValueError(f"invalid collision box origin for {name}")
                 self.mesh_boxes.setdefault(name, []).append((
                     Primitive(hx=size[0] / 2, hy=size[1] / 2, hz=size[2] / 2),
-                    xyz, rpy_rotation(rpy)))
+                    xyz, contracts.rpy_rotation(rpy)))
         if not self.mesh_boxes:
             raise ValueError("URDF has no box collision geometry")
         if "base_link" not in self.mesh_boxes:
@@ -254,7 +258,7 @@ class PantherCollision:
                 if origin_elem is not None:
                     jorigin = tuple(_parse_floats(origin_elem.get("xyz", "0 0 0")))
                     rpy = tuple(_parse_floats(origin_elem.get("rpy", "0 0 0")))
-                    jorigin_rot = rpy_rotation(rpy)
+                    jorigin_rot = contracts.rpy_rotation(rpy)
             self.nodes[name] = LinkNode(
                 name=name, parent=None if name == "base_link" else parent_for_child.get(name),
                 joint_type=jtype, axis=jaxis, origin_xyz=jorigin, origin_rot=jorigin_rot,
@@ -410,13 +414,23 @@ class PantherCollision:
         a, b = ancestors(first), ancestors(second)
         return min((da + b[link] for link, da in a.items() if link in b), default=10**6)
 
-    def check_lifting_target(self, joints: JointMap, target_m: float) -> None:
-        """Check the target lift height with the measured arm pose."""
-        if not math.isfinite(target_m):
-            raise ValueError("target lift height must be finite")
-        violations = self.check_state(joints, target_m)
-        if violations:
-            raise ValueError(f"lifting target state: {self._violation_error(violations)}")
+    def check_lifting_target(self, joints: JointMap, current_m: float, target_m: float) -> None:
+        """Check the lift path from the measured height to the target height.
+
+        The lift is a pure vertical translation of the moving assembly, so
+        sampling the segment at most ``LIFT_PATH_STEP_M`` apart catches
+        intermediate collisions that a target-only check can miss.
+        """
+        if not (math.isfinite(current_m) and math.isfinite(target_m)):
+            raise ValueError("lifting heights must be finite")
+        span = target_m - current_m
+        steps = max(1, math.ceil(abs(span) / LIFT_PATH_STEP_M))
+        for index in range(steps + 1):
+            height = current_m + span * index / steps
+            violations = self.check_state(joints, height)
+            if violations:
+                raise ValueError(
+                    f"lifting path state at {height:.4f} m: {self._violation_error(violations)}")
 
     def _violation_error(self, violations: List[Dict]) -> str:
         parts = [f"{v['pair'][0]} / {v['pair'][1]}: {v['distance_m']:.4f} m"

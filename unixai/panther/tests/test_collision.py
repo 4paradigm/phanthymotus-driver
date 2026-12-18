@@ -8,8 +8,7 @@ import xml.etree.ElementTree as ET
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))  # common.odom
-from collision import PantherCollision, Primitive, _box_box
+from collision import LIFT_PATH_STEP_M, PantherCollision, Primitive, _box_box
 
 # Use the bundled single runtime URDF with embedded box collision geometry.
 _HERE = pathlib.Path(__file__).resolve().parent
@@ -107,11 +106,11 @@ def test_lifting_checks_fixed_base_clearance():
     checker = _checker(clearance_m=0.03)
     joints = dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0)
     with pytest.raises(ValueError, match="base_link"):
-        checker.check_lifting_target(joints, 0.5)
+        checker.check_lifting_target(joints, 0.5, 0.5)
 
 
 @pytest.mark.parametrize("blocked", [False, True])
-def test_lifting_checks_only_target(monkeypatch, blocked):
+def test_lifting_checks_path_from_current_to_target(monkeypatch, blocked):
     checker = _checker()
     assert checker.clearance == 0.005
     joints = dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0)
@@ -120,16 +119,50 @@ def test_lifting_checks_only_target(monkeypatch, blocked):
     def check(pose, height):
         assert pose == joints
         checked.append(height)
-        if blocked:
+        if blocked and height > 0.6:
             return [{"pair": ("link_lf01", "base_link"), "distance_m": 0.005}]
 
     monkeypatch.setattr(checker, "check_state", check)
     if blocked:
-        with pytest.raises(ValueError, match="lifting target state.*collision clearance"):
-            checker.check_lifting_target(joints, 0.7)
+        with pytest.raises(ValueError, match=r"lifting path state at 0.6\d+ m.*collision clearance"):
+            checker.check_lifting_target(joints, 0.5, 0.7)
     else:
-        checker.check_lifting_target(joints, 0.7)
-    assert checked == [0.7]
+        checker.check_lifting_target(joints, 0.5, 0.7)
+    assert checked[0] == pytest.approx(0.5)
+    assert all(b - a <= LIFT_PATH_STEP_M + 1e-12 for a, b in zip(checked, checked[1:]))
+    if blocked:
+        assert checked[-1] > 0.6  # stopped at the first blocked sample
+    else:
+        assert checked[-1] == pytest.approx(0.7)
+        assert len(checked) == 41  # 0.2 m at 5 mm steps, endpoints included
+
+
+def test_lifting_detects_intermediate_collision_with_clear_target(monkeypatch):
+    checker = _checker()
+    joints = dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0)
+    heights = []
+
+    def check(pose, height):
+        heights.append(height)
+        if 0.30 < height < 0.32:
+            return [{"pair": ("link_la7", "base_link"), "distance_m": 0.001}]
+        return None
+
+    monkeypatch.setattr(checker, "check_state", check)
+    with pytest.raises(ValueError, match=r"lifting path state at 0.3\d+ m.*collision clearance"):
+        checker.check_lifting_target(joints, 0.60, 0.10)
+    assert heights[0] == pytest.approx(0.60)
+    assert 0.30 < heights[-1] < 0.32  # stopped at the blocked sample, before the target
+    assert all(a - b <= LIFT_PATH_STEP_M + 1e-12 for a, b in zip(heights, heights[1:]))
+
+
+def test_unchecked_vendor_mesh_collisions_are_ignored():
+    checker = _checker()
+    root = ET.parse(_URDF_PATH).getroot()
+    head = root.find("link[@name='link_head0']")
+    assert head.find("collision/geometry/mesh") is not None
+    assert "link_head0" not in checker.mesh_boxes
+    assert "base_link" in checker.mesh_boxes
 
 
 def test_floor_covers_lifted_grippers():

@@ -107,7 +107,7 @@ class PantherDriverTest(unittest.TestCase):
             raise RuntimeError("target collision")
 
         with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
-            for invalid in (0.05, 0.099, 0.651, 0.72):
+            for invalid in (0.05, 0.099, 0.35, 0.651, 0.72):
                 with self.assertRaisesRegex(ValueError, "position_m must be in"):
                     device.lifting({"position_m": invalid})
             with self.assertRaisesRegex(RuntimeError, "arm motion is active"):
@@ -324,9 +324,9 @@ class PantherDriverTest(unittest.TestCase):
             device._put(f"gripper_{side}", SimpleNamespace(name=[""], position=[position], velocity=[], effort=[]))
         checked = []
         device._collision_checker = lambda: SimpleNamespace(
-            check_lifting_target=lambda joints, target: checked.append((joints, target)))
+            check_lifting_target=lambda joints, current, target: checked.append((joints, current, target)))
         device._check_lifting_motion(0.7)
-        self.assertEqual(checked, [({**dict.fromkeys(names, 0.0), "joint_lf": 0.75, "joint_rf": 0.0}, 0.7)])
+        self.assertEqual(checked, [({**dict.fromkeys(names, 0.0), "joint_lf": 0.75, "joint_rf": 0.0}, 0.6, 0.7)])
         msg, received = device._get("gripper_right")
         device._cache["gripper_right"] = (msg, received - 60)
         with self.assertRaisesRegex(RuntimeError, "fresh valid right gripper feedback is required"):
@@ -355,7 +355,8 @@ class PantherDriverTest(unittest.TestCase):
                            "max_angular_deg_s": 45.0, "max_duration_s": 10.0},
             "arm_control": {"enabled": True, "max_duration_s": 20.0},
             "gripper": {"enabled": True},
-            "lifting": {"enabled": True, "max_position_m": 0.8, "home_position_m": 0.6},
+            "lifting": {"enabled": True, "min_position_m": 0.4, "max_position_m": 0.8,
+                        "home_position_m": 0.6},
             "head": {"enabled": True, "low_speed_deg_s": 10.0, "high_speed_deg_s": 20.0},
         }}
         bundle = DriverBundle(plugins.build_plugins(config, "test", FakeDevice()))
@@ -393,7 +394,8 @@ class PantherDriverTest(unittest.TestCase):
                            "max_angular_deg_s": 45.0, "max_duration_s": 10.0},
             "arm_control": {"enabled": True, "max_duration_s": 20.0},
             "gripper": {"enabled": True},
-            "lifting": {"enabled": True, "max_position_m": 0.8, "home_position_m": 0.6},
+            "lifting": {"enabled": True, "min_position_m": 0.4, "max_position_m": 0.8,
+                        "home_position_m": 0.6},
             "head": {"enabled": True, "low_speed_deg_s": 10.0,
                      "high_speed_deg_s": 20.0},
         }}
@@ -723,10 +725,11 @@ class PantherDriverTest(unittest.TestCase):
         self.assertIn("joint_la0", model_text)
         self.assertIn("package://pmm_urdf/meshes/", model_text)
         root = ET.fromstring(model_text)
-        collisions = root.findall(".//collision")
-        self.assertEqual(len(collisions), 48)
-        self.assertTrue(all(collision.find("geometry/box") is not None for collision in collisions))
-        self.assertFalse(root.findall(".//collision/geometry/mesh"))
+        self.assertEqual(len(root.findall(".//collision/geometry/box")), 48)
+        self.assertEqual(len(root.findall(".//collision/geometry/mesh")), 15)
+        for link_name in ("base_link", "body_link", "link_la0", "link_lf13", "right_connector"):
+            self.assertIsNotNone(
+                root.find(f"link[@name='{link_name}']/collision/geometry/box"), link_name)
         self.assertEqual(len(root.findall("joint")), 48)
         self.assertEqual(len(root.findall(".//mimic")), 10)
         self.assertIsNotNone(root.find("joint[@name='joint_lf']"))
@@ -1461,7 +1464,7 @@ class PantherDriverTest(unittest.TestCase):
         config = (DRIVER / "config.yaml").read_text()
         main = (DRIVER / "main.py").read_text()
         self.assertIn('cmd_topics: ["/cmd_vel", "/cmd_vel_teleop"]', config)
-        self.assertIn("min_position_m: 0.1", config)
+        self.assertIn("min_position_m: 0.4", config)
         self.assertIn("max_position_m: 0.65", config)
         self.assertIn("yaw_min_deg: -90.0", config)
         self.assertIn("pitch_min_deg: -86.0", config)
@@ -1506,3 +1509,4 @@ class PantherDriverTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -137,8 +137,9 @@ plugins:
     closed_position: 1.0
   lifting:
     enabled: true
-    # Match the Panther Pro lifting controller's position limits.
-    min_position_m: 0.1
+    # Narrowed to 0.40 m in ca4511a3. The Panther Pro controller itself
+    # accepts 0.10 m, but 0.10-0.40 m has no hardware observation yet.
+    min_position_m: 0.4
     max_position_m: 0.65
     home_position_m: 0.6
   collision:

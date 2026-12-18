@@ -58,10 +58,10 @@ MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
 # 1 mm near-target no-op tolerance; matches observed encoder quantization.
 LIFT_SETTLE_POSITION_M = 0.001
 # At rest the real controller alternates between adjacent 1 mm readings;
-# 1.5 mm is the chosen guard span above that measured quantization.
+# 1.5 mm is the chosen guard span above that measured quantization. The
+# controller reports zero velocity in feedback, so settling is derived from
+# the position span over the window (<= 1.5 mm in 0.5 s, ~3 mm/s mean).
 LIFT_SETTLE_SPAN_M = 0.0015
-# Low-velocity guard threshold; exercised during real-robot validation.
-LIFT_SETTLE_VELOCITY_M_S = 0.001
 LIFT_SETTLE_TIME_S = 0.5
 # Maximum startup delay observed on Panther Pro before movement begins.
 LIFT_START_GRACE_S = 3.0
@@ -526,7 +526,7 @@ class PantherDevice:
 
     @staticmethod
     def _gripper_row(side, msg):
-        name = "joint_lf" if side == "left" else "joint_rf"
+        name = PantherCollision.GRIPPER_JOINT_NAMES[0 if side == "left" else 1]
         return dedicated_row(msg, name, gripper=True)
 
     def _gripper_sample(self, side, msg, received):
@@ -583,12 +583,7 @@ class PantherDevice:
                 return
             active["last_feedback_at"] = received
             position = msg.position[0] if msg.position else math.nan
-            velocity = msg.velocity[0] if msg.velocity else 0.0
-            if not (math.isfinite(position) and math.isfinite(velocity)):
-                active["settled"] = None
-                return
-            if abs(velocity) > LIFT_SETTLE_VELOCITY_M_S:
-                active["motion_seen"] = True
+            if not math.isfinite(position):
                 active["settled"] = None
                 return
             if abs(position - active["initial_position"]) > LIFT_SETTLE_SPAN_M:
@@ -884,7 +879,7 @@ class PantherDevice:
     def _lifting_limits(self):
         """Use configured SDK limits; the live URDF may encode lift as fixed."""
         configured = self._cfg["plugins"]["lifting"]
-        configured_min = float(configured.get("min_position_m", 0.1))
+        configured_min = float(configured["min_position_m"])
         configured_max = float(configured["max_position_m"])
         feedback, _ = self._get("lifting")
         joint_name = next((name for name in getattr(feedback, "name", []) if name), None)
@@ -1060,7 +1055,7 @@ class PantherDevice:
             raise RuntimeError("missing arm joint feedback: " + ", ".join(missing))
         try:
             current = {name: finite_number(measured[name], name) for name in required}
-            finite_number(lift.position[0], "lifting feedback")
+            measured_lift = finite_number(lift.position[0], "lifting feedback")
         except ValueError as exc:
             raise RuntimeError(f"invalid joint or lifting feedback: {exc}") from exc
         for side, name, msg, received in grippers:
@@ -1069,7 +1064,7 @@ class PantherDevice:
                 raise RuntimeError(f"fresh valid {side} gripper feedback is required")
             current[name] = display_gripper_row(row)["q"]
         try:
-            checker.check_lifting_target(current, target_m)
+            checker.check_lifting_target(current, measured_lift, target_m)
         except ValueError as exc:
             raise RuntimeError(f"motion rejected by collision check: {str(exc)[:400]}") from exc
 
@@ -1838,9 +1833,7 @@ class PantherDevice:
                     or not math.isfinite(feedback.position[0])):
                 raise RuntimeError("fresh lifting position is required for the arm/lift interlock")
             active["initial_position"] = feedback.position[0]
-            velocity = feedback.velocity[0] if feedback.velocity else 0.0
-            if (abs(position - active["initial_position"]) <= LIFT_SETTLE_POSITION_M
-                    and math.isfinite(velocity) and abs(velocity) <= LIFT_SETTLE_VELOCITY_M_S):
+            if abs(position - active["initial_position"]) <= LIFT_SETTLE_POSITION_M:
                 with self._arm_lock:
                     self._lift_active = None
                 return {"state": "already_at_target", "action": action, "position_m": feedback.position[0],
@@ -2018,3 +2011,4 @@ class PantherDevice:
 
     def vision_capture(self, args: dict) -> dict:
         return self._vision.dispatch(args)
+
