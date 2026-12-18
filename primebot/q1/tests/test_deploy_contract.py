@@ -33,7 +33,8 @@ class DeployContract(unittest.TestCase):
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         service = (HERE / 'deploy' / 'service.yml').read_text()
-        self.assertIn('joints_reader.py', dockerfile)
+        self.assertIn('COPY *.py primebot/q1/', dockerfile)
+        self.assertIn('COPY config.yaml primebot/q1/', dockerfile)
         self.assertNotIn('iox_reader', dockerfile)
         self.assertNotIn('iceoryx', dockerfile)
         self.assertNotIn('ipc: host', service)
@@ -43,6 +44,32 @@ class DeployContract(unittest.TestCase):
     def test_dockerfile_keeps_asserting_the_microphone_dependency(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         self.assertIn('from audio_msgs.msg import AudioChunk', dockerfile)
+
+    def test_image_and_test_command_keep_runtime_and_test_dependencies_separate(self):
+        dockerfile = (HERE / 'Dockerfile').read_text()
+        requirements = (HERE / 'tests' / 'requirements.txt').read_text(encoding='utf-8')
+        self.assertIn('ENTRYPOINT []', dockerfile)
+        # The review runner invokes /usr/bin/python3 directly and bypasses
+        # the image CMD, so ROS imports must be available in the image ENV.
+        for env_path in ('/q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages',
+                         '/opt/ros/humble/local/lib/python3.10/dist-packages',
+                         '/opt/ros/humble/lib/python3.10/site-packages'):
+            self.assertIn(env_path, dockerfile)
+        self.assertIn('AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/q1_ws/install:/ros_ws/install:/opt/ros/humble', dockerfile)
+        self.assertIn('LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib', dockerfile)
+        self.assertNotIn('jsonschema>=4,<5', dockerfile)
+        self.assertIn('jsonschema>=4,<5', requirements)
+        # Audio messages come from the Core ROS overlay; this smoke check must
+        # fail when that overlay is missing instead of being rescued by Q1 SDK
+        # packages that are unrelated to audio.
+        self.assertIn(
+            'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"',
+            dockerfile,
+        )
+        self.assertNotIn(
+            'source /q1_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"',
+            dockerfile,
+        )
 
 
 
