@@ -119,6 +119,33 @@ with all Linux capabilities dropped and `no-new-privileges`. It grants no host
 the CAN interface on the host before starting the driver. The standard fragment
 keeps camera permission at 0 and needs no camera node to exist.
 
+### Joints on USB-direct deployments
+
+On PiPER images that provide Linux USB-direct support, the planner selects an
+adapter per action. `joints` and Arm control use a separately configured primary
+adapter. An empty `PIPER_USB_CAN_SERIAL` and `PIPER_CAN_INTERFACE` leaves those
+cards on the default SocketCAN interface. To keep feedback on the same physical
+arm after reboot, select its wired candleLight adapter by USB topology port.
+The example port below is a placeholder for the port verified on the host.
+
+```bash
+# Run on the PiPER host. Use the existing USB-direct service, project and image.
+usb_port=1-2.3
+python3 agilex/piper/deploy/bind_usb_joints.py "$usb_port" > piper-usb-joints.json
+docker compose -p "$piper_project" -f "$piper_compose" -f piper-usb-joints.json \
+  up -d --no-deps --pull never agilex-piper
+```
+
+Set `piper_project` and `piper_compose` to the existing Compose project name and
+base configuration. Keep the generated override with that deployment and use
+it on subsequent recreations. The override records the verified USB serial and
+clears the SocketCAN override without changing the image, mounts, or motion
+settings. With multiple adapters, verify the physical wiring before selecting the
+port. After restarting the host, check that the six-axis `joints` stream resumes
+while the arm remains stationary.
+
+### Optional color camera
+
 For camera-enabled deployments, merge `deploy/camera.compose.yml` into the site's
 Compose configuration and set `PIPER_CAMERA_DEVICE` to the explicitly bound color
 V4L2 path, matching `camera.device` in the driver configuration. For example,
