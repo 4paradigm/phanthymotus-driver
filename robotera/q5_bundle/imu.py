@@ -9,8 +9,10 @@ freshness verdict. RealSense D455 exposes a 6-axis IMU without orientation, so
 from __future__ import annotations
 
 import json
+import math
 import time
 
+from q5_sdk_client import IMU_SOURCE_TOPICS, empty_imu_stream
 from sensor_contract import topic_out
 
 try:
@@ -31,45 +33,36 @@ TOPIC = "/{ns}/q5/imu"
 FMT = "data/json"
 HZ = 10.0
 NODE = "q5_imu"
-SOURCE_TOPICS = {
-    "linear_acceleration": "/camera/camera/accel/sample",
-    "angular_velocity": "/camera/camera/gyro/sample",
-}
-DESC = "Q5 相机 IMU：RealSense 线加速度与角速度实时数据（10 Hz，只读，无姿态输出）"
+DESC = "Q5 相机 IMU：RealSense 线加速度与角速度实时数据（10 Hz，只读，无姿态输出；常驻采集，start/stop 不中断）"
 
 
-def _empty_stream(default_topic: str) -> dict:
-    return {
-        "available": False,
-        "fresh": False,
-        "stale": False,
-        "age_ms": None,
-        "received_at_ms": None,
-        "message_timestamp_ms": None,
-        "frame_id": None,
-        "source_topic": default_topic,
-    }
+def _vec3(raw) -> list[float] | None:
+    if not isinstance(raw, dict):
+        return None
+    axes = []
+    for axis in ("x", "y", "z"):
+        value = raw.get(axis)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        value = float(value)
+        if not math.isfinite(value):
+            return None
+        axes.append(value)
+    return axes
 
 
 def _split_stream(stream: dict | None, default_topic: str) -> tuple[dict, list[float] | None]:
-    meta = _empty_stream(default_topic)
-    if not isinstance(stream, dict):
-        return meta, None
-    raw_val = stream.get("value")
-    vec = (
-        [raw_val["x"], raw_val["y"], raw_val["z"]]
-        if isinstance(raw_val, dict) and all(axis in raw_val for axis in ("x", "y", "z")) else None
-    )
-    meta.update({
-        "available": bool(stream.get("available", False)),
-        "fresh": bool(stream.get("fresh", False)),
-        "stale": bool(stream.get("stale", False)),
-        "age_ms": stream.get("age_ms"),
-        "received_at_ms": stream.get("received_at_ms"),
-        "message_timestamp_ms": stream.get("message_timestamp_ms"),
-        "frame_id": stream.get("frame_id"),
-        "source_topic": stream.get("source_topic") or default_topic,
-    })
+    meta = empty_imu_stream(default_topic)
+    if isinstance(stream, dict):
+        for key in meta:
+            if key != "value" and key in stream:
+                meta[key] = stream[key]
+        meta["source_topic"] = stream.get("source_topic") or default_topic
+        meta["available"] = bool(meta["available"])
+        meta["fresh"] = bool(meta["fresh"])
+        meta["stale"] = bool(meta["stale"])
+    vec = _vec3(stream.get("value")) if isinstance(stream, dict) and meta["available"] and meta["fresh"] else None
+    meta.pop("value")
     return meta, vec
 
 
@@ -77,9 +70,9 @@ def build(snap: dict | None) -> dict:
     snap = snap if isinstance(snap, dict) else {}
     raw_streams = snap.get("streams") if isinstance(snap.get("streams"), dict) else {}
     accel_meta, accel_vec = _split_stream(
-        raw_streams.get("linear_acceleration"), SOURCE_TOPICS["linear_acceleration"])
+        raw_streams.get("linear_acceleration"), IMU_SOURCE_TOPICS["linear_acceleration"])
     gyro_meta, gyro_vec = _split_stream(
-        raw_streams.get("angular_velocity"), SOURCE_TOPICS["angular_velocity"])
+        raw_streams.get("angular_velocity"), IMU_SOURCE_TOPICS["angular_velocity"])
 
     streams = {
         "linear_acceleration": accel_meta,
@@ -154,8 +147,14 @@ class Plugin:
     def _tick(self):
         if self._pub is None:
             return
+        try:
+            payload = json.dumps(self._data(), ensure_ascii=False, allow_nan=False)
+        except Exception as exc:
+            # An exception escaping a timer callback stops the bundle's executor.
+            print(f"[{CARD}] publish skipped: {exc}", flush=True)
+            return
         msg = String()
-        msg.data = json.dumps(self._data(), ensure_ascii=False, allow_nan=False)
+        msg.data = payload
         self._pub.publish(msg)
 
     def get_tool(self):

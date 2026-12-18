@@ -191,6 +191,59 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertIsNone(after_nan_data["angular_velocity_rad_s"])
         json.dumps(after_nan_data, allow_nan=False)
 
+    def test_build_rejects_malformed_or_non_fresh_vectors(self):
+        snap = {
+            "available": True,
+            "fresh": True,
+            "stale": False,
+            "age_ms": 0,
+            "received_at_ms": 1,
+            "streams": {
+                "linear_acceleration": {
+                    "available": True, "fresh": True, "stale": False, "age_ms": 0,
+                    "value": {"x": "bad", "y": 1.0, "z": 2.0},
+                },
+                "angular_velocity": {
+                    "available": True, "fresh": False, "stale": True, "age_ms": 9000,
+                    "value": {"x": float("nan"), "y": 0.0, "z": 0.0},
+                },
+            },
+        }
+        data = imu.build(snap)
+        self.assertIsNone(data["linear_acceleration_m_s2"])
+        self.assertIsNone(data["angular_velocity_rad_s"])
+        json.dumps(data, allow_nan=False)
+
+        snap["streams"]["angular_velocity"].update(
+            {"fresh": True, "stale": False, "value": {"x": 1.0, "y": float("inf"), "z": 0.0}})
+        data = imu.build(snap)
+        self.assertIsNone(data["angular_velocity_rad_s"])
+        json.dumps(data, allow_nan=False)
+
+    def test_tick_swallows_publish_errors(self):
+        client = q5_sdk_client.Q5SdkClient()
+        plugin = imu.make_plugin({}, "q5_host", None, client)
+
+        class _Pub:
+            def __init__(self):
+                self.sent = []
+
+            def publish(self, msg):
+                self.sent.append(msg.data)
+
+        class _Msg:
+            data = ""
+
+        pub = _Pub()
+        plugin._pub = pub
+        with mock.patch.object(imu, "String", create=True, side_effect=lambda: _Msg()):
+            plugin._tick()
+            self.assertEqual(len(pub.sent), 1)
+
+            plugin._client = None  # makes _data() raise inside the timer callback
+            plugin._tick()
+            self.assertEqual(len(pub.sent), 1)
+
     def test_plugin_lifecycle_and_bus_bridge_registration(self):
         client = q5_sdk_client.Q5SdkClient()
         client._on_imu_accel(_make_imu_msg(frame_id="camera_accel_optical_frame", accel=(0.0, -9.8, 0.0)))

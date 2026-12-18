@@ -25,6 +25,26 @@ _SENSOR_TOPICS = {
     "imu_gyro": "/camera/camera/gyro/sample",
 }
 
+IMU_SOURCE_TOPICS = {
+    "linear_acceleration": _SENSOR_TOPICS["imu_accel"],
+    "angular_velocity": _SENSOR_TOPICS["imu_gyro"],
+}
+
+
+def empty_imu_stream(source_topic: str) -> dict:
+    """Canonical per-vector IMU stream shape; shared with the imu card."""
+    return {
+        "available": False,
+        "fresh": False,
+        "stale": False,
+        "age_ms": None,
+        "received_at_ms": None,
+        "message_timestamp_ms": None,
+        "frame_id": None,
+        "source_topic": source_topic,
+        "value": None,
+    }
+
 
 class Q5SdkClient:
     """Q5 只读 ROS2 客户端：订阅 /joint_states 等 topic → 线程安全 snapshot()。"""
@@ -250,7 +270,6 @@ class Q5SdkClient:
         received_at_ms = int(time.time() * 1000)
         now_monotonic = time.monotonic()
         frame_id = getattr(getattr(msg, "header", None), "frame_id", None)
-        topic_key = "imu_accel" if field == "linear_acceleration" else "imu_gyro"
         with self._lock:
             self._imu_streams[field] = {
                 "value": value,
@@ -258,7 +277,7 @@ class Q5SdkClient:
                 "received_at_ms": received_at_ms,
                 "message_timestamp_ms": self._message_timestamp_ms(msg),
                 "received_monotonic": now_monotonic,
-                "source_topic": _SENSOR_TOPICS[topic_key],
+                "source_topic": IMU_SOURCE_TOPICS[field],
             }
 
     def start(self, executor=None):
@@ -307,20 +326,9 @@ class Q5SdkClient:
             raw_streams = {k: dict(v) for k, v in self._imu_streams.items()}
 
         streams = {}
-        for field, topic_key in (("linear_acceleration", "imu_accel"),
-                                 ("angular_velocity", "imu_gyro")):
+        for field, source_topic in IMU_SOURCE_TOPICS.items():
+            stream = empty_imu_stream(source_topic)
             entry = raw_streams.get(field)
-            stream = {
-                "available": False,
-                "fresh": False,
-                "stale": False,
-                "age_ms": None,
-                "received_at_ms": None,
-                "message_timestamp_ms": None,
-                "frame_id": None,
-                "source_topic": _SENSOR_TOPICS[topic_key],
-                "value": None,
-            }
             if entry and entry.get("value") is not None:
                 age_ms = max(0, round((now - entry["received_monotonic"]) * 1000))
                 fresh = age_ms <= IMU_STALE_THRESHOLD_MS
@@ -332,7 +340,7 @@ class Q5SdkClient:
                     "received_at_ms": entry["received_at_ms"],
                     "message_timestamp_ms": entry["message_timestamp_ms"],
                     "frame_id": entry["frame_id"],
-                    "source_topic": entry["source_topic"],
+                    "source_topic": entry.get("source_topic") or source_topic,
                     "value": dict(entry["value"]) if fresh else None,
                 })
             streams[field] = stream
