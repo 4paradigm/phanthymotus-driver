@@ -1598,6 +1598,26 @@ class ClientTests(unittest.TestCase):
                         client.command(method, {})
         self.assertEqual({r['id'] for r in requests}, {'1', '2147483647'})
 
+    def test_native_ssh_timeout_budgets_cover_first_boot_navigation(self):
+        seen = []
+        transport = types.SimpleNamespace(
+            run=lambda name, target, request, source, secrets, timeout=None: (
+                seen.append((request['operation'], timeout)) or {'result': {'ok': True}}
+            )
+        )
+        provisioner = types.SimpleNamespace(
+            _target=lambda name: {'address': '192.168.26.22', 'ros_ip': '192.168.26.22'},
+            state_dir=Path('/tmp'),
+            settings={'master': 'http://192.168.26.1:11311'},
+            transport=transport,
+        )
+        client = JatenClient(provisioner)
+        with patch('spatial_client.load_secrets', return_value={}):
+            client.native('navigate', x=1., y=0., yaw=0., speed=.2)
+            client.native('prepare')
+            client.native('check', task_id='t1')
+        self.assertEqual(seen, [('navigate', 90), ('prepare', 45), ('check', 15)])
+
 
 class BundleIntegrationTests(unittest.TestCase):
     def test_container_start_configures_music_without_starting_control_cards(self):

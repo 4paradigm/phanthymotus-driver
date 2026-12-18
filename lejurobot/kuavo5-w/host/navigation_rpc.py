@@ -807,7 +807,12 @@ def ensure_navfn_footprint_inflation(rospy, clearance):
     footprint = master.getParam(prefix + 'footprint')
     if isinstance(footprint, str):
         footprint = ast.literal_eval(footprint)
-    if footprint != [[.34, .34], [.34, -.34], [-.34, -.34], [-.34, .34]]:
+    expected_footprint = ((.34, .34), (.34, -.34), (-.34, -.34), (-.34, .34))
+    if (not isinstance(footprint, (list, tuple)) or len(footprint) != len(expected_footprint)
+            or any(not isinstance(point, (list, tuple)) or len(point) != 2
+                   or any(type(coord) not in (int, float) or not math.isfinite(coord) for coord in point)
+                   or abs(point[0] - ref[0]) > 1e-4 or abs(point[1] - ref[1]) > 1e-4
+                   for point, ref in zip(footprint, expected_footprint))):
         raise RuntimeError('native_navigation_footprint_unrecognized')
     padding = master.getParam(prefix + 'footprint_padding')
     current = master.getParam(prefix + 'inflation_layer/inflation_radius')

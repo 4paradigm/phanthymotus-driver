@@ -207,7 +207,7 @@ controller/host/chassis分别报告checking/ready/blocked及错误，不传输�
 
 卡片生命周期start不取消/抢占这次启动准备；底盘卡只返回ready并说明准备已延后。遥控已就绪时，两张底盘卡start保留现有上层通路，`base_servo.start`只挂接输入并保持paused，需显式resume接管。任何运动、建图、导航或停止请求都会撤销尚未完成的自动交接；旧后台流程不能在任务开始后恢复遥控。建图仍走MANUAL网页键盘，上层速度关闭；原生导航走AUTO/`nav_mpc_path_track`，上层速度关闭；这两种任务不会因启动准备而被切回遥控。
 
-诊断见`base_drive.info.control_ownership.boot_remote`（以及其他含control_ownership的info）：`waiting/preparing/ready/skipped/error`是交接结果，当前使能仍看独立实时反馈。升级后必须让新的下位机监管服务在下次正常开机生效；旧服务不提供boot ID/G12校验信息时自动交接会跳过。仅只读使用可设置`remote_ready_on_first_boot: false`或`motion_enabled: false`。
+诊断见`base_drive.info.control_ownership.boot_remote`（以及其他含control_ownership的info）：`waiting/preparing/ready/skipped/error`是交接结果，当前使能仍看独立实时反馈。若宿主机缺少或无法读取 `/proc/sys/kernel/random/boot_id`，开机自动交接会安全降级为 `skipped`（`persistent_host_boot_permit_unavailable`），可通过该字段定位。升级后必须让新的下位机监管服务在下次正常开机生效；旧服务不提供boot ID/G12校验信息时自动交接会跳过。仅只读使用可设置`remote_ready_on_first_boot: false`或`motion_enabled: false`。
 
 ### 数据桥接、相机和人工排障
 
@@ -215,6 +215,8 @@ controller/host/chassis分别报告checking/ready/blocked及错误，不传输�
 仅供bridge/rosapi进程优先加载，不覆盖厂商工作区。消息映射变化时重载bridge，不重启控制器。
 本地固定助手每5秒检查基础bridge/电池服务；头部RGB/深度卡缺帧时分别请求固定的head/depth操作，
 不接受任意unit或命令。wrapper将旧版rosbridge绑定到loopback，设置TCP_NODELAY/2MB缓冲；不改系统ROS包。
+电池与底盘遥测读取子进程（`host/battery_relay.py`）仅在子进程内将厂商默认底盘主机名 `m485-73` 映射到底盘地址；
+若现场底盘主机名不同，可通过环境变量 `KUAVO_BATTERY_CHASSIS_HOSTNAME` 指定。
 
 默认自动输出joints/imu/loco_state/battery/laser_scan及四路图像；运行中的相机卡缺帧约每5秒重试，
 未运行的头部卡不启动相机。speaker.start同时唤醒底盘服务检查。首次安装尚未完成时卡可能返回starting/error，
@@ -945,9 +947,24 @@ a seven-pose map-frame plan in approximately 85 ms, with the requested endpoint.
 The original factory YAML, costmaps, footprint, obstacle settings and speed
 parameters were unchanged. This was a planning-only check, not a successful
 motion test. A subsequent power cycle restored the factory MCR selection; the
-private config and rollback record remain under
-`~/.motus/navfn-validation-20261125/` on the chassis. No persistent planner
-override has been installed, and motion validation of the fallback is pending.
+private config and rollback record for that trial remain under
+`~/.motus/navfn-validation-20261125/` on the chassis.
+
+The current driver checks the active global planner before each native navigation
+submission. If Navfn is already selected, this check does not restart LQR. If it
+finds the factory MCR planner, it confirms that the chassis is held and stationary,
+copies the factory YAML to `~/.motus/driver-navigation/global_planner.yaml` with
+Navfn selected, updates the runtime planner and startup YAML parameters, and
+restarts the LQR tracking node. It verifies the new process, planner parameters,
+planning service ownership and tracker map readiness before continuing. An
+unrecognized planner or an unconfirmed restart aborts the submission.
+
+The factory YAML stays intact. The runtime parameter changes can remain in effect
+after a failed navigation or driver exit. If a later factory stack restart restores
+MCR, the next navigation can apply the fallback again. The adjacent
+`rollback.json` records the previous parameter values for manual recovery. The
+driver does not automatically restore those values if the switch fails or when
+the driver exits.
 
 On 2026-11-27 the MCR optimizer failed again during the reported P1 request
 (02:22:20); the LQR process respawned and the driver could not confirm the new
@@ -969,9 +986,9 @@ The current vendor binaries still need investigation: a held Navfn `GetPlan`
 diagnostic blocked in `GlobalPlannerService::makePlanServiceCallback()` calling
 `makePlan()` on the same mutex; tracker pause/cancel replies also did not always
 produce the requested runtime state. Small navigation trials did not pass the
-complete acceptance/arrival/stop checks. These changes must not be described as
-a verified end-to-end navigation fix, and no automatic planner replacement or
-unconditional stop release is installed by the driver.
+complete acceptance/arrival/stop checks in that diagnostic run. A successful
+planner switch only confirms readiness to submit a goal. Path confirmation,
+velocity source verification and the separate stop-release checks still apply.
 
 `stop_nav` judges completion by a confirmed chassis output hold, fresh stationary
 odometry and a stop generation that prevents older driver requests releasing the

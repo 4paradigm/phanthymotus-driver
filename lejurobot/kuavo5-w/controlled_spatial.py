@@ -300,7 +300,7 @@ class ControlledSpatialPlugin:
     def get_tool(self):
         keyboard_actions = {
             'keyboard_open': ([], '准备MANUAL建图键盘控制，首帧必须为零速度'),
-            'keyboard_command': (['session_id', 'seq', 'values'], '≤0.15 m/s、0.3 rad/s；发送带会话和递增序号的键盘速度心跳'),
+            'keyboard_command': (['session_id', 'seq', 'values'], '≤0.15 m/s、0.3 rad/s；发送带会话和递增序号的键盘速度心跳（80 ms周期、300 ms租约与反馈超时为未实测工程阈值）'),
             'keyboard_release': (['session_id'], '释放指定键盘会话并确认底盘停止'),
             'keyboard_status': ([], '读取键盘会话、控制权和停止确认状态'),
         }

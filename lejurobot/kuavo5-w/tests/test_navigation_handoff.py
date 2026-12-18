@@ -827,6 +827,10 @@ class NavfnFootprintInflationTests(unittest.TestCase):
             params[prefix+'inflation_layer/inflation_radius']=.9
             module.ensure_navfn_footprint_inflation(ros,.2)
             self.assertEqual(params[prefix+'inflation_layer/inflation_radius'],.9)
-            params[prefix+'footprint']='[[.2,.2]]'
-            with self.assertRaisesRegex(RuntimeError,'footprint_unrecognized'):
-                module.ensure_navfn_footprint_inflation(ros,.2)
+            params[prefix+'footprint']='[[0.34000000357627869,0.34000000357627869],[0.34,-0.34000000357627869],[-0.34,-0.34],[-0.34000000357627869,0.34]]'
+            module.ensure_navfn_footprint_inflation(ros,.2)
+            for bad in ('[[.2,.2]]', [[.35, .34], [.34, -.34], [-.34, -.34], [-.34, .34]],
+                        [[True, .34], [.34, -.34], [-.34, -.34], [-.34, .34]]):
+                params[prefix+'footprint']=bad
+                with self.assertRaisesRegex(RuntimeError,'footprint_unrecognized'):
+                    module.ensure_navfn_footprint_inflation(ros,.2)

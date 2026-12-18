@@ -84,7 +84,11 @@ class JatenClient:
                       + ',"manual_keyboard.py","exec"),NAMESPACE)\n'
                       + 'try:\n print(json.dumps({"ok":True,"result":NAMESPACE["manual_zero_stop"](json.load(sys.stdin))}))\n'
                       + 'except Exception:\n print(json.dumps({"ok":False,"error":"keyboard_manual_stop_unconfirmed"}))\n')
-        timeout = 45 if operation in ('prepare', 'remote_ready', 'upper_handoff', 'soft_stop', 'navigate', 'cancel') else 15
+        # First navigation after chassis boot can chain planner restart (22s),
+        # tracker restart (15s), wrapper respawn (8s), map readiness and path check.
+        timeout = (90 if operation == 'navigate'
+                   else 45 if operation in ('prepare', 'remote_ready', 'upper_handoff', 'soft_stop', 'cancel')
+                   else 15)
         if operation in ('relocalize', 'mapping_tag_snapshot', 'tag_snapshot', 'resolve_mapping_tag'):
             helper = (Path(__file__).parent / 'host/map_relocalize.py').read_text()
             # Load the same ROS libraries as the factory Cartographer process.
