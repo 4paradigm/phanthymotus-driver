@@ -535,8 +535,10 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
     def test_standard_publishes_both_clouds_and_only_caches_metadata(self):
         robot, core, outputs = Mock(), Mock(), {}
-        core.create_publisher.side_effect = lambda cls, topic, depth: outputs.setdefault(topic, Mock())
+        robot.get_publishers_info_by_topic.return_value = []
+        core.create_publisher.side_effect = lambda cls, topic, depth, **kwargs: outputs.setdefault(topic, Mock())
         modules = {name: Mock() for name in ("drdds.msg", "nav_msgs.msg", "sensor_msgs.msg", "rclpy.qos")}
+        modules["rclpy.qos_event"] = Mock()
         modules["rclpy.node"] = Mock(Node=Mock(return_value=robot))
         modules["domain_bridge"] = Mock(CoreBridge=Mock(return_value=core))
         core.errors.return_value = {}

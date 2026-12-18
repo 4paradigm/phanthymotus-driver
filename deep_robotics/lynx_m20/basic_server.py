@@ -7,11 +7,14 @@ import socket
 import struct
 import threading
 import time
+from collections import deque
 from datetime import datetime
 
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
+GPS_FIELDS = ("Latitude", "Longitude", "Speed", "Course", "FixQuality", "NumSatellites",
+              "Altitude", "HDOP", "VDOP", "PDOP", "VisibleSatellites")
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -92,6 +95,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._status_reports = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -104,11 +108,37 @@ class BasicServerClient:
             self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
             self._tcp.settimeout(self.timeout)
 
-    def _remember(self, payload: dict) -> None:
+    def _remember(self, payload: dict, received_at: float) -> None:
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            items = body.get("Items")
+            if not isinstance(items, dict) or items.get("ErrorCode"):
+                return
+            samples = {}
+            basic, gps = items.get("BasicStatus"), items.get("GPS")
+            if key == "1002:6" and isinstance(basic, dict):
+                if type(basic.get("HES")) is int and basic["HES"] in (0, 1):
+                    samples["hard_estop"] = {"value": basic["HES"]}
+                if type(basic.get("Charge")) is int:
+                    samples["charge_status"] = {"state": basic["Charge"], "error_code": None}
+            if key == "1002:5" and isinstance(gps, dict) and gps.keys() & GPS_FIELDS:
+                samples["gps"] = {"data": {k.lower(): gps[k] for k in GPS_FIELDS if k in gps}}
+            for name, sample in samples.items():
+                reports = self._status_reports.setdefault(name, deque(maxlen=1 if name == "gps" else 10))
+                if reports and reports[-1][2] == sample:
+                    reports.pop()
+                reports.append((received_at, f"basic_server:{key}", sample))
+
+    def status_reports(self, key, *, drain=False):
+        """Return the latest report, draining intermediate changes only on the ROS timer."""
+        with self._state_lock:
+            reports = self._status_reports.get(key)
+            if drain and reports:
+                self._status_reports[key] = deque([reports[-1]], maxlen=reports.maxlen)
+                return reports
+            return (reports[-1] if reports else None,)
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -119,8 +149,12 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
-                    self._remember(payload)
+                chunk = self._tcp.recv(65536)
+                received_at = time.monotonic()
+                frames = self._decoder.feed(chunk)
+                for _, payload in frames:
+                    self._remember(payload, received_at)
+                for received_id, payload in frames:
                     body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
                         return payload
@@ -162,6 +196,8 @@ class BasicServerClient:
                 except OSError: pass
                 self._tcp = None
             self._decoder = StreamDecoder()
+            with self._state_lock:
+                self._status_reports.clear()
 
     def _close_udp(self):
         with self._udp_lock:
