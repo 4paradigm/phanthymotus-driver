@@ -62,6 +62,7 @@ from teleop_input import (
 from common.vendor_runtime import action_schema
 from joints import JOINT_NAMES
 from common.control import ControlSink
+from teleop_robot import ALLOWED_ENTRY_MODES
 
 from teleop_kinematics import (
     DEFAULT_URDF_PATH,
@@ -79,14 +80,6 @@ MAX_MOTION_STATE_AGE_S = 0.3
 ALIGN_POS_TOL_M = 0.04
 ALIGN_ROT_TOL_RAD = 0.25
 DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
-
-ALLOWED_LIVE_MODES = frozenset({
-    "BIPED_WALK_RUN",
-    "BIPED_WHOLE_BODY_CTRL",
-    "BIPED_CUSTOM_UPPER",
-    "BIPED_STAND_DEFAULT",
-    "BIPED_WALK_RUN_DEFAULT",
-})
 
 DEFAULT_STIFFNESS = [20.0] * len(UPPER_BODY_JOINTS)
 DEFAULT_DAMPING = [3.0] * len(UPPER_BODY_JOINTS)
@@ -177,8 +170,8 @@ class Q1TeleopLinkClient:
             return {"available": False, "reason": res.get("message") or res.get("state")}
         return {"available": False, "reason": "运控仲裁状态不可读"}
 
-    def acquire(self) -> dict:
-        return self._link.request("teleop", ("acquire", {"timeout_ms": self._source_timeout_ms}), 10.0)
+    def acquire(self, cancelled=None) -> dict:
+        return self._link.request("teleop", ("acquire", {"timeout_ms": self._source_timeout_ms}), 10.0, cancelled=cancelled)
 
     def send_command(self, payload: dict, send_guard) -> dict:
         body = {**payload, "timeout_ms": self._source_timeout_ms}
@@ -248,6 +241,9 @@ class Q1TeleopControlCard:
         self._lock = threading.RLock()
         self._session_lock = threading.Lock()
         self._tick_lock = threading.Lock()
+        self._acquire_cancel = threading.Event()
+        self._acquire_cleanup_pending = False
+        self._acquiring = False
         self._closed = threading.Event()
         self._closed.set()
         self._thread: threading.Thread | None = None
@@ -334,7 +330,7 @@ class Q1TeleopControlCard:
                     "type": "string",
                     "enum": ["shadow", "live"],
                     "default": self._mode,
-                    "description": "shadow=仅在头显预览骨架不发关节指令；live=真机 BIPED_CUSTOM_UPPER 双臂跟随（切换后须重新确认基准）",
+                    "description": "shadow=仅在头显预览骨架不发关节指令；live=待验收的真机双臂跟随，仅用于受控实机验证，切换后须重新确认基准",
                 },
                 "position_scale": {
                     "type": "number",
@@ -352,7 +348,7 @@ class Q1TeleopControlCard:
                 },
             },
         )
-        schema["x-resource"] = ["arm_l", "arm_r"]
+        schema["x-resource"] = ["base", "arm_l", "arm_r"]
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop"},
@@ -472,8 +468,14 @@ class Q1TeleopControlCard:
         if action == "stop":
             return self._stop_session(reason="operator_stop")
         if action == "config":
-            with self._session_lock, self._tick_lock:
-                return self._configure(args or {})
+            with self._session_lock:
+                if str((args or {}).get("mode", "")).strip().lower() == "shadow":
+                    self._acquire_cancel.set()
+                try:
+                    with self._tick_lock:
+                        return self._configure(args or {})
+                finally:
+                    self._acquire_cancel.clear()
         return {"state": "error", "code": "unknown_action", "error": f"unknown teleop_control action: {action}"}
 
     def info(self) -> dict:
@@ -578,6 +580,7 @@ class Q1TeleopControlCard:
             self._session_start_ns = self._clock()
             self._started = True
             self._closed = threading.Event()
+            self._acquire_cancel.clear()
             if self._auto_loop:
                 self._thread = threading.Thread(
                     target=self._loop, args=(self._closed,), name="q1-teleop-control", daemon=True
@@ -588,6 +591,7 @@ class Q1TeleopControlCard:
     def _stop_session(self, *, reason: str) -> dict:
         with self._session_lock:
             self._closed.set()
+            self._acquire_cancel.set()
             with self._tick_lock, self._lock:
                 was_live = self._live_authority
                 self._started = False
@@ -605,7 +609,7 @@ class Q1TeleopControlCard:
                 self._input_sequence = -1
                 self._operator_session_id = None
                 thread = self._thread
-                need_release = was_live or self._release_failed
+                need_release = was_live or self._release_failed or self._acquire_cleanup_pending
             if need_release:
                 self._release_authority()
             if thread is not None and thread is not threading.current_thread() and thread.is_alive():
@@ -649,7 +653,7 @@ class Q1TeleopControlCard:
                 }
 
         with self._lock:
-            need_release = new_mode == "shadow" and self._live_authority
+            need_release = new_mode == "shadow" and (self._live_authority or self._acquire_cleanup_pending)
             if new_mode != self._mode or new_scale != self._position_scale:
                 self._generation += 1
                 self._last_ik = None
@@ -707,7 +711,7 @@ class Q1TeleopControlCard:
                 "lower": [lo for lo, _ in limits],
                 "upper": [hi for _, hi in limits],
                 "max_velocity": [speed + 1e-9] * len(limits),
-                "max_delta_per_step": [speed * 0.05 + 1e-10] * len(limits),
+                "max_delta_per_step": [speed / self._rate_hz + 1e-10] * len(limits),
             },
             "rate": {
                 "expected_hz": self._rate_hz,
@@ -736,7 +740,7 @@ class Q1TeleopControlCard:
             return "robot_fallen"
         if motion.get("is_lifted") is True:
             return "robot_lifted"
-        if motion.get("mode") not in ALLOWED_LIVE_MODES:
+        if motion.get("mode") not in ALLOWED_ENTRY_MODES:
             return f"unsupported_mode:{motion.get('mode') or 'unknown'}"
         if probe and self._link is not None:
             avail = self._link.availability()
@@ -841,7 +845,7 @@ class Q1TeleopControlCard:
 
     def step(self, closed: threading.Event | None = None) -> dict | None:
         with self._tick_lock:
-            if closed is not None and closed.is_set():
+            if self._acquiring or (closed is not None and closed.is_set()):
                 return None
             try:
                 return self._tick()
@@ -946,6 +950,8 @@ class Q1TeleopControlCard:
                         self._session_state, self._session_reason = "hold", joint_err
                 else:
                     self._confirm_baseline(frame, measured_fk, q_22, now_ns, generation)
+                    if self._closed.is_set() or mode != self._mode:
+                        return None
             elif since is not None and (combo == "reset" or was_live or was_engaged):
                 self._enter_hold(f"holding_{combo}_combo", q_22=q_22, now_ns=now_ns)
             elif refresh_hold:
@@ -1072,7 +1078,25 @@ class Q1TeleopControlCard:
                 self._fault("live_admission_lost", pre_problem)
                 return
             if hasattr(self._link, "acquire"):
-                acq = self._link.acquire()
+                with self._lock:
+                    session_token = self._session_token
+                    self._acquire_cleanup_pending = True
+                # Keep another tick out while allowing stop/config to close
+                # the session and queue cleanup on the same vendor channel.
+                self._acquiring = True
+                self._tick_lock.release()
+                try:
+                    acq = self._link.acquire(cancelled=self._acquire_cancel)
+                except Exception as exc:
+                    acq = {"ok": False, "error": str(exc)}
+                finally:
+                    self._tick_lock.acquire()
+                    self._acquiring = False
+                with self._lock:
+                    if session_token != self._session_token or self._closed.is_set():
+                        return
+                if isinstance(acq, dict) and acq.get("cancelled"):
+                    return
                 if not (isinstance(acq, dict) and acq.get("ok")):
                     # A lost acquire reply can leave a registered source in the child.
                     if not self._release_authority():
@@ -1082,6 +1106,7 @@ class Q1TeleopControlCard:
                     return
                 with self._lock:
                     self._live_authority = True
+                    self._acquire_cleanup_pending = False
             observation_read_ns = self._clock()
             fresh_q, fresh_err, fresh_age = self._read_joints()
             post_problem = fresh_err or self._check_live_admission(fresh_q, probe=False)
@@ -1127,7 +1152,7 @@ class Q1TeleopControlCard:
             previous = self._commanded_arms if self._live_authority and self._commanded_arms is not None else measured_arms
             if freshly_engaged or not self._live_authority:
                 self._blend_start_ns = now_ns
-            dt = max(0.0, min(0.05, (now_ns - self._last_cmd_pub_ns) / 1e9)) if self._last_cmd_pub_ns else (1.0 / self._rate_hz)
+            dt = max(0.0, min(1.0 / self._rate_hz, (now_ns - self._last_cmd_pub_ns) / 1e9)) if self._last_cmd_pub_ns else (1.0 / self._rate_hz)
             alpha = min(1.0, max(0.0, (now_ns - self._blend_start_ns) / (self._entry_blend_sec * 1e9)))
             smooth = alpha ** 3 * (10.0 + alpha * (-15.0 + 6.0 * alpha))
             max_step = self._max_joint_speed_rad_s * dt
@@ -1259,8 +1284,9 @@ class Q1TeleopControlCard:
                 self._session_state, self._session_reason = "ready", "authority_released"
 
     def _release_authority(self) -> bool:
-        self._sink.reset()
-        self._last_cmd_pub_ns = 0
+        with self._lock:
+            self._sink.reset()
+            self._last_cmd_pub_ns = 0
         try:
             res = self._link.release(restore_walk=True)
             if not (isinstance(res, dict) and res.get("ok")):
@@ -1275,6 +1301,7 @@ class Q1TeleopControlCard:
             return False
         with self._lock:
             self._live_authority = False
+            self._acquire_cleanup_pending = False
             self._last_hold_ns = None
             self._release_failed = False
             self._commanded_arms = None

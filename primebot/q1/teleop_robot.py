@@ -22,6 +22,7 @@ CUSTOM_UPPER_MODE = "BIPED_CUSTOM_UPPER"
 CUSTOM_UPPER_CODE = 1014
 RELEASE_MODE = "BIPED_WALK_RUN"
 RELEASE_CODE = 1002
+# Teleop supports a narrower set than the walking controller.
 ALLOWED_ENTRY_MODES = frozenset({
     "BIPED_WALK_RUN",
     "BIPED_WHOLE_BODY_CTRL",
@@ -29,8 +30,6 @@ ALLOWED_ENTRY_MODES = frozenset({
     "BIPED_STAND_DEFAULT",
     "BIPED_WALK_RUN_DEFAULT",
 })
-DEFAULT_STIFFNESS = 20.0
-DEFAULT_DAMPING = 3.0
 DEFAULT_SOURCE_TIMEOUT_MS = 500
 
 
@@ -51,6 +50,7 @@ class UpperBodyTeleopBackend:
         self._restore_mode = None
         self._source_registered = False
         self._lease_deadline = 0.0
+        self._lease_seconds = DEFAULT_SOURCE_TIMEOUT_MS / 1000.0
 
     @property
     def active(self) -> bool:
@@ -64,35 +64,37 @@ class UpperBodyTeleopBackend:
 
     def _check_standing(self, *, require_custom_upper=False):
         if require_custom_upper:
-            info = self._motion.teleop_standing_mode(target=CUSTOM_UPPER_MODE, following=True)
+            info = self._motion.standing_mode(target=CUSTOM_UPPER_MODE, following=True)
             if info.action_desc != CUSTOM_UPPER_MODE:
                 raise ValueError("Q1 已退出上肢遥操模式")
         else:
-            info = self._motion.teleop_confirmed_mode(CUSTOM_UPPER_MODE)
+            info = self._motion.confirmed_mode(CUSTOM_UPPER_MODE)
             if info.action_desc not in ALLOWED_ENTRY_MODES:
                 raise ValueError("当前模式不支持进入双臂遥操")
         return info
 
     def _input_source(self, action, *, missing_ok=False, timeout_ms=DEFAULT_SOURCE_TIMEOUT_MS):
-        self._motion.teleop_input_source(action, missing_ok, source=TELEOP_SOURCE, timeout_ms=timeout_ms)
+        self._motion.input_source(action, missing_ok, source=TELEOP_SOURCE, timeout_ms=timeout_ms)
 
-    def _switch_mode(self, mode_desc: str, mode_code: int, timeout_s: float = 8.0):
+    def _switch_mode(self, mode_desc: str, mode_code: int, timeout_s: float = 8.0, *, check_cancel=None):
         from aimdk_msgs.msg import McActionStatus
 
-        self._motion.teleop_request_mode(TELEOP_SOURCE, mode_desc, mode_code)
+        self._motion.request_mode(TELEOP_SOURCE, mode_desc, mode_code)
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
+            if check_cancel is not None:
+                check_cancel()
             cur = self._motion.read_mode()
             if cur.action_desc == mode_desc and cur.status.value == McActionStatus.RUNNING:
                 return
             time.sleep(0.1)
         raise RuntimeError(f"等待 {mode_desc} 就绪超时")
 
-    def acquire(self, *, timeout_ms: int = DEFAULT_SOURCE_TIMEOUT_MS, deadline: float = math.inf) -> dict:
+    def acquire(self, *, timeout_ms: int = DEFAULT_SOURCE_TIMEOUT_MS, deadline: float = math.inf, cancelled=None) -> dict:
         with self._lock:
             if self._source_registered or self._restore_mode is not None or self._authority:
                 return {"ok": False, "error": "请先释放上次遥操控制权"}
-            return self._acquire_unlocked(int(timeout_ms), deadline)
+            return self._acquire_unlocked(int(timeout_ms), deadline, cancelled)
 
     def command(self, payload: dict) -> dict:
         from aimdk_msgs.msg import JointCommand, McCustomJointCommand
@@ -107,8 +109,8 @@ class UpperBodyTeleopBackend:
                 waist_pos = payload["waist_position"]
                 arm_pos = payload["arm_position"]
                 arm_vel = payload["arm_velocity"]
-                stiffness = payload.get("stiffness", [DEFAULT_STIFFNESS] * len(UPPER_BODY_JOINTS))
-                damping = payload.get("damping", [DEFAULT_DAMPING] * len(UPPER_BODY_JOINTS))
+                stiffness = payload["stiffness"]
+                damping = payload["damping"]
 
                 msg = McCustomJointCommand()
                 msg.header.stamp = self._node.get_clock().now().to_msg()
@@ -141,10 +143,12 @@ class UpperBodyTeleopBackend:
             raise RuntimeError("GetMcAction 返回空模式")
         return mode
 
-    def _acquire_unlocked(self, timeout_ms: int, deadline: float) -> dict:
+    def _acquire_unlocked(self, timeout_ms: int, deadline: float, cancelled=None) -> dict:
         from aimdk_msgs.msg import McInputAction
 
         def check_deadline():
+            if cancelled is not None and cancelled.is_set():
+                raise RuntimeError("遥操接管已取消")
             if time.monotonic() >= deadline:
                 raise TimeoutError("遥操接管请求已超时")
 
@@ -156,7 +160,10 @@ class UpperBodyTeleopBackend:
                 # Mark mode transition in flight BEFORE issuing SetMcAction so even a
                 # subsequent GetMcAction timeout triggers compensation/rollback.
                 self._restore_mode = (info.action_desc, int(info.current_action.value))
-                self._switch_mode(CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE)
+                if cancelled is None:
+                    self._switch_mode(CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE)
+                else:
+                    self._switch_mode(CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE, check_cancel=check_deadline)
             check_deadline()
             if not self._source_registered:
                 self._input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True)
