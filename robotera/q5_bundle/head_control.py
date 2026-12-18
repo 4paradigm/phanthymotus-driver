@@ -177,23 +177,36 @@ class Plugin:
         if lower is None or target < lower or target > upper:
             return _failure("LIMIT_EXCEEDED", "target is outside the joint safety limits",
                             joint_name=name, min_rad=lower, max_rad=upper, target_position_rad=target)
-        current = float(self._client.snapshot()["joints"][name])
-        # Retain the established per-sample interpolation bound. A large but
-        # legal target takes longer; it is not sent as a fast jump.
-        duration = max(0.5, abs(target - current) / (self._max_step * self._rate))
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return _failure("MOTION_IN_PROGRESS", "A head adjustment is already active; call stop first")
-            if not self._router.acquire(CARD):
-                return _failure("COMMAND_IN_PROGRESS", "Another Q5 card owns the head",
+            servo = getattr(self._client, "q5_head_servo", None)
+            acquired = servo.handover_to_head_control() if servo is not None else self._router.acquire(CARD)
+            if not acquired:
+                return _failure("COMMAND_IN_PROGRESS", "Could not safely take control of the head",
                                 status=self._router.status())
-            event = threading.Event()
-            self._stop_event = event
-            self._active = {"joint_name": name, "start_position_rad": current, "target_position_rad": target, "duration_s": duration, "started_at_ms": int(time.time() * 1000)}
-            self._thread = threading.Thread(target=self._run, args=(event, name, current, target, duration), daemon=True, name="q5_head_control")
-            self._thread.start()
+            try:
+                # Interpolate from fresh feedback after the stream has held the neck.
+                snap = self._client.snapshot()
+                if not snap.get("fresh") or name not in snap.get("joints", {}):
+                    raise ValueError("No fresh neck feedback after handover")
+                current = _number(snap["joints"][name], name)
+                duration = max(0.5, abs(target - current) / (self._max_step * self._rate))
+                event = threading.Event()
+                self._stop_event = event
+                command = {"joint_name": name, "start_position_rad": current, "target_position_rad": target,
+                           "duration_s": duration, "started_at_ms": int(time.time() * 1000)}
+                self._active = command
+                self._thread = threading.Thread(target=self._run, args=(event, name, current, target, duration), daemon=True, name="q5_head_control")
+                self._thread.start()
+            except Exception as exc:
+                self._stop_event = self._thread = self._active = None
+                self._router.release(CARD)
+                if isinstance(exc, ValueError):
+                    return _failure("JOINT_STATE_UNAVAILABLE", str(exc))
+                raise
         return {"ok": True, "state": "moving", "head_action": action,
-                "joint_name": name, "command": dict(self._active),
+                "joint_name": name, "command": dict(command),
                 "stops_by_holding_current_position": True}
 
     def stop(self):

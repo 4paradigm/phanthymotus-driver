@@ -41,6 +41,7 @@ class _HeadServoInbox:
     """Bounded FIFO for stop candidates and a latest-motion slot across processes."""
 
     _MAX_BYTES = 8192
+    _LOCK_TIMEOUT_S = 0.005
 
     def __init__(self, ctx):
         self._lock = ctx.Lock()
@@ -48,16 +49,23 @@ class _HeadServoInbox:
         self._zeros = tuple(ctx.Array("c", self._MAX_BYTES + 1, lock=False)
                             for _ in range(HEAD_ZERO_QUEUE_DEPTH))
         self._overflow = ctx.Value("b", False, lock=False)
+        # Only the bridge callback writes this latch, even if the lock is stuck.
+        self._stop_timeout = ctx.Value("b", False, lock=False)
         self._zero_head = ctx.Value("i", 0, lock=False)
         self._zero_count = ctx.Value("i", 0, lock=False)
         self._motion = ctx.Array("c", self._MAX_BYTES + 1, lock=False)
 
     def activate(self, session):
-        with self._lock:
+        if not self._lock.acquire(timeout=self._LOCK_TIMEOUT_S):
+            raise RuntimeError("head_servo inbox activation timed out")
+        try:
             self._session.value = session
+            self._stop_timeout.value = False
             self._overflow.value = False
             self._zero_head.value = self._zero_count.value = 0
             self._motion.value = b""
+        finally:
+            self._lock.release()
 
     def put(self, session, data):
         if len(data) > self._MAX_BYTES:
@@ -72,7 +80,11 @@ class _HeadServoInbox:
         values = payload.get("values") if isinstance(payload, dict) else None
         zero = (isinstance(values, list) and len(values) == 6
                 and all(type(value) in (int, float) and value == 0 for value in values))
-        with self._lock:
+        if not self._lock.acquire(timeout=self._LOCK_TIMEOUT_S):
+            if zero and self._session.value == session:
+                self._stop_timeout.value = True
+            return
+        try:
             if self._session.value != session or self._overflow.value:
                 return
             if zero:
@@ -91,15 +103,19 @@ class _HeadServoInbox:
                 self._zero_count.value += 1
             else:
                 self._motion.value = encoded
+        finally:
+            self._lock.release()
 
     def pop(self, session, *, stops_only=False):
         # The child may exit while holding the lock. Leave the servo's watchdog
         # and bridge-exit check able to run.
-        if not self._lock.acquire(timeout=0.005):
+        if not self._lock.acquire(timeout=self._LOCK_TIMEOUT_S):
             return None
         try:
             if self._session.value != session:
                 return None
+            if self._stop_timeout.value:
+                raise RuntimeError("head_servo stop enqueue timed out")
             if self._overflow.value:
                 raise RuntimeError("head_servo stop queue overflow")
             if self._zero_count.value:
@@ -505,17 +521,16 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
             elif isinstance(cmd, dict) and cmd.get("kind") == "head_servo_config":
                 session = cmd["session"]
                 head_subscription.value = 0
-                head_inbox.activate(0)
                 try:
                     if head_sub is not None:
                         node.destroy_subscription(head_sub)
                         head_sub = None
+                    head_inbox.activate(session if cmd["topic"] else 0)
                     if cmd["topic"]:
                         head_sub = node.create_subscription(
                             String, cmd["topic"],
                             lambda msg, session=session: head_inbox.put(session, msg.data),
                             QOS_HEAD)
-                        head_inbox.activate(session)
                         head_subscription.value = session
                 except Exception as exc:
                     if session is not None:

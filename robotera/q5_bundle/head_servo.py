@@ -21,6 +21,8 @@ INPUT_FORMAT = "control/head_velocity"
 # Estimated motion limits. A step of 0.05 rad/s takes at least four
 # commands to reach full pitch speed from rest, five for yaw.
 MAX_SPEED_STEP = 0.05  # rad/s per command
+# The descriptor requires positive steps even for axes pinned to zero.
+PINNED_STEP = 1e-6
 JOINTS = ("neck_pitch_joint", "neck_yaw_joint")
 TICK_S = 0.05
 MAX_INTEGRATION_S = 0.15
@@ -172,7 +174,7 @@ class Plugin:
                 "lower": [0.0] * 4 + [-v for v in MAX_SPEED],
                 "upper": [0.0] * 4 + list(MAX_SPEED),
                 "min_magnitude": [0.0] * 6,
-                "max_delta_per_step": [MAX_SPEED_STEP] * 6,
+                "max_delta_per_step": [PINNED_STEP] * 4 + [MAX_SPEED_STEP] * 2,
                 "zero_immediate": True,
             },
             "rate": {"expected_hz": 1 / TICK_S, "max_hz": 1 / TICK_S,
@@ -206,6 +208,20 @@ class Plugin:
         self._counts = dict(received=0, published=0, dry_run=0, holds=0, malformed=0)
         self._reason = ""
         self._last_verdict = None
+        # Both plugins share this client, independent of registration order.
+        self._client.q5_head_servo = self
+
+    def handover_to_head_control(self):
+        # README_dev.md: explicit actions pause the stream first. Serialize
+        # the transfer with start/resume so no stream can restart in the gap.
+        with self._lock:
+            if self._shutdown.is_set():
+                return False
+            if self._state in ("loading", "running"):
+                self._deactivate("paused")
+            if self._hold_status == "blocked" or self._unsubscribe_error:
+                return False
+            return self._router.acquire("head_control")
 
     def _announce(self, event, reason=""):
         entry = {"event": event, "state": self._state, "reason": reason, "ts_ms": int(time.time() * 1000)}

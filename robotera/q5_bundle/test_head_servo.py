@@ -1,6 +1,7 @@
 import json
 import math
 import multiprocessing as mp
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -55,11 +56,11 @@ def rig(monkeypatch):
 
     router = Router()
     joints = dict(zip(head_servo.JOINTS, (0.12, -0.18)))
-    robot = {"state": 4, "age_ms": 50, "fresh": True, "lifecycle": "active"}
+    robot = {"state": 4, "available": True, "age_ms": 50, "fresh": True, "lifecycle": "active"}
     client = SimpleNamespace(
         _q5_body_command_router=router, head_servo_bridge=bridge,
         snapshot=lambda: dict(joints=joints, fresh=True, age_ms=10),
-        sensor_snapshot=lambda name: robot, get_lifecycle_state=lambda *, max_age_s: robot["lifecycle"],
+        sensor_snapshot=lambda name: robot, get_lifecycle_state=lambda *, max_age_s=None: robot["lifecycle"],
     )
 
     def make(dry_run=True, **config):
@@ -87,6 +88,61 @@ def rig(monkeypatch):
 
     return SimpleNamespace(make=make, tick=tick, router=router, joints=joints, robot=robot,
                            bridge=bridge, clock=clock)
+
+
+@pytest.mark.parametrize("loading", [True, False])
+def test_explicit_head_move_pauses_stream_until_explicit_resume(rig, loading):
+    servo = rig.make(False)
+    point = head_control.Plugin({"hold_repetitions": 1}, "test", None, servo._client)
+    assert rig.router.acquire("arm_gesture")
+    assert servo.dispatch("start", WIRE)["ok"]
+    if not loading:
+        rig.tick(servo, [0] * 5 + [0.1])
+    assert not point.dispatch("neck_yaw", {"neck_yaw_rad": 20})["ok"]
+    assert rig.router.owner == "head_servo"
+    assert point.dispatch("neck_yaw", {"neck_yaw_rad": 0.1})["ok"]
+    assert servo.dispatch("info", {})["state"] == "paused"
+    assert rig.bridge.configured[-1] == (None, None)
+    assert rig.router.owner == "head_control"
+    assert not servo.dispatch("resume", {})["ok"]
+    point.dispatch("cancel", {})
+    assert rig.router.owner is None
+    assert rig.router.status()["active_owner"] == "arm_gesture"
+    assert servo.dispatch("info", {})["state"] == "paused"
+    assert servo.dispatch("resume", {})["ok"]
+
+
+def test_feedback_loss_during_handover_releases_head(rig, monkeypatch):
+    servo = rig.make(False)
+    point = head_control.Plugin({}, "test", None, servo._client)
+    assert servo.dispatch("start", WIRE)["ok"]
+    handover = servo.handover_to_head_control
+
+    def lose_feedback():
+        acquired = handover()
+        monkeypatch.setattr(servo._client, "snapshot", lambda: {"fresh": False})
+        return acquired
+
+    monkeypatch.setattr(servo, "handover_to_head_control", lose_feedback)
+    result = point.dispatch("neck_yaw", {"neck_yaw_rad": 0.1})
+    assert result["code"] == "JOINT_STATE_UNAVAILABLE"
+    assert rig.router.owner is None and not rig.router.messages
+
+
+@pytest.mark.parametrize("failure", ["hold", "unsubscribe"])
+def test_head_handover_refuses_failed_pause(rig, failure):
+    servo = rig.make(False)
+    point = head_control.Plugin({}, "test", None, servo._client)
+    assert servo.dispatch("start", WIRE)["ok"]
+    rig.tick(servo, [0] * 5 + [0.1])
+    if failure == "hold":
+        rig.router._publish = lambda positions: False
+    else:
+        rig.bridge.configure_head_servo = lambda topic, session: False
+    for _ in range(2):
+        assert not point.dispatch("neck_yaw", {"neck_yaw_rad": 0.1})["ok"]
+    assert point._thread is None and rig.router.owner is None
+    assert servo.dispatch("info", {})["state"] == "paused"
 
 
 def test_releasing_arm_does_not_release_head(rig):
@@ -249,6 +305,9 @@ def test_navi_head_port_and_topic_lifecycle(rig):
     assert "default" not in tool["inputSchema"]["properties"]["input_topic"]
     assert "input_topics" in tool["inputSchema"]["properties"]
     assert tool["inputSchema"]["x-resource"] == ["head"]
+    limits = plugin.dispatch("info", {})["control_interface"]["limits"]
+    assert limits["max_delta_per_step"] == [1e-6] * 4 + [0.05] * 2
+    assert limits["lower"][:4] == limits["upper"][:4] == [0] * 4
     for args in ({}, {"input_topic": "relative"}, {"input_topics": ["/a", "/b"]},
                  {**WIRE, "input_topics": ["/other"]}, {**WIRE, "typo": 1}):
         assert plugin.dispatch("start", args)["state"] == "error"
@@ -522,6 +581,30 @@ def test_failed_hold_is_reported_without_retaining_ownership(rig, action, local_
     assert rig.router.owner is None
     assert plugin.dispatch("config", {"max_wy": 0.1})["ok"]
     assert plugin.dispatch("stop", {})["state"] == "error"
+
+
+def test_inbox_lock_timeout_blocks_replay_after_missed_stop():
+    inbox = _HeadServoInbox(mp.get_context("spawn"))
+    inbox.activate(1)
+    inbox.put(1, "earlier motion")
+    zero = '{"values":[0,0,0,0,0,0]}'
+    # Release in finally even if a regression makes an operation block.
+    with inbox._lock:
+        worker = threading.Thread(target=inbox.put, args=(1, zero), daemon=True)
+        worker.start()
+        worker.join(timeout=1)
+        assert not worker.is_alive()
+        with pytest.raises(RuntimeError, match="activation timed out"):
+            inbox.activate(2)
+    with pytest.raises(RuntimeError, match="stop enqueue timed out"):
+        inbox.pop(1)
+    inbox.activate(2)
+    with inbox._lock:
+        inbox.put(1, zero)
+        inbox.put(2, "dropped motion")
+    assert inbox.pop(2) is None
+    inbox.put(2, "new motion")
+    assert inbox.pop(2) == (b"new motion", False)
 
 
 def test_inbox_keeps_zero_separate_from_motion_and_clears_on_session_change():
