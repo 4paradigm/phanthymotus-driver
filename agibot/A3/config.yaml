@@ -1,4 +1,7 @@
 mcp_port: 15719
+# All Motus arm writers on this host must use the same shared inode.
+# Advisory locking does not control vendor/external publishers.
+arm_output_lock: /opt/phanthy-motus/data/a3-arm-output.lock
 # Explicit, not blank: a blank value falls back to socket.gethostname(), which under Docker
 # is the container's random hex short ID -- ROS topic names cannot start with a digit, so
 # roughly 5/8 of container (re)starts crashed on the very first create_publisher() call
@@ -113,6 +116,14 @@ plugins:
   arm_control:
     enabled: true
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
+  teleop_control:
+    # teleop_control 和 a3_teaching 共用双臂控制器。回放倍速可在 Teaching 中预先设置。
+    enabled: true
+    # live 下，启动智能控制的遥操会话时关闭 motion_player，停止并确认交权后开启，即使原先已关闭。
+    # 实机控制会检查 MDU 56444 端口、MOTION 模式、急停状态及外部双臂指令。
+    # preview 仅做只读逆运动学预览，不切换 motion_player。
+    # 实机部署需显式选择 live。部署环境 A3_TELEOP_MODE 优先于这里的设置。
+    default_mode: "preview"
   hand_control:
     enabled: true
   head_control:
