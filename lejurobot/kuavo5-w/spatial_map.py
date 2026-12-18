@@ -198,6 +198,8 @@ class SpatialMap:
         return result
 
     def dispatch(self, action, args):
+        if action in ('start', 'select_map') and self.archive is None:
+            return {'state': 'error', 'error': 'map_archive_not_configured'}
         if action in ('list_maps', 'select_map'):
             local = self.snapshots()
             try:
@@ -230,8 +232,6 @@ class SpatialMap:
             return {'state': 'completed', 'selected_map': name}
         with self.lock:
             if action == 'start':
-                if self.archive is None:
-                    return {'state': 'error', 'error': 'map_archive_not_configured'}
                 self._start_locked()
             elif action == 'stop':
                 self.running = False
