@@ -15,6 +15,7 @@
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
 | `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
 | `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |
+| `arm_gesture` | actuator | 回放已示教的单臂语义动作 |
 | `point2point_teach` | actuator | 单臂拖动示教、点位管理和有序回放 |
 | `trajectory_teach` | actuator | 手把手录制单臂连续轨迹，自动回起点并回放 |
 
@@ -212,6 +213,46 @@ python scripts/check_service_yml.py rokae/helios
 正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。各阶段的检查范围见 [VALIDATION.md](VALIDATION.md)。
 
 模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、机器人访问令牌或机器专用的开机服务。
+
+## 单臂语义动作 `arm_gesture`
+
+卡片优先使用本机 `point2point_teach` 保存的同侧同名点位或序列。镜像预设默认关闭。现场确认 Helios-2.1 型号、关节标定、末端配置及动作空间适用后，部署时设 `HELIOS_ARM_GESTURE_PRESETS_ENABLED=1` 并重建 Driver 容器。本机缺少对应记录时，才会从镜像内的 `resource/arm_gesture_presets.json` 读取预设。
+
+镜像预设最高允许 5% 速度。本机点位曾以 50% 通过真机回放，镜像预设回放的真机结果待记录。验收记录见 [VALIDATION.md](VALIDATION.md#手臂语义动作验证)。
+
+镜像包含左右臂全部七个动作的预设。首次回放新序列时使用低速核对路径。握手与击掌预设为非接触示意动作，现场调整时按非接触姿势录点。
+
+需要调整本机动作时，按下表在 `point2point_teach` 保存点位或序列。左臂和右臂分别示教。可以先用示教卡的 `preview` 查看目标和软限位余量。
+
+| 动作 | 示教名称 | 点位顺序 |
+|---|---|---|
+| `welcome` 挥手 | 序列 `arm_gesture_welcome` | 准备点、两个或更多摆动点、退回点、回正点。只重复中间的摆动点。 |
+| `raise` 举手 | 序列 `arm_gesture_raise` | 准备点、举手点、回正点。可在回正前加入退回点。 |
+| `clarify` 讲解 | 序列 `arm_gesture_clarify` | 准备点、前伸点、外展点、退回点、回正点。只重复中间的讲解点。 |
+| `salute` 敬礼 | 序列 `arm_gesture_salute` | 准备点、留出头部间距的敬礼点、回正点。可在回正前加入退回点。 |
+| `shake_hands` 握手示意 | 序列 `arm_gesture_shake_hands` | 准备点、两个或更多轻摆点、退回点、回正点。只重复中间的轻摆点。 |
+| `high_five` 击掌示意 | 序列 `arm_gesture_high_five` | 准备点、击掌示意点、回正点。可在回正前加入退回点。 |
+| `reset` 回正 | 点位 `arm_gesture_reset` | 单独记录该臂的中性姿态。 |
+
+新增四个动作的序列末点须使用对应手臂已录制的 `arm_gesture_reset`。循环序列的退回点可以复用同一序列的准备点。
+
+只调整本机回正点时，卡片会检查镜像预设序列的末点。最大单轴差不超过 0.05° 时视为同一姿态。这个容差涵盖重复采样的微小差异，取现有回放到点容差 0.5° 的十分之一。超过 0.05° 时须保存以本机回正点结尾的同侧序列，卡片才会执行对应手势。
+
+调用示例 `{"action":"clarify","side":"right","cycles":2,"speed_pct":5,"confirm":true}`。运动动作都需要明确选择 `side` 并设置 `confirm=true`。挥手、讲解和握手示意支持 1 至 5 次循环，默认 2 次。动作默认速度 5%。指令回执、`status` 和 ACP 终态均有 `source`，取值为 `local`（本机示教）或 `preset`（镜像预设）。点 `cancel` 或中断项目时，驱动请求 iNex 停止本卡动作并检查规划器状态。
+
+展开后每组 5 个路点分配 300 秒回放预算，不足 5 个也按一组计。循环动作同时保留每次循环 300 秒的总预算。卡片最多接受 55 个展开路点，实际路点数也须满足 iNex 控制器限制。超限时须缩短序列或减少循环次数。ACP 最长等待 3330 秒，包含控制权和回执开销。
+
+手势卡的 `reset` 用于把所选侧手臂按指定速度送回手势所用的中性点，方便取消后单臂回正。`arm_control.reset` 用于按固定 10% 速度依次复位双臂。
+
+卡片使用现有示教数据库、iNex 路点通道和 ACP 证书。本机记录和发布预设同时缺少对应动作，或关节角无效时，调用返回错误。示教与动作卡共享会话锁，并由 iNex 非抢占控制权保护手臂。
+
+重录本机 `arm_gesture_reset` 后，需要用该点作末点保存同侧的挥手和举手序列。如果本机回正点与镜像序列末点不一致，对应的镜像序列会在发送路点前被拒绝。
+
+发布团队共用的预设时，在 Driver 源码环境运行以下命令。导出只读访问 SQLite，要求左右臂各有挥手、举手和回正记录，并按侧纳入已示教的讲解、敬礼、握手示意和击掌示意。真机验证过待发布路径后，将导出的 JSON 作为 `rokae/helios/resource/arm_gesture_presets.json` 随 Driver 提交并构建镜像。
+
+```bash
+python3 -m rokae.helios.arm_gesture /path/to/points.db > /tmp/arm_gesture_presets.json
+```
 
 ## 单臂点位示教 `point2point_teach`
 
