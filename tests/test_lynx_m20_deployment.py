@@ -49,6 +49,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("grid_map.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -135,6 +136,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
+                core.errors.return_value = {}
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -143,7 +145,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     nodes = plugins[0].nodes
                     try:
                         names = {card["name"] for card in DriverBundle(plugins).get_all_tools()}
-                        self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
+                        pro_cards = {"odometry", "navigation", "grid_map"}
+                        self.assertEqual(expected | (pro_cards if variant == "pro" else set()), names)
+                        self.assertEqual(variant == "pro", any(
+                            call.args[1] == "/lynx_m20/spatial/grid_map"
+                            for call in core.create_publisher.call_args_list))
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         for name in ("lidar", "lidar_rear", "state"):
