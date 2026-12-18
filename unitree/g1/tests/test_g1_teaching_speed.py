@@ -21,7 +21,7 @@ def teaching_replay(tmp_path, monkeypatch):
                  'frames': frames, 'duration_ns': frames[-1]['t_ns'], 'duration_seconds': 10.}
     monkeypatch.setattr('trajectory_control.read_recording', lambda *_: recording)
     service = teaching_plugin(control)
-    monkeypatch.setattr(service, '_read_asset', lambda _: ({}, recording))
+    monkeypatch.setattr(service, '_read_asset', lambda _: ({'id': 'a' * 32}, recording))
     monkeypatch.setattr(service, '_execution_policy', lambda _: {'enabled': False})
     try:
         yield service, control, arm, channel, recording
