@@ -533,6 +533,109 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "send_separately"):
                 m20.pack_lidar_cloud(self.cloud([(1, 2, 3, t) for t in stamps]))
 
+    def make_scan(self):
+        from deep_robotics.lynx_m20.laser_scan import M20LaserScanPlugin
+
+        outputs = {}
+        core = Mock()
+        core.errors.return_value = {}
+        core.create_publisher.side_effect = lambda cls, topic, depth: outputs.setdefault(topic, Mock())
+        messages = SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=SimpleNamespace)
+        imports = patch.dict(sys.modules, {"std_msgs.msg": messages})
+        imports.start()
+        self.addCleanup(imports.stop)
+        scan = M20LaserScanPlugin(core, "host", m20.STREAM_STALE_AFTER_S)
+        receive = {key: self.nodes._lidar_callback(key, Mock(), SimpleNamespace, scan=scan)
+                   for key in m20.LIDAR_CARDS}
+
+        def send(key, ms, points, frame="lidar_link"):
+            cloud = self.cloud([(*point, 0.0) for point in points])
+            cloud.header.frame_id = frame
+            cloud.header.stamp.sec, cloud.header.stamp.nanosec = divmod(ms * 1_000_000, 1_000_000_000)
+            receive[key](cloud)
+
+        topic = "/host/lynx_m20/laser_scan"
+        return scan, send, outputs[topic + "/points"], outputs[topic], core
+
+    def test_laser_scan_pairs_full_sweeps_and_preserves_blind_sectors(self):
+        scan, send, preview, raw, core = self.make_scan()
+        ports = [{"topic": "/host/lynx_m20/laser_scan/points", "format": "sensor/pointcloud"},
+                 {"topic": "/host/lynx_m20/laser_scan", "format": "data/json"}]
+        self.assertEqual(ports, scan.get_tool()["topic_out"])
+        self.assertEqual(ports, scan.dispatch("start", {})["topic_out"])
+        with patch.object(m20, "MAX_LIDAR_POINTS", 1):
+            send("lidar", 1000, [(5, 0, 0), (2, 0, .05), (1, 0, .2), (0, .4, 0),
+                                 (float("nan"), 0, 0), (0, -21, 0), (0, 3, -.05)])
+            self.assertEqual("waiting", scan.dispatch("info", {})["data_state"])
+            send("lidar_rear", 1004, [(-4, .001, 0), (-3, -.001, 0), (0, 2, 0)])
+        data = json.loads(raw.publish.call_args.args[0].data)
+        self.assertEqual(data, scan.dispatch("query", {})["data"])
+        self.assertEqual(("lidar_link", 1004, 3), (data["frame_id"], data["timestamp_ms"], data["valid_points"]))
+        self.assertEqual(360, len(data["ranges"]))
+        self.assertEqual(357, data["ranges"].count(None))
+        self.assertAlmostEqual(3, data["ranges"][0], places=5)
+        self.assertEqual((2, 2), (data["ranges"][180], data["ranges"][270]))
+        packet = preview.publish.call_args.args[0].data
+        step, count, *xyz = struct.unpack("<II9f", packet)
+        self.assertEqual((12, 3), (step, count))
+        for actual, expected in zip(xyz, (-3, 0, 0, 2, 0, 0, 0, 2, 0)):
+            self.assertAlmostEqual(expected, actual, places=5)
+        core.errors.return_value = {ports[0]["topic"]: "publish_failed"}
+        self.assertEqual("publish_error", scan.dispatch("info", {})["data_state"])
+
+    def test_laser_scan_drops_unpaired_repeated_and_stale_samples(self):
+        scan, send, preview, raw, _ = self.make_scan()
+        front, rear = [(2, 0, 0)], [(-3, 0, 0)]
+        with patch.object(time, "monotonic", return_value=1) as clock:
+            send("lidar", 1000, front)
+            scan.dispatch("start", {})
+            send("lidar_rear", 1000, rear)
+            send("lidar", 1100, front)
+            send("lidar", 1200, front)
+            send("lidar_rear", 1150, rear)
+            raw.publish.assert_not_called()
+            send("lidar_rear", 1200, rear)
+            send("lidar", 1200, front)
+            send("lidar_rear", 1200, rear)
+            self.assertEqual("fresh", scan.dispatch("info", {})["data_state"])
+            send("lidar", 1300, front)
+            clock.return_value = 4
+            send("lidar_rear", 1300, rear)
+            status = scan.dispatch("query", {})
+            self.assertEqual("stale", status["data_state"])
+            self.assertNotIn("data", status)
+            scan.dispatch("stop", {})
+            scan.dispatch("start", {})
+            send("lidar", 1310, front)
+            send("lidar", 1400, front)
+            preview.publish.assert_called_once()
+            send("lidar_rear", 1400, rear)
+            self.assertEqual(2, raw.publish.call_count)
+            scan.dispatch("stop", {})
+            send("lidar", 1500, front)
+            send("lidar_rear", 1500, rear)
+            self.assertEqual(2, raw.publish.call_count)
+            self.assertEqual("idle", scan.dispatch("info", {})["data_state"])
+
+    def test_laser_scan_rejects_bad_inputs_and_recovers_from_publish_failure(self):
+        scan, send, preview, raw, _ = self.make_scan()
+        scan.dispatch("start", {})
+        send("lidar", 0, [(2, 0, 0)])
+        self.assertEqual("invalid", scan.dispatch("info", {})["data_state"])
+        send("lidar", 1000, [(2, 0, 0)])
+        send("lidar_rear", 1000, [(-2, 0, 0)], frame="other")
+        self.assertEqual("invalid", scan.dispatch("info", {})["data_state"])
+        send("lidar", 1100, [(1, 0, 1)])
+        send("lidar_rear", 1100, [(-1, 0, -1)])
+        self.assertEqual("empty", scan.dispatch("info", {})["data_state"])
+        preview.publish.assert_not_called()
+        preview.publish.side_effect = [RuntimeError("DDS error"), None]
+        for ms, state in ((1200, "publish_error"), (1300, "fresh")):
+            send("lidar", ms, [(1, 0, 0)])
+            send("lidar_rear", ms, [(-1, 0, 0)])
+            self.assertEqual(state, scan.dispatch("info", {})["data_state"])
+        raw.publish.assert_called_once()
+
     def test_standard_publishes_both_clouds_and_only_caches_metadata(self):
         robot, core, outputs = Mock(), Mock(), {}
         core.create_publisher.side_effect = lambda cls, topic, depth: outputs.setdefault(topic, Mock())

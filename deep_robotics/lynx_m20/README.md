@@ -47,6 +47,15 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+### M20 Pro 平面扫描 `laser_scan`
+
+在画布启动该卡即可复用前后雷达的独立点云，无需启动两张三维预览卡。仅配对同为 `lidar_link`、源时间差小于 50 ms、接收时间差不超过 200 ms 的两帧。按雷达坐标系取 `|z| ≤ 0.10 m` 的截面，在水平距离 0.5–20 m 内每度保留最近回波。
+
+- 端口 0 为 `/{namespace}/lynx_m20/laser_scan/points`（`sensor/pointcloud`），显示 z=0 的平面轮廓。
+- 端口 1 为 `/{namespace}/lynx_m20/laser_scan`（`data/json`）。`ranges` 共 360 项，从 −π 开始逆时针递增 π/180，索引 180 指向 +X。距离单位为米，盲区、超出截面或量程的方向为 `null`，不能据此判断可通行。
+
+用 `info` 查看 `data_state`。首次配对前为 `waiting`，有效输出为 `fresh`。任一路断流后停止更新，距上次有效配对满 3 秒变为 `stale`。`stop` 仅停止本卡并清空缓存。
+
 ## 型号边界
 
 Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与其它 Driver 共用，任何 Compose 版本均可）。在 Pro 主机的该文件中追加 `M20_MODEL_VARIANT_DEFAULT=pro`，以后即可原样使用 Bot 的部署命令。显式设置的 `M20_MODEL_VARIANT` 优先于主机默认值，两者均未设置时使用驱动配置中的 `standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
