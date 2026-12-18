@@ -1,4 +1,5 @@
 import json, sys, unittest, socket, threading, time, types
+from unittest.mock import patch
 from pathlib import Path
 DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
 sys.path.insert(0,str(DRIVER))
@@ -179,13 +180,18 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(mode=="pro","odometry" in names)
 
 class RecoveryTests(unittest.TestCase):
+    def _patch_modules(self, modules):
+        patcher = patch.dict(sys.modules, modules)
+        self.addCleanup(patcher.stop)
+        patcher.start()
+
     def test_timed_out_worker_must_be_reconciled_before_relay_reopen(self):
         from unittest.mock import Mock, patch
         core = Mock()
         card = GasSensorPlugin(types.SimpleNamespace(core=core, core_bridge=core), "test",
                                {"allow_exclusive_registration": True})
-        self.enterContext(patch.dict(sys.modules, {
-            "std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))}))
+        self._patch_modules({
+            "std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
         card.prepare_publisher()
         card.worker = Mock()
         card.worker.is_alive.return_value = True
@@ -204,8 +210,8 @@ class RecoveryTests(unittest.TestCase):
         relay.recv.side_effect = [packet(), OSError("disconnected")]
         nodes = types.SimpleNamespace(core=core, core_bridge=core)
         card = GasSensorPlugin(nodes, "test", {"allow_exclusive_registration": True})
-        self.enterContext(patch.dict(sys.modules, {
-            "std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))}))
+        self._patch_modules({
+            "std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
         self.addCleanup(card.stop)
         with patch("gas_sensor.socket.socket", return_value=relay) as socket_factory:
             card.dispatch("start", {})
@@ -255,9 +261,11 @@ class RecoveryTests(unittest.TestCase):
 
         nodes = types.SimpleNamespace(core=Mock())
         nodes.core.create_publisher.return_value.publish.side_effect = publish
-        self.enterContext(patch.dict(sys.modules, {
-            "std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))}))
-        self.enterContext(patch("gas_sensor.socket.socket", LocalReceiver))
+        self._patch_modules({
+            "std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
+        socket_patcher = patch("gas_sensor.socket.socket", LocalReceiver)
+        self.addCleanup(socket_patcher.stop)
+        socket_patcher.start()
         card = GasSensorPlugin(nodes, "test", {"allow_exclusive_registration": True})
         self.addCleanup(card.stop)
         self.assertEqual("running", card.dispatch("start", {})["state"])
@@ -305,7 +313,7 @@ class RecoveryTests(unittest.TestCase):
         relay.recv.side_effect = [packet(), b"invalid", OSError("disconnected")]
         msg = types.SimpleNamespace(String=type("String", (), {}))
         card = GasSensorPlugin(nodes, "test", {"allow_exclusive_registration": True})
-        self.enterContext(patch.dict(sys.modules, {"std_msgs.msg": msg}))
+        self._patch_modules({"std_msgs.msg": msg})
         self.addCleanup(card.stop)
         with patch(
                 "gas_sensor.socket.socket", return_value=relay):
