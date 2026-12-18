@@ -294,8 +294,7 @@ class Plugin:
                     "input_topics": {"type": "array", "items": {"type": "string"},
                                      "minItems": 1, "maxItems": 1},
                 },
-                # All direct body cards share one Q5 publisher lease.
-                "x-resource": ["head", "arm_l", "arm_r", "waist", "leg"],
+                "x-resource": ["head"],
                 "x-is-dangerous": True,
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
@@ -421,7 +420,7 @@ class Plugin:
             self._interlocks.prime()
             self._check_hardware(time.monotonic())
             if not self._router.acquire(CARD):
-                raise RuntimeError("another Q5 body card owns the command publisher")
+                raise RuntimeError("another Q5 card owns the head")
         try:
             if not self._bridge.configure_head_servo(topic, session):
                 raise RuntimeError("Q5 Domain-42 bridge is unavailable")
@@ -519,12 +518,12 @@ class Plugin:
             raise RuntimeError("Q5 body publisher could not be verified")
         if any(p["node_name"] != "mpc_policy_node" for p in graph["other_publishers"]):
             raise RuntimeError("another publisher is present on the Q5 body command topic")
-        if self._state in ("loading", "running") and graph["active_owner"] != CARD:
-            raise RuntimeError("Q5 body command ownership was lost")
+        if self._state in ("loading", "running") and graph["head_owner"] != CARD:
+            raise RuntimeError("Q5 head command ownership was lost")
         return self._feedback(required=True)
 
     def _publish(self, positions):
-        if not self._router.publish(positions):
+        if not self._router.publish(positions, head_owner=CARD):
             raise RuntimeError("Q5 body publisher could not send the neck command")
         self._counts["published"] += 1
 

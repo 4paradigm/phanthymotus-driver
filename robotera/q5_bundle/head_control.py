@@ -71,6 +71,7 @@ class Plugin:
                     ]},
                     **position_fields,
                 }, "required": ["action"], "additionalProperties": False,
+                "x-resource": ["head"],
                 "x-action-params": {
                     "start": {"params": [], "description": "检查 ROS 连接和机器人状态。"},
                     **{action: {"params": [detail["field"]], "description": detail["description"]}
@@ -105,7 +106,7 @@ class Plugin:
         return status
 
     def _publish(self, name, position):
-        return self._router.publish({name: position})
+        return self._router.publish({name: position}, head_owner=CARD)
 
     def _hold_position(self, name, position):
         if position is None:
@@ -180,13 +181,12 @@ class Plugin:
         # Retain the established per-sample interpolation bound. A large but
         # legal target takes longer; it is not sent as a fast jump.
         duration = max(0.5, abs(target - current) / (self._max_step * self._rate))
-        if not self._router.acquire(CARD):
-            return _failure("COMMAND_IN_PROGRESS", "Another Q5 body card currently owns the command publisher",
-                            status=self._router.status())
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
-                self._router.release(CARD)
                 return _failure("MOTION_IN_PROGRESS", "A head adjustment is already active; call stop first")
+            if not self._router.acquire(CARD):
+                return _failure("COMMAND_IN_PROGRESS", "Another Q5 card owns the head",
+                                status=self._router.status())
             event = threading.Event()
             self._stop_event = event
             self._active = {"joint_name": name, "start_position_rad": current, "target_position_rad": target, "duration_s": duration, "started_at_ms": int(time.time() * 1000)}

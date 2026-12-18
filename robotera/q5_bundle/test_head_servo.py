@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import body_command
+import head_control
 import head_servo
 from common.control import parse_descriptor
 from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH, _HeadServoInbox
@@ -31,27 +33,23 @@ def rig(monkeypatch):
         (bridge.inbox.pop(0), False) if bridge.inbox and not stops_only else None
     )
 
-    class Router:
-        owner = None
+    monkeypatch.setattr(body_command, "_HAS_ROS2", False)
+
+    class Router(body_command.BodyCommandRouter):
 
         def __init__(self):
+            super().__init__(None)
             self.messages = []
 
+        @property
+        def owner(self):
+            return self.status()["head_owner"]
+
         def status(self):
-            return dict(ros_publisher_available=True, endpoint_query_available=True,
-                        same_name_publisher_count=1, other_publishers=[], active_owner=self.owner)
+            return dict(super().status(), ros_publisher_available=True,
+                        endpoint_query_available=True, same_name_publisher_count=1)
 
-        def acquire(self, owner):
-            if self.owner is not None:
-                return False
-            self.owner = owner
-            return True
-
-        def release(self, owner):
-            if self.owner == owner:
-                self.owner = None
-
-        def publish(self, positions):
+        def _publish(self, positions):
             self.messages.append(dict(positions))
             return True
 
@@ -89,6 +87,71 @@ def rig(monkeypatch):
 
     return SimpleNamespace(make=make, tick=tick, router=router, joints=joints, robot=robot,
                            bridge=bridge, clock=clock)
+
+
+def test_releasing_arm_does_not_release_head(rig):
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    assert rig.router.acquire("arm_gesture")
+    rig.router.release("arm_gesture")
+    assert not rig.router.acquire("head_control")
+    rig.tick(plugin, [0] * 5 + [0.1])
+    assert rig.router.messages
+
+
+@pytest.mark.parametrize("body", ["arm_gesture", "arm_control", "waist_control", "leg_control"])
+def test_split_head_handover_preserves_body_lease(rig, body):
+    plugin = rig.make(False)
+    router = rig.router
+    point = head_control.Plugin({}, "test", None, plugin._client)
+    for card in (plugin, point):
+        assert card.get_tool()["inputSchema"]["x-resource"] == ["head"]
+    assert router.acquire(body)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    rig.tick(plugin, [0] * 5 + [0.1])
+    assert router.status()["head_owner"] == "head_servo"
+    assert not router.acquire("head_control")
+    assert not router.acquire("waist_control" if body != "waist_control" else "leg_control")
+    assert plugin.dispatch("pause", {})["ok"]
+    assert router.status()["active_owner"] == body and router.acquire("head_control")
+    assert not plugin.dispatch("resume", {})["ok"]
+    assert point._publish("neck_yaw_joint", 0.1)
+    assert not router.publish(rig.joints, head_owner="head_servo")
+    router.release("head_control")
+    assert plugin.dispatch("resume", {})["ok"]
+    rig.tick(plugin)
+    assert plugin.dispatch("stop", {})["ok"]
+    assert router.status()["active_owner"] == body and router.owner is None
+
+
+def test_split_head_fault_keeps_arm_control(rig):
+    plugin = rig.make(False)
+    router = rig.router
+    assert plugin.dispatch("start", WIRE)["ok"]
+    rig.tick(plugin, [0] * 5 + [0.1])
+    assert router.acquire("arm_gesture")
+    rig.bridge.subscription = "bridge_exited"
+    waits = iter((False, True))
+    plugin._shutdown.wait = lambda timeout: next(waits)
+    plugin._run()
+    assert plugin.dispatch("info", {})["state"] == "paused"
+    assert router.status()["head_owner"] is None
+    assert router.status()["active_owner"] == "arm_gesture" and not router.acquire("waist_control")
+
+
+def test_split_head_interleaves_only_current_joint_targets(rig):
+    router = rig.router
+    arm = {"left_elbow_pitch_joint": -0.4}
+    assert router.acquire("head_servo") and router.acquire("arm_gesture")
+    assert router.publish(rig.joints, head_owner="head_servo")
+    assert not router.publish(arm, head_owner="head_servo")
+    assert not router.publish({**arm, **rig.joints})
+    assert router.publish(arm)
+    router.release("arm_gesture")
+    assert router.publish(rig.joints, head_owner="head_servo")
+    router.release("head_servo")
+    assert not router.publish(rig.joints, head_owner="head_servo")
+    assert router.messages == [rig.joints, arm, rig.joints]
 
 
 def test_config_schema_start_and_resume(rig):
@@ -185,7 +248,7 @@ def test_navi_head_port_and_topic_lifecycle(rig):
     assert [port["format"] for port in tool["topic_in"]] == ["control/head_velocity"]
     assert "default" not in tool["inputSchema"]["properties"]["input_topic"]
     assert "input_topics" in tool["inputSchema"]["properties"]
-    assert set(tool["inputSchema"]["x-resource"]) == {"head", "arm_l", "arm_r", "leg", "waist"}
+    assert tool["inputSchema"]["x-resource"] == ["head"]
     for args in ({}, {"input_topic": "relative"}, {"input_topics": ["/a", "/b"]},
                  {**WIRE, "input_topics": ["/other"]}, {**WIRE, "typo": 1}):
         assert plugin.dispatch("start", args)["state"] == "error"
@@ -448,7 +511,7 @@ def test_failed_hold_is_reported_without_retaining_ownership(rig, action, local_
     plugin = rig.make(False)
     assert plugin.dispatch("start", WIRE)["ok"]
     rig.tick(plugin, [0, 0, 0, 0, 0.1, 0])
-    rig.router.publish = lambda positions: False
+    rig.router._publish = lambda positions: False
     result = plugin.dispatch(action, {})
     assert not result["ok"] and result["state"] == "error"
     assert result["servo_state"] == local_state and result["hold_status"] == "blocked"
@@ -787,7 +850,7 @@ def test_stop_retries_only_failed_unsubscribe(rig):
     retry = plugin.dispatch("stop", {})
     assert retry["ok"] and retry["state"] == "idle" and not retry["error"]
     assert retry["subscription"] == "inactive" and rig.bridge.configured[-1] == (None, None)
-    assert rig.router.messages == messages and rig.router.owner == "another_card"
+    assert rig.router.messages == messages and rig.router.status()["active_owner"] == "another_card"
     assert plugin.dispatch("stop", {})["ok"]
     assert rig.bridge.configured.count((None, None)) == 1
 
