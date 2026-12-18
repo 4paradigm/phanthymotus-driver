@@ -157,6 +157,7 @@ class RelativeController:
     ANGLE_TOLERANCE = math.radians(5)
     RELATIVE_TOLERANCE = .10
     SETTLE_FRACTION = .75
+    TURN_SETTLE_FRACTION = .5
     SETTLE_SECONDS = .5
     STOP_SPEED = .05
     STOP_YAW_RATE = .05
@@ -227,7 +228,7 @@ class RelativeController:
         ex, ey, ea, distance = self.update_error(pose)
         if self.phase == 'rotate':
             # Aim inside the acceptance band, then allow for recoil during settling.
-            if abs(ea) <= self.angle_tolerance * self.SETTLE_FRACTION:
+            if abs(ea) <= self.angle_tolerance * self.TURN_SETTLE_FRACTION:
                 self.angle_settling = True
             self._progress(.2 * abs(ea), now, 'Rotation did not settle' if self.angle_settling else None)
             if self.angle_settling:
