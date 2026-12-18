@@ -149,23 +149,27 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        names = {card["name"] for card in cards}
-                        self.assertEqual(len(names), len(cards))
-                        self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
+                        extra = {"odometry", "navigation"} if variant == "pro" else set()
+                        self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
+                        base = "/lynx_m20/lynx_m20"
+                        topics = [call.args[1] for call in core.create_publisher.call_args_list]
                         cameras = ("camera_front", "camera_rear")
-                        for name in ("lidar", "lidar_rear", "state", *cameras, *device.NATIVE_REPORTS):
-                            self.assertEqual(1, sum(call[0] == "create_publisher" and
-                                                    call.args[1] == f"/lynx_m20/lynx_m20/{name}"
-                                                    for call in core.method_calls[:-1]))
-                        self.assertEqual(1, sum(call[0] == "create_publisher" and
-                                                call.args[1] == "/lynx_m20/state/battery"
-                                                for call in core.method_calls[:-1]))
-                        self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
-                        self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
-                        # Exercise every actually registered Card for each model,
-                        # not just representative fake state-stream names.
+                        sensors = (*cameras, *device.NATIVE_REPORTS)
+                        for name in ("lidar", "lidar_rear", "state", *sensors):
+                            self.assertEqual(1, topics.count(f"{base}/{name}"), name)
+                        self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
+                        self.assertEqual(f"{base}/motion_info", nodes.streams["motion_info"]["topic"])
+                        port = {"topic": f"{base}/state/odom", "format": "state/odom"}
+                        if variant == "pro":
+                            core.create_publisher.assert_any_call(imports["nav_msgs.msg"].Odometry, f"{base}/odometry", 10)
+                            core.create_publisher.assert_any_call(imports["std_msgs.msg"].String, port["topic"], 10)
+                            query = bundle.dispatch("odometry", {})
+                            self.assertEqual([port], query["topic_out"])
+                            self.assertEqual(port, {k: query[k] for k in port})
+                            self.assertEqual("/MOTION_INFO", query["robot_topic"])
+                            self.assertEqual("/MOTION_INFO", query["stream_status"]["odom"]["robot_topic"])
                         with patch.object(nodes, "stop_velocity") as safe_stop, patch.object(device.M20CameraPlugin, "_run"):
                             for card in cards:
                                 name = card["name"]
@@ -174,20 +178,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                     if name in cameras:
                                         start = "loading"  # No first frame from the mocked camera worker.
                                     if name == "odometry":
-                                        port = {"topic": "/lynx_m20/lynx_m20/state/odom", "format": "state/odom"}
                                         self.assertEqual([port], card["topic_out"])
-                                        core.create_publisher.assert_any_call(
-                                            imports["nav_msgs.msg"].Odometry, "/lynx_m20/lynx_m20/odometry", 10)
-                                        core.create_publisher.assert_any_call(imports["std_msgs.msg"].String, port["topic"], 10)
-                                        query = bundle.dispatch(name, {})
-                                        self.assertEqual([port], query["topic_out"])
-                                        self.assertEqual("/MOTION_INFO", query["robot_topic"])
-                                        self.assertEqual(port, {k: query[k] for k in ("topic", "format")})
-                                        self.assertEqual("/MOTION_INFO", query["stream_status"]["odom"]["robot_topic"])
                                     for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
                                         reply = bundle.dispatch(name, {"action": action})
                                         self.assertEqual(state, reply["state"])
-                                        if name == "odometry":
+                                        if name == "odometry" or name in sensors:
                                             self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
                         native.request.assert_not_called()

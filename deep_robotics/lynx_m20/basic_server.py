@@ -27,9 +27,7 @@ def _has_data(value):
         return any(map(_has_data, value.values()))
     if isinstance(value, list):
         return any(map(_has_data, value))
-    if isinstance(value, float):
-        return math.isfinite(value)
-    return value is not None and value != ""
+    return math.isfinite(value) if isinstance(value, float) else value not in (None, "")
 
 
 def _report_error(key, items):
@@ -42,8 +40,7 @@ def _report_error(key, items):
     if key == "1002:7":
         location = items.get("LocationStatus")
         value = location.get("Location") if isinstance(location, dict) else None
-        valid = type(value) is int or (type(value) is float and math.isfinite(value))
-        return None if valid else "invalid"
+        return None if type(value) in (int, float) and _has_data(value) else "invalid"
     groups = [items.get(field) for field in REPORT_GROUPS[key]]
     if key == "1002:5" and isinstance(items.get("BatteryList"), list):
         groups.extend(items["BatteryList"])
@@ -161,13 +158,12 @@ class BasicServerClient:
             return None, {"state": "disabled"}
         key = f"1002:{command}"
         with self._state_lock:
-            report = self._reports.get(key)
+            received_at, payload = self._reports.get(key, (None, None))
             error = self._report_errors.get(key)
-        if report is None:
-            if error:
-                return None, {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
-            return None, {"state": "waiting", "report": key}
-        received_at, payload = report
+        if received_at is None:
+            if not error:
+                return None, {"state": "waiting", "report": key}
+            return None, {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
         if (time.monotonic() if now is None else now) - received_at >= REPORT_STALE_AFTER_S:
             return received_at, {"state": "stale", "report": key}
         return received_at, payload

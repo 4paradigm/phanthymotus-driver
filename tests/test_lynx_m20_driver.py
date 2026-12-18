@@ -193,76 +193,63 @@ class LynxM20ContractTests(unittest.TestCase):
         from common.camera_info import parse
 
         frame = b"\xff\xd8jpeg\xff\xd9"
+        messages = SimpleNamespace(CompressedImage=lambda: SimpleNamespace(header=SimpleNamespace()))
         for name, path in (("camera_front", "video1"), ("camera_rear", "video2")):
-            with self.subTest(camera=name):
-                nodes = SimpleNamespace(core=Mock(), robot=Mock(), native=protocol.BasicServerClient({}))
+            with (self.subTest(camera=name), patch.dict(sys.modules, {"sensor_msgs.msg": messages}),
+                  patch.object(threading, "Thread") as worker, patch.object(time, "monotonic", return_value=1) as clock):
+                nodes = Mock(native=protocol.BasicServerClient({}))
                 nodes.core.errors.return_value = {}
-                message = lambda: SimpleNamespace(header=SimpleNamespace())
-                with (
-                    patch.dict(sys.modules, {"sensor_msgs.msg": SimpleNamespace(CompressedImage=message)}),
-                    patch.object(threading, "Thread") as worker,
-                    patch.object(time, "monotonic", return_value=1) as clock,
-                ):
-                    worker.return_value.is_alive.return_value = True
-                    camera = m20.M20CameraPlugin(nodes, "host", name, f"rtsp://10.21.31.103:8554/{path}")
-                    output = [{"topic": f"/host/lynx_m20/{name}", "format": "image/jpeg"}]
-                    self.assertEqual(output, camera.get_tool()["topic_out"])
-                    info = camera.dispatch("info", {})
-                    declarations = info.pop("camera_info")
-                    self.assertEqual({"state": "ready", "stream_state": "idle", "topic_out": output}, info)
-                    declaration, = declarations
-                    self.assertEqual("motus.camera/1", declaration["schema"])
-                    self.assertIsNone(declaration["half_fov_rad"])
-                    self.assertEqual("unknown", declaration["source"])
-                    spec = parse(declaration)
-                    self.assertEqual(f"deep_robotics/lynx_m20/{name}", spec.id)
-                    self.assertEqual((output[0]["topic"], "image/jpeg"), (spec.topic, spec.format))
-                    self.assertEqual((480, 360), (spec.width, spec.height))
-                    self.assertFalse(spec.known)
-                    started = camera.dispatch("start", {})
-                    self.assertEqual({"state": "loading", "stream_state": "waiting", "topic_out": output,
-                                      "message": "等待相机首帧"}, started)
-                    self.assertEqual("loading", camera.dispatch("info", {})["state"])
-                    self.assertEqual("loading", camera.dispatch("start", {})["state"])
-                    worker.assert_called_once()
-                    clock.return_value = 1 + camera.STARTUP_SECONDS
-                    timeout = camera.dispatch("info", {})
-                    self.assertEqual(("error", output), (timeout["state"], timeout["topic_out"]))
-                    self.assertEqual(declarations, timeout.pop("camera_info"))
-                    self.assertEqual(timeout, camera.dispatch("start", {}))
-                    worker.assert_called_once()
-                    camera._process = Mock()
-                    camera._process.poll.return_value = None
-                    status = camera.dispatch(name, {})
-                    self.assertEqual(("waiting", camera.url, "video/h265"),
-                                     (status["state"], status["source_url"], status["source_format"]))
-                    self.assertEqual(output, status["topic_out"])
-                    self.assertNotIn("format", status)
-                    self.assertNotIn("url", status)
-                    camera._read_frames([b"\xff\xd8partial", frame[:1], frame[1:-1], frame[-1:]])
-                    nodes.core.create_publisher.return_value.publish.assert_called_once()
-                    published = nodes.core.create_publisher.return_value.publish.call_args.args[0]
-                    self.assertIs(nodes.robot.get_clock().now().to_msg(), published.header.stamp)
-                    self.assertEqual("B", published.data.typecode)
-                    self.assertEqual(("jpeg", frame), (published.format, published.data.tobytes()))
-                    self.assertEqual("running", camera.dispatch(name, {})["state"])
-                    recovered = camera.dispatch("info", {})
-                    self.assertEqual(declarations, recovered["camera_info"])
-                    self.assertEqual(("running", output), (recovered["state"], recovered["topic_out"]))
-                    nodes.core.errors.return_value = {output[0]["topic"]: "publish_failed"}
-                    failed = camera.dispatch("info", {})
-                    self.assertEqual(("error", "publish_error", "publish_failed"),
-                                     (failed["state"], failed["stream_state"], failed["error"]))
-                    nodes.core.errors.return_value = {}
-                    self.assertEqual("running", camera.dispatch("info", {})["state"])
-                    self.assertEqual("stopping", camera.dispatch("stop", {})["stream_state"])
-                    self.assertEqual("stopping", camera.dispatch("info", {})["stream_state"])
-                    stopping = camera.dispatch("start", {})
-                    self.assertEqual(("error", output), (stopping["state"], stopping["topic_out"]))
-                    worker.return_value.is_alive.return_value = False
-                    self.assertEqual({"state": "idle", "topic_out": output}, camera.dispatch("stop", {}))
-                    self.assertEqual("loading", camera.dispatch("start", {})["state"])
-                    self.assertEqual(2, worker.call_count)
+                url = f"rtsp://10.21.31.103:8554/{path}"
+                camera = m20.M20CameraPlugin(nodes, "host", name, url)
+                port = {"topic": f"/host/lynx_m20/{name}", "format": "image/jpeg"}
+                expected = dict(port, schema="motus.camera/1", id=f"deep_robotics/lynx_m20/{name}",
+                                width=480, height=360, half_fov_rad=None, source="unknown")
+                self.assertEqual([port], camera.get_tool()["topic_out"])
+
+                def dispatch(action):
+                    reply = camera.dispatch(action, {})
+                    self.assertEqual([port], reply.pop("topic_out"))
+                    if action == "info":
+                        spec, = reply.pop("camera_info")
+                        self.assertEqual(expected, {k: spec[k] for k in expected})
+                        self.assertFalse(parse(spec).known)
+                    return reply
+
+                self.assertEqual({"state": "ready", "stream_state": "idle"}, dispatch("info"))
+                loading = {"state": "loading", "stream_state": "waiting", "message": "等待相机首帧"}
+                worker.return_value.is_alive.return_value = True
+                self.assertEqual(loading, dispatch("start"))
+                clock.return_value = 2
+                self.assertEqual(loading, dispatch("info"))
+                self.assertEqual(loading, dispatch("start"))
+                clock.return_value = 1 + camera.STARTUP_SECONDS
+                timeout = dispatch("info")
+                self.assertEqual("error", timeout["state"])
+                self.assertEqual(timeout, dispatch("start"))
+                worker.assert_called_once()
+
+                camera._process = Mock(**{"poll.return_value": None})
+                self.assertEqual({"state": "waiting", "source_url": url, "source_format": "video/h265"}, dispatch(name))
+                camera._read_frames([b"\xff\xd8partial", frame[:1], frame[1:-1], frame[-1:]])
+                publish = nodes.core.create_publisher.return_value.publish
+                publish.assert_called_once()
+                image = publish.call_args.args[0]
+                self.assertIs(nodes.robot.get_clock().now().to_msg(), image.header.stamp)
+                self.assertEqual(("jpeg", "B", frame), (image.format, image.data.typecode, image.data.tobytes()))
+                for action in (name, "info"):
+                    self.assertEqual("running", dispatch(action)["state"])
+                nodes.core.errors.return_value = {port["topic"]: "publish_failed"}
+                self.assertEqual({"state": "error", "stream_state": "publish_error", "error": "publish_failed"},
+                                 dispatch("info"))
+                nodes.core.errors.return_value = {}
+                self.assertEqual("running", dispatch("info")["state"])
+                for action in ("stop", "info", "start"):
+                    reply = dispatch(action)
+                    self.assertEqual(("error", "stopping"), (reply["state"], reply["stream_state"]))
+                worker.return_value.is_alive.return_value = False
+                self.assertEqual({"state": "idle"}, dispatch("stop"))
+                self.assertEqual(loading, dispatch("start"))
+                self.assertEqual(2, worker.call_count)
 
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
         class FakePublisher:
@@ -621,44 +608,43 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.assertEqual("publish_error", nodes.stream_status("odom")["state"])
 
     def test_native_errors_do_not_publish_or_refresh_last_good_sample(self):
-        nodes = self.nodes
-        name = "native_motion_status"
+        nodes, name = self.nodes, "native_motion_status"
         nodes.streams[name] = {"topic": "/core/motion", "robot_topic": None, "format": "data/json"}
-        nodes._native_publishers = {name: Mock()}
+        publisher = Mock()
+        nodes._native_publishers = {name: publisher}
         plugin = m20.M20StatePlugin(nodes)
-        args = {"_tool_name": name}
 
-        def receive(items):
-            nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 4, "Items": items}})
+        def dispatch(action):
+            return plugin.dispatch(action, {"_tool_name": name})
 
         with (patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}),
               patch.object(time, "monotonic", return_value=100) as clock):
+            def receive(items, delay=0):
+                nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 4, "Items": items}})
+                clock.return_value += delay
+                nodes._publish_native_reports()
+
             for invalid in ({"ErrorCode": 57347}, {"BasicStatus": {"Gait": 0}}, {"MotionStatus": {}},
                             {"MotorStatus": {"Joint": [None, {}, []]}}, []):
                 receive(invalid)
-                nodes._publish_native_reports()
-                self.assertIn(plugin.dispatch("info", args)["stream_state"], ("error", "invalid"))
-                self.assertEqual("error", plugin.dispatch("start", args)["state"])
-            nodes._native_publishers[name].publish.assert_not_called()
+                self.assertIn(dispatch("info")["stream_state"], ("error", "invalid"))
+                self.assertEqual("error", dispatch("start")["state"])
+            publisher.publish.assert_not_called()
             good = {"ErrorCode": "0", "MotionStatus": {"Roll": 0}}
-            receive(good)
-            clock.return_value = 100.19
-            nodes._publish_native_reports()
+            receive(good, delay=0.19)
             receive({"ErrorCode": 57347, "MotionStatus": {"Roll": 9}})
-            nodes._publish_native_reports()
-            nodes._native_publishers[name].publish.assert_called_once()
             receive({"MotionStatus": {"Roll": None}})
-            self.assertEqual(good, plugin.dispatch(name, args)["PatrolDevice"]["Items"])
+            publisher.publish.assert_called_once()
+            self.assertEqual(good, dispatch(name)["PatrolDevice"]["Items"])
             self.assertEqual(0.19, nodes.snapshot()["stream_status"][name]["age_s"])
             nodes.core.errors = lambda: {"/core/motion": "publish_failed"}
-            self.assertEqual("publish_error", plugin.dispatch("info", args)["stream_state"])
+            self.assertEqual("publish_error", dispatch("info")["stream_state"])
             nodes.core.errors = dict
             clock.return_value = 103
-            self.assertEqual("stale", plugin.dispatch("info", args)["stream_state"])
+            self.assertEqual("stale", dispatch("info")["stream_state"])
             self.assertEqual("stale", nodes.snapshot()["stream_status"][name]["state"])
             receive(good)
-            nodes._publish_native_reports()
-            self.assertEqual(2, nodes._native_publishers[name].publish.call_count)
+            self.assertEqual(2, publisher.publish.call_count)
             self.assertEqual({}, nodes.native.snapshot()["report_errors"])
 
     def test_compose_model_selection(self):

@@ -19,8 +19,8 @@ from deep_robotics.lynx_m20.camera import M20CameraPlugin
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
-MAX_LIDAR_POINTS = 10000
 STREAM_STALE_AFTER_S = 3.0
+MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
 NATIVE_REPORTS = {
     "native_motion_status": (4, "机器人上报的运控与 16 关节状态"),
@@ -241,9 +241,8 @@ class M20Nodes:
     def _publish_json(self, key, publisher, string_type, value, received_at):
         # Serialization and enqueue can fail before the DDS worker sees a sample.
         try:
-            message = string_type()
-            message.data = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-            publisher.publish(message)
+            payload = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            publisher.publish(string_type(data=payload))
         except Exception as exc:
             with self.lock:
                 self._publish_errors[key] = str(exc) or type(exc).__name__
@@ -536,24 +535,21 @@ class M20Nodes:
 
     def _stream_status(self, key, now, errors):
         stream = self.odom_stream if key == "odom" else self.streams[key]
-        error = None
         if key in NATIVE_REPORTS:
             received_at, report = self.native.latest_report(NATIVE_REPORTS[key][0], now)
-            state = report.get("state", "fresh")
-            error = report.get("error")
+            state, error = report.get("state", "fresh"), report.get("error")
         else:
-            received_at = self._received_at.get(key)
+            received_at, error = self._received_at.get(key), None
             state = "fresh" if received_at is not None else "waiting"
             if key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
                 state = "invalid"
             elif received_at is not None and now - received_at >= STREAM_STALE_AFTER_S:
                 state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
-        age = None if received_at is None else max(0, now - received_at)
-        publish_error = errors.get(stream["topic"]) or self._publish_errors.get(key)
-        if publish_error:
-            state, error = "publish_error", publish_error
-        result = dict(robot_topic=stream["robot_topic"], state=state, age_s=None if age is None else round(age, 3))
-        if error:
+        age = None if received_at is None else round(max(0, now - received_at), 3)
+        result = dict(robot_topic=stream["robot_topic"], state=state, age_s=age)
+        if failure := errors.get(stream["topic"]) or self._publish_errors.get(key):
+            result.update(state="publish_error", error=failure)
+        elif error:
             result["error"] = error
         return result
 
@@ -604,13 +600,13 @@ class M20StatePlugin:
 
     def _stream_response(self, name, state=None):
         result = {"state": state, "topic_out": self._topic_out(name)}
-        if name != "odometry" and name not in NATIVE_REPORTS:
-            return result
-        status = self.nodes.stream_status("odom" if name == "odometry" else name)
         if name == "odometry":
-            result["stream_status"] = {"odom": status}
-            result["odom_interface"] = self.nodes.odom_interface
-            result.update(self.nodes.odom_stream)
+            status = self.nodes.stream_status("odom")
+            result.update(self.nodes.odom_stream, stream_status={"odom": status}, odom_interface=self.nodes.odom_interface)
+        elif name in NATIVE_REPORTS:
+            status = self.nodes.stream_status(name)
+        else:
+            return result
         result["stream_state"] = "running" if status["state"] == "fresh" else status["state"]
         if "error" in status and state != "idle":
             result.update(state="error", error=status["error"])
