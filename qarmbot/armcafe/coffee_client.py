@@ -582,7 +582,12 @@ class CoffeeApiClient:
         return self._extract_list(data.get("result"))
 
     def set_menu_sale_state(self, menu_id: int, *, on_sale: bool) -> None:
-        """Update a device menu item using the portal's current configuration record."""
+        """Update a device menu item using the portal's current configuration record.
+
+        Note: the portal API requires submitting the full row on update, so this is
+        a read-modify-write without optimistic locking; concurrent edits to other
+        fields on the same row between queryPage and update can be overwritten.
+        """
         corp, equipment = self._require_target()
         target = {"corp_uuid": corp, "equipment_id": equipment}
         source = self.query_menu(**target, state=int(not on_sale))

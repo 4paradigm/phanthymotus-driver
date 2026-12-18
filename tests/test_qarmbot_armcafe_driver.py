@@ -2598,3 +2598,24 @@ def test_device_operation_lists_stay_in_sync():
     schema_ops = {opt["const"] for opt in _OPERATION_OPTIONS}
     assert schema_ops == SIMPLE_DEVICE_OPERATIONS
     assert SIMPLE_DEVICE_OPERATIONS.issubset(HARDWARE_OP_ALLOWED_STATUSES.keys())
+
+
+def test_emit_completion_records_acp_acknowledged_in_last_order(monkeypatch):
+    import qarmbot.armcafe.coffee_plugin as cp_mod
+
+    coffee = CoffeePlugin({"coffee": {"account": "u", "password": "p", "equipment_id": 12}})
+    coffee._last_order = {"action_id": "act_fail", "status": "completed"}
+    coffee._completion_gate.open("act_fail")
+    coffee._completion_gate.release("act_fail")
+    monkeypatch.setattr(cp_mod, "acp_notify", lambda *args, **kwargs: False)
+
+    assert coffee._emit_completion("act_fail", "completed", {"ok": True}) is False
+    assert coffee._last_order["acp_acknowledged"] is False
+
+    coffee._last_order = {"action_id": "act_ok", "status": "completed"}
+    coffee._completion_gate.open("act_ok")
+    coffee._completion_gate.release("act_ok")
+    monkeypatch.setattr(cp_mod, "acp_notify", lambda *args, **kwargs: True)
+
+    assert coffee._emit_completion("act_ok", "completed", {"ok": True}) is True
+    assert coffee._last_order["acp_acknowledged"] is True

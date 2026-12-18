@@ -16,6 +16,9 @@ if TYPE_CHECKING:
 # 200=idle, 406=out_of_materials, 415=not_operating.
 # 423 (busy/making), 410 (offline), 409 (config_error), 0/unknown, and query
 # failures remain blocked for every hardware op.
+# Note: 415 coexisting with device_status=1 (normal) was observed on device 12;
+# allowing 406/415 for maintenance actions is an operational estimate pending
+# per-action real-machine verification on the current qarmbot/armcafe image.
 _MAINTENANCE_ALLOWED_STATUSES: frozenset[int] = frozenset({200, 406, 415})
 HARDWARE_OP_ALLOWED_STATUSES: dict[str, frozenset[int]] = {
     "turnOn": _MAINTENANCE_ALLOWED_STATUSES,

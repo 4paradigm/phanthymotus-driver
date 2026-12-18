@@ -11,7 +11,7 @@
 
 - **单进程单通道**：仅保留云端咖啡机通道（HTTPS API），无需本地机械臂 SDK 编译或安装，单阶段精简构建。
 - **全局配置共享**：仅 `coffee_ops` 暴露 `configSchema`（`scope: shared`），填入一次账号/密码/设备 ID/运维密码后供两张卡片使用；支持环境变量注入（`ARMCAFE_ACCOUNT`、`ARMCAFE_PASSWORD`、`ARMCAFE_CORP_UUID`、`ARMCAFE_WXMINI_ADMIN_TOKEN`、`ARMCAFE_EQUIPMENT_ID`、`ARMCAFE_PRICE_OVERRIDES_JSON`、`ARMCAFE_OPS_PASSWORD`）。
-- **云端地址约束**：`base_url` 仅支持通过环境变量 `ARMCAFE_API_BASE_URL` 配置（默认 `https://coffee.qarmbot.cn`，强制 HTTPS），禁止通过运行时配置接口覆盖，防止 SSRF 与凭据泄露。
+- **云端地址约束**：`base_url` 仅支持通过环境变量 `ARMCAFE_API_BASE_URL` 配置（默认 `https://coffee.qarmbot.cn/api`，强制 HTTPS），禁止通过运行时配置接口覆盖，防止 SSRF 与凭据泄露。
 - **运维密码保护**：每次执行运维业务动作（含只读查询）都必须向当前操作者询问密码，并通过 `ops_password` 传入。密码无默认值，标记为 `x-sensitive: true`，可在 `coffee_ops` 全局设置中填写，或通过 `ARMCAFE_OPS_PASSWORD` 提供。未配置或校验失败时拒绝动作。密码用于操作确认。画布自动调用的 `info`、`start`、`stop` 和共享设置入口 `config` 按框架协议处理。
 - **价格与下单安全**：`coffee_maker` 不接受调用方传入单价，且下单下拉列表仅展示在售且可制作的饮品；运维侧 `coffee_ops.set_price` / `clear_price` 展示完整菜单下拉列表（含在售与 `[已下架]` 饮品）并受 `ops_password` 保护，也可通过启动环境变量 `ARMCAFE_PRICE_OVERRIDES_JSON` 预置。默认部署将卡面设置或清除后的覆盖保存至 `/opt/phanthy-motus/data/prices/armcafe.json`，重启和重建容器后继续生效。启动预置仅在文件不存在时使用，已保存的空对象表示清空。直接运行 Python 时可通过 `ARMCAFE_PRICES_DIR` 启用持久化。若单价覆盖与云端菜单单价均缺失则 fail-closed 拒绝下单。
 - **拉花图片上传安全**：`print_image_path` 仅允许读取 `ARMCAFE_UPLOAD_DIR` 目录内的真实 JPEG/PNG 文件且小于 2MB；`print_image_base64` 同样校验魔数与 2MB 限位。

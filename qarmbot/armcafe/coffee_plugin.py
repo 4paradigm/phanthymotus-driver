@@ -426,22 +426,29 @@ class CoffeePlugin:
         result: dict[str, Any],
         *,
         source: str = "coffee_maker",
-    ) -> None:
+    ) -> bool:
         self._completion_gate.wait(action_id, timeout=10.0)
         if self._notify is not None:
             self._notify(action_id, status, result)
-            return
-        # require_ca_cert=True enforces HTTPS + CERT_REQUIRED against AGENT_CORE_CA_CERT
-        # with check_hostname=False because Agent Core's self-signed cert has no SAN (README_dev.md).
-        acp_notify(
-            action_id,
-            status,
-            result,
-            source,
-            retries=2,
-            verify_ack=True,
-            require_ca_cert=True,
-        )
+            acked = True
+        else:
+            # require_ca_cert=True enforces HTTPS + CERT_REQUIRED against AGENT_CORE_CA_CERT
+            # with check_hostname=False because Agent Core's self-signed cert has no SAN (README_dev.md).
+            acked = bool(
+                acp_notify(
+                    action_id,
+                    status,
+                    result,
+                    source,
+                    retries=2,
+                    verify_ack=True,
+                    require_ca_cert=True,
+                )
+            )
+        with self._lock:
+            if self._last_order is not None and self._last_order.get("action_id") == action_id:
+                self._last_order["acp_acknowledged"] = acked
+        return acked
 
     def _log_error_transition(self, attr_name: str, label: str, err: str | None) -> None:
         with self._lock:
