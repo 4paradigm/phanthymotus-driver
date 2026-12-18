@@ -127,7 +127,6 @@ class OfflineExecutor:
         self.armed_ns = None
         self.first_fault = None
         self.last_target_install = None
-        self.holding_reference = False
         self._thread = None
         self._quit = threading.Event()
 
@@ -180,7 +179,6 @@ class OfflineExecutor:
             self.last_emit_ns = now
             self.armed_ns = now
             self.has_emitted = False
-            self.holding_reference = False
             self.first_fault = None
             self.next_due_ns = now+self.PERIOD_NS
             self.state, self.reason = "armed", "waiting_target"
@@ -246,8 +244,6 @@ class OfflineExecutor:
         with self.lock:
             if self.lease is None or self.closed:
                 raise ValueError("executor_not_armed")
-            if self.holding_reference:
-                raise ValueError("explicit_rearm_required_after_hold")
             try:
                 now = self.clock()
                 self._check_context(self.context, now)
@@ -356,30 +352,8 @@ class OfflineExecutor:
                                      sequence=self.target.token.sequence)
             self.missed_periods += max(0, gap//self.PERIOD_NS-1)
             self.sent_count += 1
-            self.state, self.reason = (("holding_reference", "bounded_hold") if self.holding_reference
-                                       else ("simulating", None))
+            self.state, self.reason = "simulating", None
             return frame
-
-    def hold_reference(self):
-        """Pin the last successful reference, without extending its lease.
-
-        This is a short bounded hold primitive, not a crash-safe physical hold
-        or a policy for final handback. The integration owner must supply the
-        robot-specific termination strategy. Not wired into preview Grip yet.
-        """
-        with self.lock:
-            if (self.lease is None or self.target is None or not self.has_emitted
-                    or self.state == "fault" or self.closed):
-                raise ValueError("successful_reference_required_for_hold")
-            self._check_context(self.context, self.clock())
-            if self.clock() >= self.target.deadline_ns:
-                self._halt("executor_target_expired", "fault")
-                raise ValueError("executor_target_expired")
-            self.target = replace(self.target, joints=tuple(self.reference))
-            self.holding_reference = True
-            self.state, self.reason = "holding_reference", "bounded_hold"
-            self.trace.event("reference_pinned", sequence=self.target.token.sequence,
-                             deadline_ns=self.target.deadline_ns)
 
     def pause(self, reason="operator_pause"):
         with self.lock:
@@ -429,7 +403,7 @@ class OfflineExecutor:
                     "has_emitted": self.has_emitted,
                     "first_fault": self.first_fault,
                     "last_target_install": self.last_target_install,
-                    "holding_reference": self.holding_reference,
+                    "holding_reference": False,  # Preserve the existing status payload.
                     "local_lease_held": self.lease is not None}
 
 

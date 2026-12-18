@@ -131,6 +131,82 @@ class LiveTeleopCardTests(unittest.TestCase):
                 self.frame(grips=grips)
             self.card.step()
 
+    def test_probe_age_starts_before_connect_and_reads_do_not_extend_it(self):
+        start = self.input.now
+
+        def probe():
+            self.input.now += 300_000_000
+            return True
+
+        self.card.motion_player_probe = probe
+        self._start_live()
+        self.input.now = start + 4_500_000_000
+        self.card.bridge.events.extend([self._mode_event(), self._estop_event()])
+        self.card.step()
+        self.assertTrue(self.card.info()["control_ready"])
+        self.assertEqual(self.card._live_observation().observed_ns, start)
+        self.input.now += 500_000_000
+        self.card.executor.bus._check()
+        self.input.now += 1
+        self.card.bridge.events.append(self._estop_event())
+        self.card.step()
+        self.assertFalse(self.card.info()["motion_player_stopped"])
+        with self.assertRaisesRegex(ValueError, "real_control_conditions_unverified"):
+            self.card.executor.bus.claim()
+        self.assertFalse(self.published)
+
+    def test_periodic_probe_uses_bridge_time_and_cannot_refresh_estop(self):
+        self._start_live()
+        self.input.now += 4_000_000_000
+        stamp = self.input.now
+        self.input.now += 250_000_000  # Transport delay counts against the probe lifetime.
+        self.card.bridge.events.extend([self._mode_event(), self._estop_event(),
+            {"kind": "authority", "motion_player_stopped": True, "received_ns": stamp}])
+        self.card.step()
+        self.assertEqual(self.card._live_observation().observed_ns, stamp)
+        self.assertTrue(self.card.info()["control_ready"])
+        self.input.now += 500_000_001
+        self.assertIsNone(self.card._live_observation().estop)
+        self.assertFalse(self.card.info()["control_ready"])
+        self.assertTrue(self.card.info()["motion_player_stopped"])
+        self.card.bridge.events.append({"kind": "external_command"})
+        self.card.step()
+        self.assertFalse(self.card._live_observation().external_writer_absent)
+        self.input.now += 1_000_000_000
+        self.assertTrue(self.card._live_observation().external_writer_absent)
+        self.input.now = stamp + 5_000_000_001
+        self.card.bridge.events.append(self._estop_event())
+        self.card.step()
+        self.assertFalse(self.card.info()["motion_player_stopped"])
+
+    def test_old_or_invalid_probe_cannot_restore_authority(self):
+        self._start_live()
+        self.input.now += 1_000_000_000
+        stamp = self.input.now
+
+        def update(stopped, timestamp):
+            self.card.bridge.events.append({"kind": "authority", "motion_player_stopped": stopped,
+                                            "received_ns": timestamp})
+            self.card.step()
+            return self.card.info()["motion_player_stopped"]
+
+        self.assertFalse(update(False, stamp))
+        self.assertFalse(update(True, stamp - 1))
+        self.assertFalse(update(True, None))
+        self.assertFalse(update(True, stamp - 1))
+        self.assertFalse(update(True, stamp))
+        self.input.now += 1
+        self.assertTrue(update(True, self.input.now))
+        self.assertFalse(update(False, self.input.now))
+        self.assertFalse(update(True, self.input.now))
+        self.input.now += 1
+        self.assertTrue(update(True, self.input.now))
+        self.assertFalse(update(True, None))
+        self.assertFalse(update(True, self.input.now + 1))
+        self.assertFalse(update(True, stamp))
+        self.input.now += 1
+        self.assertFalse(update("false", self.input.now))
+
     def test_tracking_does_not_emit_or_record_an_expired_target_at_300_ms(self):
         self._start_live()
         recording = self.card.dispatch("record_start", {})["recording"]
@@ -265,6 +341,20 @@ class LiveTeleopCardTests(unittest.TestCase):
     def test_live_mode_halts_immediately_on_external_arm_command(self):
         self._assert_live_halt("external_arm_command_detected", kind="external_command",
                                topic="/motion/control/arm_joint_command", frame_id="other")
+
+    def test_live_mode_halts_when_motion_player_returns(self):
+        self._start_live(grip=True)
+        self.card.pipeline.future.result(timeout=2)
+        self._live_tick(count=2)
+        before = len(self.published)
+        self.assertGreater(before, 0)
+        self.input.now += 10_000_000
+        self.card.bridge.events.append({"kind": "authority", "motion_player_stopped": False,
+                                        "received_ns": self.input.now})
+        self.card.step()
+        self.assertEqual(self.card.pipeline.session.reason, "motion_player_active_detected")
+        self.assertIsNone(self.card.executor.lease)
+        self.assertEqual(len(self.published), before)
 
     def test_live_mode_halts_immediately_on_external_pnc_command(self):
         self._assert_live_halt("external_arm_command_detected", kind="external_command",

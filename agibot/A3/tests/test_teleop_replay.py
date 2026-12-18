@@ -80,6 +80,25 @@ class ReplayTest(ReplayFixture):
         self.assertAlmostEqual(peak, 2.)
         self.assertIsNone(self.bus.owner)
 
+    def test_dense_recording_limits_references_by_applied_speed(self):
+        # 导入轨迹每 4 ms 一帧。原始斜率达到或超过 2 rad/s 时，2 倍请求
+        # 退回原速，此时实际写出的参考仍受 0.5 rad/s 约束。
+        for step, requested, applied, peak in ((.005, 1., 1., .5), (.005, 2., 1.6, 2.),
+                                               (.008, 2., 1., .5), (.009, 2., 1., .5)):
+            with self.subTest(step=step, requested=requested):
+                frames = [(i * 4_000_000, pose(right=-i * step)) for i in range(11)]
+                self.writes.clear()
+                self.replay = Replay("dense", frames, self.bus, clock=lambda: self.now, speed_scale=requested)
+                self.assertEqual(self.replay.speed_info()["speed_scale"], applied)
+                for _ in range(25):
+                    reason = self.tick(ms=10)
+                    if not self.replay.active:
+                        break
+                self.assertEqual(reason, "replay_completed")
+                wrist = [position[-1] for _, position, _, _ in self.writes]
+                self.assertEqual(wrist[-1], frames[-1][1][-1])
+                self.assertAlmostEqual(max(abs(b - a) for a, b in zip(wrist, wrist[1:])) / .010, peak)
+
     def test_first_pose_ramp_holds_and_completion_requires_new_feedback_and_confirmed_release(self):
         self.start(((0, 0.), (20, 0.), (30, .004)))
         self.assertIsNone(self.bus.owner)

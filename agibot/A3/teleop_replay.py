@@ -13,7 +13,9 @@ from .teleop_trajectory import MAX_DURATION_NS, model_limits
 REPLAY_START_TOLERANCE = .05  # 起点差异的显示参考，回放从当前实测姿态低速接近。
 START_SPEED_RAD_S = .1
 REPLAY_SPEED_RAD_S = .5
-ACCELERATED_REPLAY_SPEED_RAD_S = 2.  # 仅实际回放倍率大于 1 时使用。
+# 实际倍率大于 1 时，单关节参考变化率上限取工程估算值 2.0 rad/s。
+# 规划器按整段最快片段约束倍率，逐拍再按发令间隔限制参考步长。
+ACCELERATED_REPLAY_SPEED_RAD_S = 2.
 MIN_SPEED_SCALE = .5
 MAX_SPEED_SCALE = 2.
 # 一拍最多覆盖的原始 100 Hz 帧数。限制极密导入轨迹的单次查找开销。

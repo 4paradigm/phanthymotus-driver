@@ -20,6 +20,8 @@ from .teleop_motion_player import MOTION_PLAYER_PORT, child_mdu_host
 
 
 DEFAULT_ARM_OUTPUT_LOCK = "/opt/phanthy-motus/data/a3-arm-output.lock"
+# The bridge waits 4 s between MDU polls. This deadline starts at probe time.
+MOTION_PLAYER_MAX_AGE_NS = 5_000_000_000
 
 
 def arm_output_lock_path(configured=None):
@@ -132,7 +134,7 @@ class ControlStateCache:
             if type(age) is not int or age <= 0:
                 raise ValueError("invalid_state_max_age")
         self.clock_id, self.clock = clock_id, clock
-        self.max_ages = {"mode": mode_age_ns, "estop": estop_age_ns, "authority": estop_age_ns}
+        self.max_ages = {"mode": mode_age_ns, "estop": estop_age_ns, "authority": MOTION_PLAYER_MAX_AGE_NS}
         self.lock = threading.RLock()
         self.samples = {}
         self.sequence = 0
@@ -180,15 +182,25 @@ class ControlStateCache:
                         active = False
             self._update("estop", active, received_ns)
 
-    def update_authority(self, *, external_writer_absent, motion_player_stopped,
-                         evidence_id, received_ns):
+    def update_authority(self, *, motion_player_stopped, received_ns):
+        """Only a new MDU probe can renew the stopped observation."""
         with self.lock:
-            if (type(external_writer_absent) is not bool or type(motion_player_stopped) is not bool
-                    or not isinstance(evidence_id, str) or not evidence_id):
-                raise ValueError("verified_authority_observation_required")
-            self._update("authority", (external_writer_absent, motion_player_stopped, evidence_id), received_ns)
+            old = self.samples.get("authority")
+            stopped = motion_player_stopped is True
+            if old and type(received_ns) is int and received_ns <= old[1]:
+                if received_ns == old[1] and not stopped:
+                    self.samples["authority"] = (False, old[1])
+                return self.samples["authority"][0]
+            try:
+                self._update("authority", stopped, received_ns)
+            except ValueError:
+                # Keep the last timestamp so a delayed success cannot undo a rejection.
+                if old:
+                    self.samples["authority"] = (False, old[1])
+                return False
+            return stopped
 
-    def observation(self):
+    def observation(self, *, external_writer_absent):
         with self.lock:
             now = self.clock()
             values, stamps = {}, []
@@ -198,10 +210,8 @@ class ControlStateCache:
                     value = None
                 values[source] = value
                 stamps.append(stamp)
-            authority = values["authority"]
             return ControlObservation(self.clock_id, min(stamps), values["mode"], values["estop"],
-                authority[0] if authority else None, authority[1] if authority else None,
-                authority[2] if authority else "")
+                external_writer_absent, values["authority"] is True, "periodic_mdu_56444_probe+live_arm_monitor")
 
 
 class RosJointReferenceWriter:
