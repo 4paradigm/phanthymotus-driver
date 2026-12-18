@@ -402,12 +402,46 @@ class TestMotion(unittest.TestCase):
                 return ctrl.step(pose, t+.8)
 
             # Repeated braking with almost no retained yaw, then an overshoot.
-            for i, (angle, rate) in enumerate(((24.70, .30), (24.75, .35),
-                                               (24.70, .38), (26.5, .30), (33.5, -.30))):
+            for i, (angle, rate) in enumerate(((24.70, .35), (24.75, .38),
+                                               (24.70, .38), (26.5, .38), (33.5, -.30))):
                 cmd, done = settle(angle, i * 1.5)
                 self.assertFalse(done)
                 self.assertAlmostEqual(cmd[2], sign * rate)
             self.assertEqual(settle(29., 8.), ((0., 0., 0.), True))
+
+    def test_large_recoil_near_tolerance_keeps_minimum_initial_retry(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        ctrl = RelativeController(initial, dict(x=0., y=0., yaw=math.radians(30)), .2, .5, 0.)
+        for t, angle in ((0., 30.), (.1, 26.65), (.7, 26.65)):
+            cmd, done = ctrl.step(dict(initial, yaw=math.radians(angle), speed=0.,
+                                       angular_speed=0., odom_stamp=t), t)
+            self.assertFalse(done)
+            self.assertEqual(cmd, (0., 0., .3 if t == .7 else 0.))
+
+    def test_large_recoil_retry_keeps_effective_floor_before_short_correction(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        for sign in (-1, 1):
+            target = dict(x=0., y=0., yaw=sign * math.radians(30))
+            ctrl = RelativeController(initial, target, .2, .5, 0.)
+
+            def step(degrees, now, rate=0.):
+                pose = dict(initial, yaw=sign * math.radians(degrees),
+                            speed=0., angular_speed=rate, odom_stamp=now)
+                return ctrl.step(pose, now)
+
+            # The second correction ended in 0.51 s, before the 0.75 s ramp.
+            for t, brake, retained, expected in (
+                    (0., 29.9, 24.29, .35), (2., 32.03, 26.68, .40),
+                    (4., 31.5, 26.63, .45), (6., 31.5, 26.65, .50),
+                    (8., 31.5, 26.60, .50), (9., 31.5, 33.50, -.30)):
+                self.assertEqual(step(brake, t, .15), ((0., 0., 0.), False))
+                self.assertEqual(step(retained, t+.1), ((0., 0., 0.), False))
+                cmd, done = step(retained, t+.7)
+                self.assertFalse(done)
+                self.assertEqual(cmd[:2], (0., 0.))
+                self.assertAlmostEqual(cmd[2], sign * expected)
+                if t == 0.:
+                    self.assertAlmostEqual(step(25., 1.5, .1)[0][2], sign * .40)
 
     def test_repeated_recoil_does_not_extend_stall_deadline(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)

@@ -285,16 +285,20 @@ class RelativeController:
                         return (0., 0., 0.), True
                     self._transition('translate', now)
                     return (0., 0., 0.), False
-                # A brief torso twist can disappear after braking. Only carry
-                # speed into a retry when settled yaw barely changed and the
-                # correction direction is unchanged. Keep the stall deadline.
+                # A short retry can finish before the normal speed ramp.
+                # Use settled progress, not peak torso yaw, to choose its floor.
                 previous = self.last_settled_error
-                if (previous is not None and previous * ea > 0
-                        and abs(previous - ea) <= self.angle_tolerance * self.TURN_SETTLE_FRACTION):
+                same_direction = ea * self.turn_direction > 0
+                margin = self.angle_tolerance * self.TURN_SETTLE_FRACTION
+                large_recoil = self.pure_turn and same_direction and loss >= self.angle_tolerance
+                shortfall = abs(ea) - self.angle_tolerance
+                stalled = (previous is not None and previous * ea > 0
+                           and abs(previous - ea) <= margin)
+                if stalled or (large_recoil and previous is None and shortfall > margin):
                     self.turn_speed_floor = min(self.yaw_speed, self.turn_speed_floor + self.TURN_SPEED_INCREMENT)
-                else:
+                elif not large_recoil:
                     self.turn_speed_floor = self.min_yaw_speed
-                self.recoil = max(0., loss) if ea * self.turn_direction > 0 else 0.
+                self.recoil = max(0., loss) if same_direction else 0.
                 self.turn_direction = math.copysign(1., ea)
                 self.last_settled_error = ea
                 self.turn_speed_changed_at = now
