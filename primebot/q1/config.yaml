@@ -1,4 +1,5 @@
 name: PrimeBot Q1 Explorer Bundle
+upper_replay_enabled: false  # Enable only after commissioning the custom upper interface.
 mcp_port: 15748
 ros_namespace: primebot_q1
 ros:

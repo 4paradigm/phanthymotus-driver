@@ -2,6 +2,7 @@
 from functools import partial
 
 from common.vendor_runtime import run_driver
+from playback_speed import PlaybackSpeedCard, UpperReplayCard
 from action_recording import ActionRecordingCard
 from battery import BatteryCard
 from camera_rgb import CameraRgbCard
@@ -25,7 +26,8 @@ def build_plugins(config, namespace, ros):
     imu = ImuCard(namespace, ros)
     link = VendorLink(config["ros"]["robot_domain_id"],
                       target=partial(run_link, loco_state_output=state.samples,
-                                     imu_output=imu.samples, locomotion=True))
+                                     imu_output=imu.samples, locomotion=True,
+                                     replay_enabled=config.get("upper_replay_enabled") is True))
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
     # Reverse shutdown closes BatteryCard's vendor link before the telemetry queues.
     return [
@@ -38,6 +40,8 @@ def build_plugins(config, namespace, ros):
         NativeTtsCard(link),
         mic,
         LocoCard(link),
+        UpperReplayCard(link),
+        PlaybackSpeedCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),
         CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),

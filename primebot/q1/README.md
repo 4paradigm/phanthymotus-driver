@@ -534,3 +534,91 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+
+### Upper-body replay and Motion Speed Control (experimental)
+
+The standard Q1 bundle provides `upper_replay` and `motion_speed_control`.
+Both drivers use the replay clock in `common/replay_tempo.py` and the same
+eight presets. The speed card declares its own `q1_replay_tempo` resource: it
+changes only the clock of the active recorded replay, does not acquire either
+arm or the waist, and cannot retime the firmware's PlayCustomMotion, gestures,
+walking, or a live teleoperation stream. The replay holds its arm and waist
+resources while it is active. No mode transition, file import or robot-side
+save is performed.
+
+1. `upper_replay.capture` samples measured arms during a separately supervised
+   demonstration. `finish` validates and retains one clip in the vendor process
+   until a new successful capture or restart. A rejected finish can be cancelled
+   with `stop`. This is measured feedback, not the original command trajectory.
+   Check `info.output_enabled` before recording. With output disabled, capture
+   and validation still work but `ready` only means a valid clip. Restarting
+   the driver to enable output discards the in-memory clip.
+2. Hardware output defaults off (`upper_replay_enabled: false`). Commission
+   the [Q1 custom upper interface](https://github.com/PrimebotTech/primebot-q1-sdk/blob/bd4899a5851ec0614db4daca36850bc8d792313e/docs/zh/接口说明.md)
+   and verify clock behaviour (local feedback age 0–100 ms, capture gaps at most 100 ms),
+   exclusive command ownership, mode, stop behavior and
+   the robot-specific motion envelope before enabling. An operator must keep
+   the robot in stable BIPED_CUSTOM_UPPER with no other controller publishing.
+   The experimental bounds below are software limits, not safety ratings.
+3. `upper_replay.play` requires `confirm=true`, defaults to 1x and accepts
+   `speed_scale` from 0.5 to 2. The 100 Hz MC command keeps both waist
+   joints at their measured starting angles and interpolates eight arm joints.
+   Clips must last 1–30 s, remain within 0.30 rad of SDK stand, start and end
+   within 0.04 rad of stand, and stay below 0.5 rad/s. Start mismatch above
+   0.015 rad is rejected. Smaller offsets are aligned at up to 0.15 rad/s
+   before the recording clock starts. Speed changes are refused in this phase.
+   Peak recorded speed constrains the allowed multiplier. Each recorded arm
+   position and each outgoing target must also satisfy the SDK joint limits.
+4. While playing, use `motion_speed_control` with
+   `{"action":"preset","preset":"0.5x"}` or
+   `{"action":"set_speed","speed_scale":1.5}`. The ramp changes by at most
+   2 multiplier units per second. `info` reports requested, target and
+   instantaneous clock rates, bounds and position, not measured motor speeds.
+   Speed queries return `state=ready`, `active`, `replay_state` and, while
+   active, the replay's `action_id`. A transport failure returns `state=error`
+   and a machine-readable `code`. Never infer a new speed from a timeout.
+5. Poll `upper_replay.info` for terminal state. `commands_sent` only means the
+   last command was published. Stop, interruption, loss of valid feedback or
+   mode, excessive tracking error and timer stalls stop further publication.
+   This does not confirm physical standstill or switch modes. Use the hardware
+   stop procedure if necessary. Never rely on software stop for emergency braking.
+
+   A successful lifecycle `stop` returns `idle` with the child state in
+   `replay_state`. An unconfirmed stop returns `unknown`. The completion
+   watcher retries only read-only polls. If no terminal result arrives within
+   62 s it requests stop before Core's 75 s timeout. An unanswered play
+   request also prompts a stop, never a second play. If that stop cannot be
+   confirmed, capture and replay remain blocked until an explicit stop succeeds.
+   During playback, the preset posture `status` query returns `busy` instead
+   of waiting for vendor feedback. Cached info and interrupts remain available.
+
+   The command publisher uses the Q1 SDK interface's Best Effort, Volatile,
+   depth-10 QoS for the 100 Hz custom-joint topic. Feedback is ordered and
+   timed by its source stamps, while freshness and the feedback watchdog use
+   local receipt time so a clock offset between the Orin and robot cannot make
+   every sample look stale. Obviously future, corrupt and out-of-order source
+   samples cannot advance the source watermark. Read-only capture can skip
+   one isolated invalid or unordered sample. A second consecutive reject,
+   a stale local sample or a source gap over 100 ms still aborts capture.
+   Invalid poses and non-increasing source stamps abort active playback.
+
+The replay guards are provisional commissioning constraints. The nearest arm
+joint limit in the SDK table is right shoulder roll (0.0873 rad versus
+-0.22262 rad standing), leaving 0.30992 rad. The 0.30 rad window is a joint
+position check, not collision clearance. The trial velocity cap of 0.5 rad/s
+is below the SDK arm maximum of 22 rad/s. Approach is limited to 30% of the
+trial cap. A 40 ms command gap is four nominal cycles, or up to 0.02 rad of
+reference motion. The 100 ms freshness and 0.10 rad tracking gates are
+engineering assumptions, not measured stopping bounds. Validate tracking,
+stop and mode loss under supervision before considering merge.
+
+For commissioning, record `upper_replay.info.diagnostics` separately after
+capture and after play. Each operation resets these counters. The five
+`feedback_gap_bins_ms` counts are local receipt intervals ≤10, (10,20],
+(20,40], (40,100] and >100 ms. Record `max_feedback_gap_ms`, `max_tick_ms`,
+`max_tracking_rad` and `rejected_capture_samples` alongside the device, image,
+action and observed physical outcome. These software observations alone do
+not verify the robot's stopping behaviour.
+
+Offline from primebot/q1/tests with tests/requirements.txt installed:
+`python -B -m unittest test_upper_replay test_replay_bridge test_integration test_vendor_link test_preset_postures`.

@@ -10,6 +10,8 @@ description: PrimeBot Q1 Explorer Bundle — battery, body IMU, chest light, pre
 build_context_extras:
   - ../../common
 cards:
+  - { name: upper_replay, type: actuator }
+  - { name: motion_speed_control, type: actuator }
   - { name: battery, type: sensor }
   - { name: imu, type: sensor }
   - { name: light, type: actuator }

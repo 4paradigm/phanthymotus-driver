@@ -206,7 +206,8 @@ class TrajectoryControl:
                 maximum = recording.get('max_speed_scale')
                 self.tempo = (ReplayTempo(start - 50_000_000, maximum,
                                          min_scale=recording.get('min_speed_scale', ReplayTempo.MIN_SCALE),
-                                         initial_scale=recording.get('initial_speed_scale', 1.))
+                                         initial_scale=recording.get('initial_speed_scale', 1.),
+                                         initial_position_ns=-50_000_000)
                               if maximum is not None else None)
                 self.last_action['phase'] = 'replaying'
             tempo = self.tempo

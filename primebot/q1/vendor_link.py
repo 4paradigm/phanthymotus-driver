@@ -39,6 +39,7 @@ class LinkSession:
         self._controller, self._tracker_type = PresetController, MotionTracker
         self.transport, self.send = transport, send
         self.motion = motion
+        self.replay = None
         self.light = light
         self.tracker = self.tracker_id = self.outcome = None
         transport.on_common = self.observe
@@ -47,11 +48,49 @@ class LinkSession:
         if self.tracker is not None and self.outcome is None:
             self.outcome = self.tracker.update(common, time.monotonic())
 
+    def stop_replay(self, inbox):
+        # A stop supersedes earlier replay requests still waiting for the main loop.
+        for _ in range(len(inbox)):
+            item = inbox.popleft()
+            if item[0] == "replay":
+                self.send(("reply", item[1], {"state": "cancelled", "accepted": False}))
+            else:
+                inbox.append(item)
+        if self.replay is not None:
+            return self.replay.handle("stop", {})
+        return {"state": "idle"}
+
     def handle(self, kind, rid, payload, deadline):
+        if kind == "replay":
+            if self.replay is None or time.monotonic() >= deadline:
+                result = {"error": "replay_unavailable"}
+            elif payload[0] == "play" and (self.tracker is not None or self.motion.state["busy"]):
+                result = {"error": "motion_busy"}
+            else:
+                result = self.replay.handle(*payload)
+            self.send(("reply", rid, result))
+            return
+        # A preset status probe can wait on a vendor RPC and posture feedback.
+        # Keep it out of the replay loop without blocking interrupts or cached info.
+        if kind == "status" and self.replay is not None and self.replay.playing:
+            self.send(("reply", rid, {"state": "busy", "code": "upper_replay_busy",
+                                      "accepted": False, "execution_confirmed": False,
+                                      "message": "双臂正在回放，请在回放结束后查询姿态"}))
+            return
+        if self.replay is not None and self.replay.playing and kind == "stop_motion":
+            self.replay.handle("stop", {})
+        if self.replay is not None and self.replay.playing and kind in ("motion", "locomotion"):
+            if kind == "motion" or "_completion" in payload[1]:
+                if kind == "locomotion":
+                    payload[1]["_completion"].close()
+                self.send(("reply", rid, {"error": "upper_replay_busy", "accepted": False}))
+                return
         if kind == "reserve_teaching":
             # Covers locomotion workers and a preset whose reply missed its
-            # caller's deadline (and therefore never entered _tracked).
-            idle = (self.tracker is None and self.motion is not None
+            # caller's deadline (and therefore never entered _tracked). An
+            # accepted replay keeps publishing until its command sequence ends.
+            idle = (self.tracker is None and not (self.replay is not None and self.replay.playing)
+                    and self.motion is not None
                     and self.motion.state.get("busy") is False)
             self.send(("reply", rid, {"body_idle": idle}))
             return
@@ -131,7 +170,8 @@ class LinkSession:
             self.tracker = self.tracker_id = self.outcome = None
 
 
-def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False):
+def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False,
+             replay_enabled=False):
     from common import logsafe
     logsafe.install(check_fd=False)
     motion = speech = None
@@ -178,6 +218,9 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                                          observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
             session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send))
+            if motion is not None:
+                from upper_replay import attach_replay
+                session.replay = attach_replay(node, motion, replay_enabled)
             speech = TtsSession(node, conn.send)
             inbox, closing = deque(), False
 
@@ -188,6 +231,10 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                     if message is None:
                         closing = True
                         cancelled.set()
+                        if session.replay is not None:
+                            session.replay.handle("stop", {})
+                    elif message[0] == "replay" and message[2][0] == "stop":
+                        conn.send(("reply", message[1], session.stop_replay(inbox)))
                     elif message[0] == "tts":
                         speech.handle(*message[1:])
                     elif message[0] == "cancel_tts":
@@ -251,6 +298,7 @@ class VendorLink:
         self._cancel = self.mp.Event()
         self._lock = threading.Lock()
         self._call = threading.Lock()
+        self._replay_epoch = 0
         self._closing = threading.Event()
         self._thread = None
         self._process = self._conn = None
@@ -342,22 +390,33 @@ class VendorLink:
         deadline = time.monotonic() + timeout
         light = kind == "light"
         speech = kind == "tts"
-        exclusive = not (light or speech)
+        replay_stop = kind == "replay" and payload[0] == "stop"
+        # Read-only polls have their own request IDs and cannot start motion.
+        # Holding _call across their round trip would reject live speed changes.
+        replay_query = kind == "replay" and payload[0] in ("info", "speed_info")
+        epoch = self._replay_epoch
+        exclusive = not (light or speech or replay_stop or replay_query)
         reserving = kind == "reserve_teaching"
         # stop_motion can issue DEFAULT_POS or a mode switch. No preset can
         # be active under a teaching reservation, so never reset the arms here.
         changes_pose = kind in ("motion", "stop_motion") or (
             kind == "locomotion" and payload[0] not in ("info", "status", "start", "stop", "stop_move"))
+        replay_play = kind == "replay" and payload[0] == "play"
         if exclusive:
             none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
-            if changes_pose:
-                teaching_busy = {"state": "busy", "accepted": False, **none_sent,
+            teaching_busy = {"state": "busy", "accepted": False, **none_sent,
+                             "message": "Recording or playback is using body control. "
+                                        "No motion command was sent."}
+            if replay_play:
+                teaching_busy = {"state": "busy", "error": "teaching_busy", "accepted": False,
+                                 "command_sent": False, "execution_confirmed": False,
                                  "message": "Recording or playback is using body control. "
-                                            "No motion command was sent."}
+                                            "No replay command was sent."}
+            if changes_pose or replay_play:
                 with self._lock:
                     if self._teaching_id is not None:
                         return teaching_busy
-            if not self._call.acquire(timeout=0 if reserving else timeout):
+            if not self._call.acquire(timeout=0 if (kind == "replay" or reserving) else timeout):
                 return {"state": "busy", **none_sent, "message": "另一个请求仍在处理，本次未发送"}
         else:
             none_sent = {"accepted": False, "command_sent": False, "execution_confirmed": False}
@@ -368,13 +427,17 @@ class VendorLink:
                 return {"state": "busy", **none_sent, "message": "厂家连接正忙，本次未发送"}
             try:
                 # A reservation may have started while we waited for _call.
-                if changes_pose and self._teaching_id is not None:
+                if (changes_pose or replay_play) and self._teaching_id is not None:
                     return teaching_busy
                 if cancelled is not None and cancelled.is_set():
                     return {"state": "cancelled", **none_sent, "message": "卡片已停止，本次未发送"}
                 if not self._ready or self._closing.is_set():
                     return {"state": "initializing", **none_sent,
                             "message": "正在连接 Q1（网线、机身或厂家服务未就绪）；本次未发送或排队指令"}
+                if replay_stop:
+                    self._replay_epoch += 1
+                elif kind == "replay" and epoch != self._replay_epoch:
+                    return {"state": "cancelled", "accepted": False}
                 if light and self._call.locked():
                     # Checked while holding the link lock, which a motion request
                     # also takes before sending: the child reads one message at a
@@ -393,7 +456,7 @@ class VendorLink:
                     slot["progress"].update(accepted=None, command_sent=None)
                 rid = uuid4().hex
                 self._pending[rid] = slot
-                if exclusive and not reserving:
+                if exclusive and not reserving and kind != "replay":
                     self._cancel.clear()
                 try:
                     # Leave the child time to answer its own timeout through the pipe.
