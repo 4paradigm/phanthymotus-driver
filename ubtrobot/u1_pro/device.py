@@ -1516,8 +1516,8 @@ class AudioPlugin:
         returned_uuid = _vendor_action_uuid(result)
         timeout = PLAYBACK_TIMEOUT
         if kind == "play_text":
-            # Match Agent Core's estimate for long utterances, using the text sent to the SDK.
-            timeout = max(timeout, len(payload["text"]) / 3 + 10)
+            # Match Agent Core's estimate (len(text) / 3 + 10) using the text sent to the SDK.
+            timeout = len(payload["text"]) / 3 + 10
         with self._lock:
             if self._active is active:
                 active["vendor_uuid"] = returned_uuid or vendor_uuid

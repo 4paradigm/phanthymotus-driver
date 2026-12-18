@@ -1135,19 +1135,23 @@ class U1CardContractTests(unittest.TestCase):
 
         nodes = FakeNodes()
         expression = device.ExpressionPlugin(device.AudioPlugin(nodes))
-        result = expression.dispatch("play", {"name": "smile"})
-        self.assertEqual(result["state"], "queued")
-        self.assertEqual(expression.audio._active["vendor_uuid"], "adapter-1")
-        expression.audio._on_playback_state({"uuid": "adapter-1", "phase": "result",
-                                              "success": True, "state_name": "COMPLETED"})
-        head = device.HeadPlugin(expression.audio)
-        result = head.dispatch("play", {"name": "shake"})
-        self.assertEqual(result["state"], "queued")
-        self.assertEqual(expression.audio._active["vendor_uuid"], "adapter-2")
-        self.assertEqual([name for name, _params in nodes.string_calls],
-                         ["play_action", "play_action"])
-        self.assertEqual([params["action"] for _name, params in nodes.string_calls], ["A007", "A011"])
-        self.assertTrue(all(params["uuid"] for _name, params in nodes.string_calls))
+        with mock.patch.object(device, "_acp_notify"):
+            result = expression.dispatch("play", {"name": "smile"})
+            self.assertEqual(result["state"], "queued")
+            self.assertEqual(expression.audio._active["vendor_uuid"], "adapter-1")
+            expression.audio._on_playback_state({"uuid": "adapter-1", "phase": "result",
+                                                  "success": True, "state_name": "COMPLETED"})
+            head = device.HeadPlugin(expression.audio)
+            result = head.dispatch("play", {"name": "shake"})
+            self.assertEqual(result["state"], "queued")
+            self.assertEqual(expression.audio._active["vendor_uuid"], "adapter-2")
+            self.assertEqual([name for name, _params in nodes.string_calls],
+                             ["play_action", "play_action"])
+            self.assertEqual([params["action"] for _name, params in nodes.string_calls], ["A007", "A011"])
+            self.assertTrue(all(params["uuid"] for _name, params in nodes.string_calls))
+            expression.audio._on_playback_state({"uuid": "adapter-2", "state": "SUCCEEDED"})
+            self.assertIsNone(expression.audio._active)
+            self.assertIsNone(expression.audio._playback_timer)
 
     def test_video_stream_enables_distinct_eye_topics_and_closes(self):
         import device
@@ -1510,10 +1514,10 @@ class U1CardContractTests(unittest.TestCase):
                 self.assertEqual(playback["reason"], "x" * 512)
                 self.assertNotIn("progress", playback)
 
-    def test_playback_timeout_uses_sent_text_length_for_long_utterances(self):
+    def test_playback_timeout_uses_sent_text_length_without_floor(self):
         import device
 
-        for text, expected in (("hello", 120), ("字" * 600, 210), ("字" * 5000, 4096 / 3 + 10)):
+        for text, expected in (("hello", 5 / 3 + 10), ("字" * 600, 210), ("字" * 5000, 4096 / 3 + 10)):
             with self.subTest(length=len(text)), mock.patch.object(device.threading, "Timer") as timer:
                 plugin = device.AudioPlugin(FakeNodes())
                 result = plugin.dispatch("speak", {"text": text})
