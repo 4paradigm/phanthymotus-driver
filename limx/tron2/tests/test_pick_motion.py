@@ -189,6 +189,13 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         await self.job.observe()
         self.assertEqual([m['title'] for m in self.commands], [CLAW])
 
+    async def test_high_bent_arms_move_directly_to_observation(self):
+        # Shanghai DACH_TRON2A_379: both hands clear the table despite the right arm angles.
+        self.ws.q = [-.6981, 1.0472, -1.0472, -1.0472, .5236, -.5236, -.5236,
+                     -.9, -.9, .95, -.95, .55, -.6, .7]
+        await self.job.observe()
+        self.assertEqual([c['data']['joint'] for c in self.commands if c['title'] == 'request_movej'], [Q])
+
     async def test_table_height_selects_lateral_lift_from_same_posture(self):
         start = motion.SIDE_Q.copy()
         start[3] = start[10] = -1.3

@@ -27,10 +27,9 @@ def _chain(points, side):
 def _low(q, table_z_min_m):
     threshold = table_z_min_m + .02
     points = Geometry().positions(q)
-    for side, i in (('L', 0), ('R', 7)):
+    for side in 'LR':
         hand, *tips = _chain(points, side)[4:]
-        if (hand[2] < max(-.55, threshold) or min(p[2] for p in tips) < max(-.57, threshold)
-                or (abs(q[i+2]) > .7 and q[i+3] > -1)):
+        if hand[2] < max(-.55, threshold) or min(p[2] for p in tips) < max(-.57, threshold):
             return True
     return False
 
