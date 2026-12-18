@@ -23,9 +23,10 @@ UPPER_JOINTS = (
 )
 # Software limits inside the SDK's ±90° yaw and ±15° roll.
 WAIST = {
-    # +yaw turns to the robot's left (observed on the robot); the roll sign is not yet observed.
-    "yaw_deg": ("waist_yaw_joint", "转腰目标角度（°，相对正直站立，正值向左、负值向右）", -60, 60),
-    "roll_deg": ("waist_roll_joint", "侧倾目标角度（°，相对正直站立；正负方向待真机确认）", -10, 10),
+    # Positive is the robot's left for both. Observed on the robot: +waist_yaw_joint
+    # turns left but +waist_roll_joint leans right, so roll is sent negated.
+    "yaw_deg": ("waist_yaw_joint", "转腰目标角度（°，相对正直站立，正值向左、负值向右）", -60, 60, 1),
+    "roll_deg": ("waist_roll_joint", "侧倾目标角度（°，相对正直站立，正值向左、负值向右）", -10, 10, -1),
 }
 # Gains of the SDK's upper_body_control example.
 STIFFNESS, DAMPING = 20.0, 3.0
@@ -71,7 +72,7 @@ def upper_pose(joints):
 
 def turn_parameters(args):
     values = {}
-    for key, (_, label, low, high) in WAIST.items():
+    for key, (_, label, low, high, _sign) in WAIST.items():
         value = args.get(key, 0)
         if type(value) not in (int, float) or not low <= value <= high:
             raise ValueError(f"{label}应在 {low} 到 {high} 之间")
@@ -88,4 +89,10 @@ def turn_parameters(args):
 
 
 def waist_targets(values):
-    return {joint: math.radians(values[key]) for key, (joint, *_rest) in WAIST.items()}
+    return {joint: sign * math.radians(values[key]) for key, (joint, *_rest, sign) in WAIST.items()}
+
+
+def card_angles(joints):
+    """Joint positions in radians as the card's degrees, positive to the robot's left."""
+    return {f"measured_{key}": round(sign * math.degrees(joints[joint]), 2)
+            for key, (joint, *_rest, sign) in WAIST.items()}

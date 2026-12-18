@@ -342,7 +342,7 @@ and run `turn` for one bounded excursion:
 | Parameter | Range | Meaning |
 |---|---|---|
 | `yaw_deg` | −60 to 60 | Waist yaw target from upright; positive turns to the robot's left |
-| `roll_deg` | −10 to 10 | Waist roll target from upright; the side each sign leans to is not yet confirmed on the robot |
+| `roll_deg` | −10 to 10 | Waist roll target from upright; positive leans to the robot's left, as for yaw |
 | `hold_s` | 0 to 10 (default 1) | Hold at the target before returning |
 | `duration_s` | 0.5 to 10 (default 1.5) | One-way transition time; lengthened automatically so the cosine profile never exceeds 0.6 rad/s |
 
@@ -367,6 +367,9 @@ and returns to `BIPED_WALK_RUN`.
 Measured with the same command sequence on the Shanghai Q1 Explorer (2026-12-17, stiffness 20): commands of +5°, +20°
 and ±60° reached 3.9°, 17.7° and about ±55° from the start pose, so the result always gives
 the measured angle. Mode changes in both directions were accepted every time.
+With the card image (2026-12-18), a 5° roll to the right measured 7.5°: roll overshoots
+under gravity where yaw falls short, so the full ±10° may lean about 12–13°. The joint
+leans right for positive `waist_roll_joint`, so the card negates roll both ways.
 `/aima/hal/joint/state` arrives at about 19 Hz.
 
 ## Deployment

@@ -45,8 +45,12 @@ class ParameterTest(unittest.TestCase):
                 waist.turn_parameters(args)
 
     def test_targets_are_radians_on_the_sdk_joint_names(self):
+        # Both card angles are positive to the left; the roll joint leans right when positive.
         self.assertEqual(waist.waist_targets({"yaw_deg": 45, "roll_deg": -9}),
-                         {"waist_yaw_joint": math.radians(45), "waist_roll_joint": math.radians(-9)})
+                         {"waist_yaw_joint": math.radians(45), "waist_roll_joint": math.radians(9)})
+        self.assertEqual(waist.card_angles({"waist_yaw_joint": math.radians(-27.77),
+                                            "waist_roll_joint": math.radians(7.51)}),
+                         {"measured_yaw_deg": -27.77, "measured_roll_deg": -7.51})
 
 
 class ProfileTest(unittest.TestCase):

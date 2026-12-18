@@ -448,8 +448,7 @@ class MotionController:
         sample = joints["sample"]
         if not sample or not sample[1] or time.monotonic() - sample[0] > waist.JOINT_FRESH_S:
             return None
-        return {"measured_yaw_deg": round(math.degrees(sample[1]["waist_yaw_joint"]), 2),
-                "measured_roll_deg": round(math.degrees(sample[1]["waist_roll_joint"]), 2)}
+        return waist.card_angles(sample[1])
 
     def close(self):
         self.cancel.set()

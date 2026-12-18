@@ -170,7 +170,7 @@ class WaistCard(LocoCard):
     def get_tools(self):
         properties = {key: {"type": "number", "description": label, "minimum": low, "maximum": high,
                             "default": 0}
-                      for key, (_, label, low, high) in waist.WAIST.items()}
+                      for key, (_, label, low, high, _sign) in waist.WAIST.items()}
         properties["hold_s"] = {"type": "number", "description": "到位后保持时长（秒）",
                                 "minimum": 0, "maximum": waist.MAX_HOLD_S, "default": waist.DEFAULT_HOLD_S}
         properties["duration_s"] = {
