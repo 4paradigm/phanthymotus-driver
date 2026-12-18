@@ -77,6 +77,10 @@ def compose_override(
     return {
         "services": {
             service: {
+                # Map the bus rather than one USB device number so serial
+                # selection still works after the host enumerates it at boot.
+                "volumes": ["/dev/bus/usb:/dev/bus/usb"],
+                "device_cgroup_rules": ["c 189:* rmw"],
                 "environment": {
                     "PIPER_CAN_INTERFACE": "",
                     "PIPER_USB_CAN_SERIAL": serial,

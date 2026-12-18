@@ -61,6 +61,42 @@ class PiperDeploymentTests(unittest.TestCase):
         self.assertEqual(env_map(override['environment'])['PIPER_CAMERA_ENABLED'], '1')
 
 
+class PiperTransportTests(unittest.TestCase):
+    def test_socketcan_keeps_usb_keeper_off(self):
+        with (
+            patch.dict("os.environ", {"PIPER_CAN_INTERFACE": "can1"}, clear=True),
+            patch("agilex.piper.usb_keeper.start") as start_keeper,
+        ):
+            runtime = build_plugins({}, "agilex", None)[0]
+
+        self.assertEqual(runtime.config["can_interface"], "can1")
+        self.assertEqual(runtime.config["can_transport"], "socketcan")
+        start_keeper.assert_not_called()
+
+    def test_usb_serial_selects_direct_transport_and_starts_keeper(self):
+        with (
+            patch.dict("os.environ", {"PIPER_USB_CAN_SERIAL": "arm-one"}, clear=True),
+            patch("agilex.piper.device.Path.is_dir", return_value=True),
+            patch("agilex.piper.usb_keeper.start") as start_keeper,
+        ):
+            runtime = build_plugins({}, "agilex", None)[0]
+
+        self.assertEqual(runtime.config["usb_serial"], "arm-one")
+        self.assertEqual(runtime.config["can_transport"], "gs_usb")
+        start_keeper.assert_called_once_with()
+
+    def test_conflicting_transport_overrides_fail_before_opening_usb(self):
+        config = {"PIPER_USB_CAN_SERIAL": "arm-one", "PIPER_CAN_INTERFACE": "can1"}
+        with (
+            patch.dict("os.environ", config, clear=True),
+            patch("agilex.piper.usb_keeper.start") as start_keeper,
+        ):
+            with self.assertRaises(ValueError):
+                build_plugins({}, "agilex", None)
+
+        start_keeper.assert_not_called()
+
+
 class PiperDiagnosticTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -105,7 +141,8 @@ class PiperDiagnosticTests(unittest.TestCase):
                 self.runtime.config['can_interface'] = 'can1'
                 result = diagnose.diagnose('http://fake/mcp')
                 self.assertTrue(result['passed'], result['errors'])
-                self.assertEqual(set(result['cards']), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth'})
+                self.assertEqual(set(result['cards']), {'arm_control', 'motion_planner', 'joints', 'model',
+                                                        'piper_photo', 'piper_camera_live', 'piper_camera_depth'})
                 calls = [p for method, p in self.requests if method == 'tools/call']
                 self.assertEqual(calls, [
                     {'name': 'arm_control', 'arguments': {'action': 'info'}},

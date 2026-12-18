@@ -4,10 +4,12 @@ Pose convention matches piper_sdk@8d4dc29/kinematics/piper_fk.py:
 R = Rz(yaw) Ry(pitch) Rx(roll), mm and degrees. No inverse kinematics.
 """
 from dataclasses import dataclass
+from itertools import chain
 import json
 import math
 import time
 
+from agilex.piper.mac_can import CanWriteUnconfirmed
 from agilex.piper.intent_motion import (EndPose, DirectionUnavailable, JointLimitViolation,
                                        checked_state, cartesian_start_check, end_pose, fresh)
 
@@ -267,19 +269,30 @@ def send_target(driver, target, speed, kind, require_permission, *, hold=False,
             cartesian_start_check(driver, final_state)
         if not hold and motion_mode == 'point_to_point':
             require_path_permission()
+        if not hold:
+            driver._check_cancelled()
+            require_permission()
+        on_target_submission()
         if kind == 'pose':
-            on_target_submission()
             driver.arm.EndPoseCtrl(*raw)
         else:
-            on_target_submission()
             driver.arm.JointCtrl(*raw)
         return sent_at
 
 
 def execute_target(driver, target, speed, kind, *, require_permission, report=lambda data: None,
                    tcp_offset=None, tip_goal=None, clock=time.monotonic, sleep=time.sleep,
-                   motion_mode='linear', require_path_permission=None, boundary_settling=False):
-    """Submit one SDK trajectory; require fresh post-submission stable arrival."""
+                   motion_mode='linear', require_path_permission=None, boundary_settling=False,
+                   intermediate_joints=(), check_progress=None):
+    """Stream optional joint samples, then confirm only the final SDK target."""
+    if intermediate_joints and kind != 'joints':
+        raise ValueError('Intermediate joint targets require joint mode.')
+
+    def check():
+        require_permission()
+        if check_progress is not None:
+            check_progress()
+
     checked_state(driver, ready=True)
     if kind == 'pose':
         end_pose(driver)
@@ -300,15 +313,18 @@ def execute_target(driver, target, speed, kind, *, require_permission, report=la
         target_attempted = True
     try:
         driver._check_cancelled()
-        require_permission()
-        sent_at = send_target(driver, target, speed, kind, require_permission,
-                             motion_mode=motion_mode, require_path_permission=require_path_permission,
-                             on_submission=submitted, on_target_submission=target_started)
-        target_submitted = True
+        check()
+        for sample in chain(intermediate_joints, (target,)):
+            sent_at = send_target(driver, sample, speed, kind, check,
+                                  motion_mode=motion_mode, require_path_permission=require_path_permission,
+                                  on_submission=submitted, on_target_submission=target_started)
+            target_submitted = True
+        if intermediate_joints:
+            sent_at = time.time()
         deadline, stable_since = clock()+MOVEMENT_TIMEOUT_SECONDS, None
         while clock() < deadline:
             driver._check_cancelled()
-            require_permission()
+            check()
             if motion_mode == 'point_to_point':
                 require_path_permission()
             try:
@@ -349,7 +365,7 @@ def execute_target(driver, target, speed, kind, *, require_permission, report=la
                 stable_since = clock() if stable_since is None else stable_since
                 if clock()-stable_since >= .5:
                     driver._check_cancelled()
-                    require_permission()
+                    check()
                     result = {'executed': True, 'target_kind': kind, 'target': values, 'actual': actual,
                               'motion_mode': path,
                               'message': 'Target reached and stable.'}
@@ -382,7 +398,7 @@ def execute_target(driver, target, speed, kind, *, require_permission, report=la
                 elif attempted:
                     exc.args = (f'The controller reported {status} during motion setup. '
                         'The requested target was not submitted. No fault clear was sent.',)
-        suppress_hold = (isinstance(exc, (JointLimitViolation, DirectionUnavailable))
+        suppress_hold = (isinstance(exc, (JointLimitViolation, DirectionUnavailable, CanWriteUnconfirmed))
                          or getattr(exc, 'failure_code', None) in {
                              'cartesian_start_at_joint_limit', 'cartesian_start_near_wrist_alignment'})
         if attempted and not suppress_hold:
@@ -399,7 +415,7 @@ def execute_target(driver, target, speed, kind, *, require_permission, report=la
                     'target_kind': kind, 'motion_mode': path, 'first_error_feedback': first_feedback,
                     'measured_hold_sent': held,
                     'hold_unconfirmed_reason': (None if held else
-                        'No follow-up target after a controller rejection, measured-limit violation or boundary refusal.' if suppress_hold else
+                        'No follow-up target after an unconfirmed CAN write or a controller or limit refusal.' if suppress_hold else
                         'Feedback or permission did not allow a verified hold.'),
                     'actual_feedback': failure_feedback(driver)})
         except Exception:

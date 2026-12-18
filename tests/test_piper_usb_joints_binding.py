@@ -19,6 +19,8 @@ def test_uses_chosen_adapter_serial_with_two_arms(tmp_path):
     assert configure_feedback.compose_override("1-2.4", tmp_path) == {
         "services": {
             "agilex-piper": {
+                "volumes": ["/dev/bus/usb:/dev/bus/usb"],
+                "device_cgroup_rules": ["c 189:* rmw"],
                 "environment": {
                     "PIPER_CAN_INTERFACE": "",
                     "PIPER_USB_CAN_SERIAL": "arm-two",
@@ -76,6 +78,8 @@ def test_cli_selects_serial_and_uses_existing_service_name(tmp_path, monkeypatch
     override = json.loads(capsys.readouterr().out)
     assert override["services"] == {
         "workcell-piper": {
+            "volumes": ["/dev/bus/usb:/dev/bus/usb"],
+            "device_cgroup_rules": ["c 189:* rmw"],
             "environment": {"PIPER_CAN_INTERFACE": "", "PIPER_USB_CAN_SERIAL": "arm-one"}
         }
     }

@@ -103,9 +103,13 @@ def _sibling_imports(driver_dir: Path) -> dict:
     silently sees `simulator`, finds no sibling by that name, and passes. That
     is exactly how `suite.py` shipped absent from a COPY list and took the
     container down on startup, with this test green.
+    Imports nested inside a function or `try:` block count too. `device.py`
+    defers `from agilex.piper import usb_keeper` to build_plugins, so an
+    anchored pattern never saw it: the module shipped absent from the COPY
+    list and every container restarted on `ModuleNotFoundError` at startup.
     """
     modules = {p.stem for p in driver_dir.glob('*.py')}
-    pattern = re.compile(r'^\s*(?:from|import)\s+([a-z_][a-z0-9_.]*)', re.M)
+    pattern = re.compile(r'(?:^|\s)(?:from|import)\s+([a-z_][a-z0-9_.]*)', re.M)
     found: dict = {}
     for source in driver_dir.glob('*.py'):
         # A driver's own tests live beside it and are deliberately not copied

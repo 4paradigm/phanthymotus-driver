@@ -10,6 +10,10 @@ import urllib.request
 from uuid import uuid4
 
 
+class UnconfirmedMotion(RuntimeError):
+    """A cancellation request alone cannot establish a terminal outcome."""
+
+
 class ActionCompletions:
     MAX_RECORDS = 64
     ATTEMPTS = 4
@@ -105,7 +109,7 @@ class ActionCompletions:
                 return
 
 
-def run_async(runtime, name, action, args, *, error_text=str):
+def run_async(runtime, name, action, args, *, error_text=str, execute=None, cancel_event=None):
     """Reserve once, publish one outcome, then deliver it outside the motion lock."""
     reservation = runtime.operation(name, action)
     reservation.__enter__()
@@ -126,9 +130,11 @@ def run_async(runtime, name, action, args, *, error_text=str):
     def perform():
         runtime.worker_context.reserved = (name, action)
         try:
-            outcome.update(status='completed', result=runtime.dispatch_sync(action, dict(args)))
+            dispatch = execute or runtime.dispatch_sync
+            outcome.update(status='completed', result=dispatch(action, dict(args)))
         except BaseException as exc:
-            cancelled = runtime.cancel.is_set()
+            cancelled = not isinstance(exc, UnconfirmedMotion) and (
+                runtime.cancel.is_set() or (cancel_event is not None and cancel_event.is_set()))
             outcome.update(status='cancelled' if cancelled else 'error',
                            result={'state': 'cancelled' if cancelled else 'failed', 'error': error_text(exc)})
         finally:

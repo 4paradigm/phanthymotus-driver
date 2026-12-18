@@ -229,7 +229,8 @@ PIPER_MOTION_ENABLED=0 .venv-piper/bin/python -m agilex.piper.mac_main
 Mac USB-CAN 还有主机门禁：启动时 PIPER_MOTION_ENABLED=0 只允许信息查询；现场确认后
 由主机人员用 1 启动控制。人工许可卡片目前只支持 Ubuntu SocketCAN，不绕过 Mac 主机门禁。
 只连一台 candleLight/gs_usb 适配器，停止其他控制程序。Mac 相机仅选 RealSense，不自动
-选择内置摄像头；不启动 ROS，因此 dds_published=false。gs_usb/libusb/PyObjC 不进入 Ubuntu 镜像。
+选择内置摄像头；不启动 ROS，因此 dds_published=false。Ubuntu 镜像的 candleLight 模式使用系统
+libusb 和 gs_usb，PyObjC 仅用于 Mac。
 
 ## 旧代码和验收
 
