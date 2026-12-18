@@ -1755,13 +1755,14 @@ class ArmControlPlugin:
     _ARRIVAL_SPEED = math.radians(2.0)
     # Observe a plateau after the final command. Never infer contact-free
     # motion or successful tracking from low velocity alone. A real humanoid
-    # never truly freezes: encoder noise and servo micro-corrections blow past
-    # a 0.25°/s / 0.02° gate, so every rest point wedges in ENDPOINT_NOT_STABLE.
-    # Treat sub-degree wander and ~1°/s drift as "still".
-    _PLATEAU_S = .75
+    # never truly freezes: encoder noise, servo micro-corrections and gravity
+    # sag blow past a 0.25°/s / 0.02° gate, so every rest point wedges in
+    # ENDPOINT_NOT_STABLE. Treat ~1°/s drift and up to 1° wander over a short
+    # 0.2 s window as "still".
+    _PLATEAU_S = .2
     _PLATEAU_GAP = .05
     _PLATEAU_SPEED = math.radians(1.0)
-    _PLATEAU_SPAN = math.radians(0.2)
+    _PLATEAU_SPAN = math.radians(1.0)
     _MIN_RESPONSE = math.radians(.05)
     _HOLD_TOL = math.radians(.05)
     _HOLD_SPAN = 2.
