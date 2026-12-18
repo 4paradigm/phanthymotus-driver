@@ -6715,12 +6715,17 @@ class HomePlugin:
 
     def _give_up(self, action_id: str, chassis_id, result: dict):
         """Report failure and cancel the chassis action this poll started, if it is still current."""
+        result["chassis_cancelled"] = False
         try:
             current = self._slamtec.get_nav_status()
             if chassis_id is not None and str(current.get("action_id")) == str(chassis_id):
-                result["chassis_cancel"] = self._slamtec.cancel_current_action()
+                cancel = self._slamtec.cancel_action()
+                if self._error(cancel):
+                    result["chassis_cancel_error"] = cancel["error"]
+                else:
+                    result["chassis_cancelled"] = True
         except Exception as exc:
-            result["chassis_cancel"] = {"error": str(exc)}
+            result["chassis_cancel_error"] = str(exc)
         _acp_notify(action_id, "error", result, "home")
 
     def _poll_loop(self, action_id: str, action: str, context: dict, chassis_id=None):

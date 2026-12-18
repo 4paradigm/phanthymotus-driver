@@ -131,3 +131,37 @@ def test_home_poll_does_not_complete_when_action_disappears():
     home._poll_loop("a", "go_home", {})
     assert calls[0][1] == "error"
     assert calls[0][2]["error"] == "action_disappeared"
+
+
+def _give_up(current_id, *, stall, timeout):
+    """A running GoHome (chassis id 1) that never moves, until the poll gives up."""
+    module, home, client = _plugin({"action_state": 1, "result": 0, "action_id": current_id})
+    calls = []
+    module._acp_notify = lambda *args: calls.append(args)
+    home._STALL_TIMEOUT = stall
+    home._ACTION_TIMEOUT = timeout
+    home._active_poll = "a"
+    home._poll_loop("a", "go_home", {}, 1)
+    return calls, client
+
+
+def test_home_stall_cancels_own_chassis_action():
+    calls, client = _give_up(1, stall=0, timeout=60)
+    assert client.calls == [("cancel",)]
+    assert calls[0][1] == "error"
+    assert calls[0][2]["error"] == "stall_timeout"
+    assert calls[0][2]["chassis_cancelled"] is True
+
+
+def test_home_timeout_cancels_own_chassis_action():
+    calls, client = _give_up(1, stall=60, timeout=-1)
+    assert client.calls == [("cancel",)]
+    assert calls[0][2]["error"] == "timeout"
+    assert calls[0][2]["chassis_cancelled"] is True
+
+
+def test_home_give_up_leaves_newer_chassis_action_alone():
+    calls, client = _give_up(2, stall=0, timeout=60)
+    assert client.calls == []
+    assert calls[0][2]["error"] == "stall_timeout"
+    assert calls[0][2]["chassis_cancelled"] is False
