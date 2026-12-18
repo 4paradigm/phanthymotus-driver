@@ -4,6 +4,8 @@ ros_namespace: ""   # 留空则自动使用 hostname
 plugins:
   state:
     enabled: true
+  emergency_stop:
+    enabled: true
   loco:
     enabled: true
   # 底盘的流式控制卡片（motus.control/1 的 twist）。和上面的 loco 是同一个身体的
