@@ -87,6 +87,57 @@ class ResetGripperTests(unittest.IsolatedAsyncioTestCase):
         self.reader.read_gripper.assert_not_awaited()
         self.assert_no_arm()
 
+    async def test_reset_to_work_has_its_own_head_flag_and_rejects_invalid_inputs_before_preempt(self):
+        schema = self.adapter._arm_control_tool()['inputSchema']
+        flags = ['high_retract', 'release_gripper', 'reset_head']
+        self.assertEqual(schema['x-action-params']['reset_to_work']['params'], flags)
+        self.assertIs(schema['properties']['reset_head']['default'], True)
+        for key in flags:
+            for value in (0, 1, 'false', None):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    await self.adapter.execute_tool('arm_control', {'action': 'reset_to_work', key: value})
+        for action in ('reset', 'raise_to_workbench', 'info'):
+            with self.assertRaises(ValueError):
+                await self.adapter.execute_tool('arm_control', {'action': action, 'reset_head': False})
+        self.reader.configuration.update(mode='wheel_foot')
+        with self.assertRaises(ValueError):
+            await self.adapter.execute_tool('arm_control', {'action': 'reset_to_work'})
+        self.adapter.arm_servo.preempt.assert_not_awaited()
+        self.reader.read_gripper.assert_not_awaited()
+        self.assert_no_arm()
+
+    async def test_reset_to_work_checks_grasp_and_replans_after_verified_release(self):
+        request = {'action': 'reset_to_work'}
+        with patch.object(self.adapter.reset, 'call', side_effect=AssertionError('must not load home')):
+            with self.assertRaises(MoveError) as caught:
+                await self.adapter.execute_tool('arm_control', request)
+            self.assertEqual(caught.exception.code, 'gripper_holding_object')
+            self.reader.send_gripper.assert_not_awaited()
+            self.assert_no_arm()
+
+            def released(*args):
+                self.feedback(DEFAULT_NATURAL_HOME_Q)
+                return True
+
+            self.report.side_effect = released
+            await self.adapter.execute_tool('arm_control', dict(request, release_gripper=True))
+        self.reader.send_gripper.assert_awaited_once()
+        action, stages, details = self.arm.await_args.args
+        self.assertEqual(action, 'reset_to_work')
+        self.assertEqual([s['label'] for s in stages], ['workbench_intermediate', 'rua_work_ready'])
+        self.assertIs(details['reset_head'], True)
+        self.assertEqual(details['head_target_deg'], [-50., 0.])
+
+    async def test_reset_to_work_without_head_dispatches_even_one_arm_stage_through_acp(self):
+        self.state.update(left_opening=1)
+        await self.adapter.execute_tool('arm_control', {'action': 'reset_to_work', 'reset_head': False})
+        self.adapter.motion.dispatch.assert_not_awaited()
+        action, stages, details = self.arm.await_args.args
+        self.assertEqual(action, 'reset_to_work')
+        self.assertEqual([s['label'] for s in stages], ['rua_work_ready'])
+        self.assertIs(details['reset_head'], False)
+        self.assertNotIn('head_target_deg', details)
+
     async def test_either_side_holding_raw_boundaries_blocks_without_writes(self):
         for left, right in ((10, 93), (1, 75), (40, 45)):
             self.state.update(left_opening=left, right_opening=right)

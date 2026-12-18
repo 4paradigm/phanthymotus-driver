@@ -1099,7 +1099,7 @@ class ArmWorkbenchExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_schema_contract_and_head_timeout_isolation(self):
         tools = {t['name']: t for t in self.adapter.tools()}
         arm = tools['arm_control']['inputSchema']
-        self.assertEqual(arm['properties']['action']['enum'], ['move', 'raise_to_workbench', 'reset'])
+        self.assertEqual(arm['properties']['action']['enum'], ['move', 'raise_to_workbench', 'reset', 'reset_to_work'])
         self.assertEqual(arm['properties']['time']['minimum'], 0.1)
         self.assertEqual(arm['properties']['time']['maximum'], 60)
         self.assertEqual(arm['properties']['time']['default'], 8.0)
@@ -1109,10 +1109,10 @@ class ArmWorkbenchExecutionTests(unittest.IsolatedAsyncioTestCase):
                 'then': {'properties': {'time': {'minimum': 2.0, 'default': 4.0}}},
             },
         ])
-        self.assertEqual(arm['x-completion'], {'actions': ['move', 'raise_to_workbench', 'reset'], 'timeout': ARM_ACP_TIMEOUT})
+        self.assertEqual(arm['x-completion'], {'actions': ['move', 'raise_to_workbench', 'reset', 'reset_to_work'], 'timeout': ARM_ACP_TIMEOUT})
         self.assertEqual(ARM_ACP_TIMEOUT, 200)
         self.assertEqual(arm['x-resource'], ['arm_l', 'arm_r'])
-        self.assertEqual(set(arm['x-action-params']), {'move', 'raise_to_workbench', 'reset'})
+        self.assertEqual(set(arm['x-action-params']), {'move', 'raise_to_workbench', 'reset', 'reset_to_work'})
         self.assertEqual(arm['x-action-params']['raise_to_workbench']['params'], ['time'])
         # move_head keeps its untouched 120s ACP timeout.
         self.assertEqual(tools['move_head']['inputSchema']['x-completion'], {'timeout': ACP_TIMEOUT})

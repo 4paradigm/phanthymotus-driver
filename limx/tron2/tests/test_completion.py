@@ -289,7 +289,7 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_completion_schema_and_actuator_only_health_not_falsely_ready(self):
         adapter=Adapter(lambda *args:None,settings(enabled_cards=['arm_control']))
         tool=adapter.tools()[0]['inputSchema']
-        self.assertEqual(tool['x-completion'],{'actions':['move','raise_to_workbench','reset'],'timeout':200})
+        self.assertEqual(tool['x-completion'],{'actions':['move','raise_to_workbench','reset','reset_to_work'],'timeout':200})
         self.assertEqual(tool['x-resource'],['arm_l','arm_r'])
         self.assertEqual((await adapter.health(None)).status,503)
         adapter.reader.accept_info(info())

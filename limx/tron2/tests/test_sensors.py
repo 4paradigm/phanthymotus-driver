@@ -550,7 +550,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         arm = next(t for t in tools if t['name'] == 'arm_control')
         self.assertEqual(arm['type'], 'actuator')
         props = arm['inputSchema']['properties']
-        self.assertEqual(props['action']['enum'], ['move', 'raise_to_workbench', 'reset'])
+        self.assertEqual(props['action']['enum'], ['move', 'raise_to_workbench', 'reset', 'reset_to_work'])
         self.assertEqual(props['joint']['minItems'], 14)
         self.assertEqual(props['joint']['maxItems'], 14)
         self.assertEqual(props['joint']['type'], ['array', 'string'])
@@ -559,7 +559,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(arm['inputSchema']['x-action-params']['reset']['params'],
                          ['high_retract', 'release_gripper'])
         self.assertNotIn('pose_name', props)
-        self.assertEqual(set(arm['inputSchema']['x-action-params']), {'move', 'raise_to_workbench', 'reset'})
+        self.assertEqual(set(arm['inputSchema']['x-action-params']), {'move', 'raise_to_workbench', 'reset', 'reset_to_work'})
 
     async def test_removed_cards_are_not_discovered_or_callable(self):
         self.adapter.enabled.append('arm_control')

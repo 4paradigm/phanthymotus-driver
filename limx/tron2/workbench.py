@@ -29,6 +29,15 @@ WORKBENCH_HIGH_RETRACT_Q = (
 HIGH_RETRACT_GRASPER_X_M = 0.34
 HIGH_RETRACT_GRASPER_Z_M = -0.25
 
+# RUA demonstration start pose; head angles use the public pitch/yaw convention.
+WORK_READY_ARM_DEG = (
+    -40., 60., -60., -60., 30., -30., -30.,
+    -40., -60., 60., -60., -30., -30., 30.,
+)
+RUA_WORK_READY_Q = tuple(math.radians(angle) for angle in WORK_READY_ARM_DEG)
+RUA_WORK_HEAD_PITCH_DEG = -50.
+RUA_WORK_HEAD_YAW_DEG = 0.
+
 RAISE_TO_WORKBENCH_DEFAULT_TIME = 4.0
 RAISE_TO_WORKBENCH_MIN_TIME = 2.0
 RAISE_TO_WORKBENCH_MAX_TIME = 60.0
@@ -184,6 +193,55 @@ def plan_raise_to_workbench(current_q, stage_duration=RAISE_TO_WORKBENCH_DEFAULT
     }
 
 
+def _reset_arm_stages(current_q, waypoints, direct_reset=None):
+    stages = []
+    for label, q in waypoints:
+        if direct_reset is None:
+            delta = max(abs(math.degrees(a - b)) for a, b in zip(current_q, q))
+            duration = duration_for_change(delta)
+        else:
+            duration = direct_reset['duration_seconds']
+        current_q, duration = validate_movej(list(q), duration)
+        stages.append({
+            'label': label,
+            'target_pose': 'natural_home' if label == 'home' else label,
+            'target_q': current_q,
+            'duration': duration,
+        })
+    return stages
+
+
+def plan_reset_to_work(current_q, *, high_retract=False, reset_head=True):
+    """Plan the DACH arm stages only; the executor handles the optional final head move."""
+    if type(high_retract) is not bool or type(reset_head) is not bool:
+        raise ValueError('high_retract and reset_head must be booleans')
+    waypoints = []
+    if high_retract or not _at_pose(current_q, RUA_WORK_READY_Q):
+        ee = arm_ee_positions(current_q)
+        if any(_arm_is_low(current_q, ee, side, offset) for side, offset in (('left', 0), ('right', 7))):
+            waypoints.append(('workbench_intermediate', WORKBENCH_INTERMEDIATE_Q))
+        elif not _at_pose(current_q, WORKBENCH_HIGH_RETRACT_Q) and (high_retract or any(
+            abs(y) < .40 and (x > HIGH_RETRACT_GRASPER_X_M or z > HIGH_RETRACT_GRASPER_Z_M)
+            for x, y, z in (arm['grasper'] for arm in ee.values())
+        )):
+            waypoints.append(('workbench_high_retract', WORKBENCH_HIGH_RETRACT_Q))
+    waypoints.append(('rua_work_ready', RUA_WORK_READY_Q))
+    stages = _reset_arm_stages(current_q, waypoints)
+    plan = {
+        'action': 'reset_to_work',
+        'target_pose': 'rua_work_ready',
+        'routed_via_intermediate': stages[0]['label'] == 'workbench_intermediate',
+        'routed_via_high_retract': stages[0]['label'] == 'workbench_high_retract',
+        'reset_head': reset_head,
+        'stages_total': len(stages),
+        'stages': stages,
+        'duration_seconds': sum(stage['duration'] for stage in stages),
+    }
+    if reset_head:
+        plan['head_target_deg'] = [RUA_WORK_HEAD_PITCH_DEG, RUA_WORK_HEAD_YAW_DEG]
+    return plan
+
+
 def plan_reset_stages(reset_data, *, enable_workbench_routing=True, high_retract=False):
     """Build a direct MoveJ or, for identified DACH arms only, route via one or two waypoints."""
     if type(high_retract) is not bool:
@@ -200,20 +258,7 @@ def plan_reset_stages(reset_data, *, enable_workbench_routing=True, high_retract
         waypoints.append(('workbench_intermediate', WORKBENCH_INTERMEDIATE_Q))
     waypoints.append(('home', target_q))
 
-    stages = []
-    for label, q in waypoints:
-        if routed:
-            delta = max(abs(math.degrees(a - b)) for a, b in zip(current_q, q))
-            duration = duration_for_change(delta)
-        else:
-            duration = reset_data['duration_seconds']
-        current_q, duration = validate_movej(list(q), duration)
-        stages.append({
-            'label': label,
-            'target_pose': 'natural_home' if label == 'home' else label,
-            'target_q': current_q,
-            'duration': duration,
-        })
+    stages = _reset_arm_stages(current_q, waypoints, direct_reset=None if routed else reset_data)
     return {
         **reset_data,
         'action': 'reset',
@@ -233,6 +278,10 @@ __all__ = [
     'WORKBENCH_HIGH_RETRACT_Q',
     'HIGH_RETRACT_GRASPER_X_M',
     'HIGH_RETRACT_GRASPER_Z_M',
+    'WORK_READY_ARM_DEG',
+    'RUA_WORK_READY_Q',
+    'RUA_WORK_HEAD_PITCH_DEG',
+    'RUA_WORK_HEAD_YAW_DEG',
     'RAISE_TO_WORKBENCH_DEFAULT_TIME',
     'RAISE_TO_WORKBENCH_MIN_TIME',
     'RAISE_TO_WORKBENCH_MAX_TIME',
@@ -243,4 +292,5 @@ __all__ = [
     'needs_high_retract_for_reset',
     'plan_raise_to_workbench',
     'plan_reset_stages',
+    'plan_reset_to_work',
 ]
