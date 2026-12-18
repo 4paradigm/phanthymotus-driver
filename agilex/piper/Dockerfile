@@ -3,17 +3,38 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
+# Independent optional mirrors for missing AMD64 dependencies; keep archive signatures.
+ARG PIPER_APT_MIRROR=
+ARG PIPER_ROS_APT_MIRROR=
 ARG PIPER_SDK_URL=https://github.com/agilexrobotics/piper_sdk/archive/8d4dc29bd6e753066dedee235c008e90ecb2ab4a.zip
 ARG PIPER_SDK_SHA256=89dfa296331abc04b8d7ca5ebbc4dbe21bed44e521e85e8c4716a81e41305c29
 # The project base already contains these packages. Only an explicit alternate
 # base (for example amd64) needs to install missing packages.
-RUN missing=""; \
+RUN set -e; missing=""; \
     for package in python3-pip libusb-1.0-0 ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs; do \
         dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed' \
             || missing="$missing $package"; \
     done; \
     if [ -n "$missing" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends $missing \
+        if [ -n "$PIPER_APT_MIRROR" ]; then \
+            case "$PIPER_APT_MIRROR" in *[!a-zA-Z0-9.-]*) exit 1;; esac; \
+            for file in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do \
+                [ -f "$file" ] || continue; \
+                sed -E -i --follow-symlinks -e "s|https?://archive.ubuntu.com/ubuntu|https://${PIPER_APT_MIRROR}/ubuntu|g" -e "s|https?://security.ubuntu.com/ubuntu|https://${PIPER_APT_MIRROR}/ubuntu|g" "$file"; \
+            done; \
+        fi; \
+        if [ -n "$PIPER_ROS_APT_MIRROR" ]; then \
+            printf '%s\n' "$PIPER_ROS_APT_MIRROR" | grep -Eq '^https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9._/-]+)?$' || exit 1; \
+            if [ ! -e /etc/apt/sources.list.d/ros2.list ] && [ ! -e /etc/apt/sources.list.d/ros2.sources ] && [ -f /usr/share/ros-apt-source/ros2.sources ]; then \
+                ln -s /usr/share/ros-apt-source/ros2.sources /etc/apt/sources.list.d/ros2.sources; \
+            fi; \
+            for file in /etc/apt/sources.list.d/ros2.list /etc/apt/sources.list.d/ros2.sources; do \
+                [ -f "$file" ] || continue; \
+                sed -E -i --follow-symlinks -e "s|https?://packages.ros.org/ros2/ubuntu|${PIPER_ROS_APT_MIRROR%/}|g" \
+                    -e 's/^Types: deb deb-src$/Types: deb/' -e '/^deb-src /d' "$file"; \
+            done; \
+        fi; \
+        apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 update && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-install-recommends $missing \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work
