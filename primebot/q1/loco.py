@@ -1,4 +1,8 @@
-"""Motus actions for the Q1 walking controller."""
+"""Motus actions for the Q1 walking controller and waist.
+
+WaistCard lives here because the vendor subprocess imports waist.py, which must
+stay free of ROS and driver runtime dependencies.
+"""
 import math
 import multiprocessing
 import os
@@ -86,7 +90,7 @@ class MotionCard:
     """What the cards on the one motion worker share: the link request and the lifecycle."""
 
     ACTION_CLASS: type
-    DISABLED_MESSAGE = "卡片已停用"
+    DISABLED_MESSAGE: str
 
     def __init__(self, link):
         self.link = link
@@ -210,6 +214,7 @@ class WaistCard(MotionCard):
             "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
         }]
         # BIPED_CUSTOM_UPPER takes both arms as well, and the base must stand still.
+        schema["x-is-dangerous"] = True
         schema["x-resource"] = ["base", "waist", "arm_l", "arm_r"]
         schema["x-completion"] = {"actions": list(waist.TURN), "timeout": 120}
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},

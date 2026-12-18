@@ -334,12 +334,15 @@ After a successful stop, the originating card reports `cancelled` to Core using 
 
 ## Waist turns with `waist`
 
-The Q1 SDK drives the two waist joints only through the custom upper-body mode
-`BIPED_CUSTOM_UPPER` (1014) on `/aima/mc/custom/joint/command`, and every frame must carry
-all ten upper joints (both arms and the waist). Add **PrimeBot Q1 Explorer Bundle → waist**
-and run `turn` for one bounded excursion. Like `loco` and `preset_postures`, `waist` is
-enabled by default. You can disable it with the card toggle in the panel. While disabled,
-a confirmed `turn` returns “腰部卡已停用”.
+Unlike `loco` and `preset_postures`, which are enabled by default, **`waist` starts
+disabled**. Turning the waist requires the undocumented upper-body mode
+`BIPED_CUSTOM_UPPER` (1014), which also drives both arms. Every frame on
+`/aima/mc/custom/joint/command` must carry commands for all ten upper-body joints.
+
+Add **PrimeBot Q1 Explorer Bundle → waist** to the panel. After each driver startup,
+the operator must select **启用腰部卡** (`start`) before running `turn`. Use `stop`
+to disable the card again. While disabled, `turn` returns “腰部卡已停用” and sends
+no commands to the robot, even with `confirm=true`.
 
 As with `preset_postures` and `action_recording`, check that the waist and both arms
 have room to move and explicitly pass `confirm=true` for every `turn`. The controls
@@ -352,20 +355,22 @@ have room to move and explicitly pass `confirm=true` for every `turn`. The contr
 | `hold_s` | 0 to 10 (default 1) | Hold at the target before returning; with 0 a fresh reading may show the joint still in motion because it lags 0.3–0.5 s |
 | `duration_s` | 0.5 to 10 (default 1.5) | One-way transition time; lengthened automatically so the cosine profile never exceeds 0.6 rad/s (a conservative estimate, not a measured limit) |
 
-While still in `BIPED_WALK_RUN`, the card reads the ten joints from `/aima/hal/joint/state`
-as the start pose and waits up to 1 s for the MC to subscribe to the command topic. It then
-requests `BIPED_CUSTOM_UPPER` with frames holding that pose already streaming (the MC ignores
-them until it enters the mode), so the arms are commanded from the first moment. If the MC
-does not report `BIPED_CUSTOM_UPPER` within 2 s, the card reports `error` and switches back
-to `BIPED_WALK_RUN`. On successful entry, it eases the waist to the target
+While still in `BIPED_WALK_RUN`, the card waits up to 1 s for all ten joints on
+`/aima/hal/joint/state` to establish the start pose, then up to 1 s for the MC to subscribe
+to the command topic. As soon as it requests `BIPED_CUSTOM_UPPER`, the card streams frames
+holding that pose. The MC ignores them until it enters the mode. If entry confirmation
+times out, the card reports `error` and attempts to restore `BIPED_WALK_RUN`.
+On successful entry, it eases the waist to the target
 at 100 Hz (stiffness 20, damping 3, as in the SDK example), holds, eases back to the start
 pose and switches back to `BIPED_WALK_RUN`. Only then is the action `completed`. The result
 reports `target_yaw_deg`, `target_roll_deg`, `transition_s` and `transition_completed`.
 The last field tells you whether the command profile finished, not whether the joint
-reached the target. At the end of the hold, the card reads `measured_yaw_deg` and
-`measured_roll_deg`. If the joint state is more than 0.3 s old, both fields are `null`
-and `measurement_note` explains why. A stop during the outward transition skips the
-hold and omits both measured angles.
+reached the target. The card reads `measured_yaw_deg` and `measured_roll_deg` at the end
+of the hold, in degrees rounded to two decimal places. If stopped during the outward
+turn or hold, it samples both angles when it handles the stop, before returning.
+`measurement_note` then reads “停止时的实测角度，随后已回正到起始姿态”. In either case,
+if the joint state is incomplete or more than 0.3 s old, both fields are `null` and
+`measurement_note` explains why.
 
 The SDK limits are
 ±90° yaw and ±15° roll; the card keeps a margin because exceeding them can trip the
@@ -378,14 +383,20 @@ an active `loco` action, and vice versa. This shared emergency stop is intention
 matches the `on_interrupt_motion` and `on_interrupt_all` bindings. Calling `stop` disables
 that card and cancels the active task only if it belongs to that card.
 
-The card declares `x-resource`
+The card sets `x-is-dangerous` to `true`, declares `x-resource`
 `base`, `waist`, `arm_l` and `arm_r`, and binds `on_interrupt_motion` / `on_interrupt_all`
 to `stop_move`, which ends the turn or hold early and eases back to the starting pose
 at the 0.6 rad/s peak speed limit before leaving the mode. A stop during the return
 also uses this limit for the remaining distance, ignoring `duration_s`. A stopped
-turn reports `cancelled`. During the wait to enter `BIPED_CUSTOM_UPPER` (up to 2 s),
-`stop_move` cannot interrupt the wait. The pose stays unchanged. Once entry is
-confirmed, the card honors the stop and eases back to the starting pose.
+turn reports `stopped` in `status` and `cancelled` to Agent Core.
+
+Before the card sends the `BIPED_CUSTOM_UPPER` request, `stop_move` cancels preparation
+without requesting that mode or sending any joint frames. Once the request is sent,
+`stop_move` cannot interrupt the wait for entry. The card holds the start pose while
+it waits. The confirmation loop has a 2 s timeout after the request succeeds. Service
+calls have separate timeouts (up to 1 s for discovery and 2 s for a response).
+If stopped before the waist leaves the start pose, the card skips the return motion
+and the 0.3 s settling hold and goes straight back to `BIPED_WALK_RUN` after entry.
 
 - If the robot falls, is lifted or another controller changes the mode, the card stops
   turning the waist within 0.1 s (MC state arrives at 50 Hz). It sends at most one more

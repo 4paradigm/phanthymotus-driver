@@ -101,6 +101,7 @@ class CardTest(unittest.TestCase):
 
     def test_schema_declares_exclusion_completion_and_interrupts(self):
         schema = self.schema()
+        self.assertIs(schema["x-is-dangerous"], True)
         self.assertEqual(schema["x-resource"], ["base", "waist", "arm_l", "arm_r"])
         self.assertEqual(schema["x-completion"]["actions"], ["turn"])
         self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "stop_move"})

@@ -1,6 +1,7 @@
 """Q1 SDK walking mode and velocity commands, on the vendor DDS participant."""
 import math
 import time
+from contextlib import nullcontext
 from threading import Event, Lock, Thread
 
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
@@ -63,7 +64,8 @@ class MotionController:
         self.close_deadline = None
         self.closing = Event()
         self.worker = None
-        self.disabled_tools = set()
+        # The new upper-body motion card defaults to disabled on every restart. Operators use start (启用腰部卡) in the panel.
+        self.disabled_tools = {waist.TOOL}
         self.active_tool = None
         self.cleanup_source = True
         self.state = {"state": "idle", "busy": False}
@@ -172,11 +174,17 @@ class MotionController:
         """One service call; *keep* runs at 100 Hz while it is pending (the waist's hold frames)."""
         available = client.wait_for_service(timeout_sec=self.budget(1))
         self.budget(0)
-        if not available:
-            raise RuntimeError(f"服务不可用：{client.srv_name}")
-        header = request.header if isinstance(request, SetMcAction.Request) else request.request.header
-        header.stamp = self.node.get_clock().now().to_msg()
-        future = client.call_async(request)
+        setting_mode = isinstance(request, SetMcAction.Request)
+        entering_upper = setting_mode and request.command.action_desc == waist.CUSTOM_UPPER[0]
+        # A stop can arrive during service discovery. Serialize only entry dispatch with stop_move.
+        with self.lock if entering_upper else nullcontext():
+            if entering_upper and self.cancel.is_set():
+                raise MotionCancelled()
+            if not available:
+                raise RuntimeError(f"服务不可用：{client.srv_name}")
+            header = request.header if setting_mode else request.request.header
+            header.stamp = self.node.get_clock().now().to_msg()
+            future = client.call_async(request)
         try:
             if keep is None:
                 self.executor.spin_until_future_complete(future, timeout_sec=self.budget(2))
@@ -344,10 +352,11 @@ class MotionController:
         while not self.cancel.is_set():
             now = time.monotonic()
             sample = self.sample
-            if not sample or now - sample[0] > 0.5:
+            fault = body_fault(sample)
+            if fault == "stale":
                 raise RuntimeError("收步期间运控状态过期")
             received, native = sample
-            if native.is_fallen or native.lift_state.is_lifted or native.action_info.action_desc != WALK:
+            if fault == "down" or native.action_info.action_desc != WALK:
                 raise RuntimeError("收步期间姿态或行走模式已改变")
             if received > started and not native.is_moving:
                 if quiet_since is None:
@@ -389,30 +398,40 @@ class MotionController:
             # hold frames go out from the moment BIPED_CUSTOM_UPPER is requested.
             start = self.fresh_upper_pose(joints)
             self.wait_for_subscriber(publisher)
+            if self.cancel.is_set():
+                raise MotionCancelled()
             stream["pose"] = start
             requested = True
-            # Not cancellable once requested: a stop still leaves through the return path below.
-            self.switch_mode(*waist.CUSTOM_UPPER, (WALK,), keep=keep, timeout=ENTRY_WAIT_S)
+            try:
+                self.switch_mode(*waist.CUSTOM_UPPER, (WALK,), keep=keep, timeout=ENTRY_WAIT_S)
+            except MotionCancelled:
+                # Only possible before SetMcAction was dispatched. No WALK cleanup is needed.
+                requested = False
+                raise
             target = {**start, **waist.waist_targets(args)}
             span = waist.transition_time(start, target, args["duration_s"])
             with self.lock:
                 self.state = {**self.state, "state": "turning", "transition_s": round(span, 3)}
             completed = self.ease(publisher, stream, start, target, span, stop=self.cancel)
-            measured = None
             if completed:
                 with self.lock:
                     self.state = {**self.state, "state": "holding"}
                 self.hold(publisher, stream, args["hold_s"], stop=self.cancel)
-                measured = self.measured_waist(joints)
             with self.lock:
+                stopped = self.cancel.is_set()
+                measured = self.measured_waist(joints)
                 self.state = {**self.state, "state": "returning"}
             self.return_to(publisher, stream, start, args["duration_s"])
-            self.hold(publisher, stream, self.budget(waist.SETTLE_S))
             result = {"target_yaw_deg": args["yaw_deg"], "target_roll_deg": args["roll_deg"],
                       "transition_s": round(span, 3), "transition_completed": completed}
             if measured is not None:
                 result.update(measured)
-            elif completed:
+                if stopped:
+                    result["measurement_note"] = "停止时的实测角度，随后已回正到起始姿态"
+            elif stopped:
+                result.update(measured_yaw_deg=None, measured_roll_deg=None,
+                              measurement_note="停止时关节状态过期或不完整，未能读到实测角度")
+            else:
                 result.update(measured_yaw_deg=None, measured_roll_deg=None,
                               measurement_note=f"关节状态超过 {waist.JOINT_FRESH_S} s 未更新，未能读到实测角度")
             return result
@@ -482,6 +501,8 @@ class MotionController:
         """Like move()'s check, but bounded: discovery of a new publisher can take a moment."""
         deadline = time.monotonic() + 1
         while not publisher.get_subscription_count():
+            if self.cancel.is_set():
+                raise MotionCancelled()
             if time.monotonic() >= deadline:
                 raise RuntimeError("关节指令话题没有订阅者，未发送关节指令")
             self.executor.spin_once(timeout_sec=.02)
@@ -501,12 +522,15 @@ class MotionController:
 
     def fresh_upper_pose(self, joints):
         deadline = time.monotonic() + 1
-        while time.monotonic() < deadline:
+        while True:
+            if self.cancel.is_set():
+                raise MotionCancelled()
+            if time.monotonic() >= deadline:
+                raise RuntimeError("未收到完整的上肢与腰部关节状态，未发送关节指令")
             self.executor.spin_once(timeout_sec=.02)
             sample = joints["sample"]
             if sample and sample[1] and time.monotonic() - sample[0] <= waist.JOINT_FRESH_S:
                 return dict(sample[1])
-        raise RuntimeError("未收到完整的上肢与腰部关节状态，未发送关节指令")
 
     def publish_upper(self, publisher, stream):
         if stream["pose"] is None:
@@ -555,12 +579,15 @@ class MotionController:
             next_tick = self.tick(publisher, stream, next_tick)
 
     def return_to(self, publisher, stream, start, duration):
-        """Ease back to *start* over *duration*; on cancellation, the rest at the speed cap."""
+        """Ease back to *start* and settle, using the speed cap after a stop."""
+        if all(abs(stream["pose"][name] - value) < 1e-6 for name, value in start.items()):
+            return
         while True:
             fast = self.cancel.is_set()
             span = waist.transition_time(stream["pose"], start, 0 if fast else duration)
             if self.ease(publisher, stream, dict(stream["pose"]), start, span,
                          stop=None if fast else self.cancel):
+                self.hold(publisher, stream, self.budget(waist.SETTLE_S))
                 return
 
     @staticmethod

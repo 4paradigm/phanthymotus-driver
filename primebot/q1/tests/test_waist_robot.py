@@ -35,7 +35,7 @@ STAND = dict(zip(waist.UPPER_JOINTS, (-0.0198, -0.0002, 0.0172, 0.2251, -0.0035,
 
 
 @unittest.skipUnless(RUN, "requires the Q1 driver image")
-class WaistRobotTest(unittest.TestCase):
+class WaistRobotFixture(unittest.TestCase):
     def setUp(self):
         self.callbacks = queue.Queue()
         callbacks = self.callbacks
@@ -172,8 +172,33 @@ class WaistRobotTest(unittest.TestCase):
         with self.lock:
             return list(self.commands)
 
-    def assert_smooth(self, yaw):
-        steps = [abs(b - a) * waist.RATE_HZ for a, b in zip(yaw, yaw[1:])]
+
+class WaistStartupTest(WaistRobotFixture):
+    def test_waist_card_starts_disabled(self):
+        def turn():
+            return self.call("turn", confirm=True, yaw_deg=10)
+
+        refused = {"error": "腰部卡已停用", "state": "idle"}
+        self.assertEqual(turn(), refused)
+        self.assertEqual(self.mode_requests, [])
+        self.assertEqual(self.frames(), [])
+
+        self.assertEqual(self.call("start")["state"], "ready")
+        self.expect(turn(), "completed")
+        self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
+        self.assertTrue(self.frames())
+
+        self.assertEqual(self.call("stop")["state"], "idle")
+        self.assertEqual(turn(), refused)
+
+
+class WaistRobotTest(WaistRobotFixture):
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.call("start")["state"], "ready")
+
+    def assert_smooth(self, angles):
+        steps = [abs(b - a) * waist.RATE_HZ for a, b in zip(angles, angles[1:])]
         self.assertLess(max(steps), waist.MAX_SPEED_RAD_S * 1.3)
 
     def test_turn_goes_out_holds_and_comes_back_with_arms_still(self):
@@ -200,6 +225,35 @@ class WaistRobotTest(unittest.TestCase):
         self.assert_smooth(yaw)
         self.assertEqual(self.velocity, [])
 
+    def roll_without_yaw(self, roll_deg):
+        # An omitted yaw targets upright, so start at exactly zero yaw.
+        with self.lock:
+            self.positions["waist_yaw_joint"] = 0.
+        reply = self.call("turn", confirm=True, roll_deg=roll_deg, hold_s=.2)
+        result = self.expect(reply, "completed")
+        self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
+        self.assertEqual(self.mode, WALK)
+        self.assertTrue(result["transition_completed"])
+        self.assertAlmostEqual(result["measured_roll_deg"], roll_deg, delta=.5)
+        frames = self.frames()
+        roll = [frame["waist_roll_joint"] for _, frame, _ in frames]
+        self.assertAlmostEqual(roll[-1], STAND["waist_roll_joint"])
+        self.assert_smooth(roll)
+        for _, frame, _ in frames:
+            self.assertAlmostEqual(frame["waist_yaw_joint"], 0.)
+        return roll
+
+    def test_positive_roll_leans_left_and_returns_without_yaw(self):
+        # Positive card roll leans left. The SDK's raw joint is positive to the right.
+        roll = self.roll_without_yaw(5)
+        self.assertAlmostEqual(min(roll), -math.radians(5))
+        self.assertAlmostEqual(max(roll), STAND["waist_roll_joint"])
+
+    def test_negative_roll_leans_right_and_returns_without_yaw(self):
+        roll = self.roll_without_yaw(-5)
+        self.assertAlmostEqual(max(roll), math.radians(5))
+        self.assertAlmostEqual(min(roll), STAND["waist_roll_joint"])
+
     def test_stale_joint_state_at_the_end_of_the_hold_is_reported(self):
         reply = self.call("turn", confirm=True, yaw_deg=15, hold_s=1.5, duration_s=.5)
         self.wait(lambda: self.call("status")["state"] == "holding")
@@ -211,15 +265,45 @@ class WaistRobotTest(unittest.TestCase):
         self.assertIn("未能读到实测角度", result["measurement_note"])
         self.assertEqual(self.mode, WALK)
 
+    def test_stop_while_waiting_for_joints_never_enters_custom_upper(self):
+        self.mode = WALK
+        self.wait(lambda: self.call("info").get("last_mode") == WALK)
+        self.publish_joints = False
+        reply = self.call("turn", confirm=True, yaw_deg=10)
+        # The command publisher is created just before the worker waits for the start pose.
+        self.wait(lambda: self.robot.count_publishers("/aima/mc/custom/joint/command") > 0)
+        self.assertEqual(self.call("status")["state"], "preparing")
+        self.assertEqual(self.call("stop_move")["state"], "stopping")
+        self.publish_joints = True
+        self.expect(reply, "stopped")
+        self.assertEqual(self.mode_requests, [])
+        self.assertEqual(self.frames(), [])
+        self.assertEqual(self.mode, WALK)
+
     def test_stop_during_hold_returns_smoothly_and_reports_cancelled(self):
         reply = self.call("turn", confirm=True, yaw_deg=-30, hold_s=8)
         self.wait(lambda: self.call("status")["state"] == "holding")
         self.assertEqual(self.call("stop_move")["state"], "stopping")
-        self.expect(reply, "stopped")
+        result = self.expect(reply, "stopped")
+        self.assertAlmostEqual(result["measured_yaw_deg"], -30, delta=.5)
+        self.assertAlmostEqual(result["measured_roll_deg"], 0, delta=.5)
+        self.assertEqual(result["measurement_note"], "停止时的实测角度，随后已回正到起始姿态")
         yaw = [frame["waist_yaw_joint"] for _, frame, _ in self.frames()]
         self.assertAlmostEqual(min(yaw), -math.radians(30))
         self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
         self.assert_smooth(yaw)
+        self.assertEqual(self.mode, WALK)
+
+    def test_stop_during_hold_with_stale_joints_reports_no_angles(self):
+        reply = self.call("turn", confirm=True, yaw_deg=10, duration_s=.5, hold_s=5)
+        self.wait(lambda: self.call("status")["state"] == "holding")
+        self.publish_joints = False
+        time.sleep(waist.JOINT_FRESH_S + .2)
+        self.assertEqual(self.call("stop_move")["state"], "stopping")
+        result = self.expect(reply, "stopped")
+        self.assertIsNone(result["measured_yaw_deg"])
+        self.assertIsNone(result["measured_roll_deg"])
+        self.assertIn("停止时关节状态", result["measurement_note"])
         self.assertEqual(self.mode, WALK)
 
     def test_stop_during_transition_halts_and_returns(self):
@@ -229,11 +313,12 @@ class WaistRobotTest(unittest.TestCase):
         self.assertEqual(self.call("stop_move")["state"], "stopping")
         result = self.expect(reply, "stopped")
         self.assertFalse(result["transition_completed"])
-        self.assertNotIn("measured_yaw_deg", result)
         yaw = [frame["waist_yaw_joint"] for _, frame, _ in self.frames()]
         turned = min(yaw)
         self.assertLess(turned, STAND["waist_yaw_joint"] - math.radians(2))
         self.assertGreater(turned, -math.radians(40) + math.radians(5))
+        self.assertAlmostEqual(result["measured_yaw_deg"], math.degrees(turned), delta=2)
+        self.assertEqual(result["measurement_note"], "停止时的实测角度，随后已回正到起始姿态")
         self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
         self.assert_smooth(yaw)
         self.assertEqual(self.mode, WALK)
