@@ -1,2 +1,4 @@
 python-can==4.6.1
 PyYAML==5.4.1
+# Explicit for the optional kinematic solver; matches the L20 base image.
+numpy==1.21.5

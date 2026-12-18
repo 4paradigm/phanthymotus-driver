@@ -107,6 +107,83 @@ plugins:
     # Raw scalar >= threshold OR a positive matrix sum sets the contact flag.
     contact_threshold: 8
 
+  servo:
+    enabled: true
+    # Continuous projection, coupled URDF pinch IK and angle/velocity estimation.
+    # This mode does not replace a live pose with a discrete number-gesture preset.
+    # resource/SOURCE.md: the vendor confirmed G20/L20_10 alias and these
+    # assets are the correct L20-10 model (2026-11-16).
+    mapping_mode: kinematic
+    calibration_verified: true
+    # The right export's internal SolidWorks name is L25NS; resource/SOURCE.md
+    # records the vendor confirmation that it is the correct L20-10 model.
+    right_urdf_verified: true
+    ik_iterations: 12
+    ik_hz: 10
+    # Estimated model-tip clearance, not a calibrated physical contact threshold.
+    pinch_gap_m: 0.008
+    measurement_noise_rad: 0.045
+    process_acceleration_rad_s2: 5.0
+    prediction_s: 0.02
+    max_velocity_rad_s: 2.0
+    max_acceleration_rad_s2: 10.0
+    # 四指不做左右侧摆，固定在中位，保持竖直。
+    static_yaw: 127
+    # 手背视角丢失 PIP/DIP 时，用 MCP 弯曲比例带动同一电机的指尖关节。
+    distal_from_mcp: true
+    # 四个 MCP 都已明显弯曲时，补全握拳目标，避免手背视角丢一指后半握。
+    fist_assist: true
+    # 拇指外展/点赞时连续向 thumb_up 拇指姿态靠拢。
+    thumb_spread_gain: 1.0
+    # Somehand-style URDF direction solve for the four thumb motors.
+    vector_thumb: true
+    # Somehand-style direction solve for each non-thumb finger as well.
+    vector_fingers: true
+    vector_iterations: 6
+    # 是哪只手就驱动哪只手；跨手回退关闭，避免右手演示误动左手。
+    handedness_fallback: false
+    # 单帧 CAN 位置反馈超时不结束会话；连续超过该次数才停止并卸力。
+    max_can_timeouts: 8
+    # 与 hand 卡相同的 20 维原始协议值，非角度。kinematic 模式跟踪
+    # MCP、耦合 PIP/DIP、四指侧摆及拇指对掌；遮挡关节保持上一目标。
+    right_open_pose:  [255, 255, 255, 255, 255,  70, 200, 132,  55,   0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+    right_fist_pose:  [110,   0,   0,   0,   0, 140, 193, 158, 128,  91, 255, 255, 255, 255, 255, 119,   0,   0,   0,   0]
+    left_open_pose:   [255, 255, 255, 255, 255,  70, 200, 132,  55,   0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+    left_fist_pose:   [110,   0,   0,   0,   0, 140, 193, 158, 128,  91, 255, 255, 255, 255, 255, 119,   0,   0,   0,   0]
+    speed: 85
+    speed_ratio: 1.0
+    torque: 120
+    max_hz: 25
+    # 控制节拍在两次姿态更新之间继续小步逼近目标，避免稀疏关键点造成顿挫。
+    control_hz: 30
+    smoothing_s: 0.08
+    max_step: 10
+    # 参考 hand_gesture：先让四指到位，再收拇指；超过该时间窗口仍会放行，
+    # 避免某指受阻时拇指永远不动。
+    thumb_last_step: false
+    stage_window_s: 1.2
+    # Jetson IK 20-33 ms, CAN write ~15 ms, control period 33 ms; these bounds
+    # leave margin for pose transport while refusing a half-second-old image.
+    watchdog_ms: 750
+    max_obs_age_ms: 250
+    fist_reference: 0.6
+    flexion_gain: 1.0
+    flexion_gamma: 1.0
+    angle_deadband_deg: 2.0
+    settle_velocity_rad_s: 0.08
+    prediction_velocity_deadband_rad_s: 0.08
+    thumb_from_landmarks: true
+    thumb_adaptive: true
+    thumb_flexion_gain: 1.8
+    thumb_gain: 1.8
+    thumb_bias: 0.0
+    thumb_motion_limit: 0.65
+    # A 方案：相机要让手腕、肘、肩入镜且前臂 >= 50px；低于该可见度的手不驱动。
+    min_hand_visibility: 0.3
+    drive_tips: true
+    drive_yaw: false
+    thumb_yaw_enabled: false
+
   joints:
     enabled: true
     # The rate is fixed at 30 Hz in code (no user setting). Each round is one
