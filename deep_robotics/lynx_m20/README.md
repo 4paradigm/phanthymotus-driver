@@ -99,30 +99,35 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 ## gas_sensor
 
-The discoverable `gas_sensor` reads six verified concentrations from the GOS
-gas-modbus UDP relay: CO/H2S/CO2/NOX in PPM, O2 in %VOL and EX in %LEL.
-`gas_sensor.enabled: false` disables registration. No serial access, Modbus
-writes, alarm interpretation or unverified hardware metrics are provided.
+M20 Pro only. The `gas_sensor` sensor card reads six verified concentrations
+from the GOS gas-modbus UDP relay (`127.0.0.1:8686`): CO/H2S/CO2/NOX in PPM,
+O2 in %VOL and EX in %LEL. No serial access, Modbus writes, alarm interpretation
+or unverified hardware metrics are provided. It has no public action, query
+button or arguments: the bundle lifecycle starts it, it publishes `data/json`
+samples on `/<ns>/lynx_m20/gas_sensor`, and `info` reports the latest values.
 
-The vendor relay retains only its last receiver. The default denies receiver
-registration. After on-site sole-receiver confirmation, the deployment operator
-may set `M20_GAS_RELAY_EXCLUSIVE=true`; false or invalid environment values
-override YAML and deny access. MCP arguments cannot authorize takeover.
-Driver startup prepares the DDS publisher and the bundle lifecycle starts the
-continuous card automatically. The card then registers the UDP receiver and
-publishes fresh samples without a public action or query button. `info` reports
-the latest data and `stop` releases the local worker/socket without destroying
-the shared Bridge. Stop does not guarantee vendor-side unregister. Repeated
-start does not register twice.
-Samples older than three seconds or invalid/disconnected data expose null
-concentrations and `fresh=false`. Start after stop/disconnect establishes a new
-receiver and waits for a new sample.
+It is off by default and registers only when all of these hold:
 
-The gas publisher shares the bundle's DDS Bridge. After on-site authorization,
-set `M20_GAS_RELAY_EXCLUSIVE=true` in `/opt/phanthy-motus/.env`, which the service
-loads through `env_file`. The service must not override this variable with a
-Compose interpolation default. An absent value retains the disabled YAML default;
-an explicit false or invalid value always denies access.
+- `M20_MODEL_VARIANT=pro` (Standard never registers the card);
+- `M20_GAS_SENSOR_ENABLED=true` in `/opt/phanthy-motus/.env`
+  (or `gas_sensor.enabled: true` in the image config);
+- for the receiver to open, `M20_GAS_RELAY_EXCLUSIVE=true` in the same `.env`.
+
+The vendor relay keeps only its last receiver, so set `M20_GAS_RELAY_EXCLUSIVE`
+only after on-site confirmation that nothing else consumes the relay. Both
+variables reach the container through `env_file`; `service.yml` deliberately
+does not list them, because a Compose default would override `.env`. An absent
+variable keeps the YAML default; `false` or any value other than `true` fails
+closed. MCP arguments cannot authorize the takeover.
+
+`start` registers the receiver once (repeated start does not register twice).
+If the relay stays silent for 15 s (for example after it restarts and forgets
+its receiver), the card re-sends the registration on the same socket; no extra
+socket is opened. Samples older than three seconds or invalid/disconnected data
+expose `—` values and `fresh=false`. `stop` releases the local worker and socket
+without destroying the shared DDS Bridge; it does not guarantee vendor-side
+unregistration. Start after stop/disconnect opens a new receiver and waits for
+a new sample.
 
 ## Lights
 

@@ -19,6 +19,19 @@ DISPLAY_CHANNELS = (
 )
 MAGIC = bytes.fromhex("22010f01")
 
+
+def env_flag(name, default):
+    """Deployment env overrides YAML; any value other than "true" fails closed."""
+    value = os.environ.get(name)
+    return default if value is None else value.strip().lower() == "true"
+
+
+def gas_config(config):
+    """Image defaults plus the deployment switch delivered through env_file."""
+    cfg = {"enabled": False, **config.get("gas_sensor", {})}
+    cfg["enabled"] = env_flag("M20_GAS_SENSOR_ENABLED", cfg["enabled"] is True)
+    return cfg
+
 def decode_frame(raw):
     """Decode exactly the six verified gas concentrations; reject unverified extras."""
     if len(raw) < 6 or len(raw) > 8192 or raw[:4] != MAGIC or int.from_bytes(raw[4:6], "big") != len(raw)-6:
@@ -56,16 +69,15 @@ def _format_display_value(value, unit):
 
 class GasSensorPlugin:
     PREFIX = "gas_sensor"
+    # The relay forgets its receiver when it restarts; re-register on silence.
     RESEND_INTERVAL_S = 15.0
 
     def __init__(self, nodes, namespace, cfg):
         self.nodes, self.cfg = nodes, dict(cfg)
         # Only deployment-controlled configuration can authorize receiver takeover.
         # An explicit environment setting overrides YAML; invalid values fail closed.
-        override = os.environ.get("M20_GAS_RELAY_EXCLUSIVE")
-        if override is not None:
-            self.cfg["allow_exclusive_registration"] = override.strip().lower() == "true"
-        self.exclusive_authorized = self.cfg.get("allow_exclusive_registration") is True
+        self.exclusive_authorized = env_flag(
+            "M20_GAS_RELAY_EXCLUSIVE", self.cfg.get("allow_exclusive_registration") is True)
         self.topic = f"/{namespace}/lynx_m20/gas_sensor"
         self.lock = threading.RLock()
         self.lifecycle_lock = threading.RLock()
@@ -75,7 +87,6 @@ class GasSensorPlugin:
         self.received_mono = None
         self.error = None
         self._stop_pending = self._stop_needs_publish = False
-        self._stop_sock = None
 
     def get_tool(self):
         return tool(
@@ -96,15 +107,6 @@ class GasSensorPlugin:
         # relay is exclusive, so this is the only place the receiver opens.
         return self._open()
 
-    def _refresh(self):
-        """Re-register with the relay by sending read; the worker picks up the next sample."""
-        if self.sock is None:
-            return
-        try:
-            self.sock.send(b"read")
-        except OSError:
-            pass
-
     def _info(self):
         with self.lock:
             running = self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
@@ -114,7 +116,7 @@ class GasSensorPlugin:
                 label: _format_display_value(self.sample.get(key), unit) if fresh else "—"
                 for key, label, unit in DISPLAY_CHANNELS
             }
-            state = "error" if self.error or self._stop_pending else ("running" if running else "idle")
+            state = "error" if self.error or self._stop_pending else ("running" if running else "ready")
             return {**values, "state": state, "fresh": fresh, "age_s": age,
                     "topic_out": self.get_tool()["topic_out"]}
 
@@ -134,16 +136,24 @@ class GasSensorPlugin:
 
     def _loop(self, sock):
         last_fresh = False
+        last_activity = time.monotonic()
         try:
             while not self.cancel.is_set():
                 try:
                     raw = sock.recv(8193)
-                except socket.timeout:
-                    # A single timeout is transient noise. Re-sync only after a
-                    # real idle window proves the relay stopped talking.
+                except (socket.timeout, ConnectionRefusedError, ConnectionResetError):
+                    # Timeouts and ICMP port-unreachable while the relay restarts
+                    # are transient; values go stale and the receiver re-registers
+                    # on the same socket once the relay has been silent long enough.
                     if last_fresh and not self._info()["fresh"]:
                         self._publish()
                         last_fresh = False
+                    if time.monotonic()-last_activity >= self.RESEND_INTERVAL_S:
+                        last_activity = time.monotonic()
+                        try:
+                            sock.send(b"read")
+                        except (ConnectionRefusedError, ConnectionResetError):
+                            pass
                     continue
                 except OSError:
                     if not self.cancel.is_set():
@@ -162,8 +172,9 @@ class GasSensorPlugin:
                     last_fresh = False
                     continue
 
+                last_activity = time.monotonic()
                 with self.lock:
-                    self.sample, self.received_mono = sample, time.monotonic()
+                    self.sample, self.received_mono = sample, last_activity
                     self.error = None
                 self._publish()
                 last_fresh = True
@@ -199,7 +210,6 @@ class GasSensorPlugin:
                 sock.settimeout(0.25)
                 sock.connect(("127.0.0.1", 8686))
                 sock.send(b"read")
-                self.sock = sock
                 self.worker = threading.Thread(
                     target=self._loop, args=(sock,), name="m20-gas_sensor-receiver", daemon=True)
                 self.worker.start()
@@ -223,7 +233,6 @@ class GasSensorPlugin:
                     return {"state": "error", "error": self.error}
             with self.lock:
                 self.worker = None
-                self.sock = None
                 self._clear_sample()
                 if worker is not None:
                     self._stop_pending = self._stop_needs_publish = True
@@ -237,7 +246,7 @@ class GasSensorPlugin:
             with self.lock:
                 self._stop_pending = False
                 self.error = None
-                return self._info()
+                return {**self._info(), "state": "idle"}
 
     def dispatch(self, action, args):
         # Serialize lifecycle calls without holding the sample lock across join.
@@ -245,15 +254,4 @@ class GasSensorPlugin:
             with self.lifecycle_lock: return self._open()
         if action == "stop": return self.stop()
         if action in ("info", "query", self.PREFIX): return self._info()
-        if action == "read":
-            # Diagnose relay reachability without acquiring the exclusive receiver.
-            try:
-                probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                probe.settimeout(0.5)
-                probe.connect(("127.0.0.1", 8686))
-                probe.send(b"read")
-                probe.close()
-                return {"state": "ready", "reachable": True}
-            except OSError:
-                return {"state": "error", "error": "gas relay unreachable"}
         return None

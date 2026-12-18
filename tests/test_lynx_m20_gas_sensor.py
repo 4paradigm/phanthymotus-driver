@@ -41,19 +41,30 @@ class Tests(unittest.TestCase):
     def test_contract(self):
         card=GasSensorPlugin(None,"test",{})
         info = card.dispatch("info",{})
+        self.assertEqual("ready", info["state"])
         self.assertEqual(card.get_tool()["topic_out"], info["topic_out"])
         self.assertEqual(card.get_tool()["inputSchema"], {"type": "object", "properties": {}})
         self.assertNotIn("x-action-params", card.get_tool()["inputSchema"])
         self.assertEqual("idle",card.dispatch("stop",{})["state"])
+        self.assertEqual("ready",card.dispatch("info",{})["state"])
         self.assertEqual({
             "Carbon Monoxide", "Hydrogen Sulfide", "Oxygen", "Combustible Gas",
             "Carbon Dioxide", "Nitrogen Oxides", "state", "fresh", "age_s", "topic_out",
         }, set(info))
+    def test_unverified_alarm_and_device_fields_are_not_exposed(self):
+        info=GasSensorPlugin(None,"test",{}).dispatch("query",{})
+        self.assertTrue({"co_alarm","temperature_c","humidity_pct","instrument_fault",
+                         "exclusive_registration_authorized","received_at"}.isdisjoint(info))
+    def test_no_public_diagnostic_action_opens_a_socket(self):
+        card=GasSensorPlugin(None,"test",{"enabled":True,"allow_exclusive_registration":True})
+        with patch("gas_sensor.socket.socket") as s:
+            for action in ("read","refresh","register"):
+                self.assertIsNone(card.dispatch(action,{}))
+            s.assert_not_called()
 
 class IntegrationTests(unittest.TestCase):
     def test_registration_and_image(self):
         # Actual registration and explicit disable are covered by DeploymentTests.
-        self.assertIn("name: gas_sensor,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
         self.assertIn("gas_sensor.py", (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
         self.assertIn("gas_sensor:", (DRIVER/"config.yaml").read_text(encoding="utf-8"))
 
@@ -67,7 +78,7 @@ class RelayTests(unittest.TestCase):
         std=types.ModuleType("std_msgs")
         stdmsg=types.ModuleType("std_msgs.msg");stdmsg.String=fake_string;std.msg=stdmsg
         nodes=Mock()
-        card=GasSensorPlugin(nodes,"test",{"allow_exclusive_registration":True})
+        card=GasSensorPlugin(nodes,"test",{"enabled":True,"allow_exclusive_registration":True})
         with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":stdmsg}),patch("gas_sensor.socket.socket",return_value=fake):
             card.dispatch("start",{})
             card.worker.join(1)
@@ -90,7 +101,7 @@ class DeploymentTests(unittest.TestCase):
             ("typo", True, False), ("", True, False),
         ]:
             with self.subTest(env=env, yaml_allowed=yaml_allowed):
-                cfg={"allow_exclusive_registration":yaml_allowed}
+                cfg={"enabled":True,"allow_exclusive_registration":yaml_allowed}
                 with patch.dict(os.environ, {}, clear=True):
                     if env is not None:
                         os.environ["M20_GAS_RELAY_EXCLUSIVE"]=env
@@ -113,7 +124,7 @@ class DeploymentTests(unittest.TestCase):
         msg.String=type("String",(),{"data":""})
         std.msg=msg
         with patch.dict(os.environ,{"M20_GAS_RELAY_EXCLUSIVE":"true"}):
-            card=GasSensorPlugin(Mock(),"test",{"allow_exclusive_registration":False})
+            card=GasSensorPlugin(Mock(),"test",{"enabled":True,"allow_exclusive_registration":False})
         with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":msg}),patch("gas_sensor.socket.socket",return_value=fake):
             card.start()
             card.worker.join(1)
@@ -142,7 +153,7 @@ class DeploymentTests(unittest.TestCase):
         msg = types.ModuleType("std_msgs.msg")
         msg.String = type("String", (), {"__init__": lambda self: None})
         std.msg = msg
-        card = GasSensorPlugin(Mock(), "test", {"allow_exclusive_registration": True})
+        card = GasSensorPlugin(Mock(), "test", {"enabled": True, "allow_exclusive_registration": True})
         with patch.dict(sys.modules, {"std_msgs": std, "std_msgs.msg": msg}), \
                 patch("gas_sensor.socket.socket", return_value=fake):
             result = card.start()
@@ -161,23 +172,44 @@ class DeploymentTests(unittest.TestCase):
         spec.loader.exec_module(device)
         with patch.dict(os.environ, {"CONFIG_PATH": str(DRIVER/"config.yaml")}):
             config=load_config(str(DRIVER/"main.py"))
-        self.assertIs(config["gas_sensor"]["enabled"],True)
+        self.assertIs(config["gas_sensor"]["enabled"],False)
         self.assertIs(config["gas_sensor"]["allow_exclusive_registration"],False)
         def make_nodes(cfg, namespace, ros2):
             pro=cfg.get("model_variant")=="pro"
             streams={"odometry":{"robot_topic":"/ODOM","topic":"/test/odom","format":"data/odometry"}} if pro else {}
             return types.SimpleNamespace(is_pro=pro,streams=streams,rtsp_streams={},motion_event_topic="/test/events", core=Mock(), robot=Mock(), close=Mock(), state_output=[])
-        for mode, expected_gas, extra in [("pro",True,None),("pro",True,config["gas_sensor"]),("standard",True,{}),("pro",False,{"enabled":False})]:
+        enabled={"enabled":True}
+        # (variant, gas_sensor section or None=missing, M20_GAS_SENSOR_ENABLED, registered)
+        for mode, section, env, expected_gas in [
+            ("pro", None, None, False), ("pro", config["gas_sensor"], None, False),
+            ("pro", enabled, None, True), ("pro", {"enabled":False}, None, False),
+            ("pro", None, "true", True), ("pro", config["gas_sensor"], "true", True),
+            ("pro", enabled, "false", False), ("pro", enabled, "typo", False),
+            ("standard", enabled, None, False), ("standard", enabled, "true", False),
+        ]:
             cfg={**config}
-            if extra is not None: cfg["gas_sensor"]=extra
+            if section is not None: cfg["gas_sensor"]=section
             else: cfg.pop("gas_sensor",None)
-            with patch.dict(os.environ,{"M20_MODEL_VARIANT":mode}),patch.object(device,"M20Nodes",side_effect=make_nodes), patch(
-                        "gas_sensor.GasSensorPlugin.prepare_publisher"):
+            environ={"M20_MODEL_VARIANT":mode}
+            if env is not None: environ["M20_GAS_SENSOR_ENABLED"]=env
+            with self.subTest(mode=mode, section=section, env=env), patch.dict(os.environ,environ,clear=True), \
+                    patch.object(device,"M20Nodes",side_effect=make_nodes), \
+                    patch("gas_sensor.GasSensorPlugin.prepare_publisher") as prepare:
                 bundle=DriverBundle(device.build_plugins({**cfg,"battery":{"enabled":False}},"test",Mock()))
-            names={t["name"] for t in bundle.get_all_tools()}
-            self.assertEqual(expected_gas,"gas_sensor" in names)
-            self.assertEqual(mode=="pro","navigation" in names)
-            self.assertEqual(mode=="pro","odometry" in names)
+                names={t["name"] for t in bundle.get_all_tools()}
+                self.assertEqual(expected_gas,"gas_sensor" in names)
+                self.assertEqual(expected_gas,prepare.called)
+                self.assertEqual(mode=="pro","navigation" in names)
+                self.assertEqual(mode=="pro","odometry" in names)
+
+    def test_deployment_switches_come_only_from_env_file(self):
+        import yaml
+        service=yaml.safe_load((DRIVER/"deploy/service.yml").read_text(encoding="utf-8"))["deep-robotics-lynx-m20"]
+        self.assertIn("/opt/phanthy-motus/.env", service["env_file"])
+        # An `environment` entry, even with a Compose default, overrides env_file.
+        environment=service.get("environment", {})
+        keys=environment if isinstance(environment, dict) else [e.split("=",1)[0] for e in environment]
+        self.assertTrue({"M20_GAS_SENSOR_ENABLED","M20_GAS_RELAY_EXCLUSIVE"}.isdisjoint(keys))
 
 class RecoveryTests(unittest.TestCase):
     def _patch_modules(self, modules):
@@ -189,7 +221,7 @@ class RecoveryTests(unittest.TestCase):
         from unittest.mock import Mock, patch
         core = Mock()
         card = GasSensorPlugin(types.SimpleNamespace(core=core, core_bridge=core), "test",
-                               {"allow_exclusive_registration": True})
+                               {"enabled": True, "allow_exclusive_registration": True})
         self._patch_modules({
             "std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
         card.prepare_publisher()
@@ -209,7 +241,7 @@ class RecoveryTests(unittest.TestCase):
         core, relay = Mock(), Mock()
         relay.recv.side_effect = [packet(), OSError("disconnected")]
         nodes = types.SimpleNamespace(core=core, core_bridge=core)
-        card = GasSensorPlugin(nodes, "test", {"allow_exclusive_registration": True})
+        card = GasSensorPlugin(nodes, "test", {"enabled": True, "allow_exclusive_registration": True})
         self._patch_modules({
             "std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
         self.addCleanup(card.stop)
@@ -266,7 +298,7 @@ class RecoveryTests(unittest.TestCase):
         socket_patcher = patch("gas_sensor.socket.socket", LocalReceiver)
         self.addCleanup(socket_patcher.stop)
         socket_patcher.start()
-        card = GasSensorPlugin(nodes, "test", {"allow_exclusive_registration": True})
+        card = GasSensorPlugin(nodes, "test", {"enabled": True, "allow_exclusive_registration": True})
         self.addCleanup(card.stop)
         self.assertEqual("running", card.dispatch("start", {})["state"])
         command, peer = relay.recvfrom(64)
@@ -312,7 +344,7 @@ class RecoveryTests(unittest.TestCase):
         relay = Mock()
         relay.recv.side_effect = [packet(), b"invalid", OSError("disconnected")]
         msg = types.SimpleNamespace(String=type("String", (), {}))
-        card = GasSensorPlugin(nodes, "test", {"allow_exclusive_registration": True})
+        card = GasSensorPlugin(nodes, "test", {"enabled": True, "allow_exclusive_registration": True})
         self._patch_modules({"std_msgs.msg": msg})
         self.addCleanup(card.stop)
         with patch(
@@ -335,6 +367,31 @@ class RecoveryTests(unittest.TestCase):
             next_relay.close.assert_called_once()
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
         nodes.core.create_publisher.assert_called_once()
+
+    def test_silent_relay_is_re_registered_on_the_same_socket(self):
+        from unittest.mock import Mock, patch
+        relay = Mock()
+        resent = threading.Event()
+        def recv(_size):
+            if relay.send.call_count >= 2:
+                resent.set()
+                raise OSError("closed")
+            time.sleep(0.01)
+            # A restarting relay yields timeouts and ICMP port-unreachable.
+            raise ConnectionRefusedError() if relay.recv.call_count % 2 else socket.timeout()
+        relay.recv.side_effect = recv
+        nodes = types.SimpleNamespace(core=Mock())
+        self._patch_modules({"std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
+        card = GasSensorPlugin(nodes, "test", {"enabled": True, "allow_exclusive_registration": True})
+        card.RESEND_INTERVAL_S = 0.05
+        self.addCleanup(card.stop)
+        with patch("gas_sensor.socket.socket", return_value=relay) as socket_factory:
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            self.assertTrue(resent.wait(2))
+            card.worker.join(1)
+            socket_factory.assert_called_once()
+        self.assertEqual([((b"read",),), ((b"read",),)], [c[:1] for c in relay.send.call_args_list])
+        self.assertEqual("idle", card.dispatch("stop", {})["state"])
 
 
 if __name__=="__main__": unittest.main()

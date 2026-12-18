@@ -15,17 +15,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "deep_robotics/lynx_m20"
-
-
-def test_gas_authorization_is_inherited_from_persistent_host_env_file():
-    service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))["deep-robotics-lynx-m20"]
-    assert "/opt/phanthy-motus/.env" in service["env_file"]
-    # Explicit service environment overrides env_file after Compose interpolation.
-    # Omit this key so an approved persistent value can reach the plugin unchanged.
-    environment = service.get("environment", {})
-    keys = environment if isinstance(environment, dict) else [entry.split("=", 1)[0] for entry in environment]
-    assert "M20_GAS_RELAY_EXCLUSIVE" not in keys
-
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(DRIVER))
 
@@ -134,8 +123,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
-        expected = {card["name"] for card in manifest["cards"]
-                    if config.get(card["name"], {}).get("enabled", True) is not False}
+        expected = {card["name"] for card in manifest["cards"]}
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
@@ -174,10 +162,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                             for card in bundle.get_all_tools():
                                 name = card["name"]
                                 with self.subTest(card=name):
-                                    self.assertEqual("idle" if name == "gas_sensor" else "ready",
-                                                     bundle.dispatch(name, {"action": "info"})["state"])
-                                    start = ("error" if name == "gas_sensor" else
-                                             "running" if card.get("topic_out") else "ready")
+                                    self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
+                                    start = "running" if card.get("topic_out") else "ready"
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
                                     self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
                             safe_stop.assert_called_once_with(reason="command")
