@@ -362,8 +362,9 @@ The card shares the locomotion worker, so a turn is refused while `loco`,
 `base`, `waist`, `arm_l` and `arm_r`, and binds `on_interrupt_motion` / `on_interrupt_all`
 to `stop_move`, which ends the hold early and eases back before leaving the mode; a stopped
 turn reports `cancelled`. If the robot falls, is lifted, the MC state goes stale or another
-controller switches the mode away, the card stops publishing at once and reports `error`
-without trying to take the mode back. With no complete joint state, or no subscriber on the
+controller switches the mode away, the card stops moving the waist (within 0.1 s of the last MC
+state, which arrives at 50 Hz), holds the pose while it asks for `BIPED_WALK_RUN`, stops
+publishing and reports `error` without trying to take the mode back. With no complete joint state, or no subscriber on the
 command topic, it sends no joint command and returns to `BIPED_WALK_RUN`.
 
 Measured with the same command sequence on the Shanghai Q1 Explorer (2026-12-17, stiffness 20): commands of +5°, +20°

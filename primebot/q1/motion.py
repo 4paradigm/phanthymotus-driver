@@ -22,12 +22,12 @@ STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_
 ZERO = (0.0, 0.0, 0.0)
 
 
-def body_fault(sample):
+def body_fault(sample, fresh_s=.5):
     """Why no motion path may drive the robot now: "stale", "down", or None.
 
     The one guard shared by walking and the waist; add any new protection flag here.
     """
-    if sample is None or time.monotonic() - sample[0] > .5:
+    if sample is None or time.monotonic() - sample[0] > fresh_s:
         return "stale"
     msg = sample[1]
     if msg.lift_state.is_lifted or msg.is_fallen or msg.form_state.current_form != McFormState.BIPEDAL:
@@ -354,6 +354,7 @@ class MotionController:
                 self.state = {**self.state, "state": "returning"}
             back = waist.transition_time(stream["pose"], start, args["duration_s"])
             self.ease(publisher, stream, dict(stream["pose"]), start, back, abortable=False)
+            # The joint lags the command by 0.3–0.5 s: let it settle before leaving the mode.
             self.hold(publisher, stream, .3, abortable=False)
             result = {"target_yaw_deg": args["yaw_deg"], "target_roll_deg": args["roll_deg"],
                       "transition_s": round(span, 3), "transition_completed": completed}
@@ -415,10 +416,10 @@ class MotionController:
                 raise RuntimeError("关节指令话题没有订阅者，未发送关节指令")
             self.executor.spin_once(timeout_sec=.02)
 
-    def custom_state(self, allowed):
+    def custom_state(self, allowed, fresh_s=.5):
         """Fresh, upright and in one of *allowed*; the waist never runs on a fallen or lifted robot."""
         sample = self.sample
-        fault = body_fault(sample)
+        fault = body_fault(sample, fresh_s)
         if fault == "stale":
             raise RuntimeError("Q1 运控状态过期，已停止腰部控制")
         if fault == "down":
@@ -458,7 +459,8 @@ class MotionController:
         time.sleep(max(0, next_tick - time.monotonic()))
         self.publish_upper(publisher, stream)
         self.executor.spin_once(timeout_sec=0)
-        self.custom_state((waist.CUSTOM_UPPER[0],))
+        # While frames stream, a stale MC state stops them within MC_FRESH_S.
+        self.custom_state((waist.CUSTOM_UPPER[0],), waist.MC_FRESH_S)
         return max(next_tick, time.monotonic()) + 1 / waist.RATE_HZ
 
     def ease(self, publisher, stream, start, target, span, *, abortable):

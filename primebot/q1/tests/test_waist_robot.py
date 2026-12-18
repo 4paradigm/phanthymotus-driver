@@ -64,6 +64,7 @@ class WaistRobotTest(unittest.TestCase):
         self.mode_requests = []
         self.lifted = False
         self.publish_joints = True
+        self.publish_mc = True
         self.positions = {**STAND, "left_knee_joint": .3, "right_knee_joint": .3}
         self.commands = []
         self.velocity = []
@@ -104,6 +105,8 @@ class WaistRobotTest(unittest.TestCase):
         joint_pub = self.robot.create_publisher(JointStateArray, "/aima/hal/joint/state", qos_profile_sensor_data)
 
         def publish_state():
+            if not self.publish_mc:
+                return
             native = McCommonState()
             native.form_state.current_form = McFormState.BIPEDAL
             native.action_info.action_desc = self.mode
@@ -118,7 +121,7 @@ class WaistRobotTest(unittest.TestCase):
                     joints = [JointState(name=name, position=value) for name, value in self.positions.items()]
                 joint_pub.publish(JointStateArray(joints=joints))
 
-        self.robot.create_timer(.04, publish_state)
+        self.robot.create_timer(.02, publish_state)  # 50 Hz, as on the robot
         self.robot.create_timer(.05, publish_joints)  # the Q1 publishes about 19 Hz
         battery = self.robot.create_publisher(Bms, "/aima/hal/bms/state", qos_profile_sensor_data)
         self.robot.create_timer(0.1, lambda: battery.publish(Bms(remaining_capacity_percentage=73)))
@@ -220,6 +223,25 @@ class WaistRobotTest(unittest.TestCase):
         time.sleep(.4)
         self.assertEqual(len(self.frames()), count)
         self.assertEqual(self.mode_requests, [WALK, CUSTOM])
+
+    def test_stale_mc_state_stops_the_ramp_within_a_tenth_of_a_second(self):
+        reply = self.call("turn", yaw_deg=-40, duration_s=4, hold_s=1)
+        self.wait(lambda: self.call("status")["state"] == "turning")
+        time.sleep(.5)
+        self.publish_mc = False
+        paused = len(self.frames())
+        result = self.expect(reply, "failed")
+        self.assertIn("过期", result["message"])
+        yaw = [frame["waist_yaw_joint"] for _, frame, _ in self.frames()]
+        # 0.1 s at 100 Hz plus scheduling slack: after that the pose is only held while
+        # the card asks for WALK (the walking path's 0.5 s would have ramped ~50 frames).
+        settled = paused + 20
+        self.assertLess(settled, len(yaw))
+        self.assertEqual(set(yaw[settled:]), {yaw[settled]})
+        self.assertGreater(yaw[settled], -math.radians(40) + math.radians(5))
+        count = len(self.frames())
+        time.sleep(.4)
+        self.assertEqual(len(self.frames()), count)
 
     def test_mode_taken_away_stops_without_fighting(self):
         reply = self.call("turn", yaw_deg=30, hold_s=8)

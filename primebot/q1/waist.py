@@ -35,8 +35,13 @@ RATE_HZ = 100
 MAX_SPEED_RAD_S = 0.6
 DEFAULT_DURATION_S, MAX_DURATION_S = 1.5, 10.0
 DEFAULT_HOLD_S, MAX_HOLD_S = 1.0, 10.0
-# The Q1 publishes /aima/hal/joint/state at about 19 Hz.
+# Measured on the robot: /aima/hal/joint/state at 18 Hz (largest gap 102 ms) and
+# /aima/mc/common/state at 50 Hz (largest gap 25 ms). While frames stream, an MC
+# state older than MC_FRESH_S stops them: at most 10 frames, about 3.4° at the
+# speed cap. Mode switches keep the walking path's 0.5 s, so one late sample
+# cannot leave the robot in BIPED_CUSTOM_UPPER.
 JOINT_FRESH_S = 0.3
+MC_FRESH_S = 0.1
 
 TURN = {"turn": (["yaw_deg", "roll_deg", "hold_s", "duration_s"],
                  "转腰到目标角度，保持 hold_s 秒后自动回到起始角度并恢复走跑模式")}
