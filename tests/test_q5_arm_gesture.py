@@ -131,6 +131,19 @@ class TestArmGesture(unittest.TestCase):
         self.assertTrue(result["hold_command_published"])
         self.assertEqual(self.published[-1], horizontal)
 
+    def test_gesture_does_not_publish_holds_while_pose_owns_router(self):
+        plugin = self.plugin()
+        plugin._router.acquire = lambda _: False
+        with patch.object(gesture, "_acp_notify") as notify:
+            plugin._run_move(NoWaitEvent(), gesture._build_frames("arms_out", 1),
+                             0.4, "both", "arms_out", "test-action")
+        notify.assert_called_once_with("test-action", "error", {
+            "gesture": "arms_out", "error": "COMMAND_IN_PROGRESS",
+        }, "arm_gesture")
+        self.assertFalse(plugin.dispatch("cancel", {})["hold_command_published"])
+        self.assertEqual(self.published, [])
+        self.assertEqual(self.released, [])
+
 
 if __name__ == "__main__":
     unittest.main()
