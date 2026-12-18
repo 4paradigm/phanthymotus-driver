@@ -50,7 +50,7 @@ def fresh(state):
 def teaching_action(runtime, action, args):
     if action not in TEACHING_ACTIONS:
         raise ValueError("未知示教操作")
-    allowed_keys = {"action", "_tool_name", "instance_id", "execute", "preview_id", "teaching_supported",
+    allowed_keys = {"action", "_tool_name", "instance_id", "_trace_id", "execute", "preview_id", "teaching_supported",
                     "teaching_space_clear", "other_controllers_stopped"}
     if set(args)-allowed_keys:
         raise ValueError("示教操作包含无关参数")

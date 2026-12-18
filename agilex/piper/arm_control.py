@@ -98,7 +98,7 @@ class ArmControlPlugin(PiperPlugin):
         if action not in properties["action"]["enum"]:
             raise ValueError("该卡片不支持此操作")
         for key, value in args.items():
-            if key in {"_tool_name", "action", "instance_id"}:
+            if key in {"_tool_name", "action", "instance_id", "_trace_id"}:
                 continue
             if key not in properties:
                 raise ValueError(f"此操作不使用参数 {key}")

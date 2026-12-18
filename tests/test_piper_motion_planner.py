@@ -122,6 +122,17 @@ def test_run_passes_base_pose_and_speed_to_moveit_backend():
                       'arm_side': 'right', 'speed_percent': 0}
 
 
+def test_core_trace_id_is_accepted_and_unknown_params_still_rejected():
+    """DecisionCore stamps every MCP call with `_trace_id`; it is not ours to reject."""
+    planner = plugin()
+    args = {'_tool_name': 'motion_planner', 'arm_side': 'right',
+            'x': .3, 'y': -.1, 'z': .4, 'roll': 10, 'pitch': 20, 'yaw': 30,
+            'speed_percent': 10, '_trace_id': '9cf3e2b0-1f6a-4f4a-9f13-2b7f0f1e8a11'}
+    assert planner.dispatch('run', args)['state'] == 'completed'
+    with pytest.raises(ValueError, match='未知参数'):
+        planner.dispatch('info', {'_trace_id': 'x', 'bogus': 1})
+
+
 def test_reset_ignores_pose_fields_and_stop_cancels_moveit_goal():
     planner = plugin()
     reset = planner.dispatch('reset', {'motion_confirmation': 'confirm_reset', 'arm_side': 'left', 'speed_percent': 25,

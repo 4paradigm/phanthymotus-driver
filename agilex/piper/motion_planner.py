@@ -555,7 +555,10 @@ class PiperMotionPlanner:
 
     def dispatch(self, action, args):
         # Existing dashboard cards can still send their saved confirmation field.
-        allowed = {'motion_confirmation', '_tool_name', 'instance_id', 'arm_side', self.target_key,
+        # `_trace_id` is Core's per-turn request identifier: injected before the
+        # call leaves agent-core and of no meaning to this card, but its presence
+        # must not turn a valid call into "unknown parameter".
+        allowed = {'motion_confirmation', '_tool_name', 'instance_id', '_trace_id', 'arm_side', self.target_key,
                    *POSE_FIELDS, 'speed_percent'}
         if set(args) - allowed:
             raise ValueError('运动轨迹规划器收到未知参数')

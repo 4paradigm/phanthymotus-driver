@@ -22,7 +22,7 @@ class PiperPlugin(PiperRuntime):
         if action not in properties['action']['enum']:
             raise ValueError(f'「{TITLES[name]}」不支持此操作；请使用对应功能卡片')
         for key, value in args.items():
-            if key in {'_tool_name', 'action', 'instance_id'}:
+            if key in {'_tool_name', 'action', 'instance_id', '_trace_id'}:
                 continue
             if key not in properties:
                 raise ValueError(f'「{TITLES[name]}」不使用参数 {key}')

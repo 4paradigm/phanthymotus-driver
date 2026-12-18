@@ -144,8 +144,9 @@ class IntentControlPlugin(PiperPlugin):
         if action not in schema['properties']['action']['enum']:
             raise ValueError('This action has been replaced; refresh Arm control and choose a user action.')
         allowed = set(schema['x-action-params'].get(action, {}).get('params', []))
-        supplied = set(args) - {'_tool_name', 'instance_id', 'action'}
-        result = dict(args)
+        provided = {key: value for key, value in args.items() if key != '_trace_id'}
+        supplied = set(provided) - {'_tool_name', 'instance_id', 'action'}
+        result = dict(provided)
         # Older Core submits hidden fields retained from previous actions.
         # Width has no meaning outside Set gripper opening: discard only this
         # declared field, preserving strict rejection of all unknown inputs.
