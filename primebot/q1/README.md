@@ -114,8 +114,9 @@ command TTL, and slew. The card clamps diagonal planar commands to a
 `0.30 m/s` magnitude before shared-sink admission; the normalized frame can
 still acquire the channel and the result reports `clamped`. This deliberately
 reshapes an upstream vector outside the radial envelope rather than rejecting it.
-It rejects yaw magnitude above `0.30 rad/s` and nonzero `vz`, `wx`, or `wy`, and
-leaves gait deadband handling to the controller. The descriptor declares `0.20
+It clamps yaw changes per step and rejects values above the `0.30 rad/s` envelope
+once step clamping cannot bring them within the limit. Nonzero `vz`, `wx`, or `wy`
+are rejected, and gait deadband handling remains with the controller. The descriptor declares `0.20
 m/s` as the minimum moving magnitude for policy producers.
 
 `start` defaults to dry-run while `Q1_ENABLE_LIVE_SERVO=0` (the deployment
@@ -126,10 +127,11 @@ command status. Accepted live frames pass through the Q1 Driver's
 existing vendor process pipe. The vendor controller checks frame freshness,
 speed, fresh upright biped WALK telemetry, and chassis ownership before sending
 a command. `loco`, `loco_relative_move`, and `preset_postures` share this chassis
-with `loco_servo`. A fresh zero frame is required to re-arm after another motion
-interrupts active servo control.
+with `loco_servo`. A platform interrupt pauses the subscription and sends zero;
+`resume` keeps the same subscription. A fresh zero frame is still required to
+re-arm after another motion card takes ownership of the chassis.
 
-`stop` sends zero in live mode. The shared `ControlSink` watchdog enters a
+`stop` sends zero in live mode and destroys the subscription. The shared `ControlSink` watchdog enters a
 recoverable hold on expiry. The vendor process has an independent command lease.
 The current values are commissioning starting points and have not been measured
 on a Q1 or confirmed against a Q1 vendor safety specification.
@@ -146,7 +148,8 @@ Keep `Q1_ENABLE_LIVE_SERVO=0` until attended testing on an identified Q1 records
 live start and motion, stream-loss/watchdog stop, explicit stop, handoff to `loco`
 and preset motion, command/observation timing, and measured stopping distance.
 `info.output` reports the velocity accepted by the sink; gait deadband remains
-controller-owned. While the watchdog holds or stands down, `info.state` reports
+controller-owned. A newly started stream reports `idle` until its first command.
+While the watchdog holds or stands down, `info.state` reports
 `holding` or `stood_down` instead of `running`.
 
 

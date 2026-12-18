@@ -9,10 +9,10 @@ child when it dies and never replays a request.
 import multiprocessing
 import threading
 import time
-
-from servo_protocol import MAX_AGE_MS
 from collections import deque
 from uuid import uuid4
+
+from servo_protocol import MAX_AGE_MS
 
 BMS_TOPIC = "/aima/hal/bms/state"
 RESTART_DELAY_S = 5
@@ -356,12 +356,13 @@ class VendorLink:
                     "rejected_count": self._velocity_rejections}
 
     def offer_velocity(self, command):
-        """Keep only the newest Core-domain velocity frame while the link is ready."""
+        """Keep the newest frame and report whether the link accepted it."""
         with self._lock:
             if not self._ready or self._closing.is_set() or self._teaching_id is not None:
-                return
+                return False
             self._velocity_seq += 1
             self._velocity_latest = (self._velocity_seq, dict(command))
+            return True
 
     def cancel(self):
         """Stop a request in progress from sending any further SDK command."""

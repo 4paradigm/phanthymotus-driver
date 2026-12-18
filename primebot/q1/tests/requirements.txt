@@ -1,4 +1,4 @@
-# Local test dependencies. Keep the jsonschema range in sync with the driver image.
+# Local test dependencies. jsonschema is test-only and is not installed in the driver image.
 pytest==8.3.4
 jsonschema>=4,<5
 PyYAML>=6,<7

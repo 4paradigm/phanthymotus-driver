@@ -158,6 +158,21 @@ class MotionServoOwnershipTest(unittest.TestCase):
         self.assertFalse(controller.servo_active)
         self.assertEqual(controller.servo_velocity, motion_module.ZERO)
 
+    def test_servo_tick_contains_stop_failures_on_expiry_and_guard_errors(self):
+        motion_module = load_motion_module()
+        for expired in (True, False):
+            with self.subTest(expired=expired):
+                controller = self.controller(motion_module)
+                controller.servo_external_motion = False
+                controller.servo_active = True
+                controller.servo_deadline = 9.0 if expired else 20.0
+                with patch.object(motion_module.time, "monotonic", return_value=10.0), \
+                     patch.object(controller, "_servo_ready", side_effect=RuntimeError("guard failed")), \
+                     patch.object(controller, "_stop_servo_locked", side_effect=RuntimeError("stop failed")), \
+                     patch("builtins.print") as log:
+                    controller.servo_tick()
+                self.assertTrue(log.called)
+
     def test_servo_source_lease_uses_an_int32_timeout(self):
         motion_module = load_motion_module()
         controller = self.controller(motion_module)

@@ -98,12 +98,9 @@ class MotionController:
             if action == "stop_move":
                 if self.servo_active:
                     self.servo_rearm_required = True
-                    try:
-                        self._stop_servo_locked()
-                    except Exception as exc:
-                        # The zero was attempted; a dead SDK publisher must not
-                        # make the interrupt RPC take down the vendor link.
-                        print(f"[loco-servo] stop zero failed: {exc}", flush=True)
+                    # A dead SDK publisher must not make the interrupt RPC
+                    # take down the vendor link.
+                    self._safe_stop_servo_locked("stop zero failed")
                 if self.state["busy"]:
                     self.cancel.set()
                     self.state = {**self.state, "state": "stopping"}
@@ -256,7 +253,7 @@ class MotionController:
                 return {"accepted": False, "reason": "Q1 姿态动作正在执行，伺服速度暂不可用"}
             if not any((vx, vy, wz)):
                 if self.servo_active:
-                    self._stop_servo_locked()
+                    self._safe_stop_servo_locked("zero command cleanup failed")
                 self.servo_rearm_required = False
                 return {"accepted": True, "stopped": True}
             if self.servo_rearm_required:
@@ -270,7 +267,7 @@ class MotionController:
                     # The frame may have expired while the RPC was in flight.
                     reason = validate_frame(frame)
                     if reason:
-                        self._stop_servo_locked()
+                        self._safe_stop_servo_locked("expired frame cleanup failed")
                         return {"accepted": False, "reason": reason}
                 self.servo_velocity = (vx, vy, wz)
                 self.servo_deadline = time.monotonic() + SERVO_LEASE_S
@@ -278,7 +275,7 @@ class MotionController:
                 return {"accepted": True}
             except Exception as exc:
                 if self.servo_active:
-                    self._stop_servo_locked()
+                    self._safe_stop_servo_locked("servo exception cleanup failed")
                 return {"accepted": False, "reason": str(exc)}
 
     def begin_external_motion(self):
@@ -321,12 +318,18 @@ class MotionController:
                 except Exception as exc:
                     print(f"[loco-servo] source cleanup failed: {exc}", flush=True)
 
+    def _safe_stop_servo_locked(self, message):
+        try:
+            self._stop_servo_locked()
+        except Exception as exc:
+            print(f"[loco-servo] {message}: {exc}", flush=True)
+
     def servo_tick(self):
         with self.lock:
             if not self.servo_active:
                 return
             if time.monotonic() >= self.servo_deadline:
-                self._stop_servo_locked()
+                self._safe_stop_servo_locked("lease expiry stop failed")
                 return
             try:
                 self._servo_ready()
@@ -334,7 +337,7 @@ class MotionController:
                     self._publish_servo_locked()
             except Exception as exc:
                 print(f"[loco-servo] standing guard stopped velocity: {exc}", flush=True)
-                self._stop_servo_locked()
+                self._safe_stop_servo_locked("standing guard stop failed")
 
     def publish(self, velocity):
         msg = McLocomotionVelocity()

@@ -65,14 +65,15 @@ class VelocityStream:
         wall_ms = self.wall_clock() * 1000
         source = frame or {}
         self.vendor_seq = max(self.vendor_seq + 1, time.monotonic_ns())
-        self.output({
+        accepted = self.output({
             "seq": self.vendor_seq,
             "stamp_ms": source.get("stamp_ms", wall_ms),
             "obs_stamp_ms": source.get("obs_stamp_ms", wall_ms),
             "ttl_ms": min(source.get("ttl_ms", WATCHDOG_MS), WATCHDOG_MS),
             "values": list(velocity),
         })
-        self.last_submitted_seq = self.vendor_seq
+        if accepted:
+            self.last_submitted_seq = self.vendor_seq
 
     def watchdog(self):
         """Send zero velocity to the vendor link and reset the slew baseline."""
@@ -121,14 +122,18 @@ class VelocityStream:
         reason = (f"Planar speed was clamped to {MAX_LINEAR_SPEED:.2f} m/s."
                   if planar_clamped and outcome.applied else outcome.reason)
         self.last = {"verdict": verdict, "reason": reason}
-        if outcome.applied:
-            # The next frame must slew from the accepted output.
-            self.rebase()
         return self.last
 
     def info(self):
         stats = self.sink.stats()
-        state = "stood_down" if stats["stood_down"] else "holding" if stats["holding"] else "running"
+        if not stats["active"]:
+            state = "idle"
+        elif stats["stood_down"]:
+            state = "stood_down"
+        elif stats["holding"]:
+            state = "holding"
+        else:
+            state = "running"
         return {"state": state, "dry_run": self.dry_run, "output": list(self.velocity),
                 "last_command": self.last, "holder": stats["holder"],
                 "holding": stats["holding"], "stood_down": stats["stood_down"],
@@ -145,6 +150,7 @@ class LocoServoCard:
         self.executor = ros.executor_core
         self.context = ros.ctx_core
         self.stream = self.topic = self.node = None
+        self.paused = False
         self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
 
     def _descriptor(self):
@@ -153,22 +159,26 @@ class LocoServoCard:
     def get_tools(self):
         properties = {
             "input_topic": {"type": "string", "description": 'Upstream control/velocity topic.'},
+            # Kept in the descriptor for canvas lifecycle configuration; it is
+            # not an LLM action parameter because live mode is deployment-gated.
             "dry_run": {"type": "boolean", "default": not self.hardware_enabled, "description": 'true simulates commands; false uses live control only when the deployment gate is enabled.'},
         }
         schema = action_schema({
             "start": (list(properties), 'Subscribe to the velocity stream using the deployment-selected mode.'),
             "stop": ([], 'Stop the velocity stream and send zero velocity.'),
             "info": ([], 'Get velocity-interface and output status.'),
+            "pause": ([], 'Pause the subscription and send a live zero velocity.'),
+            "resume": ([], 'Resume a paused velocity subscription.'),
         }, properties)
-        # start/stop are canvas lifecycle operations. Exposing either as an
-        # LLM action would let a model choose an arbitrary input topic or
-        # re-arm a stream after it stopped one. Keep only read-only info in
-        # x-action-params, as the R1 navigation servo does.
-        schema["x-action-params"].pop("start")
-        schema["x-action-params"].pop("stop")
+        # start/stop/pause/resume are canvas lifecycle operations. Exposing
+        # them as LLM actions would let a model choose a topic, tear down the
+        # subscription, or re-arm it unexpectedly. Keep only read-only info
+        # in x-action-params, as the R1 navigation servo does.
+        for lifecycle_action in ("start", "stop", "pause", "resume"):
+            schema["x-action-params"].pop(lifecycle_action)
         schema["x-is-dangerous"] = True
-        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
-                             "on_interrupt_all": {"action": "stop"}}
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "pause"},
+                             "on_interrupt_all": {"action": "pause"}}
         definition = tool(self.PREFIX, "actuator", 'Q1 continuous velocity control. Live mode is disabled unless Q1_ENABLE_LIVE_SERVO=1 is set in the deployment.', schema,
                           topic_in=[{"format": "control/velocity", "desc": 'motus.control/1 body velocity'}])
         definition["inputSchema"]["x-resource"] = ["base"]
@@ -212,7 +222,7 @@ class LocoServoCard:
         if not self.lock.acquire(blocking=False):
             return
         try:
-            if self.stream is stream:
+            if self.stream is stream and not self.paused:
                 was_holding = stream.sink.holding
                 result = stream.submit(message)
                 resumed = was_holding and not stream.sink.holding
@@ -226,7 +236,7 @@ class LocoServoCard:
         if not self.lock.acquire(blocking=False):
             return
         try:
-            if self.stream is stream:
+            if self.stream is stream and not self.paused:
                 stream.tick()
         finally:
             self.lock.release()
@@ -235,6 +245,7 @@ class LocoServoCard:
         node = self.node
         stream = self.stream
         self.node = self.topic = self.stream = None
+        self.paused = False
         if stream is not None and not stream.dry_run:
             try:
                 stream.watchdog()
@@ -251,10 +262,32 @@ class LocoServoCard:
                 print(f"[loco_servo] destroy subscription node failed: {exc}", flush=True)
         return {"state": "idle"}
 
+    def _pause(self):
+        if self.stream is None:
+            return {"state": "idle", "paused": False}
+        if not self.paused:
+            self.paused = True
+            if not self.stream.dry_run:
+                try:
+                    self.stream.watchdog()
+                except Exception as exc:
+                    print(f"[loco_servo] zero on pause failed: {exc}", flush=True)
+        return {"state": "paused", "paused": True, "input_topic": self.topic}
+
+    def _resume(self):
+        if self.stream is None:
+            return {"state": "idle", "paused": False}
+        self.paused = False
+        return {"state": "running", "paused": False, "input_topic": self.topic,
+                "dry_run": self.stream.dry_run, "control_interface": self._descriptor()}
+
     def dispatch(self, action, args):
         with self.lock:
             if action in (self.PREFIX, "info"):
                 status = self.stream.info() if self.stream else {"state": "idle", "dry_run": True}
+                if self.paused:
+                    status["state"] = "paused"
+                status["paused"] = self.paused
                 if self.stream and not self.stream.dry_run:
                     status["vendor_velocity"] = {
                         **self.link.velocity_status(),
@@ -265,8 +298,16 @@ class LocoServoCard:
                         "input_topic": self.topic}
             if action == "stop":
                 return self._stop()
+            if action == "pause":
+                return self._pause()
+            if action == "resume":
+                return self._resume()
             if action != "start":
                 return None
+            # A lifecycle restart after an interrupt resumes the existing
+            # subscription, even when the lifecycle callback has no params.
+            if self.stream is not None and self.paused:
+                return self._resume()
             dry_run = args.get("dry_run", not self.hardware_enabled)
             if type(dry_run) is not bool:
                 return {"state": "error", "message": 'dry_run must be a boolean.'}
@@ -284,5 +325,6 @@ class LocoServoCard:
             except Exception as exc:
                 return {"state": "error", "message": f'Unable to subscribe to velocity stream: {exc}'}
             self.stream, self.topic = stream, topic
+            self.paused = False
             return {"state": "running", "input_topic": topic, "dry_run": dry_run,
                     "control_interface": self._descriptor()}

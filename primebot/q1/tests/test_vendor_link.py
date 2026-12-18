@@ -351,11 +351,11 @@ class VendorLinkTest(unittest.TestCase):
         conn = Mock()
         try:
             first = {"seq": 9001, "values": [0.2, 0.0, 0.0]}
-            link.offer_velocity(first)
+            self.assertFalse(link.offer_velocity(first))
             link._route(("initialized",))
             link._send_latest_velocity(conn)
             conn.send.assert_not_called()  # Cold frames must not wait for the vendor process.
-            link.offer_velocity(first)
+            self.assertTrue(link.offer_velocity(first))
             link._send_latest_velocity(conn)
             kind, first_rid, payload, deadline = conn.send.call_args.args[0]
             self.assertEqual((kind, payload), ("velocity", first))

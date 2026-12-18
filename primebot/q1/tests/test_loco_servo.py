@@ -140,6 +140,16 @@ class AdmissionTest(unittest.TestCase):
         card.executor.remove_node.assert_called_once_with(node)
         node.destroy_node.assert_called_once_with()
 
+    def test_new_stream_is_idle_until_the_first_command(self):
+        stream = VelocityStream()
+        self.assertEqual(stream.info()["state"], "idle")
+
+    def test_link_rejection_does_not_record_a_submitted_sequence(self):
+        output = Mock(return_value=False)
+        stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20., output=output, dry_run=False)
+        stream.submit(command())
+        self.assertIsNone(stream.last_submitted_seq)
+
 
 class CardTest(unittest.TestCase):
     def test_schema_and_live_start_require_hardware_enablement(self):
@@ -152,9 +162,12 @@ class CardTest(unittest.TestCase):
         self.assertEqual(schema["properties"]["dry_run"]["default"], True)
         self.assertNotIn("confirm_hardware", schema["properties"])
         self.assertEqual(schema["x-resource"], ["base"])
-        self.assertEqual(set(schema["properties"]["action"]["enum"]), {"start", "stop", "info"})
+        self.assertEqual(set(schema["properties"]["action"]["enum"]),
+                         {"start", "stop", "pause", "resume", "info"})
         self.assertTrue(schema["x-is-dangerous"])
         self.assertEqual(set(schema["x-action-params"]), {"info"})
+        self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "pause"})
+        self.assertEqual(schema["x-hooks"]["on_interrupt_all"], {"action": "pause"})
         self.assertNotIn("start", schema["x-action-params"])
         self.assertNotIn("stop", schema["x-action-params"])
         status = card.dispatch("info", {})
@@ -262,6 +275,26 @@ class CardTest(unittest.TestCase):
 
         log_event.assert_called_once_with(
             "[loco_servo] velocity stream resumed after watchdog hold", flush=True)
+
+    def test_interrupt_pauses_and_resume_keeps_the_subscription(self):
+        ros, node = Mock(), Mock()
+        card = LocoServoCard(ros, Mock())
+        stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20.)
+        with patch.object(card, "_subscription_node", return_value=node), \
+             patch("loco_servo.VelocityStream", return_value=stream):
+            self.assertEqual(card.dispatch("start", {"input_topic": "/test"})["state"], "running")
+            card._receive(stream, json.dumps(command()))
+            before_pause = stream.velocity
+            self.assertEqual(card.dispatch("pause", {}), {"state": "paused", "paused": True, "input_topic": "/test"})
+            card._receive(stream, json.dumps(command(2, values=[.30, 0, 0, 0, 0, 0])))
+            self.assertEqual(stream.velocity, before_pause)
+            self.assertEqual(card.dispatch("info", {})["state"], "paused")
+            self.assertEqual(card.dispatch("start", {})["state"], "running")
+            card._receive(stream, json.dumps(command(3)))
+            self.assertEqual(stream.sink.stats()["active"], True)
+            ros.executor_core.remove_node.assert_not_called()
+            node.destroy_node.assert_not_called()
+        card.stop()
 
     def test_subscription_lifecycle_and_no_messages_from_previous_start(self):
         ros, node, next_node = Mock(), Mock(), Mock()

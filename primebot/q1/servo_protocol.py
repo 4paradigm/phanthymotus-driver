@@ -1,4 +1,9 @@
-"""Freshness and safety-envelope checks for Q1 vendor-link velocity frames."""
+"""Vendor-boundary mirror of the Q1 velocity descriptor constants.
+
+ControlSink validates the frame in the Core domain first; these checks run
+again across the Driver-to-vendor IPC boundary so delayed, corrupted, stale,
+or otherwise invalid data cannot reach the hardware.
+"""
 
 import math
 import time
@@ -12,7 +17,7 @@ FUTURE_TOLERANCE_MS = 50
 
 
 def validate_frame(frame, *, now_ms=None):
-    """Check the local Driver-to-vendor frame before it can touch the base."""
+    """Recheck a Core-validated frame before it can touch the base."""
     required = {"seq", "stamp_ms", "obs_stamp_ms", "ttl_ms", "values"}
     if not isinstance(frame, dict) or set(frame) != required:
         return "velocity frame fields do not match the Q1 vendor link contract"
