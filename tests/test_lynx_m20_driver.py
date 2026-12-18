@@ -251,7 +251,8 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_diagnostics_publish_independently_and_retry_without_tcp(self):
         pubs = {name: Mock() for name in ("ros_graph", "errors", "capabilities")}
         robot, native = Mock(), Mock(enabled=True)
-        robot.get_topic_names_and_types.return_value = [("/IMU", ["sensor_msgs/msg/Imu"])]
+        robot.get_topic_names_and_types.return_value = [("/BATTERY_DATA", ["drdds/msg/BatteryData"]),
+                                                       ("/IMU", ["sensor_msgs/msg/Imu"])]
         robot.get_node_names_and_namespaces.return_value = []
         robot.count_publishers.side_effect = [RuntimeError("graph unavailable"), 1, 1, 1]
         report = {"PatrolDevice": {"Items": {"ErrorList": []}}}
@@ -268,10 +269,10 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual({"state": "received", **report}, frames["errors"])
         self.assertEqual("configuration", frames["capabilities"]["model_source"])
         self.assertEqual(1, frames["ros_graph"]["publishers"]["/IMU"])
-        # Nothing changed since: static capabilities is not republished.
-        self.assertEqual([1, 1, 1], [p.publish.call_count for p in pubs.values()])
+        self.assertEqual(["/IMU", "/BATTERY_DATA"], [t[0] for t in frames["ros_graph"]["topics"]])
+        self.assertEqual([1, 1, 2], [p.publish.call_count for p in pubs.values()])
 
-    def test_diagnostics_wait_for_subscribers_and_republish_on_change_of_audience(self):
+    def test_diagnostics_refresh_unchanged_data_only_while_subscribed(self):
         pubs = {name: Mock() for name in ("ros_graph", "errors", "capabilities")}
         for p in pubs.values():
             p.subscribers.return_value = 0
@@ -287,18 +288,15 @@ class LynxM20ContractTests(unittest.TestCase):
         plugin._publish_diagnostics()
         self.assertEqual([0, 0, 0], [p.publish.call_count for p in pubs.values()])
         native.latest_fault_report.assert_not_called()
+        robot.get_topic_names_and_types.assert_not_called()
         for p in pubs.values():
             p.subscribers.return_value = 1
         plugin._publish_diagnostics()
-        plugin._publish_diagnostics()
-        self.assertEqual([1, 1, 1], [p.publish.call_count for p in pubs.values()])
-        for p in pubs.values():
-            p.subscribers.return_value = 0
-        plugin._publish_diagnostics()
-        for p in pubs.values():
-            p.subscribers.return_value = 1
         plugin._publish_diagnostics()
         self.assertEqual([2, 2, 2], [p.publish.call_count for p in pubs.values()])
+        pubs["ros_graph"].subscribers.return_value = 0
+        plugin._publish_diagnostics()
+        self.assertEqual([2, 3, 3], [p.publish.call_count for p in pubs.values()])
 
     def test_fault_status(self):
         native = protocol.BasicServerClient({})

@@ -575,7 +575,6 @@ class M20StatePlugin:
     def __init__(self, nodes):
         self.nodes = nodes
         self._diagnostic_drops = {}
-        self._diagnostic_sent = {}
 
     def _topic_out(self, name):
         if name == "state":
@@ -607,27 +606,18 @@ class M20StatePlugin:
     def stop(self):
         self.nodes.close()
 
-    def _diagnostic_json(self, name):
-        if name == "capabilities":
-            return self._capabilities_json
-        return json.dumps(self._diagnostic(name), ensure_ascii=False, allow_nan=False)
-
     def _publish_diagnostics(self):
         for name, publisher in self.nodes.diagnostic_pubs.items():
             try:
-                # Only feed the canvas while something is watching, and only
-                # when the payload changed: capabilities is constant for the
-                # life of the process.
+                # Agent Core keeps one DDS subscription across canvas reconnects.
                 if not publisher.subscribers():
-                    self._diagnostic_sent.pop(name, None)
                     continue
-                data = self._diagnostic_json(name)
-                if self._diagnostic_sent.get(name) == data:
-                    continue
+                if name == "capabilities":
+                    data = self._capabilities_json
+                else:
+                    data = json.dumps(self._diagnostic(name), ensure_ascii=False, allow_nan=False)
                 publisher.publish(self.nodes.string_type(data=data))
-                self._diagnostic_sent[name] = data
             except Exception as exc:
-                self._diagnostic_sent.pop(name, None)
                 _log_drop(self._diagnostic_drops, name, exc)
 
     def _fault_status(self, reply, stamp=None, error=None):
@@ -674,9 +664,12 @@ class M20StatePlugin:
 
     def _ros_graph(self):
         sources = (self.nodes.streams[key]["robot_topic"] for key in ("motion_info", "imu", "joints"))
-        return {"topics": self.nodes.robot.get_topic_names_and_types(),
+        publishers = {topic: self.nodes.robot.count_publishers(topic) for topic in sources}
+        # The canvas truncates long lists. Show the monitored sources first.
+        topics = self.nodes.robot.get_topic_names_and_types()
+        return {"publishers": publishers,
                 "nodes": self.nodes.robot.get_node_names_and_namespaces(),
-                "publishers": {topic: self.nodes.robot.count_publishers(topic) for topic in sources}}
+                "topics": sorted(topics, key=lambda item: item[0] not in publishers)}
 
     @functools.cached_property
     def _capabilities_json(self):

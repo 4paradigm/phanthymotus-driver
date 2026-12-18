@@ -61,7 +61,7 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 - `joints` 只输出 `sensor/skeleton` 骨架（`/<ns>/lynx_m20/state/joints`），与其它驱动一致；原始关节 JSON 只保留在 `state` 聚合快照里。
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
 - `errors` 取自 [basic_server 协议](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/) 的 TCP 主动上报（`1002:3`）。每秒发布最新快照，手动查询也只读缓存，不发送故障查询或获取控制请求的 TCP 锁。两次刷新间出现并恢复的故障可能不会显示。首次上报前显示 `waiting`，超过 3 秒未更新显示 `stale`，心跳失败时清除旧报告并显示 `unavailable`。协议错误码非零显示 `error`，格式异常显示 `invalid`。只有新鲜、有效的空列表才表示未报告故障。
-- 三条诊断流（`errors`/`capabilities`/`ros_graph`）只在有订阅者时发布，内容不变时不重发；`capabilities` 因此每个订阅期只发一次。
+- `errors`、`capabilities` 和 `ros_graph` 在各自话题有订阅者时每秒发布一次，内容不变也会刷新，方便画布重新连接。`capabilities` 复用配置快照。
 - 保留原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
 - Card 生命周期与业务动作分离：`info` 返回 `ready`，`start` 对传感器返回 `running`、对执行器返回 `ready`，`stop` 返回 `idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
 - 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
