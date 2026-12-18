@@ -108,7 +108,10 @@ class ISWClient:
             raise RuntimeError(f"ISW {action} 返回了非对象响应")
         fields = {name.lower(): value for name, value in data.items()}
         code = fields.get("code")
-        if as_bool(fields.get("issuccess")) is False or (code is not None and code not in (0, "0")):
+        # Some V16 read endpoints (e.g. GetAllWorkstationNames) omit isSuccess; when present, require truthy.
+        if ("issuccess" in fields and as_bool(fields["issuccess"]) is not True) or (
+            code is not None and code not in (0, "0")
+        ):
             msg = str(fields.get("message", "")).encode("unicode_escape").decode("ascii")[:200]
             raise RuntimeError(f"ISW {action} 请求失败：{msg}")
         return data
@@ -346,8 +349,8 @@ class PrepALLCard:
         if action == "stop":
             self._stopped = True
             busy_fn = getattr(self.backend, "is_busy", None)
-            state = "busy" if callable(busy_fn) and busy_fn() else "idle"
-            return {"state": state, "mode": self.mode}
+            busy = bool(callable(busy_fn) and busy_fn())
+            return {"state": "idle", "busy": busy, "mode": self.mode}
         if action == "info":
             return {"state": "idle" if self._stopped else "ready", "mode": self.mode}
         if self._stopped:

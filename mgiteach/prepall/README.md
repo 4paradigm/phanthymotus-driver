@@ -26,17 +26,17 @@ Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CO
 
 ## ISW 状态联调（默认 `live_readonly`）
 
-镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 30`）。可直接通过环境变量 `PREPALL_ISW_URL=http://<ISW_IP>:10090` 指定部署环境可访问的 IController 地址（协议默认端口为 `10090`）；若通过配置文件覆盖，需将自定义 YAML 挂载到容器内并通过 `CONFIG_PATH` 指定路径。
+镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 30`）。由于 `deploy/service.yml` 由 Agent Core 通过 `docker compose` 拉起，部署时需在 **Agent Core 的运行环境或 compose `.env`** 中配置 `PREPALL_ISW_URL=http://<ISW_IP>:10090`（协议默认端口为 `10090`），而非宿主机临时终端；本地直接运行或自定义 compose 挂载配置文件时，也可通过 `CONFIG_PATH` 指定自定义 YAML。
 
 `live_readonly` 与 `live` 模式发布 `prepall_device`、`prepall_worktable` 两张卡（与 `driver.yaml` 清单一致；其余三张画布占位卡仅在显式 `PREPALL_MODE=simulation` 时注册）。只读模式支持查询初始化状态、设备状态、模块模式、工作台列表、当前工作台和台面耗材，结果保留 ISW 原始字段并标记为 `live_readonly`。
 
 ## 外挂板实机部署
 
-使用 host 网络部署驱动，并将以下变量传给驱动容器。ISW 地址使用从外挂板可访问的仪器 IP，例如：
+使用 host 网络部署驱动，并在 Agent Core 的部署环境（或 compose `.env`）中配置以下变量。ISW 地址使用从外挂板可访问的仪器 IP，例如：
 
 ```sh
-export PREPALL_MODE=live
-export PREPALL_ISW_URL=http://<ISW_IP>:10090
+PREPALL_MODE=live
+PREPALL_ISW_URL=http://<ISW_IP>:10090
 ```
 
 也可用挂载配置文件的 `mode` 和 `isw_url`。实机模式在设备卡提供初始化，在工作台卡提供已保存工作台切换，并保留两张卡原有的查询。切换前会检查设备空闲及目标工作台存在，并传递 `isSyncCalibrator=false`。`timeout_s`（默认 5 秒）和 `control_timeout_s`（默认 30 秒）当前均为待 P8 实机联调实测校准的初版估算值，且强制满足 `4 * timeout_s + control_timeout_s < 55`（覆盖 `switch_workstation` 最坏 4 次读 + 1 次控制，低于 Agent Core 的 60 秒同步调用超时）。控制请求若发生读超时不会自动重试，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout: true`）或 `confirmed`；`confirmed` 表示已从 ISW 读回目标状态。ISW 必须允许来自外挂板的请求来源。

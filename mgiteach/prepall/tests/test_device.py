@@ -62,8 +62,8 @@ class TestISWClientAndBool(unittest.TestCase):
         for val in (None, 2, 1.0, 0.0, "yes", ""):
             self.assertIsNone(device.as_bool(val))
 
-    def test_request_rejects_false_like_issuccess_and_escapes_message(self):
-        for bad in (False, 0, "0", "false", "False"):
+    def test_request_rejects_non_truthy_issuccess_and_escapes_message(self):
+        for bad in (False, 0, "0", "false", "False", "OK", 2, None):
             client, _ = make_client(lambda *_: {"id": 0, "isSuccess": bad, "message": "bad\nline\x1b[31m" + "x" * 250})
             with self.assertRaises(RuntimeError) as ctx:
                 client.read("device_status")
@@ -72,6 +72,10 @@ class TestISWClientAndBool(unittest.TestCase):
             self.assertNotIn("\x1b", text)
             self.assertIn("\\n", text)
             self.assertLessEqual(len(text.split("：", 1)[1]), 200)
+
+        # Read endpoints that omit isSuccess entirely (e.g. GetAllWorkstationNames) still pass.
+        client, _ = make_client(lambda *_: {"id": 0, "names": ["Config1"]})
+        self.assertEqual(client.read("list_workstations")["names"], ["Config1"])
 
     def test_request_accepts_truthy_issuccess_and_null_code(self):
         for good in (True, 1, "1", "true", "True"):
@@ -289,13 +293,13 @@ class TestISWDeviceSafety(unittest.TestCase):
         dev = device.ISWDevice(client, readonly=False)
         card = device.PrepALLCard("prepall_device", device.DEVICE, dev, "live")
 
-        self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "mode": "live"})
+        self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "busy": False, "mode": "live"})
         self.assertTrue(dev.lock.acquire(blocking=False))
         try:
-            self.assertEqual(card.dispatch("stop", {}), {"state": "busy", "mode": "live"})
+            self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "busy": True, "mode": "live"})
         finally:
             dev.lock.release()
-        self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "mode": "live"})
+        self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "busy": False, "mode": "live"})
 
 
 class TestSimulatorAndPlugins(unittest.TestCase):
@@ -373,7 +377,7 @@ class TestSimulatorAndPlugins(unittest.TestCase):
             dev_card.dispatch("nonexistent_action", {})
 
         # Stopping one card must not stop sibling cards sharing the same backend.
-        self.assertEqual(wt_card.dispatch("stop", {}), {"state": "idle", "mode": "simulation"})
+        self.assertEqual(wt_card.dispatch("stop", {}), {"state": "idle", "busy": False, "mode": "simulation"})
         self.assertEqual(wt_card.dispatch("info", {}), {"state": "idle", "mode": "simulation"})
         with self.assertRaises(ValueError):
             wt_card.dispatch("list_workstations", {})
