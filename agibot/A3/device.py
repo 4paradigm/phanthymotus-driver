@@ -24,17 +24,20 @@ like on X2.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import struct
 import threading
 import time
 import queue
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
+import zlib
 import atexit
 import xml.etree.ElementTree as ET
 from array import array
@@ -44,6 +47,7 @@ from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
+from agibot.A3.teleop_motion_player import DEFAULT_MDU_HOST, MOTION_PLAYER_PORT, validate_mdu_host
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
     from .depth_image import compress_depth
@@ -508,6 +512,61 @@ class EmptyRpcResponse(RpcTransportError):
     """The HTTP request received a 2xx status with no response body."""
 
 
+class _ResetSocket(socket.socket):
+    """Apply one monotonic deadline to the whole HTTP exchange, including slow headers."""
+
+    def __init__(self, deadline, timeout):
+        super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+        self.deadline, self.io_timeout = deadline, timeout
+
+    def _budget(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("motion_reset_timeout")
+        self.settimeout(min(self.io_timeout, remaining))
+
+    def connect(self, address):
+        # A hostname could trigger DNS outside the socket timeout.
+        socket.inet_pton(socket.AF_INET, address[0])
+        self._budget()
+        return super().connect(address)
+
+    def sendall(self, data, flags=0):
+        self._budget()
+        return super().sendall(data, flags)
+
+    def recv_into(self, *args, **kwargs):
+        # HTTPResponse reads headers, chunks and body through socket.makefile().
+        self._budget()
+        return super().recv_into(*args, **kwargs)
+
+
+def _post_reset(host, path, body, timeout, deadline):
+    # One direct request to the configured MDU, without proxies, retries or redirects.
+    try:
+        with closing(http.client.HTTPConnection(host)) as conn:
+            conn.sock = _ResetSocket(deadline, timeout)
+            conn.sock.connect((conn.host, conn.port))
+            conn.request("POST", path, json.dumps(body).encode(),
+                         {"Content-Type": "application/json", "Connection": "close"})
+            with conn.getresponse() as reply:
+                if not 200 <= reply.status < 300:
+                    raise RpcTransportError(f"motion_reset HTTP {reply.status}")
+                # A reset returns a small JSON acknowledgement. Never accept a
+                # truncated prefix even when it happens to parse as valid JSON.
+                limit = 64 * 1024
+                data = reply.read(limit + 1)
+                if len(data) > limit or reply.length:
+                    raise RpcTransportError("invalid_motion_reset_length")
+                if not data.strip():
+                    raise EmptyRpcResponse("motion_reset empty response")
+                return json.loads(data)
+    except TimeoutError as exc:
+        raise RpcTransportError("motion_reset_timeout") from exc
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise RpcTransportError(f"motion_reset: {exc}") from exc
+
+
 class RpcClient:
     """Thin POST-only JSON RPC client aimed at one compute unit.
 
@@ -520,7 +579,7 @@ class RpcClient:
         self.timeout = timeout
         self._transport = transport  # callable(url, payload, timeout) -> response dict
 
-    def call(self, service: str, method: str, payload: dict | None = None) -> dict:
+    def call(self, service: str, method: str, payload: dict | None = None, *, reset_deadline=None) -> dict:
         """POST one RPC and return its JSON object, raising `RpcError` otherwise.
 
         Every unusable-answer shape is classified here, for every service on
@@ -531,10 +590,13 @@ class RpcClient:
         first: the other thirty RPCs in this driver post to the same vendor
         HTTP layer and fail the same way.
         """
-        url = f"http://{self.host}/rpc/aimdk.protocol.{service}/{method}"
+        path = f"/rpc/aimdk.protocol.{service}/{method}"
+        url = f"http://{self.host}{path}"
         body = payload if payload is not None else {"header": create_header()}
         if self._transport is not None:
             response = self._transport(url, body, self.timeout)
+        elif reset_deadline is not None:
+            response = _post_reset(self.host, path, body, self.timeout, reset_deadline)
         else:
             import requests
             try:
@@ -710,7 +772,12 @@ class A3Nodes:
         except ImportError:
             AudioCapture = AudioPlayback = AudioChunk = None
 
+        from agibot.A3.teleop_output import arm_output_lock_path
         self.config = config
+        teleop_config = config.get("plugins", {}).get("teleop_control", {})
+        # Resolve once for both the legacy writer and the teleop process tree.
+        self.arm_output_lock = arm_output_lock_path(
+            config.get("arm_output_lock") or teleop_config.get("arm_output_lock"))
         self.namespace = namespace
         self.rpc = rpc
         self.robot = Node("agibot_a3_driver_robot", context=ros2.ctx_robot)
@@ -1852,6 +1919,15 @@ class A3Nodes:
             msg.effort = [0.0] * len(names)
             return msg
 
+        if pub_attr == "arm_command_pub":
+            from agibot.A3.teleop_output import JointRepeatChannel
+            # Serialise channel creation without holding the node lock across publish/join.
+            with self.lock:
+                if not hasattr(self, "_arm_repeat_channel"):
+                    self._arm_repeat_channel = JointRepeatChannel(self.arm_output_lock)
+                channel = self._arm_repeat_channel
+            channel.send(lambda: publisher.publish(frame()), int(duration_ms or 0))
+            return
         publisher.publish(frame())
         if duration_ms:
             total = max(int(duration_ms), 0)
@@ -2286,7 +2362,7 @@ class A3Rpc:
         rpc_cfg = config.get("rpc", {})
         hdu = rpc_cfg.get("hdu", "10.42.10.10")
         adu = rpc_cfg.get("adu", "10.42.10.11")
-        mdu = rpc_cfg.get("mdu", "10.42.10.12")
+        mdu = rpc_cfg.get("mdu", DEFAULT_MDU_HOST)
         timeout = float(rpc_cfg.get("timeout", 5.0))
         mk = lambda host: RpcClient(host, timeout, transport)
         self.hdu = mk(hdu)            # port-less client unused directly
@@ -2350,11 +2426,12 @@ class A3Rpc:
     # -- MDU :56444 MotionCommandService ----------------------------------------------
 
     def send_motion_command(self, motion_id: str, duration_ms: int = 0, cmd_end=True, cmd_pause=False,
-                            cmd_reset=False, cmd_repeat=False) -> dict:
+                            cmd_reset=False, cmd_repeat=False, *, reset_deadline=None) -> dict:
         payload = {"motion_id": str(motion_id), "duration_ms": int(duration_ms or 0),
                    "cmd_end": bool(cmd_end), "cmd_pause": bool(cmd_pause),
                    "cmd_reset": bool(cmd_reset), "cmd_repeat": bool(cmd_repeat)}
-        response = self._unit(self.mdu_port, 56444).call("MotionCommandService", "SendMotionCommand", payload)
+        response = self._unit(self.mdu_port, MOTION_PLAYER_PORT).call(
+            "MotionCommandService", "SendMotionCommand", payload, reset_deadline=reset_deadline)
         data = response.get("data")
         state = response.get("state")
         if state is None and isinstance(data, dict):
@@ -4406,12 +4483,18 @@ class ArmControlPlugin:
         pass
 
     def stop(self):
-        pass
+        channel = getattr(self.nodes, "_arm_repeat_channel", None)
+        if channel is not None:
+            channel.stop()
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            try:
+                self.stop()
+            except RuntimeError as exc:
+                return {"state": "error", "error": str(exc)}
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready"}
@@ -4675,15 +4758,33 @@ class MotionPlayPlugin:
         "reset": ([], "立即中止当前动作并恢复初始姿态（cmd_reset）"),
     }
 
+    # One budget for the reservation, transport and reply, including slow responses.
+    _RESET_TIMEOUT_S = 5.0
+
     def __init__(self, nodes):
         self.nodes = nodes
         self._play_action_id = None
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set
         # on _play_action_id must be atomic.
         self._play_lock = threading.Lock()
+        # Reserve the player until a reset is confirmed, even after a timeout.
+        self._reset_worker = None
+        self._reset_failed = False
         # Last catalog read, used for the canvas dropdown. get_tool() runs on
         # every dispatch, so it never queries the robot itself.
         self._motions = []
+
+    @contextmanager
+    def reserve_player(self):
+        """Don't switch the service under an existing motion_play action."""
+        if not self._play_lock.acquire(blocking=False):
+            raise RuntimeError("motion_play_busy")
+        try:
+            if self._play_action_id is not None or self._reset_worker is not None:
+                raise RuntimeError("motion_play_busy")
+            yield
+        finally:
+            self._play_lock.release()
 
     def get_tool(self):
         skill = {"type": "string", "description": "动作资源 ID（list 返回的 id）"}
@@ -4731,24 +4832,55 @@ class MotionPlayPlugin:
         self._motions = motions
         return motions
 
-    def _settle_active(self, status, detail):
-        """结算挂起的 ACP 等待线程（若有）：清 id 后立刻回报终态。
-
-        只清 id 会让 Agent Core 的 barrier 挂到 600 s 超时 —— 取消也必须显式
-        POST cancelled（LocoPlugin._settle_active 同款语义）。调用方须持有 _play_lock。
-        """
-        action_id, self._play_action_id = self._play_action_id, None
-        if action_id is not None:
-            _acp_notify(action_id, status, detail, "motion_play")
-
     def _reset(self, reason, only_if_active=False):
-        """Settle the ACP action as cancelled, then abort playback on the robot."""
-        with self._play_lock:
-            if only_if_active and self._play_action_id is None:
+        """Wait for the reset outside the lock, retaining exclusive ownership."""
+        reply = queue.SimpleQueue()
+
+        def send_reset():
+            # A late reply belongs only to this attempt. The worker must never
+            # clear the reservation or settle an action on its own.
+            try:
+                reply.put(self.nodes.rpc.send_motion_command(
+                    motion_id="", cmd_end=False, cmd_reset=True, reset_deadline=deadline))
+            except Exception as exc:
+                reply.put(exc)
+
+        deadline = time.monotonic() + self._RESET_TIMEOUT_S
+        if not self._play_lock.acquire(timeout=self._RESET_TIMEOUT_S):
+            raise RpcError("motion_play_busy")
+        try:
+            if self._reset_worker is not None:
+                if not self._reset_failed or self._reset_worker.is_alive():
+                    raise RpcError("motion_reset_in_progress")
+            elif only_if_active and self._play_action_id is None:
                 return None
-            self._settle_active("cancelled", {"reason": reason})
-        return jsonable(self.nodes.rpc.send_motion_command(
-            motion_id="", cmd_end=False, cmd_reset=True))
+            worker = threading.Thread(target=send_reset, daemon=True, name="motion-reset")
+            self._reset_worker = worker
+            self._reset_failed = False
+        finally:
+            self._play_lock.release()
+
+        try:
+            worker.start()
+            worker.join(timeout=max(0., deadline - time.monotonic()))
+            if worker.is_alive() or time.monotonic() >= deadline:
+                raise RpcTransportError("motion_reset_timeout")
+            response = reply.get_nowait()
+            if isinstance(response, Exception):
+                raise response
+        except Exception:
+            # A failed reset leaves both the player and its ACP action pending.
+            # A retry is safe only once the original RPC has finished.
+            with self._play_lock:
+                self._reset_failed = True
+            raise
+
+        with self._play_lock:
+            self._reset_worker = None
+            action_id, self._play_action_id = self._play_action_id, None
+        if action_id is not None:
+            _notify_async(action_id, "cancelled", {"reason": reason}, "motion_play")
+        return jsonable(response)
 
     def stop(self):
         # 插件生命周期卸载：有动作在跑就先物理停掉并结算，
@@ -4765,10 +4897,10 @@ class MotionPlayPlugin:
         deadline = time.monotonic() + result["duration_ms"] / 1000.0
         while time.monotonic() < deadline:
             time.sleep(self._PLAY_WORKER_TICK_S)
-            if self._play_action_id != action_id:
+            if self._play_action_id != action_id or self._reset_worker is not None:
                 return
         with self._play_lock:
-            if self._play_action_id != action_id:
+            if self._play_action_id != action_id or self._reset_worker is not None:
                 return
             self._play_action_id = None
         _acp_notify(action_id, "completed", result, "motion_play")
@@ -4793,6 +4925,9 @@ class MotionPlayPlugin:
             # The lock spans check → robot command → arm, so two concurrent
             # executes can never both send a motion.
             with self._play_lock:
+                if self._reset_worker is not None:
+                    return {"state": "rejected", "reason": "motion_busy",
+                            "message": "动作复位尚未确认，请等待请求结束后重试 reset"}
                 if self._play_action_id is not None:
                     return {"state": "rejected", "reason": "motion_busy",
                             "message": "当前已有动作，请等待完成或 reset 后再执行"}
@@ -7262,13 +7397,16 @@ def build_plugins(config, namespace, ros2):
     (dev-kit prebuilt) to publish their RosMsgWrapper commands and are withheld
     entirely when it is not importable; face_play uses SkillPilot RPC and does not.
     """
-    rpc = A3Rpc(config)
-    nodes = A3Nodes(config, namespace, ros2, rpc)
     plugins_cfg = config.get("plugins", {})
 
     def enabled(name):
         return bool(plugins_cfg.get(name, {}).get("enabled", False))
 
+    rpc = A3Rpc(config)
+    if enabled("teleop_control"):
+        # Validate the privileged handoff target before creating ROS/MQTT endpoints.
+        validate_mdu_host(rpc.mdu_port)
+    nodes = A3Nodes(config, namespace, ros2, rpc)
     plugins = {}
     if enabled("joints"):
         plugins["joints"] = JointsPlugin(nodes)
@@ -7317,6 +7455,19 @@ def build_plugins(config, namespace, ros2):
         plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))
     if enabled("arm_control"):
         plugins["arm_control"] = ArmControlPlugin(nodes)
+    if enabled("teleop_control"):
+        from agibot.A3.teaching import teaching_plugin
+        from agibot.A3.teleop_process import TeleopProcessCard
+
+        # Resolve the deployment mode once for both the handoff and the child.
+        # An empty or unrecognized override must never enable live output.
+        teleop_config = dict(plugins_cfg["teleop_control"])
+        mode = os.environ.get("A3_TELEOP_MODE", teleop_config.get("default_mode"))
+        teleop_config["default_mode"] = "live" if mode == "live" else "preview"
+        control = TeleopProcessCard(teleop_config, namespace, ros2.executor_core,
+                                    lock_path=nodes.arm_output_lock, mdu_host=rpc.mdu_port)
+        plugins["teleop_control"] = control
+        plugins["a3_teaching"] = teaching_plugin(control)
     if enabled("hand_control"):
         plugins["hand_control"] = HandControlPlugin(nodes)
     if enabled("head_control"):
@@ -7325,6 +7476,8 @@ def build_plugins(config, namespace, ros2):
         plugins["waist_control"] = WaistControlPlugin(nodes)
     if enabled("motion_play"):
         plugins["motion_play"] = MotionPlayPlugin(nodes)
+        if "teleop_control" in plugins:
+            plugins["teleop_control"].player_guard = plugins["motion_play"].reserve_player
     if enabled("tts"):
         plugins["tts"] = TtsPlugin(nodes)
     if enabled("mic"):
