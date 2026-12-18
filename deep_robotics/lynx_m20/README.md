@@ -156,10 +156,11 @@ use the standalone `lights` card with `"off"`/`"on"` switches. See
 - Pro 的 `check` 仅检查本地条件。执行模式切换或休眠前还会查询导航状态（`1007/1`），只有确认空闲或已结束才继续，并再次检查运动反馈。导航中、暂停、未知或超时均拦截。
 - 休眠类写入待核实或已确认处于休眠时，拒绝新运动和导航目标。唤醒后查询 `sleep_status` 确认已醒。底盘忙时新运动请求直接返回 `chassis_busy`，不排队。停止、软急停、查询和取消导航不受此限制。
 - 模式切换使用 `1101/5`。`last_mode` 记录上次成功应答的请求。驱动复用心跳链路，从应答后的 `1002/6` 基础状态上报读取 `ControlUsageMode`。只有实际值与目标一致才返回 `state=confirmed` 和 `physical_state_confirmed=true`。
+- 从休眠回读到已唤醒时，按[设备协议](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)等待新的常规模式上报。`last_mode` 保留上次切换记录。收到新上报前，`actual_mode` 为 `null`，手动休眠保持受限。
 - 等待超时保留 `acknowledged` 和 `physical_state_confirmed=false`。点击「检查休眠条件」即可查看最新 `actual_mode`，无需重复下发。上报缺失、无效或超过 3 秒时显示 `null`。模式切换未核实时阻止休眠。若写入本身超时或应答无效，先核对设备状态，待通信恢复后再确认常规或辅助模式。
 - 休眠相关写入返回 `acknowledged`、`unconfirmed` 或 `invalid_reply` 时，
   `pending_action` 会阻止重复写入与模式切换。`rejected` 和 `disabled` 不产生待确认操作。
   查询结果与目标一致（或在 `wait_confirm_s` 内轮询匹配）时自动解除限制；若 `wait_confirm_s` 超时未核实，仍保留 `pending_action` 并附带 `confirmation_timed_out=true` 与 `last_status`。
 - 只有在现场已核实上次指令未生效且回读字段齐全时，才选择“核实后解除待确认限制”
   （`clear_pending=true`）。`pending_cleared` 仅解除本地限制，不撤销设备指令。
-  查询失败或缺少目标字段时仍保留限制。真机模式和休眠回执待现场验证。
+  查询失败、休眠状态返回码异常或缺少目标字段时仍保留限制。

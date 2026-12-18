@@ -113,11 +113,11 @@ class BasicServerClient:
             self._received_at[key] = time.perf_counter()
             self._state_lock.notify_all()
 
-    def read_report(self, key, *, after, max_age, matches=None, timeout=0.0):
+    def read_report(self, key, *, after, max_age, since=0.0, matches=None, timeout=0.0):
         """Wait for a pushed report newer than the specified reply, without holding TCP."""
         deadline = time.perf_counter() + timeout
         with self._state_lock:
-            boundary = self._received_at.get(after, 0)
+            boundary = max(since, self._received_at.get(after, 0))
             while not self._stop.is_set():
                 now = time.perf_counter()
                 stamp = self._received_at.get(key, 0)

@@ -351,6 +351,36 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertFalse(result["physical_state_confirmed"])
         self.assertTrue(loco.dispatch("check", {})["mode_uncertain"])
 
+    def test_wake_needs_fresh_normal_mode_before_next_sleep(self):
+        nodes = FakeNodes()
+        nodes.motion_summary = Mock(return_value={**nodes.motion_summary(), "state": 4})
+        client = nodes.native = protocol.BasicServerClient({})
+        sock = client._tcp = Mock()
+        loco = m20.M20LocoPlugin(nodes)
+        frame = protocol.encode_frame
+        sock.recv.side_effect = [
+            frame(1, 1101, 5, {"ErrorCode": 0}) + frame(0, 1002, 6, {"ControlUsageMode": 2}),
+            frame(2, 1101, 7, {"Sleep": True}),
+            frame(3, 1101, 6, {"ErrorCode": 0}),
+            frame(4, 1101, 7, {"Code": "0x0000", "Sleep": False}),
+            frame(0, 1002, 6, {"ControlUsageMode": 0}) + frame(5, 1101, 7, {"Sleep": False}),
+            frame(6, 1101, 5, {"ErrorCode": 0}) + frame(0, 1002, 6, {"ControlUsageMode": 2}),
+        ]
+        self.assertEqual("confirmed", loco.dispatch("mode", {"mode": "assist", "confirm": True})["state"])
+        self.assertTrue(loco.dispatch("sleep_status", {})["sleep"])
+        result = loco.dispatch("wake", {"confirm": True, "wait_confirm_s": 1})
+        self.assertEqual("confirmed", result["state"])
+        pending = loco.dispatch("check", {})
+        self.assertIsNone(pending["actual_mode"])
+        self.assertIn("mode_unconfirmed", pending["sleep_blockers"])
+        loco.dispatch("sleep_status", {})
+        ready = loco.dispatch("check", {})
+        self.assertEqual(("assist", "normal", True), (
+            ready["last_mode"], ready["actual_mode"], ready["sleep_ready"]))
+        self.assertEqual("confirmed", loco.dispatch("mode", {"mode": "assist", "confirm": True})["state"])
+        self.assertTrue(loco.dispatch("check", {})["sleep_ready"])
+        self.assertEqual(6, sock.sendall.call_count)
+
     def test_late_report_is_available_to_next_check_only(self):
         client = protocol.BasicServerClient({})
         report = {"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": 2}}}

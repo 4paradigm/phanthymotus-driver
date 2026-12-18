@@ -404,6 +404,7 @@ class LocoCardTests(unittest.TestCase):
         for bad_status in (
             _sleep_reply(sleep=0, auto=1, minutes=15, error_code=7),
             _sleep_reply(sleep=0, auto=1, minutes=15, error_code=False),
+            {"PatrolDevice": {"Items": {"Sleep": 0, "Auto": 1, "Time": 15, "Code": "0x0001"}}},
             {"PatrolDevice": "bad", "reason": "missing_result"},
             {},
             None,

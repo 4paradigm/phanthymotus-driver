@@ -891,6 +891,7 @@ class M20LocoPlugin:
         self._pending_sleep = None
         self._sleeping = None
         self._last_mode = None
+        self._woke_at = 0.0
         self._mode_uncertain = False
 
     def get_tool(self):
@@ -960,7 +961,7 @@ class M20LocoPlugin:
 
     def _read_mode(self, target: str | None = None) -> str | None:
         report = self.nodes.native.read_report(
-            "1002:6", after="1101:5", max_age=STREAM_STALE_AFTER_S,
+            "1002:6", after="1101:5", since=self._woke_at, max_age=STREAM_STALE_AFTER_S,
             matches=lambda payload: _reported_mode(payload) == target,
             timeout=self.MODE_CONFIRM_TIMEOUT_S if target else 0,
         )
@@ -1005,7 +1006,8 @@ class M20LocoPlugin:
                     "message": "".join(blockers.values()), **_state_json_value(speeds)}
         mode_ready = not blockers
         actual_mode = self._read_mode()
-        uncertain = self._mode_uncertain or (self._last_mode is not None and actual_mode != self._last_mode)
+        expected_mode = "normal" if self._woke_at else self._last_mode
+        uncertain = self._mode_uncertain or (expected_mode is not None and actual_mode != expected_mode)
         if uncertain:
             blockers["mode_unconfirmed"] = "模式尚未核实，请检查最新反馈后再操作。"
         elif actual_mode == "navigation":
@@ -1119,6 +1121,7 @@ class M20LocoPlugin:
                 return _device_write_reply(result, message, requested_mode=mode)
 
             self._last_mode = mode
+            self._woke_at = 0.0
             self._mode_uncertain = False
             actual = self._read_mode(mode)
             if actual == mode:
@@ -1246,6 +1249,10 @@ class M20LocoPlugin:
                 }.get(reason, "休眠状态应答格式异常，请重新查询。")
                 return {**failure, "reason": reason, "message": message}
 
+            # The 1101/7 reply may carry a hexadecimal Code instead of ErrorCode.
+            code = items.get("Code", 0)
+            if type(code) not in (int, str) or code not in (0, "0", "0x0000"):
+                return {**failure, "reason": "invalid_reply", "message": "休眠状态返回码异常，请重新查询。"}
             auto = _parse_flag(items.get("Auto"))
             minutes = items.get("Time")
             observed = {
@@ -1258,6 +1265,9 @@ class M20LocoPlugin:
             return self._resolve_sleep_locked(observed, clear_pending)
 
     def _resolve_sleep_locked(self, observed: dict, clear_pending: bool) -> dict:
+        if self._sleeping and observed["sleep"] is False:
+            # Waking resets the controller to normal. Discard pre-wake mode reports.
+            self._woke_at = time.perf_counter()
         if observed["sleep"] is not None:
             self._sleeping = observed["sleep"]
         response = {
