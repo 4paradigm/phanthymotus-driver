@@ -142,14 +142,14 @@ class T800DeviceBundle:
     _MOTION_OUTPUT_TOOLS = frozenset({
         "loco", "safe_motion_mode", "dance", "joint_plan", "gesture",
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
-        "motion_recorder", "head", "speaker", "teleop_control",
+        "motion_recorder", "head", "head_servo", "speaker", "teleop_control",
     })
     _STOP_ACTIONS = frozenset({
         "stop", "stop_move",
         "stop_dance", "stop_gesture", "stop_playback", "cancel",
         "release", "stop_command", "record_stop",
     })
-    _SAFE_WHILE_MOTION_SETTLING = _STOP_ACTIONS | {"start", "info", "status", "list"}
+    _SAFE_WHILE_MOTION_SETTLING = _STOP_ACTIONS | {"start", "info", "status", "list", "pause"}
 
     def __init__(self, config: dict, namespace: str, ros2: DualDomainROS2):
         from device import (
@@ -312,6 +312,29 @@ class T800DeviceBundle:
             )
             instances["head"] = instance
             self._plugins.append(instance)
+
+        # Stream-shaped cards an explicit motion command pauses first (see
+        # `_pause_streams_for`). Same rule as unitree/r1 loco -> loco_servo.
+        self._streaming_servos = {}
+        if plugins.get("head_servo", {}).get("enabled", False):
+            from head_servo import HeadServoPlugin, head_conflict
+
+            instance = HeadServoPlugin(
+                config,
+                namespace,
+                ros2,
+                state=state,
+                conflict=lambda: head_conflict(instances),
+                on_activity=self._report_head_servo_activity,
+            )
+            instance.set_interrupt_group(motion_interrupt_group)
+            motion_interrupt_group.register(
+                "head_servo", instance.halt, instance.motion_active
+            )
+            instances["head_servo"] = instance
+            self._streaming_servos["head_servo"] = instance
+            self._plugins.append(instance)
+
         virtual_gamepad_config = plugins.get("virtual_gamepad", {})
         if virtual_gamepad_config.get("enabled", False):
             instance = VirtualGamepadPlugin(virtual_gamepad_config, namespace, ros2)
@@ -353,7 +376,7 @@ class T800DeviceBundle:
                     for key in (
                         "locomotion", "joint_override", "joint_bridge",
                         "virtual_gamepad", "gesture", "motion_recorder", "head",
-                        "speaker", "teleop_control",
+                        "head_servo", "speaker", "teleop_control",
                     )
                     if key in instances
                 ]
@@ -480,7 +503,11 @@ class T800DeviceBundle:
                     }
                     if action in interrupt_actions or action in self._STOP_ACTIONS:
                         interrupt_group.cancel_pending(tool_name)
-                    safe_action = action in interrupt_actions or action in self._SAFE_WHILE_MOTION_SETTLING
+                    safe_action = (
+                        action in interrupt_actions
+                        or action in self._SAFE_WHILE_MOTION_SETTLING
+                        or action in getattr(plugin, "SELF_ARBITRATED_ACTIONS", ())
+                    )
                     if (
                         tool_name == "gesture"
                         and action == "stop"
@@ -496,6 +523,12 @@ class T800DeviceBundle:
                 admission = getattr(plugin, "admission_lock", None) if gate else None
                 try:
                     with (gate or nullcontext()), (admission or nullcontext()):
+                        if gate and (ticket is None or ticket is not interrupt_group.motion_ticket(tool_name)):
+                            return {"state": "error", "code": "motion_cancelled",
+                                    "error": "motion request cancelled", "tool": tool_name, "action": action}
+                        # 取得准入资格后先释放跟随覆盖，再检查其他输出是否仍占用。
+                        if exclusive:
+                            self._pause_streams_for(tool_name, action)
                         # Plugins with an admission policy check their own blockers under the gate.
                         if exclusive and not policy:
                             # RepeatingCommand.start replaces its own stream atomically.
@@ -508,6 +541,7 @@ class T800DeviceBundle:
                                     "action": action,
                                     "blocking_outputs": blocking_outputs,
                                 }
+                        # 释放覆盖或检查输出期间也可能收到停止/中断，再核对一次。
                         if gate and (ticket is None or ticket is not interrupt_group.motion_ticket(tool_name)):
                             return {"state": "error", "code": "motion_cancelled",
                                     "error": "motion request cancelled", "tool": tool_name, "action": action}
@@ -524,6 +558,52 @@ class T800DeviceBundle:
                     return _lifecycle.reply(action)
                 return result
         return None
+
+    # Outputs that cannot move a joint; an explicit command to them leaves a
+    # streaming servo running (the robot may talk while it tracks a face).
+    _NON_JOINT_OUTPUTS = frozenset({"speaker"})
+
+    def _pause_streams_for(self, tool_name: str, action: str) -> None:
+        """An explicit motion command outranks a running policy stream.
+
+        Every motion output except audio pauses the stream-shaped cards first;
+        no list of "actions that touch the head" to keep in sync. A stream whose
+        release failed stays `motion_active()`, so the gate that follows refuses
+        the explicit command instead of letting two writers fight.
+        """
+        if tool_name in self._NON_JOINT_OUTPUTS:
+            return
+        for name, servo in getattr(self, "_streaming_servos", {}).items():
+            if name != tool_name:
+                servo.pause_for_explicit_command(f"{tool_name}.{action}")
+
+    def _report_head_servo_activity(self, entry: dict) -> None:
+        motion_events = getattr(self, "_motion_events", None)
+        if motion_events is None:
+            return
+        event = str(entry.get("event") or "activity")
+        reason = str(entry.get("reason") or "")
+        severity = (
+            "warning"
+            if event in ("watchdog_hold", "resumed_from_watchdog")
+            else "info"
+        )
+        phase = (
+            "resumed"
+            if event.startswith("resumed")
+            else "holding"
+            if event in ("watchdog_hold", "paused")
+            else "transition"
+        )
+        summary = f"head_servo {event}" + (f": {reason}" if reason else "")
+        motion_events.record_event(
+            source_tool="head_servo",
+            event_type=event,
+            severity=severity,
+            phase=phase,
+            summary=summary,
+            detail=dict(entry),
+        )
 
 
 _bundle: T800DeviceBundle | None = None
