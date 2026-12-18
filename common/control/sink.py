@@ -290,6 +290,13 @@ class ControlSink:
         warnings: list[str] = []
 
         if self._clamp_joint_velocity:
+            if self._last_apply_ms is not None and now <= self._last_apply_ms:
+                return self._count(
+                    Outcome(
+                        Verdict.DROPPED,
+                        "command arrived without advancing clock since previous apply",
+                    )
+                )
             outcome = self._check_position_bounds(values)
             if outcome is not None:
                 return self._count(outcome)

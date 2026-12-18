@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import threading
+import types
 import time
 import unittest
 from unittest import mock
@@ -13,7 +15,12 @@ import yaml
 from common.control import Verdict, parse_descriptor
 from common.vendor_runtime import DriverBundle
 from franka.fr3 import hardware
-from franka.fr3.servo import FrankaServoPlugin, JOINT_NAMES, build_descriptor
+from franka.fr3.servo import (
+    ARM_JOINT_NAMES,
+    FrankaServoPlugin,
+    GRIPPER_JOINT_NAME,
+    build_descriptor,
+)
 
 
 class FakeClock:
@@ -45,28 +52,105 @@ def make_command(clock: FakeClock, values, *, seq=1, ttl_ms=100, **overrides):
     return payload
 
 
+class _FakeArmSession:
+    def __init__(self, q=None):
+        self.q = list(q) if q is not None else [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
+        self.targets = []
+        self.stopped = []
+        self.waited = []
+        self._seq = 0
+
+    def start_servo(self, owner, *, max_speed_rad_s, watchdog_s):
+        self._seq += 1
+        return f"servo-{self._seq}"
+
+    def send_servo_target(self, owner, command_id, target_rad):
+        self.targets.append(list(target_rad))
+
+    def stop_motion(self, owner=None, command_id=None):
+        self.stopped.append((owner, command_id))
+        return {"status": "stopping"}
+
+    def wait(self, command_id, timeout=None):
+        self.waited.append((command_id, timeout))
+        return {"status": "idle"}
+
+    def snapshot(self):
+        return {
+            "connected": True,
+            "q": list(self.q),
+            "data_age_ms": 5,
+            "timestamp_ms": 1000,
+        }
+
+
+class _FakeGripperSession:
+    def __init__(self, width=0.08):
+        self.width = width
+        self.max_width = 0.08
+        self.commands = []
+        self.stops = 0
+
+    def snapshot(self):
+        return {
+            "connected": True,
+            "control_ready": True,
+            "width": self.width,
+            "max_width": self.max_width,
+            "data_age_ms": 5,
+            "timestamp_ms": 1000,
+            "motion": {"status": "idle"},
+        }
+
+    def command(self, owner, action, **kwargs):
+        self.commands.append(kwargs.get("width_m"))
+        return f"grip-{len(self.commands)}"
+
+    def stop_gripper(self, owner):
+        self.stops += 1
+        return {"command_id": f"stop-{self.stops}", "status": "succeeded"}
+
+    def motion(self, command_id):
+        return {"command_id": command_id, "status": "succeeded"}
+
+    def wait(self, command_id, timeout=None):
+        return {"command_id": command_id, "status": "succeeded"}
+
+
+class _FakeMgr:
+    def __init__(self, sess):
+        self.sess = sess
+        self.acquired = []
+        self.released = []
+
+    def acquire(self, ip, owner):
+        self.acquired.append((ip, owner))
+        return self.sess
+
+    def release(self, ip, owner):
+        self.released.append((ip, owner))
+
+
 class FrankaServoTests(unittest.TestCase):
     def setUp(self):
         self.clock = FakeClock()
-        self.applied = []
-        self.transitions = []
-        self.stops = 0
+        self.arm_sess = _FakeArmSession()
+        self.grip_sess = _FakeGripperSession()
+        self.arm_mgr = _FakeMgr(self.arm_sess)
+        self.grip_mgr = _FakeMgr(self.grip_sess)
         self.measured_state = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
         self.plugin = FrankaServoPlugin(
             {},
             namespace="franka",
-            apply_fn=lambda values, gripper: self.applied.append((values, gripper)),
-            stop_fn=self._on_stop,
-            state_fn=lambda: self.measured_state,
-            on_transition=self.transitions.append,
+            ros2=object(),
+            manager=self.arm_mgr,
+            gripper_manager=self.grip_mgr,
             clock=self.clock,
             wall_clock=self.clock,
         )
+        self.plugin._open = lambda _topic: None
         self.addCleanup(self.plugin.stop)
         self.bundle = DriverBundle([self.plugin])
-
-    def _on_stop(self):
-        self.stops += 1
 
     def test_pause_does_not_wait_for_blocked_command_and_resume_waits_for_drain(self):
         entered = threading.Event()
@@ -74,11 +158,12 @@ class FrankaServoTests(unittest.TestCase):
         paused = threading.Event()
         results = []
 
-        def blocked_apply(values, gripper):
+        def blocked_start_servo(*_args, **_kwargs):
             entered.set()
             release.wait(5)
+            return "servo-blocked"
 
-        self.plugin._apply_fn = blocked_apply
+        self.arm_sess.start_servo = blocked_start_servo
         self.assertEqual(self.plugin.dispatch("start", {
             "input_topic": "/vla/control/joint", "confirm_motion": True,
             "robot_ip": "172.16.0.3",
@@ -96,7 +181,7 @@ class FrankaServoTests(unittest.TestCase):
             self.assertTrue(entered.wait(1))
             interrupt.start()
             self.assertTrue(paused.wait(1))
-            self.assertEqual(self.stops, 1)
+            self.assertEqual(self.grip_sess.stops, 1)
             self.assertEqual(self.plugin.dispatch("resume", {})["state"], "error")
         finally:
             release.set()
@@ -107,17 +192,19 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(self.plugin.dispatch("resume", {})["state"], "running")
 
     def test_persistent_apply_failures_are_counted_and_sampled(self):
-        def fail(values, gripper):
+        def fail(*_args, **_kwargs):
             raise RuntimeError("PRIVATE\nexception detail")
 
-        self.plugin._apply_fn = fail
+        self.grip_sess.command = fail
         self.assertEqual(self.plugin.dispatch("start", {
             "input_topic": "/vla/control/joint", "confirm_motion": True,
             "robot_ip": "172.16.0.3",
         })["state"], "running")
+        cmd = list(self.measured_state)
+        cmd[7] = 1.0
         with self.assertLogs("franka.fr3.servo", level="WARNING") as captured:
             for seq in range(1, 106):
-                verdict = self.plugin.ingest(make_command(self.clock, self.measured_state, seq=seq))
+                verdict = self.plugin.ingest(make_command(self.clock, cmd, seq=seq))
                 self.assertEqual(verdict.verdict, Verdict.REJECTED)
         self.assertEqual(len(captured.output), 2)
         self.assertNotIn("PRIVATE", "\n".join(captured.output))
@@ -170,7 +257,7 @@ class FrankaServoTests(unittest.TestCase):
         target[0] += 0.02
         outcome = self.plugin.ingest(make_command(self.clock, target, seq=2))
         self.assertEqual(outcome.verdict, Verdict.CLAMPED)
-        self.assertAlmostEqual(self.applied[-1][0][0], hardware.MAX_JOINT_SPEED_RAD_S * 0.027)
+        self.assertAlmostEqual(self.arm_sess.targets[-1][0], hardware.MAX_JOINT_SPEED_RAD_S * 0.027)
 
     def test_watchdog_escalation_does_not_hold_the_command_lock_during_stop(self):
         entered = threading.Event()
@@ -185,7 +272,6 @@ class FrankaServoTests(unittest.TestCase):
             "input_topic": "/vla/control/joint", "confirm_motion": True,
             "robot_ip": "172.16.0.3",
         })["state"], "running")
-        self.plugin._stop_fn = None
         self.assertEqual(self.plugin.ingest(
             make_command(self.clock, self.measured_state)).verdict, Verdict.APPLIED)
         self.plugin._stop_and_wait = lambda *_: blocked_stop()
@@ -203,32 +289,59 @@ class FrankaServoTests(unittest.TestCase):
         finally:
             release.set()
 
-    def test_persistent_ros_executor_failures_degrade_and_exit_cleanly(self):
-        stop = mock.Mock()
-        stop.is_set.return_value = False
-        executor = mock.Mock()
-        executor.spin_once.side_effect = RuntimeError("PRIVATE\nexception detail")
-        node = mock.Mock()
-        self.plugin._running = True
-        with self.assertLogs("franka.fr3.servo", level="WARNING") as captured:
-            self.plugin._spin_loop(executor, stop, node)
-        self.assertEqual(self.plugin._callback_error_count, 20)
-        self.assertEqual(stop.wait.call_count, 19)
-        self.assertTrue(any("ros_spin_error" in entry for entry in captured.output))
-        self.assertNotIn("PRIVATE", "\n".join(captured.output))
-        executor.remove_node.assert_called_once_with(node)
-        executor.shutdown.assert_called_once()
-        node.destroy_node.assert_called_once()
-        info = self.plugin.dispatch("info", {"_tool_name": "servo"})
-        self.assertEqual(info["state"], "error")
-        self.assertIn("20 consecutive times", info["error"])
-        self.assertEqual(self.plugin.dispatch("resume", {"_tool_name": "servo"})["state"], "error")
+    def test_open_registers_on_executor_core_and_stop_removes_and_destroys_node(self):
+        fake_executor = mock.Mock()
+        fake_ros2 = mock.Mock(ctx_core=object(), executor_core=fake_executor)
+        fake_node = mock.Mock()
+        fake_node.create_publisher.return_value = mock.Mock()
+        rclpy_mod = types.ModuleType("rclpy")
+        rclpy_node_mod = types.ModuleType("rclpy.node")
+        rclpy_node_mod.Node = mock.Mock(return_value=fake_node)
+        rclpy_qos_mod = types.ModuleType("rclpy.qos")
+        rclpy_qos_mod.QoSProfile = mock.Mock(return_value=object())
+        rclpy_qos_mod.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1)
+        rclpy_qos_mod.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
+        rclpy_qos_mod.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
+        std_msgs_mod = types.ModuleType("std_msgs")
+        std_msgs_msg_mod = types.ModuleType("std_msgs.msg")
+        std_msgs_msg_mod.String = object
+        plugin = FrankaServoPlugin(
+            {},
+            namespace="franka",
+            ros2=fake_ros2,
+            manager=self.arm_mgr,
+            gripper_manager=self.grip_mgr,
+            clock=self.clock,
+            wall_clock=self.clock,
+        )
+        self.addCleanup(plugin.stop)
+        with mock.patch.dict(sys.modules, {
+            "rclpy": rclpy_mod,
+            "rclpy.node": rclpy_node_mod,
+            "rclpy.qos": rclpy_qos_mod,
+            "std_msgs": std_msgs_mod,
+            "std_msgs.msg": std_msgs_msg_mod,
+        }):
+            started = plugin.dispatch(
+                "start",
+                {
+                    "_tool_name": "servo",
+                    "input_topic": "/vla/control/joint",
+                    "robot_ip": "172.16.0.3",
+                    "confirm_motion": True,
+                },
+            )
+        self.assertEqual(started["state"], "running")
+        fake_executor.add_node.assert_called_once_with(fake_node)
+        plugin.dispatch("stop", {})
+        fake_executor.remove_node.assert_called_once_with(fake_node)
+        fake_node.destroy_node.assert_called_once()
 
     def test_descriptor_conforms_to_motus_control_1(self):
         raw = build_descriptor(30.0, include_gripper=True)
         parsed = parse_descriptor(raw)
         self.assertEqual(parsed.dof, 8)
-        self.assertEqual(list(parsed.joint_names), list(JOINT_NAMES))
+        self.assertEqual(list(parsed.joint_names), [*ARM_JOINT_NAMES, GRIPPER_JOINT_NAME])
         self.assertEqual([g["name"] for g in raw["groups"]], ["arm", "gripper"])
         self.assertEqual(parsed.resources, ("arm",))
         self.assertEqual(raw["limits"]["max_velocity"][:7],
@@ -293,53 +406,54 @@ class FrankaServoTests(unittest.TestCase):
         valid_q = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
         outcome = self.plugin.ingest(make_command(self.clock, valid_q, seq=1))
         self.assertEqual(outcome.verdict, Verdict.APPLIED)
-        self.assertEqual(len(self.applied), 1)
+        self.assertEqual(len(self.arm_sess.targets), 1)
 
         # Out-of-range joint 4 (above -0.1169 rad) must be rejected by ControlSink.
         self.clock.advance(33)
         bad_q = [0.0, -0.2, 0.0, 0.5, 0.0, 1.5, 0.0, 0.0]
         rejected = self.plugin.ingest(make_command(self.clock, bad_q, seq=2))
         self.assertEqual(rejected.verdict, Verdict.REJECTED)
-        self.assertEqual(len(self.applied), 1)
+        self.assertEqual(len(self.arm_sess.targets), 1)
 
-        # Pause halts motion and announces transition; drops incoming frames until resumed.
-        paused = self.plugin.dispatch("pause", {"_tool_name": "servo"})
+        # Pause halts motion and drops incoming frames until resumed.
+        with self.assertLogs("franka.fr3.servo", level="WARNING") as pause_logs:
+            paused = self.plugin.dispatch("pause", {"_tool_name": "servo"})
         self.assertEqual(paused["state"], "paused")
-        self.assertGreaterEqual(self.stops, 1)
-        self.assertEqual(self.transitions[-1]["event"], "held")
-        self.assertEqual(self.transitions[-1]["reason"], "pause")
+        self.assertGreaterEqual(len(self.arm_sess.stopped), 1)
+        self.assertGreaterEqual(self.grip_sess.stops, 1)
+        self.assertTrue(any("transition=held reason=pause" in line for line in pause_logs.output))
         self.clock.advance(33)
         self.assertIsNone(self.plugin.ingest(make_command(self.clock, valid_q, seq=3)))
 
         # Resume announces armed state; first applied command announces motion_resumed.
-        resumed = self.plugin.dispatch("resume", {"_tool_name": "servo"})
-        self.assertEqual(resumed["state"], "running")
-        self.assertEqual(self.transitions[-1]["event"], "resume_armed")
-        self.clock.advance(33)
-        outcome2 = self.plugin.ingest(make_command(self.clock, valid_q, seq=4))
+        with self.assertLogs("franka.fr3.servo", level="WARNING") as resume_logs:
+            resumed = self.plugin.dispatch("resume", {"_tool_name": "servo"})
+            self.assertEqual(resumed["state"], "running")
+            self.clock.advance(33)
+            outcome2 = self.plugin.ingest(make_command(self.clock, valid_q, seq=4))
         self.assertEqual(outcome2.verdict, Verdict.APPLIED)
-        self.assertEqual(len(self.applied), 2)
-        self.assertEqual(self.transitions[-1]["event"], "motion_resumed")
-        self.assertEqual(self.transitions[-1]["reason"], "first_command_after_pause")
+        self.assertEqual(len(self.arm_sess.targets), 2)
+        self.assertTrue(any("transition=resume_armed" in line for line in resume_logs.output))
+        self.assertTrue(any("transition=motion_resumed reason=first_command_after_pause" in line for line in resume_logs.output))
 
         # Watchdog expiry announces held once across repeated silent periods,
         # and next valid command announces motion_resumed.
-        self.clock.advance(250)
-        self.plugin._sink.tick()
-        self.assertEqual(self.transitions[-1]["event"], "held")
-        self.assertEqual(self.transitions[-1]["reason"], "watchdog")
-        held_count = len(self.transitions)
-        self.clock.advance(250)
-        self.plugin._sink.tick()
-        self.assertEqual(len(self.transitions), held_count)
-        self.clock.advance(33)
-        outcome3 = self.plugin.ingest(make_command(self.clock, valid_q, seq=5))
+        with self.assertLogs("franka.fr3.servo", level="WARNING") as wd_logs:
+            self.clock.advance(250)
+            self.plugin._sink.tick()
+            self.clock.advance(250)
+            self.plugin._sink.tick()
+            self.clock.advance(33)
+            outcome3 = self.plugin.ingest(make_command(self.clock, valid_q, seq=5))
         self.assertEqual(outcome3.verdict, Verdict.APPLIED)
-        self.assertEqual(self.transitions[-1]["event"], "motion_resumed")
-        self.assertEqual(self.transitions[-1]["reason"], "first_command_after_watchdog")
+        self.assertEqual(sum("transition=held reason=watchdog" in l for l in wd_logs.output), 1)
+        self.assertTrue(any("transition=motion_resumed reason=first_command_after_watchdog" in l for l in wd_logs.output))
 
         stopped = self.plugin.dispatch("stop", {"_tool_name": "servo"})
         self.assertEqual(stopped["state"], "idle")
+        # _stop() waits for native stop confirmation before releasing sessions.
+        self.assertGreaterEqual(len(self.arm_sess.waited), 1)
+        self.assertEqual(len(self.arm_mgr.released), 1)
 
     def test_manifest_and_dockerfile_include_servo(self):
         driver_dir = Path(__file__).resolve().parents[1] / "franka" / "fr3"
@@ -403,7 +517,7 @@ class FrankaServoTests(unittest.TestCase):
             wall_clock=clock,
         )
         # Allow unit test without ROS context by bypassing _subscribe directly.
-        plugin._subscribe = lambda _topic: None
+        plugin._open = lambda _topic: None
         plugin._ros2 = object()
         self.addCleanup(plugin.stop)
 
@@ -493,7 +607,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        plugin._subscribe = lambda _topic: None
+        plugin._open = lambda _topic: None
         self.addCleanup(plugin.stop)
 
         started = plugin.dispatch(
@@ -639,7 +753,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        failing._subscribe = lambda _topic: None
+        failing._open = lambda _topic: None
         self.addCleanup(failing.stop)
         err = failing.dispatch(
             "start",
@@ -667,7 +781,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        ok_plugin._subscribe = lambda _topic: None
+        ok_plugin._open = lambda _topic: None
         self.addCleanup(ok_plugin.stop)
         started = ok_plugin.dispatch(
             "start",
@@ -679,7 +793,6 @@ class FrankaServoTests(unittest.TestCase):
             },
         )
         self.assertEqual(started["state"], "running")
-        self.assertEqual(started["topic_out"][0]["format"], "state/joint")
 
         state = ok_plugin.state_vector()
         self.assertIsNotNone(state)
@@ -753,12 +866,12 @@ class FrankaServoTests(unittest.TestCase):
         self.plugin.dispatch("pause", {"_tool_name": "servo"})
         self.clock.advance(20)
         self.plugin.dispatch("resume", {"_tool_name": "servo"})
-        applied_before = len(self.applied)
+        applied_before = len(self.arm_sess.targets)
         self.clock.advance(5)
         outcome = self.plugin.ingest(stale)
         self.assertEqual(outcome.verdict, Verdict.REJECTED)
         self.assertIn("predates", outcome.reason)
-        self.assertEqual(len(self.applied), applied_before)
+        self.assertEqual(len(self.arm_sess.targets), applied_before)
         # A fresh post-resume command is accepted.
         fresh = make_command(self.clock, self.measured_state, seq=3)
         self.assertEqual(self.plugin.ingest(fresh).verdict, Verdict.APPLIED)
@@ -821,7 +934,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        plugin._subscribe = lambda _topic: None
+        plugin._open = lambda _topic: None
         self.addCleanup(plugin.stop)
         started = plugin.dispatch(
             "start",
@@ -852,30 +965,35 @@ class FrankaServoTests(unittest.TestCase):
 
     def test_first_step_rebase_observation_requirement_and_max_ttl(self):
         # 1) Start must fail when no valid/fresh measured pose is available for rebase.
+        bad_arm = _FakeArmSession()
+        bad_arm.snapshot = lambda: {"connected": False}
         bad_plugin = FrankaServoPlugin(
-            {},
+            {"servo": {"gripper": False}},
             namespace="franka",
-            apply_fn=lambda values, gripper: None,
-            state_fn=lambda: None,
+            ros2=object(),
+            manager=_FakeMgr(bad_arm),
             clock=self.clock,
             wall_clock=self.clock,
         )
+        bad_plugin._open = lambda _topic: None
         self.addCleanup(bad_plugin.stop)
-        bad_start = bad_plugin.dispatch(
-            "start",
-            {
-                "_tool_name": "servo",
-                "input_topic": "/vla/control/joint",
-                "robot_ip": "172.16.0.3",
-                "confirm_motion": True,
-            },
-        )
+        with mock.patch("franka.fr3.servo.STATE_READY_TIMEOUT_S", 0.0):
+            bad_start = bad_plugin.dispatch(
+                "start",
+                {
+                    "_tool_name": "servo",
+                    "input_topic": "/vla/control/joint",
+                    "robot_ip": "172.16.0.3",
+                    "confirm_motion": True,
+                },
+            )
         self.assertEqual(bad_start["state"], "error")
         self.assertIn("measured joint state", bad_start["message"].lower())
 
         # 2) Starting from a nonzero measured pose clamps a distant first command to
         #    measured_pose + max_delta_per_step, and rejects missing obs_stamp_ms or over-limit TTL.
-        self.measured_state = [0.3, -0.4, 0.2, -1.8, 0.1, 1.9, -0.2, 0.2]
+        self.arm_sess.q = [0.3, -0.4, 0.2, -1.8, 0.1, 1.9, -0.2]
+        self.grip_sess.width = 0.064
         started = self.plugin.dispatch(
             "start",
             {
@@ -889,28 +1007,28 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(started["control_interface"]["rate"]["max_command_ttl_ms"], 200)
 
         # Missing obs_stamp_ms must be rejected without applying motion.
-        no_obs = make_command(self.clock, self.measured_state, seq=1)
+        no_obs = make_command(self.clock, [0.3, -0.4, 0.2, -1.8, 0.1, 1.9, -0.2, 0.2], seq=1)
         del no_obs["obs_stamp_ms"]
         rej_obs = self.plugin.ingest(no_obs)
         self.assertEqual(rej_obs.verdict, Verdict.REJECTED)
         self.assertIn("obs_stamp_ms", rej_obs.reason)
-        self.assertEqual(len(self.applied), 0)
+        self.assertEqual(len(self.arm_sess.targets), 0)
 
         # Over-limit ttl_ms (> 200 ms) must be rejected without applying motion.
-        over_ttl = make_command(self.clock, self.measured_state, seq=2, ttl_ms=500)
+        over_ttl = make_command(self.clock, [0.3, -0.4, 0.2, -1.8, 0.1, 1.9, -0.2, 0.2], seq=2, ttl_ms=500)
         rej_ttl = self.plugin.ingest(over_ttl)
         self.assertEqual(rej_ttl.verdict, Verdict.REJECTED)
         self.assertIn("ttl_ms", rej_ttl.reason)
-        self.assertEqual(len(self.applied), 0)
+        self.assertEqual(len(self.arm_sess.targets), 0)
 
         # Distant in-limit first command must be step-clamped relative to the rebased pose.
         distant = [0.9, -0.4, 0.2, -1.8, 0.1, 1.9, -0.2, 0.2]
         clamped_out = self.plugin.ingest(make_command(self.clock, distant, seq=3))
         self.assertEqual(clamped_out.verdict, Verdict.CLAMPED)
         self.assertTrue(any("step clamped" in w for w in clamped_out.warnings))
-        self.assertEqual(len(self.applied), 1)
+        self.assertEqual(len(self.arm_sess.targets), 1)
         max_delta = started["control_interface"]["limits"]["max_delta_per_step"][0]
-        self.assertAlmostEqual(self.applied[0][0][0], 0.3 + max_delta, places=6)
+        self.assertAlmostEqual(self.arm_sess.targets[0][0], 0.3 + max_delta, places=6)
 
     def test_changed_gripper_target_while_busy_rejects_whole_frame(self):
         class FakeArmSession:
@@ -975,7 +1093,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        plugin._subscribe = lambda _topic: None
+        plugin._open = lambda _topic: None
         self.addCleanup(plugin.stop)
         started = plugin.dispatch(
             "start",
@@ -1053,14 +1171,15 @@ class FrankaServoTests(unittest.TestCase):
         #    never falls back to static config["motion_arm_ips"], and catches RuntimeError.
         ctrl = FakeControllerConfig()
         pnp = FrankaServoPlugin(
-            {"motion_arm_ips": {"left": "10.0.0.99", "right": "10.0.0.98"}},
+            {"motion_arm_ips": {"left": "10.0.0.99", "right": "10.0.0.98"}, "servo": {"gripper": False}},
             namespace="franka",
+            ros2=object(),
+            manager=self.arm_mgr,
             controller_configuration=ctrl,
-            apply_fn=lambda v, g: None,
-            state_fn=lambda: self.measured_state,
             clock=self.clock,
             wall_clock=self.clock,
         )
+        pnp._open = lambda _topic: None
         self.addCleanup(pnp.stop)
         spec = pnp.get_tools()[0]
         self.assertIn("arm", spec["inputSchema"]["properties"])
@@ -1068,12 +1187,24 @@ class FrankaServoTests(unittest.TestCase):
         self.assertIn("arm", spec["configSchema"]["properties"])
         self.assertNotIn("robot_ip", spec["configSchema"]["properties"])
 
-        # Reject robot_ip in config & start
-        self.assertEqual(pnp.dispatch("config", {"robot_ip": "172.16.0.3"})["state"], "error")
-        self.assertEqual(pnp.dispatch("config", {"arm": "middle"})["state"], "error")
-        self.assertEqual(pnp.dispatch("config", {"confirm_motion": "yes"})["state"], "error")
+        # Reject invalid config via ValueError (JSON-RPC -32602 contract) & invalid start
+        with self.assertRaises(ValueError):
+            pnp.dispatch("config", {"robot_ip": "172.16.0.3"})
+        with self.assertRaises(ValueError):
+            pnp.dispatch("config", {"arm": "middle"})
+        with self.assertRaises(ValueError):
+            pnp.dispatch("config", {"confirm_motion": "yes"})
         self.assertEqual(
             pnp.dispatch("start", {"input_topic": "/vla/control/joint", "confirm_motion": True, "robot_ip": "172.16.0.3"})["state"],
+            "error",
+        )
+        # Non-absolute topic and input_topics=[None] are cleanly rejected without AttributeError.
+        self.assertEqual(
+            pnp.dispatch("start", {"input_topics": [None], "confirm_motion": True, "arm": "left"})["state"],
+            "error",
+        )
+        self.assertEqual(
+            pnp.dispatch("start", {"input_topic": "relative/topic", "confirm_motion": True, "arm": "left"})["state"],
             "error",
         )
         # RuntimeError from controller_configuration.snapshot() returns error dict instead of raising.
@@ -1093,19 +1224,42 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(started["state"], "running")
         self.assertEqual(started["robot_ip"], "172.16.0.4")
         # Cannot reconfigure while running.
-        self.assertEqual(pnp.dispatch("config", {"arm": "left"})["state"], "error")
+        with self.assertRaises(ValueError):
+            pnp.dispatch("config", {"arm": "left"})
         pnp.dispatch("stop", {})
 
         # 2) Standalone mode: schema exposes robot_ip (not arm), rejects arm.
         spec_sa = self.plugin.get_tools()[0]
         self.assertIn("robot_ip", spec_sa["inputSchema"]["properties"])
         self.assertNotIn("arm", spec_sa["inputSchema"]["properties"])
-        self.assertEqual(self.plugin.dispatch("config", {"arm": "left"})["state"], "error")
-        self.assertEqual(self.plugin.dispatch("config", {"robot_ip": "not-an-ip"})["state"], "error")
+        with self.assertRaises(ValueError):
+            self.plugin.dispatch("config", {"arm": "left"})
+        with self.assertRaises(ValueError):
+            self.plugin.dispatch("config", {"robot_ip": "not-an-ip"})
         self.assertEqual(
             self.plugin.dispatch("start", {"input_topic": "/vla/control/joint", "confirm_motion": True, "arm": "left"})["state"],
             "error",
         )
+
+    def test_partial_frame_abort_sets_paused_even_when_abort_worker_active(self):
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.assertEqual(self.plugin.dispatch("start", {
+            "input_topic": "/vla/control/joint", "confirm_motion": True,
+            "robot_ip": "172.16.0.3",
+        })["state"], "running")
+        self.plugin._stop_and_wait = lambda *_: (entered.set(), release.wait(2))
+        self.plugin._on_abort("abort")
+        self.assertTrue(entered.wait(1))
+        self.assertFalse(self.plugin._paused)
+        self.plugin._on_abort("partial_frame")
+        self.assertTrue(self.plugin._paused)
+        release.set()
+        with self.plugin._lock:
+            worker = self.plugin._abort_worker
+        if worker is not None:
+            worker.join(1)
 
     def test_gripper_motions_collected_past_256_and_stopped_on_pause_abort_stop(self):
         class CappedGripperSession:
@@ -1189,7 +1343,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        plugin._subscribe = lambda _topic: None
+        plugin._open = lambda _topic: None
         self.addCleanup(plugin.stop)
         self.assertEqual(
             plugin.dispatch("start", {"input_topic": "/vla/control/joint", "confirm_motion": True, "robot_ip": "172.16.0.3"})["state"],
@@ -1251,7 +1405,7 @@ class FrankaServoTests(unittest.TestCase):
             clock=clock,
             wall_clock=clock,
         )
-        plugin._subscribe = lambda _topic: None
+        plugin._open = lambda _topic: None
         start_result = []
         t = threading.Thread(
             target=lambda: start_result.append(
