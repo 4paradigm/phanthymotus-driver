@@ -40,7 +40,9 @@ WATCHDOG_MS = 300
 MAX_OBS_AGE_MS = 500
 DEFAULT_CMD_DURATION_S = 0.5
 DEFAULT_PUBLISH_RATE_HZ = 100.0
-MOTION_STATE_MAX_AGE_S = 1.0
+# T800's /motion/motion_state publishes at low cadence (~0.5-1 Hz); allow 5.0 s
+# before treating it as stale so transient heartbeat gaps do not stutter motion.
+MOTION_STATE_MAX_AGE_S = 5.0
 
 # Conservative initial T800 footprint estimate (full-size ~1.73m humanoid with
 # arm-swing clearance). Override in config.yaml once measured on the target unit.
@@ -223,7 +225,7 @@ class T800LocoServoPlugin:
             raise ValueError("loco_servo.publish_rate_hz must be in [10, 200]")
 
         self._motion_max_age_s = float(
-            cfg.get("motion_state_max_age_s", self._root_config.get("ros", {}).get("source_timeout_sec", MOTION_STATE_MAX_AGE_S))
+            cfg.get("motion_state_max_age_s", MOTION_STATE_MAX_AGE_S)
         )
         if not math.isfinite(self._motion_max_age_s) or self._motion_max_age_s <= 0.0:
             raise ValueError("loco_servo.motion_state_max_age_s must be positive")
@@ -991,14 +993,13 @@ class T800LocoServoPlugin:
             snap = self._motion_reader() or {}
             motion = str(snap.get("motion") or "")
             age_sec = snap.get("age_sec")
-            stale = bool(snap.get("stale", False))
             age_ok = (
                 isinstance(age_sec, (int, float))
                 and not isinstance(age_sec, bool)
                 and math.isfinite(age_sec)
                 and 0.0 <= float(age_sec) <= self._motion_max_age_s
             )
-            if stale or not age_ok:
+            if not motion or not age_ok:
                 self._posture_reason = "motion_state 缺失或过期（等待 /motion/motion_state）"
             elif motion not in WALK_MOTION_STATES:
                 self._posture_reason = (
