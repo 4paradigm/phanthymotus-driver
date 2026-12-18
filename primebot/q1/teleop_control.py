@@ -77,6 +77,7 @@ from teleop_kinematics import (
 HOLD_CONFIRM_NS = 1_000_000_000  # 1.0 s hold for X+A calibration and Y+B release
 MAX_JOINT_FEEDBACK_AGE_S = 0.2
 MAX_MOTION_STATE_AGE_S = 0.3
+MAX_TRAJECTORY_STEP_S = 0.05
 ALIGN_POS_TOL_M = 0.04
 ALIGN_ROT_TOL_RAD = 0.25
 DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
@@ -711,7 +712,7 @@ class Q1TeleopControlCard:
                 "lower": [lo for lo, _ in limits],
                 "upper": [hi for _, hi in limits],
                 "max_velocity": [speed + 1e-9] * len(limits),
-                "max_delta_per_step": [speed / self._rate_hz + 1e-10] * len(limits),
+                "max_delta_per_step": [speed * MAX_TRAJECTORY_STEP_S + 1e-10] * len(limits),
             },
             "rate": {
                 "expected_hz": self._rate_hz,
@@ -1152,7 +1153,10 @@ class Q1TeleopControlCard:
             previous = self._commanded_arms if self._live_authority and self._commanded_arms is not None else measured_arms
             if freshly_engaged or not self._live_authority:
                 self._blend_start_ns = now_ns
-            dt = max(0.0, min(1.0 / self._rate_hz, (now_ns - self._last_cmd_pub_ns) / 1e9)) if self._last_cmd_pub_ns else (1.0 / self._rate_hz)
+            # Use elapsed send time so a late tick still advances at the configured speed.
+            elapsed = ((now_ns - self._last_cmd_pub_ns) / 1e9
+                       if self._last_cmd_pub_ns else 1.0 / self._rate_hz)
+            dt = max(0.0, min(MAX_TRAJECTORY_STEP_S, elapsed))
             alpha = min(1.0, max(0.0, (now_ns - self._blend_start_ns) / (self._entry_blend_sec * 1e9)))
             smooth = alpha ** 3 * (10.0 + alpha * (-15.0 + 6.0 * alpha))
             max_step = self._max_joint_speed_rad_s * dt
