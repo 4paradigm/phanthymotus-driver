@@ -49,15 +49,9 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / 'Dockerfile').read_text()
         requirements = (HERE / 'tests' / 'requirements.txt').read_text(encoding='utf-8')
         self.assertIn('ENTRYPOINT []', dockerfile)
-        # The review runner invokes /usr/bin/python3 directly and bypasses
-        # the image CMD, so ROS imports must be available in the image ENV.
-        for env_path in ('/q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages',
-                         '/opt/ros/humble/local/lib/python3.10/dist-packages',
-                         '/opt/ros/humble/lib/python3.10/site-packages'):
-            self.assertIn(env_path, dockerfile)
-        self.assertIn('AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/q1_ws/install:/ros_ws/install:/opt/ros/humble', dockerfile)
-        self.assertIn('LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib', dockerfile)
-        # Direct review-runner invocations must keep working even when the
+        # Direct review-runner invocations must work without overwriting the
+        # base image's ROS/CUDA environment or relying on inherited variables.
+        # They also keep working when the runner does not source setup.bash or
         # runner does not source setup.bash or replaces PYTHONPATH.
         self.assertIn('> "$site/q1_ros_overlays.pth"', dockerfile)
         self.assertIn('/usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-packages', dockerfile)

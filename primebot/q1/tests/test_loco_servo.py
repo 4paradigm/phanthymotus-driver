@@ -12,7 +12,7 @@ sys.path.insert(0, str(Q1))
 sys.path.insert(0, str(Q1.parents[1]))
 from loco_servo import DESCRIPTOR, WATCHDOG_MS, ZERO, LocoServoCard, VelocityStream
 from common.control.sink import Outcome, Verdict
-from servo_protocol import validate_frame
+from servo_protocol import MAX_LINEAR_SPEED, validate_frame
 
 
 def command(seq=1, stamp=20_000, **overrides):
@@ -40,7 +40,7 @@ class AdmissionTest(unittest.TestCase):
         self.now += .1
         self.assertEqual(self.stream.submit(command(5, 20_400, values=[math.nan, 0, 0, 0, 0, 0]))["verdict"], "rejected")
 
-    def test_planar_speed_is_rejected_by_the_shared_sink(self):
+    def test_planar_speed_is_rejected_after_step_clamping_when_still_over_limit(self):
         self.assertEqual(self.stream.submit(command())["verdict"], "applied")
         self.now += .1
         result = self.stream.submit(command(2, 20100, source="high", priority=60,
@@ -49,6 +49,12 @@ class AdmissionTest(unittest.TestCase):
         self.assertIn("radial norm", result["reason"])
         self.assertEqual(self.stream.info()["holder"], "navi")
         self.assertAlmostEqual(math.hypot(*self.stream.velocity[:2]), .20)
+
+    def test_planar_speed_is_clamped_before_the_radial_limit(self):
+        result = self.stream.submit(command(values=[.30, .30, 0, 0, 0, 0]))
+        self.assertEqual(result["verdict"], "clamped")
+        self.assertEqual(self.stream.velocity, (.20, .20, 0.))
+        self.assertLessEqual(math.hypot(*self.stream.velocity[:2]), MAX_LINEAR_SPEED)
 
     def test_slew_limits_initial_command_and_reversal_from_simulated_output(self):
         for seq, target, expected_verdict, expected_output in (

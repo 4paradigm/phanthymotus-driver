@@ -110,10 +110,11 @@ Add **Actuator → `loco_servo`** from the PrimeBot Q1 Explorer Bundle on port
 `15748`. Connect a `control/velocity` producer such as `navi`, or supply an
 absolute `input_topic` on the Core DDS domain. The card expects `motus.control/1`
 `twist` frames. It validates source priority, sequence, observation freshness,
-command TTL, and slew. After arbitration, the shared `ControlSink` step-clamps admitted values and then
-rejects diagonal planar commands whose `vx, vy` norm exceeds the declared `0.30 m/s`
-envelope. The source keeps ownership and sequence state when a frame is rejected
-because arbitration is committed only after the apply callback succeeds. Yaw changes
+command TTL, and slew. After arbitration, the shared `ControlSink` step-clamps admitted values,
+then applies the radial norm check to the clamped vector. A command is rejected only
+when that applied vector still exceeds the declared `0.30 m/s` envelope. The source
+keeps ownership and sequence state when a frame is rejected because arbitration is
+committed only after the apply callback succeeds. Yaw changes
 are clamped per step and values above the `0.30 rad/s` envelope are rejected once
 step clamping cannot bring them within the limit. Nonzero `vz`, `wx`, or `wy` are
 rejected.
@@ -129,7 +130,10 @@ command status. Accepted live frames pass through the Q1 Driver's
 existing vendor process pipe. The shared sink owns frame freshness and speed policy;
 the vendor controller checks the motion state, fresh upright biped WALK telemetry,
 and chassis ownership before sending a command. `loco`, `loco_relative_move`, and `preset_postures` share this chassis
-with `loco_servo`. A platform interrupt pauses the subscription and sends zero;
+with `loco_servo`. All three base motion tools expose the same interrupt path;
+a motion interrupt calls `stop_move` on the timed and relative cards and pauses
+the velocity stream, while full interrupt uses the same stop actions. A platform
+interrupt pauses the subscription and sends zero;
 `resume` keeps the same subscription. A fresh zero frame is still required to
 re-arm after another motion card takes ownership of the chassis.
 
@@ -530,6 +534,16 @@ track from the onboard microphone when `Q1_MIC_PULSE_SERVER` is set (`include_au
 default true) and are video-only otherwise.
 
 ## Tests
+
+The ROS-free admission and shared-sink checks run on a laptop:
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_control_sink.py -q
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests/test_loco_servo.py primebot/q1/tests/test_motion_servo.py primebot/q1/tests/test_vendor_link.py -q
+```
+
+The battery, full locomotion, DDS and vendor message integration tests require
+ROS 2 Humble and the compiled overlays, so run those in the Q1 image.
 
 Run the suite in the Q1 driver image. The image registers ROS 2 and both
 installed overlays for direct `/usr/bin/python3` invocation, so the review runner

@@ -5,10 +5,7 @@ port facing the Q1 is set up once, as a NetworkManager profile (see README);
 here we only find which local address the kernel uses to reach the Q1 and
 pin the vendor profile's UDP transport to it.
 """
-try:
-    import fcntl
-except ModuleNotFoundError:  # pragma: no cover - Windows development hosts
-    fcntl = None
+import fcntl
 import os
 import socket
 import struct
@@ -42,8 +39,6 @@ def source_address(peer):
 
 def interface_addresses():
     """{interface: (address, netmask)} for every interface with an IPv4 address."""
-    if fcntl is None:
-        raise OSError("interface address discovery requires POSIX fcntl")
     found = {}
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         for _, name in socket.if_nameindex():

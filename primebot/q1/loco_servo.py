@@ -51,7 +51,7 @@ class VelocityStream:
         self.last_submitted_seq = None
         self._last_observation_stamp_ms = None
         self.sink = ControlSink(
-            DESCRIPTOR, self.apply, apply_with_message=self.apply_frame,
+            DESCRIPTOR, apply_with_message=self.apply_frame,
             clock=lambda: self.clock() * 1000,
             wall_clock=lambda: self.wall_clock() * 1000, require_observation=True,
             future_tolerance_ms=FUTURE_TOLERANCE_MS, min_stamp_ms=math.floor(self.wall_clock() * 1000),
@@ -101,11 +101,6 @@ class VelocityStream:
         vx, vy, _, _, _, wz = values
         self.velocity = (vx, vy, wz)
         self._emit(self.velocity, frame)
-
-    def apply(self, values, _gripper):
-        # Compatibility callback for direct users of the stream. The sink uses
-        # apply_frame so the admitted message is passed explicitly.
-        self._apply_velocity(values)
 
     def apply_frame(self, values, _gripper, frame):
         self._apply_velocity(values, frame)

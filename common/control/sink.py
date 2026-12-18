@@ -155,11 +155,12 @@ class ControlSink:
     Args:
         descriptor: the driver's declaration; a dict is parsed, a `Descriptor`
             is used as-is.
-        apply: `(values: tuple[float, ...], gripper: float | None) -> None`.
+        apply: optional `(values: tuple[float, ...], gripper: float | None) -> None`.
             Called only for commands that pass every check.
         apply_with_message: optional `(values, gripper, message) -> None` callback.
-            Use this when the driver needs the exact admitted message without
-            storing it in shared mutable state.
+            Use this instead of `apply` when the driver needs the exact admitted
+            message without storing it in shared mutable state. One callback is
+            required.
         on_watchdog: called once when `watchdog_ms` elapses with no valid
             command. Defaults to a no-op meaning "hold"; a driver that can do
             better — decelerate to a stop, return to a safe pose — should pass
@@ -188,7 +189,7 @@ class ControlSink:
     def __init__(
         self,
         descriptor,
-        apply,
+        apply=None,
         *,
         apply_with_message=None,
         on_watchdog=None,
@@ -223,6 +224,8 @@ class ControlSink:
         # G1 的 1 自由度腰上就是这样：25 步全数在 waist_roll 的 ±0.02 处被拒。
         self._advisory_indices = self.descriptor.advisory_indices
 
+        if apply is None and apply_with_message is None:
+            raise TypeError("ControlSink requires apply or apply_with_message")
         self._apply = apply
         self._apply_with_message = apply_with_message
         self._on_watchdog = on_watchdog
