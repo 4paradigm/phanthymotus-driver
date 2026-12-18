@@ -42,18 +42,23 @@ class _HookSender:
 
     def __init__(self):
         self._events = SimpleQueue()
+        self._lock = threading.Lock()
         self._thread = None
+        self._closed = False
 
     def fire(self, hook, params):
-        if self._thread is None:
-            thread = threading.Thread(target=self._run, name="agent-core-hooks", daemon=True)
-            try:
-                thread.start()
-            except RuntimeError as exc:
-                print(f"[hooks] {hook} failed to start sender: {exc}", flush=True)
+        with self._lock:
+            if self._closed:
                 return
-            self._thread = thread
-        self._events.put({"hook": hook, "params": params})
+            if self._thread is None:
+                thread = threading.Thread(target=self._run, name="agent-core-hooks", daemon=True)
+                try:
+                    thread.start()
+                except RuntimeError as exc:
+                    print(f"[hooks] {hook} failed to start sender: {type(exc).__name__}", flush=True)
+                    return
+                self._thread = thread
+            self._events.put({"hook": hook, "params": params})
 
     def _run(self):
         while True:
@@ -62,24 +67,30 @@ class _HookSender:
                 return
             try:
                 url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-                context = ssl.create_default_context()
+                ca_file = os.environ.get("AGENT_CORE_CA_CERT") or None
+                context = ssl.create_default_context(cafile=ca_file)
                 parts = urlsplit(url)
                 # The local Agent Core uses a self-signed certificate.
-                if parts.scheme == "https" and parts.hostname in ("localhost", "127.0.0.1"):
+                if not ca_file and parts.scheme == "https" and parts.hostname in ("localhost", "127.0.0.1"):
                     context.check_hostname = False
                     context.verify_mode = ssl.CERT_NONE
                 request = urllib.request.Request(url + "/api/hooks/fire", data=json.dumps(body).encode(),
                                                  headers={"Content-Type": "application/json"}, method="POST")
                 urllib.request.urlopen(request, timeout=HOOK_TIMEOUT_S, context=context).close()
             except Exception as exc:
-                print(f"[hooks] {body['hook']} failed: {exc}", flush=True)
+                print(f"[hooks] {body['hook']} failed: {type(exc).__name__}", flush=True)
 
     def close(self):
-        if self._thread is not None:
-            self._events.put(None)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            thread = self._thread
+            if thread is not None:
+                self._events.put(None)
+        if thread is not None:
             # Allow the last speaking/idle pair to drain during link shutdown.
-            self._thread.join(timeout=2 * HOOK_TIMEOUT_S)
-            self._thread = None
+            thread.join(timeout=2 * HOOK_TIMEOUT_S)
 
 
 def _payload(action, args):

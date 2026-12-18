@@ -92,15 +92,18 @@ class SpeakingArbiter:
             self.native_trace = None
             self._release()
 
-    def _release(self):
+    def _release(self, *, reply_timeout=None):
         if self.closed.is_set() or self.showing != "on_speaking":
             return {"state": "skipped", "request_sent": False}
-        result = self.send(*self.idle_request, hook="on_idle")
+        if reply_timeout is None:
+            result = self.send(*self.idle_request, hook="on_idle")
+        else:
+            result = self.send(*self.idle_request, hook="on_idle", reply_timeout=reply_timeout)
         if result.get("accepted") is True or result.get("state") == "unknown":
             self.showing = None
         return result
 
-    def stop_canvas(self, *, blocking=True, close=False):
+    def stop_canvas(self, *, blocking=True, close=False, reply_timeout=None):
         if not self.lock.acquire(blocking=blocking):
             if close:
                 self.closed.set()
@@ -110,7 +113,7 @@ class SpeakingArbiter:
             self.pending_release = None
             self.speaking = False
             self.native_trace = None
-            return self._release()
+            return self._release(reply_timeout=reply_timeout)
         finally:
             if close:
                 self.closed.set()

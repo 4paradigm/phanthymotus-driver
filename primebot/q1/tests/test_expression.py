@@ -4,7 +4,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 Q1_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -12,7 +12,7 @@ for path in (Q1_DIR, REPO_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from expression import (EMOTIONS, ExpressionCard, interpret_response,
+from expression import (EMOTIONS, REPLY_TIMEOUT, SHUTDOWN_REPLY_TIMEOUT, ExpressionCard, interpret_response,
                         playback_spec)
 
 
@@ -98,6 +98,56 @@ class ExpressionContracts(unittest.TestCase):
         result = card.dispatch("info", {})
         self.assertEqual(result["state"], "error")
         self.assertFalse(result["request_sent"])
+
+    def test_shutdown_reply_budget_includes_send_and_caps_poll(self):
+        for timeout, expected in ((None, .3 + REPLY_TIMEOUT),
+                                  (SHUTDOWN_REPLY_TIMEOUT, SHUTDOWN_REPLY_TIMEOUT)):
+            with self.subTest(reply_timeout=timeout):
+                card = self.card()
+                card.worker = NS(pid=None, is_alive=lambda: True)
+                card.channel = Mock()
+                elapsed = [0.0]
+
+                def send(_):
+                    elapsed[0] += .3
+
+                def poll(wait):
+                    elapsed[0] += wait
+                    return False
+
+                card.channel.send.side_effect = send
+                card.channel.poll.side_effect = poll
+                card._request = ExpressionCard._request.__get__(card)
+                with patch("expression.time.monotonic", side_effect=lambda: elapsed[0]):
+                    reply = card._request("reset", {}, reply_timeout=timeout)
+                self.assertEqual(reply["state"], "unknown")
+                self.assertAlmostEqual(elapsed[0], expected)
+                self.assertFalse(card.io_lock.locked())
+                card.channel.send.assert_called_once()
+                card.channel.recv.assert_not_called()
+
+    def test_shutdown_reply_does_not_wait_on_busy_io_lock(self):
+        card = self.card()
+        card.worker = NS(pid=None, is_alive=lambda: True)
+        card.io_lock = Mock()
+        card.io_lock.acquire.return_value = False
+        card.channel = Mock()
+        card._request = ExpressionCard._request.__get__(card)
+        reply = card._request("reset", {}, reply_timeout=SHUTDOWN_REPLY_TIMEOUT)
+        self.assertEqual(reply["state"], "busy")
+        self.assertFalse(reply["request_sent"])
+        card.io_lock.acquire.assert_called_once_with(blocking=False)
+        card.io_lock.release.assert_not_called()
+        card.channel.send.assert_not_called()
+
+    def test_shutdown_release_exception_logs_its_type_and_still_closes(self):
+        card = self.card()
+        card.speech_effect = Mock()
+        card.speech_effect.stop_canvas.side_effect = RuntimeError("sensitive error message")
+        with patch("builtins.print") as log:
+            card.stop()
+        log.assert_called_once_with("[expression] speech release during shutdown failed: RuntimeError", flush=True)
+        self.assertTrue(card.closed.is_set())
 
     def test_both_response_codes_required_and_no_false_completion(self):
         spec = playback_spec("play", {"emotion": "happy"})

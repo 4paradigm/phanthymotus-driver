@@ -38,11 +38,11 @@ RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
 RUN /usr/bin/python3 -c "from io import BytesIO; from pathlib import Path; \
     from primebot.q1 import screen_media; from PIL import Image, ImageFont; \
-    assert Path(screen_media.__file__).with_name('screen_media.html').is_file(); \
+    assert Path(screen_media.__file__).with_name('screen_media.html').is_file(), 'Q1 drawing workbench missing'; \
     png = screen_media.render_text({'text':'\u6b22\u8fce Q1'}, screen_media.FONT_PATH); \
-    assert Image.open(BytesIO(png)).size == (800, 480); \
+    assert Image.open(BytesIO(png)).size == (800, 480), 'Q1 screen image dimensions mismatch'; \
     font = ImageFont.truetype(screen_media.FONT_PATH, 48); missing = bytes(font.getmask(chr(0x10ffff))); \
-    assert all(mask.getbbox() and bytes(mask) != missing for mask in map(font.getmask, '\u6b22\u8fce\u4e2d\u6587'))"
+    assert all(mask.getbbox() and bytes(mask) != missing for mask in map(font.getmask, '\u6b22\u8fce\u4e2d\u6587')), 'Q1 font missing required Chinese glyphs'"
 EXPOSE 15748
 ENTRYPOINT []
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]

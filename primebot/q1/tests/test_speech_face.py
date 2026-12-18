@@ -12,7 +12,7 @@ for path in (Q1_DIR, REPO_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from expression import EMOTIONS, ExpressionCard, playback_spec
+from expression import EMOTIONS, SHUTDOWN_REPLY_TIMEOUT, ExpressionCard, playback_spec
 from screen_media import ScreenMediaCard
 
 
@@ -42,7 +42,7 @@ class ScreenFixture:
         self.media.stop()
         self.card.stop()
 
-    def transport(self, action, args):
+    def transport(self, action, args, *, reply_timeout=None):
         if action == "info":
             return {"state": "ready", "request_sent": False}
         self.playbacks.append(playback_spec(action, args))
@@ -344,6 +344,7 @@ class SpeechFaceTest(unittest.TestCase):
         self.assert_emotion(f.playbacks[-1], "speaking", 0)
         f.idle()
         f.card.dispatch("stop", {})
+        f.card._request.assert_called_with("reset", {})
         f.run_timers()
         self.assertEqual(len(f.playbacks), 4)
         self.assert_emotion(f.playbacks[-1], "calm", 1)
@@ -368,6 +369,7 @@ class SpeechFaceTest(unittest.TestCase):
         f.start()
         f.idle()
         f.card.stop()
+        f.card._request.assert_called_with("reset", {}, reply_timeout=SHUTDOWN_REPLY_TIMEOUT)
         self.assertEqual(len(f.playbacks), 2)
         self.assert_emotion(f.playbacks[-1], "calm", 1)
         f.card._request.reset_mock()

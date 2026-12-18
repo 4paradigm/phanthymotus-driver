@@ -225,7 +225,8 @@ def test_hook_sender_is_nonblocking_ordered_and_survives_failed_request(url, ver
             raise OSError("Agent Core unavailable")
         return response
 
-    with patch.dict(os.environ, AGENT_CORE_URL=url), patch("tts.urllib.request.urlopen", side_effect=post) as send:
+    with patch.dict(os.environ, AGENT_CORE_URL=url, AGENT_CORE_CA_CERT=""), \
+            patch("tts.urllib.request.urlopen", side_effect=post) as send:
         sender = _HookSender()
         try:
             sender.fire("on_speaking", {"q1_native_trace": "speech"})
@@ -246,6 +247,117 @@ def test_hook_sender_is_nonblocking_ordered_and_survives_failed_request(url, ver
             assert request.method == "POST" and request.get_header("Content-type") == "application/json"
             assert posted.kwargs["timeout"] == HOOK_TIMEOUT_S
             assert posted.kwargs["context"].verify_mode == verify_mode
+            assert posted.kwargs["context"].check_hostname is (verify_mode == ssl.CERT_REQUIRED)
+
+
+@pytest.mark.parametrize("url", ["https://127.0.0.1:15678", "https://core.example"])
+def test_hook_sender_respects_configured_ca_even_on_loopback(url):
+    context = ssl.create_default_context()
+    ca_file = "/run/core-ca.pem"
+    with patch.dict(os.environ, AGENT_CORE_URL=url, AGENT_CORE_CA_CERT=ca_file), \
+            patch("tts.ssl.create_default_context", return_value=context) as make_context, \
+            patch("tts.urllib.request.urlopen") as send:
+        sender = _HookSender()
+        sender.fire("on_speaking", {})
+        sender.close()
+    make_context.assert_called_once_with(cafile=ca_file)
+    assert send.call_args.kwargs["context"] is context
+    assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_hook_sender_invalid_ca_fails_closed_without_logging_sensitive_details(capsys):
+    ca_file = "/private/core-ca.pem"
+    with patch.dict(os.environ, AGENT_CORE_URL="https://localhost:15678", AGENT_CORE_CA_CERT=ca_file), \
+            patch("tts.ssl.create_default_context", side_effect=OSError(ca_file)), \
+            patch("tts.urllib.request.urlopen") as send:
+        sender = _HookSender()
+        sender.fire("on_speaking", {})
+        sender.close()
+    send.assert_not_called()
+    log = capsys.readouterr().out
+    assert "OSError" in log and ca_file not in log
+
+
+def test_hook_sender_concurrent_first_events_start_only_one_worker():
+    starting, proceed, duplicate, second_entered = [threading.Event() for _ in range(4)]
+    real_start = threading.Thread.start
+    started = []
+
+    def gated_start(thread):
+        if thread.name == "agent-core-hooks":
+            started.append(thread)
+            if len(started) > 1:
+                duplicate.set()
+            starting.set()
+            proceed.wait(timeout=3)
+        return real_start(thread)
+
+    sender = _HookSender()
+
+    def second_fire():
+        second_entered.set()
+        sender.fire("on_idle", {})
+
+    first = threading.Thread(target=lambda: sender.fire("on_speaking", {}), daemon=True)
+    second = threading.Thread(target=second_fire, daemon=True)
+    with patch.dict(os.environ, AGENT_CORE_URL="https://localhost:15678", AGENT_CORE_CA_CERT=""), \
+            patch.object(threading.Thread, "start", gated_start), \
+            patch("tts.urllib.request.urlopen") as send:
+        try:
+            first.start()
+            assert starting.wait(timeout=1)
+            second.start()
+            assert second_entered.wait(timeout=1)
+            assert not duplicate.wait(timeout=0.2)
+        finally:
+            proceed.set()
+            first.join(timeout=3)
+            if second.ident is not None:
+                second.join(timeout=3)
+            sender.close()
+        assert not first.is_alive() and not second.is_alive()
+        assert len(started) == 1
+        assert [json.loads(c.args[0].data)["hook"] for c in send.call_args_list] == ["on_speaking", "on_idle"]
+
+
+def test_hook_sender_close_timeout_never_restarts_worker_or_accepts_late_events():
+    entered, release = threading.Event(), threading.Event()
+
+    def post(request, **kwargs):
+        if json.loads(request.data)["hook"] == "on_speaking":
+            entered.set()
+            release.wait(timeout=3)
+        return Mock()
+
+    with patch.dict(os.environ, AGENT_CORE_URL="https://localhost:15678", AGENT_CORE_CA_CERT=""), \
+            patch("tts.HOOK_TIMEOUT_S", 0.01), \
+            patch("tts.urllib.request.urlopen", side_effect=post) as send:
+        sender = _HookSender()
+        try:
+            sender.fire("on_speaking", {})
+            assert entered.wait(timeout=1)
+            sender.fire("on_idle", {})
+            thread = sender._thread
+            with patch.object(thread, "join", wraps=thread.join) as join:
+                sender.close()
+                assert thread.is_alive()
+                sender.close()
+                join.assert_called_once_with(timeout=0.02)
+            sender.fire("on_speaking", {"late": True})
+            assert sender._thread is thread
+        finally:
+            release.set()
+            sender.close()
+            if sender._thread is not None:
+                sender._thread.join(timeout=3)
+        assert [json.loads(c.args[0].data) for c in send.call_args_list] == [
+            {"hook": "on_speaking", "params": {}}, {"hook": "on_idle", "params": {}},
+        ]
+
+        unopened = _HookSender()
+        unopened.close()
+        unopened.fire("on_speaking", {})
+        assert unopened._thread is None
 
 
 @pytest.mark.parametrize("replacement_rejected,state", [(False, "stopped"), (True, "completed")])

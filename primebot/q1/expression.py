@@ -22,6 +22,7 @@ EMOTIONS = {
 SERVICE = os.environ.get("Q1_EXPRESSION_SERVICE", "/aimdk_5Fmsgs/srv/PlayEmotion")
 CALL_TIMEOUT = 6.0
 REPLY_TIMEOUT = 15.0
+SHUTDOWN_REPLY_TIMEOUT = 1.0
 WARMING = "表情服务仍在后台连接，请稍等几秒再试"
 
 def loop_count(value):
@@ -218,11 +219,12 @@ class ExpressionCard:
     def stop(self):
         if self.speech_effect is not None:
             # As on A3, try to release our loop before tearing down the link.
-            # Do not wait for an in-flight manual/media operation at shutdown.
+            # Do not wait for another screen operation or the usual reply timeout.
             try:
-                self.speech_effect.stop_canvas(blocking=False, close=True)
+                self.speech_effect.stop_canvas(blocking=False, close=True,
+                                               reply_timeout=SHUTDOWN_REPLY_TIMEOUT)
             except Exception as exc:
-                print(f"[expression] speech release during shutdown failed: {exc}", flush=True)
+                print(f"[expression] speech release during shutdown failed: {type(exc).__name__}", flush=True)
         self.closed.set()
         self.stopping.set()
         if self.worker.pid:
@@ -233,14 +235,18 @@ class ExpressionCard:
         self.channel.close()
         self.child.close()
 
-    def _request(self, action, args):
+    def _request(self, action, args, *, reply_timeout=None):
         if self.closed.is_set() or not self.worker.is_alive():
             return {"state": "error", "request_sent": False, "accepted": False,
                     "playback_completed": None,
                     "message": "表情驱动未启动或已关闭"}
-        self.counter += 1
-        request_id = self.counter
-        with self.io_lock:
+        deadline = None if reply_timeout is None else time.monotonic() + reply_timeout
+        if not self.io_lock.acquire(blocking=reply_timeout is None):
+            return {"state": "busy", "request_sent": False, "accepted": False,
+                    "playback_completed": None, "message": "表情请求通道正忙"}
+        try:
+            self.counter += 1
+            request_id = self.counter
             try:
                 # Only send the validated SDK fields. Core can supply other hidden canvas
                 # fields (including a previous image_base64 value) alongside this action.
@@ -250,10 +256,14 @@ class ExpressionCard:
                 return {"state": "error", "request_sent": False, "accepted": False,
                         "request_id": request_id, "playback_completed": None,
                         "message": f"表情进程通道不可用：{exc}"}
-            deadline = time.monotonic() + REPLY_TIMEOUT
-            while time.monotonic() < deadline:
+            if deadline is None:
+                deadline = time.monotonic() + REPLY_TIMEOUT
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
-                    has_reply = self.channel.poll(.05)
+                    has_reply = self.channel.poll(min(.05, remaining))
                 except (OSError, EOFError):
                     break
                 if not has_reply:
@@ -266,6 +276,8 @@ class ExpressionCard:
                     reply.pop("id", None)
                     reply["request_id"] = request_id
                     return reply
+        finally:
+            self.io_lock.release()
         return {"state": "unknown", "request_sent": None, "accepted": None,
                 "request_id": request_id, "playback_completed": None,
                 "message": "表情进程未在预期时间内响应；未确认是否已发送"}
@@ -286,16 +298,20 @@ class ExpressionCard:
             return None
         return self.submit(action, args, "expression")
 
-    def _hook_request(self, action, args, *, hook):
+    def _hook_request(self, action, args, *, hook, reply_timeout=None):
         # SpeakingArbiter holds the same lock as both manual screen cards.
-        result = self._request(action, args)
+        if reply_timeout is None:
+            result = self._request(action, args)
+        else:
+            result = self._request(action, args, reply_timeout=reply_timeout)
         self.last_request = {"card": "expression", "action": hook, **result}
         return result
 
     def submit(self, action, args, origin, requested_action=None, prepare=None):
         """Serialize both screen cards on the same worker and remember the last request."""
+        spec = None
         if action != "info" and prepare is None:
-            playback_spec(action, args)
+            spec = playback_spec(action, args)
         if self.closed.is_set():
             return {"state": "error", "request_sent": False, "accepted": False,
                     "playback_completed": None, "message": "表情驱动已关闭"}
@@ -305,13 +321,12 @@ class ExpressionCard:
         try:
             if prepare is not None:
                 args = prepare()
-                playback_spec(action, args)
+                spec = playback_spec(action, args)
             result = self._request(action, args)
             if action != "info":
                 self.last_request = {"card": origin, "action": requested_action or action, **result}
                 if self.speech_effect is not None:
-                    loops = playback_spec(action, args)["loop_count"]
-                    self.speech_effect.note_manual(action, loops, result)
+                    self.speech_effect.note_manual(action, spec["loop_count"], result)
             else:
                 speech_info = self.speech_effect.info() if self.speech_effect is not None else {"enabled": False}
                 if self.speech_error is not None:

@@ -590,6 +590,10 @@ to supersede the scheduled release. Repeated speaking events while the effect
 is already showing and starts within the 0.5 s throttle interval do not restart
 the animation.
 
+For a Core reached over HTTPS, `AGENT_CORE_CA_CERT` selects its trusted CA
+certificate. The locally hosted Core can use its self-signed certificate with
+the existing loopback fallback when no CA is configured.
+
 Both `expression` and `screen_media` continue to use the same SDK client and
 screen request lock. A manual request with an accepted or unknown admission
 result takes screen ownership and prevents the current speech-end hook from
@@ -598,8 +602,9 @@ overwriting it. A new automatic speaking effect is suppressed for 10 s times
 and requests calm. Stopping the expression card on the canvas releases the
 automatic speaking effect if it still holds screen ownership. It leaves manual
 screen content in place. Driver shutdown also attempts to release the automatic
-speaking effect. It does not wait for an in-flight screen request, so a busy or
-unavailable service can leave an animation looping. Restore calm with `reset`
+speaking effect, with a one-second reply budget. It does not wait for an
+in-flight screen request, so a busy or unavailable service can leave an
+animation looping. Restore calm with `reset`
 after reconnecting if necessary. The standalone Jetson entry does not register
 native TTS. It can receive speech hooks from the Core it is connected to.
 
@@ -631,6 +636,13 @@ card releases an active automatic effect.
 | `reset` | — | Request calm, replacing the previous media |
 | `info` | — | Query vendor readiness and the last submitted request from either card |
 | `ui` | — | Open the built-in Motus drawing workbench |
+
+The [official Q1 SDK service definition](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs/interaction/srv/PlayEmotion.srv)
+documents the three playback modes, device-local file paths, HTTP(S) image
+URLs and nonpositive repeat counts for continuous playback. Its
+[Python example](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/examples/python/play_emotion.py)
+also uses the `image` and `file` modes. Actual firmware behavior on the Q1
+Explorer still needs the physical display checks below.
 
 For every play request, `accepted=true` means the vendor service admitted the
 request. The SDK has no screen readback or playback-completion notification.
