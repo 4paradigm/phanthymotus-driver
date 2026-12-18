@@ -1,0 +1,14 @@
+id: mgiteach-prepall-driver
+name: MGI PrepALL P8
+category: driver
+hardware_provider: mgiteach
+hardware_model: prepall
+image_name: mgiteach-prepall
+port: 15752
+mcp_url: "http://localhost:15752/mcp"
+description: "MGI PrepALL P8 ISW 状态查询与实机设备准备（默认 live_readonly；显式 PREPALL_MODE=simulation 时额外提供移液/搬运/模块画布模拟卡）"
+build_context_extras:
+  - ../../common
+cards:
+  - { name: prepall_device, type: actuator }
+  - { name: prepall_worktable, type: actuator }
