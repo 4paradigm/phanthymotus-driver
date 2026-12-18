@@ -95,8 +95,9 @@ class WaistRobotTest(unittest.TestCase):
                 self.commands.append((self.mode, frame, [(j.stiffness, j.damping) for j in msg.joints]))
                 self.positions.update(frame)  # ideal tracking
 
-        self.robot.create_subscription(McCustomJointCommand, "/aima/mc/custom/joint/command", record_command,
-                                       QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self.command_feed = self.robot.create_subscription(
+            McCustomJointCommand, "/aima/mc/custom/joint/command", record_command,
+            QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT))
         self.robot.create_subscription(McLocomotionVelocity, "/aima/mc/locomotion/velocity",
                                        lambda msg: self.velocity.append(msg.forward_velocity), 10)
         native_pub = self.robot.create_publisher(McCommonState, "/aima/mc/common/state", qos_profile_sensor_data)
@@ -164,7 +165,7 @@ class WaistRobotTest(unittest.TestCase):
         result = self.expect(reply, "completed")
         self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
         self.assertEqual(self.mode, WALK)
-        self.assertTrue(result["reached_target"])
+        self.assertTrue(result["transition_completed"])
         self.assertAlmostEqual(result["measured_yaw_deg"], 20 + math.degrees(STAND["waist_yaw_joint"]), delta=.5)
         # 20 deg at 0.6 rad/s peak needs more than the 0.5 s asked for.
         self.assertGreater(result["transition_s"], .5)
@@ -223,6 +224,14 @@ class WaistRobotTest(unittest.TestCase):
         self.assertEqual(self.frames(), [])
         self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
 
+    def test_no_command_subscriber_fails_without_sending(self):
+        self.robot.destroy_subscription(self.command_feed)
+        reply = self.call("turn", yaw_deg=10)
+        result = self.expect(reply, "failed")
+        self.assertIn("订阅者", result["message"])
+        self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
+        self.assertEqual(self.mode, WALK)
+
     def test_waist_and_locomotion_exclude_each_other(self):
         reply = self.call("turn", yaw_deg=15, hold_s=8)
         self.wait(lambda: self.call("status")["state"] == "holding")
@@ -233,7 +242,7 @@ class WaistRobotTest(unittest.TestCase):
         self.assertEqual(self.velocity, [])
 
     def test_invalid_requests_send_nothing(self):
-        for args in ({"yaw_deg": 61}, {"roll_deg": 11}, {}, {"yaw_deg": 10, "hold_s": 20}):
+        for args in ({"yaw_deg": 61}, {"roll_deg": 6}, {}, {"yaw_deg": 10, "hold_s": 20}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.call("turn", **args)
         self.lifted = True

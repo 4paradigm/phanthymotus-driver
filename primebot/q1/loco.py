@@ -171,7 +171,7 @@ class WaistCard(LocoCard):
         properties = {key: {"type": "number", "description": label, "minimum": low, "maximum": high,
                             "default": 0}
                       for key, (_, label, low, high, _sign) in waist.WAIST.items()}
-        properties["hold_s"] = {"type": "number", "description": "到位后保持时长（秒）",
+        properties["hold_s"] = {"type": "number", "description": "到位后保持时长（秒）；为 0 时回报的实测角度是转动途中的值",
                                 "minimum": 0, "maximum": waist.MAX_HOLD_S, "default": waist.DEFAULT_HOLD_S}
         properties["duration_s"] = {
             "type": "number", "minimum": 0.5, "maximum": waist.MAX_DURATION_S,

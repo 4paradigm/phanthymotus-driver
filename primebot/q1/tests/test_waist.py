@@ -33,11 +33,11 @@ class ParameterTest(unittest.TestCase):
     def test_defaults_and_limits(self):
         self.assertEqual(waist.turn_parameters({"yaw_deg": 30}),
                          {"yaw_deg": 30.0, "roll_deg": 0.0, "hold_s": 1.0, "duration_s": 1.5})
-        self.assertEqual(waist.turn_parameters({"yaw_deg": -60, "roll_deg": 10, "hold_s": 0, "duration_s": 10}),
-                         {"yaw_deg": -60.0, "roll_deg": 10.0, "hold_s": 0.0, "duration_s": 10.0})
+        self.assertEqual(waist.turn_parameters({"yaw_deg": -60, "roll_deg": 5, "hold_s": 0, "duration_s": 10}),
+                         {"yaw_deg": -60.0, "roll_deg": 5.0, "hold_s": 0.0, "duration_s": 10.0})
 
     def test_rejects_out_of_range_zero_and_non_numbers(self):
-        for args in ({"yaw_deg": 61}, {"roll_deg": -10.5}, {}, {"yaw_deg": 0, "roll_deg": 0},
+        for args in ({"yaw_deg": 61}, {"roll_deg": -5.5}, {}, {"yaw_deg": 0, "roll_deg": 0},
                      {"yaw_deg": True}, {"yaw_deg": "30"}, {"yaw_deg": math.nan},
                      {"yaw_deg": 30, "hold_s": 11}, {"yaw_deg": 30, "duration_s": .4},
                      {"yaw_deg": 30, "hold_s": None}):
@@ -46,11 +46,21 @@ class ParameterTest(unittest.TestCase):
 
     def test_targets_are_radians_on_the_sdk_joint_names(self):
         # Both card angles are positive to the left; the roll joint leans right when positive.
-        self.assertEqual(waist.waist_targets({"yaw_deg": 45, "roll_deg": -9}),
-                         {"waist_yaw_joint": math.radians(45), "waist_roll_joint": math.radians(9)})
+        self.assertEqual(waist.waist_targets({"yaw_deg": 45, "roll_deg": -4}),
+                         {"waist_yaw_joint": math.radians(45), "waist_roll_joint": math.radians(4)})
         self.assertEqual(waist.card_angles({"waist_yaw_joint": math.radians(-27.77),
                                             "waist_roll_joint": math.radians(7.51)}),
                          {"measured_yaw_deg": -27.77, "measured_roll_deg": -7.51})
+
+
+class JointTableTest(unittest.TestCase):
+    def test_upper_joints_are_the_ten_custom_upper_joints(self):
+        self.assertEqual(waist.UPPER_JOINTS, (
+            "waist_roll_joint", "waist_yaw_joint",
+            "left_shoulder_pitch_joint", "left_shoulder_roll_joint",
+            "left_shoulder_yaw_joint", "left_elbow_joint",
+            "right_shoulder_pitch_joint", "right_shoulder_roll_joint",
+            "right_shoulder_yaw_joint", "right_elbow_joint"))
 
 
 class ProfileTest(unittest.TestCase):

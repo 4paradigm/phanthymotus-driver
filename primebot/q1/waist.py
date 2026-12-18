@@ -9,28 +9,29 @@ process (motion.py) runs the episode, and the card lives in loco.py.
 """
 import math
 
+from joints import JOINT_NAMES
+
 TOOL = "waist"
 ACTION = "turn_waist"
 CUSTOM_UPPER = ("BIPED_CUSTOM_UPPER", 1014)
 
 # Every frame carries all ten joints: the SDK treats a missing joint as 0 rad.
-UPPER_JOINTS = (
-    "waist_roll_joint", "waist_yaw_joint",
-    "left_shoulder_pitch_joint", "left_shoulder_roll_joint",
-    "left_shoulder_yaw_joint", "left_elbow_joint",
-    "right_shoulder_pitch_joint", "right_shoulder_roll_joint",
-    "right_shoulder_yaw_joint", "right_elbow_joint",
-)
-# Software limits inside the SDK's ±90° yaw and ±15° roll.
+# They are the waist and arm joints of the SDK joint table, after the twelve leg joints.
+UPPER_JOINTS = tuple(JOINT_NAMES[12:])
+# Software limits inside the SDK's ±90° yaw and ±15° roll. Roll overshoots under
+# gravity (5° commanded measured 7.5° on the robot), so it stays at ±5° until a
+# larger roll has been measured.
 WAIST = {
     # Positive is the robot's left for both. Observed on the robot: +waist_yaw_joint
     # turns left but +waist_roll_joint leans right, so roll is sent negated.
     "yaw_deg": ("waist_yaw_joint", "转腰目标角度（°，相对正直站立，正值向左、负值向右）", -60, 60, 1),
-    "roll_deg": ("waist_roll_joint", "侧倾目标角度（°，相对正直站立，正值向左、负值向右）", -10, 10, -1),
+    "roll_deg": ("waist_roll_joint", "侧倾目标角度（°，相对正直站立，正值向左、负值向右）", -5, 5, -1),
 }
 # Gains of the SDK's upper_body_control example.
 STIFFNESS, DAMPING = 20.0, 3.0
 RATE_HZ = 100
+# Peak speed of the cosine profile. An estimate, not a measured limit: chosen as a
+# conservative default, and the ±60° yaw sweep at this speed ran smoothly on the robot.
 MAX_SPEED_RAD_S = 0.6
 DEFAULT_DURATION_S, MAX_DURATION_S = 1.5, 10.0
 DEFAULT_HOLD_S, MAX_HOLD_S = 1.0, 10.0

@@ -15,6 +15,7 @@ from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
 
 SOURCE = "phanthymotus_q1"
 WALK = "BIPED_WALK_RUN"
+WALK_ACTION = 1002
 # Stationary biped modes with a direct SDK transition to WALK.
 STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
                   "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"}
@@ -162,7 +163,7 @@ class MotionController:
         req = SetMcAction.Request()
         req.source = SOURCE
         req.command.action_desc = WALK
-        req.command.action.value = 1002
+        req.command.action.value = WALK_ACTION
         response = self.call(self.set_mode, req).response
         if response.header.code or response.state.value != CommonState.SUCCESS:
             raise RuntimeError(f"切换行走模式被拒绝，请确认 Q1 已站稳（code={response.header.code}, "
@@ -317,16 +318,17 @@ class MotionController:
         error = None
         try:
             # Not cancellable once requested: a stop still leaves through the return path below.
-            self.switch_mode(*waist.CUSTOM_UPPER, (WALK,), honour_cancel=False)
+            self.switch_mode(*waist.CUSTOM_UPPER, (WALK,))
             start = self.fresh_upper_pose(joints)
+            self.wait_for_subscriber(publisher)
             stream["pose"] = start
             target = {**start, **waist.waist_targets(args)}
             span = waist.transition_time(start, target, args["duration_s"])
             with self.lock:
                 self.state = {**self.state, "state": "turning", "transition_s": round(span, 3)}
-            reached = self.ease(publisher, stream, start, target, span, abortable=True)
+            completed = self.ease(publisher, stream, start, target, span, abortable=True)
             measured = None
-            if reached:
+            if completed:
                 with self.lock:
                     self.state = {**self.state, "state": "holding"}
                 self.hold(publisher, stream, args["hold_s"])
@@ -337,7 +339,7 @@ class MotionController:
             self.ease(publisher, stream, dict(stream["pose"]), start, back, abortable=False)
             self.hold(publisher, stream, .3, abortable=False)
             result = {"target_yaw_deg": args["yaw_deg"], "target_roll_deg": args["roll_deg"],
-                      "transition_s": round(span, 3), "reached_target": reached}
+                      "transition_s": round(span, 3), "transition_completed": completed}
             if measured:
                 result.update(measured)
             return result
@@ -348,7 +350,7 @@ class MotionController:
             try:
                 with self.lock:
                     self.state = {**self.state, "state": "leaving_custom_upper"}
-                self.switch_mode(WALK, 1002, (waist.CUSTOM_UPPER[0],), honour_cancel=False,
+                self.switch_mode(WALK, WALK_ACTION, (waist.CUSTOM_UPPER[0],),
                                  keep=lambda: self.publish_upper(publisher, stream))
             except Exception as exc:
                 if error is None:
@@ -358,12 +360,13 @@ class MotionController:
                 self.node.destroy_subscription(feed)
                 self.node.destroy_publisher(publisher)
 
-    def switch_mode(self, desc, value, origins, *, honour_cancel, keep=None):
-        """Request one SDK transition and wait until both telemetry and GetMcAction confirm it."""
+    def switch_mode(self, desc, value, origins, *, keep=None):
+        """Request one SDK transition and wait until both telemetry and GetMcAction confirm it.
+
+        Not cancellable: a stop during a turn still has to leave through this path.
+        """
         native = self.custom_state(origins + (desc,))
         if native.action_desc != desc:
-            if honour_cancel and self.cancel.is_set():
-                raise MotionCancelled()
             req = SetMcAction.Request()
             req.source = SOURCE
             req.command.action_desc = desc
@@ -373,7 +376,7 @@ class MotionController:
                 raise RuntimeError(f"切换到 {desc} 被拒绝（code={response.header.code}, "
                                    f"state={response.state.value}, reason={response.state.reason}）")
         deadline = time.monotonic() + 15
-        while not (honour_cancel and self.cancel.is_set()):
+        while True:
             if keep is not None:
                 keep()
             live = self.custom_state(origins + (desc,))
@@ -384,7 +387,14 @@ class MotionController:
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"等待 {desc} 就绪超时，请确认机器人状态")
             time.sleep(1 / waist.RATE_HZ)
-        raise MotionCancelled()
+
+    def wait_for_subscriber(self, publisher):
+        """Like move()'s check, but bounded: discovery of a new publisher can take a moment."""
+        deadline = time.monotonic() + 1
+        while not publisher.get_subscription_count():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("关节指令话题没有订阅者，未发送关节指令")
+            self.executor.spin_once(timeout_sec=.02)
 
     def custom_state(self, allowed):
         """Fresh, upright and in one of *allowed*; the waist never runs on a fallen or lifted robot."""

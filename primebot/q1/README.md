@@ -342,15 +342,17 @@ and run `turn` for one bounded excursion:
 | Parameter | Range | Meaning |
 |---|---|---|
 | `yaw_deg` | −60 to 60 | Waist yaw target from upright; positive turns to the robot's left |
-| `roll_deg` | −10 to 10 | Waist roll target from upright; positive leans to the robot's left, as for yaw |
-| `hold_s` | 0 to 10 (default 1) | Hold at the target before returning |
-| `duration_s` | 0.5 to 10 (default 1.5) | One-way transition time; lengthened automatically so the cosine profile never exceeds 0.6 rad/s |
+| `roll_deg` | −5 to 5 | Waist roll target from upright; positive leans to the robot's left, as for yaw |
+| `hold_s` | 0 to 10 (default 1) | Hold at the target before returning; with 0 the measured angle is read mid-way, because the joint lags 0.3–0.5 s |
+| `duration_s` | 0.5 to 10 (default 1.5) | One-way transition time; lengthened automatically so the cosine profile never exceeds 0.6 rad/s (a conservative estimate, not a measured limit) |
 
 The card switches `BIPED_WALK_RUN` → `BIPED_CUSTOM_UPPER`, reads the ten joints from
-`/aima/hal/joint/state` as the start pose, holds the arms there, eases the waist to the target
+`/aima/hal/joint/state` as the start pose, waits up to 1 s for the MC to subscribe to the
+command topic, holds the arms there, eases the waist to the target
 at 100 Hz (stiffness 20, damping 3, as in the SDK example), holds, eases back to the start
 pose and switches back to `BIPED_WALK_RUN`. Only then is the action `completed`. The result
-reports `target_yaw_deg`, `target_roll_deg`, `transition_s`, `reached_target` and the
+reports `target_yaw_deg`, `target_roll_deg`, `transition_s`, `transition_completed` (the
+profile ran to the end without a stop; it does not say the joint got there) and the
 `measured_yaw_deg` / `measured_roll_deg` read at the end of the hold. The SDK limits are
 ±90° yaw and ±15° roll; the card keeps a margin because exceeding them can trip the
 firmware's joint protection.
@@ -361,15 +363,16 @@ The card shares the locomotion worker, so a turn is refused while `loco`,
 to `stop_move`, which ends the hold early and eases back before leaving the mode; a stopped
 turn reports `cancelled`. If the robot falls, is lifted, the MC state goes stale or another
 controller switches the mode away, the card stops publishing at once and reports `error`
-without trying to take the mode back. With no complete joint state it sends no joint command
-and returns to `BIPED_WALK_RUN`.
+without trying to take the mode back. With no complete joint state, or no subscriber on the
+command topic, it sends no joint command and returns to `BIPED_WALK_RUN`.
 
 Measured with the same command sequence on the Shanghai Q1 Explorer (2026-12-17, stiffness 20): commands of +5°, +20°
 and ±60° reached 3.9°, 17.7° and about ±55° from the start pose, so the result always gives
 the measured angle. Mode changes in both directions were accepted every time.
 With the card image (2026-12-18), a 5° roll to the right measured 7.5°: roll overshoots
-under gravity where yaw falls short, so the full ±10° may lean about 12–13°. The joint
-leans right for positive `waist_roll_joint`, so the card negates roll both ways.
+under gravity where yaw falls short, so the card limits roll to ±5° until a larger roll has
+been measured. The joint leans right for positive `waist_roll_joint`, so the card negates roll
+both ways.
 `/aima/hal/joint/state` arrives at about 19 Hz.
 
 ## Deployment
@@ -527,13 +530,13 @@ anywhere, from the repository root:
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
 ```
 
-Two tests run inside the driver image, against local publishers on isolated domains and
+Three tests run inside the driver image, against local publishers on isolated domains and
 never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
-process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
+process), `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
 `McCommonState` playback states: a gesture completing, a routine interrupted by
 `stop_motion`, a basic posture settling) and `test_waist_robot.py` (a simulated MC on domains
 91/92 for `waist`: a full turn, a stop during the hold, a lift, the mode being taken away,
-missing joint state and exclusion against `loco`):
+missing joint state, no command subscriber and exclusion against `loco`):
 
 ```bash
 docker run --rm --network none \
