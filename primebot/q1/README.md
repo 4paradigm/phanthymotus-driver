@@ -535,13 +535,14 @@ never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through th
 process), `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
 `McCommonState` playback states: a gesture completing, a routine interrupted by
 `stop_motion`, a basic posture settling) and `test_waist_robot.py` (a simulated MC on domains
-91/92 for `waist`: a full turn, a stop during the hold, a lift, the mode being taken away,
+91/92 for `waist`: a full turn, a stop during the transition and during the hold, a lift, the mode being taken away,
 missing joint state, no command subscriber and exclusion against `loco`):
 
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
   <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
+    source /ros_ws/install/setup.bash &&
     /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_waist_robot.py'

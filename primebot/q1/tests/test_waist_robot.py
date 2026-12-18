@@ -166,7 +166,8 @@ class WaistRobotTest(unittest.TestCase):
         self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
         self.assertEqual(self.mode, WALK)
         self.assertTrue(result["transition_completed"])
-        self.assertAlmostEqual(result["measured_yaw_deg"], 20 + math.degrees(STAND["waist_yaw_joint"]), delta=.5)
+        # Targets are joint angles from upright; the return goes back to the start pose.
+        self.assertAlmostEqual(result["measured_yaw_deg"], 20, delta=.5)
         # 20 deg at 0.6 rad/s peak needs more than the 0.5 s asked for.
         self.assertGreater(result["transition_s"], .5)
         frames = self.frames()
@@ -178,7 +179,7 @@ class WaistRobotTest(unittest.TestCase):
             for name in waist.UPPER_JOINTS[2:]:
                 self.assertAlmostEqual(frame[name], STAND[name])
         yaw = [frame["waist_yaw_joint"] for _, frame, _ in frames]
-        self.assertAlmostEqual(max(yaw), STAND["waist_yaw_joint"] + math.radians(20))
+        self.assertAlmostEqual(max(yaw), math.radians(20))
         self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
         steps = [abs(b - a) * waist.RATE_HZ for a, b in zip(yaw, yaw[1:])]
         self.assertLess(max(steps), waist.MAX_SPEED_RAD_S * 1.3)
@@ -190,7 +191,22 @@ class WaistRobotTest(unittest.TestCase):
         self.assertEqual(self.call("stop_move")["state"], "stopping")
         self.expect(reply, "stopped")
         yaw = [frame["waist_yaw_joint"] for _, frame, _ in self.frames()]
-        self.assertAlmostEqual(min(yaw), STAND["waist_yaw_joint"] - math.radians(30))
+        self.assertAlmostEqual(min(yaw), -math.radians(30))
+        self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
+        self.assertEqual(self.mode, WALK)
+
+    def test_stop_during_transition_halts_and_returns(self):
+        reply = self.call("turn", yaw_deg=-40, duration_s=4, hold_s=5)
+        self.wait(lambda: self.call("status")["state"] == "turning")
+        time.sleep(1)
+        self.assertEqual(self.call("stop_move")["state"], "stopping")
+        result = self.expect(reply, "stopped")
+        self.assertFalse(result["transition_completed"])
+        self.assertNotIn("measured_yaw_deg", result)
+        yaw = [frame["waist_yaw_joint"] for _, frame, _ in self.frames()]
+        turned = min(yaw)
+        self.assertLess(turned, STAND["waist_yaw_joint"] - math.radians(2))
+        self.assertGreater(turned, -math.radians(40) + math.radians(5))
         self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
         self.assertEqual(self.mode, WALK)
 
