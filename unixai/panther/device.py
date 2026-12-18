@@ -1697,8 +1697,8 @@ class PantherDevice:
             target = head_target_from_degrees(args, current)
         yaw_min = float(cfg.get("yaw_min_deg", -90.0))
         yaw_max = float(cfg.get("yaw_max_deg", 90.0))
-        pitch_min = float(cfg.get("pitch_min_deg", -20.0))
-        pitch_max = float(cfg.get("pitch_max_deg", 86.0))
+        pitch_min = float(cfg.get("pitch_min_deg", -86.0))
+        pitch_max = float(cfg.get("pitch_max_deg", 20.0))
         target_deg = [math.degrees(target[0]) if target[0] is not None else None,
                       -math.degrees(target[1]) if target[1] is not None else None]
         if target_deg[0] is not None and not yaw_min <= target_deg[0] <= yaw_max:

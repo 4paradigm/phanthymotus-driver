@@ -416,7 +416,7 @@ use radians, so conversion happens only at the robot boundary. The head mapping
 follows physical-robot testing rather than the vendor URDF axis labels:
 `yaw_deg` controls the first head channel (`joint_head0`) and `pitch_deg`
 controls the second (`joint_head1`). The card pitch is positive up and negative
-down (`-20°` to `+86°` by default); its sign is reversed at the controller boundary.
+down (`-86°` to `+20°` by default); its sign is reversed at the controller boundary.
 
 `arm_control move` exposes one eight-axis pose. `side=left` and `side=right`
 apply it directly to one arm; `side=both` mirrors it across the sagittal plane
