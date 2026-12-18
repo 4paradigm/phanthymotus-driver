@@ -43,6 +43,8 @@ PR #908 的左右臂预设来自 Helios-2.1 的点位示教数据库，导出时
 | `3084f26` | `release.261217.065dfed` | [首次回放](https://github.com/4paradigm/phanthymotus-driver/pull/908#issuecomment-7800925163) |
 | `3704ec1` | `release.261217.177dd67` | [复测](https://github.com/4paradigm/phanthymotus-driver/pull/908#issuecomment-7801567313) |
 
+2026-12-18，现场操作者报告 `ms-1826` 上新录制的讲解、敬礼、握手示意和击掌示意实机回放正常。此次回报未附逐项速度、循环次数或回执。回放后只读核对了左右臂的 8 条本机序列，共 36 个路点，末点均与各侧回正点一致。发布预设使用了这 8 条序列的原始点位及顺序。
+
 镜像预设的真机验收待现场安排。试用部署使用 `HELIOS_ARM_GESTURE_PRESETS_ENABLED=1`，并将 `HELIOS_TEACH_DB` 指向隔离的空测试库，例如试用容器内尚未创建的 `/tmp/helios-gesture-validation.db`。验收后恢复使用原示教库。
 
 | 动作 | 左右臂分别使用的验收输入 | 现场需观察的结果 |
@@ -50,5 +52,7 @@ PR #908 的左右臂预设来自 Helios-2.1 的点位示教数据库，导出时
 | `welcome` | `speed_pct=5`、`cycles=3`，从中性姿态开始 | 准备、三次摆动、退回和回正 |
 | `raise` | `speed_pct=5`，从中性姿态开始 | 举手、退回和回正 |
 | `reset` | `speed_pct=5`，从现场确认可安全回正的非中性姿态开始 | 实际移动到回正点 |
+| `clarify`、`shake_hands` | `speed_pct=5`、`cycles=2`，从中性姿态开始 | 两次展开或轻摆、退回和回正 |
+| `salute`、`high_five` | `speed_pct=5`，从中性姿态开始 | 敬礼或击掌示意姿态、退回和回正 |
 
 每项记录测试日期、机器、侧别、Driver 镜像及提交、Core 版本、`action_id`、终态和 `max_error_deg`，并确认回执中的 `source=preset`。复用原示教库时可用 `source=local` 确认本机覆盖生效。

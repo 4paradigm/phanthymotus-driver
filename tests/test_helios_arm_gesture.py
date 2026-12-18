@@ -186,7 +186,10 @@ def test_additional_gestures_replay_taught_waypoints(rig, action, side, part, mi
 
 
 @pytest.mark.parametrize("action", ["clarify", "salute", "shake_hands", "high_five"])
-def test_additional_gesture_without_teaching_cannot_move(rig, action):
+def test_additional_gesture_without_teaching_or_preset_cannot_move(rig, action, tmp_path, monkeypatch):
+    presets = tmp_path / "partial-presets.json"
+    presets.write_text('{"left": {}}', encoding="utf-8")
+    monkeypatch.setattr(arm_gesture, "PRESETS_PATH", presets)
     robot, _, _, call, _, _ = rig
     with pytest.raises(ValueError, match=f"未找到 left sequence arm_gesture_{action}"):
         call(action, side="left", confirm=True)
@@ -295,7 +298,7 @@ def test_shipped_presets_cover_both_arms_on_an_opted_in_install(tmp_path, monkey
     gesture = ArmGesture({"state_url": "ws://localhost/ws"}, store_path=tmp_path / "teach.db")
     for side in ("left", "right"):
         reset, _ = gesture.gesture_points(side, "reset")
-        for action in ("welcome", "raise", "reset"):
+        for action in ("welcome", "raise", "reset", "clarify", "salute", "shake_hands", "high_five"):
             points, source = gesture.gesture_points(side, action)
             assert source == "preset"
             assert points[-1] == reset[0]
