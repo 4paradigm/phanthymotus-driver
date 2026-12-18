@@ -4795,6 +4795,7 @@ class ZedCameraPlugin:
         self._grab_condition = threading.Condition(self._lock)
         self._grab_waiter = 0
         self._latest_grab = None
+        self._grab_sequence = 0
         self._state = {
             "state": "idle",
             "available": False,
@@ -4826,7 +4827,17 @@ class ZedCameraPlugin:
             self._tool(
                 "camera_head",
                 "Adam ZED Mini left RGB image from the local Jetson ZED SDK",
-                self._topics["camera_head"], self._FORMATS["camera_head"]),
+                self._topics["camera_head"], self._FORMATS["camera_head"],
+                {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["grab", "start", "stop", "info"],
+                            "description": "grab returns one uncropped left RGB + full-resolution depth millimetres with left intrinsics",
+                        },
+                    },
+                }),
             self._tool(
                 "camera_depth",
                 "Adam ZED Mini depth image, zlib-compressed little-endian uint16 millimetres",
@@ -5255,17 +5266,26 @@ class ZedCameraPlugin:
                     grab_requested = self._grab_waiter > 0
                 if grab_requested and self._capture_active():
                     try:
-                        camera.retrieve_image(image, sl.VIEW.LEFT, sl.MEM.CPU)
-                        camera.retrieve_measure(depth, sl.MEASURE.DEPTH, sl.MEM.CPU)
+                        status_rgb = camera.retrieve_image(image, sl.VIEW.LEFT, sl.MEM.CPU)
+                        status_depth = camera.retrieve_measure(depth, sl.MEASURE.DEPTH, sl.MEM.CPU)
+                        if (status_rgb != sl.ERROR_CODE.SUCCESS
+                                or status_depth != sl.ERROR_CODE.SUCCESS):
+                            raise RuntimeError(
+                                f"grab retrieve failed: rgb={status_rgb} depth={status_depth}")
                         rgb = np.array(image.get_data(), copy=True)
                         depth_m = np.array(depth.get_data(), copy=True)
+                        if rgb.ndim != 3 or rgb.shape[2] < 3:
+                            raise RuntimeError("grab RGB shape invalid")
                         if depth_m.ndim == 3:
                             depth_m = depth_m[:, :, 0]
+                        if depth_m.shape[:2] != rgb.shape[:2]:
+                            raise RuntimeError("grab RGB/depth dimensions differ")
                         depth_mm = np.zeros(depth_m.shape, dtype=np.uint16)
                         valid = np.isfinite(depth_m) & (depth_m > 0.0)
                         depth_mm[valid] = np.clip(
                             depth_m[valid] * 1000.0, 0.0, 65535.0).astype(np.uint16)
                         with self._grab_condition:
+                            self._grab_sequence += 1
                             self._latest_grab = {
                                 "rgb": rgb,
                                 "depth_mm": depth_mm,
@@ -5273,6 +5293,7 @@ class ZedCameraPlugin:
                                 "height": int(image.get_height()),
                                 "timestamp_ms": int(time.time() * 1000),
                                 "intrinsics": self._state.get("left_intrinsics"),
+                                "sequence": self._grab_sequence,
                             }
                             self._grab_condition.notify_all()
                     except Exception as exc:
@@ -5640,22 +5661,25 @@ class ZedCameraPlugin:
             timeout = max(0.2, min(float(args.get("timeout_s", 3.0)), 10.0))
         except (TypeError, ValueError):
             timeout = 3.0
-        with self._lock:
-            if not self._running:
-                self.start()
+        # start() may call stop() to clean up a dead capture thread, and both
+        # take self._lock, so start the camera before holding the lock.
+        if not self._running:
+            self.start()
+        request_seq = self._grab_sequence
         with self._grab_condition:
             self._grab_waiter += 1
         try:
             deadline = time.monotonic() + timeout
             grab = None
             with self._grab_condition:
-                while self._latest_grab is None:
+                while (self._latest_grab is None
+                       or self._latest_grab["sequence"] <= request_seq):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     self._grab_condition.wait(min(0.05, remaining))
                 grab = self._latest_grab
-            if grab is None:
+            if grab is None or grab["sequence"] <= request_seq:
                 return {"success": False, "code": "CAMERA_TIMEOUT",
                         "message": "no fresh ZED frame"}
             rgb = grab["rgb"]
@@ -5669,6 +5693,7 @@ class ZedCameraPlugin:
                     grab["depth_mm"].tobytes()).decode("ascii"),
                 "timestamp_ms": grab["timestamp_ms"],
                 "intrinsics": grab["intrinsics"],
+                "sequence": grab["sequence"],
             }
         finally:
             with self._grab_condition:

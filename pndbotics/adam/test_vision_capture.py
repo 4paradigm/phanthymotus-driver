@@ -91,5 +91,68 @@ class VisionCaptureTests(unittest.TestCase):
         self.assertEqual(count, 30)
 
 
+class CameraGrabTests(unittest.TestCase):
+    """The raw RGB-D ``grab`` must return a frame newer than its request."""
+
+    @staticmethod
+    def _camera():
+        camera = object.__new__(ZedCameraPlugin)
+        camera._lock = threading.Lock()
+        camera._grab_condition = threading.Condition(camera._lock)
+        camera._grab_waiter = 0
+        camera._latest_grab = None
+        camera._grab_sequence = 0
+        camera._running = True
+        camera._state = {"left_intrinsics": {"fx": 100.0, "fy": 100.0,
+                                              "cx": 50.0, "cy": 50.0}}
+        camera.start = lambda: True
+        return camera
+
+    class _Blob:
+        ndim = 3
+        shape = (2, 2, 4)
+
+        def tobytes(self):
+            return b"\x01" * 16
+
+    def _publish(self, camera):
+        time.sleep(0.02)
+        with camera._grab_condition:
+            camera._grab_sequence += 1
+            camera._latest_grab = {
+                "rgb": self._Blob(),
+                "depth_mm": self._Blob(),
+                "width": 2, "height": 2,
+                "timestamp_ms": 1,
+                "intrinsics": camera._state["left_intrinsics"],
+                "sequence": camera._grab_sequence,
+            }
+            camera._grab_condition.notify_all()
+
+    def test_grab_returns_fresh_frame_with_intrinsics(self):
+        camera = self._camera()
+        writer = threading.Thread(target=self._publish, args=(camera,))
+        writer.start()
+        result = camera._grab({"timeout_s": 1})
+        self.assertTrue(result["success"])
+        self.assertEqual(result["intrinsics"]["fx"], 100.0)
+        self.assertEqual(result["sequence"], 1)
+        writer.join()
+        self.assertEqual(camera._grab_waiter, 0)
+
+    def test_grab_times_out_without_a_new_frame(self):
+        camera = self._camera()
+        # Seed a stale frame from before the request, then request a new one.
+        camera._latest_grab = {
+            "rgb": self._Blob(), "depth_mm": self._Blob(),
+            "width": 2, "height": 2, "timestamp_ms": 0,
+            "intrinsics": None, "sequence": 5,
+        }
+        camera._grab_sequence = 5
+        result = camera._grab({"timeout_s": 0.05})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["code"], "CAMERA_TIMEOUT")
+
+
 if __name__ == "__main__":
     unittest.main()
