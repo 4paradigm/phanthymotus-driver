@@ -356,7 +356,11 @@ def start_registration(
     config: dict,
     driver_id: str,
     advertise_host: str = "localhost",
+    *,
+    refresh_event: threading.Event | None = None,
+    min_refresh_interval_s: float = 5.0,
 ) -> None:
+    """Register periodically, with optional coalesced early heartbeats between successful attempts."""
     import ssl
     import time
     import urllib.request
@@ -373,14 +377,19 @@ def start_registration(
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
 
+    wake = refresh_event if refresh_event is not None else threading.Event()
+    min_interval = max(0.0, float(min_refresh_interval_s))
+
     def loop():
         announced = False
         failures = 0
         while True:
             try:
+                wake.clear()
                 request = urllib.request.Request(f"{url}/api/mcp", data=payload, headers={"Content-Type": "application/json"}, method="POST")
                 with urllib.request.urlopen(request, timeout=3, context=context):
                     pass
+                last_ok = time.monotonic()
                 if not announced:
                     print(
                         f"[register] registered {config.get('name', driver_id)} "
@@ -389,7 +398,10 @@ def start_registration(
                     )
                     announced = True
                 failures = 0
-                time.sleep(30)
+                if wake.wait(30) and min_interval > 0:
+                    remaining = min_interval - (time.monotonic() - last_ok)
+                    if remaining > 0:
+                        time.sleep(remaining)
             except Exception as exc:
                 failures += 1
                 if failures == 1 or failures % 12 == 0:
@@ -415,6 +427,7 @@ def run_driver(
     *,
     listen_host: str = "",
     config: dict | None = None,
+    registration_refresh: threading.Event | None = None,
 ) -> None:
     # Every driver routed through this helper gets the atomic line writer, so a
     # noisy plugin cannot tear a Docker log record. Idempotent if main.py already
@@ -460,7 +473,7 @@ def run_driver(
     signal.signal(signal.SIGINT, shutdown)
     try:
         # Agent Core can probe MCP as soon as it receives the registration.
-        start_registration(port, config, driver_id)
+        start_registration(port, config, driver_id, refresh_event=registration_refresh)
         server.serve_forever()
     finally:
         shutdown()
