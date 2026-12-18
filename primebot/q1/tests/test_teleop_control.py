@@ -370,7 +370,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         backend = UpperBodyTeleopBackend.__new__(UpperBodyTeleopBackend)
         backend._lock = Lock()
         backend._authority = backend._source_registered = True
-        backend._mode_entered = False
+        backend._restore_mode = None
         backend._input_source = Mock(side_effect=[TimeoutError("delete"), None])
         replies = []
         session = LinkSession(Mock(), replies.append, teleop=backend)
@@ -804,13 +804,14 @@ class TestQ1TeleopControl(unittest.TestCase):
         import threading
         backend._lock = threading.Lock()
         backend._authority = False
-        backend._mode_entered = False
+        backend._restore_mode = None
         backend._source_registered = False
         mode_state = {"desc": "BIPED_WALK_RUN"}
         switches = []
 
         backend._current_mode_desc = lambda: mode_state["desc"]
-        backend._check_standing = lambda require_custom_upper=False: SimpleNamespace(action_desc=mode_state["desc"])
+        backend._check_standing = lambda require_custom_upper=False: SimpleNamespace(
+            action_desc=mode_state["desc"], current_action=SimpleNamespace(value=1002))
 
         def fake_switch(desc, code, timeout_s=8.0):
             switches.append((desc, code))
@@ -981,7 +982,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         backend = teleop_robot.UpperBodyTeleopBackend.__new__(teleop_robot.UpperBodyTeleopBackend)
         backend._lock = threading.Lock()
         backend._authority = False
-        backend._mode_entered = False
+        backend._restore_mode = None
         backend._source_registered = False
         mode_state = {"desc": "BIPED_WALK_RUN"}
         switches = []
@@ -993,7 +994,8 @@ class TestQ1TeleopControl(unittest.TestCase):
         backend._motion = SimpleNamespace(
             read_mode=lambda: SimpleNamespace(action_desc=mode_state["desc"])
         )
-        backend._check_standing = lambda require_custom_upper=False: SimpleNamespace(action_desc=mode_state["desc"])
+        backend._check_standing = lambda require_custom_upper=False: SimpleNamespace(
+            action_desc=mode_state["desc"], current_action=SimpleNamespace(value=1002))
 
         def switch_that_times_out_on_1014(desc, code, timeout_s=8.0):
             switches.append((desc, code))
@@ -1028,7 +1030,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         backend = teleop_robot.UpperBodyTeleopBackend.__new__(teleop_robot.UpperBodyTeleopBackend)
         backend._lock = threading.Lock()
         backend._authority = False
-        backend._mode_entered = False
+        backend._restore_mode = None
         backend._source_registered = False
         mode_state = {"desc": "BIPED_WALK_RUN"}
         switches = []
@@ -1040,7 +1042,8 @@ class TestQ1TeleopControl(unittest.TestCase):
         backend._motion = SimpleNamespace(
             read_mode=lambda: SimpleNamespace(action_desc=mode_state["desc"])
         )
-        backend._check_standing = lambda require_custom_upper=False: SimpleNamespace(action_desc=mode_state["desc"])
+        backend._check_standing = lambda require_custom_upper=False: SimpleNamespace(
+            action_desc=mode_state["desc"], current_action=SimpleNamespace(value=1002))
 
         def fake_switch(desc, code, timeout_s=8.0):
             switches.append((desc, code))
@@ -1076,12 +1079,15 @@ class TestQ1TeleopControl(unittest.TestCase):
         from teleop_robot import CUSTOM_UPPER_MODE, RELEASE_MODE, UpperBodyTeleopBackend
 
         actions = SimpleNamespace(INPUTACTION_DELETE=2, INPUTACTION_ADD=1)
-        for initial_mode in (RELEASE_MODE, CUSTOM_UPPER_MODE):
+        # Synthetic stand code verifies that recovery uses the SDK sample.
+        for initial_mode, code in ((RELEASE_MODE, 1002), ("BIPED_STAND_DEFAULT", 1234),
+                                   ("BIPED_WHOLE_BODY_CTRL", 1005), (CUSTOM_UPPER_MODE, 1014)):
             with self.subTest(initial_mode=initial_mode):
                 backend = UpperBodyTeleopBackend.__new__(UpperBodyTeleopBackend)
                 backend._lock = Lock()
-                backend._authority = backend._mode_entered = backend._source_registered = False
-                stale_info = SimpleNamespace(action_desc=initial_mode)
+                backend._authority = backend._source_registered = False
+                backend._restore_mode = None
+                stale_info = SimpleNamespace(action_desc=initial_mode, current_action=SimpleNamespace(value=code))
                 backend._check_standing = Mock(return_value=stale_info)
                 backend._sample_getter = Mock(
                     return_value=(time.monotonic(), SimpleNamespace(action_info=stale_info))
@@ -1099,13 +1105,41 @@ class TestQ1TeleopControl(unittest.TestCase):
 
                 self.assertFalse(result["ok"])
                 self.assertFalse(backend.active)
-                if initial_mode == RELEASE_MODE:
+                if initial_mode != CUSTOM_UPPER_MODE:
                     backend._motion.read_mode.assert_called_once()
-                    self.assertEqual([c.args[0] for c in backend._switch_mode.call_args_list],
-                                     [CUSTOM_UPPER_MODE, RELEASE_MODE])
+                    self.assertEqual([c.args for c in backend._switch_mode.call_args_list],
+                                     [(CUSTOM_UPPER_MODE, 1014), (initial_mode, code)])
                 else:
                     backend._motion.read_mode.assert_not_called()
                     backend._switch_mode.assert_not_called()
+
+    def test_stand_rollback_retry_and_normal_release(self):
+        from threading import Lock
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from teleop_robot import CUSTOM_UPPER_MODE, RELEASE_MODE, UpperBodyTeleopBackend
+
+        actions = SimpleNamespace(INPUTACTION_DELETE=2, INPUTACTION_ADD=1)
+        backend = UpperBodyTeleopBackend.__new__(UpperBodyTeleopBackend)
+        backend._lock = Lock()
+        backend._authority = backend._source_registered = False
+        backend._restore_mode = None
+        stand = SimpleNamespace(action_desc="BIPED_STAND_DEFAULT", current_action=SimpleNamespace(value=1234))
+        backend._check_standing = Mock(return_value=stand)
+        backend._current_mode_desc = Mock(return_value=CUSTOM_UPPER_MODE)
+        backend._switch_mode = Mock(side_effect=[None, TimeoutError("restore"), None, None, None])
+        backend._input_source = Mock(side_effect=[None, RuntimeError("registration failed"), None])
+        with patch.dict(sys.modules, {"aimdk_msgs.msg": SimpleNamespace(McInputAction=actions)}):
+            self.assertFalse(backend.acquire()["ok"])
+            self.assertTrue(backend.cleanup_pending)
+            self.assertTrue(backend.release()["ok"])
+            backend._switch_mode.assert_called_with("BIPED_STAND_DEFAULT", 1234, timeout_s=5.0)
+            self.assertFalse(backend.active)
+
+            backend._input_source = Mock()
+            self.assertTrue(backend.acquire()["ok"])
+            self.assertTrue(backend.release()["ok"])
+            backend._switch_mode.assert_called_with(RELEASE_MODE, 1002, timeout_s=5.0)
 
 
 if __name__ == "__main__":

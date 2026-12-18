@@ -48,19 +48,19 @@ class UpperBodyTeleopBackend:
             McCustomJointCommand, "/aima/mc/custom/joint/command", qos_profile_sensor_data
         )
         self._authority = False
-        self._mode_entered = False
+        self._restore_mode = None
         self._source_registered = False
         self._lease_deadline = 0.0
 
     @property
     def active(self) -> bool:
         with self._lock:
-            return self._authority or self._mode_entered or self._source_registered
+            return self._authority or self._restore_mode is not None or self._source_registered
 
     @property
     def cleanup_pending(self):
         with self._lock:
-            return not self._authority and (self._mode_entered or self._source_registered)
+            return not self._authority and (self._restore_mode is not None or self._source_registered)
 
     def _check_standing(self, *, require_custom_upper=False):
         if require_custom_upper:
@@ -90,7 +90,7 @@ class UpperBodyTeleopBackend:
 
     def acquire(self, *, timeout_ms: int = DEFAULT_SOURCE_TIMEOUT_MS, deadline: float = math.inf) -> dict:
         with self._lock:
-            if self._source_registered or self._mode_entered or self._authority:
+            if self._source_registered or self._restore_mode is not None or self._authority:
                 return {"ok": False, "error": "请先释放上次遥操控制权"}
             return self._acquire_unlocked(int(timeout_ms), deadline)
 
@@ -155,7 +155,7 @@ class UpperBodyTeleopBackend:
             if info.action_desc != CUSTOM_UPPER_MODE:
                 # Mark mode transition in flight BEFORE issuing SetMcAction so even a
                 # subsequent GetMcAction timeout triggers compensation/rollback.
-                self._mode_entered = True
+                self._restore_mode = (info.action_desc, int(info.current_action.value))
                 self._switch_mode(CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE)
             check_deadline()
             if not self._source_registered:
@@ -168,11 +168,14 @@ class UpperBodyTeleopBackend:
             check_deadline()
             if time.monotonic() >= self._lease_deadline:
                 raise TimeoutError("teleop_source_expired")
+            # Only a completed takeover adopts the normal return-to-walk policy.
+            if self._restore_mode is not None:
+                self._restore_mode = (RELEASE_MODE, RELEASE_CODE)
             self._authority = True
             return {"ok": True, "mode": CUSTOM_UPPER_MODE}
         except Exception as exc:
             err = str(exc)
-            if self._mode_entered or self._source_registered:
+            if self._restore_mode is not None or self._source_registered:
                 rollback = self._release_unlocked(restore_walk=True)
                 if not rollback.get("ok"):
                     err = f"{err}; rollback failed: {rollback.get('error')}"
@@ -193,19 +196,17 @@ class UpperBodyTeleopBackend:
             except Exception as exc:
                 errors.append(str(exc))
         self._authority = False
-        if self._mode_entered and restore_walk:
+        if self._restore_mode is not None and restore_walk:
             try:
                 current_mode = self._current_mode_desc()
-                # Only switch back to BIPED_WALK_RUN if the robot is STILL in the
-                # BIPED_CUSTOM_UPPER mode we acquired; never overwrite external or
-                # safety-protection mode transitions (e.g. DAMPING / STAND_DEFAULT).
+                # Preserve external mode changes and retain the target if recovery fails.
                 if current_mode == CUSTOM_UPPER_MODE:
-                    self._switch_mode(RELEASE_MODE, RELEASE_CODE, timeout_s=5.0)
-                self._mode_entered = False
+                    self._switch_mode(*self._restore_mode, timeout_s=5.0)
+                self._restore_mode = None
             except Exception as exc:
                 errors.append(str(exc))
         elif not restore_walk:
-            self._mode_entered = False
+            self._restore_mode = None
         if errors:
             return {"ok": False, "error": "; ".join(errors)}
         return {"ok": True}
