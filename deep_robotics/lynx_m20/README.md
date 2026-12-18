@@ -59,7 +59,9 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 `goal` 可能使机器人自动起立。默认使用自主导航、敏捷平地、低速（`speed=1`）和避障。直线导航设 `autonomous=false`。充电点（`point_type=3`）会触发自动进桩。详见厂商[导航任务](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/task/)和[定位接口](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/)。
 
-`accepted` 表示驱动已下发目标。最终结果由关联的任务回包通过 ACP 通知。用 `status` 查询，用 `cancel` 取消。画布生命周期 `stop` 不取消任务。断线或等待 180 秒超时后，任务可能仍在执行。此时先用 `status` 确认 `task_idle=true` 或确认 `cancel` 成功，再下发新目标或速度指令。
+`status` 分别查询任务（`1007/1`）和地图定位（`2002/1`）。即使任务空闲，`localization.state` 也可能为 `lost`（定位丢失）或 `unconfirmed`（未确认）。只有 `normal` 允许下发目标。定位丢失时，不能用此时返回的位姿直接重置定位。
+
+`accepted` 表示驱动已下发目标。最终结果由关联的任务回包通过 ACP 通知。用 `cancel` 取消任务，画布生命周期 `stop` 不取消任务。断线或等待 180 秒超时后，任务可能仍在执行。此时先用 `status` 确认 `task_idle=true` 或确认 `cancel` 成功，再下发新目标或速度指令。
 
 ## 标准部署与共享运行时
 

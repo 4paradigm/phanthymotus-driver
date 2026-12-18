@@ -810,7 +810,7 @@ class M20ProNavigationPlugin:
         "goal": (["x", "y", "z", "yaw", "point_type", "gait", "speed", "reverse",
                   "avoid_obstacles", "autonomous", "confirm"], "在已定位的地图上前往目标点，可能自动起立"),
         "cancel": ([], "取消当前导航任务"),
-        "status": ([], "查询当前导航任务状态"),
+        "status": ([], "查询导航任务和地图定位状态，任务空闲时仍可能定位丢失"),
         "localize": (["x", "y", "z", "yaw", "confirm"], "按机器人在当前地图中的实际位姿初始化定位"),
     }
     PROPERTIES = {
@@ -923,6 +923,18 @@ class M20ProNavigationPlugin:
                 and state in ("idle", "completed", "cancelled"))
         return {**_state_json_value(reply), "state": state, "task_idle": idle}
 
+    def _localization(self):
+        try:
+            reply = self.nodes.native.request(2002, 1)
+        except (OSError, ValueError):
+            return {"state": "unconfirmed", "reason": "localization_query_failed"}
+        fields = self._items(reply)
+        location, code = fields.get("Location"), fields.get("ErrorCode", 0)
+        state = "unconfirmed"
+        if type(location) is int and type(code) is int and code == 0:
+            state = {0: "normal", 1: "lost"}.get(location, state)
+        return {**_state_json_value(reply), "state": state}
+
     def _cancel(self):
         result = self._ack(self.nodes.native.request(1004, 1))
         if result["state"] == "acknowledged":
@@ -992,6 +1004,7 @@ class M20ProNavigationPlugin:
                 result = self._status()
                 if result["task_idle"]:
                     self._release_base()
+                result["localization"] = self._localization()
                 return result
             if action == "cancel":
                 return self._cancel()
@@ -1012,11 +1025,9 @@ class M20ProNavigationPlugin:
                     return {"state": "error", "reason": "navigation_not_ready", "response": status}
                 if action == "localize":
                     return self._ack(native.request(2101, 1, items))
-                perception = native.request(2002, 1)
-                fields = self._items(perception)
-                location, code = fields.get("Location"), fields.get("ErrorCode", 0)
-                if type(location) is not int or location != 0 or type(code) is not int or code != 0:
-                    return {"state": "error", "reason": "localization_not_ready", "response": perception}
+                localization = self._localization()
+                if localization["state"] != "normal":
+                    return {"state": "error", "reason": "localization_not_ready", "localization": localization}
                 sending_goal = True
                 return self._submit(items)
             finally:

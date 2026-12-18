@@ -548,6 +548,22 @@ class LynxM20NavigationTests(unittest.TestCase):
         self.native.enabled = False
         self.assertEqual({"state": "disabled"}, self.call("goal", **self.POSE))
 
+    def test_idle_task_and_lost_localization_can_coexist(self):
+        self.status.update(Value=0, LoopCnt=0, RemainingCnt=0)
+        self.perception = {"Location": 1, "ObsState": 0}
+        result = self.call("status")
+        self.assertTrue(result["task_idle"])
+        self.assertEqual("idle", result["state"])
+        self.assertEqual("lost", result["localization"]["state"])
+        self.assertEqual(self.status, result["PatrolDevice"]["Items"])
+        self.assertEqual("lost", self.call("goal", **self.POSE)["localization"]["state"])
+        self.assertEqual(2002, self.sent()[1]["Type"])
+        self.tcp.recv.side_effect = [protocol.encode_frame(self.sent()[0] + 1, 1007, 1, self.status),
+                                     TimeoutError()]
+        result = self.call("status")
+        self.assertEqual("idle", result["state"])
+        self.assertEqual("unconfirmed", result["localization"]["state"])
+
     def test_delayed_result_is_matched_even_after_a_heartbeat_in_the_same_read(self):
         from common.vendor_runtime import marked_strings
 
@@ -568,7 +584,7 @@ class LynxM20NavigationTests(unittest.TestCase):
         self.tcp.recv.side_effect = lambda size: stale + ack + self.receive(size)
         self.assertEqual("navigating", self.call("status")["state"])
         final = protocol.encode_frame(mid, 1003, 1, {"Status": 4, "ErrorCode": 0x2300})
-        heartbeat = protocol.encode_frame(mid + 2, 100, 100)
+        heartbeat = protocol.encode_frame(self.sent()[0] + 1, 100, 100)
         self.tcp.recv.side_effect = [heartbeat[:6], heartbeat[6:9], heartbeat[9:] + final]
         self.native.request(100, 100)
         self.notify.assert_not_called()
