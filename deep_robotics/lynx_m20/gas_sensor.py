@@ -6,7 +6,7 @@ import socket
 import threading
 import time
 
-from common.vendor_runtime import action_schema, tool
+from common.vendor_runtime import tool
 
 UNITS = {"CO":"PPM", "H2S":"PPM", "O2":"%VOL", "EX":"%LEL", "CO2":"PPM", "NOX":"PPM"}
 DISPLAY_CHANNELS = (
@@ -76,12 +76,13 @@ class GasSensorPlugin:
         self._stop_pending = self._stop_needs_publish = False
 
     def get_tool(self):
-        return tool("gas_sensor", "sensor", "Six verified gas concentrations only: CO, H2S, O2, EX, CO2 and NOX. Units are fixed by channel. Alarm interpretation, environment, device status and history are outside this card.", schema=action_schema({
-            "start": ([], "Start the authorized exclusive receiver"),
-            "stop": ([], "Stop receiving and release the local socket"),
-            "info": ([], "Read gas stream status"),
-            "query": ([], "Read fresh concentrations"),
-        }, {}), topic_out=[{"topic": self.topic, "format": "data/json"}])
+        return tool(
+            "gas_sensor",
+            "sensor",
+            "Continuous six-gas concentrations with fixed channel units.",
+            schema={"type": "object", "properties": {}},
+            topic_out=[{"topic": self.topic, "format": "data/json"}],
+        )
 
     def prepare_publisher(self):
         from std_msgs.msg import String
@@ -89,7 +90,9 @@ class GasSensorPlugin:
             self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
 
     def start(self):
-        pass  # Explicit card start only: the relay has a single receiver.
+        # The bundle starts every card after publishers are registered.  The
+        # relay is exclusive, so this is the only place the receiver opens.
+        return self._open()
 
     def _info(self):
         with self.lock:

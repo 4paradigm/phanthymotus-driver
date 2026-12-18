@@ -41,6 +41,8 @@ class Tests(unittest.TestCase):
         card=GasSensorPlugin(None,"test",{})
         info = card.dispatch("info",{})
         self.assertEqual(card.get_tool()["topic_out"], info["topic_out"])
+        self.assertEqual(card.get_tool()["inputSchema"], {"type": "object", "properties": {}})
+        self.assertNotIn("x-action-params", card.get_tool()["inputSchema"])
         self.assertEqual("idle",card.dispatch("stop",{})["state"])
         self.assertEqual({
             "Carbon Monoxide", "Hydrogen Sulfide", "Oxygen", "Combustible Gas",
@@ -113,8 +115,6 @@ class DeploymentTests(unittest.TestCase):
             card=GasSensorPlugin(Mock(),"test",{"allow_exclusive_registration":False})
         with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":msg}),patch("gas_sensor.socket.socket",return_value=fake):
             card.start()
-            fake.send.assert_not_called()
-            card.dispatch("start",{})
             card.worker.join(1)
             fake.send.assert_called_once_with(b"read")
             self.assertTrue(any(json.loads(c.args[0].data)["fresh"] for c in card.publisher.publish.call_args_list))
@@ -127,11 +127,29 @@ class DeploymentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_frame(packet(rows))
 
-    def test_prefix_and_query(self):
+    def test_prefix_and_legacy_query(self):
         card=GasSensorPlugin(None,"test",{})
         self.assertEqual("gas_sensor",type(card).PREFIX)
         self.assertEqual(card.get_tool()["name"],card.PREFIX)
         self.assertFalse(card.dispatch("query",{})["fresh"])
+
+    def test_driver_lifecycle_start_opens_authorized_relay(self):
+        from unittest.mock import Mock, patch
+        fake = Mock()
+        fake.recv.side_effect = [OSError("closed")]
+        std = types.ModuleType("std_msgs")
+        msg = types.ModuleType("std_msgs.msg")
+        msg.String = type("String", (), {"__init__": lambda self: None})
+        std.msg = msg
+        card = GasSensorPlugin(Mock(), "test", {"allow_exclusive_registration": True})
+        with patch.dict(sys.modules, {"std_msgs": std, "std_msgs.msg": msg}), \
+                patch("gas_sensor.socket.socket", return_value=fake):
+            result = card.start()
+            card.worker.join(1)
+            stopped = card.stop()
+        self.assertEqual("running", result["state"])
+        fake.send.assert_called_once_with(b"read")
+        self.assertEqual("idle", stopped["state"])
 
     def test_registration_defaults_and_model_variant(self):
         import importlib.util, os
@@ -267,15 +285,14 @@ class RecoveryTests(unittest.TestCase):
         nodes.core.destroy_node.assert_not_called()
 
 
-    def test_disabled_card_cannot_acquire_relay_and_actions_are_discoverable(self):
+    def test_disabled_card_cannot_acquire_relay_and_actions_are_hidden(self):
         from unittest.mock import patch
         card = GasSensorPlugin(None, "test", {
             "enabled": False, "allow_exclusive_registration": True})
         with patch("gas_sensor.socket.socket") as sock:
             self.assertEqual("error", card.dispatch("start", {})["state"])
             sock.assert_not_called()
-        actions = card.get_tool()["inputSchema"]["properties"]["action"]["enum"]
-        self.assertTrue({"start", "stop", "info", "query"}.issubset(actions))
+        self.assertEqual(card.get_tool()["inputSchema"], {"type": "object", "properties": {}})
 
     def test_invalid_frame_revokes_previous_fresh_values_and_closes_socket(self):
         from unittest.mock import Mock, patch
