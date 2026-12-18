@@ -519,7 +519,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
     async def test_stage_tolerances_accept_stable_residual_without_retry(self):
         for stage, xy, z, angle in [
                 ('above_pick', .008, 0., .046), ('return', .010, 0., .05),
-                ('pre_contact', .005, 0., .04), ('press', .006, .010, .05)]:
+                ('pre_contact', .005, 0., .04), ('press', .010, -.006, .06), ('press', .010, .020, .06)]:
             with self.subTest(stage=stage):
                 self.ws.pos[:7] = [*START[:3], 0., 1., 0., 0.]
 
@@ -531,7 +531,8 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                         self.ws.pos[4:6] = [math.cos(angle / 2), math.sin(angle / 2)]
 
                 self.ws.fault = residual
-                await self._endpoint([.42, .26, .305, *START[3:]], stage=stage, pressing=stage == 'press')
+                goal = [.42, .26, .296 if stage == 'press' else .305, *START[3:]]
+                await self._endpoint(goal, stage=stage, pressing=stage == 'press')
                 self.assertEqual(len(self.commands), 1)
                 self.assertFalse(self.job.motion_blocked)
 
@@ -580,13 +581,13 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         def early_stop(title, reply):
             if title == MOVE:
                 self.ws.pos = self.ws.pos.copy()
-                self.ws.pos[2] += .011
+                self.ws.pos[2] += .016  # Above the measured start of a 14 mm press.
 
         self.ws.fault = early_stop
-        with self.assertRaisesRegex(ValueError, 'mm.*rad'):
-            await self._endpoint([.42, .26, .31, *START[3:]], pressing=True, bias=(0., 0., .007))
+        with self.assertRaisesRegex(ValueError, 'timeout'):
+            await self._endpoint([.42, .26, .306, *START[3:]], pressing=True, bias=(0., 0., .007))
         self.assertEqual(len(self.commands), 1)
-        self.assertAlmostEqual(self.commands[0]['data']['pos'][2], .31)
+        self.assertAlmostEqual(self.commands[0]['data']['pos'][2], .306)
         self.assertTrue(self.job.motion_blocked)
 
     async def test_bias_cannot_approach_right_tcp(self):

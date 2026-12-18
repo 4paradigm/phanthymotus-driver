@@ -486,10 +486,10 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
             if title == MOVE and self.ws.pos[2] < -.436:
                 contact.append(self.ws.pos[:3])
                 self.ws.pos = self.ws.pos.copy()
-                if self.ws.pos[2] > -.440:  # 8 mm lag reverses by 2 mm at contact.
+                if self.ws.pos[2] > -.440:  # 8 mm lag reverses by 6 mm at contact.
                     self.ws.pos[0] -= .008
                 else:
-                    self.ws.pos[0] += .002  # 7 mm from nominal, only 2 mm from the biased command.
+                    self.ws.pos[0] += .006  # 11 mm from nominal, only 6 mm from the biased command.
 
         self.ws.fault = lag
         result = await self.run_job(REQUEST, 'error')
@@ -501,35 +501,60 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['motion_blocked'] and result['recovery_required'])
         self.assertTrue(self.a.press_button.blocked)
 
-    async def test_early_contact_never_retries_press(self):
+    async def _check_rigid_press(self, dz, *, pre_lag=0., dx=.002, blocked=False):
         await self.run_job(OBSERVE)
-        hits = []
+        moves, held = [], []
 
-        def early_contact(title, reply):
-            if title == MOVE and self.ws.pos[2] < -.448:
-                hits.append(self.ws.pos[2])
-                self.ws.pos = self.ws.pos.copy()
-                self.ws.pos[2] += .011
+        def contact(title, reply):
+            if title != MOVE:
+                return
+            moves.append(self.ws.pos[2])
+            self.ws.pos = self.ws.pos.copy()  # Keep the requested position intact.
+            if abs(moves[-1] + .437) < 1e-8:
+                self.ws.pos[2] += pre_lag
+            elif moves[-1] < -.448:
+                self.ws.pos[0] += dx
+                self.ws.pos[2] += dz
+                self.ws.pos[4:6] = [math.cos(.008), math.sin(.008)]  # 0.016 rad
 
-        self.ws.fault = early_contact
-        result = await self.run_job(REQUEST, 'error')
-        self.assertEqual(len(hits), 1)
-        self.assertAlmostEqual(hits[0], -.449)
-        self.assertTrue(result['motion_blocked'] and result['recovery_required'])
-        self.assertTrue(self.a.press_button.blocked)
-        self.assertIsNotNone(self.a.press_button.active)
+        async def tick(delay):
+            if delay == .05:  # Only the hold uses 50 ms ticks.
+                held.append(len(moves))
+            await self.ws.sleep(delay)
+
+        self.ws.fault = contact
+        with patch.object(motion, 'sleep', tick):
+            result = await self.run_job(dict(REQUEST, press_depth_mm=6), 'error' if blocked else 'completed')
+        expected = [-.395, -.437, -.451]  # Approach, pre-contact, single nominal 14 mm press.
+        if blocked:
+            self.assertTrue(result['motion_blocked'] and result['recovery_required'])
+            self.assertTrue(self.a.press_button.blocked)
+            self.assertIsNotNone(self.a.press_button.active)
+            self.assertFalse(held)
+        else:
+            self.assertTrue(result['press_motion_completed'] and result['return_completed'])
+            self.assertFalse(result['motion_blocked'] or result['press_verified'])
+            self.assertEqual(set(held), {3})
+            expected.extend([-.395, -.12])  # Retract, return.
+        self.assertEqual(len(moves), len(expected))
+        for actual, z in zip(moves, expected):
+            self.assertAlmostEqual(actual, z)
+
+    async def test_rigid_contact_holds_retracts_and_returns(self):
+        await self._check_rigid_press(.0112)
+
+    async def test_rigid_contact_outside_old_15_mm_sphere(self):
+        # Measured pre-contact is 4 mm high: 18 mm available, 2 mm actual descent.
+        await self._check_rigid_press(.016, pre_lag=.004)
+
+    async def test_stationary_press_never_retries(self):
+        await self._check_rigid_press(.014, dx=0., blocked=True)
+
+    async def test_press_rejects_downward_overshoot_above_floor(self):
+        await self._check_rigid_press(-.007, blocked=True)
 
     async def test_press_rejects_excessive_xy_error(self):
-        await self.run_job(OBSERVE)
-
-        def miss(title, reply):
-            if title == MOVE and self.ws.pos[2] < -.448:
-                self.ws.pos = self.ws.pos.copy()
-                self.ws.pos[0] += .0065
-
-        self.ws.fault = miss
-        result = await self.run_job(REQUEST, 'error')
-        self.assertTrue(result['motion_blocked'])
+        await self._check_rigid_press(0., dx=.0105, blocked=True)
 
     async def test_cancel_press_or_hold_needs_read_only_recovery(self):
         for phase in (.1, .05):  # End-of-stroke feedback wait vs. dwell tick.

@@ -72,6 +72,14 @@ def _near(a, b, metres=.003, radians=.025):
     return math.dist(a[:3], b[:3]) <= metres and _angle(a, b) <= radians
 
 
+def _press_contact(tcp, goal, start_z):
+    # A rigid button can stop the TCP above the virtual target, but it must have descended.
+    return (tcp[2] < start_z - .001
+            and goal[2] - .006 - 1e-12 <= tcp[2] <= goal[2] + .020 + 1e-12
+            and math.dist(tcp[:2], goal[:2]) <= .010 + 1e-12
+            and _angle(tcp, goal) <= .06 + 1e-12)
+
+
 class Motion:
     def __init__(self, reader, cfg, cancelled):
         self.reader, self.cfg, self.cancelled = reader, cfg, cancelled
@@ -185,6 +193,7 @@ class Motion:
             metres, radians = (limit + 1e-12 for limit in tolerance)
         else:
             metres, radians = .003, .025  # Observation and gripper checks stay strict.
+        start_z = self.tcp[2] if pressing else None  # Last settled pose before the press.
         not_before = monotonic() + duration
         deadline = not_before + ARRIVAL_GRACE
         last_stamp, q, _ = self._joints()
@@ -220,9 +229,12 @@ class Motion:
                 grip_ok = abs(opening - self.press_close) <= TOLERANCE
             else:
                 grip_ok = read_only or self.opening is None or abs(opening - self.opening) <= TOLERANCE
-            if (speed > VELOCITY_RAW_TOLERANCE or jaw[self.arm]['speed'] != 0 or not grip_ok
-                    or (target and _degrees(q, target) > TOLERANCE_DEG)
-                    or (goal and not _near(tcp, goal, .015 if tolerance else metres, radians))):
+            if pressing:
+                in_range = _press_contact(tcp, goal, start_z)
+            else:
+                in_range = not goal or _near(tcp, goal, .015 if tolerance else metres, radians)
+            if (not in_range or speed > VELOCITY_RAW_TOLERANCE or jaw[self.arm]['speed'] != 0 or not grip_ok
+                    or (target and _degrees(q, target) > TOLERANCE_DEG)):
                 if verify:
                     raise ValueError('Observation drifted')
                 first = None
@@ -245,11 +257,7 @@ class Motion:
                     self.tcp, self.peer = tcp, peer
                 if grip == 'open':
                     self.holding_object_possible = False
-                if pressing:
-                    # Angle already checked above; compare XY and Z separately to the nominal point.
-                    reached = math.dist(tcp[:2], goal[:2]) <= .006 + 1e-12 and abs(tcp[2] - goal[2]) <= metres
-                else:
-                    reached = not tolerance or _near(tcp, goal, metres, radians)
+                reached = in_range if pressing else (not tolerance or _near(tcp, goal, metres, radians))
                 if reached:
                     self.motion_blocked = self.holding_object_possible
                 return reached
