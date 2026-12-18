@@ -20,3 +20,11 @@ camera_rgb:
   isp_jpeg_quality: 80
   max_width: 640
   autostart: true
+teleop_control:
+  mode: shadow
+  position_scale: 0.5
+  max_joint_speed_rad_s: 1.0
+  entry_blend_sec: 0.4
+  rate_hz: 50.0
+  feedback_hz: 30.0
+  source_timeout_ms: 500

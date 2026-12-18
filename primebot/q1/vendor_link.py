@@ -34,11 +34,12 @@ def battery_state(msg):
 class LinkSession:
     """Child-side command handling, separate from ROS so it can be tested with a fake transport."""
 
-    def __init__(self, transport, send, motion=None, light=None):
+    def __init__(self, transport, send, motion=None, light=None, teleop=None):
         from preset_postures import PresetController, MotionTracker
         self._controller, self._tracker_type = PresetController, MotionTracker
         self.transport, self.send = transport, send
         self.motion = motion
+        self.teleop = teleop
         self.light = light
         self.tracker = self.tracker_id = self.outcome = None
         transport.on_common = self.observe
@@ -48,11 +49,58 @@ class LinkSession:
             self.outcome = self.tracker.update(common, time.monotonic())
 
     def handle(self, kind, rid, payload, deadline):
+        if kind == "teleop":
+            action, args = payload
+            if self.teleop is None:
+                self.send(("reply", rid, {"ok": False, "error": "上肢遥操后端未启用"}))
+                return
+            if action == "availability":
+                if self.tracker is not None:
+                    result = {"available": False, "reason": "出厂姿态动作正在执行"}
+                elif self.motion is not None and self.motion.state.get("busy"):
+                    result = {"available": False, "reason": "loco 显式移动指令正在执行"}
+                else:
+                    result = {"available": True}
+            elif action == "acquire":
+                if time.monotonic() >= deadline:
+                    result = {"ok": False, "error": "遥操接管请求已超时"}
+                elif self.tracker is not None:
+                    result = {"ok": False, "error": "出厂姿态动作正在执行"}
+                elif self.motion is not None and self.motion.state.get("busy"):
+                    result = {"ok": False, "error": "loco 显式移动指令正在执行"}
+                else:
+                    result = self.teleop.acquire(timeout_ms=args.get("timeout_ms", 500), deadline=deadline)
+            elif action == "release":
+                result = self.teleop.release(restore_walk=args.get("restore_walk", True))
+            elif action == "command":
+                if time.monotonic() >= deadline:
+                    result = {"ok": False, "error": "遥操关节指令请求已超时"}
+                elif self.tracker is not None:
+                    self.teleop.release(restore_walk=False)
+                    result = {"ok": False, "error": "姿态动作正在执行，遥操已释放"}
+                elif self.motion is not None and self.motion.state.get("busy"):
+                    self.teleop.release(restore_walk=False)
+                    result = {"ok": False, "error": "移动指令正在执行，遥操已释放"}
+                else:
+                    result = self.teleop.command(args)
+            else:
+                result = {"ok": False, "error": f"未知 teleop 操作：{action}"}
+            self.send(("reply", rid, result))
+            return
+        if kind == "light":
+            if self.light is None:
+                self.send(("reply", rid, {"state": "unavailable", "accepted": False,
+                                          "command_sent": False, "execution_confirmed": False,
+                                          "message": "灯带服务未启用"}))
+            else:
+                self.light.handle(rid, payload, deadline)
+            return
         if kind == "reserve_teaching":
             # Covers locomotion workers and a preset whose reply missed its
             # caller's deadline (and therefore never entered _tracked).
             idle = (self.tracker is None and self.motion is not None
-                    and self.motion.state.get("busy") is False)
+                    and self.motion.state.get("busy") is False
+                    and (self.teleop is None or not self.teleop.active))
             self.send(("reply", rid, {"body_idle": idle}))
             return
         if kind == "light":
@@ -71,6 +119,8 @@ class LinkSession:
                     result = {"error": "移动卡请求已超时"}
                 elif completion is not None and self.tracker is not None:
                     result = {"error": "姿态动作仍在执行，请等机器人站稳"}
+                elif completion is not None and self.teleop is not None and self.teleop.active:
+                    result = {"error": "双臂遥操正在占用上肢，请先释放遥操控制权"}
                 else:
                     result = self.motion.handle(action, args, completion)
                     if result.get("accepted"):
@@ -80,6 +130,20 @@ class LinkSession:
             finally:
                 if completion is not None:
                     completion.close()
+            return
+        if self.teleop is not None and self.teleop.active and kind == "stop_motion":
+            release = self.teleop.release(restore_walk=True)
+            self.send(("reply", rid, {
+                "state": "accepted" if release.get("ok") else "error",
+                "accepted": bool(release.get("ok")),
+                "execution_confirmed": False,
+                "message": release.get("error") or "已释放双臂遥操控制权",
+            }))
+            return
+        if self.teleop is not None and self.teleop.active and kind != "status":
+            self.send(("reply", rid, {"state": "busy", "accepted": False,
+                                     "execution_confirmed": False,
+                                     "message": "双臂遥操正在运行，请先释放遥操控制权"}))
             return
         if self.motion is not None and self.motion.state["busy"]:
             # A preset RPC must not occupy the link while stop_move is needed.
@@ -144,6 +208,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
             # No direct wired link (cable out, Q1 off, host not provisioned).
             conn.send(("unreachable", str(exc)))
             return
+        teleop = None
         try:
             import rclpy
             from rclpy.qos import qos_profile_sensor_data
@@ -177,7 +242,10 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 node.create_subscription(McCommonState, "/aima/mc/common/state",
                                          observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
-            session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send))
+            if motion is not None:
+                from teleop_robot import UpperBodyTeleopBackend
+                teleop = UpperBodyTeleopBackend(motion.node, motion.executor, lambda: motion.sample)
+            session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send), teleop=teleop)
             speech = TtsSession(node, conn.send)
             inbox, closing = deque(), False
 
@@ -226,6 +294,8 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
         finally:
             if speech is not None:
                 speech.close()
+            if teleop is not None and teleop.active:
+                teleop.release(restore_walk=True)
             if motion is not None:
                 motion.close()
             context.__exit__(None, None, None)
@@ -347,6 +417,7 @@ class VendorLink:
         # stop_motion can issue DEFAULT_POS or a mode switch. No preset can
         # be active under a teaching reservation, so never reset the arms here.
         changes_pose = kind in ("motion", "stop_motion") or (
+            kind == "teleop" and payload[0] in ("availability", "acquire", "command")) or (
             kind == "locomotion" and payload[0] not in ("info", "status", "start", "stop", "stop_move"))
         if exclusive:
             none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
