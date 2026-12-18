@@ -196,7 +196,7 @@ class PiperCameraLive:
 
     def dispatch(self, action, args):
         english = getattr(self.runtime, 'interface_language', None) == 'en'
-        allowed = {'action', 'instance_id', '_tool_name'}
+        allowed = {'action', 'instance_id', '_tool_name', '_trace_id'}
         if self.sensor_card and args.get('input_topic') == '':
             allowed.add('input_topic')
         if set(args) - allowed:

@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 import math
@@ -71,7 +70,10 @@ class PiperRuntime:
         self.lifecycle = threading.Lock()
         self.connection_lock = threading.RLock()
         self.owner_file = None
+        self.planner_drivers = {}
+        self.planner_usb_errors = {}
         self.cancel = threading.Event()
+        self.motion_interlock = self.active_stop = None
         self.closed = False
         self.stopped_cards = set()
         self.active_card = None
@@ -187,6 +189,13 @@ class PiperRuntime:
             else:
                 self.stopped_cards.discard(name)
 
+    def _cancel_active(self):
+        self.cancel.set()
+        if self.active_stop is not None:
+            self.active_stop()
+        elif self.driver is not None and self.active_card not in {"piper_photo", "motion_planner"}:
+            self.driver.cancel_motion()
+
     def request_stop(self, name=None):
         with self.lifecycle:
             if name is None:
@@ -199,10 +208,7 @@ class PiperRuntime:
                 self.previews.invalidate()
             affected = self.gate.locked() and (name is None or name == self.active_card)
             if affected:
-                self.cancel.set()
-                self.previews.invalidate()
-                if self.driver is not None and self.active_card != "piper_photo":
-                    self.driver.cancel_motion()
+                self._cancel_active()
         return {"state": "idle", "operation_stopping": affected,
                 "motor_torque_released": False,
                 "note": "Best-effort hold only; not an emergency stop. CAN loss can prevent holding."}
@@ -232,6 +238,8 @@ class PiperRuntime:
             yield
             return
         with self.lifecycle:
+            if self.motion_interlock and name not in {'piper_photo', 'piper_status'}:
+                raise RuntimeError(self.motion_interlock)
             if self.closed or name in self.stopped_cards:
                 raise RuntimeError("卡片已停止；请先启动卡片再操作")
             if not self.gate.acquire(blocking=False):
@@ -246,36 +254,69 @@ class PiperRuntime:
             yield
         finally:
             with self.lifecycle:
-                self.active_card = self.active_action = self.active_object = None
+                self.active_card = self.active_action = self.active_object = self.active_stop = None
                 self.worker_context.owned = None
                 self.gate.release()
 
-    def connected(self, *, cancel_event=None):
+    def receiver(self, serial):
+        """Look up an existing receiver without opening or resetting an adapter."""
+        if serial is None or serial == self.config.get("usb_serial"):
+            return self.driver
+        return self.planner_drivers.get(serial)
+
+    def connected(self, *, cancel_event=None, planner_serial=None, retry=False):
+        import fcntl
+
+        # The monitor and arm_control keep their original receiver. A planner
+        # using that same adapter must never open a competing SDK reader.
+        if (planner_serial is None and os.environ.get("PIPER_PLANNER_USB_SERIALS")
+                and not self.config.get("can_interface")):
+            raise RuntimeError("未指定普通控制卡和关节监控的 USB-CAN 设备")
+        extra = planner_serial is not None and planner_serial != self.config.get("usb_serial")
         with self.connection_lock:
-            if self.driver is None:
+            driver = self.receiver(planner_serial)
+            if driver is None:
+                serial = planner_serial or self.config.get("usb_serial")
+                # A gs_usb open resets the adapter. Do not let the background
+                # monitor repeat a failed planner probe every two seconds; a
+                # deliberate card action may retry once past the sticky error.
+                if serial in self.planner_usb_errors and not retry:
+                    raise RuntimeError(self.planner_usb_errors[serial])
                 if cancel_event is not None and cancel_event.is_set():
                     raise RuntimeError("Connection cancelled")
                 self.data_dir.mkdir(parents=True, exist_ok=True)
-                owner = (self.data_dir / "can-owner.lock").open("a+")
+                owner = self.owner_file or (self.data_dir / "can-owner.lock").open("a+")
                 try:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    candidate = self.factory(self.config.get("can_interface", "can0"))
-                    candidate.can_transport = self.config.get("can_transport", "socketcan")
+                    candidate = self.factory(f"usb:{planner_serial}" if extra else self.config.get("can_interface", "can0"))
+                    candidate.can_transport = "gs_usb" if extra else self.config.get("can_transport", "socketcan")
                     candidate.usb_index = self.config.get("usb_index", 0)
+                    candidate.usb_serial = serial
                     candidate.joint_limits_deg = self.config.get("joint_limits_deg")
                     candidate.gripper_limits_mm = tuple(self.config.get("gripper_limits_mm", (0.,70.)))
-                    candidate.connect()
+                    try:
+                        candidate.connect()
+                    except Exception as exc:
+                        if planner_serial:
+                            self.planner_usb_errors[planner_serial] = str(exc)
+                        raise
                     if (self.closed or self.cancel.is_set()
                             or cancel_event is not None and cancel_event.is_set()):
                         candidate.close()
                         raise RuntimeError("Connection cancelled")
-                    self.driver, self.owner_file = candidate, owner
+                    self.owner_file = owner
+                    if extra:
+                        self.planner_drivers[planner_serial] = candidate
+                    else:
+                        self.driver = candidate
+                    driver = candidate
                 except BaseException:
-                    owner.close()
+                    if self.owner_file is None:
+                        owner.close()
                     raise
-            return self.driver
+            return driver
 
-    def disconnect(self):
+    def disconnect(self, *, default_only=False):
         with self.connection_lock:
             self.revoke_manual_permission()
             self.previews.invalidate()
@@ -283,6 +324,11 @@ class PiperRuntime:
             if self.driver is not None:
                 self.driver.close()
                 self.driver = None
+            if default_only and self.planner_drivers:
+                return  # Other receivers still own the process lock.
+            for serial in list(self.planner_drivers):
+                self.planner_drivers[serial].close()
+                del self.planner_drivers[serial]
             if self.owner_file is not None:
                 self.owner_file.close()
                 self.owner_file = None
@@ -385,24 +431,25 @@ class PiperRuntime:
 
     def revoke_manual_permission(self):
         if self.manual_motion_permission:
+            if self.active_card == "motion_planner":
+                self._cancel_active()
             self.motion_enabled = False
             self.manual_motion_permission = False
             self.previews.invalidate()
 
     def motion_permission(self, action):
-        if self.config.get("can_transport", "socketcan") != "socketcan":
-            raise RuntimeError("本卡片开关仅支持 Ubuntu SocketCAN；Mac USB-CAN 仍需主机授权")
+        if action != "block_motion" and self.config.get("can_transport", "socketcan") != "socketcan" \
+                and os.environ.get("PIPER_MOTION_ENABLED", "0") != "1":
+            raise RuntimeError("USB-CAN 运动许可须由部署环境显式开启")
         if action == "block_motion":
             # Closing permission must remain available while a worker owns the
             # operation gate. Cancellation preserves torque via its hold path.
             with self.lifecycle:
                 self.motion_enabled = self.manual_motion_permission = False
                 self.previews.invalidate()
-                affected = self.gate.locked() and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_mode", "piper_enable", "piper_disable", "piper_standby", "piper_can"}
+                affected = self.gate.locked() and self.active_card in {"motion_planner", "arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_mode", "piper_enable", "piper_disable", "piper_standby", "piper_can"}
                 if affected:
-                    self.cancel.set()
-                    if self.driver is not None:
-                        self.driver.cancel_motion()
+                    self._cancel_active()
             return {"motion_enabled": False, "operation_stopping": affected,
                     "motor_torque_released": False, "executed": False,
                     "reminder": "运动许可已关闭；不会失能。失能仍需现场支撑确认。"}

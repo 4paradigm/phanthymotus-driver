@@ -88,7 +88,7 @@ class PiperStatusCard:
                             # acquire/use it between creation and rollback.
                             if (self._connection_stop.is_set() and previous_driver is None
                                     and runtime.driver is not None):
-                                runtime.disconnect()
+                                runtime.disconnect(default_only=True)
                         self._connection_error = None
                         return
                 except Exception as exc:
@@ -101,7 +101,7 @@ class PiperStatusCard:
     def dispatch(self, action, args):
         if args.get("_tool_name") == "model":
             return self.monitor.dispatch(action, args)
-        if set(args) - {"action", "instance_id", "_tool_name"}:
+        if set(args) - {"action", "instance_id", "_tool_name", "_trace_id"}:
             raise ValueError("状态卡不接受控制参数")
         # Resource calls keep action in args; preserve sensor-call compatibility.
         action = args.get("action", "info" if action == "piper_status" else action)

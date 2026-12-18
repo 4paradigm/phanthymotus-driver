@@ -112,10 +112,10 @@ class TenCardTests(unittest.TestCase):
     def test_boundary_correction_disclosed_and_requires_specific_confirmation(self):
         sdk = self.connected()
         sdk.enabled = (False,) * 6
-        sdk.raw = (1000, -2000, 1000, 0, 20000, 0)
+        sdk.raw = (1000, -1000, 500, 0, 20000, 0)
         self.plugin.motion_enabled = True
         plan = self.call('enable', 'enable', object='arm')
-        self.assertEqual(plan['boundary_adjustment_deg'], (0, 2, -1, 0, 0, 0))
+        self.assertEqual(plan['boundary_adjustment_deg'], (0, 2.5, -2, 0, 0, 0))
         self.assertEqual(sdk.calls, [])
         with self.assertRaisesRegex(RuntimeError, '先预览'):
             self.call('enable', 'enable', object='arm', execute=True, workspace_clear=True)

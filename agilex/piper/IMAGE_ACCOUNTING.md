@@ -1,12 +1,29 @@
 # PiPER ARM64 image accounting
 
+## Bundled MoveIt runtime
+
+| ARM64 PR build | Compressed bytes | Uncompressed tar bytes |
+|---|---:|---:|
+| Messages only, `release.261213.ddb2abe` | 319,799,879 | 952,405,504 |
+| Bundled, `release.261215.c154691` | 562,048,862 | 1,844,394,496 |
+| Increase | 242,248,983 | 891,988,992 |
+
+The first 16 layers match. The ROS and model layers add 238,956,028 and 3,132,900 compressed bytes.
+Tar lengths include headers and padding. The newer `install_moveit.sh` excludes development packages,
+compilers and LLVM offload tools. Replaying the previous plan selects 125 of 234 packages
+(53 MB of debs versus 175 MB). The new image size still needs CI measurement.
+ARM64 pins six direct ROS packages including the controller manager. Transitive versions depend on APT.
+The build checks imports, shared libraries and [model hashes](resource/SOURCE.md).
+
+## Historical baseline
+
 Measured on 2026-10-16 on a native ARM64 Jetson. These are image and dependency
 checks; no test container received a host device, volume, CAN interface, or host
 network. The running driver and Core were not replaced.
 
 ## Immutable inputs
 
-- Current official release: `release.261016.cde468d`, manifest
+- Official release at measurement time: `release.261016.cde468d`, manifest
   `sha256:37a0ea3553fe8e2e14f615cc36b80823265af93651bd038a5cc990a49236d680`,
   ARM64 config ID
   `sha256:12122bd0cd2a9eb5541393df4d7f440bcabf70dce4388de5d80e779eaab578de`.
@@ -72,8 +89,8 @@ maintainer review rather than described as a source-only growth of a few KB.
 
 ## Source overlay limits
 
-`Dockerfile.arm64-dev` is an operator-only development shortcut. Its default now
-uses the verified immutable `cde468d` manifest above, never a mutable release tag.
+`Dockerfile.arm64-dev` requires a verified `PIPER_DEV_BASE_IMAGE` with the controller manager.
+See [Jetson instructions](JETSON_ARM64.md).
 It copies source over the existing release and does not reinstall dependencies.
 This retains old lower-layer file contents, cannot prove a clean dependency
 build, and must not replace the production `Dockerfile` in release CI. Dependency

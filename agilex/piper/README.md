@@ -42,6 +42,51 @@ limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
 
+## MoveIt 2 motion planner
+
+The release enables `motion_planner` with the `bundled` backend, and motion ships enabled
+(`PIPER_MOTION_ENABLED=1`; deploy with `0` to disable all arm motion). Check `info` for bindings
+and blockers. One canvas action owns the full take-control workflow: a teaching arm exits holding
+its measured pose, a standby arm enters CAN control, a disabled arm enables exactly where it
+stands, and an enabled arm that rests marginally outside its soft limits (or carries a stuck
+controller trajectory flag) is held up to 1.5 deg inside them — the only disclosed correction,
+verified arrived and idle before planning. The planned motion itself then
+runs through the guarded planning and execution pipeline below.
+**Collision checks cover one stock PiPER and gripper only.** Other arms, tables and attachments are outside the model.
+
+The USB-port dropdown is discovered at runtime. Every candleLight adapter visible on the mapped
+USB bus is opened **once** at driver startup by the process-wide USB keeper (`usb_keeper.py`)
+and its receiver is held for the process lifetime — one MODE_START per enumeration, zero
+transmissions, and card handovers adopt the held handle instead of closing it. Arms therefore
+keep streaming from the moment they power up while the driver runs, which is what makes the
+dropdown list exactly the ports with a powered, cabled arm and keeps decisioncore calls working
+without any manual recovery. Failed or stale receivers are surfaced in `info` (`usb_errors`,
+`usb_keeper` health) and retried with a backoff. Never cycle opens on these adapters: their
+firmware can hang in its USB interrupt on rapid MODE transitions (the host then cannot even
+enumerate the device until it loses power), and dropping the bus's only ACK receiver leaves
+arms in bus-off. Arm control and Joints may stay bound to a fixed serial (`PIPER_USB_CAN_SERIAL`)
+or a SocketCAN interface (`PIPER_CAN_INTERFACE`); the planner picks its own adapter per action.
+
+- Choose a responding USB port on Run or Reset. The saved value binds both topology and serial.
+  An unplugged arm disappears from the dropdown within the probe interval; after reconnection
+  verify wiring and refresh tools.
+- Run accepts absolute XYZ in metres in `base_link`, RPY in degrees for `link6`, and speed.
+  Reset targets six zero joint angles. Both reject paths exceeding
+  `motion_planner.max_path_radius_deg` per joint from the start (repo default 12°, this
+  deployment 60°). Long paths are also refused — before any command — when the current speed
+  cannot finish them inside the execution budget, so raise the speed percentage for far targets.
+- On first use the driver starts `move_group` with measured joints and gripper width. The controller
+  must be idle before planning and execution. SDK interpolation uses 0.5-15 deg/s (linear in speed_percent) and 1-100% SDK speed, capped at the firmware-reported 17.2 deg/s joint limit.
+  Segment times are lower bounds. MoveIt velocities and accelerations are ignored.
+  A commanded endpoint requires fresh idle feedback within 0.5° for 0.5 seconds.
+- Use Stop trajectory to cancel. Wait for the terminal result before starting another motion.
+
+For a calibrated external stack, set `motion_planner.backend` to `external` in the YAML selected by
+`CONFIG_PATH`. Configure `enabled`, `action_name`, `base_frame` and per-side `groups`, `end_effector_links`
+and `joint_names`. Legacy configurations without a backend also use external execution.
+An RPC timeout cannot confirm a stop. If acceptance or termination is unknown, all arm commands
+remain blocked. Verify the external controller has stopped before restarting the driver.
+
 ## Three-view live video on ALOHA
 
 Set `enabled` to `true` under `three_view` in the PiPER driver configuration
@@ -102,8 +147,8 @@ selects the pinned official multi-architecture Humble base. Existing ROS/APT
 packages are reused; explicit build assertions/fallback installation prevent
 silently assuming dependencies exist. See [IMAGE_ACCOUNTING.md](IMAGE_ACCOUNTING.md)
 for exact base digests, dependency inventory, image-layer sizes and reproducible
-measurement commands. `Dockerfile.arm64-dev` is a digest-pinned operator-only
-source overlay; it is not the clean production release build.
+measurement commands. `Dockerfile.arm64-dev` requires a verified ARM64 CI base for the
+operator-only source overlay; it is not the clean production release build.
 
 PiPER SDK commit `8d4dc29bd6e753066dedee235c008e90ecb2ab4a` and SHA-256
 `89dfa296331abc04b8d7ca5ebbc4dbe21bed44e521e85e8c4716a81e41305c29`
@@ -114,10 +159,14 @@ credential or site configuration is committed.
 ## Device access and optional camera
 
 `deploy/service.yml` uses host networking for host SocketCAN and loopback DDS,
-with all Linux capabilities dropped and `no-new-privileges`. It grants no host
-`/dev` mount, privileged mode, device wildcard or NET_ADMIN. Configure and bring up
-the CAN interface on the host before starting the driver. The standard fragment
-keeps camera permission at 0 and needs no camera node to exist.
+with all Linux capabilities dropped and `no-new-privileges`. It maps exactly
+one host `/dev` subtree — `/dev/bus/usb` — so the motion planner can discover
+candleLight USB-CAN adapters at runtime, and a scoped `device_cgroup_rules`
+entry (`c 189:* rmw`) keeps every non-USB device class unreachable. There is
+still no privileged mode, `devices:` entry or NET_ADMIN. Configure and bring
+up the CAN interface on the host if using SocketCAN. The fragment keeps
+camera permission at 0 and needs no camera node to exist; camera access
+continues to require the explicit overrides below.
 
 For camera-enabled deployments, merge `deploy/camera.compose.yml` into the site's
 Compose configuration and set `PIPER_CAMERA_DEVICE` to the explicitly bound color
