@@ -8,17 +8,14 @@ from __future__ import annotations
 
 import copy
 import math
-import threading  # noqa: F401 - kept for unit-test patching compatibility
+import threading  # noqa: F401 - patched by tests/test_base_servo.py:238
 import time
 
 from common.control import parse_descriptor
 from servo_stream import (
     ControlStreamPlugin,
-    FUTURE_TOLERANCE_MS,
     MAX_HZ,
     MAX_OBS_AGE_MS,
-    MAX_TTL_MS,
-    RESUME_LOG_INTERVAL_S,
     WATCHDOG_MS,
     ZERO,
     positive_finite,
@@ -89,14 +86,6 @@ class BaseServoPlugin(ControlStreamPlugin):
         self._rotate_only = config.get("rotate_only", False)
         if type(self._dry_run) is not bool or type(self._rotate_only) is not bool:
             raise ValueError("base_servo toggles must be booleans")
-
-    @property
-    def _zero_count(self) -> int:
-        return self._confirm_count
-
-    @_zero_count.setter
-    def _zero_count(self, value: int) -> None:
-        self._confirm_count = value
 
     def get_tool(self):
         toggles = {key: {"type": "boolean", "default": getattr(self, "_" + key)}

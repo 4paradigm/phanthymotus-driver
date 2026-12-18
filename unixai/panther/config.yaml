@@ -152,13 +152,17 @@ plugins:
     # Runtime-verified channel order: yaw -> joint_head0, pitch -> joint_head1.
     home_pose_deg: {yaw_deg: 0.0, pitch_deg: 0.0}
   head_servo:
-    # Disabled by default until ActuCore Navi head_cmd producer
-    # (4paradigm/phanthymotus#476) lands and Panther controller/feedback latency
-    # plus low-speed stop behavior are measured on hardware.
+    # Disabled by default and locked to dry_run until ActuCore Navi head_cmd
+    # producer (4paradigm/phanthymotus#476) lands and Panther controller/feedback
+    # latency, low-speed stop distance, and axis signs are measured on hardware
+    # and recorded in VALIDATION.md.
     enabled: false
     dry_run: true
+    # Provisional / unmeasured dry-run limits (not measured on hardware yet):
+    # - expected_hz=10 Hz matches Navi default; max_wy/wz=0.34 rad/s stays below
+    #   head.high_speed_deg_s=20 deg/s (0.349 rad/s); acceleration and max_lead_deg
+    #   are conservative estimates pending hardware stop-distance measurement.
     expected_hz: 10.0
-    # Provisional dry-run caps (<= head.high_speed_deg_s); tune after hardware measurement.
     max_wy_rad_s: 0.34
     max_wz_rad_s: 0.34
     angular_acceleration_rad_s2: 1.0

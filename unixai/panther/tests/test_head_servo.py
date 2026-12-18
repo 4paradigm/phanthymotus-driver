@@ -128,8 +128,8 @@ class HeadServoSchemaTest(unittest.TestCase):
         self.assertIs(cfg["plugins"]["head_servo"]["enabled"], False)
         self.assertIs(cfg["plugins"]["head_servo"]["dry_run"], True)
         driver_yaml = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
-        self.assertIn({"name": "head_servo", "type": "actuator"}, driver_yaml["cards"])
-        self.assertIn("head servo", driver_yaml["description"].lower())
+        # Disabled-by-default cards stay out of driver.yaml until validated and enabled (matching servo).
+        self.assertNotIn({"name": "head_servo", "type": "actuator"}, driver_yaml["cards"])
         dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("servo_stream.py", dockerfile)
         self.assertIn("head_servo.py", dockerfile)
@@ -510,6 +510,41 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertFalse(result["stop_confirmed"])
         self.assertFalse(worker.is_alive())
         self.assertIsNone(self.servo._thread)
+
+        # Once the subscriber returns, a second stop confirms hold synchronously and releases ownership.
+        self.device.matched = True
+        with patch("servo_stream.time.sleep", self.clock.advance):
+            recovered = self.servo.dispatch("stop", {})
+        self.assertEqual(recovered["state"], "idle")
+        self.assertFalse(recovered["reserved"])
+        self.assertTrue(recovered["stop_confirmed"])
+
+    def test_loop_error_on_republish_pauses_and_emits_hold(self):
+        self.device.measured = (0.04, -0.01)
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.2, 0.2], ttl_ms=500))
+        self.assertEqual(self.servo.info()["state"], "running")
+
+        # Lose subscriber before the next republish slot: _loop catches RuntimeError from
+        # _republish_active -> head_servo_publish, pauses, records error, and emits a hold.
+        self.device.matched = False
+        self.clock.advance(0.06)
+        self.servo._thread_end.clear()
+        orig_wait = self.servo._thread_end.wait
+        calls = 0
+
+        def one_iteration(_timeout=None):
+            nonlocal calls
+            calls += 1
+            return calls > 1
+
+        before = len(self.device.published)
+        with patch.object(self.servo._thread_end, "wait", side_effect=one_iteration):
+            self.servo._loop()
+        del orig_wait
+        self.assertTrue(self.servo._paused)
+        self.assertIn("subscriber disappeared", self.servo.info()["error"])
+        self.assertGreater(len(self.device.published), before)
+        self.assertFalse(self.device.published[-1][2])
 
 
 class PantherDeviceHeadServoBridgeTest(unittest.TestCase):

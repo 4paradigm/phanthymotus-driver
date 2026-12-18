@@ -184,7 +184,7 @@ class StreamTest(unittest.TestCase):
             self.clock.advance(.06)
             self.send(command(self.clock, seq=seq, values=list(ZERO)))
         self.assertFalse(self.servo._stop_confirmed)
-        self.assertEqual(self.servo._zero_count, 0)
+        self.assertEqual(self.servo._confirm_count, 0)
 
     def test_manual_motion_pauses_policy_and_precedes_fresh_resume(self):
         self.send(command(self.clock))
@@ -217,6 +217,34 @@ class StreamTest(unittest.TestCase):
         result = self.servo.dispatch('config', {'dry_run': True, 'rotate_only': 'false'})
         self.assertEqual(result['state'], 'error')
         self.assertFalse(self.servo._dry_run)
+
+    def test_unconfirmed_stop_recovers_when_subscriber_returns(self):
+        self.send(command(self.clock))
+        self.device.matched = False
+        self.servo._thread_end.clear()
+        worker = threading.Thread(target=self.servo._loop, daemon=True)
+        self.servo._thread = worker
+        worker.start()
+        try:
+            with patch.object(self.servo._stopped, "wait", return_value=False):
+                unconfirmed = self.servo.dispatch("stop", {})
+            self.assertEqual(unconfirmed["state"], "stop_unconfirmed")
+            self.assertTrue(unconfirmed["reserved"])
+            self.assertTrue(worker.is_alive())
+
+            # Once a subscriber returns, the output thread confirms 3 zeros and exits cleanly.
+            self.device.matched = True
+            for _ in range(3):
+                self.clock.advance(0.06)
+                self.servo._step()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            self.assertTrue(self.servo._stop_confirmed)
+            self.assertFalse(self.servo._reserved)
+            self.assertEqual(self.servo.info()["state"], "idle")
+        finally:
+            self.servo._thread_end.set()
+            worker.join(timeout=1.0)
 
 
 class LifecycleTest(unittest.TestCase):

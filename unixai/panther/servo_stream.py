@@ -94,6 +94,7 @@ class ControlStreamPlugin:
     emit_on_halt: bool = False
     emit_on_receiver_exit: bool = False
     emit_on_loop_error: bool = False
+    stop_terminates_unconfirmed_thread: bool = False
 
     def __init__(self, device, gate_lock, raw_descriptor: dict):
         self.device = device
@@ -267,11 +268,24 @@ class ControlStreamPlugin:
                     self._closing.set()
             process = self._process if stop else None
             thread = self._thread if stop else None
-        # The independent output thread must keep running while we await stop confirmation.
-        self._stopped.wait(1.0)
-        if stop:
-            # Always end the servo thread on stop, even if confirmation failed,
-            # so no background loop outlives the stopped card while _reserved remains True.
+            # If a previous stop already terminated the worker thread while the
+            # reservation stayed unconfirmed, emit a bounded synchronous burst so
+            # a subsequent stop can confirm once the subscriber returns.
+            sync_recover = stop and self._reserved and thread is None
+        if sync_recover:
+            for _ in range(STOP_CONFIRM_REPETITIONS):
+                with self._lock:
+                    if not self._reserved or self._stop_confirmed:
+                        break
+                    self._emit_stop()
+                    done = self._stop_confirmed
+                if done:
+                    break
+                time.sleep(0.05)
+        else:
+            # The independent output thread must keep running while we await stop confirmation.
+            self._stopped.wait(1.0)
+        if stop and self.stop_terminates_unconfirmed_thread:
             self._thread_end.set()
         if process is not None:
             process.join(timeout=2)
@@ -279,7 +293,8 @@ class ControlStreamPlugin:
                 process.terminate()
                 process.join(timeout=2)
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=2)
+            if self.stop_terminates_unconfirmed_thread or self._stopped.is_set():
+                thread.join(timeout=2)
         if stop:
             with self._lock:
                 if thread is not None and not thread.is_alive():

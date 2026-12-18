@@ -9,18 +9,13 @@ from __future__ import annotations
 
 import copy
 import math
-import threading  # noqa: F401 - kept for unit-test patching compatibility
 import time
 
 from common.control import parse_descriptor
 from servo_stream import (
     ControlStreamPlugin,
-    FUTURE_TOLERANCE_MS,
     MAX_HZ,
     MAX_OBS_AGE_MS,
-    MAX_TTL_MS,
-    RESUME_LOG_INTERVAL_S,
-    STOP_CONFIRM_REPETITIONS,
     WATCHDOG_MS,
     ZERO,
     positive_finite,
@@ -28,9 +23,18 @@ from servo_stream import (
 
 INPUT_TOPIC = "/actucore/navi/head_cmd"
 INPUT_FORMAT = "control/head_velocity"
+# Provisional / unmeasured dry-run parameters (not yet measured on physical
+# Panther hardware; live motion stays hard-locked until VALIDATION.md records
+# machine name, controller/feedback latency, low-speed stop distance, and axis signs):
+# - MAX_INTEGRATION_S = 0.15 s: estimated upper bound on per-step integration dt
+#   (1.5x the default 10 Hz period) to prevent large jumps on scheduler stalls.
+# - FEEDBACK_MAX_AGE_S = 0.5 s: mirrors provisional MAX_OBS_AGE_MS = 500 ms.
+# - DEFAULT_MAX_LEAD_DEG = 5.0 deg: estimated conservative position lead ahead
+#   of /joint_states feedback (and descriptor defaults max_wy/wz = 0.34 rad/s
+#   <= head.high_speed_deg_s = 20 deg/s, angular_acceleration = 1.0 rad/s^2,
+#   WATCHDOG_MS = 300 ms are provisional pending hardware measurement).
 MAX_INTEGRATION_S = 0.15
 FEEDBACK_MAX_AGE_S = MAX_OBS_AGE_MS / 1000.0
-HOLD_CONFIRM_REPETITIONS = STOP_CONFIRM_REPETITIONS
 DEFAULT_MAX_LEAD_DEG = 5.0
 # Live head motion stays locked to dry_run=True until controller/feedback
 # latency, low-speed stop distance, and axis signs are measured on physical
@@ -97,6 +101,7 @@ class HeadServoPlugin(ControlStreamPlugin):
     emit_on_halt = True
     emit_on_receiver_exit = True
     emit_on_loop_error = True
+    stop_terminates_unconfirmed_thread = True
 
     def __init__(self, device, config: dict):
         head_cfg = device._cfg["plugins"]["head"]
