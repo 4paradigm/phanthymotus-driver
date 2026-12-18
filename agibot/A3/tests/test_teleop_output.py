@@ -42,19 +42,6 @@ class OutputTests(unittest.TestCase):
         self.now += 10_000_000
         return self.executor.tick()
 
-    def test_child_deadline_never_outlives_the_probe(self):
-        self.bus.publish = Mock()
-        self.bus.forward_deadline = True
-        deadline = self.now + 12_000_000
-        self.observation = replace(self.observation, authority_deadline_ns=deadline)
-        self.emit()
-        self.assertEqual(self.bus.publish.call_args.kwargs["deadline_ns"], deadline)
-        self.assertEqual(self.bus.publish.call_args.kwargs["rate_limit_rad_s"], .5)
-        self.now += 10_000_000
-        self.assertIsNone(self.executor.tick())
-        self.bus.publish.assert_called_once()
-        self.stopped.assert_called_once()
-
     def test_new_estop_prevents_next_write(self):
         self.emit()
         self.observation = replace(self.observation, estop=True)

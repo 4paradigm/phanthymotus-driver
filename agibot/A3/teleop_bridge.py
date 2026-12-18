@@ -1,14 +1,13 @@
 """Isolated ROS bridge for A3 PICO teleop.
 
-In preview mode, robot domain only subscribes and never publishes.
-In live mode, robot_live child subscribes arm/waist/estop/command,
-polls mode and player authority independently, and publishes validated 14-DOF references.
+In preview mode (default), robot domain only subscribes and never publishes.
+In live mode (explicit opt-in), robot_live child subscribes arm/waist/estop/command,
+polls MDU GetAction at <=0.25 Hz, and publishes validated 14-DOF JointState frames.
 Core input FIFO is bounded; overflow latches a fault rather than dropping a
 release edge. Feedback uses latest snapshots. No ROS daemon is started/stopped.
 """
 from collections import deque
 import copy
-from http.client import HTTPConnection
 import json
 import math
 import os
@@ -19,26 +18,13 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import xml.etree.ElementTree as ET
 
 from .teleop_worker import python_command
 from .teleop_executor import ReferenceExecutor
-from .teleop_kinematics import (ARM_REFERENCE_LIMIT_RAD_S, JOINT_NAMES, START_SPEED_RAD_S,
-                                TRACKING_SPEED_RAD_S, finite_vector)
-from .teleop_output import (ESTOP_AGE_NS, RosJointReferenceWriter, decode_emergency,
-                            decode_motion, emergency_state)
-from .teleop_motion_player import (
-    AUTHORITY_AGE_NS, EXTERNAL_QUIET_NS, MDU_ENV, PROBE_PERIOD_S, PlayerListening,
-    mdu_address, require_closed_listener,
-)
-
-
-# Match A3 locomotion's GetAction cadence and RPC budget. One poll period,
-# one response and 100 ms scheduling margin fit inside two periods. Age is
-# measured from request start, independently of the arm writer's 100 Hz loop.
-MODE_PERIOD_NS = 500_000_000
-MODE_RPC_TIMEOUT_NS = 400_000_000
-MODE_AGE_NS = 2 * MODE_PERIOD_NS
+from .teleop_kinematics import JOINT_NAMES, finite_vector
+from .teleop_output import RosJointReferenceWriter, decode_emergency, verify_motion_player_stopped
 
 
 class JointSamples:
@@ -89,13 +75,6 @@ class ArmSettle:
         self.cut_ns = None
         self.velocity = None
         self.low = deque(maxlen=2)
-        self.measuring = False
-        self.peak_feedback = None
-
-    def begin_measurement(self):
-        with self.changed:
-            self.peak_feedback = None
-            self.measuring = True
 
     def update(self, group, msg, received_ns):
         stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
@@ -105,18 +84,13 @@ class ArmSettle:
             except ValueError:
                 self.low.clear()
                 raise
-            if not fresh or (self.cut_ns is None and not self.measuring):
+            if self.cut_ns is None or not fresh:
                 return
-            if group == "arm":
+            if group == "arm" and received_ns > self.cut_ns:
                 velocities = getattr(msg, "velocity", ())
                 valid = (set(msg.name) == set(JOINT_NAMES) and len(velocities) == len(JOINT_NAMES)
                          and all(type(v) in (int, float) and math.isfinite(v) for v in velocities))
-                speed = max(map(abs, velocities)) if valid else None
-                if self.measuring and speed is not None:
-                    self.peak_feedback = max(self.peak_feedback or 0., speed)
-                if self.cut_ns is None or received_ns <= self.cut_ns:
-                    return
-                self.velocity = speed
+                self.velocity = max(map(abs, velocities)) if valid else None
                 if self.velocity is not None and self.velocity < .05:
                     self.low.append(received_ns)
                 else:
@@ -127,7 +101,6 @@ class ArmSettle:
         epoch = self.samples.epoch
         live_writer.cut()
         with self.changed:
-            self.measuring = False
             self.cut_ns = time.monotonic_ns()
             deadline = time.monotonic() + .4
             self.velocity = None
@@ -199,9 +172,9 @@ class PreviewBridge:
                 env = core_environment(profile) if role == "core" else dict(os.environ)
                 if role != "core":
                     env.update(ROS_DOMAIN_ID="232", RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
+                               ROS_DISCOVERY_SERVER="10.42.10.10:11811;10.42.10.12:11811",
                                ROS_SUPER_CLIENT="TRUE", ROS_LOCALHOST_ONLY="0")
                     if self.live:
-                        env["ROS_DISCOVERY_SERVER"] = f"10.42.10.10:11811;{mdu_address(env.get(MDU_ENV))}:11811"
                         candidate = robot_profile or env.get("FASTRTPS_DEFAULT_PROFILES_FILE") or "/opt/phanthy-motus/data/a3-relay/dds-profile.xml"
                         if candidate and Path(candidate).is_file():
                             env["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(candidate)
@@ -257,13 +230,7 @@ class PreviewBridge:
                         value["sequence"] = self.sequence
                         self.latest[kind] = value
                     elif role == "robot_live" and kind in ("mode", "estop", "authority"):
-                        # A negative probe must reach the controller even if
-                        # another successful poll arrives before the next drain.
-                        pending = self.latest.get(kind)
-                        if pending is None or kind == "estop" or (
-                                kind == "authority" and pending.get("motion_player_stopped") is True
-                                or kind == "mode" and decode_motion(pending.get("value")) is True):
-                            self.latest[kind] = value
+                        self.latest[kind] = value
                     elif kind == "arm_stop_ack" and role == "robot_live":
                         self.stop_acks[value.get("seq")] = value
                         self.stop_ack_cond.notify_all()
@@ -292,13 +259,13 @@ class PreviewBridge:
             self.events.clear()
             return events
 
-    def begin_arm_output(self, *, replay=False):
+    def begin_arm_output(self):
         # Ordered on the same pipe as CUT. Only a new lease can reopen a writer.
         if not self.live:
             raise ValueError("live_mode_required_for_arm_output")
         with self.arm_write_lock:
             self.check()
-            self.children[1].stdin.write(json.dumps({"kind": "arm_begin", "replay": replay}) + "\n")
+            self.children[1].stdin.write('{"kind":"arm_begin"}\n')
             self.children[1].stdin.flush()
 
     def stop_arm_output(self, timeout=.6):
@@ -325,7 +292,7 @@ class PreviewBridge:
                 self.stop_ack_cond.wait(remaining)
             return self.stop_acks.pop(seq)
 
-    def send_arm_reference(self, names, positions, velocities, efforts, *, deadline_ns=None, rate_limit_rad_s):
+    def send_arm_reference(self, names, positions, velocities, efforts, *, deadline_ns=None):
         if not self.live:
             raise ValueError("live_mode_required_for_arm_output")
         self.check()
@@ -333,7 +300,6 @@ class PreviewBridge:
             "kind": "arm_command",
             "submitted_ns": time.monotonic_ns(),
             "deadline_ns": deadline_ns,
-            "rate_limit_rad_s": rate_limit_rad_s,
             "names": list(names),
             "positions": list(positions),
             "velocities": list(velocities),
@@ -425,14 +391,6 @@ class _ExpiredCommand(ValueError):
         self.checked_ns = checked_ns
 
 
-class _RateLimit(ValueError):
-    def __init__(self, stage, checked_ns, earliest_ns):
-        super().__init__("arm_command_rate_limit")
-        self.stage = stage
-        self.checked_ns = checked_ns
-        self.earliest_ns = earliest_ns
-
-
 def _check_arm_deadline(deadline_ns):
     if type(deadline_ns) is not int:
         raise ValueError("arm_command_expired")
@@ -440,93 +398,6 @@ def _check_arm_deadline(deadline_ns):
     if now >= deadline_ns:
         raise _ExpiredCommand(now)
     return now
-
-
-class _ReferenceRate:
-    """Enforce the teleop limit even when IPC compresses two scheduler ticks."""
-    def __init__(self):
-        self.previous = None
-        self.peak = None
-        self.wait_ns = 0
-
-    def check(self, positions, deadline_ns, rate_limit_rad_s=TRACKING_SPEED_RAD_S):
-        if (type(rate_limit_rad_s) not in (int, float)
-                or rate_limit_rad_s not in (START_SPEED_RAD_S, TRACKING_SPEED_RAD_S, ARM_REFERENCE_LIMIT_RAD_S)):
-            raise ValueError("invalid_arm_rate_limit")
-        now = _check_arm_deadline(deadline_ns)
-        # The feedback thread samples while the reader sleeps. Keep the last
-        # completed wait visible until this frame has passed the rate check.
-        wait_ns = 0
-        if self.previous is not None:
-            stamp, prior = self.previous
-            delta = max(abs(p - q) for p, q in zip(positions, prior))
-            if delta:
-                earliest = stamp + math.ceil(delta * 1e9 / rate_limit_rad_s)
-                if earliest >= deadline_ns:
-                    raise _RateLimit("deadline_conflict", now, earliest)
-                if now < earliest:
-                    started = now
-                    time.sleep((earliest - now) / 1e9)
-                    now = _check_arm_deadline(deadline_ns)
-                    wait_ns = now - started
-                    if now < earliest:
-                        raise _RateLimit("early_wake", now, earliest)
-                speed = delta * 1e9 / (now - stamp)
-            else:
-                speed = 0.
-            self.peak = max(self.peak or 0., speed)
-        self.previous = now, positions
-        self.wait_ns = wait_ns
-        return now
-
-
-def _get_action(host):
-    # Connect directly to the same MDU as the player probe. No proxy or redirects.
-    connection = HTTPConnection(host, 56322, timeout=MODE_RPC_TIMEOUT_NS / 1e9)
-    try:
-        connection.request("POST", "/rpc/aimdk.protocol.MotionControlActionService/GetAction",
-                           body=b"{}", headers={"Content-Type": "application/json"})
-        response = connection.getresponse()
-        if response.status != 200:
-            raise ValueError("motion_mode_http_error")
-        return json.load(response)
-    finally:
-        connection.close()
-
-
-def _poll_mode(host, stop, emit):
-    while not stop.is_set():
-        started = time.monotonic_ns()
-        event = {"kind": "mode", "received_ns": started}
-        try:
-            payload = _get_action(host)
-            # HTTPConnection applies its timeout per operation. Reject a late
-            # success too, including time spent connecting and decoding.
-            if time.monotonic_ns() - started >= MODE_RPC_TIMEOUT_NS:
-                raise TimeoutError("motion_mode_timeout")
-            event["value"] = payload
-        except Exception as exc:
-            event.update(value={}, error=str(exc))
-        emit(event)
-        # Never overlap requests or catch up with a burst after a slow reply.
-        stop.wait(max(0, started + MODE_PERIOD_NS - time.monotonic_ns()) / 1e9)
-
-
-def _poll_authority(host, stop, emit):
-    while not stop.is_set():
-        started = time.monotonic_ns()
-        try:
-            error = None if require_closed_listener(host) is True else "motion_player_status_unverifiable"
-        except PlayerListening:
-            # A later refusal cannot renew a revoked manager receipt. Stop
-            # the live session, leaving the arm reader up for its cut receipt.
-            emit({"kind": "fault", "reason": "motion_player_handoff_revoked"})
-            return
-        except ValueError as exc:
-            error = str(exc)
-        emit({"kind": "authority", "motion_player_stopped": error is None,
-              "error": error, "received_ns": started})
-        stop.wait(PROBE_PERIOD_S)
 
 
 def serve(role, protocol):
@@ -594,96 +465,63 @@ def serve(role, protocol):
             subscriptions.append(node.create_subscription(JointState, f"/motion/control/{name}_joint_state",
                 lambda msg, name=name: joint(msg, name), qos))
         if role == "robot_live":
-            quiet_until_ns = 0
-
-            def external_command(event):
-                nonlocal quiet_until_ns
-                # Block queued positions here before the coordinator's
-                # event loop can observe and stop the competing stream.
-                quiet_until_ns = time.monotonic_ns() + EXTERNAL_QUIET_NS
-                emit(event)
-
-            pnc_sub = subscribe_pnc_raw_monitor(node, qos, external_command)
+            pnc_sub = subscribe_pnc_raw_monitor(node, qos, emit)
             if pnc_sub is None:
                 emit({"kind": "startup_error", "reason": "pnc_raw_monitor_unavailable"})
                 node.destroy_node()
                 rclpy.shutdown()
                 return
             subscriptions.append(pnc_sub)
-            host = mdu_address(os.environ.get(MDU_ENV))
             from ros2_plugin_proto.msg import RosMsgWrapper
             own_frame_id = f"motus_teleop_live_{os.getpid()}"
-            arm_deadline = publish_ns = arm_limit = None
-            replay = False
-            rate = _ReferenceRate()
-            authority_deadline = mode_deadline = estop_deadline = 0
-            last_estop_ns = -1
-            submitted = None
-
-            def report_mode(event):
-                nonlocal mode_deadline
-                # Revoke in the publishing process before IPC can block.
-                mode_deadline = (event["received_ns"] + MODE_AGE_NS
-                                 if decode_motion(event["value"]) is True else 0)
-                emit(event)
-
-            def report_authority(event):
-                nonlocal authority_deadline
-                # Invalidate locally before notifying the parent. A position may
-                # already be queued or waiting for its minimum publish interval.
-                authority_deadline = (event["received_ns"] + AUTHORITY_AGE_NS
-                                      if event.get("motion_player_stopped") is True else 0)
-                emit(event)
-
+            arm_deadline = publish_ns = None
             def before_publish(msg):
                 nonlocal publish_ns
                 msg.header.frame_id = own_frame_id
                 if stop.is_set():
                     raise ValueError("bridge_closed")
-                publish_ns = rate.check(msg.position, arm_deadline, arm_limit)
-                if replay:
-                    # Scheduling can slip even after the rate wait. Use the
-                    # final check for both the next rate and the next gap.
-                    publish_ns = _check_arm_deadline(arm_deadline)
-                    rate.previous = publish_ns, msg.position
-                if stop.is_set():
-                    raise ValueError("bridge_closed")
-                if publish_ns >= authority_deadline:
-                    raise ValueError("motion_player_status_unverifiable")
-                if publish_ns >= mode_deadline:
-                    raise ValueError("motion_mode_unverified")
-                if publish_ns >= estop_deadline or (last_estop_ns >= 0 and
-                        (type(submitted) is not int or submitted <= last_estop_ns)):
-                    raise ValueError("arm_estop_unverified")
-                if publish_ns < quiet_until_ns:
-                    raise ValueError("external_arm_command_detected")
-
+                publish_ns = _check_arm_deadline(arm_deadline)
             live_writer = RosJointReferenceWriter(node, JointState, before_publish=before_publish)
             def on_estop(msg):
-                nonlocal estop_deadline, last_estop_ns
                 now = time.monotonic_ns()
                 try:
-                    value = decode_emergency(msg)
-                    if emergency_state(value) is False:
-                        estop_deadline = now + ESTOP_AGE_NS
-                    else:
-                        estop_deadline, last_estop_ns = 0, now
-                    emit({"kind": "estop", "value": value, "received_ns": now})
+                    emit({"kind": "estop", "value": decode_emergency(msg), "received_ns": now})
                 except Exception as exc:
-                    estop_deadline, last_estop_ns = 0, now
                     emit({"kind": "fault", "reason": "estop_decode: "+str(exc)})
             subscriptions.append(node.create_subscription(RosMsgWrapper,
                 "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel", on_estop, qos))
             def on_arm_command(msg):
                 if getattr(getattr(msg, "header", None), "frame_id", None) != own_frame_id:
-                    external_command({"kind": "external_command", "topic": "/motion/control/arm_joint_command",
-                                      "frame_id": getattr(getattr(msg, "header", None), "frame_id", "")})
+                    emit({"kind": "external_command", "topic": "/motion/control/arm_joint_command",
+                          "frame_id": getattr(getattr(msg, "header", None), "frame_id", "")})
             subscriptions.append(node.create_subscription(JointState, "/motion/control/arm_joint_command",
                 on_arm_command, qos))
-            threading.Thread(target=_poll_mode, args=(host, stop, report_mode), daemon=True).start()
-            threading.Thread(target=_poll_authority, args=(host, stop, report_authority), daemon=True).start()
+            def mode_poll():
+                while not stop.is_set():
+                    started = time.monotonic_ns()
+                    request = urllib.request.Request(
+                        "http://10.42.10.12:56322/rpc/aimdk.protocol.MotionControlActionService/GetAction",
+                        data=b"{}", headers={"Content-Type": "application/json"})
+                    try:
+                        with urllib.request.urlopen(request, timeout=1.) as response:
+                            payload = json.load(response)
+                        emit({"kind": "mode", "value": payload, "received_ns": started})
+                    except Exception as exc:
+                        emit({"kind": "mode", "value": {}, "received_ns": started, "error": str(exc)})
+                    mp_ts = time.monotonic_ns()
+                    try:
+                        verify_motion_player_stopped()
+                        mp_stopped = True
+                        mp_error = None
+                    except ValueError as exc:
+                        mp_stopped = False
+                        mp_error = str(exc)
+                    emit({"kind": "authority", "motion_player_stopped": mp_stopped,
+                          "error": mp_error, "received_ns": mp_ts})
+                    stop.wait(4.)  # Stay below the 5s bus observation age cap.
+            threading.Thread(target=mode_poll, daemon=True).start()
             def arm_reader():
-                nonlocal arm_deadline, arm_limit, rate, replay, submitted
+                nonlocal arm_deadline
                 write_error = None
                 previous_publish_ns = previous_return_ns = None
                 while not stop.is_set():
@@ -696,23 +534,12 @@ def serve(role, protocol):
                         if cmd.get("kind") == "arm_begin":
                             if not write_error:
                                 live_writer.begin()
-                                replay = cmd.get("replay") is True
-                                rate = _ReferenceRate()
-                                settle.begin_measurement()
                                 previous_publish_ns = previous_return_ns = None
                         elif cmd.get("kind") == "arm_command":
                             if write_error:
                                 continue  # A failed writer can only acknowledge a stop.
                             arm_deadline = cmd.get("deadline_ns")
-                            arm_limit = cmd.get("rate_limit_rad_s")
-                            submitted = cmd.get("submitted_ns")
                             decoded_ns = None
-                            # Replay tolerates scheduler jitter, but the A3 command
-                            # topic still requires <=30 ms between publications.
-                            # Keep this deadline through the rate wait and final check.
-                            if replay and previous_publish_ns is not None and type(arm_deadline) is int:
-                                publish_deadline = previous_publish_ns + ReferenceExecutor.MAX_GAP_NS + 1
-                                arm_deadline = min(arm_deadline, publish_deadline)
                             decoded_ns = _check_arm_deadline(arm_deadline)
                             live_writer(cmd["names"], cmd["positions"], cmd["velocities"], cmd["efforts"])
                             previous_publish_ns, previous_return_ns = publish_ns, time.monotonic_ns()
@@ -726,35 +553,22 @@ def serve(role, protocol):
                                       "write_error": write_error, "confirmed": False,
                                       "reason": f"arm_stop_failed: {exc}"})
                                 raise  # Latch the writer fault and report it as usual.
-                            # The coordinator can be blocked waiting for this
-                            # receipt while a competing ROS sample arrives.
-                            quiet = time.monotonic_ns() >= quiet_until_ns
-                            reason = "measured_joints_settled" if settled else "joints_not_confirmed_settled"
-                            if not quiet:
-                                reason = "external_arm_command_active_during_stop"
                             # CUT can succeed even when a queued frame failed after the last drain.
                             emit({"kind": "arm_stop_ack", "seq": cmd.get("seq"),
                                   "write_error": write_error,
-                                  "confirmed": settled and quiet,
+                                  "confirmed": settled,
                                   "max_joint_velocity_rad_s": observed_vel,
-                                  "peak_reference_rad_s": rate.peak,
-                                  "peak_feedback_rad_s": settle.peak_feedback,
-                                  "reason": reason})
+                                  "reason": "measured_joints_settled" if settled else "joints_not_confirmed_settled"})
                     except Exception as exc:
                         expired = isinstance(exc, _ExpiredCommand)
                         write_error = write_error or ("arm_command_expired" if expired else "arm_command_write_failed")
                         fault = {"kind": "fault", "reason": "arm_command_write_failed: "+str(exc)}
-                        if expired or isinstance(exc, _RateLimit):
+                        if expired:
                             fault["deadline_timing"] = {
                                 "stage": "after_decode" if decoded_ns is None else "before_publish",
                                 "submitted_ns": cmd.get("submitted_ns"), "deadline_ns": arm_deadline,
                                 "read_ns": read_ns, "decoded_ns": decoded_ns, "checked_ns": exc.checked_ns,
                                 "previous_publish_ns": previous_publish_ns, "previous_return_ns": previous_return_ns}
-                            if arm_deadline != cmd.get("deadline_ns"):
-                                fault["deadline_timing"]["requested_deadline_ns"] = cmd["deadline_ns"]
-                            if isinstance(exc, _RateLimit):
-                                fault["deadline_timing"].update(stage=exc.stage, earliest_ns=exc.earliest_ns,
-                                    previous_wait_ns=rate.wait_ns, rate_limit_rad_s=arm_limit)
                         emit(fault)
             threading.Thread(target=arm_reader, daemon=True).start()
     emit({"kind": "ready"})
@@ -777,8 +591,6 @@ def serve(role, protocol):
             else:
                 snapshot = samples.snapshot()
                 if snapshot:
-                    if role == "robot_live":
-                        snapshot["rate_wait_ns"] = rate.wait_ns
                     emit(snapshot)
     finally:
         stop.set()

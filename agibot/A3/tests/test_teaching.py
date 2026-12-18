@@ -343,6 +343,21 @@ class TeachingTests(TeachingFixture):
         self.assertEqual(self.call("info")["last_run"]["action_id"], run["action_id"])
         self.assertEqual(self.control.plays, [expected, expected])
 
+    def test_package_scan_skips_invalid_recording_and_trial(self):
+        self.record()
+        saved = self.trial_and_save("双臂演示", "活动空间畅通")
+        ident = saved["asset_id"]
+        package = self.call("export", asset_id=ident)
+        path = self.service.directory / (ident + ".json")
+        original = json.loads(path.read_text())
+        for field in ("recording", "trial"):
+            with self.subTest(field=field):
+                path.write_text(json.dumps(dict(original, **{field: None})))
+                result = self.call("import", package=package["path"])
+                self.assertTrue(result["requires_local_trial"])
+                self.assertFalse(result["executed"])
+        self.assertEqual(len(self.control.plays), 1)
+
     def test_imported_package_requires_a_local_trial(self):
         filename = self.record()
         saved = self.trial_and_save("双臂演示", "活动空间畅通")
@@ -415,7 +430,9 @@ class TeachingTests(TeachingFixture):
         asset = root / (ident + ".json")
         draft = root / "drafts" / asset.name
         imported = dict(id=ident, imported=True)
+        missing_clip = dict(id=ident, imported={"metadata": {"name": "缺少录制"}, "compatibility": {}})
         for path, body in ((asset, "{"), (asset, "[]"), (draft, "null"), (draft, json.dumps(imported)),
+                           (draft, json.dumps(missing_clip)), (draft, json.dumps(dict(missing_clip, recording=None))),
                            (draft, json.dumps(dict(imported, recording={"filename": None})))):
             path.write_text(body)
             with self.subTest(path=path, body=body):

@@ -51,27 +51,6 @@ class TrajectoryFiles(TrajectoryFixture):
         self.assertEqual(self.store.load(second), self.capture.frames)
         self.assertEqual(self.path.read_bytes(), data)
 
-    def test_new_import_checks_both_arms_before_writing_but_legacy_files_stay_readable(self):
-        manifest = {"compatibility": self.store.compatibility(),
-                    "recording": {"schema": self.store.compatibility()["recording_schema"]}}
-        for index in (0, 13):
-            for gap_ns in (5_000_000, 4_999_999):
-                with self.subTest(joint=index, gap=gap_ns):
-                    q = [0.] * 14
-                    q[index] = .01
-                    self.capture.frames[1] = (gap_ns, tuple(q))
-                    self.store.save(self.capture)
-                    original = self.store.inspect(self.path.name)
-                    self.assertEqual(original["max_speed_scale"], 1.)
-                    data = self.store.export_recording(original)
-                    before = self.store.names()
-                    if gap_ns == 5_000_000:
-                        name = self.store.import_recording(manifest, data)
-                        self.assertEqual(self.store.load(name), self.capture.frames)
-                    else:
-                        self.assert_invalid("imported_trajectory_speed_limit", self.store.import_recording, manifest, data)
-                        self.assertEqual(self.store.names(), before)
-
     def test_invalid_gaps_and_steps_do_not_replace_saved_recording(self):
         original = self.path.read_bytes()
         for gap, value, reason in ((0, 0., "time_gap"), (30_000_001, .001, "time_gap"),

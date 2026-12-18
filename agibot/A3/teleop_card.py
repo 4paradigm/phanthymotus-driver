@@ -1,4 +1,4 @@
-"""A3 PICO dual-arm teleop. Live control requires explicit deployment opt-in.
+"""A3 PICO dual-arm teleop. The shipped config selects live mode.
 
 An unconfigured card falls back to read-only preview. Registering the card
 does not start a session or issue commands.
@@ -11,8 +11,7 @@ from pathlib import Path
 import secrets
 import threading
 import time
-from .teleop_motion_player import EXTERNAL_QUIET_NS, MDU_ENV, mdu_address, require_closed_listener
-from .teleop_output import ESTOP_AGE_NS, arm_output_lock_path
+from .teleop_output import arm_output_lock_path
 from .teleop_trace import TimingTrace
 from .teleop_trajectory import Capture, DEFAULT_RECORDING_DIR, trajectory_store
 
@@ -22,28 +21,21 @@ from common.teleop_contract import FEEDBACK_SCHEMA, MAX_INPUT_AGE_NS, MAX_WIRE_B
 REPLAY_PREFLIGHT_AGE_NS = 200_000_000  # 回放前核对起点沿用原时限，与实时跟踪分开。
 
 
-def deployment_mode(configured=None):
-    """Only an exact live opt-in can enable the hardware path."""
-    return "live" if os.environ.get("A3_TELEOP_MODE", configured) == "live" else "preview"
-
-
 class TeleopPreviewCard:
     def __init__(self, *, pipeline_factory=None, bridge_factory=None, bus_factory=None,
                  motion_player_probe=None, default_mode=None,
-                 clock=time.monotonic_ns, background=True, lock_path=None, recordings_dir=None,
-                 lock_fd=None):
+                 clock=time.monotonic_ns, background=True, lock_path=None, recordings_dir=None):
         self.clock = clock
         boot_id = Path("/proc/sys/kernel/random/boot_id")
         self.clock_id = boot_id.read_text().strip() if boot_id.exists() else "mac-offline"
         self.pipeline_factory, self.bridge_factory = pipeline_factory, bridge_factory
         self.bus_factory = bus_factory
         self.motion_player_probe = motion_player_probe
-        resolved_default = deployment_mode() if default_mode is None else default_mode
+        resolved_default = default_mode or os.environ.get("A3_TELEOP_DEFAULT_MODE", "preview")
         if resolved_default not in ("preview", "live"):
             raise ValueError("unsupported_teleop_mode")
         self.default_mode = resolved_default
         self.lock_path = arm_output_lock_path(lock_path)
-        self.lock_fd = lock_fd
         self.background = background
         self.lock = threading.RLock()
         self.management = threading.Lock()
@@ -54,6 +46,7 @@ class TeleopPreviewCard:
         self.control_cache = None
         self.last_external_command_ns = None
         self.live_started_ns = None
+        self.motion_player_probe_sample = None
         self.running = False
         self.error = None
         self.input_topic = None
@@ -67,7 +60,6 @@ class TeleopPreviewCard:
         self.preparing = False
         self.store = trajectory_store(recordings_dir or os.environ.get("A3_RECORDING_DIR", DEFAULT_RECORDING_DIR))
         self.last_recording = None
-        self._fault_receipt = (None, None)
         self.replay = None
         self.replay_epoch = None
         self.output_released = False
@@ -140,7 +132,6 @@ class TeleopPreviewCard:
                     if not self.replay:
                         return {"active": False, "reason": "no_replay"}
                     return {**self.replay.status(), "released": self.replay.bus.owner is None}
-            # Only TeleopProcessCard.teaching can request finish. Keep it off the canvas schema.
             if action in ("record_start", "record_stop", "finish", "recordings", "inspect", "start_difference", "play"):
                 return self._trajectory(action, args)
             if action == "start":
@@ -278,8 +269,18 @@ class TeleopPreviewCard:
             quiet_since = (self.last_external_command_ns
                            if self.last_external_command_ns is not None
                            else self.live_started_ns)
-            quiet = bool(quiet_since is not None and now - quiet_since >= EXTERNAL_QUIET_NS)
-            return cache.observation(external_writer_absent=quiet)
+            quiet = bool(quiet_since is not None and now - quiet_since >= 1_000_000_000)
+            sample = self.motion_player_probe_sample
+            mp_stopped = bool(sample is not None and sample[0] is True
+                              and 0 <= now - sample[1] <= 5_000_000_000)
+            old = cache.samples.get("authority")
+            if old is None or now > old[1]:
+                cache.update_authority(
+                    external_writer_absent=quiet,
+                    motion_player_stopped=mp_stopped,
+                    evidence_id="periodic_mdu_56444_probe+live_arm_monitor",
+                    received_ns=now)
+            return cache.observation()
 
     def _resume_worker(self):
         # A repeat start is idempotent unless the numerical child retired.
@@ -318,17 +319,10 @@ class TeleopPreviewCard:
             try:
                 from .teleop_pipeline import OfflinePipeline
                 from .teleop_executor import OfflineBus, OfflineExecutor, ReferenceExecutor
-                from .teleop_bridge import MODE_AGE_NS, PreviewBridge
-                from .teleop_output import ControlStateCache, RobotReferenceBus
+                from .teleop_bridge import PreviewBridge
+                from .teleop_output import ControlStateCache, RobotReferenceBus, verify_motion_player_stopped
                 if mode == "live":
-                    # A failed bridge cannot be rebuilt on a repeat start
-                    # using only a closed TCP listener. Require a new handoff.
-                    host = mdu_address(os.environ.get(MDU_ENV))
-                    if args.get("_stop_ack_mdu") != host:
-                        raise ValueError("motion_player_handoff_required")
-                    probe = self.motion_player_probe or require_closed_listener
-                    if probe(host) is not True:
-                        raise ValueError("motion_player_status_unverifiable")
+                    (self.motion_player_probe or verify_motion_player_stopped)()
                 pipeline = (self.pipeline_factory or OfflinePipeline)(clock_id=self.clock_id, clock=self.clock)
                 pipeline.live_following = (mode == "live")
                 self.trace = TimingTrace(clock=self.clock)
@@ -343,10 +337,11 @@ class TeleopPreviewCard:
                     bridge = (self.bridge_factory or PreviewBridge)(live=True)
                     control_cache = ControlStateCache(
                         clock_id=self.clock_id, clock=self.clock,
-                        mode_age_ns=MODE_AGE_NS, estop_age_ns=ESTOP_AGE_NS)
+                        mode_age_ns=5_000_000_000, estop_age_ns=500_000_000)
                     self.control_cache = control_cache
                     self.last_external_command_ns = None
                     self.live_started_ns = self.clock()
+                    self.motion_player_probe_sample = (True, self.clock())
                     def verified_a3_cut_stop():
                         # Require healthy bridge, explicit round-trip stop ack with settled measured
                         # joint velocities (<0.05 rad/s), and no competing external arm writer.
@@ -362,13 +357,11 @@ class TeleopPreviewCard:
                                     "reason": (ack or {}).get("reason", "arm_stop_ack_unconfirmed"),
                                     "ack": ack}
                         if (self.last_external_command_ns is not None
-                                and self.clock() - self.last_external_command_ns < EXTERNAL_QUIET_NS):
+                                and self.clock() - self.last_external_command_ns < 1_000_000_000):
                             return {"confirmed": False, "reason": "external_arm_command_active_during_stop"}
                         return {"confirmed": True, "strategy": "a3_t3d0_cut_velocity_verified",
                                 "write_error": ack.get("write_error"),
-                                "max_joint_velocity_rad_s": ack.get("max_joint_velocity_rad_s"),
-                                "peak_reference_rad_s": ack.get("peak_reference_rad_s"),
-                                "peak_feedback_rad_s": ack.get("peak_feedback_rad_s")}
+                                "max_joint_velocity_rad_s": ack.get("max_joint_velocity_rad_s")}
                     bus_args = dict(observe=self._live_observation, stop_strategy=verified_a3_cut_stop,
                                     clock_id=self.clock_id, lock_path=self.lock_path)
                     if self.bus_factory is not None:
@@ -377,8 +370,8 @@ class TeleopPreviewCard:
                         bus = RobotReferenceBus(
                             publish=bridge.send_arm_reference, clock=self.clock,
                             forward_deadline=isinstance(bridge, PreviewBridge),
-                            begin_output=getattr(bridge, "begin_arm_output", None), lock_fd=self.lock_fd,
-                            max_observation_age_ns=MODE_AGE_NS, **bus_args)
+                            begin_output=getattr(bridge, "begin_arm_output", None),
+                            max_observation_age_ns=5_000_000_000, **bus_args)
                     executor = ReferenceExecutor(bus, clock=self.clock, gap_policy="halt", trace=self.trace)
                 if self.cancel.is_set():
                     raise ValueError("preview_start_cancelled")
@@ -390,7 +383,6 @@ class TeleopPreviewCard:
                     self.control_cache = control_cache
                     self.instance_id = args.get("instance_id") or "teleop_control"
                     self.running, self.error = True, None
-                    self._fault_receipt = (None, None)
                     self.output_released = False
                     self.replay = None
                     self.last_result = self.first_rejection = None
@@ -461,9 +453,6 @@ class TeleopPreviewCard:
             mapping = dict(zip(group["name"], group["position"]))
             return [mapping[name] for name in names]
         arm, waist = groups["arm"], groups["waist"]
-        lag = value.get("rate_wait_ns")
-        if self.executor and not self.executor.bus.offline and type(lag) is int and lag >= 0:
-            self.executor.bus.rate_wait_ns = lag
         # The oldest component limits the combined snapshot age.
         stamp = min(arm["received_ns"], waist["received_ns"])
         self.pipeline.update_feedback(ordered(arm, JOINT_NAMES),
@@ -477,29 +466,6 @@ class TeleopPreviewCard:
         finally:
             self.trace.observe("card_step_wall", self.clock()-start)
             self.trace.observe("card_step_cpu", time.thread_time_ns()-cpu_start)
-
-    def _trace_rejected_command(self, timing):
-        from .teleop_kinematics import ARM_REFERENCE_LIMIT_RAD_S, START_SPEED_RAD_S, TRACKING_SPEED_RAD_S
-        stage = timing.get("stage") if isinstance(timing, dict) else None
-        if stage not in ("after_decode", "before_publish", "deadline_conflict", "early_wake"):
-            return
-        keys = ("submitted_ns", "deadline_ns", "requested_deadline_ns", "read_ns", "decoded_ns", "checked_ns",
-                "previous_publish_ns", "previous_return_ns", "earliest_ns", "previous_wait_ns")
-        fields = {k: timing[k] for k in keys if type(timing.get(k)) is int}
-        if self.replay:
-            requested = fields.get("requested_deadline_ns", fields.get("deadline_ns"))
-            fields.update(self.replay.command_timing(fields.get("submitted_ns"), requested))
-            if "requested_deadline_ns" in fields:
-                fields["deadline_source"] = "publish_gap"
-        if stage in ("deadline_conflict", "early_wake"):
-            limit = timing.get("rate_limit_rad_s")
-            if limit in (START_SPEED_RAD_S, TRACKING_SPEED_RAD_S, ARM_REFERENCE_LIMIT_RAD_S):
-                fields["rate_limit_rad_s"] = limit
-            self.trace.event("arm_command_rate_limit", stage=stage, **fields)
-        else:
-            if "deadline_ns" in fields and "checked_ns" in fields:
-                fields["late_ns"] = fields["checked_ns"] - fields["deadline_ns"]
-            self.trace.event("arm_command_expired", stage=stage, **fields)
 
     def _step(self, start_ns):
         from .teleop_executor import ExecutionContext, OfflineTarget
@@ -527,8 +493,6 @@ class TeleopPreviewCard:
                     self._robot_feedback(event)
                 elif kind in ("mode", "estop") and self.control_cache is not None:
                     stamp = event.get("received_ns")
-                    if kind == "mode" and type(stamp) is not int:
-                        raise ValueError("invalid_control_state_time")
                     if stamp is None:
                         stamp = self.clock()
                     cache = self.control_cache
@@ -537,15 +501,29 @@ class TeleopPreviewCard:
                         update = cache.update_mode if kind == "mode" else cache.update_estop
                         update(event.get("value"), received_ns=stamp)
                 elif kind == "authority" and self.mode == "live":
-                    if not self.control_cache.update_authority(
-                            motion_player_stopped=event.get("motion_player_stopped"),
-                            received_ns=event.get("received_ns")):
+                    stamp = event.get("received_ns")
+                    if stamp is None:
+                        stamp = self.clock()
+                    stopped = bool(event.get("motion_player_stopped"))
+                    if self.motion_player_probe_sample and stamp < self.motion_player_probe_sample[1]:
+                        continue
+                    self.motion_player_probe_sample = (stopped, stamp)
+                    if not stopped:
                         self._pause_tracking("motion_player_active_detected")
                 elif kind == "external_command" and self.mode == "live":
                     self.last_external_command_ns = self.clock()
                     self._pause_tracking("external_arm_command_detected")
                 elif kind == "fault":
-                    self._trace_rejected_command(event.get("deadline_timing"))
+                    timing = event.get("deadline_timing")
+                    if isinstance(timing, dict) and timing.get("stage") in ("after_decode", "before_publish"):
+                        keys = ("submitted_ns", "deadline_ns", "read_ns", "decoded_ns", "checked_ns",
+                                "previous_publish_ns", "previous_return_ns")
+                        fields = {k: timing[k] for k in keys if type(timing.get(k)) is int}
+                        if "deadline_ns" in fields and "checked_ns" in fields:
+                            fields["late_ns"] = fields["checked_ns"] - fields["deadline_ns"]
+                        if self.replay:
+                            fields.update(self.replay.command_timing(fields.get("submitted_ns"), fields.get("deadline_ns")))
+                        self.trace.event("arm_command_expired", stage=timing["stage"], **fields)
                     raise ValueError(event.get("reason") or "preview_bridge_overflow_or_fault")
                 else:
                     raise ValueError("preview_bridge_overflow_or_fault")
@@ -713,9 +691,6 @@ class TeleopPreviewCard:
         else:
             with self.lock:
                 if self.pipeline is pipeline and self.error != "arm_stop_unconfirmed":
-                    # Recording faults have no Replay object to retain the receipt.
-                    if executor and not executor.bus.offline:
-                        self._fault_receipt = (executor.bus.fault, executor.bus.last_stop)
                     self.pipeline = self.bridge = self.executor = self.thread = None
 
     def stop(self):
@@ -736,6 +711,7 @@ class TeleopPreviewCard:
                 self.pipeline = self.bridge = self.executor = self.thread = None
                 self.control_cache = None
                 self.live_started_ns = None
+                self.motion_player_probe_sample = None
                 self.input_topic = None
                 self.mode = self.default_mode
 
@@ -762,7 +738,6 @@ class TeleopPreviewCard:
             if replay and bus:
                 replay["released"] = bus.owner is None
                 output_active = bus.transmitted
-            output_fault, last_stop = (bus.fault, bus.last_stop) if bus else self._fault_receipt
             capture = self.executor.capture if self.executor else None
             tool = self.get_tool()
             return {"state": "error" if self.error else "ready" if self.running else "idle",
@@ -772,7 +747,7 @@ class TeleopPreviewCard:
                     "motion_player_stopped": obs.motion_player_stopped if obs else None,
                     "input_fresh": self._input_fresh(), "feedback_fresh": fresh, "control_ready": ready,
                     "recording": capture.status() if capture else None,
-                    "output_fault": output_fault, "last_stop": last_stop,
+                    "output_fault": bus.fault if bus else None, "last_stop": bus.last_stop if bus else None,
                     "last_recording": self.last_recording, "replay": replay,
                     "first_rejection": self.first_rejection,
                     "last_accepted_result": self.last_accepted_result,

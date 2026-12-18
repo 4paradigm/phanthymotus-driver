@@ -268,8 +268,7 @@ class A3TeachingPlugin(TeachingPlugin):
                     clip = asset["recording"]
                     if (not isinstance(name, str) or not name.strip() or len(name) > 100
                             or asset["effect_confirmed"] is not True or asset["trial"]["status"] != "completed"
-                            or clip["filename"] not in recordings or not isinstance(clip["binding"], dict)
-                            or not re.fullmatch(r"[a-f0-9]{64}", clip["sha256"])):
+                            or clip["filename"] not in recordings):
                         continue
                     name.encode("utf-8")
                     choices.append((" ".join(name.split()), path.stem))
@@ -312,6 +311,14 @@ class A3TeachingPlugin(TeachingPlugin):
         if "speed_scale" in args:
             validate_speed_scale(args["speed_scale"])
 
+    def _validate_recording_ref(self, manifest):
+        # Check the small stored reference without opening the trajectory.
+        clip = manifest.get("recording")
+        if (not isinstance(clip, dict) or not isinstance(clip.get("binding"), dict)
+                or not isinstance(clip.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", clip["sha256"])):
+            raise ValueError("invalid_recording_reference")
+        self.adapter.store.title(clip.get("filename"))
+
     def _load_draft(self, ident):
         # Invalid files must be skipped in draft_list and block destructive edits.
         try:
@@ -320,6 +327,7 @@ class A3TeachingPlugin(TeachingPlugin):
             if (not isinstance(imported.get("metadata"), dict)
                     or not isinstance(imported.get("compatibility"), dict)):
                 raise ValueError("invalid_import_draft")
+            self._validate_recording_ref(draft)
             return draft
         except (TypeError, AttributeError, RecursionError) as exc:
             raise ValueError("invalid_import_draft") from exc
@@ -341,10 +349,13 @@ class A3TeachingPlugin(TeachingPlugin):
             raise ValueError("invalid_teaching_asset")
         if asset.get("schema") != ASSET_SCHEMA or asset.get("id") != asset_id or asset.get("adapter") != self.name:
             raise ValueError("incompatible_teaching_asset")
+        self._validate_recording_ref(asset)
         return asset
 
     def _read_asset(self, asset_id):
         asset = self._asset_metadata(asset_id)
+        if not isinstance(asset.get("trial"), dict):
+            raise ValueError("invalid_teaching_asset")
         recording = self.adapter.inspect(asset["recording"]["filename"])
         if (recording["sha256"] != asset["recording"]["sha256"] or
                 recording["binding"] != asset["recording"]["binding"]):
@@ -421,7 +432,6 @@ class A3TeachingPlugin(TeachingPlugin):
                     continue
                 try:
                     reference = read(ident)["recording"]["filename"]
-                    self.adapter.store.title(reference)  # Validate the filename without reading the trajectory.
                 except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                     raise ValueError(f"无法核对录制引用，请检查 {directory.name}/{name}。") from exc
                 if reference == filename:

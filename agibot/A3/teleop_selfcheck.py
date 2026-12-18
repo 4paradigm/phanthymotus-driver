@@ -31,25 +31,6 @@ def _check_media():
     np.testing.assert_array_equal(resized[[0, -1]][:, [0, -1]], depth)
 
 
-def check_driver():
-    """Check the ROS interpreter and the real coordinator launch path separately."""
-    import subprocess
-    import numpy
-    from .teleop_process import coordinator_command
-
-    if sys.prefix != sys.base_prefix or numpy.__version__ != "1.21.5":
-        raise RuntimeError("a3_driver_numerical_environment_changed")
-    _check_media()
-    # Start no coordinator, ROS node or robot connection during the build.
-    command = coordinator_command()
-    result = subprocess.check_output([command[0], "-c",
-        "import numpy, pinocchio; print(numpy.__version__, pinocchio.__version__)"],
-        text=True, timeout=30).strip()
-    if result != "2.2.6 3.4.0":
-        raise RuntimeError("a3_coordinator_numerical_environment_changed")
-    return {"driver_numpy": numpy.__version__, "coordinator": result}
-
-
 def check(*, image=False):
     import numpy
     import pinocchio
@@ -107,8 +88,5 @@ def check(*, image=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--image", action="store_true", help="Require ARM64 Linux/Python 3.10 and ROS imports")
-    mode.add_argument("--driver", action="store_true", help="Check the stock ROS interpreter")
-    args = parser.parse_args()
-    print(json.dumps(check_driver() if args.driver else check(image=args.image), indent=2))
+    parser.add_argument("--image", action="store_true", help="Require ARM64 Linux/Python 3.10 and ROS imports")
+    print(json.dumps(check(image=parser.parse_args().image), indent=2))

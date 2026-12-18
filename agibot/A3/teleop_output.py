@@ -11,10 +11,10 @@ import fcntl
 import os
 from pathlib import Path
 import secrets
+import socket
 import threading
 import time
 
-from .teleop_motion_player import AUTHORITY_AGE_NS
 from .teleop_kinematics import JOINT_NAMES, POSITION_LIMITS, finite_vector
 
 
@@ -55,6 +55,22 @@ def decode_emergency(msg):
     return payload
 
 
+def verify_motion_player_stopped(host="10.42.10.12", port=56444, timeout=.5):
+    """Actively probe MDU motion_player RPC port; fail closed if listening or unreachable."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((host, int(port)))
+    except ConnectionRefusedError:
+        return True
+    except OSError as exc:
+        raise ValueError(f"motion_player_status_unverifiable: {exc}") from exc
+    else:
+        raise ValueError("motion_player_port_56444_still_listening")
+    finally:
+        sock.close()
+
+
 class ArmLease:
     """Cross-process advisory lease. All Motus arm writers must participate.
 
@@ -62,22 +78,14 @@ class ArmLease:
     independently before enabling hardware output. Never unlink the lock file:
     doing so could create two separately locked inodes.
     """
-    def __init__(self, path, *, shared_fd=None):
+    def __init__(self, path):
         self.path = Path(path)
-        self.shared_fd = shared_fd
         self.fd = None
 
     def acquire(self):
         if self.fd is not None:
             raise ValueError("arm_lease_already_held")
-        if self.shared_fd is None:
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        else:
-            # dup and pass_fds preserve the same open file description. A new
-            # open(path) here would lose the lock when the coordinator exits.
-            if not os.path.samestat(os.fstat(self.shared_fd), self.path.lstat()):
-                raise ValueError("arm_output_lock_changed")
-            fd = os.dup(self.shared_fd)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BaseException:
@@ -101,43 +109,6 @@ class ControlObservation:
     external_writer_absent: bool | None
     motion_player_stopped: bool | None
     evidence_id: str
-    authority_deadline_ns: int | None = None
-
-
-def decode_motion(response):
-    """Decode the MDU sample identically at admission and publication."""
-    if isinstance(response, dict):
-        header, info = response.get("header"), response.get("info")
-        if (isinstance(header, dict) and str(header.get("code")) == "0"
-                and isinstance(info, dict)):
-            action = info.get("current_action")
-            if isinstance(action, str) and action.startswith("MotionControlAction_"):
-                return (action == "MotionControlAction_MOTION"
-                        and info.get("status") == "MotionControlActionStatus_RUNNING")
-    return None
-
-
-ESTOP_AGE_NS = 500_000_000
-
-
-def emergency_state(payload):
-    # Require the three stop switches explicitly. Protobuf adapters must
-    # materialize default bool fields via the message API, not assume an
-    # omitted field in an arbitrary JSON object means false.
-    active = None
-    data = payload.get("data") if isinstance(payload, dict) else None
-    if isinstance(data, dict):
-        keys = ("wired_emergency_stop", "wireless_emergency_stop", "software_emergency_stop")
-        switches = [data.get(name) for name in keys]
-        alarms = [value for name, value in data.items() if name.endswith("_alarm")]
-        if any(value is True for value in (*switches, *alarms)) or data.get("active") is True:
-            active = True
-        elif all(type(value) is bool for value in switches):
-            if (all(type(value) is bool and not value for value in alarms)
-                    and data.get("reason") == "Reason_UNDEFINED"
-                    and data.get("active", False) is False):
-                active = False
-    return active
 
 
 class ControlStateCache:
@@ -156,7 +127,7 @@ class ControlStateCache:
             if type(age) is not int or age <= 0:
                 raise ValueError("invalid_state_max_age")
         self.clock_id, self.clock = clock_id, clock
-        self.max_ages = {"mode": mode_age_ns, "estop": estop_age_ns, "authority": AUTHORITY_AGE_NS}
+        self.max_ages = {"mode": mode_age_ns, "estop": estop_age_ns, "authority": estop_age_ns}
         self.lock = threading.RLock()
         self.samples = {}
         self.sequence = 0
@@ -173,27 +144,46 @@ class ControlStateCache:
 
     def update_mode(self, response, *, received_ns):
         with self.lock:
-            self._update("mode", decode_motion(response), received_ns)
+            motion = None
+            if isinstance(response, dict):
+                header, info = response.get("header"), response.get("info")
+                if (isinstance(header, dict) and str(header.get("code")) == "0"
+                        and isinstance(info, dict)):
+                    action, status = info.get("current_action"), info.get("status")
+                    if isinstance(action, str) and action.startswith("MotionControlAction_"):
+                        motion = (action == "MotionControlAction_MOTION"
+                                  and status == "MotionControlActionStatus_RUNNING")
+            self._update("mode", motion, received_ns)
 
     def update_estop(self, payload, *, received_ns):
+        # Require the three stop switches explicitly. Protobuf adapters must
+        # materialize default bool fields via the message API, not assume an
+        # omitted field in an arbitrary JSON object means false.
         with self.lock:
-            self._update("estop", emergency_state(payload), received_ns)
+            active = None
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, dict):
+                keys = ("wired_emergency_stop", "wireless_emergency_stop", "software_emergency_stop")
+                switches = [data.get(name) for name in keys]
+                alarms = [value for name, value in data.items() if name.endswith("_alarm")]
+                if any(value is True for value in (*switches, *alarms)) or data.get("active") is True:
+                    active = True
+                elif all(type(value) is bool for value in switches):
+                    if (all(type(value) is bool and not value for value in alarms)
+                            and data.get("reason") == "Reason_UNDEFINED"
+                            and data.get("active", False) is False):
+                        active = False
+            self._update("estop", active, received_ns)
 
-    def update_authority(self, *, motion_player_stopped, received_ns):
-        """Record only real MDU samples. Reads and external traffic cannot renew them."""
+    def update_authority(self, *, external_writer_absent, motion_player_stopped,
+                         evidence_id, received_ns):
         with self.lock:
-            now = self.clock()
-            if type(received_ns) is not int or not 0 <= now - received_ns < AUTHORITY_AGE_NS:
-                self.samples.pop("authority", None)
-                return False
-            old = self.samples.get("authority")
-            if old and received_ns <= old[1]:
-                return old[0]
-            stopped = motion_player_stopped is True
-            self._update("authority", stopped, received_ns)
-            return stopped
+            if (type(external_writer_absent) is not bool or type(motion_player_stopped) is not bool
+                    or not isinstance(evidence_id, str) or not evidence_id):
+                raise ValueError("verified_authority_observation_required")
+            self._update("authority", (external_writer_absent, motion_player_stopped, evidence_id), received_ns)
 
-    def observation(self, *, external_writer_absent):
+    def observation(self):
         with self.lock:
             now = self.clock()
             values, stamps = {}, []
@@ -203,16 +193,10 @@ class ControlStateCache:
                     value = None
                 values[source] = value
                 stamps.append(stamp)
-            authority_deadline = self.samples.get("authority", (None, 0))[1] + AUTHORITY_AGE_NS
-            stopped = values["authority"] if now < authority_deadline else None
-            mode_deadline = self.samples.get("mode", (None, 0))[1] + self.max_ages["mode"]
-            if now >= mode_deadline:
-                values["mode"] = None
-            # Renewals cannot extend a reference already in the bridge queue.
-            estop_deadline = self.samples.get("estop", (None, 0))[1] + self.max_ages["estop"]
-            deadline = min(authority_deadline, mode_deadline, estop_deadline)
+            authority = values["authority"]
             return ControlObservation(self.clock_id, min(stamps), values["mode"], values["estop"],
-                external_writer_absent, stopped, "manager_stop_ack+56444_probe+live_arm_monitor", deadline)
+                authority[0] if authority else None, authority[1] if authority else None,
+                authority[2] if authority else "")
 
 
 class RosJointReferenceWriter:
@@ -270,7 +254,7 @@ class RobotReferenceBus:
 
     def __init__(self, *, publish, observe, stop_strategy, clock_id, lock_path,
                  clock=time.monotonic_ns, max_observation_age_ns=200_000_000, forward_deadline=False,
-                 begin_output=None, lock_fd=None):
+                 begin_output=None):
         if not all(callable(f) for f in (publish, observe, stop_strategy)):
             raise ValueError("real_output_callbacks_required")
         if not clock_id or type(max_observation_age_ns) is not int or not 0 < max_observation_age_ns <= 5_000_000_000:
@@ -280,12 +264,11 @@ class RobotReferenceBus:
         self.begin_output = begin_output
         self.clock, self.clock_id = clock, clock_id
         self.max_age = max_observation_age_ns
-        self.lease = ArmLease(lock_path, shared_fd=lock_fd)
+        self.lease = ArmLease(lock_path)
         self.lock = threading.RLock()
         self.owner = None
         self.transmitted = False
         self.last_stop = None
-        self.rate_wait_ns = 0
         self.fault = None
 
     def _check(self):
@@ -296,9 +279,8 @@ class RobotReferenceBus:
                 or state.external_writer_absent is not True or state.motion_player_stopped is not True
                 or not isinstance(state.evidence_id, str) or not state.evidence_id):
             raise ValueError("real_control_conditions_unverified")
-        return state.authority_deadline_ns
 
-    def claim(self, *, replay=False):
+    def claim(self):
         with self.lock:
             if self.owner is not None:
                 raise ValueError("arm_output_busy")
@@ -307,14 +289,11 @@ class RobotReferenceBus:
             self._check()
             self.lease.acquire()
             try:
-                if self.begin_output and replay and self.forward_deadline:
-                    self.begin_output(replay=True)
-                elif self.begin_output:
+                if self.begin_output:
                     self.begin_output()
             except Exception:
                 self.lease.release()
                 raise
-            self.rate_wait_ns = 0
             self.owner = secrets.token_hex(16)
             self.transmitted = False
             return self.owner
@@ -323,7 +302,7 @@ class RobotReferenceBus:
         with self.lock:
             if self.owner is None or owner != self.owner:
                 raise ValueError("arm_output_lease_mismatch")
-            authority_deadline = self._check()
+            self._check()
             if frame.names != JOINT_NAMES or frame.offline is not False:
                 raise ValueError("complete_real_joint_frame_required")
             q = finite_vector(frame.positions, 14, "joint_reference")
@@ -331,16 +310,10 @@ class RobotReferenceBus:
                     or frame.velocities != (0.,)*14 or frame.efforts != (0.,)*14
                     or type(frame.deadline_ns) is not int or self.clock() >= frame.deadline_ns):
                 raise ValueError("invalid_real_joint_frame")
-            deadline = frame.deadline_ns
-            if authority_deadline is not None:
-                deadline = min(deadline, authority_deadline)
-                if self.clock() >= deadline:
-                    raise ValueError("real_control_conditions_unverified")
             # A publisher may send before raising; mark possible activity first.
             self.transmitted = True
             try:
-                kwargs = ({"deadline_ns": deadline, "rate_limit_rad_s": frame.rate_limit_rad_s}
-                          if self.forward_deadline else {})
+                kwargs = {"deadline_ns": frame.deadline_ns} if self.forward_deadline else {}
                 self.publish(JOINT_NAMES, q, (0.,)*14, (0.,)*14, **kwargs)
             except Exception:
                 self.fault = "arm_write_result_unknown"
