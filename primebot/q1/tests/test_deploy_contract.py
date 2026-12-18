@@ -57,6 +57,13 @@ class DeployContract(unittest.TestCase):
             self.assertIn(env_path, dockerfile)
         self.assertIn('AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/q1_ws/install:/ros_ws/install:/opt/ros/humble', dockerfile)
         self.assertIn('LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib', dockerfile)
+        # Direct review-runner invocations must keep working even when the
+        # runner does not source setup.bash or replaces PYTHONPATH.
+        self.assertIn('> "$site/q1_ros_overlays.pth"', dockerfile)
+        self.assertIn('/usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-packages', dockerfile)
+        self.assertIn('sitecustomize.py', dockerfile)
+        self.assertIn('/etc/ld.so.conf.d/q1-ros.conf', dockerfile)
+        self.assertIn("env -i PATH=/usr/bin:/bin /usr/bin/python3 -c \"import rclpy; from aimdk_msgs.msg import Bms", dockerfile)
         self.assertNotIn('jsonschema>=4,<5', dockerfile)
         self.assertIn('jsonschema>=4,<5', requirements)
         # Audio messages come from the Core ROS overlay; this smoke check must

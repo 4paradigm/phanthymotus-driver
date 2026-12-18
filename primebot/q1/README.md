@@ -531,11 +531,12 @@ default true) and are video-only otherwise.
 
 ## Tests
 
-Run the suite in the Q1 driver image. Source ROS 2 and both installed overlays
-before invoking pytest so `rclpy` and the compiled Q1 SDK messages are importable.
-The command installs the test-only requirements, including `pytest` and
-`jsonschema`. Container network access is used for that installation. The DDS tests
-use isolated ROS domains and simulated publishers.
+Run the suite in the Q1 driver image. The image registers ROS 2 and both
+installed overlays for direct `/usr/bin/python3` invocation, so the review runner
+does not depend on inheriting `PYTHONPATH` or sourcing setup files. The command
+installs the test-only requirements, including `pytest` and `jsonschema`. Container
+network access is used for that installation. The DDS tests use isolated ROS
+domains and simulated publishers.
 
 The DDS integration tests use simulated publishers and SDK services on isolated domains.
 The default suite includes the battery integration test. Set `Q1_RUN_DDS_TESTS=1`
@@ -544,7 +545,7 @@ to run the optional `test_dds_link.py` against its fake Q1 controller.
 ```bash
 docker run --rm \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
-  <pre-provisioned test runner image> bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && /usr/bin/python3 -m pytest -q /work/primebot/q1/tests'
+  <pre-provisioned test runner image> bash -ec '/usr/bin/python3 -m pytest -q /work/primebot/q1/tests'
 ```
 
 Run the optional DDS link integration test separately with `-e Q1_RUN_DDS_TESTS=1`

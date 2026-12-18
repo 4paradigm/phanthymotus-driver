@@ -33,6 +33,53 @@ ENV AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/q1_ws/install:/ros_ws/install:/
     PYTHONPATH=/q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages:/q1_ws/install/aimdk_msgs/lib/python3.10/site-packages:/ros_ws/install/local/lib/python3.10/dist-packages:/ros_ws/install/lib/python3.10/site-packages:/opt/ros/humble/local/lib/python3.10/dist-packages:/opt/ros/humble/lib/python3.10/site-packages:/work \
     LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib \
     PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DISTRO=humble
+# Review runners invoke /usr/bin/python3 directly instead of sourcing ROS setup files.
+# Register every overlay with Python and the dynamic linker so direct invocation
+# has the same imports as the normal sourced entrypoint.
+RUN for site in /usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-packages; do \
+      mkdir -p "$site" && \
+      printf '%s\n' \
+        /q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages \
+        /q1_ws/install/aimdk_msgs/lib/python3.10/site-packages \
+        /ros_ws/install/local/lib/python3.10/dist-packages \
+        /ros_ws/install/lib/python3.10/site-packages \
+        /opt/ros/humble/local/lib/python3.10/dist-packages \
+        /opt/ros/humble/lib/python3.10/site-packages \
+        > "$site/q1_ros_overlays.pth"; \
+    done && \
+    printf '%s\n' /q1_ws/install/aimdk_msgs/lib /ros_ws/install/lib /opt/ros/humble/lib \
+      > /etc/ld.so.conf.d/q1-ros.conf && ldconfig
+RUN cat > /usr/local/lib/python3.10/dist-packages/sitecustomize.py <<'PY'
+import os
+import sys
+
+_OVERLAY_PYTHON = (
+    "/q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages",
+    "/q1_ws/install/aimdk_msgs/lib/python3.10/site-packages",
+    "/ros_ws/install/local/lib/python3.10/dist-packages",
+    "/ros_ws/install/lib/python3.10/site-packages",
+    "/opt/ros/humble/local/lib/python3.10/dist-packages",
+    "/opt/ros/humble/lib/python3.10/site-packages",
+)
+_OVERLAY_PREFIXES = ("/q1_ws/install/aimdk_msgs", "/q1_ws/install", "/ros_ws/install", "/opt/ros/humble")
+_OVERLAY_LIBS = ("/q1_ws/install/aimdk_msgs/lib", "/ros_ws/install/lib", "/opt/ros/humble/lib")
+
+def _prepend_env(name, values):
+    current = [item for item in os.environ.get(name, "").split(os.pathsep) if item]
+    merged = list(values)
+    merged.extend(item for item in current if item not in merged)
+    os.environ[name] = os.pathsep.join(merged)
+
+_prepend_env("AMENT_PREFIX_PATH", _OVERLAY_PREFIXES)
+_prepend_env("PYTHONPATH", _OVERLAY_PYTHON)
+_prepend_env("LD_LIBRARY_PATH", _OVERLAY_LIBS)
+for _path in _OVERLAY_PYTHON:
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+PY
+RUN cp /usr/local/lib/python3.10/dist-packages/sitecustomize.py \
+      /usr/lib/python3/dist-packages/sitecustomize.py
+RUN env -i PATH=/usr/bin:/bin /usr/bin/python3 -c "import rclpy; from aimdk_msgs.msg import Bms; print('Q1 direct ROS imports: ok')"
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN command -v parec >/dev/null && /bin/bash -ec \
     'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
