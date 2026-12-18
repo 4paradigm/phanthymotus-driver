@@ -72,6 +72,105 @@ class FakeNodes:
     def motion_summary(self): return {"state": 17}
 
 
+class RemoteControllerTests(unittest.TestCase):
+    def setUp(self):
+        self.modules = {
+            "std_msgs.msg": SimpleNamespace(String=SimpleNamespace),
+            "drdds.msg": SimpleNamespace(Steer=object),
+            "rclpy.qos": Mock(),
+        }
+        imports = patch.dict(sys.modules, self.modules)
+        imports.start()
+        self.addCleanup(imports.stop)
+        self.nodes = Mock()
+        self.card = m20.M20RemoteControllerPlugin(self.nodes, "host")
+        self.addCleanup(self.card.stop)
+        self.robot = self.nodes.robot
+        self.publish = self.nodes.core.create_publisher.return_value.publish
+
+    def start_card(self):
+        self.card.dispatch("start", {})
+        return self.robot.create_subscription.call_args.args[2], self.robot.create_timer.call_args.args[1]
+
+    @staticmethod
+    def steer(**axes):
+        data = dict(x=0., y=0., z=0., roll=0., pitch=0., yaw=0.)
+        return SimpleNamespace(data=SimpleNamespace(**{**data, **axes}))
+
+    def output(self):
+        return json.loads(self.publish.call_args.args[0].data)
+
+    def test_waiting_neutral_latest_axes_and_expiry(self):
+        definition = self.card.get_tool()
+        self.assertEqual(("remote_controller", "sensor", False),
+                         (definition["name"], definition["type"], definition["multiInstance"]))
+        self.assertEqual([{"topic": "/host/lynx_m20/remote_controller", "format": "data/json"}],
+                         definition["topic_out"])
+        self.card.start()
+        self.robot.create_subscription.assert_not_called()
+        receive, tick = self.start_card()
+        self.assertEqual((object, "/HANDLE_STEER"), self.robot.create_subscription.call_args.args[:2])
+        self.assertEqual(0.1, self.robot.create_timer.call_args.args[0])
+        tick()
+        self.assertEqual("waiting", self.output()["input_stream_status"])
+        self.assertIsNone(self.output()["axis_x"])
+        with patch.object(m20.time, "monotonic", return_value=10.) as clock:
+            receive(self.steer())
+            tick()
+            self.assertTrue(self.output()["fresh"])
+            self.assertFalse(self.output()["nonzero_input"])
+            clock.return_value = 10.1
+            receive(self.steer(x=.1))
+            axes = dict(x=-1., y=1., z=.04, roll=-.3, pitch=.5, yaw=-.7)
+            receive(self.steer(**axes))
+            tick()
+            tick()
+            self.assertEqual(3, self.publish.call_count)
+            self.assertTrue(self.output()["nonzero_input"])
+            self.assertEqual(axes, {k: self.output()["axis_" + k] for k in axes})
+            self.assertEqual(-1., self.card.dispatch("read", {})["axis_x"])
+            clock.return_value = 13.1
+            tick()
+            self.assertEqual("stale", self.output()["input_stream_status"])
+            self.assertIsNone(self.output()["axis_x"])
+            self.assertIsNone(self.card.dispatch("info", {})["nonzero_input"])
+
+    def test_bad_input_clears_all_axes_then_recovers(self):
+        receive, tick = self.start_card()
+        for value in (None, True, 1.01, -1.01, float("nan"), float("inf")):
+            with self.subTest(value=value):
+                receive(self.steer(x=1.))
+                receive(self.steer(yaw=value))
+                tick()
+                self.assertEqual("invalid", self.output()["input_stream_status"])
+                self.assertIsNone(self.output()["axis_x"])
+                self.assertFalse(self.output()["fresh"])
+        receive(self.steer(roll=.04))
+        tick()
+        self.assertEqual(.04, self.output()["axis_roll"])
+        self.assertFalse(self.output()["nonzero_input"])
+
+    def test_restart_rejects_callbacks_from_previous_subscription(self):
+        receive, tick = self.start_card()
+        self.start_card()
+        self.robot.create_subscription.assert_called_once()
+        receive(self.steer(x=1.))
+        for _ in range(2):
+            self.card.dispatch("stop", {})
+        self.robot.destroy_subscription.assert_called_once_with(self.robot.create_subscription.return_value)
+        self.robot.destroy_timer.assert_called_once_with(self.robot.create_timer.return_value)
+        _, new_tick = self.start_card()
+        receive(self.steer(x=-1.))
+        tick()
+        self.publish.assert_not_called()
+        new_tick()
+        self.assertEqual("waiting", self.output()["input_stream_status"])
+        self.card.stop()
+        self.assertEqual("closed", self.card.dispatch("start", {})["state"])
+        self.robot.create_publisher.assert_not_called()
+        self.nodes.native.request.assert_not_called()
+
+
 class LynxM20ContractTests(unittest.TestCase):
     def make_stream_nodes(self):
         nodes = object.__new__(m20.M20Nodes)

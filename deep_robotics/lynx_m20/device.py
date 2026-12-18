@@ -650,6 +650,116 @@ class M20MotionEventsPlugin:
                 "topic": self.nodes.motion_event_topic, "format": "data/json"}
 
 
+class M20RemoteControllerPlugin:
+    """Observe HANDLE_STEER only while the Canvas card is running."""
+
+    AXES = ("x", "y", "z", "roll", "pitch", "yaw")
+
+    def __init__(self, nodes, namespace):
+        from std_msgs.msg import String
+
+        self._robot = nodes.robot
+        self._topic = f"/{namespace}/lynx_m20/remote_controller"
+        self._publisher = nodes.core.create_publisher(String, self._topic, 1)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._session = None
+        self._axes = self._received = None
+
+    def get_tool(self):
+        return tool("remote_controller", "sensor", "山猫 M20 遥控器六轴输入（仅观测，不判定接管）",
+                    topic_out=[{"topic": self._topic, "format": "data/json"}])
+
+    def start(self):
+        pass  # The bundle starts before Canvas requests a subscription.
+
+    def _subscribe(self):
+        from drdds.msg import Steer
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
+
+        # Callbacks queued before stop must not affect a subsequent start.
+        session = object()
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self._sub = self._robot.create_subscription(
+            Steer, "/HANDLE_STEER", lambda msg: self._receive(session, msg), qos)
+        try:
+            self._timer = self._robot.create_timer(0.1, lambda: self._publish(session))
+        except Exception:
+            self._robot.destroy_subscription(self._sub)
+            raise
+        self._session = session
+        self._last_output = None
+
+    def _unsubscribe(self):
+        if self._session is not None:
+            self._session = self._axes = self._received = None
+            self._robot.destroy_timer(self._timer)
+            self._robot.destroy_subscription(self._sub)
+
+    def stop(self):
+        with self._lock:
+            self._closed = True
+            self._unsubscribe()
+
+    def _receive(self, session, msg):
+        with self._lock:
+            if session is not self._session:
+                return
+            data = getattr(msg, "data", None)
+            axes = tuple(getattr(data, key, None) for key in self.AXES)
+            valid = all(type(v) in (int, float) and -1 <= v <= 1 for v in axes)
+            self._axes = axes if valid else None
+            self._received = time.monotonic()
+
+    def _snapshot(self, now):
+        age = None if self._received is None else now - self._received
+        if self._session is None:
+            status = "stopped"
+        elif age is None:
+            status = "waiting"
+        elif age >= STREAM_STALE_AFTER_S:
+            status = "stale"
+        elif self._axes is None:
+            status = "invalid"
+        else:
+            status = "receiving"
+        axes = self._axes if status == "receiving" else None
+        return {
+            "input_stream_status": status, "fresh": axes is not None,
+            "last_sample_age_s": None if age is None else round(age, 3),
+            "nonzero_input": None if axes is None else any(abs(v) > 0.05 for v in axes),
+            **{f"axis_{key}": axes[i] if axes is not None else None for i, key in enumerate(self.AXES)},
+        }
+
+    def _publish(self, session):
+        from std_msgs.msg import String
+
+        with self._lock:
+            if session is not self._session:
+                return
+            now = time.monotonic()
+            sample = self._snapshot(now)
+            key = (self._received, sample["input_stream_status"])
+            # Late viewers need the waiting/stale status, never a replay of old axes.
+            if key == self._last_output and (sample["fresh"] or now - self._published_at < 1):
+                return
+            self._publisher.publish(String(data=json.dumps(sample, allow_nan=False)))
+            self._last_output, self._published_at = key, now
+
+    def dispatch(self, action, args):
+        with self._lock:
+            if action == "stop":
+                self._unsubscribe()
+                return {"state": "idle"}
+            if action == "start" and self._session is None and not self._closed:
+                self._subscribe()
+            if action in ("start", "info", "read", "remote_controller"):
+                state = "running" if self._session else "ready"
+                return {"state": "closed" if self._closed else state,
+                        "topic_out": self.get_tool()["topic_out"], **self._snapshot(time.monotonic())}
+        return None
+
+
 class M20ChargePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tool(self):
@@ -821,6 +931,7 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        plugins.append(M20RemoteControllerPlugin(nodes, namespace))
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
