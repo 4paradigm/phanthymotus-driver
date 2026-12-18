@@ -285,7 +285,6 @@ class ScreenMediaTests(unittest.TestCase):
 
     def test_transport_sends_only_sdk_fields_and_correlates_response(self):
         screen = self.screen
-        screen.io_lock = threading.Lock()
         screen.counter = 0
         screen.worker = NS(is_alive=lambda: True)
         screen.channel = Mock()

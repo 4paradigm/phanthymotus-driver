@@ -277,6 +277,8 @@ class TemporaryImages:
 
 
 class ScreenMediaCard:
+    """Media rendering and temporary PNGs atop the shared ExpressionCard screen service."""
+
     PREFIX = "screen_media"
 
     def __init__(self, screen, config):
@@ -297,7 +299,7 @@ class ScreenMediaCard:
             "show_drawing": (["image_base64", "background"], "接收已绘制的 PNG/JPEG/WEBP/BMP 图片 Base64"),
             "reset": ([], "请求恢复平静表情"),
             "ui": ([], "打开临时手绘工作台"),
-            "stop": ([], "画布停止，仅结束卡片生命周期"),
+            "stop": ([], "画布停止；保留当前屏幕内容，临时 PNG 图片服务继续运行至驱动关闭"),
         }
         schema = action_schema(actions, {
             "path": {"type": "string", "description": "Q1 本机绝对路径；图片可使用 HTTP(S) URL"},

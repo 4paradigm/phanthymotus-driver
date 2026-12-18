@@ -531,7 +531,7 @@ class SpeechFaceTest(unittest.TestCase):
         self.assertEqual(f.start()["state"], "skipped")
         self.assertIsNone(f.card.speech_effect._deferred_thread)
 
-    def test_busy_canvas_stop_does_not_wait_or_change_pending_release(self):
+    def test_busy_canvas_stop_is_deferred_and_core_info_polls_completion(self):
         f = self.fixture()
         arbiter = f.card.speech_effect
         f.start("native")
@@ -545,8 +545,8 @@ class SpeechFaceTest(unittest.TestCase):
             stop_thread.start()
             stop_thread.join(2)
             self.assertFalse(stop_thread.is_alive())
-            self.assertEqual(result["state"], "busy")
-            self.assertIs(result["busy"], True)
+            self.assertEqual(result["state"], "stopping")
+            self.assertIs(result["speech_stop_pending"], True)
             self.assertIs(result["request_sent"], False)
             self.assertFalse(f.card.closed.is_set())
             self.assertEqual(arbiter.speech_seq, sequence)
@@ -554,17 +554,87 @@ class SpeechFaceTest(unittest.TestCase):
             self.assertEqual(arbiter.native_trace, "native")
             self.assertEqual(arbiter.showing, "on_speaking")
             self.assertEqual(len(f.playbacks), 1)
+            requests = f.card._request.call_count
+            info = self.call_without_waiting(lambda: f.card.dispatch("info", {}))
+            self.assertEqual(info["state"], "stopping")
+            self.assertIs(info["speech_stop_pending"], True)
+            self.assertEqual(f.card._request.call_count, requests)
+            self.assertEqual(self.call_without_waiting(lambda: f.card.dispatch("stop", {}))["state"], "stopping")
+            self.assertEqual(self.call_without_waiting(lambda: f.start("new"))["state"], "skipped")
         finally:
             f.card.lock.release()
             stop_thread.join(2)
+        f.wait_deferred()
+        info = f.card.dispatch("info", {})
+        self.assertEqual(info["state"], "idle")
+        self.assertIs(info["speech_stop_pending"], False)
+        self.assertIs(info["speech_release"]["accepted"], True)
+        f.card._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
         f.run_timers()
         self.assertEqual(len(f.playbacks), 2)
         self.assert_emotion(f.playbacks[-1], "calm", 1)
+
+    def test_deferred_canvas_stop_preserves_manual_screen(self):
+        f = self.fixture()
+        f.start()
+        self.assertTrue(f.card.dispatch("play", {"emotion": "happy"})["accepted"])
+        f.card.lock.acquire()
+        try:
+            self.assertEqual(self.call_without_waiting(lambda: f.card.dispatch("stop", {}))["state"], "stopping")
+        finally:
+            f.card.lock.release()
+        f.wait_deferred()
+        self.assertEqual(len(f.playbacks), 2)
+        info = f.card.dispatch("info", {})
+        self.assertEqual(info["state"], "idle")
+        self.assertEqual(info["speech_effect"]["showing"], "manual")
+        self.assertEqual(info["speech_release"]["state"], "skipped")
+
+    def test_canvas_stop_reports_failed_release_and_later_operations_clear_snapshot(self):
+        for response, expected in ((UNKNOWN, "unknown"), (REJECTED, "rejected"),
+                                   ({"state": "unavailable", "accepted": False}, "error")):
+            with self.subTest(response=response):
+                f = self.fixture()
+                f.start()
+                f.responses.append(response)
+                f.card.lock.acquire()
+                try:
+                    stop = self.call_without_waiting(lambda: f.card.dispatch("stop", {}))
+                    self.assertEqual(stop["state"], "stopping")
+                finally:
+                    f.card.lock.release()
+                f.wait_deferred()
+                info = f.card.dispatch("info", {})
+                self.assertEqual(info["state"], expected)
+                self.assertIs(info["speech_stop_pending"], False)
+                self.assertEqual(info["speech_effect"]["showing"], "on_speaking")
+                self.assertEqual(info["speech_release"], response)
+                # A confirmed manual reset can recover the screen and clear the old result.
+                self.assertTrue(f.media.dispatch("reset", {})["accepted"])
+                self.assertEqual(f.card.dispatch("info", {})["state"], "ready")
+
+        f = self.fixture()
+        f.start()
+        f.responses.append(UNKNOWN)
+        self.assertEqual(f.card.dispatch("stop", {})["state"], "unknown")
+        # Retrying explicitly still knows the previous automatic loop may be active.
+        self.assertEqual(f.card.dispatch("stop", {})["state"], "idle")
+        self.assert_emotion(f.playbacks[-1], "calm", 1)
+        self.assertEqual(f.card.dispatch("start", {})["state"], "ready")
+        self.assertEqual(f.card.dispatch("info", {})["state"], "ready")
+
+    def test_stop_schema_declares_core_pending_and_failed_states(self):
+        f = self.fixture()
+        rule = f.card.get_tool()["inputSchema"]["x-stop"]
+        self.assertIn("stopping", rule["pending_states"])
+        self.assertIs(rule["pending_flags"]["speech_stop_pending"], True)
+        self.assertEqual(set(rule["failed_states"]), {"unknown", "rejected"})
 
     def test_invalid_config_disables_hooks_and_keeps_manual_screen_working(self):
         bad_effects = (
             {"emotion": "not-an-emotion"},
             {"emotion": "speaking", "repeat": -1},
+            {"emotion": "speaking", "repeat": 1},
             {"emotion": "speaking", "repeat": True},
             {"emotion": "speaking", "repeat": 2147483648},
             {"e_path": "http://fixture.invalid/speaking.mp4"},

@@ -46,14 +46,15 @@ class ExpressionContracts(unittest.TestCase):
 
     def test_deployment_custom_assets_and_strict_value_validation(self):
         config = {"effects": {"on_speaking": {"emotion": "speaking"}}}
-        env = {"Q1_SPEAKING_E_PATH": "/opt/face/speaking.mp4", "Q1_SPEAKING_REPEAT": "3",
+        env = {"Q1_SPEAKING_E_PATH": "/opt/face/speaking.mp4", "Q1_SPEAKING_REPEAT": "0",
                "Q1_SPEAKING_IDLE_E_PATH": "/opt/face/idle.mp4", "Q1_SPEAKING_IDLE_HOLD": "true"}
         with patch.dict(os.environ, env, clear=True):
             speaking, idle = speaking_requests(config)
         self.assertEqual(playback_spec(*speaking)["file_paths"], ["/opt/face/speaking.mp4"])
-        self.assertEqual(playback_spec(*speaking)["loop_count"], 3)
+        self.assertEqual(playback_spec(*speaking)["loop_count"], 0)
         self.assertEqual(playback_spec(*idle)["loop_count"], 0)
         for invalid in ({"Q1_SPEAKING_EMOTION": "speaking", "Q1_SPEAKING_REPEAT": "invalid"},
+                        {"Q1_SPEAKING_EMOTION": "speaking", "Q1_SPEAKING_REPEAT": "3"},
                         {"Q1_SPEAKING_EMOTION": "speaking", "Q1_SPEAKING_E_PATH": "/opt/a.mp4"},
                         {"Q1_SPEAKING_EMOTION": "speaking", "Q1_SPEAKING_IDLE_HOLD": "1"}):
             with self.subTest(env=invalid), patch.dict(os.environ, invalid, clear=True):
@@ -63,7 +64,6 @@ class ExpressionContracts(unittest.TestCase):
     def card(self):
         card = ExpressionCard.__new__(ExpressionCard)
         card.lock = threading.Lock()
-        card.io_lock = threading.Lock()
         card.closed = threading.Event()
         card._request = Mock(return_value={"state": "accepted"})
         card.worker = NS(pid=None, is_alive=lambda: False)
@@ -143,28 +143,12 @@ class ExpressionContracts(unittest.TestCase):
                 card.channel.send.side_effect = send
                 card.channel.poll.side_effect = poll
                 card._request = ExpressionCard._request.__get__(card)
-                with patch("expression.time.monotonic", side_effect=lambda: elapsed[0]):
+                with card.lock, patch("expression.time.monotonic", side_effect=lambda: elapsed[0]):
                     reply = card._request("reset", {}, reply_timeout=timeout)
                 self.assertEqual(reply["state"], "unknown")
                 self.assertAlmostEqual(elapsed[0], expected)
-                self.assertFalse(card.io_lock.locked())
                 card.channel.send.assert_called_once()
                 card.channel.recv.assert_not_called()
-
-    def test_shutdown_reply_does_not_wait_on_busy_io_lock(self):
-        card = self.card()
-        card.worker = NS(pid=None, is_alive=lambda: True)
-        card.io_lock = Mock()
-        card.io_lock.acquire.return_value = False
-        card.channel = Mock()
-        card._request = ExpressionCard._request.__get__(card)
-        reply = card._request("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
-        self.assertEqual(reply["state"], "busy")
-        self.assertIs(reply["busy"], True)
-        self.assertFalse(reply["request_sent"])
-        card.io_lock.acquire.assert_called_once_with(blocking=False)
-        card.io_lock.release.assert_not_called()
-        card.channel.send.assert_not_called()
 
     def test_shutdown_release_exception_logs_its_type_and_still_closes(self):
         card = self.card()

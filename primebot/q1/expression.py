@@ -80,6 +80,8 @@ def speaking_requests(config):
         return None
     env_repeat = os.environ.get("Q1_SPEAKING_REPEAT")
     repeat = loop_count(int(env_repeat) if env_repeat else effect.get("repeat", 0))
+    if repeat != 0:
+        raise ValueError("说话表情 repeat 必须为 0（持续循环至语音结束）")
     speaking = ("play_video", {"path": path, "loop_count": repeat}) if path else (
         "play_effect", {"emotion": emotion, "loop_count": repeat})
     idle_path, idle_hold = config.get("idle_e_path", ""), config.get("idle_hold", False)
@@ -193,7 +195,6 @@ class ExpressionCard:
         self.worker = ctx.Process(target=expression_worker,
                                   args=(robot_domain, child, self.stopping))
         self.lock = threading.Lock()
-        self.io_lock = threading.Lock()
         self.closed = threading.Event()
         self.counter = 0
         self.last_request = None
@@ -220,6 +221,8 @@ class ExpressionCard:
         if self.speech_effect is not None:
             schema["x-hooks"] = {hook: {"action": "effect", "params": {"hook_id": hook}}
                                  for hook in SpeakingArbiter.HOOKS}
+            schema["x-stop"] = {"pending_states": ["stopping"], "pending_flags": {"speech_stop_pending": True},
+                                "failed_states": ["unknown", "rejected"]}
             description += "已启用说话状态表情联动。"
         return tool(self.PREFIX, "actuator", description, schema)
 
@@ -247,59 +250,55 @@ class ExpressionCard:
         self.child.close()
 
     def _request(self, action, args, *, reply_timeout=None):
+        """Send one worker request while the caller owns the shared screen lock."""
         if self.closed.is_set() or not self.worker.is_alive():
             return {"state": "error", "request_sent": False, "accepted": False,
                     "playback_completed": None,
                     "message": "表情驱动未启动或已关闭"}
         deadline = None if reply_timeout is None else time.monotonic() + reply_timeout
-        if not self.io_lock.acquire(blocking=reply_timeout is None):
-            return {"state": "busy", "busy": True, "request_sent": False, "accepted": False,
-                    "playback_completed": None, "message": "表情请求通道正忙"}
+        self.counter += 1
+        request_id = self.counter
         try:
-            self.counter += 1
-            request_id = self.counter
+            # Only send the validated SDK fields. Core can supply other hidden canvas
+            # fields (including a previous image_base64 value) alongside this action.
+            spec = playback_spec(action, args) if action != "info" else None
+            self.channel.send({"id": request_id, "action": action, "spec": spec})
+        except (BrokenPipeError, OSError) as exc:
+            return {"state": "error", "request_sent": False, "accepted": False,
+                    "request_id": request_id, "playback_completed": None,
+                    "message": f"表情进程通道不可用：{exc}"}
+        if deadline is None:
+            deadline = time.monotonic() + REPLY_TIMEOUT
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                # Only send the validated SDK fields. Core can supply other hidden canvas
-                # fields (including a previous image_base64 value) alongside this action.
-                spec = playback_spec(action, args) if action != "info" else None
-                self.channel.send({"id": request_id, "action": action, "spec": spec})
-            except (BrokenPipeError, OSError) as exc:
-                return {"state": "error", "request_sent": False, "accepted": False,
-                        "request_id": request_id, "playback_completed": None,
-                        "message": f"表情进程通道不可用：{exc}"}
-            if deadline is None:
-                deadline = time.monotonic() + REPLY_TIMEOUT
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                try:
-                    has_reply = self.channel.poll(min(.05, remaining))
-                except (OSError, EOFError):
-                    break
-                if not has_reply:
-                    continue
-                try:
-                    reply = self.channel.recv()
-                except (EOFError, OSError):
-                    break
-                if isinstance(reply, dict) and reply.get("id") == request_id:
-                    reply.pop("id", None)
-                    reply["request_id"] = request_id
-                    return reply
-        finally:
-            self.io_lock.release()
+                has_reply = self.channel.poll(min(.05, remaining))
+            except (OSError, EOFError):
+                break
+            if not has_reply:
+                continue
+            try:
+                reply = self.channel.recv()
+            except (EOFError, OSError):
+                break
+            if isinstance(reply, dict) and reply.get("id") == request_id:
+                reply.pop("id", None)
+                reply["request_id"] = request_id
+                return reply
         return {"state": "unknown", "request_sent": None, "accepted": None,
                 "request_id": request_id, "playback_completed": None,
                 "message": "表情进程未在预期时间内响应；未确认是否已发送"}
 
     def dispatch(self, action, args):
         if action in ("start", "stop"):
-            if action == "stop" and self.speech_effect is not None:
-                release = self.speech_effect.stop_canvas(blocking=False, reply_timeout=STOP_REPLY_TIMEOUT)
-                if release["state"] == "busy":
-                    return release
-                return {**release, "state": "idle", "speech_release": release}
+            if self.speech_effect is not None:
+                if action == "stop":
+                    return self.speech_effect.stop_canvas(blocking=False, reply_timeout=STOP_REPLY_TIMEOUT)
+                pending = self.speech_effect.clear_completed_stop()
+                if pending is not None:
+                    return pending
             return {"state": "ready" if action == "start" else "idle",
                     "request_sent": False,
                     "message": "画布生命周期不播放、不清空表情；需要恢复平静时选择 reset"}
@@ -328,14 +327,24 @@ class ExpressionCard:
         if self.closed.is_set():
             return {"state": "error", "request_sent": False, "accepted": False,
                     "playback_completed": None, "message": "表情驱动已关闭"}
+        stop_query = action == "info" and origin == "expression" and self.speech_effect is not None
+        if stop_query:
+            stop_info = self.speech_effect.stop_status()
+            if stop_info is not None and stop_info["speech_stop_pending"]:
+                return {**stop_info, "busy": True, "request_sent": False, "last_request": self.last_request}
         if not self.lock.acquire(blocking=False):
+            if stop_query:
+                stop_info = self.speech_effect.stop_status()
+                if stop_info is not None:
+                    return {**stop_info, "busy": True, "request_sent": False, "last_request": self.last_request}
             return {"state": "busy", "busy": True, "request_sent": False, "accepted": False,
                     "playback_completed": None, "message": "正在处理另一个屏幕请求"}
         try:
             if prepare is not None:
                 args = prepare()
                 spec = playback_spec(action, args)
-            result = self._request(action, args)
+            stop_info = self.speech_effect.stop_status() if stop_query else None
+            result = ({**stop_info, "request_sent": False} if stop_info is not None else self._request(action, args))
             if action != "info":
                 self.last_request = {"card": origin, "action": requested_action or action, **result}
                 if self.speech_effect is not None:
@@ -344,7 +353,8 @@ class ExpressionCard:
                 speech_info = self.speech_effect.info() if self.speech_effect is not None else {"enabled": False}
                 if self.speech_error is not None:
                     speech_info["config_error"] = self.speech_error
-                result = {**result, "speech_effect": speech_info, "busy": False,
+                result = {**result, "speech_effect": speech_info,
+                          "busy": bool(result.get("speech_stop_pending")),
                           "last_request": self.last_request, "playback_completed": None}
             return result
         finally:

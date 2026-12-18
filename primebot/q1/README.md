@@ -563,8 +563,9 @@ expression:
   idle_hold: false
 ```
 
-Choose one nonempty value of `emotion` or `e_path`. `repeat: 0` requests
-continuous playback, and positive counts request that many plays. To use a
+Choose one nonempty value of `emotion` or `e_path`. The speaking effect uses
+`repeat: 0` for continuous playback until the matching speech-end transition.
+The card accepts finite loops through manual video playback. To use a
 custom speaking animation, clear `emotion` and set `e_path` to a Q1-local absolute
 MP4 path that the firmware can read. The provisional built-in effect uses
 `speaking` (3027). Without `idle_e_path`, speech-end requests `calm` (3001) once.
@@ -579,7 +580,7 @@ An invalid configuration disables automatic effects and reports the reason in
 The standard driver service and standalone Jetson Compose deployment accept
 environment overrides. Set `Q1_SPEAKING_EMOTION=speaking` when starting the
 driver to enable the built-in effect without editing the image's config file.
-For custom media, use `Q1_SPEAKING_E_PATH` instead. `Q1_SPEAKING_REPEAT`,
+For custom media, use `Q1_SPEAKING_E_PATH` instead. `Q1_SPEAKING_REPEAT` (0),
 `Q1_SPEAKING_IDLE_E_PATH` and `Q1_SPEAKING_IDLE_HOLD` (true/false) override
 those individual settings. Nonempty environment values take precedence over
 the corresponding YAML values; the two speaking media selectors are exclusive.
@@ -614,7 +615,9 @@ overwriting it. A finite manual request suppresses new automatic effects for
 holds the screen until a replacement manual request or `reset`. Manual `reset`
 clears the hold and requests calm. Stopping the expression card on the canvas
 attempts to release the automatic effect with a one-second reply budget. A busy
-screen returns `state=busy` immediately; retry once the in-flight request ends.
+screen schedules that release and reports `state=stopping` until it finishes.
+Core polls `info` to observe the pending state and release result. An unknown or
+rejected release is reported explicitly so the operator can check or reset the screen.
 Manual screen content stays in place. Driver shutdown also attempts to release the automatic
 speaking effect, with a one-second reply budget. It does not wait for an
 in-flight screen request, so a busy or unavailable service can leave an

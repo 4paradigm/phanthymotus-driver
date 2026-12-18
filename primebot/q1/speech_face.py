@@ -15,6 +15,7 @@ class SpeakingArbiter:
     SPEECH_END_GRACE_SEC = 0.3
     THROTTLE_SEC = 0.5
     MANUAL_HOLD_SEC = 10.0
+    # Without firmware playback completion, finite manual holds have a policy cap.
     MAX_MANUAL_HOLD_SEC = 120.0
     RECENT_TERMINALS = 64
     HOOK_REPLY_TIMEOUT_SEC = 1.0
@@ -31,6 +32,7 @@ class SpeakingArbiter:
         self._deferred = deque()
         self._deferred_lock = threading.Lock()
         self._deferred_thread = None
+        self._stop_result = None
         self.speech_seq = 0
         self.pending_release = None
         self.speaking = False
@@ -49,11 +51,21 @@ class SpeakingArbiter:
         after_speech = args.get("after_speech") is True
         return self._run_or_defer(lambda: self._apply_hook(hook, trace, after_speech))
 
-    def _run_or_defer(self, callback):
+    def _run_or_defer(self, callback, *, canvas_stop=False):
         """Run on the free screen lock, or preserve hook order outside Core's HTTP thread."""
         with self._deferred_lock:
             if self.closed.is_set():
+                if canvas_stop:
+                    return {"state": "error", "speech_stop_pending": False, "request_sent": False}
                 return {"state": "skipped", "request_sent": False}
+            if self._stop_result is not None and self._stop_result["speech_stop_pending"]:
+                return dict(self._stop_result) if canvas_stop else {"state": "skipped", "request_sent": False}
+            if canvas_stop:
+                self._stop_result = {"state": "stopping", "speech_stop_pending": True,
+                                     "request_sent": False, "accepted": None, "playback_completed": None}
+                # Stop supersedes queued speech effects. It releases the active
+                # automatic loop itself once the shared lock becomes available.
+                self._deferred.clear()
             if self._deferred_thread is not None or self._deferred or not self.lock.acquire(blocking=False):
                 self._deferred.append(callback)
                 if self._deferred_thread is None:
@@ -62,8 +74,15 @@ class SpeakingArbiter:
                         thread.start()
                     except RuntimeError as exc:
                         print(f"[expression] hook worker failed to start: {type(exc).__name__}", flush=True)
+                        if canvas_stop:
+                            self._deferred.pop()
+                            self._stop_result = {"state": "error", "speech_stop_pending": False,
+                                                 "request_sent": False, "accepted": False}
+                            return dict(self._stop_result)
                         return {"state": "error", "request_sent": False}
                     self._deferred_thread = thread
+                if canvas_stop:
+                    return dict(self._stop_result)
                 return {"state": "scheduled", "request_sent": False}
         try:
             return callback()
@@ -112,6 +131,7 @@ class SpeakingArbiter:
         if self.native_trace is not None and (trace == self.native_trace or (
                 trace is None and self.pending_release != self.speech_seq)):
             return {"state": "skipped", "request_sent": False}
+        self.clear_completed_stop()
         self.speech_seq += 1
         self.speaking = True
         self.native_trace = trace
@@ -139,18 +159,20 @@ class SpeakingArbiter:
         self.native_trace = None
         self._release(reply_timeout=self.HOOK_REPLY_TIMEOUT_SEC)
 
-    def _release(self, *, reply_timeout=None):
+    def _release(self, *, reply_timeout=None, clear_unknown=True):
         if self.closed.is_set() or self.showing != "on_speaking":
             return {"state": "skipped", "request_sent": False}
         if reply_timeout is None:
             result = self.send(*self.idle_request, hook="on_idle")
         else:
             result = self.send(*self.idle_request, hook="on_idle", reply_timeout=reply_timeout)
-        if result.get("accepted") is True or result.get("state") == "unknown":
+        if result.get("accepted") is True or (clear_unknown and result.get("state") == "unknown"):
             self.showing = None
         return result
 
     def stop_canvas(self, *, blocking=True, close=False, reply_timeout=None):
+        if not close:
+            return self._run_or_defer(lambda: self._finish_canvas_stop(reply_timeout), canvas_stop=True)
         if not self.lock.acquire(blocking=blocking):
             if close:
                 with self._deferred_lock:
@@ -161,17 +183,48 @@ class SpeakingArbiter:
         try:
             with self._deferred_lock:
                 self._deferred.clear()
-            self.speech_seq += 1
-            self.pending_release = None
-            self.speaking = False
-            self.native_trace = None
-            return self._release(reply_timeout=reply_timeout)
+            return self._stop_effect(reply_timeout)
         finally:
             if close:
                 with self._deferred_lock:
                     self.closed.set()
                     self._deferred.clear()
             self.lock.release()
+
+    def _stop_effect(self, reply_timeout):
+        self.speech_seq += 1
+        self.pending_release = None
+        self.speaking = False
+        self.native_trace = None
+        return self._release(reply_timeout=reply_timeout, clear_unknown=False)
+
+    def _finish_canvas_stop(self, reply_timeout):
+        try:
+            release = self._stop_effect(reply_timeout)
+        except Exception as exc:
+            print(f"[expression] canvas stop failed: {type(exc).__name__}", flush=True)
+            release = {"state": "error", "request_sent": None, "accepted": None}
+        state = release.get("state")
+        if release.get("accepted") is True or state == "skipped":
+            state = "idle"
+        elif state not in ("unknown", "rejected"):
+            state = "error"
+        result = {**release, "state": state, "speech_stop_pending": False, "speech_release": release}
+        with self._deferred_lock:
+            self._stop_result = result
+        return dict(result)
+
+    def stop_status(self):
+        with self._deferred_lock:
+            return None if self._stop_result is None else dict(self._stop_result)
+
+    def clear_completed_stop(self):
+        """A new lifecycle operation supersedes a completed, but never a pending, stop."""
+        with self._deferred_lock:
+            if self._stop_result is not None and self._stop_result["speech_stop_pending"]:
+                return dict(self._stop_result)
+            self._stop_result = None
+        return None
 
     def note_manual(self, action, loop_count, result):
         """Called with the shared screen lock held, after a manual request."""
@@ -180,6 +233,8 @@ class SpeakingArbiter:
         self.showing = None if action == "reset" else "manual"
         if action == "reset":
             self.manual_until = 0.0
+            if result.get("accepted") is True:
+                self.clear_completed_stop()
         elif action == "play_video" and loop_count == 0:
             self.manual_until = float("inf")
         else:
