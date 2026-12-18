@@ -17,10 +17,10 @@ COPY recording_interfaces/srv/*.srv src/aimdk_msgs/srv/
 COPY tts_interfaces/msg/*.msg src/aimdk_msgs/msg/
 COPY tts_interfaces/srv/*.srv src/aimdk_msgs/srv/
 RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
-RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && rm -rf /var/lib/apt/lists/*; \
+# WenQuanYi Micro Hei covers Chinese text while keeping the font payload small.
+RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei && rm -rf /var/lib/apt/lists/*; \
     fi
-RUN apt-get update && apt-get install -y --no-install-recommends python3-pil fonts-noto-cjk && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
 COPY common/ common/
@@ -36,7 +36,13 @@ RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.b
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
     && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
-RUN /usr/bin/python3 -c "from io import BytesIO; from pathlib import Path; from primebot.q1 import screen_media; from PIL import Image; assert Path(screen_media.__file__).with_name('screen_media.html').is_file(); assert Image.open(BytesIO(screen_media.render_text({'text':'欢迎 Q1'}, screen_media.FONT_PATH))).size == (800, 480)"
+RUN /usr/bin/python3 -c "from io import BytesIO; from pathlib import Path; \
+    from primebot.q1 import screen_media; from PIL import Image, ImageFont; \
+    assert Path(screen_media.__file__).with_name('screen_media.html').is_file(); \
+    png = screen_media.render_text({'text':'\u6b22\u8fce Q1'}, screen_media.FONT_PATH); \
+    assert Image.open(BytesIO(png)).size == (800, 480); \
+    font = ImageFont.truetype(screen_media.FONT_PATH, 48); missing = bytes(font.getmask(chr(0x10ffff))); \
+    assert all(mask.getbbox() and bytes(mask) != missing for mask in map(font.getmask, '\u6b22\u8fce\u4e2d\u6587'))"
 EXPOSE 15748
 ENTRYPOINT []
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]

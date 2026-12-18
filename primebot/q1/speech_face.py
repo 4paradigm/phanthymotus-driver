@@ -1,6 +1,7 @@
 """Speaking subset of A3 FaceArbiter (PR #716), on Q1's shared screen lock."""
 import threading
 import time
+from collections import deque
 
 
 def _start_timer(delay, callback):
@@ -14,6 +15,7 @@ class SpeakingArbiter:
     SPEECH_END_GRACE_SEC = 0.3
     THROTTLE_SEC = 0.5
     MANUAL_HOLD_SEC = 10.0
+    RECENT_TERMINALS = 64
 
     def __init__(self, lock, closed, send, speaking_request, idle_request, *,
                  clock=time.monotonic, schedule=_start_timer):
@@ -28,6 +30,7 @@ class SpeakingArbiter:
         self.pending_release = None
         self.speaking = False
         self.native_trace = None
+        self.terminal_traces = deque(maxlen=self.RECENT_TERMINALS)
         self.showing = None
         self.manual_until = 0.0
         self.last_speaking = None
@@ -36,12 +39,17 @@ class SpeakingArbiter:
         if hook not in self.HOOKS:
             raise ValueError(f"未知屏幕状态钩子: {hook}")
         trace = args.get("q1_native_trace")
-        if trace is not None and (not isinstance(trace, str) or not trace):
-            raise ValueError("q1_native_trace 须为非空字符串")
+        if trace is not None and (not isinstance(trace, str) or not 1 <= len(trace) <= 128):
+            raise ValueError("q1_native_trace 须为 1 至 128 字符的字符串")
         with self.lock:
             if self.closed.is_set():
                 return {"state": "skipped", "request_sent": False}
             if hook == "on_idle":
+                # Core tool calls can outlive the hook sender's HTTP timeout.
+                # Remember actual native terminals even if they arrive first.
+                if (trace is not None and args.get("after_speech") is True
+                        and trace not in self.terminal_traces):
+                    self.terminal_traces.append(trace)
                 # A3 perception TTS emits an unmarked idle event. On Q1's native
                 # TTS we have a correlated real terminal and need not interpret
                 # a Core turn-end (also on_idle) as the end of actual speech.
@@ -56,6 +64,8 @@ class SpeakingArbiter:
                 self.schedule(self.SPEECH_END_GRACE_SEC, lambda: self.release_after_speech(seq))
                 return {"state": "scheduled", "request_sent": False}
 
+            if trace in self.terminal_traces:
+                return {"state": "skipped", "request_sent": False}
             if self.native_trace is not None and (trace == self.native_trace or (
                     trace is None and self.pending_release != self.speech_seq)):
                 return {"state": "skipped", "request_sent": False}

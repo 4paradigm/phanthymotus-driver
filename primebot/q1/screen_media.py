@@ -17,7 +17,7 @@ WIDTH, HEIGHT = 800, 480
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_PIXELS = 4_000_000
 MAX_DRAWING_BYTES = 36_000
-FONT_PATH = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+FONT_PATH = "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"
 PROTOCOL = "motus.workbench/1"
 
 
@@ -186,8 +186,9 @@ class TemporaryImages:
     def _start(self):
         port = integer(self.port, 0, 65535, "image_port")
         host = self.host
+        robot = os.environ.get("Q1_ROBOT_IP")
+        endpoint = None
         if host is None or host == "":
-            robot = os.environ.get("Q1_ROBOT_IP")
             if not robot:
                 raise RuntimeError("请配置 Q1_ROBOT_IP 或 screen_media.image_host 以发布临时图片")
             from sdk_network import wired_endpoint
@@ -198,6 +199,14 @@ class TemporaryImages:
         address = IPv4Address(host)
         if address.is_unspecified:
             raise ValueError("image_host 须为 Q1 可访问的本机 IPv4 地址")
+        if address.is_loopback and robot:
+            # A loopback URL only works for firmware on this host. The SDK
+            # reports an external endpoint when the driver runs beside the Q1.
+            if self.host:
+                from sdk_network import wired_endpoint
+                endpoint = wired_endpoint(robot)
+            if endpoint is not None:
+                raise ValueError("外接 Q1 无法访问回环地址，请使用 Q1 可访问的本机 IPv4 地址作为 image_host")
         images = self
 
         class Handler(BaseHTTPRequestHandler):

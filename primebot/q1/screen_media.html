@@ -164,6 +164,7 @@
   $('send').onclick = () => {
     if (pointer !== null) return;
     const drawing = JSON.stringify(shapes);
+    // Leave room for JSON escaping and arguments within Core's 40000-character workbench limit.
     if (new TextEncoder().encode(drawing).length > 33000) {
       $('status').textContent = '画板内容过多，请撤销一些笔画。'; return;
     }

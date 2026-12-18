@@ -36,6 +36,10 @@ def as_image(data):
 
 class ScreenMediaTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("Q1_ROBOT_IP", None)
         self.screen = ExpressionCard.__new__(ExpressionCard)
         self.screen.lock = threading.Lock()
         self.screen.closed = threading.Event()
@@ -147,9 +151,12 @@ class ScreenMediaTests(unittest.TestCase):
     def test_screen_cards_share_busy_state_and_record_last_request(self):
         self.screen.lock.acquire()
         try:
-            self.assertEqual(self.media.dispatch("reset", {})["state"],"busy")
-            self.assertEqual(self.screen.dispatch("play", {"emotion":"happy"})["state"],"busy")
-            self.assertEqual(self.media.dispatch("draw", {"drawing":"[]"})["state"],"busy")
+            for result in (self.media.dispatch("reset", {}),
+                           self.screen.dispatch("play", {"emotion":"happy"}),
+                           self.media.dispatch("draw", {"drawing":"[]"})):
+                self.assertEqual(result["state"], "busy")
+                self.assertIs(result["busy"], True)
+                self.assertIs(result["request_sent"], False)
             self.assertIsNone(self.media.images.server)
         finally:
             self.screen.lock.release()
@@ -206,7 +213,7 @@ class ScreenMediaTests(unittest.TestCase):
         registered = yaml.safe_load((Q1/"driver.yaml").read_text(encoding="utf-8"))["cards"]
         self.assertIn({"name":"screen_media","type":"actuator"}, registered)
         docker = (Q1/"Dockerfile").read_text()
-        for name in ("screen_media.py", "screen_media.html", "python3-pil", "fonts-noto-cjk"):
+        for name in ("screen_media.py", "screen_media.html", "python3-pil", "fonts-wqy-microhei"):
             self.assertIn(name,docker)
 
     def run_worker(self, future):
@@ -292,7 +299,40 @@ class ScreenMediaTests(unittest.TestCase):
     def test_temporary_store_uses_the_sdk_wired_endpoint(self):
         images = TemporaryImages({"image_port": 0})
         self.addCleanup(images.stop)
-        wired_endpoint = Mock(return_value=("eth0", "127.0.0.1"))
+        wired_endpoint = Mock(return_value=("eth0", "192.0.2.2"))
+        server = Mock(server_address=("192.0.2.2", 15849), server_port=15849)
+        with patch.dict(os.environ, {"Q1_ROBOT_IP": "192.0.2.1"}), patch.dict(
+            sys.modules, {"sdk_network": NS(wired_endpoint=wired_endpoint)}
+        ), patch("screen_media.ThreadingHTTPServer", return_value=server) as listen:
+            url = images.publish(b"png")
+        wired_endpoint.assert_called_once_with("192.0.2.1")
+        self.assertEqual(listen.call_args.args[0], ("192.0.2.2", 0))
+        self.assertTrue(url.startswith("http://192.0.2.2:15849/"))
+
+    def test_remote_q1_cannot_be_given_a_loopback_image_url(self):
+        for host, endpoint in (("127.0.0.1", ("eth0", "192.0.2.2")),
+                               ("127.0.0.2", ("eth0", "192.0.2.2")),
+                               (None, ("eth0", "127.0.0.1"))):
+            with self.subTest(host=host):
+                media = ScreenMediaCard(self.screen, {"image_host": host, "image_port": 0})
+                self.addCleanup(media.stop)
+                wired_endpoint = Mock(return_value=endpoint)
+                with patch.dict(os.environ, {"Q1_ROBOT_IP": "192.0.2.1"}), patch.dict(
+                    sys.modules, {"sdk_network": NS(wired_endpoint=wired_endpoint)}
+                ), patch("screen_media.ThreadingHTTPServer") as listen:
+                    reply = media.dispatch("draw", {"drawing": "[]"})
+                wired_endpoint.assert_called_once_with("192.0.2.1")
+                self.assertEqual(reply["state"], "error")
+                self.assertIn("回环地址", reply["message"])
+                self.assertFalse(reply["request_sent"])
+                listen.assert_not_called()
+                self.assertIsNone(media.images.server)
+        self.screen._request.assert_not_called()
+
+    def test_local_q1_can_use_a_loopback_image_url(self):
+        images = TemporaryImages({"image_host": "127.0.0.1", "image_port": 0})
+        self.addCleanup(images.stop)
+        wired_endpoint = Mock(return_value=None)
         with patch.dict(os.environ, {"Q1_ROBOT_IP": "192.0.2.1"}), patch.dict(
             sys.modules, {"sdk_network": NS(wired_endpoint=wired_endpoint)}
         ):

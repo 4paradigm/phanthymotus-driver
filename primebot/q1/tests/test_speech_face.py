@@ -144,6 +144,42 @@ class SpeechFaceTest(unittest.TestCase):
         self.assertEqual(len(f.playbacks), 2)
         self.assert_emotion(f.playbacks[-1], "calm", 1)
 
+    def test_reordered_native_terminal_prevents_late_speaking_request(self):
+        f = self.fixture()
+        # An idle hook can overtake an earlier speaking hook if its HTTP call
+        # timed out while Core was still waiting for the screen lock.
+        self.assertEqual(f.idle("old", True)["state"], "skipped")
+        self.assertEqual(f.start("old")["state"], "skipped")
+        self.assertFalse(f.info()["speaking"])
+        self.assertFalse(f.playbacks)
+
+        # A spurious marked-but-nonterminal idle must not suppress real speech.
+        self.assertEqual(f.idle("new", False)["state"], "skipped")
+        self.assertTrue(f.start("new")["accepted"])
+        self.assertEqual(f.start("old")["state"], "skipped")
+        self.assertEqual(f.idle("new", True)["state"], "scheduled")
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[-1], "calm", 1)
+        f.now += 1.0
+        self.assertEqual(f.start("new")["state"], "skipped")
+        self.assertTrue(f.start("next")["accepted"])
+
+    def test_recent_native_terminals_are_bounded_and_deduplicated(self):
+        f = self.fixture()
+        arbiter = f.card.speech_effect
+        for i in range(arbiter.RECENT_TERMINALS + 1):
+            trace = f"finished-{i}"
+            f.idle(trace, True)
+            f.idle(trace, True)
+        self.assertEqual(len(arbiter.terminal_traces), arbiter.RECENT_TERMINALS)
+        self.assertNotIn("finished-0", arbiter.terminal_traces)
+        self.assertEqual(f.start(trace)["state"], "skipped")
+        for invalid in ("", "x" * 129, 5):
+            with self.assertRaises(ValueError):
+                f.idle(invalid, True)
+        self.assertFalse(f.playbacks)
+
     def test_switching_speech_source_during_the_grace_window_keeps_face(self):
         for first, second in (("native", None), (None, "native")):
             with self.subTest(first=first, second=second):

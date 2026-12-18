@@ -658,8 +658,9 @@ Colors are opaque CSS color names or #RRGGBB. The default background is black.
 ]
 ```
 
-`show_text` and draw text use the image's Noto Sans CJK font; an alternate font
-can be selected with `screen_media.font_path`. `show_drawing` accepts raw Base64
+`show_text` and draw text use the image's compact WenQuanYi Micro Hei font for
+Chinese and Latin text. An alternate font with broader glyph coverage can be
+selected with `screen_media.font_path`. `show_drawing` accepts raw Base64
 without the data-URL prefix, limited to 2 MiB of decoded image bytes
 and 4 million source pixels. The image is fitted with preserved aspect ratio.
 
@@ -668,6 +669,9 @@ execute to open the 800×480 drawing board. Use a mouse or touch to draw freehan
 or add shapes, then click **显示到 Q1**. Each explicit display action renders a
 new PNG. The board also provides undo, clearing, reset and request status. Drawing
 locally does not send requests until **显示到 Q1** is clicked.
+The workbench declares `info` and `stop` alongside the drawing actions. The
+`ui` response contains the `motus.workbench/1` protocol and HTML, and `info`
+reports a Boolean `busy` field for Core's close check.
 
 Use a direct MCP call with a string for multiline text or the literal strings
 `true` and `false` if the generic canvas field trims or coerces those values.
@@ -683,7 +687,11 @@ selected by the SDK's direct wired link to `Q1_ROBOT_IP`. The default port is 15
 and `screen_media.image_port` to a free port. Host networking is already used by
 the Q1 deployment. Only generated PNG content is served, via unique URLs;
 the latest 16 images are retained in memory and cleared when the driver stops.
-The robot must be able to fetch this address. The service does not transfer MP4
+The robot must be able to fetch this address. The loopback address is usable
+for a verified host-local Q1 or a local fixture, while a remote Q1 needs an
+address reachable over its network. User-supplied image URLs are fetched by
+the Q1 firmware; use image URLs intended for the robot to access.
+The service does not transfer MP4
 files: prepare video on a path available to the vendor firmware.
 
 ### Offline and hardware verification
@@ -707,7 +715,7 @@ python -m pytest primebot/q1/tests/test_tts.py -q
 The screen tests render actual PNGs, fetch them over local HTTP, verify shared
 request serialization, exercise error paths, and inspect the vendor request
 using a simulated ROS service. They do not confirm the firmware's physical output.
-For Linux tests install the Noto CJK fonts so the configured font is available.
+For Linux tests install `fonts-wqy-microhei` so the configured font is available.
 The speaking arbiter and native TTS hook delivery tests use simulated events
 and mocked transport. They can check stale traces, duplicate events, terminal
 cleanup and manual ownership without starting the robot or Agent Core.
