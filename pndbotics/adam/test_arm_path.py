@@ -148,7 +148,7 @@ class ReviewSpeedTests(unittest.TestCase):
     def test_initial_limits_for_every_axis(self):
         with rig() as r:
             for name in device.ADAM_PRO_JOINTS:
-                limit = 7. if name in (self.HIP, self.KNEE) else 5.
+                limit = 7.
                 for sign in (1., -1.):
                     self.sample(r, {name: sign*limit})
                     self.assertIsNone(r.controller._measurement_error())
@@ -184,14 +184,14 @@ class ReviewSpeedTests(unittest.TestCase):
     def test_other_axes_and_above_seven_still_block_with_correct_limits(self):
         with rig() as r:
             self.hold(r)
-            speeds = {self.HIP: 7.00001, self.KNEE: -7.1, 'kneePitch_Left': -5.01,
-                      'hipPitch_Right': 5.01, 'elbow_Right': 5.01}
+            speeds = {self.HIP: 7.00001, self.KNEE: -7.1, 'kneePitch_Left': -7.01,
+                      'hipPitch_Right': 7.01, 'elbow_Right': 7.01}
             self.sample(r, speeds)
             error = r.plan(2, 1)
             self.assertEqual(error['code'], 'NOT_STILL')
             self.assertEqual(error['over_limit_deg_s'], speeds)
             self.assertEqual(error['limits_deg_s'],
-                             {name: 7. if name in (self.HIP, self.KNEE) else 5. for name in speeds})
+                             {name: 7. for name in speeds})
 
     def test_consecutive_frames_keep_named_limits(self):
         with rig() as r:
@@ -340,7 +340,7 @@ class PathTests(unittest.TestCase):
 
     def test_overspeed_at_admission_and_stale_review(self):
         with rig() as r:
-            r.leg=5.07725
+            r.leg=7.07725
             r.advance()
             self.assertEqual(r.plan()['code'],'NOT_STILL')
             r.leg=0
@@ -458,7 +458,7 @@ class PathTests(unittest.TestCase):
             held = []
             def transient(verb, **kw):
                 if verb == 'get_state' and not held:
-                    r.leg = 5.07725
+                    r.leg = 7.07725
                     r.advance()
                     held.append(True)
                     r.leg = 0.

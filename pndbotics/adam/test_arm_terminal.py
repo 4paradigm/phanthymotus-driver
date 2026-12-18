@@ -144,7 +144,7 @@ class TerminalTests(unittest.TestCase):
 
     def test_active_motion_does_not_repeat_acquisition_check(self):
         self.assertTrue(self.commit(self.plan())["write_confirmed"])
-        self.reader.dq[20] = math.radians(6.)
+        self.reader.dq[20] = math.radians(8.)
         until(lambda: not self.arm._speed_ok)
         count = self.status()["writes"]
         until(lambda: self.status()["writes"] > count)
@@ -212,7 +212,7 @@ class TerminalTests(unittest.TestCase):
 
     def test_sensor_speed_prevents_settling(self):
         self.assertTrue(self.commit(self.plan())["success"])
-        self.assertEqual(self.arm._QUIET_SPEED, math.radians(5.))
+        self.assertEqual(self.arm._QUIET_SPEED, math.radians(7.))
         self.assertEqual(self.arm._ARRIVAL_S, .10)
         self.assertEqual(self.arm._ARRIVAL_SPEED, math.radians(2.))
         self.reader.dq[20] = math.radians(3.)
@@ -394,13 +394,13 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(s["joints"]["left_shoulder_roll"]["response"], "unconfirmed")
         self.assertEqual(s["joints"]["left_shoulder_pitch"]["response"], "unconfirmed")
         self.assertFalse(self.hold_plan()["success"])
-        self.reader.dq[3] = math.radians(-6.197)
+        self.reader.dq[3] = math.radians(-7.197)
         until(lambda: not self.status()["ready_for_next"])
         blocked = self.status()
         self.assertTrue(blocked["settled"])
         self.assertEqual(blocked["next_block"]["code"], "NOT_STILL")
         self.assertEqual(blocked["next_block"]["tick"], blocked["lowstate_tick"])
-        self.assertEqual(blocked["next_block"]["over_limit_deg_s"], {"kneePitch_Left": -6.197})
+        self.assertEqual(blocked["next_block"]["over_limit_deg_s"], {"kneePitch_Left": -7.197})
         self.assertEqual(self.plan()["code"], "NOT_STILL")
         self.reader.dq[3] = 0.
         self.wait_quiet()
@@ -458,7 +458,7 @@ class TerminalTests(unittest.TestCase):
     def test_warning_rechecks_speed_and_continuous_stability(self):
         self.warning_fixture()
         p = self.plan(left_elbow=-1.)
-        self.reader.dq[3] = math.radians(-5.43588)
+        self.reader.dq[3] = math.radians(-7.43588)
         until(lambda: not self.status()["ready_for_next"])
         self.assertEqual(self.plan()["code"], "NOT_STILL")
         result = self.arm.dispatch("commit_step", {"step_id": p["step_id"], "confirm_offset": 1})

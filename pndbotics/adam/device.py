@@ -1780,9 +1780,12 @@ class ArmControlPlugin:
     # periodic writer. All timeouts here are monotonic, independent of ROS time.
     _FRESH_S = 0.25
     # Whole-body admission and target-joint arrival have separate limits.
-    _QUIET_SPEED = math.radians(5.0)
-    # Named exceptions apply to admission from the first valid sample,
-    # including initial takeover, ordinary steps and path handoffs.
+    # 7°/s across every joint: a hanging humanoid's passive legs (the right hip
+    # in particular) report a few °/s of sway even when physically still, so a
+    # 5°/s base kept tripping ENDPOINT_CHECK at every rest point.
+    _QUIET_SPEED = math.radians(7.0)
+    # These per-joint exceptions now match the base limit; kept so the two
+    # known-noisy legs never regress below it after a future re-tune.
     _REVIEW_LEGS = (ADAM_PRO_JOINTS.index("hipPitch_Left"),
                     ADAM_PRO_JOINTS.index("kneePitch_Right"))
     _REVIEW_SPEED = math.radians(7.0)
