@@ -561,6 +561,25 @@ class PantherDeviceHeadServoBridgeTest(unittest.TestCase):
             # Hold publish does not raise on unmatched subscriber; it returns False so stop stays unconfirmed.
             self.assertFalse(dev.head_servo_publish(0.1, -0.05, moving=False, max_age_s=0.5))
 
+    def test_device_close_stops_head_servo(self):
+        dev = object.__new__(device_module.PantherDevice)
+        dev._closed = False
+        dev._cfg = {"plugins": {"base_drive": {}}}
+        dev._base_servo = None
+        dev._head_servo = Mock()
+        dev._stereo_camera = None
+        dev._vision = Mock()
+        dev._camera = Mock()
+        dev._bridge = Mock()
+        dev._executor = Mock()
+        dev._node = Mock()
+        dev.cancel_drive = Mock()
+        dev._stop_arm = Mock()
+        dev._stop_head = Mock()
+        dev._wait_for_pending_drive_stop = Mock(return_value=None)
+        dev.close()
+        dev._head_servo.stop.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

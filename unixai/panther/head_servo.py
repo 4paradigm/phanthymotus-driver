@@ -181,6 +181,10 @@ class HeadServoPlugin:
             "control_interface": copy.deepcopy(self._raw),
         }
 
+    @property
+    def reserved(self) -> bool:
+        return self._reserved
+
     def start(self):
         pass  # DriverBundle.start_all must never arm continuous motion.
 

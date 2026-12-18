@@ -1038,14 +1038,14 @@ class PantherDevice:
                 self._drive_topic = selected
             publisher = self._drive_pub
         match_deadline = time.monotonic() + timeout_s
-        while not self._drive_publisher_matched(publisher) and time.monotonic() < match_deadline:
+        while not self._publisher_matched(publisher) and time.monotonic() < match_deadline:
             time.sleep(0.05)
-        if not self._drive_publisher_matched(publisher):
+        if not self._publisher_matched(publisher):
             raise RuntimeError(f"Panther base publisher did not match a subscriber on {selected}")
         return selected, self._drive_topic_status()
 
     @staticmethod
-    def _drive_publisher_matched(publisher) -> bool:
+    def _publisher_matched(publisher) -> bool:
         try:
             return publisher is not None and publisher.get_subscription_count() > 0
         except Exception:
@@ -1082,7 +1082,7 @@ class PantherDevice:
                     return
                 publisher = self._drive_pub
                 topic = self._drive_topic
-            if not self._drive_publisher_matched(publisher):
+            if not self._publisher_matched(publisher):
                 if request.get("publish_while_unmatched") and publisher is not None:
                     try:
                         publisher.publish(Twist())
@@ -1097,7 +1097,7 @@ class PantherDevice:
                 with self._drive_lock:
                     if self._drive_stop_request is not request:
                         return
-                if not self._drive_publisher_matched(publisher):
+                if not self._publisher_matched(publisher):
                     sent = 0
                     break
                 try:
@@ -1168,7 +1168,7 @@ class PantherDevice:
             if not fresh(received, 3.) or not states or states.get("movebase3_drive_controller") != "active":
                 raise RuntimeError("base controller state is stale or inactive")
         with self._drive_lock:
-            matched = self._drive_publisher_matched(self._drive_pub)
+            matched = self._publisher_matched(self._drive_pub)
             if moving and (not matched or self._closed):
                 raise RuntimeError("base command subscriber disappeared or device is closing")
             if self._drive_pub is not None:
@@ -1231,7 +1231,7 @@ class PantherDevice:
                         if generation != self._drive_generation:
                             return
                         publisher = self._drive_pub
-                        if not self._drive_publisher_matched(publisher):
+                        if not self._publisher_matched(publisher):
                             subscriber_lost = True
                         else:
                             subscriber_lost = False
@@ -1661,18 +1661,11 @@ class PantherDevice:
                 "limits_m": [minimum, maximum], "limit_source": limit_source,
                 "joint_name": joint_name}
 
-    @staticmethod
-    def _head_publisher_matched(publisher) -> bool:
-        try:
-            return publisher is not None and publisher.get_subscription_count() > 0
-        except Exception:
-            return False
-
     def head_check_available(self, owner: str) -> None:
         """Called under _head_gate: prevent head and head_servo from fighting."""
         if self._closed:
             raise RuntimeError("Panther device is closing")
-        if owner != "head_servo" and self._head_servo is not None and self._head_servo._reserved:
+        if owner != "head_servo" and self._head_servo is not None and self._head_servo.reserved:
             raise RuntimeError("head_servo owns the head; confirm its hold stop first")
         with self._head_lock:
             head_active = self._head_active is not None
@@ -1684,7 +1677,7 @@ class PantherDevice:
             self._ensure_motion_ready()
             self._require_controller("head_forward_position_controller")
             self.head_servo_state(dry_run=False, max_age_s=max_age_s)
-            if not self._head_publisher_matched(self._head_pub):
+            if not self._publisher_matched(self._head_pub):
                 raise RuntimeError("head command publisher has no matched subscriber")
 
     def head_servo_state(self, *, dry_run: bool = False, max_age_s: float = 0.5):
@@ -1717,7 +1710,8 @@ class PantherDevice:
             measured_stale = True
             measured = (0.0, 0.0)
 
-        live_limits = self._joint_limits
+        with self._lock:
+            live_limits = dict(self._joint_limits)
         effective = {}
         for name in HEAD_JOINTS:
             c_lo, c_hi = cfg_limits[name]
@@ -1743,7 +1737,7 @@ class PantherDevice:
             if (not fresh(received, max_age_s) or not states
                     or states.get("head_forward_position_controller") != "active"):
                 raise RuntimeError("head controller state is stale or inactive")
-        matched = self._head_publisher_matched(self._head_pub)
+        matched = self._publisher_matched(self._head_pub)
         if moving and (not matched or self._closed):
             raise RuntimeError("head command subscriber disappeared or device is closing")
         if self._head_pub is not None:
