@@ -115,7 +115,7 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     assert Path(photo["file_path"]).read_bytes() == Path(override["file_path"]).read_bytes() == jpeg
     assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
     camera.rgb_sources.return_value = {"wrist": route("wrist")}
-    automatic = card.dispatch("capture_photo", {"external_instance_id": "@auto"})
+    automatic = card.dispatch("capture_photo", {})
     assert automatic["ok"] and automatic["source"]["external_instance_id"] == "wrist"
     card.stop()
     assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"

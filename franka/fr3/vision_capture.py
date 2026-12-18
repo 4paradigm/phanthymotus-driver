@@ -179,8 +179,6 @@ class VisionCapturePlugin:
         instance = args.get("external_instance_id", "")
         if not isinstance(instance, str):
             raise ValueError("external_instance_id must be a string")
-        if instance == "@auto":  # Legacy callers used this for single-source selection.
-            instance = ""
         sources = self._camera.rgb_sources()
         if not instance and len(sources) > 1:
             raise ValueError("Multiple RGB cameras are running; specify external_instance_id")
