@@ -68,7 +68,9 @@ class TestDeclaration:
 
     @pytest.mark.parametrize("config, expected", [
         ({}, 10.0), ({"rate_hz": 0}, 10.0), ({"rate_hz": -5}, 10.0),
-        ({"rate_hz": 20}, 20.0)])
+        ({"rate_hz": 500}, 10.0), ({"rate_hz": float("inf")}, 10.0),
+        ({"rate_hz": float("nan")}, 10.0), ({"rate_hz": "fast"}, 10.0),
+        ({"rate_hz": 20}, 20.0), ({"rate_hz": 50}, 50.0)])
     def test_rate_hz_falls_back_to_10(self, config, expected):
         assert _stream(**config).rate_hz == expected
 
@@ -114,6 +116,17 @@ class TestSample:
         sample = stream.sample()
         assert stream.last_sample() is sample
 
+    def test_stats_count_published_samples_and_age_the_newest(self, stream):
+        assert stream.stats() == {"samples": 0, "last_sample_ago_ms": None}
+        stream.collect(make_msg())
+        stream.sample()
+        stats = stream.stats()
+        assert stats["samples"] == 1
+        assert isinstance(stats["last_sample_ago_ms"], int)
+        assert stats["last_sample_ago_ms"] >= 0
+        assert stream.sample() is None
+        assert stream.stats()["samples"] == 1
+
     def test_vendor_names_the_robot_frames(self, stream):
         stream.collect(make_msg(frame_id="odom", child_frame_id="pelvis"))
         vendor = stream.sample()["vendor"]
@@ -156,6 +169,16 @@ class TestStampResolution:
         assert sample["stamp_ms"] == measured_ms
         assert sample["vendor"]["stamp_source"] == "robot"
         assert 0 <= sample["vendor"]["stamp_skew_ms"] < 5000
+
+    def test_every_millisecond_of_the_robot_stamp_survives(self, stream, monkeypatch):
+        # sec * 1e9 is near 1e18, past what a float holds exactly: each of
+        # these stamps came out 1 ms low through a float quotient.
+        monkeypatch.setattr(time, "time", lambda: 1_797_566_457.400)
+        for stamp_ms in (1_797_566_457_378, 1_797_566_457_386, 1_797_566_457_394):
+            stream.collect(make_msg(stamp_ms=stamp_ms))
+            sample = stream.sample()
+            assert sample["stamp_ms"] == stamp_ms
+            assert sample["vendor"]["stamp_source"] == "robot"
 
     def test_delayed_reading_keeps_its_true_age(self, stream):
         # Stamping at receipt would make a reading delayed in transport look new.
@@ -242,6 +265,13 @@ class TestWiring:
         assert tool["type"] == "sensor"
         assert tool["topic_out"][0]["topic"].endswith("/state/odom")
         assert tool["topic_out"][0]["format"] == "state/odom"
+        assert "10Hz" in tool["description"]
+
+    def test_description_names_the_configured_rate(self, harness):
+        config = json.loads(json.dumps(harness.BASE_CONFIG))
+        config["plugins"] = dict(harness.FULL_PLUGINS, odom={"enabled": True, "rate_hz": 20})
+        plugins, _ = harness.build_bundle_plugins(config)
+        assert "20Hz" in plugins["odom"].get_tool()["description"]
 
     def test_info_returns_the_declaration_and_start_stop_only_report_state(self, harness):
         card = self.build(harness)["odom"]
@@ -251,6 +281,8 @@ class TestWiring:
         assert info["state"] == "running"
         assert odom_format.parse_interface(info["odom_interface"]).provides == ("vx", "vy", "wz")
         assert info["topic_out"][0]["format"] == "state/odom"
+        assert info["samples"] == 0
+        assert info["last_sample_ago_ms"] is None
 
     def test_readings_reach_the_topic_once_per_timer_tick(self, harness):
         card = self.build(harness)["odom"]
@@ -271,6 +303,9 @@ class TestWiring:
         sample = json.loads(publisher.published[0].data)
         assert odom_format.axis(sample, "vx") == pytest.approx(0.4)
         assert card.dispatch("odom", {})["odom"]["vendor"]["samples"] == 2
+        info = card.dispatch("info", {})
+        assert info["samples"] == 1
+        assert info["last_sample_ago_ms"] >= 0
 
         timer.callback()
         assert len(publisher.published) == 1

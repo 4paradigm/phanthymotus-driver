@@ -35,7 +35,8 @@ This bounds queue growth and keeps the latest frame available to the dashboard.
 `odom` republishes the robot's `/legged_odometry_node/legged_odometry`
 (nav_msgs/Odometry) as `motus.odom/1` on `state/odom`, for ActuCore's `navi`
 card (stuck detection and self-motion compensation). `rate_hz` (default 10) is
-the publish interval; each sample carries the window's mean twist and the
+the publish interval; values outside (0, 50] fall back to the default. Each
+sample carries the window's mean twist and the
 newest pose, so every reading is averaged rather than sampled.
 
 - Only `vx`/`vy`/`wz` are declared. The node also fills `vz`/`wx`/`wy`; they are
@@ -58,6 +59,10 @@ newest pose, so every reading is averaged rather than sampled.
 
 The subscription is shared with `loco`, which reads the same topic to confirm
 relative turns; it exists when either card is enabled.
+
+`info()` reports `samples` (published since the driver started) and
+`last_sample_ago_ms`. A robot standing still still publishes leg odometry, so
+`samples` staying at 0 means the topic is not arriving.
 
 ## Cameras: `ext_camera`
 

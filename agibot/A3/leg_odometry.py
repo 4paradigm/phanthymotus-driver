@@ -30,6 +30,8 @@ from common import odom as odom_format
 SOURCE_TOPIC = "/legged_odometry_node/legged_odometry"
 AXES = ("vx", "vy", "wz")
 DEFAULT_RATE_HZ = 10.0
+# Above this the publish timer would only replay the vendor stream's own rate.
+MAX_RATE_HZ = 50.0
 # Same orientation envelope as LocoOdometry.from_odometry in device.py.
 MIN_QUAT_NORM_SQ = 0.9
 MAX_QUAT_NORM_SQ = 1.1
@@ -46,8 +48,12 @@ class LegOdometryStream:
     def __init__(self, config=None):
         config = config or {}
         self.enabled = bool(config.get("enabled"))
-        rate_hz = float(config.get("rate_hz") or 0)
-        self.rate_hz = rate_hz if rate_hz > 0 else DEFAULT_RATE_HZ
+        try:
+            rate_hz = float(config.get("rate_hz"))
+        except (TypeError, ValueError):
+            rate_hz = 0.0
+        self.rate_hz = (rate_hz if math.isfinite(rate_hz) and 0 < rate_hz <= MAX_RATE_HZ
+                        else DEFAULT_RATE_HZ)
         # No `timing` is declared: which clock a sample quotes is decided per
         # reading by resolve_stamp_ms, so one fixed stamp_source would be wrong
         # for some of them.
@@ -60,6 +66,7 @@ class LegOdometryStream:
         self._burst = []
         self._latest = None
         self._last_sample = None
+        self._published = 0
 
     def collect(self, msg) -> bool:
         """Record one nav_msgs/Odometry message; False when it cannot be trusted.
@@ -76,8 +83,10 @@ class LegOdometryStream:
             values = (lin.x, lin.y, lin.z, ang.x, ang.y, ang.z,
                       pos.x, pos.y, pos.z, q.w, q.x, q.y, q.z)
             stamp = header.stamp
-            source_stamp_ms = (stamp.sec * 1_000_000_000 + stamp.nanosec) / 1e6
-        except AttributeError:
+            # Integer arithmetic: a float quotient of the ~1e18 nanosecond count
+            # rounds 1 ms off on one stamp in eight.
+            source_stamp_ms = (stamp.sec * 1_000_000_000 + stamp.nanosec) // 1_000_000
+        except (AttributeError, TypeError):
             return False
         if not _finite(*values) or not math.isfinite(source_stamp_ms):
             return False
@@ -115,7 +124,7 @@ class LegOdometryStream:
         norm_sq = latest["norm_sq"]
         yaw = math.atan2(2 * (w * qz + qx * qy), norm_sq - 2 * (qy * qy + qz * qz))
         x, y, z = latest["pose"]
-        self._last_sample = odom_format.build_sample(
+        sample = odom_format.build_sample(
             stamp_ms=latest["stamp_ms"],
             twist=odom_format.mean_twist(burst),
             frame=odom_format.BODY_FRAME,
@@ -126,9 +135,20 @@ class LegOdometryStream:
                     # How many raw readings the mean came from.
                     "samples": len(burst),
                     **latest["provenance"]})
-        return self._last_sample
+        with self._lock:
+            self._last_sample = sample
+            self._published += 1
+        return sample
 
     def last_sample(self):
         """The most recent published sample, or None before the first one."""
         with self._lock:
             return self._last_sample
+
+    def stats(self):
+        """How many samples were published and how old the newest one is."""
+        with self._lock:
+            published, last = self._published, self._last_sample
+        return {"samples": published,
+                "last_sample_ago_ms": None if last is None
+                else int(time.time() * 1000) - last["stamp_ms"]}

@@ -3358,7 +3358,8 @@ class OdomPlugin:
         self.stream = [{"topic": self.topic, "format": "state/odom"}]
 
     def get_tool(self):
-        return tool("odom", "sensor", "腿部里程计（位姿 x/y/yaw + 机体系速度 vx/vy/wz，10Hz）",
+        return tool("odom", "sensor",
+                    f"腿部里程计（位姿 x/y/yaw + 机体系速度 vx/vy/wz，{self.nodes.leg_odom.rate_hz:g}Hz）",
                     {"type": "object", "properties": {}}, topic_out=self.stream)
 
     def start(self):
@@ -3375,7 +3376,8 @@ class OdomPlugin:
         if action == "info":
             # odom_interface tells a consumer which axes this card measures (motus.odom/1).
             return {"state": "running", "topic_out": self.stream,
-                    "odom_interface": self.nodes.leg_odom.interface}
+                    "odom_interface": self.nodes.leg_odom.interface,
+                    **self.nodes.leg_odom.stats()}
         # A direct call answers with the latest sample, like the imu card does.
         return {"state": "running", "topic_out": self.stream,
                 "odom": self.nodes.leg_odom.last_sample()}
