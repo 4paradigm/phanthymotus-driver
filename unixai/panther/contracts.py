@@ -79,8 +79,10 @@ HEAD_GESTURE_SCAN_DEFAULT_DEG = 30.0
 HEAD_GESTURE_SCAN_HOLD_MIN_S = 0.2
 HEAD_GESTURE_SCAN_HOLD_MAX_S = 2.0
 HEAD_GESTURE_SCAN_HOLD_DEFAULT_S = 0.8
-# Delivery budget above worst-case motion duration: 5 s HTTP response barrier
-# (HEAD_GESTURE_RESPONSE_BARRIER_S) + 3 x 3 s _notify_completion attempts + 1 s slack.
+# Delivery budget above worst-case motion duration. Only the 5 s HTTP response
+# barrier (HEAD_GESTURE_RESPONSE_BARRIER_S) sits on the critical path;
+# _notify_completion POSTs and retries in a detached daemon thread. 15 s is a
+# deliberate conservative over-estimate, not a measured bound.
 HEAD_GESTURE_COMPLETION_BUFFER_S = 15
 
 

@@ -373,9 +373,9 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             self.assertEqual(info["state"], "moving")
             self.assertEqual(info["active"]["action_id"], started["action_id"])
 
-            stopped = plugin.stop()
-            self.assertEqual(stopped["state"], "idle")
-            self.assertTrue(stopped["stopped"])
+            self.assertIsNone(plugin.stop())
+            stopped = plugin.dispatch("info", {})
+            self.assertEqual(stopped["state"], "ready")
             self.assertTrue(done.wait(2.0))
 
         self.assertEqual(completions[0][1], "cancelled")

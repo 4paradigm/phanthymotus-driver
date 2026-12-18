@@ -160,7 +160,7 @@ class ActuatorPlugin:
         elif self.name == "head":
             self.device.head({"action": "stop"})
         elif self.name == "head_gesture":
-            return self.device.head_gesture({"action": "stop"})
+            self.device.head_gesture({"action": "stop"})
         elif self.name == "vision_capture":
             self.device.vision_capture({"action": "stop"})
 

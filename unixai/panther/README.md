@@ -439,8 +439,9 @@ provisional pending hardware verification: `nod` `5–20°` matches configured
 `pitch_max_deg=20°` from `home_pitch=0°`, `shake` `5–35°` and `scan` `5–45°` are
 conservative sub-envelopes of `±90°` yaw, and `scan_hold_s` `0.2–2.0 s` is
 provisional pending idle-hold measurement. `x-completion.timeout` is derived
-from the configured worst-case duration plus a 15 s delivery buffer (5 s HTTP
-response barrier + 3×3 s `_notify_completion` retries + 1 s slack), and ACP
+from the configured worst-case duration plus a conservative 15 s delivery
+buffer (only the 5 s HTTP response barrier is on the critical path;
+`_notify_completion` retries run in a detached thread), and ACP
 completion waits behind `CompletionGate` until the MCP HTTP response carrying
 `action_id` is written. Calling `stop` (or starting a new `head` /
 `head_gesture` motion) cancels any in-flight gesture cleanly. Offline unit tests

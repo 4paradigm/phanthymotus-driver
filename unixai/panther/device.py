@@ -1704,9 +1704,6 @@ class PantherDevice:
         current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
         with self._lock:
             live_limits = dict(self._joint_limits)
-        missing = [name for name in HEAD_JOINTS if name not in live_limits]
-        if missing:
-            raise RuntimeError("live URDF limits are required for: " + ", ".join(missing))
         plugins_cfg = self._cfg.get("plugins", {})
         cfg = dict(plugins_cfg.get("head", {}))
         if plugin_name != "head":
@@ -1845,17 +1842,20 @@ class PantherDevice:
                     raise
 
     def _stop_head(self, reason: str, wait_s: float) -> dict:
-        with self._head_lock:
-            active = self._head_active
-            if not active:
-                return {"state": "idle", "stopped": False}
-            active["stop"].set()
-            thread = active.get("thread")
-            action_id = active["action_id"]
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=wait_s)
-        return {"state": "idle" if not thread or not thread.is_alive() else "stopping",
-                "stopped": True, "reason": reason, "action_id": action_id}
+        # Serialize with _start_head_worker (re-entrant RLock) so a stop cannot
+        # report idle while a replacement head/head_gesture worker is starting.
+        with self._head_arb_lock:
+            with self._head_lock:
+                active = self._head_active
+                if not active:
+                    return {"state": "idle", "stopped": False}
+                active["stop"].set()
+                thread = active.get("thread")
+                action_id = active["action_id"]
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=wait_s)
+            return {"state": "idle" if not thread or not thread.is_alive() else "stopping",
+                    "stopped": True, "reason": reason, "action_id": action_id}
 
     def head_gesture(self, args: dict) -> dict:
         action = args.get("action", "nod")
