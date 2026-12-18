@@ -57,10 +57,13 @@ def test_gesture_validates_before_connecting(rig, tmp_path, monkeypatch):
     robot, _, bundle, call, _, _ = rig
     definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "arm_gesture")
     schema = definition["inputSchema"]
-    assert schema["x-completion"] == {"actions": ["welcome", "raise", "reset"], "timeout": 3330}
+    motion_actions = ["welcome", "raise", "reset", "clarify", "salute", "shake_hands", "high_five"]
+    assert schema["x-completion"] == {"actions": motion_actions, "timeout": 3330}
     assert {hook["action"] for hook in schema["x-hooks"].values()} == {"cancel"}
-    for action in ("welcome", "raise", "reset"):
-        assert "side" in schema["x-action-params"][action]["required"]
+    for action in motion_actions:
+        fields = schema["x-action-params"][action]
+        assert fields["required"] == ["side", "confirm"]
+        assert ("cycles" in fields["params"]) == (action in ("welcome", "clarify", "shake_hands"))
         with pytest.raises(ValueError, match="side"):
             bundle.dispatch("arm_gesture", {"action": action, "confirm": True})
     assert call("cancel") == {"state": "idle", "message": "本卡当前没有正在执行的手势"}
@@ -150,6 +153,54 @@ def test_raise_and_reset_complete(rig, action, angles):
     assert call("status")["last_operation"]["operation"] == action
 
 
+@pytest.mark.parametrize(("action", "side", "part", "middle", "expected"), [
+    ("clarify", "left", 1, ["inner", "outer"], [15, 20, 25, 20, 25, 20, 25, 15, 9]),
+    ("shake_hands", "right", 2, ["inner", "outer"], [15, 20, 25, 20, 25, 20, 25, 15, 9]),
+    ("salute", "left", 1, ["outer"], [15, 25, 15, 9]),
+    ("high_five", "right", 2, ["outer"], [15, 25, 15, 9]),
+])
+def test_additional_gestures_replay_taught_waypoints(rig, action, side, part, middle, expected):
+    robot, teach, bundle, call, completed, results = rig
+    for name, angle in (("ready", 15), ("inner", 20), ("outer", 25)):
+        teach.store.record(side, name, [angle] * 7)
+    if side == "left":
+        teach.store.record(side, "arm_gesture_reset", [9] * 7)
+    teach.store.save_sequence(side, f"arm_gesture_{action}", ["ready", *middle, "ready", "arm_gesture_reset"])
+
+    accepted = call(action, side=side, confirm=True, cycles=3)
+    assert accepted["state"] == "starting"
+    assert accepted["source"] == "local"
+    bundle.action_response_sent(accepted["action_id"])
+    assert robot.started.wait(2)
+    assert robot.track["part"] == part
+    assert robot.track["speed_scale"] == 0.05
+    assert [point["joints"][0] for point in robot.track["waypoints"]] == expected
+    wait_for_waypoint(call)
+    robot.finish.set()
+    assert completed.wait(2)
+    assert results[0]["state"] == "completed"
+    assert results[0]["action_id"] == accepted["action_id"]
+    assert results[0]["side"] == side
+    assert results[0]["operation"] == action
+    assert results[0]["source"] == "local"
+
+
+@pytest.mark.parametrize("action", ["clarify", "salute", "shake_hands", "high_five"])
+def test_additional_gesture_without_teaching_cannot_move(rig, action):
+    robot, _, _, call, _, _ = rig
+    with pytest.raises(ValueError, match=f"未找到 left sequence arm_gesture_{action}"):
+        call(action, side="left", confirm=True)
+    assert not robot.calls
+
+
+def test_additional_sequence_must_end_at_the_named_reset_point(rig):
+    robot, teach, _, call, _, _ = rig
+    teach.store.save_sequence("right", "arm_gesture_salute", ["prepare", "raised", "prepare"])
+    with pytest.raises(ValueError, match="须以同侧 arm_gesture_reset 结束"):
+        call("salute", confirm=True)
+    assert not robot.calls
+
+
 def test_waypoint_outside_live_limits_is_never_sent(rig):
     robot, _, bundle, call, completed, results = rig
     robot.limits = 24
@@ -179,6 +230,13 @@ def test_export_includes_only_supported_gestures_in_taught_order(rig):
     assert [point["name"] for point in presets["right"]["welcome"]] == right["sequences"]["arm_gesture_welcome"]
     assert presets["left"]["reset"] == [{"name": "arm_gesture_reset", "joints_deg": [7] * 7}]
     assert "unrelated" not in json.dumps(presets)
+
+    salute = ["prepare", "raised", "arm_gesture_reset"]
+    teach.store.save_sequence("right", "arm_gesture_salute", salute)
+    exported = export_presets(teach.store.path)
+    assert exported["left"] == presets["left"]
+    assert [point["name"] for point in exported["right"].pop("salute")] == salute
+    assert exported["right"] == presets["right"]
 
 
 def test_bundle_uses_presets_for_empty_arm_and_keeps_local_override(rig, tmp_path, monkeypatch):
