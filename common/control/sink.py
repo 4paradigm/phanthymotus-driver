@@ -180,6 +180,7 @@ class ControlSink:
         require_observation: reject commands without an observation timestamp.
         min_stamp_ms: optional Unix timestamp of the current control session.
         require_live_lease: reject commands exactly at their expiry boundary.
+        clamp_joint_velocity: also limit a joint-position step by the elapsed time.
     """
 
     def __init__(
@@ -198,12 +199,15 @@ class ControlSink:
         require_observation: bool = False,
         min_stamp_ms: float | None = None,
         require_live_lease: bool = False,
+        clamp_joint_velocity: bool = False,
     ):
         self.descriptor: Descriptor = (
             descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
         )
         if escalate_after < 1:
             raise ValueError("escalate_after must be at least 1")
+        if clamp_joint_velocity and self.descriptor.mode != "joint_position":
+            raise ValueError("clamp_joint_velocity requires joint_position")
 
         # Where the orientations live. Derived once: the descriptor is frozen
         # precisely so cached values like this cannot go stale under a running
@@ -234,6 +238,7 @@ class ControlSink:
         self._require_observation = require_observation
         self._min_stamp_ms = min_stamp_ms
         self._require_live_lease = require_live_lease
+        self._clamp_joint_velocity = clamp_joint_velocity
 
         # Last command actually applied — the baseline for step clamping and
         # for the velocity check.
@@ -284,7 +289,19 @@ class ControlSink:
         values = tuple(float(v) for v in message["values"])
         warnings: list[str] = []
 
-        values, clamped = self._clamp_step(values)
+        if self._clamp_joint_velocity:
+            if self._last_apply_ms is not None and now <= self._last_apply_ms:
+                return self._count(
+                    Outcome(
+                        Verdict.DROPPED,
+                        "command arrived without advancing clock since previous apply",
+                    )
+                )
+            outcome = self._check_position_bounds(values)
+            if outcome is not None:
+                return self._count(outcome)
+
+        values, clamped = self._clamp_step(values, now)
         if clamped:
             warnings.append(
                 f"step clamped on {len(clamped)} joint(s): {', '.join(clamped)}"
@@ -636,7 +653,7 @@ class ControlSink:
         self._holder_seen_ms = now
         return None
 
-    def _clamp_step(self, values: tuple[float, ...]):
+    def _clamp_step(self, values: tuple[float, ...], now: int):
         """4. Limit how far one step may move. Clamp, do not reject.
 
         A clamped point is still going where the policy meant to go, just more
@@ -646,6 +663,10 @@ class ControlSink:
         limits = self.descriptor.max_delta_per_step
         if limits is None or self._last_values is None:
             return values, []
+        velocities = self.descriptor.max_velocity
+        if self._clamp_joint_velocity and velocities is not None and self._last_apply_ms is not None:
+            dt = max(0.0, (now - self._last_apply_ms) / 1000.0)
+            limits = tuple(min(step, speed * dt) for step, speed in zip(limits, velocities))
 
         out = list(values)
         clamped = []
@@ -683,16 +704,8 @@ class ControlSink:
                 clamped.append(self.descriptor.joint_names[offset])
         return tuple(out), clamped
 
-    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
-        """5. Physical limits. Reject the whole command; never clamp to the bound.
-
-        The opposite of step clamping, and deliberately so. Clamping to a joint
-        limit produces a trajectory that is neither what the policy asked for
-        nor anything anyone has validated: the policy believes the robot reached
-        A, it is actually parked at bound B, and every command after that is
-        built on a false premise. Refusing hands the situation to the watchdog,
-        which holds — a state the policy can at least observe.
-        """
+    def _check_position_bounds(self, values: tuple[float, ...]) -> Outcome | None:
+        """Reject commands that cross a physical bound."""
         for i, value in enumerate(values):
             if i in self._advisory_indices:
                 continue             # 不执行的维，限位无从谈起
@@ -711,7 +724,13 @@ class ControlSink:
                     f"{self.descriptor.joint_names[i]} at {value} outside "
                     f"[{lo}, {hi}]",
                 )
+        return None
 
+    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+        """5. Reject the whole command on a physical bound or speed violation."""
+        outcome = self._check_position_bounds(values)
+        if outcome is not None:
+            return outcome
         max_velocity = self.descriptor.max_velocity
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
             return None
@@ -722,7 +741,9 @@ class ControlSink:
             if i in self._advisory_indices or i in self._quat_component_indices:
                 continue             # 不执行的维；四元数的角速度在下面单独算
             speed = abs(value - previous) / dt
-            if speed > max_velocity[i]:
+            if speed > max_velocity[i] and not (
+                self._clamp_joint_velocity and math.isclose(speed, max_velocity[i], rel_tol=1e-9)
+            ):
                 return Outcome(
                     Verdict.REJECTED,
                     f"{self.descriptor.joint_names[i]} would move at {speed:.3f} "

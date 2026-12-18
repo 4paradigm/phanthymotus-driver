@@ -9,8 +9,44 @@ external RealSense cameras over USB. It registers with Agent Core as
 | `joint_states` | Sensor | Actual seven-axis positions for monitoring and 3D visualization |
 | `model` | Resource | FR3 URDF used by the skeleton renderer |
 | `joint_control` | Actuator | Absolute joint targets, single-axis jog, and controlled stop |
+| `servo` | Actuator | Continuous `motus.control/1` joint streaming (7-axis arm + Franka Hand) with matching `state/joint` feedback |
 | `gripper` | Actuator | Franka Hand opening, grasp, calibration, and stop |
 | `ext_camera` | Sensor | RGB, depth, or left near-infrared from a selected RealSense |
+
+## Continuous Servo (`motus.control/1`)
+
+The `servo` card consumes a `control/joint` DDS stream (`motus.control/1`,
+`mode=joint_position`, 8-DOF: 7 arm joints in radians + 1 normalized Franka Hand
+closure in `[0, 1]`) and publishes matching `state/joint` feedback on
+`/<namespace>/servo/state` from the same descriptor.
+
+- **Operator confirmation**: `start` requires `confirm_motion: true`.
+- **Joint speed and resources**: Servo uses the same 10°/s arm speed ceiling
+  and the same `arm` resource as the existing FR3 joint and gripper cards.
+- **Driver configuration**: In `config.yaml`, set `servo.gripper: false` for
+  seven arm joints without a Franka Hand axis. `servo.expected_hz` sets the
+  nominal rate used for the per-frame step limit. The servo also limits each
+  applied step by the actual elapsed time between accepted frames.
+- **Safety chain & 200 ms watchdog**: Every incoming command passes through
+  `common.control.ControlSink` (freshness, arbitration, step clamping, and hard
+  joint limits) before handoff to the native 1 kHz jerk-limited `libfranka`
+  tracker (`SERVO_START`/`SERVO_TARGET`). Silence beyond `200 ms` smoothly
+  decelerates and holds the arm without overshoot; `pause`/`resume` and interrupt
+  hooks (`on_interrupt_motion`, `on_interrupt_all`) emit explicit transition logs.
+- **Timing budget**: These are initial FR3 timing estimates based on the
+  RM75 and Tianyi continuous-control defaults. Keep the clocks synchronized.
+  Observe the command age, source observation age and accepted frame spacing
+  during commissioning. The card rejects timestamps more than 50 ms ahead,
+  rejects observations older than 300 ms, and caps command TTL at 200 ms.
+- **Partial command**: Arm and Hand have separate native channels. If the
+  Hand accepts a target and the arm target fails after the available native
+  retry, the card stops both channels and requires resume from fresh feedback.
+- **Busy Hand**: If a frame requests a different gripper width while the Hand
+  has a move in flight, the card rejects that frame before submitting an arm
+  target. A later fresh frame can submit the new width once the Hand is ready.
+- **Force/torque protection**: `force_torque` in the descriptor is intentionally
+  `null` (unavailable) until external wrench/torque thresholds are wired into
+  `ControlSink` and verified on hardware.
 
 ## PNP Teach
 

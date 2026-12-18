@@ -1337,3 +1337,65 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def test_clamp_joint_velocity_caps_short_and_long_dt_and_preserves_default_off():
+    clock, apply = FakeClock(), Recorder()
+    raw = descriptor_dict()
+    raw["limits"]["max_velocity"] = [1.0, 1.0]
+    raw["limits"]["max_delta_per_step"] = [0.05, 0.05]
+    desc = parse_descriptor(raw)
+
+    # Default off: a large step over a short dt (10 ms) clamps to max_delta_per_step (0.05)
+    # and is then rejected by the velocity check (0.05 / 0.01 = 5.0 > 1.0).
+    default_sink = make_sink(clock, apply, desc)
+    default_sink.submit(message(clock, [0.0, 0.0], seq=1))
+    clock.advance(10)
+    rejected = default_sink.submit(message(clock, [0.2, 0.0], seq=2))
+    assert rejected.verdict is Verdict.REJECTED
+
+    # Opt-in on: short dt (10 ms) clamps to min(0.05, 1.0 * 0.01) = 0.01 and passes
+    # step 5 via math.isclose(speed, max_velocity, rel_tol=1e-9).
+    apply2 = Recorder()
+    clamped_sink = ControlSink(
+        desc,
+        apply2,
+        clock=clock,
+        wall_clock=clock,
+        clamp_joint_velocity=True,
+    )
+    clamped_sink.submit(message(clock, [0.0, 0.0], seq=1))
+    clock.advance(10)
+    short_out = clamped_sink.submit(message(clock, [0.2, 0.0], seq=2))
+    assert short_out.verdict is Verdict.CLAMPED
+    assert apply2.last[0] == pytest.approx(0.01)
+
+    # Long dt (100 ms): min(0.05, 1.0 * 0.1) = 0.05, still capped by max_delta_per_step.
+    clock.advance(100)
+    long_out = clamped_sink.submit(message(clock, [0.5, 0.0], seq=3))
+    assert long_out.verdict is Verdict.CLAMPED
+    assert apply2.last[0] == pytest.approx(0.06)
+
+    # Zero elapsed time (dt == 0) is dropped without calling apply or refreshing lease.
+    same_ms = clamped_sink.submit(message(clock, [0.5, 0.0], seq=4))
+    assert same_ms.verdict is Verdict.DROPPED
+    assert len(apply2.calls) == 3
+
+    # Position bounds are still rejected rather than clamped.
+    clock.advance(50)
+    oob = clamped_sink.submit(message(clock, [10.0, 0.0], seq=5))
+    assert oob.verdict is Verdict.REJECTED
+
+
+def test_clamp_joint_velocity_requires_joint_position_mode():
+    clock, apply = FakeClock(), Recorder()
+    raw = descriptor_dict()
+    raw["mode"] = "twist"
+    with pytest.raises(ValueError, match="joint_position"):
+        ControlSink(
+            parse_descriptor(raw),
+            apply,
+            clock=clock,
+            wall_clock=clock,
+            clamp_joint_velocity=True,
+        )
