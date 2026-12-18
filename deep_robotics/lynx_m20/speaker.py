@@ -169,24 +169,24 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
 
     def get_tool(self):
         result = super().get_tool()
-        result["description"] = "播放已连接的音频，可调节扬声器卡片的播放音量。"
+        result["description"] = "Plays connected audio and allows speaker card volume control."
         schema = result["inputSchema"]
-        schema["description"] = "设置 0–100% 音量。0% 静音，100% 保持原始播放音量。"
+        schema["description"] = "Set volume from 0 to 100%. 0% mutes playback, and 100% preserves the original playback volume."
         action = schema["properties"]["action"]
         action["enum"].extend(("set_volume", "get_volume"))
         action["oneOf"] = [
             {"const": name, "title": title} for name, title in (
-                ("start", "启动"), ("stop", "停止"), ("info", "状态"),
-                ("set_volume", "设置音量"), ("get_volume", "读取音量"),
+                ("start", "Start"), ("stop", "Stop"), ("info", "Status"),
+                ("set_volume", "Set Volume"), ("get_volume", "Get Volume"),
             )
         ]
         schema["properties"]["volume"] = {
-            "type": "integer", "title": "音量（%）", "minimum": 0, "maximum": 100,
-            "description": "输入 0 到 100 的整数，点击「执行」。播放中也可调整。",
+            "type": "integer", "title": "Volume (%)", "minimum": 0, "maximum": 100,
+            "description": "Enter an integer from 0 to 100. Playback can be adjusted while running.",
         }
         schema["x-action-params"].update(
-            set_volume={"params": ["volume"], "description": "设定扬声器卡片的播放音量。"},
-            get_volume={"params": [], "description": "查看当前播放音量。"},
+            set_volume={"params": ["volume"], "description": "Set the speaker card playback volume."},
+            get_volume={"params": [], "description": "View the current playback volume."},
         )
         return result
 
@@ -195,7 +195,7 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
             return {"volume": self.audio.get_volume()}
         if action == "set_volume":
             if self.cfg.get("enabled") is not True:
-                return {"state": "error", "error": "扬声器未启用"}
+                return {"state": "error", "error": "speaker is disabled"}
             try:
                 return {"state": "set", "volume": self.audio.set_volume(args.get("volume"))}
             except ValueError as exc:

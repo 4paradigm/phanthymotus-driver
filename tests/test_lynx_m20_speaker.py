@@ -1,4 +1,4 @@
-import sys, unittest
+import re, sys, unittest
 from pathlib import Path
 from unittest.mock import patch
 DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
@@ -15,6 +15,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(FORMAT,definition["topic_in"][0]["format"])
         self.assertEqual(MESSAGE_TYPE,definition["topic_in"][0]["message_type"])
         self.assertEqual("idle",card.dispatch("info",{})["state"])
+
+    def test_hikvision_schema_uses_english_labels(self):
+        from speaker import HikvisionSpeakerPlugin
+
+        definition = HikvisionSpeakerPlugin(None, {"enabled": True}, None).get_tool()
+        schema = definition["inputSchema"]
+        self.assertEqual(
+            [("start", "Start"), ("stop", "Stop"), ("info", "Status"),
+             ("set_volume", "Set Volume"), ("get_volume", "Get Volume")],
+            [(item["const"], item["title"])
+             for item in schema["properties"]["action"]["oneOf"]],
+        )
+        self.assertEqual("Volume (%)", schema["properties"]["volume"]["title"])
+        self.assertEqual(["volume"], schema["x-action-params"]["set_volume"]["params"])
+        self.assertNotRegex(repr(definition), r"[\u4e00-\u9fff]")
     def test_disabled_and_boot_no_process(self):
         card=self.card({})
         with patch("speaker.subprocess.Popen") as spawn:
