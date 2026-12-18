@@ -381,7 +381,8 @@ def guard_error_code(exc):
         'keyboard_fallback_stop_unconfirmed',
         'invalid_factory_websocket_handshake', 'factory_websocket_closed',
         'factory_websocket_api_error', 'factory_motion_rejected',
-        'factory_websocket_disconnected', 'factory_websocket_write_busy'}
+        'factory_websocket_disconnected', 'factory_websocket_write_busy',
+        'factory_keyboard_stream_disconnected', 'factory_keyboard_guard_timeout'}
     return code if code in known else 'factory_keyboard_guard_failed'
 
 

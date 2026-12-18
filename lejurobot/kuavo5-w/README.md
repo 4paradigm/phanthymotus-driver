@@ -802,6 +802,8 @@ SDK 对 effort 单位同时允许 N·m 或 A，因此默认 tau=null、单位未
 默认仅接受 child_frame_id 为 base_link/base_footprint 的 odom；真机名称不同时先核实 TF/发布器，再配置 `sensors.odom_body_frames`。
 
 驱动对里程计、AMCL 和标准 IMU 各订阅一路，默认使用 `/motus/kuavo5w/chassis/` 下的底盘中继话题。可分别用 `sensors.odom_topic`、`sensors.amcl_topic` 和 `sensors.imu_topic` 指定其他来源。旧配置若已设置 `imu_topic: /imu`，升级后仍使用该话题；需要改用底盘 IMU 时，设为 `/motus/kuavo5w/chassis/imu`。上层厂家控制器所用的 `/odom` 兼容发布独立保留。
+
+上位机仅在没有其他 `/odom` 发布者时为厂家控制器转发底盘里程计，沿用原始 ROS 时间戳。300 ms 门限依赖两端时钟同步。2026-12-18 在 Kuavo 5-W 真机上通过同一条 SSH 连接采样 12 次，底盘时钟比上位机快约 0.52–1.34 ms，最短往返 0.82 ms，两端均报告 NTP 已同步。这是当次时钟偏差，未测量里程计端到端延迟，也不代表持续监测。
 不将未经定位和漂移核实的 pose 提升为标准导航位姿。
 
 未将 `currentMpcTarget`、`optimizedState_mrt` 等期望量当作传感器；尚未实现 `motus.control/1` 连续控制入口。

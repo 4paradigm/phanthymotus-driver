@@ -17,9 +17,15 @@ from unittest.mock import patch
 
 import test_controlled_spatial as spatial_fixtures
 from controlled_spatial import ControlledSpatialPlugin, SpatialStore
-from mapping_keyboard import confirmed_stop, FactoryKeyboardStream
+from mapping_keyboard import confirmed_stop, FactoryKeyboardStream, guard_error
 import test_driver as driver_fixtures
 from test_driver import wait_until
+
+def test_manual_stop_error_is_preserved_across_ssh_boundary():
+    code = 'keyboard_manual_stop_requires_manual_mode'
+    assert guard_error({'error': code}) == code
+    assert guard_error({'error': 'unexpected remote detail'}) == 'factory_keyboard_guard_failed'
+
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('keyboard_remote', ROOT/'host/manual_keyboard.py')

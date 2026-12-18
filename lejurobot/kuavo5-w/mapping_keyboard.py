@@ -9,6 +9,7 @@ import time
 from uuid import uuid4
 
 from bootstrap import load_secrets, logsafe_source
+from host.manual_keyboard import guard_error_code
 
 LINEAR_LIMIT, ANGULAR_LIMIT, LEASE_S = .15, .3, .3
 FRAME_INTERVAL_S = .08
@@ -21,19 +22,7 @@ def confirmed_stop(reply):
 
 
 def guard_error(reply):
-    code = reply.get('error')
-    return code if isinstance(code, str) and code in {
-        'keyboard_initial_stop_unconfirmed', 'keyboard_chassis_feedback_is_stale',
-        'keyboard_requires_healthy_manual_mapping', 'keyboard_activation_requires_zero',
-        'keyboard_initial_stop_ownership_lost', 'keyboard_release_rejected',
-        'keyboard_command_expired', 'keyboard_watchdog_expired',
-        'keyboard_software_stop_is_active', 'keyboard_stop_rejected',
-        'keyboard_fallback_stop_unconfirmed',
-        'factory_keyboard_stream_disconnected', 'factory_keyboard_guard_timeout',
-        'invalid_factory_websocket_handshake', 'factory_websocket_closed',
-        'factory_websocket_api_error', 'factory_motion_rejected',
-        'factory_websocket_disconnected', 'factory_websocket_write_busy',
-        'factory_keyboard_guard_failed'} else 'factory_keyboard_guard_failed'
+    return guard_error_code(reply.get('error'))
 
 
 def stream_source(navigation_source, bridge=False):
