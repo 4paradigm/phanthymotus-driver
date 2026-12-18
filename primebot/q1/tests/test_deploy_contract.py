@@ -61,18 +61,17 @@ class DeployContract(unittest.TestCase):
         # Direct review-runner invocations must work without overwriting the
         # base image's ROS/CUDA environment or relying on a sourced setup file.
         # They also keep working when the runner replaces PYTHONPATH.
-        self.assertIn('> "$site/q1_ros_overlays.pth"', dockerfile)
-        self.assertIn('/usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-packages', dockerfile)
-        self.assertIn('sitecustomize.py', dockerfile)
-        self.assertIn('    "/work",', dockerfile)
-        self.assertIn(
-            'ENV LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib:$LD_LIBRARY_PATH',
-            dockerfile,
-        )
-        self.assertIn(
-            'RUN PYTHONPATH=/work:/work/primebot/q1 /usr/bin/python3 -c \"import common.vendor_runtime; import action_recording;',
-            dockerfile,
-        )
+        self.assertIn('> /usr/local/lib/python3.10/dist-packages/q1_ros_overlays.pth', dockerfile)
+        self.assertIn('/ros_ws/install/audio_msgs/local/lib/python3.10/dist-packages', dockerfile)
+        self.assertIn('AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:', dockerfile)
+        self.assertIn('/ros_ws/install/audio_msgs/lib:', dockerfile)
+        self.assertIn(':$LD_LIBRARY_PATH', dockerfile)
+        smoke = dockerfile.split("RUN PYTHONPATH=/work:/work/primebot/q1 /usr/bin/python3 - <<'PY'", 1)[1]
+        smoke = smoke.split("\nPY\n", 1)[0]
+        self.assertIn('from audio_msgs.msg import AudioChunk', smoke)
+        self.assertIn('check_for_type_support(message)', smoke)
+        self.assertIn('get_package_share_directory("aimdk_msgs")', smoke)
+        self.assertIn('config/fastdds_profiles.xml', smoke)
         self.assertIn(
             'export PYTHONPATH=\\\"/work:/work/primebot/q1:${PYTHONPATH:-}\\\"',
             dockerfile,
