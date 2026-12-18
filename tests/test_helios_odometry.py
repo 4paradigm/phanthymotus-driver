@@ -14,10 +14,13 @@ from aiohttp import web
 from common.odom import parse_interface
 from common.vendor_runtime import DriverBundle
 from rokae.helios.battery import HeliosBattery
+from rokae.helios.chassis_battery_pb2 import UiDatagram as ChassisFrame
 from rokae.helios.chassis_pose_pb2 import UiDatagram
 from rokae.helios.feedback import SharedStreamFeedback
 from rokae.helios.odometry import HeliosOdometry, SpeedParser, chassis_feedback, parse_speed_frame
 from rokae.helios.sdk_odometry import SdkOdometryClient
+from rokae.helios.spatial_map import HeliosSpatialMap
+from rokae.helios.spatial_state import ChassisMapState
 from test_helios_joints import wait_for
 
 
@@ -172,7 +175,7 @@ def pose_server():
         state["connections"] += 1
         try:
             while not ws.closed:
-                await ws.send_bytes(b"\x42\x00")
+                await ws.send_bytes(state.get("chassis_frame", b"\x42\x00"))
                 if state["mode"] == "valid":
                     state["stamp"] += 1
                     await ws.send_bytes(frame(1, 2, .3, state["stamp"], speed=(0, 0, 0)))
@@ -244,6 +247,86 @@ def test_live_socket_is_passive_expires_on_unrelated_data_and_recovers():
             assert server["requests"] == []
         finally:
             plugin.stop()
+
+
+def chassis_frame():
+    message = ChassisFrame()
+    base = message.robot_base
+    base.locate.update_time = 100
+    base.locate.locate = 1
+    base.locate.current_state.x = 0
+    base.data_pool = json.dumps({"mapping": "0", "multi_battery_info": '[{"id":"1","soc":75}]'})
+    return message
+
+
+def test_chassis_localization_validity_and_replay():
+    parse = ChassisMapState()
+    msg = chassis_frame()
+    loc = msg.robot_base.locate
+    assert parse(frame()) is None
+    assert parse(msg.SerializeToString()) == {"located": True, "mapping": False}
+    assert parse(msg.SerializeToString()) is None
+    msg.robot_base.data_pool = "{}"
+    assert parse(msg.SerializeToString()) == {"located": True, "mapping": None}
+    msg.robot_base.data_pool = '{"mapping":1}'
+    assert parse(msg.SerializeToString()) == {"located": True, "mapping": True}
+    loc.locate = 3
+    assert not parse(msg.SerializeToString())["located"]
+    loc.locate = 1
+    loc.ClearField("current_state")
+    loc.update_time += 1
+    assert not parse(msg.SerializeToString())["located"]
+    loc.current_state.theta = math.nan
+    loc.update_time += 1
+    assert not parse(msg.SerializeToString())["located"]
+    loc.update_time = 0
+    assert parse(msg.SerializeToString()) is None
+    with pytest.raises(ValueError):
+        parse(b"\xff")
+
+
+def test_chassis_replay_expires_without_expiring_other_views(monkeypatch):
+    views = chassis_feedback(CONFIG)
+    location = views["chassis"]
+    stream = location.stream
+    stream._running = stream._connected = True
+    stream._users.update(views.values())
+    raw = chassis_frame().SerializeToString()
+    monkeypatch.setattr(time, "monotonic", lambda: 10)
+    assert stream._parse(raw) and location.snapshot()["available"]
+    monkeypatch.setattr(time, "monotonic", lambda: 13.1)
+    assert stream._parse(raw)
+    assert location.snapshot()["state"] == "stale"
+    assert views["batteries"].snapshot()["batteries"][0]["soc_pct"] == 75
+    stream._on_connect()
+    assert not location.snapshot()["available"]
+    assert stream._parse(raw) and location.snapshot()["available"]
+    malformed = chassis_frame()
+    malformed.robot_base.data_pool = "[]"
+    assert stream._parse(malformed.SerializeToString() + frame(stamp=7, speed=(0.2, 0, 0)))
+    assert views["speed_feedback"].snapshot()["speed_feedback"]["speed"] == [0.2, 0, 0]
+
+
+def test_spatial_and_chassis_views_share_one_socket():
+    with pose_server() as server:
+        server["chassis_frame"] = chassis_frame().SerializeToString()
+        views = chassis_feedback({"battery_state_url": server["url"]})
+        battery, speed = views["batteries"], views["speed_feedback"]
+        sensor = HeliosSpatialMap({}, client=views["chassis"])
+        try:
+            battery.start()
+            speed.start()
+            sensor.chassis.start()
+            wait_for(lambda: all(view.snapshot()["available"] for view in views.values()))
+            assert sensor.chassis.snapshot()["chassis"] == {"located": True, "mapping": False}
+            assert server["connections"] == 1
+            sensor.chassis.stop()
+            assert sensor.chassis.snapshot()["state"] == "idle"
+            assert battery.snapshot()["available"] and speed.snapshot()["available"]
+        finally:
+            sensor.stop()
+            speed.stop()
+            battery.stop()
 
 
 def test_battery_and_loco_state_share_one_chassis_subscription():

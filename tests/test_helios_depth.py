@@ -35,6 +35,8 @@ def test_depth_ships_with_existing_helios_cards_and_service():
     assert svc["container_name"] == "embodied-rokae-helios"
     assert {mount for mount in svc["volumes"] if isinstance(mount, str)} == {
         "/opt/phanthy-motus/data/helios-arm-teach:/var/lib/helios-teach",
+        "/opt/phanthy-motus/data/helios-spatial:/var/lib/helios-spatial",
+        "${HELIOS_VMR_SDK_DIR:-/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk}:/opt/helios-spatial-sdk:ro",
         "/dev:/dev:ro", "/run/udev:/run/udev:ro",
         "/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro",
     }
@@ -101,6 +103,7 @@ def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, 
     assert disabled["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "0"
     assert {mount["target"] for mount in disabled["volumes"]} == {
         "/dev", "/run/udev", "/opt/phanthy-motus/dds-local.xml",
+        "/var/lib/helios-teach", "/var/lib/helios-spatial", "/opt/helios-spatial-sdk",
     }
     assert set(expected_sources.values()).isdisjoint(mount["source"] for mount in disabled["volumes"])
     assert defaults["environment"]["AGENT_CORE_URL"] == "https://127.0.0.1:15678"

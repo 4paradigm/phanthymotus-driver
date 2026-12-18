@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>地图重定位</title>
+<style>
+  :root { color-scheme: dark; font: 15px system-ui; color: #edf2f7; background: #141b24 }
+  body { margin: 0; padding: 14px }
+  header, footer { display: flex; align-items: center; gap: 12px; min-height: 38px; flex-wrap: wrap }
+  header { margin-bottom: 8px }
+  footer { margin-top: 8px }
+  canvas { display: block; width: 100%; background: #0d121a; border: 1px solid #3c4859; border-radius: 6px;
+           box-sizing: border-box; cursor: crosshair; touch-action: none }
+  button { font: inherit; padding: 6px 12px; border: 0; border-radius: 4px; background: #3de0a2; color: #0d121a }
+  button:disabled { opacity: .45 }
+</style>
+<header><strong id="map-name"></strong><span>停车后，从地图上的车身位置拖向车头方向。</span></header>
+<canvas id="map" width="900" height="500" aria-label="当前原厂地图"></canvas>
+<footer><button id="confirm" disabled>确认重定位</button><span id="status" role="status">正在读取地图…</span></footer>
+<script>
+const canvas = document.getElementById('map');
+const confirm = document.getElementById('confirm');
+const status = document.getElementById('status');
+const ctx = canvas.getContext('2d');
+const background = document.createElement('canvas');
+const width = background.width = canvas.width, height = background.height = canvas.height;
+let port, sequence = 0, name, projection, drag, selection, busy = false;
+
+function call(args) {
+  return new Promise((resolve, reject) => {
+    const id = String(++sequence);
+    port.onmessage = ({ data }) => {
+      if (data.id !== id) return;
+      if (data.error) reject(new Error(data.error));
+      else resolve(data.result);
+    };
+    port.postMessage({ id, method: 'call', args });
+  });
+}
+
+function draw(tail, tip) {
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(background, 0, 0);
+  if (!tail || !tip) return;
+  const [dx, dy] = [tip.x - tail.x, tip.y - tail.y];
+  ctx.save();
+  ctx.translate(tip.x, tip.y);
+  ctx.rotate(Math.atan2(dy, dx));
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = '#3de0a2';
+  ctx.beginPath();
+  ctx.moveTo(-Math.hypot(dx, dy), 0);
+  ctx.lineTo(0, 0);
+  ctx.lineTo(-10, -6);
+  ctx.moveTo(0, 0);
+  ctx.lineTo(-10, 6);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function showMap({ map_name, xyz_f32le }) {
+  name = map_name;
+  const bytes = Uint8Array.from(atob(xyz_f32le), character => character.charCodeAt(0));
+  const view = new DataView(bytes.buffer);
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (let i = 0; i < view.byteLength; i += 12) {
+    const x = view.getFloat32(i, true), y = view.getFloat32(i + 4, true);
+    minX = Math.min(minX, x); minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+  }
+  const scale = Math.min((width - 36) / Math.max(1, maxX - minX),
+                         (height - 36) / Math.max(1, maxY - minY));
+  const left = (width - (minX + maxX) * scale) / 2, top = (height + (minY + maxY) * scale) / 2;
+  projection = { scale, left, top };
+  const ink = background.getContext('2d');
+  ink.fillStyle = '#a7bacd';
+  for (let i = 0; i < view.byteLength; i += 12) {
+    ink.fillRect(left + view.getFloat32(i, true) * scale, top - view.getFloat32(i + 4, true) * scale, 2, 2);
+  }
+  document.getElementById('map-name').textContent = name;
+  status.textContent = '请标出位置和朝向';
+  draw();
+}
+
+function position(event) {
+  const rect = canvas.getBoundingClientRect();
+  return { x: (event.clientX - rect.left) * width / rect.width,
+           y: (event.clientY - rect.top) * height / rect.height };
+}
+
+canvas.onpointerdown = event => {
+  if (!projection || drag || busy || event.button !== 0) return;
+  drag = { id: event.pointerId, tail: position(event) };
+  canvas.setPointerCapture(drag.id);
+  selection = null;
+  confirm.disabled = true;
+  draw();
+};
+canvas.onpointermove = event => {
+  if (drag?.id === event.pointerId) draw(drag.tail, position(event));
+};
+canvas.onpointerup = event => {
+  if (drag?.id !== event.pointerId) return;
+  const { tail } = drag, tip = position(event);
+  drag = null;
+  if (Math.hypot(tip.x - tail.x, tip.y - tail.y) < 6) {
+    draw();
+    status.textContent = '拖动以设置车头方向';
+    return;
+  }
+  const { scale, left, top } = projection;
+  selection = { x: (tail.x - left) / scale, y: (top - tail.y) / scale,
+                yaw: Math.atan2(tail.y - tip.y, tip.x - tail.x) };
+  draw(tail, tip);
+  confirm.disabled = false;
+  status.textContent = '请确认车身位置和朝向';
+};
+canvas.onlostpointercapture = () => {
+  if (drag) { drag = null; draw(); }
+};
+confirm.onclick = async () => {
+  if (!selection || busy) return;
+  busy = confirm.disabled = true;
+  status.textContent = '等待底盘确认…';
+  try {
+    const result = await call({ action: 'relocalize', map_name: name, ...selection });
+    if (result.status !== 'localized') throw new Error('底盘未确认定位');
+    status.textContent = '定位已确认';
+  } catch (error) {
+    status.textContent = error.message;
+    confirm.disabled = false;
+  } finally {
+    busy = false;
+  }
+};
+window.addEventListener('message', async event => {
+  if (port || event.source !== parent || event.data?.protocol !== 'motus.workbench/1' || !event.ports[0]) return;
+  port = event.ports[0];
+  try {
+    showMap(await call({ action: 'inspect' }));
+  } catch (error) {
+    status.textContent = error.message;
+  }
+});
+</script>
+</html>
