@@ -15,18 +15,16 @@ import time
 import uuid
 
 from body_command import get_router as _get_body_router
-from control_contract import q5_active_status, q5_is_control_ready
+from control_contract import q5_active_status, q5_ensure_active, q5_is_control_ready
 from joint_limits import JOINT_LIMITS, limits_for
 from q5_acp import notify as _acp_notify
 
 try:
     from rclpy.node import Node
-    from std_srvs.srv import Trigger
 
     _HAS_ROS2 = True
 except Exception:
     Node = None
-    Trigger = None
     _HAS_ROS2 = False
 
 CARD = "head_gesture"
@@ -276,41 +274,19 @@ class Plugin:
         })
         return status
 
-    @staticmethod
-    def _wait_future(future, timeout_s: float):
-        deadline = time.monotonic() + timeout_s
-        while not future.done() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        return future.result() if future.done() else None
-
-    def _ensure_active(self) -> dict | None:
-        """Bring Q5 from READY(3) to ACTIVE(4) via /activate_service without moving arms."""
-        fsm = q5_active_status(self._client)
-        if fsm.get("fresh") and fsm.get("state") == 4:
-            return None
-        if self._activate_client is None and self._node is not None and Trigger is not None:
-            self._activate_client = self._node.create_client(Trigger, "/activate_service")
-        if self._activate_client is None or not self._activate_client.wait_for_service(timeout_sec=5.0):
-            return _failure(
-                "Q5_FSM_NOT_ACTIVE",
-                "Q5 must be ACTIVE (or /activate_service available from READY) before head gesture",
-                q5_fsm=fsm,
-            )
-        req = Trigger.Request() if Trigger is not None else None
-        response = self._wait_future(self._activate_client.call_async(req), 15.0)
-        if response is None or not getattr(response, "success", False):
-            return _failure(
-                "ACTIVATE_FAILED",
-                "Q5 /activate_service did not confirm activation",
-                activation_message=getattr(response, "message", "timeout") if response else "timeout",
-                q5_fsm=fsm,
-            )
-        for _ in range(20):
-            fsm = q5_active_status(self._client)
-            if fsm.get("fresh") and fsm.get("state") == 4 and self._client.snapshot().get("fresh", False):
-                return None
-            time.sleep(0.25)
-        return _failure("ACTIVATE_TIMEOUT", "Q5 did not reach ACTIVE with fresh /joint_states", q5_fsm=fsm)
+    def _abort_activation(self, stop_event: threading.Event, action: str) -> dict:
+        self._router.release(CARD)
+        with self._lock:
+            self._activating = False
+            if self._stop_event is stop_event:
+                self._stop_event = None
+            self._status = {
+                "state": "cancelled",
+                "gesture": action,
+                "error": None,
+                "updated_at_ms": int(time.time() * 1000),
+            }
+        return _failure("CANCELLED", "Head gesture cancelled while activating", gesture=action)
 
     def _read_neck_pose(self, require_active: bool) -> tuple[dict[str, float] | None, dict | None]:
         lifecycle_state = self._client.get_lifecycle_state()
@@ -438,11 +414,15 @@ class Plugin:
         except Exception as exc:
             error = _failure("UNEXPECTED_ERROR", f"{type(exc).__name__}: {exc}")
         finally:
-            if stop_event.is_set():
-                # Hold the last commanded pose (not lagging feedback) to avoid a small
-                # reverse twitch on cancel, and only when the robot is still controllable.
-                self._hold_if_safe(last_cmd)
-            self._router.release(CARD)
+            try:
+                if stop_event.is_set():
+                    # Hold the last commanded pose (not lagging feedback) to avoid a small
+                    # reverse twitch on cancel, and only when the robot is still controllable.
+                    self._hold_if_safe(last_cmd)
+            except Exception:
+                pass
+            finally:
+                self._router.release(CARD)
 
             if error is not None:
                 final_state, acp_status = "error", "error"
@@ -550,7 +530,8 @@ class Plugin:
         if limit_err is not None:
             return limit_err
 
-        # 2. Check motion concurrency and acquire shared body command lease.
+        # 2. Check motion concurrency, register stop_event, and acquire shared body command lease.
+        stop_event = threading.Event()
         with self._lock:
             if self._activating or (self._motion_thread is not None and self._motion_thread.is_alive()):
                 return _failure(
@@ -564,15 +545,25 @@ class Plugin:
                     status=self._router.status(),
                 )
             self._activating = True
+            self._stop_event = stop_event
 
         # 3. Lightweight READY->ACTIVE transition outside self._lock (no arm motion).
         try:
-            activate_err = self._ensure_active()
+            self._activate_client, activate_err = q5_ensure_active(
+                self._client,
+                self._node,
+                self._activate_client,
+                stop_event,
+            )
+            if stop_event.is_set():
+                return self._abort_activation(stop_event, action)
             if activate_err is not None:
                 self._router.release(CARD)
                 return activate_err
             # Re-read fresh ACTIVE joint pose and re-verify limits in case activation shifted joints slightly.
             current, err = self._read_neck_pose(require_active=True)
+            if stop_event.is_set():
+                return self._abort_activation(stop_event, action)
             if err is not None:
                 self._router.release(CARD)
                 return err
@@ -582,26 +573,30 @@ class Plugin:
                 return limit_err
 
             action_id = f"{CARD}_{action}_{uuid.uuid4().hex[:12]}"
-            stop_event = threading.Event()
             with self._lock:
-                self._activating = False
-                self._stop_event = stop_event
-                self._status = {
-                    "state": "running",
-                    "gesture": action,
-                    "cycles": cycles,
-                    "amplitude_deg": amp_deg,
-                    "speed": speed_name,
-                    "action_id": action_id,
-                    "updated_at_ms": int(time.time() * 1000),
-                }
-                self._motion_thread = threading.Thread(
-                    target=self._run_move,
-                    args=(stop_event, current, frames, speed_radps, action, action_id),
-                    daemon=True,
-                    name=f"q5_{CARD}",
-                )
-                self._motion_thread.start()
+                if stop_event.is_set():
+                    cancelled_before_start = True
+                else:
+                    cancelled_before_start = False
+                    self._activating = False
+                    self._status = {
+                        "state": "running",
+                        "gesture": action,
+                        "cycles": cycles,
+                        "amplitude_deg": amp_deg,
+                        "speed": speed_name,
+                        "action_id": action_id,
+                        "updated_at_ms": int(time.time() * 1000),
+                    }
+                    self._motion_thread = threading.Thread(
+                        target=self._run_move,
+                        args=(stop_event, current, frames, speed_radps, action, action_id),
+                        daemon=True,
+                        name=f"q5_{CARD}",
+                    )
+                    self._motion_thread.start()
+            if cancelled_before_start:
+                return self._abort_activation(stop_event, action)
         except Exception:
             self._router.release(CARD)
             raise
@@ -609,6 +604,8 @@ class Plugin:
             with self._lock:
                 if self._activating:
                     self._activating = False
+                    if self._stop_event is stop_event and self._motion_thread is None:
+                        self._stop_event = None
 
         return {
             "ok": True,

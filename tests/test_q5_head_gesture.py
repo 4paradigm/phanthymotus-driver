@@ -369,6 +369,82 @@ class TestQ5HeadGesture(unittest.TestCase):
                 self.assertGreater(abs(router.published[-1]["neck_yaw_joint"]), 0.0)
                 self.assertEqual(plugin.stop(), {"state": "idle"})
 
+    def test_cancel_and_stop_during_activation_abort_without_starting_motion(self):
+        class _PendingFuture:
+            def done(self) -> bool:
+                return False
+
+            def result(self):
+                return None
+
+        expected_shapes = {
+            "cancel": {"ok": True, "state": "idle"},
+            "stop": {"state": "idle"},
+        }
+        for stop_action, expected in expected_shapes.items():
+            with self.subTest(stop_action=stop_action):
+                plugin, client, router = self._make(fsm_state=3)
+                in_activate = threading.Event()
+                dispatch_out: dict = {}
+
+                def _slow_activate(_req):
+                    in_activate.set()
+                    return _PendingFuture()
+
+                plugin._activate_client = SimpleNamespace(
+                    wait_for_service=lambda **_kw: True,
+                    call_async=_slow_activate,
+                )
+
+                def _call_dispatch():
+                    dispatch_out["res"] = plugin.dispatch(
+                        "nod",
+                        {"cycles": 1, "nod_amplitude_deg": 8.0, "speed": "fast"},
+                    )
+
+                caller = threading.Thread(target=_call_dispatch, daemon=True)
+                with patch.object(hg, "_acp_notify") as notify:
+                    caller.start()
+                    self.assertTrue(in_activate.wait(timeout=1.0))
+                    stop_res = plugin.dispatch(stop_action, {})
+                    self.assertEqual(stop_res, expected)
+                    caller.join(timeout=1.0)
+                    self.assertFalse(caller.is_alive())
+
+                self.assertFalse(dispatch_out["res"]["ok"])
+                self.assertEqual(dispatch_out["res"]["code"], "CANCELLED")
+                self.assertEqual(router.published, [])
+                self.assertIsNone(plugin._motion_thread)
+                self.assertIsNone(plugin._stop_event)
+                self.assertIsNone(router.owner)
+                notify.assert_not_called()
+                self.assertEqual(plugin.dispatch("info", {})["state"], "cancelled")
+
+                # Subsequent gesture after robot becomes ACTIVE still works cleanly.
+                client.fsm_state = 4
+                done = threading.Event()
+                with patch.object(hg, "_acp_notify", side_effect=lambda *_: done.set()):
+                    res2 = plugin.dispatch("nod", {"cycles": 1, "nod_amplitude_deg": 5.0, "speed": "fast"})
+                    self.assertTrue(res2["ok"])
+                    self._wait_idle(plugin, notify_event=done)
+                self.assertIsNone(router.owner)
+
+    def test_hold_exception_on_cancel_still_releases_router_lease(self):
+        plugin, client, router = self._make(publish_rate_hz=20.0)
+        client.follow_commands = False
+        done = threading.Event()
+        with patch.object(hg, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            res = plugin.dispatch("shake", {"cycles": 5, "shake_amplitude_deg": 15.0, "speed": "slow"})
+            self.assertTrue(res["ok"])
+            time.sleep(0.06)
+            client.snapshot = lambda: (_ for _ in ()).throw(RuntimeError("snapshot failed during hold"))
+            self.assertEqual(plugin.dispatch("cancel", {}), {"ok": True, "state": "idle"})
+            self._wait_idle(plugin, notify_event=done)
+
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[1], "cancelled")
+        self.assertIsNone(router.owner)
+
     def test_stop_is_immediate_and_returns_idle_even_when_acp_blocks(self):
         plugin, _, router = self._make(publish_rate_hz=20.0)
         unblock_acp = threading.Event()
