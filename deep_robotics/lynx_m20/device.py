@@ -795,11 +795,18 @@ class M20DevicePlugin:
 
 NAV_ACTIONS = {
     "status": ([], "查询导航状态（只读）"),
+    "pose": ([], "获取当前坐标"),
     "goal": (["x", "y", "yaw", "map_id", "confirm"], "下发单点导航"),
     "cancel": ([], "取消当前导航"),
     "localize": (["x", "y", "z", "yaw", "confirm"], "初始化定位"),
 }
-NAV_REQUEST_TYPES = {"goal": NAVIGATION_GOAL[0], "cancel": 1004, "status": 1007, "localize": 2101}
+NAV_REQUESTS = {
+    "goal": NAVIGATION_GOAL,
+    "cancel": (1004, 1),
+    "status": (1007, 1),
+    "pose": (1007, 2),
+    "localize": (2101, 1),
+}
 NAV_STATES = {
     0: ("idle", "空闲"),
     1: ("leaving_dock", "正在退出充电桩"),
@@ -838,6 +845,63 @@ def _navigation_number(value: object) -> int | None:
     return value if type(value) is int and 0 <= value <= 0xFFFFFFFF else None
 
 
+def _finite_navigation_coordinates(values) -> bool:
+    try:
+        return all(
+            type(value) in (int, float) and math.isfinite(value) for value in values
+        )
+    except OverflowError:
+        return False
+
+
+def _navigation_pose_reply(fields: dict) -> dict:
+    # The documented 1007/2 pose reply may omit ErrorCode.
+    if "ErrorCode" in fields:
+        error = _navigation_number(fields["ErrorCode"])
+        if error is None:
+            return {
+                "state": "unconfirmed",
+                "reason": "invalid_reply",
+                "message": "无法识别坐标应答的错误码，请重新获取坐标。",
+            }
+        if error != 0:
+            return {
+                "state": "rejected",
+                "vendor_error_code": error,
+                "message": f"设备拒绝坐标查询，错误码 0x{error:04X}。",
+            }
+
+    location = _navigation_number(fields.get("Location"))
+    if location == 1:
+        return {
+            "state": "unavailable",
+            "reason": "localization_lost",
+            "message": "机器人定位已丢失，定位恢复后再获取坐标。",
+        }
+    if location != 0:
+        return {
+            "state": "unavailable",
+            "reason": "unknown_localization",
+            "message": "当前定位状态未知，请核对原厂定位状态。",
+        }
+
+    x, y, yaw = fields.get("PosX"), fields.get("PosY"), fields.get("Yaw")
+    if not _finite_navigation_coordinates((x, y, yaw)):
+        return {
+            "state": "unconfirmed",
+            "reason": "invalid_pose",
+            "message": "设备未返回完整有效的 x、y 和 yaw，请重新获取坐标。",
+        }
+    return {
+        "state": "reported",
+        "message": "已读取当前地图坐标。x、y 的单位为米，yaw 的单位为弧度。",
+        "x": x,
+        "y": y,
+        "yaw": yaw,
+        "yaw_unit": "rad",
+    }
+
+
 def _navigation_reply(
     action: str, reply: object, target_value: int | None = None
 ) -> dict:
@@ -850,20 +914,26 @@ def _navigation_reply(
 
     body = reply.get("PatrolDevice") if isinstance(reply, dict) else None
     fields = body.get("Items") if isinstance(body, dict) else None
-    if isinstance(body, dict):
+    if isinstance(body, dict) and action != "pose":
         result["PatrolDevice"] = body
     if (
         not isinstance(fields, dict)
         or type(body.get("Type")) is not int
-        or body["Type"] != NAV_REQUEST_TYPES[action]
         or type(body.get("Command")) is not int
-        or body["Command"] != 1
+        or (body["Type"], body["Command"]) != NAV_REQUESTS[action]
     ):
         return {
             **result,
             "reason": "invalid_reply",
-            "message": "设备应答格式异常，请核对导航状态。",
+            "message": (
+                "坐标应答格式异常，请重新获取坐标。"
+                if action == "pose"
+                else "设备应答格式异常，请核对导航状态。"
+            ),
         }
+
+    if action == "pose":
+        return {"action": action, **_navigation_pose_reply(fields)}
 
     error = _navigation_number(fields.get("ErrorCode"))
     result["vendor_error_code"] = error
@@ -997,11 +1067,12 @@ class M20ProNavigationPlugin:
                 for key, (_, label) in NAV_ACTIONS.items()
             ],
         )
-        schema["x-action-params"]["status"]["readOnly"] = True
+        for action in ("status", "pose"):
+            schema["x-action-params"][action]["readOnly"] = True
         return tool(
             "navigation",
             "actuator",
-            "山猫 M20 Pro 单点导航、任务反馈与定位初始化",
+            "山猫 M20 Pro 单点导航、任务反馈、地图位姿查询与定位初始化",
             schema,
         )
 
@@ -1016,19 +1087,13 @@ class M20ProNavigationPlugin:
             return {"state": "ready"}
         if action == "stop":
             return {"state": "idle"}
-        if action not in NAV_REQUEST_TYPES:
+        if action not in NAV_REQUESTS:
             raise ValueError(f"Unsupported navigation action: {action}")
-        if action in ("status", "cancel"):
+        if action in ("status", "pose", "cancel"):
             return self._request(action)
 
         values = (args.get("x"), args.get("y"), args.get("z", 0), args.get("yaw"))
-        try:
-            valid = all(
-                type(value) in (int, float) and math.isfinite(value) for value in values
-            )
-        except OverflowError:
-            valid = False
-        if not valid:
+        if not _finite_navigation_coordinates(values):
             return {
                 "state": "error",
                 "error": "invalid_pose",
@@ -1114,19 +1179,18 @@ class M20ProNavigationPlugin:
                         "arrival_confirmed": False,
                     }
             else:
-                request_type = NAV_REQUEST_TYPES[action]
+                request = NAV_REQUESTS[action]
                 reply = (
-                    native.request(request_type, 1)
+                    native.request(*request)
                     if items is None
-                    else native.request(request_type, 1, items)
+                    else native.request(*request, items)
                 )
             result = _navigation_reply(action, _state_json_value(reply))
         except TimeoutError:
-            message = (
-                "下发导航目标超时，请查询任务状态后再操作。"
-                if action == "goal"
-                else "等待设备回执超时，请查询任务状态。"
-            )
+            message = {
+                "goal": "下发导航目标超时，请查询任务状态后再操作。",
+                "pose": "获取当前坐标超时，请重新查询。",
+            }.get(action, "等待设备回执超时，请查询任务状态。")
             result = {
                 "state": "unconfirmed",
                 "reason": "send_timeout" if action == "goal" else "reply_timeout",
@@ -1142,7 +1206,11 @@ class M20ProNavigationPlugin:
             result = {
                 "state": "unconfirmed",
                 "reason": "invalid_reply",
-                "message": "无法处理设备报文，请查询任务状态。",
+                "message": (
+                    "无法读取设备位姿，请重新获取坐标。"
+                    if action == "pose"
+                    else "无法处理设备报文，请查询任务状态。"
+                ),
             }
 
         result.setdefault("action", action)

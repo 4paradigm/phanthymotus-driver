@@ -10,7 +10,11 @@
 4. 选择「取消当前导航」后，驱动通过同一 TCP 连接发送取消请求。收到「已应答」后再次查询，确认设备报告已取消，并在现场核对机器人停止。
 5. 需要重置定位时，填写机器人在当前地图中的实际位姿，选择「确认执行」后发送。通过原厂界面确认定位已恢复。
 
-MCP 使用 `navigation` 工具，动作分别为 `status`、`goal`、`cancel` 和 `localize`。旧调用中的 `goal` 和 `localize` 需要补充布尔参数 `confirm=true`。自主导航默认使用平地步态和低速（`speed=1`）。使用直线导航时，默认速度沿用常速（`speed=0`）。[原厂导航协议](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/task/) · [原厂定位协议](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/)
+MCP 使用 `navigation` 工具，支持 `status`、`pose`、`goal`、`cancel` 和 `localize`。旧调用中的 `goal` 和 `localize` 需要补充布尔参数 `confirm=true`。自主导航默认使用平地步态和低速（`speed=1`）。使用直线导航时，默认速度沿用常速（`speed=0`）。[原厂导航协议](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/task/) · [原厂定位协议](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/)
+
+## 采集目标点坐标
+
+在已激活的地图上，让机器人停在要记录的点位并朝向预期方向。选择「获取当前坐标」并点执行，无需填参数或确认。卡片通过 `basic_server 1007/2` 读取当前位置，定位正常时直接显示 `x`、`y`（米）和 `yaw`（弧度）。保存这三个值，之后可复制到同一地图的「下发单点导航」表单。定位丢失、坐标不完整或查询超时会显示原因，省略坐标字段。 [原厂定位协议](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/)
 
 ## 回执字段
 
@@ -22,6 +26,6 @@ MCP 使用 `navigation` 工具，动作分别为 `status`、`goal`、`cancel` �
 
 ## 实机验收
 
-- 在 M20 Pro 验证只读查询和未确认的目标操作，记录当前地图和返回字段。
+- 在 M20 Pro 验证只读查询和未确认的目标操作，记录当前地图和返回字段。执行「获取当前坐标」，与原厂地图核对 `x`、`y`、朝向和单位。
 - 在现场监督下验证短距离任务的下发、导航中及完成。另起一轮，在目标回执尚未返回时发出取消，记录取消请求发出、设备应答和实际停机的时间。核对 `status` 的任务状态与 `last_goal` 回执，并保留原始报文。
 - 记录固件版本、默认地图编号的实际含义、无任务时的状态，以及目标回执未到时查询返回的是当前任务还是历史终态。

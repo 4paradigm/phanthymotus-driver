@@ -12,8 +12,8 @@ from test_lynx_m20_driver import m20, protocol
 POSE = {"x": 0, "y": 2, "yaw": 0}
 
 
-def _reply(request_type, **items):
-    return {"PatrolDevice": {"Type": request_type, "Command": 1, "Items": items}}
+def _reply(request_type, command=1, **items):
+    return {"PatrolDevice": {"Type": request_type, "Command": command, "Items": items}}
 
 
 def _card(native=None):
@@ -34,8 +34,18 @@ def test_canvas_default_is_read_only_and_lifecycle_sends_no_commands():
     assert schema["properties"]["action"]["enum"][0] == "status"
     assert schema["properties"]["action"]["default"] == "status"
     actions = schema["x-action-params"]
-    assert actions["status"]["readOnly"] is True
-    assert actions["status"]["params"] == actions["cancel"]["params"] == []
+    assert actions["status"]["readOnly"] is actions["pose"]["readOnly"] is True
+    assert (
+        actions["status"]["params"]
+        == actions["pose"]["params"]
+        == actions["cancel"]["params"]
+        == []
+    )
+    labels = {
+        entry["const"]: entry["title"]
+        for entry in schema["properties"]["action"]["oneOf"]
+    }
+    assert labels["pose"] == "获取当前坐标"
     assert schema["properties"]["confirm"]["enum"] == [False, True]
     # Canvas serializes all selects, even hidden ones. Keep optional numeric
     # fields as number inputs so they cannot send an implicit string value.
@@ -57,6 +67,75 @@ def test_canvas_default_is_read_only_and_lifecycle_sends_no_commands():
             )
     native.request.assert_not_called()
     native.submit_navigation_goal.assert_not_called()
+
+
+def test_pose_reads_current_coordinates_in_radians_without_confirmation():
+    bundle, native = _card()
+    native.request.return_value = _reply(
+        1007, 2, Location=0, PosX=0, PosY=-0.45, Yaw=-1.23456789
+    )
+    result = bundle.dispatch(
+        "navigation", {"action": "pose", "x": 77, "confirm": False}
+    )
+    assert result["state"] == "reported"
+    assert result["action"] == "pose"
+    assert (result["x"], result["y"], result["yaw"], result["yaw_unit"]) == (
+        0,
+        -0.45,
+        -1.23456789,
+        "rad",
+    )
+    native.request.assert_called_once_with(1007, 2)
+    native.submit_navigation_goal.assert_not_called()
+
+
+def test_pose_never_exposes_coordinates_when_localization_or_data_is_invalid():
+    bundle, native = _card()
+    good = {"Location": 0, "PosX": 1.23, "PosY": -0.45, "Yaw": 1.57}
+    cases = (
+        (
+            _reply(1007, 2, **{**good, "Location": 1}),
+            "unavailable",
+            "localization_lost",
+        ),
+        (
+            _reply(1007, 2, **{**good, "Location": False}),
+            "unavailable",
+            "unknown_localization",
+        ),
+        (
+            _reply(1007, 2, **{**good, "Location": None}),
+            "unavailable",
+            "unknown_localization",
+        ),
+        (_reply(1007, 2, Location=0, PosX=1, PosY=2), "unconfirmed", "invalid_pose"),
+        (
+            _reply(1007, 2, **{**good, "Yaw": float("nan")}),
+            "unconfirmed",
+            "invalid_pose",
+        ),
+        (_reply(1007, 2, **{**good, "PosX": True}), "unconfirmed", "invalid_pose"),
+        (
+            _reply(1007, 2, **{**good, "PosY": float("inf")}),
+            "unconfirmed",
+            "invalid_pose",
+        ),
+        (_reply(1007, 2, **{**good, "PosY": 10**400}), "unconfirmed", "invalid_pose"),
+        (_reply(1007, 1, **good), "unconfirmed", "invalid_reply"),
+        (_reply(1007, 2, **good, ErrorCode=0xE009), "rejected", None),
+        (_reply(1007, 2, **good, ErrorCode=True), "unconfirmed", "invalid_reply"),
+        ({"state": "disabled"}, "disabled", None),
+    )
+    for raw, state, reason in cases:
+        native.request.return_value = raw
+        result = bundle.dispatch("navigation", {"action": "pose"})
+        assert (result["state"], result.get("reason")) == (state, reason)
+        assert not ({"x", "y", "yaw", "PatrolDevice"} & result.keys())
+
+    native.request.side_effect = TimeoutError()
+    result = bundle.dispatch("navigation", {"action": "pose"})
+    assert result["reason"] == "reply_timeout"
+    assert not ({"x", "y", "yaw"} & result.keys())
 
 
 def test_goal_and_localize_validate_before_writing():
