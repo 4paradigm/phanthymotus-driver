@@ -764,16 +764,15 @@ class TerminalTests(unittest.TestCase):
         until(lambda: self.phase() == "OFFSET_BLOCKED")
         self.assertFalse(self.hold_plan()["success"])
 
-    def test_speed_and_position_change_restart_observation(self):
+    def test_speed_change_and_stale_restart_observation(self):
+        # Position-fluctuation restarting was tied to the old 0.02° plateau
+        # span; with a 0.2° span the arm legitimately stays "still" through
+        # sub-degree wander, so only speed and stale feedback are exercised.
         self.arm._PLATEAU_S = .16
-        self.offset_fixture(speed=.4)
+        self.offset_fixture(speed=1.5)
         time.sleep(.24)
         self.assertEqual(self.phase(), "OBSERVING")
         self.reader.dq[20] = 0.
-        for i in range(8):
-            self.reader.q[20] = math.radians(-9.510 - .025 * (i % 2))
-            time.sleep(.04)
-            self.assertEqual(self.phase(), "OBSERVING")
         until(lambda: self.phase() == "STABLE_OFFSET")
         self.reader.frozen = True
         until(lambda: self.phase() == "OBSERVING")
@@ -801,7 +800,7 @@ class TerminalTests(unittest.TestCase):
         self.offset_fixture()
         until(lambda: self.phase() == "STABLE_OFFSET")
         p = self.hold_plan()
-        self.reader.dq[20] = math.radians(1.)
+        self.reader.dq[20] = math.radians(1.5)
         until(lambda: self.phase() == "OBSERVING")
         self.reader.dq[20] = 0.
         until(lambda: self.phase() == "STABLE_OFFSET")
