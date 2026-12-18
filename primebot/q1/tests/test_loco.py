@@ -433,6 +433,11 @@ class LocoTest(unittest.TestCase):
         self.assertEqual(relative["x-action-params"]["move_distance"]["params"], ["x_m", "y_m"])
         self.assertEqual(set(relative["x-completion"]["actions"]), {"move_distance", "rotate"})
         self.assertEqual(relative["x-resource"], schema["x-resource"])
+        for motion_schema in (schema, relative):
+            self.assertEqual(motion_schema["x-hooks"]["on_interrupt_motion"],
+                             {"action": "stop_move"})
+            self.assertEqual(motion_schema["x-hooks"]["on_interrupt_all"],
+                             {"action": "stop_move"})
         self.assertIsNone(self.bundle.dispatch("loco", {"action": "rotate", "angle_deg": 10}))
         self.assertIsNone(self.bundle.dispatch("loco_relative_move", {"action": "move", "vx": .25}))
         for x, y in ((0, 0), (.04, .04), (.8, .8), (float("nan"), .2)):

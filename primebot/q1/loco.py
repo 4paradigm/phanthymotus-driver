@@ -103,6 +103,8 @@ class LocoCard:
         for schema, actions in ((timed, TIMED), (relative, RELATIVE)):
             schema["x-resource"] = "base"
             schema["x-completion"] = {"actions": list(actions), "timeout": 90}
+            schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
+                                  "on_interrupt_all": {"action": "stop_move"}}
         return [tool("loco", "actuator", "Q1 速度与时间开环移动，收步后上报完成。", timed),
                 tool(RELATIVE_TOOL, "actuator", "Q1 里程计闭环平移与原地转向。", relative)]
 

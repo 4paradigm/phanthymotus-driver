@@ -104,6 +104,61 @@ The display stream is `/primebot_q1/loco/state` (`data/json`). The standard
 freshness and the card publishes at up to 10 Hz. Replace any saved `odom` card
 with `loco_state` and reconnect its display stream.
 
+## Continuous velocity card
+
+Add **Actuator → `loco_servo`** from the PrimeBot Q1 Explorer Bundle on port
+`15748`. Connect a `control/velocity` producer such as `navi`, or supply an
+absolute `input_topic` on the Core DDS domain. The card expects `motus.control/1`
+`twist` frames. It validates source priority, sequence, observation freshness,
+command TTL, and slew. After arbitration, the shared `ControlSink` step-clamps admitted values,
+then applies the radial norm check to the clamped vector. A command is rejected only
+when that applied vector still exceeds the declared `0.30 m/s` envelope. The source
+keeps ownership and sequence state when a frame is rejected because arbitration is
+committed only after the apply callback succeeds. Yaw changes
+are clamped per step and values above the `0.30 rad/s` envelope are rejected once
+step clamping cannot bring them within the limit. Nonzero `vz`, `wx`, or `wy` are
+rejected.
+The descriptor leaves `min_magnitude` at zero because Q1 deadband has not been
+measured; gait deadband handling remains with the controller. The `0.20` step
+value is an estimated `MAX_ACCEL_STEP`, not a measured deadband.
+
+`start` defaults to dry-run while `Q1_ENABLE_LIVE_SERVO=0` (the deployment
+default). Setting `Q1_ENABLE_LIVE_SERVO=1` is the sole live-mode authorization;
+Agent Core starts connected cards with their input topic and does not forward
+additional start switches. In dry-run mode `info` reports simulated output and
+command status. Accepted live frames pass through the Q1 Driver's
+existing vendor process pipe. The shared sink owns frame freshness and speed policy;
+the vendor controller checks the motion state, fresh upright biped WALK telemetry,
+and chassis ownership before sending a command. `loco`, `loco_relative_move`, and `preset_postures` share this chassis
+with `loco_servo`. All three base motion tools expose the same interrupt path;
+a motion interrupt calls `stop_move` on the timed and relative cards and pauses
+the velocity stream, while full interrupt uses the same stop actions. A platform
+interrupt pauses the subscription and sends zero;
+`resume` keeps the same subscription. A fresh zero frame is still required to
+re-arm after another motion card takes ownership of the chassis.
+
+`stop` sends zero in live mode and destroys the subscription. The shared `ControlSink` watchdog enters a
+recoverable hold on expiry. The vendor process has an independent command lease.
+The current values are commissioning starting points and have not been measured
+on a Q1 or confirmed against a Q1 vendor safety specification.
+
+| Limit | Current value | Basis |
+| --- | --- | --- |
+| Minimum command magnitude | `0` | Q1 deadband has not been measured; controller owns gait deadband |
+| Linear and yaw caps | `0.30 m/s` and `0.30 rad/s` | Initial software envelope, not Q1-validated |
+| Command lease | `300 ms` | Starting value copied from the R1 watchdog, not Q1-validated |
+| Observation age | `300 ms` | Capped at the command lease; not Q1-validated |
+
+At the linear cap, 300 ms permits 9 cm of constant-speed travel before braking.
+Keep `Q1_ENABLE_LIVE_SERVO=0` until attended testing on an identified Q1 records
+live start and motion, stream-loss/watchdog stop, explicit stop, handoff to `loco`
+and preset motion, command/observation timing, and measured stopping distance.
+`info.output` reports the velocity accepted by the sink; gait deadband remains
+controller-owned. A newly started stream reports `idle` until its first command.
+While the watchdog holds or stands down, `info.state` reports
+`holding` or `stood_down` instead of `running`.
+
+
 ## Factory motions with `preset_postures`
 
 In Core, add **Actuator → preset_postures** and select an action from the dropdown.
@@ -480,26 +535,36 @@ default true) and are video-only otherwise.
 
 ## Tests
 
-The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
-anywhere, from the repository root:
+The ROS-free admission and shared-sink checks run on a laptop:
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_control_sink.py -q
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests/test_loco_servo.py primebot/q1/tests/test_motion_servo.py primebot/q1/tests/test_vendor_link.py -q
 ```
 
-Two tests run inside the driver image, against local publishers on isolated domains and
-never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
-process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
-`McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling):
+The battery, full locomotion, DDS and vendor message integration tests require
+ROS 2 Humble and the compiled overlays, so run those in the Q1 image.
+
+Run the suite in the Q1 driver image. The image registers ROS 2 and both
+installed overlays for direct `/usr/bin/python3` invocation, so the review runner
+does not depend on inheriting `PYTHONPATH` or sourcing setup files. The command
+installs the test-only requirements, including `pytest` and `jsonschema`. Container
+network access is used for that installation. The DDS tests use isolated ROS
+domains and simulated publishers.
+
+The DDS integration tests use simulated publishers and SDK services on isolated domains.
+The default suite includes the battery integration test. Set `Q1_RUN_DDS_TESTS=1`
+to run the optional `test_dds_link.py` against its fake Q1 controller.
 
 ```bash
-docker run --rm --network none \
+docker run --rm \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
-  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
-    /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
-    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
+  <pre-provisioned test runner image> bash -ec '/usr/bin/python3 -m pytest -q /work/primebot/q1/tests'
 ```
+
+Run the optional DDS link integration test separately with `-e Q1_RUN_DDS_TESTS=1`
+and replace the final pytest command with
+`/usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py`.
 
 ## joints card
 
