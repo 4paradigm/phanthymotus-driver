@@ -20,6 +20,7 @@ def joint_message():
     return SimpleNamespace(header=SimpleNamespace())
 
 
+@patch.dict("os.environ", A3_TELEOP_MDU_HOST="192.168.5.12")
 class LiveBridgeTest(unittest.TestCase):
     def test_latest_state_precedes_all_input_edges(self):
         b = object.__new__(bridge.PreviewBridge)
@@ -58,6 +59,32 @@ class LiveBridgeTest(unittest.TestCase):
         self.events = []
         self.protocol = SimpleNamespace(sendall=lambda data: self.events.append(json.loads(data)))
         return patch.dict(sys.modules, modules)
+
+    def test_mode_and_authority_poll_the_same_configured_mdu_without_redirects(self):
+        def thread(target, **kwargs):
+            return SimpleNamespace(start=target if target.__name__ == "mode_poll" else lambda: None)
+
+        for status in (200, 302):
+            stop = Mock()
+            stop.is_set.side_effect = [False, True]
+            threads = SimpleNamespace(Event=lambda: stop, Thread=thread, Lock=threading.Lock,
+                                      Condition=threading.Condition)
+            with self.subTest(status=status), self.mock_ros(), patch("common.logsafe.install"), \
+                    patch.object(bridge, "subscribe_pnc_raw_monitor"), patch.object(bridge, "threading", threads), \
+                    patch.object(bridge.http.client, "HTTPConnection") as connect, \
+                    patch.object(bridge, "verify_motion_player_stopped") as probe:
+                conn = connect.return_value
+                response = conn.getresponse.return_value.__enter__.return_value
+                response.status = status
+                response.read.return_value = b'{"action":"MOTION"}'
+                bridge.serve("robot_live", self.protocol)
+                connect.assert_called_once_with("192.168.5.12", 56322, timeout=1.)
+                self.assertEqual(conn.request.call_args.args,
+                                 ("POST", "/rpc/aimdk.protocol.MotionControlActionService/GetAction"))
+                probe.assert_called_once_with("192.168.5.12")
+                mode = next(item for item in self.events if item["kind"] == "mode")
+                self.assertEqual(mode["value"], {"action": "MOTION"} if status == 200 else {})
+                conn.close.assert_called_once_with()
 
     def test_missing_pnc_blocks_live_before_arm_reader_but_not_preview(self):
         with self.mock_ros(), patch.dict("os.environ"), patch("common.logsafe.install"), \

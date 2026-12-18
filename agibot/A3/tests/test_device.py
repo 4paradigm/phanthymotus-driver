@@ -15,6 +15,7 @@ import base64
 import json
 import math
 import os
+import socket
 import sqlite3
 import struct
 import sys
@@ -475,11 +476,13 @@ class ToolInventoryTests(unittest.TestCase):
         shipped = yaml.safe_load((DEVICE_DIR / "config.yaml").read_text())
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"]["teleop_control"] = shipped["plugins"]["teleop_control"]
+        config["rpc"]["mdu"] = "192.168.24.15"
         operations = []
         state = "active"
 
-        def switch(action):
+        def switch(action, host):
             nonlocal state
+            self.assertEqual(host, config["rpc"]["mdu"])
             operations.append(action)
             state = {"stop_app": "stopped", "start_app": "active"}[action]
 
@@ -488,7 +491,7 @@ class ToolInventoryTests(unittest.TestCase):
             raise RuntimeError("coordinator_start_failed")
 
         with tempfile.TemporaryDirectory() as folder, \
-                patch("agibot.A3.teleop_motion_player._probe", side_effect=lambda: state), \
+                patch("agibot.A3.teleop_motion_player._probe", side_effect=lambda host: state) as probe, \
                 patch("agibot.A3.teleop_motion_player._request", side_effect=switch), \
                 patch("agibot.A3.teleop_process.TeleopProcessCard._spawn", side_effect=failed_spawn):
             config["arm_output_lock"] = str(Path(folder) / "arm.lock")
@@ -503,7 +506,16 @@ class ToolInventoryTests(unittest.TestCase):
             self.assertEqual(result["error"], "coordinator_start_failed")
             bundle.stop_all()
             self.assertEqual(operations, ["stop_app", "spawn", "start_app"])
+            self.assertEqual(probe.call_args_list, [call(config["rpc"]["mdu"])] * 4)
             self.assertIsNone(plugins["teleop_control"].process)
+
+    def test_invalid_handoff_host_fails_before_node_creation(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": True}
+        config["rpc"]["mdu"] = "10.0.0.1:22"
+        with patch.object(device, "A3Nodes") as nodes, self.assertRaisesRegex(ValueError, "invalid_mdu_host"):
+            build_bundle_plugins(config)
+        nodes.assert_not_called()
 
     def test_arm_writers_share_one_lock_with_or_without_explicit_config(self):
         from agibot.A3 import teleop_output
@@ -3717,6 +3729,85 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertTrue(body["cmd_reset"])
         self.assertFalse(body["cmd_end"])
         self.assertEqual(body["motion_id"], "")
+
+    @contextmanager
+    def _reset_peer(self, motion):
+        # Use the real HTTP codec and deadline socket, with a local socketpair
+        # in place of the network connection. Never contact an MDU.
+        client, peer = socket.socketpair()
+        peer.settimeout(2.)
+
+        def connect(sock, target):
+            self.assertEqual(target, (self.config["rpc"]["mdu"], 56444))
+            os.dup2(client.fileno(), sock.fileno())
+            client.close()
+
+        with client, peer, patch.object(motion.nodes.rpc, "transport", None), \
+                patch.object(device._ResetSocket, "connect", connect):
+            yield peer
+
+    def test_motion_reset_deadline_interrupts_slow_headers_body_and_chunks_then_allows_retry(self):
+        motion = self._motion_with_test_catalog()
+        for prefix in (b"X-Slow: ", b"Content-Length: 4096\r\n\r\n",
+                       b"Transfer-Encoding: chunked\r\n\r\n1000\r\n"):
+            motion._play_action_id = action_id = "ongoing"
+            with self.subTest(prefix=prefix), self._reset_peer(motion) as peer, \
+                    patch.object(motion, "_RESET_TIMEOUT_S", .2), \
+                    patch.object(device, "_notify_async") as notify:
+                stopped = threading.Event()
+
+                def trickle():
+                    try:
+                        peer.sendall(b"HTTP/1.1 200 OK\r\n" + prefix)
+                        while not stopped.wait(.01):
+                            peer.sendall(b" ")
+                    except OSError:
+                        pass  # client closed the expired connection
+
+                sender = threading.Thread(target=trickle, daemon=True)
+                sender.start()
+                try:
+                    with self.assertRaisesRegex(device.RpcTransportError, "motion_reset_timeout"):
+                        motion.dispatch("reset", {})
+                    # Keep sending until the actual RPC worker has exited.
+                    motion._reset_worker.join(timeout=.8)
+                    self.assertFalse(motion._reset_worker.is_alive())
+                    with self.assertRaisesRegex(RuntimeError, "motion_play_busy"), motion.reserve_player():
+                        self.fail("timeout must not release control")
+                    notify.assert_not_called()
+                finally:
+                    stopped.set()
+                    sender.join(timeout=1.)
+                with self._reset_peer(motion) as retry:
+                    retry.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}')
+                    self.assertEqual(motion.dispatch("reset", {}), {})
+                    request = retry.recv(4096)
+                    self.assertIn(b"POST /rpc/aimdk.protocol.MotionCommandService/SendMotionCommand ", request)
+                    self.assertIn(b'"cmd_reset": true', request)
+                notify.assert_called_once_with(action_id, "cancelled", {"reason": "reset"}, "motion_play")
+                with motion.reserve_player():
+                    self.assertIsNone(motion._play_action_id)
+
+    def test_expired_or_nonnumeric_reset_target_never_connects(self):
+        with patch.object(socket.socket, "connect") as connect:
+            for host, deadline in (("10.42.10.12", 0.), ("example.invalid", time.monotonic()+1.)):
+                with self.subTest(host=host), self.assertRaises(device.RpcTransportError):
+                    device._post_reset(host+":56444", "/reset", {}, 1., deadline)
+            connect.assert_not_called()
+
+    def test_motion_reset_rejects_redirect_incomplete_and_failed_acks(self):
+        motion = self._motion_with_test_catalog()
+        for reply in (b"302 Found\r\nLocation: /wrong\r\n\r\n{}", b"200 OK\r\nContent-Length: 8\r\n\r\n{}",
+                      b"200 OK\r\n\r\n", b"200 OK\r\n\r\n{", b'200 OK\r\n\r\n{"header":{"code":7}}',
+                      b'200 OK\r\n\r\n{"state":"CommonState_FAILURE"}'):
+            with self.subTest(reply=reply), self._reset_peer(motion) as peer:
+                peer.sendall(b"HTTP/1.1 " + reply)
+                peer.shutdown(socket.SHUT_WR)
+                with self.assertRaises(device.RpcError):
+                    motion.dispatch("reset", {})
+                with self.assertRaisesRegex(RuntimeError, "motion_play_busy"), motion.reserve_player():
+                    self.fail("a failed response cannot release the player")
+        motion.dispatch("reset", {})
 
     def test_motion_play_timeout_keeps_player_reserved_until_confirmed_retry(self):
         for active in (False, True):

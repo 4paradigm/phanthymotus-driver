@@ -1,4 +1,4 @@
-"""A3 PICO dual-arm teleop. The shipped config selects live mode.
+"""A3 PICO dual-arm teleop. The shipped config selects preview mode.
 
 An unconfigured card falls back to read-only preview. Registering the card
 does not start a session or issue commands.

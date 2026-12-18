@@ -7,7 +7,9 @@ Core input FIFO is bounded; overflow latches a fault rather than dropping a
 release edge. Feedback uses latest snapshots. No ROS daemon is started/stopped.
 """
 from collections import deque
+from contextlib import closing
 import copy
+import http.client
 import json
 import math
 import os
@@ -18,12 +20,12 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import xml.etree.ElementTree as ET
 
 from .teleop_worker import python_command
 from .teleop_executor import ReferenceExecutor
 from .teleop_kinematics import JOINT_NAMES, finite_vector
+from .teleop_motion_player import child_mdu_host
 from .teleop_output import RosJointReferenceWriter, decode_emergency, verify_motion_player_stopped
 
 
@@ -401,6 +403,7 @@ def _check_arm_deadline(deadline_ns):
 
 
 def serve(role, protocol):
+    mdu_host = child_mdu_host() if role == "robot_live" else None
     # Both normal streams are logs, never JSON IPC. The dedicated inherited
     # socket preserves large packets without logsafe truncation/scrubbing.
     from common import logsafe
@@ -499,18 +502,21 @@ def serve(role, protocol):
             def mode_poll():
                 while not stop.is_set():
                     started = time.monotonic_ns()
-                    request = urllib.request.Request(
-                        "http://10.42.10.12:56322/rpc/aimdk.protocol.MotionControlActionService/GetAction",
-                        data=b"{}", headers={"Content-Type": "application/json"})
                     try:
-                        with urllib.request.urlopen(request, timeout=1.) as response:
-                            payload = json.load(response)
+                        # A proxy or redirect could give evidence from a different MDU.
+                        with closing(http.client.HTTPConnection(mdu_host, 56322, timeout=1.)) as conn:
+                            conn.request("POST", "/rpc/aimdk.protocol.MotionControlActionService/GetAction",
+                                         body=b"{}", headers={"Content-Type": "application/json"})
+                            with conn.getresponse() as response:
+                                if response.status != 200:
+                                    raise ValueError("get_action_http_error")
+                                payload = json.load(response)
                         emit({"kind": "mode", "value": payload, "received_ns": started})
                     except Exception as exc:
                         emit({"kind": "mode", "value": {}, "received_ns": started, "error": str(exc)})
                     mp_ts = time.monotonic_ns()
                     try:
-                        verify_motion_player_stopped()
+                        verify_motion_player_stopped(mdu_host)
                         mp_stopped = True
                         mp_error = None
                     except ValueError as exc:

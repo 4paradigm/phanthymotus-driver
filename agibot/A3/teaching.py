@@ -478,9 +478,9 @@ class A3TeachingPlugin(TeachingPlugin):
             raise ValueError(expired)
         return {"target": target, "identity": target_identity}
 
-    def _manage_recording(self, action, args):
+    def _manage_recording(self, action, args, edit):
         self._idle()
-        store, control = self.adapter.store, self.adapter.control
+        store = self.adapter.store
         renaming = action == "name_recording"
         draft = self._current(args) if renaming else self.draft or {}
         current = draft.get("recording") or {}
@@ -499,6 +499,8 @@ class A3TeachingPlugin(TeachingPlugin):
             replace = self._name_conflict(args, clip, identity)
             if replace and replace.get("conflict"):
                 return replace
+            new = edit(clip, identity, name=args.get("name"), replace=replace)
+            current.update(filename=new, name=store.title(new))
         else:
             signature = (filename, identity, clip["sha256"], draft.get("id"))
             if args.get("execute") is not True:
@@ -510,29 +512,9 @@ class A3TeachingPlugin(TeachingPlugin):
             if (not preview or args.get("preview_id") != preview[0] or time.monotonic() >= preview[1]
                     or signature != preview[2]):
                 raise ValueError("删除确认已失效，请重新选择录制。")
-        # Serialize the final file operation with direct Control play requests.
-        # Keep the large checksum read outside the controller's lock.
-        with control.lock:
-            if (control.last_action or {}).get("status") == "running":
-                raise ValueError("robot_busy_wait_for_completion")
-            if renaming:
-                if replace:
-                    new = store.overwrite(filename, replace["target"], identity, replace["identity"])
-                else:
-                    new = store.rename(filename, args.get("name"), identity)
-                current.update(filename=new, name=store.title(new))
-            else:
-                store.delete(filename, identity)
-                if selected:
-                    self.draft = self.record_started = None
-            latest = (control.last_recording or {}).get("filename")
-            if latest == filename:
-                control.last_recording = dict(control.last_recording, filename=new) if renaming else None
-            elif renaming and replace and latest == new:
-                # 保存的轨迹只包含合并后的帧，无法还原原始发送和过渡帧各自的数量。
-                control.last_recording = {"filename": new, "complete": True, "active": False, "paused": False,
-                                          "reason": "recording_overwritten", "frames": clip["frames"],
-                                          "duration_s": clip["duration_s"]}
+            edit(clip, identity, delete=True)
+            if selected:
+                self.draft = self.record_started = None
         self.adapter.preview = self.delete_preview = self.overwrite_preview = None
         if renaming:
             return {"filename": new, "name": current["name"], "overwritten": bool(replace)}
@@ -551,15 +533,18 @@ class A3TeachingPlugin(TeachingPlugin):
                 self.adapter.capture = None
                 self.delete_preview = self.overwrite_preview = None
                 return result
-        if action not in self._edits and action != "record":
+        if action not in self._edits and action not in ("record", "finish", "trial", "run"):
             # In particular, stop must remain reachable during file validation.
             return super().dispatch(action, args)
-        with self.lock:
+        operation = self.adapter.control.recording_operation()
+        with self.lock, operation as edit:
+            if action in ("finish", "trial", "run"):
+                return super().dispatch(action, args)
             self._validate(action, args)
             if self.closed:
                 raise RuntimeError("teaching_service_closed")
             if action in self._edits:
-                return self._manage_recording(action, args)
+                return self._manage_recording(action, args, edit)
             draft = self._current(args)
             if draft.get("recording") or draft.get("saved"):
                 raise ValueError("已有录制，请点「重新录制」创建新草稿。")

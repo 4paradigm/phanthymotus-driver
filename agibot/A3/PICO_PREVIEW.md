@@ -2,11 +2,11 @@
 
 A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控制 7 个关节。
 
-### 共用示教工作台
+## 共用示教工作台
 
 [A3TeachingPlugin](teaching.py) 与 G1、Kuavo 共用 [TeachingPlugin](../../common/skill_workbench/service.py) 的草稿管理、技能保存和动作包导入导出流程，动作包由[公共模块](../../common/skill_workbench/package.py)校验。
 
-三款驱动使用[同一页面](../../common/skill_workbench/workbench.html)，共用草稿、试运行和保存流程。两个可选功能默认关闭，由适配器声明。A3 在 `presentation` 中启用 `manage_recordings` 和 `trial_speed`，支持录制命名、同名覆盖确认、删除确认和试运行前设置倍速。保存后可查看完整录制文件名、返回轨迹页或直接录制下一个技能。[页面测试](tests/test_a3_workbench.js)分别核对三款驱动的操作和请求参数。
+三款驱动使用[同一页面](../../common/skill_workbench/workbench.html)，让草稿、试运行和保存流程的修复在一处维护。为保留 G1 和 Kuavo 的原有交互，[公共工作台说明](../../common/skill_workbench/README.md)记录了适配器开关、默认值和倍速参数约定。两个可选功能默认关闭。A3 在 `presentation` 中启用 `manage_recordings` 和 `trial_speed`，支持录制命名、同名覆盖确认、删除确认和试运行前设置倍速。保存后可查看完整录制文件名、返回轨迹页或直接录制下一个技能。[页面测试](tests/test_a3_workbench.js)分别核对三款驱动的操作和请求参数。
 
 运行已保存技能时，在 Teaching 卡片按名称选择 `asset_id`。`preview` 只检查并返回有效期 60 秒的 `preview_id`，不会移动双臂。每次 `run` 都需使用同一技能、同一请求倍速和本次预览编号，并明确确认活动空间、移至起点和回放的完整路径及双臂接管。换技能或改倍速后须重新预览。A3 不提供持久免确认授权，详见[示教测试](tests/test_teaching.py)。
 
@@ -28,11 +28,9 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 
 保持 100 Hz 调度。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。回放前的起点检查仍使用 200 ms 内的反馈，回放发令仍要求关节反馈小于 150 ms，停发确认仍使用 200 ms 内的低速观测。
 
-12 月 16 日两次旧版 `executor_target_expired` 的输入帧龄分别约 167.0 和 162.7 ms。按相同时间戳复现，统一时限后分别余约 125.4 和 137.3 ms。
-
 ### motion_player 自动启停
 
-先按[部署权限说明](README.md#部署权限与现场验收)核对 ADU 到 MDU 的受限授权。管理请求固定为 MDU 本机 `127.0.0.1:50080` 上的 `stop_app` 和 `start_app`，服务状态探测使用 `10.42.10.12:56444`。
+交接使用[部署时配置的 MDU](README.md#部署权限与现场验收)。驱动把 `rpc.mdu` 传给遥操协调器和实机桥接进程。SSH 在该 MDU 上请求本机 `127.0.0.1:50080` 的 `stop_app` 和 `start_app`。启停前后、接管前及运行中的状态探测均连接同一台 MDU 的 56444 端口，`GetAction` 使用 56322 端口。实机子进程缺少有效目标时拒绝启动。
 
 | 时机 | 服务行为 |
 |---|---|
@@ -57,15 +55,11 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 
 ## 双卡实机测试记录
 
-### 2026 年 12 月 18 日 · A3 Ultra 双卡
-
-现场操作员在 `a3-016` 上确认 Control 的 PICO 双臂跟随、Teaching 的动作录制和试运行回放均通过。[现场记录](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7827843665)包含全景和近景两段视频。
-
-### 2026 年 12 月 17 日 · A3 Ultra 正常回放
+### 2026 年 12 月 17 日 · 双臂回放验收
 
 现场部署标识 `a3-016`（取自同机 ADU 容器命名），提交 `a66d6488`，实测镜像 [`release.261217.78ad891`](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7793551049)。现场操作员确认测试完成。下表按约 2.5 秒一次的 Control 查询记录，时间为首次采到终态的北京时间。动作 ID 仅列末 8 位。
 
-| 时间 | 动作 ID 后缀 | 倍速 | 帧进度 | 停止回执中的最大关节速度 (rad/s) |
+| 时间 | 动作 ID 后缀 | 倍速 | 帧进度 | 停稳末帧的最大关节速度 (rad/s) |
 |---|---|---:|---:|---:|
 | 14:36:46 | `ae7ded8b` | 1 | 2010/2010 | 0.02198 |
 | 14:38:16 | `633d3807` | 2 | 2010/2010 | 0.03663 |
@@ -74,18 +68,36 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 
 四次均返回 `replay_completed`，停止回执为 `last_stop.confirmed=true`、`last_stop.write_error=null`，输出为 `output_active=false`。采样时 Control 会话仍在，`motion_player` 处于停止状态，`authority_released=null`。
 
-手动遥操期间另有一次 `input_stale` 和两次 `target_unreachable_or_not_converged`。其中一次导致录制在 2010 帧结束，表中帧数按保存的轨迹计算。
+### 2026 年 12 月 18 日 · 双卡实机验收
 
-### 2026 年 12 月 16 日 · 现场操作员确认的早期版本结果
+现场操作员在 `a3-016` 上另行部署了 [`release.261218.9c7a715`](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7828349010)，对应提交 [`00497894`](https://github.com/4paradigm/phanthymotus-driver/commit/004978948ad02949f651af23920216c793db138a)。
 
-- **跟踪与原速试运行**　[`release.261216.210fea7`](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7757048864) 的 300 ms 实时跟踪测试通过。运行容器内两项时限均核实为 300,000,000 ns。项目重新启动后，Teaching 一次 1 倍速试运行完成全部 2099 帧，录制时长约 21.03 秒。Control 和 Teaching 均报告完成，输出已释放。该镜像尚未包含 Control 直接回放的确认选项。
-- **后续功能测试**　Teaching 2 倍速回放、启停智能控制时的 `motion_player` 自动交接以及 Control 直接回放的「确认执行」均通过实机测试，其他已测试卡片工作正常。现场反馈未逐项记录这些测试的镜像标签。
+| 卡片 | 验收内容 | 现场结果 |
+| --- | --- | --- |
+| Control | 使用 PICO 遥操，观察双臂跟随 | 通过 |
+| Teaching | 录制示教动作，以 2 倍速回放 | 通过 |
+
+同一提交的 [A3 镜像自动化测试](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7828473180)通过 656 项。[此前发布的两段视频](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7827843665)展示双臂动作，第二段为现场操作员确认的 2 倍回放。视频记录实际动作。下节的速度数据来自另一次独立采样。
+
+### 加速回放的参数与测量
+
+两张卡片使用同一个[回放规划器](teleop_replay.py)。录制轨迹每 10 ms 变化 0.010 rad，在 2 倍速下对应 2.0 rad/s 的参考斜率。规划器结合整段轨迹的最大单关节变化量计算可用倍速。`requested_speed_scale` 是请求值，`speed_scale` 是本次采用的值。
+
+另一次有逐帧统计的 2 倍实测来自 `a3-016` 上的 [`fdae9a4`](https://github.com/4paradigm/phanthymotus-driver/blob/fdae9a45e545923a554e02d80b2c56fb083ddd77/agibot/A3/teleop_bridge.py)。该版本的[加速规划参数](https://github.com/4paradigm/phanthymotus-driver/blob/fdae9a45e545923a554e02d80b2c56fb083ddd77/agibot/A3/teleop_kinematics.py#L27)同为 2.0 rad/s。2026-12-17 20:02:10 采到动作 `32b69ece`（末八位）完成 1275/1275 帧，`confirmed=true`、`write_error=null`。
+
+| 量 | 测量方式 | 该次 2 倍实测 (rad/s) |
+| --- | --- | ---: |
+| 发布前参考变化率峰值 | 桥接进程按相邻发布前时间和 14 轴参考位置差计算，取最大绝对值 | 1.95065 |
+| 关节反馈采样峰值 | 取同一输出周期内各有效反馈帧中 14 轴 `velocity` 的最大绝对值 | 1.16483 |
+| 停稳末帧速度 | 取停稳回执末帧的 14 轴最大绝对速度 | 0.03663 |
+
+上述统计仅对应该次轨迹和该版桥接实现。`9c7a715` 的验收记录覆盖操作结果，未采集全程关节速度。规划速度、发布前的指令变化率、关节反馈和停稳末帧分别计量。
 
 ## 离线模拟数据
 
 **停止异常回执修复的离线回归**　使用生产回放和总线代码、内存管道及模拟 ROS。正常结束返回 `replay_completed`。停稳回执已确认时，末帧过期返回 `arm_command_expired`，末帧发布失败返回 `arm_command_write_failed`。停止抛出异常时，父进程收到原序号的失败回执，回放返回 `arm_stop_unconfirmed` 并保留输出锁。末帧过期与停止异常同时发生时，回执还保留过期原因。
 
-后续现场复测分别记录回放中指令过期和末帧写入失败时的设备、镜像、动作 ID、故障帧、回放结果、停止回执、现场停臂观察及 Control 停止后的交权与服务状态。
+复位超时回归使用本地套接字模拟缓慢返回的 HTTP 响应头、响应体和分块数据。超时后检查通信线程退出、控制权仍受保护，重试成功后原动作仅收到一次取消回执。
 
 使用 A3 执行器、回放调度器与 T3D0 正运动学，输出写入内存。模型每 1 ms 按 `q += (ref - q) × (1 - exp(-1 ms / τ))` 更新，停发后保持末次参考。停发后 14 轴连续 30 步低于 0.05 rad/s 计为模拟停稳。下表取最大单关节角度变化和左右掌中较大的端点净位移。模型固定腰部，忽略负载、制动和摩擦，结果不限制实际停止距离。
 
@@ -115,11 +127,11 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 
 ### 双卡镜像的依赖核对
 
-历史体积对比使用同一台 ARM64 构建机，各版本共用 `ros-base` 的 15 个基础层（镜像 ID `82d45949e7c3`）。按 `docker image inspect` 的 `.Size` 统计，主分支 `dd162890` 为 1,362,422,191 字节，优化前 `5a252f4e` 为 1,610,354,527 字节，优化后为 1,546,394,366 字节。增量从 236.45 降为 175.45 MiB。此口径与仓库压缩传输量、单层大小不同。
+采用 `docker image inspect` 的 `.Size` 比较同一 ARM64 基础环境下的镜像。`dd162890` 的基线为 1,362,422,191 字节，`00497894` 本地构建为 1,543,734,658 字节，增量约 172.91 MiB，主要来自 Pinocchio 及配套的数值库。该数值为本地镜像大小，不等于仓库压缩传输量。
 
 - [锁文件](requirements-teleop.txt)固定 Pinocchio 3.4.0 及其依赖，共 14 个包。Python 扩展动态链接 Coal、OctoMap 和 Assimp。CPython 3.10 的 CMeel Boost 要求 NumPy ≥2.2 且 <2.4，A3 容器从 1.21.5 升至 2.2.6。宿主 Jazzy 的相机中继有独立环境。
 - 驱动和各遥操子进程均使用同一套 NumPy 2.2.6。[构建过程](Dockerfile)将包安装到临时目录，按安装清单单独[生成运行副本](image/numerical_runtime.py)，省略 C++ 开发文件，保留包许可和动态库的加载路径。构建工具可用时将去除非运行符号的库输出到新文件，等内容且同权限的库在副本内共享存储。输出清单根据实际文件更新，原始安装目录保持不变。
-- A3 固定 `ros-base` 摘要以匹配 ROS 与 CPython 3.10 的二进制接口。基础镜像更新或安全修订时，使用 `--build-arg ROS_BASE_IMAGE=<仓库>@sha256:<摘要>` 构建 ARM64 候选镜像，复查数值包版本、媒体转换和镜像自检，再同步更新 A3 的默认摘要。
+- A3 固定 `ros-base` 摘要以匹配 ROS 与 CPython 3.10 的二进制接口。基础镜像更新时，比较新发布的 ARM64 摘要与 [Dockerfile](Dockerfile) 的 `ROS_BASE_IMAGE`，用新摘要构建候选镜像，记录数值包版本、ROS 序列化、图像、点云及地图测试和镜像自检结果，再更新摘要。切换 NumPy 主版本时复查按旧版 ABI 编译的扩展能否导入。
 - 只安装哈希锁定的二进制数值包。`pip check` 和镜像自检覆盖依赖、ROS 序列化、点云、图像、模型摘要、FK、子进程 IK 和回收。基础镜像按摘要固定，复测需记录镜像 ID。
 
 ### T3D0 本体模型

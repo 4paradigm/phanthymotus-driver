@@ -6,7 +6,8 @@ Lifecycle/status use a bounded local socket, not per-frame Python callbacks.
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from functools import partial
 import os
 import secrets
 import signal
@@ -19,7 +20,7 @@ import time
 from common.motion.worker import send, receive
 from common.snapshot_archive import CompletionGate, acp_notify
 from .teleop_card import TeleopPreviewCard
-from .teleop_motion_player import MotionPlayer
+from .teleop_motion_player import DEFAULT_MDU_HOST, MDU_HOST_ENV, MotionPlayer
 from .teleop_output import ArmLease, arm_output_lock_path
 from .teleop_replay import validate_speed_scale
 from .teleop_trajectory import DEFAULT_RECORDING_DIR, RECORDING_NAME, trajectory_store
@@ -35,12 +36,15 @@ class TeleopProcessCard:
     PREFIX = "teleop_control"
 
     def __init__(self, plugin_config=None, namespace="agibot_a3", executor=None, *, command=None,
-                 lock_path=None):
+                 lock_path=None, mdu_host=DEFAULT_MDU_HOST):
         self.plugin_config = dict(plugin_config or {})
         self.namespace, self.executor = namespace, executor
         self.command = command  # Internal fault fixture injection, never an MCP argument.
         self.lock = threading.Lock()
-        self.player = MotionPlayer()
+        # File edits and admissions serialize before the RPC lock. Status,
+        # completion and both stop paths must never wait for this lock.
+        self.recording_lock = threading.RLock()
+        self.player = MotionPlayer(mdu_host)
         self.restore_error = None
         self.stop_lock = threading.Lock()
         self.player_guard = nullcontext
@@ -122,6 +126,7 @@ class TeleopProcessCard:
                 env = dict(os.environ)
                 env["A3_RECORDING_DIR"] = str(self.store.directory)
                 env["A3_OUTPUT_LOCK_PATH"] = str(self.player_lease.path)
+                env[MDU_HOST_ENV] = self.player.host
                 env["A3_TELEOP_DEFAULT_MODE"] = str(self.plugin_config.get("default_mode", "preview"))
                 self.process = subprocess.Popen([*command, str(child.fileno())],
                     pass_fds=(child.fileno(),), start_new_session=True, env=env,
@@ -249,19 +254,58 @@ class TeleopProcessCard:
             "mode", "motion_player_stopped", "input_topic", "instance_id", "filename", "execute")}
         if action == "play" and "speed_scale" in args:
             clean["speed_scale"] = args["speed_scale"]
-        with self.lock:
+        with self.recording_lock, self.lock:
             if cancel.is_set():
                 return {"state": "error", "error": "coordinator_request_cancelled"}
             return self._request(action, clean)
 
     def teaching(self, action, session_id, **args):
         cancel = self.cancel
-        with self.lock:
+        with self.recording_lock, self.lock:
             if action not in ("record_start", "finish", "start_difference", "play"):
                 raise ValueError("unsupported_teaching_action")
             if not session_id or session_id != self.epoch or cancel.is_set():
                 return {"state": "error", "error": "teaching_session_changed"}
             return self._request(action, args)
+
+    def recording_operation(self):
+        # Capture before waiting for the workbench's draft lock. The same
+        # thread may then enter teaching() for a recording or replay request.
+        return self._recording_operation(self.cancel)
+
+    @contextmanager
+    def _recording_operation(self, cancel):
+        with self.recording_lock:
+            if cancel.is_set():
+                raise ValueError("coordinator_request_cancelled")
+            yield partial(self._edit_recording, cancel)
+
+    def _edit_recording(self, cancel, clip, identity, *, name=None, replace=None, delete=False):
+        # The workbench checked idle while holding recording_lock. Stop may
+        # still have run during manifest validation or checksum calculation.
+        with self.lock:
+            if cancel.is_set():
+                raise ValueError("coordinator_request_cancelled")
+            if (self.last_action or {}).get("status") == "running":
+                raise ValueError("robot_busy_wait_for_completion")
+        filename = clip["filename"]
+        if delete:
+            self.store.delete(filename, identity)
+            new = None
+        elif replace:
+            new = self.store.overwrite(filename, replace["target"], identity, replace["identity"])
+        else:
+            new = self.store.rename(filename, name, identity)
+        with self.lock:
+            latest = (self.last_recording or {}).get("filename")
+            if latest == filename:
+                self.last_recording = None if delete else dict(self.last_recording, filename=new)
+            elif replace and latest == new:
+                # The source clip contains only the merged trajectory frames.
+                self.last_recording = {"filename": new, "complete": True, "active": False, "paused": False,
+                                       "reason": "recording_overwritten", "frames": clip["frames"],
+                                       "duration_s": clip["duration_s"]}
+        return new
 
     def _request(self, action, args):
         if action == "play" and args.get("execute") is not True:
@@ -340,6 +384,11 @@ class TeleopProcessCard:
     def _latest_recording(self, result):
         # The worker can still report its old path after a workbench rename/delete.
         filename = (result or {}).get("filename")
+        # Overwriting retains the destination name. The coordinator may
+        # still report the frame count of the file it used to refer to.
+        if (filename and self.last_recording and self.last_recording.get("filename") == filename
+                and self.last_recording.get("reason") == "recording_overwritten"):
+            return self.last_recording
         if (filename and result.get("complete") and RECORDING_NAME.fullmatch(filename)
                 and not (self.store.directory / filename).is_file()):
             return self.last_recording
@@ -358,8 +407,11 @@ class TeleopProcessCard:
                 player = self.player.status()
                 if value.get("motion_player_stopped") is False:
                     player = {"state": "unknown", "error": "motion_player_status_unverifiable"}
+                # A coordinator can save a recording without a finish RPC.
+                # Keep it available for subsequent workbench edits.
+                self.last_recording = self._latest_recording(value.get("last_recording"))
                 return {**value, "coordinator_pid": self.process.pid, "last_action": self.last_action,
-                        "last_recording": self._latest_recording(value.get("last_recording")),
+                        "last_recording": self.last_recording,
                         "session_id": self.epoch, "motion_player": player}
             except Exception as exc:
                 self.error = str(exc)

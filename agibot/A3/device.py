@@ -24,10 +24,12 @@ like on X2.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import struct
 import threading
@@ -46,6 +48,7 @@ from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
+from agibot.A3.teleop_motion_player import DEFAULT_MDU_HOST, MOTION_PLAYER_PORT, validate_mdu_host
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
     from .domain_bridge import BridgePublisher, CoreBridge
@@ -506,6 +509,61 @@ class EmptyRpcResponse(RpcTransportError):
     """The HTTP request received a 2xx status with no response body."""
 
 
+class _ResetSocket(socket.socket):
+    """Apply one monotonic deadline to the whole HTTP exchange, including slow headers."""
+
+    def __init__(self, deadline, timeout):
+        super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+        self.deadline, self.io_timeout = deadline, timeout
+
+    def _budget(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("motion_reset_timeout")
+        self.settimeout(min(self.io_timeout, remaining))
+
+    def connect(self, address):
+        # A hostname could trigger DNS outside the socket timeout.
+        socket.inet_pton(socket.AF_INET, address[0])
+        self._budget()
+        return super().connect(address)
+
+    def sendall(self, data, flags=0):
+        self._budget()
+        return super().sendall(data, flags)
+
+    def recv_into(self, *args, **kwargs):
+        # HTTPResponse reads headers, chunks and body through socket.makefile().
+        self._budget()
+        return super().recv_into(*args, **kwargs)
+
+
+def _post_reset(host, path, body, timeout, deadline):
+    # One direct request to the configured MDU, without proxies, retries or redirects.
+    try:
+        with closing(http.client.HTTPConnection(host)) as conn:
+            conn.sock = _ResetSocket(deadline, timeout)
+            conn.sock.connect((conn.host, conn.port))
+            conn.request("POST", path, json.dumps(body).encode(),
+                         {"Content-Type": "application/json", "Connection": "close"})
+            with conn.getresponse() as reply:
+                if not 200 <= reply.status < 300:
+                    raise RpcTransportError(f"motion_reset HTTP {reply.status}")
+                # A reset returns a small JSON acknowledgement. Never accept a
+                # truncated prefix even when it happens to parse as valid JSON.
+                limit = 64 * 1024
+                data = reply.read(limit + 1)
+                if len(data) > limit or reply.length:
+                    raise RpcTransportError("invalid_motion_reset_length")
+                if not data.strip():
+                    raise EmptyRpcResponse("motion_reset empty response")
+                return json.loads(data)
+    except TimeoutError as exc:
+        raise RpcTransportError("motion_reset_timeout") from exc
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise RpcTransportError(f"motion_reset: {exc}") from exc
+
+
 class RpcClient:
     """Thin POST-only JSON RPC client aimed at one compute unit.
 
@@ -518,7 +576,7 @@ class RpcClient:
         self.timeout = timeout
         self._transport = transport  # callable(url, payload, timeout) -> response dict
 
-    def call(self, service: str, method: str, payload: dict | None = None) -> dict:
+    def call(self, service: str, method: str, payload: dict | None = None, *, reset_deadline=None) -> dict:
         """POST one RPC and return its JSON object, raising `RpcError` otherwise.
 
         Every unusable-answer shape is classified here, for every service on
@@ -529,10 +587,13 @@ class RpcClient:
         first: the other thirty RPCs in this driver post to the same vendor
         HTTP layer and fail the same way.
         """
-        url = f"http://{self.host}/rpc/aimdk.protocol.{service}/{method}"
+        path = f"/rpc/aimdk.protocol.{service}/{method}"
+        url = f"http://{self.host}{path}"
         body = payload if payload is not None else {"header": create_header()}
         if self._transport is not None:
             response = self._transport(url, body, self.timeout)
+        elif reset_deadline is not None:
+            response = _post_reset(self.host, path, body, self.timeout, reset_deadline)
         else:
             import requests
             try:
@@ -2312,7 +2373,7 @@ class A3Rpc:
         rpc_cfg = config.get("rpc", {})
         hdu = rpc_cfg.get("hdu", "10.42.10.10")
         adu = rpc_cfg.get("adu", "10.42.10.11")
-        mdu = rpc_cfg.get("mdu", "10.42.10.12")
+        mdu = rpc_cfg.get("mdu", DEFAULT_MDU_HOST)
         timeout = float(rpc_cfg.get("timeout", 5.0))
         mk = lambda host: RpcClient(host, timeout, transport)
         self.hdu = mk(hdu)            # port-less client unused directly
@@ -2376,11 +2437,12 @@ class A3Rpc:
     # -- MDU :56444 MotionCommandService ----------------------------------------------
 
     def send_motion_command(self, motion_id: str, duration_ms: int = 0, cmd_end=True, cmd_pause=False,
-                            cmd_reset=False, cmd_repeat=False) -> dict:
+                            cmd_reset=False, cmd_repeat=False, *, reset_deadline=None) -> dict:
         payload = {"motion_id": str(motion_id), "duration_ms": int(duration_ms or 0),
                    "cmd_end": bool(cmd_end), "cmd_pause": bool(cmd_pause),
                    "cmd_reset": bool(cmd_reset), "cmd_repeat": bool(cmd_repeat)}
-        response = self._unit(self.mdu_port, 56444).call("MotionCommandService", "SendMotionCommand", payload)
+        response = self._unit(self.mdu_port, MOTION_PLAYER_PORT).call(
+            "MotionCommandService", "SendMotionCommand", payload, reset_deadline=reset_deadline)
         data = response.get("data")
         state = response.get("state")
         if state is None and isinstance(data, dict):
@@ -4628,7 +4690,7 @@ class MotionPlayPlugin:
         "reset": ([], "立即中止当前动作并恢复初始姿态（cmd_reset）"),
     }
 
-    # A socket read timeout does not bound a response arriving in small chunks.
+    # One budget for the reservation, transport and reply, including slow responses.
     _RESET_TIMEOUT_S = 5.0
 
     def __init__(self, nodes):
@@ -4711,7 +4773,7 @@ class MotionPlayPlugin:
             # clear the reservation or settle an action on its own.
             try:
                 reply.put(self.nodes.rpc.send_motion_command(
-                    motion_id="", cmd_end=False, cmd_reset=True))
+                    motion_id="", cmd_end=False, cmd_reset=True, reset_deadline=deadline))
             except Exception as exc:
                 reply.put(exc)
 
@@ -4733,7 +4795,7 @@ class MotionPlayPlugin:
         try:
             worker.start()
             worker.join(timeout=max(0., deadline - time.monotonic()))
-            if worker.is_alive():
+            if worker.is_alive() or time.monotonic() >= deadline:
                 raise RpcTransportError("motion_reset_timeout")
             response = reply.get_nowait()
             if isinstance(response, Exception):
@@ -7273,6 +7335,9 @@ def build_plugins(config, namespace, ros2):
         return bool(plugins_cfg.get(name, {}).get("enabled", False))
 
     rpc = A3Rpc(config)
+    if enabled("teleop_control"):
+        # Validate the privileged handoff target before creating ROS/MQTT endpoints.
+        validate_mdu_host(rpc.mdu_port)
     nodes = A3Nodes(config, namespace, ros2, rpc)
     plugins = {}
     if enabled("joints"):
@@ -7329,7 +7394,7 @@ def build_plugins(config, namespace, ros2):
         mode = os.environ.get("A3_TELEOP_MODE", teleop_config.get("default_mode"))
         teleop_config["default_mode"] = "live" if mode == "live" else "preview"
         control = TeleopProcessCard(teleop_config, namespace, ros2.executor_core,
-                                    lock_path=nodes.arm_output_lock)
+                                    lock_path=nodes.arm_output_lock, mdu_host=rpc.mdu_port)
         plugins["teleop_control"] = control
         plugins["a3_teaching"] = teaching_plugin(control)
     if enabled("hand_control"):

@@ -1,4 +1,5 @@
 """Exercise the A3 workbench using a simulated controller."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 from pathlib import Path
@@ -10,18 +11,17 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teaching import teaching_plugin
-from agibot.A3.teleop_process import _AdmittedReplay
+from agibot.A3.teleop_process import _AdmittedReplay, TeleopProcessCard
 from agibot.A3.teleop_trajectory import Capture, trajectory_store
 from common.vendor_runtime import DriverBundle
 
 DELETE_ERRORS = (ValueError, RuntimeError, OSError)
 
 
-class FakeControl:
+class FakeControl(TeleopProcessCard):
     def __init__(self, directory):
+        super().__init__()
         self.store = trajectory_store(directory)
-        self.lock = threading.Lock()
-        self.last_recording = None
         self.status = dict(state="ready", mode="live", session_id="epoch",
                            session={"mapped": True, "mapping_epoch": 7, "offline_engaged": False},
                            input_fresh=True, feedback_fresh=True, control_ready=True,
@@ -36,10 +36,6 @@ class FakeControl:
 
     def reconnect(self):
         self.status.update(state="ready", session_id="next", session={"mapped": True, "mapping_epoch": 8})
-
-    @property
-    def last_action(self):
-        return self.status["last_action"]
 
     def teaching(self, action, session_id, **args):
         self.calls.append((action, session_id, args))
@@ -73,7 +69,7 @@ class FakeControl:
         if action == "play":
             self.plays.append(args)
             action_id = _AdmittedReplay(f"replay-{len(self.plays)}")
-            self.status["last_action"] = {"action_id": action_id, "status": "running"}
+            self.last_action = self.status["last_action"] = {"action_id": action_id, "status": "running"}
             return {"state": "running", **self.status["last_action"]}
         raise AssertionError(action)
 
@@ -86,6 +82,8 @@ class FakeControl:
         raise AssertionError(action)
 
     def stop_teaching(self):
+        self.cancel.set()
+        self.cancel = threading.Event()
         self.calls.append(("stop_teaching", None, {}))
         if self.status["recording"]:
             self.capture.finish("stopped")
@@ -494,6 +492,39 @@ class TeachingTests(TeachingFixture):
         self.assertFalse(self.call("info")["draft"])
         self.assertIsNone(self.control.last_recording)
         self.assertFalse(self.control.calls)
+
+    def test_stop_cancels_edit_under_validation_and_queued_workbench_edit(self):
+        filename = self.record()
+        delete = self.delete_args(filename)
+        entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+        inspect = self.store.inspect
+        operation = self.control.recording_operation
+
+        def slow_inspect(name):
+            entered.set()
+            self.assertTrue(release.wait(6.))
+            return inspect(name)
+
+        def queued_operation():
+            pending = operation()
+            waiting.set()
+            return pending
+
+        with patch.object(self.store, "inspect", side_effect=slow_inspect), ThreadPoolExecutor(3) as pool:
+            renaming = pool.submit(self.call, "name_recording", draft_id=self.draft_id, name="改名")
+            try:
+                self.assertTrue(entered.wait(2.))
+                with patch.object(self.control, "recording_operation", side_effect=queued_operation):
+                    deleting = pool.submit(self.call, "delete_recording", **delete)
+                    self.assertTrue(waiting.wait(2.))
+                    self.assertEqual(pool.submit(self.call, "stop").result(2.)["state"], "idle")
+            finally:
+                release.set()
+            for edit in (renaming, deleting):
+                with self.assertRaisesRegex(ValueError, "coordinator_request_cancelled"):
+                    edit.result(2.)
+        self.assertEqual(self.store.names(), [filename])
+        self.assertEqual(self.call("info")["draft"]["recording"]["filename"], filename)
 
     def test_empty_capture_can_restart_in_a_new_controller_session(self):
         original = self.begin_recording()

@@ -23,7 +23,7 @@ class PlayerHandoffTests(unittest.TestCase):
         self.card._rpc = Mock(side_effect=self.rpc)
         self.card._signal_group = Mock()
         for name, method in [
-                ("teleop_motion_player._probe", lambda: self.player),
+                ("teleop_motion_player._probe", lambda host: self.player),
                 ("teleop_motion_player._request", self.request),
                 ("teleop_process.acp_notify", lambda *args, **kwargs: self.done.set())]:
             mock = patch("agibot.A3." + name, side_effect=method)
@@ -35,7 +35,8 @@ class PlayerHandoffTests(unittest.TestCase):
         self.card.process = Mock(pid=11, poll=Mock(return_value=None))
         self.card.epoch = "test_epoch"
 
-    def request(self, action):
+    def request(self, action, host):
+        self.assertEqual(host, "10.42.10.12")
         self.operations.append(action)
         self.player = {"start_app": "active", "stop_app": "stopped"}[action]
 

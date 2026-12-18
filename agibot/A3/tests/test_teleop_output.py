@@ -5,13 +5,30 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teleop_output import ArmLease, ControlObservation, RobotReferenceBus, JointRepeatChannel
+from agibot.A3.teleop_output import verify_motion_player_stopped
 from agibot.A3.teleop_executor import ReferenceExecutor, ExecutionContext, OfflineTarget
 from agibot.A3.teleop_session import IntentToken
 from agibot.A3.teleop_kinematics import MODEL_SHA256
+
+
+class PlayerProbeTests(unittest.TestCase):
+    @patch("agibot.A3.teleop_output.socket.socket")
+    def test_live_start_requires_the_drivers_mdu_and_explicit_refusal(self, socket):
+        with patch.dict("os.environ", clear=True), self.assertRaisesRegex(ValueError, "invalid_mdu_host"):
+            verify_motion_player_stopped()
+        socket.assert_not_called()
+        sock = socket.return_value
+        with patch.dict("os.environ", A3_TELEOP_MDU_HOST="10.42.10.91"):
+            sock.connect.side_effect = ConnectionRefusedError
+            self.assertTrue(verify_motion_player_stopped())
+            sock.connect.assert_called_once_with(("10.42.10.91", 56444))
+            sock.connect.side_effect = TimeoutError
+            with self.assertRaisesRegex(ValueError, "motion_player_status_unverifiable"):
+                verify_motion_player_stopped()
 
 
 class OutputTests(unittest.TestCase):

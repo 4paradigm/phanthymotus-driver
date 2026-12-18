@@ -16,6 +16,7 @@ import threading
 import time
 
 from .teleop_kinematics import JOINT_NAMES, POSITION_LIMITS, finite_vector
+from .teleop_motion_player import MOTION_PLAYER_PORT, child_mdu_host
 
 
 DEFAULT_ARM_OUTPUT_LOCK = "/opt/phanthy-motus/data/a3-arm-output.lock"
@@ -55,8 +56,12 @@ def decode_emergency(msg):
     return payload
 
 
-def verify_motion_player_stopped(host="10.42.10.12", port=56444, timeout=.5):
+# Reserve up to 0.5 s for this TCP probe in the 4 s polling cycle. A timeout
+# is unknown, never evidence that the player stopped.
+def verify_motion_player_stopped(host=None, port=MOTION_PLAYER_PORT, timeout=.5):
     """Actively probe MDU motion_player RPC port; fail closed if listening or unreachable."""
+    if host is None:
+        host = child_mdu_host()
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
