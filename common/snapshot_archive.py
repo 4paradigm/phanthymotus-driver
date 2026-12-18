@@ -265,13 +265,15 @@ def write_file_atomic(path, data, *, publish_guard=nullcontext):
 # -- ACP terminal event ---------------------------------------------------------
 
 def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
-               hostname_whitelist=("localhost", "127.0.0.1"), url=None, context=None):
+               hostname_whitelist=("localhost", "127.0.0.1"), url=None, context=None,
+               direct=False):
     """POST one terminal event to Agent Core's ``/api/acp/complete``.
 
     Never raises: a lost callback is logged and reported as False. TLS checks are
     skipped only for https URLs whose host is exactly in *hostname_whitelist*
     (the local self-signed Core), never by substring. An adapter-supplied
     *context* is used as-is for the entire delivery, including retries.
+    Set *direct* to bypass proxies for a driver-local Core endpoint.
     """
     url = (url or os.environ.get("AGENT_CORE_URL", "https://localhost:15678")).rstrip("/")
     payload = json.dumps({"action_id": action_id, "status": status, "result": result,
@@ -282,6 +284,14 @@ def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
         if parts.scheme == "https" and parts.hostname in hostname_whitelist:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
+    if direct:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
+        open_request = opener.open
+    else:
+        def open_request(request, timeout):
+            return urllib.request.urlopen(request, timeout=timeout, context=context)
+
     failure = None
     for attempt in range(retries + 1):
         if attempt:
@@ -290,7 +300,7 @@ def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
                                          headers={"Content-Type": "application/json"},
                                          method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=3, context=context) as response:
+            with open_request(request, timeout=3) as response:
                 if verify_ack:
                     ack = json.loads(response.read())
                     if (not isinstance(ack, dict) or ack.get("ok") is not True

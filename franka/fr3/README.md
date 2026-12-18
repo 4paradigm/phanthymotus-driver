@@ -15,12 +15,11 @@ external RealSense cameras over USB. It registers with Agent Core as
 
 ## Photo and video capture
 
-Add `vision_capture` to the canvas, then select its default RGB source in the
-card settings. The menu lists configured RGB `ext_camera` instances, even when
-they are stopped. Start the selected RGB instance before taking a picture or
-recording. Leave the action on its default camera or select another instance
-for just that capture. Automatic selection requires exactly one fresh RGB
-source. Stopping the capture card leaves the camera stream running.
+Add `vision_capture` to the canvas and choose the RGB camera in the photo or
+record action. The menu lists configured RGB `ext_camera` instances. Start the
+selected instance before capturing. Direct calls may omit the instance when
+exactly one fresh RGB source is available. Stopping the capture card leaves the
+camera stream running.
 
 `capture_photo` returns the saved JPEG path after a new frame arrives.
 `record_video` accepts an integer `duration_s` from 1 to the configured limit

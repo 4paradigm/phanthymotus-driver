@@ -1,33 +1,31 @@
 """Archive JPEG and silent H.264 MP4 from an existing FR3 RGB route."""
 
 from contextlib import contextmanager
-from ipaddress import ip_address
 from dataclasses import dataclass
 from datetime import datetime
 import logging
 import os
 from pathlib import Path
 import shutil
-import ssl
 import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 from common.snapshot_archive import (
-    Frame, RecordingSlot, acp_notify, build_channel_path, error, finish_encoder,
+    Frame, RecordingSlot, build_channel_path, error, finish_encoder,
     mjpeg_h264_command, probe_silent_h264, publish_file, save_photo, terminate_process,
     write_encoder_frame,
 )
+
+from franka.fr3.core_acp import post_completion
 
 LOG = logging.getLogger(__name__)
 DATA_ROOT = Path("/opt/phanthy-motus/data")
 DEFAULT_OUTPUT = DATA_ROOT / "vision_capture/franka/fr3"
 FIRST_FRAME_S = 5.0
 MAX_FRAME_AGE_S = 3.0
-AUTO_SOURCE = "@auto"
 
 
 def timestamp():
@@ -129,7 +127,6 @@ class VisionCapturePlugin:
         self._fps = max(1, min(15, int(config.get("fps", 15))))
         self._max_duration = max(1, min(30, int(config.get("max_duration_s", 30))))
         self._default_duration = min(5, self._max_duration)
-        self._instance = config.get("external_instance_id", "")
         self._lock = threading.RLock()
         self._recorder = RecordingSlot(self.PREFIX, lock=self._lock,
                                        notify=notify or self._deliver_terminal,
@@ -150,12 +147,10 @@ class VisionCapturePlugin:
         }
         choices = [{"const": instance, "title": instance}
                    for instance in self._camera.configured_rgb_instances()]
-        instance = {
-            "type": "string", "default": "",
-            "enum": ["", *(choice["const"] for choice in choices)],
-            "oneOf": [{"const": "", "title": "沿用默认相机"}, *choices],
-            "description": "仅用于这一次拍照或录像。",
-        }
+        instance = {"type": "string", "title": "RGB 相机",
+                    "description": "请选择拍摄机位。只有一路 RGB 可用时可省略。"}
+        if choices:
+            instance.update(enum=[choice["const"] for choice in choices], oneOf=choices)
         return [{
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
             "description": "Save a fresh FR3 RGB JPEG or a silent H.264 MP4 from an active ext_camera.",
@@ -169,15 +164,8 @@ class VisionCapturePlugin:
                 },
                 "x-action-params": {name: {"params": params, "description": text}
                                     for name, (params, text) in actions.items()},
-                "x-completion": {"actions": ["record_video"], "timeout": self._max_duration + 25},
+                "x-completion": {"actions": ["record_video"], "timeout": self._max_duration + 40},
             },
-            "configSchema": {"type": "object", "properties": {
-                "external_instance_id": {
-                    "type": "string", "default": AUTO_SOURCE, "scope": "instance", "title": "默认 RGB 相机",
-                    "oneOf": [{"const": AUTO_SOURCE, "title": "自动选择（仅一路 RGB 可用时）"}, *choices],
-                    "description": "从已配置的 RGB 相机中选择。列表无机位时，先启动 RGB ext_camera 并刷新设备。",
-                },
-            }},
         }]
 
     def start(self):
@@ -191,7 +179,8 @@ class VisionCapturePlugin:
         instance = args.get("external_instance_id", "")
         if not isinstance(instance, str):
             raise ValueError("external_instance_id must be a string")
-        instance = instance or self._instance
+        if instance == "@auto":  # Legacy callers used this for single-source selection.
+            instance = ""
         sources = self._camera.rgb_sources()
         if not instance and len(sources) > 1:
             raise ValueError("Multiple RGB cameras are running; specify external_instance_id")
@@ -399,27 +388,7 @@ class VisionCapturePlugin:
 
     @staticmethod
     def _notify_core(action_id, status, result):
-        url = os.environ.get("AGENT_CORE_URL") or "https://localhost:15678"
-        host = urlsplit(url)
-        loopback = host.hostname == "localhost"
-        if host.hostname and not loopback:
-            try:
-                loopback = ip_address(host.hostname).is_loopback
-            except ValueError:
-                pass
-        if host.scheme != "https" and not (host.scheme == "http" and loopback):
-            raise ValueError("FR3 ACP requires HTTPS except on loopback")
-
-        ca = os.environ.get("AGENT_CORE_CA_CERT")
-        context = None
-        if host.scheme == "https" and ca:
-            context = ssl.create_default_context(cafile=ca)
-            if loopback or host.hostname == "phanthy-motus":
-                # Fleet-local self-signed certs may lack a SAN; verify the mounted CA.
-                context.check_hostname = False
-        return acp_notify(action_id, status, result, VisionCapturePlugin.PREFIX,
-                          retries=2, verify_ack=True, url=url, context=context,
-                          hostname_whitelist=(host.hostname,) if loopback else ())
+        return post_completion(action_id, status, result, VisionCapturePlugin.PREFIX, retries=2)
 
     def _deliver_terminal(self, action_id, status, result):
         try:
@@ -454,8 +423,8 @@ class VisionCapturePlugin:
                        "source": self._recording_source.public(), "duration_s": session.duration_s,
                        "started_at": session.started_at} if session else None)
             state = "idle" if not self._enabled else ("ready" if camera_status else "waiting_for_camera")
-            return {"ok": state == "ready", "state": state, "message": problem,
-                    "camera": "external", "external_instance_id": self._instance,
+            return {"ok": True, "state": state, "message": problem,
+                    "camera": "external", "external_instance_id": source.instance if source else "",
                     "source": source.public() if source else None,
                     "latest_frame_age_s": camera_status.get("last_frame_age_s") if camera_status else None,
                     "output_dir": str(self._output), "photos_dir": str(self._output / "photos"),
@@ -479,15 +448,4 @@ class VisionCapturePlugin:
             return self._capture_photo(args)
         if action == "record_video":
             return self._admit(args)
-        if action == "config":
-            with self._lock:
-                instance = args.get("external_instance_id", self._instance)
-                if not isinstance(instance, str):
-                    return error("INVALID_CAMERA", "Invalid camera configuration")
-                if instance == AUTO_SOURCE:
-                    instance = ""
-                if self._recorder.active is not None and instance != self._instance:
-                    return error("RECORD_IN_PROGRESS", "Finish recording before changing the source")
-                self._instance = instance
-                return {"ok": True, "camera": "external", "external_instance_id": instance}
         return None

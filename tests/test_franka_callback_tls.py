@@ -11,6 +11,8 @@ from unittest import mock
 
 import pytest
 from test_franka_joint_control import device
+from franka.fr3.core_acp import _core_tls_context
+from franka.fr3.vision_capture import VisionCapturePlugin
 
 
 def test_legacy_core_tls_for_acp_and_remote_verification():
@@ -53,15 +55,24 @@ def test_legacy_core_tls_for_acp_and_remote_verification():
                         urllib.request.HTTPSHandler(context=strict)).open(url, timeout=2)
                 plugin = object.__new__(device.JointControlPlugin)
                 plugin._post_completion("tls-test", "completed", {"measured": True})
+                assert VisionCapturePlugin._notify_core("capture-test", "completed", {})
                 for host in ("localhost", "127.0.0.1", "[::1]"):
-                    local = device._core_tls_context(f"https://{host}:15678")
-                    assert not local.check_hostname and local.verify_mode == ssl.CERT_NONE
+                    local = _core_tls_context(f"https://{host}:15678")
+                    assert not local.check_hostname and local.verify_mode == ssl.CERT_REQUIRED
+                legacy = _core_tls_context("https://phanthy-motus:15678")
+                assert not legacy.check_hostname and legacy.verify_mode == ssl.CERT_REQUIRED
                 for host in ("core.example", "localhost.example", "172.16.0.2"):
-                    remote = device._core_tls_context(f"https://{host}:15678")
+                    remote = _core_tls_context(f"https://{host}:15678")
                     assert remote.check_hostname and remote.verify_mode == ssl.CERT_REQUIRED
-            assert [path for path, _ in received] == ["/api/acp/complete"]
+            assert [path for path, _ in received] == ["/api/acp/complete"] * 2
             assert received[0][1]["status"] == "completed"
         finally:
             server.shutdown()
             server.server_close()
             worker.join(2)
+
+
+def test_remote_core_requires_mounted_ca(monkeypatch):
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
+        _core_tls_context("https://phanthy-motus:15678")

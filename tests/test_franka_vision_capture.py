@@ -87,11 +87,11 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     card, camera, _ = capture
     tool, = card.get_tools()
     assert tool["inputSchema"]["x-completion"]["actions"] == ["record_video"]
-    config = tool["configSchema"]["properties"]
-    assert set(config) == {"external_instance_id"}
-    assert config["external_instance_id"]["scope"] == "instance"
-    assert [option["const"] for option in config["external_instance_id"]["oneOf"]] == [media.AUTO_SOURCE, "overhead", "wrist"]
-    assert tool["inputSchema"]["properties"]["external_instance_id"]["enum"] == ["", "overhead", "wrist"]
+    assert "configSchema" not in tool
+    instance = tool["inputSchema"]["properties"]["external_instance_id"]
+    assert "default" not in instance
+    assert instance["enum"] == ["overhead", "wrist"]
+    assert [option["const"] for option in instance["oneOf"]] == ["overhead", "wrist"]
     assert set(tool["inputSchema"]["properties"]) == {"action", "external_instance_id", "duration_s"}
     params = tool["inputSchema"]["x-action-params"]
     assert params["capture_photo"]["params"] == ["external_instance_id"]
@@ -105,21 +105,17 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     sources = card.dispatch("list_cameras", {})["cameras"]
     assert len(sources) == 2
     assert all("frame_id" not in source for source in sources)
-    saved = card.dispatch("config", {"instance_id": "card-1", "external_instance_id": "wrist"})
-    assert saved["ok"]
-    photo = card.dispatch("capture_photo", {"external_instance_id": ""})
+    photo = card.dispatch("capture_photo", {"external_instance_id": "wrist"})
     assert photo["ok"] and photo["source"]["external_instance_id"] == "wrist"
     assert photo["state"] == "captured"
     assert photo["filename"] == Path(photo["file_path"]).name
     assert photo["mime"] == "image/jpeg" and photo["size"] == len(jpeg)
     override = card.dispatch("capture_photo", {"external_instance_id": "overhead"})
     assert override["ok"] and override["source"]["external_instance_id"] == "overhead"
-    assert card.dispatch("info", {})["source"]["external_instance_id"] == "wrist"
     assert Path(photo["file_path"]).read_bytes() == Path(override["file_path"]).read_bytes() == jpeg
-    assert card.dispatch("config", {"external_instance_id": media.AUTO_SOURCE})["ok"]
     assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
     camera.rgb_sources.return_value = {"wrist": route("wrist")}
-    automatic = card.dispatch("capture_photo", {})
+    automatic = card.dispatch("capture_photo", {"external_instance_id": "@auto"})
     assert automatic["ok"] and automatic["source"]["external_instance_id"] == "wrist"
     card.stop()
     assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
@@ -177,7 +173,6 @@ def test_cancel_wins_before_publish_and_releases_gate(capture, monkeypatch, tmp_
     result = card.dispatch("record_video", {"duration_s": 1})
     assert result["state"] == "recording" and started.wait(1)
     assert card.dispatch("record_video", {})["code"] == "RECORD_IN_PROGRESS"
-    assert card.dispatch("config", {"external_instance_id": "other"})["code"] == "RECORD_IN_PROGRESS"
     with card._lock:
         session = card._recorder.active
     cancelled = []
@@ -310,8 +305,9 @@ def test_tls_keeps_ca_verification_and_checks_ack(monkeypatch):
     send = Mock(side_effect=[ConnectionResetError("connection reset"), io.BytesIO(ack)])
     monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
     monkeypatch.setenv("AGENT_CORE_CA_CERT", "/cert.pem")
-    monkeypatch.setattr(media.ssl, "create_default_context", tls)
-    monkeypatch.setattr(archive.urllib.request, "urlopen", send)
+    monkeypatch.setattr(ssl, "create_default_context", tls)
+    opener = Mock(return_value=SimpleNamespace(open=send))
+    monkeypatch.setattr(archive.urllib.request, "build_opener", opener)
     monkeypatch.setattr(archive.time, "sleep", Mock())
     assert media.VisionCapturePlugin._notify_core("take1", "cancelled", {})
     tls.assert_called_once_with(cafile="/cert.pem")
@@ -319,7 +315,7 @@ def test_tls_keeps_ca_verification_and_checks_ack(monkeypatch):
     assert send.call_count == 2
     for call in send.call_args_list:
         request = call.args[0]
-        assert call.kwargs["context"] is context
+        assert opener.call_args.args[1]._context is context
         assert request.full_url == "https://phanthy-motus:15678/api/acp/complete"
         body = json.loads(request.data)
         assert body["status"] == "cancelled"
@@ -331,7 +327,7 @@ def test_tls_keeps_ca_verification_and_checks_ack(monkeypatch):
     assert send.call_count == 3
 
 
-@pytest.mark.parametrize("url", [None, "http://127.0.0.1:15678", "https://core.example:15678"])
+@pytest.mark.parametrize("url", [None, "http://127.0.0.1:15678"])
 def test_legacy_acp_uses_default_transport_without_ca(monkeypatch, url):
     from io import BytesIO
 
@@ -340,12 +336,13 @@ def test_legacy_acp_uses_default_transport_without_ca(monkeypatch, url):
     if url:
         monkeypatch.setenv("AGENT_CORE_URL", url)
     send = Mock(return_value=BytesIO(b'{"ok": true, "action_id": "legacy"}'))
-    monkeypatch.setattr(archive.urllib.request, "urlopen", send)
+    opener = Mock(return_value=SimpleNamespace(open=send))
+    monkeypatch.setattr(archive.urllib.request, "build_opener", opener)
 
     assert media.VisionCapturePlugin._notify_core("legacy", "completed", {})
     request = send.call_args.args[0]
     assert request.full_url == (url or "https://localhost:15678") + "/api/acp/complete"
-    context = send.call_args.kwargs["context"]
+    context = opener.call_args.args[1]._context
     assert context.verify_mode == (ssl.CERT_NONE if url is None else ssl.CERT_REQUIRED)
 
 

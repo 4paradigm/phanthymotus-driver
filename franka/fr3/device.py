@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from common.vendor_runtime import action_schema, tool
+from franka.fr3.core_acp import post_completion
 from discovery import Discovery
 from hardware import JOINT_LOWER, JOINT_UPPER, JOINT_MARGIN, SessionManager, canonical_ip
 
@@ -19,27 +20,6 @@ from hardware import JOINT_LOWER, JOINT_UPPER, JOINT_MARGIN, SessionManager, can
 JOINT_NAMES = tuple(f"fr3_joint{i}" for i in range(1, 8))
 JOINT_FORMAT = "sensor/skeleton"
 log = logging.getLogger(__name__)
-
-
-def _core_tls_context(url):
-    """Match the Core example for loopback; keep remote TLS verification."""
-    import ipaddress
-    import os
-    import ssl
-    from urllib.parse import urlsplit
-
-    host = urlsplit(url).hostname
-    local = host == "localhost"
-    try:
-        local = local or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        pass
-    if local:
-        return ssl._create_unverified_context()
-    ca = os.environ.get("AGENT_CORE_CA_CERT")
-    if not ca:
-        raise RuntimeError("AGENT_CORE_CA_CERT is required for Core callbacks")
-    return ssl.create_default_context(cafile=ca)
 
 
 class RosPublisher:
@@ -879,22 +859,7 @@ class JointControlPlugin(FrankaPlugin):
                                 "error": error}
 
     def _post_completion(self, action_id, status, result):
-        import os
-        import urllib.request
-
-        url = os.environ.get("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
-        context = _core_tls_context(url)
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
-        body = {"action_id": action_id, "status": status, "result": result,
-                "tool": self.PREFIX, "ts": time.time()}
-        request = urllib.request.Request(url + "/api/acp/complete",
-                                         data=json.dumps(body, allow_nan=False).encode(),
-                                         headers={"Content-Type": "application/json"}, method="POST")
-        with opener.open(request, timeout=3) as response:
-            acknowledgement = json.load(response)
-        if (not isinstance(acknowledgement, dict) or acknowledgement.get("ok") is not True
-                or acknowledgement.get("action_id") != action_id):
+        if not post_completion(action_id, status, result, self.PREFIX):
             raise RuntimeError("Agent Core did not acknowledge this action_id")
 
     def _dispatch(self, action, args):
