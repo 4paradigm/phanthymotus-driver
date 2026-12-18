@@ -108,10 +108,12 @@ The vendor relay retains only its last receiver. The default denies receiver
 registration. After on-site sole-receiver confirmation, the deployment operator
 may set `M20_GAS_RELAY_EXCLUSIVE=true`; false or invalid environment values
 override YAML and deny access. MCP arguments cannot authorize takeover.
-Driver startup only prepares the DDS publisher; explicit Card `start` registers
-the UDP receiver. `query/info` report the latest data and `stop` releases the
-local worker/socket without destroying the shared Bridge. Stop does not
-guarantee vendor-side unregister. Repeated start does not register twice.
+Driver startup prepares the DDS publisher and the bundle lifecycle starts the
+continuous card automatically. The card then registers the UDP receiver and
+publishes fresh samples without a public action or query button. `info` reports
+the latest data and `stop` releases the local worker/socket without destroying
+the shared Bridge. Stop does not guarantee vendor-side unregister. Repeated
+start does not register twice.
 Samples older than three seconds or invalid/disconnected data expose null
 concentrations and `fresh=false`. Start after stop/disconnect establishes a new
 receiver and waits for a new sample.
@@ -125,14 +127,15 @@ an explicit false or invalid value always denies access.
 ### Remote Container Manager
 
 The image declares its deployment requirements in `/deploy/m20-card.json`.
-The workbench resolves this contract against an approved per-robot
+The Remote Container Manager in `wuyang156/wy_phanthy_team` PR #2 consumes
+this contract and resolves it against an approved per-robot
 `/opt/phanthy-motus/lynx-m20-cards.json` before replacing the driver. The
 profile is maintained on the robot, never bundled with the image.
 
 For this card the profile must select the Pro variant and explicitly authorize
-`gas_sensor.exclusive_relay`. Image switching does not claim the vendor relay:
-only the card's `start` action registers a receiver. Existing authorized
-standalone Compose deployments may continue to use the service env file.
+`gas_sensor.exclusive_relay`. The workbench applies the authorization before
+starting the replacement container. Existing authorized standalone Compose
+deployments may continue to use the service env file.
 ## Lights
 
 The standalone `lights` actuator card is registered on both Lynx M20 Standard
