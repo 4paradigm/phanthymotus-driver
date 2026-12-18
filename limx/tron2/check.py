@@ -9,6 +9,7 @@ BASE = 'http://127.0.0.1:15791'
 from device import VERSION
 CARDS = {'joints'}
 from camera import CAMERA_SOURCES
+from depth_camera import DEPTH_SOURCES
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -101,14 +102,24 @@ def run_check(timeout=20, camera=False):
     pose_tool = next((tool for tool in tools if tool['name']=='pose'),None)
     if pose_tool:
         schema=pose_tool['inputSchema']
-        if set(schema['properties'])!={'pose'} or schema['properties']['pose'].get('enum')!=['salute','wave','welcome'] or \
+        if set(schema['properties']) != {'pose','instance_id','_trace_id'} or \
+                schema['properties']['pose'].get('enum')!=['salute','wave','welcome'] or \
                 schema.get('x-completion')!={'timeout':480} or \
                 schema.get('x-resource')!=['arm_l','arm_r','head']:
             raise ValueError('Pose schema or shared physical resources differ')
     names = {tool['name'] for tool in tools}
-    expected = {**dict.fromkeys(CARDS | {'battery'} | set(CAMERA_SOURCES), 'sensor'), 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
+    expected = {**dict.fromkeys(CARDS | {'battery'} | set(CAMERA_SOURCES) | set(DEPTH_SOURCES), 'sensor'), 'vision_capture':'actuator', 'vision_pick_and_drop':'actuator', 'press':'actuator', 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
     if not CARDS <= names or names - set(expected) or any(tool['type'] != expected[tool['name']] for tool in tools):
         raise ValueError('Expected skeleton sensor, optional camera/arm_control and model resource')
+    capture = next((tool for tool in tools if tool['name'] == 'vision_capture'), None)
+    if capture:
+        schema = capture['inputSchema']
+        actions = schema.get('x-action-params', {})
+        if (schema.get('x-resource') != ['camera'] or 'x-completion' in schema
+                or set(actions) != {'capture_photo', 'list_cameras', 'info'}
+                or any(entry.get('readOnly') is not True for entry in actions.values())
+                or set(schema['properties']['action']['enum']) != set(actions) | {'start', 'stop'}):
+            raise ValueError('Unexpected vision_capture actions or read-only camera resource')
     camera_tools = {tool['name']: tool for tool in tools if tool['name'] in CAMERA_SOURCES}
     for name, camera_tool in camera_tools.items():
         if camera_tool['topic_out'] != [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}] \
@@ -149,7 +160,8 @@ def run_check(timeout=20, camera=False):
     head_tool = next((tool for tool in tools if tool['name'] == 'move_head'), None)
     if head_tool:
         schema = head_tool['inputSchema']; props = schema['properties']
-        if set(props) != {'pitch_deg','yaw_deg','time'} or schema.get('x-completion') != {'timeout':120} or \
+        if set(props) != {'pitch_deg','yaw_deg','time','instance_id','_trace_id'} or \
+                schema.get('x-completion') != {'timeout':120} or \
                 schema.get('x-resource') != ['head','arm_l','arm_r'] or \
                 (props['pitch_deg'].get('minimum'),props['pitch_deg'].get('maximum')) != (-60,45) or \
                 (props['yaw_deg'].get('minimum'),props['yaw_deg'].get('maximum')) != (-88,88):

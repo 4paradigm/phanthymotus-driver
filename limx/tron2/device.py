@@ -4,10 +4,13 @@ import json
 import logging
 import math
 import os
+import ssl
 import time
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
+import vision_capture
 from vendor import MoveError, RobotReader, validate_movej, reject_constant, motion_readiness
 from walk import Walk, form_number
 from sit_down import SitDown
@@ -19,16 +22,24 @@ from completion import ArmCompletion, MotionPeers, ACP_TIMEOUT
 from pose import Pose, tool as pose_tool, arguments as pose_arguments
 from head import HeadCompletion, tool as head_tool, arguments as head_arguments, card_degrees, COORDINATE_CONVENTION
 from camera import CameraStream, CAMERA_SOURCES
+from depth_camera import DEPTH_SOURCES, DepthCameraStream, depth_tool
+from pick_place import PickPlacePlugin
+from pick_place.press import PressPlugin
 from gripper import Gripper, tool as gripper_tool, command as gripper_command, MOTION_ACTIONS, recovery_arguments, normalize_arguments, GRIPPER_SIDES, combined_tool, combined_arguments
 
 LOG = logging.getLogger('tron2')
-VERSION = '0.25.0'
+VERSION = '0.26.0'
+IMAGE_SOURCES = {**CAMERA_SOURCES, **DEPTH_SOURCES}
+ACTUATORS = {'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose',
+             'head_visual_follow', 'vision_pick_and_drop', 'press', *GRIPPER_SIDES}
 PORT = 15791
 SERVER_NAME = 'LimX TRON2 Sensors and Arm Control'
 TOPICS = {name: '/limx_tron2/' + name for name in
           ('joint_state',)}
 # Existing skeleton topics remain public; all JSON sensors use this map.
 SENSOR_TOPICS = {'joints':'/limx_tron2/state/joints','battery':'/limx_tron2/state/battery',**TOPICS}
+# vision_capture is callable as an MCP actuator but never owns a motor.
+READ_ONLY_CARDS = set(SENSOR_TOPICS) | set(IMAGE_SOURCES) | {'vision_capture'}
 DESCRIPTIONS = {
     'battery':'TRON2 battery telemetry (read-only, 1 Hz). soc is remaining charge (0–100%), current is signed current in mA, and cycle is the nonnegative charge-cycle count. BMS voltage, current validity and update time, temperatures, and any additional bms_ fields retain their vendor representation. Null means no valid reading.',
     'joints':'TRON2 skeleton selected by vendor ACCID. DACH reports 16 joints, WF/SF report 10. Publishes vendor joint names, q/dq/tau, and a separate model resource. Lower-body imu_quat is reported in w,x,y,z order when available.',
@@ -53,9 +64,11 @@ def metadata_properties():
 class Adapter:
     def __init__(self, publish, settings, reader=None, session=None):
         self.publish = publish
+        self.publisher = getattr(publish, '__self__', None)
+        self._admissions = 0
         self.settings = settings
         self.enabled = settings['enabled_cards']
-        if set(self.enabled) - (set(SENSOR_TOPICS) | set(CAMERA_SOURCES) | ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES))):
+        if set(self.enabled) - (READ_ONLY_CARDS | ACTUATORS):
             raise ValueError('Unknown TRON2 card in configuration')
         if 'head_visual_follow' in self.enabled and (not {'camera','move_head'} <= set(self.enabled) or not {'joint_state','joints'} & set(self.enabled)):
             raise ValueError('头部跟随需要joint_state、camera和move_head')
@@ -77,10 +90,14 @@ class Adapter:
         self.motion.pose_head = self.head
         self.grippers = {name: Gripper(self.reader, self.report_gripper_completion, side)
                          for name, side in GRIPPER_SIDES.items()}
-        self.motion.peers = list(self.grippers.values()) + [self.head]
-        self.head.peers = list(self.grippers.values()) + [self.motion]
+        self.depth_cameras = {name: DepthCameraStream(name, publish) for name in DEPTH_SOURCES}
+        self.pick_place = PickPlacePlugin(self)
+        self.press = PressPlugin(self)
+        self.vision_motions = {'vision_pick_and_drop': self.pick_place, 'press': self.press}
+        self.motion.peers = [*self.grippers.values(), self.head, *self.vision_motions.values()]
+        self.head.peers = [*self.grippers.values(), self.motion, *self.vision_motions.values()]
         for owner in self.grippers.values():
-            owner.peer = MotionPeers(self.motion, self.head)
+            owner.peer = MotionPeers(self.motion, self.head, *self.vision_motions.values())
             owner.pose_owner = self.motion
         self.pose.gripper_prepare = self.grippers['gripper_right'].prepare_pose
         self.motion.gripper_step = self.grippers['gripper_right'].execute_pose_step
@@ -89,8 +106,58 @@ class Adapter:
                                           publish, session, topic=source[0])
                         for name, source in CAMERA_SOURCES.items()}
         self.camera = self.cameras['camera']
+        self.streams = {**self.cameras, **self.depth_cameras}
+        self.vision_capture = vision_capture.VisionCapture(self.cameras)
         from arm_servo import ArmServoPlugin
         self.arm_servo = ArmServoPlugin(self, settings.get('loco_servo_arm', {}))
+
+    def _pick_acp_ready(self, url):
+        if self.session is None or self.session.closed:
+            return False
+        try:
+            u = urlsplit(url)
+            if (u.scheme != 'https' or not u.hostname or u.port == 0 or u.username is not None
+                    or u.query or u.fragment or any(c.isspace() for c in url)):
+                return False
+        except ValueError:
+            return False
+        ctx = self.core_ssl
+        return (isinstance(ctx, ssl.SSLContext) and ctx.check_hostname
+                and ctx.verify_mode == ssl.CERT_REQUIRED)
+
+    def pick_busy_reason(self, owner=None):
+        # Called before admission and again from within the current motion.
+        if owner is None:
+            owner = self.pick_place
+        if owner.closed or any(peer.closed or peer.active is not None
+                               for peer in self.vision_motions.values() if peer is not owner):
+            return 'Vision motion busy, closing or awaiting operator recovery'
+        if self._admissions or self._lower_stopping:
+            return 'Another motion is being admitted or stopped'
+        if any(o.closed or o.active is not None for o in (self.motion, self.head, *self.grippers.values())):
+            return 'Arm, head or gripper busy or awaiting operator recovery'
+        if self.head.recovering or any(g.recovering or g.waiting or g.handover_cancel or g.pose_step
+                                       for g in self.grippers.values()):
+            return 'Head or gripper recovery in progress'
+        if self.follow_runtime is not None and self.follow_runtime.info()['state'] not in ('idle', 'paused', 'stopped', 'settled'):
+            return 'Pause head tracking first'
+        servo = self.arm_servo
+        if servo.running and not servo.paused:
+            return 'Pause loco_servo_arm first'
+        if any(t is not None and not t.done() for t in (servo.output_task, servo.gripper_task,
+                                                       self.walk.task, self.stand.task, self.sit_down.task)):
+            return 'A motion writer is still running'
+        reader = self.reader
+        token = getattr(reader, '_pose_servo', None)
+        if token is not None and (owner.active is None or
+                self.vision_motions.get(token.get('job', {}).get('motion_tool')) is not owner):
+            return 'Another ServoJ writer is active'
+        if owner.active is None and any(getattr(reader, key, None) for key in
+                ('move_pending', 'head_pending', 'gripper_pending', 'movep_pending')):
+            return 'Vendor acknowledgement pending'
+        if not self._pick_acp_ready(os.environ.get('AGENT_CORE_URL', 'https://phanthy-motus:15678')):
+            return 'A verified HTTPS ACP session is required'
+        return None
 
     async def _report_lower_completion(self, tool, action_id, status, result):
         # Core associates each instance with the unique action_id returned to it.
@@ -110,20 +177,27 @@ class Adapter:
         return await self._report_completion('move_head', action_id, status, result)
 
     async def _report_completion(self, tool, action_id, status, result):
-        if self.session is None:
+        if self.session is None or tool == 'vision_capture':
             return False
         url = os.environ.get('AGENT_CORE_URL', 'https://phanthy-motus:15678').rstrip('/')
-        payload = {'action_id': action_id, 'status': status, 'result': result,
-                   'tool': tool, 'ts': time.time()}
+        # Other tools may relay a capture result; inline images belong only in the MCP response.
+        payload = {'action_id': action_id, 'status': status, 'tool': tool, 'ts': time.time(),
+                   'result': {k: v for k, v in result.items() if k != '_mcp_images'}
+                             if isinstance(result, dict) else result}
         for attempt in range(3):
+            if tool in self.vision_motions and not self._pick_acp_ready(url):
+                return False
             try:
                 async with self.session.post(url + '/api/acp/complete',
                         ssl=self.core_ssl, allow_redirects=False,
                         timeout=aiohttp.ClientTimeout(total=3), json=payload) as response:
                     body = await response.json() if response.status == 200 else {}
-                    if isinstance(body, dict) and body.get('ok') is True \
-                            and body.get('action_id', action_id) == action_id:
-                        return True
+                    if isinstance(body, dict) and body.get('ok') is True:
+                        if 'action_id' in body:
+                            if body['action_id'] == action_id:
+                                return True
+                        elif tool not in self.vision_motions:
+                            return True
             except (OSError, ValueError, aiohttp.ClientError, asyncio.TimeoutError):
                 pass
             if attempt < 2:
@@ -195,12 +269,12 @@ class Adapter:
         if 'arm_control' in self.enabled:
             tools.append(self._arm_control_tool())
         if 'pose' in self.enabled:
-            tools.append(pose_tool())
+            tools.append(pose_tool(metadata_properties()))
         if 'move_head' in self.enabled:
             # Core may still inject metadata internally; it is not customer input.
-            tools.append(head_tool())
+            tools.append(head_tool(metadata_properties()))
         if 'gripper' in self.enabled:
-            tools.append(combined_tool())
+            tools.append(combined_tool(metadata_properties()))
         for name, side in GRIPPER_SIDES.items():
             if name in self.enabled and 'gripper' not in self.enabled:
                 tools.append(gripper_tool(metadata_properties(), side))
@@ -213,8 +287,17 @@ class Adapter:
                     'properties': {'action': {'type': 'string', 'enum': ['info', 'start', 'stop']},
                                    **metadata_properties()}},
                 'topic_out': [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}]})
+        for name in getattr(self, 'depth_cameras', {}):
+            if name in self.enabled:
+                tools.append(depth_tool(name, metadata_properties()))
+        if 'vision_capture' in self.enabled:
+            tools.append(vision_capture.tool(metadata_properties()))
+        if 'vision_pick_and_drop' in self.enabled:
+            tools.append(self.pick_place.tool())
+        if 'press' in self.enabled:
+            tools.append(self.press.tool())
         for name in self.enabled:
-            if name in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES:
+            if name not in SENSOR_TOPICS:
                 continue
             tools.append({'name': name, 'type': 'sensor', 'multiInstance': False,
                 'description': DESCRIPTIONS[name],
@@ -231,7 +314,7 @@ class Adapter:
                     'properties': metadata_properties()}})
         if 'head_visual_follow' in self.enabled:
             from head_follow.engine import tool as follow_tool
-            tools.append(follow_tool())
+            tools.append(follow_tool(metadata_properties()))
         return tools
 
     def _skeleton_display(self):
@@ -295,7 +378,9 @@ class Adapter:
             allowed |= {'side','opening_mm','speed','force'}
         if name in GRIPPER_SIDES:
             allowed |= {'opening_mm', 'opening', 'speed', 'force'}
-        if not isinstance(args, dict) or set(args) - allowed:
+        # Vision tools validate their own action-specific fields.
+        if not isinstance(args, dict) or (name not in ('vision_pick_and_drop', 'press', 'vision_capture')
+                                          and set(args) - allowed):
             raise ValueError('Only action and Core instance_id/_trace_id metadata are accepted')
         # Core injects both fields after the model has selected a tool. Accept
         # bounded identifiers, but do not forward, log, or echo them as robot data.
@@ -304,6 +389,12 @@ class Adapter:
             if not isinstance(value, str) or len(value) > 128 or any(
                     ord(c) < 32 or ord(c) == 127 for c in value):
                 raise ValueError('Invalid Core metadata: ' + key)
+        if name == 'vision_capture':
+            if name not in self.enabled:
+                raise ValueError('Unknown tool')
+            if any(peer.closed for peer in self.vision_motions.values()) or self._lower_closed:
+                raise ValueError('Driver is shutting down')
+            return vision_capture.validate_arguments(args)
         if name == 'loco_servo_arm' and name in self.enabled:
             if args.get('action', 'info') not in ('info', 'start', 'stop', 'pause', 'resume', 'config'):
                 raise ValueError('Unsupported loco_servo_arm action')
@@ -322,7 +413,7 @@ class Adapter:
                 if form_number(args.get('vy'),'vy',0)!=0:raise ValueError('Lateral travel is not supported; remove the legacy vy field or set it to 0')
                 return {'status':'validated','duration':value,**{k:form_number(args.get(k),k,0) for k in ('vx','vyaw')}}
             return {'status':'validated'}
-        if name == 'head_visual_follow':
+        if name in ('head_visual_follow', 'vision_pick_and_drop', 'press'):
             if name not in self.enabled:
                 raise ValueError('Unknown tool')
             return {'status':'validated','motion_sent':False}
@@ -359,12 +450,12 @@ class Adapter:
                 return result
             side,action,values=combined_arguments(args)
             return {'action':action,'side':side,'arguments':values,'motion_sent':False,'status':'validated'}
-        action = args.get('action', 'move' if name == 'move_head' else
-                          'info' if name in SENSOR_TOPICS or name in CAMERA_SOURCES else None)
-        if not isinstance(action, str):
-            raise ValueError('An action string is required')
         if name not in self.enabled:
             raise ValueError('Unknown tool')
+        action = args.get('action', 'move' if name == 'move_head' else
+                          'info' if name in SENSOR_TOPICS or name in self.streams else None)
+        if not isinstance(action, str):
+            raise ValueError('An action string is required')
         if name == 'move_head':
             if action in ('info','start','stop'):
                 if set(args) - {'action','instance_id','_trace_id'}:
@@ -406,10 +497,10 @@ class Adapter:
                 return self.grippers[name].info()
             gripper_command(action, args, GRIPPER_SIDES[name])
             return {'action': action, 'motion_sent': False, 'status': 'validated'}
-        if name in CAMERA_SOURCES:
+        if name in self.streams:
             if action not in ('info', 'start', 'stop'):
                 raise ValueError('Unsupported camera action')
-            return self.cameras[name].info()  # Lifecycle I/O is awaited in the RPC path.
+            return self.streams[name].info()  # Lifecycle I/O is awaited in the RPC path.
         if name == 'arm_control':
             if action in ('start', 'stop'):
                 return {'state': 'ready' if action == 'start' else 'idle',
@@ -517,11 +608,28 @@ class Adapter:
                     break
                 await asyncio.sleep(.05)
         data = self.call(name, args)
+        if name == 'vision_capture':
+            return await self.vision_capture.dispatch(data)
+        if name in ('vision_pick_and_drop', 'press'):
+            return await self.vision_motions[name].dispatch(args)
         if name == 'loco_leg':
             if args.get('action') == 'stop':
                 return await self.close_lower()
             if self._lower_stopping and args.get('action') != 'info':
                 raise ValueError('下肢任务正在停止，暂不接受新动作')
+            action = args.get('action', 'info')
+            if action in ('info', 'start'):
+                return data
+            if ('vision_pick_and_drop' in self.enabled or 'press' in self.enabled) and any(
+                    peer.active is not None or peer.closed for peer in self.vision_motions.values()):
+                raise ValueError('Vision motion owns the robot or requires operator recovery')
+            if action in ('stand_down', 'sit_down'):
+                return self.sit_down.dispatch()
+            if action == 'stand_up':
+                return self.stand.dispatch()
+            if action == 'stop_move' or data['duration'] == 0:
+                return await self.walk.stop_move()
+            return self.walk.dispatch_velocity(data['vx'], 0.0, data['vyaw'], data['duration'])
         if name == 'loco_servo_arm' and name in self.enabled:
             return await self.arm_servo.call(args)
         # Explicit commands outrank the stream. Await its in-flight send and
@@ -533,20 +641,26 @@ class Adapter:
                 (name == 'gripper' or name in GRIPPER_SIDES) and data.get('action') in ('open', 'close', 'recover') or
                 name == 'head_visual_follow' and (args.get('action', 'follow') == 'follow' or
                     args.get('action') == 'not_follow' and args.get('non_follow_action') == 'reset')):
-            await self.arm_servo.preempt()
-        if name=='loco_leg':
-            action=args.get('action','info')
-            if action=='stand_down':action='sit_down'
-            if action=='stand_up':return self.stand.dispatch()
-            if action=='sit_down':return self.sit_down.dispatch()
-            if action=='stop_move' or (action=='move' and data['duration']==0):return await self.walk.stop_move()
-            if action=='move':return self.walk.dispatch_velocity(data['vx'],0.0,data['vyaw'],data['duration'])
+            if any(peer.active is not None or peer.closed for peer in self.vision_motions.values()):
+                raise ValueError('Vision motion owns the robot or requires operator recovery')
+            # A pose/follow request may await feedback before setting its owner.
+            self._admissions += 1
+            try:
+                await self.arm_servo.preempt()
+                return await self._dispatch_upper(name, args, data, follow_guard)
+            finally:
+                self._admissions -= 1
+        return await self._dispatch_upper(name, args, data, follow_guard)
+
+    async def _dispatch_upper(self, name, args, data, follow_guard):
         if name == 'head_visual_follow':
             if self.follow_runtime is None:
                 raise ValueError('头部跟随尚未初始化')
             return await self.follow_runtime.call(args)
-        if name in CAMERA_SOURCES:
-            data = await self.cameras[name].call(args.get('action', 'info'))
+        if name in self.streams:
+            if args.get('action') == 'start' and any(peer.closed for peer in self.vision_motions.values()):
+                raise ValueError('Driver is shutting down')
+            return await self.streams[name].call(args.get('action', 'info'))
         if name == 'arm_control' and data.get('action') in ('move', 'reset'):
             action = data['action']
             target = data['joint'] if action == 'move' else data['target_q']
@@ -606,10 +720,10 @@ class Adapter:
             elif method == 'tools/call':
                 try:
                     data = await self.execute_tool(params.get('name'), params.get('arguments', {}))
-                    error = False
+                    error = params.get('name') in self.vision_motions and data.get('state') == 'error'
                 except (ValueError, TypeError) as exc:
                     data, error = {'error': str(exc)[:240],
-                        'read_only': params.get('name') not in self.enabled or params.get('name') not in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or
+                        'read_only': params.get('name') not in self.enabled or params.get('name') not in ACTUATORS or
                             params.get('name') in GRIPPER_SIDES and params.get('arguments', {}).get('action') not in MOTION_ACTIONS,
                         'motion_sent': getattr(exc, 'motion_sent', False)}, True
                     if params.get('name') == 'gripper' and 'gripper' in self.enabled:
@@ -624,8 +738,12 @@ class Adapter:
                     if params.get('name') == 'move_head' and 'move_head' in self.enabled:
                         data['error_code'] = getattr(exc,'code',None)
                         data['head_motion'] = self.head.summary()
-                result = {'content': [{'type': 'text', 'text': json.dumps(data,
-                           ensure_ascii=False, allow_nan=False)}], 'isError': error}
+                images = data.pop('_mcp_images', None) if isinstance(data, dict) else None
+                content = [{'type': 'text', 'text': json.dumps(data, ensure_ascii=False, allow_nan=False)}]
+                if images and not error and params.get('name') == 'vision_capture':
+                    content.extend({'type': 'image', 'mimeType': img['mimeType'], 'data': img['data']}
+                                   for img in images)
+                result = {'content': content, 'isError': error}
             else:
                 return web.json_response({'jsonrpc': '2.0', 'id': rid,
                     'error': {'code': -32601, 'message': 'Method not found'}})
@@ -639,10 +757,10 @@ class Adapter:
         # An optional battery field must not regress existing joint readiness.
         required = {k: v for k, v in samples.items() if k in ('joint_state', 'joints')} or samples
         ready = self.reader.connected and bool(required) and all(s['available'] for s in required.values())
-        cameras = {name: stream.info() for name, stream in self.cameras.items() if name in self.enabled}
+        cameras = {name: stream.info() for name, stream in self.streams.items() if name in self.enabled}
         if not samples and cameras:
             ready = all(info['available'] for info in cameras.values())
-        return {'walk':self.walk.info(), 'sit_down':self.sit_down.info(), 'stand': self.stand.info(), 'version': VERSION, 'read_only': not set(self.enabled) & ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose'} | set(GRIPPER_SIDES)), 'ready': ready,
+        return {'walk':self.walk.info(), 'sit_down':self.sit_down.info(), 'stand': self.stand.info(), 'version': VERSION, 'read_only': not set(self.enabled) & ACTUATORS, 'ready': ready,
             'loco_servo_arm': self.arm_servo.info(),
             'arm_motion': self.motion.summary(),
             'head_motion': self.head.summary(),
@@ -650,6 +768,7 @@ class Adapter:
             'grippers': {name: owner.info() for name, owner in self.grippers.items() if name in self.enabled or 'gripper' in self.enabled},
             'camera': self.camera.info() if 'camera' in self.enabled else None,
             'cameras': cameras,
+            'vision_capture': self.vision_capture.info() if 'vision_capture' in self.enabled else None,
             'configuration': dict(self.reader.configuration),
             'imu_subscription': getattr(self.reader, 'imu_subscription', None),
             'robot_connected': self.reader.connected, 'registered_mcp_id': self.registered_id,

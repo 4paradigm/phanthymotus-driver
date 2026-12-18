@@ -1,6 +1,6 @@
 # LimX TRON2 传感器、双臂、头部与夹爪控制驱动
 
-为 Phanthy Motus 提供构型识别、电池状态、原生关节骨架、下肢运动及双臂/头部流式伺服，保留原有RGB相机、双臂动作、夹爪和VOP人物跟随。运行于通过以太网连接TRON2的Jetson / ARM64主机。驱动版本：`0.25.0`；MCP仅监听`127.0.0.1:15791`。
+为 Phanthy Motus 提供构型识别、电池状态、原生关节骨架、下肢运动及双臂/头部流式伺服，支持用标定的左臂或右臂进行视觉抓放和闭爪按压，保留原有RGB相机、双臂动作、夹爪和VOP人物跟随。运行于通过以太网连接TRON2的Jetson / ARM64主机。驱动版本：`0.26.0`；MCP仅监听`127.0.0.1:15791`。
 
 | 卡片 | 类型 | 内容 | 数据流 |
 | --- | --- | --- | --- |
@@ -13,6 +13,10 @@
 | `camera` | sensor | 按需读取头部RGB，原始JPEG限10fps发布，不录像 | `/limx_tron2/camera`（image/jpeg） |
 | `camera_left` | sensor | 左腕RGB校正图像，独立启停，限10fps | `/limx_tron2/camera_left`（image/jpeg） |
 | `camera_right` | sensor | 右腕RGB校正图像，独立启停，限10fps | `/limx_tron2/camera_right`（image/jpeg） |
+| `vision_capture` | actuator（只读） | 头部或双腕新鲜抓拍；单视角支持 `bbox` 原生像素裁剪 | MCP 直接返回 JSON 说明与 JPEG 图像，不发布话题 |
+| `camera_left_depth` / `camera_right_depth` | sensor | 通过外部 RUA1 桥按需读取腕部深度 | `/limx_tron2/camera_left_depth` / `/limx_tron2/camera_right_depth` |
+| [`vision_pick_and_drop`](pick_place/README.md) | actuator | DACH 桌面抓放；`observe` 也会运动，须先完成所选臂的标定 | 主动臂腕部 RGB、深度和同一 RGB 的 VOP 检测结果 |
+| [press](#press) | actuator | 按同一次观察的像素点闭爪垂直按压或点按，再回撤并返回 | 同侧腕部深度和 RGB，不使用 VOP |
 | `arm_control` | actuator | move自定义目标、reset复位并自动校验；ACP完成通知 | 无 |
 | `move_head` | actuator | 俯仰-60～45°（上正）、偏航-88～88°（自身左正）绝对目标；ACP确认到位 | 无 |
 | `head_visual_follow` | actuator | 平滑人物跟随；不跟随模式含暂停与头部复位；ACP会话跟踪 | 左侧输入 `/limx_tron2/camera/objects`（data/json） |
@@ -104,7 +108,7 @@ VOP发布时间、可选处理耗时、本地接收时间只用于新鲜度/重�
 - 厂家关节时间戳的时钟及单位尚未验证，因此 `robot_timestamp` 仅作为原始值保留，`measurement_time_verified` 为 `false`。接收年龄不能证明测量数据的真实年龄。
 - 默认超过5秒没有对应数据则`available: false`、`sample_status: stale`、缓存`data: null`。骨架发布空joints与不可用状态。断连时立即清空。
 
-关节传感器start/stop兼容单实例生命周期，不启动/停止机器人，也不停止后台采样。info读取缓存，不额外请求机器人。camera的start/stop实际开启/释放只读视频连接。公开传感器及 arm_control/pose/move_head/gripper/head_visual_follow/loco_leg/loco_servo_arm 动作卡片和 model resource；不提供独立robot_status/reset_pose卡片或助手卡片。
+关节传感器start/stop兼容单实例生命周期，不启动/停止机器人，也不停止后台采样。info读取缓存，不额外请求机器人。camera的start/stop实际开启/释放只读视频连接。公开传感器及 arm_control/pose/move_head/gripper/head_visual_follow/loco_leg/loco_servo_arm/vision_capture/vision_pick_and_drop/press 动作卡片和 model resource；不提供独立robot_status/reset_pose卡片或助手卡片。
 
 兼容Agent Core自动注入的instance_id和_trace_id：最长128字符、无控制字符，不参与机器人请求或回显。关节传感器通过内部info查看当前原始缓存。
 
@@ -153,7 +157,7 @@ sudo docker exec embodied-limx-tron2 python3 /work/check.py
 # 或：python3 limx/tron2/check.py
 ```
 
-脚本等待就绪，检查Core注册、joint_state骨架sensor、可选camera/arm_control及model类型、骨架格式和URDF名称，验证生命周期及关节接收时间更新。它不调用move/reset，也不验证真实运动。
+脚本等待就绪，检查Core注册、joint_state骨架sensor、可选camera/arm_control、`vision_capture` 只读声明及model类型、骨架格式和URDF名称，验证生命周期及关节接收时间更新。它不调用move/reset，也不验证真实运动。
 
 升级后刷新Motus，移除画布上的旧robot_status、reset_pose、joint_angles、battery_state实例，重新添加joints以更新缓存的渲染格式。相机、骨架与运动卡片按需添加；视觉跟随卡片单独放置，只需camera与VOP连线；model由骨架组件自动读取，不需要手动执行或连接。开启后从监控查看joints的当前构型骨架。监控和查看数据流均加载同一model资源；升级后应重新加载组件以更新缓存。断连/过期发布空joints列表和不可用诊断，原始info缓存data为null。恢复并收到新关节回复后更新骨架。已保存画布不会随tools/list改变而自动删除旧实例；部署工具不得在未确认时覆写整张画布。
 
@@ -209,7 +213,35 @@ reset自动复位检查与动作完成跟踪为同一个过程，无需另调ver
 - 只有验证成功且回调送达才释放本地所有权。反馈验证失败或回调无法送达会保留blocked_requires_operator_check，阻止新的运动。失败通知和Core超时不会物理停止机械臂；现场确认停止、处理原因后再重启驱动。内部start/stop不会清除该状态，stop仍不是急停。
 - 进程正常关闭时终止验证任务并报告error，说明运动可能继续；不发送停机、复位或第二条运动命令。进程强制退出无法保证回调，Core保留120秒超时兜底。
 
-Dockerfile按dpkg实际安装状态检查python3-pip和ca-certificates，仅缺少时执行apt更新/安装；基础镜像已提供的包不重复安装。aiohttp/PyYAML仍由requirements.txt管理，是既有HTTP/WebSocket和配置解析依赖；完成机制只增加Python标准库源码，没有新增pip包、设备权限或资源资产。
+Dockerfile按dpkg实际安装状态检查python3-pip和ca-certificates，仅缺少时执行apt更新/安装；基础镜像已提供的包不重复安装。动作完成机制沿用既有依赖，不新增设备权限或资源资产。
+
+`requirements.txt` 中的 `aiohttp` 和 `PyYAML` 是既有的 HTTP/WebSocket 和配置解析依赖。`pick_place/geometry.py` 使用 `numpy>=1.21,<2` 进行标定和 RGB-D 投影。ROS Humble 基础镜像 `release.261214.4490f01` 预装了 NumPy 1.21.5，pip 可直接复用，无需再安装约 59 MB 的 NumPy 1.26.4 wheel。
+
+基础镜像不含 `PIL`，因此新增 `Pillow>=10,<13`，供 `vision_capture` 按单视角 `bbox` 以原生像素裁剪 JPEG。复用系统 NumPy 后，ARM64 镜像增量约 22 MB；未复用时增加 81 MB（753 MB → 834 MB）。
+
+## press
+
+`press` 使用空载闭合的夹爪受控按压或点按按键、开关、卡扣、桌面触控区等目标。仅用于 DACH 上肢构型和静止桌面，当前只支持沿 `-Z` 垂直下压。
+
+与抓放卡共用[同一份标定文件](pick_place/README.md#设备配置)，由 `arm` 指定主动臂（`left` 或 `right`）。另有两项可选值：`press_offset_m` 是目标表面到接触时主动臂 TCP 的有符号 Z 偏移（−0.08 至 0.20 m，默认 `grasp_offset_m`）；`press_close_mm` 是空载闭合开口（0–82 mm，至多 `open_mm - 3`，默认 0）。请用实际闭爪姿态标定接触点；默认值不保证安全。
+
+两卡用 `configSchema` 和 `action: "config"` 独立设置[运营参数](pick_place/README.md#卡片调参)。按压卡可调整观察姿态、桌面和 TCP 下限、夹爪速度和力度及上述两项按压参数。显式传空串或 `null` 恢复宿主值，变更后重新观察。配置不可修改设备身份、主动臂、相机及手眼标定或运动许可；宿主标定无效时禁止运动。
+
+根据上海 `DACH_TRON2A_379` 的 10 Hz 双流实测抖动，停稳后使用帧龄小于 3 秒、RGB 与深度时间差不超过 500 毫秒的输入。仅适用于静止场景，见[同步和安全阈值依据](pick_place/README.md#安全阈值依据)。
+
+1. 左臂接 `camera_left_depth` 和 `camera_left`，右臂接 `camera_right_depth` 和 `camera_right`。只接所选侧的两路，再用 `start` 订阅。先确认现场可安全停止、双爪空载且路径无人无障碍，再确认运动。
+2. `observe` 会移动双臂并按需闭合主动臂夹爪。等待 ACP 成功，用本次观察的同侧腕部 RGB 选点；回执提供 `observation_id` 和图像尺寸，不附照片或检测结果。观察仅可使用一次，30 秒失效。另一张视觉运动卡获准执行后须重新观察。
+3. `press` 使用 `point_x`、`point_y`（图像中心为 0，范围 −1 至 1，向右、向下为正）；建议传回 `observation_id`。下压 `press_depth_mm` 为 1–10 mm（默认 4），停留 `hold_s` 为 0.1–3 s（默认 0.5），接近高度 `approach_m` 为 0.03–0.12 m（默认 0.05）。`observe` 与 `press` 每次均需 `confirm_motion=true`。
+
+允许目标表面相对名义桌面为 −10 至 +250 mm，扣除下压深度后仍须满足 `Z ≥ table_z_m − 0.010 m`。主动臂 TCP 不得低于 `table_z_min_m`。这是位姿控制，不是力控。`press_verified=false` 表示未验证目标是否响应。取消或停用不自动张爪、也不保证脱离接触；若锁定，人工确认已停稳、脱离接触、双爪空载且安全后，再用本卡 `recover` 和 `confirm_recovery=true` 申请只读回检。
+
+## 只读抓拍 `vision_capture`
+
+`list_cameras` 列出头部（`head`）、左腕（`left_wrist`）和右腕（`right_wrist`）的流状态。`start`、`info`、`stop` 不启停相机。`capture_photo` 可用 `camera` 选择一路或 `all`（默认），也可用 `cameras` 指定多路。图像按返回的 `images` 顺序排列，不写盘，不抢占伺服或抓放任务，不发送运动指令或 ACP 回调。
+
+活跃流只取请求后收到的新帧；空闲时向固定相机地址发起一次有超时的只读 GET，取帧后关闭。不会回退到缓存图；多路并行不代表硬件同步，接收时间也不是传感器曝光时间。
+
+单视角可传归一化 `bbox: [left, top, right, bottom]`，从左上角起算，范围 0～1，宽高各至少 0.02。例如 `{"action":"capture_photo","camera":"left_wrist","bbox":[0.5,0.5,1,1]}` 截取右下四分之一区域。裁剪按原生像素向外取整后编码为 JPEG，便于放大查看门框或小按钮，不插值放大。
 
 ## 头部与左右腕RGB摄像头
 
@@ -223,7 +255,7 @@ camera、camera_left、camera_right使用三路独立中继和DDS topic。默认
 
 固定读取同一TRON2_ROBOT_URL主机HTTP59001：`/stream?topic=<表中厂家源>&quality=80&rotate=0`。左右腕使用现场ROS2发布并有连续有效帧的image_rect_raw，不将其他话题名称套用到这三路源。厂家的camera_service状态不是每路实时帧证据；话题存在/有发布者也不能代替实际帧验收。保留厂家left/right标识，现场可分别在对应镜头前放纸核对左右画面，不发运动命令。
 
-只接入三路RGB，不发布depth/标定/metadata，不支持PTZ、录制或调用者指定URL/topic。原始JPEG不解码转码，复用既有aiohttp与ROS sensor_msgs/CompressedImage，声明image/jpeg供平台现有CameraRenderer显示。每路header.frame_id分别为tron2_head_camera、tron2_left_wrist_camera、tron2_right_wrist_camera；stamp是中继接收/发布时间，不是已验证的厂家测量时钟。原有Core和loopback domain42总线配置不变。
+只接入三路RGB，不发布depth/标定/metadata，不支持PTZ、录制或调用者指定URL/topic。流式中继不解码转码原始JPEG（只有 `vision_capture` 的 `bbox` 裁剪使用 Pillow），复用既有aiohttp与ROS sensor_msgs/CompressedImage，声明image/jpeg供平台现有CameraRenderer显示。每路header.frame_id分别为tron2_head_camera、tron2_left_wrist_camera、tron2_right_wrist_camera；stamp是中继接收/发布时间，不是已验证的厂家测量时钟。原有Core和loopback domain42总线配置不变。
 
 每路限10fps（实际受厂家源影响）、4MiB/帧、宽高各≤4096；三路各自depth=1、best-effort/volatile，独立任务/连接/锁/代际标记。校验JPEG封装、头部尺寸、SOF/SOS分段，不宣称完整熵解码。拒绝非200、重定向、非MJPEG、压缩HTTP编码及非法帧。整帧限3秒，断流清空available/尺寸/接收时间并按1秒间隔重连；首次start限8秒且要求成功发布一帧，并发start共用该路连接，stop能中断该路等待。一路断流不会停止另外两路或机械臂任务。health.cameras独立列出各路状态，旧health.camera保留头部；普通关节就绪不受可选相机idle/断流影响。只启用相机时则要求所有已启用源可用。
 
