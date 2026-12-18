@@ -19,12 +19,24 @@
 | 实时动作调速 | `motion_speed_control` | 调整正在执行的连续双臂示教轨迹，支持 0.5～2 倍速，实际范围受轨迹及关节限速约束 |
 | 连续控制 | `servo`、`servo_eef` | 关闭；分别接收关节目标和末端位姿目标，按需启用 |
 | 音频与灯光 | `mic`、`tts`、`speaker`、`led` | 启用；麦克风输入、文本播报、音频播放和 LED 控制 |
+| 说话人方位 | `sound_direction` | 启用；读取内置离线 ASR（`rt/audio_msg`）的方位角，见下方“说话人方位”。只读，不转身 |
 | 视觉 | `camera_rgb`、`camera_depth`、`camera_distance`、`vision_capture` | 启用；RealSense 图像、距离、拍照和录像 |
 | 雷达与空间服务 | `lidar_cloud`、`controlled_spatial`、`controlled_spatial_map` | 启用；点云、厂商 SLAM 空间操作及地图数据 |
 | 本体状态 | `loco_state`、`loco_motion_state`、`motion_events`、`posture`、`imu`、`battery`、`joints`、`mainboard`、`model` | 启用；运动状态、姿态、电池、关节和模型数据 |
 | 外接设备 | `ext_mic`、`ext_camera` | 启用；外接麦克风和相机 |
 
 旧 `slam` 插件默认关闭。独立 `motion_control` 卡片入口已移除；双臂遥操使用 `teleop_control`。旧配置显式启用 `motion_control` 时，驱动会报迁移错误。
+
+## 说话人方位
+
+`sound_direction` 订阅 DDS `rt/audio_msg`（内置离线 ASR，要求 `vui_service >= 2.0.3.8`、`vui module >= 2.0.0.3`），向 `/<ns>/sound_direction` 发布 `std_msgs/String` JSON，画布格式 `sensor/sound-direction`，与 Bumi 同名卡片的公开输出一致。
+
+- `fresh`：`angle_deg` 为机器人系角度，正前方 0°、向左为正，范围 (-180, 180]；同时给出 `side`（`left`/`right`/`center`，±15° 内为 `center`）、识别文本 `text`、`confidence`、厂商 `index` 和原始 `vendor_angle`。
+- `no_event`：超过 `stale_after_s`（默认 3 秒）没有新的人声事件。
+- 限制：四麦近似线阵，只分左右、前后不可分（`front_back_ambiguous: true`）；只对 ASR 识别出的人声有效，拍手等非人声没有角度；需用 APP 或遥控器把麦克风切到唤醒模式。厂商 `timestamp` 的单位和时钟没有说明，`audio_window_start_us`/`audio_window_end_us` 固定为 0，不参与音频对齐。
+- 配置：`mapping` 指定厂商 0° 在哪一侧（`zero_right`：0° 为右侧，`zero_left`：0° 为左侧），默认 `zero_right` 待真机实测；`min_confidence` 低于阈值的结果不输出。同一 `index` 重复到达只发一次；缺 `angle` 或超出 0–180 的消息丢弃并计数。
+- `info` 返回最近一次方位、新鲜度、各类丢弃计数和当前参数；尚未收到任何 ASR 消息时附带切换唤醒模式的提示。
+- 转向说话人由 Skill 组合本卡输出与 `loco_relative_move` 完成，本卡不占用底盘。`asr` 卡（默认未启用）行为不变。
 
 ## 实时动作调速
 

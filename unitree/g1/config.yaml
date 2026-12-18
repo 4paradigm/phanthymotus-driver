@@ -11,6 +11,15 @@ plugins:
     isolated_process: true
   led:
     enabled: true
+  # 说话人方位：读内置离线 ASR 的 rt/audio_msg 角度，只分左右；只读，不转身。
+  # 需在 APP 或遥控器把麦克风切到唤醒模式，vui_service >= 2.0.3.8。
+  sound_direction:
+    enabled: true
+    # 厂商 angle 的 0° 在哪一侧：zero_right（0°=右，映射 angle-90）或
+    # zero_left（0°=左，映射 90-angle）。默认值待真机实测。
+    mapping: zero_right
+    stale_after_s: 3.0     # 多久无新人声即报 no_event
+    min_confidence: 0.0    # 低于此置信度的识别结果不输出角度
   loco:
     enabled: true
   loco_relative_move:

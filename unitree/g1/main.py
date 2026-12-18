@@ -232,6 +232,11 @@ class G1DeviceBundle:
             self._plugins.append(AsrPlugin(plugins_cfg["asr"], namespace, executor))
             print("[bundle] AsrPlugin loaded")
 
+        if plugins_cfg.get("sound_direction", {}).get("enabled", False):
+            from sound_direction_card import SoundDirectionPlugin
+            self._plugins.append(SoundDirectionPlugin(plugins_cfg["sound_direction"], namespace, executor))
+            print("[bundle] SoundDirectionPlugin loaded")
+
         if plugins_cfg.get("state", {}).get("enabled", False):
             from device import StatePlugin
             # Already built above when loco is enabled, to hand LocoPlugin its
