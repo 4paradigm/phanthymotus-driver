@@ -1,4 +1,5 @@
 import json
+import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -96,31 +97,87 @@ def test_changed_adapter_cannot_trigger_any_ip_command():
     run.assert_not_called()
 
 
-def test_install_binds_boot_hook_and_starts_already_connected_device(tmp_path, monkeypatch):
+def test_install_binds_named_interface_and_starts_connected_device(tmp_path, monkeypatch):
     monkeypatch.setattr(socketcan, "HELPER", tmp_path / "phanthy-piper-socketcan")
     monkeypatch.setattr(socketcan, "SYSTEMD_DIR", tmp_path)
     monkeypatch.setattr(socketcan, "UDEV_DIR", tmp_path)
+    monkeypatch.setattr(socketcan, "INSTALL_LOCK", tmp_path / "install.lock")
+    interface = "piper-left.1"
+    unit_name = f"phanthy-piper-{interface}.service"
+    escaped_device = r"sys-subsystem-net-devices-piper\x2dleft.1.device"
     with (
         patch.object(socketcan, "adapter_serial", return_value="test-adapter"),
+        patch.object(socketcan, "socketcan_is_up", return_value=True),
+        patch.object(socketcan.subprocess, "check_output", return_value=escaped_device) as escape,
         patch.object(socketcan.subprocess, "run") as run,
     ):
-        socketcan.install("can1")
-        socketcan.install("can1")
+        socketcan.install(interface)
+        socketcan.install(interface)
 
-    service = "phanthy-piper-can1.service"
-    unit = (tmp_path / service).read_text(encoding="utf-8")
-    rule = (tmp_path / "91-phanthy-piper-can1.rules").read_text(encoding="utf-8")
-    assert "BindsTo=sys-subsystem-net-devices-can1.device" in unit
-    assert "After=sys-subsystem-net-devices-can1.device" in unit
-    assert f"ExecStart=/usr/bin/python3 {socketcan.HELPER} activate can1 test-adapter" in unit
+    escape.assert_called_with(
+        ["systemd-escape", "--path", "--suffix=device", f"/sys/subsystem/net/devices/{interface}"],
+        text=True,
+    )
+    unit = (tmp_path / unit_name).read_text(encoding="utf-8")
+    rule = (tmp_path / f"91-phanthy-piper-{interface}.rules").read_text(encoding="utf-8")
+    assert f"BindsTo={escaped_device}" in unit
+    assert f"After={escaped_device}" in unit
+    assert f"ExecStart=/usr/bin/python3 {socketcan.HELPER} activate {interface} test-adapter" in unit
     assert 'ACTION=="add"' in rule
-    assert 'KERNEL=="can1"' in rule
+    assert f'KERNEL=="{interface}"' in rule
     assert 'ENV{ID_NET_DRIVER}=="gs_usb"' in rule
     assert 'ATTRS{serial}=="test-adapter"' in rule
-    assert f'ENV{{SYSTEMD_WANTS}}+="{service}"' in rule
-    assert len(list(tmp_path.iterdir())) == 3
-    assert [call.args[0] for call in run.call_args_list] == [
+    assert f'ENV{{SYSTEMD_WANTS}}+="{unit_name}"' in rule
+    configure = [
+        ["systemd-analyze", "verify", str(tmp_path / unit_name)],
         ["systemctl", "daemon-reload"],
         ["udevadm", "control", "--reload-rules"],
-        ["systemctl", "restart", service],
-    ] * 2
+    ]
+    restart = ["systemctl", "restart", unit_name]
+    state = ["systemctl", "is-active", "--quiet", unit_name]
+    assert [call.args[0] for call in run.call_args_list] == configure + [restart] + configure + [state, restart]
+
+
+def test_install_leaves_boot_files_untouched_for_incompatible_link(tmp_path, monkeypatch):
+    monkeypatch.setattr(socketcan, "INSTALL_LOCK", tmp_path / "install.lock")
+    with (
+        patch.object(socketcan, "adapter_serial", return_value="test-adapter"),
+        patch.object(socketcan, "socketcan_is_up", side_effect=ValueError("incompatible link")),
+        patch.object(socketcan, "install_boot_files") as write,
+        pytest.raises(ValueError, match="incompatible link"),
+    ):
+        socketcan.install("can1")
+    write.assert_not_called()
+
+
+def test_install_restores_boot_files_when_service_start_fails(tmp_path, monkeypatch):
+    unit = tmp_path / "phanthy-piper-can1.service"
+    helper = tmp_path / "helper"
+    rule = tmp_path / "boot.rules"
+    unit.write_bytes(b"prior unit")
+    unit.chmod(0o600)
+
+    commands = []
+
+    def fail_restart(command, *, check):
+        commands.append(command)
+        if command[:2] == ["systemctl", "restart"]:
+            raise subprocess.CalledProcessError(1, command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(socketcan.subprocess, "run", fail_restart)
+    with pytest.raises(subprocess.CalledProcessError):
+        socketcan.install_boot_files(
+            unit,
+            {helper: (b"new helper", 0o755), unit: (b"new unit", 0o644), rule: (b"new rule", 0o644)},
+        )
+
+    assert unit.read_bytes() == b"prior unit"
+    assert unit.stat().st_mode & 0o777 == 0o600
+    assert not helper.exists()
+    assert not rule.exists()
+    assert commands[-3:] == [
+        ["systemctl", "daemon-reload"],
+        ["udevadm", "control", "--reload-rules"],
+        ["systemctl", "start", unit.name],
+    ]

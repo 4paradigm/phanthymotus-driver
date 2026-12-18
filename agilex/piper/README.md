@@ -121,51 +121,88 @@ keeps camera permission at 0 and needs no camera node to exist.
 
 ### Recover joint feedback after a restart
 
-Choose the mode used by the deployed PiPER image. Identify the USB adapter
-wired to this arm before running either command. Both modes leave the driver
-image, device permissions and motion configuration as supplied by the site.
+Identify the adapter wired to this arm and choose the mode used by the deployed
+PiPER image. Run on the Linux host with the arm stationary and use the site's
+existing image and motion settings. Both modes require Python 3.9 or later.
 
-**Host SocketCAN.** Use this mode when a `gs_usb` interface exists on the host
-but remains DOWN after boot. Use the same interface name in the PiPER driver's
-`can_interface` setting (or `PIPER_CAN_INTERFACE` override). Run on the Linux
-host with the arm idle. This mode requires Python 3.9+, iproute2, systemd and udev.
+**Host SocketCAN.** Use this mode for a host interface bound to `gs_usb`. Set
+`can_interface` (or the site's `PIPER_CAN_INTERFACE` override) to the exact host
+interface name. The installer also requires iproute2, systemd and udev.
 
 ```bash
 ip -details link show type can
-sudo python3 agilex/piper/deploy/configure_feedback.py socketcan can1
-ip -details link show dev can1
-journalctl -b -u phanthy-piper-can1.service --no-pager
+can_iface=can1  # Replace with the interface wired to this arm.
+sudo python3 agilex/piper/deploy/configure_feedback.py socketcan "$can_iface"
 ```
 
-The systemd hook matches the selected interface and its USB serial at startup
-and on device add, then brings a down link up at 1,000,000 bit/s. If the kernel
-assigns a different interface name, update the driver selection and reinstall
-the hook for that name. An active link with conflicting settings or a bus-off
-state is reported and left alone.
+At boot and on device add, the hook matches the interface and USB serial and
+brings a down link up at 1,000,000 bit/s. The installer checks the link before
+writing files. If verifying or starting the unit fails, it restores the files
+it replaced. An already active link with incompatible settings or bus-off state
+requires investigation. If the kernel assigns a different interface name,
+update the driver selection and install the hook for that name.
 
-**Linux USB direct.** Use this mode with an image that implements
-`PIPER_USB_CAN_SERIAL`. A planner's per-action adapter selection does not
-configure the adapter used by `joints` and Arm control. Select the wired
-candleLight adapter by its host USB topology port. The example port is a
-placeholder.
+**Linux USB direct.** Use this mode with an image that supports
+`PIPER_USB_CAN_SERIAL`. Joints and Arm control share this primary adapter.
+The planner may select an adapter independently. Select the wired candleLight
+adapter by topology port or by its known serial. Serial selection still requires
+one matching adapter connected to the host.
 
 ```bash
-python3 agilex/piper/deploy/configure_feedback.py usb-direct 1-2.3 \
-  --output piper-usb-joints.json
-docker compose -p "$piper_project" -f "$piper_compose" -f piper-usb-joints.json \
-  up -d --no-deps --pull never agilex-piper
+piper_service=agilex-piper  # Replace with the site service name if different.
+usb_port=1-2.3             # Replace with the verified USB topology port.
+python3 agilex/piper/deploy/configure_feedback.py usb-direct "$usb_port" \
+  --service "$piper_service" --output piper-usb-joints.json
+# Alternatively, replace "$usb_port" with --serial "$usb_serial".
 ```
 
-Use the existing Compose project and all of its current Compose files, then
-append this override. Keep the override with the site deployment and include
-it on later recreations. It sets the selected USB serial and clears the
-conflicting SocketCAN override. The script rejects missing and duplicate
-serials. An invalid selection leaves an existing override intact.
+Keep the override with the site's Compose files. Append it to the existing
+project and all current files in their original order. For a single base file:
 
-For verification, keep the arm still and confirm the canvas `joints` stream
-delivers successive timestamps with six joint values per frame. Repeat the
-check after a planned host restart to verify persistence. For SocketCAN, also
-confirm that the selected link is UP at 1,000,000 bit/s.
+```bash
+docker compose -p "$piper_project" -f "$piper_compose" -f piper-usb-joints.json \
+  config --quiet
+docker compose -p "$piper_project" -f "$piper_compose" -f piper-usb-joints.json \
+  up -d --no-deps --pull never "$piper_service"
+```
+
+The override binds the selected USB serial and clears the SocketCAN override.
+Missing, unusable and duplicate serials fail validation before the output file
+is replaced.
+
+#### Acceptance on each arm
+
+1. With the arm stationary, record the host boot ID
+   (`cat /proc/sys/kernel/random/boot_id`), deployed image, selected interface
+   or USB adapter, and time. Keep a copy of the current site configuration.
+2. Apply the configuration for the selected mode. For SocketCAN, run
+   `ip -details link show dev "$can_iface"` and check for `UP` and
+   `bitrate 1000000`. Check the startup service with
+   `systemctl is-active "phanthy-piper-${can_iface}.service"` and
+   `journalctl -b -u "phanthy-piper-${can_iface}.service" --no-pager`.
+   For USB direct, check the effective service environment against the saved
+   override. `PIPER_USB_CAN_SERIAL` must select the intended adapter and
+   `PIPER_CAN_INTERFACE` must be empty.
+3. Open the canvas Joints card and inspect the
+   `/ws/bus/.../piper/state/joints` WebSocket messages in the browser's
+   Network panel. Sample for five seconds. Each counted frame must have an
+   increasing `timestamp_ms` and six finite `q` values for `joint1` through
+   `joint6`. On a 10 Hz deployment, require at least 40 such frames and no
+   gap above 500 ms. Record the count and maximum gap. Use the configured
+   stream rate when setting the frame threshold for another deployment.
+4. Reboot the host in the maintenance window. Verify that the boot ID changed.
+   Let the site deployment start normally and repeat the mode and stream
+   checks before applying any manual recovery. Both checks must pass to
+   accept recovery after boot.
+5. If accepting SocketCAN hotplug, separately replug only the identified USB
+   adapter while the arm is idle. Confirm that a new startup service entry
+   appears in the current boot journal, then repeat the link and stream
+   checks. Record live USB-direct reattachment separately if the deployed image
+   supports it.
+
+Record the result per arm for initial feedback, feedback after reboot and
+hotplug if exercised. Mark stale snapshots, missing joints and manual repairs
+after reboot as failures for the corresponding check.
 
 ### Optional color camera
 
