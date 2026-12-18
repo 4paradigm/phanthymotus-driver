@@ -19,9 +19,8 @@ from typing import Sequence
 
 import numpy as np
 
-from teleop_arm_ik import (
-    ArmKinematics, IKResult, JointDef, RelativeMapping, axis_angle_rot, rot_to_quat, rpy_to_rot,
-)
+from common.control.teleop_geometry import RelativeMapping, axis_angle_rot, rot_to_quat, rpy_to_rot
+from teleop_arm_ik import ArmKinematics, IKResult, JointDef
 from joints import JOINT_NAMES
 
 BASE_LINK = "pelvis"

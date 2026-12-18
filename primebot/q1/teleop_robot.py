@@ -48,6 +48,7 @@ class UpperBodyTeleopBackend:
         )
         self._authority = False
         self._restore_mode = None
+        self._mode_transition_pending = False
         self._source_registered = False
         self._lease_deadline = 0.0
         self._lease_seconds = DEFAULT_SOURCE_TIMEOUT_MS / 1000.0
@@ -64,7 +65,7 @@ class UpperBodyTeleopBackend:
 
     def _check_standing(self, *, require_custom_upper=False):
         if require_custom_upper:
-            info = self._motion.standing_mode(target=CUSTOM_UPPER_MODE, following=True)
+            info = self._motion.standing_mode(target=CUSTOM_UPPER_MODE)
             if info.action_desc != CUSTOM_UPPER_MODE:
                 raise ValueError("Q1 已退出上肢遥操模式")
         else:
@@ -160,10 +161,12 @@ class UpperBodyTeleopBackend:
                 # Mark mode transition in flight BEFORE issuing SetMcAction so even a
                 # subsequent GetMcAction timeout triggers compensation/rollback.
                 self._restore_mode = (info.action_desc, int(info.current_action.value))
+                self._mode_transition_pending = True
                 if cancelled is None:
                     self._switch_mode(CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE)
                 else:
                     self._switch_mode(CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE, check_cancel=check_deadline)
+                self._mode_transition_pending = False
             check_deadline()
             if not self._source_registered:
                 self._input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True)
@@ -209,11 +212,17 @@ class UpperBodyTeleopBackend:
                 # Preserve external mode changes and retain the target if recovery fails.
                 if current_mode == CUSTOM_UPPER_MODE:
                     self._switch_mode(*self._restore_mode, timeout_s=5.0)
+                    self._mode_transition_pending = False
+                elif self._mode_transition_pending:
+                    raise RuntimeError("遥操模式切换结果尚未确认，保留回退目标")
                 self._restore_mode = None
             except Exception as exc:
                 errors.append(str(exc))
-        elif not restore_walk:
-            self._restore_mode = None
+        elif not restore_walk and self._restore_mode is not None:
+            if self._mode_transition_pending:
+                errors.append("遥操模式切换结果尚未确认，保留回退目标")
+            else:
+                self._restore_mode = None
         if errors:
             return {"ok": False, "error": "; ".join(errors)}
         return {"ok": True}

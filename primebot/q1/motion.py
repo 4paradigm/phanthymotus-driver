@@ -25,6 +25,7 @@ SHUTDOWN_BUDGET_S = 6
 # On the robot the MC reports BIPED_CUSTOM_UPPER 12–14 ms after the request.
 # Until then the MC ignores hold frames and stop_move cannot interrupt the wait.
 ENTRY_WAIT_S = 2
+CUSTOM_UPPER_MODE = "BIPED_CUSTOM_UPPER"
 # Stationary biped modes with a direct SDK transition to WALK.
 STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
                   "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"}
@@ -79,7 +80,7 @@ class MotionController:
     def observe(self, msg):
         self.sample = (time.monotonic(), msg)
 
-    def standing_mode(self, *, transitioning=False, target=WALK, following=False):
+    def standing_mode(self, *, transitioning=False, target=WALK):
         sample = self.sample
         fault = body_fault(sample)
         if fault == "stale":
@@ -96,7 +97,9 @@ class MotionController:
         roll, pitch = msg.posture.roll, msg.posture.pitch
         if not (math.isfinite(roll) and math.isfinite(pitch) and math.cos(roll) * math.cos(pitch) > .85):
             raise ValueError("机身尚未直立，请先站稳再移动")
-        if (msg.is_moving and not following) or msg.motion_status.player_state.value != 0:
+        # Only an already-running upper-body stream may report joint motion.
+        upper_body_stream = target == mode == CUSTOM_UPPER_MODE and not transitioning
+        if (msg.is_moving and not upper_body_stream) or msg.motion_status.player_state.value != 0:
             raise ValueError("机器人正在移动或执行姿态动作，请等动作结束并站稳后再试")
         if not transitioning and (info.status.value != McActionStatus.RUNNING or
                                   (mode != target and not info.switch_ready)):
@@ -280,6 +283,8 @@ class MotionController:
     def confirmed_mode(self, target):
         rpc = self.read_mode()
         native = self.standing_mode(target=target)
+        if self.sample[1].is_moving:
+            raise ValueError("机器人正在移动，请等机器人站稳后再接管")
         if (rpc.action_desc, rpc.status.value) != (native.action_desc, native.status.value):
             raise RuntimeError("运控模式正在变化，请等 Q1 站稳后重试")
         return native
