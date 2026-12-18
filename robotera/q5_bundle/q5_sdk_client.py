@@ -16,12 +16,34 @@ import time
 
 # 消息新鲜度阈值（ms）
 STALE_THRESHOLD_MS = 5000
+# Estimated staleness threshold for the 10 Hz camera IMU card (~10 missed publish periods).
+IMU_STALE_THRESHOLD_MS = 1000
 
 _SENSOR_TOPICS = {
     "battery": "/battery_state",
     "imu_accel": "/camera/camera/accel/sample",
     "imu_gyro": "/camera/camera/gyro/sample",
 }
+
+IMU_SOURCE_TOPICS = {
+    "linear_acceleration": _SENSOR_TOPICS["imu_accel"],
+    "angular_velocity": _SENSOR_TOPICS["imu_gyro"],
+}
+
+
+def empty_imu_stream(source_topic: str) -> dict:
+    """Canonical per-vector IMU stream shape; shared with the imu card."""
+    return {
+        "available": False,
+        "fresh": False,
+        "stale": False,
+        "age_ms": None,
+        "received_at_ms": None,
+        "message_timestamp_ms": None,
+        "frame_id": None,
+        "source_topic": source_topic,
+        "value": None,
+    }
 
 
 class Q5SdkClient:
@@ -38,6 +60,7 @@ class Q5SdkClient:
         self._last_joint_stamp = 0.0
         self._sensor_snapshots = {}
         self._last_sensor_received = {}
+        self._imu_streams = {}
         self._lifecycle_state = "unknown"
         self._lifecycle_source = "unavailable"
         self._lifecycle_client = None
@@ -188,7 +211,13 @@ class Q5SdkClient:
         value = getattr(msg, field, None)
         if value is None:
             return None
-        return {"x": float(value.x), "y": float(value.y), "z": float(value.z)}
+        try:
+            coords = (float(value.x), float(value.y), float(value.z))
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(axis) for axis in coords):
+            return None
+        return {"x": coords[0], "y": coords[1], "z": coords[2]}
 
     def _on_battery(self, msg):
         received_at_ms = int(time.time() * 1000)
@@ -233,18 +262,23 @@ class Q5SdkClient:
         self._update_imu("angular_velocity", self._vector(msg, "angular_velocity"), msg)
 
     def _update_imu(self, field, value, msg):
+        if value is None:
+            # A non-finite sample must immediately invalidate any previously cached vector.
+            with self._lock:
+                self._imu_streams.pop(field, None)
+            return
         received_at_ms = int(time.time() * 1000)
+        now_monotonic = time.monotonic()
+        frame_id = getattr(getattr(msg, "header", None), "frame_id", None)
         with self._lock:
-            snapshot = dict(self._sensor_snapshots.get("imu", {}))
-            snapshot.update({
-                "available": True,
+            self._imu_streams[field] = {
+                "value": value,
+                "frame_id": frame_id if isinstance(frame_id, str) and frame_id else None,
                 "received_at_ms": received_at_ms,
                 "message_timestamp_ms": self._message_timestamp_ms(msg),
-            })
-            if value is not None:
-                snapshot[field] = value
-            self._sensor_snapshots["imu"] = snapshot
-            self._last_sensor_received["imu"] = time.time()
+                "received_monotonic": now_monotonic,
+                "source_topic": IMU_SOURCE_TOPICS[field],
+            }
 
     def start(self, executor=None):
         if not self._running:
@@ -285,8 +319,60 @@ class Q5SdkClient:
 
         return snap
 
+    def _imu_snapshot(self) -> dict:
+        """Return per-vector IMU snapshots with independent frames and freshness."""
+        now = time.monotonic()
+        with self._lock:
+            raw_streams = {k: dict(v) for k, v in self._imu_streams.items()}
+
+        streams = {}
+        for field, source_topic in IMU_SOURCE_TOPICS.items():
+            stream = empty_imu_stream(source_topic)
+            entry = raw_streams.get(field)
+            if entry and entry.get("value") is not None:
+                age_ms = max(0, round((now - entry["received_monotonic"]) * 1000))
+                fresh = age_ms <= IMU_STALE_THRESHOLD_MS
+                stream.update({
+                    "available": True,
+                    "fresh": fresh,
+                    "stale": not fresh,
+                    "age_ms": age_ms,
+                    "received_at_ms": entry["received_at_ms"],
+                    "message_timestamp_ms": entry["message_timestamp_ms"],
+                    "frame_id": entry["frame_id"],
+                    "source_topic": entry.get("source_topic") or source_topic,
+                    "value": dict(entry["value"]) if fresh else None,
+                })
+            streams[field] = stream
+
+        present = [item for item in streams.values() if item["available"]]
+        if not present:
+            return {
+                "available": False,
+                "fresh": False,
+                "stale": False,
+                "age_ms": None,
+                "received_at_ms": None,
+                "streams": streams,
+            }
+
+        stale = any(item["stale"] for item in present)
+        fresh = all(item["fresh"] for item in streams.values())
+        age_ms = max(item["age_ms"] for item in present)
+        received_times = [item["received_at_ms"] for item in present if item["received_at_ms"] is not None]
+        return {
+            "available": True,
+            "fresh": fresh,
+            "stale": stale,
+            "age_ms": age_ms,
+            "received_at_ms": min(received_times) if received_times else None,
+            "streams": streams,
+        }
+
     def sensor_snapshot(self, name: str) -> dict:
         """Return a sensor snapshot with a local receive-age/freshness verdict."""
+        if name == "imu":
+            return self._imu_snapshot()
         with self._lock:
             snap = dict(self._sensor_snapshots.get(name, {}))
             received = self._last_sensor_received.get(name)

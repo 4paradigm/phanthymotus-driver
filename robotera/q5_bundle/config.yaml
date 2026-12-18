@@ -142,6 +142,9 @@ plugins:
     hold_repetitions: 3
   odom:
     enabled: true
+  imu:
+    enabled: true
+    publish_rate_hz: 10.0
   teleop_state:
     enabled: true
   robot_status:
