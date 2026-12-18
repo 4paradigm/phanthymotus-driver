@@ -1,6 +1,6 @@
 # ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`base_drive` 提供按速度和时长的底盘开环移动（默认关闭），`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
@@ -11,6 +11,7 @@
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `base_drive` | actuator | 按 `vx`/`vy`/`vyaw` 和 `duration_s` 移动，在名义终点（速度×时长）停车，通过 ACP 完成；默认关闭 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
 | `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
@@ -122,6 +123,19 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 
 关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
 
+### 定时移动 `base_drive`
+
+`move` 以恒定机体速度 `vx`（m/s，前为正）、`vy`（m/s，左为正，需另行开启横移）、`vyaw`（°/s，逆时针为正）移动 `duration_s` 秒。它不是位置闭环，终点是该速度走满时长后的名义位置（纯平移为速度×时长，平移加转向为对应圆弧的终点）；但按以下方式减小终点误差，详见 [CHASSIS_MOVE_INTERFACE.md](CHASSIS_MOVE_INTERFACE.md)：
+
+- 进度优先用激光定位，定位不健康时用轮式里程计；动作中定位中断则从中断前最后一帧接续里程计（`pose_source` 为 `localization+odometry`），两者都没有就只按时长停车（`time_only`）。原地转时轮式里程计少算约 11%，所以转角以定位为准。
+- 激光定位只有 10 Hz 且有延迟，直接差分算速度噪声大。当前进度取最近一帧定位，加上按底盘时间戳对齐后里程计（40 Hz）走过的量；速度和加速度用最近 0.3 s 里程计二次拟合。转向时里程计按定位比例校正（`odometry_scale`）。
+- 发零速后底盘先按原速（仍在加速则继续加速）走一个响应延迟 τ，再以减速度 a 刹停：滑行 = τ·(v+v_end)/2 + v_end²/(2a)。实测进度 + 一个控制周期 + 预测滑行达到名义终点即发零速（`target_reached`）。旧的 v²/2a 模型在真机上 1 m/s×1 s 多走 17 cm、90°/s×1 s 偏差最多 10°。
+- 每次正常完成且停稳后，从里程计减速曲线测减速度，再用实际滑行反推响应延迟（`coast_sample`）。卡片首个样本直接替换初值，之后按 0.5 权重平均（平移/转向分开，`info.deceleration` 可见）。初值按真机数据拟合：平移 τ 0.4 s、a 0.8 m/s²，转向 τ 0.3 s、a 150°/s²；`chassis_decel_learning: false` 可关闭学习。重启驱动后回到初值，可把 `info.deceleration` 中稳定的值写进 `config.yaml`。
+- 快速移动时放宽位姿跳变阈值（按指令速度多留 0.3 s 行程），否则 180°/s 转向时定位每帧超过 10° 会被当作跳变而中途换成里程计。
+- 时长从底盘实际开始运动算起（最多等 5 s）。到时仍未到终点可继续 `max(0.25×时长, 1 s + 速度/加速度)`，最多 5 s，然后按 `time_limit` 停车。
+
+运动默认关闭：部署时设置 `HELIOS_CHASSIS_MOTION_ENABLED=1`（横移另设 `HELIOS_CHASSIS_ALLOW_LATERAL=1`），变量为空时按 `config.yaml`。速度上限 `chassis_max_linear_m_s`（3.0）和 `chassis_max_angular_deg_s`（180）只能调低。动作在独立 SDK 子进程中执行，连接、底盘唤醒和刹车码容忍、获取控速重试、零速与释放确认、`stop_move` 异步确认和未确认停车锁存都与 `loco_relative_move` 共用同一套实现（`relative_move_worker.serve`）。两张卡互斥：一张在走或在停时，另一张的 `move` 被拒绝。
+
 ### 相对移动
 
 `move` 保持起始朝向平移 `x_m`（前）/ `y_m`（左），停稳并把位置修正到 3 cm 内，再转 `yaw_deg`（逆时针为正，最多 ±360°），停稳并把角度修正到 1.5° 内。修正合计最多 5 次；只有转向本身使位置偏出 3 cm 时，转完才会再平移。每段沿固定方向逼近，不在段内反向；超调先停稳，再由下一次修正补回。
@@ -158,7 +172,7 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。传感器通过 WebSocket 只读订阅。示教卡通过 iNex 执行单臂模式切换与回放。里程计位姿与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。传感器通过 WebSocket 只读订阅。示教卡通过 iNex 执行单臂模式切换与回放。里程计位姿、定时移动与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
 
 ## RGB 相机
 
