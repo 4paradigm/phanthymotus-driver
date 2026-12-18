@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if __package__:
-    from .coffee_client import ORDER_OPERATIONS, SIMPLE_DEVICE_OPERATIONS
+    from .coffee_client import ORDER_OPERATIONS, SIMPLE_DEVICE_OPERATIONS, parse_equipment_id
 else:
-    from coffee_client import ORDER_OPERATIONS, SIMPLE_DEVICE_OPERATIONS
+    from coffee_client import ORDER_OPERATIONS, SIMPLE_DEVICE_OPERATIONS, parse_equipment_id
 
 if TYPE_CHECKING:
     from .coffee_plugin import CoffeePlugin
@@ -43,7 +43,7 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
         )
         return {"state": "ok", "count": len(items), "equipments": items}
 
-    eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
+    eq_id = parse_equipment_id(args.get("equipment_id"))
     corp_uuid = args.get("corp_uuid")
 
     if action == "device_detail":
@@ -62,26 +62,28 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
             raise ValueError(
                 f"unsupported operation {operation!r}; expected one of {sorted(SIMPLE_DEVICE_OPERATIONS)}"
             )
-        with plugin.acquire_hardware_op("coffee_ops.operate"):
-            res = plugin.client.operate_device(operation, equipment_id=eq_id)
+        with plugin.acquire_hardware_op(
+            f"coffee_ops.operate({operation})", equipment_id=eq_id, allow_not_operating=operation == "turnOn",
+        ) as target_id:
+            res = plugin.client.operate_device(operation, equipment_id=target_id)
         return {"state": "ok", "operation": operation, "result": res}
     if action == "zero_init":
-        with plugin.acquire_hardware_op("coffee_ops.zero_init"):
-            res = plugin.client.zero_init(equipment_id=eq_id)
+        with plugin.acquire_hardware_op("coffee_ops.zero_init", equipment_id=eq_id) as target_id:
+            res = plugin.client.zero_init(equipment_id=target_id)
         return {"state": "ok", "result": res}
     if action == "unit_door":
         door_action = str(args.get("door_action") or "").strip().lower()
         if door_action not in ("open", "close"):
             raise ValueError("door_action must be 'open' or 'close'")
-        with plugin.acquire_hardware_op("coffee_ops.unit_door"):
-            res = plugin.client.control_unit_door(door_action, equipment_id=eq_id)
+        with plugin.acquire_hardware_op("coffee_ops.unit_door", equipment_id=eq_id) as target_id:
+            res = plugin.client.control_unit_door(door_action, equipment_id=target_id)
         return {"state": "ok", "door_action": door_action, "result": res}
     if action == "pump_clean":
         pumps = args.get("pumps")
         if not isinstance(pumps, list) or not pumps:
             raise ValueError("pumps must be a non-empty list of objects")
-        with plugin.acquire_hardware_op("coffee_ops.pump_clean"):
-            res = plugin.client.pump_clean(pumps, equipment_id=eq_id)
+        with plugin.acquire_hardware_op("coffee_ops.pump_clean", equipment_id=eq_id) as target_id:
+            res = plugin.client.pump_clean(pumps, equipment_id=target_id)
         return {"state": "ok", "result": res}
     if action == "set_welcome":
         is_welcome = args.get("is_welcome")

@@ -359,6 +359,7 @@ def start_registration(
     *,
     refresh_event: threading.Event | None = None,
 ) -> None:
+    """Register periodically, with optional early heartbeats between successful attempts."""
     import ssl
     import time
     import urllib.request

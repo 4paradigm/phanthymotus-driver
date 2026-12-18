@@ -30,14 +30,16 @@ def test_main_binds_mcp_to_loopback(monkeypatch):
     assert calls[0]["listen_host"] == "127.0.0.1"
 
 
-def test_main_reports_missing_acp_certificate_before_running(monkeypatch):
+def test_main_warns_about_missing_acp_certificate_and_starts_mcp(monkeypatch, capsys):
     from qarmbot.armcafe import main
 
     monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
     monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
-    monkeypatch.setattr(main, "run_driver", lambda *args, **kwargs: pytest.fail("Driver started without a CA"))
-    with pytest.raises(SystemExit, match="ArmCafe startup failed:.*AGENT_CORE_CA_CERT"):
-        main.main()
+    starts = []
+    monkeypatch.setattr(main, "run_driver", lambda *args, **kwargs: starts.append(kwargs))
+    main.main()
+    assert len(starts) == 1
+    assert "ACP unavailable at startup" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(("card", "args"), [
@@ -1731,6 +1733,59 @@ def test_try_make_does_not_complete_without_seeing_busy(monkeypatch):
         assert coffee._order_in_progress is False
     finally:
         coffee.stop()
+
+
+@pytest.mark.parametrize("action", [
+    {"action": "operate", "operation": "turnOn"},
+    {"action": "zero_init"},
+    {"action": "unit_door", "door_action": "open"},
+    {"action": "pump_clean", "pumps": [{"id": 1, "seconds": 5}]},
+])
+@pytest.mark.parametrize("cloud_status", [423, 410, None, "timeout"])
+def test_hardware_ops_require_confirmed_cloud_state(action, cloud_status):
+    base_requester, calls = _make_fake_coffee_requester()
+    checks = []
+
+    def requester(url, payload, headers, timeout):
+        if url.endswith("/order/place/isBusy"):
+            checks.append(payload["equipmentId"])
+            if cloud_status == "timeout":
+                raise TimeoutError("unavailable")
+            return {"code": 200, "result": {"status": cloud_status}}
+        return base_requester(url, payload, headers, timeout)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "ops_pw"}}
+    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester))
+    with pytest.raises(CoffeeBusyError, match="blocked"):
+        DriverBundle([coffee]).dispatch("coffee_ops", {**action, "equipment_id": "42", "ops_password": "ops_pw"})
+    assert checks == [42]
+    assert not any("/armCafe/operate/" in url for url, _, _ in calls)
+    assert not coffee._order_in_progress
+
+
+def test_turn_on_allows_stopped_operations_and_keeps_checked_target():
+    base_requester, _ = _make_fake_coffee_requester()
+    target_calls = []
+
+    def requester(url, payload, headers, timeout):
+        if url.endswith("/order/place/isBusy"):
+            target_calls.append(("check", payload["equipmentId"]))
+            return {"code": 200, "result": {"status": 415}}
+        if url.endswith("/armCafe/operate/turnOn"):
+            target_calls.append(("turnOn", payload["id"]))
+            return {"code": 200, "result": {}}
+        return base_requester(url, payload, headers, timeout)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "ops_pw"}}
+    bundle = DriverBundle([CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester))])
+    with pytest.raises(CoffeeBusyError, match="415"):
+        bundle.dispatch("coffee_ops", {"action": "zero_init", "ops_password": "ops_pw"})
+    assert bundle.dispatch("coffee_ops", {
+        "action": "operate", "operation": "turnOn", "equipment_id": " ", "ops_password": "ops_pw",
+    })["state"] == "ok"
+    with pytest.raises(ValueError, match="equipment_id must be a positive integer"):
+        bundle.dispatch("coffee_ops", {"action": "zero_init", "equipment_id": "abc", "ops_password": "ops_pw"})
+    assert target_calls == [("check", 12), ("check", 12), ("turnOn", 12)]
 
 
 def test_hardware_op_mutex_blocks_concurrent_make_during_in_flight_op():

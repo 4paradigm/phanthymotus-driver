@@ -23,7 +23,7 @@ def main() -> None:
     try:
         validate_acp_config()
     except ValueError as exc:
-        raise SystemExit(f"ArmCafe startup failed: {exc}") from None
+        print(f"[armcafe] ACP unavailable at startup: {exc}", flush=True)
     refresh = threading.Event()
 
     def build_plugins(config: dict, _namespace: str, _ros2):

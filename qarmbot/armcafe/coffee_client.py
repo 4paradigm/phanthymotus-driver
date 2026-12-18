@@ -20,6 +20,20 @@ PORTAL_APP_CODE = "inCafe"
 MAX_PRINT_IMAGE_BYTES = 2 * 1024 * 1024
 DEFAULT_UPLOAD_SUBDIR = "armcafe_uploads"
 
+def parse_equipment_id(value: Any) -> int | None:
+    if value is None or isinstance(value, str) and not value.strip():
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError("equipment_id must be a positive integer")
+    try:
+        equipment_id = int(value)
+    except ValueError:
+        raise ValueError("equipment_id must be a positive integer") from None
+    if equipment_id <= 0:
+        raise ValueError("equipment_id must be a positive integer")
+    return equipment_id
+
+
 BUSY_STATUS_DESCRIPTIONS: dict[int, str] = {
     200: "idle",
     400: "bad_request",
@@ -463,6 +477,10 @@ class CoffeeApiClient:
                 code=409,
             )
         return corp
+
+    def resolve_equipment_id(self, equipment_id: int | None = None) -> int:
+        """Resolve the configured or automatically discovered device once for an operation."""
+        return self._require_target(equipment_id=equipment_id)[1]
 
     def _require_target(self, corp_uuid: str | None = None, equipment_id: int | None = None) -> tuple[str, int]:
         with self._lock:

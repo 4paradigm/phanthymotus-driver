@@ -23,6 +23,7 @@ if __package__:
         BUSY_STATUS_DESCRIPTIONS,
         CoffeeApiClient,
         CoffeeApiError,
+        parse_equipment_id,
     )
     from .coffee_ops import dispatch_ops
     from .coffee_schemas import build_coffee_tools
@@ -31,6 +32,7 @@ else:
         BUSY_STATUS_DESCRIPTIONS,
         CoffeeApiClient,
         CoffeeApiError,
+        parse_equipment_id,
     )
     from coffee_ops import dispatch_ops  # type: ignore[no-redef]
     from coffee_schemas import build_coffee_tools  # type: ignore[no-redef]
@@ -125,7 +127,7 @@ def _drink_availability(
         unknown.append("Machine operating state unknown")
 
     kind = item.get("name")
-    # Rules reflect the deployed ArmCafe menu and material codes.
+    # Recipe and material codes were observed on ArmCafe device 12.
     # Older menu responses can omit the vendor recipe type.
     display_name = str(item.get("nameCn") or item.get("goodsName") or "")
     known_kind = kind in _COFFEE_TYPES or kind in _MILK_TYPES
@@ -886,14 +888,26 @@ class CoffeePlugin:
             raise ValueError("密码错误 (Incorrect password)")
 
     @contextlib.contextmanager
-    def acquire_hardware_op(self, caller: str) -> Iterator[None]:
-        """Atomically reserve _order_in_progress for synchronous hardware O&M operations."""
+    def acquire_hardware_op(
+        self, caller: str, *, equipment_id: int | None, allow_not_operating: bool = False,
+    ) -> Iterator[int]:
+        """Reserve local access and check the cloud state before issuing a device command."""
         with self._lock:
             if self._order_in_progress or self._active_order is not None:
                 raise CoffeeBusyError(f"{caller} blocked while a coffee brew/order or hardware op is in progress")
             self._order_in_progress = True
         try:
-            yield
+            target_id = self.client.resolve_equipment_id(equipment_id)
+            try:
+                status = self.client.is_busy(equipment_id=target_id)["status"]
+            except (CoffeeApiError, OSError) as exc:
+                raise CoffeeBusyError(
+                    f"{caller} blocked: could not verify machine state ({self._format_cloud_error(exc)})"
+                ) from None
+            if status != 200 and not (allow_not_operating and status == 415):
+                label = BUSY_STATUS_DESCRIPTIONS.get(status, "unknown")
+                raise CoffeeBusyError(f"{caller} blocked by machine state {status} ({label})")
+            yield target_id
         finally:
             with self._lock:
                 if self._active_order is None:
@@ -1041,7 +1055,7 @@ class CoffeePlugin:
 
     def _start_make(self, args: dict[str, Any]) -> dict[str, Any]:
         corp_uuid = args.get("corp_uuid")
-        equipment_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
+        equipment_id = parse_equipment_id(args.get("equipment_id"))
         lang = args.get("lang")
         timeout_s = float(args.get("order_timeout_s", self._order_timeout_s) or self._order_timeout_s)
         if timeout_s < 10.0 or timeout_s > self._order_timeout_s:
@@ -1233,7 +1247,7 @@ class CoffeePlugin:
         if cfg_id < 1:
             raise ValueError("incafe_make_config_id must be a positive integer >= 1")
         corp_uuid = args.get("corp_uuid")
-        eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
+        eq_id = parse_equipment_id(args.get("equipment_id"))
         timeout_s = float(args.get("order_timeout_s", self._order_timeout_s) or self._order_timeout_s)
         if timeout_s < 10.0 or timeout_s > self._order_timeout_s:
             raise ValueError(f"order_timeout_s must be within [10, {int(self._order_timeout_s)}]")
@@ -1463,7 +1477,7 @@ class CoffeePlugin:
                 self.set_tool_active("coffee_maker", False)
                 return {"state": "idle"}
             if action == "menu":
-                eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
+                eq_id = parse_equipment_id(args.get("equipment_id"))
                 state = args.get("state")
                 state_filter = 1 if state in (None, "") else int(state)
                 if state_filter not in (0, 1, 2):
@@ -1486,7 +1500,7 @@ class CoffeePlugin:
             if action == "status":
                 otd_uuid = args.get("otd_uuid")
                 if otd_uuid:
-                    eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
+                    eq_id = parse_equipment_id(args.get("equipment_id"))
                     otd = self.client.query_otd_status(
                         str(otd_uuid),
                         corp_uuid=args.get("corp_uuid"),
