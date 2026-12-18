@@ -127,6 +127,10 @@ class LocoStateCard:
         self.timer = None
         self.closed = False
 
+    def motion_snapshot(self):
+        with self.lock:
+            return self.latest_motion
+
     def get_tool(self):
         return tool(self.PREFIX, "sensor", "Live Q1 walking state, base pose, and body-frame velocity",
                     action_schema({"info": ([], "Get the card status, output topics, and latest walking state"),

@@ -19,7 +19,7 @@ from typing import Sequence
 
 import numpy as np
 
-from common.teleop_kinematics import (
+from teleop_arm_ik import (
     ArmKinematics, IKResult, JointDef, RelativeMapping, axis_angle_rot, rot_to_quat, rpy_to_rot,
 )
 from joints import JOINT_NAMES
@@ -121,22 +121,14 @@ class Q1ArmKinematics(ArmKinematics):
             side: self._build_chain(joints_by_child, BASE_LINK, tip_link)
             for side, tip_link in TIP_LINKS.items()
         }
-        self._limits: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self.upper_body_limits = dict(Q1_JOINT_LIMITS)
+        for joint in joints_by_child.values():
+            if joint.name in self.upper_body_limits and joint.lower is not None and joint.upper is not None:
+                self.upper_body_limits[joint.name] = (joint.lower, joint.upper)
+        self._limits = {}
         for side, names in ARM_JOINTS.items():
-            lowers, uppers = [], []
-            chain_map = {j.name: j for j in self._chains[side]}
-            for name in names:
-                jdef = chain_map.get(name)
-                if jdef is None or jdef.lower is None or jdef.upper is None:
-                    low, high = Q1_JOINT_LIMITS[name]
-                else:
-                    low, high = jdef.lower, jdef.upper
-                lowers.append(low)
-                uppers.append(high)
-            self._limits[side] = (
-                np.array(lowers, dtype=np.float64),
-                np.array(uppers, dtype=np.float64),
-            )
+            bounds = np.array([self.upper_body_limits[name] for name in names])
+            self._limits[side] = (bounds[:, 0], bounds[:, 1])
         self.arm_bounds = np.vstack([
             np.column_stack(self._limits["left"]),
             np.column_stack(self._limits["right"]),

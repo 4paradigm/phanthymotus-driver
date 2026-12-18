@@ -55,8 +55,11 @@ class _FakeTeleopLink:
         self.acquires += 1
         return {"ok": True, "mode": "BIPED_CUSTOM_UPPER"}
 
-    def send_command(self, payload: dict) -> dict:
-        self.commands.append(payload)
+    def send_command(self, payload: dict, send_guard) -> dict:
+        with send_guard() as refused:
+            if refused is not None:
+                return refused
+            self.commands.append(payload)
         return dict(self.next_command_reply)
 
     def release(self, *, restore_walk: bool = True) -> dict:
@@ -181,6 +184,16 @@ class TestQ1TeleopControl(unittest.TestCase):
             auto_loop=False,
         )
         return card, clock, link, motion_state, feedbacks
+
+    def test_missing_joint_sample_has_numeric_age_for_headset(self):
+        card, clock, _, _, _ = self._make_card()
+        card._joint_reader = lambda: (None, "joint_state_waiting", None)
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        card.receive(_make_frame(1, clock()))
+        vis = card.step()["visualization"]
+        self.assertFalse(vis["available"])
+        self.assertTrue(vis["stale"])
+        self.assertEqual(vis["feedback_age_ms"], 0)
 
     def test_tool_schema_and_shadow_default(self):
         card, _, _, _, _ = self._make_card()
@@ -765,6 +778,7 @@ class TestQ1TeleopControl(unittest.TestCase):
                 "stamp_valid": True,
             }),
         )
+        fake_card.sample_snapshot = lambda: (fake_card.sample, fake_card.error)
         reader = make_joints_reader(fake_card)
         q, err, _ = reader()
         self.assertIsNone(q)
@@ -918,8 +932,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertEqual(len(link.commands), cmds_at_cal + 7)
         self.assertEqual(link.commands[-1]["arm_velocity"], [0.0] * 8)
 
-    def test_p0_send_upper_body_holds_lock_atomically_against_concurrent_release(self):
-        """Final generation check and send_command are serialized under _lock so receive() cannot slip between them."""
+    def test_receive_processes_release_while_command_waits_for_reply(self):
         import threading
 
         card, clock, link, _, _ = self._make_card(mode="live")
@@ -941,19 +954,15 @@ class TestQ1TeleopControl(unittest.TestCase):
         card.receive(_make_frame(seq, clock(), left_grip=1.0, right_grip=1.0))
         card.step()
 
-        # Verify _lock is held during link.send_command (a concurrent receive() thread blocks until send finishes).
         in_send = threading.Event()
-        release_started = threading.Event()
         release_finished = threading.Event()
         orig_send = link.send_command
 
-        def checked_send(payload):
+        def checked_send(payload, send_guard):
+            result = orig_send(payload, send_guard)
             in_send.set()
-            release_started.wait(1.0)
-            time.sleep(0.03)
-            # Concurrent receive() must NOT have completed while we are inside send_command!
-            self.assertFalse(release_finished.is_set())
-            return orig_send(payload)
+            self.assertTrue(release_finished.wait(1.0))
+            return result
 
         link.send_command = checked_send
         seq += 1
@@ -962,7 +971,6 @@ class TestQ1TeleopControl(unittest.TestCase):
 
         def concurrent_release():
             in_send.wait(1.0)
-            release_started.set()
             card.receive(_make_frame(seq + 1, clock(), left_grip=0.0, right_grip=0.0))
             release_finished.set()
 

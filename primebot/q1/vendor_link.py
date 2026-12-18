@@ -6,6 +6,7 @@ service clients and the tracking of a running motion. The driver process keeps
 only Core's domain 42. `VendorLink` is the driver-side handle; it restarts the
 child when it dies and never replays a request.
 """
+from contextlib import nullcontext
 import multiprocessing
 import threading
 import time
@@ -137,6 +138,7 @@ class LinkSession:
                 "message": release.get("error") or "已释放双臂遥操控制权",
             }))
             return
+        # Future request kinds must explicitly opt into running alongside teleop.
         if self.teleop is not None and self.teleop.active and kind != "status":
             self.send(("reply", rid, {"state": "busy", "accepted": False,
                                      "execution_confirmed": False,
@@ -412,7 +414,7 @@ class VendorLink:
             if self._teaching_id == action_id:
                 self._teaching_id = None
 
-    def request(self, kind, payload, timeout, cancelled=None):
+    def request(self, kind, payload, timeout, cancelled=None, *, send_guard=nullcontext):
         deadline = time.monotonic() + timeout
         light = kind == "light"
         speech = kind == "tts"
@@ -472,7 +474,10 @@ class VendorLink:
                     self._cancel.clear()
                 try:
                     # Leave the child time to answer its own timeout through the pipe.
-                    conn.send((kind, rid, payload, deadline - 0.1 * timeout))
+                    with send_guard() as refused:
+                        if refused is not None:
+                            return refused
+                        conn.send((kind, rid, payload, deadline - 0.1 * timeout))
                 except (BrokenPipeError, OSError) as exc:
                     return {"state": "unknown" if kind != "status" else "unavailable", **slot["progress"],
                             "message": f"厂家连接已断开：{exc}"}

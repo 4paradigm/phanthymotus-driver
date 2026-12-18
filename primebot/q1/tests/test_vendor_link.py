@@ -237,6 +237,17 @@ class VendorLinkTest(unittest.TestCase):
             self.assertLess(time.monotonic(), end)
             time.sleep(.05)
 
+    def test_invalidated_teleop_command_never_enters_pipe(self):
+        from contextlib import nullcontext
+        link = VendorLink(93)
+        link._ready, link._conn = True, Mock()
+        refused = {"ok": False, "stale_generation": True}
+        reply = link.request("teleop", ("command", {}), .35, send_guard=lambda: nullcontext(refused))
+        self.assertEqual(reply, refused)
+        link._conn.send.assert_not_called()
+        self.assertFalse(link._pending)
+        self.assertFalse(link._call.locked())
+
     def test_teaching_claim_serializes_admission_without_queueing_moves(self):
         link = VendorLink(93)
         self.assertFalse(link.reserve_teaching("offline"))

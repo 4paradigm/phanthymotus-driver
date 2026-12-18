@@ -36,6 +36,7 @@ import json
 import math
 import os
 import secrets
+from contextlib import contextmanager
 import threading
 import time
 from pathlib import Path
@@ -55,7 +56,7 @@ from common.teleop_contract import (
     canonical_instance,
     validate_input,
 )
-from common.teleop_input import (
+from teleop_input import (
     admit_frame, check_loopback_profile, host_clock_id, operator_controls, positive_finite, unique_json_pairs,
 )
 from common.vendor_runtime import action_schema
@@ -64,10 +65,8 @@ from teleop_kinematics import (
     DEFAULT_URDF_PATH,
     DUAL_ARM_INDICES,
     DUAL_ARM_JOINTS,
-    Q1_JOINT_LIMITS,
     UPPER_BODY_JOINTS,
     WAIST_INDICES,
-    WAIST_JOINTS,
     Q1ArmKinematics,
     RelativeMapping,
 )
@@ -91,15 +90,10 @@ DEFAULT_STIFFNESS = [20.0] * len(UPPER_BODY_JOINTS)
 DEFAULT_DAMPING = [3.0] * len(UPPER_BODY_JOINTS)
 
 
-def _validate_upper_body_bounds(q_22: Sequence[float]) -> str | None:
-    """Ensure measured waist + dual-arm positions are finite and within Q1 URDF bounds."""
-    for name, idx in zip(WAIST_JOINTS, WAIST_INDICES):
-        low, high = Q1_JOINT_LIMITS[name]
-        val = float(q_22[idx])
-        if not math.isfinite(val) or not (low <= val <= high):
-            return f"joint_out_of_bounds:{name}"
-    for name, idx in zip(DUAL_ARM_JOINTS, DUAL_ARM_INDICES):
-        low, high = Q1_JOINT_LIMITS[name]
+def _validate_upper_body_bounds(q_22: Sequence[float], limits) -> str | None:
+    """Validate the measured upper body against the same model used by IK."""
+    for name, idx in zip(UPPER_BODY_JOINTS, WAIST_INDICES + DUAL_ARM_INDICES):
+        low, high = limits[name]
         val = float(q_22[idx])
         if not math.isfinite(val) or not (low <= val <= high):
             return f"joint_out_of_bounds:{name}"
@@ -115,9 +109,7 @@ def make_joints_reader(joints_card) -> Callable[[], tuple[list[float] | None, st
     from joints import STAMP_MAX_FUTURE
 
     def _read():
-        with joints_card.lock:
-            sample = joints_card.sample
-            err = joints_card.error
+        sample, err = joints_card.sample_snapshot()
         if err:
             return None, f"joint_reader_error:{err}", None
         if sample is None:
@@ -152,8 +144,7 @@ def make_joints_reader(joints_card) -> Callable[[], tuple[list[float] | None, st
 def make_motion_reader(loco_state_card) -> Callable[[], dict]:
     """Read fresh motion/posture snapshot from Q1's LocoStateCard."""
     def _read() -> dict:
-        with loco_state_card.lock:
-            motion = loco_state_card.latest_motion
+        motion = loco_state_card.motion_snapshot()
         if not isinstance(motion, dict):
             return {}
         stamp_ms = motion.get("stamp_ms")
@@ -187,9 +178,9 @@ class Q1TeleopLinkClient:
     def acquire(self) -> dict:
         return self._link.request("teleop", ("acquire", {"timeout_ms": self._source_timeout_ms}), 10.0)
 
-    def send_command(self, payload: dict) -> dict:
+    def send_command(self, payload: dict, send_guard) -> dict:
         body = {**payload, "timeout_ms": self._source_timeout_ms}
-        return self._link.request("teleop", ("command", body), 0.35)
+        return self._link.request("teleop", ("command", body), 0.35, send_guard=send_guard)
 
     def release(self, *, restore_walk: bool = True) -> dict:
         return self._link.request("teleop", ("release", {"restore_walk": bool(restore_walk)}), 6.0)
@@ -534,16 +525,18 @@ class Q1TeleopControlCard:
                 return self.info()
             if "mode" in args and args["mode"] != self._mode:
                 return {"state": "error", "code": "use_config_for_mode", "error": "请使用 config 切换模式"}
-            if self._mode == "live":
-                problem = self._check_live_admission()
-                if problem is not None:
+        if self._mode == "live":
+            problem = self._check_live_admission()
+            if problem is not None:
+                with self._lock:
                     self._last_error = problem
-                    return {
-                        **self.info(),
-                        "state": "error",
-                        "code": "live_admission_refused",
-                        "error": problem,
-                    }
+                return {
+                    **self.info(),
+                    "state": "error",
+                    "code": "live_admission_refused",
+                    "error": problem,
+                }
+        with self._lock:
             self._binding = {"command_topic": input_topic, "feedback_topic": STATE_TOPIC}
             self._instance_id = str(args.get("instance_id") or self.PREFIX)
             self._bound_instance_id = None
@@ -601,8 +594,9 @@ class Q1TeleopControlCard:
                 self._input_sequence = -1
                 self._operator_session_id = None
                 thread = self._thread
-                if was_live or self._release_failed:
-                    self._release_authority()
+                need_release = was_live or self._release_failed
+            if need_release:
+                self._release_authority()
             if thread is not None and thread is not threading.current_thread() and thread.is_alive():
                 thread.join(timeout=1.5)
             return self.info()
@@ -631,17 +625,19 @@ class Q1TeleopControlCard:
             except ValueError as exc:
                 return {"state": "error", "code": str(exc), "error": f"无效配置参数：{exc}"}
 
-            if new_mode == "live" and self._mode != "live" and self._started:
-                problem = self._check_live_admission()
-                if problem is not None:
+        if new_mode == "live" and self._mode != "live" and self._started:
+            problem = self._check_live_admission()
+            if problem is not None:
+                with self._lock:
                     self._last_error = problem
-                    return {
-                        **self.info(),
-                        "state": "error",
-                        "code": "live_admission_refused",
-                        "error": problem,
-                    }
+                return {
+                    **self.info(),
+                    "state": "error",
+                    "code": "live_admission_refused",
+                    "error": problem,
+                }
 
+        with self._lock:
             need_release = new_mode == "shadow" and self._live_authority
             if new_mode != self._mode or new_scale != self._position_scale:
                 self._generation += 1
@@ -668,7 +664,8 @@ class Q1TeleopControlCard:
                 self._engaged = False
                 self._session_state = "hold" if self._started else "idle"
                 self._session_reason = "switched_to_shadow"
-                self._release_authority()
+        if need_release:
+            self._release_authority()
         return self.info()
 
     # ── Robot state & live admission ─────────────────────────────────────────
@@ -684,7 +681,7 @@ class Q1TeleopControlCard:
             q_22, joint_err, _ = self._read_joints()
             if joint_err is not None or q_22 is None:
                 return f"无法进入 live 遥操：{joint_err or 'joint_state_unavailable'}"
-        bounds_err = _validate_upper_body_bounds(q_22)
+        bounds_err = _validate_upper_body_bounds(q_22, self._kinematics.upper_body_limits)
         if bounds_err is not None:
             return bounds_err
         motion = self._motion_reader() or {}
@@ -886,26 +883,25 @@ class Q1TeleopControlCard:
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=stale or not tracked)
 
         if combo:
-            refresh_hold = False
             with self._lock:
                 if generation != self._generation or self._closed.is_set():
                     return None
                 since = self._button_since.get(combo)
-                if since is not None and frame["received_monotonic_ns"] - since >= HOLD_CONFIRM_NS:
+                confirmed = since is not None and frame["received_monotonic_ns"] - since >= HOLD_CONFIRM_NS
+                if confirmed:
                     self._button_since[combo] = None
-                    if combo == "reset":
-                        self._relinquish_authority()
-                    elif measured_fk is None:
+                refresh_hold = since is None and combo == "confirm" and self._live_authority and mode == "live"
+            if confirmed:
+                if combo == "reset":
+                    self._relinquish_authority()
+                elif measured_fk is None:
+                    with self._lock:
                         self._session_state, self._session_reason = "hold", joint_err
-                    else:
-                        self._confirm_baseline(frame, measured_fk, q_22, now_ns)
-                elif since is not None and (combo == "reset" or was_live or was_engaged):
-                    self._enter_hold(f"holding_{combo}_combo", q_22=q_22, now_ns=now_ns)
-                elif since is None and combo == "confirm" and self._live_authority and mode == "live":
-                    # P1-6: Keep refreshing hold command while operator continues holding X+A
-                    # after calibration so Q1's 500 ms input-source lease does not expire.
-                    refresh_hold = True
-            if refresh_hold:
+                else:
+                    self._confirm_baseline(frame, measured_fk, q_22, now_ns, generation)
+            elif since is not None and (combo == "reset" or was_live or was_engaged):
+                self._enter_hold(f"holding_{combo}_combo", q_22=q_22, now_ns=now_ns)
+            elif refresh_hold:
                 self._refresh_live_hold(q_22=q_22, now_ns=now_ns)
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
@@ -1005,13 +1001,16 @@ class Q1TeleopControlCard:
         self._emit_live_target(target_arms, current_q, now_ns, freshly_engaged=not was_engaged, generation=generation)
         return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
-    def _confirm_baseline(self, frame: dict, measured_fk: dict, q_22: list[float], now_ns: int) -> None:
-        self._generation += 1
-        self._engaged = False
-        self._ready_after_release = True
-        self._last_ik = None
+    def _confirm_baseline(self, frame: dict, measured_fk: dict, q_22: list[float], now_ns: int, generation: int) -> None:
+        with self._lock:
+            if generation != self._generation or self._closed.is_set():
+                return
+            self._generation += 1
+            generation = self._generation
+            self._engaged = False
+            self._ready_after_release = True
+            self._last_ik = None
         if self._live_authority and not self._release_authority():
-            self._mapping.clear()
             return
         use_q = q_22
         use_fk = measured_fk
@@ -1031,7 +1030,8 @@ class Q1TeleopControlCard:
                     err = (acq or {}).get("error") or "acquire_custom_upper_failed"
                     self._fault("live_admission_lost", err)
                     return
-                self._live_authority = True
+                with self._lock:
+                    self._live_authority = True
             fresh_q, fresh_err, _ = self._read_joints()
             post_problem = fresh_err or self._check_live_admission(fresh_q, probe=False)
             if post_problem is not None:
@@ -1039,11 +1039,18 @@ class Q1TeleopControlCard:
                 return
             use_q = fresh_q
             use_fk = self._kinematics.fk_dual_arm(fresh_q)
-        self._mapping.calibrate(frame, use_fk["poses"])
-        self._operator_session_id = secrets.token_hex(12)
-        self._commanded_arms = np.array([use_q[i] for i in DUAL_ARM_INDICES], dtype=np.float64)
-        self._held_waist = [float(use_q[i]) for i in WAIST_INDICES]
-        self._session_state, self._session_reason = "ready", "release_buttons_then_regrip"
+        with self._lock:
+            interrupted = (generation != self._generation or self._closed.is_set()
+                           or self._clock() - frame["received_monotonic_ns"] > MAX_INPUT_AGE_NS)
+            if not interrupted:
+                self._mapping.calibrate(frame, use_fk["poses"])
+                self._operator_session_id = secrets.token_hex(12)
+                self._commanded_arms = np.array([use_q[i] for i in DUAL_ARM_INDICES], dtype=np.float64)
+                self._held_waist = [float(use_q[i]) for i in WAIST_INDICES]
+                self._session_state, self._session_reason = "ready", "release_buttons_then_regrip"
+        if interrupted:
+            self._fault("calibration_interrupted", "input_changed_during_acquire")
+            return
         if self._mode == "live" and self._live_authority:
             # P1-6: Immediately prime the 500 ms input-source lease with a zero-velocity hold.
             self._refresh_live_hold(q_22=use_q, now_ns=now_ns)
@@ -1144,17 +1151,22 @@ class Q1TeleopControlCard:
             "stiffness": list(self._stiffness),
             "damping": list(self._damping),
         }
-        # Hold _lock across the final generation/pause check and send_command so
-        # no receive() release/tracking-loss frame can slip in between check and send.
-        with self._lock:
-            if self._closed.is_set():
-                return {"ok": False, "error": "teleop_session_closing"}
-            if expected_generation is not None and (
-                expected_generation != self._generation or self._input_pause is not None
-            ):
-                return {"ok": False, "stale_generation": True}
-            res = self._link.send_command(payload)
-            if isinstance(res, dict) and res.get("ok"):
+        @contextmanager
+        def send_guard():
+            # Serialize invalidation with pipe submission, never with the response wait.
+            with self._lock:
+                if self._closed.is_set():
+                    yield {"ok": False, "error": "teleop_session_closing"}
+                elif expected_generation is not None and (
+                    expected_generation != self._generation or self._input_pause is not None
+                ):
+                    yield {"ok": False, "stale_generation": True}
+                else:
+                    yield None
+
+        res = self._link.send_command(payload, send_guard)
+        if isinstance(res, dict) and res.get("ok"):
+            with self._lock:
                 self._command_sent_count += 1
         return res if isinstance(res, dict) else {"ok": False, "error": "invalid_reply"}
 
@@ -1222,8 +1234,8 @@ class Q1TeleopControlCard:
         intent_age_ms = max(0, int((now_ns - int(frame["received_monotonic_ns"])) // 1_000_000))
         feedback_age_ms = (
             round((now_ns - self._joint_stamp_ns) / 1e6, 2)
-            if (measured_fk is not None and self._joint_stamp_ns is not None)
-            else None
+            if self._joint_stamp_ns is not None
+            else 0
         )
         preview = ik is not None and not stale and measured_fk is not None and intent_age_ms < 300
         markers = [pt for pt in requested if all(abs(v) <= 4 for v in pt)] if preview else []
