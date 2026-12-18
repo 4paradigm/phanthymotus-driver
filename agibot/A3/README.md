@@ -160,8 +160,11 @@ newest pose, so every reading is averaged rather than sampled.
   -2.47)` m for both. The card rotates each reading's twist by that reading's
   own yaw into the body frame, so `frame: body` describes what it publishes;
   the node's own values are in `vendor.twist_odom`, with the yaw used in
-  `vendor.yaw`. **Still to confirm on the robot**: that this body frame has x
-  forward and y left, with a strafe and a turn in place.
+  `vendor.yaw`. Confirmed on the robot the same day with the rotated output: x
+  is forward and y is left. A 2.98 m walk integrated to 2.93 m forward and
+  0.16 m left, a 1.03 m strafe left integrated to 1.01 m left, a left turn of
+  about 100° read +102° in both pose and integrated `wz`, and a right turn of
+  about 80° read -83° and -80°.
 - `pose` is dead reckoning from wherever the node started (`pose_drift`:
   `unbounded`), in the node's own frame (`vendor.frame_id`). It is not a map
   pose; `controlled_spatial` is the card for that.
