@@ -137,10 +137,9 @@ plugins:
     closed_position: 1.0
   lifting:
     enabled: true
-    # Approved with self-collision detection, within the bundled URDF limits.
-    # Supersedes the 0.40–0.65 m cap used before collision detection.
+    # Upper limit aligned to the lifting_controller configured max height.
     min_position_m: 0.0
-    max_position_m: 0.84
+    max_position_m: 0.65
     home_position_m: 0.6
   collision:
     # Required self-collision and ground clearance gate for lifting motion.

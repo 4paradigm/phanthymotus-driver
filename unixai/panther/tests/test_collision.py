@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))  # common.odom
 from collision import PantherCollision, Primitive, _box_box
 
 # Use the bundled single runtime URDF with embedded box collision geometry.

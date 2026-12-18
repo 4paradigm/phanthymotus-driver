@@ -154,18 +154,18 @@ class PantherDriverTest(unittest.TestCase):
             device.lifting(lift_request)
         start = device._lift_active["published_at"]
         with patch.object(device_module, "fresh", return_value=True):
-            for dt in (3.1, 3.4, 3.7, 8.0, 8.3, 8.6):
+            for dt in (0.2, 0.5, 0.8, 2.9, 3.1, 3.4):
                 feedback(dt, 0.5)
             reject_arm()
             with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
                 with self.assertRaisesRegex(RuntimeError, "lifting is already active"):
                     device.lifting({"action": "home"})
-            feedback(8.7, 0.52, 0.01)
-            feedback(9.0, 0.55)
-            feedback(11.0, 0.55)  # Feedback resumed; the gap does not count.
+            feedback(11.0, 0.5)  # Feedback resumed; the gap does not count.
             reject_arm()
-            feedback(11.3, 0.55)
-            feedback(11.6, 0.55)
+            feedback(11.3, 0.501)
+            reject_arm()
+            feedback(11.6, 0.5)  # Stable despite 1 mm jitter, 10 cm short of target.
+            self.assertIsNone(device._lift_active)
         device._run_arm = lambda *_: None
         self.assertFalse(device.lifting({"action": "stop"})["lift_active"])
         self.assertEqual(device.arm(arm_request)["state"], "queued")
@@ -1452,7 +1452,7 @@ class PantherDriverTest(unittest.TestCase):
         main = (DRIVER / "main.py").read_text()
         self.assertIn('cmd_topics: ["/cmd_vel", "/cmd_vel_teleop"]', config)
         self.assertIn("min_position_m: 0.0", config)
-        self.assertIn("max_position_m: 0.84", config)
+        self.assertIn("max_position_m: 0.65", config)
         self.assertIn("yaw_min_deg: -90.0", config)
         self.assertIn("pitch_min_deg: -86.0", config)
         self.assertIn("home_pose_deg: {yaw_deg: 0.0, pitch_deg: 0.0}", config)

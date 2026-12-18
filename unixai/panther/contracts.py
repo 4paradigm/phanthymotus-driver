@@ -112,6 +112,17 @@ def head_target_from_degrees(args: dict, current: dict[str, float]) -> list[floa
     ]
 
 
+def rpy_rotation(rpy) -> tuple:
+    """URDF fixed-axis rotation: Rz(yaw) * Ry(pitch) * Rx(roll)."""
+    roll, pitch, yaw = rpy
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return ((cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr),
+            (sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr),
+            (-sp, cp * sr, cp * cr))
+
+
 def parse_joint_limits(urdf: str) -> dict[str, tuple[float, float]]:
     """Read authoritative revolute/prismatic limits from the live URDF."""
     if not isinstance(urdf, str) or not urdf.strip():
@@ -341,4 +352,3 @@ def populate_switch_request(request, activate, deactivate) -> None:
     request.strictness = 2
     setattr(request, asap_field, True)
     request.timeout.sec = 5
-

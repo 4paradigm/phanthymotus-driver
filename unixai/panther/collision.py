@@ -19,6 +19,11 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+if __package__:
+    from .contracts import rpy_rotation
+else:
+    from contracts import rpy_rotation
+
 JointMap = Dict[str, float]
 
 # Configured 5 mm clearance guard; validated on the real robot.
@@ -87,19 +92,6 @@ def _matvec(m: Tuple[Tuple[float, float, float], ...], v: Tuple[float, float, fl
 
 def _matvecT(m: Tuple[Tuple[float, float, float], ...], v: Tuple[float, float, float]) -> Tuple[float, float, float]:
     return tuple(sum(m[k][i] * v[k] for k in range(3)) for i in range(3))
-
-
-def _rpy_rotation(rpy: Tuple[float, float, float]) -> Tuple[Tuple[float, float, float], ...]:
-    """URDF fixed-axis roll, pitch, yaw rotation (Rz(yaw) * Ry(pitch) * Rx(roll))."""
-    roll, pitch, yaw = rpy
-    cr, sr = math.cos(roll), math.sin(roll)
-    cp, sp = math.cos(pitch), math.sin(pitch)
-    cy, sy = math.cos(yaw), math.sin(yaw)
-    return (
-        (cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr),
-        (sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr),
-        (-sp, cp * sr, cp * cr),
-    )
 
 
 def _cross(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple[float, float, float]:
@@ -210,7 +202,7 @@ class PantherCollision:
                     raise ValueError(f"invalid collision box origin for {name}")
                 self.mesh_boxes.setdefault(name, []).append((
                     Primitive(hx=size[0] / 2, hy=size[1] / 2, hz=size[2] / 2),
-                    xyz, _rpy_rotation(rpy)))
+                    xyz, rpy_rotation(rpy)))
         if not self.mesh_boxes:
             raise ValueError("URDF has no box collision geometry")
         if "base_link" not in self.mesh_boxes:
@@ -262,7 +254,7 @@ class PantherCollision:
                 if origin_elem is not None:
                     jorigin = tuple(_parse_floats(origin_elem.get("xyz", "0 0 0")))
                     rpy = tuple(_parse_floats(origin_elem.get("rpy", "0 0 0")))
-                    jorigin_rot = _rpy_rotation(rpy)
+                    jorigin_rot = rpy_rotation(rpy)
             self.nodes[name] = LinkNode(
                 name=name, parent=None if name == "base_link" else parent_for_child.get(name),
                 joint_type=jtype, axis=jaxis, origin_xyz=jorigin, origin_rot=jorigin_rot,

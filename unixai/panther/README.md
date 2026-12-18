@@ -463,9 +463,10 @@ after 0.5 s of fresh low-velocity feedback, even away from the target. The
 position span over the entire settling window must be at most 1.5 mm to
 allow the 1 mm quantization observed on the robot without accepting drift.
 A stationary request already within 1 mm of the target is a no-op. After
-publication, settling starts on measured motion or feedback within 1 mm of
-the target. A feedback gap restarts the settling window. The operator measured
-controller startup within 3 s; this observation is not an unlock timer.
+publication, the driver checks for a stable stop regardless of target error.
+When motion has not been observed, it skips the first 3 s of feedback (the
+operator's measured startup bound) before starting the 0.5 s stability window.
+A feedback gap restarts the window. Elapsed time alone never releases the lock.
 
 ### Recovery
 
@@ -510,14 +511,16 @@ requires active controllers and returns `waiting_for_data` with
 either side as settled.
 
 The operator reports hardware acceptance on the UniX AI Panther Pro across
-the configured 0.00–0.84 m range. The operator treats the physical lift target
+the configured 0.00–0.65 m range. The operator treats the physical lift target
 as convex for the fixed-arm vertical motion. The gate evaluates the target
-only; the stacked box model does not certify intermediate clearance.
+only. For example, the base narrows below z≈0.064 m. A low target outside
+that narrow footprint can be clear even if a descent crosses a wider slab
+above it. A clear target does not certify intermediate clearance.
 
 Recorded observations (2026-12-16, UTC+8): Canvas accepted targets of 0.80 m
 at 16:00:12 and 0.64 m at 16:00:25. At 16:01:00 the lift was rejected while
-the right gripper was settling. At 16:02:52 the 0.84 m target was commanded;
-this is a command receipt, not a height measurement. At 18:25:50 measured
+the right gripper was settling. At 16:02:52 a 0.84 m target was commanded;
+the controller's configured max height is 0.65 m. At 18:25:50 measured
 lift was 0.620 m, gripper feedback was 0.926/0.034 and arm joints la3/la5
 were about -90°/+90°. Replaying this snapshot reported left finger/base
 overlap (lf03: 6.0 mm, lf13: 9.9 mm) and no floor violation. The floor
@@ -537,20 +540,23 @@ Threshold basis:
 Verification example (joint angles in radians, lift in metres):
 
 ```python
-from unixai.panther.collision import PantherCollision
-checker = PantherCollision(urdf_text)
+from pathlib import Path
+from collision import PantherCollision
+checker = PantherCollision(Path('resource/panther.urdf').read_text(encoding='utf-8'))
+joints = dict.fromkeys(checker.ARM_JOINT_NAMES + checker.GRIPPER_JOINT_NAMES, 0.0)
+lifting_m, target_m = 0.60, 0.65
 checker.check_state(joints, lifting_m)          # None or list of violations
 checker.check_lifting_target(joints, target_m)  # raises on a clearance violation
 ```
 
-Inside the deployed image the module is imported from `/work` as
-`from collision import PantherCollision`; the snippet above uses the repository
-package path.
+Run the example in `/work` inside the image. From the repository root, use
+`from unixai.panther.collision import PantherCollision` and the path
+`unixai/panther/resource/panther.urdf`.
 
 The former `0.40–0.65 m` range was the operating restriction before
-self-collision detection. With the gate enabled, the approved operator range
-is `0.0–0.84 m`, matching the bundled URDF kinematic limits. The `lifting` card
-uses the configured `min_position_m` and `max_position_m` as its command limits.
+self-collision detection. The `lifting` card uses the configured
+`min_position_m` and `max_position_m` as its command limits; `max_position_m`
+is set to `0.65 m` to match the `lifting_controller` configured max height.
 
 ## Deliberately deferred
 

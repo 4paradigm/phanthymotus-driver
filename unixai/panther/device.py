@@ -41,6 +41,7 @@ from contracts import (
     parse_joint_indices,
     parse_laser_mounts,
     parse_joint_limits,
+    rpy_rotation,
     populate_switch_request,
     validate_drive,
     validate_joint_target,
@@ -62,6 +63,8 @@ LIFT_SETTLE_SPAN_M = 0.0015
 # Low-velocity guard threshold; exercised during real-robot validation.
 LIFT_SETTLE_VELOCITY_M_S = 0.001
 LIFT_SETTLE_TIME_S = 0.5
+# Maximum startup delay observed on Panther Pro before movement begins.
+LIFT_START_GRACE_S = 3.0
 GRIPPER_SETTLE_TIME_S = 0.5
 # Normalized controller travel/velocity guard thresholds (not metres);
 # exercised during real-robot validation.
@@ -124,16 +127,6 @@ def _message_dict(value):
     return str(value)
 
 
-def _mount_rotation(rpy) -> tuple:
-    """Rotation matrix for URDF fixed-axis roll, pitch, yaw (R = Rz * Ry * Rx)."""
-    roll, pitch, yaw = rpy
-    cr, sr, cp, sp, cy, sy = (math.cos(roll), math.sin(roll), math.cos(pitch),
-                              math.sin(pitch), math.cos(yaw), math.sin(yaw))
-    return ((cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr),
-            (sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr),
-            (-sp, cp * sr, cp * cr))
-
-
 def project_laser_scan(msg, mount=None) -> bytes:
     """Pack valid lidar returns as XYZ float32.
 
@@ -143,7 +136,7 @@ def project_laser_scan(msg, mount=None) -> bytes:
     if not all(math.isfinite(v) for v in (msg.angle_min, msg.angle_increment)):
         raise ValueError("LaserScan angles must be finite")
     if mount is not None:
-        (tx, ty, tz), rotation = mount[0], _mount_rotation(mount[1])
+        (tx, ty, tz), rotation = mount[0], rpy_rotation(mount[1])
     points = bytearray()
     for i, distance in enumerate(msg.ranges):
         if not math.isfinite(distance) or not msg.range_min <= distance <= msg.range_max:
@@ -600,8 +593,9 @@ class PantherDevice:
                 return
             if abs(position - active["initial_position"]) > LIFT_SETTLE_SPAN_M:
                 active["motion_seen"] = True
-            # A short move can reach the target within the encoder noise band.
-            if not active["motion_seen"] and abs(position - active["target"]) > LIFT_SETTLE_POSITION_M:
+            # Before motion, exclude the controller's startup interval. Only
+            # subsequent feedback can establish a stable position window.
+            if not active["motion_seen"] and received - active["published_at"] < LIFT_START_GRACE_S:
                 active["settled"] = None
                 return
             settled = active["settled"]
@@ -1835,7 +1829,7 @@ class PantherDevice:
                 raise RuntimeError(f"gripper feedback not settled ({sides}); wait before lifting")
             if self._lift_active is not None:
                 raise RuntimeError("lifting is already active; wait for it to settle")
-            active = {"initial_position": None, "target": position, "motion_seen": False, "published_at": None,
+            active = {"initial_position": None, "motion_seen": False, "published_at": None,
                       "last_feedback_at": None, "settled": None}
             self._lift_active = active
         try:
