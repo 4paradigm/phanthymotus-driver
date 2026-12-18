@@ -453,15 +453,18 @@ class MotionController:
     def tick(self, publisher, stream, next_tick):
         """Publish one frame at *next_tick* and return the time of the next one.
 
-        The profile advances one step per frame, so a frame that comes late must not be
-        made up for: resynchronising stretches the transition instead of sending a burst.
+        The profile advances one step per frame, so a frame that comes a whole period late
+        must not be made up for: resynchronising then stretches the transition instead of
+        sending a burst. Smaller delays keep the 100 Hz schedule.
         """
         time.sleep(max(0, next_tick - time.monotonic()))
         self.publish_upper(publisher, stream)
         self.executor.spin_once(timeout_sec=0)
         # While frames stream, a stale MC state stops them within MC_FRESH_S.
         self.custom_state((waist.CUSTOM_UPPER[0],), waist.MC_FRESH_S)
-        return max(next_tick, time.monotonic()) + 1 / waist.RATE_HZ
+        period = 1 / waist.RATE_HZ
+        now = time.monotonic()
+        return next_tick + period if next_tick + period > now else now + period
 
     def ease(self, publisher, stream, start, target, span, *, abortable):
         """Cosine profile at 100 Hz; on stop it halts where it is and returns False."""
