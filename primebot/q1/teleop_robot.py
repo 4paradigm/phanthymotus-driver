@@ -180,12 +180,7 @@ class UpperBodyTeleopBackend:
                 return {"ok": False, "error": str(exc)}
 
     def _current_mode_desc(self) -> str:
-        """Read the robot's real current mode from fresh telemetry or GetMcAction."""
-        sample = self._sample_getter()
-        if sample is not None and time.monotonic() - sample[0] <= 1.0:
-            desc = getattr(sample[1].action_info, "action_desc", None)
-            if desc:
-                return str(desc)
+        """Query MC directly because telemetry can lag a mode transition."""
         from aimdk_msgs.srv import GetMcAction
 
         cur = self._call(self._get_mode, GetMcAction.Request(), timeout_s=2.0)
@@ -208,8 +203,6 @@ class UpperBodyTeleopBackend:
                 # subsequent GetMcAction timeout triggers compensation/rollback.
                 self._mode_entered = True
                 self._switch_mode(CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE)
-            else:
-                self._mode_entered = True
             check_deadline()
             if not self._source_registered:
                 self._input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True)
@@ -241,10 +234,8 @@ class UpperBodyTeleopBackend:
                 self._source_registered = False
             except Exception as exc:
                 errors.append(str(exc))
-        was_auth = self._authority
-        was_mode = self._mode_entered
         self._authority = False
-        if (was_auth or was_mode) and restore_walk:
+        if self._mode_entered and restore_walk:
             try:
                 current_mode = self._current_mode_desc()
                 # Only switch back to BIPED_WALK_RUN if the robot is STILL in the
