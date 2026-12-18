@@ -199,6 +199,7 @@ class RelativeController:
         self.resume_steering_at = now
         self.phase = 'rotate' if not has_translation and target['yaw'] != 0 else 'translate'
         self.settle_since = None
+        self.settle_angle_error = 0.
         self.position_settling = False
         self.angle_settling = False
         self.last_settled_error = None
@@ -243,9 +244,18 @@ class RelativeController:
                 self.angle_settling = True
             self._progress(.2 * abs(ea), now, 'Rotation did not settle' if self.angle_settling else None)
             if self.angle_settling:
+                if self.settle_since is None:
+                    self.settle_angle_error = abs(ea)
                 if not self._settled(pose, now):
                     return (0., 0., 0.), False
                 if self._within_angle_tolerance(abs(ea)):
+                    # Slow recoil can pass the rate gate while exhausting the
+                    # remaining margin. Observe another stationary window.
+                    recoil = abs(ea) - self.settle_angle_error
+                    if recoil > 0 and recoil >= self.angle_tolerance - abs(ea):
+                        self.settle_angle_error = abs(ea)
+                        self.settle_since = now
+                        return (0., 0., 0.), False
                     if self._within_position_tolerance(distance):
                         return (0., 0., 0.), True
                     self._transition('translate', now)

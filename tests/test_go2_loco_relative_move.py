@@ -336,6 +336,23 @@ class TestMotion(unittest.TestCase):
         self.assertEqual(command[2], 0.)
         self.assertFalse(done)
 
+    def test_slow_recoil_near_limit_defers_success_for_fresh_feedback(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        target = dict(x=0., y=0., yaw=-math.radians(30))
+        for final in (26.84, 27.16):
+            ctrl = RelativeController(initial, target, .2, .5, 0.)
+
+            def step(angle, rate, stamp):
+                pose = dict(initial, yaw=-math.radians(angle), angular_speed=rate,
+                            speed=0., odom_stamp=stamp)
+                return ctrl.step(pose, stamp)
+
+            for sample in ((29.84, .20, .1), (28.18, .032, .45), (27.16, .022, .98)):
+                self.assertEqual(step(*sample), ((0., 0., 0.), False))
+            cmd, done = step(final, .01, 1.8)
+            self.assertEqual(done, final > 27.)
+            self.assertEqual(cmd[2], 0. if done else -.3)
+
     def test_recoil_uses_settled_yaw_for_bounded_retry(self):
         for sign in (-1, 1):
             initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
