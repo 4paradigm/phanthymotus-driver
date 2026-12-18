@@ -67,6 +67,7 @@ class WaistRobotTest(unittest.TestCase):
         self.publish_mc = True
         self.positions = {**STAND, "left_knee_joint": .3, "right_knee_joint": .3}
         self.commands = []
+        self.stamps = []
         self.velocity = []
         self.lock = threading.Lock()
 
@@ -81,12 +82,16 @@ class WaistRobotTest(unittest.TestCase):
             res.response.state.value = CommonState.SUCCESS
             return res
 
+        self.set_mode = set_mode
+
         def source(req, res):
             res.response.state.value = CommonState.SUCCESS
             return res
 
         for service, callback in ((GetMcAction, get_mode), (SetMcAction, set_mode), (SetMcInputSource, source)):
-            self.robot.create_service(service, "/aimdk_5Fmsgs/srv/" + service.__name__, callback)
+            created = self.robot.create_service(service, "/aimdk_5Fmsgs/srv/" + service.__name__, callback)
+            if service is SetMcAction:
+                self.set_mode_service = created
         for service in (SetMcMotion, SetMcPresetMotion):
             self.robot.create_service(service, "/aimdk_5Fmsgs/srv/" + service.__name__, lambda req, res: res)
 
@@ -94,6 +99,7 @@ class WaistRobotTest(unittest.TestCase):
             with self.lock:
                 frame = {joint.name: joint.position for joint in msg.joints}
                 self.commands.append((self.mode, frame, [(j.stiffness, j.damping) for j in msg.joints]))
+                self.stamps.append(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
                 self.positions.update(frame)  # ideal tracking
 
         self.command_feed = self.robot.create_subscription(
@@ -254,19 +260,65 @@ class WaistRobotTest(unittest.TestCase):
         self.assertEqual(len(self.frames()), count)
         self.assertEqual(self.mode_requests, [WALK, CUSTOM])
 
-    def test_missing_joint_state_sends_no_command_and_leaves_custom_mode(self):
+    def test_missing_joint_state_sends_no_command_and_never_leaves_walk(self):
         self.publish_joints = False
         reply = self.call("turn", yaw_deg=10)
         result = self.expect(reply, "failed")
         self.assertIn("关节状态", result["message"])
         self.assertEqual(self.frames(), [])
-        self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
+        self.assertEqual(self.mode_requests, [WALK])
 
-    def test_no_command_subscriber_fails_without_sending(self):
+    def test_no_command_subscriber_fails_without_leaving_walk(self):
         self.robot.destroy_subscription(self.command_feed)
         reply = self.call("turn", yaw_deg=10)
         result = self.expect(reply, "failed")
         self.assertIn("订阅者", result["message"])
+        self.assertEqual(self.mode_requests, [WALK])
+        self.assertEqual(self.mode, WALK)
+
+    def test_hold_frames_cover_the_switch_into_custom_upper(self):
+        # The MC enters CUSTOM_UPPER and answers SetMcAction 0.3 s later: the arms must be
+        # commanded throughout, not only once the call returns.
+        self.robot.destroy_service(self.set_mode_service)
+        switched = []
+
+        def slow_set_mode(req, res):
+            res = set_mode(req, res)
+            if req.command.action_desc == CUSTOM:
+                switched.append(time.time())
+                time.sleep(.3)
+            return res
+
+        set_mode = self.set_mode
+        self.robot.create_service(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction", slow_set_mode)
+        result = self.expect(self.call("turn", yaw_deg=10, hold_s=.2), "completed")
+        self.assertTrue(result["transition_completed"])
+        with self.lock:
+            sent = list(zip(self.stamps, (frame for _, frame, _ in self.commands)))
+        self.assertLess(sent[0][0], switched[0])
+        pending = [frame for stamp, frame in sent if switched[0] <= stamp <= switched[0] + .3]
+        self.assertGreater(len(pending), 20)
+        for frame in pending:
+            for name in waist.UPPER_JOINTS:
+                self.assertAlmostEqual(frame[name], STAND[name])
+
+    def test_shutdown_mid_turn_returns_and_leaves_custom_upper_in_time(self):
+        self.call("turn", yaw_deg=-40, duration_s=10, hold_s=5)
+        self.wait(lambda: self.call("status")["state"] == "turning")
+        time.sleep(2)
+        began = time.monotonic()
+        self.bundle.stop_all()
+        elapsed = time.monotonic() - began
+        time.sleep(.3)
+        _, body = self.callbacks.get(timeout=4)
+        # Returned in full and left the mode, under the 7 s before the link terminates the child.
+        self.assertEqual(body["result"]["state"], "stopped", body)
+        yaw = [frame["waist_yaw_joint"] for _, frame, _ in self.frames()]
+        self.assertLess(elapsed, 6)
+        self.assertLess(min(yaw), STAND["waist_yaw_joint"] - math.radians(2))
+        self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
+        steps = [abs(b - a) * waist.RATE_HZ for a, b in zip(yaw, yaw[1:])]
+        self.assertLess(max(steps), waist.MAX_SPEED_RAD_S * 1.3)
         self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
         self.assertEqual(self.mode, WALK)
 

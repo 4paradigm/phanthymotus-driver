@@ -346,9 +346,10 @@ and run `turn` for one bounded excursion:
 | `hold_s` | 0 to 10 (default 1) | Hold at the target before returning; with 0 the measured angle is read mid-way, because the joint lags 0.3–0.5 s |
 | `duration_s` | 0.5 to 10 (default 1.5) | One-way transition time; lengthened automatically so the cosine profile never exceeds 0.6 rad/s (a conservative estimate, not a measured limit) |
 
-The card switches `BIPED_WALK_RUN` → `BIPED_CUSTOM_UPPER`, reads the ten joints from
-`/aima/hal/joint/state` as the start pose, waits up to 1 s for the MC to subscribe to the
-command topic, holds the arms there, eases the waist to the target
+While still in `BIPED_WALK_RUN`, the card reads the ten joints from `/aima/hal/joint/state`
+as the start pose and waits up to 1 s for the MC to subscribe to the command topic. It then
+requests `BIPED_CUSTOM_UPPER` with frames holding that pose already streaming (the MC ignores
+them until it enters the mode), so the arms are commanded from the first moment. It eases the waist to the target
 at 100 Hz (stiffness 20, damping 3, as in the SDK example), holds, eases back to the start
 pose and switches back to `BIPED_WALK_RUN`. Only then is the action `completed`. The result
 reports `target_yaw_deg`, `target_roll_deg`, `transition_s`, `transition_completed` (the
@@ -365,7 +366,9 @@ turn reports `cancelled`. If the robot falls, is lifted, the MC state goes stale
 controller switches the mode away, the card stops moving the waist (within 0.1 s of the last MC
 state, which arrives at 50 Hz), holds the pose while it asks for `BIPED_WALK_RUN`, stops
 publishing and reports `error` without trying to take the mode back. With no complete joint state, or no subscriber on the
-command topic, it sends no joint command and returns to `BIPED_WALK_RUN`.
+command topic, it sends no joint command and never leaves `BIPED_WALK_RUN`. If the driver
+shuts down mid-turn, the card stops the turn, eases back at the speed cap (at most 2.8 s) and
+waits at most 3 s for `BIPED_WALK_RUN`, inside the 7 s the vendor link allows its child.
 
 Measured with the same command sequence on the Shanghai Q1 Explorer (2026-12-17, stiffness 20): commands of +5°, +20°
 and ±60° reached 3.9°, 17.7° and about ±55° from the start pose, so the result always gives

@@ -100,6 +100,21 @@ class MotionCard:
             return {**result, "error": result["message"]}
         return result
 
+    def accept(self, action, values, tool_name, action_cls, label):
+        """Hand *action* to the worker with a completion pipe; an accepted one gets an ACP id."""
+        receiver, sender = multiprocessing.Pipe(duplex=False)
+        try:
+            with sender:
+                reply = self.request(action, {**values, "_tool_name": tool_name, "_completion": sender})
+            if reply.get("accepted"):
+                action_id = action_cls(f"q1_{tool_name}_{uuid4().hex}", receiver, tool_name, label)
+                return {**reply, "action_id": action_id}
+        except BaseException:
+            receiver.close()
+            raise
+        receiver.close()
+        return reply
+
 
 class LocoCard(MotionCard):
     PREFIX = "loco"
@@ -152,18 +167,7 @@ class LocoCard(MotionCard):
         else:
             return None
 
-        receiver, sender = multiprocessing.Pipe(duplex=False)
-        try:
-            with sender:
-                reply = self.request(action, {**values, "_tool_name": tool_name, "_completion": sender})
-            if reply.get("accepted"):
-                action_id = f"q1_{tool_name}_{uuid4().hex}"
-                return {**reply, "action_id": LocoAction(action_id, receiver, tool_name, action)}
-        except BaseException:
-            receiver.close()
-            raise
-        receiver.close()
-        return reply
+        return self.accept(action, values, tool_name, LocoAction, action)
 
 
 class WaistCard(MotionCard):
@@ -203,16 +207,4 @@ class WaistCard(MotionCard):
             return self.request(action, {"_tool_name": waist.TOOL})
         if action != "turn":
             return None
-        values = waist.turn_parameters(args)
-        receiver, sender = multiprocessing.Pipe(duplex=False)
-        try:
-            with sender:
-                reply = self.request(waist.ACTION, {**values, "_tool_name": waist.TOOL, "_completion": sender})
-            if reply.get("accepted"):
-                action_id = WaistAction(f"q1_{waist.TOOL}_{uuid4().hex}", receiver, waist.TOOL, "turn")
-                return {**reply, "action_id": action_id}
-        except BaseException:
-            receiver.close()
-            raise
-        receiver.close()
-        return reply
+        return self.accept(waist.ACTION, waist.turn_parameters(args), waist.TOOL, WaistAction, "turn")

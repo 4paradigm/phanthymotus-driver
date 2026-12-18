@@ -16,6 +16,7 @@ from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
 SOURCE = "phanthymotus_q1"
 WALK = "BIPED_WALK_RUN"
 WALK_ACTION = 1002
+SHUTDOWN_WAIT_S = 3  # longest wait for a mode switch once the driver is closing
 # Stationary biped modes with a direct SDK transition to WALK.
 STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
                   "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"}
@@ -52,6 +53,8 @@ class MotionController:
         self.publisher = self.node.create_publisher(McLocomotionVelocity, "/aima/mc/locomotion/velocity", 10)
         self.lock = Lock()
         self.cancel = Event()
+        # Set only by close(): a turn then returns at the speed cap so the child exits in time.
+        self.closing = Event()
         self.worker = None
         self.disabled_tools = set()
         self.active_tool = None
@@ -150,13 +153,20 @@ class MotionController:
             except (BrokenPipeError, OSError) as exc:
                 print(f"[loco] terminal {action}: {exc}", flush=True)
 
-    def call(self, client, request):
+    def call(self, client, request, keep=None):
+        """One service call; *keep* runs at 100 Hz while it is pending (the waist's hold frames)."""
         if not client.wait_for_service(timeout_sec=1):
             raise RuntimeError(f"服务不可用：{client.srv_name}")
         header = request.header if isinstance(request, SetMcAction.Request) else request.request.header
         header.stamp = self.node.get_clock().now().to_msg()
         future = client.call_async(request)
-        self.executor.spin_until_future_complete(future, timeout_sec=2)
+        if keep is None:
+            self.executor.spin_until_future_complete(future, timeout_sec=2)
+        else:
+            deadline = time.monotonic() + 2
+            while not future.done() and time.monotonic() < deadline:
+                keep()
+                self.executor.spin_once(timeout_sec=1 / waist.RATE_HZ)
         if not future.done():
             client.remove_pending_request(future)
             raise RuntimeError(f"服务超时：{client.srv_name}")
@@ -332,30 +342,34 @@ class MotionController:
         publisher = self.node.create_publisher(McCustomJointCommand, "/aima/mc/custom/joint/command",
                                                QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
         stream = {"sequence": 0, "pose": None}
+        keep = lambda: self.publish_upper(publisher, stream)
         error = None
+        requested = False
         try:
-            # Not cancellable once requested: a stop still leaves through the return path below.
-            self.switch_mode(*waist.CUSTOM_UPPER, (WALK,))
+            # Pose and subscriber do not depend on the mode: get both while still walking, so
+            # hold frames go out from the moment BIPED_CUSTOM_UPPER is requested.
             start = self.fresh_upper_pose(joints)
             self.wait_for_subscriber(publisher)
             stream["pose"] = start
+            requested = True
+            # Not cancellable once requested: a stop still leaves through the return path below.
+            self.switch_mode(*waist.CUSTOM_UPPER, (WALK,), keep=keep)
             target = {**start, **waist.waist_targets(args)}
             span = waist.transition_time(start, target, args["duration_s"])
             with self.lock:
                 self.state = {**self.state, "state": "turning", "transition_s": round(span, 3)}
-            completed = self.ease(publisher, stream, start, target, span, abortable=True)
+            completed = self.ease(publisher, stream, start, target, span, stop=self.cancel)
             measured = None
             if completed:
                 with self.lock:
                     self.state = {**self.state, "state": "holding"}
-                self.hold(publisher, stream, args["hold_s"])
+                self.hold(publisher, stream, args["hold_s"], stop=self.cancel)
                 measured = self.measured_waist(joints)
             with self.lock:
                 self.state = {**self.state, "state": "returning"}
-            back = waist.transition_time(stream["pose"], start, args["duration_s"])
-            self.ease(publisher, stream, dict(stream["pose"]), start, back, abortable=False)
+            self.return_to(publisher, stream, start, args["duration_s"])
             # The joint lags the command by 0.3–0.5 s: let it settle before leaving the mode.
-            self.hold(publisher, stream, .3, abortable=False)
+            self.hold(publisher, stream, .3)
             result = {"target_yaw_deg": args["yaw_deg"], "target_roll_deg": args["roll_deg"],
                       "transition_s": round(span, 3), "transition_completed": completed}
             if measured:
@@ -366,12 +380,14 @@ class MotionController:
             raise
         finally:
             try:
-                with self.lock:
-                    self.state = {**self.state, "state": "leaving_custom_upper"}
-                # Keep the start pose streaming until WALK is confirmed. A few frames then
-                # reach the MC after it left BIPED_CUSTOM_UPPER, where it ignores them.
-                self.switch_mode(WALK, WALK_ACTION, (waist.CUSTOM_UPPER[0],),
-                                 keep=lambda: self.publish_upper(publisher, stream))
+                if requested:
+                    with self.lock:
+                        self.state = {**self.state, "state": "leaving_custom_upper"}
+                    # Keep sending the last commanded pose until WALK is confirmed: the start
+                    # pose after a full return, the pose where the ramp stopped after a fall,
+                    # lift, stale state or lost mode. A few frames then reach the MC after it
+                    # left BIPED_CUSTOM_UPPER, where it ignores them.
+                    self.switch_mode(WALK, WALK_ACTION, (waist.CUSTOM_UPPER[0],), keep=keep)
             except Exception as exc:
                 if error is None:
                     raise RuntimeError(f"腰部已回正，但未能恢复走跑模式：{exc}") from exc
@@ -383,7 +399,8 @@ class MotionController:
     def switch_mode(self, desc, value, origins, *, keep=None):
         """Request one SDK transition and wait until both telemetry and GetMcAction confirm it.
 
-        Not cancellable: a stop during a turn still has to leave through this path.
+        Not cancellable: a stop during a turn still has to leave through this path. On
+        shutdown it waits at most SHUTDOWN_WAIT_S, so the vendor child is not killed mid-way.
         """
         native = self.custom_state(origins + (desc,))
         if native.action_desc != desc:
@@ -391,11 +408,11 @@ class MotionController:
             req.source = SOURCE
             req.command.action_desc = desc
             req.command.action.value = value
-            response = self.call(self.set_mode, req).response
+            response = self.call(self.set_mode, req, keep).response
             if response.header.code or response.state.value != CommonState.SUCCESS:
                 raise RuntimeError(f"切换到 {desc} 被拒绝（code={response.header.code}, "
                                    f"state={response.state.value}, reason={response.state.reason}）")
-        deadline = time.monotonic() + 15
+        started = time.monotonic()
         while True:
             if keep is not None:
                 keep()
@@ -404,7 +421,8 @@ class MotionController:
                 rpc = self.read_mode()
                 if rpc.action_desc == desc and rpc.status.value == McActionStatus.RUNNING:
                     return
-            if time.monotonic() >= deadline:
+            limit = SHUTDOWN_WAIT_S if self.closing.is_set() else 15
+            if time.monotonic() - started >= limit:
                 raise RuntimeError(f"等待 {desc} 就绪超时，请确认机器人状态")
             time.sleep(1 / waist.RATE_HZ)
 
@@ -466,22 +484,31 @@ class MotionController:
         now = time.monotonic()
         return next_tick + period if next_tick + period > now else now + period
 
-    def ease(self, publisher, stream, start, target, span, *, abortable):
-        """Cosine profile at 100 Hz; on stop it halts where it is and returns False."""
+    def ease(self, publisher, stream, start, target, span, *, stop=None):
+        """Cosine profile at 100 Hz; once *stop* is set it halts where it is and returns False."""
         steps = max(1, int(span * waist.RATE_HZ))
         next_tick = time.monotonic()
         for step in range(steps + 1):
-            if abortable and self.cancel.is_set():
+            if stop is not None and stop.is_set():
                 return False
             stream["pose"] = waist.blend(start, target, step / steps)
             next_tick = self.tick(publisher, stream, next_tick)
         return True
 
-    def hold(self, publisher, stream, seconds, *, abortable=True):
+    def hold(self, publisher, stream, seconds, *, stop=None):
         end = time.monotonic() + seconds
         next_tick = time.monotonic()
-        while time.monotonic() < end and not (abortable and self.cancel.is_set()):
+        while time.monotonic() < end and not (stop is not None and stop.is_set()):
             next_tick = self.tick(publisher, stream, next_tick)
+
+    def return_to(self, publisher, stream, start, duration):
+        """Ease back to *start* over *duration*; on shutdown, the rest at the speed cap."""
+        while True:
+            fast = self.closing.is_set()
+            span = waist.transition_time(stream["pose"], start, 0 if fast else duration)
+            if self.ease(publisher, stream, dict(stream["pose"]), start, span,
+                         stop=None if fast else self.closing):
+                return
 
     @staticmethod
     def measured_waist(joints):
@@ -490,9 +517,21 @@ class MotionController:
             return None
         return waist.card_angles(sample[1])
 
-    def close(self):
+    def close(self, spin=None):
+        """Stop the worker; *spin* keeps the node that feeds observe() running meanwhile.
+
+        *spin* handles one callback and returns True, or False once it cannot spin.
+        """
+        self.closing.set()
         self.cancel.set()
         if self.worker:
-            self.worker.join()
+            # A turn returns at the speed cap (at most 2.8 s for 60 deg) and waits at most
+            # SHUTDOWN_WAIT_S for WALK; the vendor link terminates the child after 7 s.
+            deadline = time.monotonic() + 6.5
+            while self.worker.is_alive() and time.monotonic() < deadline:
+                if spin is None or not spin():
+                    self.worker.join(timeout=.02)
+            if self.worker.is_alive():
+                print("[loco] motion worker still running at shutdown", flush=True)
         self.executor.shutdown()
         self.node.destroy_node()
