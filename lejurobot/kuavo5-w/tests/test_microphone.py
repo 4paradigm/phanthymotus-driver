@@ -201,21 +201,34 @@ class MicrophoneTests(unittest.TestCase):
     def test_remote_recorder_is_reaped_after_stdin_closes_or_heartbeat_expires(self):
         for close_input in (True,False):
             pidfile=Path(self.temp.name)/('recorder-'+str(close_input))
-            child="import os,time;from pathlib import Path;Path("+repr(str(pidfile))+").write_text(str(os.getpid()));\nwhile True:os.write(1,b'0'*1024);time.sleep(.01)"
+            # Keep the file briefly empty to exercise creation before PID
+            # publication. Stopping at is_file() can kill this writer too early.
+            child="import os,time;from pathlib import Path;p=Path("+repr(str(pidfile))+");p.touch();time.sleep(.05);p.write_text(str(os.getpid()));\nwhile True:os.write(1,b'0'*1024);time.sleep(.01)"
             command=[sys.executable,'-u','-c',child]
             script="import importlib.util;spec=importlib.util.spec_from_file_location('remote',"+repr(str(ROOT/'host/microphone_rpc.py'))+");m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);m.capture_command=lambda device:"+repr(command)+";m.stream('fixture',lease_s=.5)"
             process=subprocess.Popen([sys.executable,'-u','-c',script],stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
             try:
-                self.assertTrue(wait(pidfile.is_file))
+                def recorder_ready():
+                    # Startup can exceed the short test lease under ARM
+                    # emulation. Start testing lease expiry only after the
+                    # recorder has published its PID.
+                    process.stdin.write(b'h')
+                    process.stdin.flush()
+                    return pidfile.is_file() and pidfile.read_text().strip()
+                self.assertTrue(wait(recorder_ready))
+                recorder_pid = int(pidfile.read_text())
                 if close_input:process.stdin.close()
                 process.wait(3)
                 with self.assertRaises(ProcessLookupError):
-                    os.kill(int(pidfile.read_text()),0)
+                    os.kill(recorder_pid,0)
             finally:
-                if process.poll() is None:
+                process.stdin.close()
+                try:
+                    process.wait(3)
+                except subprocess.TimeoutExpired:
                     process.kill();process.wait()
-                process.stdin.close();process.stdout.close()
+                process.stdout.close()
 
     def test_stream_uses_shared_secret_transport_without_password_in_argv(self):
         process=Mock()
