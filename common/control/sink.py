@@ -717,6 +717,15 @@ class ControlSink:
                     f"[{lo}, {hi}]",
                 )
 
+        for radial in self.descriptor.radial_limits:
+            norm = math.sqrt(sum(values[index] ** 2 for index in radial.indices))
+            if norm > radial.max_norm:
+                axes = ", ".join(self.descriptor.joint_names[index] for index in radial.indices)
+                return Outcome(
+                    Verdict.REJECTED,
+                    f"radial norm of {axes} is {norm:.3f} (limit {radial.max_norm:.3f})",
+                )
+
         max_velocity = self.descriptor.max_velocity
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
             return None

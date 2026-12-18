@@ -110,14 +110,13 @@ Add **Actuator → `loco_servo`** from the PrimeBot Q1 Explorer Bundle on port
 `15748`. Connect a `control/velocity` producer such as `navi`, or supply an
 absolute `input_topic` on the Core DDS domain. The card expects `motus.control/1`
 `twist` frames. It validates source priority, sequence, observation freshness,
-command TTL, and slew. The card clamps diagonal planar commands to a
-`0.30 m/s` magnitude before shared-sink admission; the normalized frame can
-still acquire the channel and the result reports `clamped`. This deliberately
-reshapes an upstream vector outside the radial envelope rather than rejecting it.
-It clamps yaw changes per step and rejects values above the `0.30 rad/s` envelope
-once step clamping cannot bring them within the limit. Nonzero `vz`, `wx`, or `wy`
-are rejected, and gait deadband handling remains with the controller. The descriptor declares `0.20
-m/s` as the minimum moving magnitude for policy producers.
+command TTL, and slew. The shared `ControlSink` rejects diagonal planar commands
+whose `vx, vy` norm exceeds the declared `0.30 m/s` envelope, so the source keeps
+ownership and sequence state when a frame is rejected. Yaw changes are clamped per
+step and values above the `0.30 rad/s` envelope are rejected once step clamping
+cannot bring them within the limit. Nonzero `vz`, `wx`, or `wy` are rejected.
+The descriptor leaves `min_magnitude` at zero because Q1 deadband has not been
+measured; gait deadband handling remains with the controller.
 
 `start` defaults to dry-run while `Q1_ENABLE_LIVE_SERVO=0` (the deployment
 default). Setting `Q1_ENABLE_LIVE_SERVO=1` is the sole live-mode authorization;
@@ -138,7 +137,7 @@ on a Q1 or confirmed against a Q1 vendor safety specification.
 
 | Limit | Current value | Basis |
 | --- | --- | --- |
-| Minimum gait speed | `0.20 m/s` | Matches the existing `loco` movement floor, not a vendor safety specification |
+| Minimum command magnitude | `0` | Q1 deadband has not been measured; controller owns gait deadband |
 | Linear and yaw caps | `0.30 m/s` and `0.30 rad/s` | Initial software envelope, not Q1-validated |
 | Command lease | `300 ms` | Starting value copied from the R1 watchdog, not Q1-validated |
 | Observation age | `300 ms` | Capped at the command lease; not Q1-validated |

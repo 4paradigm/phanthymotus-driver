@@ -212,6 +212,18 @@ class SessionTest(unittest.TestCase):
         self.assertIsNone(session.tracker)
         self.assertEqual(sent[-1][0:3], ("done", "a1", "cancelled"))
 
+    def test_controller_setup_failure_releases_temporary_servo_guard(self):
+        transport, sent, motion = FakeTransport(), [], Mock()
+        motion.state = {"busy": False}
+        motion.begin_external_motion.return_value = {"accepted": True}
+        session = LinkSession(transport, sent.append, motion)
+        session._controller = Mock(side_effect=RuntimeError("controller setup failed"))
+
+        with self.assertRaisesRegex(RuntimeError, "controller setup failed"):
+            session.handle("stop_motion", "r1", None, time.monotonic() + 5)
+
+        motion.end_external_motion.assert_called_once_with()
+
     def test_stop_without_tracker_releases_its_temporary_servo_guard(self):
         transport, sent, motion = FakeTransport(), [], Mock()
         motion.state = {"busy": False}
@@ -368,6 +380,8 @@ class VendorLinkTest(unittest.TestCase):
             self.assertEqual(link.velocity_status(), {
                 "last_ack": {"seq": 9001, "accepted": True, "reason": None},
                 "rejected_count": 0,
+                "dropped_count": 1,
+                "dropped_reasons": {"not_ready": 1},
             })
 
             motion.set_servo_velocity.return_value = {"accepted": False, "reason": "base is not ready"}
@@ -386,11 +400,27 @@ class VendorLinkTest(unittest.TestCase):
             self.assertEqual(link.velocity_status(), {
                 "last_ack": {"seq": 9002, "accepted": False, "reason": "base is not ready"},
                 "rejected_count": 1,
+                "dropped_count": 1,
+                "dropped_reasons": {"not_ready": 1},
             })
             link._route(("velocity_ack", first_rid, {"accepted": False, "reason": "late"}))
             self.assertEqual(link.velocity_status()["rejected_count"], 1)
         finally:
             link.close()
+
+    def test_velocity_pipe_write_does_not_hold_link_lock(self):
+        link = VendorLink(93)
+        conn = Mock()
+        link._route(("initialized",))
+        first = {"seq": 9101, "values": [0.2, 0.0, 0.0]}
+        second = {"seq": 9102, "values": [0.0, 0.0, 0.0]}
+        self.assertTrue(link.offer_velocity(first))
+        conn.send.side_effect = lambda _message: self.assertTrue(link.offer_velocity(second))
+
+        link._send_latest_velocity(conn)
+
+        self.assertEqual(link._velocity_inflight[1], first["seq"])
+        self.assertEqual(link._velocity_latest[1], second)
 
     def test_a_dead_link_reports_its_running_motion_as_unknown(self):
         link = VendorLink(93, target=lost_link)

@@ -34,21 +34,21 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual((vx, vy), (.30, 0.))
         self.assertEqual(wz, .15)
         self.now += .1
-        self.assertEqual(self.stream.submit(command(3, 20200, values=[.31, 0, 0, 0, 0, 0]))["verdict"], "clamped")
+        self.assertEqual(self.stream.submit(command(3, 20200, values=[.31, 0, 0, 0, 0, 0]))["verdict"], "rejected")
         self.now += .1
         self.assertEqual(self.stream.submit(command(4, 20_300, values=[0, 0, .1, 0, 0, 0]))["verdict"], "rejected")
         self.now += .1
         self.assertEqual(self.stream.submit(command(5, 20_400, values=[math.nan, 0, 0, 0, 0, 0]))["verdict"], "rejected")
 
-    def test_planar_speed_is_clamped_and_reported(self):
+    def test_planar_speed_is_rejected_by_the_shared_sink(self):
         self.assertEqual(self.stream.submit(command())["verdict"], "applied")
         self.now += .1
         result = self.stream.submit(command(2, 20100, source="high", priority=60,
                                             values=[.30, -.30, 0, 0, 0, 0]))
-        self.assertEqual(result["verdict"], "clamped")
-        self.assertEqual(self.stream.info()["holder"], "high")
-        self.assertGreater(math.hypot(*self.stream.velocity[:2]), .25)
-        self.assertLessEqual(math.hypot(*self.stream.velocity[:2]), MAX_LINEAR_SPEED)
+        self.assertEqual(result["verdict"], "rejected")
+        self.assertIn("radial norm", result["reason"])
+        self.assertEqual(self.stream.info()["holder"], "navi")
+        self.assertAlmostEqual(math.hypot(*self.stream.velocity[:2]), .20)
 
     def test_slew_limits_initial_command_and_reversal_from_simulated_output(self):
         for seq, target, expected_verdict, expected_output in (
@@ -72,8 +72,8 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(self.stream.submit(command(stamp=20060))["verdict"], "dropped")
         self.assertEqual(self.stream.submit(command(stamp=20060, source="other", priority=1))["verdict"], "dropped")
         self.assertEqual(self.stream.submit(command(stamp=20060, source="high", priority=60,
-                                                     values=[9, 0, 0, 0, 0, 0]))["verdict"], "clamped")
-        self.assertEqual(self.stream.info()["holder"], "high")
+                                                     values=[9, 0, 0, 0, 0, 0]))["verdict"], "rejected")
+        self.assertEqual(self.stream.info()["holder"], "navi")
         self.now += .06
         self.assertEqual(self.stream.submit(command(2, 20120, source="high", priority=60,
                                                      values=list(ZERO) * 2))["verdict"], "applied")
@@ -159,7 +159,7 @@ class CardTest(unittest.TestCase):
         self.assertEqual(LocoServoCard.PREFIX, "loco_servo")
         self.assertEqual(definition["name"], LocoServoCard.PREFIX)
         self.assertEqual(definition["topic_in"][0]["format"], "control/velocity")
-        self.assertEqual(schema["properties"]["dry_run"]["default"], True)
+        self.assertNotIn("dry_run", schema["properties"])
         self.assertNotIn("confirm_hardware", schema["properties"])
         self.assertEqual(schema["x-resource"], ["base"])
         self.assertEqual(set(schema["properties"]["action"]["enum"]),
@@ -185,14 +185,17 @@ class CardTest(unittest.TestCase):
             "rejected_count": 2, "last_submitted_seq": None,
         })
         card.stream = None
-        with patch.object(card, "_subscription_node") as subscribe:
+        with patch.object(card, "_subscription_node", return_value=Mock()):
             card.hardware_enabled = False
-            result = card.dispatch("start", {"input_topic": "/test", "dry_run": False})
-            self.assertEqual(result["state"], "error")
-            for dry_run in (1, "false"):
-                result = card.dispatch("start", {"input_topic": "/test", "dry_run": dry_run})
-                self.assertEqual(result["state"], "error")
-            subscribe.assert_not_called()
+            result = card.dispatch("start", {"input_topic": "/test"})
+            self.assertEqual(result["state"], "running")
+            self.assertTrue(result["dry_run"])
+            card.stop()
+            card.hardware_enabled = True
+            result = card.dispatch("start", {"input_topic": "/test"})
+            self.assertEqual(result["state"], "running")
+            self.assertFalse(result["dry_run"])
+            card.stop()
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
 
     def test_requires_core_domain_for_upstream_subscription(self):
@@ -306,7 +309,12 @@ class CardTest(unittest.TestCase):
             self.assertTrue(card.dispatch("start", {"input_topic": "/test"})["dry_run"])
             for data in ('[0]', '{', '[' * 4097):
                 card._receive(stream, data)
-            self.assertEqual(card.dispatch("info", {})["last_command"], {})
+            info = card.dispatch("info", {})
+            self.assertEqual(info["last_command"], {})
+            self.assertEqual(info["dropped_frames"], 3)
+            self.assertEqual(info["dropped_frame_reasons"], {
+                "message_not_object": 1, "invalid_json": 1, "payload_too_large": 1,
+            })
             card._receive(stream, json.dumps(command()))
             self.assertEqual(card.dispatch("info", {})["output"], [.20, 0., -.20])
             self.assertEqual(card.dispatch("stop", {}), {"state": "idle"})
@@ -314,6 +322,8 @@ class CardTest(unittest.TestCase):
             node.destroy_node.assert_called_once()
             self.assertEqual(card.dispatch("start", {"input_topic": "/next"})["state"], "running")
             card._receive(stream, json.dumps(command(2)))
+            info = card.dispatch("info", {})
+            self.assertEqual(info["dropped_frame_reasons"]["stale_subscription"], 1)
             with patch.object(stream, "tick") as tick:
                 card._watchdog(stream)
                 tick.assert_not_called()
@@ -327,16 +337,23 @@ class CardTest(unittest.TestCase):
 class VendorLinkIntegrationTest(unittest.TestCase):
     def test_live_card_sends_admitted_velocity_and_zero_over_the_vendor_link(self):
         ros, link = Mock(), Mock()
+        link.velocity_status.return_value = {
+            "last_ack": None, "rejected_count": 0,
+            "dropped_count": 0, "dropped_reasons": {},
+        }
         card = LocoServoCard(ros, link)
         card.hardware_enabled = True
         fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
         now = 20.0
         with patch.dict(sys.modules, fake_modules), patch("loco_servo.time.time", lambda: now):
             card.hardware_enabled = False
-            params = {"input_topic": "/test", "dry_run": False}
-            self.assertEqual(card.dispatch("start", params)["state"], "error")
+            params = {"input_topic": "/test"}
+            self.assertEqual(card.dispatch("start", params)["state"], "running")
+            self.assertTrue(card.dispatch("info", {})["dry_run"])
+            card.stop()
             card.hardware_enabled = True
             self.assertEqual(card.dispatch("start", params)["state"], "running")
+            self.assertFalse(card.dispatch("info", {})["dry_run"])
             node = ros.rclpy.create_node.return_value
             node.create_publisher.assert_not_called()
             receive = node.create_subscription.call_args.args[2]

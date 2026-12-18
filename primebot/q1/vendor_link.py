@@ -121,9 +121,10 @@ class LinkSession:
                     return
                 servo_guard = True
         t = self.transport
-        t.deadline = deadline
-        controller = self._controller(t, lambda data: self.send(("progress", rid, data)))
+        controller = None
         try:
+            t.deadline = deadline
+            controller = self._controller(t, lambda data: self.send(("progress", rid, data)))
             if kind == "status":
                 result = controller.execute("info")
             elif kind == "stop_motion":
@@ -308,6 +309,8 @@ class VendorLink:
         self._velocity_inflight = None
         self._velocity_ack = None
         self._velocity_rejections = 0
+        self._velocity_dropped = 0
+        self._velocity_drop_reasons = {}
         self.on_done = lambda action_id, status, result: None
 
     # -- lifecycle -------------------------------------------------------------
@@ -353,16 +356,26 @@ class VendorLink:
     def velocity_status(self):
         with self._lock:
             return {"last_ack": dict(self._velocity_ack) if self._velocity_ack else None,
-                    "rejected_count": self._velocity_rejections}
+                    "rejected_count": self._velocity_rejections,
+                    "dropped_count": self._velocity_dropped,
+                    "dropped_reasons": dict(self._velocity_drop_reasons)}
 
     def offer_velocity(self, command):
         """Keep the newest frame and report whether the link accepted it."""
         with self._lock:
-            if not self._ready or self._closing.is_set() or self._teaching_id is not None:
-                return False
-            self._velocity_seq += 1
-            self._velocity_latest = (self._velocity_seq, dict(command))
-            return True
+            if self._closing.is_set():
+                reason = "closing"
+            elif not self._ready:
+                reason = "not_ready"
+            elif self._teaching_id is not None:
+                reason = "teaching_reserved"
+            else:
+                self._velocity_seq += 1
+                self._velocity_latest = (self._velocity_seq, dict(command))
+                return True
+            self._velocity_dropped += 1
+            self._velocity_drop_reasons[reason] = self._velocity_drop_reasons.get(reason, 0) + 1
+            return False
 
     def cancel(self):
         """Stop a request in progress from sending any further SDK command."""
@@ -522,11 +535,19 @@ class VendorLink:
                 return
             seq, command = self._velocity_latest
             self._velocity_latest = None
-            # Serialize writes with motion, light, TTS and shutdown messages.
-            # The driver and vendor child share CLOCK_MONOTONIC on this host;
-            # the child compares this deadline with its own monotonic clock.
-            conn.send(("velocity", seq, command, time.monotonic() + MAX_AGE_MS / 1000))
             self._velocity_inflight = (seq, command["seq"])
+            deadline = time.monotonic() + MAX_AGE_MS / 1000
+        # Keep the shared lock out of the potentially blocking pipe write. The
+        # inflight marker prevents a newer frame from overtaking this one.
+        try:
+            conn.send(("velocity", seq, command, deadline))
+        except (BrokenPipeError, OSError):
+            with self._lock:
+                if self._velocity_inflight is not None and self._velocity_inflight[0] == seq:
+                    self._velocity_inflight = None
+                    if self._velocity_latest is None and not self._closing.is_set():
+                        self._velocity_latest = (seq, command)
+            raise
 
     def _route(self, event):
         kind = event[0]

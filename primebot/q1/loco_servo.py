@@ -22,7 +22,8 @@ DESCRIPTOR = {
     "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
     "limits": {"lower": [-MAX_LINEAR_SPEED, -MAX_LINEAR_SPEED, 0, 0, 0, -MAX_YAW_SPEED],
                "upper": [MAX_LINEAR_SPEED, MAX_LINEAR_SPEED, 0, 0, 0, MAX_YAW_SPEED],
-               "min_magnitude": [MIN_GAIT_SPEED, MIN_GAIT_SPEED, 0, 0, 0, MIN_GAIT_SPEED],
+               "min_magnitude": [0, 0, 0, 0, 0, 0],
+               "radial": [{"axes": ["vx", "vy"], "max_norm": MAX_LINEAR_SPEED}],
                "max_delta_per_step": [MIN_GAIT_SPEED, MIN_GAIT_SPEED, PINNED_AXIS_STEP,
                                       PINNED_AXIS_STEP, PINNED_AXIS_STEP, MIN_GAIT_SPEED],
                "zero_immediate": True},
@@ -90,38 +91,12 @@ class VelocityStream:
         self._emit(self.velocity, self._pending_frame)
 
     def submit(self, message):
-        # Clamp the Q1 radial speed envelope before ControlSink admission. This
-        # is intentional: the normalized frame may still win arbitration, and
-        # the result reports the clamp to the producer.
-        values = message.get("values")
-        planar_clamped = False
-        if isinstance(values, list) and len(values) == DESCRIPTOR["dof"]:
-            try:
-                planar_values_are_finite = all(
-                    type(value) in (int, float) and math.isfinite(float(value))
-                    for value in values[:2]
-                )
-                planar_speed = math.hypot(values[0], values[1]) if planar_values_are_finite else 0.
-            except (OverflowError, TypeError, ValueError):
-                planar_values_are_finite = False
-                planar_speed = 0.
-            if planar_values_are_finite:
-                planar_clamped = planar_speed > MAX_LINEAR_SPEED
-                if planar_clamped:
-                    scale = MAX_LINEAR_SPEED / planar_speed
-                    values = [*values]
-                    values[0] *= scale
-                    values[1] *= scale
-                    message = {**message, "values": values}
         self._pending_frame = message
         try:
             outcome = self.sink.submit(message)
         finally:
             self._pending_frame = None
-        verdict = "clamped" if planar_clamped and outcome.applied else outcome.verdict.value
-        reason = (f"Planar speed was clamped to {MAX_LINEAR_SPEED:.2f} m/s."
-                  if planar_clamped and outcome.applied else outcome.reason)
-        self.last = {"verdict": verdict, "reason": reason}
+        self.last = {"verdict": outcome.verdict.value, "reason": outcome.reason}
         return self.last
 
     def info(self):
@@ -152,6 +127,8 @@ class LocoServoCard:
         self.stream = self.topic = self.node = None
         self.paused = False
         self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
+        self._dropped_frames = 0
+        self._dropped_frame_reasons = {}
 
     def _descriptor(self):
         return deepcopy(DESCRIPTOR)
@@ -159,9 +136,6 @@ class LocoServoCard:
     def get_tools(self):
         properties = {
             "input_topic": {"type": "string", "description": 'Upstream control/velocity topic.'},
-            # Kept in the descriptor for canvas lifecycle configuration; it is
-            # not an LLM action parameter because live mode is deployment-gated.
-            "dry_run": {"type": "boolean", "default": not self.hardware_enabled, "description": 'true simulates commands; false uses live control only when the deployment gate is enabled.'},
         }
         schema = action_schema({
             "start": (list(properties), 'Subscribe to the velocity stream using the deployment-selected mode.'),
@@ -208,21 +182,33 @@ class LocoServoCard:
             raise
         return node
 
+    def _drop_frame(self, reason):
+        self._dropped_frames += 1
+        self._dropped_frame_reasons[reason] = self._dropped_frame_reasons.get(reason, 0) + 1
+
     def _receive(self, stream, data):
         if len(data) > MAX_PAYLOAD:
+            self._drop_frame("payload_too_large")
             return
         try:
             message = json.loads(data)
         except (ValueError, RecursionError):
+            self._drop_frame("invalid_json")
             return
         if not isinstance(message, dict):
+            self._drop_frame("message_not_object")
             return
         # A callback from a removed subscription may still be in flight.
         # Drop it and avoid waiting on lifecycle operations in the executor.
         if not self.lock.acquire(blocking=False):
+            self._drop_frame("card_busy")
             return
         try:
-            if self.stream is stream and not self.paused:
+            if self.stream is not stream:
+                self._drop_frame("stale_subscription")
+            elif self.paused:
+                self._drop_frame("paused")
+            else:
                 was_holding = stream.sink.holding
                 result = stream.submit(message)
                 resumed = was_holding and not stream.sink.holding
@@ -294,6 +280,8 @@ class LocoServoCard:
                         "last_submitted_seq": self.stream.last_submitted_seq,
                     }
                 return {**status, "hardware_enabled": self.hardware_enabled,
+                        "dropped_frames": self._dropped_frames,
+                        "dropped_frame_reasons": dict(self._dropped_frame_reasons),
                         "control_interface": self._descriptor(),
                         "input_topic": self.topic}
             if action == "stop":
@@ -308,11 +296,9 @@ class LocoServoCard:
             # subscription, even when the lifecycle callback has no params.
             if self.stream is not None and self.paused:
                 return self._resume()
-            dry_run = args.get("dry_run", not self.hardware_enabled)
-            if type(dry_run) is not bool:
-                return {"state": "error", "message": 'dry_run must be a boolean.'}
-            if not dry_run and not self.hardware_enabled:
-                return {"state": "error", "message": 'Q1_ENABLE_LIVE_SERVO=1 is not set in the container; live hardware control remains disabled.'}
+            if "dry_run" in args:
+                return {"state": "error", "message": 'dry_run is controlled by Q1_ENABLE_LIVE_SERVO; remove it from the lifecycle request.'}
+            dry_run = not self.hardware_enabled
             topic = args.get("input_topic")
             if not isinstance(topic, str) or not topic.startswith("/"):
                 return {"state": "error", "message": 'Connect a control/velocity input or provide an absolute ROS topic name.'}
