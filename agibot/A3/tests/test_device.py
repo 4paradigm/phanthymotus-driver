@@ -251,7 +251,7 @@ FULL_PLUGINS = {
     "speaker": {"enabled": True, "max_volume": 70},
     "resources": {"enabled": True}, "face_play": {"enabled": True},
     "controlled_spatial": {"enabled": True}, "spatial_map": {"enabled": True},
-    "auto_charging": {"enabled": True},
+    "auto_charging": {"enabled": True}, "odom": {"enabled": True},
 }
 
 
