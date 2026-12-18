@@ -840,20 +840,35 @@ def _sleep_summary(
     return f"{posture}，自动休眠{setting}。"
 
 
-def _device_write_reply(result: dict, message: str, **fields) -> dict:
+def _device_write_reply(result: dict, message: str, *, physical_state_confirmed=False, **fields) -> dict:
     # Keep the operator summary above the native envelope in the Canvas result.
     response = {
         "state": result["state"],
         "message": message,
         **fields,
-        "physical_state_confirmed": False,
+        "physical_state_confirmed": physical_state_confirmed,
     }
     for key, value in result.items():
         response.setdefault(key, value)
     return response
 
 
+def _reported_mode(report):
+    result = _native_reply(report)
+    if result["state"] not in ("acknowledged", "unconfirmed"):
+        return None
+    items = result["PatrolDevice"].get("Items")
+    if not isinstance(items, dict):
+        return None
+    basic = items.get("BasicStatus", items)
+    value = basic.get("ControlUsageMode") if isinstance(basic, dict) else None
+    if type(value) is not int or items.get("ControlUsageMode", value) != value:
+        return None
+    return next((name for name, code in DEVICE_MODES.items() if code == value), None)
+
+
 class M20LocoPlugin:
+    MODE_CONFIRM_TIMEOUT_S = 3.0
     CONFIRM_POLL_INTERVAL_S = 0.25
 
     def __init__(self, nodes):
@@ -868,7 +883,7 @@ class M20LocoPlugin:
         schema = action_schema(
             DEVICE_ACTIONS,
             {
-                "mode": _device_choices(MODE_LABELS, "执行后请在原厂界面核对使用模式（需机器人静止）"),
+                "mode": _device_choices(MODE_LABELS, "底盘静止后切换，自动等待实际模式上报（最多 3 秒）"),
                 "enabled": _device_choices(
                     {True: "开启自动休眠", False: "关闭自动休眠"}, "自动休眠开关"
                 ),
@@ -929,6 +944,14 @@ class M20LocoPlugin:
         finally:
             self._command_lock.release()
 
+    def _read_mode(self, target=None):
+        report = self.nodes.native.read_report(
+            "1002:6", after="1101:5", max_age=STREAM_STALE_AFTER_S,
+            matches=lambda payload: _reported_mode(payload) == target,
+            timeout=self.MODE_CONFIRM_TIMEOUT_S if target else 0,
+        )
+        return _reported_mode(report)
+
     def _readiness_locked(self, *, mode_only=False) -> dict:
         motion = self.nodes.motion_summary()
         state = motion.get("state")
@@ -967,11 +990,11 @@ class M20LocoPlugin:
             return {"mode_switch_ready": not blockers, "reason": next(iter(blockers), None),
                     "message": "".join(blockers.values()), **_state_json_value(speeds)}
         mode_ready = not blockers
-        if self._mode_uncertain:
-            blockers["mode_unconfirmed"] = (
-                "上次切换结果未知，请在原厂界面核实，切换至常规或辅助模式并检查应答。"
-            )
-        elif self._last_mode == "navigation":
+        actual_mode = self._read_mode()
+        uncertain = self._mode_uncertain or (self._last_mode is not None and actual_mode != self._last_mode)
+        if uncertain:
+            blockers["mode_unconfirmed"] = "模式尚未核实，请检查最新反馈后再操作。"
+        elif actual_mode == "navigation":
             blockers["navigation_mode_active"] = "请先退出导航，切换至常规或辅助模式。"
         if fresh and name != "lie":
             blockers["fresh_lying_feedback_required"] = (
@@ -981,10 +1004,8 @@ class M20LocoPlugin:
             "".join(blockers.values())
             or "本地休眠条件检查通过。请确认现场安全后再选择进入休眠。"
         )
-        if self._last_mode and not self._mode_uncertain:
-            message += (
-                f"上次应答为{MODE_LABELS[self._last_mode]}，实际模式请以原厂界面为准。"
-            )
+        if actual_mode:
+            message += f"当前上报为{MODE_LABELS[actual_mode]}。"
         return {
             "message": message,
             "mode_switch_ready": mode_ready,
@@ -994,7 +1015,8 @@ class M20LocoPlugin:
             "sleep_blockers": list(blockers),
             "pending_action": pending["action"] if pending else None,
             "last_mode": self._last_mode,
-            "mode_uncertain": self._mode_uncertain,
+            "actual_mode": actual_mode,
+            "mode_uncertain": uncertain,
             "motion_state": state,
             "motion_state_name": name,
             "motion_fresh": fresh,
@@ -1076,16 +1098,26 @@ class M20LocoPlugin:
             result = _send_native_command(
                 self.nodes.native, 1101, 5, {"Mode": DEVICE_MODES[mode]}
             )
-            if result["state"] == "acknowledged":
-                self._last_mode = mode
-                self._mode_uncertain = False
-            elif result["state"] in ("unconfirmed", "invalid_reply"):
-                self._mode_uncertain = True
+            message = _reply_message(f"切换至{MODE_LABELS[mode]}", result)
+            if result["state"] != "acknowledged":
+                if result["state"] in ("unconfirmed", "invalid_reply"):
+                    self._mode_uncertain = True
+                return _device_write_reply(result, message, requested_mode=mode)
 
-        message = _reply_message(f"切换至{MODE_LABELS[mode]}", result)
-        if result["state"] == "acknowledged":
-            message += "请在原厂界面核对实际模式。"
-        return _device_write_reply(result, message, requested_mode=mode)
+            self._last_mode = mode
+            self._mode_uncertain = False
+            actual = self._read_mode(mode)
+            if actual == mode:
+                return _device_write_reply(
+                    result, f"已核实，当前为{MODE_LABELS[mode]}。",
+                    state="confirmed", write_state=result["state"], requested_mode=mode,
+                    actual_mode=actual, physical_state_confirmed=True,
+                )
+            message += f"最新上报为{MODE_LABELS[actual]}。" if actual else "未收到有效的新模式上报。"
+            return _device_write_reply(
+                result, message + "请执行「检查休眠条件」查看实际模式，无需重复切换。",
+                requested_mode=mode, actual_mode=actual, confirmation_timed_out=True,
+            )
 
     @staticmethod
     def _parse_wait_confirm(args: dict) -> float:

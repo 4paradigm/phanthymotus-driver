@@ -131,8 +131,8 @@ use the standalone `lights` card with `"off"`/`"on"` switches. See
 
 | 画布操作 | MCP action | 填写和验证 |
 | --- | --- | --- |
-| 检查休眠条件（只读） | `check` | 无需填参。查看 `mode_switch_ready`、`sleep_ready` 和全部 `sleep_blockers`。MCP `info` 返回相同信息。 |
-| 切换使用模式 | `mode` | 从 `mode` 下拉框选择常规（`normal`）、导航（`navigation`）或辅助（`assist`）。确认底盘静止后选择“确认执行所选操作”，执行会发送 `1101/5`，请在原厂界面核对实际模式。 |
+| 检查休眠条件（只读） | `check` | 无需填参。查看最近上报的 `actual_mode`、`mode_switch_ready`、`sleep_ready` 和全部 `sleep_blockers`。MCP `info` 返回相同信息。 |
+| 切换使用模式 | `mode` | 从 `mode` 下拉框选择常规（`normal`）、导航（`navigation`）或辅助（`assist`）。底盘静止后选择“确认执行所选操作”。收到成功应答后自动等待最多 3 秒，对照 `actual_mode` 核实切换结果。 |
 | 查询休眠状态 | `sleep_status` | 保留“仅查询”并执行。通过 `1101/7` 读取休眠、自动休眠开关和时长。 |
 | 进入休眠 | `sleep` | 先检查休眠条件，确认机器人静止、已趴下并退出导航。可选 `wait_confirm_s`（0–15 秒）自动轮询确认。 |
 | 唤醒机器人 | `wake` | 确认周围安全后执行，可设置 `wait_confirm_s` 或随后手动查询休眠状态。 |
@@ -155,9 +155,8 @@ use the standalone `lights` card with `"off"`/`"on"` switches. See
 - 切换模式与进入休眠均要求底盘无活跃速度流、无待确认休眠操作，且最近 3 秒内收到的三轴速度均为有效数值，绝对值均不超过 0.05。切换模式无需趴下。
 - Pro 的 `check` 仅检查本地条件。执行模式切换或休眠前还会查询导航状态（`1007/1`），只有确认空闲或已结束才继续，并再次检查运动反馈。导航中、暂停、未知或超时均拦截。
 - 休眠类写入待核实或已确认处于休眠时，拒绝新运动和导航目标。唤醒后查询 `sleep_status` 确认已醒。底盘忙时新运动请求直接返回 `chassis_busy`，不排队。停止、软急停、查询和取消导航不受此限制。
-- 写入返回 `acknowledged` 只表示收到零错误码，`physical_state_confirmed` 仍为
-  `false`。`last_mode` 仅记录本卡上次收到成功应答的模式。模式切换超时或应答无效时，
-  `mode_uncertain=true`，核实实际状态后需取得常规或辅助模式的成功应答才能再次请求休眠。
+- 模式切换使用 `1101/5`。`last_mode` 记录上次成功应答的请求。驱动复用心跳链路，从应答后的 `1002/6` 基础状态上报读取 `ControlUsageMode`。只有实际值与目标一致才返回 `state=confirmed` 和 `physical_state_confirmed=true`。
+- 等待超时保留 `acknowledged` 和 `physical_state_confirmed=false`。点击「检查休眠条件」即可查看最新 `actual_mode`，无需重复下发。上报缺失、无效或超过 3 秒时显示 `null`。模式切换未核实时阻止休眠。若写入本身超时或应答无效，先核对设备状态，待通信恢复后再确认常规或辅助模式。
 - 休眠相关写入返回 `acknowledged`、`unconfirmed` 或 `invalid_reply` 时，
   `pending_action` 会阻止重复写入与模式切换。`rejected` 和 `disabled` 不产生待确认操作。
   查询结果与目标一致（或在 `wait_confirm_s` 内轮询匹配）时自动解除限制；若 `wait_confirm_s` 超时未核实，仍保留 `pending_action` 并附带 `confirmation_timed_out=true` 与 `last_status`。

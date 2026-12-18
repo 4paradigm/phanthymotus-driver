@@ -316,6 +316,41 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertNotIn("create_timer(0.05, self._send_active_native_velocity)", source)
         self.assertNotIn("create_timer(0.1, self._publish_active_velocity)", source)
 
+    def test_mode_feedback_uses_only_reports_after_ack_in_same_tcp_batch(self):
+        client = protocol.BasicServerClient({})
+        sock = client._tcp = Mock()
+        nodes = FakeNodes()
+        nodes.native = client
+        loco = m20.M20LocoPlugin(nodes)
+        modes = {"normal": 0, "navigation": 1, "assist": 2}
+        for seq, (mode, code) in enumerate(modes.items(), 1):
+            with self.subTest(mode=mode):
+                report = {"ControlUsageMode": code}
+                if code:
+                    report = {"BasicStatus": report}
+                sock.recv.return_value = (
+                    protocol.encode_frame(0, 1002, 6, {"ControlUsageMode": (code + 1) % 3})
+                    + protocol.encode_frame(seq, 1101, 5, {"ErrorCode": 0})
+                    + protocol.encode_frame(0, 1002, 6, report)
+                )
+                result = loco.dispatch("mode", {"mode": mode, "confirm": True})
+                self.assertEqual(("confirmed", mode, True), (
+                    result["state"], result["actual_mode"], result["physical_state_confirmed"]))
+                self.assertEqual(0, result["PatrolDevice"]["Items"]["ErrorCode"])
+        with patch.object(m20, "STREAM_STALE_AFTER_S", 0):
+            info = loco.dispatch("check", {})
+            self.assertIsNone(info["actual_mode"])
+            self.assertFalse(info["sleep_ready"])
+        self.assertEqual(3, sock.sendall.call_count)
+
+        sock.recv.return_value = (protocol.encode_frame(0, 1002, 6, {"ControlUsageMode": 0})
+                                  + protocol.encode_frame(4, 1101, 5, {"ErrorCode": 0}))
+        with patch.object(loco, "MODE_CONFIRM_TIMEOUT_S", 0.01):
+            result = loco.dispatch("mode", {"mode": "normal", "confirm": True})
+        self.assertIsNone(result["actual_mode"])
+        self.assertFalse(result["physical_state_confirmed"])
+        self.assertTrue(loco.dispatch("check", {})["mode_uncertain"])
+
     def test_tcp_wait_cannot_block_udp_velocity(self):
         class FakeUdp:
             def __init__(self): self.sent = []

@@ -40,6 +40,10 @@ def _ack(command: int, code: int | str = 0) -> dict:
     return {"PatrolDevice": {"Type": 1101, "Command": command, "Items": {"ErrorCode": code}}}
 
 
+def _mode_report(mode):
+    return {"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": mode}}}
+
+
 def _sleep_reply(sleep=0, auto=0, minutes=5, error_code=None) -> dict:
     items = {"Sleep": sleep, "Auto": auto, "Time": minutes}
     if error_code is not None:
@@ -50,6 +54,7 @@ def _sleep_reply(sleep=0, auto=0, minutes=5, error_code=None) -> dict:
 class LocoCardTests(unittest.TestCase):
     def setUp(self):
         self.native = Mock()
+        self.native.read_report.return_value = None
         self.motion = {"state": 4, "fresh": True, "age_s": 0.1, "vel_x": 0., "vel_y": 0., "vel_yaw": 0.}
         self.nodes = SimpleNamespace(
             native=self.native,
@@ -185,7 +190,30 @@ class LocoCardTests(unittest.TestCase):
         result = self.call(action="mode", confirm=True, mode="assist")
         self.assertEqual(["state", "message"], list(result)[:2])
         self.assertFalse(result["physical_state_confirmed"])
+        self.assertFalse(self.call(action="check")["sleep_ready"])
+        self.native.read_report.return_value = _mode_report(2)
         self.assertTrue(self.call(action="check")["sleep_ready"])
+
+    def test_mode_requires_matching_fresh_feedback_and_accepts_late_report(self):
+        self.native.request.return_value = _ack(5)
+        for value in (None, True, 9, 1.0, "1", 0):
+            with self.subTest(value=value):
+                self.native.read_report.return_value = _mode_report(value)
+                result = self.call(action="mode", mode="navigation", confirm=True)
+                self.assertEqual("acknowledged", result["state"])
+                self.assertFalse(result["physical_state_confirmed"])
+                self.assertEqual("normal" if value == 0 else None, result["actual_mode"])
+                self.assertTrue(self.call(action="check")["mode_uncertain"])
+        self.native.read_report.return_value = _mode_report(1)
+        info = self.call(action="check")
+        self.assertEqual("navigation", info["actual_mode"])
+        self.assertFalse(info["mode_uncertain"])
+        self.assertIn("navigation_mode_active", info["sleep_blockers"])
+        self.assertEqual(6, self.native.request.call_count)
+        rejected = _mode_report(1)
+        rejected["PatrolDevice"]["Items"]["ErrorCode"] = 7
+        self.native.read_report.return_value = rejected
+        self.assertIsNone(self.call(action="check")["actual_mode"])
 
     def test_partial_status_cannot_clear_pending_and_shows_target(self):
         self.native.request.return_value = _ack(6)
@@ -293,11 +321,13 @@ class LocoCardTests(unittest.TestCase):
         # Tracked navigation mode blocks sleep until switched back to normal/assist.
         self.motion = {"state": 4, "fresh": True, "age_s": 0.1, "vel_x": 0., "vel_y": 0., "vel_yaw": 0.}
         self.native.request.return_value = _ack(5, 0)
-        self.assertEqual("acknowledged", self.call(action="mode", confirm=True, mode="navigation")["state"])
+        self.native.read_report.return_value = _mode_report(1)
+        self.assertEqual("confirmed", self.call(action="mode", confirm=True, mode="navigation")["state"])
         nav_blocked = self.call(action="sleep", confirm=True)
         self.assertEqual(("precondition_failed", "navigation_mode_active"), (nav_blocked["state"], nav_blocked["reason"]))
 
-        self.assertEqual("acknowledged", self.call(action="mode", confirm=True, mode="normal")["state"])
+        self.native.read_report.return_value = _mode_report(0)
+        self.assertEqual("confirmed", self.call(action="mode", confirm=True, mode="normal")["state"])
         self.native.request.return_value = _ack(6, 0)
         acked = self.call(action="sleep", confirm=True)
         self.assertEqual(("acknowledged", "sleep", False), (acked["state"], acked["pending_action"], acked["physical_state_confirmed"]))
@@ -507,7 +537,8 @@ class LocoCardTests(unittest.TestCase):
         for code in (0x2300, "0x2302"):
             terminal = {"PatrolDevice": {"Items": {"Status": 4, "ErrorCode": code}}}
             self.native.request.side_effect = [terminal, _ack(5)]
-            self.assertEqual("acknowledged", self.call(action="mode", mode="normal", confirm=True)["state"])
+            self.native.read_report.return_value = _mode_report(0)
+            self.assertEqual("confirmed", self.call(action="mode", mode="normal", confirm=True)["state"])
         self.native.request.side_effect = [idle, _ack(6)]
         self.assertEqual("acknowledged", self.call(action="sleep", confirm=True)["state"])
 
