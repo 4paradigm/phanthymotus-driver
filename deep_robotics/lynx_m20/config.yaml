@@ -35,7 +35,7 @@ topics:
   odometry: "/ODOM"
 
 ptz:
-  enabled: false
+  enabled: true
   host: 10.21.31.64
   scheme: https
   tls_server_name: f74c63dd8978f53f1d0e7766cc6c7a5d
@@ -50,4 +50,13 @@ ptz:
   speed_limit: null
   absolute_limits: {}
   installation_clearance_verified: false
+  angle_units_verified: false
+  angle_scale_deg_per_unit: null
+  absolute_step_verified: false
+  step_degrees: null
+  active_axes: []
+  full_turn_pan: false
+  zoom_ratio_verified: false
+  zoom_ratio_map: null
+  zoom_step_native: null
   request_timeout_s: 0.5

@@ -143,7 +143,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     nodes = plugins[0].nodes
                     try:
                         names = {card["name"] for card in DriverBundle(plugins).get_all_tools()}
-                        self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
+                        optional = {"ptz", "ptz_state", "odometry", "navigation"} if variant == "pro" else set()
+                        self.assertEqual((expected - {"ptz"}) | optional, names)
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         for name in ("lidar", "lidar_rear", "state"):

@@ -827,7 +827,7 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
-        if config.get("ptz", {}).get("enabled") is True:
+        if nodes.is_pro and config.get("ptz", {}).get("enabled") is True:
             from ptz import build
             card = build(nodes, namespace, config["ptz"])
             plugins.append(card)

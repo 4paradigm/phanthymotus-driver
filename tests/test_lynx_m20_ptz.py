@@ -110,7 +110,9 @@ class CardTest(unittest.TestCase):
             bundle=DriverBundle(device.build_plugins(config,"test",ros2))
         names={tool["name"] for tool in bundle.get_all_tools()}
         self.assertIn("ptz",names)
-        self.assertNotIn("ptz_state",names)
+        self.assertIn("ptz_state",names)
+        state_tool = next(tool for tool in bundle.get_all_tools() if tool["name"] == "ptz_state")
+        self.assertTrue(state_tool["inputSchema"]["x-internal"])
     def test_stopmotion_interrupts_active_pulse_before_deadline(self):
         entered=threading.Event()
         zero=threading.Event()
@@ -172,7 +174,7 @@ class CardTest(unittest.TestCase):
         self.assertNotIn("ptz_state.py",copies)
         self.assertNotIn("optional_query.py",copies)
         self.assertEqual("actuator",build(None,"test",{}).get_tool()["type"])
-        self.assertNotIn("name: ptz,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
+        self.assertIn("name: ptz", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
     def test_default_and_invalid_no_writes(self):
         client=Mock()
         p=PTZControl({},client)
@@ -232,3 +234,74 @@ class CardTest(unittest.TestCase):
                     b"<PTZStatus><azimuth>1</azimuth><elevation>2</elevation><absoluteZoom>3</absoluteZoom><absoluteZoom>4</absoluteZoom></PTZStatus>"):
             with self.assertRaises(ValueError):
                 parse_status(raw)
+
+    def test_status_query_returns_structured_feedback_without_faking_units(self):
+        client = Mock()
+        client.request.return_value = b"<PTZStatus><AbsoluteHigh><azimuth>10</azimuth><elevation>5</elevation><absoluteZoom>2</absoluteZoom></AbsoluteHigh></PTZStatus>"
+        result = PTZControl({**cfg(), "angle_units_verified": False}, client).dispatch("query", {})
+        self.assertTrue(result["feedback_valid"])
+        self.assertEqual({"azimuth": 10.0, "elevation": 5.0, "absoluteZoom": 2.0}, result["raw_status"])
+        self.assertIsNone(result["pan_deg"])
+        self.assertIsNone(result["tilt_deg"])
+        self.assertIsNone(result["zoom_ratio"])
+        self.assertIsNone(result["focal_length_mm"])
+        self.assertIsNone(result["moving"])
+        self.assertIn("received_at", result)
+
+    def test_status_query_uses_only_explicitly_verified_conversions(self):
+        client = Mock()
+        client.request.return_value = b"<PTZStatus><AbsoluteHigh><azimuth>10</azimuth><elevation>5</elevation><absoluteZoom>2</absoluteZoom><focalLen>20.0</focalLen><isMoving>false</isMoving></AbsoluteHigh></PTZStatus>"
+        config = {
+            **cfg(),
+            "angle_units_verified": True,
+            "angle_scale_deg_per_unit": 1.0,
+            "zoom_ratio_verified": True,
+            "zoom_ratio_map": {"native_min": 1, "native_max": 5, "ratio_min": 1, "ratio_max": 4},
+        }
+        result = PTZControl(config, client).dispatch("status", {})
+        self.assertEqual(10.0, result["pan_deg"])
+        self.assertEqual(5.0, result["tilt_deg"])
+        self.assertEqual(20.0, result["focal_length_mm"])
+        self.assertEqual(1.75, result["zoom_ratio"])
+        self.assertFalse(result["moving"])
+        self.assertTrue(result["units_verified"])
+
+    def test_move_to_missing_axis_preserves_real_feedback(self):
+        client = Mock()
+        pos = b"<PTZAbsoluteEx><azimuth>20</azimuth><elevation>5</elevation><absoluteZoom>2</absoluteZoom></PTZAbsoluteEx>"
+        client.request.side_effect = [STATUS, CAP, OK, pos, OK]
+        result = PTZControl(cfg(), client).dispatch("move_to", {"pan": 20, "confirm": True})
+        self.assertEqual("accepted", result["state"])
+        absolute_write = next(call for call in client.request.call_args_list if call.args[0].endswith("/absoluteEx") and call.kwargs.get("method") == "PUT")
+        self.assertIn(b"<azimuth>20.0</azimuth>", absolute_write.kwargs["data"])
+        self.assertIn(b"<elevation>5.0</elevation>", absolute_write.kwargs["data"])
+        self.assertIn(b"<absoluteZoom>2.0</absoluteZoom>", absolute_write.kwargs["data"])
+
+    def test_verified_step_mode_maps_one_ui_step_to_half_degree_target_delta(self):
+        client = Mock()
+        pos = b"<PTZAbsoluteEx><azimuth>10.5</azimuth><elevation>5</elevation><absoluteZoom>2</absoluteZoom></PTZAbsoluteEx>"
+        client.request.side_effect = [STATUS, CAP, OK, pos, OK]
+        config = {
+            **cfg(),
+            "angle_units_verified": True,
+            "angle_scale_deg_per_unit": 1.0,
+            "absolute_step_verified": True,
+            "step_degrees": 0.5,
+            "active_axes": ["pan", "tilt"],
+        }
+        result = PTZControl(config, client).dispatch("move", {"pan": 1, "tilt": 0, "confirm": True, "stream": True})
+        self.assertEqual("accepted", result["state"])
+        absolute_write = next(call for call in client.request.call_args_list if call.args[0].endswith("/absoluteEx") and call.kwargs.get("method") == "PUT")
+        self.assertIn(b"<azimuth>10.5</azimuth>", absolute_write.kwargs["data"])
+        self.assertIn(b"<elevation>5.0</elevation>", absolute_write.kwargs["data"])
+
+    def test_ptz_schema_exposes_existing_dashboard_contract_and_internal_query(self):
+        card = PTZControl({**cfg(), "active_axes": ["pan"], "speed_limit": 3})
+        tools = card.get_tools()
+        self.assertEqual(["ptz", "ptz_state"], [item["name"] for item in tools])
+        ptz_schema = tools[0]["inputSchema"]
+        self.assertEqual("云台控制", ptz_schema["title"])
+        self.assertEqual(3, ptz_schema["x-ptz-pad"]["speedMax"])
+        self.assertEqual(["pan"], ptz_schema["x-ptz-pad"]["activeAxes"])
+        self.assertIn("status", ptz_schema["properties"]["action"]["enum"])
+        self.assertTrue(tools[1]["inputSchema"]["x-internal"])
