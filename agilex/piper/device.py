@@ -241,4 +241,13 @@ def build_plugins(config, namespace, ros2):
         from agilex.piper.three_view_card import ThreeViewLive
 
         plugins.append(ThreeViewLive(namespace, ros2, three_view))
+    if config.get("vision_pick", {}).get("enabled") is True:
+        from agilex.piper.vision_pick import NAME, PiperVisionPick
+
+        try:
+            vision = PiperVisionPick(config, namespace, ros2, runtime)
+        except (OSError, RuntimeError, SyntaxError, TypeError, ValueError) as exc:
+            print(f"[piper] {NAME} configuration rejected: {exc}", flush=True)
+        else:
+            plugins.append(vision)
     return plugins
