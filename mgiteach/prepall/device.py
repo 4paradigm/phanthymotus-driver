@@ -22,6 +22,21 @@ READ_ENDPOINTS = {
 }
 
 
+def as_bool(value):
+    """Normalize JSON/ISW boolean flags that may arrive as bool, 0/1, or strings."""
+    if isinstance(value, bool):
+        return value
+    if value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text == "true":
+            return True
+        if text == "false":
+            return False
+    return None
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -69,7 +84,7 @@ class ISWClient:
         if not isinstance(data, dict):
             raise RuntimeError(f"ISW {action} 返回了非对象响应")
         fields = {name.lower(): value for name, value in data.items()}
-        if fields.get("issuccess") is False or fields.get("code", 0) not in (0, "0"):
+        if as_bool(fields.get("issuccess")) is False or fields.get("code", 0) not in (0, "0"):
             raise RuntimeError(f"ISW {action} 请求失败：{str(fields.get('message', ''))[:300]}")
         return data
 
@@ -98,9 +113,10 @@ class ISWDevice:
 
     def initialize(self):
         status = self.client.read("initialization_status")
-        if self.field(status, "status") is True:
+        if as_bool(self.field(status, "status")) is True:
             return {"state": "confirmed", "initialization_status": status}
         device = self.client.read("device_status")
+        # V16 p.217-218: 100=未复位, 200/Idle=空闲, 300=运行, 400=暂停, 500=错误, 600=复位, 700=阻塞
         if str(self.field(device, "status")).lower() not in ("100", "200", "idle"):
             raise RuntimeError("仪器当前状态不允许初始化")
         self.control("LhsInstrument/Initialize", Instrumentname="")
@@ -118,13 +134,14 @@ class ISWDevice:
         current = self.client.read("current_workstation")
         if self.field(current, "usedworkstationname") == name:
             return {"state": "confirmed", "current_workstation": current}
+        # V16 p.56: isSyncCalibrator="false" avoids overwriting calibration/position learning data.
         self.control("DeckApi/SwitchWorkstation", configName=name, isSyncCalibrator="false")
         return self.readback("current_workstation", "usedworkstationname", name)
 
     def control(self, endpoint, **params):
         # These ISW GET requests change device state. Never retry them on a timeout.
         reply = self.client.request(endpoint, **params)
-        if self.field(reply, "issuccess") is not True:
+        if as_bool(self.field(reply, "issuccess")) is not True:
             raise RuntimeError("ISW 未明确确认控制请求，请查询设备状态后处理")
 
     def readback(self, action, key, expected):
@@ -133,7 +150,7 @@ class ISWDevice:
         except RuntimeError as exc:
             return {"state": "accepted", "readback_error": str(exc)}
         value = self.field(status, key)
-        confirmed = value is True if expected is True else value == expected
+        confirmed = as_bool(value) is True if expected is True else value == expected
         return {"state": "confirmed" if confirmed else "accepted", action: status}
 
     @staticmethod
@@ -157,6 +174,7 @@ class PrepALLSimulator:
     def dispatch(self, action: str, args: dict) -> dict:
         with self.lock:
             if action == "device_status":
+                # Simulator-only placeholder values for canvas ordering; not an ISW schema spec.
                 return {"Status": "Idle" if self.initialized else 100}
             if action == "initialization_status":
                 return {"Status": self.initialized}
@@ -282,6 +300,8 @@ def build_plugins(config):
             cards[name] = {**cards.get(name, {}), **actions}
     elif mode in ("live", "live_readonly"):
         url = os.environ.get("PREPALL_ISW_URL") or config.get("isw_url", "")
+        if not url:
+            raise ValueError(f"mode={mode} 需要通过 PREPALL_ISW_URL 或配置文件 isw_url 指定 ISW 地址")
         client = ISWClient(url, float(config.get("timeout_s", 5)))
         backend = ISWDevice(client, readonly=mode == "live_readonly")
         if mode == "live":

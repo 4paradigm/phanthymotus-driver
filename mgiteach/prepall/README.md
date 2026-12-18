@@ -21,7 +21,9 @@ Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CO
 
 ## ISW 状态联调
 
-用 `CONFIG_PATH` 指定配置文件。在默认配置基础上将 `mode` 设为 `live_readonly`，并把 `isw_url` 改成部署环境可访问的 IController 地址（协议默认端口为 10090）。此模式发布设备与工作台两张卡，读取初始化、设备状态、模块模式、工作台列表、当前工作台和台面耗材。结果保留 ISW 的原始字段并标记为 `live_readonly`。
+镜像内已打包默认 `config.yaml`。若通过配置文件切换模式，需将自定义 YAML 挂载到容器内并通过 `CONFIG_PATH` 指定路径，将 `mode` 设为 `live_readonly`、`isw_url` 设为部署环境可访问的 IController 地址（协议默认端口为 `10090`）；也可直接通过环境变量 `PREPALL_MODE=live_readonly` 与 `PREPALL_ISW_URL=http://<ISW_IP>:10090` 配置。
+
+`live_readonly` 与 `live` 模式仅发布 `prepall_device`、`prepall_worktable` 两张卡（`driver.yaml` 中列出的其余三张卡 `prepall_pipette`、`prepall_labware`、`prepall_modules` 仅在默认 `simulation` 模式提供）。只读模式支持查询初始化状态、设备状态、模块模式、工作台列表、当前工作台和台面耗材，结果保留 ISW 原始字段并标记为 `live_readonly`。
 
 ## 外挂板实机部署
 
@@ -32,6 +34,16 @@ export PREPALL_MODE=live
 export PREPALL_ISW_URL=http://<ISW_IP>:10090
 ```
 
-也可用配置文件的 `mode` 和 `isw_url`。实机模式在设备卡提供初始化，在工作台卡提供已保存工作台切换，并保留两张卡原有的查询。切换前会检查设备空闲及目标工作台存在，保留现有校准。若返回 `state: accepted`，请继续查询相应状态；`confirmed` 表示已从 ISW 读回目标状态。控制超时后先查询仪器。ISW 必须允许来自外挂板的请求来源。
+也可用挂载配置文件的 `mode` 和 `isw_url`。实机模式在设备卡提供初始化，在工作台卡提供已保存工作台切换，并保留两张卡原有的查询。切换前会检查设备空闲及目标工作台存在，并传递 `isSyncCalibrator=false`。若返回 `state: accepted`，请继续查询相应状态；`confirmed` 表示已从 ISW 读回目标状态。控制超时后不会自动重试，请先查询仪器状态。ISW 必须允许来自外挂板的请求来源。
 
 移液、耗材搬运和实验模块的流程占位仅在模拟模式提供。模拟模式和实机模式由部署配置选择，画布调用不能更改连接目标。
+
+## ISW 协议依据与返回样例
+
+代码中的接口路径、状态码和字段名均对照《MGI PrepALL P8 IController接口协议-V16-中文.pdf》（适用 IController V1.7.0）：
+
+- **设备状态**（`GET /v1/LhsInstrument/GetInstrumentDeviceStatus`，V16 第 217–218 页）：状态编码定义为 `100`（启动后未复位）、`200`（空闲）、`300`（运行）、`400`（暂停）、`500`（错误）、`600`（复位）、`700`（阻塞），同页返回示例为 `{"id": 0, "Status": "Idle", "IsSuccess": true, "Message": ""}`。因此初始化允许 `100` / `200` / `Idle`，切换工作台仅允许 `200` / `Idle`。注：协议第 217 页提示该接口可能阻塞。
+- **初始化与状态**（`GET /v1/LhsInstrument/Initialize`、`GetInitializeStatus`，V16 第 93–94 页）：返回示例分别为 `{"id": 0, "isSuccess": true, "message": ""}` 与 `{"id": 0, "Status": true, "IsSuccess": true, "Message": ""}`。
+- **工作台列表与当前工作台**（`GET /v1/DeckApi/GetAllWorkstationNames`、`GetCurrentUsedWorkstationName`，V16 第 57–59 页）：返回示例分别为 `{"id": 0, "names": ["Config5", "Config4", ...]}` 与 `{"id": 0, "usedWorkstationName": "Config1", "usedWorkstationContent": {...}}`。
+- **切换工作台**（`GET /v1/DeckApi/SwitchWorkstation`，V16 第 56–57 页）：参数为 `configName` 与 `isSyncCalibrator`（“是否同步校准”，协议未展开说明覆盖方向，驱动默认传 `false` 以避免自动同步位置学习数据，实机联调时需结合现场确认），返回示例 `{"id": 0, "isSuccess": true, "message": ""}`。
+- **模块模式与台面耗材**（`GET /v1/CustomSetting/GetModuleModeSetting` 第 10 页、`GET /v1/DeckApi/GetAllExperimentLabware` 第 41 页）：结果原样透传。

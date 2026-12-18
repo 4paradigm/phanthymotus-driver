@@ -6,7 +6,7 @@ hardware_model: prepall
 image_name: mgiteach-prepall
 port: 15752
 mcp_url: "http://localhost:15752/mcp"
-description: "PrepALL P8 画布编排模拟与 ISW 状态查询"
+description: "PrepALL P8 画布编排模拟（5 卡）与 ISW 实机设备准备（live / live_readonly 仅发布 prepall_device、prepall_worktable）"
 build_context_extras:
   - ../../common
 cards:

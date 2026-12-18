@@ -2,6 +2,7 @@
 """MGI PrepALL MCP server entry point."""
 
 import signal
+import sys
 from http.server import ThreadingHTTPServer
 from threading import Thread
 
@@ -17,11 +18,17 @@ def main():
     logsafe.install()
     config = load_config(__file__)
     port = int(config["mcp_port"])
-    bundle = DriverBundle(build_plugins(config))
+    try:
+        plugins = build_plugins(config)
+    except ValueError as exc:
+        print(f"[bundle] {DRIVER_ID} configuration error: {exc}", file=sys.stderr, flush=True)
+        sys.exit(2)
+    bundle = DriverBundle(plugins)
     handler = make_handler(lambda: bundle, "mgiteach-prepall", DRIVER_ID)
     with ThreadingHTTPServer(("", port), handler) as server:
         signal.signal(signal.SIGTERM, lambda *_: Thread(target=server.shutdown, daemon=True).start())
         start_registration(port, config, DRIVER_ID)
+        print(f"[bundle] {DRIVER_ID} port={port}", flush=True)
         server.serve_forever()
 
 
