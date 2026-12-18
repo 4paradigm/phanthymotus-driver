@@ -8,6 +8,7 @@ COPY common/ ./common/
 COPY main.py device.py config.yaml ./
 COPY deploy/ /deploy/
 ENV PYTHONUNBUFFERED=1
+ENV RCUTILS_COLORIZED_OUTPUT=0
 ENV PYTHONPATH=/work
 EXPOSE 15752
 CMD ["python3", "/work/main.py"]

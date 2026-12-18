@@ -1,29 +1,34 @@
 # MGI PrepALL P8
 
-驱动通过 MCP 暴露执行卡。默认使用内存模拟器，可在没有仪器的情况下验收画布接线、节点顺序和失败处理。服务重启后模拟状态重置。页面可从设备卡和工作台卡获取状态和台面信息。
+驱动通过 MCP 暴露执行卡。默认采用 fail-closed 的 `live_readonly` 模式（未配置 `PREPALL_ISW_URL` / `isw_url` 时拒绝启动，防止未配置容器误报动作完成）。
 
-在仓库根目录安装依赖并启动。
+在仓库根目录安装依赖：
 
 ```sh
 python3 -m pip install -r mgiteach/prepall/requirements.txt
-PYTHONPATH=. python3 mgiteach/prepall/main.py
+```
+
+显式启动内存模拟模式进行画布编排验收（服务重启后模拟状态重置）：
+
+```sh
+PREPALL_MODE=simulation PYTHONPATH=. python3 mgiteach/prepall/main.py
 ```
 
 Agent Core 默认注册地址为 `https://localhost:15678`，可通过 `AGENT_CORE_URL` 指定。MCP 地址为 `http://localhost:15752/mcp`。
 
-## 画布验证
+## 画布验证（显式 `PREPALL_MODE=simulation`）
 
 1. 在设备卡执行 `initialize`，再用 `device_status` 查看状态。
 2. 用工作台卡列出工作台，切换到 `Demo-A` 并加载 `deck-a`。另一个工作台 `Demo-B` 对应 `deck-b`。
-3. 加入模拟移液、搬运或模块节点。移液卡会检查模拟台面和吸头状态，适合验证前置步骤及错误传播。
+3. 加入模拟移液、搬运或模块节点。移液卡会检查模拟台面和吸头状态，耗材搬运（`move`）与模块动作（`scan`/`heat`/`shake`）同样会检查是否已加载模拟台面，适合验证前置步骤及错误传播。
 
 模拟节点只返回流程状态，不模拟实验数据或物理过程。结果包含 `mode: simulation` 和递增的动作序号。
 
-## ISW 状态联调
+## ISW 状态联调（默认 `live_readonly`）
 
-镜像内已打包默认 `config.yaml`。若通过配置文件切换模式，需将自定义 YAML 挂载到容器内并通过 `CONFIG_PATH` 指定路径，将 `mode` 设为 `live_readonly`、`isw_url` 设为部署环境可访问的 IController 地址（协议默认端口为 `10090`）；也可直接通过环境变量 `PREPALL_MODE=live_readonly` 与 `PREPALL_ISW_URL=http://<ISW_IP>:10090` 配置。
+镜像内已打包默认 `config.yaml`（`mode: live_readonly`、`timeout_s: 5`、`control_timeout_s: 30`）。可直接通过环境变量 `PREPALL_ISW_URL=http://<ISW_IP>:10090` 指定部署环境可访问的 IController 地址（协议默认端口为 `10090`）；若通过配置文件覆盖，需将自定义 YAML 挂载到容器内并通过 `CONFIG_PATH` 指定路径。
 
-`live_readonly` 与 `live` 模式仅发布 `prepall_device`、`prepall_worktable` 两张卡（`driver.yaml` 中列出的其余三张卡 `prepall_pipette`、`prepall_labware`、`prepall_modules` 仅在默认 `simulation` 模式提供）。只读模式支持查询初始化状态、设备状态、模块模式、工作台列表、当前工作台和台面耗材，结果保留 ISW 原始字段并标记为 `live_readonly`。
+`live_readonly` 与 `live` 模式发布 `prepall_device`、`prepall_worktable` 两张卡（与 `driver.yaml` 清单一致；其余三张画布占位卡仅在显式 `PREPALL_MODE=simulation` 时注册）。只读模式支持查询初始化状态、设备状态、模块模式、工作台列表、当前工作台和台面耗材，结果保留 ISW 原始字段并标记为 `live_readonly`。
 
 ## 外挂板实机部署
 
@@ -34,7 +39,7 @@ export PREPALL_MODE=live
 export PREPALL_ISW_URL=http://<ISW_IP>:10090
 ```
 
-也可用挂载配置文件的 `mode` 和 `isw_url`。实机模式在设备卡提供初始化，在工作台卡提供已保存工作台切换，并保留两张卡原有的查询。切换前会检查设备空闲及目标工作台存在，并传递 `isSyncCalibrator=false`。若返回 `state: accepted`，请继续查询相应状态；`confirmed` 表示已从 ISW 读回目标状态。控制超时后不会自动重试，请先查询仪器状态。ISW 必须允许来自外挂板的请求来源。
+也可用挂载配置文件的 `mode` 和 `isw_url`。实机模式在设备卡提供初始化，在工作台卡提供已保存工作台切换，并保留两张卡原有的查询。切换前会检查设备空闲及目标工作台存在，并传递 `isSyncCalibrator=false`。控制请求使用 `control_timeout_s`（默认 30 秒），若发生读超时不会自动重试，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout: true`）或 `confirmed`；`confirmed` 表示已从 ISW 读回目标状态。ISW 必须允许来自外挂板的请求来源。
 
 移液、耗材搬运和实验模块的流程占位仅在模拟模式提供。模拟模式和实机模式由部署配置选择，画布调用不能更改连接目标。
 

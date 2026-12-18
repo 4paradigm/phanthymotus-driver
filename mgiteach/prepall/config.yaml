@@ -1,5 +1,6 @@
 name: MGI PrepALL P8
 mcp_port: 15752
-mode: simulation
+mode: live_readonly
 isw_url: ""
 timeout_s: 5
+control_timeout_s: 30

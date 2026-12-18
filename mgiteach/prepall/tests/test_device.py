@@ -52,22 +52,22 @@ def make_client(handler):
 
 class TestISWClientAndBool(unittest.TestCase):
     def test_as_bool_normalizes_variants(self):
-        for val in (True, 1, "true", "True", " TRUE "):
+        for val in (True, 1, "1", "true", "True", " TRUE "):
             self.assertIs(device.as_bool(val), True)
-        for val in (False, 0, "false", "False", " FALSE "):
+        for val in (False, 0, "0", "false", "False", " FALSE "):
             self.assertIs(device.as_bool(val), False)
         for val in (None, 2, "yes", ""):
             self.assertIsNone(device.as_bool(val))
 
     def test_request_rejects_false_like_issuccess(self):
-        for bad in (False, 0, "false", "False"):
+        for bad in (False, 0, "0", "false", "False"):
             client, _ = make_client(lambda *_: {"id": 0, "isSuccess": bad, "message": "denied"})
             with self.assertRaises(RuntimeError):
                 client.read("device_status")
 
-    def test_request_accepts_truthy_issuccess_variants(self):
-        for good in (True, 1, "true", "True"):
-            client, _ = make_client(lambda *_: {"id": 0, "isSuccess": good, "Status": "Idle"})
+    def test_request_accepts_truthy_issuccess_and_null_code(self):
+        for good in (True, 1, "1", "true", "True"):
+            client, _ = make_client(lambda *_: {"id": 0, "isSuccess": good, "code": None, "Status": "Idle"})
             reply = client.read("device_status")
             self.assertEqual(reply["Status"], "Idle")
 
@@ -78,6 +78,8 @@ class TestISWClientAndBool(unittest.TestCase):
             device.ISWClient("http://192.168.1.10:10090/extra", 5.0)
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 0)
+        with self.assertRaises(ValueError):
+            device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=0)
 
 
 class TestISWDeviceSafety(unittest.TestCase):
@@ -192,6 +194,38 @@ class TestISWDeviceSafety(unittest.TestCase):
         self.assertEqual(res["state"], "accepted")
         self.assertIn("readback_error", res)
 
+    def test_control_timeout_falls_through_to_readback_without_retry(self):
+        init_calls = 0
+
+        def handler(path, _params):
+            nonlocal init_calls
+            if path.endswith("GetInitializeStatus"):
+                init_calls += 1
+                return {"id": 0, "Status": False, "IsSuccess": True}
+            if path.endswith("GetInstrumentDeviceStatus"):
+                return {"id": 0, "Status": 100, "IsSuccess": True}
+            if path.endswith("/Initialize"):
+                return TimeoutError("read timed out")
+            raise AssertionError(path)
+
+        client, opener = make_client(handler)
+        client.control_timeout = 30.0
+        dev = device.ISWDevice(client, readonly=False)
+        res = dev.dispatch("initialize", {})
+        self.assertEqual(res["state"], "accepted")
+        self.assertTrue(res["control_timeout"])
+        # Control request was issued exactly once with control_timeout and never retried.
+        ctrl_calls = [c for c in opener.calls if c[0].endswith("/Initialize")]
+        self.assertEqual(len(ctrl_calls), 1)
+        self.assertEqual(ctrl_calls[0][2], 30.0)
+
+    def test_stop_gate_rejects_new_dispatches(self):
+        client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "IsSuccess": True})
+        dev = device.ISWDevice(client, readonly=False)
+        dev.stop()
+        with self.assertRaises(RuntimeError):
+            dev.dispatch("device_status", {})
+
 
 class TestSimulatorAndPlugins(unittest.TestCase):
     def test_simulator_enforces_deck_tip_pipette_order(self):
@@ -229,17 +263,43 @@ class TestSimulatorAndPlugins(unittest.TestCase):
         with self.assertRaises(ValueError):
             sim.dispatch("load_tip", {})
 
-    def test_build_plugins_modes_and_missing_url(self):
+    def test_build_plugins_modes_and_fail_closed_default(self):
         with patch.dict(os.environ, {}, clear=True):
+            # Default (unset mode) fails closed to live_readonly and refuses to start without ISW URL.
+            with self.assertRaises(ValueError) as ctx:
+                device.build_plugins({})
+            self.assertIn("live_readonly", str(ctx.exception))
+            self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
+
             sim_cards = device.build_plugins({"mode": "simulation"})
             self.assertEqual(len(sim_cards), 5)
 
             live_cards = device.build_plugins({"mode": "live", "isw_url": "http://127.0.0.1:10090"})
             self.assertEqual([c.name for c in live_cards], ["prepall_device", "prepall_worktable"])
+            all_live_actions = set()
+            for card in live_cards:
+                all_live_actions.update(card.actions.keys())
+            for sim_only in ("aspirate", "dispense", "move", "scan", "heat", "shake"):
+                self.assertNotIn(sim_only, all_live_actions)
 
             with self.assertRaises(ValueError) as ctx:
                 device.build_plugins({"mode": "live", "isw_url": ""})
             self.assertIn("PREPALL_ISW_URL", str(ctx.exception))
+
+    def test_card_plugin_contract_and_dispatch_lifecycle(self):
+        with patch.dict(os.environ, {}, clear=True):
+            cards = device.build_plugins({"mode": "simulation"})
+        card = cards[0]
+        self.assertEqual(card.PREFIX, card.name)
+        card.start()
+        self.assertEqual(card.dispatch("start", {}), {"state": "ready", "mode": "simulation"})
+        self.assertEqual(card.dispatch("info", {}), {"state": "ready", "mode": "simulation"})
+        self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "mode": "simulation"})
+        with self.assertRaises(ValueError):
+            card.dispatch("nonexistent_action", {})
+        card.stop()
+        with self.assertRaises(RuntimeError):
+            card.dispatch("device_status", {})
 
 
 if __name__ == "__main__":

@@ -6,12 +6,9 @@ hardware_model: prepall
 image_name: mgiteach-prepall
 port: 15752
 mcp_url: "http://localhost:15752/mcp"
-description: "PrepALL P8 画布编排模拟（5 卡）与 ISW 实机设备准备（live / live_readonly 仅发布 prepall_device、prepall_worktable）"
+description: "MGI PrepALL P8 ISW 状态查询与实机设备准备（默认 live_readonly；显式 PREPALL_MODE=simulation 时额外提供移液/搬运/模块画布模拟卡）"
 build_context_extras:
   - ../../common
 cards:
   - { name: prepall_device, type: actuator }
   - { name: prepall_worktable, type: actuator }
-  - { name: prepall_pipette, type: actuator }
-  - { name: prepall_labware, type: actuator }
-  - { name: prepall_modules, type: actuator }

@@ -24,6 +24,7 @@
 | [`phanthy/office`](phanthy/office/README.md) | 办公室场景：前台 Windows 电脑 + 打印机 | 15750 | 经 SSH 查询当天访客并在访客系统网页上打印访客贴 |
 | [`linkerhand/l20`](linkerhand/l20/README.md) | 灵心巧手 L20-10 | 15734 | USB-CAN、16 主动关节控制、数字手势、自适应接触停止抓握与独立触觉感知，共四张卡片 |
 | `phanthy/remote_control` | 远程控制桥接 | 15710 | 远程控制中继 |
+| [`mgiteach/prepall`](mgiteach/prepall/README.md) | 华大智造 MGI PrepALL P8 移液站 | 15752 | 经 HTTP ISW 提供设备与工作台状态查询及实机准备控制（默认 `live_readonly`，支持显式 `simulation` 模式） |
 
 ## 快速开始
 

@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
 from common.vendor_runtime import action_schema, tool
+
+
+class ISWTimeoutError(RuntimeError):
+    """Raised when an ISW HTTP call times out after the request may have been sent."""
 
 
 READ_ENDPOINTS = {
@@ -30,9 +35,9 @@ def as_bool(value):
         return bool(value)
     if isinstance(value, str):
         text = value.strip().lower()
-        if text == "true":
+        if text in ("true", "1"):
             return True
-        if text == "false":
+        if text in ("false", "0"):
             return False
     return None
 
@@ -43,7 +48,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class ISWClient:
-    def __init__(self, base_url: str, timeout: float):
+    def __init__(self, base_url: str, timeout: float, control_timeout: float | None = None):
         url = urlsplit(base_url)
         if (
             url.scheme not in ("http", "https")
@@ -56,19 +61,24 @@ class ISWClient:
             raise ValueError("isw_url 必须是 ISW 的 HTTP(S) 主机地址和端口")
         if not 0 < timeout < 60:
             raise ValueError("timeout_s 必须大于 0 秒且小于 60 秒")
+        ctrl_timeout = timeout if control_timeout is None else control_timeout
+        if not 0 < ctrl_timeout < 300:
+            raise ValueError("control_timeout_s 必须大于 0 秒且小于 300 秒")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.control_timeout = ctrl_timeout
         self.opener = build_opener(NoRedirect())
 
     def read(self, action: str) -> dict:
         return self.request(READ_ENDPOINTS[action])
 
-    def request(self, endpoint: str, **params) -> dict:
+    def request(self, endpoint: str, *, timeout: float | None = None, **params) -> dict:
         action = endpoint.rsplit("/", 1)[-1]
         query = urlencode({"id": 0, **params})
+        req_timeout = self.timeout if timeout is None else timeout
         try:
             with self.opener.open(
-                f"{self.base_url}/v1/{endpoint}?{query}", timeout=self.timeout
+                f"{self.base_url}/v1/{endpoint}?{query}", timeout=req_timeout
             ) as response:
                 limit = 4 * 1024 * 1024
                 payload = response.read(limit + 1)
@@ -77,14 +87,21 @@ class ISWClient:
                 data = json.loads(payload)
         except HTTPError as exc:
             raise RuntimeError(f"ISW {action} 返回 HTTP {exc.code}") from exc
-        except (URLError, OSError) as exc:
+        except (TimeoutError, socket.timeout) as exc:
+            raise ISWTimeoutError(f"ISW {action} 请求超时") from exc
+        except URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise ISWTimeoutError(f"ISW {action} 请求超时") from exc
+            raise RuntimeError(f"无法完成 ISW {action} 请求") from exc
+        except OSError as exc:
             raise RuntimeError(f"无法完成 ISW {action} 请求") from exc
         except (ValueError, UnicodeError) as exc:
             raise RuntimeError(f"ISW {action} 返回了无效 JSON") from exc
         if not isinstance(data, dict):
             raise RuntimeError(f"ISW {action} 返回了非对象响应")
         fields = {name.lower(): value for name, value in data.items()}
-        if as_bool(fields.get("issuccess")) is False or fields.get("code", 0) not in (0, "0"):
+        code = fields.get("code")
+        if as_bool(fields.get("issuccess")) is False or (code is not None and code not in (0, "0")):
             raise RuntimeError(f"ISW {action} 请求失败：{str(fields.get('message', ''))[:300]}")
         return data
 
@@ -96,8 +113,14 @@ class ISWDevice:
         self.client = client
         self.readonly = readonly
         self.lock = Lock()
+        self._stopping = False
+
+    def stop(self):
+        self._stopping = True
 
     def dispatch(self, action, args):
+        if self._stopping:
+            raise RuntimeError("驱动正在停止，拒绝新请求")
         if action in READ_ENDPOINTS:
             return self.client.read(action)
         if self.readonly or action not in ("initialize", "switch_workstation"):
@@ -119,8 +142,8 @@ class ISWDevice:
         # V16 p.217-218: 100=未复位, 200/Idle=空闲, 300=运行, 400=暂停, 500=错误, 600=复位, 700=阻塞
         if str(self.field(device, "status")).lower() not in ("100", "200", "idle"):
             raise RuntimeError("仪器当前状态不允许初始化")
-        self.control("LhsInstrument/Initialize", Instrumentname="")
-        return self.readback("initialization_status", "status", True)
+        timed_out = self.control("LhsInstrument/Initialize", Instrumentname="")
+        return self.readback("initialization_status", "status", True, timed_out=timed_out)
 
     def switch_workstation(self, name):
         if not isinstance(name, str) or not name.strip():
@@ -135,23 +158,29 @@ class ISWDevice:
         if self.field(current, "usedworkstationname") == name:
             return {"state": "confirmed", "current_workstation": current}
         # V16 p.56: isSyncCalibrator="false" avoids overwriting calibration/position learning data.
-        self.control("DeckApi/SwitchWorkstation", configName=name, isSyncCalibrator="false")
-        return self.readback("current_workstation", "usedworkstationname", name)
+        timed_out = self.control("DeckApi/SwitchWorkstation", configName=name, isSyncCalibrator="false")
+        return self.readback("current_workstation", "usedworkstationname", name, timed_out=timed_out)
 
-    def control(self, endpoint, **params):
-        # These ISW GET requests change device state. Never retry them on a timeout.
-        reply = self.client.request(endpoint, **params)
+    def control(self, endpoint, **params) -> bool:
+        # These ISW GET requests change device state. Never retry them on a timeout;
+        # treat a read timeout as accepted-pending-readback so callers do not re-issue.
+        try:
+            reply = self.client.request(endpoint, timeout=self.client.control_timeout, **params)
+        except ISWTimeoutError:
+            return True
         if as_bool(self.field(reply, "issuccess")) is not True:
             raise RuntimeError("ISW 未明确确认控制请求，请查询设备状态后处理")
+        return False
 
-    def readback(self, action, key, expected):
+    def readback(self, action, key, expected, *, timed_out: bool = False):
+        extra = {"control_timeout": True} if timed_out else {}
         try:
             status = self.client.read(action)
         except RuntimeError as exc:
-            return {"state": "accepted", "readback_error": str(exc)}
+            return {"state": "accepted", **extra, "readback_error": str(exc)}
         value = self.field(status, key)
         confirmed = as_bool(value) is True if expected is True else value == expected
-        return {"state": "confirmed" if confirmed else "accepted", action: status}
+        return {"state": "confirmed" if confirmed else "accepted", **extra, action: status}
 
     @staticmethod
     def field(data, name):
@@ -165,14 +194,20 @@ class PrepALLSimulator:
 
     def __init__(self):
         self.lock = Lock()
+        self._stopping = False
         self.initialized = False
         self.workstation = "Demo-A"
         self.deck = None
         self.tip_loaded = False
         self.sequence = 0
 
+    def stop(self):
+        self._stopping = True
+
     def dispatch(self, action: str, args: dict) -> dict:
         with self.lock:
+            if self._stopping:
+                raise RuntimeError("驱动正在停止，拒绝新请求")
             if action == "device_status":
                 # Simulator-only placeholder values for canvas ordering; not an ISW schema spec.
                 return {"Status": "Idle" if self.initialized else 100}
@@ -268,11 +303,22 @@ LABELS = {
 
 
 class PrepALLCard:
+    PREFIX = ""
+
     def __init__(self, name, actions, backend, mode):
+        self.PREFIX = name
         self.name = name
         self.actions = actions
         self.backend = backend
         self.mode = mode
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        stop_fn = getattr(self.backend, "stop", None)
+        if callable(stop_fn):
+            stop_fn()
 
     def get_tool(self):
         properties = {}
@@ -292,7 +338,8 @@ class PrepALLCard:
 
 
 def build_plugins(config):
-    mode = os.environ.get("PREPALL_MODE") or config.get("mode", "simulation")
+    # Fail closed: require explicit PREPALL_MODE=simulation to expose in-memory simulator cards.
+    mode = os.environ.get("PREPALL_MODE") or config.get("mode", "live_readonly")
     cards = {"prepall_device": DEVICE, "prepall_worktable": WORKTABLE}
     if mode == "simulation":
         backend = PrepALLSimulator()
@@ -302,7 +349,9 @@ def build_plugins(config):
         url = os.environ.get("PREPALL_ISW_URL") or config.get("isw_url", "")
         if not url:
             raise ValueError(f"mode={mode} 需要通过 PREPALL_ISW_URL 或配置文件 isw_url 指定 ISW 地址")
-        client = ISWClient(url, float(config.get("timeout_s", 5)))
+        timeout_s = float(config.get("timeout_s", 5))
+        control_timeout_s = float(config.get("control_timeout_s", 30))
+        client = ISWClient(url, timeout_s, control_timeout=control_timeout_s)
         backend = ISWDevice(client, readonly=mode == "live_readonly")
         if mode == "live":
             for name, actions in LIVE_CONTROLS.items():

@@ -24,12 +24,21 @@ def main():
         print(f"[bundle] {DRIVER_ID} configuration error: {exc}", file=sys.stderr, flush=True)
         sys.exit(2)
     bundle = DriverBundle(plugins)
+    bundle.start_all()
     handler = make_handler(lambda: bundle, "mgiteach-prepall", DRIVER_ID)
     with ThreadingHTTPServer(("", port), handler) as server:
-        signal.signal(signal.SIGTERM, lambda *_: Thread(target=server.shutdown, daemon=True).start())
+        def _shutdown(*_):
+            bundle.stop_all()
+            Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _shutdown)
+        signal.signal(signal.SIGINT, _shutdown)
         start_registration(port, config, DRIVER_ID)
         print(f"[bundle] {DRIVER_ID} port={port}", flush=True)
-        server.serve_forever()
+        try:
+            server.serve_forever()
+        finally:
+            bundle.stop_all()
 
 
 if __name__ == "__main__":
