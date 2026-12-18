@@ -462,6 +462,12 @@ class M20Nodes:
         return dict(robot_topic=self.streams[key]["robot_topic"], state=state,
                     age_s=None if age is None else round(age, 3))
 
+    def joints_snapshot(self):
+        """Read the source frame and its freshness independently of raw JSON delivery."""
+        with self.lock:
+            status = self._stream_status("joints", time.monotonic(), {})
+            return self.values.get("joints"), status["state"], status["age_s"]
+
     def lidar_status(self, key):
         errors = self.core.errors()
         with self.lock:
@@ -815,12 +821,15 @@ class M20ProNavigationPlugin:
 
 
 def build_plugins(config, namespace, ros2):
+    from deep_robotics.lynx_m20.joint_state import M20JointStatePlugin
+
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        plugins.append(M20JointStatePlugin(nodes, namespace))
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
