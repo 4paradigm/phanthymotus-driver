@@ -12,9 +12,11 @@ from pathlib import Path
 import re
 import sys
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-if (_REPO_ROOT / "common").is_dir() and str(_REPO_ROOT) not in sys.path:
-    sys.path.append(str(_REPO_ROOT))
+for _parent in Path(__file__).resolve().parents:
+    if (_parent / "common").is_dir():
+        if str(_parent) not in sys.path:
+            sys.path.append(str(_parent))
+        break
 
 CAMERA_ID_LEFT = "engineai/t800/odin2_left"
 CAMERA_ID_RIGHT = "engineai/t800/odin2_right"
