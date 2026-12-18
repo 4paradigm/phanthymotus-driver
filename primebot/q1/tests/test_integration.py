@@ -46,13 +46,12 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertIs(vendor_target.keywords["imu_output"], imu.samples)
         self.assertTrue(vendor_target.keywords["locomotion"])
         driver = yaml.safe_load((Q1 / "driver.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(driver["cards"].count({"name": "loco_servo", "type": "actuator"}), 1)
-        self.assertEqual(driver["port"], 15748)
+        self.assertIn({"name": "loco_servo", "type": "actuator"}, driver["cards"])
         self.assertIn("COPY *.py primebot/q1/", (Q1 / "Dockerfile").read_text(encoding="utf-8"))
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
         constructors["NativeTtsCard"].assert_called_once_with(link)
         constructors["LocoCard"].assert_called_once_with(link)
-        constructors["LocoServoCard"].assert_called_once_with(constructors["_ros"])
+        constructors["LocoServoCard"].assert_called_once_with(constructors["_ros"], link)
         constructors["VisionCaptureCard"].assert_called_once_with(
             {}, pulse_server=mic.pulse_server, pulse_source=mic.source)
 

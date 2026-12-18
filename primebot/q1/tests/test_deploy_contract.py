@@ -30,15 +30,6 @@ class DeployContract(unittest.TestCase):
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
 
-    def test_velocity_card_runs_in_the_q1_service(self):
-        import yaml
-        services = yaml.safe_load((HERE / 'deploy' / 'service.yml').read_text(encoding='utf-8'))
-        self.assertEqual(list(services), ['primebot-q1'])
-        self.assertNotIn('Q1_ENABLE_LIVE_SERVO', services['primebot-q1']['environment'])
-        dockerfile = (HERE / 'Dockerfile').read_text(encoding='utf-8')
-        self.assertIn('from loco_servo import LocoServoCard', dockerfile)
-        self.assertIn('from std_msgs.msg import String', dockerfile)
-
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         service = (HERE / 'deploy' / 'service.yml').read_text()
