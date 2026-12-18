@@ -20,6 +20,9 @@ agibot-a3:
     # child publishers read the loopback profile for Agent Core domain 42.
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
+    # Pass through the deployment choice. With the shipped config, only
+    # A3_TELEOP_MODE=live enables the hardware path on Control start.
+    - A3_TELEOP_MODE
     # No FASTRTPS_DEFAULT_PROFILES_FILE and no ROS_DOMAIN_ID here, unlike most
     # drivers — same reason as x-humanoid/tianyi2.0. This process runs two FastDDS
     # contexts (DualDomainROS2): robot domain 232 must reach the HDU/ADU/MDU at

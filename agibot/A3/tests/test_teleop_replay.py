@@ -61,6 +61,25 @@ class ReplayTest(ReplayFixture):
         self.assertIsNone(self.bus.owner)
         self.stop_ack.assert_called_once()
 
+    def test_accelerated_reference_peak_matches_fast_trajectory_fixture(self):
+        # PICO_PREVIEW.md 的快轨迹。每 10 ms 走 0.010 rad，2 倍对应 2 rad/s。
+        frames = [(i * 10_000_000, pose(i * .010, -i * .010)) for i in range(101)]
+        self.replay = Replay("fast", frames, self.bus, clock=lambda: self.now, speed_scale=2.)
+        samples = []
+        for _ in range(220):
+            reason = self.tick(ms=5)
+            if len(self.writes) > len(samples):
+                samples.append((self.now, self.last_position))
+            if not self.replay.active:
+                break
+        self.assertEqual(reason, "replay_completed")
+        self.assertEqual(samples[-1][1], frames[-1][1])
+        peak = max(abs(q - p) * 1e9 / (end - start)
+                   for (start, first), (end, second) in zip(samples, samples[1:])
+                   for p, q in zip(first, second))
+        self.assertAlmostEqual(peak, 2.)
+        self.assertIsNone(self.bus.owner)
+
     def test_first_pose_ramp_holds_and_completion_requires_new_feedback_and_confirmed_release(self):
         self.start(((0, 0.), (20, 0.), (30, .004)))
         self.assertIsNone(self.bus.owner)

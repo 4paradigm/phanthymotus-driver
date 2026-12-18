@@ -382,11 +382,14 @@ class ToolInventoryTests(unittest.TestCase):
     def test_teleop_card_uses_standard_process_proxy_contract(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = {"teleop_control": {"enabled": True}}
-        plugins, _ = build_bundle_plugins(config)
+        with patch.dict(os.environ):
+            os.environ.pop("A3_TELEOP_MODE", None)
+            plugins, _ = build_bundle_plugins(config)
         card = plugins["teleop_control"]
         self.assertEqual(card.PREFIX, "teleop_control")
         self.assertEqual(card.namespace, "test_ns")
-        self.assertEqual(card.plugin_config, {"enabled": True})
+        self.assertEqual(card.plugin_config, {"enabled": True, "default_mode": "preview"})
+        self.assertEqual(config["plugins"]["teleop_control"], {"enabled": True})
         self.assertIsNotNone(card.executor)
         self.assertEqual(card.start()["state"], "idle")
         self.assertIsNone(card.process)
@@ -434,6 +437,40 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertNotIn("a3_teaching", plugins)
         self.assertNotIn("motion_speed_control", plugins)
 
+    def test_shipped_preview_never_switches_player_even_when_canvas_is_wired(self):
+        shipped = yaml.safe_load((DEVICE_DIR / "config.yaml").read_text())
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = shipped["plugins"]["teleop_control"]
+        self.assertEqual(config["plugins"]["teleop_control"]["default_mode"], "preview")
+        with patch.dict(os.environ, {"A3_TELEOP_DEFAULT_MODE": "live"}), \
+                patch("agibot.A3.teleop_process.TeleopProcessCard._switch_player") as switch:
+            os.environ.pop("A3_TELEOP_MODE", None)
+            plugins, _ = build_bundle_plugins(config)
+            card = plugins["teleop_control"]
+            self.assertTrue(card.info()["preview_only"])
+            self.assertIn("只读预览", plugins["a3_teaching"].adapter.info()["teleop_hint"])
+
+            def spawn():
+                card.process = types.SimpleNamespace(pid=1234)
+
+            with patch.object(card, "_spawn", side_effect=spawn), patch.object(card, "_rpc", return_value={"state": "ready"}):
+                args = {"input_topic": "/teleop/command"}
+                self.assertEqual(card.dispatch("start", dict(args, mode="live"))["error"],
+                                 "teleop_mode_is_driver_configured")
+                self.assertEqual(card.dispatch("start", args)["state"], "ready")
+            switch.assert_not_called()
+
+    def test_deployment_mode_is_resolved_once_and_invalid_overrides_are_read_only(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
+        for override in ("preview", "", "Live", "live ", "invalid"):
+            with self.subTest(override=override), patch.dict(os.environ, {"A3_TELEOP_MODE": override}):
+                plugins, _ = build_bundle_plugins(config)
+                os.environ["A3_TELEOP_MODE"] = "live"
+                self.assertTrue(plugins["teleop_control"].info()["preview_only"])
+                self.assertEqual(config["plugins"]["teleop_control"]["default_mode"], "live")
+
+    @patch.dict(os.environ, {"A3_TELEOP_MODE": "live"})
     def test_only_live_canvas_start_stops_player_and_spawn_failure_rolls_back(self):
         shipped = yaml.safe_load((DEVICE_DIR / "config.yaml").read_text())
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -530,7 +567,7 @@ class ToolInventoryTests(unittest.TestCase):
             self.assertFalse(motion._play_lock.locked())
 
     def test_failed_motion_reset_keeps_player_reserved_until_successful_retry(self):
-        with patch.object(device, "_acp_notify") as notify:
+        with patch.object(device, "_notify_async") as notify:
             card, motion, transport = self._motion_pair()
             motion._play_action_id = "ongoing"
             transport.responses["MotionCommandService"] = {"state": "CommonState_FAILURE"}
@@ -542,6 +579,10 @@ class ToolInventoryTests(unittest.TestCase):
                 self.assertEqual(result["error"], "motion_play_busy")
                 switch.assert_not_called()
             self.assertEqual(motion._play_action_id, "ongoing")
+            # Force the duration worker's terminal path after a rejected reset.
+            with patch.object(device, "_acp_notify") as complete:
+                motion._play_worker("ongoing", {"duration_ms": 0})
+                complete.assert_not_called()
             notify.assert_not_called()
             transport.responses.clear()
             self.assertEqual(motion.dispatch("stop", {})["state"], "stopped")
@@ -563,7 +604,7 @@ class ToolInventoryTests(unittest.TestCase):
         def spawn():
             card.process = types.SimpleNamespace(pid=None, poll=lambda: None, wait=lambda timeout: 0)
 
-        with patch.object(device, "_acp_notify") as notify, \
+        with patch.object(device, "_notify_async") as notify, \
                 patch.object(motion.nodes.rpc, "send_motion_command", side_effect=reset_rpc), \
                 patch.object(card.player, "set_running") as switch, \
                 patch.object(card, "_spawn", side_effect=spawn), patch.object(card, "_signal_group"), \
@@ -572,6 +613,9 @@ class ToolInventoryTests(unittest.TestCase):
             reset = pool.submit(motion.dispatch, "reset", {})
             try:
                 self.assertTrue(entered.wait(2.))
+                self.assertFalse(motion._play_lock.locked())
+                with self.assertRaisesRegex(device.RpcError, "motion_reset_in_progress"):
+                    motion.dispatch("stop", {})
                 notify.assert_not_called()
                 self.assertEqual(card.dispatch("start", args)["error"], "motion_play_busy")
                 switch.assert_not_called()
@@ -599,6 +643,7 @@ class ToolInventoryTests(unittest.TestCase):
     def test_robot_discovery_servers_in_deployed_service(self):
         service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text())
         settings = service["agibot-a3"]["environment"]
+        self.assertEqual([s for s in settings if s.split("=")[0] == "A3_TELEOP_MODE"], ["A3_TELEOP_MODE"])
         self.assertEqual([s for s in settings if s.startswith("ROS_DISCOVERY_SERVER=")],
                          ["ROS_DISCOVERY_SERVER=10.42.10.10:11811;10.42.10.12:11811"])
 
@@ -3630,6 +3675,7 @@ class RpcDispatchTests(unittest.TestCase):
             busy = motion.dispatch("execute", {"skill": "dance"})
             self.assertEqual(busy["reason"], "motion_busy")
             motion.dispatch("stop", {})
+            self._wait_until(lambda: notify.called)
             self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
 
     def test_motion_play_rejects_unknown_or_unplayable_skills(self):
@@ -3671,6 +3717,57 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertTrue(body["cmd_reset"])
         self.assertFalse(body["cmd_end"])
         self.assertEqual(body["motion_id"], "")
+
+    def test_motion_play_timeout_keeps_player_reserved_until_confirmed_retry(self):
+        for active in (False, True):
+            with self.subTest(active=active), patch.object(device, "_notify_async") as notify:
+                motion = self._motion_with_test_catalog()
+                if active:
+                    action_id = motion.dispatch("execute", {"skill": "wave"})["action_id"]
+                release = threading.Event()
+
+                def delayed_reset(**kwargs):
+                    release.wait(5.)
+                    return {"reset": "confirmed"}
+
+                with patch.object(motion.nodes.rpc, "send_motion_command", side_effect=delayed_reset) as rpc, \
+                        patch.object(motion, "_RESET_TIMEOUT_S", .05):
+                    try:
+                        with self.assertRaisesRegex(device.RpcTransportError, "motion_reset_timeout"):
+                            motion.dispatch("reset", {})
+                        with self.assertRaisesRegex(device.RpcError, "motion_reset_in_progress"):
+                            motion.dispatch("reset", {})
+                        self.assertEqual(motion.dispatch("execute", {"skill": "wave"})["reason"], "motion_busy")
+                        with self.assertRaisesRegex(RuntimeError, "motion_play_busy"), motion.reserve_player():
+                            self.fail("handoff during reset")
+                    finally:
+                        release.set()
+                    motion._reset_worker.join(timeout=2.)
+                    self.assertFalse(motion._reset_worker.is_alive())
+                    rpc.assert_called_once()
+                # Even a successful late reply cannot implicitly release the player.
+                with self.assertRaisesRegex(RuntimeError, "motion_play_busy"), motion.reserve_player():
+                    self.fail("handoff after unconfirmed reset")
+                notify.assert_not_called()
+                self.assertEqual(motion.dispatch("stop", {})["state"], "stopped")
+                with motion.reserve_player():
+                    self.assertIsNone(motion._play_action_id)
+                if active:
+                    notify.assert_called_once_with(action_id, "cancelled",
+                                                   {"reason": "cancelled_by_framework"}, "motion_play")
+                else:
+                    notify.assert_not_called()
+
+    def test_motion_play_reset_thread_start_failure_permits_retry(self):
+        motion = self._motion_with_test_catalog()
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")), \
+                self.assertRaisesRegex(RuntimeError, "no threads"):
+            motion.dispatch("reset", {})
+        with self.assertRaisesRegex(RuntimeError, "motion_play_busy"), motion.reserve_player():
+            self.fail("unconfirmed reset")
+        motion.dispatch("reset", {})
+        with motion.reserve_player():
+            self.assertIsNone(motion._play_action_id)
 
     def test_motion_play_execute_reports_acp_completion(self):
         # A3 exposes no motion-status topic/RPC, so play is async: dispatch returns
@@ -3767,6 +3864,7 @@ class RpcDispatchTests(unittest.TestCase):
             self.assertEqual(motion._play_action_id, started["action_id"])
             notify.assert_not_called()
             motion.dispatch("reset", {})
+            self._wait_until(lambda: notify.called)
             self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
 
     def test_motion_play_execute_rejected_outside_motion_state(self):

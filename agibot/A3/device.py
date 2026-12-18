@@ -4628,12 +4628,18 @@ class MotionPlayPlugin:
         "reset": ([], "立即中止当前动作并恢复初始姿态（cmd_reset）"),
     }
 
+    # A socket read timeout does not bound a response arriving in small chunks.
+    _RESET_TIMEOUT_S = 5.0
+
     def __init__(self, nodes):
         self.nodes = nodes
         self._play_action_id = None
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set
         # on _play_action_id must be atomic.
         self._play_lock = threading.Lock()
+        # Reserve the player until a reset is confirmed, even after a timeout.
+        self._reset_worker = None
+        self._reset_failed = False
         # Last catalog read, used for the canvas dropdown. get_tool() runs on
         # every dispatch, so it never queries the robot itself.
         self._motions = []
@@ -4644,7 +4650,7 @@ class MotionPlayPlugin:
         if not self._play_lock.acquire(blocking=False):
             raise RuntimeError("motion_play_busy")
         try:
-            if self._play_action_id is not None:
+            if self._play_action_id is not None or self._reset_worker is not None:
                 raise RuntimeError("motion_play_busy")
             yield
         finally:
@@ -4696,26 +4702,55 @@ class MotionPlayPlugin:
         self._motions = motions
         return motions
 
-    def _settle_active(self, status, detail):
-        """结算挂起的 ACP 等待线程（若有）：清 id 后立刻回报终态。
-
-        只清 id 会让 Agent Core 的 barrier 挂到 600 s 超时 —— 取消也必须显式
-        POST cancelled（LocoPlugin._settle_active 同款语义）。调用方须持有 _play_lock。
-        """
-        action_id, self._play_action_id = self._play_action_id, None
-        if action_id is not None:
-            _acp_notify(action_id, status, detail, "motion_play")
-
     def _reset(self, reason, only_if_active=False):
-        """Cancel the ACP action only after the robot accepts the reset."""
-        with self._play_lock:
-            if only_if_active and self._play_action_id is None:
+        """Wait for the reset outside the lock, retaining exclusive ownership."""
+        reply = queue.SimpleQueue()
+
+        def send_reset():
+            # A late reply belongs only to this attempt. The worker must never
+            # clear the reservation or settle an action on its own.
+            try:
+                reply.put(self.nodes.rpc.send_motion_command(
+                    motion_id="", cmd_end=False, cmd_reset=True))
+            except Exception as exc:
+                reply.put(exc)
+
+        deadline = time.monotonic() + self._RESET_TIMEOUT_S
+        if not self._play_lock.acquire(timeout=self._RESET_TIMEOUT_S):
+            raise RpcError("motion_play_busy")
+        try:
+            if self._reset_worker is not None:
+                if not self._reset_failed or self._reset_worker.is_alive():
+                    raise RpcError("motion_reset_in_progress")
+            elif only_if_active and self._play_action_id is None:
                 return None
-            # A rejected or timed-out reset must leave the player reserved.
-            response = self.nodes.rpc.send_motion_command(
-                motion_id="", cmd_end=False, cmd_reset=True)
-            self._settle_active("cancelled", {"reason": reason})
-            return jsonable(response)
+            worker = threading.Thread(target=send_reset, daemon=True, name="motion-reset")
+            self._reset_worker = worker
+            self._reset_failed = False
+        finally:
+            self._play_lock.release()
+
+        try:
+            worker.start()
+            worker.join(timeout=max(0., deadline - time.monotonic()))
+            if worker.is_alive():
+                raise RpcTransportError("motion_reset_timeout")
+            response = reply.get_nowait()
+            if isinstance(response, Exception):
+                raise response
+        except Exception:
+            # A failed reset leaves both the player and its ACP action pending.
+            # A retry is safe only once the original RPC has finished.
+            with self._play_lock:
+                self._reset_failed = True
+            raise
+
+        with self._play_lock:
+            self._reset_worker = None
+            action_id, self._play_action_id = self._play_action_id, None
+        if action_id is not None:
+            _notify_async(action_id, "cancelled", {"reason": reason}, "motion_play")
+        return jsonable(response)
 
     def stop(self):
         # 插件生命周期卸载：有动作在跑就先物理停掉并结算，
@@ -4732,10 +4767,10 @@ class MotionPlayPlugin:
         deadline = time.monotonic() + result["duration_ms"] / 1000.0
         while time.monotonic() < deadline:
             time.sleep(self._PLAY_WORKER_TICK_S)
-            if self._play_action_id != action_id:
+            if self._play_action_id != action_id or self._reset_worker is not None:
                 return
         with self._play_lock:
-            if self._play_action_id != action_id:
+            if self._play_action_id != action_id or self._reset_worker is not None:
                 return
             self._play_action_id = None
         _acp_notify(action_id, "completed", result, "motion_play")
@@ -4760,6 +4795,9 @@ class MotionPlayPlugin:
             # The lock spans check → robot command → arm, so two concurrent
             # executes can never both send a motion.
             with self._play_lock:
+                if self._reset_worker is not None:
+                    return {"state": "rejected", "reason": "motion_busy",
+                            "message": "动作复位尚未确认，请等待请求结束后重试 reset"}
                 if self._play_action_id is not None:
                     return {"state": "rejected", "reason": "motion_busy",
                             "message": "当前已有动作，请等待完成或 reset 后再执行"}
@@ -7234,8 +7272,6 @@ def build_plugins(config, namespace, ros2):
     def enabled(name):
         return bool(plugins_cfg.get(name, {}).get("enabled", False))
 
-    teleop_config = plugins_cfg.get("teleop_control", {})
-
     rpc = A3Rpc(config)
     nodes = A3Nodes(config, namespace, ros2, rpc)
     plugins = {}
@@ -7287,6 +7323,11 @@ def build_plugins(config, namespace, ros2):
         from agibot.A3.teaching import teaching_plugin
         from agibot.A3.teleop_process import TeleopProcessCard
 
+        # Resolve the deployment mode once for both the handoff and the child.
+        # An empty or unrecognized override must never enable live output.
+        teleop_config = dict(plugins_cfg["teleop_control"])
+        mode = os.environ.get("A3_TELEOP_MODE", teleop_config.get("default_mode"))
+        teleop_config["default_mode"] = "live" if mode == "live" else "preview"
         control = TeleopProcessCard(teleop_config, namespace, ros2.executor_core,
                                     lock_path=nodes.arm_output_lock)
         plugins["teleop_control"] = control

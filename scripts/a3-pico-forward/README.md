@@ -2,6 +2,8 @@
 
 在本机运行 `forward.sh`。脚本通过 SSH 将 `hdu_forward.py` 送到 HDU 的 Python 3.8+ 执行，只监听指定的 HDU IPv4 地址和 TCP 端口 15743，透明转至 ADU 的 `10.42.10.11:15743`。HTTPS 和 WSS 共用这条通道，TLS 由 ADU 终止。
 
+TCP 15743 位于驱动端口区间。HDU 在独立主机上转发 PICO 的同号入口，不在 ADU 的驱动端口表中另占一个端口。部署端检查 HDU 指定地址的 15743 是否空闲，避免与同机已有服务冲突。
+
 ADU 的 PICO 驱动应通过 `PICO_PUBLIC_HOST` 或 `pico.public_host` 公布头显可访问的 HDU 地址，已配对的证书须包含该地址。转发验证只覆盖配对入口，实时位姿走 WebRTC 的 `teleop-pose` 数据通道。若能配对但收不到位姿，请另查头显与 ADU 的 ICE 连通性。
 
 ## HDU 开机自启

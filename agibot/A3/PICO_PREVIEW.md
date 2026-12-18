@@ -6,7 +6,7 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 
 [A3TeachingPlugin](teaching.py) 与 G1、Kuavo 共用 [TeachingPlugin](../../common/skill_workbench/service.py) 的草稿管理、技能保存和动作包导入导出流程，动作包由[公共模块](../../common/skill_workbench/package.py)校验。
 
-三款驱动使用[同一页面](../../common/skill_workbench/workbench.html)。A3 在 `presentation` 中启用 `manage_recordings` 和 `trial_speed`，支持录制命名、同名覆盖确认、删除确认和试运行前设置倍速。保存后可查看完整录制文件名、返回轨迹页或直接录制下一个技能。[页面测试](tests/test_a3_workbench.js)分别核对三款驱动的操作和请求参数。
+三款驱动使用[同一页面](../../common/skill_workbench/workbench.html)，共用草稿、试运行和保存流程。两个可选功能默认关闭，由适配器声明。A3 在 `presentation` 中启用 `manage_recordings` 和 `trial_speed`，支持录制命名、同名覆盖确认、删除确认和试运行前设置倍速。保存后可查看完整录制文件名、返回轨迹页或直接录制下一个技能。[页面测试](tests/test_a3_workbench.js)分别核对三款驱动的操作和请求参数。
 
 运行已保存技能时，在 Teaching 卡片按名称选择 `asset_id`。`preview` 只检查并返回有效期 60 秒的 `preview_id`，不会移动双臂。每次 `run` 都需使用同一技能、同一请求倍速和本次预览编号，并明确确认活动空间、移至起点和回放的完整路径及双臂接管。换技能或改倍速后须重新预览。A3 不提供持久免确认授权，详见[示教测试](tests/test_teaching.py)。
 
@@ -15,8 +15,9 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 ## 发布与更新
 
 - ADU 只更新 A3 镜像，保留 G1、PICO 和宿主 ROS 环境。HDU 的 [15743 转发自启服务](../../scripts/a3-pico-forward/README.md#hdu-开机自启) 独立维护，更新前先断开头显。仓库 `build.sh` 配置了 registry 时会推送镜像。
-- `config.yaml` 默认 `live`，已连线的 Control 启动会交接服务。只读检查在配置中改为 `default_mode: "preview"` 并重启，此时保留输入、反馈和 FK/IK，不创建命令发布者。
-- 实机启动和运行期间检查 MDU 服务、`GetAction`（MOTION / RUNNING）、三路急停和外部臂命令。不检查或启停 `humanoid_policy`。启动脚本按宿主消息定义生成并校验 `joint_msgs`，缓存默认在容器 `/tmp`。订阅失败报 `pnc_raw_monitor_unavailable`，预览和其他卡片仍可用。
+- [配置文件](config.yaml)的 `plugins.teleop_control.default_mode` 默认为 `preview`。只读模式保留输入、反馈和 FK/IK，不创建双臂命令发布者，不切换 `motion_player`。
+- [部署配置](deploy/service.yml)透传 `A3_TELEOP_MODE`。创建驱动时先读取这个环境变量，缺省时采用配置文件。只有精确值 `live` 启用实机路径，空串和未知值均解析为 `preview`。模式在启动时确定，Control 和子进程共用同一结果。授权实机升级时在部署环境中显式保留 `A3_TELEOP_MODE=live`，容器重建后可从 Control 的 `info.mode` 核对。
+- 实机启动和运行期间检查 MDU 服务、`GetAction`（MOTION / RUNNING）、三路急停和外部臂命令。不检查或启停 `humanoid_policy`。首次生成 `joint_msgs` 会在 ADU 上编译 ROS 接口，增加启动时间和 CPU 开销。默认缓存位于容器 `/tmp`，同一容器重启时核对源码指纹及导入结果。重建容器、接口变更或缓存失效后重新生成。订阅失败报 `pnc_raw_monitor_unavailable`，预览和其他卡片仍可用。
 - 同一驱动中的 `arm_control` 和 `teleop_control` 共用一个锁文件。按全局 `arm_output_lock`、卡片 `plugins.teleop_control.arm_output_lock`、环境变量 `A3_OUTPUT_LOCK_PATH` 的顺序取首个非空值，默认路径为 `/opt/phanthy-motus/data/a3-arm-output.lock`。此锁只约束使用该文件的写入方。
 - **轨迹规划** 两张卡共用关节角度校验和[轨迹速度设置](README.md#调整回放倍速)。指令调度仍为 100 Hz。旧录制和导入动作如果选择加速，执行速度可能高于旧版，请重新核对预览。
 - Control 的 `play` 需要文件名和显式布尔值 `execute=true`。先用 `inspect` 和 `start_difference` 检查，确认移至起点和回放的完整路径。Control 和 Teaching 的[预设倍速](README.md#调整回放倍速)均为 0.5～2 倍，省略 `speed_scale` 时为 1 倍，回放中固定。移至起点、折返与停稳等待会影响总时长。
@@ -55,6 +56,10 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 [AimDK 关节控制说明](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control)描述位置流和状态话题。断流回执的语义限于已停发和已观测到低速，不保证固件已清空目标或立即刹停。
 
 ## 双卡实机测试记录
+
+### 2026 年 12 月 18 日 · A3 Ultra 双卡
+
+现场操作员在 `a3-016` 上确认 Control 的 PICO 双臂跟随、Teaching 的动作录制和试运行回放均通过。[现场记录](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7827843665)包含全景和近景两段视频。
 
 ### 2026 年 12 月 17 日 · A3 Ultra 正常回放
 
@@ -102,7 +107,7 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 | 2 倍，250 ms 中断 | 26 | 250 | 1.0 | 0.045121 | 155 | 18.206 |
 | 快轨迹 2 倍 | 55 | 540 | 2.0 | 0.090416 | 142 | 13.313 |
 
-四组最小掌心间距均为 434 mm，仅表示两个参考点的距离。快轨迹下模型的 1 ms 差分峰值为 2.232376 rad/s，反映阶梯参考下的模型响应。2.0 rad/s 是模拟中加速回放的规划参数。
+四组最小掌心间距均为 434 mm，仅表示两个参考点的距离。快轨迹下模型的 1 ms 差分峰值为 2.232376 rad/s，反映阶梯参考下的模型响应。2.0 rad/s 是加速回放的规划参数，来自快轨迹每 10 ms 变化 0.010 rad 在 2 倍下的参考斜率。[离线用例](tests/test_teleop_replay.py)用 101 个轨迹点重算相邻参考峰值。这项测量只覆盖模拟输入，实测关节速度取决于轨迹、调度和负载。
 
 **服务交接**　使用模拟的管理接口、端口及进程回执。启动前、等待关闭、Control 就绪、Teaching 停止、等待重开和结束后各注入一帧 JPEG、一份 XYZ 点云及转换后的 Core 数据包。两条服务请求各一次。内存队列完成 18/18 次 ROS 消息往返，丢弃 0 条，统计范围为进程内路由和序列化。
 
@@ -110,10 +115,11 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 
 ### 双卡镜像的依赖核对
 
-同一台 ARM64 构建机上，各版本共用 `ros-base` 的 15 个基础层（镜像 ID `82d45949e7c3`）。按 `docker image inspect` 的 `.Size` 统计，主分支 `dd162890` 为 1,362,422,191 字节，优化前 `5a252f4e` 为 1,610,354,527 字节，优化后为 1,546,394,366 字节。增量从 236.45 降为 175.45 MiB。此口径与仓库压缩传输量、单层大小不同。
+历史体积对比使用同一台 ARM64 构建机，各版本共用 `ros-base` 的 15 个基础层（镜像 ID `82d45949e7c3`）。按 `docker image inspect` 的 `.Size` 统计，主分支 `dd162890` 为 1,362,422,191 字节，优化前 `5a252f4e` 为 1,610,354,527 字节，优化后为 1,546,394,366 字节。增量从 236.45 降为 175.45 MiB。此口径与仓库压缩传输量、单层大小不同。
 
 - [锁文件](requirements-teleop.txt)固定 Pinocchio 3.4.0 及其依赖，共 14 个包。Python 扩展动态链接 Coal、OctoMap 和 Assimp。CPython 3.10 的 CMeel Boost 要求 NumPy ≥2.2 且 <2.4，A3 容器从 1.21.5 升至 2.2.6。宿主 Jazzy 的相机中继有独立环境。
-- 在安装层移除 C++ 开发文件及非运行符号，合并内容相同的动态库，保留所有加载路径。比对 125 个库路径下 ELF 的可加载节，地址、长度、标记和内容一致。构建不预生成数值包字节码。更新依赖时重新构建，避免就地改写硬链接。
+- 驱动和各遥操子进程均使用同一套 NumPy 2.2.6。[构建过程](Dockerfile)将包安装到临时目录，按安装清单单独[生成运行副本](image/numerical_runtime.py)，省略 C++ 开发文件，保留包许可和动态库的加载路径。构建工具可用时将去除非运行符号的库输出到新文件，等内容且同权限的库在副本内共享存储。输出清单根据实际文件更新，原始安装目录保持不变。
+- A3 固定 `ros-base` 摘要以匹配 ROS 与 CPython 3.10 的二进制接口。基础镜像更新或安全修订时，使用 `--build-arg ROS_BASE_IMAGE=<仓库>@sha256:<摘要>` 构建 ARM64 候选镜像，复查数值包版本、媒体转换和镜像自检，再同步更新 A3 的默认摘要。
 - 只安装哈希锁定的二进制数值包。`pip check` 和镜像自检覆盖依赖、ROS 序列化、点云、图像、模型摘要、FK、子进程 IK 和回收。基础镜像按摘要固定，复测需记录镜像 ID。
 
 ### T3D0 本体模型

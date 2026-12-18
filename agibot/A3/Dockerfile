@@ -1,6 +1,20 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
-FROM ${ROS_BASE_IMAGE}
+# Pin the shared base for the ARM64 ROS / CPython ABI. On a ros-base update,
+# test its digest via --build-arg ROS_BASE_IMAGE, recheck wheels, media and
+# --image on ARM64, then update the digest here with the test results.
+FROM ${ROS_BASE_IMAGE} AS ros-base
 ARG PYPI_MIRROR=https://pypi.org/simple/
+
+# Install the locked wheels outside the system prefix. Export only the
+# runtime files and their matching RECORDs, keeping pip's input tree intact.
+FROM ros-base AS numerical
+COPY requirements-teleop.txt /tmp/requirements-teleop.txt
+RUN python3 -m pip install --root=/wheels --ignore-installed --no-cache-dir --no-compile \
+        --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} -r /tmp/requirements-teleop.txt
+COPY image/numerical_runtime.py /tmp/numerical_runtime.py
+RUN python3 -B /tmp/numerical_runtime.py
+
+FROM ros-base AS driver
 ARG A3_AIMDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/agibot/a3_aimdk-3.2.0-py3-none-any.whl
 ARG A3_AIMDK_SHA256=2ce4ede82a5e82f4724414c0cb82f9966538b7232eef6cf70c96c1b6dd55edb4
 
@@ -14,26 +28,16 @@ ARG A3_AIMDK_SHA256=2ce4ede82a5e82f4724414c0cb82f9966538b7232eef6cf70c96c1b6dd55
 # binary artifact to Git. ros2_plugin_proto remains built from this source tree.
 # Camera conversion is performed by the host Jazzy relay in the deployed
 # service. The driver uses Pillow only for the map PNGs from the A3 RPCs.
-# A manually selected non-relay development run must provide numpy/OpenCV in
+# A manually selected non-relay development run must provide OpenCV in
 # that interpreter before using the local re-encoding fallback.
 COPY requirements.txt /tmp/agibot-a3-requirements.txt
-COPY requirements-teleop.txt /tmp/agibot-a3-teleop-requirements.txt
 RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_URL}', '/tmp/a3_aimdk-3.2.0-py3-none-any.whl')" && \
     echo "${A3_AIMDK_SHA256}  /tmp/a3_aimdk-3.2.0-py3-none-any.whl" | sha256sum -c - && \
     pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl && \
     rm -f /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl
-# Keep the 14 locked numerical packages. Trim development files and non-runtime
-# ELF symbols before this layer is committed. Wheel aliases may have different
-# installation timestamps. Keep every library path and the dynamic symbol tables.
-# NumPy is shared by all A3 cards. hardlink below makes identical .so aliases
-# share an inode. Rebuild the layer on upgrades, never patch those files in place.
-RUN python3 -m pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} \
-      -r /tmp/agibot-a3-teleop-requirements.txt && \
-    cd /usr/local/lib/python3.10/dist-packages && \
-    rm -rf cmeel.prefix/include cmeel.prefix/lib/cmake cmeel.prefix/lib/pkgconfig cmeel.prefix/lib/*.a && \
-    find cmeel.prefix/lib -type f -name '*.so*' -exec strip --strip-unneeded --preserve-dates {} + && \
-    hardlink --ignore-time --respect-xattrs --include '[.]so([.][0-9]+)*$' cmeel.prefix/lib && \
-    python3 -m pip check && rm -f /tmp/agibot-a3-teleop-requirements.txt
+# All A3 cards and the teleop children use the same NumPy 2 interpreter.
+COPY --from=numerical /runtime/ /
+RUN python3 -m pip check
 COPY audio_msgs/ /tmp/a3_ws/src/audio_msgs/
 COPY ros2_plugin_proto/ /tmp/a3_ws/src/ros2_plugin_proto/
 RUN cd /tmp/a3_ws && \
