@@ -233,8 +233,7 @@ class PiperRuntime:
 
     def _cancel_active_locked(self):
         self.cancel.set()
-        if (self.driver is not None and self.active_card != "piper_photo"
-                and not self.driver.cancelled.is_set()):
+        if self.driver is not None and self.active_card != "piper_photo":
             self.driver.cancel_motion()
 
     @contextmanager

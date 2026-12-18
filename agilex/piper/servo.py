@@ -37,6 +37,7 @@ def descriptor(bounds):
         },
         'rate': {'max_hz': RATE_HZ, 'expected_hz': RATE_HZ,
                  'watchdog_ms': WATCHDOG_MS, 'max_obs_age_ms': OBS_AGE_MS},
+        'limit_validation': 'initial_estimates_pending_supervised_validation',
         'force_torque': None,
     }
 
@@ -71,7 +72,8 @@ class PiperServo:
             'x-resource': 'arm',
             'x-is-dangerous': True,
             'x-manual-execution': True,
-            'x-stop': {'failed_states': ['stop_unconfirmed']},
+            'x-stop': {'pending_states': ['arming', 'armed', 'streaming', 'disarming'],
+                       'failed_states': ['stop_unconfirmed']},
             'x-hooks': {event: {'action': 'disarm'}
                         for event in ('on_interrupt_motion', 'on_interrupt_all')},
         })
@@ -187,6 +189,7 @@ class PiperServo:
             from rclpy.qos import QoSProfile, ReliabilityPolicy
             from std_msgs.msg import String
 
+            self.runtime.start(NAME)
             node = Node('piper_servo', context=ros.ctx_core)
             binding = object()
             try:
@@ -238,6 +241,8 @@ class PiperServo:
             result = self.disarm()
             if result['state'] == 'stopping':
                 return result
+            if self._topic:
+                self.runtime.request_stop(NAME)
             with self._lock:
                 node, self._node = self._node, None
                 self._binding = self._latest = None

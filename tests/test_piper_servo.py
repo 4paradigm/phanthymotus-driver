@@ -3,6 +3,7 @@
 import json
 import math
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -119,6 +120,7 @@ def test_cold_info_advertises_configured_bounds_without_opening_can(tmp_path):
     assert runtime.driver is None
     assert info['control_interface']['limits']['lower'] == [math.radians(-30)] * 6
     assert info['control_interface']['limits']['upper'] == [math.radians(30)] * 6
+    assert info['control_interface']['limit_validation'] == 'initial_estimates_pending_supervised_validation'
 
 
 def test_feedback_is_available_without_an_armed_session_and_uses_packet_timestamp(servo):
@@ -131,6 +133,7 @@ def test_feedback_is_available_without_an_armed_session_and_uses_packet_timestam
 
     # The canvas can stop its command subscription while state continues.
     call('stop')
+    assert 'piper_servo' in runtime.stopped_cards
     sdk.enabled = (False,) * 6
     state = runtime.driver.get_state()
     with patch.object(runtime.driver, 'get_state', return_value=state):
@@ -151,6 +154,14 @@ def test_feedback_is_available_without_an_armed_session_and_uses_packet_timestam
     feedback_node.timer()
     assert len(feedback_node.messages) == 1
     assert sdk.calls == []
+
+
+def test_rebinding_reopens_the_servo_runtime_lifecycle(servo):
+    call, _, _, runtime, _ = servo
+    call('stop')
+    assert 'piper_servo' in runtime.stopped_cards
+    assert call('start', input_topic='/test/control')['state'] == 'ready'
+    assert 'piper_servo' not in runtime.stopped_cards
 
 
 def test_feedback_callback_survives_bad_sdk_packet_and_publish_error(servo):
@@ -237,6 +248,52 @@ def test_arm_control_stop_disarms_stream(servo):
     assert len(joint_writes(sdk)) == 2
 
 
+@pytest.mark.parametrize('target', ['all', 'arm', 'gripper'])
+def test_scoped_halt_cancels_servo_only_for_arm_targets(servo, target):
+    call, feed, sdk, runtime, _ = servo
+    arm(call)
+    feed()
+    await_status(call, lambda result: result.get('applied_frames') == 1)
+    # The unified bundle publishes Arm control's Stop. The retained
+    # piper_stop card dispatches to this same legacy runtime handler.
+    result = runtime.halt(target)
+    assert result['operation_stopping'] is (target != 'gripper')
+    if target == 'gripper':
+        assert not runtime.cancel.is_set()
+        call('disarm')
+    status = await_status(call, lambda result: result['state'] == 'disarmed')
+    assert status['hold_submitted'] is True
+    assert len(joint_writes(sdk)) == 2
+
+
+def test_pending_stop_is_visible_while_hold_submission_is_in_flight(servo):
+    call, feed, sdk, _, bundle = servo
+    arm(call)
+    feed()
+    await_status(call, lambda result: result.get('applied_frames') == 1)
+    hold_started = threading.Event()
+    release_hold = threading.Event()
+    send = sdk.JointCtrl
+
+    def slow_hold(*target):
+        hold_started.set()
+        if not release_hold.wait(5):
+            raise RuntimeError('Test failed to release the hold')
+        send(*target)
+
+    with patch.object(sdk, 'JointCtrl', side_effect=slow_hold):
+        try:
+            assert call('disarm')['state'] == 'stopping'
+            assert hold_started.is_set()
+            result = call('info')
+            assert result['state'] == 'disarming'
+            tool = next(tool for tool in bundle.get_all_tools() if tool['name'] == 'piper_servo')
+            assert result['state'] in tool['inputSchema']['x-stop']['pending_states']
+        finally:
+            release_hold.set()
+        assert call('disarm')['hold_submitted'] is True
+
+
 @pytest.mark.parametrize('stop_path', ['block_motion', 'arm_control_stop'])
 def test_permission_revocation_cancels_servo_and_still_holds(servo, stop_path):
     call, feed, sdk, runtime, bundle = servo
@@ -244,13 +301,12 @@ def test_permission_revocation_cancels_servo_and_still_holds(servo, stop_path):
     arm(call)
     feed(increment_deg=1.)
     await_status(call, lambda result: result.get('applied_frames') == 1)
-    with patch.object(runtime.driver, 'cancel_motion', wraps=runtime.driver.cancel_motion) as cancel:
-        if stop_path == 'block_motion':
-            result = runtime.motion_permission('block_motion')
-        else:
-            result = bundle.dispatch('arm_control', {'action': 'stop'})
-        assert result['operation_stopping'] is True
-        cancel.assert_called_once()
+    if stop_path == 'block_motion':
+        result = runtime.motion_permission('block_motion')
+    else:
+        result = bundle.dispatch('arm_control', {'action': 'stop'})
+    assert result['operation_stopping'] is True
+    assert runtime.cancel.is_set() and runtime.driver.cancelled.is_set()
     assert not runtime.motion_enabled
     status = await_status(call, lambda result: result['state'] == 'disarmed')
     assert status['hold_submitted'] is True
