@@ -100,8 +100,9 @@ class LocoRelativeMovePlugin:
                            "Calls SDK directly without obstacle avoidance. "
                            "Local checks stop and latch on stale feedback, pose jumps, tilt, overspeed "
                            "and remote-controller input. "
-                           "Targets use the starting body frame. Completion requires position within "
-                           "8 cm and heading within 5 degrees, stable after stopping. "
+                           "Targets use the starting body frame. After settling, planar endpoint error and "
+                           "heading error must each be within 10% of the respective nonzero target. "
+                           "Absolute limits of 8 cm and 5 degrees also apply, including for zero targets. "
                            "Nonzero translation components have a configurable minimum (default 0.2 m/s); "
                            "rotation has a configurable minimum (default 0.3 rad/s).",
             "inputSchema": {

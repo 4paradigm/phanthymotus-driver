@@ -154,9 +154,9 @@ class PoseFeedback:
 
 class RelativeController:
     POSITION_TOLERANCE = .08
-    CORRECTION_SETTLE_DISTANCE = .06
     ANGLE_TOLERANCE = math.radians(5)
-    CORRECTION_SETTLE_ANGLE = math.radians(3.75)
+    RELATIVE_TOLERANCE = .10
+    SETTLE_FRACTION = .75
     SETTLE_SECONDS = .5
     STOP_SPEED = .05
     STOP_YAW_RATE = .05
@@ -178,14 +178,21 @@ class RelativeController:
         self.speed, self.yaw_speed = speed, yaw_speed
         self.min_speed = min_speed
         self.min_yaw_speed = min_yaw_speed
-        has_translation = target['x'] != 0 or target['y'] != 0
+        # Bound endpoint error in the starting frame, including cross-track drift.
+        # Zero-distance turns and zero-angle translations keep absolute drift limits.
+        distance = math.hypot(target['x'], target['y'])
+        self.position_tolerance = self.POSITION_TOLERANCE
+        self.angle_tolerance = self.ANGLE_TOLERANCE
+        if distance:
+            self.position_tolerance = min(self.position_tolerance, distance * self.RELATIVE_TOLERANCE)
+        if self.requested_turn:
+            self.angle_tolerance = min(self.angle_tolerance, abs(self.requested_turn) * self.RELATIVE_TOLERANCE)
+        has_translation = distance > 0
         self.final_turn_started = not has_translation
         self.phase = 'rotate' if not has_translation and target['yaw'] != 0 else 'translate'
         self.settle_since = None
         self.position_settling = False
-        self.position_correction = False
         self.angle_settling = False
-        self.angle_correction = False
         self.turn_speed_floor = min_yaw_speed
         self.turn_speed_changed_at = now
         self.best = float('inf')
@@ -212,8 +219,8 @@ class RelativeController:
     def step(self, pose, now):
         ex, ey, ea, distance = self.update_error(pose)
         if self.phase == 'rotate':
-            settle_angle = self.CORRECTION_SETTLE_ANGLE if self.angle_correction else self.ANGLE_TOLERANCE
-            if abs(ea) <= settle_angle:
+            # Aim inside the acceptance band, then allow for recoil during settling.
+            if abs(ea) <= self.angle_tolerance * self.SETTLE_FRACTION:
                 self.angle_settling = True
             self._progress(.2 * abs(ea), now, 'Rotation did not settle' if self.angle_settling else None)
             if self.angle_settling:
@@ -221,13 +228,12 @@ class RelativeController:
                 self.turn_speed_changed_at = now
                 if not self._settled(pose, now):
                     return (0., 0., 0.), False
-                if abs(ea) <= self.ANGLE_TOLERANCE:
-                    if distance <= self.POSITION_TOLERANCE:
+                if abs(ea) <= self.angle_tolerance:
+                    if distance <= self.position_tolerance:
                         return (0., 0., 0.), True
                     self._transition('translate', now)
                     return (0., 0., 0.), False
                 self.angle_settling = False
-                self.angle_correction = True
             self.settle_since = None
             if now - max(self.progress_time, self.turn_speed_changed_at) >= self.TURN_PROGRESS_WINDOW:
                 self.turn_speed_floor = min(self.yaw_speed, self.turn_speed_floor + self.TURN_SPEED_INCREMENT)
@@ -235,23 +241,20 @@ class RelativeController:
             rotation = math.copysign(min(self.yaw_speed, max(self.turn_speed_floor, 1.2 * abs(ea))), ea)
             return (0., 0., rotation), False
         self._progress(distance, now)
-        settle_distance = (self.CORRECTION_SETTLE_DISTANCE if self.position_correction
-                           else self.POSITION_TOLERANCE)
+        settle_distance = self.position_tolerance * self.SETTLE_FRACTION
         if distance <= settle_distance:
             self.position_settling = True
         if self.position_settling:
             # A target-edge crossing during deceleration is not a new correction.
             if not self._settled(pose, now):
                 return (0., 0., 0.), False
-            if distance <= self.POSITION_TOLERANCE:
-                if abs(wrap(self.yaw - pose['yaw'])) > self.ANGLE_TOLERANCE:
+            if distance <= self.position_tolerance:
+                if abs(wrap(self.yaw - pose['yaw'])) > self.angle_tolerance:
                     self.final_turn_started = True
                     self._transition('rotate', now)
                     return (0., 0., 0.), False
                 return (0., 0., 0.), True
             self.position_settling = False
-            self.position_correction = True
-            settle_distance = self.CORRECTION_SETTLE_DISTANCE
         self.settle_since = None
         heading = self.initial['odom_yaw'] + pose['yaw'] - self.initial['yaw']
         c, s = math.cos(heading), math.sin(heading)
@@ -278,9 +281,7 @@ class RelativeController:
         self.error['phase'] = phase
         self.settle_since = None
         self.position_settling = False
-        self.position_correction = False
         self.angle_settling = False
-        self.angle_correction = False
         self.turn_speed_floor = self.min_yaw_speed
         self.turn_speed_changed_at = now
         self.best, self.progress_time = float('inf'), now

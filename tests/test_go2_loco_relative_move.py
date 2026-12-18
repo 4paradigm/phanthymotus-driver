@@ -122,6 +122,59 @@ class TestContract(unittest.TestCase):
 
 
 class TestMotion(unittest.TestCase):
+    def test_previous_short_stops_do_not_complete(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        for distance, turn, x, y, angle in (
+            (.30, 0, .22922, .01817, 4.90),
+            (.30, 0, .28, .025, 0),
+            (0, 30, 0., 0., 26.48),
+            (0, -30, 0., 0., -26.48),
+        ):
+            with self.subTest(distance=distance, turn=turn, x=x):
+                target = dict(x=distance, y=0., yaw=math.radians(turn))
+                ctrl = RelativeController(initial, target, .2, .4, 0.)
+                for t in (0., .6):
+                    pose = dict(x=x, y=y, yaw=math.radians(angle), speed=0.,
+                                angular_speed=0., odom_stamp=t)
+                    cmd, done = ctrl.step(pose, t)
+                    self.assertFalse(done)
+                    if turn:
+                        self.assertGreater(cmd[2] * turn, 0.)
+                    else:
+                        self.assertGreater(cmd[0] * (distance - x) - cmd[1] * y, 0.)
+
+    def test_tolerances_follow_request_with_absolute_caps(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        for x, y, angle, meters, degrees in (
+            (.3, 0, 0, .03, 5), (0, -.4, -30, .04, 3),
+            (.3, .4, 60, .05, 5), (0, 0, 30, .08, 3), (-5., 0, 180, .08, 5),
+        ):
+            with self.subTest(x=x, y=y, angle=angle):
+                target = dict(x=x, y=y, yaw=math.radians(angle))
+                ctrl = RelativeController(initial, target, .2, .4, 0.)
+                self.assertAlmostEqual(ctrl.position_tolerance, meters)
+                self.assertAlmostEqual(math.degrees(ctrl.angle_tolerance), degrees)
+
+    def test_combined_move_rechecks_planar_error_after_turn(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        target = dict(x=.3, y=.4, yaw=math.radians(30))
+        ctrl = RelativeController(initial, target, .2, .4, 0.)
+
+        def step(t, x, angle):
+            pose = dict(x=x, y=.4, yaw=math.radians(angle), speed=0.,
+                        angular_speed=0., odom_stamp=t)
+            return ctrl.step(pose, t)
+
+        step(0., .30, 0.)
+        step(.6, .30, 0.)
+        self.assertEqual(ctrl.phase, "rotate")
+        step(.7, .36, 29.)
+        self.assertEqual(step(1.3, .36, 29.), ((0., 0., 0.), False))
+        self.assertEqual(ctrl.phase, "translate")
+        step(1.4, .30, 26.9)
+        self.assertEqual(step(2., .30, 26.9), ((0., 0., 0.), False))
+        self.assertEqual(ctrl.phase, "rotate")
+
     def test_turn_boundary_crossing_waits_for_stop_before_correcting(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
         target = dict(x=0., y=0., yaw=math.radians(30))
@@ -132,20 +185,20 @@ class TestMotion(unittest.TestCase):
                         speed=0., angular_speed=angular_speed, odom_stamp=now)
             return controller.step(pose, now)
 
-        self.assertEqual(step(25.8, .07, 3.85), ((0., 0., 0.), False))
-        self.assertEqual(step(24.8, .06, 4.05), ((0., 0., 0.), False))
-        self.assertEqual(step(24.8, .02, 4.15), ((0., 0., 0.), False))
-        self.assertEqual(step(24.8, .02, 4.75), ((0., 0., .3), False))
-        self.assertEqual(step(25.8, .06, 4.95), ((0., 0., .3), False))
-        self.assertEqual(step(26.5, .06, 5.15), ((0., 0., 0.), False))
-        self.assertEqual(step(25.4, .02, 5.25), ((0., 0., 0.), False))
-        self.assertEqual(step(25.4, .02, 5.85), ((0., 0., 0.), True))
+        self.assertEqual(step(27.9, .07, 3.85), ((0., 0., 0.), False))
+        self.assertEqual(step(26.9, .06, 4.05), ((0., 0., 0.), False))
+        self.assertEqual(step(26.9, .02, 4.15), ((0., 0., 0.), False))
+        self.assertEqual(step(26.9, .02, 4.75), ((0., 0., .3), False))
+        self.assertEqual(step(27.4, .06, 4.95), ((0., 0., .3), False))
+        self.assertEqual(step(28.1, .06, 5.15), ((0., 0., 0.), False))
+        self.assertEqual(step(27.1, .02, 5.25), ((0., 0., 0.), False))
+        self.assertEqual(step(27.1, .02, 5.85), ((0., 0., 0.), True))
 
     def test_settled_turn_still_corrects_position_outside_tolerance(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
         target = dict(x=0., y=0., yaw=math.radians(30))
         controller = RelativeController(initial, target, .2, .4, 0.)
-        pose = dict(x=.09, y=0., yaw=math.radians(26.), speed=0.,
+        pose = dict(x=.09, y=0., yaw=math.radians(28.), speed=0.,
                     angular_speed=0., odom_stamp=6.3)
 
         self.assertEqual(controller.step(pose, 6.3), ((0., 0., 0.), False))
@@ -172,12 +225,12 @@ class TestMotion(unittest.TestCase):
 
                 for angle, now, speed in ((18, 1., .30), (18.4, 1.5, .30),
                                           (18.5, 1.75, .35), (19, 2.5, .40),
-                                          (19, 3.25, .40), (27, 3.5, 0.)):
+                                          (19, 3.25, .40), (28, 3.5, 0.)):
                     command, done = step(angle, now)
                     self.assertEqual(command[:2], (0., 0.))
                     self.assertAlmostEqual(command[2], direction * speed)
                     self.assertFalse(done)
-                self.assertEqual(step(27, 4.1), ((0., 0., 0.), True))
+                self.assertEqual(step(28, 4.1), ((0., 0., 0.), True))
 
     def test_position_boundary_crossing_waits_for_stop_before_correcting(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
@@ -188,20 +241,20 @@ class TestMotion(unittest.TestCase):
             pose = dict(x=x, y=0., yaw=0., speed=speed, angular_speed=0., odom_stamp=now)
             return controller.step(pose, now)
 
-        self.assertEqual(step(.227, .09, 2.), ((0., 0., 0.), False))
-        self.assertEqual(step(.215, .06, 2.1), ((0., 0., 0.), False))
-        self.assertEqual(step(.215, .01, 2.2), ((0., 0., 0.), False))
-        self.assertEqual(step(.215, .01, 2.8), ((.2, 0., 0.), False))
-        self.assertEqual(step(.227, .06, 2.9), ((.2, 0., 0.), False))
-        self.assertEqual(step(.245, .06, 3.), ((0., 0., 0.), False))
-        self.assertEqual(step(.235, .01, 3.1), ((0., 0., 0.), False))
-        self.assertEqual(step(.235, .01, 3.7), ((0., 0., 0.), True))
+        self.assertEqual(step(.28, .09, 2.), ((0., 0., 0.), False))
+        self.assertEqual(step(.269, .06, 2.1), ((0., 0., 0.), False))
+        self.assertEqual(step(.269, .01, 2.2), ((0., 0., 0.), False))
+        self.assertEqual(step(.269, .01, 2.8), ((.2, 0., 0.), False))
+        self.assertEqual(step(.275, .06, 2.9), ((.2, 0., 0.), False))
+        self.assertEqual(step(.281, .06, 3.), ((0., 0., 0.), False))
+        self.assertEqual(step(.271, .01, 3.1), ((0., 0., 0.), False))
+        self.assertEqual(step(.271, .01, 3.7), ((0., 0., 0.), True))
 
     def test_straight_move_finishes_after_one_settle_within_both_tolerances(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
         target = dict(x=.3, y=0., yaw=0.)
         controller = RelativeController(initial, target, .2, .5, 0.)
-        pose = dict(x=.242, y=0., yaw=math.radians(3.22),
+        pose = dict(x=.282, y=0., yaw=math.radians(3.22),
                     speed=0., angular_speed=0., odom_stamp=4.25)
         self.assertEqual(controller.step(pose, 4.25), ((0., 0., 0.), False))
         pose["odom_stamp"] = 4.75
@@ -216,7 +269,10 @@ class TestMotion(unittest.TestCase):
         self.assertEqual(len(events), 1)
         ident, status, summary, tool = events[0]
         self.assertEqual((ident, status, tool), (result["action_id"], "completed", "loco_relative_move"))
-        self.assertLessEqual(summary["position_error_m"], RelativeController.POSITION_TOLERANCE)
+        length = math.hypot(args.get("x", 0), args.get("y", 0))
+        self.assertLessEqual(summary["position_error_m"], min(.08, length * .1) if length else .08)
+        angle = args.get("angle", 0)
+        self.assertLessEqual(abs(summary["angle_error_deg"]), min(5., angle * .1) if angle else 5.)
         self.assertLess(len(__import__("json").dumps(summary)), 600)
         for vx, vy, vyaw in sim.sent:
             self.assertFalse((vx or vy) and vyaw, "translation and rotation sent together")
@@ -231,7 +287,7 @@ class TestMotion(unittest.TestCase):
 
     def test_lateral_move_completes(self):
         sim = self.run_move({"y": -.4})
-        self.assertAlmostEqual(sim.y, -.4, delta=.08)
+        self.assertAlmostEqual(sim.y, -.4, delta=.04)
 
 
 class TestStopAndFaults(unittest.TestCase):
