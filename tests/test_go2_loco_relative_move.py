@@ -282,6 +282,24 @@ class TestMotion(unittest.TestCase):
                 self.assertEqual(step(36.32, 7.15, .02), ((0., 0., 0.), False))
                 self.assertEqual(step(36.32, 7.70, .02), ((0., 0., 0.), True))
 
+    def test_settled_exactly_at_relative_limit_requests_correction(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        for target, settled in (
+            (dict(x=.625, y=0., yaw=0.), dict(x=.5625, yaw=0.)),
+            (dict(x=0., y=0., yaw=.625), dict(x=0., yaw=.5625)),
+        ):
+            with self.subTest(target=target):
+                ctrl = RelativeController(initial, target, .2, .4, 0.)
+                pose = dict(initial, x=target["x"], yaw=target["yaw"],
+                            speed=.06, angular_speed=.06, odom_stamp=.1)
+                self.assertEqual(ctrl.step(pose, .1), ((0., 0., 0.), False))
+                pose.update(settled, speed=0., angular_speed=0., odom_stamp=.2)
+                self.assertEqual(ctrl.step(pose, .2), ((0., 0., 0.), False))
+                pose["odom_stamp"] = .8
+                command, complete = ctrl.step(pose, .8)
+                self.assertFalse(complete)
+                self.assertTrue(any(command))
+
     def test_turn_boundary_crossing_waits_for_stop_before_correcting(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
         target = dict(x=0., y=0., yaw=math.radians(30))

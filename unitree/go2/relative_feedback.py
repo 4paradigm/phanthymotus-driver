@@ -185,7 +185,7 @@ class RelativeController:
         self.min_yaw_speed = min_yaw_speed
         # Bound endpoint error in the starting frame, including cross-track drift.
         # Zero-distance turns and zero-angle translations keep absolute drift limits.
-        distance = math.hypot(target['x'], target['y'])
+        self.requested_distance = distance = math.hypot(target['x'], target['y'])
         self.position_tolerance = self.POSITION_TOLERANCE
         self.angle_tolerance = self.ANGLE_TOLERANCE
         if distance:
@@ -224,6 +224,16 @@ class RelativeController:
                           heading_error_deg=math.degrees(ea), phase=self.phase)
         return ex, ey, ea, distance
 
+    def _within_position_tolerance(self, error):
+        return (error <= self.position_tolerance
+                and (not self.requested_distance
+                     or error < self.requested_distance * self.RELATIVE_TOLERANCE))
+
+    def _within_angle_tolerance(self, error):
+        return (error <= self.angle_tolerance
+                and (not self.requested_turn
+                     or error < abs(self.requested_turn) * self.RELATIVE_TOLERANCE))
+
     def step(self, pose, now):
         ex, ey, ea, distance = self.update_error(pose)
         if self.phase == 'rotate':
@@ -236,8 +246,8 @@ class RelativeController:
                 self.turn_speed_changed_at = now
                 if not self._settled(pose, now):
                     return (0., 0., 0.), False
-                if abs(ea) <= self.angle_tolerance:
-                    if distance <= self.position_tolerance:
+                if self._within_angle_tolerance(abs(ea)):
+                    if self._within_position_tolerance(distance):
                         return (0., 0., 0.), True
                     self._transition('translate', now)
                     return (0., 0., 0.), False
@@ -256,8 +266,8 @@ class RelativeController:
             # A target-edge crossing during deceleration is not a new correction.
             if not self._settled(pose, now):
                 return (0., 0., 0.), False
-            if distance <= self.position_tolerance:
-                if abs(wrap(self.yaw - pose['yaw'])) > self.angle_tolerance:
+            if self._within_position_tolerance(distance):
+                if not self._within_angle_tolerance(abs(wrap(self.yaw - pose['yaw']))):
                     self.final_turn_started = True
                     self._transition('rotate', now)
                     return (0., 0., 0.), False
