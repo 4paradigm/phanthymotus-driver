@@ -41,14 +41,10 @@ def configure_body_dds(path, config):
 
 
 def select_hikvision_config():
-    """Use the approved mounted YAML when Compose supplied no explicit path."""
-    override = os.environ.get("CONFIG_PATH")
-    if override:
+    """Do not replace the image defaults by mounting a complete driver YAML."""
+    if os.environ.get("CONFIG_PATH"):
         return
     os.environ.pop("CONFIG_PATH", None)
-    mounted = Path("/run/secrets/m20_hikvision_driver.yaml")
-    if mounted.is_file():
-        os.environ["CONFIG_PATH"] = str(mounted)
 
 
 def main():

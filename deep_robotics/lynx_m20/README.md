@@ -115,29 +115,23 @@ The decoder reads credentials through its private stdin rather than process argu
 
 ## HIKMICRO configuration
 
-The normal service fragment mounts a complete Driver YAML at `/run/secrets/m20_hikvision_driver.yaml`.
-When `CONFIG_PATH` is empty, the entry point selects that file only if it is a regular file;
-an explicit `M20_HIKVISION_CONFIG_PATH` takes precedence. Without a mount the image defaults remain active.
+Deployment follows the Agent Core standard flow: only `/deploy/service.yml` is consumed. Credentials and TLS trust are bound read-only under `/run/secrets/`; the full driver YAML mount and the local-tool override are removed because the standard flow never consumes them.
+
+### Required secrets
+
+The image reads credentials from the JSON file mounted at `/run/secrets/m20_hikvision.json`. The service fragment requires the deployment operator to mount three files read-only:
+
+- `/run/secrets/m20_hikvision.json` — credential JSON referenced by `credential_file`
+- `/run/secrets/m20_hikvision_device_cert.pem` — device TLS trust certificate
+- `/run/secrets/m20_hikvision_driver.yaml` — the approved Pro YAML
+
+The first two are bound in `service.yml`; the third is not consumed by the standard flow and is dropped from this image.
+
 Credential JSON and device certificate are separate read-only binds; never add credentials to YAML or Git.
-`deploy/service.yml` is the Agent Core single-service fragment. `hikvision.override.yml` is a standard
-Compose override for a generated project, consumed with `docker compose -f <generated.yml> -f
-deep_robotics/lynx_m20/deploy/hikvision.override.yml config` before an approved deployment.
-Use the same generated service key `deep-robotics-lynx-m20`; the override is not a standalone service fragment.
+
+`deploy/service.yml` is the Agent Core single-service fragment.
 
 PyAV 15.1.0 is pinned in requirements.txt because the RTSP decoder needs libav; this adds a binary wheel to the M20 image. Dependencies are installed before source copies with pip cache disabled; no second decoder, model, or new archive is included.
-
-### Remote Container Manager
-
-The image declares its deployment requirements in `/deploy/m20-card.json`.
-The workbench resolves this contract against an approved per-robot
-`/opt/phanthy-motus/lynx-m20-cards.json` before replacing the driver. The
-profile is maintained on the robot, never bundled with the image.
-
-For this card the profile must select the Pro variant and reference the
-approved credential, device certificate and full Driver configuration. The
-workbench mounts them read-only and loads the full configuration at startup.
-The device profile must explicitly enable `inspection_camera` and approve
-any unencrypted RTSP preview. HTTPS snapshot verification remains required.
 ## Lights
 
 The standalone `lights` actuator card is registered on both Lynx M20 Standard
