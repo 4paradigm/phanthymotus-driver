@@ -33,8 +33,7 @@ class Navigator:
         self.pre_send = lambda: None
         self.ack = 0
 
-    def latest_report(self, command):
-        assert command == 6
+    def latest_estop(self):
         return getattr(self, 'basic', (None, {"state": "waiting"}))
 
     def request(self, kind, command, items=None, *, before_send=None):
@@ -123,7 +122,7 @@ def test_registration_and_lifecycle(enabled):
     nodes.lock = threading.Lock()
     nodes._received_at = {}
     nodes.values = {}
-    nodes.native.latest_report.return_value = (None, {"state": "waiting"})
+    nodes.native.latest_estop.return_value = (None, {"state": "waiting"})
     with patch.object(m20, "M20Nodes", return_value=nodes), patch.object(
         m20, "M20CameraPlugin", return_value=SimpleNamespace(get_tool=lambda: {"name": "camera"})
     ):
@@ -215,11 +214,46 @@ def test_unsafe_or_conflicting_feedback_is_rejected(rig, ros, items, age):
     assert not rig.native.sent
 
 
+@pytest.mark.parametrize("bad", [None, (1, None), ("bad", {}), (float("nan"), {})])
+def test_bad_native_snapshot_blocks_run_but_not_driver_start(rig, bad):
+    rig.native.basic = bad
+    assert rig.call("start")["state"] == "ready"
+    with pytest.raises(ValueError, match="硬急停反馈"):
+        rig.move()
+    assert not rig.native.sent
+
+
 def test_new_corrupt_native_report_overrides_clear_ros(rig):
     rig.native.basic = (None, {"state": "invalid", "report": "1002:6"})
     with pytest.raises(ValueError, match="硬急停"):
         rig.move()
     assert not rig.native.sent
+
+
+@pytest.mark.parametrize("fields", [{"HES": 1}, {"HES": "0"}])
+def test_partial_report_never_clears_a_veto(rig, fields):
+    client = m20.BasicServerClient({})
+    rig.native.latest_estop = client.latest_estop
+    client._remember(packet(1002, 6, **fields))
+    client._remember(packet(1002, 6, BasicStatus={"Gait": 0}))
+    with pytest.raises(ValueError, match="硬急停"):
+        rig.move()
+    client._remember(packet(1002, 6, HES=0))
+    before = client.latest_estop()
+    client._remember(packet(1002, 6, BasicStatus={"Gait": 1}))
+    assert client.latest_estop() == before
+    assert "1002/6" in rig.call("info")["description"]
+    assert not rig.native.sent
+
+
+def test_cancel_during_last_feedback_read_prevents_write(rig):
+    def interrupt():
+        rig.call("cancel")
+        return None, {}
+    rig.native.pre_send = lambda: setattr(rig.native, "latest_estop", interrupt)
+    rig.move()
+    assert rig.terminal()["state"] == "cancelled"
+    assert not rig.native.sent and (1004, 1) not in rig.native.calls
 
 
 def test_send_failure_without_id_keeps_interlock_no_global_cancel(rig):

@@ -155,7 +155,12 @@ class RelativeLoco:
     def _check_estop(self):
         # ROS and the native heartbeat are independent sources. A fresh unsafe
         # or malformed reading must never be masked by a clear reading elsewhere.
-        received, report = self.nodes.native.latest_report(6)
+        sample = self.nodes.native.latest_estop()
+        if not isinstance(sample, tuple) or len(sample) != 2 or not isinstance(sample[1], dict):
+            raise ValueError("原厂硬急停反馈格式无效")
+        received, report = sample
+        if received is not None and (type(received) not in (int, float) or not math.isfinite(received)):
+            raise ValueError("原厂硬急停反馈时间无效")
         if report.get("state") in ("invalid", "error"):
             raise ValueError("硬急停触发或状态未知，原厂 1002/6 报文无效")
         with self.nodes.lock:
@@ -401,7 +406,13 @@ class RelativeLoco:
 
             def before_send():
                 self._guard(send_by, stationary=True)
-                result.update(needs_cancel=True, stop_unconfirmed=True)
+                # A stop can arrive while the feedback checks wait on a lock.
+                with self._lock:
+                    if self._closed or self._cancel.is_set():
+                        raise ValueError("已取消，未下发目标")
+                    if time.monotonic() >= send_by:
+                        raise TimeoutError("起点已过期，未下发目标")
+                    result.update(needs_cancel=True, stop_unconfirmed=True)
 
             sent = self.nodes.native.submit_navigation_goal(goal_items(target), before_send=before_send)
             if sent.get("state") != "submitted":

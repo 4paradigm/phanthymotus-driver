@@ -144,6 +144,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self._reports: dict[str, tuple[float, dict]] = {}
+        self._estop = (None, {})
         self._report_errors = {}
         self._location = None
         self.last_error = None
@@ -225,10 +226,17 @@ class BasicServerClient:
             if error:
                 if key == "1002:6":
                     self._reports.pop(key, None)  # Never reuse obsolete HES after a bad report.
+                    self._estop = (None, {"state": "invalid"})
                 self._report_errors[key] = error
                 return body
             self._report_errors.pop(key, None)
             self._reports[key] = time.monotonic(), payload
+            if key == "1002:6":
+                # A partial update such as Gait alone must neither clear a veto
+                # nor refresh the age of the preceding clear HES reading.
+                items = body["Items"]
+                if "HES" in items or "HES" in items.get("BasicStatus", {}):
+                    self._estop = self._reports[key]
             if kind == NAVIGATION_GOAL and message_id in self._pending_goal_ids:
                 # An acknowledgement or progress frame can precede completion in the same read.
                 items = body.get("Items")
@@ -247,6 +255,10 @@ class BasicServerClient:
                     "confidence": confidence if _finite_number(confidence) else None,
                 }
         return body
+
+    def latest_estop(self):
+        with self._state_lock:
+            return self._estop
 
     def latest_report(self, command: int, now=None) -> tuple[float | None, dict]:
         """Return the receipt time and the last valid heartbeat report or its status."""
@@ -360,6 +372,7 @@ class BasicServerClient:
         with self._state_lock:
             tcp, self._tcp = self._tcp, None
             self._reports.clear()
+            self._estop = (None, {})
             self._report_errors.clear()
             self._location = None
             if self._last_goal is not None and self._last_goal["reply_state"] == "pending":
