@@ -184,6 +184,24 @@ HAND_DEFAULT_OPEN = [
 HAND_DEFAULT_CLOSED = [0] * HAND_POSITION_COUNT
 HAND_DEFAULT_THUMB_CLOSE = [100, 1000, 100, 1000]
 
+# Adam Pro reports hand feedback INVERTED relative to the command: a fully
+# extended channel reads 0 on the raw DDS while a fully curled channel reads
+# 1800. Map [0, 1800] -> [1000, 0] before the standard 0..1000 clamp. Enabled
+# via ``hand.feedback_profile = adam_pro_inverted_1800``.
+HAND_RAW_FEEDBACK_MAX = 1800
+
+
+def _invert_hand_positions(positions) -> list[int]:
+    """Invert Adam Pro raw hand feedback into the 0..1000 command convention."""
+    result = []
+    for raw in positions:
+        if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+            result.append(HAND_POSITION_MIN)
+            continue
+        value = max(0, min(HAND_RAW_FEEDBACK_MAX, int(raw)))
+        result.append(round(HAND_POSITION_MAX * (HAND_RAW_FEEDBACK_MAX - value) / HAND_RAW_FEEDBACK_MAX))
+    return result
+
 
 def _coerce_hand_positions(values, *, limit: int, expected: int = HAND_POSITION_COUNT) -> list[int]:
     """Validate and clamp a raw hand position vector.
@@ -215,12 +233,18 @@ def _coerce_hand_positions(values, *, limit: int, expected: int = HAND_POSITION_
     return result
 
 
-def _normalize_hand_state_positions(position) -> list[int]:
-    """Return HandState_ positions in Adam's effective 0..1000 range."""
+def _normalize_hand_state_positions(position, *, invert=False) -> list[int]:
+    """Return HandState_ positions in Adam's effective 0..1000 range.
+
+    ``invert`` maps the inverted Adam Pro raw feedback (0=extended, 1800=curled)
+    back to the command convention before clamping.
+    """
     try:
         raw_positions = list(position)[:HAND_POSITION_COUNT]
     except (TypeError, ValueError):
         raw_positions = []
+    if invert:
+        raw_positions = _invert_hand_positions(raw_positions)
 
     try:
         positions = _coerce_hand_positions(
@@ -235,9 +259,10 @@ def _normalize_hand_state_positions(position) -> list[int]:
     return positions[:HAND_POSITION_COUNT]
 
 
-def _hand_state_payload(position, received_at_ms: int, *, fresh: bool) -> dict:
+def _hand_state_payload(position, received_at_ms: int, *, fresh: bool,
+                        invert: bool = False, raw_position=None) -> dict:
     """Convert HandState_ into the payload returned by hand.get_state."""
-    positions = _normalize_hand_state_positions(position)
+    positions = _normalize_hand_state_positions(position, invert=invert)
 
     def side(values):
         return {
@@ -249,7 +274,7 @@ def _hand_state_payload(position, received_at_ms: int, *, fresh: bool) -> dict:
 
     now_ms = int(time.time() * 1000)
     age_ms = max(0, now_ms - int(received_at_ms))
-    return {
+    payload = {
         "timestamp_ms": now_ms,
         "received_at_ms": int(received_at_ms),
         "age_ms": age_ms,
@@ -259,6 +284,9 @@ def _hand_state_payload(position, received_at_ms: int, *, fresh: bool) -> dict:
         "left": side(positions[:6]),
         "right": side(positions[6:12]),
     }
+    if raw_position is not None:
+        payload["raw_position"] = list(raw_position)[:HAND_POSITION_COUNT]
+    return payload
 
 
 def _destroy_ros_node(executor, node):
@@ -278,8 +306,9 @@ def _destroy_ros_node(executor, node):
 class HandStateCache:
     """Own one DDS hand-state reader and fan its samples out to plugins."""
 
-    def __init__(self, subscriber=None):
+    def __init__(self, subscriber=None, invert_feedback=False):
         self._subscriber = subscriber
+        self._invert_feedback = bool(invert_feedback)
         self._closed = False
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
@@ -398,6 +427,8 @@ class HandStateCache:
             received_monotonic = self._received_monotonic
         if position is None or not self._fresh(received_monotonic, timeout_sec):
             return None
+        if self._invert_feedback:
+            position = _invert_hand_positions(position)
         return position
 
     def snapshot(self, timeout_sec: float, *, strict=False) -> dict | None:
@@ -413,10 +444,14 @@ class HandStateCache:
             if len(position) != 12 or any(isinstance(v, bool) or not isinstance(v, (int, np.integer))
                                           or v < 0 for v in position):
                 return None
+        raw = list(position)
+        if self._invert_feedback:
+            position = _invert_hand_positions(position)
         return _hand_state_payload(
             position,
             received_at_ms,
             fresh=self._fresh(received_monotonic, timeout_sec),
+            raw_position=raw if self._invert_feedback else None,
         )
 
     def status(self, timeout_sec: float) -> dict:
@@ -5934,8 +5969,12 @@ class AdamDeviceBundle:
         )
         hand_enabled = plugins_cfg.get("hand", {}).get("enabled", True)
         hand_state_enabled = plugins_cfg.get("hand_state", {}).get("enabled", True)
+        hand_feedback_inverted = (
+            str(plugins_cfg.get("hand", {}).get("feedback_profile", "")).strip().lower()
+            == "adam_pro_inverted_1800"
+        )
         self._hand_state_cache = (
-            HandStateCache(dds_handstate_sub)
+            HandStateCache(dds_handstate_sub, invert_feedback=hand_feedback_inverted)
             if hand_enabled or hand_state_enabled else None
         )
 

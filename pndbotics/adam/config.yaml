@@ -103,8 +103,10 @@ plugins:
     enabled: true
   hand:
     enabled: true
-    # Verified on Adam: all 12 hand channels move in the effective 0..1000
-    # range. Values from 1000..1800 are a dead band; 1800 equals 1000.
+    # Adam Pro hand feedback is INVERTED relative to the command: an extended
+    # channel reads 0 and a curled channel reads 1800 on the raw DDS. The
+    # profile below maps raw -> 0..1000 on read; sending stays unchanged.
+    feedback_profile: "adam_pro_inverted_1800"
     hand_type: "adam_client"
     position_max: 1000
     control_rate_hz: 400
