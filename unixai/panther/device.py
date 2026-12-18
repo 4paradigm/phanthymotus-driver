@@ -1670,7 +1670,7 @@ class PantherDevice:
 
     def head_check_available(self, owner: str) -> None:
         """Called under _head_gate: prevent head and head_servo from fighting."""
-        if getattr(self, "_closed", False):
+        if self._closed:
             raise RuntimeError("Panther device is closing")
         if owner != "head_servo" and self._head_servo is not None and self._head_servo._reserved:
             raise RuntimeError("head_servo owns the head; confirm its hold stop first")
@@ -1679,15 +1679,15 @@ class PantherDevice:
         if owner != "head" and head_active:
             raise RuntimeError("explicit head motion is still active; call stop first")
 
-    def head_servo_prepare(self, dry_run: bool = False) -> None:
+    def head_servo_prepare(self, dry_run: bool = False, max_age_s: float = 0.5) -> None:
         if not dry_run:
             self._ensure_motion_ready()
             self._require_controller("head_forward_position_controller")
-            self.head_servo_state(dry_run=False)
+            self.head_servo_state(dry_run=False, max_age_s=max_age_s)
             if not self._head_publisher_matched(self._head_pub):
                 raise RuntimeError("head command publisher has no matched subscriber")
 
-    def head_servo_state(self, *, dry_run: bool = False):
+    def head_servo_state(self, *, dry_run: bool = False, max_age_s: float = 0.5):
         cfg = self._cfg["plugins"].get("head", {})
         cfg_limits = {
             HEAD_JOINTS[0]: (
@@ -1701,7 +1701,8 @@ class PantherDevice:
         }
         joint_msg, received = self._get("joints")
         measured = None
-        if joint_msg is not None and fresh(received):
+        measured_stale = False
+        if joint_msg is not None and fresh(received, max_age_s):
             current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
             if all(name in current for name in HEAD_JOINTS):
                 measured = (
@@ -1710,10 +1711,13 @@ class PantherDevice:
                 )
         if measured is None:
             if not dry_run:
-                raise RuntimeError("fresh /joint_states with head joints is required for head_servo")
+                raise RuntimeError(
+                    f"fresh /joint_states (<= {max_age_s:g}s) with head joints is required for head_servo"
+                )
+            measured_stale = True
             measured = (0.0, 0.0)
 
-        live_limits = getattr(self, "_joint_limits", {}) or {}
+        live_limits = self._joint_limits
         effective = {}
         for name in HEAD_JOINTS:
             c_lo, c_hi = cfg_limits[name]
@@ -1727,18 +1731,20 @@ class PantherDevice:
             if lo > hi:
                 raise RuntimeError(f"configured and live URDF limits do not overlap for {name}")
             effective[name] = (lo, hi)
-        return measured, (effective[HEAD_JOINTS[0]], effective[HEAD_JOINTS[1]])
+        return measured, (effective[HEAD_JOINTS[0]], effective[HEAD_JOINTS[1]]), measured_stale
 
-    def head_servo_publish(self, yaw_rad: float, pitch_rad: float, *, moving: bool = True) -> bool:
+    def head_servo_publish(
+        self, yaw_rad: float, pitch_rad: float, *, moving: bool = True, max_age_s: float = 0.5
+    ) -> bool:
         """Publish a bounded head position target on domain 0."""
         if moving:
             self._ensure_motion_ready()
             states, received = self._get("controllers")
-            if (not fresh(received, 3.0) or not states
+            if (not fresh(received, max_age_s) or not states
                     or states.get("head_forward_position_controller") != "active"):
                 raise RuntimeError("head controller state is stale or inactive")
         matched = self._head_publisher_matched(self._head_pub)
-        if moving and (not matched or getattr(self, "_closed", False)):
+        if moving and (not matched or self._closed):
             raise RuntimeError("head command subscriber disappeared or device is closing")
         if self._head_pub is not None:
             from std_msgs.msg import Float64MultiArray
@@ -1751,16 +1757,19 @@ class PantherDevice:
         action = args.get("action", "look")
         if action in ("look", "home"):
             self._ensure_motion_ready()
-        gate = getattr(self, "_head_gate", None)
-        if gate is not None:
-            with gate:
-                if action in ("look", "home", "stop", "cancel"):
-                    if getattr(self, "_head_servo", None) is not None:
-                        self._head_servo.pause_for_explicit_command()
-                    if action in ("look", "home"):
-                        self.head_check_available("head")
-                return self._head_impl(args)
-        return self._head_impl(args)
+        with self._head_gate:
+            if action in ("stop", "cancel"):
+                result = self._head_impl(args)
+                if self._head_servo is not None:
+                    result["head_servo"] = self._head_servo.pause_for_explicit_command(
+                        require_confirmed=False
+                    )
+                return result
+            if action in ("look", "home"):
+                if self._head_servo is not None:
+                    self._head_servo.pause_for_explicit_command(require_confirmed=True)
+                self.head_check_available("head")
+            return self._head_impl(args)
 
     def _head_impl(self, args: dict) -> dict:
         action = args.get("action", "look")

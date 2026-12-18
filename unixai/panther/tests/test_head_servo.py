@@ -78,12 +78,14 @@ class FakeHeadDevice:
         self._ensure_motion_ready = Mock()
         self._head_impl = Mock(return_value={"state": "queued"})
 
-    def head_servo_state(self, *, dry_run: bool = False):
+    def head_servo_state(self, *, dry_run: bool = False, max_age_s: float = 0.5):
         if self.fail_state and not dry_run:
             raise RuntimeError("fresh /joint_states with head joints is required for head_servo")
-        return self.measured, self.limits
+        return self.measured, self.limits, self.fail_state
 
-    def head_servo_publish(self, yaw_rad: float, pitch_rad: float, *, moving: bool = True) -> bool:
+    def head_servo_publish(
+        self, yaw_rad: float, pitch_rad: float, *, moving: bool = True, max_age_s: float = 0.5
+    ) -> bool:
         if moving and not self.matched:
             raise RuntimeError("head command subscriber disappeared")
         self.published.append((float(yaw_rad), float(pitch_rad), bool(moving)))
@@ -123,7 +125,7 @@ def make_cmd(clock: Clock, seq: int = 1, values=None, ttl_ms: int = 300, **overr
 class HeadServoSchemaTest(unittest.TestCase):
     def test_config_defaults_to_dry_run_and_manifest_declares_head_servo(self):
         cfg = _real_config()
-        self.assertTrue(cfg["plugins"]["head_servo"]["enabled"])
+        self.assertIs(cfg["plugins"]["head_servo"]["enabled"], False)
         self.assertIs(cfg["plugins"]["head_servo"]["dry_run"], True)
         driver_yaml = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn({"name": "head_servo", "type": "actuator"}, driver_yaml["cards"])
@@ -135,7 +137,7 @@ class HeadServoSchemaTest(unittest.TestCase):
         minimal_cfg = {
             "plugins": {
                 "head": cfg["plugins"]["head"],
-                "head_servo": cfg["plugins"]["head_servo"],
+                "head_servo": {**cfg["plugins"]["head_servo"], "enabled": True},
             }
         }
         built = plugins.build_plugins(minimal_cfg, "test", device)
@@ -373,11 +375,18 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertTrue(self.servo._stop_confirmed)
         self.assertFalse(self.device.published[-1][2])
 
-        # Re-arm and break subscriber -> explicit head must be refused.
+        # Re-arm and break subscriber -> explicit head motion must be refused,
+        # while explicit head stop/cancel must still succeed and report servo hold state.
         self.servo._arm()
         self.device.matched = False
         with self.assertRaisesRegex(RuntimeError, "hold is unconfirmed"):
             self.device.head({"action": "look", "yaw_deg": 0.0, "pitch_deg": 0.0})
+        self.device._head_impl.return_value = {"state": "idle", "stopped": True}
+        stopped = self.device.head({"action": "stop"})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertTrue(stopped["stopped"])
+        self.assertFalse(stopped["head_servo"]["stop_confirmed"])
+        self.assertTrue(stopped["head_servo"]["reserved"])
 
     def test_ttl_expiry_publishes_hold_and_config_toggle_after_stop(self):
         self.device.measured = (0.02, 0.01)
@@ -435,6 +444,47 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertAlmostEqual(self.device.published[-1][0], 0.04)
         self.assertAlmostEqual(self.device.published[-1][1], -0.02)
 
+    def test_receiver_exit_emits_hold_pauses_and_blocks_resume(self):
+        self.device.measured = (0.03, -0.01)
+        self.servo._process = NS(is_alive=lambda: True)
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.2, 0.2], ttl_ms=500))
+        self.assertTrue(self.device.published[-1][2])
+
+        # Receiver dies mid-stream -> _step must pause, record error, and emit hold.
+        self.servo._process = NS(is_alive=lambda: False)
+        before = len(self.device.published)
+        self.clock.advance(0.06)
+        self.servo._step()
+        self.assertTrue(self.servo._paused)
+        self.assertIn("receiver exited", self.servo.info()["error"])
+        self.assertGreater(len(self.device.published), before)
+        self.assertFalse(self.device.published[-1][2])
+
+        # Once hold is confirmed, resume must still be refused until stop+start.
+        self.clock.advance(0.06); self.servo._step()
+        self.clock.advance(0.06); self.servo._step()
+        self.assertTrue(self.servo._stop_confirmed)
+        res = self.servo.dispatch("resume", {})
+        self.assertEqual(res["state"], "error")
+        self.assertIn("receiver exited", res["error"])
+
+    def test_unmatched_stop_keeps_reserved_and_terminates_worker_thread(self):
+        self.device.measured = (0.01, 0.01)
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.1, 0.1], ttl_ms=500))
+        self.servo._thread_end.clear()
+        worker = threading.Thread(target=self.servo._loop, daemon=True)
+        self.servo._thread = worker
+        worker.start()
+
+        self.device.matched = False
+        with patch.object(self.servo._stopped, "wait", return_value=False):
+            result = self.servo.dispatch("stop", {})
+        self.assertEqual(result["state"], "stop_unconfirmed")
+        self.assertTrue(result["reserved"])
+        self.assertFalse(result["stop_confirmed"])
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(self.servo._thread)
+
 
 class PantherDeviceHeadServoBridgeTest(unittest.TestCase):
     def test_head_servo_state_intersects_limits_and_publish_checks_match(self):
@@ -473,22 +523,43 @@ class PantherDeviceHeadServoBridgeTest(unittest.TestCase):
         )
         dev._head_pub = pub
 
-        measured, (yaw_lim, pitch_lim) = dev.head_servo_state(dry_run=False)
+        measured, (yaw_lim, pitch_lim), stale = dev.head_servo_state(dry_run=False, max_age_s=0.5)
+        self.assertFalse(stale)
         self.assertEqual(measured, (0.1, -0.05))
         self.assertAlmostEqual(yaw_lim[0], math.radians(-60.0))
         self.assertAlmostEqual(yaw_lim[1], math.radians(60.0))
         self.assertAlmostEqual(pitch_lim[0], math.radians(-40.0))
         self.assertAlmostEqual(pitch_lim[1], math.radians(15.0))
 
+        # Stale /joint_states (> 0.5 s) must be rejected in live mode and flagged in dry-run.
+        dev._cache["joints"] = (
+            NS(name=["joint_head0", "joint_head1"], position=[0.1, -0.05]),
+            now - 1.0,
+        )
+        with self.assertRaisesRegex(RuntimeError, "fresh /joint_states"):
+            dev.head_servo_state(dry_run=False, max_age_s=0.5)
+        dry_measured, _, dry_stale = dev.head_servo_state(dry_run=True, max_age_s=0.5)
+        self.assertEqual(dry_measured, (0.0, 0.0))
+        self.assertTrue(dry_stale)
+        dev._cache["joints"] = (
+            NS(name=["joint_head0", "joint_head1"], position=[0.1, -0.05]),
+            time.monotonic(),
+        )
+
         with patch.dict(sys.modules, {"std_msgs": std_msgs, "std_msgs.msg": std_msgs_msg}):
-            self.assertTrue(dev.head_servo_publish(0.12, -0.04, moving=True))
+            self.assertTrue(dev.head_servo_publish(0.12, -0.04, moving=True, max_age_s=0.5))
             self.assertEqual(sent[-1], [0.12, -0.04])
+
+            dev._cache["controllers"] = ({"head_forward_position_controller": "active"}, time.monotonic() - 1.0)
+            with self.assertRaisesRegex(RuntimeError, "stale or inactive"):
+                dev.head_servo_publish(0.13, -0.04, moving=True, max_age_s=0.5)
+            dev._cache["controllers"] = ({"head_forward_position_controller": "active"}, time.monotonic())
 
             dev._head_pub = NS(get_subscription_count=lambda: 0, publish=lambda msg: sent.append(list(msg.data)))
             with self.assertRaisesRegex(RuntimeError, "subscriber disappeared"):
-                dev.head_servo_publish(0.15, -0.04, moving=True)
+                dev.head_servo_publish(0.15, -0.04, moving=True, max_age_s=0.5)
             # Hold publish does not raise on unmatched subscriber; it returns False so stop stays unconfirmed.
-            self.assertFalse(dev.head_servo_publish(0.1, -0.05, moving=False))
+            self.assertFalse(dev.head_servo_publish(0.1, -0.05, moving=False, max_age_s=0.5))
 
 
 if __name__ == "__main__":

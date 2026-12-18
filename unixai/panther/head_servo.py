@@ -8,7 +8,6 @@ executor progress. Bundle startup never attaches the input or reserves the head.
 from __future__ import annotations
 
 import copy
-import json
 import math
 import multiprocessing as mp
 import os
@@ -17,6 +16,7 @@ import re
 import threading
 import time
 
+from base_servo import _receive
 from common.control import ControlSink, Verdict, parse_descriptor
 
 INPUT_TOPIC = "/actucore/navi/head_cmd"
@@ -24,12 +24,12 @@ MAX_HZ = 20.0
 MAX_INTEGRATION_S = 0.15
 WATCHDOG_MS = 300
 MAX_OBS_AGE_MS = 500
+FEEDBACK_MAX_AGE_S = MAX_OBS_AGE_MS / 1000.0
 MAX_TTL_MS = 500
 FUTURE_TOLERANCE_MS = 50
 RESUME_LOG_INTERVAL_S = 2.0
 HOLD_CONFIRM_REPETITIONS = 3
 DEFAULT_MAX_LEAD_DEG = 5.0
-MAX_LEAD_DEG_CEILING = 15.0
 # Live head motion stays locked to dry_run=True until controller/feedback
 # latency and low-speed stop behavior are measured on physical Panther hardware.
 LIVE_MOTION_VALIDATED = False
@@ -85,49 +85,6 @@ def descriptor(config: dict, head_config: dict) -> dict:
     return result
 
 
-def _receive(topic, domain, profile, inbox, ready, closing):
-    from common import logsafe
-    logsafe.install(check_fd=False)
-    os.environ["ROS_DOMAIN_ID"] = str(domain)
-    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
-    os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
-    import rclpy
-    from rclpy.node import Node
-    from rclpy.qos import qos_profile_sensor_data
-    from std_msgs.msg import String
-
-    rclpy.init(domain_id=domain)
-    node = Node("panther_head_servo_input", enable_rosout=False, start_parameter_services=False)
-
-    def received(message):
-        if len(message.data) > 65536:
-            return
-        try:
-            item = (json.loads(message.data), time.monotonic())
-        except (ValueError, TypeError):
-            return
-        try:
-            inbox.put_nowait(item)
-        except queue.Full:
-            try:
-                inbox.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                inbox.put_nowait(item)
-            except queue.Full:
-                pass
-
-    node.create_subscription(String, topic, received, qos_profile_sensor_data)
-    ready.set()
-    try:
-        while not closing.is_set():
-            rclpy.spin_once(node, timeout_sec=0.02)
-    finally:
-        node.destroy_node()
-        rclpy.shutdown()
-
-
 class HeadServoPlugin:
     name = "head_servo"
 
@@ -148,8 +105,8 @@ class HeadServoPlugin:
                 "controller/feedback latency and low-speed stop behavior are measured on hardware"
             )
         max_lead_deg = _positive(config, "max_lead_deg", DEFAULT_MAX_LEAD_DEG)
-        if max_lead_deg > MAX_LEAD_DEG_CEILING:
-            raise ValueError(f"head_servo.max_lead_deg must be <= {MAX_LEAD_DEG_CEILING:g}")
+        if max_lead_deg > DEFAULT_MAX_LEAD_DEG:
+            raise ValueError(f"head_servo.max_lead_deg must be <= {DEFAULT_MAX_LEAD_DEG:g}")
         self._max_lead_rad = math.radians(max_lead_deg)
         self._ctx = mp.get_context("spawn")
         self._process = self._inbox = self._closing = None
@@ -163,6 +120,7 @@ class HeadServoPlugin:
         self._values = ZERO
         self._target = None
         self._last_safe_hold = None
+        self._measured_stale = False
         self._last_integrate = 0.0
         self._lease_until = 0.0
         self._arm_time = 0.0
@@ -329,6 +287,7 @@ class HeadServoPlugin:
                     self._inbox,
                     ready,
                     self._closing,
+                    "panther_head_servo_input",
                 ),
                 daemon=True,
             )
@@ -365,23 +324,32 @@ class HeadServoPlugin:
                 if self._closing is not None:
                     self._closing.set()
             process = self._process if stop else None
+            thread = self._thread if stop else None
         self._stopped.wait(1.0)
+        if stop:
+            # Always end the servo thread on stop, even if hold confirmation failed,
+            # so no background loop outlives the stopped card while _reserved remains True.
+            self._thread_end.set()
         if process is not None:
             process.join(timeout=2)
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=2)
-            if self._thread is not None and self._stopped.is_set():
-                self._thread.join(timeout=2)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
+        if stop:
             with self._lock:
-                self._process = None
-                if self._inbox is not None:
-                    self._inbox.close()
-                    self._inbox = None
+                if thread is not None and not thread.is_alive():
+                    self._thread = None
+                if process is not None:
+                    self._process = None
+                    if self._inbox is not None:
+                        self._inbox.close()
+                        self._inbox = None
         with self._lock:
             return self.info()
 
-    def pause_for_explicit_command(self):
+    def pause_for_explicit_command(self, *, require_confirmed: bool = True) -> dict:
         if self._reserved:
             self._paused = True
             self._hold("explicit head command", emit=False)
@@ -390,19 +358,26 @@ class HeadServoPlugin:
                 if self._stop_confirmed:
                     break
                 time.sleep(0.05)
-            if not self._stop_confirmed:
+            if require_confirmed and not self._stop_confirmed:
                 raise RuntimeError("head_servo hold is unconfirmed; explicit head motion refused")
+        return {
+            "reserved": self._reserved,
+            "stop_confirmed": self._stop_confirmed,
+            "error": self._error,
+        }
 
     def _integrate_and_publish(self, values, now: float) -> None:
-        (meas_yaw, meas_pitch), (yaw_lim, pitch_lim) = self.device.head_servo_state(
-            dry_run=self._dry_run
+        (meas_yaw, meas_pitch), (yaw_lim, pitch_lim), stale = self.device.head_servo_state(
+            dry_run=self._dry_run, max_age_s=FEEDBACK_MAX_AGE_S
         )
+        self._measured_stale = stale
         # Cache the most recent verified measured pose (clamped to limits) so a
         # subsequent stop/watchdog still has a safe hold target if /joint_states stalls.
-        self._last_safe_hold = (
-            _clamp(meas_yaw, yaw_lim[0], yaw_lim[1]),
-            _clamp(meas_pitch, pitch_lim[0], pitch_lim[1]),
-        )
+        if not stale:
+            self._last_safe_hold = (
+                _clamp(meas_yaw, yaw_lim[0], yaw_lim[1]),
+                _clamp(meas_pitch, pitch_lim[0], pitch_lim[1]),
+            )
         if self._target is None:
             base_yaw, base_pitch = meas_yaw, meas_pitch
             dt = 1.0 / self._expected_hz
@@ -419,7 +394,9 @@ class HeadServoPlugin:
         cand_yaw = _clamp(cand_yaw, yaw_lim[0], yaw_lim[1])
         cand_pitch = _clamp(cand_pitch, pitch_lim[0], pitch_lim[1])
         if not self._dry_run:
-            matched = self.device.head_servo_publish(cand_yaw, cand_pitch, moving=True)
+            matched = self.device.head_servo_publish(
+                cand_yaw, cand_pitch, moving=True, max_age_s=FEEDBACK_MAX_AGE_S
+            )
             if not matched:
                 raise RuntimeError("nonzero head stream output has no matched subscriber")
         self._target = (cand_yaw, cand_pitch)
@@ -470,34 +447,38 @@ class HeadServoPlugin:
             if self._dry_run:
                 matched = True
                 try:
-                    (meas_yaw, meas_pitch), (yaw_lim, pitch_lim) = self.device.head_servo_state(
-                        dry_run=True
+                    (meas_yaw, meas_pitch), (yaw_lim, pitch_lim), stale = self.device.head_servo_state(
+                        dry_run=True, max_age_s=FEEDBACK_MAX_AGE_S
                     )
+                    self._measured_stale = stale
                     hold_pose = (
                         _clamp(meas_yaw, yaw_lim[0], yaw_lim[1]),
                         _clamp(meas_pitch, pitch_lim[0], pitch_lim[1]),
                     )
-                    self._last_safe_hold = hold_pose
+                    if not stale:
+                        self._last_safe_hold = hold_pose
                     self._target = hold_pose
                 except Exception:
                     pass
             else:
                 try:
-                    (meas_yaw, meas_pitch), (yaw_lim, pitch_lim) = self.device.head_servo_state(
-                        dry_run=False
+                    (meas_yaw, meas_pitch), (yaw_lim, pitch_lim), _stale = self.device.head_servo_state(
+                        dry_run=False, max_age_s=FEEDBACK_MAX_AGE_S
                     )
+                    self._measured_stale = False
                 except Exception as state_exc:
                     # Feedback is stale or unavailable: still pull the head controller
                     # off any prior forward lead target by publishing the last verified
                     # measured safe pose, while keeping stop_confirmed=False and surfacing
                     # the feedback error visibly.
+                    self._measured_stale = True
                     self._hold_count = 0
                     self._stop_confirmed = False
                     self._error = str(state_exc)
                     if self._last_safe_hold is not None:
                         fallback_yaw, fallback_pitch = self._last_safe_hold
                         self.device.head_servo_publish(
-                            fallback_yaw, fallback_pitch, moving=False
+                            fallback_yaw, fallback_pitch, moving=False, max_age_s=FEEDBACK_MAX_AGE_S
                         )
                         self._target = self._last_safe_hold
                         self._last_publish = time.monotonic()
@@ -505,7 +486,9 @@ class HeadServoPlugin:
                 hold_yaw = _clamp(meas_yaw, yaw_lim[0], yaw_lim[1])
                 hold_pitch = _clamp(meas_pitch, pitch_lim[0], pitch_lim[1])
                 self._last_safe_hold = (hold_yaw, hold_pitch)
-                matched = self.device.head_servo_publish(hold_yaw, hold_pitch, moving=False)
+                matched = self.device.head_servo_publish(
+                    hold_yaw, hold_pitch, moving=False, max_age_s=FEEDBACK_MAX_AGE_S
+                )
                 if matched:
                     self._target = (hold_yaw, hold_pitch)
             self._hold_count = self._hold_count + 1 if matched else 0
@@ -607,6 +590,7 @@ class HeadServoPlugin:
                 "dry_run": self._dry_run,
                 "max_lead_deg": round(math.degrees(self._max_lead_rad), 2),
                 "target_deg": target_deg,
+                "measured_stale": self._measured_stale,
                 "reserved": self._reserved,
                 "stop_confirmed": self._stop_confirmed,
                 "error": self._error,
