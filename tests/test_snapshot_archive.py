@@ -275,6 +275,19 @@ def test_channel_path_outside_the_archive_is_returned_unchanged(tmp_path):
     assert sa.build_channel_path("/elsewhere/x.jpg", tmp_path) == "/elsewhere/x.jpg"
 
 
+def test_channel_root_maps_photo_and_listing_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/default")
+    output = tmp_path / "kuavo5w"
+    result = sa.save_photo(Source(), output, "head", channel_root="/channel/kuavo5w")
+    assert result["channel_reply_path"] == "/channel/kuavo5w/photos/head.jpg"
+    (output / "videos").mkdir()
+    (output / "videos" / "clip.mp4").write_bytes(b"video fixture")
+    files = sa.list_all(output, channel_root="/channel/kuavo5w")["files"]
+    assert {f["channel_reply_path"] for f in files} == {
+        "/channel/kuavo5w/photos/head.jpg", "/channel/kuavo5w/videos/clip.mp4"}
+    assert sa.list_files(output)["files"][0]["channel_reply_path"] == "/default/photos/head.jpg"
+
+
 # -- list / delete --------------------------------------------------------------
 
 def test_list_is_newest_first_and_hides_unpublished_files(tmp_path):

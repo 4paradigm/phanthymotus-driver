@@ -1268,7 +1268,8 @@ class KuavoBundle:
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
         # Existing configurations keep their RGB allowlist. Exposing capture
-        # does not start a sensor or record anything at boot.
+        # does not start a sensor or record anything at boot. Unlike teleop,
+        # this card never enables motion and only writes media on request.
         rgb = [name for name in ('camera_head', 'camera_left', 'camera_right') if name in self._enabled]
         if rgb and ('vision_capture' not in plugins_cfg or 'vision_capture' in self._enabled):
             from vision_capture import VisionCapturePlugin

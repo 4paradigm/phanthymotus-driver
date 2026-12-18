@@ -59,6 +59,11 @@ class _Frames:
             raise archive.FrameUnavailable(f'请先启动 {self.camera} 相机卡')
         return frame
 
+    def frame_info(self):
+        running, frame = self.peripherals.rgb_frame(self.camera)
+        return {'camera': self.camera, 'running': running, 'valid': frame is not None,
+                'frame_age_s': round(time.monotonic() - frame[0], 3) if frame else None}
+
     def take_frame(self):
         deadline = self.requested + FIRST_FRAME_S
         while not self.cancel.is_set() and time.monotonic() < deadline:
@@ -76,12 +81,12 @@ class _Frames:
 class VisionCapturePlugin:
     PREFIX = 'vision_capture'
 
-    def __init__(self, peripherals, cameras, *, notify=None):
+    def __init__(self, peripherals, cameras):
         self._peripherals = peripherals
         self._cameras = tuple(cameras)
         self._root = Path(os.environ.get('KUAVO_DATA_DIR', '/opt/phanthy-motus/data')) / self.PREFIX
         self._output = self._root / 'kuavo5w'
-        self._recorder = archive.RecordingSlot(self.PREFIX, notify=notify)
+        self._recorder = archive.RecordingSlot(self.PREFIX)
         self._lifecycle = threading.Lock()
         self._stopped = threading.Event()
         self._photo = threading.Lock()
@@ -101,6 +106,7 @@ class VisionCapturePlugin:
         # Capture reads a shared frame cache. This resource owns recording and
         # archive operations, without claiming the camera producer exclusively.
         schema.update({'additionalProperties': False, 'x-resource': self.PREFIX,
+                       'x-hooks': {'on_interrupt_recording': {'action': 'cancel'}},
                        'x-completion': {'actions': ['record_video'], 'timeout': MAX_DURATION_S + 45}})
         return tool(self.PREFIX, 'actuator', '库瓦索 5-W RGB 拍照、无声录像和存档管理。', schema)
 
@@ -121,12 +127,8 @@ class VisionCapturePlugin:
         self._recorder.response_sent(action_id)
 
     def _sources(self):
-        sources = []
-        for camera in self._cameras:
-            running, frame = self._peripherals.rgb_frame(camera)
-            sources.append({'camera': camera, 'running': running, 'valid': frame is not None,
-                            'frame_age_s': round(time.monotonic() - frame[0], 3) if frame else None})
-        return sources
+        return [_Frames(self._peripherals, camera, self._stopped).frame_info()
+                for camera in self._cameras]
 
     def _info(self):
         with self._recorder.lock:
@@ -169,21 +171,20 @@ class VisionCapturePlugin:
         except OSError as exc:
             return archive.error('STORAGE_ERROR', str(exc))
 
-    def _directory(self, folder):
-        path = self._output / folder
-        if any(p.is_symlink() for p in (self._root, self._output, path)):
+    def _check_dirs(self):
+        if any(p.is_symlink() for p in (self._root, self._output,
+                                        self._output / 'photos', self._output / 'videos')):
             raise OSError('Media directories must not be symbolic links')
-        return path
+
+    def _channel_root(self):
+        return Path(os.environ.get('PHANTHY_CHANNEL_OUTPUT_DIR', archive.DEFAULT_CHANNEL_ROOT)) / 'kuavo5w'
 
     def _archive(self, action, name):
-        self._directory('photos')
-        self._directory('videos')
+        self._check_dirs()
         if action == 'delete':
             return archive.delete_by_ext(self._output, name)
-        files = archive.list_all(self._output)['files']
+        files = archive.list_all(self._output, channel_root=self._channel_root())['files']
         files = [item for item in files if not Path(item['path']).is_symlink()]
-        for item in files:
-            item['channel_reply_path'] = archive.build_channel_path(item['path'], self._root)
         return archive.ok('listed', files=files)
 
     def _capture(self, camera, args):
@@ -194,17 +195,17 @@ class VisionCapturePlugin:
         try:
             if self._stopped.is_set():
                 return archive.error('STOPPED', '请先启动 vision_capture')
-            folder = self._directory('photos')
+            self._check_dirs()
+            folder = self._output / 'photos'
             folder.mkdir(parents=True, exist_ok=True)
             if shutil.disk_usage(folder).free < MIN_FREE_BYTES + 2 * 1024**2:
                 return archive.error('INSUFFICIENT_STORAGE', '拍照至少需要 66 MiB 可用空间')
             source = _Frames(self._peripherals, camera, self._stopped)
             result = archive.save_photo(source, self._output, args.get('image_name'),
-                                        auto_prefix=camera)
+                                        auto_prefix=camera, channel_root=self._channel_root())
             if result['ok']:
                 result['camera'] = camera
                 result['image_width'], result['image_height'] = source.dimensions
-                result['channel_reply_path'] = archive.build_channel_path(result['file_path'], self._root)
             self._last_capture = result
             return result
         finally:
@@ -229,7 +230,8 @@ class VisionCapturePlugin:
             return {**reply, 'camera': camera, 'media_type': 'video', 'requested_duration_s': duration}
 
     def _record(self, session, camera):
-        folder = self._directory('videos')
+        self._check_dirs()
+        folder = self._output / 'videos'
         folder.mkdir(parents=True, exist_ok=True)
         limit = _video_limit(session.duration_s)
         required = MIN_FREE_BYTES + limit
@@ -253,7 +255,8 @@ class VisionCapturePlugin:
             archive.publish_file(tmp.name, path)
             session.set_final_output(path)
             return archive.ok('recorded', media_type='video', camera=camera, filename=path.name,
-                              file_path=str(path), channel_reply_path=archive.build_channel_path(path, self._root),
+                              file_path=str(path), channel_reply_path=archive.build_channel_path(
+                                  path, self._output, channel_root=self._channel_root()),
                               mime='video/mp4', size=size, recorded_duration_s=session.duration_s,
                               frames=session.duration_s * FPS, fps=FPS, include_audio=False)
 

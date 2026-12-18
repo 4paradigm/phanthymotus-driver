@@ -255,18 +255,24 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 
 | ACTION | 操作与验收 |
 |---|---|
-| `info` | 在 `cameras` 中查看可选机位。确认目标相机 `running` 和 `valid` 都为 `true`。若已停用自动启动，先启动对应的 RGB 相机卡。 |
 | `capture_photo` | 选择 `camera`，默认优先头部。`image_name` 留空自动命名，或填 `desk_01` 等不带后缀的名字。最多等 5 秒，收到请求后的新帧才保存，成功返回 `captured`、实际宽高和文件路径。同名照片不覆盖。 |
 | `record_video` | 选择机位和整数秒数 `duration_s`，默认 5 秒，范围 1–300 秒（最长 5 分钟）。先返回 `queued` 和 `action_id`。等同一 ID 的 `completed` 事件，再取结果中的 MP4 路径。 |
-| `info` | 可在画布直接查看 `active_recording`、`last_capture` 和 `last_recording`。录像完成后可从 `last_recording.result` 取路径。 |
+| `info` | 在 `cameras` 中确认目标机位 `running` 和 `valid` 都为 `true`。若已停用自动启动，先启动对应的 RGB 相机卡。查看 `active_recording`、`last_capture` 和 `last_recording`，完成后的文件路径在 `last_recording.result`。 |
 | `cancel` | 取消本次录像，清理未完成文件。保持卡片可用。 |
 | `list` / `delete` | 按时间倒序列出照片和录像。删除时将 `filename` 原样填入 `name`，例如 `desk_01.jpg`。 |
 | `stop` / `start` | 停止或重新启用本卡。停止时取消未完成的拍摄，其他卡仍可继续使用相机。 |
+
+`cancel` 注册为已有的 `on_interrupt_recording` 录制中断钩子，使 LLM 的取消调用能够绕过录像的 ACP 等待。
+该钩子按录制资源限定中断范围。录制期间，LLM 对同卡的普通 `info/list/delete` 调用仍需等待录像结束；
+画布上的直接执行可即时查询或管理已完成文件。
 
 机器人上的文件默认保存在 `/opt/phanthy-motus/data/vision_capture/kuavo5w/` 下的
 `photos/` 和 `videos/`。拍摄结果的 `file_path` 是机器人路径，`channel_reply_path`
 是 Agent Core 可读取的路径，例如 `/work/resource/vision_capture/kuavo5w/photos/desk_01.jpg`。
 在同一台 Agent Core 上使用 `channel_reply` 发送媒体时选后者。
+共用存档新增可选的 `channel_root` 参数，把此机型子目录映射到渠道挂载点；拍照和列表在生成结果时直接使用该映射。
+现有调用未传参数时，仍按 `PHANTHY_CHANNEL_OUTPUT_DIR` 或原有默认路径生成结果。
+这是对 `common/snapshot_archive.py` 的共用接口扩展，用于避免驱动覆盖共用模块生成的路径。
 
 录像使用 FFmpeg 编码无声 H.264 MP4，按 10 帧/秒采样。单次只允许一路录像，开录前需至少
 64 MiB 的保留空间加本次视频预算。短视频预算至少 24 MiB，随时长增加，5 分钟预算最高 128 MiB，开录最多需要 192 MiB 可用空间。拍照前需至少 66 MiB。存档不会自动轮换，请定期用 `list` 和 `delete` 管理。断流超过 0.5 秒、分辨率变化或编码跟不上时，录像失败并清理临时文件。0.5 秒按 10 帧/秒下五个采样周期选取，用于容忍短时抖动并拒绝冻结画面，属于工程阈值，尚未测量相机延迟分布。
@@ -274,6 +280,10 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 
 在仓库根目录运行 `python3 -m unittest discover -s lejurobot/kuavo5-w/tests -p 'test_vision*.py' -v`
 可离线验证卡片。安装带 libx264 的 FFmpeg 后还会执行实际编码、解码和断流测试。
+
+离线长录像验证使用模拟的 1280×1024 RGB 画面，以 10 帧/秒连续采样 300 秒。
+MP4 经 `+faststart` 封装后为 112,659,080 字节，完整解码得到 3000 帧，
+低于 134,217,728 字节的单片上限。此结果不代表机器人已完成 5 分钟真机验收。
 
 ### 手动安装与排查
 
@@ -798,8 +808,13 @@ Dockerfile 已按此布局配置，并将部署片段放入镜像 `/deploy/servi
 Linux ARM64 独立编码器包，构建时用一帧测试图检查 libx264。
 容器内 `du -sk /usr/local/lib/python3.10/dist-packages/imageio_ffmpeg*` 测得包目录为
 127,944 KiB（约 124.95 MiB），其中编码器可执行文件为 130,865,896 字节。
-该值仅表示编码器包的文件系统占用。此前记录的 Docker 本地镜像总增量未能与构建层统计一致核对，已撤回。
-完整镜像的压缩传输增量尚未测量，不能以包大小代替。
+该值表示解包后的编码器目录占用，完整镜像的压缩层增量另行测量。
+以 `e3440851` 为对照，用相同 ARM64 基础镜像和构建参数构建原版及本卡版本，
+通过 `docker image save` 导出并逐一累加 `manifest.json` 所引用的 gzip 层大小，
+测得原版为 263,797,334 字节，本卡版本为 328,097,402 字节，增加 64,300,068 字节（约 61.32 MiB）。
+统计不包含镜像配置与签名，也不代表注册表请求的协议开销。
+编码器是 MP4 输出所需依赖。当前基础镜像缺少它，因此此版本会增加镜像体积；
+选择仓库已采用的独立 wheel，保留哈希校验并避免安装 Ubuntu 图形依赖。
 不安装本地 ROS2 `geometry_msgs`：
 厂商 ROS1 `Twist` 是 rosbridge JSON 消息，由机器人侧解析。
 Python 依赖仅为配置解析用 PyYAML 和连接 rosbridge 用 websocket-client，不安装完整厂商 SDK。

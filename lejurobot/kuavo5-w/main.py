@@ -243,7 +243,7 @@ def _handler():
             try:
                 self._reply(200, {"jsonrpc": "2.0", "id": rid, "result": result})
             finally:
-                # Async actions hold completion until Core has seen
+                # A trial/playback holds its completion until Core has seen
                 # the accepted action id in this MCP response.
                 for action_id in marked:
                     _bundle.action_response_sent(action_id)
