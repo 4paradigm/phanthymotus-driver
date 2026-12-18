@@ -26,6 +26,7 @@ for path in (str(ROOT), str(DRIVER)):
 import contracts
 import device as device_module
 import plugins
+from common.snapshot_archive import CompletionGate
 from common.vendor_runtime import DriverBundle, make_handler
 
 
@@ -77,6 +78,7 @@ def _make_device(
     device._lock = threading.RLock()
     device._head_lock = threading.RLock()
     device._head_arb_lock = threading.RLock()
+    device._head_gesture_gate = CompletionGate()
     device._head_active = None
     limits = live_limits_deg or {
         "joint_head0": (-90.0, 90.0),
@@ -313,7 +315,8 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             device.head_gesture_response_sent(started["action_id"])
             self.assertEqual(started["state"], "queued")
             self.assertEqual(started["waypoints"], 2)
-            self.assertGreater(started["expected_duration_s"], 0.0)
+            self.assertGreater(started["estimated_duration_s"], 0.0)
+            self.assertNotIn("expected_duration_s", started)
             self.assertTrue(done.wait(3.0))
 
         self.assertEqual(len(completions), 1)

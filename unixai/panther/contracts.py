@@ -278,17 +278,17 @@ def head_gesture_duration_s(
 def head_gesture_worst_case_duration_s(head_cfg: dict) -> float:
     """Compute the longest valid gesture duration from any configured head corner."""
     cfg = dict(head_cfg or {})
-    if "home_pose_deg" not in cfg:
-        cfg["home_pose_deg"] = {"yaw_deg": 0.0, "pitch_deg": 0.0}
+    head_home_pose_deg(cfg)
     yaw_min = finite_number(cfg.get("yaw_min_deg", -90.0), "yaw_min_deg")
     yaw_max = finite_number(cfg.get("yaw_max_deg", 90.0), "yaw_max_deg")
     pitch_min = finite_number(cfg.get("pitch_min_deg", -86.0), "pitch_min_deg")
     pitch_max = finite_number(cfg.get("pitch_max_deg", 20.0), "pitch_max_deg")
     low_speed = finite_number(cfg.get("low_speed_deg_s", 10.0), "low_speed_deg_s")
+    high_speed = finite_number(cfg.get("high_speed_deg_s", 20.0), "high_speed_deg_s")
     rate = finite_number(cfg.get("publish_rate_hz", 20.0), "publish_rate_hz")
-    if low_speed <= 0 or rate <= 0:
-        raise ValueError("head_gesture low_speed_deg_s and publish_rate_hz must be positive")
-    speed_rad_s = math.radians(low_speed)
+    if low_speed <= 0 or high_speed <= 0 or rate <= 0:
+        raise ValueError("head_gesture speeds and publish_rate_hz must be positive")
+    speed_rad_s = math.radians(min(low_speed, high_speed))
     corners = [
         (math.radians(yaw), math.radians(pitch))
         for yaw in (yaw_min, yaw_max)

@@ -58,6 +58,7 @@ from spatial_inputs import odom_pose, stamp_ns
 
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
+HEAD_GESTURE_RESPONSE_BARRIER_S = 5.0
 
 
 class AdmittedHeadGestureAction(str):
@@ -1783,29 +1784,13 @@ class PantherDevice:
                     self._head_active = None
             _notify_completion(active["action_id"], status, result, "head")
 
-    def _get_head_arb_lock(self) -> threading.RLock:
-        with self._head_lock:
-            lock = getattr(self, "_head_arb_lock", None)
-            if lock is None:
-                lock = threading.RLock()
-                self._head_arb_lock = lock
-            return lock
-
-    def _get_head_gesture_gate(self) -> CompletionGate:
-        with self._head_lock:
-            gate = getattr(self, "_head_gesture_gate", None)
-            if gate is None:
-                gate = CompletionGate()
-                self._head_gesture_gate = gate
-            return gate
-
     def head_gesture_response_sent(self, action_id) -> None:
         if isinstance(action_id, AdmittedHeadGestureAction):
-            self._get_head_gesture_gate().release(str(action_id))
+            self._head_gesture_gate.release(str(action_id))
 
     def _start_head_worker(self, active: dict, target, args: tuple, name: str) -> None:
         """Atomically stop any active head worker, wait for exit, and start its replacement."""
-        with self._get_head_arb_lock():
+        with self._head_arb_lock:
             stopped = self._stop_head("replaced_by_new_command", wait_s=5.0)
             if stopped.get("state") == "stopping":
                 raise RuntimeError("previous head motion is still stopping; call stop and retry")
@@ -1923,8 +1908,7 @@ class PantherDevice:
             "stop": threading.Event(),
             "thread": None,
         }
-        gate = self._get_head_gesture_gate()
-        gate.open(action_id)
+        self._head_gesture_gate.open(action_id)
         try:
             self._start_head_worker(
                 active,
@@ -1933,9 +1917,8 @@ class PantherDevice:
                 f"panther_head_gesture_{action}",
             )
         except Exception:
-            gate.close(action_id)
+            self._head_gesture_gate.close(action_id)
             raise
-        duration_rounded = round(estimated_s, 2)
         response = {
             "state": "queued",
             "action_id": AdmittedHeadGestureAction(action_id),
@@ -1943,8 +1926,7 @@ class PantherDevice:
             "speed": speed_name,
             "speed_deg_s": speed_deg_s,
             "waypoints": len(waypoints),
-            "expected_duration_s": duration_rounded,
-            "estimated_duration_s": duration_rounded,
+            "estimated_duration_s": round(estimated_s, 2),
         }
         for key in ("cycles", "amplitude_deg", "hold_s"):
             if key in meta:
@@ -2022,9 +2004,8 @@ class PantherDevice:
             with self._head_lock:
                 if self._head_active is active:
                     self._head_active = None
-            self._get_head_gesture_gate().wait(
-                active["action_id"],
-                getattr(self, "_head_gesture_gate_timeout_s", 5.0),
+            self._head_gesture_gate.wait(
+                active["action_id"], HEAD_GESTURE_RESPONSE_BARRIER_S
             )
             _notify_completion(active["action_id"], status, result, "head_gesture")
 

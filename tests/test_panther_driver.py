@@ -113,7 +113,8 @@ class PantherDriverTest(unittest.TestCase):
             "arm_control": {"enabled": True, "max_duration_s": 20.0},
             "gripper": {"enabled": True},
             "lifting": {"enabled": True, "max_position_m": 0.8, "home_position_m": 0.6},
-            "head": {"enabled": True, "low_speed_deg_s": 10.0, "high_speed_deg_s": 20.0},
+            "head": {"enabled": True, "low_speed_deg_s": 10.0, "high_speed_deg_s": 20.0,
+                     "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0}},
             "head_gesture": {"enabled": True},
         }}
         bundle = DriverBundle(plugins.build_plugins(config, "test", FakeDevice()))
@@ -153,7 +154,8 @@ class PantherDriverTest(unittest.TestCase):
             "gripper": {"enabled": True},
             "lifting": {"enabled": True, "max_position_m": 0.8, "home_position_m": 0.6},
             "head": {"enabled": True, "low_speed_deg_s": 10.0,
-                     "high_speed_deg_s": 20.0},
+                     "high_speed_deg_s": 20.0,
+                     "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0}},
             "head_gesture": {"enabled": True},
         }}
         tools = {plugin.name: plugin.get_tool()

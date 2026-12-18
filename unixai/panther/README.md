@@ -415,20 +415,28 @@ Motion-card angles are exposed in degrees. The ROS messages and live URDF still
 use radians, so conversion happens only at the robot boundary. The head mapping
 follows physical-robot testing rather than the vendor URDF axis labels:
 `yaw_deg` controls the first head channel (`joint_head0`) and `pitch_deg`
-controls the second (`joint_head1`).
+controls the second (`joint_head1`). Both `head` and `head_gesture` serialize
+stopping the previous head worker, waiting for it to exit, and starting the
+replacement under `_head_arb_lock` after input/limit validation; if a prior head
+worker has not finished stopping within the join timeout, the new command is
+rejected with `previous head motion is still stopping; call stop and retry`
+rather than launching a second concurrent trajectory publisher.
 
 `head_gesture` builds semantic 2-DOF head gestures (`nod`, `shake`, `scan`, and
 `reset`) on top of the same verified head controller and shared `head` resource
-gate as `head`. Every planned waypoint is validated against both the configured
-head bounds and live `/robot_description` limits before motion begins, segments
-use cosine easing scaled so peak velocity stays at or below the configured
-`low_speed_deg_s` / `high_speed_deg_s`, and `/joint_states` freshness plus
-controller active state are re-checked during execution. `x-completion.timeout`
+gate as `head`. Every planned waypoint and the starting pose are validated
+against both the configured head bounds and live `/robot_description` limits
+before motion begins, segments use cosine easing scaled so peak velocity stays
+at or below the configured `low_speed_deg_s` / `high_speed_deg_s`, and
+`/joint_states` freshness plus controller active state are re-checked during
+execution (failing closed if controller state goes stale). `x-completion.timeout`
 is derived from the configured worst-case duration so no accepted gesture can
-exceed its completion window. Calling `stop` (or starting a new `head` /
-`head_gesture` motion) cancels any in-flight gesture cleanly. Offline unit tests
-cover planning, limits, arbitration, runtime aborts, and cancellation; physical
-robot validation on the canvas is pending.
+exceed its completion window, and ACP completion waits behind `CompletionGate`
+until the MCP HTTP response carrying `action_id` is written. Calling `stop` (or
+starting a new `head` / `head_gesture` motion) cancels any in-flight gesture
+cleanly. Offline unit tests cover planning, limits, arbitration, runtime aborts,
+response ordering, and cancellation; physical robot validation on the canvas is
+pending.
 
 `arm_control move` exposes one eight-axis pose. `side=left` and `side=right`
 apply it directly to one arm; `side=both` mirrors it across the sagittal plane

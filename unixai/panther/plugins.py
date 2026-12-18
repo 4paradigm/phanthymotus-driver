@@ -170,9 +170,7 @@ class ActuatorPlugin:
 
     def response_sent(self, action_id):
         if self.name == "head_gesture":
-            handler = getattr(self.device, "head_gesture_response_sent", None)
-            if callable(handler):
-                handler(action_id)
+            self.device.head_gesture_response_sent(action_id)
 
 
 class CameraPlugin:
@@ -578,8 +576,8 @@ def build_plugins(config, namespace, device):
                           "description": "Shake the head left and right, then return home"},
                 "scan": {"params": ["cycles", "scan_amplitude_deg", "scan_hold_s", "speed"],
                          "description": "Look left and right with pauses, then return home"},
-                "reset": {"params": ["speed"],
-                          "description": "Return the head to its home pose"},
+                "reset": {"params": [],
+                          "description": "Return the head to its home pose at low speed"},
                 "stop": {"params": [], "description": "Cancel the active head gesture"},
                 "start": {"params": [], "description": "Check controller and feedback readiness"},
                 "info": {"params": [], "description": "Read controller and feedback readiness"},
