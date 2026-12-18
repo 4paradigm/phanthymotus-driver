@@ -6709,10 +6709,21 @@ class HomePlugin:
         action_id = f"home_{action}_{uuid4().hex[:8]}"
         with self._poll_lock:
             self._active_poll = action_id
-        threading.Thread(target=self._poll_loop, args=(action_id, action, context), daemon=True).start()
+        chassis_id = api_result.get("action_id") if isinstance(api_result, dict) else None
+        threading.Thread(target=self._poll_loop, args=(action_id, action, context, chassis_id), daemon=True).start()
         return action_id
 
-    def _poll_loop(self, action_id: str, action: str, context: dict):
+    def _give_up(self, action_id: str, chassis_id, result: dict):
+        """Report failure and cancel the chassis action this poll started, if it is still current."""
+        try:
+            current = self._slamtec.get_nav_status()
+            if chassis_id is not None and str(current.get("action_id")) == str(chassis_id):
+                result["chassis_cancel"] = self._slamtec.cancel_current_action()
+        except Exception as exc:
+            result["chassis_cancel"] = {"error": str(exc)}
+        _acp_notify(action_id, "error", result, "home")
+
+    def _poll_loop(self, action_id: str, action: str, context: dict, chassis_id=None):
         t0 = time.time()
         last_pose = None
         last_move_time = t0
@@ -6728,7 +6739,7 @@ class HomePlugin:
                 current = {"error": str(exc)}
             if current.get("error"):
                 if elapsed > self._ACTION_TIMEOUT:
-                    _acp_notify(action_id, "error", {"action": action, "error": current["error"], **context}, "home")
+                    self._give_up(action_id, chassis_id, {"action": action, "error": current["error"], **context})
                     return
                 continue
 
@@ -6755,7 +6766,7 @@ class HomePlugin:
                 return
             if state == 3:
                 if elapsed > self._ACTION_TIMEOUT:
-                    _acp_notify(action_id, "error", {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context}, "home")
+                    self._give_up(action_id, chassis_id, {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context})
                     return
                 continue
             if state is None or state == -1:
@@ -6788,12 +6799,12 @@ class HomePlugin:
                         last_pose = pose
                         last_move_time = time.time()
                     elif time.time() - last_move_time > self._STALL_TIMEOUT:
-                        _acp_notify(action_id, "error", {"action": action, "error": "stall_timeout", "elapsed": round(elapsed, 1), **context}, "home")
+                        self._give_up(action_id, chassis_id, {"action": action, "error": "stall_timeout", "elapsed": round(elapsed, 1), **context})
                         return
                 except Exception:
                     pass
             if elapsed > self._ACTION_TIMEOUT:
-                _acp_notify(action_id, "error", {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context}, "home")
+                self._give_up(action_id, chassis_id, {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context})
                 return
 
 
