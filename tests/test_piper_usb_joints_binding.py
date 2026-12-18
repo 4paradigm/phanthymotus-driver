@@ -54,14 +54,16 @@ def test_cli_preserves_override_on_invalid_selection(tmp_path, monkeypatch):
     output = tmp_path / "joints.override.json"
     output.write_text("prior configuration", encoding="utf-8")
     command = ["configure_feedback.py", "usb-direct", "wrong-port", "--output", str(output)]
-    add_usb_device(tmp_path, "1-2.3", "arm-one")
+    sysfs = tmp_path / "usb"
+    sysfs.mkdir()
+    add_usb_device(sysfs, "1-2.3", "arm-one")
     monkeypatch.setattr(sys, "argv", command)
-    monkeypatch.setattr(configure_feedback, "USB_DEVICES", tmp_path)
+    monkeypatch.setattr(configure_feedback, "USB_DEVICES", sysfs)
 
     assert configure_feedback.main() == 1
     assert output.read_text(encoding="utf-8") == "prior configuration"
 
     command[2] = "1-2.3"
     assert configure_feedback.main() == 0
-    expected = configure_feedback.compose_override("1-2.3", tmp_path)
+    expected = configure_feedback.compose_override("1-2.3", sysfs)
     assert json.loads(output.read_text(encoding="utf-8")) == expected
