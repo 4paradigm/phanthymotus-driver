@@ -260,6 +260,129 @@ class TestQ1TeleopControl(unittest.TestCase):
         card.step()
         self.assertEqual(len(link.commands), sent)
 
+    def _engaged_session(self):
+        card, clock, link, _, _ = self._make_card(mode="live")
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        for seq in range(1, 7):
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+            clock.advance_ms(210)
+        card.receive(_make_frame(7, clock()))
+        card.step()
+        clock.advance_ms(20)
+        card.receive(_make_frame(8, clock(), left_grip=1, right_grip=1))
+        card.step()
+        self.assertTrue(card.info()["engaged"])
+        return card, clock, link
+
+    def test_active_tick_only_sends_one_command(self):
+        from unittest.mock import Mock
+        card, clock, link = self._engaged_session()
+        card._link = Mock(wraps=link)
+        clock.advance_ms(20)
+        card.step()
+        self.assertEqual([call[0] for call in card._link.mock_calls], ["send_command"])
+
+    def test_busy_status_poll_does_not_release_active_session(self):
+        from unittest.mock import Mock
+        card, clock, link = self._engaged_session()
+        link.availability = Mock(return_value={"state": "busy"})
+        clock.advance_ms(20)
+        card.step()
+        link.availability.assert_not_called()
+        self.assertEqual(link.releases, [])
+        self.assertTrue(card.info()["live_authority"])
+
+    def test_missing_dds_profile_refuses_session(self):
+        from unittest.mock import patch
+        card, _, _, _, _ = self._make_card()
+        card._ros = object()
+        with patch.dict("os.environ", FASTRTPS_DEFAULT_PROFILES_FILE="/missing/q1-dds.xml"):
+            card.start()
+        self.assertEqual(card.info()["state"], "unavailable")
+        result = card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertEqual(result["code"], "teleop_dds_unavailable")
+
+    def test_hold_stops_immediately_then_refreshes_at_reduced_rate(self):
+        card, clock, link = self._engaged_session()
+        before = len(link.commands)
+        for seq in range(9, 15):
+            clock.advance_ms(20)
+            card.receive(_make_frame(seq, clock()))
+            card.step()
+            self.assertEqual(link.commands[-1]["arm_velocity"], [0.0] * 8)
+            self.assertEqual(len(link.commands), before + (1 if seq < 14 else 2))
+
+    def test_expired_source_prevents_publication(self):
+        from threading import Lock
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from teleop_robot import UpperBodyTeleopBackend
+
+        backend = UpperBodyTeleopBackend.__new__(UpperBodyTeleopBackend)
+        backend._lock = Lock()
+        backend._authority = True
+        backend._lease_deadline = time.monotonic() - 1
+        backend._pub = Mock()
+        msg = SimpleNamespace(JointCommand=object, McCustomJointCommand=object)
+        with patch.dict(sys.modules, {"aimdk_msgs.msg": msg}):
+            self.assertEqual(backend.command({})["error"], "teleop_source_expired")
+        backend._pub.publish.assert_not_called()
+
+    def test_mode_switch_requires_ready_and_consistent_native_state(self):
+        from importlib import import_module
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from teleop_robot import CUSTOM_UPPER_MODE
+
+        modules = {name: Mock() for name in (
+            "rclpy", "rclpy.executors", "aimdk_msgs.msg", "aimdk_msgs.srv"
+        )}
+        with patch.dict(sys.modules, modules):
+            sys.modules.pop("motion", None)
+            motion = import_module("motion")
+        controller = motion.MotionController.__new__(motion.MotionController)
+        info = SimpleNamespace(action_desc=motion.WALK, switch_ready=False,
+                               status=SimpleNamespace(value=motion.McActionStatus.RUNNING))
+        controller.observe(SimpleNamespace(
+            action_info=info, lift_state=SimpleNamespace(is_lifted=False),
+            form_state=SimpleNamespace(current_form=motion.McFormState.BIPEDAL),
+            posture=SimpleNamespace(roll=0, pitch=0), is_fallen=False, is_moving=False,
+            motion_status=SimpleNamespace(player_state=SimpleNamespace(value=0)),
+        ))
+        controller.read_mode = Mock(return_value=info)
+        with self.assertRaisesRegex(ValueError, "模式可切换"):
+            controller.confirmed_mode(CUSTOM_UPPER_MODE)
+        info.switch_ready = True
+        self.assertIs(controller.confirmed_mode(CUSTOM_UPPER_MODE), info)
+        controller.read_mode.return_value = SimpleNamespace(
+            action_desc=CUSTOM_UPPER_MODE, status=info.status)
+        with self.assertRaisesRegex(RuntimeError, "模式正在变化"):
+            controller.confirmed_mode(CUSTOM_UPPER_MODE)
+
+    def test_failed_delete_is_retried_on_next_admission(self):
+        from threading import Lock
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from teleop_robot import UpperBodyTeleopBackend
+        from vendor_link import LinkSession
+
+        backend = UpperBodyTeleopBackend.__new__(UpperBodyTeleopBackend)
+        backend._lock = Lock()
+        backend._authority = backend._source_registered = True
+        backend._mode_entered = False
+        backend._input_source = Mock(side_effect=[TimeoutError("delete"), None])
+        replies = []
+        session = LinkSession(Mock(), replies.append, teleop=backend)
+        msg = SimpleNamespace(McInputAction=SimpleNamespace(INPUTACTION_DELETE=2))
+        with patch.dict(sys.modules, {"aimdk_msgs.msg": msg}):
+            self.assertFalse(backend.release()["ok"])
+            self.assertTrue(backend.cleanup_pending)
+            session.handle("teleop", 1, ("availability", {}), time.monotonic() + 1)
+        self.assertEqual(backend._input_source.call_count, 2)
+        self.assertFalse(backend.active)
+        self.assertTrue(replies[-1][2]["available"])
+
     def test_live_mode_admission_follow_hold_and_release(self):
         card, clock, link, motion_state, _ = self._make_card(mode="live")
         # Busy base refuses live start
@@ -344,6 +467,7 @@ class TestQ1TeleopControl(unittest.TestCase):
 
         class _FakeTeleop:
             def __init__(self):
+                self.cleanup_pending = False
                 self.active = False
                 self.acquires = 0
                 self.cmds = []
@@ -608,8 +732,8 @@ class TestQ1TeleopControl(unittest.TestCase):
         orig_check = card._check_live_admission
         injected = {"done": False, "call_n": 0}
 
-        def inject_release_on_second_check(q_22=None):
-            res = orig_check(q_22)
+        def inject_release_on_second_check(q_22=None, *, probe=True):
+            res = orig_check(q_22, probe=probe)
             injected["call_n"] += 1
             if injected["call_n"] == 2 and not injected["done"]:
                 injected["done"] = True
@@ -693,7 +817,7 @@ class TestQ1TeleopControl(unittest.TestCase):
             mode_state["desc"] = desc
 
         def fail_add(action_value, *, missing_ok=False, timeout_ms=500):
-            if not missing_ok:
+            if action_value == 1:
                 raise RuntimeError("input_source_add_failed")
 
         backend._switch_mode = fake_switch
@@ -866,9 +990,8 @@ class TestQ1TeleopControl(unittest.TestCase):
             time.monotonic(),
             SimpleNamespace(action_info=SimpleNamespace(action_desc="BIPED_WALK_RUN")),
         )
-        backend._get_mode = object()
-        backend._call = lambda client, request, timeout_s: SimpleNamespace(
-            header=SimpleNamespace(code=0), info=SimpleNamespace(action_desc=mode_state["desc"])
+        backend._motion = SimpleNamespace(
+            read_mode=lambda: SimpleNamespace(action_desc=mode_state["desc"])
         )
         backend._check_standing = lambda require_custom_upper=False: SimpleNamespace(action_desc=mode_state["desc"])
 
@@ -914,9 +1037,8 @@ class TestQ1TeleopControl(unittest.TestCase):
             time.monotonic(),
             SimpleNamespace(action_info=SimpleNamespace(action_desc="BIPED_WALK_RUN")),
         )
-        backend._get_mode = object()
-        backend._call = lambda client, request, timeout_s: SimpleNamespace(
-            header=SimpleNamespace(code=0), info=SimpleNamespace(action_desc=mode_state["desc"])
+        backend._motion = SimpleNamespace(
+            read_mode=lambda: SimpleNamespace(action_desc=mode_state["desc"])
         )
         backend._check_standing = lambda require_custom_upper=False: SimpleNamespace(action_desc=mode_state["desc"])
 
@@ -964,10 +1086,8 @@ class TestQ1TeleopControl(unittest.TestCase):
                 backend._sample_getter = Mock(
                     return_value=(time.monotonic(), SimpleNamespace(action_info=stale_info))
                 )
-                backend._get_mode = object()
-                backend._call = Mock(return_value=SimpleNamespace(
-                    header=SimpleNamespace(code=0), info=SimpleNamespace(action_desc=CUSTOM_UPPER_MODE)
-                ))
+                backend._motion = Mock()
+                backend._motion.read_mode.return_value.action_desc = CUSTOM_UPPER_MODE
                 backend._switch_mode = Mock()
                 backend._input_source = Mock(side_effect=[None, RuntimeError("registration failed"), None])
                 with patch.dict(sys.modules, {
@@ -980,11 +1100,11 @@ class TestQ1TeleopControl(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 self.assertFalse(backend.active)
                 if initial_mode == RELEASE_MODE:
-                    backend._call.assert_called_once()
+                    backend._motion.read_mode.assert_called_once()
                     self.assertEqual([c.args[0] for c in backend._switch_mode.call_args_list],
                                      [CUSTOM_UPPER_MODE, RELEASE_MODE])
                 else:
-                    backend._call.assert_not_called()
+                    backend._motion.read_mode.assert_not_called()
                     backend._switch_mode.assert_not_called()
 
 

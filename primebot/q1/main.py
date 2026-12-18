@@ -52,7 +52,7 @@ def build_plugins(config, namespace, ros):
         LocoCard(link),
         joints,
         Q1TeleopControlCard(
-            teleop_cfg,
+            {**teleop_cfg, "core_domain_id": config["ros"].get("core_domain_id", 42)},
             ros,
             teleop_client,
             make_joints_reader(joints),

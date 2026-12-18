@@ -23,8 +23,11 @@ camera_rgb:
 teleop_control:
   mode: shadow
   position_scale: 0.5
+  # Estimated commissioning limits. Verify speed and blend on the target firmware.
   max_joint_speed_rad_s: 1.0
   entry_blend_sec: 0.4
+  # Scheduler targets, measured throughput depends on IK and vendor IPC.
   rate_hz: 50.0
   feedback_hz: 30.0
+  # Estimated SDK input-source lease, independent of the 300 ms PICO frame limit.
   source_timeout_ms: 500

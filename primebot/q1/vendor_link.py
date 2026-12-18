@@ -55,6 +55,11 @@ class LinkSession:
                 self.send(("reply", rid, {"ok": False, "error": "上肢遥操后端未启用"}))
                 return
             if action == "availability":
+                if self.teleop.cleanup_pending:
+                    cleanup = self.teleop.release()
+                    if not cleanup.get("ok"):
+                        self.send(("reply", rid, {"available": False, "reason": cleanup["error"]}))
+                        return
                 if self.tracker is not None:
                     result = {"available": False, "reason": "出厂姿态动作正在执行"}
                 elif self.motion is not None and self.motion.state.get("busy"):
@@ -86,14 +91,6 @@ class LinkSession:
             else:
                 result = {"ok": False, "error": f"未知 teleop 操作：{action}"}
             self.send(("reply", rid, result))
-            return
-        if kind == "light":
-            if self.light is None:
-                self.send(("reply", rid, {"state": "unavailable", "accepted": False,
-                                          "command_sent": False, "execution_confirmed": False,
-                                          "message": "灯带服务未启用"}))
-            else:
-                self.light.handle(rid, payload, deadline)
             return
         if kind == "reserve_teaching":
             # Covers locomotion workers and a preset whose reply missed its
@@ -244,7 +241,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
             transport = RobotTransport(node, cancelled, float("inf"))
             if motion is not None:
                 from teleop_robot import UpperBodyTeleopBackend
-                teleop = UpperBodyTeleopBackend(motion.node, motion.executor, lambda: motion.sample)
+                teleop = UpperBodyTeleopBackend(motion)
             session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send), teleop=teleop)
             speech = TtsSession(node, conn.send)
             inbox, closing = deque(), False
@@ -287,9 +284,16 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 rclpy.spin_once(node, timeout_sec=.05)
             conn.send(("initialized",))
             while rclpy.ok() and not closing:
+                # Poll live commands independently of the 20 ms TTS/IPC timer.
+                streaming = teleop is not None and teleop.active
+                if streaming and conn.poll():
+                    receive()
+                    if closing:
+                        break
                 if inbox:
                     session.handle(*inbox.popleft())
-                rclpy.spin_once(node, timeout_sec=.02 if locomotion else .05)
+                timeout = .02 if locomotion else .05
+                rclpy.spin_once(node, timeout_sec=.005 if streaming else timeout)
                 session.tick()
         finally:
             if speech is not None:

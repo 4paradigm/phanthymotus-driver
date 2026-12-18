@@ -38,7 +38,6 @@ import os
 import secrets
 import threading
 import time
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -55,6 +54,9 @@ from common.teleop_contract import (
     binding_from_topic,
     canonical_instance,
     validate_input,
+)
+from common.teleop_input import (
+    admit_frame, check_loopback_profile, host_clock_id, operator_controls, positive_finite, unique_json_pairs,
 )
 from common.vendor_runtime import action_schema
 from joints import JOINT_NAMES
@@ -87,96 +89,6 @@ ALLOWED_LIVE_MODES = frozenset({
 
 DEFAULT_STIFFNESS = [20.0] * len(UPPER_BODY_JOINTS)
 DEFAULT_DAMPING = [3.0] * len(UPPER_BODY_JOINTS)
-
-
-def check_loopback_profile(path: str | Path, domain: int = 42) -> None:
-    """Reject missing mounts and profiles that enable non-loopback transports."""
-    if int(domain) != 42:
-        raise ValueError("teleop_requires_domain_42")
-    try:
-        root = ET.parse(str(path))
-    except (OSError, ET.ParseError) as exc:
-        raise ValueError("teleop_dds_profile_unavailable") from exc
-    profiles = root.findall(".//{*}participant[@is_default_profile='true']/{*}rtps")
-    transports = root.findall(".//{*}transport_descriptor")
-    if len(profiles) == len(transports) == 1:
-        rtps, transport = profiles[0], transports[0]
-        ids = rtps.findall("{*}userTransports/{*}transport_id")
-        addresses = transport.findall("{*}interfaceWhiteList/{*}address")
-        if (
-            rtps.findtext("{*}useBuiltinTransports") == "false"
-            and transport.findtext("{*}type") == "UDPv4"
-            and len(ids) == 1
-            and ids[0].text
-            and ids[0].text == transport.findtext("{*}transport_id")
-            and [a.text for a in addresses] == ["127.0.0.1"]
-        ):
-            return
-    raise ValueError("teleop_requires_loopback_profile")
-
-
-def _host_clock_id() -> str:
-    boot_id = Path("/proc/sys/kernel/random/boot_id")
-    if boot_id.is_file():
-        text = boot_id.read_text(encoding="utf-8").strip()
-        if text:
-            return text
-    return "local-host-clock"
-
-
-def _unique_json_pairs(pairs):
-    out = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate_field")
-        out[key] = value
-    return out
-
-
-def _positive_finite(value, name: str, *, lower: float = 0.0, upper: float = 1e6,
-                     inclusive_lower: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"invalid_{name}")
-    try:
-        num = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"invalid_{name}") from exc
-    if not math.isfinite(num):
-        raise ValueError(f"invalid_{name}")
-    if inclusive_lower:
-        if num < lower or num > upper:
-            raise ValueError(f"invalid_{name}")
-    else:
-        if num <= lower or num > upper:
-            raise ValueError(f"invalid_{name}")
-    return num
-
-
-def _button_pressed(frame: dict, side: str, button: str) -> bool:
-    controls = frame.get(side, {}).get("controls")
-    if not isinstance(controls, dict):
-        return False
-    buttons = controls.get("buttons")
-    if not isinstance(buttons, dict):
-        return False
-    state = buttons.get(button)
-    if not isinstance(state, dict):
-        return False
-    return state.get("available") is True and state.get("pressed") is True
-
-
-def _operator_controls(frame: dict) -> tuple[bool, str | None]:
-    left = frame["left"]["grip"] >= 0.5
-    right = frame["right"]["grip"] >= 0.5
-    confirm = _button_pressed(frame, "left", "x") and _button_pressed(frame, "right", "a")
-    reset = _button_pressed(frame, "left", "y") and _button_pressed(frame, "right", "b")
-    released = not (left or right)
-    combo = None
-    if confirm or reset:
-        combo = "confirm" if confirm else "reset"
-        if not released or (confirm and reset):
-            combo = "conflict"
-    return left and right, combo
 
 
 def _validate_upper_body_bounds(q_22: Sequence[float]) -> str | None:
@@ -270,7 +182,7 @@ class Q1TeleopLinkClient:
             return res
         if res.get("state") in {"initializing", "busy", "unknown"}:
             return {"available": False, "reason": res.get("message") or res.get("state")}
-        return {"available": True}
+        return {"available": False, "reason": "运控仲裁状态不可读"}
 
     def acquire(self) -> dict:
         return self._link.request("teleop", ("acquire", {"timeout_ms": self._source_timeout_ms}), 10.0)
@@ -307,7 +219,7 @@ class Q1TeleopControlCard:
         self._joint_reader = joint_reader
         self._motion_reader = motion_reader
         self._clock = clock
-        self._clock_id = clock_id or _host_clock_id()
+        self._clock_id = clock_id or host_clock_id()
         self._feedback_sink = feedback_sink
         self._auto_loop = bool(auto_loop)
 
@@ -315,20 +227,20 @@ class Q1TeleopControlCard:
         if mode not in ("shadow", "live"):
             raise ValueError("invalid_mode")
         self._mode = mode
-        self._position_scale = _positive_finite(
+        self._position_scale = positive_finite(
             cfg.get("position_scale", 0.5), "position_scale", lower=0.1, upper=1.0, inclusive_lower=True
         )
-        self._max_joint_speed_rad_s = _positive_finite(
+        self._max_joint_speed_rad_s = positive_finite(
             cfg.get("max_joint_speed_rad_s", 1.0), "max_joint_speed_rad_s", lower=0.1, upper=1.0, inclusive_lower=True
         )
-        self._entry_blend_sec = _positive_finite(
+        self._entry_blend_sec = positive_finite(
             cfg.get("entry_blend_sec", 0.4), "entry_blend_sec", lower=0.05, upper=3.0, inclusive_lower=True
         )
-        self._rate_hz = _positive_finite(cfg.get("rate_hz", 50.0), "rate_hz", lower=10.0, upper=100.0, inclusive_lower=True)
-        self._feedback_hz = _positive_finite(
+        self._rate_hz = positive_finite(cfg.get("rate_hz", 50.0), "rate_hz", lower=10.0, upper=100.0, inclusive_lower=True)
+        self._feedback_hz = positive_finite(
             cfg.get("feedback_hz", 30.0), "feedback_hz", lower=5.0, upper=60.0, inclusive_lower=True
         )
-        self._orientation_weight = _positive_finite(
+        self._orientation_weight = positive_finite(
             cfg.get("orientation_weight", 0.08), "orientation_weight", lower=0.0, upper=1.0, inclusive_lower=True
         )
         self._stiffness = list(cfg.get("stiffness", DEFAULT_STIFFNESS))
@@ -350,6 +262,7 @@ class Q1TeleopControlCard:
         self._ros_node = None
         self._cmd_sub = None
         self._state_pub = None
+        self._core_domain = cfg.get("core_domain_id", 42)
         self._ros_initialized = False
 
         self._started = False
@@ -375,6 +288,9 @@ class Q1TeleopControlCard:
         self._held_waist: list[float] | None = None
         self._blend_start_ns = 0
         self._last_cmd_pub_ns = 0
+        self._last_hold_ns = None
+        # Refresh at least four times per configured lease, capped at 100 ms.
+        self._hold_interval_ns = min(100_000_000, int(cfg.get("source_timeout_ms", 500)) * 250_000)
         self._joint_stamp_ns: int | None = None
 
         self._last_ik: dict | None = None
@@ -399,7 +315,7 @@ class Q1TeleopControlCard:
             {
                 "info": ([], "查询启元 Q1 双臂遥操状态与配置"),
                 "status": ([], "查询启元 Q1 双臂遥操实时状态"),
-                "start": (["input_topic"], "启动启元 Q1 双臂遥操会话（需连接 teleop_device）"),
+                "start": (["input_topic", "instance_id"], "启动启元 Q1 双臂遥操会话（需连接 teleop_device）"),
                 "stop": ([], "停止遥操并立即释放上肢控制权"),
                 "config": (
                     ["mode", "position_scale", "max_joint_speed_rad_s"],
@@ -407,6 +323,7 @@ class Q1TeleopControlCard:
                 ),
             },
             {
+                "instance_id": {"type": "string", "description": "画布控制卡实例 ID"},
                 "input_topic": {
                     "type": "string",
                     "description": "PICO teleop_device 输出话题（固定为 /teleop/command）",
@@ -505,7 +422,11 @@ class Q1TeleopControlCard:
         if self._ros is None or self._ros_initialized:
             return
         profile = os.environ.get("FASTRTPS_DEFAULT_PROFILES_FILE", DEFAULT_FASTDDS_PROFILE)
-        check_loopback_profile(profile, 42)
+        try:
+            check_loopback_profile(profile, self._core_domain)
+        except (ValueError, TypeError) as exc:
+            self._last_error = str(exc)
+            return
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
@@ -555,8 +476,11 @@ class Q1TeleopControlCard:
 
     def info(self) -> dict:
         with self._lock:
+            if self._ros is not None and not self._ros_initialized:
+                return {"state": "unavailable", "session_state": "unavailable",
+                        "reason": self._last_error or "teleop_dds_unavailable", "mode": self._mode}
             return {
-                "state": "ready" if self._started else "idle",
+                "state": "error" if self._release_failed else ("ready" if self._started else "idle"),
                 "session_state": self._session_state,
                 "reason": self._session_reason,
                 "mode": self._mode,
@@ -579,6 +503,8 @@ class Q1TeleopControlCard:
             }
 
     def _start_session(self, args: dict) -> dict:
+        if self._ros is not None and not self._ros_initialized:
+            return {**self.info(), "state": "error", "code": "teleop_dds_unavailable"}
         input_topic = str(args.get("input_topic") or "").strip()
         if not input_topic:
             input_topics = args.get("input_topics") or []
@@ -695,11 +621,11 @@ class Q1TeleopControlCard:
                         raise ValueError("invalid_mode")
                     new_mode = candidate
                 if "position_scale" in args and args["position_scale"] is not None:
-                    new_scale = _positive_finite(
+                    new_scale = positive_finite(
                         args["position_scale"], "position_scale", lower=0.1, upper=1.0, inclusive_lower=True
                     )
                 if "max_joint_speed_rad_s" in args and args["max_joint_speed_rad_s"] is not None:
-                    new_speed = _positive_finite(
+                    new_speed = positive_finite(
                         args["max_joint_speed_rad_s"], "max_joint_speed_rad_s", lower=0.1, upper=1.0, inclusive_lower=True
                     )
             except ValueError as exc:
@@ -753,7 +679,7 @@ class Q1TeleopControlCard:
             return raw[0], raw[1], raw[2]
         return raw[0], raw[1], 0.0 if raw[0] is not None else None
 
-    def _check_live_admission(self, q_22: list[float] | None = None) -> str | None:
+    def _check_live_admission(self, q_22: list[float] | None = None, *, probe=True) -> str | None:
         if q_22 is None:
             q_22, joint_err, _ = self._read_joints()
             if joint_err is not None or q_22 is None:
@@ -771,9 +697,11 @@ class Q1TeleopControlCard:
             return "robot_lifted"
         if motion.get("mode") not in ALLOWED_LIVE_MODES:
             return f"unsupported_mode:{motion.get('mode') or 'unknown'}"
-        if self._link is not None:
+        if probe and self._link is not None:
             avail = self._link.availability()
-            if isinstance(avail, dict) and avail.get("available") is False:
+            if not isinstance(avail, dict):
+                return "motion_unavailable"
+            if avail.get("available") is not True:
                 return avail.get("reason") or "motion_busy"
         return None
 
@@ -783,7 +711,7 @@ class Q1TeleopControlCard:
         try:
             if len(raw.encode("utf-8")) > MAX_WIRE_BYTES:
                 raise ValueError("packet_too_large")
-            payload = json.loads(raw, object_pairs_hook=_unique_json_pairs)
+            payload = json.loads(raw, object_pairs_hook=unique_json_pairs)
             if not isinstance(payload, dict):
                 raise ValueError("invalid_packet")
             self.receive(payload)
@@ -814,18 +742,10 @@ class Q1TeleopControlCard:
             # PR #882: reject frames validated across a session stop/restart or mode switch.
             if self._session_token != token or frame["received_monotonic_ns"] < self._session_start_ns:
                 return False
-            if self._bound_instance_id and canonical_instance(frame["instance_id"]) != self._bound_instance_id:
-                raise ValueError("input_binding_mismatch")
-            if self._bound_device_id is not None and frame["device_id"] != self._bound_device_id:
-                raise ValueError("device_binding_mismatch")
             old = self._input_identity
-            if old is not None and (identity[1] < old[1] or identity[2] < old[2]):
-                raise ValueError("old_input_generation")
-            if old == identity:
-                if frame["sequence"] <= self._input_sequence:
-                    return False
-                if self._latest_frame is not None and frame["received_monotonic_ns"] < self._latest_frame["received_monotonic_ns"]:
-                    return False
+            if not admit_frame(frame, identity, self._bound_instance_id, self._bound_device_id,
+                               old, self._input_sequence, self._latest_frame):
+                return False
 
             if self._bound_instance_id is None:
                 self._bound_instance_id = canonical_instance(frame["instance_id"])
@@ -844,13 +764,13 @@ class Q1TeleopControlCard:
             self._input_identity = identity
             self._input_sequence = frame["sequence"]
             previous = self._latest_frame
-            held, combo = _operator_controls(frame)
+            held, combo = operator_controls(frame)
             stamp = frame["received_monotonic_ns"]
             gap = previous is not None and stamp - previous["received_monotonic_ns"] > MAX_INPUT_AGE_NS
             tracked = all(frame[k]["tracked"] for k in ("head_reference", "left", "right"))
             if gap or not tracked:
                 self._input_pause = "input_stale" if gap else "tracking_lost"
-            elif (previous is not None and _operator_controls(previous)[0] and (not held or combo)) or (combo and self._engaged):
+            elif (previous is not None and operator_controls(previous)[0] and (not held or combo)) or (combo and self._engaged):
                 # PR #882: pressing a combo while gripped overrides engagement and requires regrip.
                 self._input_pause = self._input_pause or "operator_pause"
                 if combo:
@@ -924,7 +844,7 @@ class Q1TeleopControlCard:
         measured_fk = self._kinematics.fk_dual_arm(q_22) if q_22 is not None else None
 
         if mode == "live" and (was_live or self._mapping.anchor is not None):
-            problem = joint_err or self._check_live_admission(q_22)
+            problem = joint_err or self._check_live_admission(q_22, probe=False)
             if problem is not None:
                 self._fault("live_admission_lost", problem)
                 return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=True) if frame else None
@@ -938,7 +858,7 @@ class Q1TeleopControlCard:
         age_ns = now_ns - int(frame["received_monotonic_ns"])
         stale = age_ns < 0 or age_ns > MAX_INPUT_AGE_NS
         tracked = all(bool(frame[k]["tracked"]) for k in ("head_reference", "left", "right"))
-        both_gripped, combo = _operator_controls(frame)
+        both_gripped, combo = operator_controls(frame)
         with self._lock:
             if tracked:
                 self._tracking_lost_since_ns = None
@@ -998,6 +918,8 @@ class Q1TeleopControlCard:
         with self._lock:
             calibrated = self._mapping.anchor is not None
         if not calibrated:
+            if was_live:
+                self._relinquish_authority()
             with self._lock:
                 self._session_state = "ready"
                 self._session_reason = "waiting_baseline_confirmation"
@@ -1062,7 +984,7 @@ class Q1TeleopControlCard:
         # generation/input_pause AFTER IK solve so a release/tracking-loss frame or
         # fault arriving during IK or admission check can never emit motion.
         current_q, current_err, _ = self._read_joints()
-        post_problem = current_err or self._check_live_admission(current_q)
+        post_problem = current_err or self._check_live_admission(current_q, probe=False)
         if post_problem is not None:
             self._fault("live_admission_lost", post_problem)
             return self._maybe_publish_feedback(frame, None, self._clock(), stale=True)
@@ -1103,12 +1025,15 @@ class Q1TeleopControlCard:
             if hasattr(self._link, "acquire"):
                 acq = self._link.acquire()
                 if not (isinstance(acq, dict) and acq.get("ok")):
+                    # A lost acquire reply can leave a registered source in the child.
+                    if not self._release_authority():
+                        return
                     err = (acq or {}).get("error") or "acquire_custom_upper_failed"
                     self._fault("live_admission_lost", err)
                     return
                 self._live_authority = True
             fresh_q, fresh_err, _ = self._read_joints()
-            post_problem = fresh_err or self._check_live_admission(fresh_q)
+            post_problem = fresh_err or self._check_live_admission(fresh_q, probe=False)
             if post_problem is not None:
                 self._fault("live_admission_lost", post_problem)
                 return
@@ -1168,10 +1093,13 @@ class Q1TeleopControlCard:
             self._session_state = "active"
             self._session_reason = None
             self._last_cmd_pub_ns = now_ns
+            self._last_hold_ns = None
 
     def _refresh_live_hold(self, *, q_22: list[float] | None, now_ns: int) -> None:
         """Send a zero-velocity hold command in live mode without changing session_state."""
         with self._lock:
+            if self._last_hold_ns is not None and now_ns - self._last_hold_ns < self._hold_interval_ns:
+                return
             live_active = self._live_authority
             mode = self._mode
             hold_arms = (
@@ -1192,6 +1120,7 @@ class Q1TeleopControlCard:
                 return
             with self._lock:
                 self._last_cmd_pub_ns = now_ns
+                self._last_hold_ns = now_ns
 
     def _enter_hold(self, reason: str, *, q_22: list[float] | None, now_ns: int) -> None:
         with self._lock:
@@ -1261,6 +1190,7 @@ class Q1TeleopControlCard:
             return False
         with self._lock:
             self._live_authority = False
+            self._last_hold_ns = None
             self._release_failed = False
             self._commanded_arms = None
             self._held_waist = None
