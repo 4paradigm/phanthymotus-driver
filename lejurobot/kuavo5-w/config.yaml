@@ -34,7 +34,10 @@ sensors:
   # Auto uses fresh post-read header.stamp + distinct cycle IDs for v63 only.
   # Other versions retain strict sensor_time wall-clock validation.
   joint_timebase: auto
-  imu_topic: /imu
+  # Select one input per signal to avoid mixing upper and chassis telemetry.
+  odom_topic: /motus/kuavo5w/chassis/odom
+  amcl_topic: /motus/kuavo5w/chassis/amcl_pose
+  imu_topic: /motus/kuavo5w/chassis/imu
   auto_start: [joints, imu, loco_state, battery, laser_scan, camera_left, camera_right, camera_head, camera_depth]
   # Only admit body-frame odometry; extend after verifying the robot's TF tree.
   odom_body_frames: [base_link, base_footprint]

@@ -145,7 +145,9 @@ class KuavoSensors:
         self._model_running = False  # Resource lifecycle, never a telemetry stream.
         self._body_frames = set(config.get('odom_body_frames', ['base_link', 'base_footprint']))
         self._torque_unit = config.get('joint_torque_unit')
-        self._imu_topic = config.get('imu_topic', '/imu')
+        self._odom_topic = config.get('odom_topic', '/motus/kuavo5w/chassis/odom')
+        self._amcl_topic = config.get('amcl_topic', '/motus/kuavo5w/chassis/amcl_pose')
+        self._imu_topic = config.get('imu_topic', '/motus/kuavo5w/chassis/imu')
         self._standard_imu_at = None
         if self._torque_unit not in (None, 'N*m'):
             raise ValueError('joint_torque_unit must be null or hardware-verified N*m')
@@ -164,17 +166,13 @@ class KuavoSensors:
         self._loco_pub = node.create_publisher(String, self._loco_topic, 1)
         # Average all received odometry within each 10 Hz output window. Do not
         # decimate at rosbridge: it both aliases data and creates empty windows.
-        ros1.subscribe('/odom', 'nav_msgs/Odometry', self._on_odom)
-        ros1.subscribe('/move_base/amcl_pose', 'geometry_msgs/PoseWithCovarianceStamped', self._on_localization)
-        ros1.subscribe('/motus/kuavo5w/chassis/odom', 'nav_msgs/Odometry', self._on_odom)
-        ros1.subscribe('/motus/kuavo5w/chassis/amcl_pose', 'geometry_msgs/PoseWithCovarianceStamped', self._on_localization)
+        ros1.subscribe(self._odom_topic, 'nav_msgs/Odometry', self._on_odom)
+        ros1.subscribe(self._amcl_topic, 'geometry_msgs/PoseWithCovarianceStamped', self._on_localization)
         # Read-only diagnostics do not depend on the full controller being up.
         for topic in ('/sensors_data_raw', '/sensors_data_raw_shm'):
             ros1.subscribe(topic, 'kuavo_msgs/sensorsData',
                            lambda msg, source=topic: self._on_joint_raw(msg, source), throttle_ms=100)
         ros1.subscribe(self._imu_topic, 'sensor_msgs/Imu', self._on_standard_imu)
-        ros1.subscribe('/motus/kuavo5w/chassis/imu', 'sensor_msgs/Imu',
-                       lambda m:self._on_standard_imu(m,source='/motus/kuavo5w/chassis/imu'))
         ros1.subscribe('/motus/kuavo5w/camera_imu', 'std_msgs/String', self._on_camera_imu)
         ros1.subscribe('/motus/kuavo5w/camera_imu/status', 'std_msgs/String', self._on_camera_imu_status)
         self._timer = node.create_timer(0.1, self.tick)
@@ -608,7 +606,7 @@ class KuavoSensors:
             captured = stamp_data.get('secs', 0) + stamp_data.get('nsecs', 0)*1e-9
             if time.monotonic()-seen > .5 or not -.1 <= time.time()-captured <= .5:
                 raise RuntimeError('fresh_stamped_odometry_required_for_pose_motion')
-            fields = self._pose_fields(raw['pose']['pose'], raw['header']['frame_id'], '/odom')
+            fields = self._pose_fields(raw['pose']['pose'], raw['header']['frame_id'], self._odom_topic)
             return (fields['x_m'], fields['y_m'], fields['yaw_rad']), captured, fields['frame_id']
 
     def resolve_joint_target(self, card, updates):
@@ -789,7 +787,7 @@ class KuavoSensors:
         with self._lock:
             try:
                 self._display_pose = self._pose_fields(message['pose']['pose'], message['header']['frame_id'],
-                                                       '/move_base/amcl_pose')
+                                                       self._amcl_topic)
                 self._pose_seen = time.monotonic()
             except (KeyError, TypeError, ValueError, AttributeError):
                 self._display_pose, self._pose_seen = {}, None
@@ -806,7 +804,7 @@ class KuavoSensors:
             if not localized and odom_valid:
                 try:
                     vendor = raw['vendor']
-                    result = self._pose_fields(vendor['pose']['pose'], vendor['header']['frame_id'], '/odom')
+                    result = self._pose_fields(vendor['pose']['pose'], vendor['header']['frame_id'], self._odom_topic)
                 except (KeyError, TypeError, ValueError, AttributeError):
                     pass
             values = [None] * 6
@@ -823,7 +821,7 @@ class KuavoSensors:
                     'valid': bool(result) or odom_valid,
                     'reason': None if result or odom_valid else 'missing_or_stale_pose_and_odometry'}
 
-    def _on_standard_imu(self, message, source=None):
+    def _on_standard_imu(self, message):
         if not self._session()[0]:
             return
         with self._lock:
@@ -844,7 +842,7 @@ class KuavoSensors:
                     'accelerometer': xyz(message['linear_acceleration']),
                     'free_acceleration': None, 'frame_id': message.get('header', {}).get('frame_id'),
                     'units': {'gyroscope': 'rad/s', 'accelerometer': 'm/s^2', 'rpy': 'rad'},
-                    'vendor': {'topic': source or self._imu_topic, **provenance}}
+                    'vendor': {'topic': self._imu_topic, **provenance}}
                 self._standard_imu_at = self._seen['imu'] = time.monotonic()
                 self._errors.pop('imu', None)
             except (KeyError, TypeError, ValueError, AttributeError) as exc:
@@ -915,14 +913,14 @@ class KuavoSensors:
                 self._data['loco_state'] = {'stamp_ms': int(time.time()*1000), 'vendor': {
                     'stamp_source': 'received',
                     'source_timing': {'stamp_ms': source_stamp_ms, **provenance},
-                    'topic': '/odom', 'header': copy.deepcopy(message.get('header', {})),
+                    'topic': self._odom_topic, 'header': copy.deepcopy(message.get('header', {})),
                     'child_frame_id': message['child_frame_id'],
                     'pose': json_safe(message.get('pose')), 'twist': json_safe(message['twist'])}}
                 try:
-                    pose, quality = odometry_pose(message, self._odom_epoch)
+                    pose, quality = odometry_pose(message, self._odom_epoch, self._odom_topic)
                 except (KeyError, TypeError, ValueError) as error:
                     pose, quality = None, {'profile': 'motus_slam/1', 'status': 'unavailable',
-                                           'reason': str(error), 'pose_source': '/odom'}
+                                           'reason': str(error), 'pose_source': self._odom_topic}
                 self._data['loco_state']['pose'] = pose
                 self._data['loco_state']['vendor']['motus_slam'] = quality
                 self._seen['loco_state'] = time.monotonic()
@@ -1071,7 +1069,7 @@ class KuavoSensors:
                     'timestamp_semantics': 'rosbridge_callback_receipt',
                     'measurement_delay_bound': 'unverified'}
                 result['odom_interface']['slam_pose'] = {'available': True, 'profile': 'motus_slam/1',
-                    'source': '/odom', 'clock_id': 'ros1_odom_header', 'synchronization': 'unverified'}
+                    'source': self._odom_topic, 'clock_id': 'ros1_odom_header', 'synchronization': 'unverified'}
             return result
 
     def close(self):

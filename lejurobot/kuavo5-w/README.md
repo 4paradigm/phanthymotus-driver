@@ -800,6 +800,8 @@ SDK 对 effort 单位同时允许 N·m 或 A，因此默认 tau=null、单位未
 `odom_interface` 明确提供输出 `topic`、10Hz频率和 `timing.stamp_source: received`。速度摘要的顶层时间戳固定为驱动收到ROS消息的主机时间；厂商时间和选择原因保留于 `vendor.source_timing`，原始ROS header及 `pose` / `vendor.motus_slam` 的采集时间保持不变，避免把接收时间冒充测量时间。跨板时钟及测量到接收的延迟上限尚未验证，因此不虚报 `max_measurement_delay_ms`；navi仍可提示未声明测量延迟并保留通用有效期。当前Agent Core还必须将该声明按连线话题转发为navi的 `odom_interfaces`，仅在驱动info中存在声明不等于navi已经收到；此驱动不修改ActuCore或Agent Core。
 底盘里程计的只读输出独立于全身控制栈的启动/机型探测；探测失败会阻止运动，不会阻止读取已存在的有效 `/odom`。
 默认仅接受 child_frame_id 为 base_link/base_footprint 的 odom；真机名称不同时先核实 TF/发布器，再配置 `sensors.odom_body_frames`。
+
+驱动对里程计、AMCL 和标准 IMU 各订阅一路，默认使用 `/motus/kuavo5w/chassis/` 下的底盘中继话题。可分别用 `sensors.odom_topic`、`sensors.amcl_topic` 和 `sensors.imu_topic` 指定其他来源。旧配置若已设置 `imu_topic: /imu`，升级后仍使用该话题；需要改用底盘 IMU 时，设为 `/motus/kuavo5w/chassis/imu`。上层厂家控制器所用的 `/odom` 兼容发布独立保留。
 不将未经定位和漂移核实的 pose 提升为标准导航位姿。
 
 未将 `currentMpcTarget`、`optimizedState_mrt` 等期望量当作传感器；尚未实现 `motus.control/1` 连续控制入口。
