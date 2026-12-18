@@ -9,6 +9,14 @@ import time
 from common.vendor_runtime import action_schema, tool
 
 UNITS = {"CO":"PPM", "H2S":"PPM", "O2":"%VOL", "EX":"%LEL", "CO2":"PPM", "NOX":"PPM"}
+DISPLAY_CHANNELS = (
+    ("co", "Carbon Monoxide", "ppm"),
+    ("h2s", "Hydrogen Sulfide", "ppm"),
+    ("o2", "Oxygen", "%VOL"),
+    ("ex", "Combustible Gas", "%LEL"),
+    ("co2", "Carbon Dioxide", "ppm"),
+    ("nox", "Nitrogen Oxides", "ppm"),
+)
 MAGIC = bytes.fromhex("22010f01")
 
 def decode_frame(raw):
@@ -37,6 +45,14 @@ def decode_frame(raw):
     if seen != set(UNITS):
         raise ValueError("missing required gas channel")
     return result
+
+
+def _format_display_value(value, unit):
+    if value is None:
+        return "—"
+    number = float(value)
+    rendered = str(int(number)) if number.is_integer() else f"{number:.3f}"
+    return f"{rendered} {unit}"
 
 class GasSensorPlugin:
     PREFIX = "gas_sensor"
@@ -80,10 +96,10 @@ class GasSensorPlugin:
             running = self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
             age = None if self.received_mono is None else time.monotonic()-self.received_mono
             fresh = running and not self.error and age is not None and age <= 3
-            values = {k.lower(): None for k in UNITS}
-            values.update({k.lower()+"_unit": v for k,v in UNITS.items()})
-            if fresh:
-                values.update(self.sample)
+            values = {
+                label: _format_display_value(self.sample.get(key), unit) if fresh else "—"
+                for key, label, unit in DISPLAY_CHANNELS
+            }
             state = "error" if self.error or self._stop_pending else ("running" if running else "idle")
             return {**values, "state": state, "fresh": fresh, "age_s": age,
                     "topic_out": self.get_tool()["topic_out"]}

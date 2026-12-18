@@ -28,13 +28,13 @@ class GasSensorContractTests(unittest.TestCase):
     def test_info_contains_six_values_units_and_minimal_runtime_metadata(self):
         info = GasSensorPlugin(None, "test", {}).dispatch("query", {})
         expected = {
-            "co", "h2s", "o2", "ex", "co2", "nox",
-            "co_unit", "h2s_unit", "o2_unit", "ex_unit", "co2_unit", "nox_unit",
+            "Carbon Monoxide", "Hydrogen Sulfide", "Oxygen", "Combustible Gas",
+            "Carbon Dioxide", "Nitrogen Oxides",
             "state", "fresh", "age_s", "topic_out",
         }
         self.assertEqual(set(info), expected)
-        self.assertEqual(info["co_unit"], "PPM")
-        self.assertEqual(info["o2_unit"], "%VOL")
+        self.assertEqual(info["Carbon Monoxide"], "—")
+        self.assertEqual(info["Oxygen"], "—")
         self.assertEqual(info["state"], "idle")
         self.assertFalse(info["fresh"])
 

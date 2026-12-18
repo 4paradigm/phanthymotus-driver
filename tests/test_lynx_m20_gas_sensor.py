@@ -28,17 +28,24 @@ class Tests(unittest.TestCase):
         with patch("gas_sensor.socket.socket") as s:
             self.assertEqual("error",card.dispatch("start",{})["state"])
             s.assert_not_called()
-        self.assertIsNone(card.dispatch("info",{})["co"])
+        info = card.dispatch("info",{})
+        self.assertEqual("—", info["Carbon Monoxide"])
+        self.assertEqual("—", info["Combustible Gas"])
     def test_stale_no_fake_value(self):
         card=GasSensorPlugin(None,"test",{})
         card.sample=decode_frame(packet())
         card.received_mono=time.monotonic()-4
         self.assertFalse(card.dispatch("info",{})["fresh"])
-        self.assertIsNone(card.dispatch("info",{})["o2"])
+        self.assertEqual("—", card.dispatch("info",{})["Oxygen"])
     def test_contract(self):
         card=GasSensorPlugin(None,"test",{})
-        self.assertEqual(card.get_tool()["topic_out"],card.dispatch("info",{})["topic_out"])
+        info = card.dispatch("info",{})
+        self.assertEqual(card.get_tool()["topic_out"], info["topic_out"])
         self.assertEqual("idle",card.dispatch("stop",{})["state"])
+        self.assertEqual({
+            "Carbon Monoxide", "Hydrogen Sulfide", "Oxygen", "Combustible Gas",
+            "Carbon Dioxide", "Nitrogen Oxides", "state", "fresh", "age_s", "topic_out",
+        }, set(info))
 
 class IntegrationTests(unittest.TestCase):
     def test_registration_and_image(self):
@@ -65,8 +72,8 @@ class RelayTests(unittest.TestCase):
             fake.connect.assert_called_once_with(("127.0.0.1",8686))
             fake.send.assert_called_once_with(b"read")
             published=[json.loads(c.args[0].data) for c in card.publisher.publish.call_args_list]
-            self.assertTrue(any(p["fresh"] and p["o2"]==20.91 for p in published))
-            self.assertIsNone(card.dispatch("info",{})["o2"])
+            self.assertTrue(any(p["fresh"] and p["Oxygen"]=="20.910 %VOL" for p in published))
+            self.assertEqual("—", card.dispatch("info",{})["Oxygen"])
             self.assertEqual("idle",card.dispatch("stop",{})["state"])
             fake.close.assert_called()
 
@@ -242,9 +249,9 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(1, len(clients))
         relay.sendto(packet(), peer)
         wait_frame(lambda frame: frame["fresh"])
-        self.assertEqual(20.91, card.dispatch("query", {})["o2"])
+        self.assertEqual("20.910 %VOL", card.dispatch("query", {})["Oxygen"])
         wait_frame(lambda frame: not frame["fresh"], timeout=4.5)
-        self.assertIsNone(card.dispatch("query", {})["o2"])
+        self.assertEqual("—", card.dispatch("query", {})["Oxygen"])
         relay.sendto(packet(), peer)
         wait_frame(lambda frame: frame["fresh"])
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
@@ -291,7 +298,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(frames[0]["fresh"])
             self.assertFalse(frames[1]["fresh"])
             self.assertEqual("error", frames[1]["state"])
-            self.assertIsNone(frames[1]["o2"])
+            self.assertEqual("—", frames[1]["Oxygen"])
             self.assertFalse(card.dispatch("info", {})["fresh"])
             relay.close.assert_called_once()
         next_relay = Mock()
