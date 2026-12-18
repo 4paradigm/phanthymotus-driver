@@ -131,6 +131,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
+            "rclpy.callback_groups": Mock(),
         }
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):

@@ -654,17 +654,25 @@ class M20RemoteControllerPlugin:
     """Observe HANDLE_STEER only while the Canvas card is running."""
 
     AXES = ("x", "y", "z", "roll", "pitch", "yaw")
+    QUEUE_DEPTH = 16
+    DEADZONE = array("f", [0.05])[0]  # Compare against the same float32 value as Steer.
 
     def __init__(self, nodes, namespace):
         from std_msgs.msg import String
 
         self._robot = nodes.robot
         self._topic = f"/{namespace}/lynx_m20/remote_controller"
-        self._publisher = nodes.core.create_publisher(String, self._topic, 1)
+        # A short deflection and its release are separate input events.
+        self._publisher = nodes.core.create_publisher(String, self._topic, self.QUEUE_DEPTH, latest_only=False)
         self._lock = threading.Lock()
         self._closed = False
         self._session = None
-        self._axes = self._received = None
+        self._clear_input()
+
+    def _clear_input(self):
+        self._axes = self._received = self._nonzero = None
+        self._last_valid = self._valid_at = None
+        self._last_deflection = self._deflected_at = None
 
     def get_tool(self):
         return tool("remote_controller", "sensor", "山猫 M20 遥控器六轴输入（仅观测，不判定接管）",
@@ -675,24 +683,27 @@ class M20RemoteControllerPlugin:
 
     def _subscribe(self):
         from drdds.msg import Steer
+        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
         from rclpy.qos import QoSProfile, ReliabilityPolicy
 
-        # Callbacks queued before stop must not affect a subsequent start.
-        session = object()
-        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        # Keep input ordered without waiting behind LiDAR callbacks. The group
+        # also identifies the session so callbacks from a previous start expire.
+        session = MutuallyExclusiveCallbackGroup()
+        qos = QoSProfile(depth=self.QUEUE_DEPTH, reliability=ReliabilityPolicy.BEST_EFFORT)
         self._sub = self._robot.create_subscription(
-            Steer, "/HANDLE_STEER", lambda msg: self._receive(session, msg), qos)
+            Steer, "/HANDLE_STEER", lambda msg: self._receive(session, msg), qos, callback_group=session)
         try:
-            self._timer = self._robot.create_timer(0.1, lambda: self._publish(session))
+            self._timer = self._robot.create_timer(0.1, lambda: self._heartbeat(session), callback_group=session)
         except Exception:
             self._robot.destroy_subscription(self._sub)
             raise
         self._session = session
-        self._last_output = None
+        self._last_status = None
 
     def _unsubscribe(self):
         if self._session is not None:
-            self._session = self._axes = self._received = None
+            self._session = None
+            self._clear_input()
             self._robot.destroy_timer(self._timer)
             self._robot.destroy_subscription(self._sub)
 
@@ -710,6 +721,12 @@ class M20RemoteControllerPlugin:
             valid = all(type(v) in (int, float) and -1 <= v <= 1 for v in axes)
             self._axes = axes if valid else None
             self._received = time.monotonic()
+            if valid:
+                self._last_valid, self._valid_at = axes, self._received
+                self._nonzero = any(abs(v) > self.DEADZONE for v in axes)
+                if self._nonzero:
+                    self._last_deflection, self._deflected_at = axes, self._received
+            self._publish_locked(self._received)
 
     def _snapshot(self, now):
         age = None if self._received is None else now - self._received
@@ -727,24 +744,31 @@ class M20RemoteControllerPlugin:
         return {
             "input_stream_status": status, "fresh": axes is not None,
             "last_sample_age_s": None if age is None else round(age, 3),
-            "nonzero_input": None if axes is None else any(abs(v) > 0.05 for v in axes),
+            "nonzero_input": self._nonzero if axes is not None else None,
             **{f"axis_{key}": axes[i] if axes is not None else None for i, key in enumerate(self.AXES)},
+            "last_valid_axes": dict(zip(self.AXES, self._last_valid)) if self._last_valid else None,
+            "last_valid_age_s": None if self._valid_at is None else round(now - self._valid_at, 3),
+            "last_deflection_axes": dict(zip(self.AXES, self._last_deflection)) if self._last_deflection else None,
+            "last_deflection_age_s": None if self._deflected_at is None else round(now - self._deflected_at, 3),
         }
 
-    def _publish(self, session):
+    def _publish_locked(self, now):
         from std_msgs.msg import String
 
+        sample = self._snapshot(now)
+        self._publisher.publish(String(data=json.dumps(sample, allow_nan=False)))
+        self._last_status, self._published_at = sample["input_stream_status"], now
+
+    def _heartbeat(self, session):
         with self._lock:
             if session is not self._session:
                 return
             now = time.monotonic()
-            sample = self._snapshot(now)
-            key = (self._received, sample["input_stream_status"])
-            # Late viewers need the waiting/stale status, never a replay of old axes.
-            if key == self._last_output and (sample["fresh"] or now - self._published_at < 1):
+            if self._received is not None and now - self._received < STREAM_STALE_AFTER_S:
                 return
-            self._publisher.publish(String(data=json.dumps(sample, allow_nan=False)))
-            self._last_output, self._published_at = key, now
+            # Announce expiry once, then refresh the age for late viewers.
+            if self._last_status not in ("waiting", "stale") or now - self._published_at >= 1:
+                self._publish_locked(now)
 
     def dispatch(self, action, args):
         with self._lock:

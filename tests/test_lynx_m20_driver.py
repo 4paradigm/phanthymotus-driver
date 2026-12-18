@@ -77,6 +77,7 @@ class RemoteControllerTests(unittest.TestCase):
         self.modules = {
             "std_msgs.msg": SimpleNamespace(String=SimpleNamespace),
             "drdds.msg": SimpleNamespace(Steer=object),
+            "rclpy.callback_groups": SimpleNamespace(MutuallyExclusiveCallbackGroup=object),
             "rclpy.qos": Mock(),
         }
         imports = patch.dict(sys.modules, self.modules)
@@ -99,6 +100,32 @@ class RemoteControllerTests(unittest.TestCase):
 
     def output(self):
         return json.loads(self.publish.call_args.args[0].data)
+
+    def test_short_steering_burst_reaches_core_before_return_to_center(self):
+        receive, tick = self.start_card()
+        self.nodes.core.create_publisher.assert_called_once_with(
+            SimpleNamespace, "/host/lynx_m20/remote_controller", 16, latest_only=False)
+        sub = self.robot.create_subscription.call_args
+        self.assertGreaterEqual(self.modules["rclpy.qos"].QoSProfile.call_args.kwargs["depth"], 8)
+        self.assertIs(sub.kwargs["callback_group"], self.robot.create_timer.call_args.kwargs["callback_group"])
+        # No timer tick between deflection and release, even with identical receipt times.
+        boundary, = struct.unpack("<f", struct.pack("<f", -.05))
+        values = [-.01, -.02, -.035, -.04, boundary, -.08, -.06, 0.]
+        with patch.object(m20.time, "monotonic", return_value=10.):
+            for x in values:
+                receive(self.steer(x=x))
+            tick()
+        frames = [json.loads(call.args[0].data) for call in self.publish.call_args_list]
+        self.assertEqual(values, [frame["axis_x"] for frame in frames])
+        self.assertFalse(frames[4]["nonzero_input"])
+        self.assertTrue(frames[-2]["nonzero_input"])
+        self.assertFalse(frames[-1]["nonzero_input"])
+        with patch.object(m20.time, "monotonic", return_value=14.):
+            tick()
+        self.assertIsNone(self.output()["axis_x"])
+        self.assertEqual(0., self.output()["last_valid_axes"]["x"])
+        self.assertEqual(-.06, self.output()["last_deflection_axes"]["x"])
+        self.assertEqual(4., self.output()["last_deflection_age_s"])
 
     def test_waiting_neutral_latest_axes_and_expiry(self):
         definition = self.card.get_tool()
@@ -125,7 +152,7 @@ class RemoteControllerTests(unittest.TestCase):
             receive(self.steer(**axes))
             tick()
             tick()
-            self.assertEqual(3, self.publish.call_count)
+            self.assertEqual(4, self.publish.call_count)
             self.assertTrue(self.output()["nonzero_input"])
             self.assertEqual(axes, {k: self.output()["axis_" + k] for k in axes})
             self.assertEqual(-1., self.card.dispatch("read", {})["axis_x"])
@@ -134,6 +161,12 @@ class RemoteControllerTests(unittest.TestCase):
             self.assertEqual("stale", self.output()["input_stream_status"])
             self.assertIsNone(self.output()["axis_x"])
             self.assertIsNone(self.card.dispatch("info", {})["nonzero_input"])
+            self.assertEqual(axes, self.output()["last_valid_axes"])
+            self.assertEqual(3., self.output()["last_valid_age_s"])
+            clock.return_value = 14.2
+            tick()
+            self.assertEqual(4.1, self.output()["last_valid_age_s"])
+            self.assertFalse(self.output()["fresh"])
 
     def test_bad_input_clears_all_axes_then_recovers(self):
         receive, tick = self.start_card()
@@ -144,6 +177,8 @@ class RemoteControllerTests(unittest.TestCase):
                 tick()
                 self.assertEqual("invalid", self.output()["input_stream_status"])
                 self.assertIsNone(self.output()["axis_x"])
+                self.assertEqual(1., self.output()["last_valid_axes"]["x"])
+                self.assertIsNone(self.output()["nonzero_input"])
                 self.assertFalse(self.output()["fresh"])
         receive(self.steer(roll=.04))
         tick()
@@ -155,6 +190,8 @@ class RemoteControllerTests(unittest.TestCase):
         self.start_card()
         self.robot.create_subscription.assert_called_once()
         receive(self.steer(x=1.))
+        self.publish.assert_called_once()
+        self.publish.reset_mock()
         for _ in range(2):
             self.card.dispatch("stop", {})
         self.robot.destroy_subscription.assert_called_once_with(self.robot.create_subscription.return_value)
@@ -165,6 +202,8 @@ class RemoteControllerTests(unittest.TestCase):
         self.publish.assert_not_called()
         new_tick()
         self.assertEqual("waiting", self.output()["input_stream_status"])
+        self.assertIsNone(self.output()["last_valid_axes"])
+        self.assertIsNone(self.output()["last_deflection_axes"])
         self.card.stop()
         self.assertEqual("closed", self.card.dispatch("start", {})["state"])
         self.robot.create_publisher.assert_not_called()
@@ -634,7 +673,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
     def test_standard_publishes_both_clouds_and_only_caches_metadata(self):
         robot, core, outputs = Mock(), Mock(), {}
-        core.create_publisher.side_effect = lambda cls, topic, depth: outputs.setdefault(topic, Mock())
+        core.create_publisher.side_effect = lambda cls, topic, depth, **kwargs: outputs.setdefault(topic, Mock())
         modules = {name: Mock() for name in ("drdds.msg", "nav_msgs.msg", "sensor_msgs.msg", "rclpy.qos")}
         modules["rclpy.node"] = Mock(Node=Mock(return_value=robot))
         modules["domain_bridge"] = Mock(CoreBridge=Mock(return_value=core))

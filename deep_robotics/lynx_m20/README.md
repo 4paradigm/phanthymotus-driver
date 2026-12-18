@@ -33,9 +33,11 @@ M20 Pro 需要在 **GOS** 的雷达驱动配置 `/opt/robot/share/node_driver/co
 
 ## 遥控器输入 `remote_controller`
 
-在画布启动卡片后，驱动订阅 `/HANDLE_STEER`（`drdds/msg/Steer`），通过 `/{namespace}/lynx_m20/remote_controller` 以 `data/json` 输出最新输入和状态变化，最高 10 Hz。`info` 和 `read` 可查询当前状态。停止卡片会释放该订阅并清空读数。
+在画布启动卡片后，驱动订阅 `/HANDLE_STEER`（`drdds/msg/Steer`），将收到的每帧输入按顺序转发到 `/{namespace}/lynx_m20/remote_controller`（`data/json`）。订阅与 Core 转发队列各保留最多 16 帧。等待和过期期间约每秒刷新一次状态。`info` 和 `read` 可查询当前状态。停止卡片会释放订阅并清空本次记录。
 
 `axis_x`、`axis_y`、`axis_z`、`axis_roll`、`axis_pitch`、`axis_yaw` 保留原始归一化值。任一轴绝对值超过 0.05 时，`nonzero_input` 为真。`input_stream_status` 为 `receiving` 时，全零也是有效样本。等待首帧（`waiting`）、轴值缺失或超出 [-1, 1]（`invalid`）、3 秒未收到新帧（`stale`）以及停止（`stopped`）时，轴值和 `nonzero_input` 均为 `null`。该话题无法确认按键、遥控器连接或控制权归属。卡片不发送运动指令。
+
+实机静置时可能长时间没有新消息。`last_valid_axes` 保存最近一次有效读数（含回中），`last_deflection_axes` 保存最近一次超过阈值的偏转。`last_valid_age_s` 和 `last_deflection_age_s` 分别表示距接收这两帧的秒数。两组历史读数仅供回看，实时输入请看 `fresh` 和 `axis_*`。
 
 ## 已实现接口
 
