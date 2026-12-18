@@ -236,6 +236,10 @@ class Plugin:
         return settings, descriptor, parse_descriptor(descriptor)
 
     def _configure(self, args):
+        if self._shutdown.is_set():
+            raise RuntimeError("head_servo is shutting down")
+        if self._unsubscribe_error:
+            raise RuntimeError("retry stop to clear the previous subscription before configuring")
         unknown = args.keys() - CONFIG_LIMITS.keys() - {"instance_id", "dry_run"}
         if unknown:
             raise ValueError(f"unsupported head_servo settings: {sorted(unknown)}")
@@ -243,7 +247,7 @@ class Plugin:
         if type(dry_run) is not bool:
             raise ValueError("dry_run must be boolean")
         switching = dry_run != self._dry_run
-        if switching and (self._state != "idle" or self._shutdown.is_set()):
+        if switching and self._state not in ("idle", "error"):
             raise ValueError("stop head_servo before changing dry_run")
         settings, descriptor, parsed = self._candidate(args)
         if switching:
@@ -270,7 +274,7 @@ class Plugin:
         }
         fields["dry_run"] = {
             "type": "boolean",
-            "description": "空跑模式（仅停止后可切换）。开启时不下发关节指令，关闭后启动可驱动实机。",
+            "description": "空跑模式（停止后或启动失败并完成清理后可切换）。开启时不下发关节指令，关闭后启动可驱动实机。",
         }
         defaults = {**self._settings, "dry_run": self._dry_run}
         return {
@@ -298,7 +302,7 @@ class Plugin:
                 # The canvas supplies the wired topic on start. Keep start/stop
                 # in the MCP enum but omit them from the LLM action list.
                 "x-action-params": {
-                    "config": {"params": list(fields), "description": "调整速度和领先角度上限，停止后可切换空跑模式"},
+                    "config": {"params": list(fields), "description": "调整速度和领先角度上限，停止后或启动失败并完成清理后可切换空跑模式"},
                     "pause": {"params": [], "description": "暂停并保持当前位置"},
                     "resume": {"params": [], "description": "重新获取控制权并恢复订阅"},
                     "info": {"params": [], "description": "查看协议、限位及执行状态"},
@@ -341,8 +345,6 @@ class Plugin:
                         raise ValueError("input_topic and input_topics disagree")
                     self._activate(topic, args)
                 elif action == "config":
-                    if self._state == "error":
-                        raise ValueError("stop or retry startup before configuring head_servo")
                     self._configure(args)
                 elif action == "resume":
                     retry = self._state == "error" and self._ready_event == "resumed"
@@ -357,6 +359,9 @@ class Plugin:
                 elif action != "info":
                     return None
             except (ValueError, RuntimeError, OSError) as exc:
+                # Core checks the JSON-RPC error before starting with saved settings.
+                if action == "config":
+                    raise
                 # Agent Core uses state, not ok, to detect a failed project start.
                 return {"ok": False, "state": "error", "servo_state": self._state,
                         "error": str(exc), "message": str(exc)}
@@ -365,6 +370,9 @@ class Plugin:
                 self._hold_status == "blocked" or bool(self._unsubscribe_error)
             )
             state = "error" if failed and action in ("pause", "stop") else self._state
+            if action == "config" and self._state == "error":
+                # A successful config does not clear the fault or restart the servo.
+                state = "configured"
             reason = "; ".join(filter(None, (self._reason, self._unsubscribe_error)))
             port = {"format": INPUT_FORMAT}
             if self._topic:

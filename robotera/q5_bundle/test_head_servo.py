@@ -123,8 +123,10 @@ def test_invalid_config_is_atomic(rig, bad):
     assert not plugin.dispatch("start", {**WIRE, **args})["ok"]
     assert not rig.bridge.configured
     assert plugin.dispatch("start", WIRE)["ok"]
-    assert not plugin.dispatch("config", args)["ok"]
-    assert not plugin.dispatch("config", {"dry_run": False})["ok"]
+    with pytest.raises(ValueError):
+        plugin.dispatch("config", args)
+    with pytest.raises(ValueError):
+        plugin.dispatch("config", {"dry_run": False})
     after = plugin.dispatch("info", {})
     assert after["config"] == before["config"]
     assert after["control_interface"] == before["control_interface"]
@@ -374,6 +376,14 @@ def test_subscription_failure_or_timeout_releases_body_lease(rig, subscription):
     assert info["state"] == "error" and not info["ok"] and info["error"]
     assert info["subscription"] == ("timeout" if subscription == "pending" else subscription)
     assert rig.router.owner is None and rig.router.messages == []
+    configured = plugin.dispatch("config", {"dry_run": True})
+    assert configured["ok"] and configured["dry_run"] and not configured["error"]
+    assert plugin.dispatch("info", {})["fault_reason"] == info["fault_reason"]
+    rig.bridge.subscription = "ready"
+    assert plugin.dispatch("start", WIRE)["state"] == "loading"
+    rig.tick(plugin)
+    assert plugin.dispatch("info", {})["state"] == "running"
+    assert rig.router.owner is None and not rig.router.messages
 
 
 def test_invalid_gripper_payload_does_not_pause_the_controller(rig):
@@ -653,7 +663,7 @@ def test_rejected_packet_cannot_announce_watchdog_recovery(rig):
     assert plugin.dispatch("info", {})["activity"]["event"] == "watchdog_recovered"
 
 
-def test_canvas_dry_run_switch_is_idle_only_and_checks_real_hardware(rig, monkeypatch):
+def test_canvas_dry_run_switch_requires_inactive_servo_and_checks_hardware(rig, monkeypatch):
     plugin = rig.make()
     tool = plugin.get_tool()
     field = tool["configSchema"]["properties"]["dry_run"]
@@ -661,13 +671,16 @@ def test_canvas_dry_run_switch_is_idle_only_and_checks_real_hardware(rig, monkey
     actions = tool["inputSchema"]["x-action-params"]
     assert {name for name, spec in actions.items() if "dry_run" in spec["params"]} == {"config"}
     for invalid in (0, "false", None):
-        assert not plugin.dispatch("config", {"dry_run": invalid})["ok"]
-    assert not plugin.dispatch("config", {"dry_run": False})["ok"]
+        with pytest.raises(ValueError):
+            plugin.dispatch("config", {"dry_run": invalid})
+    with pytest.raises(RuntimeError):
+        plugin.dispatch("config", {"dry_run": False})
     assert plugin.dispatch("info", {})["dry_run"] is True
     gates = rig.make(False)._interlocks
     plugin._executor = object()
     monkeypatch.setattr(head_servo, "_RobotInterlocks", lambda executor: gates)
-    assert not plugin.dispatch("config", {"dry_run": False, "max_wz": 1})["ok"]
+    with pytest.raises(ValueError):
+        plugin.dispatch("config", {"dry_run": False, "max_wz": 1})
     assert plugin._interlocks is None
     result = plugin.dispatch("config", {"instance_id": "q5", "dry_run": False})
     assert result["ok"] and result["config"]["dry_run"] is False
@@ -677,15 +690,18 @@ def test_canvas_dry_run_switch_is_idle_only_and_checks_real_hardware(rig, monkey
     assert not plugin.dispatch("start", WIRE)["ok"]
     gates.idle = lambda now: True
     assert plugin.dispatch("start", WIRE)["state"] == "loading"
-    assert not plugin.dispatch("config", {"dry_run": True})["ok"]
+    with pytest.raises(ValueError):
+        plugin.dispatch("config", {"dry_run": True})
     move = [0, 0, 0, 0, 0.1, 0]
     rig.tick(plugin, move)
     assert rig.router.messages and rig.router.owner == "head_servo"
-    assert not plugin.dispatch("config", {"dry_run": True, "max_wz": 0.1})["ok"]
+    with pytest.raises(ValueError):
+        plugin.dispatch("config", {"dry_run": True, "max_wz": 0.1})
     assert plugin.dispatch("info", {})["config"]["max_wz"] == 0.25
     assert plugin.dispatch("config", {"dry_run": False, "max_wz": 0.1})["ok"]
     plugin.dispatch("pause", {})
-    assert not plugin.dispatch("config", {"dry_run": True})["ok"]
+    with pytest.raises(ValueError):
+        plugin.dispatch("config", {"dry_run": True})
     plugin.dispatch("stop", {})
     before = len(rig.router.messages)
     result = plugin.dispatch("config", {"dry_run": True})
@@ -714,8 +730,9 @@ def test_loading_failure_allows_explicit_retry_with_fresh_checks(rig, action):
     plugin._run()
     assert plugin.dispatch("info", {})["state"] == "error"
     assert rig.router.owner is None
-    assert not plugin.dispatch("config", {"max_wy": 0.1})["ok"]
-    assert plugin.dispatch("info", {})["config"]["max_wy"] == 0.2
+    result = plugin.dispatch("config", {"max_wy": 0.1})
+    assert result["ok"] and result["config"]["max_wy"] == 0.1
+    assert result["servo_state"] == "error" and result["fault_reason"]
     if action == "start":
         assert not plugin.dispatch("resume", {})["ok"]
     rig.bridge.subscription = "ready"
@@ -732,6 +749,26 @@ def test_loading_failure_allows_explicit_retry_with_fresh_checks(rig, action):
     assert not rig.router.messages
 
 
+def test_failed_loading_must_clear_unsubscribe_error_before_reconfiguring(rig):
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    rig.bridge.subscription = "failed"
+    configure = rig.bridge.configure_head_servo
+    rig.bridge.configure_head_servo = lambda topic, session: False
+    waits = iter((False, True))
+    plugin._shutdown.wait = lambda timeout: next(waits)
+    plugin._run()
+    assert plugin.dispatch("info", {})["servo_state"] == "error"
+    with pytest.raises(RuntimeError, match="subscription"):
+        plugin.dispatch("config", {"dry_run": True})
+    rig.bridge.configure_head_servo = configure
+    assert plugin.dispatch("stop", {})["ok"]
+    assert plugin.dispatch("config", {"dry_run": True})["ok"]
+    plugin.stop()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        plugin.dispatch("config", {"max_wy": 0.1})
+
+
 def test_stop_retries_only_failed_unsubscribe(rig):
     plugin = rig.make(False)
     plugin.dispatch("start", WIRE)
@@ -741,6 +778,8 @@ def test_stop_retries_only_failed_unsubscribe(rig):
     failed = plugin.dispatch("stop", {})
     assert failed["state"] == "error" and failed["subscription"] == "unsubscribe_failed"
     assert failed["servo_state"] == "idle" and rig.router.owner is None
+    with pytest.raises(RuntimeError, match="subscription"):
+        plugin.dispatch("config", {"dry_run": True})
     assert not plugin.dispatch("start", WIRE)["ok"]
     messages = list(rig.router.messages)
     rig.bridge.configure_head_servo = configure
