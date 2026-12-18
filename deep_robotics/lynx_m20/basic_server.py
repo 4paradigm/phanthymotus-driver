@@ -121,7 +121,7 @@ class BasicServerClient:
             while not self._stop.is_set():
                 now = time.perf_counter()
                 stamp = self._received_at.get(key, 0)
-                fresh = stamp > boundary and now - stamp <= max_age
+                fresh = boundary < stamp <= deadline and now - stamp <= max_age
                 report = self.latest.get(key) if fresh else None
                 if now >= deadline or matches is None or matches(report):
                     return report

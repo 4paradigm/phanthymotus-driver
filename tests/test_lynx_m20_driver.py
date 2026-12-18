@@ -351,6 +351,20 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertFalse(result["physical_state_confirmed"])
         self.assertTrue(loco.dispatch("check", {})["mode_uncertain"])
 
+    def test_late_report_is_available_to_next_check_only(self):
+        client = protocol.BasicServerClient({})
+        report = {"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": 2}}}
+
+        def delayed_report(_):
+            clock.return_value = 5.0
+            client._remember(report)
+
+        with patch.object(protocol.time, "perf_counter", return_value=1.0) as clock:
+            with patch.object(client._state_lock, "wait", delayed_report):
+                result = client.read_report("1002:6", after="1101:5", max_age=3, matches=bool, timeout=3)
+            self.assertIsNone(result)
+            self.assertEqual(report, client.read_report("1002:6", after="1101:5", max_age=3))
+
     def test_tcp_wait_cannot_block_udp_velocity(self):
         class FakeUdp:
             def __init__(self): self.sent = []

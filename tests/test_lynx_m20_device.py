@@ -215,6 +215,16 @@ class LocoCardTests(unittest.TestCase):
         self.native.read_report.return_value = rejected
         self.assertIsNone(self.call(action="check")["actual_mode"])
 
+    def test_mode_rejects_conflicting_or_mistyped_duplicate_fields(self):
+        self.native.request.return_value = _ack(5)
+        for outer, confirmed in ((True, False), (1.0, False), (0, False), (1, True)):
+            with self.subTest(outer=outer):
+                report = _mode_report(outer)
+                report["PatrolDevice"]["Items"]["BasicStatus"] = {"ControlUsageMode": 1}
+                self.native.read_report.return_value = report
+                result = self.call(action="mode", mode="navigation", confirm=True)
+                self.assertIs(confirmed, result["physical_state_confirmed"])
+
     def test_partial_status_cannot_clear_pending_and_shows_target(self):
         self.native.request.return_value = _ack(6)
         self.call(action="sleep", confirm=True)
@@ -230,9 +240,11 @@ class LocoCardTests(unittest.TestCase):
         result = self.call(action="auto_sleep", enabled=True, minutes=15, confirm=True)
         self.assertIn("15 分钟", result["message"])
         self.assertIn("查询休眠状态", result["message"])
-        self.native.request.return_value = _sleep_reply(auto=1, minutes=None)
-        result = self.call(action="sleep_status", clear_pending=True)
-        self.assertEqual("auto_sleep", result["pending_action"])
+        for minutes in (None, True, 4, 31):
+            with self.subTest(minutes=minutes):
+                self.native.request.return_value = _sleep_reply(auto=1, minutes=minutes)
+                result = self.call(action="sleep_status", clear_pending=True)
+                self.assertEqual("auto_sleep", result["pending_action"])
         self.native.request.return_value = _sleep_reply(auto=1, minutes=10)
         result = self.call(action="sleep_status")
         self.assertIn("10 分钟", result["message"])
@@ -392,7 +404,7 @@ class LocoCardTests(unittest.TestCase):
         for bad_status in (
             _sleep_reply(sleep=0, auto=1, minutes=15, error_code=7),
             _sleep_reply(sleep=0, auto=1, minutes=15, error_code=False),
-            {"PatrolDevice": "bad"},
+            {"PatrolDevice": "bad", "reason": "missing_result"},
             {},
             None,
         ):
@@ -440,8 +452,9 @@ class LocoCardTests(unittest.TestCase):
                          (empty_st["state"], empty_st["pending_action"], empty_st["physical_state_confirmed"]))
 
         # Valid parsed mismatch + clear_pending=True releases the stuck lock cleanly.
-        self.native.request.return_value = _sleep_reply(sleep=0, auto=0, minutes=5)
+        self.native.request.return_value = _sleep_reply(auto=0, minutes=0)
         cleared = self.call(action="sleep_status", clear_pending=True)
+        self.assertEqual(0, cleared["auto_sleep_minutes"])
         self.assertEqual(("pending_cleared", "sleep", None, False, False),
                          (cleared["state"], cleared["cleared_pending_action"], cleared["pending_action"],
                           cleared["sleep"], cleared["physical_state_confirmed"]))
@@ -621,12 +634,7 @@ class LocoCardTests(unittest.TestCase):
         self.assertEqual(3, self.native.request.call_count)
 
         # Timed-out wait_confirm_s keeps pending_action latched and returns last_status + hint.
-        self.native.request.reset_mock()
-        self.native.request.side_effect = None
-        self.native.request.return_value = _sleep_reply(sleep=1, auto=0, minutes=5)
-        # First call is 1101/6 ack, subsequent 1101/7 polls stay sleep=1 (mismatch for wake).
-        calls = iter([_ack(6, 0)])
-        self.native.request.side_effect = lambda t, c, items=None: next(calls, _sleep_reply(sleep=1, auto=0, minutes=5))
+        self.native.request.side_effect = lambda t, c, items=None: _ack(6) if c == 6 else _sleep_reply(1)
         timed_out = self.call(action="wake", confirm=True, wait_confirm_s=0.01)
         self.assertEqual(("acknowledged", "wake", True, False),
                          (timed_out["state"], timed_out["pending_action"],

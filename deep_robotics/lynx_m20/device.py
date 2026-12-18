@@ -688,6 +688,7 @@ class M20ChargePlugin:
 
 LIGHT_SWITCHES = {"off": False, "on": True}
 DEVICE_MODES = {"normal": 0, "navigation": 1, "assist": 2}
+MODE_NAMES = {code: name for name, code in DEVICE_MODES.items()}
 AUTO_SLEEP_MIN_MINUTES = 5
 AUTO_SLEEP_MAX_MINUTES = 30
 LOCO_CONFIRM_MAX_WAIT_S = 15.0
@@ -720,7 +721,7 @@ def _native_reply(reply: object) -> dict:
     return {**result, "state": "acknowledged"}
 
 
-def _send_native_command(native, cmd_type: int, command: int, items: dict | None) -> dict:
+def _send_native_command(native, cmd_type: int, command: int, items: dict | None = None) -> dict:
     try:
         reply = native.request(cmd_type, command, items)
     except TimeoutError:
@@ -826,8 +827,14 @@ def _reply_message(label: str, result: dict) -> str:
         "reply_timeout": "应答超时",
         "transport_error": "通信异常",
         "missing_result": "未返回执行结果",
-    }.get(result.get("reason"), "应答格式异常")
+    }.get(result.get("reason") if state == "unconfirmed" else None, "应答格式异常")
     return f"「{label}」{reason}，请先核实状态，避免重复操作。"
+
+
+def _valid_auto_sleep_minutes(value: object, *, enabled: bool | None = True) -> bool:
+    return type(value) is int and (
+        AUTO_SLEEP_MIN_MINUTES <= value <= AUTO_SLEEP_MAX_MINUTES or (enabled is False and value == 0)
+    )
 
 
 def _sleep_summary(
@@ -853,18 +860,25 @@ def _device_write_reply(result: dict, message: str, *, physical_state_confirmed=
     return response
 
 
-def _reported_mode(report):
-    result = _native_reply(report)
-    if result["state"] not in ("acknowledged", "unconfirmed"):
-        return None
-    items = result["PatrolDevice"].get("Items")
-    if not isinstance(items, dict):
+def _status_items(result: dict) -> dict | None:
+    """Status reads may omit ErrorCode. Writes still require an explicit acknowledgement."""
+    state = result["state"]
+    if state == "acknowledged" or (state == "unconfirmed" and result["reason"] == "missing_result"):
+        items = result["PatrolDevice"].get("Items")
+        return items if isinstance(items, dict) else {}
+    return None
+
+
+def _reported_mode(report: object) -> str | None:
+    items = _status_items(_native_reply(report))
+    if not items:
         return None
     basic = items.get("BasicStatus", items)
     value = basic.get("ControlUsageMode") if isinstance(basic, dict) else None
-    if type(value) is not int or items.get("ControlUsageMode", value) != value:
+    outer = items.get("ControlUsageMode", value)
+    if type(value) is not int or type(outer) is not int or outer != value:
         return None
-    return next((name for name, code in DEVICE_MODES.items() if code == value), None)
+    return MODE_NAMES.get(value)
 
 
 class M20LocoPlugin:
@@ -944,7 +958,7 @@ class M20LocoPlugin:
         finally:
             self._command_lock.release()
 
-    def _read_mode(self, target=None):
+    def _read_mode(self, target: str | None = None) -> str | None:
         report = self.nodes.native.read_report(
             "1002:6", after="1101:5", max_age=STREAM_STALE_AFTER_S,
             matches=lambda payload: _reported_mode(payload) == target,
@@ -1032,7 +1046,7 @@ class M20LocoPlugin:
         if action == "stop":
             return {"state": "idle"}
         if action == "sleep_status":
-            return self._sleep_status(args)
+            return self._sleep_status(clear_pending=args.get("clear_pending", False))
         if action not in ("mode", "sleep", "wake", "auto_sleep"):
             raise ValueError(f"Unsupported loco action: {action}")
         if args.get("confirm") is not True:
@@ -1124,11 +1138,7 @@ class M20LocoPlugin:
         raw = args.get("wait_confirm_s", 0)
         if raw in (None, ""):
             return 0.0
-        if (
-            type(raw) not in (int, float)
-            or not math.isfinite(raw)
-            or not 0 <= raw <= LOCO_CONFIRM_MAX_WAIT_S
-        ):
+        if type(raw) not in (int, float) or not 0 <= raw <= LOCO_CONFIRM_MAX_WAIT_S:
             raise ValueError(
                 f"确认等待时长须为 0 至 {int(LOCO_CONFIRM_MAX_WAIT_S)} 之间的有限数值（秒）。"
             )
@@ -1148,10 +1158,7 @@ class M20LocoPlugin:
                 minutes = args.get("minutes")
                 if minutes in (None, ""):
                     minutes = AUTO_SLEEP_MIN_MINUTES
-                if (
-                    type(minutes) is not int
-                    or not AUTO_SLEEP_MIN_MINUTES <= minutes <= AUTO_SLEEP_MAX_MINUTES
-                ):
+                if not _valid_auto_sleep_minutes(minutes):
                     raise ValueError("自动休眠时长须为 5 至 30 的整数，单位为分钟。")
                 items.update({"Sleep": False, "Time": minutes})
                 expected.update({"sleep": False, "minutes": minutes})
@@ -1183,31 +1190,28 @@ class M20LocoPlugin:
 
         if wait_s <= 0 or pending_token is None:
             return write_reply
-        return self._await_sleep_confirmation(action, label, write_reply, pending_token, wait_s)
+        return self._await_sleep_confirmation(pending_token, write_reply, wait_s)
 
-    def _await_sleep_confirmation(
-        self, action: str, label: str, write_reply: dict, pending_token: dict, wait_s: float
-    ) -> dict:
+    def _await_sleep_confirmation(self, token: dict, write_reply: dict, wait_s: float) -> dict:
         deadline = time.perf_counter() + wait_s
         last_status = None
         while True:
-            status = self._sleep_status({}, pending_token, deadline)
+            status = self._sleep_status(token=token, deadline=deadline)
             if status is None:
                 return {
                     **write_reply,
                     "confirmation_timed_out": True,
                     "last_status": last_status,
-                    "message": f"「{label}」在 {wait_s:g} 秒内尚未核实完成，请继续查询休眠状态。",
+                    "message": f"「{token['label']}」在 {wait_s:g} 秒内尚未核实完成，请继续查询休眠状态。",
                 }
             if status["state"] in ("confirmed", "pending_cleared"):
-                return {**status, "action": action, "write_state": write_reply["state"]}
+                return {**status, "action": token["action"], "write_state": write_reply["state"]}
             last_status = status
             remaining = deadline - time.perf_counter()
             if remaining > 0:
                 time.sleep(min(self.CONFIRM_POLL_INTERVAL_S, remaining))
 
-    def _sleep_status(self, args, token=None, deadline=None):
-        clear_pending = args.get("clear_pending", False)
+    def _sleep_status(self, *, clear_pending=False, token=None, deadline=None):
         if type(clear_pending) is not bool:
             raise ValueError(
                 "请选择仅查询或核实后解除待确认限制（clear_pending 必须为布尔值）。"
@@ -1219,111 +1223,80 @@ class M20LocoPlugin:
                     return token["resolution"]
                 if time.perf_counter() >= deadline:
                     return None
+            result = _send_native_command(self.nodes.native, 1101, 7)
             pending = self._pending_sleep
-            pending_name = pending["action"] if pending else None
-
-            def unavailable(message: str, **extra) -> dict:
-                return {
-                    "state": "status_unavailable",
-                    "message": message,
-                    "physical_state_confirmed": False,
-                    "pending_action": pending_name,
-                    **extra,
-                }
-
-            try:
-                reply = self.nodes.native.request(1101, 7)
-            except TimeoutError:
-                return unavailable(
-                    "查询休眠状态超时，请在通信恢复后重新查询。", reason="reply_timeout"
-                )
-            except OSError:
-                return unavailable(
-                    "查询失败，请检查与 basic_server 的连接。", reason="transport_error"
-                )
-            except ValueError:
-                return unavailable(
-                    "休眠状态应答格式异常，请重新查询。", reason="invalid_reply"
-                )
-
-            result = _native_reply(reply)
-            if result["state"] == "disabled":
-                return {
-                    "state": "disabled",
-                    "message": "未启用 basic_server，无法查询休眠状态。",
-                    "physical_state_confirmed": False,
-                    "pending_action": pending_name,
-                }
-            if result["state"] == "rejected":
+            failure = {
+                "state": "status_unavailable",
+                "physical_state_confirmed": False,
+                "pending_action": pending["action"] if pending else None,
+            }
+            state = result["state"]
+            if state == "disabled":
+                return {**failure, "state": "disabled", "message": "未启用 basic_server，无法查询休眠状态。"}
+            if state == "rejected":
                 code = result["vendor_error_code"]
-                return unavailable(
-                    f"休眠状态查询被拒绝，错误码 {code}。", vendor_error_code=code
-                )
-            if result["state"] == "invalid_reply":
-                return unavailable(
-                    "休眠状态应答格式异常，请重新查询。", reason="invalid_reply"
-                )
+                return {**failure, "vendor_error_code": code, "message": f"休眠状态查询被拒绝，错误码 {code}。"}
 
-            # A status read may contain telemetry without an ErrorCode.
-            items = result["PatrolDevice"].get("Items")
-            items = items if isinstance(items, dict) else {}
+            items = _status_items(result)
+            if items is None:
+                reason = result["reason"] if state == "unconfirmed" else "invalid_reply"
+                message = {
+                    "reply_timeout": "查询休眠状态超时，请在通信恢复后重新查询。",
+                    "transport_error": "查询失败，请检查与 basic_server 的连接。",
+                }.get(reason, "休眠状态应答格式异常，请重新查询。")
+                return {**failure, "reason": reason, "message": message}
+
+            auto = _parse_flag(items.get("Auto"))
             minutes = items.get("Time")
             observed = {
                 "sleep": _parse_flag(items.get("Sleep")),
-                "auto_sleep": _parse_flag(items.get("Auto")),
-                "minutes": minutes if type(minutes) is int and minutes >= 0 else None,
+                "auto_sleep": auto,
+                "minutes": minutes if _valid_auto_sleep_minutes(minutes, enabled=auto) else None,
             }
-            if (
-                not pending
-                and observed["sleep"] is None
-                and observed["auto_sleep"] is None
-            ):
-                return unavailable(
-                    "未读到有效的休眠状态，请检查设备反馈。", reason="missing_status"
-                )
+            if not pending and observed["sleep"] is None and observed["auto_sleep"] is None:
+                return {**failure, "reason": "missing_status", "message": "未读到有效的休眠状态，请检查设备反馈。"}
+            return self._resolve_sleep_locked(observed, clear_pending)
 
-            if observed["sleep"] is not None:
-                self._sleeping = observed["sleep"]
-            message = _sleep_summary(**observed)
-            state = "status"
-            cleared_name = None
-            if pending:
-                target = pending["expected"]
-                label = pending["label"]
-                # An unrelated field (e.g. Auto alone after sleep) cannot release a pending write.
-                complete = all(observed[key] is not None for key in target)
-                if not complete:
-                    state = "pending_feedback"
-                    message += f"「{label}」所需的反馈不完整，请重新查询。"
-                elif all(observed[key] == value for key, value in target.items()):
-                    state = "confirmed"
-                    message = f"已核实。{message}"
-                    self._pending_sleep = None
-                elif clear_pending:
-                    state = "pending_cleared"
-                    cleared_name = pending_name
-                    self._pending_sleep = None
-                    message += f"已解除「{label}」的待确认限制，未撤销原指令。"
-                else:
-                    state = "pending_feedback"
-                    message += f"与「{label}」不符，请稍后重新查询。"
-
-            response = {
-                "state": state,
-                "message": message,
-                "sleep": observed["sleep"],
-                "auto_sleep": observed["auto_sleep"],
-                "auto_sleep_minutes": observed["minutes"],
-                "physical_state_confirmed": state == "confirmed"
-                if pending
-                else observed["sleep"] is not None,
-                "pending_action": pending_name if self._pending_sleep else None,
-            }
-            if cleared_name:
-                response["cleared_pending_action"] = cleared_name
-            if pending and self._pending_sleep is None:
-                pending["resolution"] = response
+    def _resolve_sleep_locked(self, observed: dict, clear_pending: bool) -> dict:
+        if observed["sleep"] is not None:
+            self._sleeping = observed["sleep"]
+        response = {
+            "state": "status",
+            "message": _sleep_summary(**observed),
+            "sleep": observed["sleep"],
+            "auto_sleep": observed["auto_sleep"],
+            "auto_sleep_minutes": observed["minutes"],
+            "physical_state_confirmed": observed["sleep"] is not None,
+            "pending_action": None,
+        }
+        pending = self._pending_sleep
+        if not pending:
             return response
+
+        target = pending["expected"]
+        label = pending["label"]
+        complete = all(observed[key] is not None for key in target)
+        matched = all(observed[key] == value for key, value in target.items())
+        response["physical_state_confirmed"] = matched
+        if matched:
+            response["state"] = "confirmed"
+            response["message"] = "已核实。" + response["message"]
+        elif clear_pending and complete:
+            response["state"] = "pending_cleared"
+            response["cleared_pending_action"] = pending["action"]
+            response["message"] += f"已解除「{label}」的待确认限制，未撤销原指令。"
+        else:
+            response["state"] = "pending_feedback"
+            response["pending_action"] = pending["action"]
+            if not complete:
+                response["message"] += f"「{label}」所需的反馈不完整，请重新查询。"
+            else:
+                response["message"] += f"与「{label}」不符，请稍后重新查询。"
+            return response
+
+        pending["resolution"] = response
+        self._pending_sleep = None
+        return response
 
 
 class M20ProNavigationPlugin:
