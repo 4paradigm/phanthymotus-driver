@@ -26,7 +26,7 @@ START = [.42, .26, .32, 1., 0., 0., 0.]
 RIGHT = [.42, -.26, .32, 1., 0., 0., 0.]
 PICK = [.45, .26, .30, *START[3:]]
 STEPS = [('descend', PICK), ('close', 'close'), ('up', [.45, .26, .32, *START[3:]]),
-         ('turn', [.45, .26, .32, math.cos(.11), math.sin(.11), 0., 0.]),
+         ('turn', [.45, .26, .32, math.cos(.22), math.sin(.22), 0., 0.]),
          ('place', [.47, .26, .30, *START[3:]]), ('open', 'open'), ('back', START)]
 RIGHT_STEPS = [('descend', [.42, -.26, .31, *RIGHT[3:]]), ('close', 'close'),
                ('place', [.43, -.26, .31, *RIGHT[3:]]), ('open', 'open'), ('back', RIGHT)]
@@ -115,7 +115,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.cancel = asyncio.Event()
         self.job = motion.Motion(self.reader, CFG, self.cancel)
 
-    async def test_side_lift_observe_transfer_hold_peer_and_segment_limits(self):
+    async def test_side_lift_observe_and_one_smooth_move_per_transfer_stage(self):
         obs = await self.job.observe()
         self.assertEqual(obs, dict(tcp=START, peer_tcp=RIGHT, right_tcp=RIGHT, q=Q))
         self.assertEqual([m['data']['joint'] for m in self.commands[:2]], [motion.SIDE_Q, Q])
@@ -124,17 +124,15 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         jaws = [m['data'] for m in self.commands if m['title'] == CLAW]
         self.assertEqual([m['left_opening'] for m in jaws], [94, 0, 94])
         self.assertTrue(all(set(m) == {'left_opening', 'left_speed', 'left_force'} for m in jaws))
-        previous = START
+        goals = [goal for _, goal in STEPS if not isinstance(goal, str)]
+        durations = (math.hypot(.03, .02)/.04, .6, .44/.50, .44/.35, math.hypot(.05, .02)/.08)
         moves = [m['data'] for m in self.commands if m['title'] == MOVE]
-        self.assertGreater(len(moves), 6)
-        for move in moves:
+        self.assertEqual(len(moves), len(goals))
+        for move, goal, duration in zip(moves, goals, durations):
             pos = move['pos']
             self.assertEqual(pos[7:], [.42, -.26, .32, 0, 1, 0, 0])
-            tcp = [*pos[:3], *pos[4:7], pos[3]]
-            self.assertLessEqual(math.dist(previous[:3], tcp[:3]), .1*move['time'] + 1e-9)
-            self.assertLessEqual(motion._angle(previous, tcp), .5*move['time'] + 1e-9)
-            previous = tcp
-        self.assertTrue(motion._near(previous, START))
+            self.assertEqual([*pos[:3], *pos[4:7], pos[3]], goal)
+            self.assertAlmostEqual(move['time'], duration)
         self.assertFalse(self.job.motion_blocked or self.job.holding_object_possible)
         self.assertIsNone(self.reader._pose_servo)
         self.assertFalse(self.reader._pose_feedback_leases)
@@ -341,33 +339,37 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, 'arm clearance'):
                 motion._check_path(Q, Q, floor)
 
-    async def test_continuous_move_advances_on_measured_lag_then_settles(self):
+    async def test_long_move_allows_smooth_36_degrees_then_waits_for_stop(self):
         obs = await self.job.observe()
         self.commands.clear()
-        times = []
         guards = []
         self.job.before_send = lambda: guards.append(self.ws.now)
 
+        async def advance(delay):
+            if len(self.commands) == 1:
+                elapsed = self.ws.now + delay - guards[0]
+                self.ws.q = [Q[0] - math.radians(min(36, 20*elapsed)), *Q[1:]]
+                self.ws.velocity = .2 if elapsed < 2.2 else 0  # Still moving after the 2 s command.
+            await self.ws.sleep(delay)
+
         def lag(title, reply):
-            if title == MOVE:
-                times.append(self.ws.now)
-                self.ws.velocity = .2 if len(times) == 1 else 0
-                if len(times) == 1:
-                    self.ws.pos = list(self.ws.pos)
-                    self.ws.pos[0] -= .004
+            if title == MOVE and len(self.commands) == 1:
+                self.ws.pos = list(self.ws.pos)
+                self.ws.pos[0] -= .004
             if title == POSE and self.commands:
-                reply['data']['right_position'][0] += .010  # Allow 10 mm tracking error.
+                self.assertGreaterEqual(self.ws.now - guards[0], 2. - 1e-9)
+                reply['data']['right_position'][0] += .010
 
         self.ws.fault = lag
-        await self.job.transfer(obs, STEPS)
-        self.assertAlmostEqual(times[1] - times[0], .2)
-        self.assertGreater(times[2] - times[1], .5)
+        with patch.object(motion, 'sleep', advance):
+            await self.job.transfer(obs, [('above_pick', [.58, *START[1:]]), *STEPS])
+        self.assertAlmostEqual(self.commands[0]['data']['time'], 2.)
+        self.assertGreaterEqual(guards[1] - guards[0], 2.2 + motion.STABILITY_SECONDS - 1e-9)
         self.assertEqual(len(guards), len(self.commands))
         self.assertFalse(self.job.motion_blocked)
 
     async def test_stall_stale_peer_and_joint_jump_block_next_stage(self):
-        for fault, count in [('stall', 2), ('stale', 1), ('peer', 1), ('joint', 1),
-                             ('jump', 1), ('final_jump', 2)]:
+        for fault in ('stall', 'stale', 'peer', 'joint', 'jump', 'final_jump'):
             with self.subTest(fault=fault), fake_robot() as r:
                 job = motion.Motion(r, CFG, asyncio.Event())
                 r.ws.q = Q
@@ -375,25 +377,32 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                 r.commands.clear()
 
                 def fail(title, reply):
-                    if title != MOVE:
+                    if not r.commands or title not in (MOVE, POSE):
                         return
-                    if fault == 'stall':
+                    if fault == 'joint':
+                        # Two small changes exceed 1 degree relative to the original peer posture.
+                        r.ws.q = Q.copy()
+                        r.ws.q[7] += math.radians(.6 if title == MOVE else 1.1)
+                    elif fault == 'final_jump':
+                        # Both samples are near the start, but 30 degrees apart.
+                        r.ws.q = [Q[0]+math.radians(20 if title == MOVE else -10), *Q[1:]]
+                    elif title != MOVE:
+                        return
+                    elif fault == 'stall':
                         r.ws.pos = [*START[:3], *r.ws.pos[3:]]
                     elif fault == 'stale':
                         r.ws.freeze = 'joint'
                     elif fault == 'peer':
                         r.ws.pos[7] += .016
-                    elif len(r.commands) == count:
-                        r.ws.q = list(Q)
-                        if fault == 'joint':
-                            r.ws.q[7] += math.radians(1.1)
-                        else:
-                            r.ws.q[0] += math.radians(26)
+                    elif fault == 'jump':
+                        r.ws.q = [Q[0]+math.radians(26), *Q[1:]]
 
                 r.ws.fault = fail
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError) as caught:
                     await job.transfer(obs, STEPS)
-                self.assertEqual([c['title'] for c in r.commands], [MOVE]*count)
+                if fault in ('jump', 'final_jump'):
+                    self.assertIn('joint jump', str(caught.exception))
+                self.assertEqual([c['title'] for c in r.commands], [MOVE])
                 self.assertTrue(job.motion_blocked)
 
     async def test_refine_endpoint_twice_only_within_bounded_residual(self):
@@ -421,6 +430,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(f'{mm:.2f} mm, 0.0000 rad', str(error.exception))
                     for c, x in zip(r.commands, (.43, .436, .438)):
                         self.assertAlmostEqual(c['data']['pos'][0], x)
+                        self.assertGreaterEqual(c['data']['time'], .6)
 
     async def test_transfer_never_compensates_below_descent_goal(self):
         obs = await self.job.observe()
@@ -439,18 +449,18 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m['title'] for m in self.commands], [MOVE])
         self.assertAlmostEqual(self.commands[0]['data']['pos'][2], goal[2])
 
-    async def test_descent_overshoot_blocks_unsafe_next_segment(self):
+    async def test_descent_overshoot_below_floor_blocks_close_even_within_tolerance(self):
         obs = await self.job.observe()
         self.commands.clear()
-        goal = [.47, .26, .312, *START[3:]]
+        goal = [.47, .26, self.job.floor + .001, *START[3:]]
 
         def overshoot(title, reply):
             if title == MOVE and len(self.commands) == 1:
                 self.ws.pos = self.ws.pos.copy()
-                self.ws.pos[2] = .310
+                self.ws.pos[2] = self.job.floor - .001
 
         self.ws.fault = overshoot
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, 'safety floor'):
             await self.job.transfer(obs, [('descend', goal), *STEPS[1:]])
         self.assertTrue(self.job.motion_blocked)
         self.assertEqual([m['title'] for m in self.commands], [MOVE])
@@ -494,6 +504,17 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                 return await self.job._move(goal, right, **kwargs)
             finally:
                 self.job.token = None
+
+    async def test_move_duration_clamps_and_press_rotation_limit(self):
+        tilted = [*START[:3], math.cos(.055), math.sin(.055), 0., 0.]  # 0.11 rad
+        with self.assertRaisesRegex(ValueError, 'Press exceeds'):
+            await self._endpoint(tilted, stage='press', pressing=True)
+        self.assertFalse(self.commands)
+        for stage, z, duration in [('return', -.08, 4.), ('retract', .16, 3.), ('press', .31, .8)]:
+            with self.subTest(stage=stage):
+                self.ws.pos[:3] = START[:3]
+                await self._endpoint([*START[:2], z, *START[3:]], stage=stage, pressing=stage == 'press')
+                self.assertEqual([m['data']['time'] for m in self.commands], [duration])
 
     async def test_stage_tolerances_accept_stable_residual_without_retry(self):
         for stage, xy, z, angle in [
@@ -576,10 +597,13 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.commands, [])
 
     async def test_clear_command_endpoints_can_have_an_unsafe_segment(self):
-        right = [.43, .0801, .32, *RIGHT[3:]]
+        right = [.52, .10, .32, *RIGHT[3:]]
+        goal = [.62, .26, .32, *START[3:]]
+        for endpoint in (START, goal):
+            self.assertGreater(math.dist(endpoint[:3], right[:3]), .18)
         self.ws.pos[7:10] = right[:3]
-        with self.assertRaises(ValueError):
-            await self._endpoint([.44, .26, .32, *START[3:]], right)
+        with self.assertRaisesRegex(ValueError, 'Unsafe MoveP'):
+            await self._endpoint(goal, right)
         self.assertEqual(self.commands, [])
 
     async def test_return_checks_joint_target_not_old_tcp_repeatability(self):

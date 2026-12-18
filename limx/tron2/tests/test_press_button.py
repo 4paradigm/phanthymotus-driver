@@ -341,7 +341,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.a.execute_tool(PRESS, dict(OBSERVE, confirm_motion=1)))['state'], 'error')
         seen = await self.run_job(OBSERVE)
         self.assertFalse({'objects', 'count', 'image', '_mcp_images'} & seen.keys())
-        args = dict(REQUEST, observation_id=seen['observation_id'])
+        args = dict(REQUEST, observation_id=seen['observation_id'], press_depth_mm=6)
         hits = []
 
         def contact(title, reply):
@@ -353,7 +353,15 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         self.ws.fault = contact
         result = await self.run_job(args)
         self.assertEqual(len(hits), 1)
-        self.assertAlmostEqual(hits[0], -.449)
+        self.assertAlmostEqual(hits[0], -.451)
+        moves = [m['data'] for m in self.reader.commands if m['title'] == MOVE]
+        # Approach, pre-contact, one 14 mm stroke, retract from measured contact (+8 mm), return.
+        expected = [(-.395, .275/.08), (-.437, .042/.04), (-.451, .014/.015),
+                    (-.395, .048/.04), (-.12, .275/.08)]
+        self.assertEqual(len(moves), len(expected))
+        for move, (z, duration) in zip(moves, expected):
+            self.assertAlmostEqual(move['pos'][2], z)
+            self.assertAlmostEqual(move['time'], duration, places=5)
         self.assertTrue(result['press_motion_completed'] and result['return_completed'])
         self.assertIs(result['press_verified'], False)
         self.assertNotIn(CLAW, [m['title'] for m in self.reader.commands])
@@ -412,13 +420,10 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         moves = [m['data']['pos'][:3] for m in self.reader.commands if m['title'] == MOVE]
         self.assertEqual(sum(z < -.448 for _, _, z in moves), 1)
         retract = moves[moves.index(contact[-1]) + 1:]
-        # Retract from actual feedback toward the original approach, not a biased one.
-        start = [v - e for v, e in zip(contact[-1], (.005, .004, .0035))]
-        self.assertAlmostEqual(math.dist(start, retract[0]), .020)
-        for x, y, z in retract:
-            remaining = max(0., (-.395 - z) / (-.395 - start[2]))
-            self.assertAlmostEqual(x, .42 + (start[0] - .42) * remaining)
-            self.assertAlmostEqual(y, .26 + (start[1] - .26) * remaining)
+        # Retract directly to the unbiased approach, then return to the observation height.
+        self.assertEqual(len(retract), 2)
+        self.assertAlmostEqual(math.dist(retract[0], [.42, .26, -.395]), 0.)
+        self.assertAlmostEqual(math.dist(retract[1], [.42, .26, -.12]), 0.)
 
     async def test_pre_contact_obstruction_never_commands_below_target(self):
         await self.run_job(OBSERVE)
@@ -455,8 +460,8 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         stroke = strokes[0]
         self.assertAlmostEqual(stroke['pos'][0], .425)
         self.assertAlmostEqual(stroke['pos'][2], -.448)
-        self.assertAlmostEqual(stroke['time'], math.hypot(.0205, .005) / .1)
-        self.assertLessEqual(stroke['time'], .25)
+        self.assertAlmostEqual(stroke['time'], math.hypot(.0205, .005) / .015)
+        self.assertTrue(.8 <= stroke['time'] <= 2.)
 
     async def test_excessive_stroke_rejected_before_send_without_lock(self):
         await self.run_job(OBSERVE)

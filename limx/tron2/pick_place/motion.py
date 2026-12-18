@@ -72,19 +72,6 @@ def _near(a, b, metres=.003, radians=.025):
     return math.dist(a[:3], b[:3]) <= metres and _angle(a, b) <= radians
 
 
-def _segment(a, b):
-    # At most 20 mm and 0.10 rad per 0.20 s, shortest-arc SLERP.
-    half = _angle(a, b) / 2
-    steps = max(1., math.dist(a[:3], b[:3]) / .020, half / .050)
-    xyz = [x + (y-x)/steps for x, y in zip(a[:3], b[:3])]
-    dest = b[3:]
-    if sum(x*y for x, y in zip(a[3:], dest)) < 0:
-        dest = [-v for v in dest]
-    u = half / steps
-    quat = [math.sin(half-u)*x + math.sin(u)*y for x, y in zip(a[3:], dest)] if half else dest
-    return [*xyz, *(v / math.hypot(*quat) for v in quat)]
-
-
 class Motion:
     def __init__(self, reader, cfg, cancelled):
         self.reader, self.cfg, self.cancelled = reader, cfg, cancelled
@@ -151,7 +138,7 @@ class Motion:
             raise ValueError('Missing joint timestamp or velocity')
         return stamp, q, max(map(abs, dq))
 
-    def _guard(self, closing=False, continuous=False):
+    def _guard(self, closing=False):
         # Called inside the transport send task, not before scheduling it.
         self._check()
         if self.before_send:
@@ -159,7 +146,7 @@ class Motion:
         self._check()
         _, q, speed = self._joints()
         self._check_step(q)
-        if not continuous and (speed > VELOCITY_RAW_TOLERANCE or _degrees(q, self.q) > STABILITY_DEG):
+        if speed > VELOCITY_RAW_TOLERANCE or _degrees(q, self.q) > STABILITY_DEG:
             raise ValueError('Joint drift before command')
         self.motion_sent = self.motion_blocked = True
         self.clean_cancel = False
@@ -171,8 +158,10 @@ class Motion:
         if self.token:
             if _degrees(q[self._peer_slice], self.peer_q) > TOLERANCE_DEG:
                 raise ValueError('Peer arm joint drift')
-            if _degrees(q, self.q) > 25:
+            # Compare consecutive samples, not the total travel since the last stop.
+            if _degrees(q, self._step_q) > 25:
                 raise ValueError('MoveP joint jump')
+            self._step_q = q
 
     def _peer_target(self, observation):
         peer = observation.get('peer_tcp', observation.get('right_tcp'))
@@ -198,7 +187,8 @@ class Motion:
             metres, radians = .003, .025  # Observation and gripper checks stay strict.
         not_before = monotonic() + duration
         deadline = not_before + ARRIVAL_GRACE
-        last_stamp, _, _ = self._joints()
+        last_stamp, q, _ = self._joints()
+        self._check_step(q)
         last_at = self.reader.joints_at
         first = None
         while monotonic() < deadline:
@@ -249,7 +239,8 @@ class Motion:
             if first['count'] >= 3 and now - first['start'] >= STABILITY_SECONDS and now < deadline:
                 if read_only:
                     return
-                self.q, self.opening = q, opening
+                self.q = self._step_q = q
+                self.opening = opening
                 if poses:
                     self.tcp, self.peer = tcp, peer
                 if grip == 'open':
@@ -348,81 +339,56 @@ class Motion:
             # Carry only what survived clipping, never the requested correction.
             return command, tuple(command[i] - goal[i] for i in range(3))
 
-        tolerance = (.005, .04) if stage in ('pre_contact', 'descend', 'place') else (.010, .05)
-        command_goal, offset = compensate((bias[0], bias[1], 0.) if bias is not None else (0., 0., 0.))
-
-        # Distances normalized by the per-segment translation and rotation limits.
-        def remaining(p):
-            return max(math.dist(p[:3], command_goal[:3]) / .020, _angle(p, command_goal) / .10)
+        precise = stage in ('pre_contact', 'descend', 'place')
+        tolerance = (.005, .04) if precise else (.010, .05)
+        if pressing:
+            speed, turn_rate, minimum, maximum = .015, .20, .8, 2.
+        elif precise or stage == 'retract':
+            speed, turn_rate, minimum, maximum = .04, .35, .6, 3.
+        else:
+            speed, turn_rate, minimum, maximum = .08, .50, .6, 4.
 
         def guard():
-            self._guard(continuous=continuous)
+            self._guard()
             if pressing:
                 self.contact_possible = True
 
-        continuous = False
-        stalled = refinements = 0
-        for _ in range(128):
+        command_goal, offset = compensate((bias[0], bias[1], 0.) if bias is not None else (0., 0., 0.))
+        # Each MoveP stops at its target. Send a whole leg, then at most two settled corrections.
+        for attempt in range(3):
             start = self.tcp
-            duration = .2
-            if pressing:
-                distance = math.dist(start[:3], command_goal[:3])
-                if distance > .025 + 1e-12 or _angle(start, command_goal) > .10 + 1e-12:
-                    raise ValueError('Press exceeds one MoveP segment')
-                waypoint, endpoint = command_goal, True
-                duration = min(.25, max(.2, distance / .10))
-            else:
-                waypoint = _segment(start, command_goal)
-                endpoint = _near(waypoint, command_goal, 1e-9, 1e-6)
+            distance = math.dist(start[:3], command_goal[:3])
+            angle = _angle(start, command_goal)
+            if pressing and (distance > .025 + 1e-12 or angle > .10 + 1e-12):
+                raise ValueError('Press exceeds one MoveP segment')
+            duration = min(maximum, max(minimum, distance / speed, angle / turn_rate))
+
             # Safe endpoints alone cannot rule out crossing the peer TCP exclusion zone.
-            step = [waypoint[i] - start[i] for i in range(3)]
+            step = [command_goal[i] - start[i] for i in range(3)]
             length2 = sum(d*d for d in step)
             dot = sum((peer_tcp[i] - start[i])*step[i] for i in range(3))
             fraction = max(0., min(1., dot/length2)) if length2 else 0.
             closest = [start[i] + fraction*step[i] for i in range(3)]
-            validate_movep(self.arm, waypoint)
-            if (waypoint[2] < self.floor or (no_downward_bias and waypoint[2] < goal[2])
+            if (min(start[2], command_goal[2], peer_tcp[2]) < self.floor
+                    or (no_downward_bias and command_goal[2] < goal[2])
                     or math.dist(closest, peer_tcp[:3]) < .18):
                 raise ValueError('Unsafe MoveP segment')
-            left, right = (waypoint, peer_tcp) if self.arm == 'left' else (peer_tcp, waypoint)
+            left, right = (command_goal, peer_tcp) if self.arm == 'left' else (peer_tcp, command_goal)
             await self.reader.send_move_p(left, right, duration, self.token, guard=guard)
             self.ack_until = monotonic() + duration
-            if endpoint:
-                if await self._settle(duration=duration, poses=True, goal=goal, peer_tcp=peer_tcp,
-                                      tolerance=tolerance, pressing=pressing, grip=grip):
-                    return offset
-                if not pressing and refinements < 2:
-                    correction = [offset[i] + (goal[i] - self.tcp[i]) for i in range(3)]
-                    command_goal, offset = compensate(correction)
-                    # Do not push again when the only correction would be a deeper descent.
-                    clipped = no_downward_bias and correction[2] < 0
-                    if not clipped or math.dist(command_goal[:3], waypoint[:3]) > 1e-12:
-                        refinements += 1
-                        continuous = False
-                        continue
-                mm = math.dist(goal[:3], self.tcp[:3]) * 1000
-                raise ValueError(f'MoveP endpoint residual: {mm:.2f} mm, {_angle(self.tcp, goal):.4f} rad')
-
-            # Interior segments need fresh progress, not a stop/start at every waypoint.
-            stamp, _, _ = self._joints()
-            at = self.reader.joints_at
-            for _ in range(4):
-                await sleep(.05)
-                self._check()
-                self._check_step(self._joints()[1])
-            tcp, peer = await self._poses(peer_tcp)
-            new_stamp, q, _ = self._joints()
-            self._check_step(q)
-            if new_stamp <= stamp or self.reader.joints_at <= at:
-                raise ValueError('Stale MoveP joint feedback')
-            if not _near(tcp, waypoint, .025, .15):
-                raise ValueError('MoveP tracking error')
-            stalled = stalled + 1 if remaining(start) - remaining(tcp) < .1 else 0
-            if stalled >= 2:
-                raise ValueError('MoveP stalled')
-            self.tcp, self.peer, self.q = tcp, peer, q
-            continuous = True
-        raise ValueError('MoveP segment limit reached')
+            if await self._settle(duration=duration, poses=True, goal=goal, peer_tcp=peer_tcp,
+                                  tolerance=tolerance, pressing=pressing, grip=grip):
+                return offset
+            if pressing or attempt == 2:
+                break
+            correction = [offset[i] + (goal[i] - self.tcp[i]) for i in range(3)]
+            adjusted, offset = compensate(correction)
+            # Do not push again when the only correction would be a deeper descent.
+            if no_downward_bias and correction[2] < 0 and math.dist(adjusted[:3], command_goal[:3]) <= 1e-12:
+                break
+            command_goal = adjusted
+        mm = math.dist(goal[:3], self.tcp[:3]) * 1000
+        raise ValueError(f'MoveP endpoint residual: {mm:.2f} mm, {_angle(self.tcp, goal):.4f} rad')
 
     async def press(self, observation, steps):
         peer_tcp = self._peer_target(observation)
