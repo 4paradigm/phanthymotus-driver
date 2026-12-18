@@ -29,7 +29,10 @@ COPY *.py primebot/q1/
 COPY config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
-ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+ENV AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/q1_ws/install:/ros_ws/install:/opt/ros/humble \
+    PYTHONPATH=/q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages:/q1_ws/install/aimdk_msgs/lib/python3.10/site-packages:/ros_ws/install/local/lib/python3.10/dist-packages:/ros_ws/install/lib/python3.10/site-packages:/opt/ros/humble/local/lib/python3.10/dist-packages:/opt/ros/humble/lib/python3.10/site-packages:/work \
+    LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib \
+    PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DISTRO=humble
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN command -v parec >/dev/null && /bin/bash -ec \
     'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'

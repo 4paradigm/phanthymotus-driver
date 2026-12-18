@@ -50,6 +50,14 @@ class DeployContract(unittest.TestCase):
         readme = (HERE / 'README.md').read_text(encoding='utf-8')
         requirements = (HERE / 'tests' / 'requirements.txt').read_text(encoding='utf-8')
         self.assertIn('ENTRYPOINT []', dockerfile)
+        # The review runner invokes /usr/bin/python3 directly and bypasses
+        # the image CMD, so ROS imports must be available in the image ENV.
+        for env_path in ('/q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages',
+                         '/opt/ros/humble/local/lib/python3.10/dist-packages',
+                         '/opt/ros/humble/lib/python3.10/site-packages'):
+            self.assertIn(env_path, dockerfile)
+        self.assertIn('AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/q1_ws/install:/ros_ws/install:/opt/ros/humble', dockerfile)
+        self.assertIn('LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib', dockerfile)
         self.assertNotIn('jsonschema>=4,<5', dockerfile)
         self.assertIn('jsonschema>=4,<5', requirements)
         for overlay in ('/opt/ros/humble/setup.bash', '/ros_ws/install/setup.bash',
