@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import math
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -936,16 +937,25 @@ class _Group:
 
     def __init__(self, cards):
         self.cards = cards
+        self.tickets = {}
 
-    def blocking_outputs(self):
+    def motion_ticket(self, tool):
+        return self.tickets.setdefault(tool, object())
+
+    def cancel_pending(self, tool):
+        self.tickets.pop(tool, None)
+
+    def blocking_outputs(self, *, exclude=()):
         return [name for name, card in self.cards.items()
-                if callable(getattr(card, "motion_active", None)) and card.motion_active()]
+                if name not in exclude
+                and callable(getattr(card, "motion_active", None)) and card.motion_active()]
 
 
 def _wire_bundle(MAIN, servo, active_plugins, group=None):
     bundle = object.__new__(MAIN.T800DeviceBundle)
     bundle._motion_events = None
     bundle._motion_interrupt_group = group
+    bundle._motion_gate = threading.Lock()
     bundle._streaming_servos = {"head_servo": servo}
     bundle._active_plugins = list(active_plugins)
     return bundle
@@ -1078,8 +1088,11 @@ def test_head_servo_start_blocked_while_motion_interrupt_settling(monkeypatch):
         def __init__(self, outputs):
             self.outputs = list(outputs)
 
-        def blocking_outputs(self):
-            return list(self.outputs)
+        def cancel_pending(self, tool):
+            pass
+
+        def blocking_outputs(self, *, exclude=()):
+            return [name for name in self.outputs if name not in exclude]
 
     recorder_active = [True]
     recorder = types.SimpleNamespace(motion_active=lambda: recorder_active[0])

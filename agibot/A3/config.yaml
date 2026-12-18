@@ -1,4 +1,7 @@
 mcp_port: 15719
+# All Motus arm writers on this host must use the same shared inode.
+# Advisory locking does not control vendor/external publishers.
+arm_output_lock: /opt/phanthy-motus/data/a3-arm-output.lock
 # Explicit, not blank: a blank value falls back to socket.gethostname(), which under Docker
 # is the container's random hex short ID -- ROS topic names cannot start with a digit, so
 # roughly 5/8 of container (re)starts crashed on the very first create_publisher() call
@@ -12,7 +15,7 @@ ros_namespace: "agibot_a3"
 rpc:
   hdu: "10.42.10.10"   # :59301 TTS/AgentControl, :56666 HalAudio, :51049 Resource
   adu: "10.42.10.11"   # :50807 Mapping/Localization, :53176 Pnc navi, :50583 SLAM relocalization
-  mdu: "10.42.10.12"   # :56322 MotionControlAction/Motion, :56444 MotionCommand
+  mdu: "10.42.10.12"   # :52893 SkillPilot (posture, emoticon), :56322 MotionControlAction/Motion, :56444 MotionCommand
   timeout: 5.0
 
 ros:
@@ -25,6 +28,12 @@ ros:
   # loopback-only FastDDS profile can discover them.
   core_bridge: true
 
+# Disable built-in voice once at driver startup, independently of mic selection.
+disable_builtin_voice: true
+# mic/ext_mic start: how long to wait for a capture frame from the selected
+# microphone before failing (an unplugged USB receiver never produces one).
+mic_detect_timeout_s: 1.5
+
 plugins:
   # --- sensors ---
   joints:
@@ -36,32 +45,26 @@ plugins:
     enabled: true
   camera:
     enabled: false
-    # Which camera streams to mirror; keys of the CAMERA_TOPICS table in device.py.
+    # Which camera streams to mirror; keys of cameras.STREAMS (agibot/A3/cameras.py).
+    # Also the stream list the ext_camera card offers.
     # RGB is re-encoded to JPEG and depth to zlib-compressed uint16 on the fly
     # (default includes chest D457 depth, image/depth-zlib).
     # The current HAL advertises wrist D405 topics but emits no Image samples;
     # those unavailable streams are intentionally omitted until firmware fixes them.
     streams: ["head_left_fisheye", "head_right_fisheye", "head_rear_fisheye", "head_stereo_left_fisheye", "head_stereo_right_fisheye", "armpit_right_fisheye", "chest_front_d457_rgb", "chest_front_d457_depth", "waist_front_d415_rgb", "waist_front_d415_depth"]
-  camera_head_left:
+  # Multi-instance camera card: each canvas card selects one stream from
+  # plugins.camera.streams and declares its camera_info.
+  ext_camera:
     enabled: true
-  camera_head_right:
-    enabled: true
-  camera_chest_rgb:
-    enabled: true
-  camera_chest_depth:
-    enabled: true
-  camera_head_rear:
-    enabled: true
-  camera_head_stereo_left:
-    enabled: true
-  camera_head_stereo_right:
-    enabled: true
-  camera_armpit_right:
-    enabled: true
-  camera_waist_rgb:
-    enabled: true
-  camera_waist_depth:
-    enabled: true
+    # Instance -> stream mapping, restored after a driver restart.
+    state_file: "/opt/phanthy-motus/data/a3-ext-camera.json"
+    # Preview encoding defaults (overridable via A3_RELAY_MAX_DIMENSION /
+    # A3_RELAY_JPEG_QUALITY / A3_RELAY_MAX_FPS / A3_LOCAL_JPEG_QUALITY).
+    preview:
+      max_dimension: 384
+      jpeg_quality: 30
+      max_fps: 6
+      local_jpeg_quality: 50
   lidar_cloud:
     enabled: true
   battery:
@@ -89,7 +92,7 @@ plugins:
       min_width: 1000
       wait_s: 2.0
       lease_s: 60
-    # 拾音源探测：录像前先探当前 mic_source，通路全零才切到另一只麦；
+    # 拾音源探测：录像前先探当前 mic_source，仅在没有麦克风卡运行且通路全零时切源；
     # 切过去的麦可用就保持，两只都没信号则切回原值。
     mic_probe:
       enabled: true
@@ -110,6 +113,14 @@ plugins:
   arm_control:
     enabled: true
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
+  teleop_control:
+    # teleop_control 和 a3_teaching 共用双臂控制器。回放倍速可在 Teaching 中预先设置。
+    enabled: true
+    # live 下，启动智能控制的遥操会话时关闭 motion_player，停止并确认交权后开启，即使原先已关闭。
+    # 实机控制会检查 MDU 56444 端口、MOTION 模式、急停状态及外部双臂指令。
+    # preview 仅做只读逆运动学预览，不切换 motion_player。
+    # 实机部署需显式选择 live。部署环境 A3_TELEOP_MODE 优先于这里的设置。
+    default_mode: "preview"
   hand_control:
     enabled: true
   head_control:
@@ -120,26 +131,34 @@ plugins:
     enabled: true
   tts:
     enabled: true
-  audio:
-    enabled: true
-    # Dev guide: volume above 70 risks hardware damage -- hard-clamped in device.py too.
-    max_volume: 70
   mic:
     enabled: true
   ext_mic:
     enabled: true
   speaker:
     enabled: true
-  interaction:
-    enabled: true
-    # Full takeover: disable the robot's built-in voice interaction at startup.
-    full_takeover: true
+    # Dev guide: volume above 70 risks hardware damage. The driver enforces this ceiling.
+    max_volume: 70
   resources:
     enabled: true
   face_play:
     enabled: true
-  skill_play:
-    enabled: true
+    # agent 状态表情（x-hooks）。e_path 填 face_play list 返回的表情路径，留空 = 不绑。
+    # repeat：1 播一次（按表情库时长播完交回），0 循环；on_error 例外，固定循环 3 s 后自动收尾。
+    # on_speaking 由本驱动的 tts 卡 speak 触发；speak 带 error: true 时先显示 on_error 的表情，
+    # 3 s 后还在说就换成说话表情。
+    effects:
+      on_kws_wakeup: {e_path: "", repeat: 1}   # 唤醒词
+      on_hearing:    {e_path: "", repeat: 1}   # 有人开口（VAD）；思考 / 说话表情在屏上时不生效
+      on_thinking:   {e_path: "", repeat: 0}   # agent 开始一轮
+      on_speaking:   {e_path: "", repeat: 0}   # tts 说话，说完交回
+      on_error:      {e_path: "", repeat: 1}   # agent 报错 / 报告失败的那句话：忽略 repeat，循环 3 s
+    # 收尾时接的画面：原厂平时的画面（如 .../emoticon/current_style/disable_voice/emoticon.mp4），
+    # 配了收尾立刻切过去；留空则等循环表情播完当前一遍。
+    idle_e_path: ""
+    # 空闲时循环停在 idle_e_path（一般填自制中性脸），不回原厂画面：驱动启动就播上，
+    # 并订阅 MDU 屏幕心跳，屏幕掉回原厂空闲画面（priority 1040）时自动播回去。
+    idle_hold: false
   # --- advanced modules, opt-in like X2's slam ---
   controlled_spatial:
     enabled: true

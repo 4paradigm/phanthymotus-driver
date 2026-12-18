@@ -18,6 +18,38 @@ from common.vendor_runtime import run_driver
 from device import build_plugins
 
 
+CONFIG_ERROR_TOOLS = frozenset({"loco_servo", "camera_front_depth"})
+
+
+class _ConfigErrorAdapter:
+    """Turn rejected config actions into ValueError so MCP returns a JSON-RPC error."""
+
+    def __init__(self, plugin):
+        self._plugin = plugin
+
+    def __getattr__(self, name):
+        return getattr(self._plugin, name)
+
+    def dispatch(self, action, args):
+        result = self._plugin.dispatch(action, args)
+        if (action == "config" and isinstance(result, dict)
+                and (result.get("ok") is False or result.get("state") == "error")):
+            tool_name = args.get("_tool_name", "tool") if isinstance(args, dict) else "tool"
+            raise ValueError(result.get("message") or f"{tool_name} configuration failed")
+        return result
+
+
+def wrap_config_error_plugins(plugins):
+    wrapped = []
+    for plugin in plugins:
+        tools = plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()]
+        if any(t.get("name") in CONFIG_ERROR_TOOLS for t in tools):
+            wrapped.append(_ConfigErrorAdapter(plugin))
+        else:
+            wrapped.append(plugin)
+    return wrapped
+
+
 def _interface_ipv4(interface):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         request = struct.pack("256s", interface.encode())
@@ -140,4 +172,5 @@ if __name__ == "__main__":
     config_path = Path(os.environ.get("CONFIG_PATH", Path(__file__).with_name("config.yaml")))
     with config_path.open(encoding="utf-8") as config_file:
         configure_fastdds_profile(yaml.safe_load(config_file) or {})
-    run_driver(__file__, "deep-robotics-s10-pro-driver", "deep-robotics-s10-pro-device-bundle", build_plugins)
+    run_driver(__file__, "deep-robotics-s10-pro-driver", "deep-robotics-s10-pro-device-bundle",
+               lambda config, namespace, ros2: wrap_config_error_plugins(build_plugins(config, namespace, ros2)))

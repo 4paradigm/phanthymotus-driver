@@ -40,6 +40,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `dance` | actuator | 舞蹈列表、播放、停止和状态；官方基线为 `dance.mnn` + `dance.npz` |
 | `joint_plan` | actuator | 索引/名称关节轨迹、头部/单臂姿态、当前位置保持、取消、复位和预置动作 |
 | `motion_recorder` | actuator | 按指定采样率录制关节轨迹，手动/定时停止均自动落盘，并支持管理与回放 |
+| `teleop_control` | actuator | 接收 PICO 双手输入，预览双臂姿态或在满足条件时控制 J13–J22 |
 | `head` | actuator | 头部语义控制：点头、摇头、预设视线与 rotate_to 绝对角度 |
 | `head_servo` | actuator | `motus.control/1` 头部连续角速度伺服：接收 `navi` 头部端口（`head_cmd`）的 `twist` 速度流驱动 J23/J24 跟踪目标（需 `lower_body_balance`，默认 `dry_run=true`；明确的运动指令会先暂停它） |
 | `joint_plan_state` | sensor | 规划 request id、状态和进度 |
@@ -286,6 +287,26 @@ PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前�
 缓冲会造成明显延迟）。`aplay` 带 `--buffer-time=100000 --period-time=20000`
 压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
 tsched 延迟上限（见 `deploy/service.yml`）。
+
+## PICO 双臂遥操
+
+T800 主进程通过 CycloneDDS 连接本体。PICO 输入与反馈由单独的 FastDDS 子进程在
+Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环配置。
+配置缺失或不符合回环要求时，该卡保持 `unavailable` 状态（不影响同 bundle 其余卡片的 `/health`），仅在调用 `start` 或切换 `mode="live"` 时 fail-closed 返回 `teleop_bridge_unavailable`。
+固定的 ARM64 基础镜像已提供 `ros-humble-rmw-fastrtps-cpp`，构建时检查两种 RMW 均可用。
+
+`teleop_control` 在双臂求解和下发前共用输入帧的 300 ms 有效期。过期目标会丢弃。
+关节反馈超过 200 ms 时立即释放覆盖控制。若反馈在距原采样不足 300 ms 时恢复、
+电机和运动状态正常，保留校准。等待反馈恢复后，松开任一侧 Grip，再双握接回。
+持续断流、关节数据损坏或电机故障会清除基准，排除异常后需要重新校准。
+
+`status` 中的 `session_state` 和 `reason` 表示当前状态。以下统计在新会话开始时重置。
+
+- `last_ik_timing` 分别记录提交时输入帧年龄、排队、求解和结果读取等待时间，单位为毫秒。
+- `received_count`、`rejected_count`、`override_sent_count` 从驱动启动起累计。统计单次测试请取前后差值。
+- `ik_timeout_count` 按过期请求计数。`ik_timeout_ms` 是最近一次检测到过期时的输入帧年龄。
+  `last_ik_timeout` 记录该帧序号、检测阶段和可用的计时数据。
+- `joint_gap_count` 统计进入短暂关节反馈中断处理的次数。
 
 ## 运行
 

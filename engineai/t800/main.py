@@ -21,14 +21,13 @@ import socket
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-import rclpy
-import rclpy.executors
 import yaml
-from rclpy.context import Context
+
 try:
     from common import lifecycle as _lifecycle
 except ImportError:  # a checkout rather than the container image, where
@@ -99,6 +98,10 @@ def _configure_cyclonedds(config: dict) -> str:
 
 class DualDomainROS2:
     def __init__(self, robot_domain_id: int, core_domain_id: int):
+        # Import ROS only in the process that owns these contexts.
+        import rclpy.executors
+        from rclpy.context import Context
+
         self.ctx_robot = Context()
         rclpy.init(context=self.ctx_robot, domain_id=robot_domain_id)
         self.executor_robot = rclpy.executors.MultiThreadedExecutor(context=self.ctx_robot)
@@ -111,7 +114,7 @@ class DualDomainROS2:
     def start_spin(self) -> None:
         def spin(executor, context, label):
             try:
-                while rclpy.ok(context=context):
+                while context.ok():
                     executor.spin_once(timeout_sec=0.1)
             except Exception as exc:
                 print(f"[ros2] {label} executor stopped: {exc}", flush=True)
@@ -125,6 +128,8 @@ class DualDomainROS2:
             self._threads.append(thread)
 
     def shutdown(self) -> None:
+        import rclpy
+
         self.executor_robot.shutdown()
         self.executor_core.shutdown()
         if rclpy.ok(context=self.ctx_robot):
@@ -137,13 +142,14 @@ class T800DeviceBundle:
     _MOTION_OUTPUT_TOOLS = frozenset({
         "loco", "safe_motion_mode", "dance", "joint_plan", "gesture",
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
-        "motion_recorder", "head", "head_servo", "speaker",
+        "motion_recorder", "head", "head_servo", "speaker", "teleop_control",
     })
-    _SAFE_WHILE_MOTION_SETTLING = frozenset({
-        "start", "stop", "info", "status", "list", "pause", "stop_move",
+    _STOP_ACTIONS = frozenset({
+        "stop", "stop_move",
         "stop_dance", "stop_gesture", "stop_playback", "cancel",
         "release", "stop_command", "record_stop",
     })
+    _SAFE_WHILE_MOTION_SETTLING = _STOP_ACTIONS | {"start", "info", "status", "list", "pause"}
 
     def __init__(self, config: dict, namespace: str, ros2: DualDomainROS2):
         from device import (
@@ -177,6 +183,7 @@ class T800DeviceBundle:
             _t800_acp_preflight,
             _t800_acp_status,
         )
+        from teleop_control import TeleopControlPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
         self._plugins: list = []
@@ -194,6 +201,7 @@ class T800DeviceBundle:
         plugins = config.get("plugins", {})
         motion_interrupt_group = MotionInterruptGroup()
         self._motion_interrupt_group = motion_interrupt_group
+        self._motion_gate = threading.Lock()
 
         motion_events = None
         if plugins.get("motion_events", {}).get("enabled", False):
@@ -229,6 +237,8 @@ class T800DeviceBundle:
         for key, cls, args in plugin_types:
             if plugins.get(key, {}).get("enabled", False):
                 instance = cls(*args)
+                if key in ("joint_override", "joint_bridge"):
+                    motion_interrupt_group.register(key, instance.halt, instance.motion_active)
                 instances[key] = instance
                 self._plugins.append(instance)
 
@@ -328,7 +338,17 @@ class T800DeviceBundle:
         virtual_gamepad_config = plugins.get("virtual_gamepad", {})
         if virtual_gamepad_config.get("enabled", False):
             instance = VirtualGamepadPlugin(virtual_gamepad_config, namespace, ros2)
+            motion_interrupt_group.register("virtual_gamepad", instance.halt, instance.motion_active)
             instances["virtual_gamepad"] = instance
+            self._plugins.append(instance)
+
+        if plugins.get("teleop_control", {}).get("enabled", False):
+            instance = TeleopControlPlugin(config, namespace, ros2, state)
+            instance.set_interrupt_group(motion_interrupt_group)
+            motion_interrupt_group.register(
+                "teleop_control", instance.halt, instance.output_reserved
+            )
+            instances["teleop_control"] = instance
             self._plugins.append(instance)
 
         controlled_spatial_config = plugins.get("controlled_spatial", {})
@@ -356,7 +376,7 @@ class T800DeviceBundle:
                     for key in (
                         "locomotion", "joint_override", "joint_bridge",
                         "virtual_gamepad", "gesture", "motion_recorder", "head",
-                        "head_servo", "speaker",
+                        "head_servo", "speaker", "teleop_control",
                     )
                     if key in instances
                 ]
@@ -468,6 +488,8 @@ class T800DeviceBundle:
                 action = args.pop("action", tool_name)
                 args["_tool_name"] = tool_name
                 interrupt_group = getattr(self, "_motion_interrupt_group", None)
+                policy = None
+                exclusive = False
                 if (
                     interrupt_group is not None
                     and definition["type"] == "actuator"
@@ -479,6 +501,8 @@ class T800DeviceBundle:
                         .get("x-hooks", {}).items()
                         if hook_id.startswith("on_interrupt")
                     }
+                    if action in interrupt_actions or action in self._STOP_ACTIONS:
+                        interrupt_group.cancel_pending(tool_name)
                     safe_action = (
                         action in interrupt_actions
                         or action in self._SAFE_WHILE_MOTION_SETTLING
@@ -490,18 +514,38 @@ class T800DeviceBundle:
                         and bool(args.get("reset_after", False))
                     ):
                         safe_action = False
-                    if not safe_action:
-                        self._pause_streams_for(tool_name, action)
-                        blocking_outputs = interrupt_group.blocking_outputs()
-                        if blocking_outputs:
-                            return {
-                                "error": "motion output is active or still settling",
-                                "tool": tool_name,
-                                "action": action,
-                                "blocking_outputs": blocking_outputs,
-                            }
+                    policy = getattr(plugin, "needs_exclusive_output", None)
+                    exclusive = policy(action, args) if policy else not safe_action
+                # Serialize checks and dispatch together. Stops and status bypass the queue.
+                gate = getattr(self, "_motion_gate", None) if exclusive else None
+                ticket = interrupt_group.motion_ticket(tool_name) if gate else None
+                # Keep the final ticket check atomic with session start vs. halt.
+                admission = getattr(plugin, "admission_lock", None) if gate else None
                 try:
-                    result = plugin.dispatch(action, args)
+                    with (gate or nullcontext()), (admission or nullcontext()):
+                        if gate and (ticket is None or ticket is not interrupt_group.motion_ticket(tool_name)):
+                            return {"state": "error", "code": "motion_cancelled",
+                                    "error": "motion request cancelled", "tool": tool_name, "action": action}
+                        # 取得准入资格后先释放跟随覆盖，再检查其他输出是否仍占用。
+                        if exclusive:
+                            self._pause_streams_for(tool_name, action)
+                        # Plugins with an admission policy check their own blockers under the gate.
+                        if exclusive and not policy:
+                            # RepeatingCommand.start replaces its own stream atomically.
+                            exclude = (tool_name,) if getattr(plugin, "replaces_own_stream", False) else ()
+                            blocking_outputs = interrupt_group.blocking_outputs(exclude=exclude)
+                            if blocking_outputs:
+                                return {
+                                    "error": "motion output is active or still settling",
+                                    "tool": tool_name,
+                                    "action": action,
+                                    "blocking_outputs": blocking_outputs,
+                                }
+                        # 释放覆盖或检查输出期间也可能收到停止/中断，再核对一次。
+                        if gate and (ticket is None or ticket is not interrupt_group.motion_ticket(tool_name)):
+                            return {"state": "error", "code": "motion_cancelled",
+                                    "error": "motion request cancelled", "tool": tool_name, "action": action}
+                        result = plugin.dispatch(action, args)
                 except Exception as exc:
                     if self._motion_events is not None:
                         self._motion_events.record_exception(tool_name, action, args, exc)
