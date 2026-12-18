@@ -850,19 +850,20 @@ def test_available_menu_and_order_recheck_share_material_rules():
     bundle = DriverBundle([coffee])
     available = ["冰美式", "玫瑰美式"]
 
-    stream = bundle.dispatch("coffee_menu", {"action": "status"})
+    stream = bundle.dispatch("coffee_menu", {"action": "status", "state": ""})
     assert stream["filter"] == "available"
     assert [item["nameCn"] for item in stream["menu"]] == available
     assert coffee.get_tools()[2]["inputSchema"]["properties"]["goods_name"]["enum"] == ["", *available]
 
     on_sale = bundle.dispatch("coffee_maker", {"action": "menu", "state": "1"})
+    assert bundle.dispatch("coffee_maker", {"action": "menu", "state": ""}) == on_sale
     states = [(item["availability"], item["availability_reasons"]) for item in on_sale["menu"]]
     assert states[:4] == [
         ("available", []), ("available", []),
         ("unavailable", ["syrup2 unavailable"]), ("unavailable", ["milk unavailable"]),
     ]
     assert states[4][0] == "unknown"
-    assert bundle.dispatch("coffee_maker", {"action": "menu", "state": "0"})["menu"][0]["id"] == 6
+    assert bundle.dispatch("coffee_maker", {"action": "menu", "state": 0})["menu"][0]["id"] == 6
     assert [item["nameCn"] for item in bundle.dispatch("coffee_maker", {"action": "menu", "state": "2"})["menu"]] == available
 
     machine_status = 415
@@ -1101,6 +1102,14 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
 
         assert bundle.dispatch("coffee_ops", {"action": "pump_clean", "pumps": [{"id": 1, "seconds": 5}]})["state"] == "ok"
         assert bundle.dispatch("coffee_ops", {"action": "set_welcome", "is_welcome": True, "make_delay": 3})["state"] == "ok"
+        before = len(calls)
+        with pytest.raises(ValueError, match="is_welcome"):
+            bundle.dispatch("coffee_ops", {"action": "set_welcome", "is_welcome": ""})
+        assert len(calls) == before
+        assert bundle.dispatch("coffee_ops", {"action": "set_welcome", "is_welcome": False})["state"] == "ok"
+        assert calls[-1][1]["isWelcome"] is False
+        assert bundle.dispatch("coffee_ops", {"action": "set_welcome", "is_welcome": "false"})["state"] == "ok"
+        assert calls[-1][1]["isWelcome"] is False
         try_res = bundle.dispatch(
             "coffee_ops",
             {"action": "try_make", "incafe_make_config_id": 101, "flower": "https://cdn.example.com/ops_art.jpg"},
@@ -1147,6 +1156,12 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
         )
         upd_10 = [p for u, p, _ in calls if u.endswith("/inCafe/material/updateRemain")][-1]
         assert upd_10["stopThreshold"] == 50.0
+        assert bundle.dispatch("coffee_ops", {
+            "action": "material_update_remain", "material_id": 55,
+            "remain": 400, "alert_threshold": 100, "total": 1000,
+            "stop_threshold": 50, "count_way": "",
+        })["state"] == "ok"
+        assert calls[-1][1] == upd_10
         with pytest.raises(ValueError, match="需要密码"):
             bundle.dispatch("coffee_ops", {"action": "material_init"})
         assert bundle.dispatch("coffee_ops", {"action": "material_init", "ops_password": ops_pwd})["state"] == "ok"
@@ -2286,3 +2301,63 @@ def test_menu_keeps_choices_after_single_timeout_then_expires(monkeypatch):
     coffee._last_menu_success -= 16
     assert coffee._refresh_menu()["count"] == 0
     assert changed.is_set()
+
+def test_sale_actions_check_password_update_portal_record_and_refresh_choices():
+    records = {
+        101: {"mcUUID": "mc_latte", "corpUUID": "corp_001", "status": "ON", "price": 18},
+        102: {"mcUUID": "mc_amer", "corpUUID": "corp_001", "status": "OFF", "price": 12},
+    }
+    writes = []
+    fail_refresh = False
+    base, _ = _make_fake_coffee_requester()
+
+    def requester(url, payload, headers, timeout):
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            if fail_refresh and len(writes) == 2:
+                raise TimeoutError("refresh failed")
+            status = "ON" if payload["state"] else "OFF"
+            return {"code": 200, "result": [
+                {"id": key, "mcUUID": row["mcUUID"], "goodsName": "拿铁", "price": row["price"]}
+                for key, row in records.items() if row["status"] == status
+            ]}
+        if url.endswith("/armbot/makeConfig/queryPage"):
+            assert payload["equipmentId"] == 12
+            return {"code": 200, "result": {"list": list(records.values())}}
+        if url.endswith("/armbot/makeConfig/update"):
+            writes.append(payload)
+            key = next(key for key, row in records.items() if row["mcUUID"] == payload["mcUUID"])
+            records[key] = dict(payload)
+            return {"code": 200}
+        return base(url, payload, headers, timeout)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "ops_pw"}}
+    changed = threading.Event()
+    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester), tools_changed=changed.set)
+    bundle = DriverBundle([coffee])
+
+    def options():
+        props = coffee.get_tools()[3]["inputSchema"]["properties"]
+        return props["on_sale_drink"]["enum"], props["off_sale_drink"]["enum"]
+
+    bundle.dispatch("coffee_menu", {"action": "status"})
+    assert options() == (["", "101"], ["", "102"])
+    action = {"action": "set_on_sale", "off_sale_drink": "102"}
+    with pytest.raises(ValueError, match="需要密码"):
+        bundle.dispatch("coffee_ops", action)
+    with pytest.raises(ValueError, match="no longer"):
+        bundle.dispatch("coffee_ops", {**action, "off_sale_drink": "101", "ops_password": "ops_pw"})
+    assert writes == []
+    changed.clear()
+    result = bundle.dispatch("coffee_ops", {**action, "ops_password": "ops_pw"})
+    assert result["menu_refreshed"] is True
+    assert writes == [{"mcUUID": "mc_amer", "corpUUID": "corp_001", "status": "ON", "price": 12}]
+    assert changed.is_set()
+    assert options() == (["", "101", "102"], [""])
+
+    fail_refresh = True
+    result = bundle.dispatch("coffee_ops", {
+        "action": "set_off_sale", "on_sale_drink": "102", "ops_password": "ops_pw",
+    })
+    assert result["sale_state"] == "OFF"
+    assert result["menu_refreshed"] is False
+    assert records[102]["status"] == "OFF"

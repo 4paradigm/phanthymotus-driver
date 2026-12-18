@@ -562,6 +562,44 @@ class CoffeeApiClient:
         )
         return self._extract_list(data.get("result"))
 
+    def set_menu_sale_state(self, menu_id: int, *, on_sale: bool) -> None:
+        """Update a device menu item using the portal's current configuration record."""
+        corp, equipment = self._require_target()
+        target = {"corp_uuid": corp, "equipment_id": equipment}
+        source = self.query_menu(**target, state=int(not on_sale))
+        item = next((
+            row for row in source
+            if isinstance(row, dict) and str(row.get("makeConfigId") or row.get("id")) == str(menu_id)
+        ), None)
+        if item is None or not item.get("mcUUID"):
+            raise ValueError("Drink is no longer in the selected menu; refresh and select again")
+        mc_uuid = item["mcUUID"]
+        expected = "OFF" if on_sale else "ON"
+        status = "ON" if on_sale else "OFF"
+        for page in range(1, 101):
+            response = self._call_portal(
+                "/armbot/makeConfig/queryPage",
+                {"corpUUID": corp, "equipmentId": equipment, "pageNum": page, "pageSize": 100},
+                include_app_code=False,
+            )
+            result = response.get("result")
+            rows = self._extract_list(result)
+            for row in rows:
+                if not isinstance(row, dict) or row.get("mcUUID") != mc_uuid or row.get("corpUUID") != corp:
+                    continue
+                if row.get("status") != expected:
+                    raise ValueError("Drink sale state changed; refresh and select again")
+                # The portal switch submits the existing row, replacing only status.
+                self._call_portal(
+                    "/armbot/makeConfig/update",
+                    {**row, "status": status},
+                    include_app_code=False,
+                )
+                return
+            if not isinstance(result, dict) or not result.get("hasNextPage"):
+                break
+        raise ValueError("Drink configuration was not found for this device")
+
     def is_busy(
         self,
         *,

@@ -85,14 +85,17 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
             res = plugin.client.pump_clean(pumps, equipment_id=eq_id)
         return {"state": "ok", "result": res}
     if action == "set_welcome":
-        if "is_welcome" not in args or args["is_welcome"] is None:
-            raise ValueError("is_welcome is required")
+        is_welcome = args.get("is_welcome")
+        if isinstance(is_welcome, str):
+            is_welcome = {"true": True, "false": False}.get(is_welcome.strip().lower())
+        if not isinstance(is_welcome, bool):
+            raise ValueError("is_welcome is required and must explicitly select On or Off")
         make_delay = int(args.get("make_delay", 0) or 0)
         welcome_delay = int(args.get("welcome_delay", 0) or 0)
         if make_delay < 0 or make_delay > 3600 or welcome_delay < 0 or welcome_delay > 3600:
             raise ValueError("make_delay and welcome_delay must be within [0, 3600]")
         res = plugin.client.set_welcome(
-            is_welcome=bool(args["is_welcome"]),
+            is_welcome=is_welcome,
             project=str(args.get("project", "") or ""),
             make_delay=make_delay,
             welcome_delay=welcome_delay,
@@ -110,7 +113,8 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
             if args.get(req) is None:
                 raise ValueError(f"{req} is required")
         stop_threshold = float(args["stop_threshold"]) if args.get("stop_threshold") is not None else None
-        count_way = int(args["count_way"]) if args.get("count_way") is not None else None
+        count_way = args.get("count_way")
+        count_way = int(count_way) if count_way not in (None, "") else None
         res = plugin.client.update_material_remain(
             material_id=int(args["material_id"]),
             remain=float(args["remain"]),
@@ -193,6 +197,15 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
             filename=str(args["print_image_filename"]) if args.get("print_image_filename") else None,
         )
         return {"state": "ok", "url": url}
+
+    if action in ("set_on_sale", "set_off_sale"):
+        plugin.verify_ops_password(args.get("ops_password"), action)
+        on_sale = action == "set_on_sale"
+        field = "off_sale_drink" if on_sale else "on_sale_drink"
+        menu_id = str(args.get(field) or "").strip()
+        if not menu_id.isascii() or not menu_id.isdecimal() or int(menu_id) < 1:
+            raise ValueError(f"Select a drink using {field}")
+        return plugin.set_menu_sale_state(int(menu_id), on_sale=on_sale)
 
     if action == "prices_list":
         return {"state": "ok", "overrides": plugin.price_overrides_snapshot()}

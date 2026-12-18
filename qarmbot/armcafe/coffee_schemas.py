@@ -134,6 +134,8 @@ def build_coffee_tools(
     id_options: list[dict[str, Any]],
     full_name_options: list[dict[str, Any]] | None = None,
     art_options: list[dict[str, Any]] | None = None,
+    on_sale_options: list[dict[str, Any]] | None = None,
+    off_sale_options: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build all 4 ArmCafe MCP tool definitions."""
     # Sensors stream continuously via topic_out without exposing executable action forms.
@@ -371,6 +373,8 @@ def build_coffee_tools(
             "order_update_memo": (["otd_uuid", "memo"], "更新指定杯次订单运维备注"),
             "order_refund": (["order_uuid", "otd_uuid", "refund_type", "ops_password"], "对指定订单/杯次发起退款（需传密码）"),
             "print_image_upload": (["print_image_path", "print_image_base64", "print_image_filename"], "上传艺术拉花打印图片并返回云端 URL（JPEG/PNG，< 2MB）"),
+            "set_on_sale": (["off_sale_drink", "ops_password"], "Put an off-sale drink on sale"),
+            "set_off_sale": (["on_sale_drink", "ops_password"], "Take an on-sale drink off sale"),
             "prices_list": ([], "只读查看当前生效的饮品单价覆盖列表"),
             "set_price": (
                 ["goods_name", "price", "ops_password"],
@@ -391,6 +395,8 @@ def build_coffee_tools(
                 "format": "password",
                 "description": "🔒 向操作者索取密码后传入。执行受保护操作（关机/复位/停运/归零/强制关门/退款/物料重置与增删/调价）时必须提供。",
             },
+            "off_sale_drink": _menu_choice(off_sale_options or [], "Select an off-sale drink"),
+            "on_sale_drink": _menu_choice(on_sale_options or [], "Select an on-sale drink"),
             "goods_name": full_goods_name_prop,
             "price": {
                 "type": "number",
@@ -552,7 +558,7 @@ def build_coffee_tools(
     coffee_ops_tool = tool(
         "coffee_ops",
         "actuator",
-        "⚠ 受保护高危操作需要密码：执行 operate(poweroff/armreset/turnOff)、zero_init、unit_door(close)、material_init、material_save、material_delete、order_refund、set_price、clear_price 前，必须先向操作者索取密码并通过 ops_password 参数传入。\n\n千臂智能咖啡机全量云端运维控制卡（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、自定义印花图片上传、饮品单价覆盖管理；复用 coffee_state 全局配置）",
+        "⚠ 受保护高危操作需要密码：执行 operate(poweroff/armreset/turnOff)、zero_init、unit_door(close)、material_init、material_save、material_delete、order_refund、set_on_sale、set_off_sale、set_price、clear_price 前，必须先向操作者索取密码并通过 ops_password 参数传入。\n\n千臂智能咖啡机全量云端运维控制卡（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、自定义印花图片上传、饮品单价覆盖管理；复用 coffee_state 全局配置）",
         schema=ops_schema,
     )
     return [coffee_state_tool, coffee_menu_tool, coffee_maker_tool, coffee_ops_tool]

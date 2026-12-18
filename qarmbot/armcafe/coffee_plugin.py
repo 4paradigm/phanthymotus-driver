@@ -180,6 +180,7 @@ class CoffeePlugin:
         self._last_publish_log_err: str | None = None
 
         self._lock = threading.RLock()
+        self._menu_refresh_lock = threading.RLock()
         self._active_tools: set[str] = set()
         self._state_poller_running = False
         self._menu_poller_running = False
@@ -320,7 +321,7 @@ class CoffeePlugin:
 
     def _cached_menu_dropdown_options(
         self,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], ...]:
         """Build menu hint options strictly from in-memory caches (zero network I/O)."""
         with self._lock:
             menu_snapshot = self._menu_with_prices(self._last_menu)
@@ -352,6 +353,8 @@ class CoffeePlugin:
 
         full_name_options: list[dict[str, Any]] = []
         seen_full_keys: set[str] = set()
+        on_sale_options: list[dict[str, Any]] = []
+        off_sale_options: list[dict[str, Any]] = []
         for item in full_snapshot:
             if not isinstance(item, dict):
                 continue
@@ -370,10 +373,15 @@ class CoffeePlugin:
             tag = " [已下架]" if is_off_sale else ""
             title = f"{name}{tag} ({', '.join(meta_parts)})" if meta_parts else f"{name}{tag}"
             full_name_options.append({"const": key, "title": title})
-        return name_options, art_options, id_options, full_name_options
+            if mid is not None and mid > 0:
+                options = off_sale_options if is_off_sale else on_sale_options
+                options.append({"const": key, "title": title})
+        return name_options, art_options, id_options, full_name_options, on_sale_options, off_sale_options
 
     def get_tools(self) -> list[dict[str, Any]]:
-        name_options, art_options, id_options, full_name_options = self._cached_menu_dropdown_options()
+        (
+            name_options, art_options, id_options, full_name_options, on_sale_options, off_sale_options,
+        ) = self._cached_menu_dropdown_options()
         return build_coffee_tools(
             topics=self._topics,
             max_cups_per_order=self._max_cups_per_order,
@@ -382,6 +390,8 @@ class CoffeePlugin:
             id_options=id_options,
             full_name_options=full_name_options,
             art_options=art_options,
+            on_sale_options=on_sale_options,
+            off_sale_options=off_sale_options,
         )
 
     def _ensure_ros_publishers(self) -> None:
@@ -669,6 +679,22 @@ class CoffeePlugin:
         corp_uuid: str | None = None,
         equipment_id: int | None = None,
         state: int = 1,
+        refresh_off_sale_now: bool = False,
+        stop_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        with self._menu_refresh_lock:
+            return self._refresh_menu_locked(
+                corp_uuid=corp_uuid, equipment_id=equipment_id, state=state,
+                refresh_off_sale_now=refresh_off_sale_now, stop_event=stop_event,
+            )
+
+    def _refresh_menu_locked(
+        self,
+        *,
+        corp_uuid: str | None = None,
+        equipment_id: int | None = None,
+        state: int = 1,
+        refresh_off_sale_now: bool = False,
         stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         if self.client.configured:
@@ -685,7 +711,7 @@ class CoffeePlugin:
                 if state_int == 1:
                     items = self._check_menu_availability(items, strict=True, corp_uuid=corp_uuid, equipment_id=equipment_id)
                     with self._lock:
-                        refresh_off_sale = time.monotonic() >= self._off_sale_refresh_at
+                        refresh_off_sale = refresh_off_sale_now or time.monotonic() >= self._off_sale_refresh_at
                         if refresh_off_sale:
                             # Throttle retries too, while retaining the last good list.
                             self._off_sale_refresh_at = time.monotonic() + 60
@@ -697,7 +723,10 @@ class CoffeePlugin:
                                 state=0,
                             )
                         except CoffeeApiError:
-                            pass
+                            if refresh_off_sale_now:
+                                with self._lock:
+                                    self._off_sale_refresh_at = 0.0
+                                raise
                 if stop_event is not None and stop_event.is_set():
                     return self._menu_payload()
                 with self._lock:
@@ -738,6 +767,20 @@ class CoffeePlugin:
         payload = self._menu_payload()
         self._publish_menu(payload["menu"])
         return payload
+
+    def set_menu_sale_state(self, menu_id: int, *, on_sale: bool) -> dict[str, Any]:
+        with self._menu_refresh_lock:
+            self.client.set_menu_sale_state(menu_id, on_sale=on_sale)
+            with self._lock:
+                self._off_sale_refresh_at = 0.0
+            result = self._refresh_menu_locked(refresh_off_sale_now=True)
+        return {
+            "state": "ok",
+            "menu_id": menu_id,
+            "sale_state": "ON" if on_sale else "OFF",
+            "menu_refreshed": not bool(result.get("error")),
+            **({"menu_error": result["error"]} if result.get("error") else {}),
+        }
 
     def _resolve_flower_url(self, source: dict[str, Any], *, default_flower: str = "") -> str:
         flower = str(source.get("flower") or "").strip()
@@ -1567,7 +1610,8 @@ class CoffeePlugin:
                 return {"state": "idle"}
             if action == "status":
                 eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
-                state_filter = int(args.get("state", 1) if args.get("state") is not None else 1)
+                state = args.get("state")
+                state_filter = 1 if state in (None, "") else int(state)
                 snap = self._refresh_menu(
                     corp_uuid=args.get("corp_uuid"),
                     equipment_id=eq_id,
@@ -1610,7 +1654,8 @@ class CoffeePlugin:
                 return {"state": "ok", "count": len(items), "equipments": items}
             if action == "menu":
                 eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
-                state_filter = int(args.get("state", 1) if args.get("state") is not None else 1)
+                state = args.get("state")
+                state_filter = 1 if state in (None, "") else int(state)
                 if state_filter not in (0, 1, 2):
                     raise ValueError("state must be 0 (Off sale), 1 (On sale), or 2 (Available)")
                 target = {"corp_uuid": args.get("corp_uuid"), "equipment_id": eq_id}
