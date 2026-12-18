@@ -53,6 +53,7 @@ import os
 import sys
 
 _OVERLAY_PYTHON = (
+    "/work",
     "/q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages",
     "/q1_ws/install/aimdk_msgs/lib/python3.10/site-packages",
     "/ros_ws/install/local/lib/python3.10/dist-packages",

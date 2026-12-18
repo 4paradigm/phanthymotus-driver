@@ -55,6 +55,7 @@ class DeployContract(unittest.TestCase):
         self.assertIn('> "$site/q1_ros_overlays.pth"', dockerfile)
         self.assertIn('/usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-packages', dockerfile)
         self.assertIn('sitecustomize.py', dockerfile)
+        self.assertIn('    "/work",', dockerfile)
         self.assertIn(
             'ENV LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib:$LD_LIBRARY_PATH',
             dockerfile,
