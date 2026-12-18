@@ -246,6 +246,35 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 或实测关节流时不伪造姿态。现场 `/robot_description` 是底盘模型，不能替代全身 URDF。
 必须取得匹配的全身模型、关节顺序及现场核验限位后才能验证关节控制。
 
+### `vision_capture` 拍照与录像
+
+将 `vision_capture` 拖到画布，开启智能控制。卡片直接读取已有 RGB 流，无需连线。
+默认配置会启动头部 `camera_head`、底盘左侧 `camera_left` 和右侧 `camera_right`。
+旧配置只要启用了其中一路，就会显示此卡。可在 `plugins` 下设置 `vision_capture: {enabled: false}` 关闭。
+卡片不会自行打开相机、移动头部、采集麦克风或在启动时写入影像。
+
+| ACTION | 操作与验收 |
+|---|---|
+| `list_cameras` | 查看可选机位。确认目标相机 `running` 和 `valid` 都为 `true`。若已停用自动启动，先启动对应的 RGB 相机卡。 |
+| `capture_photo` | 选择 `camera`，默认优先头部。`image_name` 留空自动命名，或填 `desk_01` 等不带后缀的名字。最多等 5 秒，收到请求后的新帧才保存，成功返回 `captured`、实际宽高和文件路径。同名照片不覆盖。 |
+| `record_video` | 选择机位和整数秒数 `duration_s`，默认 5 秒，范围 1–30 秒。先返回 `queued` 和 `action_id`。等同一 ID 的 `completed` 事件，再取结果中的 MP4 路径。 |
+| `info` | 可在画布直接查看 `active_recording`、`last_capture` 和 `last_recording`。录像完成后可从 `last_recording.result` 取路径。 |
+| `cancel` | 取消本次录像，清理未完成文件。保持卡片可用。 |
+| `list` / `delete` | 按时间倒序列出照片和录像。删除时将 `filename` 原样填入 `name`，例如 `desk_01.jpg`。 |
+| `stop` / `start` | 停止或重新启用本卡。停止时取消未完成的拍摄，其他卡仍可继续使用相机。 |
+
+机器人上的文件默认保存在 `/opt/phanthy-motus/data/vision_capture/kuavo5w/` 下的
+`photos/` 和 `videos/`。拍摄结果的 `file_path` 是机器人路径，`channel_reply_path`
+是 Agent Core 可读取的路径，例如 `/work/resource/vision_capture/kuavo5w/photos/desk_01.jpg`。
+在同一台 Agent Core 上使用 `channel_reply` 发送媒体时选后者。
+
+录像使用 FFmpeg 编码无声 H.264 MP4，按 10 帧/秒采样。单次只允许一路录像，开录前需至少
+88 MiB 可用空间，单个视频限制为 24 MiB。断流超过 0.5 秒、分辨率变化或编码跟不上时，录像失败并清理临时文件。
+检查失败时先看 `info` 中的 `cameras`、`encoder_available` 和 `last_recording.result`。
+
+在仓库根目录运行 `python3 -m unittest discover -s lejurobot/kuavo5-w/tests -p 'test_vision*.py' -v`
+可离线验证卡片。安装带 libx264 的 FFmpeg 后还会执行实际编码、解码和断流测试。
+
 ### 手动安装与排查
 
 `/opt/ros/noetic` 的存在不代表已安装 rosbridge。未使用上面的安装器时，可手动准备包并排查：
@@ -308,6 +337,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
+| `vision_capture` | `capture_photo`、`record_video`、`cancel`、`list_cameras`、`list`、`delete`、`info`、`start`、`stop` | 读取 `camera_head`、`camera_left`、`camera_right` 已接收的 JPEG |
 | `controlled_spatial` | 建图、保存、打点、载图、按坐标/语义点导航、`stop_nav` | 原生 Leju 导航服务 + JaTen 地图 API |
 | `speaker` | `start`、`stop`、`info`、`set_volume`、`get_volume` | ROS2 `AudioChunk` → 独立rosbridge → 自有底盘PCM播放服务 |
 | `joints` | 系统 `start`、`stop`、`info` | 两路：`sensor/skeleton` 骨架姿态 + `data/json` 原始 joint_state |
@@ -762,9 +792,14 @@ SDK 对 effort 单位同时允许 N·m 或 A，因此默认 tau=null、单位未
 仓库 `build.sh` 会将驱动目录内容作为构建上下文，并将 `driver.yaml` 的 `../../common` 复制为 `common/`。
 Dockerfile 已按此布局配置，并将部署片段放入镜像 `/deploy/service.yml`。
 基础镜像已提供 `python3-pip`；Dockerfile 仅在缺失时安装 ROS2 FastDDS RMW、`std_msgs` 和 `sensor_msgs`，
-并条件补充openssh-client/sshpass，分别用于DDS participant、遥测/图像及跨机自动部署。不安装本地 ROS2 `geometry_msgs`：
+并条件补充跨机部署用的 openssh-client/sshpass。`vision_capture` 在容器内用 FFmpeg 编码 H.264。
+如果基础镜像缺少 FFmpeg，构建时从 `PYPI_MIRROR` 安装 `requirements.media.lock` 锁定版本和 SHA-256 的
+Linux ARM64 独立编码器包（解压后约 129 MiB），避免引入系统图形库。构建时用一帧测试图检查 libx264。
+使用相同基础镜像和 Ubuntu ARM 源构建、解包后，本地镜像从 1,122,324,468 字节增至
+1,317,701,660 字节，增量约 186.3 MiB。此为 Docker 本地镜像大小，未测量仓库传输的压缩增量。
+不安装本地 ROS2 `geometry_msgs`：
 厂商 ROS1 `Twist` 是 rosbridge JSON 消息，由机器人侧解析。
-Python 依赖仅为配置解析用 PyYAML 和连接 rosbridge 用 websocket-client，不安装完整厂商 SDK。
+Python 驱动使用 PyYAML 解析配置，使用 websocket-client 连接 rosbridge。无需完整厂商 SDK。
 遥操包和共用示教工作台属于新增运行源码；共用包位于 `common/skill_workbench`，随两款驱动已有的 `COPY common/` 入镜像。库瓦索不引用 G1 目录，也不重复复制工作台或 DDS profile。源码文件体积与压缩镜像层大小不同，最终镜像增量须构建后测量。
 这些是运行所需的依赖；实际基础镜像是否已提供及最终镜像增量仍需容器构建核实，不能用离线测试替代。
 本地仅构建、不推送的示例（从仓库根目录运行）：

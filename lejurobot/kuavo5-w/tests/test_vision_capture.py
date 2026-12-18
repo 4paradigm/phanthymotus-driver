@@ -1,0 +1,160 @@
+"""Kuavo vision_capture through the bundle and simulated rosbridge receivers."""
+import base64
+import os
+import struct
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+from test_driver import FakeNode, FakeRos1, driver, peripherals_module
+
+
+def jpeg(width=640):
+    return b'\xff\xd8\xff\xc0' + struct.pack('>HBHHB', 8, 8, 480, width, 0) + b'\xff\xd9'
+
+
+class VisionCaptureTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.photos = Path(root.name) / 'vision_capture' / 'kuavo5w' / 'photos'
+        env = patch.dict(os.environ, KUAVO_DATA_DIR=root.name, PHANTHY_CHANNEL_OUTPUT_DIR='/channel')
+        env.start()
+        self.addCleanup(env.stop)
+        self.make_bundle()
+
+    def make_bundle(self, **plugins):
+        config = {'host_runtime': {'enabled': False}}
+        if plugins:
+            config['plugins'] = plugins
+        self.ros = FakeRos1()
+        self.bundle = driver.KuavoBundle(config, 'test', self.ros, FakeNode())
+        self.addCleanup(self.bundle.close)
+
+    def call(self, action, **args):
+        return self.bundle.dispatch('vision_capture', {'action': action, **args})
+
+    def schema(self):
+        return next((t['inputSchema'] for t in self.bundle.get_all_tools()
+                     if t['name'] == 'vision_capture'), None)
+
+    def source(self, camera):
+        self.bundle.dispatch(camera, {'action': 'start'})
+        topic = peripherals_module.CAMERAS[camera][0]
+        return self.ros.subscriptions[topic][1]
+
+    def capture(self, receiver, frame, **args):
+        message = {'data': base64.b64encode(frame).decode()}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.call, 'capture_photo', **args)
+            deadline = time.monotonic() + 1
+            while not result.done() and time.monotonic() < deadline:
+                receiver(message)
+                time.sleep(.005)
+            return result.result(timeout=1)
+
+    def test_schema_and_existing_config_only_expose_enabled_rgb_sources(self):
+        schema = self.schema()
+        props = schema['properties']
+        self.assertEqual(set(props['action']['enum']), {'start', 'stop', 'info', 'list_cameras',
+                         'capture_photo', 'record_video', 'cancel', 'list', 'delete'})
+        self.assertEqual(schema['x-completion']['actions'], ['record_video'])
+        self.assertIn('camera', schema['x-action-params']['capture_photo']['params'])
+        self.assertEqual(set(props['camera']['enum']), {'camera_head', 'camera_left', 'camera_right'})
+        self.assertEqual(props['camera']['default'], 'camera_head')
+        self.make_bundle(camera_head={'enabled': False}, camera_right={}, camera_depth={})
+        camera = self.schema()['properties']['camera']
+        self.assertEqual(camera['enum'], ['camera_right'])
+        self.assertEqual(camera['default'], 'camera_right')
+        self.assertEqual([c['camera'] for c in self.call('list_cameras')['cameras']], ['camera_right'])
+        for unavailable in ('camera_head', 'camera_depth', 'external'):
+            self.assertEqual(self.call('capture_photo', camera=unavailable)['state'], 'error')
+        self.make_bundle(camera_depth={})
+        self.assertIsNone(self.schema())
+        self.make_bundle(camera_head={}, vision_capture={'enabled': False})
+        self.assertIsNone(self.schema())
+        self.assertIsNone(self.call('info'))
+
+    def test_only_new_frames_from_the_selected_camera_are_saved(self):
+        head = self.source('camera_head')
+        left = self.source('camera_left')
+        head({'data': base64.b64encode(jpeg(320)).decode()})
+        with patch('vision_capture.FIRST_FRAME_S', .05):
+            self.assertEqual(self.call('capture_photo')['state'], 'error')
+        result = self.capture(left, jpeg(800), camera='camera_left')
+        self.assertEqual(Path(result['file_path']).read_bytes(), jpeg(800))
+        result = self.capture(head, jpeg())
+        self.assertEqual((result['image_width'], result['image_height']), (640, 480))
+        self.assertEqual(Path(result['file_path']).read_bytes(), jpeg())
+        self.assertEqual(len(self.call('list')['files']), 2)
+
+    def test_reconnect_does_not_reuse_old_subscription_or_cached_frame(self):
+        previous = self.source('camera_head')
+        previous({'data': base64.b64encode(jpeg()).decode()})
+        self.ros.connection = (True, 2)
+        self.bundle.peripherals.tick()
+        with patch('vision_capture.FIRST_FRAME_S', .05):
+            self.assertEqual(self.capture(previous, jpeg())['state'], 'error')
+        self.assertEqual(self.call('list')['files'], [])
+
+    def test_named_photo_persists_across_restarts_and_delete_requires_a_basename(self):
+        # The canvas submits hidden controls from previous actions. Agent Core
+        # may also include the trace ID and instance identity in every call.
+        fields = dict(camera='camera_head', image_name='abc', duration_s=5,
+                      _trace_id='test-trace', instance_id='test-card')
+        result = self.capture(self.source('camera_head'), jpeg(), **fields)
+        self.assertEqual(result['state'], 'captured')
+        self.assertEqual(result['filename'], 'abc.jpg')
+        photo = self.photos / 'abc.jpg'
+        self.assertEqual(Path(result['file_path']), photo)
+        self.assertEqual(result['channel_reply_path'], '/channel/kuavo5w/photos/abc.jpg')
+        self.assertEqual(self.call('capture_photo', image_name='abc')['state'], 'error')
+        self.bundle.close()
+        self.make_bundle()
+        self.assertEqual([f['filename'] for f in self.call('list', **fields)['files']], ['abc.jpg'])
+        self.assertEqual(self.call('delete', **fields)['state'], 'error')
+        for name in ('../photos/abc.jpg', str(photo), 'abc'):
+            self.assertEqual(self.call('delete', name=name)['state'], 'error')
+        self.assertEqual(self.call('capture_photo', image_name='../abc')['state'], 'error')
+        self.assertEqual(photo.read_bytes(), jpeg())
+        self.assertEqual(self.call('delete', name='abc.jpg', **fields)['state'], 'deleted')
+        self.assertFalse(photo.exists())
+        self.assertEqual(self.call('list')['files'], [])
+
+    def test_stop_requires_restart_and_preserves_the_shared_camera(self):
+        head = self.source('camera_head')
+        waiting = threading.Event()
+        read = self.bundle.peripherals.rgb_frame
+
+        def observed_read(camera):
+            waiting.set()
+            return read(camera)
+
+        with patch.object(self.bundle.peripherals, 'rgb_frame', observed_read), ThreadPoolExecutor(1) as pool:
+            photo = pool.submit(self.call, 'capture_photo')
+            self.assertTrue(waiting.wait(1))
+            self.assertEqual(self.call('info')['state'], 'ready')
+            self.assertEqual(self.call('capture_photo')['state'], 'error')
+            self.call('stop')
+            self.assertEqual(photo.result(timeout=1)['state'], 'error')
+        self.assertEqual(self.call('capture_photo')['state'], 'error')
+        head({'data': base64.b64encode(jpeg()).decode()})
+        self.assertTrue(self.bundle.dispatch('camera_head', {'action': 'info'})['feedback']['valid'])
+        self.call('start')
+        self.assertEqual(self.capture(head, jpeg())['state'], 'captured')
+        self.assertFalse(self.ros.published)
+
+    def test_symlinked_photo_directory_cannot_redirect_archive_operations(self):
+        self.photos.parent.mkdir(parents=True)
+        with tempfile.TemporaryDirectory() as other:
+            existing = Path(other) / 'outside.jpg'
+            existing.write_bytes(jpeg())
+            self.photos.symlink_to(other, target_is_directory=True)
+            for action, args in [('list', {}), ('delete', {'name': existing.name}),
+                                 ('capture_photo', {'image_name': 'new'})]:
+                self.assertEqual(self.call(action, **args)['code'], 'STORAGE_ERROR')
+            self.assertEqual(list(Path(other).iterdir()), [existing])

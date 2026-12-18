@@ -1,0 +1,4 @@
+# Self-contained FFmpeg for the linux/arm64 driver. Keep hash checking
+# independent of the existing distro/PyPI application dependencies.
+imageio-ffmpeg==0.8.2 \
+    --hash=sha256:adc2265a001ea60b92b11898c01e47a4d1f3ff8443d7d5992c8e907dbfe8da92

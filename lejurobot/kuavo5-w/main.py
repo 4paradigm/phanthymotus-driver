@@ -27,10 +27,10 @@ _bundle = None
 class _McpRequestLog:
     """One bounded sampler shared by all HTTP connections/worker threads."""
     TOOLS = frozenset(('base_drive', 'base_servo', 'controlled_spatial', 'arm', 'leg', 'waist', 'head', 'teleop_control', 'kuavo5w_teaching', 'speaker', 'mic', 'ext_mic',
-                       'joints', 'imu', 'loco_state', 'model',
+                       'joints', 'imu', 'loco_state', 'model', 'vision_capture',
                        'battery', 'laser_scan', 'camera_left', 'camera_right', 'camera_head', 'camera_depth'))
     STATES = frozenset(('ready', 'idle', 'running', 'executing', 'paused',
-                        'completed', 'error', 'rejected', 'disconnected'))
+                        'completed', 'error', 'rejected', 'disconnected', 'queued', 'captured', 'stopping'))
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -243,7 +243,7 @@ def _handler():
             try:
                 self._reply(200, {"jsonrpc": "2.0", "id": rid, "result": result})
             finally:
-                # A trial/playback holds its completion until Core has seen
+                # Async actions hold completion until Core has seen
                 # the accepted action id in this MCP response.
                 for action_id in marked:
                     _bundle.action_response_sent(action_id)
