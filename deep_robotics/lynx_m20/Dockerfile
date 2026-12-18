@@ -13,9 +13,11 @@ RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -
     mv /tmp/deep-robotics-msg-unpacked/deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV} /lynx_m20_ws/src/deep-robotics-msg && \
     . /opt/ros/humble/setup.sh && cd /lynx_m20_ws && colcon build --packages-select drdds && \
     rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked
+# Render the joint readout locally, including its Chinese labels.
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pil fonts-wqy-microhei && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py basic_server.py domain_bridge.py battery.py battery_plugin.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/
+COPY main.py device.py basic_server.py domain_bridge.py battery.py battery_plugin.py joint_state.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
 EXPOSE 15716

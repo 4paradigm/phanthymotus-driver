@@ -128,7 +128,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
-            "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
+            "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {}),
+                                              CompressedImage=type("CompressedImage", (), {})),
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
@@ -144,6 +145,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         names = {card["name"] for card in DriverBundle(plugins).get_all_tools()}
                         self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
+                        self.assertIn("joint_state", names)
+                        self.assertEqual(1, sum(call.args[1] == "/JOINTS_DATA"
+                                                for call in robot.create_subscription.call_args_list))
+                        self.assertEqual([{"topic": "/lynx_m20/lynx_m20/joints", "format": "data/json"}],
+                                         DriverBundle(plugins).dispatch("joints", {"action": "info"})["topic_out"])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         for name in ("lidar", "lidar_rear", "state"):
@@ -181,7 +187,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
         nodes = Mock(is_pro=True)
         nodes.core.start.side_effect = RuntimeError("worker unavailable")
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes), patch.dict(
-                sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {}))}):
+                sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {})),
+                              "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock())}):
             with self.assertRaisesRegex(RuntimeError, "worker unavailable"):
                 device.build_plugins({}, "lynx_m20", Mock())
         nodes.close.assert_called_once_with(stop_motion=False)

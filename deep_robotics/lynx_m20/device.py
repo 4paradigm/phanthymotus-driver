@@ -815,12 +815,15 @@ class M20ProNavigationPlugin:
 
 
 def build_plugins(config, namespace, ros2):
+    from deep_robotics.lynx_m20.joint_state import M20JointStatePlugin
+
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        plugins.append(M20JointStatePlugin(nodes, namespace, STREAM_STALE_AFTER_S))
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
