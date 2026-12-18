@@ -97,6 +97,12 @@ plugins:
     enabled: true
     # Vendor arm-control example uses 50Hz complete rt/lowcmd packets.
     control_rate_hz: 50
+  arm_jog:
+    # Subscribe to real LowState alongside the existing cards. No simulated fallback.
+    enabled: true
+    mode: "auto"
+    # Real control requires a reviewed official_sdk profile and site authorization.
+    enable_real_motion: false
   waist:
     enabled: true
   head:
