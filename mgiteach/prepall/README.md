@@ -39,7 +39,7 @@ export PREPALL_MODE=live
 export PREPALL_ISW_URL=http://<ISW_IP>:10090
 ```
 
-也可用挂载配置文件的 `mode` 和 `isw_url`。实机模式在设备卡提供初始化，在工作台卡提供已保存工作台切换，并保留两张卡原有的查询。切换前会检查设备空闲及目标工作台存在，并传递 `isSyncCalibrator=false`。控制请求使用 `control_timeout_s`（默认 30 秒，且要求 `3 * timeout_s + control_timeout_s < 55` 以低于 Agent Core 的 60 秒同步调用超时），若发生读超时不会自动重试，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout: true`）或 `confirmed`；`confirmed` 表示已从 ISW 读回目标状态。ISW 必须允许来自外挂板的请求来源。
+也可用挂载配置文件的 `mode` 和 `isw_url`。实机模式在设备卡提供初始化，在工作台卡提供已保存工作台切换，并保留两张卡原有的查询。切换前会检查设备空闲及目标工作台存在，并传递 `isSyncCalibrator=false`。`timeout_s`（默认 5 秒）和 `control_timeout_s`（默认 30 秒）当前均为待 P8 实机联调实测校准的初版估算值，且强制满足 `4 * timeout_s + control_timeout_s < 55`（覆盖 `switch_workstation` 最坏 4 次读 + 1 次控制，低于 Agent Core 的 60 秒同步调用超时）。控制请求若发生读超时不会自动重试，而是转为立即回读状态并返回 `state: accepted`（附 `control_timeout: true`）或 `confirmed`；`confirmed` 表示已从 ISW 读回目标状态。ISW 必须允许来自外挂板的请求来源。
 
 移液、耗材搬运和实验模块的流程占位仅在模拟模式提供。模拟模式和实机模式由部署配置选择，画布调用不能更改连接目标。
 

@@ -28,10 +28,10 @@ READ_ENDPOINTS = {
 
 
 def as_bool(value):
-    """Normalize JSON/ISW boolean flags that may arrive as bool, 0/1, or strings."""
+    """Normalize JSON/ISW boolean flags that may arrive as bool, int 0/1, or strings."""
     if isinstance(value, bool):
         return value
-    if value in (0, 1):
+    if isinstance(value, int) and value in (0, 1):
         return bool(value)
     if isinstance(value, str):
         text = value.strip().lower()
@@ -62,9 +62,9 @@ class ISWClient:
         if not 0 < timeout < 60:
             raise ValueError("timeout_s 必须大于 0 秒且小于 60 秒")
         ctrl_timeout = timeout if control_timeout is None else control_timeout
-        # Keep worst-case synchronous call (up to 3 reads + 1 control) under Agent Core's 60 s MCP timeout.
-        if not 0 < ctrl_timeout <= 40 or timeout * 3 + ctrl_timeout >= 55:
-            raise ValueError("control_timeout_s 须大于 0 且与 3 次读超时之和小于 55 秒（低于 Agent Core 60 秒超时）")
+        # Keep worst-case synchronous call (switch_workstation: 4 reads + 1 control) under Agent Core's 60 s MCP timeout.
+        if not 0 < ctrl_timeout <= 40 or timeout * 4 + ctrl_timeout >= 55:
+            raise ValueError("control_timeout_s 须大于 0 且与 4 次读超时之和小于 55 秒（低于 Agent Core 60 秒超时）")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.control_timeout = ctrl_timeout
@@ -293,8 +293,8 @@ SIMULATION = {
     },
 }
 LIVE_CONTROLS = {
-    "prepall_device": {"initialize": ([], "初始化仪器并读回状态")},
-    "prepall_worktable": {"switch_workstation": (["name"], "切换至一个已保存的工作台")},
+    "prepall_device": {"initialize": ([], "初始化仪器并读回状态（可能阻塞数十秒，超时请先查询状态，勿直接重试）")},
+    "prepall_worktable": {"switch_workstation": (["name"], "切换至一个已保存的工作台（可能阻塞数十秒，超时请先查询状态，勿直接重试）")},
 }
 LABELS = {
     "prepall_device": "设备",

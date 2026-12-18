@@ -56,7 +56,7 @@ class TestISWClientAndBool(unittest.TestCase):
             self.assertIs(device.as_bool(val), True)
         for val in (False, 0, "0", "false", "False", " FALSE "):
             self.assertIs(device.as_bool(val), False)
-        for val in (None, 2, "yes", ""):
+        for val in (None, 2, 1.0, 0.0, "yes", ""):
             self.assertIsNone(device.as_bool(val))
 
     def test_request_rejects_false_like_issuccess_and_escapes_message(self):
@@ -87,6 +87,8 @@ class TestISWClientAndBool(unittest.TestCase):
             device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=0)
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=45)
+        with self.assertRaises(ValueError):
+            device.ISWClient("http://192.168.1.10:10090", 4.9, control_timeout=40)
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 10.0, control_timeout=30)
 
@@ -183,14 +185,19 @@ class TestISWDeviceSafety(unittest.TestCase):
                 return {"id": 0, "isSuccess": "true", "message": ""}
             raise AssertionError(path)
 
-        client, _ = make_client(handler)
+        client, opener = make_client(handler)
+        client.control_timeout = 30.0
         dev = device.ISWDevice(client, readonly=False)
         with self.assertRaises(ValueError):
             dev.dispatch("switch_workstation", {"name": "Unknown"})
 
+        opener.calls.clear()
         res = dev.dispatch("switch_workstation", {"name": "Config2"})
         self.assertEqual(res["state"], "confirmed")
         self.assertEqual(res["current_workstation"]["usedWorkstationName"], "Config2")
+        # Worst-case switch_workstation executes 4 reads + 1 control within the 55 s synchronous budget.
+        self.assertEqual(len(opener.calls), 5)
+        self.assertLess(sum(call[2] for call in opener.calls), 55.0)
 
     def test_readback_returns_accepted_on_mismatch_or_error(self):
         client, _ = make_client(lambda *_: {"id": 0, "usedWorkstationName": "Config1"})
@@ -288,6 +295,8 @@ class TestSimulatorAndPlugins(unittest.TestCase):
             all_live_actions = set()
             for card in live_cards:
                 all_live_actions.update(card.actions.keys())
+            self.assertIn("initialize", all_live_actions)
+            self.assertIn("switch_workstation", all_live_actions)
             for sim_only in ("aspirate", "dispense", "move", "scan", "heat", "shake"):
                 self.assertNotIn(sim_only, all_live_actions)
 
