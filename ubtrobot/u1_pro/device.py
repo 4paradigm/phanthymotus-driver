@@ -27,6 +27,14 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 
 SERVICE_TIMEOUT = 10.0
+PLAYBACK_TIMEOUT = 120
+PLAYBACK_TERMINAL_STATUS = {
+    "SUCCEEDED": "completed",
+    "FAILED": "error",
+    "TIMEOUT": "error",
+    "CANCELLED": "cancelled",
+    "PREEMPTED": "cancelled",
+}
 AUDIO_ENABLE_TIMEOUT = 2.0
 PULSE_SERVER_DEFAULT = "tcp:127.0.0.1:34567"
 SPEAKER_BLOCK_MS = 40
@@ -123,7 +131,8 @@ def _event_data(event: Any) -> dict:
 
 def _bounded_playback(data: dict) -> dict:
     """Forward only the bounded playback fields needed by Agent Core."""
-    allowed = ("uuid", "request_type", "phase", "state", "state_name", "code", "success", "message")
+    allowed = ("uuid", "request_type", "phase", "state", "state_name",
+               "progress", "reason", "code", "success", "message")
     result = {key: data[key] for key in allowed if key in data}
     if isinstance(result.get("message"), str):
         result["message"] = result["message"][:512]
@@ -656,6 +665,10 @@ class U1Nodes:
                 and response.get("code") == "OK"
                 and isinstance(response.get("data"), dict)
                 and response["data"].get("authorized") is True):
+            code = response.get("code") if isinstance(response, dict) else None
+            if code in ("AUTH_CREDENTIALS_INVALID", "AUTH_DEVICE_MISMATCH", "AUTH_LICENSE_INVALID",
+                        "DEVICE_BUSY", "INTERNAL_ERROR"):
+                raise RuntimeError(f"U1 Pro authorization was rejected ({code})")
             raise RuntimeError("U1 Pro authorization was rejected")
         print("[U1 init] authorization request completed", flush=True)
 
@@ -1411,6 +1424,7 @@ class AudioPlugin:
         self.running = False
         self._lock = threading.Lock()
         self._active: dict | None = None
+        self._playback_timer: threading.Timer | None = None
         self.nodes.add_playback_listener(self._on_playback_state)
 
     def get_tool(self):
@@ -1437,7 +1451,7 @@ class AudioPlugin:
     def stop(self):
         with self._lock:
             active = self._active
-            self._active = None
+            self._clear_active_locked()
         result = {"state": "idle"}
         if active:
             try:
@@ -1449,6 +1463,22 @@ class AudioPlugin:
         self.running = False
         return result
 
+    def _clear_active_locked(self) -> None:
+        self._active = None
+        if self._playback_timer is not None:
+            self._playback_timer.cancel()
+            self._playback_timer = None
+
+    def _on_playback_timeout(self, active: dict) -> None:
+        with self._lock:
+            if self._active is not active:
+                return
+            self._clear_active_locked()
+        action_id = active["action_id"]
+        _acp_notify(action_id, "error", {"state": "timeout", "action_id": action_id,
+                                         "message": "U1 Pro playback terminal event timed out"},
+                    active["tool_name"])
+
     def _queue(self, kind: str, payload: dict, action_id: str, tool_name: str = "audio") -> dict:
         with self._lock:
             if self._active:
@@ -1456,47 +1486,57 @@ class AudioPlugin:
             vendor_uuid = str(uuid.uuid4())
             vendor_payload = dict(payload)
             vendor_payload["uuid"] = vendor_uuid
-            self._active = {"action_id": action_id, "vendor_uuid": vendor_uuid, "kind": kind, "tool_name": tool_name}
+            active = {"action_id": action_id, "vendor_uuid": vendor_uuid, "kind": kind, "tool_name": tool_name}
+            self._active = active
         try:
             result = self.nodes.string_call(kind, vendor_payload)
         except Exception as exc:
             with self._lock:
-                if self._active and self._active["action_id"] == action_id:
-                    self._active = None
+                if self._active is not active:
+                    raise
+                self._clear_active_locked()
             _acp_notify(action_id, "error", {"state": "error", "message": str(exc)}, tool_name)
             raise
         # Some vendor services report rejection in their normal response
         # envelope instead of raising. Do not leave the action barrier active
         # when that happens, because no matching playback event may follow.
         if _vendor_request_failed(result):
-            with self._lock:
-                if self._active and self._active["action_id"] == action_id:
-                    self._active = None
             message = str(result.get("message") or result.get("error") or "vendor rejected the request")
+            with self._lock:
+                if self._active is not active:
+                    raise RuntimeError(message)
+                self._clear_active_locked()
             error = {"state": "error", "message": message[:512], "action_id": action_id}
             _acp_notify(action_id, "error", error, tool_name)
             raise RuntimeError(message)
         returned_uuid = _vendor_action_uuid(result)
-        if returned_uuid:
-            with self._lock:
-                if self._active and self._active["action_id"] == action_id:
-                    self._active["vendor_uuid"] = returned_uuid
+        with self._lock:
+            if self._active is active:
+                active["vendor_uuid"] = returned_uuid or vendor_uuid
+                self._playback_timer = threading.Timer(PLAYBACK_TIMEOUT, self._on_playback_timeout, args=(active,))
+                self._playback_timer.daemon = True
+                self._playback_timer.start()
         return {"state": "queued", "action_id": action_id, "request": result}
 
     def _on_playback_state(self, event: dict) -> None:
         data = _event_data(event)
-        if data.get("phase") != "result":
-            return
+        state_name = str(data.get("state_name") or data.get("state") or "").upper()
+        if "phase" in data:
+            if data["phase"] != "result":
+                return
+            failed = state_name == "FAILED" or data.get("success") is False
+            success = not failed and (data.get("success") is True or state_name == "COMPLETED")
+            status = "completed" if success else "error"
+        else:
+            status = PLAYBACK_TERMINAL_STATUS.get(state_name)
+            if status is None:
+                return
         event_uuid = data.get("uuid")
         with self._lock:
             active = self._active
             if not active or not event_uuid or event_uuid != active["vendor_uuid"]:
                 return
-            self._active = None
-        state_name = str(data.get("state_name") or data.get("state") or "").upper()
-        failed = state_name == "FAILED" or data.get("success") is False
-        success = not failed and (data.get("success") is True or state_name == "COMPLETED")
-        status = "completed" if success else "error"
+            self._clear_active_locked()
         _acp_notify(active["action_id"], status, {"state": state_name.lower() or status, "action_id": active["action_id"], "playback": _bounded_playback(data)}, active["tool_name"])
 
     def dispatch(self, action, args):

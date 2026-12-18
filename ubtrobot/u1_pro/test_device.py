@@ -956,12 +956,17 @@ class U1CardContractTests(unittest.TestCase):
     def test_authorization_fails_closed_for_rejected_vendor_response(self):
         import device
 
-        nodes = types.SimpleNamespace(
-            config={"auth": {key: "present" for key in ("appid", "api_key", "api_secret", "device_id", "license")}},
-            string_call=mock.Mock(return_value={"ok": False, "code": "AUTHORIZE_FAILED", "data": {}}),
-        )
-        with self.assertRaisesRegex(RuntimeError, "authorization was rejected"):
-            device.U1Nodes.initialize_robot(nodes)
+        for code in ("AUTHORIZE_FAILED", "AUTH_CREDENTIALS_INVALID", "AUTH_DEVICE_MISMATCH", "AUTH_LICENSE_INVALID"):
+            with self.subTest(code=code):
+                nodes = types.SimpleNamespace(
+                    config={"auth": {key: "present" for key in ("appid", "api_key", "api_secret", "device_id", "license")}},
+                    string_call=mock.Mock(return_value={"ok": False, "code": code, "message": "private detail"}),
+                )
+                with self.assertRaisesRegex(RuntimeError, "authorization was rejected") as rejected:
+                    device.U1Nodes.initialize_robot(nodes)
+                if code != "AUTHORIZE_FAILED":
+                    self.assertIn(code, str(rejected.exception))
+                self.assertNotIn("private detail", str(rejected.exception))
 
     def test_authorization_failure_does_not_disable_wakeup_or_expose_plugins(self):
         import device
@@ -1429,6 +1434,50 @@ class U1CardContractTests(unittest.TestCase):
             playback = notify.call_args.args[2]["playback"]
             self.assertEqual(playback["message"], "x" * 512)
             self.assertNotIn("unexpected", playback)
+
+    def test_sdk_v1_playback_only_completes_on_matching_terminal_state(self):
+        import device
+
+        plugin = device.AudioPlugin(FakeNodes())
+        for terminal, status in (
+            ("SUCCEEDED", "completed"), ("FAILED", "error"), ("TIMEOUT", "error"),
+            ("CANCELLED", "cancelled"), ("PREEMPTED", "cancelled"),
+        ):
+            with self.subTest(terminal=terminal), mock.patch.object(device, "_acp_notify") as notify:
+                queued = plugin.dispatch("speak", {"text": "hello", "action_id": terminal})
+                self.assertEqual(queued["state"], "queued")
+                vendor_uuid = plugin._active["vendor_uuid"]
+                for state in ("PENDING", "RUNNING", "UNKNOWN"):
+                    plugin._on_playback_state({"data": {"uuid": vendor_uuid, "state": state}})
+                plugin._on_playback_state({"data": {"uuid": "another-request", "state": terminal}})
+                notify.assert_not_called()
+                data = {"uuid": vendor_uuid, "state": terminal}
+                if terminal == "PREEMPTED":
+                    data["reason"] = "CHANNEL_PREEMPTED"
+                plugin._on_playback_state({"data": data})
+                plugin._on_playback_state({"data": data})
+                self.assertIsNone(plugin._active)
+                self.assertIsNone(plugin._playback_timer)
+                notify.assert_called_once_with(
+                    terminal, status, {"state": terminal.lower(), "action_id": terminal, "playback": data}, "tts")
+
+    def test_missing_playback_event_releases_slot_and_ignores_late_completion(self):
+        import device
+
+        plugin = device.AudioPlugin(FakeNodes())
+        with mock.patch.object(device.threading, "Timer") as timer, mock.patch.object(device, "_acp_notify") as notify:
+            plugin.dispatch("speak", {"text": "hello", "action_id": "reused-id"})
+            active = plugin._active
+            callback = timer.call_args.args[1]
+            callback(*timer.call_args.kwargs["args"])
+            self.assertIsNone(plugin._active)
+            self.assertEqual(notify.call_args.args[2]["state"], "timeout")
+
+            plugin.dispatch("speak", {"text": "next", "action_id": "reused-id"})
+            callback(active)
+            plugin._on_playback_state({"uuid": active["vendor_uuid"], "state": "SUCCEEDED"})
+            self.assertIsNotNone(plugin._active)
+            notify.assert_called_once()
 
     def test_speaker_callback_drops_audio_after_stop(self):
         import device
