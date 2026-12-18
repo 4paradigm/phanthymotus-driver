@@ -164,6 +164,7 @@ class RelativeController:
     TURN_PROGRESS_WINDOW = .75
     TURN_SPEED_INCREMENT = .05
     HEADING_DEADBAND = math.radians(.5)
+    HEADING_PROGRESS_WINDOW = .5
     HEADING_GAIN = 2.0
     HEADING_RATE_LIMIT = .12
 
@@ -192,6 +193,9 @@ class RelativeController:
             self.angle_tolerance = min(self.angle_tolerance, abs(self.requested_turn) * self.RELATIVE_TOLERANCE)
         has_translation = distance > 0
         self.final_turn_started = not has_translation
+        self.straight_leg = target["x"] != 0 and target["y"] == 0
+        self.steering_since = None
+        self.steering_suspended = False
         self.phase = 'rotate' if not has_translation and target['yaw'] != 0 else 'translate'
         self.settle_since = None
         self.position_settling = False
@@ -284,6 +288,22 @@ class RelativeController:
             excess = max(0., abs(ea) - self.HEADING_DEADBAND)
             steering = math.copysign(min(self.yaw_speed, self.HEADING_RATE_LIMIT,
                                          self.HEADING_GAIN * excess), ea)
+        # A small simultaneous yaw request may interfere with forward stepping.
+        # Drop only fine corrections on a straight leg. Restore heading control
+        # before reaching the drift limit. Neither path resets the stall timer.
+        if self.straight_leg and steering and vx and not vy:
+            if self.steering_since is None:
+                self.steering_since = now
+            if abs(ea) >= self.ANGLE_TOLERANCE * self.SETTLE_FRACTION:
+                self.steering_suspended = False
+                self.steering_since = now
+            elif now - max(self.steering_since, self.progress_time) >= self.HEADING_PROGRESS_WINDOW:
+                self.steering_suspended = True
+            if self.steering_suspended:
+                steering = 0.
+        else:
+            self.steering_since = None
+            self.steering_suspended = False
         return (vx, vy, steering), False
 
     def _transition(self, phase, now):

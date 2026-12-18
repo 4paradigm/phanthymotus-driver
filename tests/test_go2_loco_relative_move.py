@@ -122,6 +122,34 @@ class TestContract(unittest.TestCase):
 
 
 class TestMotion(unittest.TestCase):
+    def test_slow_straight_motion_sheds_steering_without_resetting_stall_timer(self):
+        for direction in (-1, 1):
+            initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+            target = dict(x=direction * .5, y=0., yaw=0.)
+            ctrl = RelativeController(initial, target, .2, .4, 0.)
+            pose = dict(initial, x=direction * .42, yaw=math.radians(-1.7))
+            self.assertGreater(ctrl.step(pose, 0.)[0][2], 0.)
+            pose["x"] += direction * .001
+            self.assertEqual(ctrl.step(pose, .55), ((direction * .2, 0., 0.), False))
+            pose["yaw"] = math.radians(-4.)
+            self.assertGreater(ctrl.step(pose, .6)[0][2], 0.)
+            with self.assertRaisesRegex(RuntimeError, "No progress"):
+                ctrl.step(pose, 10.1)
+
+    def test_translation_recovers_when_simulated_base_stalls_on_combined_command(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        ctrl = RelativeController(initial, dict(x=.5, y=0., yaw=0.), .2, .4, 0.)
+        pose = dict(initial, x=.42, yaw=math.radians(-1.7), speed=0., angular_speed=0.)
+        for i in range(40):
+            pose["odom_stamp"] = i * .05
+            (vx, vy, omega), done = ctrl.step(pose, i * .05)
+            if done:
+                break
+            pose["speed"] = vx if omega == 0 else 0.
+            pose["x"] += pose["speed"] * .05
+        self.assertTrue(done)
+        self.assertLessEqual(abs(.5 - pose["x"]), .05)
+
     def test_heading_hold_tracks_start_not_pending_turn(self):
         yaw = math.radians(179.)
         initial = dict(x=0., y=0., yaw=yaw, odom_yaw=yaw)
