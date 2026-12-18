@@ -16,16 +16,17 @@ if TYPE_CHECKING:
 # 200=idle, 406=out_of_materials, 415=not_operating.
 # 423 (busy/making), 410 (offline), 409 (config_error), 0/unknown, and query
 # failures remain blocked for every hardware op.
-# Note: 415 coexisting with device_status=1 (normal) was observed on device 12;
-# allowing 406/415 for maintenance actions is an operational estimate pending
-# per-action real-machine verification on the current qarmbot/armcafe image.
+# Arm/door/pump/greeting motion commands stay gated at {200} until per-action
+# real-machine verification confirms safety in 406/415; power/operating/cleaning
+# commands allow 406/415 (415 + device_status=1 normal observed on device 12).
+_IDLE_ONLY_STATUSES: frozenset[int] = frozenset({200})
 _MAINTENANCE_ALLOWED_STATUSES: frozenset[int] = frozenset({200, 406, 415})
 HARDWARE_OP_ALLOWED_STATUSES: dict[str, frozenset[int]] = {
     "turnOn": _MAINTENANCE_ALLOWED_STATUSES,
     "turnOff": _MAINTENANCE_ALLOWED_STATUSES,
     "poweron": _MAINTENANCE_ALLOWED_STATUSES,
     "poweroff": _MAINTENANCE_ALLOWED_STATUSES,
-    "armreset": _MAINTENANCE_ALLOWED_STATUSES,
+    "armreset": _IDLE_ONLY_STATUSES,
     "recovery": _MAINTENANCE_ALLOWED_STATUSES,
     "clean": _MAINTENANCE_ALLOWED_STATUSES,
     "disinfection": _MAINTENANCE_ALLOWED_STATUSES,
@@ -33,9 +34,10 @@ HARDWARE_OP_ALLOWED_STATUSES: dict[str, frozenset[int]] = {
     "jugback": _MAINTENANCE_ALLOWED_STATUSES,
     "sinkclean": _MAINTENANCE_ALLOWED_STATUSES,
     "syrupclean": _MAINTENANCE_ALLOWED_STATUSES,
-    "zero_init": _MAINTENANCE_ALLOWED_STATUSES,
-    "unit_door": _MAINTENANCE_ALLOWED_STATUSES,
-    "pump_clean": _MAINTENANCE_ALLOWED_STATUSES,
+    "zero_init": _IDLE_ONLY_STATUSES,
+    "unit_door": _IDLE_ONLY_STATUSES,
+    "pump_clean": _IDLE_ONLY_STATUSES,
+    "set_welcome": _IDLE_ONLY_STATUSES,
 }
 
 def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -136,13 +138,18 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
         welcome_delay = int(args.get("welcome_delay", 0) or 0)
         if make_delay < 0 or make_delay > 3600 or welcome_delay < 0 or welcome_delay > 3600:
             raise ValueError("make_delay and welcome_delay must be within [0, 3600]")
-        res = plugin.client.set_welcome(
-            is_welcome=is_welcome,
-            project=str(args.get("project", "") or ""),
-            make_delay=make_delay,
-            welcome_delay=welcome_delay,
+        with plugin.acquire_hardware_op(
+            "coffee_ops.set_welcome",
             equipment_id=eq_id,
-        )
+            allowed_statuses=HARDWARE_OP_ALLOWED_STATUSES["set_welcome"],
+        ) as target_id:
+            res = plugin.client.set_welcome(
+                is_welcome=is_welcome,
+                project=str(args.get("project", "") or ""),
+                make_delay=make_delay,
+                welcome_delay=welcome_delay,
+                equipment_id=target_id,
+            )
         return {"state": "ok", "result": res}
     if action == "try_make":
         return plugin.start_try_make(args)

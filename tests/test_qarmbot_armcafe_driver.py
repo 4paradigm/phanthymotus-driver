@@ -1740,6 +1740,7 @@ def test_try_make_does_not_complete_without_seeing_busy(monkeypatch):
     {"action": "zero_init"},
     {"action": "unit_door", "door_action": "open"},
     {"action": "pump_clean", "pumps": [{"id": 1, "seconds": 5}]},
+    {"action": "set_welcome", "is_welcome": True},
 ])
 @pytest.mark.parametrize("cloud_status", [423, 410, 409, None, "timeout"])
 def test_hardware_ops_require_confirmed_cloud_state(action, cloud_status):
@@ -1780,7 +1781,7 @@ def test_maintenance_ops_allow_not_operating_and_out_of_materials_and_keep_check
 
     cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "ops_pw"}}
     bundle = DriverBundle([CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester), notify=lambda *_: None)])
-    assert bundle.dispatch("coffee_ops", {"action": "zero_init", "ops_password": "ops_pw"})["state"] == "ok"
+    # Power, operating, recovery and cleaning ops are allowed in 406/415.
     assert bundle.dispatch("coffee_ops", {
         "action": "operate", "operation": "turnOn", "equipment_id": " ", "ops_password": "ops_pw",
     })["state"] == "ok"
@@ -1788,22 +1789,27 @@ def test_maintenance_ops_allow_not_operating_and_out_of_materials_and_keep_check
         "action": "operate", "operation": "poweroff", "ops_password": "ops_pw",
     })["state"] == "ok"
     assert bundle.dispatch("coffee_ops", {
-        "action": "unit_door", "door_action": "open", "ops_password": "ops_pw",
+        "action": "operate", "operation": "clean", "ops_password": "ops_pw",
     })["state"] == "ok"
-    assert bundle.dispatch("coffee_ops", {
-        "action": "pump_clean", "pumps": [{"id": 1, "seconds": 5}], "ops_password": "ops_pw",
-    })["state"] == "ok"
+    # Motion-critical ops (armreset, zero_init, unit_door, pump_clean, set_welcome) stay gated at 200.
+    for blocked_action in (
+        {"action": "operate", "operation": "armreset"},
+        {"action": "zero_init"},
+        {"action": "unit_door", "door_action": "open"},
+        {"action": "pump_clean", "pumps": [{"id": 1, "seconds": 5}]},
+        {"action": "set_welcome", "is_welcome": True},
+    ):
+        with pytest.raises(CoffeeBusyError, match=str(cloud_status)):
+            bundle.dispatch("coffee_ops", {**blocked_action, "ops_password": "ops_pw"})
     # Ordering and try_make still require 200 / idle.
     with pytest.raises(CoffeeApiError):
         bundle.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101, "ops_password": "ops_pw"})
     with pytest.raises(ValueError, match="equipment_id must be a positive integer"):
         bundle.dispatch("coffee_ops", {"action": "zero_init", "equipment_id": "abc", "ops_password": "ops_pw"})
-    assert target_calls[:10] == [
-        ("check", 12), ("zeroInit", 12),
+    assert target_calls[:6] == [
         ("check", 12), ("turnOn", 12),
         ("check", 12), ("poweroff", 12),
-        ("check", 12), ("unitDoor", 12),
-        ("check", 12), ("pumpclean", 12),
+        ("check", 12), ("clean", 12),
     ]
 
 
@@ -2619,3 +2625,14 @@ def test_emit_completion_records_acp_acknowledged_in_last_order(monkeypatch):
 
     assert coffee._emit_completion("act_ok", "completed", {"ok": True}) is True
     assert coffee._last_order["acp_acknowledged"] is True
+
+
+def test_config_error_does_not_overwrite_ops_password():
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "original_pw"}}
+    coffee = CoffeePlugin(cfg)
+    bundle = DriverBundle([coffee])
+    with pytest.raises(ValueError):
+        bundle.dispatch("coffee_ops", {"action": "config", "ops_password": "new_pw", "equipment_id": "not_an_int"})
+    coffee.verify_ops_password("original_pw")
+    with pytest.raises(ValueError, match="密码错误"):
+        coffee.verify_ops_password("new_pw")

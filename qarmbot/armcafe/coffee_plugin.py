@@ -1530,11 +1530,6 @@ class CoffeePlugin:
                 )
             has_cfg_keys = any(k in args for k in _CONFIG_KEYS)
             if has_cfg_keys:
-                if "ops_password" in args:
-                    new_ops_pwd = str(args.get("ops_password") or "").strip()
-                    if new_ops_pwd:
-                        with self._lock:
-                            self._ops_password = new_ops_pwd
                 summary = self.client.reconfigure(
                     account=args.get("account"),
                     password=args.get("password"),
@@ -1543,6 +1538,11 @@ class CoffeePlugin:
                     equipment_id=args.get("equipment_id"),
                     lang=args.get("lang"),
                 )
+                if "ops_password" in args:
+                    new_ops_pwd = str(args.get("ops_password") or "").strip()
+                    if new_ops_pwd:
+                        with self._lock:
+                            self._ops_password = new_ops_pwd
                 if any(args.get(key) for key in ("account", "password", "corp_uuid", "equipment_id", "lang")):
                     with self._lock:
                         self._off_sale_refresh_at = 0.0
