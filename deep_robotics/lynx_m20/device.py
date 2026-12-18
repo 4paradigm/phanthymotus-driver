@@ -827,7 +827,7 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
-        gas_cfg = {"enabled": True, **config.get("gas_sensor", {})}
+        gas_cfg = {"enabled": False, **config.get("gas_sensor", {})}
         if gas_cfg["enabled"] is True:
             from gas_sensor import GasSensorPlugin
             gas = GasSensorPlugin(nodes, namespace, gas_cfg)

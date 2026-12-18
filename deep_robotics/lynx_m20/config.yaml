@@ -35,6 +35,6 @@ topics:
   odometry: "/ODOM"
 
 gas_sensor:
-  enabled: true
+  enabled: false
   # Single relay receiver: authorize only after on-site exclusive confirmation.
   allow_exclusive_registration: false

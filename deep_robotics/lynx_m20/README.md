@@ -124,18 +124,6 @@ loads through `env_file`. The service must not override this variable with a
 Compose interpolation default. An absent value retains the disabled YAML default;
 an explicit false or invalid value always denies access.
 
-### Remote Container Manager
-
-The image declares its deployment requirements in `/deploy/m20-card.json`.
-The Remote Container Manager in `wuyang156/wy_phanthy_team` PR #2 consumes
-this contract and resolves it against an approved per-robot
-`/opt/phanthy-motus/lynx-m20-cards.json` before replacing the driver. The
-profile is maintained on the robot, never bundled with the image.
-
-For this card the profile must select the Pro variant and explicitly authorize
-`gas_sensor.exclusive_relay`. The workbench applies the authorization before
-starting the replacement container. Existing authorized standalone Compose
-deployments may continue to use the service env file.
 ## Lights
 
 The standalone `lights` actuator card is registered on both Lynx M20 Standard

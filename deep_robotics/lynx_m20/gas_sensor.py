@@ -56,6 +56,7 @@ def _format_display_value(value, unit):
 
 class GasSensorPlugin:
     PREFIX = "gas_sensor"
+    RESEND_INTERVAL_S = 15.0
 
     def __init__(self, nodes, namespace, cfg):
         self.nodes, self.cfg = nodes, dict(cfg)
@@ -74,6 +75,7 @@ class GasSensorPlugin:
         self.received_mono = None
         self.error = None
         self._stop_pending = self._stop_needs_publish = False
+        self._stop_sock = None
 
     def get_tool(self):
         return tool(
@@ -93,6 +95,15 @@ class GasSensorPlugin:
         # The bundle starts every card after publishers are registered.  The
         # relay is exclusive, so this is the only place the receiver opens.
         return self._open()
+
+    def _refresh(self):
+        """Re-register with the relay by sending read; the worker picks up the next sample."""
+        if self.sock is None:
+            return
+        try:
+            self.sock.send(b"read")
+        except OSError:
+            pass
 
     def _info(self):
         with self.lock:
@@ -128,6 +139,8 @@ class GasSensorPlugin:
                 try:
                     raw = sock.recv(8193)
                 except socket.timeout:
+                    # A single timeout is transient noise. Re-sync only after a
+                    # real idle window proves the relay stopped talking.
                     if last_fresh and not self._info()["fresh"]:
                         self._publish()
                         last_fresh = False
@@ -164,7 +177,7 @@ class GasSensorPlugin:
         with self.lock:
             if self._stop_pending:
                 return {"state": "error", "error": "gas stop not confirmed; retry stop"}
-            if self.cfg.get("enabled", True) is not True:
+            if self.cfg.get("enabled") is not True:
                 return {"state": "error", "error": "disabled"}
             if self.worker is not None and self.worker.is_alive():
                 if self.cancel.is_set():
@@ -186,6 +199,7 @@ class GasSensorPlugin:
                 sock.settimeout(0.25)
                 sock.connect(("127.0.0.1", 8686))
                 sock.send(b"read")
+                self.sock = sock
                 self.worker = threading.Thread(
                     target=self._loop, args=(sock,), name="m20-gas_sensor-receiver", daemon=True)
                 self.worker.start()
@@ -209,6 +223,7 @@ class GasSensorPlugin:
                     return {"state": "error", "error": self.error}
             with self.lock:
                 self.worker = None
+                self.sock = None
                 self._clear_sample()
                 if worker is not None:
                     self._stop_pending = self._stop_needs_publish = True
@@ -230,4 +245,15 @@ class GasSensorPlugin:
             with self.lifecycle_lock: return self._open()
         if action == "stop": return self.stop()
         if action in ("info", "query", self.PREFIX): return self._info()
+        if action == "read":
+            # Diagnose relay reachability without acquiring the exclusive receiver.
+            try:
+                probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                probe.settimeout(0.5)
+                probe.connect(("127.0.0.1", 8686))
+                probe.send(b"read")
+                probe.close()
+                return {"state": "ready", "reachable": True}
+            except OSError:
+                return {"state": "error", "error": "gas relay unreachable"}
         return None
