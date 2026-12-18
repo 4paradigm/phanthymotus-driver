@@ -1,0 +1,107 @@
+"""Go2 loco_servo settings: validation, config and the JSON-RPC error adapter.
+
+Run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_go2_loco_servo_settings.py -q
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from go2_loco_servo_fakes import FakeProxy, card, loco_servo, send, started
+
+
+def test_dry_run_is_the_default():
+    c = loco_servo.LocoServoPlugin({}, "go2", object(), FakeProxy())
+    assert c.dispatch("info", {})["dry_run"] is True
+
+
+def test_bundle_keys_are_not_settings():
+    c = loco_servo.LocoServoPlugin({"enabled": True, "expected_hz": 10}, "go2", object(), FakeProxy())
+    assert "enabled" not in c.dispatch("info", {})
+
+
+@pytest.mark.parametrize("bad", [
+    {"dry_run": "no"}, {"speed_preset": "turbo"}, {"min_vx": -0.1},
+    {"min_vx": 0.9}, {"wz_limit": 2.0}, {"min_wz": 0.8, "wz_limit": 0.5},
+    {"linear_acceleration": 0}, {"angular_acceleration": float("inf")},
+    {"bogus": 1},
+])
+def test_invalid_settings_are_rejected(bad):
+    with pytest.raises(ValueError):
+        loco_servo._validated_settings(bad)
+
+
+def test_config_rejects_a_bad_setting_and_keeps_the_old_one():
+    c = card()
+    r = c.dispatch("config", {"speed_preset": "turbo"})
+    assert r["ok"] is False
+    assert c.dispatch("info", {})["speed_preset"] == "normal"
+
+
+def test_speed_preset_changes_the_declared_limit():
+    c = card()
+    assert c.dispatch("config", {"speed_preset": "slow"})["ok"] is True
+    assert c.dispatch("info", {})["vx_limit"] == pytest.approx(0.30)
+
+
+def test_acceleration_sets_the_step_per_command():
+    d = loco_servo.build_descriptor(10.0, {"linear_acceleration": 1.0, "angular_acceleration": 4.0})
+    assert d["limits"]["max_delta_per_step"][0] == pytest.approx(0.1)
+    assert d["limits"]["max_delta_per_step"][5] == pytest.approx(0.4)
+
+
+def test_min_magnitude_is_declared_only_as_configured():
+    d = loco_servo.build_descriptor(10.0, {"min_vx": 0.1, "min_wz": 0.2})
+    assert d["limits"]["min_magnitude"] == [0.1, 0, 0, 0, 0, 0.2]
+    assert loco_servo.build_descriptor()["limits"]["min_magnitude"] == [0, 0, 0, 0, 0, 0]
+
+
+def test_rotate_only_declares_no_forward_speed():
+    assert loco_servo.build_descriptor(10.0, {"rotate_only": True})["limits"]["upper"][0] == 0
+
+
+def test_switching_dry_run_on_mid_stream_stops_the_chassis():
+    proxy = FakeProxy()
+    c = started(proxy=proxy)
+    send(c, [0.02, 0, 0, 0, 0, 0])
+    assert c.dispatch("config", {"dry_run": True})["ok"] is True
+    assert proxy.stops == 1
+
+
+def test_leaving_dry_run_mid_stream_pauses_until_resume():
+    proxy = FakeProxy()
+    c = started(proxy=proxy, dry_run=True)
+    assert c.dispatch("config", {"dry_run": False})["state"] == "paused"
+    send(c, [0.02, 0, 0, 0, 0, 0])
+    assert proxy.moves == []
+    c.dispatch("resume", {})
+    send(c, [0.02, 0, 0, 0, 0, 0], seq=2)
+    assert proxy.moves == [(0.02, 0.0, 0.0)]
+
+
+def test_a_setting_change_with_an_unconfirmed_stop_is_refused():
+    c = started(proxy=FakeProxy(stop_ret=3104))
+    r = c.dispatch("config", {"speed_preset": "slow"})
+    assert r["ok"] is False and "unchanged" in r["message"]
+    assert c.dispatch("info", {})["speed_preset"] == "normal"
+
+
+def test_start_applies_settings_from_the_canvas():
+    c = card()
+    r = c.dispatch("start", {"input_topic": "/t", "speed_preset": "fast"})
+    assert r["control_interface"]["limits"]["upper"][0] == pytest.approx(1.0)
+
+
+def test_config_is_offered_with_its_parameters():
+    schema = card().get_tool()["inputSchema"]
+    assert "config" in schema["properties"]["action"]["enum"]
+    assert "speed_preset" in schema["x-action-params"]["config"]["params"]
+    assert "speed_preset" in schema["properties"]
+
+
+def test_the_adapter_turns_a_rejected_config_into_an_error():
+    adapter = loco_servo.ConfigErrorAdapter(card())
+    with pytest.raises(ValueError):
+        adapter.dispatch("config", {"speed_preset": "turbo", "_tool_name": "loco_servo"})
+    assert adapter.dispatch("config", {"speed_preset": "slow"})["ok"] is True
+    assert adapter.get_tool()["name"] == "loco_servo"
