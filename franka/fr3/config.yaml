@@ -9,6 +9,12 @@ ros:
   core_domain_id: 42
   robot_interface: lo
 
+# Deployment-only gates. Do not enable until the station has been assessed.
+force_interact:
+  enabled: false
+  # Auto-close requires physical exclusion of fingers from the closing gap.
+  allow_receive: false
+
 motion_arm_ips:
   left: 172.16.0.3
   right: 172.16.0.2
