@@ -26,3 +26,4 @@ cards:
   - { name: waist, type: actuator }
   - { name: camera_rgb, type: sensor }
   - { name: vision_capture, type: actuator }
+  - { name: teleop_control, type: actuator }
