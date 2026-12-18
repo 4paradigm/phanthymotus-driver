@@ -26,8 +26,8 @@ def main() -> None:
         raise SystemExit(f"ArmCafe startup failed: {exc}") from None
     refresh = threading.Event()
 
-    def build_plugins(config: dict, namespace: str, ros2):
-        return [CoffeePlugin(config, namespace=namespace, ros2=ros2, tools_changed=refresh.set)]
+    def build_plugins(config: dict, _namespace: str, _ros2):
+        return [CoffeePlugin(config, tools_changed=refresh.set)]
 
     run_driver(
         __file__,

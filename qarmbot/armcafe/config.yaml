@@ -9,7 +9,6 @@ coffee:
   wxmini_admin_token: ""
   equipment_id: 0
   lang: "zh_cn"
-  poll_interval_s: 3.0
   menu_poll_interval_s: 3.0
   request_timeout_s: 10.0
   order_poll_interval_s: 2.0
@@ -20,7 +19,6 @@ coffee:
   upload_dir: ""
 
 ros:
-  # Cloud-only driver: publishes exclusively to Agent Core on domain 42
-  # (core_domain_id: null avoids creating a duplicate ROS2 context/executor).
+  # Use the local Agent Core domain without a second ROS2 context.
   robot_domain_id: 42
   core_domain_id: null

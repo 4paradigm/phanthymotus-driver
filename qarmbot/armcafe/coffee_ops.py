@@ -12,12 +12,6 @@ else:
 if TYPE_CHECKING:
     from .coffee_plugin import CoffeePlugin
 
-# Device operations that cut power, halt operations, or reset the arm require ops_password;
-# routine maintenance/cleaning cycles (clean/disinfection/jug*/sinkclean/syrupclean/recovery/turnOn/poweron)
-# remain deliberately open to operators while serialized by acquire_hardware_op().
-DANGEROUS_DEVICE_OPERATIONS: frozenset[str] = frozenset({"poweroff", "armreset", "turnOff"})
-
-
 def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dict[str, Any]:
     """Handle all coffee_ops actions on behalf of CoffeePlugin."""
     if action == "info":
@@ -32,12 +26,22 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
             "supported_order_operations": sorted(ORDER_OPERATIONS),
         }
     if action == "start":
-        plugin.require_authenticated_for_start("coffee_ops")
-        plugin.set_tool_active("coffee_ops", True)
+        plugin.start_card("coffee_ops")
         return {"state": "ready", "configured": plugin.client.configured}
     if action == "stop":
         plugin.set_tool_active("coffee_ops", False)
         return {"state": "idle"}
+
+    plugin.verify_ops_password(args.get("ops_password"))
+
+    if action == "equipments":
+        items = plugin.client.query_equipments(
+            corp_uuid=args.get("corp_uuid"),
+            include_sub_corp=int(args.get("include_sub_corp", 0) or 0),
+            page_num=int(args.get("page_num", 1) or 1),
+            page_size=int(args.get("page_size", 20) or 20),
+        )
+        return {"state": "ok", "count": len(items), "equipments": items}
 
     eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
     corp_uuid = args.get("corp_uuid")
@@ -58,13 +62,10 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
             raise ValueError(
                 f"unsupported operation {operation!r}; expected one of {sorted(SIMPLE_DEVICE_OPERATIONS)}"
             )
-        if operation in DANGEROUS_DEVICE_OPERATIONS:
-            plugin.verify_ops_password(args.get("ops_password"), f"operate({operation})")
         with plugin.acquire_hardware_op("coffee_ops.operate"):
             res = plugin.client.operate_device(operation, equipment_id=eq_id)
         return {"state": "ok", "operation": operation, "result": res}
     if action == "zero_init":
-        plugin.verify_ops_password(args.get("ops_password"), "zero_init")
         with plugin.acquire_hardware_op("coffee_ops.zero_init"):
             res = plugin.client.zero_init(equipment_id=eq_id)
         return {"state": "ok", "result": res}
@@ -72,8 +73,6 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
         door_action = str(args.get("door_action") or "").strip().lower()
         if door_action not in ("open", "close"):
             raise ValueError("door_action must be 'open' or 'close'")
-        if door_action == "close":
-            plugin.verify_ops_password(args.get("ops_password"), "unit_door(close)")
         with plugin.acquire_hardware_op("coffee_ops.unit_door"):
             res = plugin.client.control_unit_door(door_action, equipment_id=eq_id)
         return {"state": "ok", "door_action": door_action, "result": res}
@@ -127,20 +126,17 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
         )
         return {"state": "ok", "result": res}
     if action == "material_init":
-        plugin.verify_ops_password(args.get("ops_password"), "material_init")
         res = plugin.client.init_equipment_materials(equipment_id=eq_id)
         return {"state": "ok", "result": res}
     if action == "material_delete":
         if args.get("material_id") is None:
             raise ValueError("material_id is required")
-        plugin.verify_ops_password(args.get("ops_password"), "material_delete")
         res = plugin.client.delete_material(int(args["material_id"]))
         return {"state": "ok", "result": res}
     if action == "material_save":
         payload = args.get("material_payload")
         if not isinstance(payload, dict) or not payload:
             raise ValueError("material_payload must be a non-empty object")
-        plugin.verify_ops_password(args.get("ops_password"), "material_save")
         res = plugin.client.save_material(payload)
         return {"state": "ok", "result": res}
 
@@ -181,7 +177,6 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
         otd_uuid = str(args.get("otd_uuid") or "").strip()
         if not order_uuid or not otd_uuid:
             raise ValueError("order_uuid and otd_uuid are required")
-        plugin.verify_ops_password(args.get("ops_password"), "order_refund")
         refund_type = str(args.get("refund_type") or "ITEM").strip() or "ITEM"
         res = plugin.client.refund_order(order_uuid, otd_uuid, refund_type=refund_type, corp_uuid=corp_uuid)
         return {"state": "ok", "order_uuid": order_uuid, "otd_uuid": otd_uuid, "result": res}
@@ -199,7 +194,6 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
         return {"state": "ok", "url": url}
 
     if action in ("set_on_sale", "set_off_sale"):
-        plugin.verify_ops_password(args.get("ops_password"), action)
         on_sale = action == "set_on_sale"
         field = "off_sale_drink" if on_sale else "on_sale_drink"
         menu_id = str(args.get(field) or "").strip()
@@ -215,11 +209,9 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
             raise ValueError("goods_name is required")
         if "price" not in args or args.get("price") is None:
             raise ValueError("price is required")
-        plugin.verify_ops_password(args.get("ops_password"), "set_price")
         res = plugin.set_price_override(goods_name, args["price"])
         return {"state": "ok", **res}
     if action == "clear_price":
-        plugin.verify_ops_password(args.get("ops_password"), "clear_price")
         res = plugin.clear_price_override(args.get("goods_name"))
         return {"state": "ok", **res}
 

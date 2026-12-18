@@ -1,4 +1,4 @@
-"""Schema builders for ArmCafe driver cards (coffee_state, coffee_menu, coffee_maker, coffee_ops)."""
+"""Schema builders for ArmCafe driver cards (coffee_maker, coffee_ops)."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ _INCLUDE_SUB_CORP_OPTIONS: list[dict[str, Any]] = [
 ]
 
 def build_shared_config_schema() -> dict[str, Any]:
-    """Single shared configSchema exposed exclusively on coffee_state."""
+    """Single shared configSchema exposed exclusively on coffee_ops."""
     return {
         "type": "object",
         "properties": {
@@ -96,7 +96,7 @@ def build_shared_config_schema() -> dict[str, Any]:
             "ops_password": {
                 "type": "string",
                 "format": "password",
-                "description": "受保护高危运维操作（关机/复位/停运/归零/强制关门/退款/物料重置与增删/调价）所需的密码；无默认密码，未配置前受保护操作一律拒绝（也可通过环境变量 ARMCAFE_OPS_PASSWORD 注入）",
+                "description": "所有运维业务动作所需的密码。无默认密码，未配置时拒绝运维业务动作（也可通过环境变量 ARMCAFE_OPS_PASSWORD 注入）",
                 "scope": "shared",
                 "x-sensitive": True,
             },
@@ -127,7 +127,6 @@ def _menu_choice(
 
 def build_coffee_tools(
     *,
-    topics: dict[str, list[dict[str, str]]],
     max_cups_per_order: int,
     order_timeout_s: float,
     name_options: list[dict[str, Any]],
@@ -137,26 +136,6 @@ def build_coffee_tools(
     on_sale_options: list[dict[str, Any]] | None = None,
     off_sale_options: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build all 4 ArmCafe MCP tool definitions."""
-    # Sensors stream continuously via topic_out without exposing executable action forms.
-    # Only coffee_state exposes configSchema so users maintain a single shared configuration.
-    coffee_state_tool = tool(
-        "coffee_state",
-        "sensor",
-        "千臂智能咖啡机状态传感器（持续发布在线状态、忙碌状态码与当前订单摘要；全局账密、设备 ID 与运维密码配置入口）",
-        schema=None,
-        topic_out=topics["coffee_state"],
-    )
-    coffee_state_tool["configSchema"] = build_shared_config_schema()
-
-    coffee_menu_tool = tool(
-        "coffee_menu",
-        "sensor",
-        "千臂智能咖啡机常驻菜单传感器（监控流按饮品发布独立价格格子，完整菜单供下单及调价查询；复用 coffee_state 全局配置）",
-        schema=None,
-        topic_out=topics["coffee_menu"],
-    )
-
     goods_name_prop = _menu_choice(name_options, "Select an available drink")
 
     maker_schema = action_schema(
@@ -191,10 +170,6 @@ def build_coffee_tools(
             "menu": (
                 ["state"],
                 "Query the on-sale, off-sale, or available menu",
-            ),
-            "equipments": (
-                ["include_sub_corp", "page_num", "page_size"],
-                "查询企业名下咖啡机设备列表",
             ),
         },
         {
@@ -275,24 +250,6 @@ def build_coffee_tools(
                 "type": "string",
                 "description": "单杯制作单号 otdUUID（用于查询单杯实时制作进度）",
             },
-            "include_sub_corp": _choice(
-                _INCLUDE_SUB_CORP_OPTIONS, type="integer",
-                default=0,
-                description="查询设备列表时是否包含下级企业（默认不包含）",
-            ),
-            "page_num": {
-                "type": "integer",
-                "minimum": 1,
-                "default": 1,
-                "description": "分页页码，最小值为 1（默认 1）",
-            },
-            "page_size": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 100,
-                "default": 20,
-                "description": "每页返回条数，限位范围 [1, 100]（默认 20）",
-            },
             "order_timeout_s": {
                 "type": "number",
                 "minimum": 10.0,
@@ -309,7 +266,7 @@ def build_coffee_tools(
     coffee_maker_tool = tool(
         "coffee_maker",
         "actuator",
-        "千臂智能咖啡机下单制作控制卡（下拉选饮品直接下单、拉花印花下单、多杯合并下单与 ACP 异步等待出杯；复用 coffee_state 全局配置）",
+        "千臂智能咖啡机下单制作控制卡（下拉选饮品直接下单、拉花印花下单、多杯合并下单与 ACP 异步等待出杯；使用 coffee_ops 的共享设置）",
         schema=maker_schema,
     )
 
@@ -326,20 +283,24 @@ def build_coffee_tools(
             "info": ([], "查看咖啡机运维控制卡说明与当前配置摘要"),
             "start": ([], "校验鉴权并激活运维控制卡"),
             "stop": ([], "停用运维控制卡"),
+            "equipments": (
+                ["include_sub_corp", "page_num", "page_size"],
+                "查询企业名下咖啡机设备列表",
+            ),
             "device_detail": ([], "查询设备详情（序列号、型号、所属组织与配置信息）"),
             "device_status": ([], "查询设备实时运行状态（状态码 1~8 映射）"),
             "door_status": ([], "查询设备单元门/取杯门当前开关状态"),
             "operate": (
-                ["operation", "ops_password"],
-                "执行设备运维指令（开启/关闭运营、上下电、机械臂复位、故障恢复、各类清洗与消毒；poweroff/armreset/turnOff 需传密码）",
+                ["operation"],
+                "执行设备运维指令（开启/关闭运营、上下电、机械臂复位、故障恢复、各类清洗与消毒）",
             ),
             "zero_init": (
-                ["ops_password"],
-                "执行设备归零初始化（需传密码，制作期间禁止执行）",
+                [],
+                "执行设备归零初始化（制作期间禁止执行）",
             ),
             "unit_door": (
-                ["door_action", "ops_password"],
-                "控制设备单元门开关（强制关门 close 需传密码，制作期间禁止执行）",
+                ["door_action"],
+                "控制设备单元门开关（制作期间禁止执行）",
             ),
             "pump_clean": (["pumps"], "按泵配置列表执行泵管路清洗（制作期间禁止执行）"),
             "set_welcome": (
@@ -365,35 +326,36 @@ def build_coffee_tools(
                 ["material_id", "remain", "alert_threshold", "total", "stop_threshold", "count_way"],
                 "更新指定物料余量、告警阈值、总量与停机阈值",
             ),
-            "material_init": (["ops_password"], "初始化设备默认物料配置（需传密码）"),
-            "material_delete": (["material_id", "ops_password"], "删除指定物料记录（需传密码）"),
-            "material_save": (["material_payload", "ops_password"], "新增或保存物料配置对象（需传密码）"),
+            "material_init": ([], "初始化设备默认物料配置"),
+            "material_delete": (["material_id"], "删除指定物料记录"),
+            "material_save": (["material_payload"], "新增或保存物料配置对象"),
             "orders_list": (["page_num", "page_size", "filters"], "分页查询设备订单记录"),
             "order_operate": (["order_operation", "otd_uuid"], "对指定杯次执行暂停、取消暂停、忽略、取消忽略或重做"),
             "order_update_memo": (["otd_uuid", "memo"], "更新指定杯次订单运维备注"),
-            "order_refund": (["order_uuid", "otd_uuid", "refund_type", "ops_password"], "对指定订单/杯次发起退款（需传密码）"),
+            "order_refund": (["order_uuid", "otd_uuid", "refund_type"], "对指定订单/杯次发起退款"),
             "print_image_upload": (["print_image_path", "print_image_base64", "print_image_filename"], "上传艺术拉花打印图片并返回云端 URL（JPEG/PNG，< 2MB）"),
-            "set_on_sale": (["off_sale_drink", "ops_password"], "Put an off-sale drink on sale"),
-            "set_off_sale": (["on_sale_drink", "ops_password"], "Take an on-sale drink off sale"),
+            "set_on_sale": (["off_sale_drink"], "Put an off-sale drink on sale"),
+            "set_off_sale": (["on_sale_drink"], "Take an on-sale drink off sale"),
             "prices_list": ([], "只读查看当前生效的饮品单价覆盖列表"),
             "set_price": (
-                ["goods_name", "price", "ops_password"],
-                "设置指定饮品的单价覆盖（完整菜单下拉选品，需传密码）",
+                ["goods_name", "price"],
+                "设置指定饮品的单价覆盖（完整菜单下拉选品）",
             ),
             "clear_price": (
-                ["goods_name", "ops_password"],
-                "清除指定饮品或全部饮品的单价覆盖（goods_name 留空清空全部，需传密码）",
+                ["goods_name"],
+                "清除指定饮品或全部饮品的单价覆盖（goods_name 留空清空全部）",
             ),
         },
         {
             "operation": _choice(
                 _OPERATION_OPTIONS, type="string",
-                description="选择要执行的设备运维指令（poweroff/armreset/turnOff 需传 ops_password）",
+                description="选择要执行的设备运维指令",
             ),
             "ops_password": {
                 "type": "string",
                 "format": "password",
-                "description": "🔒 向操作者索取密码后传入。执行受保护操作（关机/复位/停运/归零/强制关门/退款/物料重置与增删/调价）时必须提供。",
+                "x-sensitive": True,
+                "description": "每次执行运维动作前，向当前操作者询问密码并填入。",
             },
             "off_sale_drink": _menu_choice(off_sale_options or [], "Select an off-sale drink"),
             "on_sale_drink": _menu_choice(on_sale_options or [], "Select an on-sale drink"),
@@ -405,7 +367,7 @@ def build_coffee_tools(
             },
             "door_action": _choice(
                 _DOOR_ACTION_OPTIONS, type="string",
-                description="选择单元门控制动作（强制关门需传 ops_password）",
+                description="选择单元门控制动作",
             ),
             "pumps": {
                 "type": "array",
@@ -507,6 +469,11 @@ def build_coffee_tools(
                 "type": "object",
                 "description": "新增或保存物料时提交的完整物料对象（非空 JSON 对象）",
             },
+            "include_sub_corp": _choice(
+                _INCLUDE_SUB_CORP_OPTIONS, type="integer",
+                default=0,
+                description="查询设备列表时是否包含下级企业（默认不包含）",
+            ),
             "page_num": {
                 "type": "integer",
                 "minimum": 1,
@@ -553,12 +520,19 @@ def build_coffee_tools(
             },
         },
     )
+    for action, definition in ops_schema["x-action-params"].items():
+        if action not in ("info", "start", "stop"):
+            definition["params"].append("ops_password")
     ops_schema["x-resource"] = ["coffee_machine"]
     ops_schema["x-completion"] = {"actions": ["try_make"], "timeout": int(order_timeout_s) + 30}
     coffee_ops_tool = tool(
         "coffee_ops",
         "actuator",
-        "⚠ 受保护高危操作需要密码：执行 operate(poweroff/armreset/turnOff)、zero_init、unit_door(close)、material_init、material_save、material_delete、order_refund、set_on_sale、set_off_sale、set_price、clear_price 前，必须先向操作者索取密码并通过 ops_password 参数传入。\n\n千臂智能咖啡机全量云端运维控制卡（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、自定义印花图片上传、饮品单价覆盖管理；复用 coffee_state 全局配置）",
+        "本卡仅限店长或设备运营管理人员使用，其他人员禁用。"
+        "每次执行本卡的运维动作前，必须向当前操作者询问运维密码，并通过 ops_password 参数传入。\n\n"
+        "本卡负责共享配置、设备查询与启停、复位、清洗、门控、迎宾、试做、物料管理、"
+        "订单运维与退款、印花图片上传、饮品上下架及单价覆盖。",
         schema=ops_schema,
     )
-    return [coffee_state_tool, coffee_menu_tool, coffee_maker_tool, coffee_ops_tool]
+    coffee_ops_tool["configSchema"] = build_shared_config_schema()
+    return [coffee_maker_tool, coffee_ops_tool]
