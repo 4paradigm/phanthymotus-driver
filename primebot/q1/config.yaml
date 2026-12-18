@@ -20,3 +20,7 @@ camera_rgb:
   isp_jpeg_quality: 80
   max_width: 640
   autostart: true
+screen_media:
+  # Defaults to the local IPv4 selected by the Q1 SDK's wired link.
+  # image_host: "<local IPv4 reachable from Q1>"
+  image_port: 15849

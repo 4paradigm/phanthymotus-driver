@@ -534,3 +534,122 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+
+## Q1 screen media
+
+The `screen_media` actuator uses the same long-lived PlayEmotion client and request
+lock as `expression`. Both normal Q1 and standalone Jetson entries expose the
+cards. All requests use vendor priority 0. A concurrent request receives
+`state=busy` and can be retried by the caller. Once the service has replied,
+either card can request replacement content. `reset` requests the built-in
+`calm` expression. Canvas start/stop do not change the physical display.
+
+| Action | Parameters | Effect |
+| --- | --- | --- |
+| `show_image` | `path` | Q1-local absolute JPG/PNG/WEBP/BMP path, or HTTP(S) image URL |
+| `play_video` | `path`, `loop_count` (default 1) | Q1-local absolute MP4 path; 0 requests infinite looping |
+| `show_text` | `text`, `font_size` (48), `color`, `background` | Wrapped, centered text, including Chinese |
+| `draw` | `drawing`, `background` | Render a JSON array string of graphical primitives |
+| `show_drawing` | `image_base64`, `background` | Decode a PNG/JPEG/WEBP/BMP image and fit it onto the display |
+| `reset` | — | Request calm, replacing the previous media |
+| `info` | — | Query vendor readiness and the last submitted request from either card |
+| `ui` | — | Open the built-in Motus drawing workbench |
+
+For every play request, `accepted=true` means the vendor service admitted the
+request. The SDK has no screen readback or playback-completion notification.
+`playback_completed` remains null; a lost response gives unknown status without
+automatic retry. The local `request_id`, when available, links a reply to
+`info.last_request`. Existing firmware screen priorities or external clients can
+replace content independently. If optional conversation-expression hooks are enabled
+in a future version, they must be coordinated with manual media before deployment,
+since they issue the same screen commands.
+
+### Drawing and text
+
+The canvas coordinates are pixels within 800×480, with (0,0) at the top left.
+Colors are opaque CSS color names or #RRGGBB. The default background is black.
+`draw` accepts a JSON array encoded as a string, containing up to 200 shapes and
+36 KB of UTF-8 JSON. An empty array displays the background. Supported shapes:
+
+```json
+[
+  {"type":"line", "points":[[40,50],[250,50]], "color":"#ffffff", "width":4},
+  {"type":"polyline", "points":[[40,90],[90,120],[150,90]], "color":"#00ffff"},
+  {"type":"rectangle", "start":[40,150], "end":[240,260], "fill":"#114477"},
+  {"type":"circle", "center":[340,200], "radius":55, "color":"yellow"},
+  {"type":"arrow", "points":[[410,200],[650,200]], "color":"#ffcc00", "width":8},
+  {"type":"text", "position":[40,300], "text":"欢迎参观 Q1", "font_size":48}
+]
+```
+
+`show_text` and draw text use the image's Noto Sans CJK font; an alternate font
+can be selected with `screen_media.font_path`. `show_drawing` accepts raw Base64
+without the data-URL prefix, limited to 2 MiB of decoded image bytes
+and 4 million source pixels. The image is fitted with preserved aspect ratio.
+
+In a Core version supporting `motus.workbench/1`, select `ui` on the card and
+execute to open the 800×480 drawing board. Use a mouse or touch to draw freehand
+or add shapes, then click **显示到 Q1**. Each explicit display action renders a
+new PNG. The board also provides undo, clearing, reset and request status. Drawing
+locally does not send requests until **显示到 Q1** is clicked.
+
+Use a direct MCP call with a string for multiline text or the literal strings
+`true` and `false` if the generic canvas field trims or coerces those values.
+
+### Image delivery
+
+The original PlayEmotion protocol accepts image URLs but only local video paths.
+A container path is valid only if the Q1 firmware process can see that same
+path. For generated text, vector drawings and supplied images, the driver renders
+PNG in memory and lazily starts a small HTTP server bound to the local IPv4
+selected by the SDK's direct wired link to `Q1_ROBOT_IP`. The default port is 15849. Set
+`screen_media.image_host` to an explicit local IPv4 reachable by the Q1 if needed,
+and `screen_media.image_port` to a free port. Host networking is already used by
+the Q1 deployment. Only generated PNG content is served, via unique URLs;
+the latest 16 images are retained in memory and cleared when the driver stops.
+The robot must be able to fetch this address. The service does not transfer MP4
+files: prepare video on a path available to the vendor firmware.
+
+### Offline and hardware verification
+
+From the driver repository root, run:
+
+```bash
+python -m unittest discover -s primebot/q1/tests -p 'test_screen_media.py' -v
+python -m unittest discover -s primebot/q1/tests -p 'test_expression.py' -v
+python -m unittest discover -s primebot/q1/tests -p 'test_integration.py' -v
+```
+
+The screen tests render actual PNGs, fetch them over local HTTP, verify shared
+request serialization, exercise error paths, and inspect the vendor request
+using a simulated ROS service. They do not confirm the firmware's physical output.
+For Linux tests install the Noto CJK fonts so the configured font is available.
+
+With the compiled Q1 SDK ROS message package sourced, the following optional
+test runs the production screen worker against a fake PlayEmotion service on
+domain 93 and fetches the generated PNG over loopback:
+
+```bash
+Q1_RUN_DDS_TESTS=1 python -m unittest discover -s primebot/q1/tests -p 'test_dds_link.py' -k screen_media -v
+```
+
+After the normal driver build and robot access are approved, use Q1 Explorer
+with the current image and Core, record the service response and actual screen
+for each case:
+
+1. Existing expression happy and reset, followed by a Q1-local PNG and a robot-reachable HTTP image.
+2. A prepared 800×480 short MP4 on the Q1: play once, three times, then infinite
+   looping followed by reset. Record actual repetitions and interruption.
+3. Chinese/English text and a second text update, then every vector type in a
+   single drawing. Confirm position, color, text, dimensions and replacing content.
+4. A supplied Base64 drawing and mouse/touch workbench drawing, including clear
+   and redraw. Check that the vendor actually fetches the unique PNG URLs.
+5. Switch between both cards during playback and submit concurrent requests.
+   Confirm busy handling, no duplicate vendor requests, and visible calm reset.
+6. Invalid input, unreachable image URL, unreadable Q1-local MP4, and service
+   interruption. Capture errors and ensure status does not claim physical success.
+7. Check affected existing Q1 functions and the previous display behavior with
+   optional expression hooks disabled. Preserve and restore the agreed site setup.
+
+The physical image/file capability, latency, video loop behavior, priority and
+simultaneous firmware display behavior remain to be verified on the actual Q1.

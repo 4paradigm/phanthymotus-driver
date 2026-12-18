@@ -1,12 +1,12 @@
-# Jetson joints + expression 集成部署
+# Jetson 关节与屏幕卡集成部署
 
-本分支整合 #687 与 #688，供两张卡共同验收。本 ROS 2-only 修订尚未部署。
+Jetson ROS 2 入口基于 #687 与 #688 的集成，screen_media 在此基础上复用 expression 的原厂屏幕服务。
 
 ## 工具与归属
 
-- 默认入口保留 upstream 的 battery、姿态预设、麦克风与 locomotion 卡；新增 joints、model、expression。
-- Jetson 专用入口提供 joints、其配套 model 资源及 expression，不注册 battery。
-- 本次验收对象仅为 joints 与 expression。model 为 joints 骨架渲染所需资源，不作为独立贡献申报。官方 URDF 由操作者安装，不随代码或镜像分发。
+- 默认入口保留 upstream 的 battery、姿态预设、麦克风与 locomotion 卡，并提供 joints、model、expression、screen_media。
+- Jetson 专用入口提供 joints、其配套 model 资源、expression 与 screen_media，不注册 battery。
+- model 为 joints 骨架渲染所需资源，不作为独立贡献申报。官方 URDF 由操作者安装，不随代码或镜像分发。
 
 ## 网络与数据前提
 
@@ -29,6 +29,8 @@ Q1_MODEL_DIR=/Jetson实际路径/official-q1-model
 
 默认端口 15748、命名空间 primebot_q1，机器人域 0、Core 域 42，按现场情况调整 config.jetson.yaml。可覆盖 Q1_JOINT_TOPIC、Q1_IMU_TOPIC、Q1_EXPRESSION_SERVICE，消息类型须保持兼容。
 
+screen_media 的临时 PNG 服务默认使用 SDK 直连 Q1 的本机 IPv4 和端口 15849。可在 config.jetson.yaml 的 screen_media 段设置 image_host、image_port、font_path。Jetson 与 Q1 必须可以通过直连接口互访该端口，本机 MP4 路径必须对 Q1 固件可见。详见 [Q1 screen media](README.md#q1-screen-media)。
+
 准备验收后再执行：
 
 ```bash
@@ -41,3 +43,5 @@ SDK profile 由 `Q1_ROBOT_IP` 自动生成，并验证路由走直连有线接�
 ## 验收
 
 确认 joints 为 live、22 关节随动，断流后不继续标 live，model 来自实际 Q1 官方模型。expression 确认请求被接受并人工核对屏幕；厂商没有动画完成信号，不宣称播放完成。离线测试不能代替新集成镜像的真机验收。
+
+screen_media 复用 expression 的服务客户端，需要在实际屏幕上检查图片、视频、动态文字、绘图及两张卡的切换与恢复。

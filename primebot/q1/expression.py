@@ -1,9 +1,11 @@
-"""Q1 built-in screen expressions; replies confirm admission only."""
+"""Shared Q1 screen playback service; replies confirm admission only."""
 import multiprocessing
 import os
 from contextlib import ExitStack
 import threading
 import time
+from pathlib import PurePosixPath
+from urllib.parse import urlsplit
 
 EMOTIONS = {
     "calm": 3001, "cool": 3002, "happy": 3003, "curious": 3004, "confused": 3005,
@@ -21,6 +23,26 @@ REPLY_TIMEOUT = 15.0
 WARMING = "表情服务仍在后台连接，请稍等几秒再试"
 
 def playback_spec(action, args):
+    if action in ("show_image", "play_video"):
+        path = args.get("path")
+        if not isinstance(path, str) or not path or len(path) > 4096 or any(ord(c) < 32 for c in path):
+            raise ValueError("请输入有效的媒体路径或图片 URL")
+        url = urlsplit(path)
+        image = action == "show_image"
+        if image and url.scheme in ("http", "https") and url.hostname and url.username is None:
+            if any(c.isspace() for c in path) or (url.port is not None and url.port == 0):
+                raise ValueError("请输入有效 HTTP(S) 图片 URL")
+        elif not url.scheme and PurePosixPath(path).is_absolute():
+            extensions = {".jpg", ".png", ".webp", ".bmp"} if image else {".mp4"}
+            if PurePosixPath(path).suffix.lower() not in extensions:
+                raise ValueError("图片支持 JPG/PNG/WEBP/BMP，视频支持 MP4")
+        else:
+            raise ValueError("请使用 Q1 本机绝对路径，图片也支持 HTTP(S) URL")
+        loops = 1 if image else args.get("loop_count", 1)
+        if type(loops) is not int or not 0 <= loops <= 2147483647:
+            raise ValueError("loop_count 必须为 0 至 2147483647 的整数，0 表示循环播放")
+        return {"type": "image" if image else "file", "emotion_ids": [], "file_paths": [path],
+                "priority": 0, "loop_count": loops}
     if action not in ("play", "reset"):
         raise ValueError("未知表情动作")
     emotion = "calm" if action == "reset" else args.get("emotion")
@@ -31,11 +53,15 @@ def playback_spec(action, args):
 
 def interpret_response(code, status, message, spec):
     accepted = code == 0 and status == 1
-    return {"state": "accepted" if accepted else "rejected", "accepted": accepted,
-            "playback_completed": None, "request_sent": True,
-            "emotion": spec["emotion"], "emotion_id": spec["emotion_ids"][0],
-            "response_code": code, "response_status": status,
-            "message": message or ("服务已接受播放请求；未确认屏幕播放完成" if accepted else "表情请求被拒绝")}
+    result = {"state": "accepted" if accepted else "rejected", "accepted": accepted,
+              "playback_completed": None, "request_sent": True,
+              "response_code": code, "response_status": status,
+              "message": message or ("服务已接受播放请求；未确认屏幕播放完成" if accepted else "屏幕请求被拒绝")}
+    if spec["type"] == "emotion":
+        result.update(emotion=spec["emotion"], emotion_id=spec["emotion_ids"][0])
+    else:
+        result.update(media_type=spec["type"], loop_count=spec["loop_count"])
+    return result
 
 def expression_worker(domain, channel, stopping):
     from common import logsafe
@@ -57,8 +83,9 @@ def expression_worker(domain, channel, stopping):
                 continue
             command = channel.recv()
             action = command.get("action")
+            sent = False
             try:
-                spec = playback_spec(action, command.get("args") or {}) if action != "info" else None
+                spec = command.get("spec")
                 if action == "info":
                     ready = client.service_is_ready()
                     result = {"state": "ready" if ready else "warming",
@@ -73,7 +100,9 @@ def expression_worker(domain, channel, stopping):
                     request.header.header.stamp = node.get_clock().now().to_msg()
                     for name in ("type", "emotion_ids", "file_paths", "priority", "loop_count"):
                         setattr(request, name, spec[name])
+                    sent = None  # Middleware may fail after attempting to send.
                     future = client.call_async(request)
+                    sent = True
                     deadline = time.monotonic() + CALL_TIMEOUT
                     while not future.done() and time.monotonic() < deadline and not stopping.is_set():
                         rclpy.spin_once(node, timeout_sec=.05)
@@ -90,8 +119,11 @@ def expression_worker(domain, channel, stopping):
                         result = interpret_response(common.header.code, common.status.value,
                                                     common.message, spec)
             except Exception as exc:
-                result = {"state": "error", "request_sent": False, "accepted": False,
+                result = {"state": "error" if sent is False else "unknown", "request_sent": sent,
+                          "accepted": False if sent is False else None,
                           "message": str(exc)}
+            if action != "info":
+                result.setdefault("playback_completed", None)
             result["id"] = command.get("id")
             try:
                 channel.send(result)
@@ -119,6 +151,7 @@ class ExpressionCard:
         self.io_lock = threading.Lock()
         self.closed = threading.Event()
         self.counter = 0
+        self.last_request = None
 
     def get_tool(self):
         from common.vendor_runtime import action_schema, tool
@@ -150,14 +183,19 @@ class ExpressionCard:
     def _request(self, action, args):
         if self.closed.is_set() or not self.worker.is_alive():
             return {"state": "error", "request_sent": False, "accepted": False,
+                    "playback_completed": None,
                     "message": "表情驱动未启动或已关闭"}
         self.counter += 1
         request_id = self.counter
         with self.io_lock:
             try:
-                self.channel.send({"id": request_id, "action": action, "args": dict(args)})
+                # Only send the validated SDK fields. Core can supply other hidden canvas
+                # fields (including a previous image_base64 value) alongside this action.
+                spec = playback_spec(action, args) if action != "info" else None
+                self.channel.send({"id": request_id, "action": action, "spec": spec})
             except (BrokenPipeError, OSError) as exc:
                 return {"state": "error", "request_sent": False, "accepted": False,
+                        "request_id": request_id, "playback_completed": None,
                         "message": f"表情进程通道不可用：{exc}"}
             deadline = time.monotonic() + REPLY_TIMEOUT
             while time.monotonic() < deadline:
@@ -173,8 +211,10 @@ class ExpressionCard:
                     break
                 if isinstance(reply, dict) and reply.get("id") == request_id:
                     reply.pop("id", None)
+                    reply["request_id"] = request_id
                     return reply
-        return {"state": "error", "request_sent": False, "accepted": False,
+        return {"state": "unknown", "request_sent": None, "accepted": None,
+                "request_id": request_id, "playback_completed": None,
                 "message": "表情进程未在预期时间内响应；未确认是否已发送"}
 
     def dispatch(self, action, args):
@@ -184,13 +224,28 @@ class ExpressionCard:
                     "message": "画布生命周期不播放、不清空表情；需要恢复平静时选择 reset"}
         if action not in ("info", "play", "reset"):
             return None
-        if action != "info":
+        return self.submit(action, args, "expression")
+
+    def submit(self, action, args, origin, requested_action=None, prepare=None):
+        """Serialize both screen cards on the same worker and remember the last request."""
+        if action != "info" and prepare is None:
             playback_spec(action, args)
         if self.closed.is_set():
-            return {"state": "error", "request_sent": False, "message": "表情驱动已关闭"}
+            return {"state": "error", "request_sent": False, "accepted": False,
+                    "playback_completed": None, "message": "表情驱动已关闭"}
         if not self.lock.acquire(blocking=False):
-            return {"state": "busy", "request_sent": False, "message": "正在处理另一个表情请求"}
+            return {"state": "busy", "busy": True, "request_sent": False, "accepted": False,
+                    "playback_completed": None, "message": "正在处理另一个屏幕请求"}
         try:
-            return self._request(action, args)
+            if prepare is not None:
+                args = prepare()
+                playback_spec(action, args)
+            result = self._request(action, args)
+            if action != "info":
+                self.last_request = {"card": origin, "action": requested_action or action, **result}
+            elif origin == "screen_media":
+                result = {**result, "busy": False, "last_request": self.last_request,
+                          "playback_completed": None}
+            return result
         finally:
             self.lock.release()
