@@ -49,8 +49,8 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / 'Dockerfile').read_text()
         readme = (HERE / 'README.md').read_text(encoding='utf-8')
         requirements = (HERE / 'tests' / 'requirements.txt').read_text(encoding='utf-8')
-        self.assertIn('ENTRYPOINT []', dockerfile)
-        self.assertNotIn('jsonschema>=4,<5', dockerfile)
+        self.assertIn('ENTRYPOINT ["/bin/bash", "/usr/local/bin/q1-entrypoint"]', dockerfile)
+        self.assertIn('jsonschema>=4,<5', dockerfile)
         self.assertIn('jsonschema>=4,<5', requirements)
         for overlay in ('/opt/ros/humble/setup.bash', '/ros_ws/install/setup.bash',
                         '/q1_ws/install/setup.bash'):

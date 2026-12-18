@@ -1,4 +1,4 @@
-# Local test dependencies; test-only packages stay out of the production image.
+# Local test dependencies. Keep the jsonschema range in sync with the driver image.
 pytest==8.3.4
 jsonschema>=4,<5
 PyYAML>=6,<7
