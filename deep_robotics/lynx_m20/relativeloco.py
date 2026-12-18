@@ -47,6 +47,28 @@ def _task(items):
     raise ValueError(f"导航状态 {status}，禁止继续")
 
 
+def _pose_text(pose):
+    return f"({pose['x_m']:.3f}, {pose['y_m']:.3f}) 米，朝向 {math.degrees(pose['yaw_rad']):.1f}°"
+
+
+def _progress(snapshot):
+    if snapshot["state"] == "cancelling":
+        return "正在取消，尚未确认停稳，请查状态并现场核实。"
+    if snapshot.get("stop_unconfirmed"):
+        return "停稳未确认，禁止重发。请核对原厂任务和现场，停稳后选「复核停稳」。"
+    if snapshot["state"] == "completed":
+        return (f"到达反馈已通过，位置误差 {snapshot['distance_m']:.3f} 米，"
+                f"朝向误差 {snapshot['yaw_error_deg']:.1f}°。请现场核对。")
+    if snapshot["state"] == "error":
+        return f"任务失败，{snapshot['error']}。请核对现场，勿直接重发。"
+    return {
+        "idle": "本卡无任务。先选「预览」，只填要改变的方向。",
+        "queued": "已受理，勿重复执行。确认改回「否」，选「查状态」后点执行。",
+        "navigating": "导航中，勿重复执行。需要中止请选「取消移动」后点执行。",
+        "cancelled": "任务已取消，请现场核实停稳。",
+    }[snapshot["state"]]
+
+
 class RelativeLoco:
     PREFIX = "relativeloco"
     TIMEOUT = 90.0
@@ -74,14 +96,22 @@ class RelativeLoco:
             "verify_idle": ([], "异常后只读复核导航空闲和底盘静止，解除本卡联锁"),
         }, {
             "x_m": {"type": "number", "minimum": -3, "maximum": 3,
-                    "description": "相对起点向前为正，米。水平距离不超过 3 米"},
+                    "description": "前进为正，后方为负（米）。留空为 0"},
             "y_m": {"type": "number", "minimum": -3, "maximum": 3,
-                    "description": "相对起点向左为正，米"},
+                    "description": "左正右负（米）。留空为 0，合计不超过 3 米"},
             "yaw_deg": {"type": "number", "minimum": -180, "maximum": 180,
-                        "description": "相对起始朝向，左转为正，度。省略时保持起始朝向"},
-            "confirm": {"type": "boolean", "default": False,
+                        "description": "左转为正，右转为负（度）。留空保持原朝向"},
+            "confirm": {"type": "boolean", "default": False, "enum": [False, True],
+                        "oneOf": [{"const": False, "title": "否"},
+                                  {"const": True, "title": "是，确认移动"}],
                         "description": "已核对地图、目标、场地、急停及独占控制，确认执行"},
         })
+        labels = {"preview": "预览（不移动）", "move": "移动", "status": "查状态",
+                  "cancel": "取消移动", "verify_idle": "复核停稳"}
+        schema["properties"]["action"].update(
+            description="先预览，核对目标后再移动",
+            oneOf=[{"const": key, "title": title} for key, title in labels.items()],
+        )
         schema["x-completion"] = {"actions": ["move"], "timeout": 120}
         schema["x-resource"] = "base"
         return tool(self.PREFIX, "actuator", "山猫 M20 Pro 相对移动。前、左位移和最终偏航均相对起始机体。"
@@ -122,9 +152,17 @@ class RelativeLoco:
     def cancel(self):
         with self._lock:
             if self._worker is None:
-                return {"state": "idle", "stop_unconfirmed": self._uncertain}
+                return {"message": "本卡无进行中任务，未发送取消，请现场核实停稳。",
+                        "state": "idle", "stop_unconfirmed": self._uncertain}
             self._cancel.set()
-            return {"state": "cancelling", "action_id": self._last["action_id"]}
+            return self._snapshot()
+
+    def _snapshot(self):
+        # Caller holds _lock. Do not overwrite the worker's terminal result.
+        snapshot = dict(self._last, stop_unconfirmed=self._uncertain)
+        if self._worker and self._cancel.is_set():
+            snapshot.update(state="cancelling", stop_unconfirmed=True)
+        return {"message": _progress(snapshot), **snapshot}
 
     def _check_motion(self, stationary=False, *, after=0.0, require_rl=True):
         with self.nodes.lock:
@@ -179,7 +217,8 @@ class RelativeLoco:
             if self._worker:
                 raise ValueError("请等待当前任务结束")
             if not self._uncertain:
-                return {"state": "idle", "stop_unconfirmed": False}
+                return {"message": "本卡无需解除联锁，本次未检查底盘是否停稳。",
+                        "state": "not_required", "stop_verified": False}
             previous = self._last
         if self._status()[0] not in ("idle", "cancelled", "completed"):
             raise ValueError("原厂导航尚未结束")
@@ -188,19 +227,23 @@ class RelativeLoco:
             if previous is not self._last or self._worker or self._other_writes:
                 raise ValueError("底盘状态已改变，请重新复核")
             self._uncertain = False
-        return {"state": "idle", "stop_unconfirmed": False}
+        return {"message": "导航已结束，底盘静止反馈通过，本卡已解除联锁。",
+                "state": "idle", "stop_verified": True, "stop_unconfirmed": False}
 
     def dispatch(self, action, args):
         if action in ("info", "start", "status"):
             with self._lock:
-                snapshot = dict(self._last, stop_unconfirmed=self._uncertain)
+                snapshot = self._snapshot()
             if action == "status":
                 return snapshot
-            return {"state": "ready", "pro": self.nodes.is_pro, "last": snapshot}
+            model = "已识别为 M20 Pro" if self.nodes.is_pro else "未识别为 M20 Pro，请核对部署型号"
+            service = "原厂导航已启用" if self.nodes.native.enabled else "原厂导航未启用"
+            return {"state": "ready", "pro": self.nodes.is_pro, "last": snapshot,
+                    "description": f"山猫相对移动。{model}，{service}。{snapshot['message']}"}
         if action in ("stop", "cancel"):
             result = self.cancel()
             if action == "stop":
-                return {"state": "idle", "cancellation": result["state"]}
+                return {**result, "state": "idle", "cancellation": result["state"]}
             return result
         if not self.nodes.is_pro or not self.nodes.native.enabled:
             raise ValueError("仅支持已启用原厂导航的山猫 M20 Pro，请核对部署型号和 basic_server")
@@ -214,9 +257,11 @@ class RelativeLoco:
         offset = parse_offset(args)
         if action == "preview":
             start = self._pose()
-            return {"state": "preview", "start": start, "target": target_pose(start, offset)}
+            target = target_pose(start, offset)
+            return {"message": f"仅预览，不移动。地图起点 {_pose_text(start)} → 目标 {_pose_text(target)}。",
+                    "state": "preview", "start": start, "target": target}
         if args.get("confirm") is not True:
-            raise ValueError("执行相对移动须明确 confirm=true")
+            raise ValueError("未下发。核对场地、急停和独占控制后，确认请选择「是，确认移动」(confirm=true)")
         if not any(offset):
             raise ValueError("位移和偏航均为零，无需移动")
         return self._admit(offset)
@@ -244,7 +289,7 @@ class RelativeLoco:
                 self._gate.close(action_id)
                 self._last = {"state": "error", "error": "任务线程启动失败"}
                 raise
-            return {"state": "queued", "action_id": action_id}
+            return {"message": _progress(self._last), "state": "queued", "action_id": action_id}
 
     def _guard(self, deadline, stationary=False):
         if self._cancel.is_set():

@@ -130,6 +130,32 @@ def test_registration_and_lifecycle(enabled):
     assert "relative_pose.py" in dockerfile and "relativeloco.py" in dockerfile
 
 
+def test_canvas_choices_and_preview_with_only_forward_distance(rig):
+    props = rig.card.get_tool()["inputSchema"]["properties"]
+    for name in ("action", "confirm"):
+        assert [o["const"] for o in props[name]["oneOf"]] == props[name]["enum"]
+    assert props["action"]["enum"][0] == "preview"
+    assert props["confirm"]["enum"][0] is props["confirm"]["default"] is False
+    assert props["confirm"]["oneOf"][1]["title"] == "是，确认移动"
+    preview = rig.call("preview", x_m=0.5, confirm=False)
+    assert "目标 (1.000, 2.500) 米，朝向 90.0°" in preview["message"]
+    assert rig.native.calls == [(1007, 2)] and not rig.native.sent
+
+
+def test_canvas_info_and_unneeded_unlock_do_not_claim_standstill(rig):
+    info = rig.call("info", instance_id="offline")
+    assert "已识别为 M20 Pro，原厂导航已启用" in info["description"]
+    rig.native.status = 2
+    check = rig.call("verify_idle")
+    assert check["state"] == "not_required" and not check["stop_verified"]
+    assert "未检查" in check["message"]
+    rig.nodes.is_pro = False
+    rig.native.enabled = False
+    assert "未识别为 M20 Pro" in rig.call("info")["description"]
+    assert "原厂导航未启用" in rig.call("info")["description"]
+    assert not rig.native.calls
+
+
 def test_preview_and_execution_use_distinct_fresh_origins(rig):
     r = rig
     r.native.pose["PosX"] = 10
@@ -141,6 +167,7 @@ def test_preview_and_execution_use_distinct_fresh_origins(rig):
     result = r.terminal()
     assert result["state"] == "completed" and result["action_id"] == action_id
     assert result["arrival_verified"] and result["distance_m"] < 1e-6
+    assert "朝向误差 0.0°" in rig.call("status")["message"]
     [goal] = r.native.sent
     assert goal["PosX"] == pytest.approx(.5) and goal["PosY"] == pytest.approx(3)
     assert goal["AngleYaw"] == pytest.approx(math.pi)
@@ -249,7 +276,12 @@ def test_cancel_before_send_never_touches_global_navigation(rig):
 
 def test_stop_while_waiting_for_response_hook(rig):
     reply = rig.call("move", x_m=.5, confirm=True)
-    assert rig.call("stop")["state"] == "idle"
+    stop = rig.call("stop")
+    assert stop["state"] == "idle" and stop["cancellation"] == "cancelling"
+    assert stop["stop_unconfirmed"] and "尚未确认停稳" in stop["message"]
+    status = rig.call("status")
+    assert status["state"] == "cancelling" and status["stop_unconfirmed"]
+    assert rig.call("info")["last"] == status
     rig.bundle.action_response_sent(reply["action_id"])
     assert rig.terminal()["state"] == "cancelled"
     assert not rig.native.sent and not rig.native.calls
@@ -333,7 +365,8 @@ def test_uncertain_cancel_latches_until_new_idle_feedback(rig):
     rig.nodes.values["motion_info"]["data"]["motion_state"]["state"] = 4
     timer = threading.Timer(.05, lambda: rig.nodes._received_at.update(motion_info=time.monotonic()))
     timer.start()
-    assert not rig.call("verify_idle")["stop_unconfirmed"]
+    check = rig.call("verify_idle")
+    assert check["stop_verified"] and not check["stop_unconfirmed"]
     timer.join()
     assert rig.native.calls.count((1004, 1)) == 1
 
