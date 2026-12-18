@@ -309,6 +309,19 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertEqual(listen.call_args.args[0], ("192.0.2.2", 0))
         self.assertTrue(url.startswith("http://192.0.2.2:15849/"))
 
+    def test_unavailable_wired_endpoint_explains_explicit_image_host(self):
+        media = ScreenMediaCard(self.screen, {"image_port": 0})
+        self.addCleanup(media.stop)
+        endpoint = Mock(side_effect=RuntimeError("no direct link"))
+        with patch.dict(os.environ, {"Q1_ROBOT_IP": "192.0.2.1", "Q1_FASTDDS_PROFILE": "/fixture.xml"}), patch.dict(
+            sys.modules, {"sdk_network": NS(wired_endpoint=endpoint)}
+        ):
+            reply = media.dispatch("draw", {"drawing": "[]"})
+        self.assertEqual(reply["state"], "error")
+        self.assertIn("screen_media.image_host", reply["message"])
+        self.assertFalse(reply["request_sent"])
+        self.screen._request.assert_not_called()
+
     def test_remote_q1_cannot_be_given_a_loopback_image_url(self):
         for host, endpoint in (("127.0.0.1", ("eth0", "192.0.2.2")),
                                ("127.0.0.2", ("eth0", "192.0.2.2")),

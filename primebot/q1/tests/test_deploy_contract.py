@@ -44,6 +44,20 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / 'Dockerfile').read_text()
         self.assertIn('from audio_msgs.msg import AudioChunk', dockerfile)
 
+    def test_dockerfile_copies_and_imports_screen_and_entry_modules(self):
+        dockerfile = (HERE / 'Dockerfile').read_text().replace('\\\n', ' ')
+        copy_lines = ' '.join(line for line in dockerfile.splitlines() if line.startswith('COPY '))
+        for module in ('main.py', 'deploy/jetson_main.py', 'speech_face.py',
+                       'expression.py', 'screen_media.py', 'screen_media.html', 'tts.py'):
+            self.assertIn(module, copy_lines.split())
+        import_check = next(line for line in dockerfile.splitlines()
+                            if 'import main, jetson_main' in line)
+        for setup in ('/opt/ros/humble/setup.bash', '/ros_ws/install/setup.bash',
+                      '/q1_ws/install/setup.bash', 'cd /work/primebot/q1'):
+            self.assertIn(setup, import_check)
+        self.assertIn('/usr/bin/python3 -B -c', import_check)
+        self.assertIn('import main, jetson_main, speech_face, expression, screen_media, tts', import_check)
+
 
 
 if __name__ == '__main__':

@@ -12,7 +12,7 @@ for path in (Q1_DIR, REPO_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from expression import (EMOTIONS, REPLY_TIMEOUT, SHUTDOWN_REPLY_TIMEOUT, ExpressionCard, interpret_response,
+from expression import (EMOTIONS, REPLY_TIMEOUT, STOP_REPLY_TIMEOUT, ExpressionCard, interpret_response,
                         playback_spec)
 
 
@@ -101,7 +101,7 @@ class ExpressionContracts(unittest.TestCase):
 
     def test_shutdown_reply_budget_includes_send_and_caps_poll(self):
         for timeout, expected in ((None, .3 + REPLY_TIMEOUT),
-                                  (SHUTDOWN_REPLY_TIMEOUT, SHUTDOWN_REPLY_TIMEOUT)):
+                                  (STOP_REPLY_TIMEOUT, STOP_REPLY_TIMEOUT)):
             with self.subTest(reply_timeout=timeout):
                 card = self.card()
                 card.worker = NS(pid=None, is_alive=lambda: True)
@@ -133,8 +133,9 @@ class ExpressionContracts(unittest.TestCase):
         card.io_lock.acquire.return_value = False
         card.channel = Mock()
         card._request = ExpressionCard._request.__get__(card)
-        reply = card._request("reset", {}, reply_timeout=SHUTDOWN_REPLY_TIMEOUT)
+        reply = card._request("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
         self.assertEqual(reply["state"], "busy")
+        self.assertIs(reply["busy"], True)
         self.assertFalse(reply["request_sent"])
         card.io_lock.acquire.assert_called_once_with(blocking=False)
         card.io_lock.release.assert_not_called()

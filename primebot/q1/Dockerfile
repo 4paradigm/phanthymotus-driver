@@ -29,14 +29,16 @@ COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py rela
      vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py tts.py \
      joints.py joints_reader.py skeleton_model.py expression.py speech_face.py screen_media.py screen_media.html vision_capture.py config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
-RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
+RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -B -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
-RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
+# Import both entry points from their deployed directory to catch missing COPY files.
+# The guarded __main__ bodies are not executed, so this requires no robot or DDS traffic.
+RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && cd /work/primebot/q1 && /usr/bin/python3 -B -c "from audio_msgs.msg import AudioChunk; import main, jetson_main, speech_face, expression, screen_media, tts"'
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
-    && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
-RUN /usr/bin/python3 -c "from io import BytesIO; from pathlib import Path; \
+    && /usr/bin/python3 -B -c "from primebot.q1 import camera_rgb, camera_relay"
+RUN /usr/bin/python3 -B -c "from io import BytesIO; from pathlib import Path; \
     from primebot.q1 import screen_media; from PIL import Image, ImageFont; \
     assert Path(screen_media.__file__).with_name('screen_media.html').is_file(), 'Q1 drawing workbench missing'; \
     png = screen_media.render_text({'text':'\u6b22\u8fce Q1'}, screen_media.FONT_PATH); \

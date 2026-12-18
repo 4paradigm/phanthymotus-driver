@@ -22,7 +22,7 @@ EMOTIONS = {
 SERVICE = os.environ.get("Q1_EXPRESSION_SERVICE", "/aimdk_5Fmsgs/srv/PlayEmotion")
 CALL_TIMEOUT = 6.0
 REPLY_TIMEOUT = 15.0
-SHUTDOWN_REPLY_TIMEOUT = 1.0
+STOP_REPLY_TIMEOUT = 1.0
 WARMING = "表情服务仍在后台连接，请稍等几秒再试"
 
 def loop_count(value):
@@ -222,7 +222,7 @@ class ExpressionCard:
             # Do not wait for another screen operation or the usual reply timeout.
             try:
                 self.speech_effect.stop_canvas(blocking=False, close=True,
-                                               reply_timeout=SHUTDOWN_REPLY_TIMEOUT)
+                                               reply_timeout=STOP_REPLY_TIMEOUT)
             except Exception as exc:
                 print(f"[expression] speech release during shutdown failed: {type(exc).__name__}", flush=True)
         self.closed.set()
@@ -242,7 +242,7 @@ class ExpressionCard:
                     "message": "表情驱动未启动或已关闭"}
         deadline = None if reply_timeout is None else time.monotonic() + reply_timeout
         if not self.io_lock.acquire(blocking=reply_timeout is None):
-            return {"state": "busy", "request_sent": False, "accepted": False,
+            return {"state": "busy", "busy": True, "request_sent": False, "accepted": False,
                     "playback_completed": None, "message": "表情请求通道正忙"}
         try:
             self.counter += 1
@@ -285,7 +285,9 @@ class ExpressionCard:
     def dispatch(self, action, args):
         if action in ("start", "stop"):
             if action == "stop" and self.speech_effect is not None:
-                release = self.speech_effect.stop_canvas()
+                release = self.speech_effect.stop_canvas(blocking=False, reply_timeout=STOP_REPLY_TIMEOUT)
+                if release["state"] == "busy":
+                    return release
                 return {**release, "state": "idle", "speech_release": release}
             return {"state": "ready" if action == "start" else "idle",
                     "request_sent": False,

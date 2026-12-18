@@ -192,7 +192,10 @@ class TemporaryImages:
             if not robot:
                 raise RuntimeError("请配置 Q1_ROBOT_IP 或 screen_media.image_host 以发布临时图片")
             from sdk_network import wired_endpoint
-            endpoint = wired_endpoint(robot)
+            try:
+                endpoint = wired_endpoint(robot)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise RuntimeError("无法自动确定图片地址，请配置 screen_media.image_host 为 Q1 可访问的本机 IPv4 地址") from exc
             host = endpoint[1] if endpoint else robot
         if not isinstance(host, str):
             raise ValueError("image_host 须为 Q1 可访问的本机 IPv4 地址")

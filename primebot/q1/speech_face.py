@@ -15,6 +15,7 @@ class SpeakingArbiter:
     SPEECH_END_GRACE_SEC = 0.3
     THROTTLE_SEC = 0.5
     MANUAL_HOLD_SEC = 10.0
+    MAX_MANUAL_HOLD_SEC = 120.0
     RECENT_TERMINALS = 64
 
     def __init__(self, lock, closed, send, speaking_request, idle_request, *,
@@ -107,7 +108,8 @@ class SpeakingArbiter:
         if not self.lock.acquire(blocking=blocking):
             if close:
                 self.closed.set()
-            return {"state": "busy", "request_sent": False}
+            return {"state": "busy", "busy": True, "request_sent": False, "accepted": False,
+                    "playback_completed": None, "message": "正在处理另一个屏幕请求"}
         try:
             self.speech_seq += 1
             self.pending_release = None
@@ -124,7 +126,13 @@ class SpeakingArbiter:
         if result.get("accepted") is not True and result.get("state") != "unknown":
             return
         self.showing = None if action == "reset" else "manual"
-        self.manual_until = 0.0 if action == "reset" else self.clock() + self.MANUAL_HOLD_SEC * max(loop_count, 1)
+        if action == "reset":
+            self.manual_until = 0.0
+        elif action == "play_video" and loop_count == 0:
+            self.manual_until = float("inf")
+        else:
+            hold = min(self.MAX_MANUAL_HOLD_SEC, self.MANUAL_HOLD_SEC * max(loop_count, 1))
+            self.manual_until = self.clock() + hold
 
     def info(self):
         """Caller holds the shared screen lock."""

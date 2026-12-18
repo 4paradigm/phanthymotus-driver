@@ -12,7 +12,7 @@ for path in (Q1_DIR, REPO_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from expression import EMOTIONS, SHUTDOWN_REPLY_TIMEOUT, ExpressionCard, playback_spec
+from expression import EMOTIONS, STOP_REPLY_TIMEOUT, ExpressionCard, playback_spec
 from screen_media import ScreenMediaCard
 
 
@@ -295,6 +295,66 @@ class SpeechFaceTest(unittest.TestCase):
         self.assertEqual(len(f.playbacks), 3)
         self.assert_emotion(f.playbacks[-1], "speaking", 0)
 
+    def test_infinite_manual_video_blocks_automatic_hooks_until_reset(self):
+        f = self.fixture()
+        f.start("first")
+        f.idle("first", True)
+        self.assertTrue(f.media.dispatch("play_video", {"path": "/opt/loop.mp4", "loop_count": 0})["accepted"])
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assertEqual(f.playbacks[-1]["loop_count"], 0)
+
+        # The loop remains protected long after any finite manual hold.
+        f.now += 1_000_000.0
+        self.assertEqual(f.start("next")["state"], "skipped")
+        f.idle("next", True)
+        f.run_timers()
+        self.assertEqual(f.info()["showing"], "manual")
+        self.assertEqual(len(f.playbacks), 2)
+
+        f.media.dispatch("reset", {})
+        self.assertTrue(f.start("after-reset")["accepted"])
+        self.assertEqual(len(f.playbacks), 4)
+        self.assert_emotion(f.playbacks[-1], "speaking", 0)
+
+    def test_finite_manual_video_hold_is_capped_at_120_seconds(self):
+        f = self.fixture()
+        repeat = 2147483647
+        f.media.dispatch("play_video", {"path": "/opt/long.mp4", "loop_count": repeat})
+        self.assertEqual(f.playbacks[-1]["loop_count"], repeat)
+        f.now += 119.9
+        self.assertEqual(f.start("within-hold")["state"], "skipped")
+        f.idle("within-hold", True)
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 1)
+
+        f.now += .2
+        self.assertTrue(f.start("after-hold")["accepted"])
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[-1], "speaking", 0)
+
+    def test_manual_replacement_replaces_infinite_hold_only_when_not_rejected(self):
+        f = self.fixture()
+        f.media.dispatch("play_video", {"path": "/opt/loop.mp4", "loop_count": 0})
+        f.responses.append(REJECTED)
+        self.assertFalse(f.media.dispatch("show_image", {"path": "/opt/rejected.png"})["accepted"])
+        f.now += 1_000.0
+        self.assertEqual(f.start("still-looping")["state"], "skipped")
+        f.idle("still-looping", True)
+        f.run_timers()
+
+        f.media.dispatch("play_video", {"path": "/opt/replacement.mp4", "loop_count": 2})
+        f.now += 19.9
+        self.assertEqual(f.start("within-replacement-hold")["state"], "skipped")
+        f.idle("within-replacement-hold", True)
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 3)
+
+        f.now += .2
+        self.assertTrue(f.start("after-replacement-hold")["accepted"])
+        self.assertEqual(len(f.playbacks), 4)
+        self.assert_emotion(f.playbacks[-1], "speaking", 0)
+
     def test_manual_unknown_conservatively_preempts_but_rejected_does_not(self):
         for response in (UNKNOWN, REJECTED):
             with self.subTest(response=response):
@@ -343,8 +403,8 @@ class SpeechFaceTest(unittest.TestCase):
         self.assertEqual(len(f.playbacks), 3)
         self.assert_emotion(f.playbacks[-1], "speaking", 0)
         f.idle()
-        f.card.dispatch("stop", {})
-        f.card._request.assert_called_with("reset", {})
+        self.assertEqual(f.card.dispatch("stop", {})["state"], "idle")
+        f.card._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
         f.run_timers()
         self.assertEqual(len(f.playbacks), 4)
         self.assert_emotion(f.playbacks[-1], "calm", 1)
@@ -369,7 +429,7 @@ class SpeechFaceTest(unittest.TestCase):
         f.start()
         f.idle()
         f.card.stop()
-        f.card._request.assert_called_with("reset", {}, reply_timeout=SHUTDOWN_REPLY_TIMEOUT)
+        f.card._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
         self.assertEqual(len(f.playbacks), 2)
         self.assert_emotion(f.playbacks[-1], "calm", 1)
         f.card._request.reset_mock()
@@ -392,6 +452,36 @@ class SpeechFaceTest(unittest.TestCase):
             f.card.lock.release()
             shutdown_thread.join(2)
         self.assertEqual(len(f.playbacks), 1)
+
+    def test_busy_canvas_stop_does_not_wait_or_change_pending_release(self):
+        f = self.fixture()
+        arbiter = f.card.speech_effect
+        f.start("native")
+        f.idle("native", True)
+        sequence = arbiter.speech_seq
+        pending = arbiter.pending_release
+        result = {}
+        stop_thread = threading.Thread(target=lambda: result.update(f.card.dispatch("stop", {})), daemon=True)
+        f.card.lock.acquire()
+        try:
+            stop_thread.start()
+            stop_thread.join(2)
+            self.assertFalse(stop_thread.is_alive())
+            self.assertEqual(result["state"], "busy")
+            self.assertIs(result["busy"], True)
+            self.assertIs(result["request_sent"], False)
+            self.assertFalse(f.card.closed.is_set())
+            self.assertEqual(arbiter.speech_seq, sequence)
+            self.assertEqual(arbiter.pending_release, pending)
+            self.assertEqual(arbiter.native_trace, "native")
+            self.assertEqual(arbiter.showing, "on_speaking")
+            self.assertEqual(len(f.playbacks), 1)
+        finally:
+            f.card.lock.release()
+            stop_thread.join(2)
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[-1], "calm", 1)
 
     def test_invalid_config_disables_hooks_and_keeps_manual_screen_working(self):
         bad_effects = (

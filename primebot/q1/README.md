@@ -597,11 +597,13 @@ the existing loopback fallback when no CA is configured.
 Both `expression` and `screen_media` continue to use the same SDK client and
 screen request lock. A manual request with an accepted or unknown admission
 result takes screen ownership and prevents the current speech-end hook from
-overwriting it. A new automatic speaking effect is suppressed for 10 s times
-`max(loop_count, 1)` after that manual request. Manual `reset` clears the hold
-and requests calm. Stopping the expression card on the canvas releases the
-automatic speaking effect if it still holds screen ownership. It leaves manual
-screen content in place. Driver shutdown also attempts to release the automatic
+overwriting it. A finite manual request suppresses new automatic effects for
+10 s per repetition, up to 120 s. An infinite manual video (`loop_count: 0`)
+holds the screen until a replacement manual request or `reset`. Manual `reset`
+clears the hold and requests calm. Stopping the expression card on the canvas
+attempts to release the automatic effect with a one-second reply budget. A busy
+screen returns `state=busy` immediately; retry once the in-flight request ends.
+Manual screen content stays in place. Driver shutdown also attempts to release the automatic
 speaking effect, with a one-second reply budget. It does not wait for an
 in-flight screen request, so a busy or unavailable service can leave an
 animation looping. Restore calm with `reset`
@@ -703,6 +705,8 @@ The robot must be able to fetch this address. The loopback address is usable
 for a verified host-local Q1 or a local fixture, while a remote Q1 needs an
 address reachable over its network. User-supplied image URLs are fetched by
 the Q1 firmware; use image URLs intended for the robot to access.
+When an explicit `Q1_FASTDDS_PROFILE` bypasses the SDK's wired-link discovery,
+configure `screen_media.image_host` if automatic image-address detection fails.
 The service does not transfer MP4
 files: prepare video on a path available to the vendor firmware.
 
