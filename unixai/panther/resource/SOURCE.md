@@ -15,17 +15,13 @@ conservative box envelopes. The current runtime SHA-256 is
 
 Collision geometry provenance:
 
-- Generated from 48 Panther Pro STL meshes in the robot-installed ROS 2 Humble
+- Derived from Panther Pro STL meshes in the robot-installed ROS 2 Humble
   `mh3_description` package, version `0.0.1`, under
   `/opt/ros/humble/share/mh3_description/meshes`.
 - Boxes bound triangles in each link's original collision-mesh/link frame; the
   base STL includes the fixed rear lift column and is split into 100 mm
   horizontal slices.
-- MH3 front/rear radar meshes replace the two separately named PMM lidar
-  references.
-- The merged MH3 both-eyes mesh is placed at the midpoint of the two PMM eye
-  joint origins; this cross-model mount alignment is estimated.
-- Body, head, arms and grippers inherit the original URDF `body_joint`
+- Body, arms and grippers inherit the original URDF `body_joint`
   prismatic lift; the base and rear-column mesh remain fixed.
 - Mesh references in `<visual>` elements intentionally remain the vendor's
   original `package://pmm_urdf/meshes/...` URIs. Collision elements are boxes

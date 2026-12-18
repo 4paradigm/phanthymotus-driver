@@ -263,7 +263,6 @@ class PantherCollision:
     def _select_pairs(self) -> None:
         names = list(self.nodes.keys())
         arm_names = [n for n in names if n.startswith("link_la") or n.startswith("link_ra")]
-        body_names = [n for n in names if n.startswith("link_head") or n == "body_link"]
 
         la = [n for n in arm_names if n.startswith("link_la")]
         ra = [n for n in arm_names if n.startswith("link_ra")]
@@ -271,10 +270,7 @@ class PantherCollision:
             for b in ra:
                 self.moveable_pairs.append((a, b))
 
-        for a in arm_names:
-            for b in body_names:
-                if not b.startswith("link_head"):
-                    self.moveable_pairs.append((a, b))
+        self.moveable_pairs.extend((a, "body_link") for a in arm_names)
 
         grippers = [n for n in names if n.startswith("link_lf") or n.startswith("link_rf")]
         grippers.extend(n for n in ("left_connector", "right_connector") if n in self.nodes)
@@ -286,12 +282,8 @@ class PantherCollision:
                     (a, b) for b in grippers
                     if b.startswith("link_rf") or b == "right_connector")
         for g in grippers:
-            for a in arm_names:
-                if g != a:
-                    self.moveable_pairs.append((g, a))
-            for b in body_names:
-                if not b.startswith("link_head"):
-                    self.moveable_pairs.append((g, b))
+            self.moveable_pairs.extend((g, a) for a in arm_names)
+            self.moveable_pairs.append((g, "body_link"))
         self.ground_links = [(n, "arm") for n in arm_names + grippers]
 
     # ------------------------------------------------------------------

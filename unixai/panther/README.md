@@ -482,7 +482,7 @@ outside its scope.
 ### Model and validation
 Runtime kinematics and collision geometry are loaded from the single bundled
 `resource/panther.urdf`. Its embedded link-local `<collision>` boxes are
-conservative envelopes generated from 48 Panther Pro STL meshes in the robot's
+conservative envelopes generated from Panther Pro STL meshes in the robot's
 ROS 2 Humble `mh3_description` package (version `0.0.1`, installed under
 `/opt/ros/humble/share/mh3_description/meshes`). The file contains 48 boxes on
 the links consumed by the collision and ground checks, with the base split into
@@ -492,9 +492,7 @@ both arms follow the bundled `body_joint` kinematic branch. Missing or non-box
 collision geometry rejects motion rather than falling back to inertial
 estimates. See `resource/SOURCE.md` for provenance and the exact modification
 of the vendor URDF.
-The boxes conservatively bound STL geometry. MH3 front and rear radar meshes
-replace the two PMM lidar references. The combined-eye mesh uses the midpoint
-of the two PMM eye joint origins as an estimated mount. With
+With
 `clearance_m: 0.005`, a lift command is refused when a checked pair falls below
 the margin or an arm, wrist, or gripper box extends below `floor_z_m`
 (the configured `0.0 m` reference in `base_link`, validated on the real robot;
@@ -510,22 +508,22 @@ requires active controllers and returns `waiting_for_data` with
 `feedback_unavailable_sides` when feedback is unavailable, without treating
 either side as settled.
 
-The operator reports hardware acceptance on the UniX AI Panther Pro across
-the configured 0.00–0.65 m range. The operator treats the physical lift target
-as convex for the fixed-arm vertical motion. The gate evaluates the target
+The UniX AI Panther Pro controller and card both use 0.10–0.65 m.
+The gate evaluates the target
 only. For example, the base narrows below z≈0.064 m. A low target outside
 that narrow footprint can be clear even if a descent crosses a wider slab
 above it. A clear target does not certify intermediate clearance.
 
-Recorded observations (2026-12-16, UTC+8): Canvas accepted targets of 0.80 m
-at 16:00:12 and 0.64 m at 16:00:25. At 16:01:00 the lift was rejected while
-the right gripper was settling. At 16:02:52 a 0.84 m target was commanded;
-the controller's configured max height is 0.65 m. At 18:25:50 measured
+Recorded observations (2026-12-16, UTC+8): Canvas accepted a 0.64 m target
+at 16:00:25. At 16:01:00 the lift was rejected while the right gripper was
+settling. At 18:25:50 measured
 lift was 0.620 m, gripper feedback was 0.926/0.034 and arm joints la3/la5
 were about -90°/+90°. Replaying this snapshot reported left finger/base
 overlap (lf03: 6.0 mm, lf13: 9.9 mm) and no floor violation. The floor
 reference was restored to 0.0 m after reported ground contact with -0.047 m.
-The latest interlock revision is covered by offline regression tests.
+On Dec 18 the operator confirmed that 0.5 mm above the observed 1 mm
+resting span was sufficient. A 6 s stationary capture contained 595 samples:
+316 at 0.600 m and 279 at 0.601 m, all reporting zero velocity.
 Threshold basis:
 
 - `clearance_m: 0.005` and `floor_z_m: 0.0`: configured guard/reference values
@@ -552,11 +550,6 @@ checker.check_lifting_target(joints, target_m)  # raises on a clearance violatio
 Run the example in `/work` inside the image. From the repository root, use
 `from unixai.panther.collision import PantherCollision` and the path
 `unixai/panther/resource/panther.urdf`.
-
-The former `0.40–0.65 m` range was the operating restriction before
-self-collision detection. The `lifting` card uses the configured
-`min_position_m` and `max_position_m` as its command limits; `max_position_m`
-is set to `0.65 m` to match the `lifting_controller` configured max height.
 
 ## Deliberately deferred
 

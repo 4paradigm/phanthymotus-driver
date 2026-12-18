@@ -884,7 +884,7 @@ class PantherDevice:
     def _lifting_limits(self):
         """Use configured SDK limits; the live URDF may encode lift as fixed."""
         configured = self._cfg["plugins"]["lifting"]
-        configured_min = float(configured.get("min_position_m", 0.0))
+        configured_min = float(configured.get("min_position_m", 0.1))
         configured_max = float(configured["max_position_m"])
         feedback, _ = self._get("lifting")
         joint_name = next((name for name in getattr(feedback, "name", []) if name), None)

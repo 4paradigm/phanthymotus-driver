@@ -87,7 +87,7 @@ class PantherDriverTest(unittest.TestCase):
                                      time.monotonic())}
         device._ensure_motion_ready = lambda: None
         device._require_controller = lambda _: None
-        device._lifting_limits = lambda: (0.0, 0.84, "test", "height")
+        device._cfg["plugins"]["lifting"] = yaml.safe_load((DRIVER / "config.yaml").read_text())["plugins"]["lifting"]
         device._node = SimpleNamespace(get_clock=lambda: SimpleNamespace(
             now=lambda: SimpleNamespace(to_msg=lambda: None)))
         published = []
@@ -107,6 +107,9 @@ class PantherDriverTest(unittest.TestCase):
             raise RuntimeError("target collision")
 
         with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
+            for invalid in (0.05, 0.099, 0.651, 0.72):
+                with self.assertRaisesRegex(ValueError, "position_m must be in"):
+                    device.lifting({"position_m": invalid})
             with self.assertRaisesRegex(RuntimeError, "arm motion is active"):
                 device.lifting(lift_request)
             device._arm_active = None
@@ -194,12 +197,11 @@ class PantherDriverTest(unittest.TestCase):
         device._gripper_pending = {}
         device._arm_active = None
         device._require_controller = lambda _: None
-        device._lifting_limits = lambda: (0.0, 0.84, "test", "height")
+        device._lifting_limits = lambda: (0.1, 0.65, "test", "height")
         device._put("lifting", SimpleNamespace(position=[0.6], velocity=[0.0]))
         def sample(q):
             return SimpleNamespace(name=[""], position=[q], velocity=[], effort=[])
-        for side in ("left", "right"):
-            device._put(f"gripper_{side}", sample(0.0))
+        device._put("gripper_left", sample(0.0))
         device._cfg = {"plugins": {}}
         device._ensure_motion_ready = lambda: None
         device.controller_states = lambda: {
@@ -224,7 +226,7 @@ class PantherDriverTest(unittest.TestCase):
             self.assertEqual(len(published), 2)
             def blocked():
                 with self.assertRaisesRegex(RuntimeError, "gripper feedback not settled"):
-                    device.lifting({"position_m": 0.7})
+                    device.lifting({"position_m": 0.65})
                 self.assertIsNone(device._lift_active)
 
             blocked()  # Fresh cached positions predate both commands.
@@ -297,7 +299,7 @@ class PantherDriverTest(unittest.TestCase):
             device._check_lifting_motion(0.5)
 
         device._collision_enabled = False
-        for target in (0.0, 0.5, 0.84):
+        for target in (0.1, 0.5, 0.65):
             with self.subTest(target=target), self.assertRaisesRegex(
                 RuntimeError, "self-collision detection must be enabled for lifting"
             ):
@@ -310,6 +312,14 @@ class PantherDriverTest(unittest.TestCase):
         names = contracts.LEFT_ARM_JOINTS + contracts.RIGHT_ARM_JOINTS
         device._put("joints", SimpleNamespace(name=names, position=[0.0] * len(names)))
         device._put("lifting", SimpleNamespace(position=[0.6]))
+        device._collision_checker = lambda: None
+        device._cache.pop("joints")
+        with self.assertRaisesRegex(RuntimeError, "fresh arm joint feedback is required"):
+            device._check_lifting_motion(0.65)
+        device._put("joints", SimpleNamespace(name=names[:-1], position=[0.0] * (len(names) - 1)))
+        with self.assertRaisesRegex(RuntimeError, f"missing arm joint feedback: {names[-1]}"):
+            device._check_lifting_motion(0.65)
+        device._put("joints", SimpleNamespace(name=names, position=[0.0] * len(names)))
         for side, position in (("left", 0.25), ("right", 1.0)):
             device._put(f"gripper_{side}", SimpleNamespace(name=[""], position=[position], velocity=[], effort=[]))
         checked = []
@@ -1451,7 +1461,7 @@ class PantherDriverTest(unittest.TestCase):
         config = (DRIVER / "config.yaml").read_text()
         main = (DRIVER / "main.py").read_text()
         self.assertIn('cmd_topics: ["/cmd_vel", "/cmd_vel_teleop"]', config)
-        self.assertIn("min_position_m: 0.0", config)
+        self.assertIn("min_position_m: 0.1", config)
         self.assertIn("max_position_m: 0.65", config)
         self.assertIn("yaw_min_deg: -90.0", config)
         self.assertIn("pitch_min_deg: -86.0", config)
