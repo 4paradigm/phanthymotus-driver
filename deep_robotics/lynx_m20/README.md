@@ -49,15 +49,28 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 
 ## Motion
 
-`motion` 默认使用 `native`。起立、趴下、切换步态和发送非零速度前，驱动会检查最近 3 秒收到的 `/MOTION_INFO` 或心跳推送的 `BasicStatus`。姿态或步态请求后，需等待新的运动状态反馈。参数依据[云深处 M20 运动控制接口](https://developer.deeprobotics.cn/docs/m20/interfaces/control/state/)和 [ROS 2 话题定义](https://developer.deeprobotics.cn/docs/m20/guide/communication/ros2-dds/)。
+`motion` 默认使用 `native`。姿态、步态和每帧非零速度都要求最近 1 秒内收到有效运动状态。这个工程默认值覆盖 [`BasicStatus` 的 2 个上报周期](https://developer.deeprobotics.cn/docs/m20/interfaces/device/estop/)或 [`/MOTION_INFO` 的 20 个周期](https://developer.deeprobotics.cn/docs/m20/guide/communication/ros2-dds/)，独立于仪表盘的 3 秒显示门限，待实机验证。姿态或步态请求后须等待新反馈。停止和软急停不受此限。
 
-- `stand` 适用于状态 0、3 或 4。ROS 2 通道发送 1，最多等待 10 秒，收到本次请求后的状态 1 才发送 17。若已到 17 则不重复发送。
-- `lie` 和 `gait` 要求状态 17，操作前应确认机器人静止。步态可选 `basic`、`standard_stairs`、`agile_flat`、`agile_stairs`。
+- [M20 运动控制协议 Cmd=22](https://developer.deeprobotics.cn/docs/m20/interfaces/control/state/)仅允许从 0、3 或 4 起立。状态 2 时不能用 `stand` 解除软急停。ROS 2 发送 1 后最多等 10 秒，收到本次请求后的状态 1 且原生反馈无冲突时才补发 17。任一通道已报 17 时不再发送。被拒绝的 `lie` 不会取消起立。
+- `lie` 和 `gait` 要求状态 17、无活动的非零速度流，且最近 0.25 秒内收到完整的 `/MOTION_INFO` 速度反馈（20 Hz 下为 5 个周期）。停止非零速度流后须重新采样。平面合速度上限暂取 0.01 m/s，偏航角速度绝对值上限暂取 0.01 rad/s，作为静止噪声容差，待实机校准。
+- `gait` 可选 `basic`、`standard_stairs`、`agile_flat`、`agile_stairs`。再次切换前，须有请求后的 `gait_state.gait` 或 `BasicStatus.Gait` 与目标一致，两者冲突时继续等待。明确拒绝会解除等待。10 秒后仍未确认时，下一次切换请求返回超时，需核实后重试。
 - `axis` 仅用原生通道，适用于常规或辅助模式，输入为归一化轴值。`velocity` 适用于导航模式，`x/y` 为 m/s，`yaw` 为 rad/s。两者的非零指令要求状态 17。卡片沿用各分量 [-1, 1] 的输入范围，有模式上报时会检查匹配关系，不自动切换模式。
 - `duration` 单位为秒，留空默认 1，正数最多 60，到期发送零速度。显式设为 0 时持续刷新，使用 `stopmotion` 停止。反馈过期、状态不再允许或刷新超时也会结束发送。
-- `stopmotion` 和生命周期 `stop` 都会取消待执行的起立后续指令并清除速度流。`soft_estop` 会先中断速度流，再请求软急停。这些操作不依赖状态反馈。原生通道的软急停指令通过共享 TCP 连接发送，前一请求尚未结束时会等待。
+- `stopmotion`、生命周期 `stop`、`soft_estop` 和关闭驱动会取消排队中的姿态和步态请求及 ROS 2 起立后续指令。停止和软急停无需反馈。已写入 TCP 的请求无法撤回，原生软急停仍需等待共享连接可用。
+- 原生状态按字段计时，错误回执不能刷新运动许可。TCP 超时会断开连接，已知控制模式限制和急停状态保留至同一来源明确更新，均不能替代新鲜运动状态。
+- 定时到期或看门狗触发时，`motion_stopped.reason` 记录停止原因。三次归零中有发送失败时同时记录 `stop_error`，此时只能确认驱动已停止刷新。
 
 原生 TCP 返回保留厂商报文，按 [basic_server 回执](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/)区分 `acknowledged`、`rejected`、`unconfirmed`、`invalid_reply` 和 `disabled`。只有明确的零错误码表示请求已被接受。ROS 2 的 `published`、速度流的 `streaming` 和本地停止的 `stopped` 只描述驱动操作。请通过后续 `motion_info` 的状态、步态及速度字段核实实机结果。
+
+### M20 Pro 运动验收记录
+
+当前仅通过离线模拟，未连接实机。排队请求在 TCP 写入前被取消或复检失败时返回 `cancelled`，不发送运动报文。
+
+现场验收待办。每项记录设备标识与型号、固件、镜像版本、通道与实发参数、带时间戳的 `/MOTION_INFO` 和 `BasicStatus` 前后反馈、实际动作结果及日志或视频位置。原生通道须保存 `Type=2` 的 `Cmd=22`（起立、趴下、软急停）和 `Cmd=23`（步态）原始回执。
+
+1. 对照原生和 ROS 2 起立状态序列，核实固件能否自动进入 17，以及补发 17 的必要性。
+2. 记录静止、减速和外部控制时的速度分布，校准静止容差，核实趴下与连续切换步态的拒绝条件。
+3. 核对排队、起立过渡、速度换通道及退出期间的停止时序，检查急停、心跳中断、DDS 断开和恢复后的运动许可。
 
 ## 型号边界
 
