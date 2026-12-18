@@ -11,7 +11,7 @@ import threading
 import time
 from array import array
 
-from basic_server import BasicServerClient
+from basic_server import NAVIGATION_GOAL, BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -793,25 +793,445 @@ class M20DevicePlugin:
         return self.nodes.native.request(1101, 6, items)
 
 
+NAV_ACTIONS = {
+    "status": ([], "查询导航状态（只读）"),
+    "pose": ([], "获取当前坐标"),
+    "goal": (["x", "y", "yaw", "map_id", "confirm"], "下发单点导航"),
+    "cancel": ([], "取消当前导航"),
+    "localize": (["x", "y", "z", "yaw", "confirm"], "初始化定位"),
+}
+NAV_REQUESTS = {
+    "goal": NAVIGATION_GOAL,
+    "cancel": (1004, 1),
+    "status": (1007, 1),
+    "pose": (1007, 2),
+    "localize": (2101, 1),
+}
+NAV_STATES = {
+    0: ("idle", "空闲"),
+    1: ("leaving_dock", "正在退出充电桩"),
+    2: ("preparing", "正在准备导航"),
+    3: ("navigating", "正在导航"),
+    4: ("completed", "导航完成"),
+    5: ("entering_dock", "正在进入充电桩"),
+    255: ("paused", "已暂停"),
+}
+NAV_TERMINAL_RESULTS = {
+    0x2300: ("completed", "导航完成"),
+    0x2302: ("cancelled", "导航已取消"),
+}
+NAV_TASK_ERRORS = {
+    0x8605: "到点超时",
+    0xA301: "运动状态异常",
+    0xA302: "电量不足",
+    0xA303: "电机过温",
+    0xA305: "雷达数据异常",
+    0xA313: "定位异常",
+    0xA314: "地形图异常",
+    0xA349: "切换地图失败",
+    0xA34B: "持续遇障停车",
+    0xA34C: "局部导航规划失败",
+}
+
+
+def _navigation_number(value: object) -> int | None:
+    """Read a vendor code as an integer, accepting decimal and 0x strings."""
+    if isinstance(value, str):
+        raw = value.strip()
+        try:
+            value = int(raw, 16 if raw.lower().startswith("0x") else 10)
+        except ValueError:
+            return None
+    return value if type(value) is int and 0 <= value <= 0xFFFFFFFF else None
+
+
+def _finite_navigation_coordinates(values) -> bool:
+    try:
+        return all(
+            type(value) in (int, float) and math.isfinite(value) for value in values
+        )
+    except OverflowError:
+        return False
+
+
+def _navigation_pose_reply(fields: dict) -> dict:
+    # The documented 1007/2 pose reply may omit ErrorCode.
+    if "ErrorCode" in fields:
+        error = _navigation_number(fields["ErrorCode"])
+        if error is None:
+            return {
+                "state": "unconfirmed",
+                "reason": "invalid_reply",
+                "message": "无法识别坐标应答的错误码，请重新获取坐标。",
+            }
+        if error != 0:
+            return {
+                "state": "rejected",
+                "vendor_error_code": error,
+                "message": f"设备拒绝坐标查询，错误码 0x{error:04X}。",
+            }
+
+    location = _navigation_number(fields.get("Location"))
+    if location == 1:
+        return {
+            "state": "unavailable",
+            "reason": "localization_lost",
+            "message": "机器人定位已丢失，定位恢复后再获取坐标。",
+        }
+    if location != 0:
+        return {
+            "state": "unavailable",
+            "reason": "unknown_localization",
+            "message": "当前定位状态未知，请核对原厂定位状态。",
+        }
+
+    x, y, yaw = fields.get("PosX"), fields.get("PosY"), fields.get("Yaw")
+    if not _finite_navigation_coordinates((x, y, yaw)):
+        return {
+            "state": "unconfirmed",
+            "reason": "invalid_pose",
+            "message": "设备未返回完整有效的 x、y 和 yaw，请重新获取坐标。",
+        }
+    return {
+        "state": "reported",
+        "message": "已读取当前地图坐标。x、y 的单位为米，yaw 的单位为弧度。",
+        "x": x,
+        "y": y,
+        "yaw": yaw,
+        "yaw_unit": "rad",
+    }
+
+
+def _navigation_reply(
+    action: str, reply: object, target_value: int | None = None
+) -> dict:
+    result = {"state": "unconfirmed", "message": "", "action": action}
+    if action in ("goal", "status"):
+        result.update(task_state="unknown", arrival_confirmed=False)
+
+    if isinstance(reply, dict) and reply.get("state") == "disabled":
+        return {**result, "state": "disabled", "message": "请先启用 basic_server。"}
+
+    body = reply.get("PatrolDevice") if isinstance(reply, dict) else None
+    fields = body.get("Items") if isinstance(body, dict) else None
+    if isinstance(body, dict) and action != "pose":
+        result["PatrolDevice"] = body
+    if (
+        not isinstance(fields, dict)
+        or type(body.get("Type")) is not int
+        or type(body.get("Command")) is not int
+        or (body["Type"], body["Command"]) != NAV_REQUESTS[action]
+    ):
+        return {
+            **result,
+            "reason": "invalid_reply",
+            "message": (
+                "坐标应答格式异常，请重新获取坐标。"
+                if action == "pose"
+                else "设备应答格式异常，请核对导航状态。"
+            ),
+        }
+
+    if action == "pose":
+        return {"action": action, **_navigation_pose_reply(fields)}
+
+    error = _navigation_number(fields.get("ErrorCode"))
+    result["vendor_error_code"] = error
+
+    if action in ("cancel", "localize"):
+        if error == 0:
+            message = {
+                "cancel": "设备已应答取消请求，请查询导航状态并确认机器人停止。",
+                "localize": "设备已应答定位初始化请求，请核对定位是否收敛。",
+            }[action]
+            return {**result, "state": "acknowledged", "message": message}
+        if error is not None:
+            return {
+                **result,
+                "state": "rejected",
+                "message": f"设备拒绝操作，错误码 0x{error:04X}。",
+            }
+        return {
+            **result,
+            "reason": "missing_result",
+            "message": "设备未返回有效结果，请核对实际状态。",
+        }
+
+    status = _navigation_number(fields.get("Status"))
+    target = _navigation_number(fields.get("Value"))
+    result.update(status_code=status, target_value=target)
+    if (
+        action == "goal"
+        and target != target_value
+        and ("Value" in fields or error in NAV_TERMINAL_RESULTS or status == 4)
+    ):
+        return {
+            **result,
+            "reason": "target_mismatch",
+            "message": "回执目标点编号不匹配，请查询导航状态。",
+        }
+
+    if error in NAV_TERMINAL_RESULTS:
+        task_state, label = NAV_TERMINAL_RESULTS[error]
+    elif error == 0 and status in NAV_STATES:
+        task_state, label = NAV_STATES[status]
+    elif error in NAV_TASK_ERRORS:
+        task_state, label = "failed", NAV_TASK_ERRORS[error]
+    elif error not in (None, 0, 0x000C):
+        label = {0xA328: "当前不在导航模式", 0xA341: "已有导航任务正在执行"}.get(
+            error, "设备拒绝操作"
+        )
+        return {
+            **result,
+            "state": "rejected",
+            "message": f"{label}，错误码 0x{error:04X}。",
+        }
+    elif action == "goal" and error == 0 and "Status" not in fields:
+        return {
+            **result,
+            "state": "acknowledged",
+            "message": "设备已应答导航请求，请查询任务状态。",
+        }
+    else:
+        return {
+            **result,
+            "reason": "unrecognized_status",
+            "message": "设备未返回可识别的导航状态，请重新查询。",
+        }
+
+    message = f"设备报告{label}。"
+    if task_state == "failed":
+        message = f"设备报告导航失败（0x{error:04X}），{label}。"
+    if action == "goal" and task_state not in ("completed", "cancelled", "failed"):
+        message += "请查询任务状态。"
+    return {**result, "state": "reported", "task_state": task_state, "message": message}
+
+
 class M20ProNavigationPlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes):
+        self.nodes = nodes
+
     def get_tool(self):
-        return tool("navigation", "actuator", "仅 M20 Pro：原生单点导航、取消、状态与定位初始化", action_schema(
-            {"goal": (["x", "y", "yaw"], "下发单点导航"), "cancel": ([], "取消任务"), "status": ([], "查询任务状态"), "localize": (["x", "y", "yaw"], "初始化定位")},
-            {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number"}, "point_type": {"type": "integer"}, "gait": {"type": "string", "enum": ["agile_flat", "agile_stairs"]}, "speed": {"type": "integer", "minimum": 0, "maximum": 2}, "reverse": {"type": "boolean"}, "avoid_obstacles": {"type": "boolean"}, "autonomous": {"type": "boolean"}},
-        ))
-    def start(self): pass
-    def stop(self): pass
+        schema = action_schema(
+            NAV_ACTIONS,
+            {
+                "x": {"type": "number", "description": "地图 X 坐标（米）"},
+                "y": {"type": "number", "description": "地图 Y 坐标（米）"},
+                "z": {
+                    "type": "number",
+                    "default": 0,
+                    "description": "地图 Z 坐标（米）",
+                },
+                "yaw": {"type": "number", "description": "地图朝向（弧度）"},
+                "map_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "已确认的地图编号，留空沿用原厂默认值 0",
+                },
+                "point_type": {
+                    "type": "integer",
+                    "default": 1,
+                    "description": "0 过渡点、1 任务点、3 充电点",
+                },
+                "gait": {
+                    "type": "string",
+                    "enum": ["agile_flat", "agile_stairs"],
+                    "default": "agile_flat",
+                },
+                "speed": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2,
+                    "description": "0 常速、1 低速、2 高速。自主导航只支持低速。",
+                },
+                "reverse": {"type": "boolean", "default": False},
+                "avoid_obstacles": {"type": "boolean", "default": True},
+                "autonomous": {"type": "boolean", "default": True},
+                "confirm": {
+                    "type": "boolean",
+                    "enum": [False, True],
+                    "default": False,
+                    "oneOf": [
+                        {"const": False, "title": "暂不执行"},
+                        {"const": True, "title": "确认执行"},
+                    ],
+                    "description": "确认实际位姿或目标、当前地图及现场条件后再执行",
+                },
+            },
+        )
+        schema["properties"]["action"].update(
+            default="status",
+            oneOf=[
+                {"const": key, "title": label}
+                for key, (_, label) in NAV_ACTIONS.items()
+            ],
+        )
+        for action in ("status", "pose"):
+            schema["x-action-params"][action]["readOnly"] = True
+        return tool(
+            "navigation",
+            "actuator",
+            "山猫 M20 Pro 单点导航、任务反馈、地图位姿查询与定位初始化",
+            schema,
+        )
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
     def dispatch(self, action, args):
-        if action in ("start", "info"): return {"state": "ready"}
-        if action == "stop": return {"state": "idle"}
-        if action == "cancel": return self.nodes.native.request(1004, 1)
-        if action == "status": return self.nodes.native.request(1007, 1)
-        if action == "localize": return self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
-        if action != "goal":
+        if action in ("start", "info"):
+            return {"state": "ready"}
+        if action == "stop":
+            return {"state": "idle"}
+        if action not in NAV_REQUESTS:
             raise ValueError(f"Unsupported navigation action: {action}")
-        items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
-        return self.nodes.native.request(1003, 1, items)
+        if action in ("status", "pose", "cancel"):
+            return self._request(action)
+
+        values = (args.get("x"), args.get("y"), args.get("z", 0), args.get("yaw"))
+        if not _finite_navigation_coordinates(values):
+            return {
+                "state": "error",
+                "error": "invalid_pose",
+                "message": "请填写有限数值的地图坐标和朝向。",
+            }
+        if args.get("confirm") is not True:
+            return {
+                "state": "confirmation_required",
+                "message": "请先核对地图、位姿和现场条件，再选择确认执行。",
+            }
+
+        x, y, z, yaw = values
+        if action == "localize":
+            return self._request(action, {"PosX": x, "PosY": y, "PosZ": z, "Yaw": yaw})
+
+        map_id = args.get("map_id", 0)
+        if type(map_id) is not int or map_id < 0:
+            return {
+                "state": "error",
+                "error": "invalid_map_id",
+                "message": "地图编号必须为非负整数。",
+            }
+        reverse = args.get("reverse", False)
+        obstacles = args.get("avoid_obstacles", True)
+        autonomous = args.get("autonomous", True)
+        speed = args.get("speed", 1 if autonomous is True else 0)
+        point_type = args.get("point_type", 1)
+        gait = args.get("gait", "agile_flat")
+        if (
+            not all(type(value) is bool for value in (reverse, obstacles, autonomous))
+            or type(speed) is not int
+            or speed not in (0, 1, 2)
+            or type(point_type) is not int
+            or point_type not in (0, 1, 3)
+            or gait not in ("agile_flat", "agile_stairs")
+        ):
+            return {
+                "state": "error",
+                "error": "invalid_goal_options",
+                "message": "请核对步态、速度、点位类型和开关参数。",
+            }
+        if autonomous and (speed != 1 or gait != "agile_flat"):
+            return {
+                "state": "error",
+                "error": "invalid_goal_options",
+                "message": "自主导航仅支持平地敏捷步态和低速。",
+            }
+        items = {
+            "Value": 0,
+            "MapID": map_id,
+            "PosX": x,
+            "PosY": y,
+            "PosZ": z,
+            "AngleYaw": yaw,
+            "PointInfo": point_type,
+            "Gait": GAITS[gait],
+            "Speed": speed,
+            "Manner": int(reverse),
+            "ObsMode": int(not obstacles),
+            "NavMode": int(autonomous),
+        }
+        result = self._request(action, items)
+        result["requested_target"] = {
+            "map_id": map_id,
+            "x": x,
+            "y": y,
+            "z": z,
+            "yaw": yaw,
+        }
+        return result
+
+    def _request(self, action: str, items: dict | None = None) -> dict:
+        native = self.nodes.native
+        try:
+            if action == "goal":
+                reply = native.submit_navigation_goal(items)
+                if reply["state"] == "submitted":
+                    return {
+                        **reply,
+                        "message": "目标已发送。可查询状态或取消当前导航。",
+                        "action": action,
+                        "task_state": "unknown",
+                        "arrival_confirmed": False,
+                    }
+            else:
+                request = NAV_REQUESTS[action]
+                reply = (
+                    native.request(*request)
+                    if items is None
+                    else native.request(*request, items)
+                )
+            result = _navigation_reply(action, _state_json_value(reply))
+        except TimeoutError:
+            message = {
+                "goal": "下发导航目标超时，请查询任务状态后再操作。",
+                "pose": "获取当前坐标超时，请重新查询。",
+            }.get(action, "等待设备回执超时，请查询任务状态。")
+            result = {
+                "state": "unconfirmed",
+                "reason": "send_timeout" if action == "goal" else "reply_timeout",
+                "message": message,
+            }
+        except OSError:
+            result = {
+                "state": "unconfirmed",
+                "reason": "transport_error",
+                "message": "与机器人控制服务通信失败，请检查连接并核对状态。",
+            }
+        except (ValueError, RecursionError):
+            result = {
+                "state": "unconfirmed",
+                "reason": "invalid_reply",
+                "message": (
+                    "无法读取设备位姿，请重新获取坐标。"
+                    if action == "pose"
+                    else "无法处理设备报文，请查询任务状态。"
+                ),
+            }
+
+        result.setdefault("action", action)
+        if action in ("goal", "status"):
+            result.setdefault("task_state", "unknown")
+            result.setdefault("arrival_confirmed", False)
+        if action == "status":
+            last_goal = native.navigation_goal_feedback()
+            if last_goal is not None:
+                receipt = {
+                    key: last_goal[key]
+                    for key in ("request_id", "target_value", "reply_state")
+                }
+                if last_goal["reply_state"] == "received":
+                    receipt["result"] = _navigation_reply(
+                        "goal",
+                        _state_json_value(last_goal["reply"]),
+                        last_goal["target_value"],
+                    )
+                result["last_goal"] = receipt
+        return result
 
 
 def build_plugins(config, namespace, ros2):
