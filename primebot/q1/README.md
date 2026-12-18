@@ -337,13 +337,15 @@ After a successful stop, the originating card reports `cancelled` to Core using 
 The Q1 SDK drives the two waist joints only through the custom upper-body mode
 `BIPED_CUSTOM_UPPER` (1014) on `/aima/mc/custom/joint/command`, and every frame must carry
 all ten upper joints (both arms and the waist). Add **PrimeBot Q1 Explorer Bundle → waist**
-and run `turn` for one bounded excursion:
+and run `turn` for one bounded excursion. Like `loco` and `preset_postures`, `waist` is
+enabled by default. You can disable it with the card toggle in the panel. While disabled,
+`turn` returns “腰部卡已停用”.
 
 | Parameter | Range | Meaning |
 |---|---|---|
 | `yaw_deg` | −60 to 60 | Waist yaw target from upright; positive turns to the robot's left |
 | `roll_deg` | −5 to 5 | Waist roll target from upright; positive leans to the robot's left, as for yaw |
-| `hold_s` | 0 to 10 (default 1) | Hold at the target before returning; with 0 the measured angle is read mid-way, because the joint lags 0.3–0.5 s |
+| `hold_s` | 0 to 10 (default 1) | Hold at the target before returning; with 0 a fresh reading may show the joint still in motion because it lags 0.3–0.5 s |
 | `duration_s` | 0.5 to 10 (default 1.5) | One-way transition time; lengthened automatically so the cosine profile never exceeds 0.6 rad/s (a conservative estimate, not a measured limit) |
 
 While still in `BIPED_WALK_RUN`, the card reads the ten joints from `/aima/hal/joint/state`
@@ -354,14 +356,24 @@ does not report `BIPED_CUSTOM_UPPER` within 2 s, the card reports `error` and sw
 to `BIPED_WALK_RUN`. On successful entry, it eases the waist to the target
 at 100 Hz (stiffness 20, damping 3, as in the SDK example), holds, eases back to the start
 pose and switches back to `BIPED_WALK_RUN`. Only then is the action `completed`. The result
-reports `target_yaw_deg`, `target_roll_deg`, `transition_s`, `transition_completed` (the
-profile ran to the end without a stop; it does not say the joint got there) and the
-`measured_yaw_deg` / `measured_roll_deg` read at the end of the hold. The SDK limits are
+reports `target_yaw_deg`, `target_roll_deg`, `transition_s` and `transition_completed`.
+The last field tells you whether the command profile finished, not whether the joint
+reached the target. At the end of the hold, the card reads `measured_yaw_deg` and
+`measured_roll_deg`. If the joint state is more than 0.3 s old, both fields are `null`
+and `measurement_note` explains why. A stop during the outward transition skips the
+hold and omits both measured angles.
+
+The SDK limits are
 ±90° yaw and ±15° roll; the card keeps a margin because exceeding them can trip the
 firmware's joint protection.
 
 The card shares the locomotion worker, so a turn is refused while `loco`,
-`loco_relative_move`, a preset or an `action_recording` session is running, and the reverse. It declares `x-resource`
+`loco_relative_move`, a preset or an `action_recording` session is running, and the reverse.
+Because both cards use the same worker, calling `stop_move` or `stop` on `waist` also stops
+an active `loco` action, and vice versa. This shared emergency stop is intentional and
+matches the `on_interrupt_motion` and `on_interrupt_all` bindings.
+
+The card declares `x-resource`
 `base`, `waist`, `arm_l` and `arm_r`, and binds `on_interrupt_motion` / `on_interrupt_all`
 to `stop_move`, which ends the hold early and eases back before leaving the mode; a stopped
 turn reports `cancelled`. During the wait to enter `BIPED_CUSTOM_UPPER` (up to 2 s),
@@ -392,8 +404,8 @@ Use the remote control to restore `BIPED_WALK_RUN`. On the robot, `docker stop` 
 1.67 s during a turn.
 
 Measured with the same command sequence on the Shanghai Q1 Explorer (2026-12-17, stiffness 20): commands of +5°, +20°
-and ±60° reached 3.9°, 17.7° and about ±55° from the start pose, so the result always gives
-the measured angle. Mode changes in both directions were accepted every time.
+and ±60° reached 3.9°, 17.7° and about ±55° from the start pose.
+Mode changes in both directions were accepted every time.
 With the card image (2026-12-18), a 5° roll to the right measured 7.5°: roll overshoots
 under gravity where yaw falls short, so the card limits roll to ±5° until a larger roll has
 been measured. The joint leans right for positive `waist_roll_joint`, so the card negates roll

@@ -99,7 +99,9 @@ class MotionCard:
     def request(self, action, values):
         result = self.link.request("locomotion", (action, values), 2)
         if result.get("disabled"):
-            return {**result, "error": self.DISABLED_MESSAGE}
+            result = {key: value for key, value in result.items() if key != "disabled"}
+            result["error"] = self.DISABLED_MESSAGE
+            return result
         if "message" in result and "error" not in result and result.get("state") in {"initializing", "unknown"}:
             return {**result, "error": result["message"]}
         return result

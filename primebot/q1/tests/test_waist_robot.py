@@ -194,6 +194,17 @@ class WaistRobotTest(unittest.TestCase):
         self.assertLess(max(steps), waist.MAX_SPEED_RAD_S * 1.3)
         self.assertEqual(self.velocity, [])
 
+    def test_stale_joint_state_at_the_end_of_the_hold_is_reported(self):
+        reply = self.call("turn", yaw_deg=15, hold_s=1.5, duration_s=.5)
+        self.wait(lambda: self.call("status")["state"] == "holding")
+        self.publish_joints = False
+        result = self.expect(reply, "completed")
+        self.assertTrue(result["transition_completed"])
+        self.assertIsNone(result["measured_yaw_deg"])
+        self.assertIsNone(result["measured_roll_deg"])
+        self.assertIn("未能读到实测角度", result["measurement_note"])
+        self.assertEqual(self.mode, WALK)
+
     def test_stop_during_hold_returns_smoothly_and_reports_cancelled(self):
         reply = self.call("turn", yaw_deg=-30, hold_s=8)
         self.wait(lambda: self.call("status")["state"] == "holding")

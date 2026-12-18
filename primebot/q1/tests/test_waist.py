@@ -3,7 +3,7 @@ import math
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -130,6 +130,17 @@ class CardTest(unittest.TestCase):
         link = FakeLink({"error": "上一条指令仍在执行", "busy": True})
         reply = WaistCard(link).dispatch("turn", {"yaw_deg": 20, "_tool_name": "waist"})
         self.assertNotIn("action_id", reply)
+
+    def test_disabled_cards_report_their_own_message_without_internal_flag(self):
+        link = Mock()
+        link.request.return_value = {"error": "卡片已停用", "state": "idle", "disabled": True}
+        for card, action, args in (
+            (WaistCard(link), "turn", {"_tool_name": "waist", "yaw_deg": 15}),
+            (LocoCard(link), "move", {"_tool_name": "loco", "vx": 0.2, "duration": 1}),
+        ):
+            with self.subTest(card=card.PREFIX):
+                reply = card.dispatch(action, args)
+                self.assertEqual(reply, {"error": card.DISABLED_MESSAGE, "state": "idle"})
 
     def test_controls_go_to_the_shared_motion_worker(self):
         link = FakeLink({"state": "stopping"})

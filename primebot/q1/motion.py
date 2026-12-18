@@ -397,8 +397,11 @@ class MotionController:
             self.hold(publisher, stream, self.budget(waist.SETTLE_S))
             result = {"target_yaw_deg": args["yaw_deg"], "target_roll_deg": args["roll_deg"],
                       "transition_s": round(span, 3), "transition_completed": completed}
-            if measured:
+            if measured is not None:
                 result.update(measured)
+            elif completed:
+                result.update(measured_yaw_deg=None, measured_roll_deg=None,
+                              measurement_note=f"关节状态超过 {waist.JOINT_FRESH_S} s 未更新，未能读到实测角度")
             return result
         except BaseException as exc:
             error = exc
@@ -420,8 +423,10 @@ class MotionController:
                     print(f"[waist] 恢复走跑模式失败：{exc}。{recovery}", flush=True)
                 elif error is not None:
                     print(f"[waist] 故障后未能恢复走跑模式：{exc}。{recovery}", flush=True)
+                else:
+                    print(f"[waist] 腰部已回正，但未能恢复走跑模式：{exc}。{recovery}", flush=True)
                 if error is None:
-                    raise RuntimeError(f"腰部已回正，但未能恢复走跑模式：{exc}") from exc
+                    raise RuntimeError(f"腰部已回正，但未能恢复走跑模式：{exc}；{recovery}") from exc
                 if isinstance(error, Exception) and not isinstance(error, MotionCancelled):
                     raise RuntimeError(f"{error}；{recovery}") from error
             finally:
