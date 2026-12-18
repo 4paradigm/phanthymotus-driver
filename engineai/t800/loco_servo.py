@@ -52,9 +52,9 @@ FOOTPRINT_HEIGHT_M = 1.73
 
 # Conservative autonomous navigation velocity bounds (always capped by config.yaml
 # control.max_vx / max_vy / max_vyaw).
-DEFAULT_MAX_VX_FORWARD = 0.6
-DEFAULT_MAX_VX_BACKWARD = 0.5
-DEFAULT_MAX_VY = 0.3
+DEFAULT_MAX_VX_FORWARD = 0.8
+DEFAULT_MAX_VX_BACKWARD = 0.6
+DEFAULT_MAX_VY = 0.4
 DEFAULT_MAX_WZ = 1.0
 
 # SI acceleration limits (m/s^2 and rad/s^2); divided by expected_hz in
@@ -64,12 +64,13 @@ VY_ACCEL_MPS2 = 1.0
 WZ_ACCEL_RADPS2 = 2.5
 PINNED_ACCEL = 1e-6
 
-DEFAULT_MIN_VX = 0.15
-DEFAULT_MIN_VY = 0.15
-# Measured on T800 rl_basic: 0.3/0.4 rad/s produces no standstill turn; 0.5 rad/s turns reliably.
+# Measured on T800 rl_basic: vx=0.35 m/s does not step; vx=0.40 m/s walks reliably.
+# wz=0.3/0.4 rad/s produces no standstill turn; wz=0.50 rad/s turns reliably.
+DEFAULT_MIN_VX = 0.40
+DEFAULT_MIN_VY = 0.30
 DEFAULT_MIN_WZ = 0.50
-DEFAULT_MIN_VX_MOVING = 0.10
-DEFAULT_MIN_VY_MOVING = 0.10
+DEFAULT_MIN_VX_MOVING = 0.20
+DEFAULT_MIN_VY_MOVING = 0.15
 DEFAULT_MIN_WZ_MOVING = 0.15
 
 _ZERO_TWIST = (0.0, 0.0, 0.0)

@@ -89,12 +89,12 @@ plugins:
     expected_hz: 10.0
     publish_rate_hz: 100.0
     cmd_duration_s: 0.5
-    max_vx_forward: 0.6
-    max_vx_backward: 0.5
-    max_vy: 0.3
+    max_vx_forward: 0.8
+    max_vx_backward: 0.6
+    max_vy: 0.4
     max_wz: 1.0
-    min_vx: 0.15
-    min_wz: 0.50               # 实机实测：0.3/0.4 rad/s 原地不转，0.5 rad/s 稳定起转
+    min_vx: 0.40               # 实机实测：0.35 m/s 不起步，0.40 m/s 稳定迈步
+    min_wz: 0.50               # 实机实测：0.3/0.4 rad/s 原地不转，0.50 rad/s 稳定起转
     footprint_half_width: 0.35
     footprint_half_length: 0.26
     footprint_height: 1.73

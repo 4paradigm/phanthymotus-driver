@@ -83,7 +83,7 @@ class TestT800LocoServoDescriptor(unittest.TestCase):
     def test_hard_control_limits_cap_plugin_velocity_bounds(self):
         plugin = loco_servo.T800LocoServoPlugin(
             {
-                "control": {"max_vx": 0.4, "max_vy": 0.2, "max_vyaw": 0.8},
+                "control": {"max_vx": 0.5, "max_vy": 0.2, "max_vyaw": 0.8},
                 "plugins": {
                     "loco_servo": {
                         "max_vx_forward": 1.2,
@@ -97,8 +97,8 @@ class TestT800LocoServoDescriptor(unittest.TestCase):
             None,
         )
         limits = plugin.dispatch("info", {})["control_interface"]["limits"]
-        self.assertEqual(limits["upper"][0], 0.4)
-        self.assertEqual(limits["lower"][0], -0.4)
+        self.assertEqual(limits["upper"][0], 0.5)
+        self.assertEqual(limits["lower"][0], -0.5)
         self.assertEqual(limits["upper"][1], 0.2)
         self.assertEqual(limits["upper"][5], 0.8)
 
