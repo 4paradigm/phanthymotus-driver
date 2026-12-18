@@ -518,11 +518,12 @@ class Session {
         failure = "Actual joint angles did not reach target tolerance";
     } catch (const std::exception& exception) { failure = exception.what(); }
     std::lock_guard<std::mutex> lock(command_mutex_);
-    if (!failure.empty()) event("motion", command.id, "failed", failure, &command.target, error);
+    const JointArray* reported_target = is_servo ? nullptr : &command.target;
+    if (!failure.empty()) event("motion", command.id, "failed", failure, reported_target, error);
     else if (cancelled_) {
-      event("motion", command.id, "cancelled", "", &command.target, error);
+      event("motion", command.id, "cancelled", "", reported_target, error);
       event("stop", command.id, "stopped");
-    } else event("motion", command.id, "succeeded", "", &command.target, error);
+    } else event("motion", command.id, "succeeded", "", reported_target, error);
     busy_ = false;
   }
 

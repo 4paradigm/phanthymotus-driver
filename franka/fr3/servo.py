@@ -882,8 +882,7 @@ class FrankaServoPlugin:
         finally:
             if not committed:
                 with self._lock:
-                    if self._lifecycle_epoch == epoch:
-                        self._starting = False
+                    self._starting = False
         return self._info()
 
     def _open(self, topic: str, epoch: int | None = None):

@@ -1487,6 +1487,19 @@ class FrankaServoTests(unittest.TestCase):
         self.assertFalse(t.is_alive())
         self.assertTrue(mgr.released.wait(1.0))
         self.assertEqual(start_result[0]["state"], "idle")
+        # Card must remain re-armable after a cancelled start (not wedged with _starting=True).
+        mgr.sess.snapshot = lambda: {
+            "connected": True,
+            "q": [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0],
+            "data_age_ms": 5,
+            "timestamp_ms": 1000,
+        }
+        restarted = plugin.dispatch(
+            "start",
+            {"input_topic": "/vla/control/joint", "confirm_motion": True, "robot_ip": "172.16.0.3"},
+        )
+        self.assertEqual(restarted["state"], "running")
+        plugin.dispatch("stop", {})
 
 
 if __name__ == "__main__":
