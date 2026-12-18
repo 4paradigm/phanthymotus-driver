@@ -19,7 +19,9 @@ Add `vision_capture` to the canvas and choose the RGB camera in the photo or
 record action. The menu lists configured RGB `ext_camera` instances. Start the
 selected instance before capturing. Direct calls may omit the instance when
 exactly one fresh RGB source is available. Stopping the capture card leaves the
-camera stream running.
+camera stream running. With multiple fresh RGB sources, `info` reports
+`ready` and asks for an explicit `external_instance_id`. An enabled card
+reports `waiting_for_camera` only when no RGB source is fresh.
 
 `capture_photo` returns the saved JPEG path after a new frame arrives.
 `record_video` accepts an integer `duration_s` from 1 to the configured limit
@@ -33,6 +35,8 @@ The service puts completed files in the persistent
 `/opt/phanthy-motus/data/vision_capture/franka/fr3` directory. The channel
 path in completed results points to the corresponding Core data mount. Set
 `PHANTHY_CHANNEL_OUTPUT_DIR` if that mount differs from `/work/resource`.
+A custom output directory outside the data mount returns only the local
+`file_path` for both photos and videos, without a `channel_reply_path`.
 
 The FR3 image installs Ubuntu's FFmpeg runtime for libx264 encoding and
 ffprobe validation. The shared ROS base omits these tools. OpenCV's bundled

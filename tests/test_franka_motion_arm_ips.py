@@ -82,15 +82,20 @@ class StandaloneHostTests(unittest.TestCase):
     def test_capture_wiring_uses_the_registered_camera_and_core_executor(self):
         executor = object()
         camera, capture = Mock(), Mock()
-        for enabled, core in ((True, executor), (False, executor), (True, None)):
+        for enabled, core in ((True, executor), (False, executor), (True, None), (False, None)):
             with self.subTest(enabled=enabled, core=core is not None):
                 settings = {"enabled": enabled, "fps": 10}
                 ros2 = SimpleNamespace(executor_core=core)
-                with patch("franka.fr3.camera.ExtCameraPlugin", return_value=camera) as camera_factory, \
+                with patch("builtins.print") as log, \
+                     patch("franka.fr3.camera.ExtCameraPlugin", return_value=camera) as camera_factory, \
                      patch("franka.fr3.vision_capture.VisionCapturePlugin", return_value=capture) as capture_factory:
                     cards = joints.device.build_plugins(
                         {"motion_arm_ips": OLD, "vision_capture": settings}, "franka",
                         ros2, access_configured=lambda: False)
+                warnings = [c.args[0] for c in log.call_args_list if "vision_capture" in c.args[0]]
+                self.assertEqual(len(warnings), int(enabled and core is None))
+                if warnings:
+                    self.assertIn("core_domain_id", warnings[0])
                 camera_factory.assert_called_once_with({}, "franka", ros2)
                 self.assertIn(camera, cards)
                 if enabled and core is not None:

@@ -1,6 +1,6 @@
 """common/snapshot_archive: the camera-independent half of vision_capture cards.
 
-Tests go through the module's interface only: save_photo / list_files /
+Tests cover the MP4 publication checks and the archive interface: save_photo / list_files /
 delete_file / build_channel_path / validate_filename, acp_notify, RecordingSlot.
 Cameras are in-memory FrameSources; Agent Core is either a recorder function or a
 real localhost HTTP server.
@@ -69,6 +69,20 @@ def test_save_writes_the_frame_and_reports_it(tmp_path):
     assert Path(result["file_path"]) == tmp_path / "photos" / "hall.jpg"
     assert (tmp_path / "photos" / "hall.jpg").read_bytes() == JPEG
     assert photos(tmp_path) == ["hall.jpg"]  # 没有残留的临时文件
+
+
+def test_photo_resolves_channel_path_once_at_the_supplied_mount(tmp_path):
+    seen = []
+
+    def resolve(path):
+        seen.append(path)
+        return "/core/" + path.name
+
+    photo = sa.save_photo(Source(), tmp_path, "mapped", channel_path=resolve)
+    assert seen == [tmp_path / "photos/mapped.jpg"]
+    assert photo["channel_reply_path"] == "/core/mapped.jpg"
+    local = sa.save_photo(Source(), tmp_path, "local", channel_path=lambda path: None)
+    assert local["ok"] and "channel_reply_path" not in local
 
 
 def test_auto_name_uses_prefix_and_never_collides(tmp_path):
@@ -834,3 +848,15 @@ def test_remove_partial(tmp_path):
     clip.write_bytes(b"x")
     assert sa.remove_partial(clip) is None and not clip.exists()
     assert sa.remove_partial(clip) is None  # 已不存在也不算错
+
+
+@pytest.mark.parametrize("invalid", [
+    {"codec_name": "mjpeg"}, {"height": 0}, {"duration": "4.934"}, {"nb_frames": "74"},
+])
+def test_mp4_probe_rejects_an_invalid_stream(monkeypatch, invalid):
+    stream = {"codec_name": "h264", "codec_type": "video", "width": 1280, "height": 720,
+              "duration": "5.000", "nb_frames": "75", **invalid}
+    metadata = {"streams": [stream], "format": {"duration": "5.000"}}
+    monkeypatch.setattr(sa.subprocess, "check_output", lambda *a, **kw: json.dumps(metadata))
+    with pytest.raises(RuntimeError, match="invalid"):
+        sa._probe_silent_h264("clip.mp4", 5, 15)

@@ -82,9 +82,8 @@ RUN apt-get update \
         libpocofoundation80 libpoconet80 libfmt8 libtinyxml2-9 libconsole-bridge1.0 \
         libboost-filesystem1.74.0 libboost-serialization1.74.0 \
         libassimp5 liboctomap1.9 libtinyxml2.6.2v5 libusb-1.0-0 python3-pip ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN ffprobe -version >/dev/null \
+    && rm -rf /var/lib/apt/lists/* \
+    && ffprobe -version >/dev/null \
     && ffmpeg -hide_banner -encoders | grep -q ' libx264 '
 
 COPY --from=builder /usr/local/lib/libfranka.so.0.18.1 /usr/local/lib/

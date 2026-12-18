@@ -947,8 +947,11 @@ def build_plugins(config, namespace, ros2, access_configured=None):
     capture_config = config.get("vision_capture", {})
     capture = []
     core_executor = getattr(ros2, "executor_core", None)
-    if core_executor is not None and capture_config.get("enabled", True):
-        capture.append(VisionCapturePlugin(capture_config, core_executor, camera))
+    if capture_config.get("enabled", True):
+        if core_executor is None:
+            print("[fr3] vision_capture unavailable: no Core executor; check ros.core_domain_id", flush=True)
+        else:
+            capture.append(VisionCapturePlugin(capture_config, core_executor, camera))
     if access_configured is None:
         from franka.fr3.arm_ip_sync import access_configured
     if not access_configured():

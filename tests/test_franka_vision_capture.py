@@ -124,6 +124,34 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
 
 
+def test_info_distinguishes_camera_availability_from_selection(capture):
+    card, camera, _ = capture
+    for names in (["wrist", "top", "side"], [], ["wrist"]):
+        camera.rgb_sources.reset_mock()
+        camera.rgb_sources.return_value = {name: route(name) for name in names}
+        info = card.dispatch("info", {})
+        assert info["state"] == ("ready" if names else "waiting_for_camera")
+        if len(names) == 1:
+            assert info["external_instance_id"] == "wrist"
+            assert info["latest_frame_age_s"] == 0
+        else:
+            assert info["source"] is None and info["latest_frame_age_s"] is None
+            assert info["message"]
+        if len(names) > 1:
+            assert "external_instance_id" in info["message"]
+        camera.rgb_sources.assert_called_once_with()
+
+
+def test_photo_uses_only_the_core_mount_mapping(capture, jpeg, monkeypatch, tmp_path):
+    card, _, _ = capture
+    monkeypatch.setattr(media, "DATA_ROOT", tmp_path)
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/core")
+    card._output = tmp_path / "vision_capture/franka/fr3"
+    install_frames(card, jpeg, monkeypatch)
+    photo = card.dispatch("capture_photo", {})
+    assert photo["channel_reply_path"] == f"/core/vision_capture/franka/fr3/photos/{photo['filename']}"
+
+
 def test_bad_jpeg_and_rebinding_leave_no_photo(capture, jpeg, monkeypatch, tmp_path):
     card, camera, _ = capture
     install_frames(card, b"\xff\xd8bad\xff\xd9", monkeypatch)
@@ -267,6 +295,7 @@ def test_real_h264_output(capture, jpeg, monkeypatch, fps, duration):
     status, payload = wait_terminal(card, notify, result)
     assert status == "completed", payload
     assert path.stat().st_size > 0
+    assert "channel_reply_path" not in payload
     assert payload["recorded_duration_s"] == duration
     assert not list(path.parent.glob(".*"))
 
