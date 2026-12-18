@@ -21,12 +21,12 @@ camera_rgb:
   max_width: 640
   autostart: true
 expression:
-  # Optional conversation speech hook. Set emotion: speaking to enable the
-  # built-in Q1 animation, or set e_path to an MP4 accessible to Q1 firmware.
+  # Optional conversation speech hook. Enable the built-in Q1 animation with
+  # emotion: speaking or deployment environment Q1_SPEAKING_EMOTION=speaking.
   effects:
     on_speaking: {emotion: "", e_path: "", repeat: 0}
   idle_e_path: ""
   idle_hold: false
 # Defaults to the local IPv4 selected by the Q1 SDK's wired link and the
-# driver's image port. Override image_host or image_port here if necessary.
+# driver's default image port (15849). Deployment overrides: Q1_SCREEN_IMAGE_HOST/PORT.
 screen_media: {}

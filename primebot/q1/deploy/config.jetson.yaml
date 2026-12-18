@@ -6,6 +6,7 @@ ros:
   core_domain_id: 42
 expression:
   # Optional conversation speech hook (events from the connected Core).
+  # Deployment environment Q1_SPEAKING_EMOTION=speaking also enables it.
   effects:
     on_speaking: {emotion: "", e_path: "", repeat: 0}
   idle_e_path: ""

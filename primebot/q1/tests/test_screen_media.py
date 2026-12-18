@@ -39,7 +39,8 @@ class ScreenMediaTests(unittest.TestCase):
         environment = patch.dict(os.environ)
         environment.start()
         self.addCleanup(environment.stop)
-        os.environ.pop("Q1_ROBOT_IP", None)
+        for name in ("Q1_ROBOT_IP", "Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT"):
+            os.environ.pop(name, None)
         self.screen = ExpressionCard.__new__(ExpressionCard)
         self.screen.lock = threading.Lock()
         self.screen.closed = threading.Event()
@@ -153,7 +154,8 @@ class ScreenMediaTests(unittest.TestCase):
         try:
             for result in (self.media.dispatch("reset", {}),
                            self.screen.dispatch("play", {"emotion":"happy"}),
-                           self.media.dispatch("draw", {"drawing":"[]"})):
+                           self.media.dispatch("draw", {"drawing":"[]"}),
+                           self.screen.dispatch("info", {}), self.media.dispatch("info", {})):
                 self.assertEqual(result["state"], "busy")
                 self.assertIs(result["busy"], True)
                 self.assertIs(result["request_sent"], False)
@@ -168,6 +170,21 @@ class ScreenMediaTests(unittest.TestCase):
         self.media.dispatch("reset", {})
         self.screen._request.assert_called_with("reset", {})
         self.assertIsNone(self.media.dispatch("info", {})["playback_completed"])
+
+    def test_both_cards_share_the_same_neutral_info_snapshot(self):
+        media_info = self.media.dispatch("info", {})
+        self.assertEqual(self.screen.dispatch("info", {}), media_info)
+        self.assertFalse(media_info["busy"])
+        self.assertIsNone(media_info["last_request"])
+        self.assertIsNone(media_info["playback_completed"])
+        self.assertIsNone(self.media.images.server)
+
+        self.media.dispatch("play_video", {"path": "/opt/demo.mp4", "loop_count": 3})
+        last_request = self.screen.last_request.copy()
+        self.screen._request.reset_mock()
+        self.assertEqual(self.screen.dispatch("info", {}), self.media.dispatch("info", {}))
+        self.assertEqual(self.screen.last_request, last_request)
+        self.assertEqual([entry.args[0] for entry in self.screen._request.call_args_list], ["info", "info"])
 
     def test_admission_vs_playback_completion(self):
         spec = playback_spec("play_video", {"path":"/opt/demo.mp4","loop_count":3})
@@ -322,15 +339,37 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertFalse(reply["request_sent"])
         self.screen._request.assert_not_called()
 
+    def test_unverified_loopback_explains_the_image_host_override(self):
+        for config, override, label in (
+            ({"image_host": "127.0.0.1"}, {}, "image_host"),
+            ({}, {"Q1_SCREEN_IMAGE_HOST": "127.0.0.1"}, "Q1_SCREEN_IMAGE_HOST"),
+        ):
+            with self.subTest(config=config, override=override):
+                media = ScreenMediaCard(self.screen, {**config, "image_port": 0})
+                self.addCleanup(media.stop)
+                endpoint = Mock(side_effect=RuntimeError("no direct link"))
+                with patch.dict(os.environ, {"Q1_ROBOT_IP": "192.0.2.1", **override}), patch.dict(
+                    sys.modules, {"sdk_network": NS(wired_endpoint=endpoint)}
+                ), patch("screen_media.ThreadingHTTPServer") as listen:
+                    reply = media.dispatch("draw", {"drawing": "[]"})
+                self.assertEqual(reply["state"], "error")
+                self.assertIn(label, reply["message"])
+                self.assertIn("Q1 可访问", reply["message"])
+                self.assertFalse(reply["request_sent"])
+                endpoint.assert_called_once_with("192.0.2.1")
+                listen.assert_not_called()
+        self.screen._request.assert_not_called()
+
     def test_remote_q1_cannot_be_given_a_loopback_image_url(self):
-        for host, endpoint in (("127.0.0.1", ("eth0", "192.0.2.2")),
-                               ("127.0.0.2", ("eth0", "192.0.2.2")),
-                               (None, ("eth0", "127.0.0.1"))):
-            with self.subTest(host=host):
+        for host, endpoint, override in (("127.0.0.1", ("eth0", "192.0.2.2"), {}),
+                                         ("127.0.0.2", ("eth0", "192.0.2.2"), {}),
+                                         (None, ("eth0", "127.0.0.1"), {}),
+                                         (None, ("eth0", "192.0.2.2"), {"Q1_SCREEN_IMAGE_HOST": "127.0.0.1"})):
+            with self.subTest(host=host, override=override):
                 media = ScreenMediaCard(self.screen, {"image_host": host, "image_port": 0})
                 self.addCleanup(media.stop)
                 wired_endpoint = Mock(return_value=endpoint)
-                with patch.dict(os.environ, {"Q1_ROBOT_IP": "192.0.2.1"}), patch.dict(
+                with patch.dict(os.environ, {"Q1_ROBOT_IP": "192.0.2.1", **override}), patch.dict(
                     sys.modules, {"sdk_network": NS(wired_endpoint=wired_endpoint)}
                 ), patch("screen_media.ThreadingHTTPServer") as listen:
                     reply = media.dispatch("draw", {"drawing": "[]"})
@@ -363,6 +402,39 @@ class ScreenMediaTests(unittest.TestCase):
                 self.assertEqual(media.dispatch("draw", {"drawing": "[]"})["state"], "error")
                 self.assertIsNone(media.images.server)
                 self.screen._request.assert_not_called()
+
+    def test_deployment_image_host_and_port_override_config_independently(self):
+        for config, env in (
+            ({"image_host": "bad", "image_port": 0}, {"Q1_SCREEN_IMAGE_HOST": "127.0.0.1", "Q1_SCREEN_IMAGE_PORT": ""}),
+            ({"image_host": "127.0.0.1", "image_port": "bad"}, {"Q1_SCREEN_IMAGE_HOST": "", "Q1_SCREEN_IMAGE_PORT": "0"}),
+            ({"image_host": "127.0.0.1", "image_port": 0}, {"Q1_SCREEN_IMAGE_HOST": "", "Q1_SCREEN_IMAGE_PORT": ""}),
+        ):
+            with self.subTest(config=config, env=env):
+                images = TemporaryImages(config)
+                self.addCleanup(images.stop)
+                with patch.dict(os.environ, env):
+                    url = images.publish(b"png")
+                self.assertTrue(url.startswith("http://127.0.0.1:"))
+                with urlopen(url, timeout=2) as response:
+                    self.assertEqual(response.read(), b"png")
+
+    def test_invalid_deployment_override_fails_only_when_publishing(self):
+        for variable, values in (
+            ("Q1_SCREEN_IMAGE_PORT", ("-1", "65536", " 80", "1.5", "1_000", "１２３", "bad")),
+            ("Q1_SCREEN_IMAGE_HOST", ("localhost", "0.0.0.0", "127.0.0.1 ")),
+        ):
+            for value in values:
+                with self.subTest(variable=variable, value=value), patch.dict(os.environ, {variable: value}):
+                    media = ScreenMediaCard(self.screen, {"image_host": "127.0.0.1", "image_port": 0})
+                    self.addCleanup(media.stop)
+                    self.assertTrue(media.dispatch("reset", {})["accepted"])
+                    self.screen._request.reset_mock()
+                    result = media.dispatch("draw", {"drawing": "[]"})
+                    self.assertEqual(result["state"], "error")
+                    self.assertIn(variable, result["message"])
+                    self.assertFalse(result["request_sent"])
+                    self.assertIsNone(media.images.server)
+                    self.screen._request.assert_not_called()
 
     def test_empty_config_and_bad_font_do_not_prevent_screen_dispatch(self):
         default_media = ScreenMediaCard(self.screen, None)

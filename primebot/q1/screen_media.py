@@ -184,32 +184,47 @@ class TemporaryImages:
             return f"http://{self.server.server_address[0]}:{self.server.server_port}{key}"
 
     def _start(self):
-        port = integer(self.port, 0, 65535, "image_port")
-        host = self.host
+        port_env = os.environ.get("Q1_SCREEN_IMAGE_PORT")
+        if port_env:
+            if not port_env.isascii() or not port_env.isdecimal():
+                raise ValueError("Q1_SCREEN_IMAGE_PORT 必须是 0 至 65535 的整数")
+            port = integer(int(port_env), 0, 65535, "Q1_SCREEN_IMAGE_PORT")
+        else:
+            port = integer(self.port, 0, 65535, "image_port")
+        host_env = os.environ.get("Q1_SCREEN_IMAGE_HOST")
+        host = host_env or self.host
+        host_label = "Q1_SCREEN_IMAGE_HOST" if host_env else "image_host"
+        auto_host = host is None or host == ""
         robot = os.environ.get("Q1_ROBOT_IP")
         endpoint = None
-        if host is None or host == "":
+        if auto_host:
             if not robot:
-                raise RuntimeError("请配置 Q1_ROBOT_IP 或 screen_media.image_host 以发布临时图片")
+                raise RuntimeError("请配置 Q1_ROBOT_IP、Q1_SCREEN_IMAGE_HOST 或 screen_media.image_host 以发布临时图片")
             from sdk_network import wired_endpoint
             try:
                 endpoint = wired_endpoint(robot)
             except (OSError, ValueError, RuntimeError) as exc:
-                raise RuntimeError("无法自动确定图片地址，请配置 screen_media.image_host 为 Q1 可访问的本机 IPv4 地址") from exc
+                raise RuntimeError("无法自动确定图片地址，请配置 Q1_SCREEN_IMAGE_HOST 或 screen_media.image_host 为 Q1 可访问的本机 IPv4 地址") from exc
             host = endpoint[1] if endpoint else robot
         if not isinstance(host, str):
-            raise ValueError("image_host 须为 Q1 可访问的本机 IPv4 地址")
-        address = IPv4Address(host)
+            raise ValueError(f"{host_label} 须为 Q1 可访问的本机 IPv4 地址")
+        try:
+            address = IPv4Address(host)
+        except ValueError as exc:
+            raise ValueError(f"{host_label} 须为 Q1 可访问的本机 IPv4 地址") from exc
         if address.is_unspecified:
-            raise ValueError("image_host 须为 Q1 可访问的本机 IPv4 地址")
+            raise ValueError(f"{host_label} 须为 Q1 可访问的本机 IPv4 地址")
         if address.is_loopback and robot:
             # A loopback URL only works for firmware on this host. The SDK
             # reports an external endpoint when the driver runs beside the Q1.
-            if self.host:
+            if not auto_host:
                 from sdk_network import wired_endpoint
-                endpoint = wired_endpoint(robot)
+                try:
+                    endpoint = wired_endpoint(robot)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise RuntimeError(f"无法确认 Q1 是否与驱动同机，请将 {host_label} 设为 Q1 可访问的本机 IPv4 地址") from exc
             if endpoint is not None:
-                raise ValueError("外接 Q1 无法访问回环地址，请使用 Q1 可访问的本机 IPv4 地址作为 image_host")
+                raise ValueError(f"外接 Q1 无法访问回环地址，请使用 Q1 可访问的本机 IPv4 地址作为 {host_label}")
         images = self
 
         class Handler(BaseHTTPRequestHandler):

@@ -576,6 +576,14 @@ hook bindings.
 An invalid configuration disables automatic effects and reports the reason in
 `info.speech_effect.config_error`. Manual screen commands remain available.
 
+The standard driver service and standalone Jetson Compose deployment accept
+environment overrides. Set `Q1_SPEAKING_EMOTION=speaking` when starting the
+driver to enable the built-in effect without editing the image's config file.
+For custom media, use `Q1_SPEAKING_E_PATH` instead. `Q1_SPEAKING_REPEAT`,
+`Q1_SPEAKING_IDLE_E_PATH` and `Q1_SPEAKING_IDLE_HOLD` (true/false) override
+those individual settings. Nonempty environment values take precedence over
+the corresponding YAML values; the two speaking media selectors are exclusive.
+
 This driver does not bundle the original A3 speaking or idle image/video assets.
 Use the Q1 built-in animations above until the actual media files are supplied
 and prepared on the Q1. Paths from an A3 deployment or the driver container do
@@ -589,6 +597,10 @@ grace period delays the speech-end transition, allowing a newer speaking event
 to supersede the scheduled release. Repeated speaking events while the effect
 is already showing and starts within the 0.5 s throttle interval do not restart
 the animation.
+If the shared screen lock is busy, conversation hooks return a scheduled state
+and are processed in order outside Core's HTTP request. Automatic SDK calls
+use a one-second reply budget; a slow or lost reply remains unknown, and the
+matching speech-end event still participates in screen ownership arbitration.
 
 For a Core reached over HTTPS, `AGENT_CORE_CA_CERT` selects its trusted CA
 certificate. The locally hosted Core can use its self-signed certificate with
@@ -650,7 +662,11 @@ For every play request, `accepted=true` means the vendor service admitted the
 request. The SDK has no screen readback or playback-completion notification.
 `playback_completed` remains null; a lost response gives unknown status without
 automatic retry. The local `request_id`, when available, links a reply to
-`info.last_request`. Existing firmware screen priorities or external clients can
+`info.last_request`. Both cards query service readiness through the shared
+worker and return its busy/status snapshot; the query leaves screen contents
+in place. Invalid inputs to the existing expression actions retain their
+MCP validation error contract, while screen_media reports errors in its
+workbench reply. Existing firmware screen priorities or external clients can
 replace content independently. The optional speaking effect and its manual
 override behavior are described in [Speaking face effect](#speaking-face-effect-opt-in).
 
@@ -699,8 +715,12 @@ PNG in memory and lazily starts a small HTTP server bound to the local IPv4
 selected by the SDK's direct wired link to `Q1_ROBOT_IP`. The default port is 15849. Set
 `screen_media.image_host` to an explicit local IPv4 reachable by the Q1 if needed,
 and `screen_media.image_port` to a free port. Host networking is already used by
-the Q1 deployment. Only generated PNG content is served, via unique URLs;
-the latest 16 images are retained in memory and cleared when the driver stops.
+the Q1 deployment. The Compose service also exposes `Q1_SCREEN_IMAGE_HOST` and
+`Q1_SCREEN_IMAGE_PORT` (the nonempty environment values override YAML).
+Only generated PNG content is served, via unique URLs; the latest 16 images
+are retained in memory and cleared when the driver stops. The listener lasts
+for the driver process's lifetime. Canvas stop leaves the displayed media and
+its temporary URL available to the firmware until the driver shuts down.
 The robot must be able to fetch this address. The loopback address is usable
 for a verified host-local Q1 or a local fixture, while a remote Q1 needs an
 address reachable over its network. User-supplied image URLs are fetched by

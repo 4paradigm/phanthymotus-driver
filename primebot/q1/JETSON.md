@@ -44,6 +44,8 @@ expression:
   idle_hold: false
 ```
 
+Compose 启动时设置 `Q1_SPEAKING_EMOTION=speaking` 也可启用临时内置动画。图片服务地址与端口可通过 `Q1_SCREEN_IMAGE_HOST` 和 `Q1_SCREEN_IMAGE_PORT` 覆盖。其他动画路径、循环及空闲动画环境变量见 README。
+
 Jetson 专用入口提供屏幕钩子接收能力，原生 `tts` 卡由普通 Q1 Bundle 提供。Jetson 连接的 Core 可以向其发送已有的 Perception 播报钩子。配置启用后，暂以 Q1 内置 speaking（3027）和 calm（3001）表情进行联动，`repeat: 0` 请求循环播放说话表情。实际原始视频文件准备好后，可清空 `emotion`，将 `e_path` 设置为 Q1 固件能读取的绝对 MP4 路径。`idle_e_path` 和 `idle_hold` 只在结束自动说话表情时生效，其中 `idle_hold: true` 必须提供有效的 idle_e_path。仓库未内置 A3 的原始说话或静默媒体文件。详见 [Speaking face effect](README.md#speaking-face-effect-opt-in)。
 
 准备验收后再执行：

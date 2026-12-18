@@ -1,10 +1,11 @@
 """Speech state hooks over the shared Q1 screen, with no robot or ROS worker."""
+import os
 import sys
 import threading
 import unittest
 from collections import deque
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 Q1_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -27,7 +28,10 @@ UNKNOWN = {"state": "unknown", "accepted": None, "request_sent": None,
 
 class ScreenFixture:
     def __init__(self, config):
-        self.card = ExpressionCard(93, config)
+        keys = ("Q1_SPEAKING_EMOTION", "Q1_SPEAKING_E_PATH", "Q1_SPEAKING_REPEAT",
+                "Q1_SPEAKING_IDLE_E_PATH", "Q1_SPEAKING_IDLE_HOLD")
+        with patch.dict(os.environ, {key: "" for key in keys}):
+            self.card = ExpressionCard(93, config)
         self.media = ScreenMediaCard(self.card, {})
         self.playbacks = []
         self.responses = deque()
@@ -67,6 +71,14 @@ class ScreenFixture:
         for _, run in timers:
             run()
 
+    def wait_deferred(self):
+        worker = self.card.speech_effect._deferred_thread
+        if worker is not None:
+            worker.join(timeout=2)
+            assert not worker.is_alive()
+        with self.card.lock:
+            pass
+
     def info(self):
         return self.card.dispatch("info", {})["speech_effect"]
 
@@ -81,6 +93,14 @@ class SpeechFaceTest(unittest.TestCase):
         self.assertEqual(spec["type"], "emotion")
         self.assertEqual(spec["emotion_ids"], [EMOTIONS[emotion]])
         self.assertEqual(spec["loop_count"], repeat)
+
+    def call_without_waiting(self, callback):
+        results = []
+        worker = threading.Thread(target=lambda: results.append(callback()), daemon=True)
+        worker.start()
+        worker.join(timeout=1)
+        self.assertFalse(worker.is_alive(), "hook may not wait for a busy screen")
+        return results[0]
 
     def test_hooks_are_internal_and_require_configuration(self):
         enabled = self.fixture()
@@ -262,6 +282,8 @@ class SpeechFaceTest(unittest.TestCase):
             self.assertTrue(preparing.wait(2))
             hook_thread.start()
             self.assertTrue(hook_started.wait(2))
+            hook_thread.join(0.5)
+            self.assertFalse(hook_thread.is_alive(), "hook may not wait for a busy screen")
         finally:
             may_finish.set()
             manual_thread.join(2)
@@ -269,11 +291,63 @@ class SpeechFaceTest(unittest.TestCase):
                 hook_thread.join(2)
         self.assertFalse(manual_thread.is_alive())
         self.assertFalse(hook_thread.is_alive())
+        f.wait_deferred()
         self.assertTrue(results["manual"]["accepted"])
         self.assertFalse(results["hook"]["request_sent"])
+        self.assertEqual(results["hook"]["state"], "scheduled")
         self.assertEqual(len(f.playbacks), 1)
         self.assertEqual(f.playbacks[0]["file_paths"], ["/opt/drawing.png"])
         self.assertEqual(f.info()["showing"], "manual")
+
+    def test_hook_and_delayed_release_use_short_transport_reply_budget(self):
+        f = self.fixture()
+        self.assertTrue(f.start("first")["accepted"])
+        f.card._request.assert_called_with("play_effect", {"emotion": "speaking", "loop_count": 0},
+                                           reply_timeout=1.0)
+        f.idle("first", True)
+        f.run_timers()
+        f.card._request.assert_called_with("reset", {}, reply_timeout=1.0)
+
+    def test_terminal_is_deferred_while_screen_lock_is_busy(self):
+        for trace in (None, "native"):
+            with self.subTest(trace=trace):
+                f = self.fixture()
+                f.start(trace)
+                f.card.lock.acquire()
+                try:
+                    result = self.call_without_waiting(lambda: f.idle(trace, True if trace else None))
+                    self.assertEqual(result, {"state": "scheduled", "request_sent": False})
+                    self.assertEqual(len(f.playbacks), 1)
+                    self.assertFalse(f.timers)
+                finally:
+                    f.card.lock.release()
+                f.wait_deferred()
+                self.assertEqual(len(f.timers), 1)
+                self.assertEqual(f.timers[0][0], 0.3)
+                f.run_timers()
+                self.assertEqual(len(f.playbacks), 2)
+                self.assert_emotion(f.playbacks[-1], "calm", 1)
+                self.assertFalse(f.info()["speaking"])
+
+    def test_deferred_new_speaking_overtakes_older_release_only_by_sequence(self):
+        f = self.fixture()
+        f.start("first")
+        f.idle("first", True)
+        f.card.lock.acquire()
+        try:
+            self.assertEqual(self.call_without_waiting(lambda: f.start("second"))["state"], "scheduled")
+            # The timer fires after the new hook arrived during the same busy interval.
+            # Both must drain in arrival order, so the old release becomes stale.
+            self.call_without_waiting(f.run_timers)
+        finally:
+            f.card.lock.release()
+        f.wait_deferred()
+        self.assertEqual(len(f.playbacks), 1)
+        self.assertTrue(f.info()["speaking"])
+        f.idle("second", True)
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[-1], "calm", 1)
 
     def test_manual_media_takes_priority_over_pending_release_and_new_hooks(self):
         f = self.fixture()
@@ -444,6 +518,7 @@ class SpeechFaceTest(unittest.TestCase):
         f.card.lock.acquire()
         shutdown_thread = threading.Thread(target=f.card.stop, daemon=True)
         try:
+            self.assertEqual(self.call_without_waiting(f.idle)["state"], "scheduled")
             shutdown_thread.start()
             shutdown_thread.join(2)
             self.assertFalse(shutdown_thread.is_alive())
@@ -451,7 +526,10 @@ class SpeechFaceTest(unittest.TestCase):
         finally:
             f.card.lock.release()
             shutdown_thread.join(2)
+        f.wait_deferred()
         self.assertEqual(len(f.playbacks), 1)
+        self.assertEqual(f.start()["state"], "skipped")
+        self.assertIsNone(f.card.speech_effect._deferred_thread)
 
     def test_busy_canvas_stop_does_not_wait_or_change_pending_release(self):
         f = self.fixture()

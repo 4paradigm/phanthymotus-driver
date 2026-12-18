@@ -17,6 +17,7 @@ class SpeakingArbiter:
     MANUAL_HOLD_SEC = 10.0
     MAX_MANUAL_HOLD_SEC = 120.0
     RECENT_TERMINALS = 64
+    HOOK_REPLY_TIMEOUT_SEC = 1.0
 
     def __init__(self, lock, closed, send, speaking_request, idle_request, *,
                  clock=time.monotonic, schedule=_start_timer):
@@ -27,6 +28,9 @@ class SpeakingArbiter:
         self.idle_request = idle_request
         self.clock = clock
         self.schedule = schedule
+        self._deferred = deque()
+        self._deferred_lock = threading.Lock()
+        self._deferred_thread = None
         self.speech_seq = 0
         self.pending_release = None
         self.speaking = False
@@ -42,56 +46,98 @@ class SpeakingArbiter:
         trace = args.get("q1_native_trace")
         if trace is not None and (not isinstance(trace, str) or not 1 <= len(trace) <= 128):
             raise ValueError("q1_native_trace 须为 1 至 128 字符的字符串")
-        with self.lock:
+        after_speech = args.get("after_speech") is True
+        return self._run_or_defer(lambda: self._apply_hook(hook, trace, after_speech))
+
+    def _run_or_defer(self, callback):
+        """Run on the free screen lock, or preserve hook order outside Core's HTTP thread."""
+        with self._deferred_lock:
             if self.closed.is_set():
                 return {"state": "skipped", "request_sent": False}
-            if hook == "on_idle":
-                # Core tool calls can outlive the hook sender's HTTP timeout.
-                # Remember actual native terminals even if they arrive first.
-                if (trace is not None and args.get("after_speech") is True
-                        and trace not in self.terminal_traces):
-                    self.terminal_traces.append(trace)
-                # A3 perception TTS emits an unmarked idle event. On Q1's native
-                # TTS we have a correlated real terminal and need not interpret
-                # a Core turn-end (also on_idle) as the end of actual speech.
-                if ((trace is not None and (trace != self.native_trace or args.get("after_speech") is not True))
-                        or (trace is None and self.native_trace is not None)
-                        or not (self.speaking or self.showing == "on_speaking")):
-                    return {"state": "skipped", "request_sent": False}
-                seq = self.speech_seq
-                if self.pending_release == seq:
-                    return {"state": "skipped", "request_sent": False}
-                self.pending_release = seq
-                self.schedule(self.SPEECH_END_GRACE_SEC, lambda: self.release_after_speech(seq))
+            if self._deferred_thread is not None or self._deferred or not self.lock.acquire(blocking=False):
+                self._deferred.append(callback)
+                if self._deferred_thread is None:
+                    thread = threading.Thread(target=self._drain_deferred, name="q1-screen-hooks", daemon=True)
+                    try:
+                        thread.start()
+                    except RuntimeError as exc:
+                        print(f"[expression] hook worker failed to start: {type(exc).__name__}", flush=True)
+                        return {"state": "error", "request_sent": False}
+                    self._deferred_thread = thread
                 return {"state": "scheduled", "request_sent": False}
+        try:
+            return callback()
+        finally:
+            self.lock.release()
 
-            if trace in self.terminal_traces:
+    def _drain_deferred(self):
+        while True:
+            with self.lock:
+                with self._deferred_lock:
+                    if self.closed.is_set() or not self._deferred:
+                        self._deferred.clear()
+                        self._deferred_thread = None
+                        return
+                    callback = self._deferred.popleft()
+                try:
+                    callback()
+                except Exception as exc:
+                    print(f"[expression] deferred hook failed: {type(exc).__name__}", flush=True)
+
+    def _apply_hook(self, hook, trace, after_speech):
+        """Caller owns the shared screen lock."""
+        if self.closed.is_set():
+            return {"state": "skipped", "request_sent": False}
+        if hook == "on_idle":
+            # Core tool calls can outlive the hook sender's HTTP timeout.
+            # Remember actual native terminals even if they arrive first.
+            if trace is not None and after_speech and trace not in self.terminal_traces:
+                self.terminal_traces.append(trace)
+            # A3 perception TTS emits an unmarked idle event. On Q1's native
+            # TTS we have a correlated real terminal and need not interpret
+            # a Core turn-end (also on_idle) as the end of actual speech.
+            if ((trace is not None and (trace != self.native_trace or not after_speech))
+                    or (trace is None and self.native_trace is not None)
+                    or not (self.speaking or self.showing == "on_speaking")):
                 return {"state": "skipped", "request_sent": False}
-            if self.native_trace is not None and (trace == self.native_trace or (
-                    trace is None and self.pending_release != self.speech_seq)):
+            seq = self.speech_seq
+            if self.pending_release == seq:
                 return {"state": "skipped", "request_sent": False}
-            self.speech_seq += 1
-            self.speaking = True
-            self.native_trace = trace
-            now = self.clock()
-            if (self.showing == "on_speaking" or now < self.manual_until
-                    or (self.last_speaking is not None and now - self.last_speaking < self.THROTTLE_SEC)):
-                return {"state": "skipped", "request_sent": False}
-            result = self.send(*self.speaking_request, hook="on_speaking")
-            if result.get("accepted") is True or result.get("state") == "unknown":
-                self.showing = "on_speaking"
-                self.manual_until = 0.0
-                self.last_speaking = now
-            return result
+            self.pending_release = seq
+            self.schedule(self.SPEECH_END_GRACE_SEC, lambda: self.release_after_speech(seq))
+            return {"state": "scheduled", "request_sent": False}
+
+        if trace in self.terminal_traces:
+            return {"state": "skipped", "request_sent": False}
+        if self.native_trace is not None and (trace == self.native_trace or (
+                trace is None and self.pending_release != self.speech_seq)):
+            return {"state": "skipped", "request_sent": False}
+        self.speech_seq += 1
+        self.speaking = True
+        self.native_trace = trace
+        now = self.clock()
+        if (self.showing == "on_speaking" or now < self.manual_until
+                or (self.last_speaking is not None and now - self.last_speaking < self.THROTTLE_SEC)):
+            return {"state": "skipped", "request_sent": False}
+        result = self.send(*self.speaking_request, hook="on_speaking", reply_timeout=self.HOOK_REPLY_TIMEOUT_SEC)
+        if result.get("accepted") is True or result.get("state") == "unknown":
+            self.showing = "on_speaking"
+            self.manual_until = 0.0
+            self.last_speaking = now
+        return result
 
     def release_after_speech(self, seq):
-        with self.lock:
-            if self.closed.is_set() or seq != self.speech_seq:
-                return
-            self.pending_release = None
-            self.speaking = False
-            self.native_trace = None
-            self._release()
+        # A newer speaking hook may be queued while the screen is busy. The
+        # timer must observe that hook before trying to release the old face.
+        return self._run_or_defer(lambda: self._release_sequence(seq))
+
+    def _release_sequence(self, seq):
+        if self.closed.is_set() or seq != self.speech_seq:
+            return
+        self.pending_release = None
+        self.speaking = False
+        self.native_trace = None
+        self._release(reply_timeout=self.HOOK_REPLY_TIMEOUT_SEC)
 
     def _release(self, *, reply_timeout=None):
         if self.closed.is_set() or self.showing != "on_speaking":
@@ -107,10 +153,14 @@ class SpeakingArbiter:
     def stop_canvas(self, *, blocking=True, close=False, reply_timeout=None):
         if not self.lock.acquire(blocking=blocking):
             if close:
-                self.closed.set()
+                with self._deferred_lock:
+                    self.closed.set()
+                    self._deferred.clear()
             return {"state": "busy", "busy": True, "request_sent": False, "accepted": False,
                     "playback_completed": None, "message": "正在处理另一个屏幕请求"}
         try:
+            with self._deferred_lock:
+                self._deferred.clear()
             self.speech_seq += 1
             self.pending_release = None
             self.speaking = False
@@ -118,7 +168,9 @@ class SpeakingArbiter:
             return self._release(reply_timeout=reply_timeout)
         finally:
             if close:
-                self.closed.set()
+                with self._deferred_lock:
+                    self.closed.set()
+                    self._deferred.clear()
             self.lock.release()
 
     def note_manual(self, action, loop_count, result):

@@ -30,6 +30,16 @@ class DeployContract(unittest.TestCase):
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
 
+    def test_deployments_pass_optional_screen_overrides(self):
+        import yaml
+        for fragment in ("service.yml", "compose.jetson.yaml"):
+            document = yaml.safe_load((HERE / "deploy" / fragment).read_text())
+            service = document.get("services", document)["primebot-q1"]
+            for name in ("Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT", "Q1_SPEAKING_EMOTION",
+                         "Q1_SPEAKING_E_PATH", "Q1_SPEAKING_REPEAT", "Q1_SPEAKING_IDLE_E_PATH",
+                         "Q1_SPEAKING_IDLE_HOLD"):
+                self.assertEqual(service["environment"][name], "${" + name + ":-}")
+
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         service = (HERE / 'deploy' / 'service.yml').read_text()

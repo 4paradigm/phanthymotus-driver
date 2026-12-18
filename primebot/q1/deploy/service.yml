@@ -23,6 +23,15 @@ primebot-q1:
     ROS_LOG_DIR: /tmp/q1-ros-log
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
     Q1_ROBOT_IP: ${Q1_ROBOT_IP:-10.1.1.100}
+    # The generated-PNG listener uses the host network, default port 15849.
+    # Empty optional overrides fall back to the bundled card configuration.
+    Q1_SCREEN_IMAGE_HOST: "${Q1_SCREEN_IMAGE_HOST:-}"
+    Q1_SCREEN_IMAGE_PORT: "${Q1_SCREEN_IMAGE_PORT:-}"
+    Q1_SPEAKING_EMOTION: "${Q1_SPEAKING_EMOTION:-}"
+    Q1_SPEAKING_E_PATH: "${Q1_SPEAKING_E_PATH:-}"
+    Q1_SPEAKING_REPEAT: "${Q1_SPEAKING_REPEAT:-}"
+    Q1_SPEAKING_IDLE_E_PATH: "${Q1_SPEAKING_IDLE_E_PATH:-}"
+    Q1_SPEAKING_IDLE_HOLD: "${Q1_SPEAKING_IDLE_HOLD:-}"
     Q1_MIC_PULSE_SERVER: "${Q1_MIC_PULSE_SERVER:-}"
     Q1_MIC_SOURCE: "${Q1_MIC_SOURCE:-}"
     Q1_VISION_RTSP_URL: "${Q1_VISION_RTSP_URL:-}"

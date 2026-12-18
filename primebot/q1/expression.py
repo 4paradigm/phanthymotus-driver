@@ -70,14 +70,25 @@ def speaking_requests(config):
     if not isinstance(effect, dict):
         raise ValueError("expression.effects.on_speaking 必须为字典")
     emotion, path = effect.get("emotion", ""), effect.get("e_path", "")
+    env_emotion = os.environ.get("Q1_SPEAKING_EMOTION", "")
+    env_path = os.environ.get("Q1_SPEAKING_E_PATH", "")
+    if env_emotion or env_path:
+        emotion, path = env_emotion, env_path
     if not isinstance(emotion, str) or not isinstance(path, str) or (emotion and path):
         raise ValueError("on_speaking 的 emotion 和 e_path 须为字符串，且只能选择一种")
     if not emotion and not path:
         return None
-    repeat = loop_count(effect.get("repeat", 0))
+    env_repeat = os.environ.get("Q1_SPEAKING_REPEAT")
+    repeat = loop_count(int(env_repeat) if env_repeat else effect.get("repeat", 0))
     speaking = ("play_video", {"path": path, "loop_count": repeat}) if path else (
         "play_effect", {"emotion": emotion, "loop_count": repeat})
     idle_path, idle_hold = config.get("idle_e_path", ""), config.get("idle_hold", False)
+    idle_path = os.environ.get("Q1_SPEAKING_IDLE_E_PATH") or idle_path
+    env_idle_hold = os.environ.get("Q1_SPEAKING_IDLE_HOLD")
+    if env_idle_hold:
+        if env_idle_hold.lower() not in ("true", "false"):
+            raise ValueError("Q1_SPEAKING_IDLE_HOLD 须为 true 或 false")
+        idle_hold = env_idle_hold.lower() == "true"
     if not isinstance(idle_path, str) or type(idle_hold) is not bool or (idle_hold and not idle_path):
         raise ValueError("idle_e_path 须为字符串，idle_hold 须为布尔值且开启时需要 idle_e_path")
     idle = ("play_video", {"path": idle_path, "loop_count": 0 if idle_hold else 1}) if idle_path else ("reset", {})
@@ -333,9 +344,8 @@ class ExpressionCard:
                 speech_info = self.speech_effect.info() if self.speech_effect is not None else {"enabled": False}
                 if self.speech_error is not None:
                     speech_info["config_error"] = self.speech_error
-                result = {**result, "speech_effect": speech_info}
-                if origin == "screen_media":
-                    result.update(busy=False, last_request=self.last_request, playback_completed=None)
+                result = {**result, "speech_effect": speech_info, "busy": False,
+                          "last_request": self.last_request, "playback_completed": None}
             return result
         finally:
             self.lock.release()
