@@ -11,7 +11,10 @@ from unittest.mock import Mock, patch
 
 try:
     import jsonschema
-except ModuleNotFoundError:  # The minimal image runner installs pytest only.
+except ModuleNotFoundError:
+    # The fallback below checks only the card's basic conditional structure; it
+    # does not enforce JSON Schema types, bounds or required-field semantics.
+    # CI and image test runners should install jsonschema for full validation.
     jsonschema = None
 import yaml
 

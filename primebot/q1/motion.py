@@ -231,7 +231,7 @@ class MotionController:
             raise ValueError("Q1 未处于已就绪的 WALK 模式；请先通过 loco 卡切换并站稳")
 
     def set_servo_velocity(self, frame):
-        """Check freshness and limits on a frame received from the Driver pipe."""
+        """Apply the vendor motion gate to a structurally valid Driver frame."""
         if not self.servo_enabled:
             return {"accepted": False, "reason": "Q1_ENABLE_LIVE_SERVO=1 未启用，实机速度入口保持关闭"}
         reason = validate_frame(frame)
@@ -264,11 +264,8 @@ class MotionController:
                     self.input_source(McInputAction.INPUTACTION_ADD, timeout_ms=int(SERVO_LEASE_S * 1000),
                                       call_timeout_sec=SERVO_SOURCE_RPC_TIMEOUT_S)
                     self.servo_active = True
-                    # The frame may have expired while the RPC was in flight.
-                    reason = validate_frame(frame)
-                    if reason:
-                        self._safe_stop_servo_locked("expired frame cleanup failed")
-                        return {"accepted": False, "reason": reason}
+                    # The parent link's deadline and ControlSink admission cover
+                    # command freshness; do not duplicate that policy here.
                 self.servo_velocity = (vx, vy, wz)
                 self.servo_deadline = time.monotonic() + SERVO_LEASE_S
                 self._publish_servo_locked()

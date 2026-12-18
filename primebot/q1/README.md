@@ -110,22 +110,25 @@ Add **Actuator → `loco_servo`** from the PrimeBot Q1 Explorer Bundle on port
 `15748`. Connect a `control/velocity` producer such as `navi`, or supply an
 absolute `input_topic` on the Core DDS domain. The card expects `motus.control/1`
 `twist` frames. It validates source priority, sequence, observation freshness,
-command TTL, and slew. The shared `ControlSink` rejects diagonal planar commands
-whose `vx, vy` norm exceeds the declared `0.30 m/s` envelope, so the source keeps
-ownership and sequence state when a frame is rejected. Yaw changes are clamped per
-step and values above the `0.30 rad/s` envelope are rejected once step clamping
-cannot bring them within the limit. Nonzero `vz`, `wx`, or `wy` are rejected.
+command TTL, and slew. After arbitration, the shared `ControlSink` step-clamps admitted values and then
+rejects diagonal planar commands whose `vx, vy` norm exceeds the declared `0.30 m/s`
+envelope. The source keeps ownership and sequence state when a frame is rejected
+because arbitration is committed only after the apply callback succeeds. Yaw changes
+are clamped per step and values above the `0.30 rad/s` envelope are rejected once
+step clamping cannot bring them within the limit. Nonzero `vz`, `wx`, or `wy` are
+rejected.
 The descriptor leaves `min_magnitude` at zero because Q1 deadband has not been
-measured; gait deadband handling remains with the controller.
+measured; gait deadband handling remains with the controller. The `0.20` step
+value is an estimated `MAX_ACCEL_STEP`, not a measured deadband.
 
 `start` defaults to dry-run while `Q1_ENABLE_LIVE_SERVO=0` (the deployment
 default). Setting `Q1_ENABLE_LIVE_SERVO=1` is the sole live-mode authorization;
 Agent Core starts connected cards with their input topic and does not forward
 additional start switches. In dry-run mode `info` reports simulated output and
 command status. Accepted live frames pass through the Q1 Driver's
-existing vendor process pipe. The vendor controller checks frame freshness,
-speed, fresh upright biped WALK telemetry, and chassis ownership before sending
-a command. `loco`, `loco_relative_move`, and `preset_postures` share this chassis
+existing vendor process pipe. The shared sink owns frame freshness and speed policy;
+the vendor controller checks the motion state, fresh upright biped WALK telemetry,
+and chassis ownership before sending a command. `loco`, `loco_relative_move`, and `preset_postures` share this chassis
 with `loco_servo`. A platform interrupt pauses the subscription and sends zero;
 `resume` keeps the same subscription. A fresh zero frame is still required to
 re-arm after another motion card takes ownership of the chassis.
@@ -541,7 +544,7 @@ to run the optional `test_dds_link.py` against its fake Q1 controller.
 ```bash
 docker run --rm \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
-  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && /usr/bin/python3 -m pip install --user -r /work/primebot/q1/tests/requirements.txt && /usr/bin/python3 -m pytest -q /work/primebot/q1/tests'
+  <pre-provisioned test runner image> bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && /usr/bin/python3 -m pytest -q /work/primebot/q1/tests'
 ```
 
 Run the optional DDS link integration test separately with `-e Q1_RUN_DDS_TESTS=1`

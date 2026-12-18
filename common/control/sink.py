@@ -157,6 +157,9 @@ class ControlSink:
             is used as-is.
         apply: `(values: tuple[float, ...], gripper: float | None) -> None`.
             Called only for commands that pass every check.
+        apply_with_message: optional `(values, gripper, message) -> None` callback.
+            Use this when the driver needs the exact admitted message without
+            storing it in shared mutable state.
         on_watchdog: called once when `watchdog_ms` elapses with no valid
             command. Defaults to a no-op meaning "hold"; a driver that can do
             better — decelerate to a stop, return to a safe pose — should pass
@@ -187,6 +190,7 @@ class ControlSink:
         descriptor,
         apply,
         *,
+        apply_with_message=None,
         on_watchdog=None,
         on_abort=None,
         escalate_after: int = 5,
@@ -220,6 +224,7 @@ class ControlSink:
         self._advisory_indices = self.descriptor.advisory_indices
 
         self._apply = apply
+        self._apply_with_message = apply_with_message
         self._on_watchdog = on_watchdog
         self._on_abort = on_abort if on_abort is not None else on_watchdog
         self._escalate_after = escalate_after
@@ -298,7 +303,11 @@ class ControlSink:
         # This is shared safety behavior: only a command whose apply succeeded
         # may transfer the holder, consume its source sequence, or refresh the
         # holder lease. A hard-limit rejection must leave all three unchanged.
-        self._apply(values, float(gripper) if gripper is not None else None)
+        gripper = float(gripper) if gripper is not None else None
+        if self._apply_with_message is None:
+            self._apply(values, gripper)
+        else:
+            self._apply_with_message(values, gripper, message)
         self._commit_arbitration(message, now)
 
         self._last_values = values

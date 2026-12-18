@@ -47,7 +47,6 @@ class DeployContract(unittest.TestCase):
 
     def test_image_and_test_command_keep_runtime_and_test_dependencies_separate(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
-        readme = (HERE / 'README.md').read_text(encoding='utf-8')
         requirements = (HERE / 'tests' / 'requirements.txt').read_text(encoding='utf-8')
         self.assertIn('ENTRYPOINT []', dockerfile)
         # The review runner invokes /usr/bin/python3 directly and bypasses
@@ -60,9 +59,17 @@ class DeployContract(unittest.TestCase):
         self.assertIn('LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib', dockerfile)
         self.assertNotIn('jsonschema>=4,<5', dockerfile)
         self.assertIn('jsonschema>=4,<5', requirements)
-        for overlay in ('/opt/ros/humble/setup.bash', '/ros_ws/install/setup.bash',
-                        '/q1_ws/install/setup.bash'):
-            self.assertIn(f'source {overlay}', readme)
+        # Audio messages come from the Core ROS overlay; this smoke check must
+        # fail when that overlay is missing instead of being rescued by Q1 SDK
+        # packages that are unrelated to audio.
+        self.assertIn(
+            'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"',
+            dockerfile,
+        )
+        self.assertNotIn(
+            'source /q1_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"',
+            dockerfile,
+        )
 
 
 

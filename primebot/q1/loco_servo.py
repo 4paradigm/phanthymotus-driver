@@ -6,10 +6,10 @@ import os
 import threading
 import time
 
-from common.control import ControlSink
+from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import action_schema, tool
-from servo_protocol import (FUTURE_TOLERANCE_MS, MAX_AGE_MS, MAX_LINEAR_SPEED,
-                            MAX_OBSERVATION_AGE_MS, MAX_YAW_SPEED, MIN_GAIT_SPEED)
+from servo_protocol import (FUTURE_TOLERANCE_MS, MAX_ACCEL_STEP, MAX_AGE_MS,
+                            MAX_LINEAR_SPEED, MAX_OBSERVATION_AGE_MS, MAX_YAW_SPEED)
 
 WATCHDOG_MS = MAX_AGE_MS
 WATCHDOG_POLL_S = .05
@@ -24,12 +24,15 @@ DESCRIPTOR = {
                "upper": [MAX_LINEAR_SPEED, MAX_LINEAR_SPEED, 0, 0, 0, MAX_YAW_SPEED],
                "min_magnitude": [0, 0, 0, 0, 0, 0],
                "radial": [{"axes": ["vx", "vy"], "max_norm": MAX_LINEAR_SPEED}],
-               "max_delta_per_step": [MIN_GAIT_SPEED, MIN_GAIT_SPEED, PINNED_AXIS_STEP,
-                                      PINNED_AXIS_STEP, PINNED_AXIS_STEP, MIN_GAIT_SPEED],
+               "max_delta_per_step": [MAX_ACCEL_STEP, MAX_ACCEL_STEP, PINNED_AXIS_STEP,
+                                      PINNED_AXIS_STEP, PINNED_AXIS_STEP, MAX_ACCEL_STEP],
                "zero_immediate": True},
     "rate": {"max_hz": 20., "expected_hz": 10., "watchdog_ms": WATCHDOG_MS,
              "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBSERVATION_AGE_MS},
     "force_torque": None,
+    "groups": [
+        {"name": "base", "offset": 0, "count": 6, "resource": "base"}
+    ],
 }
 
 
@@ -46,9 +49,10 @@ class VelocityStream:
         # Restarting the card must advance beyond the prior stream's sequence.
         self.vendor_seq = time.monotonic_ns()
         self.last_submitted_seq = None
-        self._pending_frame = None
+        self._last_observation_stamp_ms = None
         self.sink = ControlSink(
-            DESCRIPTOR, self.apply, clock=lambda: self.clock() * 1000,
+            DESCRIPTOR, self.apply, apply_with_message=self.apply_frame,
+            clock=lambda: self.clock() * 1000,
             wall_clock=lambda: self.wall_clock() * 1000, require_observation=True,
             future_tolerance_ms=FUTURE_TOLERANCE_MS, min_stamp_ms=math.floor(self.wall_clock() * 1000),
             require_live_lease=True, hold_on_command_expiry=True,
@@ -61,15 +65,23 @@ class VelocityStream:
         self.sink.rebase((vx, vy, 0., 0., 0., wz))
 
     def _emit(self, velocity, frame=None):
+        # Record the upstream capture time even in dry-run mode. A later live
+        # restart must not lose the last real observation merely because the
+        # earlier stream was exercising the admission path without a vendor.
+        source = frame if isinstance(frame, dict) else {}
+        if frame is not None and source.get("obs_stamp_ms") is not None:
+            self._last_observation_stamp_ms = source["obs_stamp_ms"]
         if self.dry_run or self.output is None:
             return
         wall_ms = self.wall_clock() * 1000
-        source = frame or {}
         self.vendor_seq = max(self.vendor_seq + 1, time.monotonic_ns())
         accepted = self.output({
             "seq": self.vendor_seq,
             "stamp_ms": source.get("stamp_ms", wall_ms),
-            "obs_stamp_ms": source.get("obs_stamp_ms", wall_ms),
+            # Driver-generated stop frames have no new observation. Reuse the
+            # last real upstream capture time, or say explicitly that none
+            # exists instead of inventing a sensor timestamp.
+            "obs_stamp_ms": source.get("obs_stamp_ms", self._last_observation_stamp_ms),
             "ttl_ms": min(source.get("ttl_ms", WATCHDOG_MS), WATCHDOG_MS),
             "values": list(velocity),
         })
@@ -85,17 +97,21 @@ class VelocityStream:
     def tick(self):
         return self.sink.tick()
 
-    def apply(self, values, _gripper):
+    def _apply_velocity(self, values, frame=None):
         vx, vy, _, _, _, wz = values
         self.velocity = (vx, vy, wz)
-        self._emit(self.velocity, self._pending_frame)
+        self._emit(self.velocity, frame)
+
+    def apply(self, values, _gripper):
+        # Compatibility callback for direct users of the stream. The sink uses
+        # apply_frame so the admitted message is passed explicitly.
+        self._apply_velocity(values)
+
+    def apply_frame(self, values, _gripper, frame):
+        self._apply_velocity(values, frame)
 
     def submit(self, message):
-        self._pending_frame = message
-        try:
-            outcome = self.sink.submit(message)
-        finally:
-            self._pending_frame = None
+        outcome = self.sink.submit(message)
         self.last = {"verdict": outcome.verdict.value, "reason": outcome.reason}
         return self.last
 
@@ -155,7 +171,7 @@ class LocoServoCard:
                              "on_interrupt_all": {"action": "pause"}}
         definition = tool(self.PREFIX, "actuator", 'Q1 continuous velocity control. Live mode is disabled unless Q1_ENABLE_LIVE_SERVO=1 is set in the deployment.', schema,
                           topic_in=[{"format": "control/velocity", "desc": 'motus.control/1 body velocity'}])
-        definition["inputSchema"]["x-resource"] = ["base"]
+        definition["inputSchema"]["x-resource"] = list(parse_descriptor(DESCRIPTOR).resources)
         return [definition]
 
     def start(self):
@@ -292,16 +308,14 @@ class LocoServoCard:
                 return self._resume()
             if action != "start":
                 return None
-            # A lifecycle restart after an interrupt resumes the existing
-            # subscription, even when the lifecycle callback has no params.
-            if self.stream is not None and self.paused:
-                return self._resume()
             if "dry_run" in args:
                 return {"state": "error", "message": 'dry_run is controlled by Q1_ENABLE_LIVE_SERVO; remove it from the lifecycle request.'}
             dry_run = not self.hardware_enabled
-            topic = args.get("input_topic")
+            topic = args.get("input_topic", self.topic)
             if not isinstance(topic, str) or not topic.startswith("/"):
                 return {"state": "error", "message": 'Connect a control/velocity input or provide an absolute ROS topic name.'}
+            if self.stream is not None and self.paused and topic == self.topic:
+                return self._resume()
             if self.executor is None or self.context is None:
                 return {"state": "error", "message": 'Core-domain ROS 2 DDS is not enabled.'}
             self._stop()
