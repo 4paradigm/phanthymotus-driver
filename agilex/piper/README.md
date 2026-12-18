@@ -119,6 +119,34 @@ with all Linux capabilities dropped and `no-new-privileges`. It grants no host
 the CAN interface on the host before starting the driver. The standard fragment
 keeps camera permission at 0 and needs no camera node to exist.
 
+### USB-CAN startup recovery on a systemd host
+
+If the PiPER USB adapter appears after boot but its CAN link stays down, install
+the host startup hook once. Connect the arm's `gs_usb` adapter, identify its
+interface with `ip -details link show type can`, and use that same name in the
+driver's `can_interface` setting. Run the installer on the host with the arm idle.
+This example uses `can1`. It requires Linux with Python 3, iproute2, systemd,
+udev, and a working `gs_usb` kernel driver.
+
+```bash
+sudo python3 agilex/piper/deploy/configure_socketcan.py install can1
+ip -details link show dev can1
+journalctl -b -u phanthy-piper-can1.service --no-pager
+```
+
+This binds the hook to the selected interface and its USB serial. At boot or
+after a USB replug, the hook brings the matching interface up at 1,000,000 bit/s.
+It leaves an active link alone and reports incompatible settings in the journal.
+The container keeps its existing permissions. If the adapter is assigned a
+different interface name, update the driver setting and install for that name.
+
+For acceptance, keep the same PiPER image and `can_interface` setting. Compare
+`ip` and the canvas `joints` stream after boot before and after installing the
+hook. After installation, verify the link is up at 1,000,000 bit/s and the
+six-joint feedback keeps refreshing while the arm is stationary.
+
+### Optional color camera
+
 For camera-enabled deployments, merge `deploy/camera.compose.yml` into the site's
 Compose configuration and set `PIPER_CAMERA_DEVICE` to the explicitly bound color
 V4L2 path, matching `camera.device` in the driver configuration. For example,
