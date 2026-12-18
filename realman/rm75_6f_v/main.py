@@ -5,7 +5,7 @@ from common.vendor_runtime import run_driver
 from device import build_plugins
 
 
-if __name__ == "__main__":
+if __name__  == "__main__":
     run_driver(
         __file__,
         driver_id="realman-rm75-6f-v-driver",
