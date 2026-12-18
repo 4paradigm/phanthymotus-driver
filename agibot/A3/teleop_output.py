@@ -298,7 +298,7 @@ class RobotReferenceBus:
             raise ValueError("real_control_conditions_unverified")
         return state.authority_deadline_ns
 
-    def claim(self):
+    def claim(self, *, replay=False):
         with self.lock:
             if self.owner is not None:
                 raise ValueError("arm_output_busy")
@@ -307,7 +307,9 @@ class RobotReferenceBus:
             self._check()
             self.lease.acquire()
             try:
-                if self.begin_output:
+                if self.begin_output and replay and self.forward_deadline:
+                    self.begin_output(replay=True)
+                elif self.begin_output:
                     self.begin_output()
             except Exception:
                 self.lease.release()

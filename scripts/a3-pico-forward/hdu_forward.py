@@ -166,7 +166,9 @@ def start(path, address, *, foreground=False):
             control.listen()
             fds = (listener.fileno(), control.fileno())
             source = DAEMON if foreground else MANUAL_LOG + DAEMON
-            command = [sys.executable, "-c", source, str(fds[0]), str(fds[1]), UPSTREAM[0], str(UPSTREAM[1])]
+            # execv 不会继承 systemd 启动解释器时指定的隔离和字节码选项。
+            flags = ["-I", "-B"] if foreground else []
+            command = [sys.executable, *flags, "-c", source, str(fds[0]), str(fds[1]), UPSTREAM[0], str(UPSTREAM[1])]
             if foreground:
                 # 原 PID 直接运行中继，保留 systemd 的标准流。启动锁随 exec 释放。
                 # 开机时 ADU 可能尚未就绪，由 relay 在每次有客户端连接时再拨号。

@@ -147,9 +147,9 @@ class ReplayTempoTest(ReplayFixture):
         self.assertEqual(self.writes, [pose(-.002), pose(-.001), pose()])
         self.tick(12)
         self.assertAlmostEqual(self.writes[-1][0], .024)
-        self.tick(30)  # Limit catch-up to 20 ms of motion even at the gap deadline.
+        self.tick(40)  # Limit catch-up to 20 ms of motion even at the gap deadline.
         self.assertAlmostEqual(self.writes[-1][0], .024 + 2. * .020)
-        self.assertEqual(self.tick(31), "command_deadline_missed")
+        self.assertEqual(self.tick(41), "command_deadline_missed")
         self.assertIsNone(self.bus.owner)
 
 

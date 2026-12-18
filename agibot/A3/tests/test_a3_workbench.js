@@ -70,8 +70,13 @@ async function workbench(presentation, {imported=false, automatic=false}={}) {
     }
   }
   const calls = [];
+  let failInfo = false;
   const port = {postMessage({id, method, args}) {
     calls.push(structuredClone({method, args}));
+    if (args.action==='info' && failInfo) {
+      failInfo = false;
+      return port.onmessage({data:{id, error:'Failed to fetch'}});
+    }
     const result = respond(method, args);
     port.onmessage({data:{id, result:structuredClone(result)}});
   }};
@@ -87,7 +92,7 @@ async function workbench(presentation, {imported=false, automatic=false}={}) {
     elements[id].checked = true;
     elements[id].onchange({target:elements[id]});
   }
-  return {el:elements, sent, click, check, poll:()=>poll()};
+  return {el:elements, sent, click, check, info, poll:()=>poll(), failNextInfo:()=>{failInfo=true;}};
 }
 
 function assertTrial(sent, draft_id, speed_scale) {
@@ -102,6 +107,24 @@ for (const [model, presentation, automatic] of [
 ]) {
   const managed = presentation.manage_recordings===true;
   const speed = presentation.trial_speed===true;
+
+  if (!managed) test(model+' can record again after reopening a saved draft', async () => {
+    const {el, info, sent, click, poll} = await workbench(presentation, {automatic});
+    info.draft = {id:'saved', recording:{filename:'saved.json', duration_seconds:1},
+                  trial:{status:'completed', action_id:'old'}};
+    info.saved = metadata;
+    await poll();
+    assert.equal(el.save.hidden, false);
+    await click('back-btn');
+    await poll();
+    assert.equal(el.review.hidden, false);
+    assert.equal(el['trial-btn'].disabled, true);
+    await click('again-btn');
+    assert.deepEqual(sent('new'), [{action:'new'}]);
+    assert.equal(el.prepare.hidden, false);
+    for (const id of ['check-btn','next-btn','record-btn']) await click(id);
+    assert.deepEqual(sent('record'), [{action:'record', draft_id:'draft-1'}]);
+  });
 
   test(model+' imported draft needs a local trial and preserves its execution policy', async () => {
     const {el, sent, click, check} = await workbench(presentation, {imported:true, automatic});
@@ -142,6 +165,8 @@ for (const [model, presentation, automatic] of [
     assert.equal(el['confirm-speed'].hidden, !speed);
     assert.equal(el['confirm-go'].disabled, true);
     check('confirm-control');
+    await poll();
+    assert.equal(el.confirm.hidden, false);
     await click('confirm-go');
     assertTrial(sent, 'draft-1', speed ? 1 : undefined);
     assert.equal(el['to-save-btn'].disabled, true);
@@ -162,6 +187,7 @@ for (const [model, presentation, automatic] of [
       await click('back-btn');
       await poll();
       assert.equal(el.review.hidden, false);
+      assert.equal(el['again-btn'].hidden, true);
       await click('to-save-btn');
       await click('new-skill-btn');
       assert.equal(el.prepare.hidden, false);
@@ -171,6 +197,32 @@ for (const [model, presentation, automatic] of [
     }
   });
 }
+
+test('A3 discards pending confirmation after a failed poll or a change of control', async () => {
+  const {el, sent, click, check, info, poll, failNextInfo} = await workbench(a3);
+  for (const id of ['check-btn','next-btn','record-btn','finish-btn','recording-name-cancel']) await click(id);
+  for (const invalidate of [failNextInfo, ()=>{info.busy=true;}, ()=>{info.session_id='new';},
+                            ()=>{info.mapping_epoch=2;}, ()=>{info.draft.trial={action_id:'other', status:'completed'};}]) {
+    await click('trial-btn');
+    assert.equal(el['confirm-control'].checked, false);
+    check('confirm-control');
+    invalidate();
+    await poll();
+    assert.equal(el.confirm.hidden, true);
+    assert.equal(el['confirm-go'].disabled, true);
+    assert.equal(el['confirm-control'].checked, false);
+    info.busy=false;
+    await poll();
+    assert.equal(el.confirm.hidden, true);
+    await el['confirm-go'].onclick(); // A queued click must not resurrect the old preview.
+    assert.ok(sent('trial').every(args=>!args.execute));
+  }
+  await click('trial-btn');
+  check('confirm-control');
+  await click('confirm-go');
+  assert.equal(sent('trial').filter(args=>args.execute).length, 1);
+  assert.equal(sent('stop').length, 0);
+});
 
 test('default workbench requires confirmation before starting teleop', async () => {
   const {el, sent, click, check} = await workbench({});

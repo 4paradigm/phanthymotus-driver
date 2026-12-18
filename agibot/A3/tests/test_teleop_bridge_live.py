@@ -151,6 +151,10 @@ class LiveBridgeTest(unittest.TestCase):
         payload = json.loads(child.stdin.getvalue())
         self.assertEqual(payload["deadline_ns"], 101)
         self.assertEqual(payload["rate_limit_rad_s"], .1)
+        b.begin_arm_output(replay=True)
+        b.begin_arm_output()
+        begins = [json.loads(line) for line in child.stdin.getvalue().splitlines()[1:]]
+        self.assertEqual(begins, [{"kind": "arm_begin", "replay": True}, {"kind": "arm_begin", "replay": False}])
 
     def mock_ros(self):
         self.node, ros = Mock(), Mock()
@@ -390,6 +394,70 @@ class LiveBridgeTest(unittest.TestCase):
         self.assertEqual((timing["decoded_ns"], timing["checked_ns"]), (150, 200))
         self.assertEqual(self.events[1]["kind"], "arm_stop_ack")
         self.assertEqual(self.events[1]["write_error"], "arm_command_expired")
+
+    def test_replay_separates_scheduler_jitter_from_publication_gap(self):
+        # Relative to the preceding tick. The first two pairs reproduce
+        # the December 17 rejection checks (before_publish, after_decode).
+        for previous, checked in ((14_490_905, 30_395_765), (10_047_100, 32_530_201),
+                                  (10_000_000, 40_000_000), (1_000_000, 31_000_001),
+                                  (20_000_000, 40_000_001)):
+            commands = [{"kind": "arm_begin", "replay": True}, self.command(40_000_001),
+                        self.command(40_000_001), {"kind": "arm_stop", "seq": 1}]
+            with self.subTest(previous=previous, checked=checked), self.arm_reader(commands) as clock, \
+                    patch.object(bridge.ArmSettle, "cut_and_wait", return_value=(True, 0.)):
+                clock.return_value = previous
+                publish = self.node.create_publisher.return_value.publish
+                publish.side_effect = lambda msg: setattr(clock, "return_value", checked)
+                bridge.serve("robot_live", self.protocol)
+                ack, = (e for e in self.events if e["kind"] == "arm_stop_ack")
+                deadline = min(40_000_001, previous + 30_000_001)
+                if checked < deadline:
+                    self.assertEqual(publish.call_count, 2)
+                    self.assertIsNone(ack["write_error"])
+                else:
+                    publish.assert_called_once()
+                    self.assertEqual(ack["write_error"], "arm_command_expired")
+                    timing = self.events[0]["deadline_timing"]
+                    self.assertEqual(timing["deadline_ns"], deadline)
+                    if deadline < 40_000_001:
+                        self.assertEqual(timing["requested_deadline_ns"], 40_000_001)
+
+    def test_replay_publication_gap_is_rechecked_after_rate_wait(self):
+        commands = [{"kind": "arm_begin", "replay": True}, self.command(),
+                    dict(self.command(40_000_101), positions=[.005] * 14)]
+        with self.arm_reader(commands) as clock, patch.object(bridge.time, "sleep") as sleep:
+            sleep.side_effect = lambda _: setattr(clock, "return_value", 30_000_101)
+            bridge.serve("robot_live", self.protocol)
+            self.node.create_publisher.return_value.publish.assert_called_once()
+            timing = self.events[0]["deadline_timing"]
+            self.assertEqual((timing["stage"], timing["deadline_ns"]), ("before_publish", 30_000_101))
+
+    def test_replay_rejects_descheduling_between_rate_check_and_publish(self):
+        commands = [{"kind": "arm_begin", "replay": True}, self.command(), self.command(40_000_101)]
+        check = bridge._ReferenceRate.check
+        def delayed(rate, *args):
+            stamp = check(rate, *args)
+            if rate.peak is not None:
+                clock.return_value += 1_000_000
+            return stamp
+        with self.arm_reader(commands) as clock, patch.object(bridge._ReferenceRate, "check", delayed):
+            publish = self.node.create_publisher.return_value.publish
+            publish.side_effect = lambda msg: setattr(clock, "return_value", 30_000_099)
+            bridge.serve("robot_live", self.protocol)
+            publish.assert_called_once()
+            timing = self.events[0]["deadline_timing"]
+            self.assertEqual((timing["stage"], timing["checked_ns"]), ("before_publish", 31_000_099))
+
+    def test_replay_gap_and_timestamp_do_not_leak_across_cut(self):
+        for begin in ({"kind": "arm_begin"}, {"kind": "arm_begin", "replay": True}):
+            commands = [{"kind": "arm_begin", "replay": True}, self.command(), {"kind": "arm_stop", "seq": 1},
+                        begin, self.command(100_000_000), self.command(100_000_000)]
+            with self.subTest(begin=begin), self.arm_reader(commands) as clock, \
+                    patch.object(bridge.ArmSettle, "cut_and_wait", return_value=(True, 0.)):
+                publish = self.node.create_publisher.return_value.publish
+                publish.side_effect = lambda msg: setattr(clock, "return_value", clock.return_value + 35_000_000)
+                bridge.serve("robot_live", self.protocol)
+                self.assertEqual(publish.call_count, 2 if begin.get("replay") else 3)
 
     def test_blocked_previous_publish_expires_queued_command_and_latches_until_cut(self):
         # The first publish occupies the reader through the second command's deadline.

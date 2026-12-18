@@ -57,7 +57,7 @@ class RelayTests(unittest.TestCase):
     def serve(self, setup=""):
         script = self.state / "hdu_forward.py"
         script.write_text(self.local_source(setup))
-        process = subprocess.Popen([sys.executable, "-B", str(script), "serve", HOST], cwd=self.state)
+        process = subprocess.Popen([sys.executable, "-I", "-B", str(script), "serve", HOST], cwd=self.state)
         self.addCleanup(process.wait, timeout=4)
         self.addCleanup(process.kill)
         deadline = time.monotonic() + 4
@@ -68,6 +68,17 @@ class RelayTests(unittest.TestCase):
         self.command("status")
         self.assertIsNone(process.poll())
         return process
+
+    def test_serve_keeps_systemd_python_flags_after_exec(self):
+        probe = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "Path('flags').write_text(f'{sys.flags.isolated} {sys.flags.dont_write_bytecode}')\n"
+        )
+        process = self.serve(f"DAEMON = {probe!r} + DAEMON")
+        self.assertEqual((self.state / "flags").read_text(), "1 1")
+        self.command("stop")
+        self.assertEqual(process.wait(timeout=4), 0)
 
     def test_serve_before_upstream_is_ready_and_manual_stop_exits_cleanly(self):
         with socket.socket() as upstream:

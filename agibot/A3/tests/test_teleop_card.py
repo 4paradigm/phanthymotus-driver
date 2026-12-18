@@ -300,6 +300,17 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertIsNone(self.card.info()["last_stop"])
         self.assertIsNone(self.card.info()["output_fault"])
 
+    def test_earlier_publication_deadline_retains_replay_source_and_actual_lateness(self):
+        self.card.replay = Mock()
+        self.card.replay.command_timing.return_value = {"source_index": 5, "deadline_source": "gap"}
+        self.card._trace_rejected_command({"stage": "before_publish", "submitted_ns": 10_000_000,
+                                           "requested_deadline_ns": 40_000_001, "deadline_ns": 31_000_001,
+                                           "checked_ns": 32_000_001})
+        self.card.replay.command_timing.assert_called_once_with(10_000_000, 40_000_001)
+        event = self.card.trace.events[-1]
+        self.assertEqual((event["deadline_source"], event["source_index"], event["late_ns"]),
+                         ("publish_gap", 5, 1_000_000))
+
     def test_child_expiry_stops_replay_and_retains_timing_and_cut_receipt(self):
         self._start_live()
         self.input.now += 1_100_000_000
@@ -312,10 +323,10 @@ class LiveTeleopCardTests(unittest.TestCase):
         self._live_tick()
         issued = self.input.now
         self._live_tick(count=2)
-        self.input.now += 12_000_000
+        self.input.now += 22_000_000
         fault = "arm_command_write_failed: arm_command_expired"
         self.card.bridge.events.append({"kind": "fault", "reason": fault, "deadline_timing": {
-            "stage": "after_decode", "submitted_ns": issued, "deadline_ns": issued + 30_000_001,
+            "stage": "after_decode", "submitted_ns": issued, "deadline_ns": issued + 40_000_001,
             "checked_ns": self.input.now}})
         self.card.bridge.stop_arm_output = lambda: {"confirmed": True, "write_error": "arm_command_expired"}
         with patch.object(self.card.cancel, "wait", side_effect=[False, True]):

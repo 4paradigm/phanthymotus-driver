@@ -25,7 +25,11 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 
 实时跟踪的手柄输入、关节反馈和逆运动学求解时限均为 300 ms，首个目标最多等待 300 ms。每个目标取原始输入、原始反馈和求解任务各自截止时间中的最早值。求解完成、收到新反馈或开始录制都不会给旧目标重新计时。无新输入时，双臂可能在剩余有效期内继续向最后一个目标移动。
 
-保持 100 Hz 调度。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。回放前的起点检查仍使用 200 ms 内的反馈，回放发令仍要求关节反馈小于 150 ms，停发确认仍使用 200 ms 内的低速观测。
+实时跟随和录制保持 100 Hz 调度。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。
+
+**试运行和回放**也按 100 Hz 调度。单次调度与排队共用 40 ms，从上一帧调度开始计时，首帧从自身调度开始计时。依据 [AimDK 手臂控制接口](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control)，桥接进程还会比较同一次回放中相邻两帧的发布前检查时间，间隔超过 30 ms 仍停发。两项取较早的截止时间，限速等待也计入。单步最多推进 20 ms 对应的关节位移，整段超时保持不变。
+
+回放前的起点检查使用 200 ms 内的反馈，回放发令要求关节反馈小于 150 ms，停发确认使用 200 ms 内的低速观测。排查 `arm_command_expired` 时，`deadline_source=gap` 表示调度窗口到期，`publish_gap` 表示发布间隔先到期，后者另保留调度侧传入的 `requested_deadline_ns`。上述计时取自驱动，无法测得固件收包间隔。
 
 桥接进程在下一帧完成限速检查前，持续回传上一帧已完成的等待时长。这样，反馈线程在等待期间采样时也能看到积压。无需等待的帧通过检查后，等待值回到零。若最早允许发布时间已到或超过截止时间，仍会拒发。此时在 `timing_trace.first_fault.events` 查找 `arm_command_rate_limit`，其中 `deadline_conflict` 表示时间窗不足，`early_wake` 表示等待返回时仍早于允许时间。对照 `submitted_ns`、`read_ns`、`earliest_ns`、`deadline_ns` 与 `previous_wait_ns` 可检查排队与限速等待。
 
@@ -73,6 +77,10 @@ TCP 拒绝连接只能说明当时没有可连接的监听者，不能证明进�
 [AimDK 关节控制说明](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control)描述位置流和状态话题。断流回执的语义限于已停发和已观测到低速，不保证固件已清空目标或立即刹停。
 
 ## 双卡实机测试记录
+
+### 2026 年 12 月 17 日 · 46369bba 回放超时
+
+`a3-016` 使用 `release.261217.5a0d948`，两次试运行均因 `arm_command_expired` 停发。按桥接进程的单调时钟计算，21:10:31 和 21:12:40 两次检查分别距上次调度 30.396 和 32.530 ms，距上次发布前检查 15.905 和 22.483 ms。旧版仅按调度时刻设置 30 ms 间隔截止时间。两组相对时刻已用于[离线桥接回归](tests/test_teleop_bridge_live.py)。
 
 ### 2026 年 12 月 17 日 · f9a4840b 实时跟随录制
 
@@ -200,13 +208,17 @@ debug1: Exit status 1
 
 ## 本地不联网自检
 
-配置好依赖后在仓库根目录运行下列命令。镜像检查使用独立入口，避免启动相机中继或驱动。
+配置好依赖后在仓库根目录运行下列命令。`A3_IMAGE` 填写本机已有的完整镜像名。镜像检查使用独立入口，避免启动相机中继或驱动。
 
 ```bash
 python3 -m agibot.A3.teleop_selfcheck
 python3 -m unittest discover -s agibot/A3/tests -p 'test_teleop_*.py' -v
-docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
-  'source /opt/ros/humble/setup.bash && source /tmp/a3_ws/install/setup.bash && python3 -m agibot.A3.teleop_selfcheck --image'
+docker run --rm --pull never --network none --entrypoint /bin/bash "${A3_IMAGE}" -c \
+  'set -e
+   source /opt/ros/humble/setup.bash
+   source /tmp/a3_ws/install/setup.bash
+   /usr/bin/python3 -m agibot.A3.teleop_selfcheck --driver
+   /opt/a3-teleop/bin/python3 -m agibot.A3.teleop_selfcheck --image'
 ```
 
 ## 分段时延与首故障事件记录

@@ -483,11 +483,14 @@ class TeleopPreviewCard:
         stage = timing.get("stage") if isinstance(timing, dict) else None
         if stage not in ("after_decode", "before_publish", "deadline_conflict", "early_wake"):
             return
-        keys = ("submitted_ns", "deadline_ns", "read_ns", "decoded_ns", "checked_ns",
+        keys = ("submitted_ns", "deadline_ns", "requested_deadline_ns", "read_ns", "decoded_ns", "checked_ns",
                 "previous_publish_ns", "previous_return_ns", "earliest_ns", "previous_wait_ns")
         fields = {k: timing[k] for k in keys if type(timing.get(k)) is int}
         if self.replay:
-            fields.update(self.replay.command_timing(fields.get("submitted_ns"), fields.get("deadline_ns")))
+            requested = fields.get("requested_deadline_ns", fields.get("deadline_ns"))
+            fields.update(self.replay.command_timing(fields.get("submitted_ns"), requested))
+            if "requested_deadline_ns" in fields:
+                fields["deadline_source"] = "publish_gap"
         if stage in ("deadline_conflict", "early_wake"):
             limit = timing.get("rate_limit_rad_s")
             if limit in (START_SPEED_RAD_S, TRACKING_SPEED_RAD_S, ARM_REFERENCE_LIMIT_RAD_S):

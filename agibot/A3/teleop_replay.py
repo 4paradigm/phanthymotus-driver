@@ -16,12 +16,15 @@ REPLAY_SPEED_RAD_S = TRACKING_SPEED_RAD_S
 ACCELERATED_REPLAY_SPEED_RAD_S = ARM_REFERENCE_LIMIT_RAD_S  # 仅实际倍率大于 1。
 MIN_SPEED_SCALE = .5
 MAX_SPEED_SCALE = 2.
+# 单拍调度和跨进程排队共用此窗口。桥接进程另查相邻发布间隔。
+REPLAY_MAX_GAP_NS = 40_000_000
+# 单次抖动容差不扩大查找范围，也不延长整段回放预算。
+FRAME_BUDGET_NS = 3 * ReferenceExecutor.PERIOD_NS
 # 一拍最多覆盖的原始 100 Hz 帧数。限制极密导入轨迹的单次查找开销。
-MAX_ADVANCE = int(MAX_SPEED_SCALE * ReferenceExecutor.MAX_GAP_NS / ReferenceExecutor.PERIOD_NS)
+MAX_ADVANCE = int(MAX_SPEED_SCALE * FRAME_BUDGET_NS / ReferenceExecutor.PERIOD_NS)
 FEEDBACK_AGE_NS = 150_000_000
 TIMEOUT_NS = 90_000_000_000
-# Reserve for a 100 Hz recording played one frame per allowed scheduler tick.
-MAX_PLAYBACK_NS = MAX_DURATION_NS * ReferenceExecutor.MAX_GAP_NS // ReferenceExecutor.PERIOD_NS
+MAX_PLAYBACK_NS = MAX_DURATION_NS * FRAME_BUDGET_NS // ReferenceExecutor.PERIOD_NS
 COMPLETION_TIMEOUT = (TIMEOUT_NS + MAX_PLAYBACK_NS) // 1_000_000_000 + 60
 SETTLE_NS = 500_000_000
 SETTLE_TOLERANCE_RAD = .03
@@ -54,8 +57,8 @@ def _recording_timing(frames, requested=1.):
         delta = _distance(prior, target)
         if delta:
             maximum = min(maximum, ACCELERATED_REPLAY_SPEED_RAD_S * (t1 - t0) / 1e9 / delta)
-        # 到达录制时刻后，按最小步长估算还需几拍，每拍预留允许的最大间隔。
-        cost = max(1, math.ceil((delta - 1e-12) / step)) * ReferenceExecutor.MAX_GAP_NS
+        # 到达录制时刻后，按最小步长估算还需几拍。
+        cost = max(1, math.ceil((delta - 1e-12) / step)) * FRAME_BUDGET_NS
         elapsed = max(elapsed, t1) + cost
         frame_cost += cost
     # 浮点角度作差后，恰好可执行的 2 倍可能变成 1.9999999999999。
@@ -188,12 +191,12 @@ class Replay:
         if type(feedback_ns) is not int or not 0 <= now - feedback_ns < FEEDBACK_AGE_NS:
             raise ValueError("arm_feedback_stale")
         if self._last_write is None:
-            self._owner = self.bus.claim()
+            self._owner = self.bus.claim(replay=True)
             self._previous = measured
             gap = ReferenceExecutor.PERIOD_NS
         else:
             gap = now - self._last_write
-            if not 0 <= gap <= ReferenceExecutor.MAX_GAP_NS:
+            if not 0 <= gap <= REPLAY_MAX_GAP_NS:
                 raise ValueError("command_deadline_missed")
             if _distance(measured, self._previous) > .15:
                 raise ValueError("arm_feedback_deviation")
@@ -202,7 +205,7 @@ class Replay:
 
         # record 在检查实时控制条件后、写入前再次检查本帧时限。
         base = self._last_write if self._last_write is not None else now
-        gap_deadline = base + ReferenceExecutor.MAX_GAP_NS + 1
+        gap_deadline = base + REPLAY_MAX_GAP_NS + 1
         feedback_deadline = feedback_ns + FEEDBACK_AGE_NS
         deadline = min(self._expires, feedback_deadline, gap_deadline)
         source = "gap" if deadline == gap_deadline else "feedback" if deadline == feedback_deadline else "timeout"

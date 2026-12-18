@@ -11,7 +11,7 @@ from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teleop_kinematics import JOINT_NAMES
 from agibot.A3.teleop_output import ControlObservation, RobotReferenceBus
-from agibot.A3.teleop_replay import Replay
+from agibot.A3.teleop_replay import COMPLETION_TIMEOUT, MAX_ADVANCE, Replay
 
 
 def pose(left=0., right=0.):
@@ -118,7 +118,7 @@ class ReplayTest(ReplayFixture):
                     self.tick(measured=pose(initial))
                     before = len(self.writes)
                     self.state = replace(self.state, estop=fault == "real_control_conditions_unverified")
-                    reason = self.tick(ms=31 if fault == "command_deadline_missed" else 10,
+                    reason = self.tick(ms=41 if fault == "command_deadline_missed" else 10,
                                        measured=pose(initial + .151 if fault == "arm_feedback_deviation" else initial),
                                        age=150_000_000 if fault == "arm_feedback_stale" else 0)
                     self.assertEqual(reason, fault)
@@ -132,10 +132,28 @@ class ReplayTest(ReplayFixture):
         self.assertFalse(self.writes)
         self.start(((0, 0.), (100, 0.)))
         self.tick()
-        self.assertEqual(self.tick(ms=30), "replaying")
+        self.assertEqual(self.tick(ms=40), "replaying")
         self.now += 1
-        self.assert_stops("command_deadline_missed", ms=30)
+        self.assert_stops("command_deadline_missed", ms=40)
         self.assertEqual(len(self.writes), 2)
+        self.assertEqual((MAX_ADVANCE, COMPLETION_TIMEOUT), (6, 1950))
+
+    def test_replay_lease_and_deadlines_are_forwarded_without_retiming(self):
+        self.bus.begin_output = Mock()
+        self.bus.forward_deadline = True
+        self.bus.publish = Mock(side_effect=lambda *args, **kwargs: self.publish(*args))
+        self.start(((0, 0.), (100, 0.)))
+        self.tick()
+        self.bus.begin_output.assert_called_once_with(replay=True)
+        base = self.now
+        self.tick(ms=13)
+        self.assertEqual(self.bus.publish.call_args.kwargs["deadline_ns"], base + 40_000_001)
+        self.tick(age=148_000_000)
+        self.assertEqual(self.bus.publish.call_args.kwargs["deadline_ns"], self.now + 2_000_000)
+        self.replay.stop()
+        owner = self.bus.claim()
+        self.bus.begin_output.assert_called_with()
+        self.bus.release(owner)
 
     def reach_last_frame(self):
         self.start()
@@ -159,12 +177,12 @@ class ReplayTest(ReplayFixture):
         self.reach_last_frame()
         end = self.now
         self.assertEqual(self.tick(age=149_000_000), "settling")
-        self.assertEqual(self.replay.command_timing(end, end + 20_000_001)["source_index"], 1)
+        self.assertEqual(self.replay.command_timing(end, end + 30_000_001)["source_index"], 1)
         self.assertEqual(self.replay.command_timing(self.now, self.now + 1_000_000)["deadline_source"], "feedback")
         for _ in range(48):
             self.assertEqual(self.tick(measured=pose(.05)), "settling")
         self.assertEqual(self.replay.command_timing(self.now, end + 500_000_000)["deadline_source"], "end_settle")
-        self.assertEqual(self.replay.command_timing(end, end + 20_000_001), {})
+        self.assertEqual(self.replay.command_timing(end, end + 30_000_001), {})
         self.assertEqual(self.tick(measured=pose(.05)), "replay_end_pose_timeout")
 
     def test_unconfirmed_stop_retains_owner_and_never_resumes(self):

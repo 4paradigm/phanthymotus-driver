@@ -292,13 +292,13 @@ class PreviewBridge:
             self.events.clear()
             return events
 
-    def begin_arm_output(self):
+    def begin_arm_output(self, *, replay=False):
         # Ordered on the same pipe as CUT. Only a new lease can reopen a writer.
         if not self.live:
             raise ValueError("live_mode_required_for_arm_output")
         with self.arm_write_lock:
             self.check()
-            self.children[1].stdin.write('{"kind":"arm_begin"}\n')
+            self.children[1].stdin.write(json.dumps({"kind": "arm_begin", "replay": replay}) + "\n")
             self.children[1].stdin.flush()
 
     def stop_arm_output(self, timeout=.6):
@@ -614,6 +614,7 @@ def serve(role, protocol):
             from ros2_plugin_proto.msg import RosMsgWrapper
             own_frame_id = f"motus_teleop_live_{os.getpid()}"
             arm_deadline = publish_ns = arm_limit = None
+            replay = False
             rate = _ReferenceRate()
             authority_deadline = mode_deadline = estop_deadline = 0
             last_estop_ns = -1
@@ -640,6 +641,11 @@ def serve(role, protocol):
                 if stop.is_set():
                     raise ValueError("bridge_closed")
                 publish_ns = rate.check(msg.position, arm_deadline, arm_limit)
+                if replay:
+                    # Scheduling can slip even after the rate wait. Use the
+                    # final check for both the next rate and the next gap.
+                    publish_ns = _check_arm_deadline(arm_deadline)
+                    rate.previous = publish_ns, msg.position
                 if stop.is_set():
                     raise ValueError("bridge_closed")
                 if publish_ns >= authority_deadline:
@@ -677,7 +683,7 @@ def serve(role, protocol):
             threading.Thread(target=_poll_mode, args=(host, stop, report_mode), daemon=True).start()
             threading.Thread(target=_poll_authority, args=(host, stop, report_authority), daemon=True).start()
             def arm_reader():
-                nonlocal arm_deadline, arm_limit, rate, submitted
+                nonlocal arm_deadline, arm_limit, rate, replay, submitted
                 write_error = None
                 previous_publish_ns = previous_return_ns = None
                 while not stop.is_set():
@@ -690,6 +696,7 @@ def serve(role, protocol):
                         if cmd.get("kind") == "arm_begin":
                             if not write_error:
                                 live_writer.begin()
+                                replay = cmd.get("replay") is True
                                 rate = _ReferenceRate()
                                 settle.begin_measurement()
                                 previous_publish_ns = previous_return_ns = None
@@ -700,6 +707,12 @@ def serve(role, protocol):
                             arm_limit = cmd.get("rate_limit_rad_s")
                             submitted = cmd.get("submitted_ns")
                             decoded_ns = None
+                            # Replay tolerates scheduler jitter, but the A3 command
+                            # topic still requires <=30 ms between publications.
+                            # Keep this deadline through the rate wait and final check.
+                            if replay and previous_publish_ns is not None and type(arm_deadline) is int:
+                                publish_deadline = previous_publish_ns + ReferenceExecutor.MAX_GAP_NS + 1
+                                arm_deadline = min(arm_deadline, publish_deadline)
                             decoded_ns = _check_arm_deadline(arm_deadline)
                             live_writer(cmd["names"], cmd["positions"], cmd["velocities"], cmd["efforts"])
                             previous_publish_ns, previous_return_ns = publish_ns, time.monotonic_ns()
@@ -737,6 +750,8 @@ def serve(role, protocol):
                                 "submitted_ns": cmd.get("submitted_ns"), "deadline_ns": arm_deadline,
                                 "read_ns": read_ns, "decoded_ns": decoded_ns, "checked_ns": exc.checked_ns,
                                 "previous_publish_ns": previous_publish_ns, "previous_return_ns": previous_return_ns}
+                            if arm_deadline != cmd.get("deadline_ns"):
+                                fault["deadline_timing"]["requested_deadline_ns"] = cmd["deadline_ns"]
                             if isinstance(exc, _RateLimit):
                                 fault["deadline_timing"].update(stage=exc.stage, earliest_ns=exc.earliest_ns,
                                     previous_wait_ns=rate.wait_ns, rate_limit_rad_s=arm_limit)
