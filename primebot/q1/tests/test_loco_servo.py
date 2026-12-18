@@ -11,7 +11,8 @@ Q1 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Q1))
 sys.path.insert(0, str(Q1.parents[1]))
 from loco_servo import DESCRIPTOR, WATCHDOG_MS, ZERO, LocoServoCard, VelocityStream
-from servo_protocol import validate_frame
+from common.control.sink import Outcome, Verdict
+from servo_protocol import MAX_LINEAR_SPEED, validate_frame
 
 
 def command(seq=1, stamp=20_000, **overrides):
@@ -25,37 +26,44 @@ class AdmissionTest(unittest.TestCase):
         self.now = 10.
         self.stream = VelocityStream(clock=lambda: self.now, wall_clock=lambda: self.now + 10)
 
-    def test_limits_and_sdk_deadband(self):
+    def test_limits_and_preserves_controller_owned_deadband(self):
         self.stream.submit(command(values=[.20, 0, 0, 0, 0, 0]))
         self.now += .1
         self.assertEqual(self.stream.submit(command(2, 20100, values=[.30, 0, 0, 0, 0, .15]))["verdict"], "applied")
         vx, vy, wz = self.stream.velocity
         self.assertEqual((vx, vy), (.30, 0.))
-        self.assertEqual(wz, 0)
+        self.assertEqual(wz, .15)
         self.now += .1
-        for values in ([.31, 0, 0, 0, 0, 0], [0, 0, .1, 0, 0, 0], [math.nan, 0, 0, 0, 0, 0]):
-            self.assertEqual(self.stream.submit(command(3, 20200, values=values))["verdict"], "rejected")
+        self.assertEqual(self.stream.submit(command(3, 20200, values=[.31, 0, 0, 0, 0, 0]))["verdict"], "clamped")
+        self.now += .1
+        self.assertEqual(self.stream.submit(command(4, 20_300, values=[0, 0, .1, 0, 0, 0]))["verdict"], "rejected")
+        self.now += .1
+        self.assertEqual(self.stream.submit(command(5, 20_400, values=[math.nan, 0, 0, 0, 0, 0]))["verdict"], "rejected")
 
-    def test_planar_speed_cap_is_rejected_before_arbitration(self):
+    def test_planar_speed_is_clamped_and_reported(self):
         self.assertEqual(self.stream.submit(command())["verdict"], "applied")
         self.now += .1
         result = self.stream.submit(command(2, 20100, source="high", priority=60,
                                             values=[.30, -.30, 0, 0, 0, 0]))
-        self.assertEqual(result["verdict"], "rejected")
-        self.assertEqual(self.stream.info()["holder"], "navi")
+        self.assertEqual(result["verdict"], "clamped")
+        self.assertEqual(self.stream.info()["holder"], "high")
+        self.assertGreater(math.hypot(*self.stream.velocity[:2]), .25)
+        self.assertLessEqual(math.hypot(*self.stream.velocity[:2]), MAX_LINEAR_SPEED)
 
     def test_slew_limits_initial_command_and_reversal_from_simulated_output(self):
         for seq, target, expected_verdict, expected_output in (
             (1, .30, "clamped", .20),
             (2, .30, "applied", .30),
-            (3, -.30, "clamped", 0.),
-            (4, -.30, "clamped", -.20),
+            (3, -.30, "clamped", .10),
+            (4, -.30, "clamped", -.10),
         ):
             with self.subTest(seq=seq):
                 stamp = round((self.now + 10) * 1000)
                 frame = command(seq, stamp, values=[target, 0, 0, 0, 0, target])
                 self.assertEqual(self.stream.submit(frame)["verdict"], expected_verdict)
-                self.assertEqual(self.stream.velocity, (expected_output, 0., expected_output))
+                self.assertAlmostEqual(self.stream.velocity[0], expected_output)
+                self.assertEqual(self.stream.velocity[1], 0.)
+                self.assertAlmostEqual(self.stream.velocity[2], expected_output)
                 self.now += .1
 
     def test_priority_replay_and_overspeed_cannot_steal_holder(self):
@@ -64,19 +72,34 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(self.stream.submit(command(stamp=20060))["verdict"], "dropped")
         self.assertEqual(self.stream.submit(command(stamp=20060, source="other", priority=1))["verdict"], "dropped")
         self.assertEqual(self.stream.submit(command(stamp=20060, source="high", priority=60,
-                                                     values=[9, 0, 0, 0, 0, 0]))["verdict"], "rejected")
-        self.assertEqual(self.stream.info()["holder"], "navi")
-        self.assertEqual(self.stream.submit(command(stamp=20060, source="high", priority=60,
+                                                     values=[9, 0, 0, 0, 0, 0]))["verdict"], "clamped")
+        self.assertEqual(self.stream.info()["holder"], "high")
+        self.now += .06
+        self.assertEqual(self.stream.submit(command(2, 20120, source="high", priority=60,
                                                      values=list(ZERO) * 2))["verdict"], "applied")
         self.assertEqual(self.stream.info()["holder"], "high")
         self.assertEqual(self.stream.velocity, ZERO)
 
+    def test_sink_rejection_does_not_transfer_holder_or_consume_sequence(self):
+        self.assertEqual(self.stream.submit(command())["verdict"], "applied")
+        self.now += .1
+        with patch.object(self.stream.sink, "_check_hard_limits",
+                          return_value=Outcome(Verdict.REJECTED, "test hard limit")):
+            result = self.stream.submit(command(1, 20_100, source="high", priority=60))
+        self.assertEqual(result["verdict"], "rejected")
+        self.assertEqual(self.stream.info()["holder"], "navi")
+        self.now += .1
+        result = self.stream.submit(command(1, 20_200, source="high", priority=60))
+        self.assertEqual(result["verdict"], "applied")
+        self.assertEqual(self.stream.info()["holder"], "high")
+
     def test_command_expiry_uses_shared_sink_and_accepts_fresh_command(self):
-        self.assertEqual(self.stream.submit(command(obs_stamp_ms=19_450))["verdict"], "applied")
+        self.assertEqual(self.stream.submit(command(obs_stamp_ms=19_750))["verdict"], "applied")
         self.now += .21
         self.stream.tick()
         self.assertEqual(self.stream.velocity, ZERO)
         self.assertTrue(self.stream.info()["holding"])
+        self.assertEqual(self.stream.info()["state"], "holding")
         self.assertFalse(self.stream.info()["stood_down"])
         fresh_stamp = round((self.now + 10) * 1000)
         self.assertEqual(self.stream.submit(command(2, fresh_stamp))["verdict"], "applied")
@@ -107,7 +130,7 @@ class CardTest(unittest.TestCase):
         self.assertEqual(definition["name"], LocoServoCard.PREFIX)
         self.assertEqual(definition["topic_in"][0]["format"], "control/velocity")
         self.assertEqual(schema["properties"]["dry_run"]["default"], True)
-        self.assertIn("confirm_hardware", schema["properties"])
+        self.assertNotIn("confirm_hardware", schema["properties"])
         self.assertEqual(schema["x-resource"], ["base"])
         self.assertEqual(set(schema["properties"]["action"]["enum"]), {"start", "stop", "info"})
         self.assertTrue(schema["x-is-dangerous"])
@@ -131,12 +154,10 @@ class CardTest(unittest.TestCase):
         card.stream = None
         with patch.object(card, "_subscription_node") as subscribe:
             card.hardware_enabled = False
-            result = card.dispatch("start", {"input_topic": "/test", "dry_run": False,
-                                              "confirm_hardware": True})
+            result = card.dispatch("start", {"input_topic": "/test", "dry_run": False})
             self.assertEqual(result["state"], "error")
             for dry_run in (1, "false"):
-                result = card.dispatch("start", {"input_topic": "/test", "dry_run": dry_run,
-                                                  "confirm_hardware": True})
+                result = card.dispatch("start", {"input_topic": "/test", "dry_run": dry_run})
                 self.assertEqual(result["state"], "error")
             subscribe.assert_not_called()
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
@@ -258,9 +279,11 @@ class VendorLinkIntegrationTest(unittest.TestCase):
         fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
         now = 20.0
         with patch.dict(sys.modules, fake_modules), patch("loco_servo.time.time", lambda: now):
+            card.hardware_enabled = False
             params = {"input_topic": "/test", "dry_run": False}
             self.assertEqual(card.dispatch("start", params)["state"], "error")
-            self.assertEqual(card.dispatch("start", {**params, "confirm_hardware": True})["state"], "running")
+            card.hardware_enabled = True
+            self.assertEqual(card.dispatch("start", params)["state"], "running")
             node = ros.rclpy.create_node.return_value
             node.create_publisher.assert_not_called()
             receive = node.create_subscription.call_args.args[2]

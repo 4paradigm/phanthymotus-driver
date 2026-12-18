@@ -33,7 +33,8 @@ class DeployContract(unittest.TestCase):
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         service = (HERE / 'deploy' / 'service.yml').read_text()
-        self.assertIn('joints_reader.py', dockerfile)
+        self.assertIn('COPY *.py primebot/q1/', dockerfile)
+        self.assertIn('COPY config.yaml primebot/q1/', dockerfile)
         self.assertNotIn('iox_reader', dockerfile)
         self.assertNotIn('iceoryx', dockerfile)
         self.assertNotIn('ipc: host', service)

@@ -296,6 +296,7 @@ class ControlSink:
 
         gripper = message.get("gripper")
         self._apply(values, float(gripper) if gripper is not None else None)
+        self._commit_arbitration(message, now)
 
         self._last_values = values
         self._last_apply_ms = now
@@ -627,14 +628,15 @@ class ControlSink:
                 f"{self._holder_priority}",
             )
 
-        # Record the seq only once the message has won arbitration; an outranked
-        # source must not advance its own counter, or the command it sends after
-        # winning the channel back would look like a replay.
+        return None
+
+    def _commit_arbitration(self, message: dict, now: int) -> None:
+        """Record ownership only after every command check has passed."""
+        source = message["source"]
         self._seq_by_source[source] = message["seq"]
         self._holder = source
-        self._holder_priority = priority
+        self._holder_priority = int(message.get("priority", 0))
         self._holder_seen_ms = now
-        return None
 
     def _clamp_step(self, values: tuple[float, ...]):
         """4. Limit how far one step may move. Clamp, do not reject.

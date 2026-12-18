@@ -86,33 +86,36 @@ class VelocityStream:
 
     def apply(self, values, _gripper):
         vx, vy, _, _, _, wz = values
-        # ControlSink limits the step; only this adapter applies the Q1 gait floor.
-        self.velocity = tuple(value if abs(value) >= MIN_GAIT_SPEED else 0.
-                              for value in (vx, vy, wz))
+        self.velocity = (vx, vy, wz)
         self._emit(self.velocity, self._pending_frame)
 
     def submit(self, message):
-        # Precheck the envelope before ControlSink's arbitration can change
-        # holders. An unsafe command cannot evict a healthy source.
+        # Clamp the Q1's radial speed envelope before ControlSink admission.
+        # Contract validation and arbitration remain owned by ControlSink.
         values = message.get("values")
-        limits = DESCRIPTOR["limits"]
-        valid_values = isinstance(values, list) and len(values) == DESCRIPTOR["dof"] and all(
-            type(value) in (int, float) and lower <= value <= upper
-            for value, lower, upper in zip(values, limits["lower"], limits["upper"])
-        )
-        planar_speed = math.hypot(values[0], values[1]) if valid_values else 0.
-        # Reject before ControlSink arbitration so an invalid diagonal command
-        # cannot evict a currently healthy holder.
-        if type(message.get("dof")) is not int or not valid_values:
-            self.last = {"verdict": "rejected", "reason": "Invalid velocity dimensions or axis limits."}
-            return self.last
-        if planar_speed > MAX_LINEAR_SPEED + 1e-9:
-            self.last = {"verdict": "rejected", "reason": f"Planar speed exceeds {MAX_LINEAR_SPEED:.2f} m/s."}
-            return self.last
+        planar_clamped = False
+        if isinstance(values, list) and len(values) == DESCRIPTOR["dof"]:
+            try:
+                planar_values_are_finite = all(
+                    type(value) in (int, float) and math.isfinite(float(value))
+                    for value in values[:2]
+                )
+                planar_speed = math.hypot(values[0], values[1]) if planar_values_are_finite else 0.
+            except (OverflowError, TypeError, ValueError):
+                planar_values_are_finite = False
+                planar_speed = 0.
+            if planar_values_are_finite:
+                planar_clamped = planar_speed > MAX_LINEAR_SPEED
+                if planar_clamped:
+                    scale = MAX_LINEAR_SPEED / planar_speed
+                    values = [*values]
+                    values[0] *= scale
+                    values[1] *= scale
+                    message = {**message, "values": values}
         now = self.clock()
-        # A brake frame bypasses the rate limiter. No other frame can renew a lease
-        # above the rate advertised to producers.
-        if any(values) and now - self.last_apply < 1 / DESCRIPTOR["rate"]["max_hz"]:
+        # A valid zero frame bypasses the rate limiter so it can brake promptly.
+        has_motion = isinstance(values, (list, tuple)) and any(values)
+        if has_motion and now - self.last_apply < 1 / DESCRIPTOR["rate"]["max_hz"]:
             self.last = {"verdict": "dropped", "reason": 'Velocity stream exceeded the accepted input rate.'}
             return self.last
         self._pending_frame = message
@@ -120,17 +123,20 @@ class VelocityStream:
             outcome = self.sink.submit(message)
         finally:
             self._pending_frame = None
-        self.last = {"verdict": outcome.verdict.value, "reason": outcome.reason}
+        verdict = "clamped" if planar_clamped and outcome.applied else outcome.verdict.value
+        reason = (f"Planar speed was clamped to {MAX_LINEAR_SPEED:.2f} m/s."
+                  if planar_clamped and outcome.applied else outcome.reason)
+        self.last = {"verdict": verdict, "reason": reason}
         if outcome.applied:
-            # The next frame must slew from the shaped output, even when a
-            # sub-deadband clamp just drove an axis to zero.
+            # The next frame must slew from the accepted output.
             self.rebase()
             self.last_apply = now
         return self.last
 
     def info(self):
         stats = self.sink.stats()
-        return {"state": "running", "dry_run": self.dry_run, "output": list(self.velocity),
+        state = "stood_down" if stats["stood_down"] else "holding" if stats["holding"] else "running"
+        return {"state": state, "dry_run": self.dry_run, "output": list(self.velocity),
                 "last_command": self.last, "holder": stats["holder"],
                 "holding": stats["holding"], "stood_down": stats["stood_down"],
                 "watchdog_strikes": stats["watchdog_strikes"], "counters": stats["counters"]}
@@ -154,11 +160,10 @@ class LocoServoCard:
     def get_tools(self):
         properties = {
             "input_topic": {"type": "string", "description": 'Upstream control/velocity topic.'},
-            "dry_run": {"type": "boolean", "default": True, "description": 'true runs in dry-run mode; false requests control of the Q1 base.'},
-            "confirm_hardware": {"type": "boolean", "default": False, "description": 'Explicit confirmation for live hardware control; must be true when dry_run=false.'},
+            "dry_run": {"type": "boolean", "default": not self.hardware_enabled, "description": 'true simulates commands; false uses live control only when the deployment gate is enabled.'},
         }
         schema = action_schema({
-            "start": (list(properties), 'Subscribe to the velocity stream and run in the explicitly selected mode.'),
+            "start": (list(properties), 'Subscribe to the velocity stream using the deployment-selected mode.'),
             "stop": ([], 'Stop the velocity stream and send zero velocity.'),
             "info": ([], 'Get velocity-interface and output status.'),
         }, properties)
@@ -171,7 +176,7 @@ class LocoServoCard:
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
                              "on_interrupt_all": {"action": "stop"}}
-        definition = tool(self.PREFIX, "actuator", 'Q1 continuous velocity control. Dry-run is the default; live mode must be enabled on both the canvas and the robot.', schema,
+        definition = tool(self.PREFIX, "actuator", 'Q1 continuous velocity control. Live mode is disabled unless Q1_ENABLE_LIVE_SERVO=1 is set in the deployment.', schema,
                           topic_in=[{"format": "control/velocity", "desc": 'motus.control/1 body velocity'}])
         definition["inputSchema"]["x-resource"] = ["base"]
         return [definition]
@@ -259,11 +264,9 @@ class LocoServoCard:
                 return self._stop()
             if action != "start":
                 return None
-            dry_run = args.get("dry_run", True)
+            dry_run = args.get("dry_run", not self.hardware_enabled)
             if type(dry_run) is not bool:
                 return {"state": "error", "message": 'dry_run must be a boolean.'}
-            if not dry_run and args.get("confirm_hardware") is not True:
-                return {"state": "error", "message": 'Live hardware control requires both dry_run=false and confirm_hardware=true.'}
             if not dry_run and not self.hardware_enabled:
                 return {"state": "error", "message": 'Q1_ENABLE_LIVE_SERVO=1 is not set in the container; live hardware control remains disabled.'}
             topic = args.get("input_topic")

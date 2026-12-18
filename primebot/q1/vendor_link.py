@@ -9,6 +9,8 @@ child when it dies and never replays a request.
 import multiprocessing
 import threading
 import time
+
+from servo_protocol import MAX_AGE_MS
 from collections import deque
 from uuid import uuid4
 
@@ -520,7 +522,7 @@ class VendorLink:
             seq, command = self._velocity_latest
             self._velocity_latest = None
             # Serialize writes with motion, light, TTS and shutdown messages.
-            conn.send(("velocity", seq, command, time.monotonic() + 0.5))
+            conn.send(("velocity", seq, command, time.monotonic() + MAX_AGE_MS / 1000))
             self._velocity_inflight = (seq, command["seq"])
 
     def _route(self, event):

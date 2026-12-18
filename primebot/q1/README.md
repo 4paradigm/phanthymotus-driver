@@ -110,14 +110,16 @@ Add **Actuator → `loco_servo`** from the PrimeBot Q1 Explorer Bundle on port
 `15748`. Connect a `control/velocity` producer such as `navi`, or supply an
 absolute `input_topic` on the Core DDS domain. The card expects `motus.control/1`
 `twist` frames. It validates source priority, sequence, observation freshness,
-command TTL, rate, and slew. The card rejects frames with `hypot(vx, vy)` above
-`0.30 m/s`, yaw magnitude above `0.30 rad/s`, or nonzero `vz`, `wx`, or `wy`.
-The Q1 gait deadband clears active axes with magnitude below `0.20`.
+command TTL, rate, and slew. The card clamps diagonal planar commands to a
+`0.30 m/s` magnitude, rejects yaw magnitude above `0.30 rad/s` and nonzero `vz`, `wx`, or `wy`, and leaves gait
+deadband handling to the controller. The descriptor declares `0.20 m/s` as the
+minimum moving magnitude for policy producers.
 
-`start` defaults to `dry_run=true`. In this mode `info` reports the shaped
-simulated output and command status. Live use requires `Q1_ENABLE_LIVE_SERVO=1`
-in the Q1 deployment and an explicit `start` with `dry_run=false` and
-`confirm_hardware=true`. Accepted live frames pass through the Q1 Driver's
+`start` defaults to dry-run while `Q1_ENABLE_LIVE_SERVO=0` (the deployment
+default). Setting `Q1_ENABLE_LIVE_SERVO=1` is the sole live-mode authorization;
+Agent Core starts connected cards with their input topic and does not forward
+additional start switches. In dry-run mode `info` reports simulated output and
+command status. Accepted live frames pass through the Q1 Driver's
 existing vendor process pipe. The vendor controller checks frame freshness,
 speed, fresh upright biped WALK telemetry, and chassis ownership before sending
 a command. `loco`, `loco_relative_move`, and `preset_postures` share this chassis
@@ -134,13 +136,15 @@ on a Q1 or confirmed against a Q1 vendor safety specification.
 | Minimum gait speed | `0.20 m/s` | Matches the existing `loco` movement floor, not a vendor safety specification |
 | Linear and yaw caps | `0.30 m/s` and `0.30 rad/s` | Initial software envelope, not Q1-validated |
 | Command lease | `300 ms` | Starting value copied from the R1 watchdog, not Q1-validated |
-| Observation age | `600 ms` | Initial perception/transport allowance, not Q1-validated |
+| Observation age | `300 ms` | Capped at the command lease; not Q1-validated |
 
 At the linear cap, 300 ms permits 9 cm of constant-speed travel before braking.
 Keep `Q1_ENABLE_LIVE_SERVO=0` until attended testing on an identified Q1 records
 live start and motion, stream-loss/watchdog stop, explicit stop, handoff to `loco`
 and preset motion, command/observation timing, and measured stopping distance.
-`info.output` reports the velocity accepted by the card after sink shaping.
+`info.output` reports the velocity accepted by the sink; gait deadband remains
+controller-owned. While the watchdog holds or stands down, `info.state` reports
+`holding` or `stood_down` instead of `running`.
 
 
 ## Factory motions with `preset_postures`
