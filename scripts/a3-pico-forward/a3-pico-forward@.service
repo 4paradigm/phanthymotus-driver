@@ -1,0 +1,16 @@
+[Unit]
+Description=A3 HDU PICO relay on %i to ADU port 15743
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=agi
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/a3-pico-forward/hdu_forward.py serve %i
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
