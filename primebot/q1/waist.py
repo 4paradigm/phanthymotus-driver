@@ -16,7 +16,8 @@ ACTION = "turn_waist"
 CUSTOM_UPPER = ("BIPED_CUSTOM_UPPER", 1014)
 
 # Every frame carries all ten joints: the SDK treats a missing joint as 0 rad.
-# They are the waist and arm joints of the SDK joint table, after the twelve leg joints.
+# joints.JOINT_NAMES starts with 12 leg joints (6 per side). Update this slice if
+# the table is reordered. JointTableTest in test_waist.py pins the order.
 UPPER_JOINTS = tuple(JOINT_NAMES[12:])
 # Software limits inside the SDK's ±90° yaw and ±15° roll. Roll overshoots under
 # gravity (5° commanded measured 7.5° on the robot), so it stays at ±5° until a
@@ -32,6 +33,8 @@ WAIST = {
 # Gains of the SDK's upper_body_control example.
 STIFFNESS, DAMPING = 20.0, 3.0
 RATE_HZ = 100
+# Measured on the robot: the joints lag commands by 0.3–0.5 s.
+SETTLE_S = 0.3
 # Peak speed of the cosine profile. An estimate, not a measured limit: chosen as a
 # conservative default, and the ±60° yaw sweep at this speed ran smoothly on the robot.
 MAX_SPEED_RAD_S = 0.6

@@ -55,7 +55,7 @@ class WaistRobotTest(unittest.TestCase):
         core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}")
         core_env.start()
         self.addCleanup(core_env.stop)
-        ros = DualDomainROS2(91, 92)
+        self.ros = ros = DualDomainROS2(91, 92)
         ros.executor_robot.shutdown()
         ros.executor_robot = SingleThreadedExecutor(context=ros.ctx_robot)
         self.robot = Node("simulated_q1_waist", context=ros.ctx_robot)
@@ -349,6 +349,39 @@ class WaistRobotTest(unittest.TestCase):
         self.assertLess(max(steps), waist.MAX_SPEED_RAD_S * 1.3)
         self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
         self.assertEqual(self.mode, WALK)
+
+    def test_shutdown_with_a_hanging_mode_service_stays_within_the_budget(self):
+        # Start in WALK so only the return request hangs. Keep MC telemetry on its own executor.
+        self.mode = WALK
+        self.wait(lambda: self.call("info").get("last_mode") == WALK)
+        self.robot.destroy_service(self.set_mode_service)
+        node = Node("simulated_q1_hanging_mode", context=self.ros.ctx_robot)
+        self.addCleanup(node.destroy_node)
+        executor = SingleThreadedExecutor(context=self.ros.ctx_robot)
+        executor.add_node(node)
+
+        def hanging_set_mode(req, res):
+            if req.command.action_desc == WALK:
+                self.mode_requests.append(WALK)
+                time.sleep(8)
+                res.response.state.value = CommonState.SUCCESS
+                return res
+            return self.set_mode(req, res)
+
+        node.create_service(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction", hanging_set_mode)
+        thread = threading.Thread(target=executor.spin, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(executor.shutdown)
+
+        self.call("turn", yaw_deg=-40, duration_s=10, hold_s=5)
+        self.wait(lambda: self.call("status")["state"] == "turning")
+        time.sleep(2)
+        began = time.monotonic()
+        self.bundle.stop_all()
+        self.assertLess(time.monotonic() - began, 7)
+        self.assertEqual(self.mode_requests, [CUSTOM, WALK])
+        self.assertAlmostEqual(self.frames()[-1][1]["waist_yaw_joint"], STAND["waist_yaw_joint"])
 
     def test_waist_and_locomotion_exclude_each_other(self):
         reply = self.call("turn", yaw_deg=15, hold_s=8)

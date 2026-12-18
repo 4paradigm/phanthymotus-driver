@@ -381,8 +381,12 @@ The card does not try to take the mode back on its own.
 
 With no complete joint state, or no subscriber on the
 command topic, it sends no joint command and never leaves `BIPED_WALK_RUN`. If the driver
-shuts down mid-turn, the card stops the turn, eases back at the speed cap (at most 2.8 s) and
-waits at most 3 s for `BIPED_WALK_RUN`, inside the 7 s the vendor link allows its child.
+shuts down mid-turn, a hard 6 s deadline covers the return at the speed cap, settling
+and the switch to `BIPED_WALK_RUN`, including all service calls. This leaves 1 s before
+the parent terminates the child at 7 s. If the MC service does not respond in time,
+the card gives up and logs a warning. The robot may still be in `BIPED_CUSTOM_UPPER`.
+Use the remote control to restore `BIPED_WALK_RUN`. On the robot, `docker stop` took
+1.67 s during a turn.
 
 Measured with the same command sequence on the Shanghai Q1 Explorer (2026-12-17, stiffness 20): commands of +5°, +20°
 and ±60° reached 3.9°, 17.7° and about ±55° from the start pose, so the result always gives
