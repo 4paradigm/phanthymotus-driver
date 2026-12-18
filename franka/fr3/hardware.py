@@ -377,6 +377,10 @@ class RobotSession:
         if control_error is not None and not isinstance(control_error, str):
             raise ValueError("Reader control_error must be text or null")
         sample.update(control_ready=ready, control_error=control_error)
+        if "has_current_errors" in record:
+            if type(record["has_current_errors"]) is not bool:
+                raise ValueError("Reader has_current_errors must be boolean")
+            sample["has_current_errors"] = record["has_current_errors"]
         for name in ("rt_kernel", "sched_fifo"):
             if name in record:
                 if not isinstance(record[name], bool):

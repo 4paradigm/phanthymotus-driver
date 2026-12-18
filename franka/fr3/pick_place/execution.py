@@ -16,7 +16,7 @@ def parameters(config):
     values = {}
     limits = [(name, low, high, default)
               for name, (low, high, default, _) in SPEED_CONFIG.items()]
-    for name, low, high, default in [*limits, ('force_n', 30, 70, None)]:
+    for name, low, high, default in [*limits, ('force_n', 10, 70, None)]:
         value = config.get(name, default)
         if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
             raise ValueError(f'{name} must be finite and at least {low}' if math.isinf(high)

@@ -140,6 +140,7 @@ struct Sample {
   Clock::time_point captured{};
   std::array<double, 16> O_T_EE{};
   std::array<double, 16> F_T_EE{};
+  bool has_current_errors = true;
 };
 
 // Single SDK producer, single stdout consumer. A full queue drops telemetry;
@@ -199,7 +200,8 @@ class Session {
   void sample(const franka::RobotState& state) {
     const auto now = Clock::now();
     if (now < next_sample_) return;
-    samples_.push({state.q, state.q_d, state.dq, state.tau_J, static_cast<int>(state.robot_mode), now, state.O_T_EE, state.F_T_EE});
+    samples_.push({state.q, state.q_d, state.dq, state.tau_J, static_cast<int>(state.robot_mode),
+                   now, state.O_T_EE, state.F_T_EE, static_cast<bool>(state.current_errors)});
     next_sample_ = now + std::chrono::microseconds(33333);
   }
 
@@ -240,6 +242,7 @@ class Session {
           std::cout << ",\"captured_ns\":" << ns(current.captured)
                     << ",\"published_ns\":" << ns(Clock::now())
                     << ",\"robot_mode\":" << current.mode
+                    << ",\"has_current_errors\":" << (current.has_current_errors ? "true" : "false")
                     << ",\"capabilities\":[\"joint_position\"],";
           write_realtime(std::cout, rt_);
           std::cout << "}\n";
