@@ -37,6 +37,8 @@ from pathlib import Path
 
 import yaml
 
+from common.vendor_runtime import marked_strings
+
 import rclpy
 import rclpy.executors
 
@@ -45,8 +47,21 @@ import rclpy.executors
 
 def _load_config() -> dict:
     config_path = os.environ.get("CONFIG_PATH", str(Path(__file__).parent / "config.yaml"))
-    with open(config_path) as f:
-        return yaml.safe_load(f)
+    with open(config_path, encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+
+    # Older mounted files predate the waist card. Supply only its read-only
+    # default in memory, preserving explicit opt-outs and other plugin settings.
+    plugins = cfg.setdefault("plugins", {})
+    waist = plugins.get("waist_control", {})
+    if isinstance(waist, dict):
+        waist = {"enabled": True, **waist}
+        # The retired bench config shipped with simulation preselected.
+        if waist.get("backend") == "simulation" and "supported_low_level_bench" in waist:
+            waist["backend"] = "read_only"
+            print("[bundle] Legacy waist bench configuration: using read_only", flush=True)
+        plugins["waist_control"] = waist
+    return cfg
 
 
 def _resolve_namespace(cfg: dict) -> str:
@@ -123,6 +138,7 @@ class BumiDeviceBundle:
         plugins_cfg = cfg.get("plugins", {})
         camera_plugin = None
         loco_plugin = None
+        servo_plugin = None
         # The camera subprocess reads this env var; set it before any plugin can
         # start that subprocess, so the raw RGB-D branch is published only when
         # the visual odometry card is enabled.
@@ -151,12 +167,13 @@ class BumiDeviceBundle:
         if (plugins_cfg.get("loco_servo", {}).get("enabled", False)
                 and high_ctrl is not None):
             from loco_servo import LocoServoPlugin
-            self._plugins.append(LocoServoPlugin(
+            servo_plugin = LocoServoPlugin(
                 plugins_cfg["loco_servo"], namespace, executor, high_ctrl,
                 # When the call-shaped card is enabled, both paths share its
                 # lock/rate limiter and explicit actions preempt the stream.
                 loco_plugin=loco_plugin,
-            ))
+            )
+            self._plugins.append(servo_plugin)
             print("[bundle] LocoServoPlugin loaded")
 
         if plugins_cfg.get("mic", {}).get("enabled", False) and media_ctrl is not None:
@@ -212,6 +229,26 @@ class BumiDeviceBundle:
                 plugins_cfg["live_stream"], namespace, executor))
             print("[bundle] LiveStreamPlugin loaded")
 
+        waist_cfg = plugins_cfg.get("waist_control", {})
+        if not isinstance(waist_cfg, dict):
+            print("[bundle] Invalid waist_control configuration, skipping card", flush=True)
+        elif "enabled" in waist_cfg and not isinstance(waist_cfg["enabled"], bool):
+            print("[bundle] waist_control.enabled must be a boolean, skipping card", flush=True)
+        elif waist_cfg.get("enabled") is True:
+            if waist_cfg.get("backend", "read_only") not in ("read_only", "simulation"):
+                print("[bundle] Unsupported waist_control backend, skipping card", flush=True)
+            else:
+                from waist_control import WaistControlPlugin
+
+                def chassis_busy():
+                    if loco_plugin is not None and loco_plugin.is_moving():
+                        return True
+                    return servo_plugin is not None and servo_plugin.is_active()
+
+                self._plugins.append(WaistControlPlugin(
+                    waist_cfg, namespace, executor, high_ctrl, chassis_busy=chassis_busy))
+                print("[bundle] WaistControlPlugin loaded")
+
     def start_all(self) -> None:
         failed = 0
         for i, p in enumerate(self._plugins):
@@ -256,6 +293,15 @@ class BumiDeviceBundle:
                     result = p.dispatch(action, args)
                     return result
         return None
+
+    def action_response_sent(self, action_id):
+        for plugin in self._plugins:
+            hook = getattr(plugin, "response_sent", None)
+            if hook is not None:
+                try:
+                    hook(action_id)
+                except Exception as exc:
+                    print(f"[bundle] {type(plugin).__name__} response hook failed: {exc}", flush=True)
 
 
 # ── MCP HTTP server ───────────────────────────────────────────────────────────
@@ -359,6 +405,8 @@ def make_handler():
                         err(-32601, f"Unknown tool: {name}")
                     else:
                         ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        for value in marked_strings(result):
+                            _bundle.action_response_sent(value)
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:

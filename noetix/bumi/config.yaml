@@ -2,6 +2,10 @@ mcp_port: 15704
 ros_namespace: ""   # 留空则自动使用 hostname
 
 plugins:
+  # 画布默认显示转腰卡。只读检查按需执行，模拟需手动选择 simulation。
+  waist_control:
+    enabled: true
+    backend: read_only  # simulation adds target previews, never motor commands
   state:
     enabled: true
   loco:

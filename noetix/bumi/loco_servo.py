@@ -710,6 +710,10 @@ class LocoServoPlugin:
         # the canvas/framework and leaves the card looking non-restartable.
         return {"state": "idle"}
 
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._running and not self._paused
+
     def _info(self):
         with self._lock:
             return {

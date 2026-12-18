@@ -2,6 +2,24 @@
 
 The bundle exposes Bumi sensor, locomotion, audio, camera, motion-state, and independent sound-direction cards. The direction card is implemented in `direction_card.py`; the other cards remain in `device.py`.
 
+The waist card is visible by default, including when a mounted configuration
+predates the card. An explicit `plugins.waist_control.enabled: false` still hides it.
+Add `waist_control` from Canvas → ACTUATOR and choose `check` for a
+read-only capture of joint and IMU feedback. No wiring is required.
+Connect DecisionCore to the card for diagnostics and capability queries.
+The card cannot turn the physical waist with both feet planted. Do not
+substitute a whole-body turn. To compare targets, explicitly enable the
+optional simulation switch on the Canvas card and refresh the dashboard.
+The card can restore this setting on start. Turn it off after testing.
+With simulation enabled, connect DecisionCore to this
+card to expose `look_left`, `look_right`, `look_around` and `look_forward`.
+These actions and `run`/`reset` require a new stationary standing check for
+each request. Wait for the asynchronous result. A completed preview compares each target with the same measured waist angle.
+The response carries `preview_only: true`. The result contains `state: previewed`,
+`sample_deg`, `sequence_deg` and `delta_from_sample_deg`. No motor command is sent.
+This card ships without a hardware command backend.
+See [waist control](WAIST_CONTROL.md) for the status codes and limitations.
+
 ## `mic` and `sound_direction`
 
 `mic` publishes mono PCM `AudioChunk` messages on `/<namespace>/mic/audio`.
