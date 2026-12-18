@@ -59,11 +59,16 @@ class TestISWClientAndBool(unittest.TestCase):
         for val in (None, 2, "yes", ""):
             self.assertIsNone(device.as_bool(val))
 
-    def test_request_rejects_false_like_issuccess(self):
+    def test_request_rejects_false_like_issuccess_and_escapes_message(self):
         for bad in (False, 0, "0", "false", "False"):
-            client, _ = make_client(lambda *_: {"id": 0, "isSuccess": bad, "message": "denied"})
-            with self.assertRaises(RuntimeError):
+            client, _ = make_client(lambda *_: {"id": 0, "isSuccess": bad, "message": "bad\nline\x1b[31m" + "x" * 250})
+            with self.assertRaises(RuntimeError) as ctx:
                 client.read("device_status")
+            text = str(ctx.exception)
+            self.assertNotIn("\n", text)
+            self.assertNotIn("\x1b", text)
+            self.assertIn("\\n", text)
+            self.assertLessEqual(len(text.split("：", 1)[1]), 200)
 
     def test_request_accepts_truthy_issuccess_and_null_code(self):
         for good in (True, 1, "1", "true", "True"):
@@ -80,6 +85,10 @@ class TestISWClientAndBool(unittest.TestCase):
             device.ISWClient("http://192.168.1.10:10090", 0)
         with self.assertRaises(ValueError):
             device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=0)
+        with self.assertRaises(ValueError):
+            device.ISWClient("http://192.168.1.10:10090", 5.0, control_timeout=45)
+        with self.assertRaises(ValueError):
+            device.ISWClient("http://192.168.1.10:10090", 10.0, control_timeout=30)
 
 
 class TestISWDeviceSafety(unittest.TestCase):
@@ -100,7 +109,7 @@ class TestISWDeviceSafety(unittest.TestCase):
 
         self.assertTrue(dev.lock.acquire(blocking=False))
         try:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(ValueError):
                 dev.dispatch("initialize", {})
             # Status reads must remain available while a prepare lock is held.
             self.assertEqual(dev.dispatch("device_status", {})["Status"], "Idle")
@@ -125,7 +134,7 @@ class TestISWDeviceSafety(unittest.TestCase):
 
             client, opener = make_client(handler)
             dev = device.ISWDevice(client, readonly=False)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(ValueError):
                 dev.dispatch("initialize", {})
             self.assertFalse(any("Initialize?" in c[0] or c[0].endswith("/Initialize") for c in opener.calls))
 
@@ -152,7 +161,7 @@ class TestISWDeviceSafety(unittest.TestCase):
         for status in (100, 300, 400, 500, 600, 700, "Running"):
             client, opener = make_client(lambda *_: {"id": 0, "Status": status, "IsSuccess": True})
             dev = device.ISWDevice(client, readonly=False)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(ValueError):
                 dev.dispatch("switch_workstation", {"name": "Config1"})
             self.assertEqual(len(opener.calls), 1)
 
@@ -223,7 +232,7 @@ class TestISWDeviceSafety(unittest.TestCase):
         client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "IsSuccess": True})
         dev = device.ISWDevice(client, readonly=False)
         dev.stop()
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(ValueError):
             dev.dispatch("device_status", {})
 
 
@@ -298,7 +307,7 @@ class TestSimulatorAndPlugins(unittest.TestCase):
         with self.assertRaises(ValueError):
             card.dispatch("nonexistent_action", {})
         card.stop()
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(ValueError):
             card.dispatch("device_status", {})
 
 

@@ -62,8 +62,9 @@ class ISWClient:
         if not 0 < timeout < 60:
             raise ValueError("timeout_s 必须大于 0 秒且小于 60 秒")
         ctrl_timeout = timeout if control_timeout is None else control_timeout
-        if not 0 < ctrl_timeout < 300:
-            raise ValueError("control_timeout_s 必须大于 0 秒且小于 300 秒")
+        # Keep worst-case synchronous call (up to 3 reads + 1 control) under Agent Core's 60 s MCP timeout.
+        if not 0 < ctrl_timeout <= 40 or timeout * 3 + ctrl_timeout >= 55:
+            raise ValueError("control_timeout_s 须大于 0 且与 3 次读超时之和小于 55 秒（低于 Agent Core 60 秒超时）")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.control_timeout = ctrl_timeout
@@ -102,7 +103,8 @@ class ISWClient:
         fields = {name.lower(): value for name, value in data.items()}
         code = fields.get("code")
         if as_bool(fields.get("issuccess")) is False or (code is not None and code not in (0, "0")):
-            raise RuntimeError(f"ISW {action} 请求失败：{str(fields.get('message', ''))[:300]}")
+            msg = str(fields.get("message", "")).encode("unicode_escape").decode("ascii")[:200]
+            raise RuntimeError(f"ISW {action} 请求失败：{msg}")
         return data
 
 
@@ -120,13 +122,13 @@ class ISWDevice:
 
     def dispatch(self, action, args):
         if self._stopping:
-            raise RuntimeError("驱动正在停止，拒绝新请求")
+            raise ValueError("驱动正在停止，拒绝新请求")
         if action in READ_ENDPOINTS:
             return self.client.read(action)
         if self.readonly or action not in ("initialize", "switch_workstation"):
             raise ValueError("实机模式不支持此动作")
         if not self.lock.acquire(blocking=False):
-            raise RuntimeError("另一个设备准备动作正在执行")
+            raise ValueError("另一个设备准备动作正在执行")
         try:
             if action == "initialize":
                 return self.initialize()
@@ -141,7 +143,8 @@ class ISWDevice:
         device = self.client.read("device_status")
         # V16 p.217-218: 100=未复位, 200/Idle=空闲, 300=运行, 400=暂停, 500=错误, 600=复位, 700=阻塞
         if str(self.field(device, "status")).lower() not in ("100", "200", "idle"):
-            raise RuntimeError("仪器当前状态不允许初始化")
+            raise ValueError("仪器当前状态不允许初始化")
+        # V16 p.93 spells the query key literally as "Instrumentname".
         timed_out = self.control("LhsInstrument/Initialize", Instrumentname="")
         return self.readback("initialization_status", "status", True, timed_out=timed_out)
 
@@ -150,7 +153,7 @@ class ISWDevice:
             raise ValueError("请指定工作台名称")
         device = self.client.read("device_status")
         if str(self.field(device, "status")).lower() not in ("200", "idle"):
-            raise RuntimeError("请在仪器空闲时切换工作台")
+            raise ValueError("请在仪器空闲时切换工作台")
         names = self.field(self.client.read("list_workstations"), "names")
         if not isinstance(names, list) or name not in names:
             raise ValueError("所选工作台不在 ISW 当前列表中")
@@ -207,7 +210,7 @@ class PrepALLSimulator:
     def dispatch(self, action: str, args: dict) -> dict:
         with self.lock:
             if self._stopping:
-                raise RuntimeError("驱动正在停止，拒绝新请求")
+                raise ValueError("驱动正在停止，拒绝新请求")
             if action == "device_status":
                 # Simulator-only placeholder values for canvas ordering; not an ISW schema spec.
                 return {"Status": "Idle" if self.initialized else 100}
