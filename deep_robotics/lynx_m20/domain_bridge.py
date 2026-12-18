@@ -5,6 +5,7 @@ import multiprocessing
 import os
 import signal
 import threading
+import time
 from pathlib import Path
 from queue import Empty, Full
 from types import SimpleNamespace
@@ -174,7 +175,10 @@ def _publish_core(profile, domain, lanes, stop, ready):
                     if not failed.value:
                         print(f"[dds-bridge] {topic} publish failed ({type(exc).__name__})", flush=True)
                     failed.value = True
-            stop.wait(0.005)
+            # A timed multiprocessing.Event wait can follow CLOCK_REALTIME
+            # backwards on Linux and stall every publisher. Sleep on the
+            # monotonic clock and check stop at the top of the next pass.
+            time.sleep(0.005)
     finally:
         try:
             node.destroy_node()
