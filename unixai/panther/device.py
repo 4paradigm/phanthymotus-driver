@@ -165,6 +165,7 @@ class PantherDevice:
         from sensor_msgs.msg import BatteryState, Imu, JointState, LaserScan, PointCloud2, PointField
         from std_msgs.msg import Float64MultiArray, String
         from control_msgs.action import FollowJointTrajectory
+        from control_msgs.msg import JointTrajectoryControllerState
         from controller_manager_msgs.srv import ListControllers, SwitchController
         from unix_msgs.msg import GripperCommand
         from camera import PantherCameraRuntime
@@ -219,6 +220,9 @@ class PantherDevice:
         self._controller_query_lock = threading.Lock()
         self._arm_lock = threading.RLock()
         self._arm_active = None
+        self._arm_collision_model = None
+        self._arm_collision_error = None
+        self._arm_collision_building = False
         self._head_lock = threading.RLock()
         self._head_active = None
         self._closed = False
@@ -251,6 +255,12 @@ class PantherDevice:
         self._node.create_subscription(
             JointState, "/joint_states", guarded("joints", self._on_joints), sensor_qos
         )
+        for side in ("left", "right"):
+            self._node.create_subscription(
+                JointTrajectoryControllerState,
+                f"/{side}_arm_joint_trajectory_position_controller/controller_state",
+                lambda msg, side=side: self._put(f"arm_reference_{side}", msg), sensor_qos,
+            )
         self._node.create_subscription(
             BatteryState,
             "/battery_state_broadcaster/battery_state",
@@ -461,10 +471,18 @@ class PantherDevice:
             return
         mounts, mount_errors = parse_laser_mounts(msg.data, self._laser_mount_joints)
         with self._lock:
+            changed_urdf = self._urdf != msg.data
             self._urdf = msg.data
             self._joint_limits = limits
             self._laser_mounts = mounts
             self._laser_mount_errors = mount_errors
+            if changed_urdf and self._cfg.get("plugins", {}).get("arm_control", {}).get("enabled", False):
+                self._arm_collision_model = None
+                self._arm_collision_error = None
+                if not self._arm_collision_building:
+                    self._arm_collision_building = True
+                    threading.Thread(target=self._prepare_arm_collision, daemon=True,
+                                     name="panther_arm_collision_model").start()
         for frame, reason in mount_errors.items():
             print(f"[model] scan frame {frame} is not mounted into base_link: {reason}", flush=True)
         changed = sorted(
@@ -1340,7 +1358,12 @@ class PantherDevice:
                 raise RuntimeError("fresh /joint_states is required for arm_control")
             if not self._joint_limits:
                 raise RuntimeError("live /robot_description limits are required for arm_control")
-            return {"state": "moving" if active else "ready", "active": active,
+            with self._lock:
+                model_ready = self._arm_collision_model is not None
+                model_error = self._arm_collision_error
+            return {"state": "moving" if active else "ready" if model_ready else "waiting_for_collision_model",
+                    "active": active, "collision_model_ready": model_ready,
+                    "collision_model_error": model_error,
                     "controllers": states,
                     "joint_state_fresh": fresh(self._get("joints")[1]),
                     "limits_loaded": bool(self._joint_limits)}
@@ -1461,6 +1484,7 @@ class PantherDevice:
         with self._arm_lock:
             if self._arm_active:
                 raise RuntimeError("an arm move is already active; call stop first")
+            self._require_arm_collision_model()
             action_id = str(args.get("action_id") or f"panther_arm_{uuid4().hex[:12]}")
             active = {"action_id": action_id, "action": action, "side": side,
                       "duration_s": duration, "stop": threading.Event(), "handles": {},
@@ -1480,6 +1504,83 @@ class PantherDevice:
             result["requested_duration_s"] = requested
             result["note"] = f"duration lengthened to keep every joint at or below {max_speed:g} deg/s"
         return result
+
+    def _prepare_arm_collision(self):
+        while True:
+            with self._lock:
+                urdf = self._urdf
+            started = time.monotonic()
+            model, error = None, None
+            try:
+                from arm_collision import ArmCollision
+
+                model = ArmCollision(urdf)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            with self._lock:
+                if urdf != self._urdf:
+                    continue
+                self._arm_collision_model = model
+                self._arm_collision_error = error
+                self._arm_collision_building = False
+            elapsed = time.monotonic() - started
+            detail = f"failed: {error}" if error else "ready"
+            print(f"[arm collision] model {detail} ({elapsed:.3f}s)", flush=True)
+            return
+
+    def _require_arm_collision_model(self):
+        with self._lock:
+            if self._arm_collision_error:
+                raise RuntimeError(f"arm collision model failed: {self._arm_collision_error}")
+            if self._arm_collision_model is None:
+                raise RuntimeError("arm collision model is not ready")
+            return self._arm_collision_model
+
+    def _check_arm_sweep(self, targets, after):
+        model = self._require_arm_collision_model()
+        deadline = time.monotonic() + 0.25
+        while True:
+            with self._lock:
+                snapshot = {key: self._get(key) for key in (
+                    "joints", "lifting", "gripper_left", "gripper_right",
+                    *(f"arm_reference_{side}" for side in targets),
+                )}
+            if all(at is not None and at >= after and fresh(at, 0.25)
+                   for key, (_, at) in snapshot.items()
+                   if key == "joints" or key.startswith("arm_reference_")):
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("fresh arm controller reference and joint feedback are required")
+            time.sleep(0.005)
+
+        joints = snapshot["joints"][0]
+        start = dict(zip(joints.name, joints.position))
+        for key, name in (("lifting", "body_joint"), ("gripper_left", "joint_lf"),
+                          ("gripper_right", "joint_rf")):
+            feedback, at = snapshot[key]
+            row = dedicated_row(feedback, name, gripper=key.startswith("gripper_")) if fresh(at) else None
+            if row is None:
+                raise RuntimeError(f"fresh {key} feedback is required for arm collision checking")
+            start[name] = row["q"]
+
+        finish = {}
+        for side, values in targets.items():
+            msg = snapshot[f"arm_reference_{side}"][0]
+            names = LEFT_ARM_JOINTS if side == "left" else RIGHT_ARM_JOINTS
+            reference_point = getattr(msg, "reference", None)
+            point = reference_point if reference_point and reference_point.positions else msg.desired
+            reference = dict(zip(msg.joint_names, point.positions))
+            for name in names:
+                measured = finite_number(start[name], name)
+                commanded = finite_number(reference[name], name)
+                if abs(measured - commanded) > 0.001:
+                    raise RuntimeError(f"arm controller reference differs from joint feedback: {name}")
+                start[name] = commanded
+            finish.update(zip(names, values))
+        pair = model.collision(start, finish)
+        if pair:
+            raise RuntimeError(f"arm self-collision: {pair[0]} / {pair[1]}")
+        return model
 
     def _run_arm(self, active: dict, targets: dict[str, list[float]]) -> None:
         from builtin_interfaces.msg import Duration
@@ -1505,13 +1606,20 @@ class PantherDevice:
                 return
             self._switch_controllers_exact(activate, deactivate)
             switched = bool(activate or deactivate)
+            after = time.monotonic()
+            for arm_side in targets:
+                if not self._arm_actions[arm_side].wait_for_server(timeout_sec=3.0):
+                    raise RuntimeError(f"{arm_side} FollowJointTrajectory action is unavailable")
+            check_started = time.monotonic()
+            try:
+                checked_model = self._check_arm_sweep(targets, after)
+            finally:
+                result["collision_check_ms"] = round((time.monotonic() - check_started) * 1000, 1)
             for arm_side, positions in targets.items():
                 if active["stop"].is_set():
                     status = "cancelled"
                     return
                 client = self._arm_actions[arm_side]
-                if not client.wait_for_server(timeout_sec=3.0):
-                    raise RuntimeError(f"{arm_side} FollowJointTrajectory action is unavailable")
                 trajectory = JointTrajectory()
                 trajectory.joint_names = list(LEFT_ARM_JOINTS if arm_side == "left" else RIGHT_ARM_JOINTS)
                 point = JointTrajectoryPoint(); point.positions = positions
@@ -1520,7 +1628,11 @@ class PantherDevice:
                                                    nanosec=int((duration % 1.0) * 1_000_000_000))
                 trajectory.points = [point]
                 goal = FollowJointTrajectory.Goal(); goal.trajectory = trajectory
-                handle = self._wait_future(client.send_goal_async(goal), 5.0)
+                with self._lock:
+                    if self._arm_collision_model is not checked_model:
+                        raise RuntimeError("arm collision model changed after trajectory check")
+                    future = client.send_goal_async(goal)
+                handle = self._wait_future(future, 5.0)
                 if not handle.accepted:
                     raise RuntimeError(f"{arm_side} trajectory goal was rejected")
                 with self._arm_lock:
@@ -1811,4 +1923,3 @@ class PantherDevice:
 
     def vision_capture(self, args: dict) -> dict:
         return self._vision.dispatch(args)
-
