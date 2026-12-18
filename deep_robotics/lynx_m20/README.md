@@ -33,7 +33,9 @@ M20 Pro 需要在 **GOS** 的雷达驱动配置 `/opt/robot/share/node_driver/co
 
 ## 关节参数与温度
 
-`joint_state` 复用 `joints` 已收到的 `/JOINTS_DATA`，保留原卡和原始 JSON 话题。启动监控后，端口 0 显示四腿参数及电机、驱动器两组温度（`image/jpeg`），端口 1 发布同一帧的数值（`data/json`）。两个话题分别为 `/<namespace>/state/joint_state/preview` 和 `/<namespace>/state/joint_state`，每秒最多更新 4 次。`stop` 停止这两个输出，`query` 可独立读取最近一帧。
+`joint_state` 复用 `joints` 已收到的 `/JOINTS_DATA`，保留原卡和原始 JSON 话题。启动监控后，端口 0 显示四腿参数及电机、驱动器两组温度（`image/jpeg`），端口 1 发布对应数值（`data/json`）。两个话题分别为 `/<namespace>/state/joint_state/preview` 和 `/<namespace>/state/joint_state`，每秒最多更新 4 次。
+
+两路输出来自同一次采样，独立发布，可能分别丢帧。`info.data_state` 表示关节数据状态，`info.publish_errors` 按话题列出发布错误，恢复后自动清除。`stop` 停止两路输出，`query` 可独立读取最近一帧。
 
 按左前、右前、左后、右后（`fl/fr/hl/hr`）排列。侧摆、髋、膝（`hipx/hipy/knee`）将编码器位置从弧度转为度，轮（`wheel`）使用带符号的角速度（rad/s）。各关节的 `motor_c` 和 `driver_c` 取自 `motion_temp` 和 `driver_temp`（°C）。例如 `fl_hipx_deg`、`fr_wheel_rad_s`、`hl_knee_motor_c`。字段单位见[厂商关节接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/joint-state/)。
 

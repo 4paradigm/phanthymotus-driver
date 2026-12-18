@@ -3,8 +3,11 @@ FROM ${ROS_BASE_IMAGE}
 ARG DEEP_ROBOTICS_MSG_REV=a0d1a29eec5c4db5a9107595bb51e3be8122b86c
 ARG DEEP_ROBOTICS_MSG_SHA256=1d268a76e80af8ea5aa3dc28de0c236de87bce55a5d397fdad1e23515f02a537
 ARG PYPI_MIRROR=https://pypi.org/simple/
-# NumPy validates and samples dense PointCloud2 frames without a Python loop over points.
-RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-numpy python3-colcon-common-extensions ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*
+# NumPy samples point clouds. Pillow and Micro Hei render the Chinese joint panel.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3-pip python3-numpy python3-colcon-common-extensions \
+    ros-humble-rmw-fastrtps-cpp python3-pil fonts-wqy-microhei \
+    && rm -rf /var/lib/apt/lists/*
 RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} pyyaml
 COPY deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV}.zip /tmp/deep-robotics-msg.zip
 RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -c - && \
@@ -13,8 +16,6 @@ RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -
     mv /tmp/deep-robotics-msg-unpacked/deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV} /lynx_m20_ws/src/deep-robotics-msg && \
     . /opt/ros/humble/setup.sh && cd /lynx_m20_ws && colcon build --packages-select drdds && \
     rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked
-# Render the joint readout locally, including its Chinese labels.
-RUN apt-get update && apt-get install -y --no-install-recommends python3-pil fonts-wqy-microhei && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py basic_server.py domain_bridge.py battery.py battery_plugin.py joint_state.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/

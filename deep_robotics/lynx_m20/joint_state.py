@@ -4,7 +4,6 @@ import io
 import json
 import math
 import threading
-import time
 from array import array
 from functools import lru_cache
 
@@ -15,8 +14,6 @@ AXES = ("hipx", "hipy", "knee", "wheel")
 NAMES = [f"{leg}_{axis}" for leg in LEGS for axis in AXES]
 # The physical controller sends four ASCII bytes, e.g. b"10\0\0".
 INDEX = {str(i): i for i in range(16)}
-INDEX.update({leg + axis: i * 4 + j for i, leg in enumerate(LEGS)
-              for j, axis in enumerate(("hx", "hy", "kn", "wh"))})
 
 
 def _ordered(rows):
@@ -34,7 +31,7 @@ def _ordered(rows):
                 name = bytes(name).split(b"\0", 1)[0].decode("ascii")
             except (TypeError, ValueError):
                 continue
-        if isinstance(name, str) and (index := INDEX.get(name.strip().lower())) is not None:
+        if isinstance(name, str) and (index := INDEX.get(name.strip())) is not None:
             ordered[index] = row if ordered[index] is None else {}
     return [row or {} for row in ordered]
 
@@ -57,6 +54,9 @@ def _finite(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
+EMPTY_READINGS = readings(None)
+
+
 @lru_cache(maxsize=8)
 def _font(size):
     from PIL import ImageFont
@@ -64,6 +64,12 @@ def _font(size):
 
 
 def render_panel(sample):
+    # Age changes on every poll but is not drawn on the panel.
+    return _render_panel(**{key: value for key, value in sample.items() if key != "age_s"})
+
+
+@lru_cache(maxsize=1)
+def _render_panel(**sample):
     """One JPEG fits both temperature views and the four-leg parameter table."""
     from PIL import Image, ImageDraw
 
@@ -127,22 +133,22 @@ def render_panel(sample):
 
 
 class M20JointStatePlugin:
-    def __init__(self, nodes, namespace, stale_after):
+    def __init__(self, nodes, namespace):
         from sensor_msgs.msg import CompressedImage
         from std_msgs.msg import String
 
         self.nodes = nodes
-        self._stale_after = stale_after
-        topic = f"/{namespace}/state/joint_state"
-        self._outputs = [{"topic": topic + "/preview", "format": "image/jpeg"},
-                         {"topic": topic, "format": "data/json"}]
-        self._image = nodes.core.create_publisher(CompressedImage, topic + "/preview", 1)
-        self._data = nodes.core.create_publisher(String, topic, 1)
+        self._data_topic = f"/{namespace}/state/joint_state"
+        self._image_topic = self._data_topic + "/preview"
+        self._outputs = [{"topic": self._image_topic, "format": "image/jpeg"},
+                         {"topic": self._data_topic, "format": "data/json"}]
+        self._image = nodes.core.create_publisher(CompressedImage, self._image_topic, 1)
+        self._data = nodes.core.create_publisher(String, self._data_topic, 1)
         self._lock = threading.Lock()
         self._stream = None
         self._closed = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True, name="m20-joint-state")
-        self._error = None
+        self._errors = {}
 
     def get_tool(self):
         return tool("joint_state", "sensor", "山猫 M20 四腿关节角度、轮速、电机与驱动器温度",
@@ -162,19 +168,15 @@ class M20JointStatePlugin:
             self._thread.join(timeout=1)
 
     def _sample(self):
-        # The ROS callback replaces the entire snapshot under this same lock.
-        with self.nodes.lock:
-            frame = self.nodes.values.get("joints")
-            stamp = self.nodes._received_at.get("joints")
-        age = None if stamp is None else time.monotonic() - stamp
+        frame, state, age = self.nodes.joints_snapshot()
+        if state != "fresh":
+            return {"state": state, "age_s": age, **EMPTY_READINGS}
         data = frame.get("data") if isinstance(frame, dict) else None
         rows = data.get("joints_data") if isinstance(data, dict) else None
-        fresh = age is not None and age < self._stale_after
-        values = readings(rows if fresh else None)
+        values = readings(rows)
         valid = sum(value is not None for value in values.values())
-        state = "waiting" if age is None else "stale"
-        if fresh:
-            state = "fresh" if valid == len(values) else ("partial" if valid else "invalid")
+        if valid < len(values):
+            state = "partial" if valid else "invalid"
         return {"state": state, "age_s": age, **values}
 
     def dispatch(self, action, args):
@@ -186,10 +188,14 @@ class M20JointStatePlugin:
                 return {"state": "idle"}
             if action == "start" and self._stream is None and not self._closed.is_set():
                 self._stream = object()
-                self._error = None
+                self._errors.clear()
             if action in ("info", "start"):
+                errors = {topic: error for topic, error in self.nodes.core.errors().items()
+                          if topic in (self._image_topic, self._data_topic)}
+                errors.update(self._errors)
                 return {"state": "running" if self._stream else "ready", "topic_out": self._outputs,
-                        "data_state": self._sample()["state"], "last_publish_error": self._error}
+                        "data_state": self._sample()["state"], "publish_errors": errors,
+                        "last_publish_error": next(reversed(errors.values()), None)}
         raise ValueError(f"Unsupported joint_state action: {action}")
 
     def _run(self):
@@ -199,30 +205,36 @@ class M20JointStatePlugin:
                 stream = self._stream
             if stream is None:
                 continue
-            error = None
             try:
                 self._publish(stream, self._sample())
             except Exception as exc:
-                error = type(exc).__name__
-            with self._lock:
-                if stream is self._stream:
-                    if error and self._error != error:
-                        print(f"[joint_state] publish failed ({error})", flush=True)
-                    self._error = error
+                print(f"[joint_state] sample failed ({type(exc).__name__})", flush=True)
 
     def _publish(self, stream, sample):
         from sensor_msgs.msg import CompressedImage
         from std_msgs.msg import String
 
+        errors = {}
         with self._lock:
             if stream is not self._stream or self._closed.is_set():
                 return
-            self._data.publish(String(data=json.dumps(sample, allow_nan=False)))
-        preview = CompressedImage()
-        preview.header.stamp = self.nodes.robot.get_clock().now().to_msg()
-        preview.format = "jpeg"
-        preview.data = array("B", render_panel(sample))
+            try:
+                self._data.publish(String(data=json.dumps(sample, allow_nan=False)))
+            except Exception as exc:
+                errors[self._data_topic] = type(exc).__name__
+        try:
+            preview = CompressedImage()
+            preview.header.stamp = self.nodes.robot.get_clock().now().to_msg()
+            preview.format = "jpeg"
+            preview.data = array("B", render_panel(sample))
+            with self._lock:
+                # Discard any frame rendered across a Canvas stop/start.
+                if stream is self._stream and not self._closed.is_set():
+                    self._image.publish(preview)
+        except Exception as exc:
+            errors[self._image_topic] = type(exc).__name__
         with self._lock:
-            # Discard any frame rendered across a Canvas stop/start.
-            if stream is self._stream and not self._closed.is_set():
-                self._image.publish(preview)
+            if stream is self._stream:
+                if errors and errors != self._errors:
+                    print(f"[joint_state] publish failed {errors}", flush=True)
+                self._errors = errors

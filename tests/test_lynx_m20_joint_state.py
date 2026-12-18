@@ -13,7 +13,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from common.vendor_runtime import DriverBundle
-from deep_robotics.lynx_m20 import joint_state as card
+from deep_robotics.lynx_m20 import basic_server, joint_state as card
+
+with patch.dict(sys.modules, {"basic_server": basic_server}):
+    from deep_robotics.lynx_m20.device import M20Nodes
 
 
 def sample_rows():
@@ -31,9 +34,14 @@ class JointStateTests(unittest.TestCase):
         imports.start()
         self.addCleanup(imports.stop)
         self.preview, self.data = Mock(), Mock()
-        self.nodes = SimpleNamespace(lock=threading.Lock(), values={}, _received_at={}, core=Mock(), robot=Mock())
+        self.nodes = object.__new__(M20Nodes)
+        self.nodes.lock = threading.Lock()
+        self.nodes.values, self.nodes._received_at = {}, {}
+        self.nodes.streams = {"joints": {"topic": "/raw/joints", "robot_topic": "/JOINTS_DATA"}}
+        self.nodes.robot, self.nodes.core = Mock(), Mock()
+        self.nodes.core.errors.return_value = {}
         self.nodes.core.create_publisher.side_effect = [self.preview, self.data]
-        self.plugin = card.M20JointStatePlugin(self.nodes, "test", 3)
+        self.plugin = card.M20JointStatePlugin(self.nodes, "test")
         self.addCleanup(self.plugin.stop)
         self.bundle = DriverBundle([self.plugin])
 
@@ -64,7 +72,7 @@ class JointStateTests(unittest.TestCase):
         rows = sample_rows()
         rows[0]["motion_temp"] = float("nan")
         rows[1]["driver_temp"] = True
-        rows[2]["velocity"] = float("inf")
+        rows[11]["velocity"] = float("inf")
         rows[3]["velocity"] = 0
         rows[4]["name"] = rows[5]["name"]
         rows[6]["name"] = [256, 1, 0, 0]
@@ -72,7 +80,7 @@ class JointStateTests(unittest.TestCase):
         self.receive(rows)
         sample = self.call("query")
         self.assertEqual("partial", sample["state"])
-        for key in ("fl_hipx_motor_c", "fl_hipy_driver_c", "fr_hipx_deg", "fr_hipy_deg",
+        for key in ("fl_hipx_motor_c", "fl_hipy_driver_c", "hl_wheel_rad_s", "fr_hipx_deg", "fr_hipy_deg",
                     "fr_knee_deg", "fr_wheel_driver_c"):
             self.assertIsNone(sample[key])
         self.assertEqual(0, sample["fl_wheel_rad_s"])
@@ -126,17 +134,31 @@ class JointStateTests(unittest.TestCase):
         self.data.publish.assert_called_once()
         self.preview.publish.assert_not_called()
 
-    def test_render_failure_preserves_data_and_recovers(self):
-        delivered = threading.Event()
-        self.preview.publish.side_effect = lambda message: delivered.set()
-        with patch.object(card, "render_panel", side_effect=[OSError("font unavailable"), b"jpeg"]):
-            self.call("start")
-            self.plugin.start()
-            self.assertTrue(delivered.wait(2))
-            self.plugin.stop()
-        self.assertFalse(self.plugin._thread.is_alive())
-        self.assertGreaterEqual(self.data.publish.call_count, 2)
-        self.assertEqual("waiting", json.loads(self.data.publish.call_args.args[0].data)["state"])
+    def test_outputs_fail_and_recover_independently(self):
+        image, data = (out["topic"] for out in self.call("start")["topic_out"])
+        self.data.publish.side_effect = [ValueError, None, None]
+        with patch.object(card, "render_panel", side_effect=[b"jpeg", OSError, b"jpeg"]):
+            self.plugin._publish(self.plugin._stream, self.call("query"))
+            self.preview.publish.assert_called_once()
+            self.assertEqual({data: "ValueError"}, self.call("info")["publish_errors"])
+            self.plugin._publish(self.plugin._stream, self.call("query"))
+            self.assertEqual(2, self.data.publish.call_count)
+            self.assertEqual({image: "OSError"}, self.call("info")["publish_errors"])
+            self.plugin._publish(self.plugin._stream, self.call("query"))
+            self.assertEqual({}, self.call("info")["publish_errors"])
+
+    def test_info_reports_only_joint_state_bridge_errors(self):
+        self.receive(sample_rows())
+        image, data = (out["topic"] for out in self.call("start")["topic_out"])
+        errors = self.nodes.core.errors.return_value
+        errors.update({image: "publish_failed", data: "publish_failed", "/raw/joints": "publish_failed"})
+        info = self.call("info")
+        self.assertEqual(("running", "fresh"), (info["state"], info["data_state"]))
+        self.assertEqual({image: "publish_failed", data: "publish_failed"}, info["publish_errors"])
+        del errors[image]
+        self.assertEqual({data: "publish_failed"}, self.call("info")["publish_errors"])
+        del errors[data]
+        self.assertIsNone(self.call("info")["last_publish_error"])
 
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "preview requires the image's python3-pil")
     def test_jpeg_contains_a_full_frame_even_while_waiting(self):
