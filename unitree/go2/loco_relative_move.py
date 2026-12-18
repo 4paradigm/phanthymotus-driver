@@ -71,6 +71,7 @@ class LocoRelativeMovePlugin:
         self.faulted = False
         self.yielded = False
         self.closed = False
+        self.turn_recoil = {}  # Per signed target, local to this driver instance.
         self.peer_calls = 0  # Other base actions currently executing (see dispatch_base).
         self.speed = float(config.get("translation_speed", 0.3))
         self.yaw_speed = float(config.get("rotation_speed", 0.5))
@@ -454,7 +455,8 @@ class LocoRelativeMovePlugin:
     def _run(self, job, target):
         status, result = "error", {}
         controller = RelativeController(job['initial'], target, self.speed, self.yaw_speed,
-                                        time.monotonic(), min_speed=self.min_speed, min_yaw_speed=self.min_yaw_speed)
+                                        time.monotonic(), min_speed=self.min_speed, min_yaw_speed=self.min_yaw_speed,
+                                        prior_recoil=self.turn_recoil.get(target['yaw'], 0.))
         trace = MotionTrace(job['initial'], target, dict(
             translation_speed=self.speed, rotation_speed=self.yaw_speed,
             min_translation_speed=self.min_speed, min_rotation_speed=self.min_yaw_speed,
@@ -516,7 +518,7 @@ class LocoRelativeMovePlugin:
                     if done:
                         status = 'completed'
                         break
-                job['cancel'].wait(.05)
+                job['cancel'].wait(RelativeController.CONTROL_PERIOD)
             if job['cancel'].is_set():
                 status = 'cancelled'
         except Exception as exc:
@@ -549,6 +551,9 @@ class LocoRelativeMovePlugin:
                 result['motion_trace'] = trace.export(full=True)
             result['target'] = dict(x=controller.x, y=controller.y, yaw=controller.yaw)
             with self.command_lock:
+                if (status == 'completed' and not job['cancel'].is_set()
+                        and controller.pure_turn and controller.first_recoil is not None):
+                    self.turn_recoil[target['yaw']] = controller.first_recoil
                 self.faulted = not stopped or 'safety_reason' in result
                 job['stop_confirmed'] = stopped
                 if self.active is job:

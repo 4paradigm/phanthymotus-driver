@@ -162,6 +162,7 @@ class RelativeController:
     STOP_SPEED = .05
     STOP_YAW_RATE = .05
     STALL_SECONDS = 10.
+    CONTROL_PERIOD = .05
     TURN_PROGRESS_WINDOW = .75
     TURN_SPEED_INCREMENT = .05
     HEADING_DEADBAND = math.radians(.5)
@@ -169,7 +170,8 @@ class RelativeController:
     HEADING_GAIN = 2.0
     HEADING_RATE_LIMIT = .12
 
-    def __init__(self, initial, target, speed, yaw_speed, now, min_speed=.2, min_yaw_speed=.3):
+    def __init__(self, initial, target, speed, yaw_speed, now, min_speed=.2, min_yaw_speed=.3,
+                 prior_recoil=0.):
         if not math.isfinite(min_speed) or not 0 < min_speed <= speed:
             raise ValueError('Minimum translation speed must be positive and no higher than the speed cap')
         if not math.isfinite(min_yaw_speed) or not 0 < min_yaw_speed <= yaw_speed:
@@ -203,6 +205,11 @@ class RelativeController:
         self.position_settling = False
         self.angle_settling = False
         self.last_settled_error = None
+        self.pure_turn = not has_translation and bool(self.requested_turn)
+        self.turn_direction = math.copysign(1., self.requested_turn)
+        self.recoil = prior_recoil
+        self.first_recoil = None
+        self.brake_error = 0.
         self.turn_speed_floor = min_yaw_speed
         self.turn_speed_changed_at = now
         self.best = float('inf')
@@ -236,11 +243,24 @@ class RelativeController:
                 and (not self.requested_turn
                      or error < abs(self.requested_turn) * self.RELATIVE_TOLERANCE))
 
+    def _brake_turn(self, pose, error):
+        margin = self.angle_tolerance * self.TURN_SETTLE_FRACTION
+        if not self.pure_turn:
+            return abs(error) <= margin
+        if pose['angular_speed'] <= self.STOP_YAW_RATE:
+            return self.turn_direction * error <= margin
+        # Estimate one control interval of travel. Only a measured loss
+        # after braking can move the brake point past the requested yaw.
+        lead = min(margin, pose['angular_speed'] * self.CONTROL_PERIOD)
+        offset = min(margin, max(0., self.recoil - margin))
+        self.error['turn_brake_offset_deg'] = math.degrees(offset - lead)
+        return self.turn_direction * error <= lead - offset
+
     def step(self, pose, now):
         ex, ey, ea, distance = self.update_error(pose)
         if self.phase == 'rotate':
-            # Aim inside the acceptance band, then allow for recoil during settling.
-            if abs(ea) <= self.angle_tolerance * self.TURN_SETTLE_FRACTION:
+            if not self.angle_settling and self._brake_turn(pose, ea):
+                self.brake_error = ea
                 self.angle_settling = True
             self._progress(.2 * abs(ea), now, 'Rotation did not settle' if self.angle_settling else None)
             if self.angle_settling:
@@ -248,7 +268,9 @@ class RelativeController:
                     self.settle_angle_error = abs(ea)
                 if not self._settled(pose, now):
                     return (0., 0., 0.), False
-                if self._within_angle_tolerance(abs(ea)):
+                loss = self.turn_direction * wrap(ea - self.brake_error)
+                within = self._within_angle_tolerance(abs(ea))
+                if within:
                     # Slow recoil can pass the rate gate while exhausting the
                     # remaining margin. Observe another stationary window.
                     recoil = abs(ea) - self.settle_angle_error
@@ -256,6 +278,9 @@ class RelativeController:
                         self.settle_angle_error = abs(ea)
                         self.settle_since = now
                         return (0., 0., 0.), False
+                if self.pure_turn and self.first_recoil is None:
+                    self.first_recoil = min(self.angle_tolerance, max(0., loss))
+                if within:
                     if self._within_position_tolerance(distance):
                         return (0., 0., 0.), True
                     self._transition('translate', now)
@@ -269,6 +294,8 @@ class RelativeController:
                     self.turn_speed_floor = min(self.yaw_speed, self.turn_speed_floor + self.TURN_SPEED_INCREMENT)
                 else:
                     self.turn_speed_floor = self.min_yaw_speed
+                self.recoil = max(0., loss) if ea * self.turn_direction > 0 else 0.
+                self.turn_direction = math.copysign(1., ea)
                 self.last_settled_error = ea
                 self.turn_speed_changed_at = now
                 self.angle_settling = False
@@ -276,7 +303,8 @@ class RelativeController:
             if now - max(self.progress_time, self.turn_speed_changed_at) >= self.TURN_PROGRESS_WINDOW:
                 self.turn_speed_floor = min(self.yaw_speed, self.turn_speed_floor + self.TURN_SPEED_INCREMENT)
                 self.turn_speed_changed_at = now
-            rotation = math.copysign(min(self.yaw_speed, max(self.turn_speed_floor, 1.2 * abs(ea))), ea)
+            direction = self.turn_direction if self.pure_turn else ea
+            rotation = math.copysign(min(self.yaw_speed, max(self.turn_speed_floor, 1.2 * abs(ea))), direction)
             return (0., 0., rotation), False
         self._progress(distance, now)
         settle_distance = self.position_tolerance * self.SETTLE_FRACTION
@@ -339,6 +367,7 @@ class RelativeController:
         return (vx, vy, steering), False
 
     def _transition(self, phase, now):
+        self.pure_turn = False  # Never carry turn bias into position recovery.
         self.phase = phase
         self.error['phase'] = phase
         self.settle_since = None

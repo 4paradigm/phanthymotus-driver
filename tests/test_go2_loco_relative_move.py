@@ -264,6 +264,37 @@ class TestMotion(unittest.TestCase):
         self.assertEqual(step(2., .30, 26.9), ((0., 0., 0.), False))
         self.assertEqual(ctrl.phase, "rotate")
 
+    def test_adaptive_brake_depends_on_rate_and_recoil_not_target_error(self):
+        initial = dict(x=0., y=0., yaw=3.1, odom_yaw=3.1)
+        for sign in (-1, 1):
+            for angle in (30, 60, 90, 180):
+                target = dict(x=0., y=0., yaw=sign * math.radians(angle))
+                ctrl = RelativeController(initial, target, .2, .5, 0.)
+                def step(deg, rate, now):
+                    pose = dict(initial, yaw=3.1 + sign * math.radians(deg),
+                                angular_speed=rate, speed=0., odom_stamp=now)
+                    return ctrl.step(pose, now)
+
+                self.assertGreater(sign * step(angle - 1, .1, .1)[0][2], 0.)
+                self.assertEqual(step(angle - 1, .4, .2), ((0., 0., 0.), False))
+                step(angle - 7, 0., .3)
+                self.assertGreater(sign * step(angle - 7, 0., .9)[0][2], 0.)
+                self.assertGreater(sign * step(angle, .1, 1.)[0][2], 0.)
+                self.assertLessEqual(ctrl.error['turn_brake_offset_deg'],
+                                     math.degrees(ctrl.angle_tolerance) / 2)
+                self.assertEqual(step(angle + 2.5, .1, 1.1), ((0., 0., 0.), False))
+                self.assertAlmostEqual(ctrl.error['angle_error_deg'], -sign * 2.5)
+                step(angle - 1, 0., 1.2)
+                self.assertTrue(step(angle - 1, 0., 1.8)[1])
+
+    def test_driver_learns_only_for_completed_signed_turn(self):
+        plugin, sim, events = make()
+        plugin.dispatch("move", {"angle": 30, "direction": "right"})
+        wait_idle(self, plugin, events=events)
+        self.assertEqual(events[0][1], "completed")
+        self.assertEqual(set(plugin.turn_recoil), {-math.radians(30)})
+        self.assertEqual(make()[0].turn_recoil, {})
+
     def test_turn_keeps_a_margin_for_observed_post_stop_recoil(self):
         for direction in (-1, 1):
             with self.subTest(direction=direction):
@@ -278,7 +309,8 @@ class TestMotion(unittest.TestCase):
 
                 # 37.12 degrees stopped too early on the Shanghai Go2.
                 self.assertGreater(direction * step(37.12, 6.6, .07)[0][2], 0.)
-                self.assertEqual(step(38.05, 6.85, .07), ((0., 0., 0.), False))
+                self.assertGreater(direction * step(38.05, 6.85, .07)[0][2], 0.)
+                self.assertEqual(step(39.85, 7., .07), ((0., 0., 0.), False))
                 self.assertEqual(step(36.32, 7.15, .02), ((0., 0., 0.), False))
                 self.assertEqual(step(36.32, 7.70, .02), ((0., 0., 0.), True))
 
@@ -310,12 +342,12 @@ class TestMotion(unittest.TestCase):
                         speed=0., angular_speed=angular_speed, odom_stamp=now)
             return controller.step(pose, now)
 
-        self.assertEqual(step(28.6, .07, 3.85), ((0., 0., 0.), False))
+        self.assertEqual(step(29.85, .07, 3.85), ((0., 0., 0.), False))
         self.assertEqual(step(26.9, .06, 4.05), ((0., 0., 0.), False))
         self.assertEqual(step(26.9, .02, 4.15), ((0., 0., 0.), False))
         self.assertEqual(step(26.9, .02, 4.75), ((0., 0., .3), False))
         self.assertEqual(step(27.4, .06, 4.95), ((0., 0., .3), False))
-        self.assertEqual(step(28.6, .06, 5.15), ((0., 0., 0.), False))
+        self.assertEqual(step(31.5, .06, 5.15), ((0., 0., 0.), False))
         self.assertEqual(step(27.1, .02, 5.25), ((0., 0., 0.), False))
         self.assertEqual(step(27.1, .02, 5.85), ((0., 0., 0.), True))
 
@@ -360,7 +392,8 @@ class TestMotion(unittest.TestCase):
             ctrl = RelativeController(initial, target, .2, .38, 0.)
 
             def settle(angle, t):
-                pose = dict(initial, yaw=sign * math.radians(28.75),
+                brake = 30. if t == 0 or t == 8. else 31.5
+                pose = dict(initial, yaw=sign * math.radians(brake),
                             speed=0., angular_speed=.1, odom_stamp=t)
                 self.assertEqual(ctrl.step(pose, t), ((0., 0., 0.), False))
                 pose.update(yaw=sign * math.radians(angle), angular_speed=0., odom_stamp=t+.2)
@@ -368,7 +401,7 @@ class TestMotion(unittest.TestCase):
                 pose['odom_stamp'] = t+.8
                 return ctrl.step(pose, t+.8)
 
-            # Go2 reached 28.6 degrees twice but retained almost no extra yaw.
+            # Repeated braking with almost no retained yaw, then an overshoot.
             for i, (angle, rate) in enumerate(((24.70, .30), (24.75, .35),
                                                (24.70, .38), (26.5, .30), (33.5, -.30))):
                 cmd, done = settle(angle, i * 1.5)
