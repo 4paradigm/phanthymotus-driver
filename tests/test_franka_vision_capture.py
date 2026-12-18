@@ -1,0 +1,438 @@
+"""FR3 media behavior without opening any robot or USB camera connection."""
+
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import shutil
+import ssl
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from common import snapshot_archive as archive
+from franka.fr3 import vision_capture as media
+
+
+def route(instance):
+    return {"name": instance, "topic": f"/franka/ext_camera/{instance}/rgb",
+            "frame_id": f"{instance}_optical", "binding": object(),
+            "fps": 15, "last_frame_age_s": 0}
+
+
+@pytest.fixture
+def capture(tmp_path):
+    camera = SimpleNamespace(
+        rgb_sources=Mock(return_value={"wrist": route("wrist")}),
+        configured_rgb_instances=Mock(return_value=["overhead", "wrist"]),
+    )
+    notify = Mock()
+    card = media.VisionCapturePlugin({"output_dir": str(tmp_path)}, None, camera, notify=notify)
+    card.start()
+    return card, camera, notify
+
+
+@pytest.fixture
+def jpeg():
+    import cv2
+    import numpy as np
+
+    ok, encoded = cv2.imencode(".jpg", np.zeros((64, 80, 3), dtype=np.uint8))
+    assert ok
+    return encoded.tobytes()
+
+
+def install_frames(card, data, monkeypatch, *, stall=False, entered=None):
+    """A selectable RGB stream whose frame production is independent of the encoder."""
+    @contextmanager
+    def subscribe(source, cancel):
+        class Frames:
+            def check(self):
+                if cancel.is_set():
+                    raise RuntimeError("cancelled")
+                card._check_source(source)
+
+            def next(self, after, deadline, max_age=3):
+                self.check()
+                if entered is not None:
+                    entered.set()
+                if stall and after:
+                    cancel.wait(max(0, deadline - time.monotonic()))
+                    self.check()
+                    return None
+                if after:
+                    cancel.wait(min(1 / 30, max(0, deadline - time.monotonic())))
+                    self.check()
+                    if time.monotonic() >= deadline:
+                        return None
+                return after + 1, time.monotonic(), data
+        yield Frames()
+    monkeypatch.setattr(card, "_subscribe", subscribe)
+
+
+def wait_terminal(card, notify, result):
+    card.response_sent(result["action_id"])
+    end = time.monotonic() + 8
+    while not notify.called and time.monotonic() < end:
+        time.sleep(0.01)
+    notify.assert_called_once()
+    term_id, status, payload = notify.call_args.args
+    assert term_id == result["action_id"]
+    return status, payload
+
+
+def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
+    card, camera, _ = capture
+    tool, = card.get_tools()
+    assert tool["inputSchema"]["x-completion"]["actions"] == ["record_video"]
+    assert "configSchema" not in tool
+    instance = tool["inputSchema"]["properties"]["external_instance_id"]
+    assert "default" not in instance
+    assert instance["enum"] == ["overhead", "wrist"]
+    assert [option["const"] for option in instance["oneOf"]] == ["overhead", "wrist"]
+    assert set(tool["inputSchema"]["properties"]) == {"action", "external_instance_id", "duration_s"}
+    params = tool["inputSchema"]["x-action-params"]
+    assert params["capture_photo"]["params"] == ["external_instance_id"]
+    assert params["record_video"]["params"] == ["duration_s", "external_instance_id"]
+    install_frames(card, jpeg, monkeypatch)
+    camera.rgb_sources.return_value = {"wrist": route("wrist"), "overhead": route("overhead")}
+    assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
+    rejected = card.dispatch("capture_photo", {"external_instance_id": "depth"})
+    assert rejected["ok"] is False and rejected["state"] == "error"
+    assert rejected["code"] == "CAPTURE_FAILED"
+    response = card.dispatch("list_cameras", {})
+    assert response["state"] == "listed"
+    sources = response["cameras"]
+    assert len(sources) == 2
+    assert all("frame_id" not in source for source in sources)
+    photo = card.dispatch("capture_photo", {"external_instance_id": "wrist"})
+    assert photo["ok"] and photo["source"]["external_instance_id"] == "wrist"
+    assert photo["state"] == "captured"
+    assert photo["filename"] == Path(photo["file_path"]).name
+    assert photo["mime"] == "image/jpeg" and photo["size"] == len(jpeg)
+    assert "channel_reply_path" not in photo  # The fixture writes outside the Core data mount.
+    override = card.dispatch("capture_photo", {"external_instance_id": "overhead"})
+    assert override["ok"] and override["source"]["external_instance_id"] == "overhead"
+    assert Path(photo["file_path"]).read_bytes() == Path(override["file_path"]).read_bytes() == jpeg
+    assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
+    camera.rgb_sources.return_value = {"wrist": route("wrist")}
+    automatic = card.dispatch("capture_photo", {})
+    assert automatic["ok"] and automatic["source"]["external_instance_id"] == "wrist"
+    card.stop()
+    assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
+
+
+def test_info_distinguishes_camera_availability_from_selection(capture):
+    card, camera, _ = capture
+    for names in (["wrist", "top", "side"], [], ["wrist"]):
+        camera.rgb_sources.reset_mock()
+        camera.rgb_sources.return_value = {name: route(name) for name in names}
+        info = card.dispatch("info", {})
+        assert info["state"] == ("ready" if names else "waiting_for_camera")
+        if len(names) == 1:
+            assert info["external_instance_id"] == "wrist"
+            assert info["latest_frame_age_s"] == 0
+        else:
+            assert info["source"] is None and info["latest_frame_age_s"] is None
+            assert info["message"]
+        if len(names) > 1:
+            assert "external_instance_id" in info["message"]
+        camera.rgb_sources.assert_called_once_with()
+
+
+def test_photo_uses_only_the_core_mount_mapping(capture, jpeg, monkeypatch, tmp_path):
+    card, _, _ = capture
+    monkeypatch.setattr(media, "DATA_ROOT", tmp_path)
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/core")
+    card._output = tmp_path / "vision_capture/franka/fr3"
+    install_frames(card, jpeg, monkeypatch)
+    photo = card.dispatch("capture_photo", {})
+    assert photo["channel_reply_path"] == f"/core/vision_capture/franka/fr3/photos/{photo['filename']}"
+
+
+def test_bad_jpeg_and_rebinding_leave_no_photo(capture, jpeg, monkeypatch, tmp_path):
+    card, camera, _ = capture
+    install_frames(card, b"\xff\xd8bad\xff\xd9", monkeypatch)
+    assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
+    install_frames(card, jpeg, monkeypatch)
+    camera.rgb_sources.side_effect = [{"wrist": route("wrist")}, {"wrist": route("wrist")}]
+    assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
+    assert not list(tmp_path.rglob("*.jpg"))
+
+
+def test_frame_mailbox_rejects_old_wrong_and_invalid_frames():
+    current = [10_000_000_000]
+    node = SimpleNamespace(get_clock=lambda: SimpleNamespace(
+        now=lambda: SimpleNamespace(nanoseconds=current[0])))
+    source = media.Source("wrist", "wrist", "/wrist/rgb", "wrist_optical", 1, 15)
+    mailbox = media.JpegFrames(node, source, threading.Event(), lambda: None)
+
+    def message(seconds, identity, data, fmt="bgr8; jpeg compressed bgr8"):
+        return SimpleNamespace(format=fmt, data=data, header=SimpleNamespace(
+            frame_id=identity, stamp=SimpleNamespace(sec=seconds, nanosec=0)))
+
+    jpeg = b"\xff\xd8test\xff\xd9"
+    current[0] += 1_000_000_000
+    mailbox.receive(message(9, "wrist_optical", jpeg))
+    mailbox.receive(message(11, "other_optical", jpeg))
+    mailbox.receive(message(11, "wrist_optical", b"broken"))
+    assert mailbox.next(0, time.monotonic()) is None
+    mailbox.receive(message(11, "wrist_optical", jpeg))
+    frame = mailbox.next(0, time.monotonic())
+    assert frame[2] == jpeg
+    mailbox.receive(message(11, "wrist_optical", jpeg))
+    assert mailbox.next(frame[0], time.monotonic()) is None
+
+
+def test_cancel_wins_before_publish_and_releases_gate(capture, monkeypatch, tmp_path):
+    card, _, notify = capture
+    started = threading.Event()
+    allow_encode_finish = threading.Event()
+
+    def fake_encode(session, source, temporary):
+        temporary.parent.mkdir()
+        temporary.write_bytes(b"encoded")
+        started.set()
+        assert allow_encode_finish.wait(2)
+        return {"captured_at": "test", "duration_s": session.duration_s, "frames": 1}
+
+    monkeypatch.setattr(card, "_encode", fake_encode)
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+    assert card.dispatch("record_video", {"duration_s": True})["code"] == "INVALID_DURATION"
+    result = card.dispatch("record_video", {"duration_s": 1})
+    assert result["state"] == "recording" and started.wait(1)
+    assert card.dispatch("record_video", {})["code"] == "RECORD_IN_PROGRESS"
+    with card._lock:
+        session = card._recorder.active
+    cancelled = []
+    worker = threading.Thread(target=lambda: cancelled.append(card.dispatch("cancel", {})))
+    worker.start()
+    assert session.cancel_event.wait(1)
+    allow_encode_finish.set()
+    assert wait_terminal(card, notify, result)[0] == "cancelled"
+    worker.join(timeout=2)
+    assert cancelled[0]["state"] == "idle"
+    assert not list(tmp_path.rglob("*.mp4"))
+    assert card.dispatch("info", {})["state"] == "ready"
+
+
+def test_recording_reserves_its_source_and_rebind_blocks_publish(capture, monkeypatch, tmp_path):
+    card, camera, notify = capture
+    entered = threading.Event()
+    release = threading.Event()
+    wrist = route("wrist")
+    overhead = route("overhead")
+    camera.rgb_sources.return_value = {"wrist": wrist, "overhead": overhead}
+
+    def fake_encode(session, source, temporary):
+        temporary.parent.mkdir()
+        temporary.write_bytes(b"encoded")
+        entered.set()
+        assert release.wait(3)
+        return {"captured_at": "test", "duration_s": 1, "frames": 1}
+
+    monkeypatch.setattr(card, "_encode", fake_encode)
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+    take = card.dispatch("record_video", {"duration_s": 1, "external_instance_id": "wrist"})
+    try:
+        assert entered.wait(2)
+        refused = card.dispatch("capture_photo", {"external_instance_id": "overhead"})
+        assert refused["code"] == "RECORD_IN_PROGRESS"
+        camera.rgb_sources.return_value = {"wrist": route("wrist"), "overhead": overhead}
+    finally:
+        release.set()
+    status, result = wait_terminal(card, notify, take)
+    assert status == "error" and result["code"] == "RECORD_FAILED"
+    assert not list(tmp_path.rglob("*.mp4"))
+
+
+def test_already_removed_temporary_file_preserves_published_video(capture, monkeypatch):
+    card, _, notify = capture
+    publish = media.publish_file
+
+    def fake_encode(session, source, temporary):
+        temporary.parent.mkdir()
+        temporary.write_bytes(b"encoded")
+        return {"captured_at": "test", "duration_s": session.duration_s, "frames": 1}
+
+    def publish_and_remove(temporary, destination):
+        publish(temporary, destination)
+        temporary.unlink()
+
+    monkeypatch.setattr(card, "_encode", fake_encode)
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+    monkeypatch.setattr(media, "publish_file", publish_and_remove)
+    status, result = wait_terminal(card, notify, card.dispatch("record_video", {"duration_s": 1}))
+    assert status == "completed"
+    assert Path(result["file_path"]).read_bytes() == b"encoded"
+
+
+def test_immediate_error_waits_for_admission_and_runs_one_callback(capture, monkeypatch):
+    card, _, notify = capture
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+    monkeypatch.setattr(card, "_encode", Mock(side_effect=OSError("encoder failed")))
+    result = card.dispatch("record_video", {"duration_s": 1})
+    end = time.monotonic() + 2
+    while not card.dispatch("info", {})["last_recording"] and time.monotonic() < end:
+        time.sleep(0.01)
+    assert card.dispatch("info", {})["last_recording"]["status"] == "error"
+    notify.assert_not_called()
+    assert wait_terminal(card, notify, result)[0] == "error"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
+                    reason="FFmpeg suite unavailable")
+@pytest.mark.parametrize("fps,duration", [(1, 1), (15, 1), (15, 5)])
+def test_real_h264_output(capture, jpeg, monkeypatch, fps, duration):
+    card, _, notify = capture
+    card._fps = fps
+    install_frames(card, jpeg, monkeypatch)
+    result = card.dispatch("record_video", {"duration_s": duration})
+    path = Path(result["file_path"])
+    assert not path.exists()
+    status, payload = wait_terminal(card, notify, result)
+    assert status == "completed", payload
+    assert path.stat().st_size > 0
+    assert "channel_reply_path" not in payload
+    assert payload["recorded_duration_s"] == duration
+    assert not list(path.parent.glob(".*"))
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
+                    reason="FFmpeg suite unavailable")
+def test_stalled_rgb_fails_without_publishing(capture, jpeg, monkeypatch, tmp_path):
+    card, _, notify = capture
+    install_frames(card, jpeg, monkeypatch, stall=True)
+    result = card.dispatch("record_video", {"duration_s": 1})
+    status, payload = wait_terminal(card, notify, result)
+    assert status == "error", payload
+    assert not list(tmp_path.rglob("*.mp4"))
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
+                    reason="FFmpeg suite unavailable")
+def test_cancel_running_encoder_removes_partial_file(capture, jpeg, monkeypatch, tmp_path):
+    card, _, notify = capture
+    entered = threading.Event()
+    install_frames(card, jpeg, monkeypatch, entered=entered)
+    result = card.dispatch("record_video", {"duration_s": 5})
+    card.response_sent(result["action_id"])
+    assert entered.wait(2)
+    end = time.monotonic() + 2
+    while not list(tmp_path.rglob(".*.mp4")) and time.monotonic() < end:
+        time.sleep(0.02)
+    assert list(tmp_path.rglob(".*.mp4"))
+    assert card.dispatch("cancel", {})["state"] == "idle"
+    assert wait_terminal(card, notify, result)[0] == "cancelled"
+    assert not list(tmp_path.rglob("*.mp4"))
+
+
+def test_tls_keeps_ca_verification_and_checks_ack(monkeypatch):
+    import io
+    context = SimpleNamespace(check_hostname=True, verify_mode=ssl.CERT_REQUIRED)
+    tls = Mock(return_value=context)
+    ack = b'{"ok":true,"action_id":"take1"}'
+    send = Mock(side_effect=[ConnectionResetError("connection reset"), io.BytesIO(ack)])
+    monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", "/cert.pem")
+    monkeypatch.setattr(ssl, "create_default_context", tls)
+    opener = Mock(return_value=SimpleNamespace(open=send))
+    monkeypatch.setattr(archive.urllib.request, "build_opener", opener)
+    monkeypatch.setattr(archive.time, "sleep", Mock())
+    assert media.VisionCapturePlugin._notify_core("take1", "cancelled", {})
+    tls.assert_called_once_with(cafile="/cert.pem")
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert send.call_count == 2
+    for call in send.call_args_list:
+        request = call.args[0]
+        assert opener.call_args.args[1]._context is context
+        assert request.full_url == "https://phanthy-motus:15678/api/acp/complete"
+        body = json.loads(request.data)
+        assert body["status"] == "cancelled"
+        assert body["action_id"] == "take1"
+
+    send.reset_mock()
+    send.side_effect = lambda *a, **k: io.BytesIO(ack)
+    assert not media.VisionCapturePlugin._notify_core("another-id", "completed", {})
+    assert send.call_count == 3
+
+
+@pytest.mark.parametrize("url", [None, "http://127.0.0.1:15678"])
+def test_legacy_acp_uses_default_transport_without_ca(monkeypatch, url):
+    from io import BytesIO
+
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    monkeypatch.delenv("AGENT_CORE_URL", raising=False)
+    if url:
+        monkeypatch.setenv("AGENT_CORE_URL", url)
+    send = Mock(return_value=BytesIO(b'{"ok": true, "action_id": "legacy"}'))
+    opener = Mock(return_value=SimpleNamespace(open=send))
+    monkeypatch.setattr(archive.urllib.request, "build_opener", opener)
+
+    assert media.VisionCapturePlugin._notify_core("legacy", "completed", {})
+    request = send.call_args.args[0]
+    assert request.full_url == (url or "https://localhost:15678") + "/api/acp/complete"
+    context = opener.call_args.args[1]._context
+    assert context.verify_mode == (ssl.CERT_NONE if url is None else ssl.CERT_REQUIRED)
+
+
+def test_acp_rejects_cleartext_remote_core(monkeypatch):
+    monkeypatch.setenv("AGENT_CORE_URL", "http://core.example:15678")
+    with pytest.raises(ValueError, match="requires HTTPS"):
+        media.VisionCapturePlugin._notify_core("take", "completed", {})
+
+
+def test_stop_reports_stopping_until_the_recording_worker_exits(capture, monkeypatch, tmp_path):
+    card, _, notify = capture
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_encoder(session, source, temporary):
+        temporary.parent.mkdir()
+        temporary.write_bytes(b"unfinished")
+        entered.set()
+        assert release.wait(3)
+        return {"captured_at": "test", "duration_s": 1, "frames": 1}
+
+    monkeypatch.setattr(card, "_encode", blocked_encoder)
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+    monkeypatch.setattr(card._recorder, "_join_timeout_s", 0.01)
+    take = card.dispatch("record_video", {"duration_s": 1})
+    try:
+        assert entered.wait(2)
+        assert card.stop() == {"ok": True, "state": "stopping", "action_id": take["action_id"]}
+        assert list(tmp_path.rglob(".*.mp4"))
+        assert card.dispatch("info", {})["state"] == "stopping"
+        retry = card.start()
+        assert retry["state"] == "error" and retry["code"] == "CAPTURE_STOPPING" and retry["message"]
+        notify.assert_not_called()
+    finally:
+        release.set()
+    assert wait_terminal(card, notify, take)[0] == "cancelled"
+    assert card.stop() == {"ok": True, "state": "idle"}
+    assert not list(tmp_path.rglob("*.mp4"))
+
+
+def test_stop_disables_capture_while_the_photo_drains(capture):
+    card, _, _ = capture
+    photo = threading.Event()
+    card._photo = photo
+    assert card.stop() == {"ok": True, "state": "idle"}
+    assert photo.is_set()
+    assert card.dispatch("info", {})["state"] == "idle"
+
+
+@pytest.mark.parametrize("root", [None, "/custom/core-data"])
+def test_media_path_resolves_to_the_core_data_mount(monkeypatch, root):
+    monkeypatch.delenv("PHANTHY_CHANNEL_OUTPUT_DIR", raising=False)
+    if root is not None:
+        monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", root)
+    expected_root = root or "/work/resource"
+    source = media.Source("wrist", "RGB", "/rgb", "wrist_optical", object(), 15)
+    for folder, name, kind in (("photos", "test.jpg", "photo"), ("videos", "test.mp4", "video")):
+        path = media.DEFAULT_OUTPUT / folder / name
+        result = media.VisionCapturePlugin._media(path, source, kind, "test")
+        assert result["file_path"] == str(path)
+        assert result["channel_reply_path"] == f"{expected_root}/vision_capture/franka/fr3/{folder}/{name}"

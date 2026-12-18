@@ -10,6 +10,7 @@ franka-fr3:
     - /opt/phanthy-motus/franka-controller-access:/opt/phanthy-motus/franka-controller-access:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /opt/phanthy-motus/data/certs/cert.pem:/opt/phanthy-motus/data/certs/cert.pem:ro
+    - /opt/phanthy-motus/data/vision_capture/franka/fr3:/opt/phanthy-motus/data/vision_capture/franka/fr3:rw
     - /dev:/dev:ro
     - ${FRANKA_PNP_SSH_DIR:-/home/nvidia/.ssh/fr3-pnp}:/run/fr3-pnp-ssh:ro
     - ${FRANKA_PNP_STATE_DIR:-/home/nvidia/fr3-pnp-state}:/var/lib/fr3-pnp:rw
@@ -41,6 +42,7 @@ franka-fr3:
     - FRANKA_PNP_SSH_HOST=${FRANKA_PNP_SSH_HOST:-pnp@172.16.0.200}
     - FRANKA_PNP_LEFT_SSH_HOST=${FRANKA_PNP_LEFT_SSH_HOST:-}
     - AGENT_CORE_CA_CERT=/opt/phanthy-motus/data/certs/cert.pem
+    - FRANKA_CORE_LEGACY_TLS_HOST=phanthy-motus
   logging:
     driver: local
     options:

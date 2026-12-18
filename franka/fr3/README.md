@@ -11,6 +11,45 @@ external RealSense cameras over USB. It registers with Agent Core as
 | `joint_control` | Actuator | Absolute joint targets, single-axis jog, and controlled stop |
 | `gripper` | Actuator | Franka Hand opening, grasp, calibration, and stop |
 | `ext_camera` | Sensor | RGB, depth, or left near-infrared from a selected RealSense |
+| `vision_capture` | Actuator | Save a fresh RGB JPEG or record a silent H.264 MP4 |
+
+## Photo and video capture
+
+Add `vision_capture` to the canvas and choose the RGB camera in the photo or
+record action. The menu lists configured RGB `ext_camera` instances. Start the
+selected instance before capturing. Direct calls may omit the instance when
+exactly one fresh RGB source is available. Stopping the capture card leaves the
+camera stream running. With multiple fresh RGB sources, `info` reports
+`ready` and asks for an explicit `external_instance_id`. An enabled card
+reports `waiting_for_camera` only when no RGB source is fresh.
+
+`capture_photo` returns the saved JPEG path after a new frame arrives.
+`record_video` accepts an integer `duration_s` from 1 to the configured limit
+(30 seconds by default), with a default recording of 5 seconds. It returns an
+`action_id` and the planned MP4 path on admission. Wait for its ACP terminal
+status or check `info.last_recording` before using the file. Only one video
+can record at a time. `cancel` aborts that recording and `stop` also disables
+the capture card. A photo can be taken from the same source during recording.
+
+The service puts completed files in the persistent
+`/opt/phanthy-motus/data/vision_capture/franka/fr3` directory. The channel
+path in completed results points to the corresponding Core data mount. Set
+`PHANTHY_CHANNEL_OUTPUT_DIR` if that mount differs from `/work/resource`.
+A custom output directory outside the data mount returns only the local
+`file_path` for both photos and videos, without a `channel_reply_path`.
+
+The FR3 image installs Ubuntu's FFmpeg runtime for libx264 encoding and
+ffprobe validation. The shared ROS base omits these tools. OpenCV's bundled
+libraries do not supply the ffprobe CLI, and the encoder-only wheel used by
+A3 also lacks ffprobe. The earlier ARM64 image comparison measured about
+99 MiB of additional compressed dependencies. FR3 keeps ffprobe so it can
+verify the published file’s codec, dimensions, frame count and duration.
+
+The service maps `phanthy-motus` to loopback and explicitly sets
+`FRANKA_CORE_LEGACY_TLS_HOST` to that alias. This allows legacy Core
+certificates without a SAN while retaining verification against the mounted
+CA. Remote HTTPS endpoints require a CA and keep hostname verification
+unless the operator explicitly configures their legacy hostname.
 
 ## PNP Teach
 

@@ -2,6 +2,12 @@ mcp_port: 15723
 ros_namespace: franka
 name: Franka FR3
 
+vision_capture:
+  enabled: true
+  fps: 15
+  max_duration_s: 30
+  output_dir: /opt/phanthy-motus/data/vision_capture/franka/fr3
+
 # Vision profiles bind each wrist camera and calibration to its robot IP.
 # The native libfranka reader uses TCP/UDP, independently of ROS interfaces.
 ros:

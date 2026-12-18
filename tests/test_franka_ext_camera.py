@@ -160,9 +160,28 @@ class FrankaExtCameraTests(unittest.TestCase):
         self.start("rgb-b", serial="5678")
         result = self.call("stop", "rgb-a")
         self.assertEqual(result["state"], "idle")
+        self.assertEqual(self.plugin.configured_rgb_instances(), ["rgb-a", "rgb-b"])
+        self.assertEqual(list(self.plugin.rgb_sources()), ["rgb-b"])
         self.assertEqual(self.session().routes, {"depth-a": "depth"})
         self.assertEqual(self.session("5678").routes, {"rgb-b": "rgb"})
         self.assertEqual(self.call(instance_id="depth-a")["state"], "running")
+
+    def test_rgb_binding_changes_only_when_the_route_is_replaced(self):
+        self.start()
+        original = self.plugin.rgb_sources()["camera-a"]["binding"]
+        self.call("config", channel="rgb")
+        self.call("start")
+        self.assertIs(self.plugin.rgb_sources()["camera-a"]["binding"], original)
+
+        self.call("config", channel="infrared")
+        self.assertEqual(self.plugin.rgb_sources(), {})
+        self.call("config", channel="rgb")
+        replacement = self.plugin.rgb_sources()["camera-a"]["binding"]
+        self.assertIsNot(replacement, original)
+
+        self.call("stop")
+        self.start()
+        self.assertIsNot(self.plugin.rgb_sources()["camera-a"]["binding"], replacement)
 
     def test_running_channel_change_replaces_only_this_route(self):
         self.start()
