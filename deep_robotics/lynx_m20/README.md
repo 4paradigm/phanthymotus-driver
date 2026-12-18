@@ -46,52 +46,47 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [前后照明灯](#lights)。
 - 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
-- 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
-- M20 Pro 部署额外开放里程计、定位初始化、单点导航、取消和状态查询。
+- 三张原生状态卡读取心跳触发的 `1002/4`、`1002/5`、`1002/6` 上报。直接查询返回缓存的原协议报文，画布只发布 `Items`。有效样本满 3 秒过期，错误或全空上报记入 `state.basic_server.report_errors`。等待回复超时不清空缓存，也不延长有效期。TCP 断开时清空缓存，重连后等待新上报。
+- 双路相机在启动卡片时拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。`info` 在启动前即可返回 `motus.camera/1` 声明，视场角未标定，`half_fov_rad` 为 `null`，`source` 为 `unknown`。查询中的 `source_url` 和 `source_format` 描述输入源，`topic_out` 只发布 `image/jpeg`。编码上限为 30 FPS，低帧率输入不补帧。断流后自动重连。重复启动不延长首帧等待时间，停止时工作线程尚未退出会返回 `stream_state=stopping`。
+- M20 Pro 额外开放里程计、定位初始化、单点导航、取消和状态查询。日常速度监控只添加 `odometry`。它将 `/MOTION_INFO` 的前向、侧向和偏航速度逐帧发布至 `/<ns>/lynx_m20/state/odom`（`motus.odom/1`），状态见 `state.stream_status.odom`。`rate_hz=0` 表示未指定固定频率。
+- 需要原始位姿时单独添加 Pro 的 `odometry_raw`。它声明从本体 `/ODOM` 转发到 Core 域 42 的 `/<ns>/lynx_m20/odometry`（`data/odometry`），状态见 `state.stream_status.odometry`。两张卡各有一个输出，原始话题无数据不影响速度流。
+- 标准速度流仅采用通过时钟偏差检查且不晚于接收时刻的机器人时间，否则使用回调入口的接收时间。每条样本的 `vendor.stamp_source` 标明来源。定位上报错误时，`vendor.localization.report_state` 标明异常，定位码和置信度置空，速度照常发布。
+
+### 已有调用方迁移
+
+- **Standard 和 Pro** 的 `native_motion_status`、`native_device_status`、`native_basic_status` 由主动 TCP 查询改为读取心跳缓存。调用方需处理 `waiting`、`stale` 和错误状态。
+- **Standard 和 Pro** 的前后相机输出由 RTSP 地址改为 `image/jpeg`。旧画布需将原有连线改绑到 `camera_front` 或 `camera_rear` 的 JPEG 话题。直接拉流时，默认查询和 `action=read` 均用 `source_url`、`source_format` 取代原来的 `url`、`format`。
+- **仅 Pro** 的旧画布如需保留 `data/odometry` 连线，请将来源改绑到 `odometry_raw`。只需速度且支持 `state/odom` 的消费者使用 `odometry`。
 
 ## 山猫 M20 Pro 相对移动 `relativeloco`
 
-输入相对当前位置的位移和最终朝向，卡片自动换算地图目标。**手动测试只用一张卡，不用接线、改配置或手算坐标。**
+用一张卡指定目标相对当前位置的距离和最终朝向。**选 `run` 点执行就会请求真机移动，没有二次确认。**
 
-### 第一次试用
+1. **准备。** 确认已建图且定位正常，在平地站稳、路线无障碍、硬急停可用，并由本驱动独占底盘。将 `relativeloco` 拖入空白画布，手动操作不用接线或改配置。点「开启智能控制」。点卡片右上角 ⓘ 可以检查反馈和最近任务。
+2. **移动。** 选 `run`，只填需要的方向，检查其他框没有上次残留值，再点一次「执行」。例如只填 `X_M=0.1`，目标在机身正前方 10 厘米，保持原朝向。受理后不要重复点击，点 ⓘ 核对任务结果，再现场确认位置、朝向和停稳情况。
+3. **停止。** 选 `stop` 并点「执行」，请求取消本卡任务。核对原厂任务和实际停稳情况。断线或提示停稳未确认时禁止重发，现场确认已停止后再次执行 `stop` 复核。软件取消不能代替物理急停。
 
-1. **添加卡片。** 在已部署本版驱动的 Canvas 搜 `relativeloco` 或“相对移动”，拖到空白画布，点「开启智能控制」。
-2. **先预览。** 默认选「预览（不移动）」。例如只填 `X_M` 为 `0.5`，点「执行」。先看结果首行的起点和目标，预期目标在机身正前方 0.5 米，最终朝向不变。这一步只读定位。
-3. **确认后移动。** 现场获准，确认地图和定位正确、机器人在平地站稳、路线和目标安全、硬急停可用且本驱动独占底盘。切到「移动」，原数值会保留。核对数值，把 `CONFIRM` 选为「是，确认移动」，只点一次「执行」。执行时会重新取起点，若预览后机器人动过，先重新预览。
-4. **看结果。** 受理后把 `CONFIRM` 改回「否」，选「查状态」再点「执行」。核对同一任务的提示和位置、朝向误差，再看现场是否到位并停稳。看到“已受理”时不要再点移动。
-
-**需要中止时**选「取消移动」并点「执行」，查看本次任务状态并现场核实停稳。软件取消不能代替物理急停。
-
-### 只填需要改变的方向
-
-| 画布字段 | 填什么 | 留空时 |
+| 画布参数 | 单位和方向 | 留空 |
 | --- | --- | --- |
-| `X_M` | 前方为正，后方为负，单位为米 | 前后位移为 0 |
-| `Y_M` | 左侧为正，右侧为负，单位为米 | 左右位移为 0 |
-| `YAW_DEG` | 相对起始朝向的变化量，左转为正，右转为负，单位为度 | 终点保持起始朝向 |
+| `X_M` | 米，前正后负 | 0 |
+| `Y_M` | 米，左正右负 | 0 |
+| `YAW_DEG` | 度，相对起始朝向左正右负 | 终点保持起始朝向 |
 
-例如，目标在前方 0.5 米，到点时朝向相对起始方向左转 30°，填 `X_M=0.5` 和 `YAW_DEG=30`，`Y_M` 留空。只填角度可请求原地转向。平面直线位移最多 3 米，角度范围为 −180° 至 180°。全零只可预览。原厂导航决定路径和转向时机，目标在后方也可能先掉头。
+平面位移合计最多 3 米，转角范围为 −180° 至 180°，三个值全为 0 时拒绝执行。每次执行取新的地图起点，换算为一个携带最终朝向的低速避障任务点。路径和转向时机由原厂规划，负位移不保证倒走。原地转向及终点精度待现场验证。
 
-### 遇到问题
+### 不能移动时
 
-- **搜不到卡。** 先确认运行的是本次构建的镜像，驱动在线。镜像默认注册本卡，旧挂载缺少新字段时也会注册。现场明确关闭 `relativeloco.enabled` 并重启驱动后才隐藏。
-- **预览提示型号或服务不符。** 点卡片右上角 ⓘ，查看是否显示“已识别为 M20 Pro，原厂导航已启用”。型号或服务不符请核对部署。卡片只使用已有地图和定位，地图编号为 0，不自动建图或重置定位。
-- **断线、超时或停稳未确认。** 先查本卡状态和原厂界面，禁止直接重发。看到“停稳未确认”时保持现场监护，确认任务结束且已停稳后，选「复核停稳」并点「执行」。导航结束且新静止反馈通过才解除本卡联锁。没有联锁时此操作会提示未检查底盘。
+- 查看 ⓘ。硬急停从 `/HES_STATUS` 或原厂 `1002/6` 的 `HES` 读取，至少一路新鲜且没有冲突才可执行。均缺失或过期时，核对 `hard_estop` 和 `native_basic_status` 两张状态卡。未收到反馈不能当成急停已解除。
+- 机器人须已站稳，`/MOTION_INFO` 有新反馈且处于状态 17。起立命令显示 `published` 仅表示已发布。请核对实际姿态、状态码和速度，本卡不自动起立或复位。
+- 卡片默认注册，旧挂载缺少新字段也会注册。显式禁用 `relativeloco.enabled` 并重启驱动后隐藏。仅部署正确识别为 Pro 且启用 `basic_server` 才可运行。地图编号为 0，不自动建图或初始化定位。
 
-### 接入 Agent 和核对反馈
+### 接入 Agent 和核对结果
 
-手动操作不需要 Agent。若需 Agent 调用，从 `decision_core` 的“连接执行器”端口连到本卡，无需另外连接里程计。每次调用传入本次参数，直接使用 `x_m`、`y_m`、`yaw_deg`。先调用 `preview`，核对起点和目标。只有在该次移动已获现场授权并满足上述条件时，才用相同参数调用一次 `move`，显式传布尔值 `confirm=true`。
+有明确移动授权时才将 `decision_core` 的“连接执行器”端口连到本卡。调用 `run` 传入本次的 `x_m`、`y_m`、`yaw_deg`。画布的 `stop` 对应业务动作 `cancel`，与项目生命周期的 `stop` 分开。启动和查看详情都不发运动指令。
 
-- `queued` 表示已受理。用 `action_id` 对照 `status` 或异步结果。收到本次导航完成回执后再读两轮位置、朝向和静止反馈。仅 `completed` 且 `arrival_verified=true` 表示反馈符合要求。结果包含实际位姿 `actual`、位置误差 `distance_m` 和朝向误差 `yaw_error_deg`。原始位姿中的 `yaw_rad` 用弧度，中文提示用度。
-- `cancel` 请求取消。原厂取消为全局命令，驱动只能约束本进程内的冲突，须确保独占。出现 `stop_unconfirmed=true` 时先核实现场，任务已结束且实际停稳后用 `verify_idle` 复核。
-- 使用[定位接口](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/)的 `1007/2` 和[导航任务接口](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/task/)的 `1003/1`。以起始机体为基准换算相对位移，保持原高度，单个任务点携带最终朝向。采用平地、低速、自主导航和避障，原厂可能切换模式或起立。执行前要求新鲜的 `/HES_STATUS` 未触发、`/MOTION_INFO` 状态 17 且静止。90 秒超时或反馈丢失时尝试取消本卡未完成的任务。
-- 软件判据为位置误差不超过 0.10 米、朝向误差不超过 5°。非零位移和转角的误差还分别不得超过请求量的一半。原地转向、路径、避障、实机精度和实际停稳仍需真机验证。
+`queued` 只表示受理。按 `action_id` 核对 `info.last` 或异步回调。匹配完成回执并连续核验位置、朝向和静止反馈后才返回 `completed` 与 `arrival_verified=true`。位置和朝向误差上限为 0.10 米和 5°，非零位移及转角的误差还各自限制为请求量的一半。任务超时为 90 秒。原厂取消作用于全局，断线或目标归属不明时保留联锁并提示核实。
 
-在仓库根目录运行离线测试。
-
-```bash
-python -m pytest -q tests/test_lynx_m20_relative_pose.py tests/test_lynx_m20_relative_protocol.py tests/test_lynx_m20_relativeloco.py
-```
+[原厂急停接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/estop/) · [定位接口](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/) · [导航任务接口](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/task/)
 
 ## 型号边界
 
@@ -101,11 +96,12 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 ## 标准部署与共享运行时
 
+- 相机依赖 FFmpeg 解码 H.265。对比共用 15 个基础层的 ARM64 镜像 `release.261215.dd16289` 和 `release.261217.5651d44`，加入 FFmpeg 后，APT 层压缩大小从 3,341 字节增至 104,632,509 字节，增加约 99.8 MiB。该层未压缩的 tar 数据增加约 255.1 MiB，实际占用随基础镜像和依赖版本变化。
 - 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
 - 本体 ROS Domain 0 只启用 GOS 本机雷达使用的回环地址和经校验的机器人网卡地址（`10.21.31.0/24` 或 `10.21.33.0/24`）。父进程在创建 DDS 参与者前加载机器人配置，`ros.core_domain_id` 为 `null`。独立发布进程使用只读挂载的 `dds-local.xml` 接入 Core Domain 42。缺少该文件或机器人路由时启动失败。
 - 现场 M20 Pro 可通过持久环境变量 `M20_MODEL_VARIANT=pro` 或上文的宿主机配置选择型号。切换镜像后核对生效的型号，不要直接修改运行容器。
 - 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
-- 保留原有 Card、Topic 格式、原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
+- 保留原厂协议和控制路径。传感器接口变化见[已有调用方迁移](#已有调用方迁移)。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
 - Card 生命周期与业务动作分离：`info`/`start`/`stop` 分别按公司契约返回 `ready`、`ready`（流式可为 `running`）、`idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
 - 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
 - 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。

@@ -33,6 +33,10 @@ class Navigator:
         self.pre_send = lambda: None
         self.ack = 0
 
+    def latest_report(self, command):
+        assert command == 6
+        return getattr(self, 'basic', (None, {"state": "waiting"}))
+
     def request(self, kind, command, items=None, *, before_send=None):
         if before_send is not None:
             before_send()
@@ -89,7 +93,7 @@ def rig(monkeypatch):
         return bundle.dispatch("relativeloco", {"action": action, **args})
 
     def move(**args):
-        response = call("move", **{"confirm": True, "x_m": 1, "y_m": .5, "yaw_deg": 90, **args})
+        response = call("run", **{"x_m": 1, "y_m": .5, "yaw_deg": 90, **args})
         assert response["state"] == "queued"
         [action_id] = marked_strings(response)
         bundle.action_response_sent(action_id)
@@ -116,12 +120,18 @@ def test_registration_and_lifecycle(enabled):
         cfg["relativeloco"]["enabled"] = False
     cfg["battery"]["enabled"] = False
     nodes = Mock(is_pro=True, streams={}, rtsp_streams={})
-    with patch.object(m20, "M20Nodes", return_value=nodes):
+    nodes.lock = threading.Lock()
+    nodes._received_at = {}
+    nodes.values = {}
+    nodes.native.latest_report.return_value = (None, {"state": "waiting"})
+    with patch.object(m20, "M20Nodes", return_value=nodes), patch.object(
+        m20, "M20CameraPlugin", return_value=SimpleNamespace(get_tool=lambda: {"name": "camera"})
+    ):
         bundle = DriverBundle(m20.build_plugins(cfg, "test", Mock()))
     tools = [t for t in bundle.get_all_tools() if t["name"] == "relativeloco"]
     assert len(tools) == int(enabled is not False)
     if tools:
-        assert tools[0]["inputSchema"]["x-completion"]["actions"] == ["move"]
+        assert tools[0]["inputSchema"]["x-completion"]["actions"] == ["run"]
         for action in ("info", "start", "stop", "status", "cancel"):
             bundle.dispatch("relativeloco", {"action": action})
         nodes.native.request.assert_not_called()
@@ -130,25 +140,27 @@ def test_registration_and_lifecycle(enabled):
     assert "relative_pose.py" in dockerfile and "relativeloco.py" in dockerfile
 
 
-def test_canvas_choices_and_preview_with_only_forward_distance(rig):
-    props = rig.card.get_tool()["inputSchema"]["properties"]
-    for name in ("action", "confirm"):
-        assert [o["const"] for o in props[name]["oneOf"]] == props[name]["enum"]
-    assert props["action"]["enum"][0] == "preview"
-    assert props["confirm"]["enum"][0] is props["confirm"]["default"] is False
-    assert props["confirm"]["oneOf"][1]["title"] == "是，确认移动"
-    preview = rig.call("preview", x_m=0.5, confirm=False)
-    assert "目标 (1.000, 2.500) 米，朝向 90.0°" in preview["message"]
-    assert rig.native.calls == [(1007, 2)] and not rig.native.sent
+def test_two_canvas_choices_and_no_legacy_movement(rig):
+    schema = rig.card.get_tool()["inputSchema"]
+    assert schema["x-is-dangerous"] is True
+    props = schema["properties"]
+    assert set(props) == {"action", "x_m", "y_m", "yaw_deg"}
+    assert props["action"]["enum"] == ["run", "cancel"]
+    assert [o["title"] for o in props["action"]["oneOf"]] == ["run", "stop"]
+    assert schema["x-action-params"]["cancel"]["params"] == []
+    for action in ("move", "preview", "run"):
+        with pytest.raises(ValueError):
+            rig.call(action, x_m=.1, confirm=True)
+    with pytest.raises(ValueError, match="均为零"):
+        rig.call("run")
+    assert rig.call("cancel", x_m=.1)["state"] == "idle"
+    assert not rig.native.calls and not rig.native.sent
 
 
-def test_canvas_info_and_unneeded_unlock_do_not_claim_standstill(rig):
+def test_info_checks_availability_without_moving(rig):
     info = rig.call("info", instance_id="offline")
     assert "已识别为 M20 Pro，原厂导航已启用" in info["description"]
-    rig.native.status = 2
-    check = rig.call("verify_idle")
-    assert check["state"] == "not_required" and not check["stop_verified"]
-    assert "未检查" in check["message"]
+    assert "/HES_STATUS" in info["description"]
     rig.nodes.is_pro = False
     rig.native.enabled = False
     assert "未识别为 M20 Pro" in rig.call("info")["description"]
@@ -156,23 +168,88 @@ def test_canvas_info_and_unneeded_unlock_do_not_claim_standstill(rig):
     assert not rig.native.calls
 
 
-def test_preview_and_execution_use_distinct_fresh_origins(rig):
+def test_run_uses_fresh_origin_and_checks_both_axes(rig):
     r = rig
-    r.native.pose["PosX"] = 10
-    preview = r.call("preview", y_m=1, yaw_deg=30)
-    assert preview["target"]["x_m"] == pytest.approx(9)
-    assert not r.native.sent
-    r.native.pose["PosX"] = 1
     action_id = r.move()
     result = r.terminal()
     assert result["state"] == "completed" and result["action_id"] == action_id
     assert result["arrival_verified"] and result["distance_m"] < 1e-6
-    assert "朝向误差 0.0°" in rig.call("status")["message"]
+    assert "朝向误差 0.0°" in rig.call("info")["description"]
     [goal] = r.native.sent
     assert goal["PosX"] == pytest.approx(.5) and goal["PosY"] == pytest.approx(3)
     assert goal["AngleYaw"] == pytest.approx(math.pi)
     assert goal["PointInfo"] == 1 and goal["ObsMode"] == 0 and goal["Speed"] == 1
     assert r.native.calls.count((1007, 2)) >= 4
+
+
+@pytest.mark.parametrize("items", [{"HES": 0}, {"BasicStatus": {"HES": 0}}])
+def test_native_hes_without_ros_matches_field_input(rig, items):
+    rig.nodes._received_at.pop("hard_estop")
+    rig.nodes.values.pop("hard_estop")
+    with pytest.raises(ValueError, match="硬急停反馈缺失或过期"):
+        rig.call("run", x_m=.1)
+    assert not rig.native.sent
+    rig.native.basic = (time.monotonic(), packet(1002, 6, **items))
+    assert "硬急停来源 1002/6" in rig.call("info")["description"]
+    rig.native.final = dict(rig.native.pose, PosY=2.1)
+    reply = rig.call("run", x_m=.1)
+    rig.bundle.action_response_sent(reply["action_id"])
+    assert rig.terminal()["arrival_verified"]
+    assert len(rig.native.sent) == 1
+
+
+@pytest.mark.parametrize("ros,items,age", [
+    (None, {"HES": 0}, 2.6), (None, {"BasicStatus": {"Gait": 1}}, 0),
+    (0, {"HES": 1}, 0), (1, {"HES": 0}, 0), (0, {"HES": False}, 0),
+    (None, {"HES": 0, "BasicStatus": {"HES": 1}}, 0),
+    (None, {"HES": "0"}, 0), (None, {"HES": -1}, 0),
+])
+def test_unsafe_or_conflicting_feedback_is_rejected(rig, ros, items, age):
+    if ros is None:
+        rig.nodes._received_at.pop("hard_estop")
+    else:
+        rig.nodes.values["hard_estop"]["value"] = ros
+    rig.native.basic = time.monotonic() - age, packet(1002, 6, **items)
+    with pytest.raises(ValueError, match="硬急停"):
+        rig.move()
+    assert not rig.native.sent
+
+
+def test_new_corrupt_native_report_overrides_clear_ros(rig):
+    rig.native.basic = (None, {"state": "invalid", "report": "1002:6"})
+    with pytest.raises(ValueError, match="硬急停"):
+        rig.move()
+    assert not rig.native.sent
+
+
+def test_send_failure_without_id_keeps_interlock_no_global_cancel(rig):
+    def fail(items, before_send):
+        before_send()
+        raise BrokenPipeError()
+    rig.native.submit_navigation_goal = fail
+    rig.move()
+    result = rig.terminal()
+    assert result["stop_unconfirmed"] and "request_id" not in result
+    assert (1004, 1) not in rig.native.calls and not rig.native.sent
+
+
+def test_lost_connection_cannot_cancel_an_unknown_goal(rig):
+    rig.native.feedback["reply_state"] = "connection_lost"
+    rig.move()
+    assert rig.terminal()["stop_unconfirmed"]
+    assert (1004, 1) not in rig.native.calls
+
+
+def test_late_pose_still_needs_two_consecutive_matches(rig):
+    old = rig.native.request
+    samples = [rig.native.pose, rig.native.pose, rig.native.final, rig.native.final]
+    def sample(kind, command, **kwargs):
+        if (kind, command) == (1007, 2) and rig.native.sent:
+            rig.native.final = samples.pop(0)
+        return old(kind, command, **kwargs)
+    rig.native.request = sample
+    rig.move()
+    assert rig.terminal()["arrival_verified"] and not samples
 
 
 def test_only_turn(rig):
@@ -275,7 +352,7 @@ def test_cancel_before_send_never_touches_global_navigation(rig):
 
 
 def test_stop_while_waiting_for_response_hook(rig):
-    reply = rig.call("move", x_m=.5, confirm=True)
+    reply = rig.call("run", x_m=.5)
     stop = rig.call("stop")
     assert stop["state"] == "idle" and stop["cancellation"] == "cancelling"
     assert stop["stop_unconfirmed"] and "尚未确认停稳" in stop["message"]
@@ -340,9 +417,9 @@ def test_cancel_has_one_owner_and_requires_a_new_stationary_sample(rig, card, ac
     rig.move()
     assert rig.native.submitted.wait(1)
     for tool, command in (("motion", "axis"), ("navigation", "goal"), ("charging", "stop_charging"),
-                          ("device", "mode"), ("motion", "lie"), ("relativeloco", "move")):
+                          ("device", "mode"), ("motion", "lie"), ("relativeloco", "run")):
         with pytest.raises(ValueError):
-            rig.bundle.dispatch(tool, {"action": command, "confirm": True, "x_m": .2})
+            rig.bundle.dispatch(tool, {"action": command, "x_m": .2})
     worker = periodic_feedback(rig)
     rig.bundle.dispatch(card, {"action": action})
     result = rig.terminal()
@@ -365,7 +442,7 @@ def test_uncertain_cancel_latches_until_new_idle_feedback(rig):
     rig.nodes.values["motion_info"]["data"]["motion_state"]["state"] = 4
     timer = threading.Timer(.05, lambda: rig.nodes._received_at.update(motion_info=time.monotonic()))
     timer.start()
-    check = rig.call("verify_idle")
+    check = rig.call("cancel")
     assert check["stop_verified"] and not check["stop_unconfirmed"]
     timer.join()
     assert rig.native.calls.count((1004, 1)) == 1

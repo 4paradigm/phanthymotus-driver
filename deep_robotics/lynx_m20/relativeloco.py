@@ -47,24 +47,20 @@ def _task(items):
     raise ValueError(f"导航状态 {status}，禁止继续")
 
 
-def _pose_text(pose):
-    return f"({pose['x_m']:.3f}, {pose['y_m']:.3f}) 米，朝向 {math.degrees(pose['yaw_rad']):.1f}°"
-
-
 def _progress(snapshot):
     if snapshot["state"] == "cancelling":
         return "正在取消，尚未确认停稳，请查状态并现场核实。"
     if snapshot.get("stop_unconfirmed"):
-        return "停稳未确认，禁止重发。请核对原厂任务和现场，停稳后选「复核停稳」。"
+        return "停稳未确认，禁止重发。现场确认停稳后用 stop 复核。"
     if snapshot["state"] == "completed":
         return (f"到达反馈已通过，位置误差 {snapshot['distance_m']:.3f} 米，"
                 f"朝向误差 {snapshot['yaw_error_deg']:.1f}°。请现场核对。")
     if snapshot["state"] == "error":
         return f"任务失败，{snapshot['error']}。请核对现场，勿直接重发。"
     return {
-        "idle": "本卡无任务。先选「预览」，只填要改变的方向。",
-        "queued": "已受理，勿重复执行。确认改回「否」，选「查状态」后点执行。",
-        "navigating": "导航中，勿重复执行。需要中止请选「取消移动」后点执行。",
+        "idle": "本卡无任务。run 会请求实际移动。",
+        "queued": "已受理，勿重复执行。点 ⓘ 查结果，停止请选 stop 并执行。",
+        "navigating": "导航中，勿重复执行。需要中止请选 stop 并执行。",
         "cancelled": "任务已取消，请现场核实停稳。",
     }[snapshot["state"]]
 
@@ -87,13 +83,10 @@ class RelativeLoco:
         self._last = {"state": "idle"}
 
     def get_tool(self):
-        params = ["x_m", "y_m", "yaw_deg"]
+        # Core hides lifecycle stop from the action menu. Expose our own cancel as stop.
         schema = action_schema({
-            "preview": (params, "只查当前地图位姿并计算目标，不下发运动"),
-            "move": (params + ["confirm"], "重新取起点并导航到目标位姿，可能切换模式并起立"),
-            "status": ([], "查看本卡当前任务或最近一次结果"),
-            "cancel": ([], "请求取消本卡正在执行的任务，须另核实停稳"),
-            "verify_idle": ([], "异常后只读复核导航空闲和底盘静止，解除本卡联锁"),
+            "run": (["x_m", "y_m", "yaw_deg"], "执行一次真机相对移动"),
+            "cancel": ([], "取消本卡任务，现场确认停稳后可再次执行以复核"),
         }, {
             "x_m": {"type": "number", "minimum": -3, "maximum": 3,
                     "description": "前进为正，后方为负（米）。留空为 0"},
@@ -101,21 +94,16 @@ class RelativeLoco:
                     "description": "左正右负（米）。留空为 0，合计不超过 3 米"},
             "yaw_deg": {"type": "number", "minimum": -180, "maximum": 180,
                         "description": "左转为正，右转为负（度）。留空保持原朝向"},
-            "confirm": {"type": "boolean", "default": False, "enum": [False, True],
-                        "oneOf": [{"const": False, "title": "否"},
-                                  {"const": True, "title": "是，确认移动"}],
-                        "description": "已核对地图、目标、场地、急停及独占控制，确认执行"},
         })
-        labels = {"preview": "预览（不移动）", "move": "移动", "status": "查状态",
-                  "cancel": "取消移动", "verify_idle": "复核停稳"}
         schema["properties"]["action"].update(
-            description="先预览，核对目标后再移动",
-            oneOf=[{"const": key, "title": title} for key, title in labels.items()],
+            description="run 立即请求真机移动，stop 请求停止",
+            oneOf=[{"const": "run", "title": "run"}, {"const": "cancel", "title": "stop"}],
         )
-        schema["x-completion"] = {"actions": ["move"], "timeout": 120}
+        schema["x-completion"] = {"actions": ["run"], "timeout": 120}
+        schema["x-is-dangerous"] = True
         schema["x-resource"] = "base"
         return tool(self.PREFIX, "actuator", "山猫 M20 Pro 相对移动。前、左位移和最终偏航均相对起始机体。"
-                    "仅限已定位平地，先预览，确认后才移动。", schema)
+                    "仅限已定位平地，run 请求真机移动，stop 请求停止。", schema)
 
     def start(self):
         pass
@@ -164,31 +152,53 @@ class RelativeLoco:
             snapshot.update(state="cancelling", stop_unconfirmed=True)
         return {"message": _progress(snapshot), **snapshot}
 
-    def _check_motion(self, stationary=False, *, after=0.0, require_rl=True):
+    def _check_estop(self):
+        # ROS and the native heartbeat are independent sources. A fresh unsafe
+        # or malformed reading must never be masked by a clear reading elsewhere.
+        received, report = self.nodes.native.latest_report(6)
+        if report.get("state") in ("invalid", "error"):
+            raise ValueError("硬急停触发或状态未知，原厂 1002/6 报文无效")
         with self.nodes.lock:
             now = time.monotonic()
-            for key, age in (("hard_estop", 2.5), ("motion_info", 1.0)):
-                stamp = self.nodes._received_at.get(key)
-                if stamp is None or not 0 <= now - stamp < age:
-                    raise ValueError(f"{key} 无新鲜反馈")
-            motion_at = self.nodes._received_at["motion_info"]
+            ros_at = self.nodes._received_at.get("hard_estop")
+            ros = self.nodes.values.get("hard_estop")
+        sources = {}
+        if ros_at is not None and 0 <= now - ros_at < 2.5:
+            sources["/HES_STATUS"] = [ros[k] for k in ("value", "data")
+                                      if isinstance(ros, dict) and k in ros]
+        if received is not None and 0 <= now - received < 2.5:
+            body = report.get("PatrolDevice", {})
+            items = body.get("Items", {})
+            if body.get("Type") == 1002 and body.get("Command") == 6 and isinstance(items, dict):
+                codes = [part["HES"] for part in (items, items.get("BasicStatus"))
+                         if isinstance(part, dict) and "HES" in part]
+                if codes:
+                    sources["1002/6"] = codes
+        if not sources:
+            raise ValueError("硬急停反馈缺失或过期，请查 /HES_STATUS 和原厂 1002/6 的 HES")
+        for values in sources.values():
+            if not values or any(type(code) is not int or code != 0 for code in values):
+                raise ValueError("硬急停触发或状态未知，请现场核查")
+        return "、".join(sources)
+
+    def _check_motion(self, stationary=False, *, after=0.0, require_rl=True):
+        self._check_estop()
+        with self.nodes.lock:
+            motion_at = self.nodes._received_at.get("motion_info")
+            if motion_at is None or not 0 <= time.monotonic() - motion_at < 1.0:
+                raise ValueError("motion_info 无新鲜反馈，请查 /MOTION_INFO")
             if motion_at <= after:
                 raise ValueError("缺少动作后的新运动反馈")
-            hes = self.nodes.values.get("hard_estop")
             info = self.nodes.values.get("motion_info")
             motion = info.get("data") if isinstance(info, dict) else None
-        if not isinstance(hes, dict) or not isinstance(motion, dict):
+        if not isinstance(motion, dict):
             raise ValueError("无法识别底盘反馈")
-        # Pinned drdds names the field value, newer firmware documentation uses data.
-        codes = [hes[k] for k in ("value", "data") if k in hes]
-        if not codes or any(type(c) is not int or c != 0 for c in codes):
-            raise ValueError("硬急停触发或状态未知")
         state = motion.get("motion_state")
         code = state.get("state") if isinstance(state, dict) else None
         if type(code) is not int or code not in (0, 1, 2, 3, 4, 17):
             raise ValueError("运动状态未知")
         if require_rl and code != 17:
-            raise ValueError("底盘未处于可移动状态 17")
+            raise ValueError(f"当前运动状态 {code}，请确认已站稳并进入可移动状态 17")
         if stationary:
             for key in ("vel_x", "vel_y", "vel_yaw"):
                 speed = motion.get(key)
@@ -217,8 +227,7 @@ class RelativeLoco:
             if self._worker:
                 raise ValueError("请等待当前任务结束")
             if not self._uncertain:
-                return {"message": "本卡无需解除联锁，本次未检查底盘是否停稳。",
-                        "state": "not_required", "stop_verified": False}
+                return {"message": "本卡无运行任务，未发送取消，请现场核实停稳。", "state": "idle"}
             previous = self._last
         if self._status()[0] not in ("idle", "cancelled", "completed"):
             raise ValueError("原厂导航尚未结束")
@@ -238,32 +247,29 @@ class RelativeLoco:
                 return snapshot
             model = "已识别为 M20 Pro" if self.nodes.is_pro else "未识别为 M20 Pro，请核对部署型号"
             service = "原厂导航已启用" if self.nodes.native.enabled else "原厂导航未启用"
+            try:
+                estop = "硬急停来源 " + self._check_estop()
+            except ValueError as exc:
+                estop = str(exc)
             return {"state": "ready", "pro": self.nodes.is_pro, "last": snapshot,
-                    "description": f"山猫相对移动。{model}，{service}。{snapshot['message']}"}
+                    "description": f"山猫相对移动。{model}，{service}。{estop}。{snapshot['message']}"}
         if action in ("stop", "cancel"):
             result = self.cancel()
             if action == "stop":
                 return {**result, "state": "idle", "cancellation": result["state"]}
+            if result.get("stop_unconfirmed") and result["state"] == "idle":
+                return self._verify_idle()
             return result
+        if action != "run":
+            raise ValueError("请选择 run 或 stop")
         if not self.nodes.is_pro or not self.nodes.native.enabled:
             raise ValueError("仅支持已启用原厂导航的山猫 M20 Pro，请核对部署型号和 basic_server")
-        if action == "verify_idle":
-            return self._verify_idle()
-        if action not in ("preview", "move"):
-            raise ValueError(f"未知动作 {action}")
-        extra = {k for k in args if not k.startswith("_")} - {"x_m", "y_m", "yaw_deg", "confirm"}
+        extra = {k for k in args if not k.startswith("_")} - {"x_m", "y_m", "yaw_deg"}
         if extra:
             raise ValueError(f"未知相对位姿参数 {sorted(extra)}")
         offset = parse_offset(args)
-        if action == "preview":
-            start = self._pose()
-            target = target_pose(start, offset)
-            return {"message": f"仅预览，不移动。地图起点 {_pose_text(start)} → 目标 {_pose_text(target)}。",
-                    "state": "preview", "start": start, "target": target}
-        if args.get("confirm") is not True:
-            raise ValueError("未下发。核对场地、急停和独占控制后，确认请选择「是，确认移动」(confirm=true)")
         if not any(offset):
-            raise ValueError("位移和偏航均为零，无需移动")
+            raise ValueError("位移和偏航均为零，请填写本次要移动的距离或转角")
         return self._admit(offset)
 
     def _admit(self, offset):
@@ -332,7 +338,8 @@ class RelativeLoco:
         distance = math.hypot(*offset[:2])
         eps_m = min(0.10, distance / 2) if distance else 0.10
         eps_deg = min(5, abs(offset[2]) / 2) if offset[2] else 5
-        for _ in range(2):
+        consecutive = 0
+        for _ in range(5):
             after = time.monotonic()
             self._cancel.wait(self.POLL)
             self._guard(deadline)
@@ -341,21 +348,24 @@ class RelativeLoco:
             self._check_motion(stationary=True, after=after)
             error = pose_error(actual, result["target"])
             result.update(actual=actual, **error)
-            if error["distance_m"] > eps_m or error["yaw_error_deg"] > eps_deg:
-                raise ValueError("终点位置或朝向超出容差")
+            if error["distance_m"] <= eps_m and error["yaw_error_deg"] <= eps_deg:
+                consecutive += 1
+                if consecutive == 2:
+                    return
+            else:
+                consecutive = 0
+        raise ValueError("终点位置或朝向超出容差")
 
     def _abort(self, result):
         # Cancel is global on the robot. Never retry a write, and never
         # infer a physical stop solely from the cancellation acknowledgement.
         result["stop_unconfirmed"] = True
         def still_owned():
-            if "request_id" in result:
-                feedback = self.nodes.native.navigation_goal_feedback()
-                if not feedback or feedback["request_id"] != result["request_id"]:
-                    raise ValueError("目标归属不明，未发全局取消")
-                if feedback["reply_state"] == "received":
-                    # A terminal reply may have arrived during a failed pose read.
-                    raise ValueError("已收到任务回执，未重复取消，请复核停稳")
+            feedback = self.nodes.native.navigation_goal_feedback()
+            if ("request_id" not in result or not feedback
+                    or feedback.get("request_id") != result["request_id"]
+                    or feedback.get("reply_state") != "pending"):
+                raise ValueError("无法确认仍是本卡的活动目标，未发全局取消，请现场核实")
 
         try:
             # The heartbeat may process a late terminal reply while cancel waits for TCP.

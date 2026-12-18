@@ -130,9 +130,16 @@ def test_tcp_queue_has_a_deadline_and_does_not_write_after_timeout():
 def test_unrelated_frames_do_not_reset_response_deadline():
     native = client(timeout=0.5)
     native._tcp = wire = Mock()
-    wire.recv.return_value = protocol.encode_frame(98, 1007, 1, {"Status": 4})
+    arrivals = iter((10.2, 10.6))
+
+    def unrelated(_size):
+        # Simulate packet arrival time independently of heartbeat cache reads.
+        clock.monotonic.return_value = next(arrivals)
+        return protocol.encode_frame(98, 1007, 1, {"Status": 4})
+
+    wire.recv.side_effect = unrelated
     with patch.object(protocol, "time") as clock, pytest.raises(TimeoutError):
-        clock.monotonic.side_effect = [10, 10, 10.2, 10.6]
+        clock.monotonic.return_value = 10
         native.request(1007, 1)
     assert wire.recv.call_count == 2
     assert wire.settimeout.call_args.args[0] == pytest.approx(0.3)
@@ -177,3 +184,70 @@ def test_partial_write_closes_transport_without_retry_and_shutdown_is_final():
             native.send_velocity(25, {"X": 1})
         connect.assert_not_called()
         udp.assert_not_called()
+
+
+@pytest.mark.parametrize("progress", [{}, {"Status": 0}, {"Status": 2}, {"Status": 3}])
+@pytest.mark.parametrize("same_read", [False, True])
+def test_ack_and_progress_do_not_consume_the_matching_terminal_frame(progress, same_read):
+    native = client()
+    native._tcp = wire = Mock()
+    goal = native.submit_navigation_goal({"Value": 0})["request_id"]
+    ack = protocol.encode_frame(goal, 1003, 1, dict(progress, Value=0, ErrorCode=0))
+    done = protocol.encode_frame(goal, 1003, 1, {"Status": 4, "Value": 0, "ErrorCode": 0x2300})
+    beat = protocol.encode_frame(goal + 1, 100, 100)
+    if same_read:
+        wire.recv.return_value = ack + beat + done
+    else:
+        wire.recv.return_value = ack + beat
+        native.request(100, 100)
+        assert native.navigation_goal_feedback()["reply_state"] == "pending"
+        wire.recv.return_value = done + protocol.encode_frame(goal + 2, 100, 100)
+    native.request(100, 100)
+    result = native.navigation_goal_feedback()
+    assert result["reply_state"] == "received" and result["request_id"] == goal
+    assert result["reply"] == protocol.decode_frame(done)[1]
+
+
+@pytest.mark.parametrize("fields", [{"HES": 0}, {"BasicStatus": {"HES": 1}},
+                                     {"HES": 0, "BasicStatus": {"HES": 1}}])
+def test_basic_report_preserves_hes_for_guard_and_expires_on_disconnect(fields):
+    native = client()
+    native._tcp = wire = Mock()
+    frame = protocol.encode_frame(0, 1002, 6, fields)
+    wire.recv.side_effect = [protocol.encode_frame(1, 100, 100) + frame, b""]
+    with patch.object(protocol.time, "monotonic", return_value=42.0):
+        native.request(100, 100)
+    assert native.latest_report(6, now=42.1) == (42.0, protocol.decode_frame(frame)[1])
+    assert native.latest_report(6, now=45.0)[1]["state"] == "stale"
+    with pytest.raises(ConnectionError):
+        native.request(100, 100)
+    assert native.latest_report(6) == (None, {"state": "waiting", "report": "1002:6"})
+
+
+@pytest.mark.parametrize("bad", [{}, {"HES": False}, {"BasicStatus": {"HES": "0"}},
+                                  {"HES": 0, "ErrorCode": 57347}, {"BasicStatus": []}])
+def test_invalid_basic_report_cannot_reuse_a_previously_clear_hes(bad):
+    native = client()
+    def push(items):
+        native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": items}})
+    push({"HES": 0})
+    assert native.latest_report(6)[0] is not None
+    push(bad)
+    stamp, error = native.latest_report(6)
+    assert stamp is None and error["state"] in ("invalid", "error")
+    assert "1002:6" not in native.snapshot()["reports"]
+    push({"BasicStatus": {"HES": 1}})
+    assert native.report(6)["PatrolDevice"]["Items"]["BasicStatus"]["HES"] == 1
+
+
+def test_guarded_global_cancel_never_reconnects_after_disconnect():
+    native = client()
+    native._tcp = wire = Mock()
+    native.submit_navigation_goal({"Value": 0})
+    wire.recv.return_value = b""
+    with pytest.raises(ConnectionError):
+        native.request(1007, 1)
+    with patch.object(socket, "create_connection") as connect, pytest.raises(ConnectionError):
+        native.request(1004, 1, before_send=lambda: None)
+    connect.assert_not_called()
+    assert native.navigation_goal_feedback()["reply_state"] == "connection_lost"

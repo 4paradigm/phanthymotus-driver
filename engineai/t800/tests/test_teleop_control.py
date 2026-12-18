@@ -226,6 +226,53 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         plugin._feedback_sink = feedbacks.append
         return plugin, clock, state, group, overrides, feedbacks
 
+    def test_bundle_head_handover_before_live_teleop_admission(self):
+        """PICO 准入必须等头控释放完成，释放失败则拒绝启动。"""
+        import importlib.util
+        import threading
+        import types
+
+        spec = importlib.util.spec_from_file_location("t800_handover_main", T800_DIR / "main.py")
+        main = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(main)
+        for release_failed in (False, True):
+            with self.subTest(release_failed=release_failed):
+                plugin, _, _, group, _, _ = self._make_plugin("live")
+                tickets = {}
+                group.motion_ticket = lambda name: tickets.setdefault(name, object())
+                group.cancel_pending = lambda name: tickets.pop(name, None)
+                group.active = ["head_servo"]
+                bundle = object.__new__(main.T800DeviceBundle)
+                bundle._motion_events = None
+                bundle._motion_gate = threading.Lock()
+                bundle._motion_interrupt_group = group
+                bundle._active_plugins = [plugin]
+                pauses = []
+
+                def pause(reason):
+                    self.assertTrue(bundle._motion_gate.locked())
+                    pauses.append(reason)
+                    if not release_failed:
+                        group.active.clear()
+
+                bundle._streaming_servos = {
+                    "head_servo": types.SimpleNamespace(pause_for_explicit_command=pause)
+                }
+                try:
+                    result = bundle.dispatch("teleop_control", {
+                        "action": "start", "input_topic": COMMAND_TOPIC,
+                    })
+                    self.assertEqual(pauses, ["teleop_control.start"])
+                    if release_failed:
+                        self.assertEqual(result["code"], "live_admission_refused")
+                        self.assertIn("head_servo", result["error"])
+                        self.assertFalse(plugin.output_reserved())
+                    else:
+                        self.assertEqual(result["state"], "ready")
+                        self.assertTrue(plugin.output_reserved())
+                finally:
+                    plugin.stop()
+
     def _calibrate(self, plugin, clock, seq_start=1, *, grips=(0., 0.)):
         seq = seq_start
         # Hold X+A for 1.05s across multiple fresh frames
