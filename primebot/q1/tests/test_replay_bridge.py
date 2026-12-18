@@ -81,6 +81,7 @@ class ReplayBridgeTest(unittest.TestCase):
             self.tick()
 
     def test_command_sequence_and_interrupt(self):
+        self.assertTrue(self.call("info")["output_enabled"])
         self.step(50)
         self.bundle.dispatch("motion_speed_control", {"action": "preset", "preset": "0.5x"})
         self.step(25)
@@ -98,6 +99,25 @@ class ReplayBridgeTest(unittest.TestCase):
         self.assertFalse(reply["execution_confirmed"])
         self.step(10)
         self.assertEqual(len(self.sent), 125)
+
+    def test_disabled_output_allows_validation_but_never_promises_playback(self):
+        node = Mock()
+        with patch.dict(sys.modules, {"aimdk_msgs.msg": NS(JointStateArray=object),
+                                      "rclpy.qos": NS(QoSProfile=object, ReliabilityPolicy=object,
+                                                      qos_profile_sensor_data=object())}):
+            replay = attach_replay(node, self.motion, False)
+        replay.clock = lambda: self.now
+        replay.observe(self.now, STAND)
+        self.assertFalse(replay.handle("capture", {})["output_enabled"])
+        for _ in range(51):
+            self.now += 20_000_000
+            replay.observe(self.now, STAND)
+        result = replay.handle("finish", {})
+        self.assertEqual(result["state"], "ready")
+        self.assertFalse(result["output_enabled"])
+        self.assertIn("未启用", replay.handle("info", {})["message"])
+        self.assertEqual(replay.handle("play", {"confirm": True})["error"], "upper_replay_disabled")
+        node.create_publisher.assert_not_called()
 
     def test_lost_subscriber(self):
         self.step(1)

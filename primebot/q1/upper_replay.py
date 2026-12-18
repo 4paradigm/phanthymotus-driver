@@ -35,6 +35,7 @@ def distance(a, b):
 
 class UpperReplay:
     def __init__(self, check, publish, clock=time.monotonic_ns):
+        self.output_enabled = True
         self.check, self.publish, self.clock = check, publish, clock
         self.sample = self.tempo = self.capture = None
         self.frames = []
@@ -118,6 +119,9 @@ class UpperReplay:
 
     def info(self):
         result = {"state": self.state, "frames": len(self.frames), "execution_confirmed": False}
+        result["output_enabled"] = self.output_enabled
+        if not self.output_enabled:
+            result["message"] = "硬件输出未启用，仅可采集和校验轨迹。ready 表示轨迹已通过校验，无法回放。"
         result["diagnostics"] = {
             "feedback_gap_bins_ms": list(self.gaps), "max_feedback_gap_ms": self.max_gap_ms,
             "max_tick_ms": self.max_tick_ms, "max_tracking_rad": self.max_tracking_rad,
@@ -270,6 +274,7 @@ def attach_replay(node, motion, enabled):
         publisher.publish(command)
 
     replay = UpperReplay(check, publish)
+    replay.output_enabled = publisher is not None
 
     def receive(msg):
         stamp = msg.header.stamp

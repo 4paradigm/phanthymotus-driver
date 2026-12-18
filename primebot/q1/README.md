@@ -550,6 +550,9 @@ save is performed.
    demonstration. `finish` validates and retains one clip in the vendor process
    until a new successful capture or restart. A rejected finish can be cancelled
    with `stop`. This is measured feedback, not the original command trajectory.
+   Check `info.output_enabled` before recording. With output disabled, capture
+   and validation still work but `ready` only means a valid clip. Restarting
+   the driver to enable output discards the in-memory clip.
 2. Hardware output defaults off (`upper_replay_enabled: false`). Commission
    the [Q1 custom upper interface](https://github.com/PrimebotTech/primebot-q1-sdk/blob/bd4899a5851ec0614db4daca36850bc8d792313e/docs/zh/接口说明.md)
    and verify clock behaviour (local feedback age 0–100 ms, capture gaps at most 100 ms),
@@ -583,9 +586,11 @@ save is performed.
    A successful lifecycle `stop` returns `idle` with the child state in
    `replay_state`. An unconfirmed stop returns `unknown`. The completion
    watcher retries only read-only polls. If no terminal result arrives within
-   70 s it requests stop before Core's 75 s timeout. An unanswered play
+   62 s it requests stop before Core's 75 s timeout. An unanswered play
    request also prompts a stop, never a second play. If that stop cannot be
    confirmed, capture and replay remain blocked until an explicit stop succeeds.
+   During playback, the preset posture `status` query returns `busy` instead
+   of waiting for vendor feedback. Cached info and interrupts remain available.
 
    The command publisher uses the Q1 SDK interface's Best Effort, Volatile,
    depth-10 QoS for the 100 Hz custom-joint topic. Feedback is ordered and

@@ -96,7 +96,9 @@ class UpperReplayCard:
         self._active = None
         # Leave room for the final stop RPC and ACP before Core's deadline.
         # The longest valid clip at minimum speed takes 60 s plus alignment.
-        self._timeout = REPLAY_TIMEOUT_S - 5
+        # Budget 1 s each for the last poll and stop, 3 x 3 s for ACP,
+        # and 0.5 + 1 s retry backoff, rounded up to whole seconds.
+        self._timeout = REPLAY_TIMEOUT_S - 13
         self._poll = REPLAY_POLL_S
 
     def get_tool(self):

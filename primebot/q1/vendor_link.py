@@ -70,6 +70,13 @@ class LinkSession:
                 result = self.replay.handle(*payload)
             self.send(("reply", rid, result))
             return
+        # A preset status probe can wait on a vendor RPC and posture feedback.
+        # Keep it out of the replay loop without blocking interrupts or cached info.
+        if kind == "status" and self.replay is not None and self.replay.playing:
+            self.send(("reply", rid, {"state": "busy", "code": "upper_replay_busy",
+                                      "accepted": False, "execution_confirmed": False,
+                                      "message": "双臂正在回放，请在回放结束后查询姿态"}))
+            return
         if self.replay is not None and self.replay.playing and kind == "stop_motion":
             self.replay.handle("stop", {})
         if self.replay is not None and self.replay.playing and kind in ("motion", "locomotion"):

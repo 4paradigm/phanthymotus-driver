@@ -120,6 +120,20 @@ class FakeTransport:
 
 
 class SessionTest(unittest.TestCase):
+    def test_preset_status_skips_vendor_rpc_only_while_playing(self):
+        transport, sent = FakeTransport(), []
+        transport.query = Mock(wraps=transport.query)
+        session = LinkSession(transport, sent.append)
+        session.replay = Mock(playing=True)
+        deadline = time.monotonic() + 1
+        session.handle("status", "during", None, deadline)
+        self.assertEqual(sent[-1][2]["state"], "busy")
+        self.assertEqual(sent[-1][2]["code"], "upper_replay_busy")
+        transport.query.assert_not_called()
+        session.replay.playing = False
+        session.handle("status", "after", None, deadline)
+        transport.query.assert_called_once_with()
+
     def test_stop_supersedes_queued_play_and_preserves_unrelated_calls(self):
         from collections import deque
         sent = []

@@ -264,6 +264,12 @@ class CompletionLink:
 
 
 class ReplayCompletionTest(unittest.TestCase):
+    def test_completion_budget_covers_slowest_clip_and_ack_retries(self):
+        card = UpperReplayCard(Mock())
+        deadline = card.get_tool()["inputSchema"]["x-completion"]["timeout"]
+        self.assertGreater(card._timeout, 30 / .5 + .015 / .15)
+        self.assertLess(card._timeout + 1 + 1 + 3 * 3 + .5 + 1, deadline)
+
     def make_card(self, info, timeout=1):
         link = CompletionLink(info)
         card = UpperReplayCard(link)
