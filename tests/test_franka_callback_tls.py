@@ -15,7 +15,8 @@ from franka.fr3.core_acp import _core_tls_context
 from franka.fr3.vision_capture import VisionCapturePlugin
 
 
-def test_legacy_core_tls_for_acp_and_remote_verification():
+def test_legacy_core_tls_for_acp_and_remote_verification(monkeypatch):
+    monkeypatch.delenv("FRANKA_CORE_LEGACY_TLS_HOST", raising=False)
     if not shutil.which("openssl"):
         pytest.skip("openssl is required to generate the legacy Core certificate")
     received = []
@@ -60,7 +61,10 @@ def test_legacy_core_tls_for_acp_and_remote_verification():
                     local = _core_tls_context(f"https://{host}:15678")
                     assert not local.check_hostname and local.verify_mode == ssl.CERT_REQUIRED
                 legacy = _core_tls_context("https://phanthy-motus:15678")
-                assert not legacy.check_hostname and legacy.verify_mode == ssl.CERT_REQUIRED
+                assert legacy.check_hostname and legacy.verify_mode == ssl.CERT_REQUIRED
+                with mock.patch.dict("os.environ", {"FRANKA_CORE_LEGACY_TLS_HOST": "phanthy-motus"}):
+                    legacy = _core_tls_context("https://phanthy-motus:15678")
+                    assert not legacy.check_hostname and legacy.verify_mode == ssl.CERT_REQUIRED
                 for host in ("core.example", "localhost.example", "172.16.0.2"):
                     remote = _core_tls_context(f"https://{host}:15678")
                     assert remote.check_hostname and remote.verify_mode == ssl.CERT_REQUIRED

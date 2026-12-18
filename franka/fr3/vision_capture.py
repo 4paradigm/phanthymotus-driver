@@ -3,6 +3,9 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+import json
+import math
+import select
 import logging
 import os
 from pathlib import Path
@@ -14,9 +17,7 @@ import time
 from uuid import uuid4
 
 from common.snapshot_archive import (
-    Frame, RecordingSlot, build_channel_path, error, finish_encoder,
-    mjpeg_h264_command, probe_silent_h264, publish_file, save_photo, terminate_process,
-    write_encoder_frame,
+    Frame, RecordingSlot, build_channel_path, error, publish_file, save_photo, terminate_process,
 )
 
 from franka.fr3.core_acp import post_completion
@@ -30,6 +31,72 @@ MAX_FRAME_AGE_S = 3.0
 
 def timestamp():
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+
+# -- MJPEG pipe to silent H.264 ---------------------------------------------------
+
+def _mjpeg_h264_command(path, duration, fps):
+    """Encode timestamped JPEG input into a silent constant-rate H.264 MP4."""
+    filters = ("scale=out_range=tv,pad=ceil(iw/2)*2:ceil(ih/2)*2,"
+               f"setpts=PTS-STARTPTS,fps={fps},tpad=stop_mode=clone:stop=-1")
+    return ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error", "-xerror",
+            "-use_wallclock_as_timestamps", "1", "-f", "mjpeg", "-probesize", "32",
+            "-analyzeduration", "0", "-framerate", str(fps), "-i", "pipe:0",
+            "-an", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
+            "-vf", filters, "-frames:v", str(fps * duration),
+            "-pix_fmt", "yuv420p", "-color_range", "tv", "-movflags", "+faststart", str(path)]
+
+
+def _write_encoder_frame(process, data, cancel):
+    """Write one frame to a nonblocking encoder pipe with a bounded wait."""
+    pending = memoryview(data)
+    deadline = time.monotonic() + 3
+    while pending:
+        if cancel.is_set():
+            raise RuntimeError("Video recording was cancelled")
+        if process.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError("ffmpeg stopped accepting RGB frames")
+        if select.select([], [process.stdin], [], 0.1)[1]:
+            try:
+                pending = pending[os.write(process.stdin.fileno(), pending):]
+            except BlockingIOError:
+                continue
+
+
+def _probe_silent_h264(file, requested, fps):
+    """Verify the single video stream and return the muxed duration."""
+    metadata = json.loads(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "format=duration:stream=codec_name,codec_type,width,height,duration,nb_frames",
+         "-of", "json", str(file)], stderr=subprocess.PIPE, timeout=5))
+    streams = metadata.get("streams", [])
+    if len(streams) != 1 or streams[0].get("codec_type") != "video":
+        raise RuntimeError("Expected a single video stream without audio")
+    stream = streams[0]
+    duration = float(metadata["format"]["duration"])
+    stream_duration = float(stream["duration"])
+    if (stream["codec_name"] != "h264" or min(stream["width"], stream["height"]) <= 0
+            or not math.isfinite(duration) or not math.isfinite(stream_duration)
+            or abs(duration - requested) > 0.001
+            or abs(stream_duration - requested) > 0.001
+            or int(stream["nb_frames"]) != fps * requested):
+        raise RuntimeError("Encoded MP4 has invalid codec, dimensions, duration or frame count")
+    return duration
+
+
+def _finish_encoder(process, errors, cancel):
+    """Close encoder input and wait for a bounded, cancellable finalization."""
+    process.stdin.close()
+    end = time.monotonic() + 10
+    while process.poll() is None:
+        if cancel.wait(0.1):
+            raise RuntimeError("Video recording was cancelled")
+        if time.monotonic() >= end:
+            raise RuntimeError("ffmpeg finalization timed out")
+    if process.returncode:
+        errors.seek(0)
+        detail = errors.read(1024).decode("utf-8", "replace").strip()
+        raise RuntimeError(detail or "ffmpeg failed to create MP4")
 
 
 @dataclass(frozen=True)
@@ -171,7 +238,7 @@ class VisionCapturePlugin:
     def start(self):
         with self._lock:
             if not self._enabled and (self._photo is not None or self._recorder.active is not None):
-                return {"ok": False, "state": "stopping"}
+                return error("CAPTURE_STOPPING", "Wait for the previous capture to finish stopping")
             self._enabled = True
         return {"ok": True, "state": "ready"}
 
@@ -331,18 +398,18 @@ class VisionCapturePlugin:
             if frame is None:
                 raise RuntimeError("No fresh RGB JPEG available for recording")
             captured_at = timestamp()
-            process = subprocess.Popen(mjpeg_h264_command(temporary, session.duration_s, self._fps),
+            process = subprocess.Popen(_mjpeg_h264_command(temporary, session.duration_s, self._fps),
                                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                        stderr=errors, bufsize=0)
             session.set_process(process)
             try:
                 os.set_blocking(process.stdin.fileno(), False)
                 written = self._feed_encoder(process, frames, frame, session, source)
-                finish_encoder(process, errors, session.cancel_event)
+                _finish_encoder(process, errors, session.cancel_event)
             finally:
                 terminate_process(process)
                 session.set_process(None)
-        duration = probe_silent_h264(temporary, session.duration_s, self._fps)
+        duration = _probe_silent_h264(temporary, session.duration_s, self._fps)
         with temporary.open("rb+") as stream:
             os.fsync(stream.fileno())
         return {"captured_at": captured_at, "duration_s": duration, "frames": written}
@@ -352,7 +419,7 @@ class VisionCapturePlugin:
         deadline = started + session.duration_s
         max_gap = min(MAX_FRAME_AGE_S, max(0.5, 3 / (source.fps or self._fps)))
         last_written = frame
-        write_encoder_frame(process, frame[2], session.cancel_event)
+        _write_encoder_frame(process, frame[2], session.cancel_event)
         count = 1
         next_write = started + 1 / self._fps
         # Monitor the input at the camera's rate, even for a low output fps.
@@ -367,7 +434,7 @@ class VisionCapturePlugin:
             frame = next_frame
             now = time.monotonic()
             if next_write <= now < deadline:
-                write_encoder_frame(process, frame[2], session.cancel_event)
+                _write_encoder_frame(process, frame[2], session.cancel_event)
                 count += 1
                 last_written = frame
                 next_write = started + (int((now - started) * self._fps) + 1) / self._fps
@@ -377,7 +444,7 @@ class VisionCapturePlugin:
         if count < min(2, self._fps * session.duration_s):
             raise RuntimeError("Not enough fresh RGB frames to record video")
         # The MJPEG demuxer needs the next image boundary to flush its final packet.
-        write_encoder_frame(process, last_written[2], session.cancel_event)
+        _write_encoder_frame(process, last_written[2], session.cancel_event)
         return count
 
     @staticmethod
@@ -420,7 +487,10 @@ class VisionCapturePlugin:
             active = ({"action_id": session.action_id, "state": session.state,
                        "source": self._recording_source.public(), "duration_s": session.duration_s,
                        "started_at": session.started_at} if session else None)
-            state = "idle" if not self._enabled else ("ready" if camera_status else "waiting_for_camera")
+            if not self._enabled:
+                state = "stopping" if session else "idle"
+            else:
+                state = "ready" if camera_status else "waiting_for_camera"
             return {"ok": True, "state": state, "message": problem,
                     "camera": "external", "external_instance_id": source.instance if source else "",
                     "source": source.public() if source else None,
@@ -440,7 +510,7 @@ class VisionCapturePlugin:
         if action == "info":
             return self._info()
         if action == "list_cameras":
-            return {"ok": True, "cameras": [self._source(key, route).public()
+            return {"ok": True, "state": "listed", "cameras": [self._source(key, route).public()
                     for key, route in self._camera.rgb_sources().items()]}
         if action == "capture_photo":
             return self._capture_photo(args)

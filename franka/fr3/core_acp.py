@@ -24,10 +24,14 @@ def _core_tls_context(url):
     ca = os.environ.get("AGENT_CORE_CA_CERT")
     if not ca:
         if loopback:
-            return ssl._create_unverified_context()
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            return context
         raise RuntimeError("AGENT_CORE_CA_CERT is required for remote Core callbacks")
     context = ssl.create_default_context(cafile=ca)
-    if loopback or host.hostname == "phanthy-motus":
+    legacy_host = os.environ.get("FRANKA_CORE_LEGACY_TLS_HOST")
+    if loopback or (legacy_host and host.hostname == legacy_host):
         # The legacy Core certificate is trusted by its mounted CA and has no SAN.
         context.check_hostname = False
     return context

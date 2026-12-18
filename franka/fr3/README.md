@@ -41,6 +41,12 @@ A3 also lacks ffprobe. The earlier ARM64 image comparison measured about
 99 MiB of additional compressed dependencies. FR3 keeps ffprobe so it can
 verify the published file’s codec, dimensions, frame count and duration.
 
+The service maps `phanthy-motus` to loopback and explicitly sets
+`FRANKA_CORE_LEGACY_TLS_HOST` to that alias. This allows legacy Core
+certificates without a SAN while retaining verification against the mounted
+CA. Remote HTTPS endpoints require a CA and keep hostname verification
+unless the operator explicitly configures their legacy hostname.
+
 ## PNP Teach
 
 The FR3 driver exposes `teach` with `start_trajectory`, `stop_trajectory`,

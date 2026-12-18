@@ -102,7 +102,9 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     rejected = card.dispatch("capture_photo", {"external_instance_id": "depth"})
     assert rejected["ok"] is False and rejected["state"] == "error"
     assert rejected["code"] == "CAPTURE_FAILED"
-    sources = card.dispatch("list_cameras", {})["cameras"]
+    response = card.dispatch("list_cameras", {})
+    assert response["state"] == "listed"
+    sources = response["cameras"]
     assert len(sources) == 2
     assert all("frame_id" not in source for source in sources)
     photo = card.dispatch("capture_photo", {"external_instance_id": "wrist"})
@@ -110,6 +112,7 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     assert photo["state"] == "captured"
     assert photo["filename"] == Path(photo["file_path"]).name
     assert photo["mime"] == "image/jpeg" and photo["size"] == len(jpeg)
+    assert "channel_reply_path" not in photo  # The fixture writes outside the Core data mount.
     override = card.dispatch("capture_photo", {"external_instance_id": "overhead"})
     assert override["ok"] and override["source"]["external_instance_id"] == "overhead"
     assert Path(photo["file_path"]).read_bytes() == Path(override["file_path"]).read_bytes() == jpeg
@@ -372,6 +375,9 @@ def test_stop_reports_stopping_until_the_recording_worker_exits(capture, monkeyp
         assert entered.wait(2)
         assert card.stop() == {"ok": True, "state": "stopping", "action_id": take["action_id"]}
         assert list(tmp_path.rglob(".*.mp4"))
+        assert card.dispatch("info", {})["state"] == "stopping"
+        retry = card.start()
+        assert retry["state"] == "error" and retry["code"] == "CAPTURE_STOPPING" and retry["message"]
         notify.assert_not_called()
     finally:
         release.set()

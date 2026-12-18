@@ -42,6 +42,7 @@ franka-fr3:
     - FRANKA_PNP_SSH_HOST=${FRANKA_PNP_SSH_HOST:-pnp@172.16.0.200}
     - FRANKA_PNP_LEFT_SSH_HOST=${FRANKA_PNP_LEFT_SSH_HOST:-}
     - AGENT_CORE_CA_CERT=/opt/phanthy-motus/data/certs/cert.pem
+    - FRANKA_CORE_LEGACY_TLS_HOST=phanthy-motus
   logging:
     driver: local
     options:
