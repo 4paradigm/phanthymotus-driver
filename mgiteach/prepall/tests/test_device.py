@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
@@ -244,23 +245,44 @@ class TestISWDeviceSafety(unittest.TestCase):
         self.assertEqual(ctrl_calls[0][2], 30.0)
 
     def test_control_transport_reset_falls_through_to_readback_without_retry(self):
+        for exc in (
+            URLError(ConnectionResetError("RemoteDisconnected")),
+            http.client.IncompleteRead(b"partial"),
+            http.client.BadStatusLine(""),
+        ):
+            def handler(path, _params, err=exc):
+                if path.endswith("GetInitializeStatus"):
+                    return {"id": 0, "Status": False, "IsSuccess": True}
+                if path.endswith("GetInstrumentDeviceStatus"):
+                    return {"id": 0, "Status": 100, "IsSuccess": True}
+                if path.endswith("/Initialize"):
+                    return err
+                raise AssertionError(path)
+
+            client, opener = make_client(handler)
+            client.control_timeout = 30.0
+            dev = device.ISWDevice(client, readonly=False)
+            res = dev.dispatch("initialize", {})
+            self.assertEqual(res["state"], "accepted")
+            self.assertTrue(res["control_transport_error"])
+            ctrl_calls = [c for c in opener.calls if c[0].endswith("/Initialize")]
+            self.assertEqual(len(ctrl_calls), 1)
+
+    def test_switch_workstation_fails_closed_when_current_name_missing(self):
         def handler(path, _params):
-            if path.endswith("GetInitializeStatus"):
-                return {"id": 0, "Status": False, "IsSuccess": True}
             if path.endswith("GetInstrumentDeviceStatus"):
-                return {"id": 0, "Status": 100, "IsSuccess": True}
-            if path.endswith("/Initialize"):
-                return URLError(ConnectionResetError("RemoteDisconnected"))
+                return {"id": 0, "Status": 200, "IsSuccess": True}
+            if path.endswith("GetAllWorkstationNames"):
+                return {"id": 0, "names": ["Config1", "Config2"]}
+            if path.endswith("GetCurrentUsedWorkstationName"):
+                return {"id": 0}
             raise AssertionError(path)
 
         client, opener = make_client(handler)
-        client.control_timeout = 30.0
         dev = device.ISWDevice(client, readonly=False)
-        res = dev.dispatch("initialize", {})
-        self.assertEqual(res["state"], "accepted")
-        self.assertTrue(res["control_transport_error"])
-        ctrl_calls = [c for c in opener.calls if c[0].endswith("/Initialize")]
-        self.assertEqual(len(ctrl_calls), 1)
+        with self.assertRaises(RuntimeError):
+            dev.dispatch("switch_workstation", {"name": "Config2"})
+        self.assertFalse(any("SwitchWorkstation" in c[0] for c in opener.calls))
 
     def test_stop_dispatch_reports_busy_while_control_lock_held(self):
         client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "IsSuccess": True})
@@ -274,13 +296,6 @@ class TestISWDeviceSafety(unittest.TestCase):
         finally:
             dev.lock.release()
         self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "mode": "live"})
-
-    def test_stop_gate_rejects_new_dispatches(self):
-        client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "IsSuccess": True})
-        dev = device.ISWDevice(client, readonly=False)
-        dev.stop()
-        with self.assertRaises(ValueError):
-            dev.dispatch("device_status", {})
 
 
 class TestSimulatorAndPlugins(unittest.TestCase):
@@ -346,18 +361,34 @@ class TestSimulatorAndPlugins(unittest.TestCase):
 
     def test_card_plugin_contract_and_dispatch_lifecycle(self):
         with patch.dict(os.environ, {}, clear=True):
-            cards = device.build_plugins({"mode": "simulation"})
-        card = cards[0]
-        self.assertEqual(card.PREFIX, card.name)
-        card.start()
-        self.assertEqual(card.dispatch("start", {}), {"state": "ready", "mode": "simulation"})
-        self.assertEqual(card.dispatch("info", {}), {"state": "ready", "mode": "simulation"})
-        self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "mode": "simulation"})
+            cards = {c.name: c for c in device.build_plugins({"mode": "simulation"})}
+        dev_card = cards["prepall_device"]
+        wt_card = cards["prepall_worktable"]
+        self.assertEqual(dev_card.PREFIX, dev_card.name)
+
+        dev_card.start()
+        self.assertEqual(dev_card.dispatch("start", {}), {"state": "ready", "mode": "simulation"})
+        self.assertEqual(dev_card.dispatch("info", {}), {"state": "ready", "mode": "simulation"})
         with self.assertRaises(ValueError):
-            card.dispatch("nonexistent_action", {})
-        card.stop()
+            dev_card.dispatch("nonexistent_action", {})
+
+        # Stopping one card must not stop sibling cards sharing the same backend.
+        self.assertEqual(wt_card.dispatch("stop", {}), {"state": "idle", "mode": "simulation"})
+        self.assertEqual(wt_card.dispatch("info", {}), {"state": "idle", "mode": "simulation"})
         with self.assertRaises(ValueError):
-            card.dispatch("device_status", {})
+            wt_card.dispatch("list_workstations", {})
+        self.assertEqual(dev_card.dispatch("device_status", {})["result"]["Status"], 100)
+
+        # start() / dispatch("start") must cleanly recover a stopped card.
+        self.assertEqual(wt_card.dispatch("start", {}), {"state": "ready", "mode": "simulation"})
+        self.assertIn("names", wt_card.dispatch("list_workstations", {})["result"])
+
+        # Plugin-level stop/start are also per-card and reversible.
+        dev_card.stop()
+        with self.assertRaises(ValueError):
+            dev_card.dispatch("device_status", {})
+        dev_card.start()
+        self.assertEqual(dev_card.dispatch("device_status", {})["result"]["Status"], 100)
 
 
 if __name__ == "__main__":

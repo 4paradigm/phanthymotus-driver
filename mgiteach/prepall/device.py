@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
@@ -99,7 +100,7 @@ class ISWClient:
             if isinstance(exc.reason, (TimeoutError, socket.timeout)):
                 raise ISWTimeoutError(f"ISW {action} 请求超时") from exc
             raise ISWTransportError(f"无法完成 ISW {action} 请求") from exc
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise ISWTransportError(f"无法完成 ISW {action} 请求") from exc
         except (ValueError, UnicodeError) as exc:
             raise RuntimeError(f"ISW {action} 返回了无效 JSON") from exc
@@ -120,17 +121,11 @@ class ISWDevice:
         self.client = client
         self.readonly = readonly
         self.lock = Lock()
-        self._stopping = False
-
-    def stop(self):
-        self._stopping = True
 
     def is_busy(self) -> bool:
         return self.lock.locked()
 
     def dispatch(self, action, args):
-        if self._stopping:
-            raise ValueError("驱动正在停止，拒绝新请求")
         if action in READ_ENDPOINTS:
             return self.client.read(action)
         if self.readonly or action not in ("initialize", "switch_workstation"):
@@ -166,7 +161,10 @@ class ISWDevice:
         if not isinstance(names, list) or name not in names:
             raise ValueError("所选工作台不在 ISW 当前列表中")
         current = self.client.read("current_workstation")
-        if self.field(current, "usedworkstationname") == name:
+        current_name = self.field(current, "usedworkstationname")
+        if not isinstance(current_name, str) or not current_name.strip():
+            raise RuntimeError("ISW 未返回有效的当前工作台名称")
+        if current_name == name:
             return {"state": "confirmed", "current_workstation": current}
         # V16 p.56: isSyncCalibrator="false" avoids overwriting calibration/position learning data.
         transport_issue = self.control("DeckApi/SwitchWorkstation", configName=name, isSyncCalibrator="false")
@@ -211,23 +209,17 @@ class PrepALLSimulator:
 
     def __init__(self):
         self.lock = Lock()
-        self._stopping = False
         self.initialized = False
         self.workstation = "Demo-A"
         self.deck = None
         self.tip_loaded = False
         self.sequence = 0
 
-    def stop(self):
-        self._stopping = True
-
     def is_busy(self) -> bool:
         return self.lock.locked()
 
     def dispatch(self, action: str, args: dict) -> dict:
         with self.lock:
-            if self._stopping:
-                raise ValueError("驱动正在停止，拒绝新请求")
             if action == "device_status":
                 # Simulator-only placeholder values for canvas ordering; not an ISW schema spec.
                 return {"Status": "Idle" if self.initialized else 100}
@@ -331,14 +323,13 @@ class PrepALLCard:
         self.actions = actions
         self.backend = backend
         self.mode = mode
+        self._stopped = False
 
     def start(self) -> None:
-        pass
+        self._stopped = False
 
     def stop(self) -> None:
-        stop_fn = getattr(self.backend, "stop", None)
-        if callable(stop_fn):
-            stop_fn()
+        self._stopped = True
 
     def get_tool(self):
         properties = {}
@@ -349,12 +340,18 @@ class PrepALLCard:
         return tool(self.name, "actuator", f"PrepALL {LABELS[self.name]}（{label}）", schema)
 
     def dispatch(self, action, args):
+        if action == "start":
+            self._stopped = False
+            return {"state": "ready", "mode": self.mode}
         if action == "stop":
+            self._stopped = True
             busy_fn = getattr(self.backend, "is_busy", None)
             state = "busy" if callable(busy_fn) and busy_fn() else "idle"
             return {"state": state, "mode": self.mode}
-        if action in ("start", "info"):
-            return {"state": "ready", "mode": self.mode}
+        if action == "info":
+            return {"state": "idle" if self._stopped else "ready", "mode": self.mode}
+        if self._stopped:
+            raise ValueError(f"{self.name} 已停止，请先执行 start")
         if action not in self.actions:
             raise ValueError(f"{self.name} 不支持动作 {action}")
         result = self.backend.dispatch(action, args)
