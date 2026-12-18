@@ -11,12 +11,11 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.device import PiperPlugin
-from agilex.piper.runtime import PiperRuntime
+from agilex.piper.runtime import CONTROL, PiperRuntime
 from agilex.piper.intent_motion import (DIRECTIONS, JOG_SPEED_PERCENT, SMALL_STEP_MM,
     DirectionUnavailable, checked_state, end_pose, move_cartesian)
 from agilex.piper.intent_teaching import exit_teaching_and_hold
 
-CONTROL = 'arm_control'
 DIRECTION_ACTIONS = {f'move_{direction}': direction for direction in DIRECTIONS}
 TASK_ACTIONS = {*DIRECTION_ACTIONS, 'open_gripper', 'close_gripper', 'set_gripper_opening', 'exit_teaching_and_hold'}
 

@@ -5,7 +5,7 @@ import time
 
 from agilex.piper.cards import TITLES, build_tools
 from agilex.piper.control import healthy, mode_name, ready_to_move, teaching_stopped
-from agilex.piper.runtime import PiperRuntime, confirm, number
+from agilex.piper.runtime import CONTROL, PiperRuntime, confirm, number
 
 
 class PiperPlugin(PiperRuntime):
@@ -214,7 +214,7 @@ class PiperPlugin(PiperRuntime):
             self.previews.invalidate()
             active = self.active_card
             in_scope = active in affected_cards or (
-                target in {'arm', 'all'} and self.has_active_stop_peer('arm_control'))
+                target in {'arm', 'all'} and self.has_active_stop_peer(CONTROL))
             if active in {'piper_enable', 'piper_disable'} and target != 'all':
                 in_scope = self.active_object == ('arm' if target == 'arm' else 'gripper')
             affected = self.gate.locked() and in_scope
@@ -244,7 +244,6 @@ def build_plugins(config, namespace, ros2):
     if not isinstance(servo_config, dict) or type(servo_config.get('enabled', False)) is not bool:
         raise ValueError('servo.enabled must be a boolean.')
     if servo_config.get('enabled', False):
-        from agilex.piper.intent_control import CONTROL
         from agilex.piper.servo import NAME, PiperServo
 
         runtime.stop_peers[CONTROL] = (NAME,)

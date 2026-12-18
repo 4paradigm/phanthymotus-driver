@@ -12,6 +12,7 @@ import pytest
 
 from common.vendor_runtime import DriverBundle
 from agilex.piper.device import build_plugins
+from agilex.piper.servo import PiperServo
 from test_piper_intent import IntentDriver
 
 
@@ -118,6 +119,8 @@ def test_cold_info_advertises_configured_bounds_without_opening_can(tmp_path):
     with patch.object(runtime, 'connected', side_effect=AssertionError('Unexpected CAN open')):
         info = plugins[-1].info()
     assert runtime.driver is None
+    assert info['topic_out'][0]['topic'] == '/test/piper_servo/state'
+    assert PiperServo(runtime, '/test/').info()['topic_out'] == info['topic_out']
     assert info['control_interface']['limits']['lower'] == [math.radians(-30)] * 6
     assert info['control_interface']['limits']['upper'] == [math.radians(30)] * 6
     assert info['control_interface']['limit_validation'] == 'initial_estimates_pending_supervised_validation'
@@ -171,6 +174,8 @@ def test_feedback_callback_survives_bad_sdk_packet_and_publish_error(servo):
         node.timer()
     with patch.object(node.publisher, 'publish', side_effect=RuntimeError('Publish failed')):
         node.timer()
+    with patch.object(runtime, 'closed', True):
+        node.timer()
     assert not node.messages
     node.timer()
     assert len(node.messages) == 1
@@ -221,6 +226,22 @@ def test_stop_uses_feedback_sampled_after_mode_submission(servo):
     with patch.object(sdk, 'MotionCtrl_2', side_effect=mode_then_new_feedback):
         assert call('disarm')['hold_submitted']
     assert joint_writes(sdk)[-1] == measured_on_hold
+
+
+def test_stream_rechecks_tracking_after_mode_submission(servo):
+    call, feed, sdk, _, _ = servo
+    arm(call)
+    drifted_pose = (sdk.raw[0] + 900, *sdk.raw[1:])
+
+    def mode_then_drift(*args):
+        sdk.raw = drifted_pose
+
+    with patch.object(sdk, 'MotionCtrl_2', side_effect=mode_then_drift):
+        feed(increment_deg=2)
+        status = await_status(call, lambda result: result['state'] == 'disarmed')
+    assert 'tracking envelope' in status['reason']
+    assert status['applied_frames'] == 0
+    assert joint_writes(sdk) == [drifted_pose]  # Only the measured hold was sent.
 
 
 @pytest.mark.parametrize('invalid', [
@@ -327,3 +348,5 @@ def test_lost_feedback_reports_hold_unconfirmed(servo):
         result = await_status(call, lambda result: result['state'] == 'stop_unconfirmed')
     assert result['hold_error'] == 'feedback lost'
     assert len(joint_writes(sdk)) == 1
+    assert arm(call)['previous_hold_error'] == 'feedback lost'
+    assert call('disarm')['previous_hold_error'] == 'feedback lost'

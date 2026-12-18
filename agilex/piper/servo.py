@@ -7,7 +7,7 @@ import time
 
 from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import action_schema, tool
-from agilex.piper.intent_motion import checked_state, fresh
+from agilex.piper.intent_motion import checked_state
 from agilex.piper.monitor import JOINT_NAMES
 from agilex.piper.runtime import SERVO_CARD, confirm
 from agilex.piper.user_motion import require_controller_idle, send_target
@@ -44,6 +44,9 @@ def descriptor(bounds):
 
 class PiperServo:
     def __init__(self, runtime, namespace):
+        namespace = namespace.strip('/')
+        if not namespace:
+            raise ValueError('PiPER servo requires a ROS namespace.')
         self.runtime = runtime
         self._lifecycle = threading.RLock()
         self._lock = threading.Lock()
@@ -106,36 +109,21 @@ class PiperServo:
                 self._feedback_node = node
 
     def _publish_state(self, node, publisher, message_type):
-        # The normal PiPER monitor owns connection startup. Reading feedback
-        # here neither opens CAN nor asks the controller to change state.
-        if not self.runtime.connection_lock.acquire(blocking=False):
-            return
         try:
-            driver = self.runtime.driver
-            if driver is None:
+            snapshot = self.runtime.read_monitor_snapshot()
+            if not snapshot['fresh']:
                 return
-            state = driver.get_state()
-            if (not fresh(state.feedback_time) or len(state.joints_deg) != len(JOINT_NAMES)
-                    or not all(math.isfinite(q) for q in state.joints_deg)):
-                return
-        except Exception:
-            # Drop broken feedback samples without terminating the shared ROS executor.
-            return
-        finally:
-            self.runtime.connection_lock.release()
-
-        try:
             message = message_type()
             message.data = json.dumps({
                 'schema': 'motus.control/1', 'kind': 'joint_state', 'dof': len(JOINT_NAMES),
-                'joint_names': list(JOINT_NAMES), 'values': list(map(math.radians, state.joints_deg)),
-                'stamp_ms': int(state.feedback_time * 1000),
+                'joint_names': list(JOINT_NAMES), 'values': list(map(math.radians, snapshot['joints_deg'])),
+                'stamp_ms': int(snapshot['feedback_time'] * 1000),
             })
             with self._lock:
                 if self._feedback_node is node:
                     publisher.publish(message)
         except Exception:
-            # A publish failure only drops this sample.
+            # Drop one broken sample without terminating the shared executor.
             return
 
     def dispatch(self, action, args):
@@ -222,7 +210,10 @@ class PiperServo:
             with self._lock:
                 self._latest = None
                 self._cancel.clear()
+                previous_hold_error = self._status.get('hold_error', self._status.get('previous_hold_error'))
                 self._status = {'state': 'arming', 'applied_frames': 0}
+                if previous_hold_error is not None:
+                    self._status['previous_hold_error'] = previous_hold_error
             self._thread = threading.Thread(target=self._run, name=NAME, daemon=True)
             self._thread.start()
             return self.info()

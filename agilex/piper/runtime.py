@@ -28,9 +28,10 @@ from agilex.piper.monitor import fresh_gripper
 from agilex.piper.control import Previews, healthy, mode_name, mode_plan, ready_to_move, signature, summary, teaching_stopped
 
 
+CONTROL = "arm_control"
 SERVO_CARD = "piper_servo"
 FEEDBACK_GUARDED_CARDS = frozenset({
-    "arm_control", "piper_arm", "piper_joint", "piper_gripper",
+    CONTROL, "piper_arm", "piper_joint", "piper_gripper",
     "piper_enable", "piper_disable", SERVO_CARD,
 })
 MOTION_CARDS = FEEDBACK_GUARDED_CARDS | {"piper_mode", "piper_standby", "piper_can"}
@@ -202,7 +203,7 @@ class PiperRuntime:
                 self.closed = True
             else:
                 self.stopped_cards.add(name)
-            if name is None or name in {"arm_control", "piper_arm", "piper_joint", "piper_permission"}:
+            if name is None or name in {CONTROL, "piper_arm", "piper_joint", "piper_permission"}:
                 self.revoke_manual_permission()
             if name not in {"piper_photo", "piper_status"}:
                 self.previews.invalidate()
