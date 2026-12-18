@@ -1,4 +1,4 @@
-"""Official LimX TRON2 workbench poses and two-stage routing against tron2_dach.urdf."""
+"""LimX TRON2 workbench poses and staged routing against tron2_dach.urdf."""
 from functools import lru_cache
 import math
 
@@ -20,6 +20,14 @@ WORKBENCH_READY_Q = (
     0.026899, 0.2612, -0.02709991, -1.5477003, 0.265, 0.0180999, -0.0614999,
     0.008999, -0.269, 0.02069998, -1.5567001, -0.254, -0.02309972, 0.06469989,
 )
+
+# DACH reset waypoint for withdrawing from high or deep work surfaces.
+WORKBENCH_HIGH_RETRACT_Q = (
+    -0.75, 0.55, 0.80, -2.10, 0., 0., 0.,
+    -0.75, -0.55, -0.80, -2.10, 0., 0., 0.,
+)
+HIGH_RETRACT_GRASPER_X_M = 0.34
+HIGH_RETRACT_GRASPER_Z_M = -0.25
 
 RAISE_TO_WORKBENCH_DEFAULT_TIME = 4.0
 RAISE_TO_WORKBENCH_MIN_TIME = 2.0
@@ -104,10 +112,17 @@ def needs_intermediate_for_raise(current_q):
     return any(_arm_is_low(current_q, ee, side, offset) for side, offset in (('left', 0), ('right', 7)))
 
 
-def needs_intermediate_for_reset(current_q, target_q):
-    """Return True when moving directly between current_q and target_q crosses between low/hanging and forward/workbench regions."""
-    if max(abs(math.degrees(a - b)) for a, b in zip(current_q[:14], target_q[:14])) <= RESET_AT_TARGET_TOLERANCE_DEG:
-        return False
+def _at_pose(current_q, target_q):
+    tolerance = math.radians(RESET_AT_TARGET_TOLERANCE_DEG)
+    return len(current_q) >= 14 and len(target_q) >= 14 and all(
+        b - tolerance <= a <= b + tolerance for a, b in zip(current_q[:14], target_q[:14])
+    )
+
+
+def _reset_routing(current_q, target_q, high_retract=False):
+    """Decide both waypoints from the same pair of FK samples."""
+    if _at_pose(current_q, target_q):
+        return False, False
     cur_ee = arm_ee_positions(current_q)
     tgt_ee = arm_ee_positions(target_q)
     for side, offset in (('left', 0), ('right', 7)):
@@ -116,8 +131,22 @@ def needs_intermediate_for_reset(current_q, target_q):
         tgt_low = _arm_is_low(target_q, tgt_ee, side, offset)
         tgt_fwd = _arm_is_forward(target_q, tgt_ee, side, offset)
         if (cur_fwd and tgt_low) or (cur_low and tgt_fwd):
-            return True
-    return False
+            via_high = not _at_pose(current_q, WORKBENCH_HIGH_RETRACT_Q) and (high_retract or any(
+                arm['grasper'][0] > HIGH_RETRACT_GRASPER_X_M or arm['grasper'][2] > HIGH_RETRACT_GRASPER_Z_M
+                for arm in cur_ee.values()
+            ))
+            return True, via_high
+    return False, False
+
+
+def needs_intermediate_for_reset(current_q, target_q):
+    """Return whether the arms cross between low and forward regions."""
+    return _reset_routing(current_q, target_q)[0]
+
+
+def needs_high_retract_for_reset(current_q, target_q):
+    """Return whether a routed reset should first withdraw from a high or deep reach."""
+    return _reset_routing(current_q, target_q)[1]
 
 
 def plan_raise_to_workbench(current_q, stage_duration=RAISE_TO_WORKBENCH_DEFAULT_TIME):
@@ -155,53 +184,43 @@ def plan_raise_to_workbench(current_q, stage_duration=RAISE_TO_WORKBENCH_DEFAULT
     }
 
 
-def plan_reset_stages(reset_data, *, enable_workbench_routing=True):
-    """Build a 1-stage or workbench-safe 2-stage MoveJ plan from ResetPose output.
-
-    DACH workbench intermediate routing uses tron2_dach.urdf FK and DACH
-    _second_joint; callers must only enable it on an identified DACH
-    (upper_limb) configuration.
-    """
+def plan_reset_stages(reset_data, *, enable_workbench_routing=True, high_retract=False):
+    """Build a direct MoveJ or, for identified DACH arms only, route via one or two waypoints."""
+    if type(high_retract) is not bool:
+        raise ValueError('high_retract must be a boolean')
     current_q = reset_data['current_q']
-    target_q = list(reset_data['target_q'])
-    routed = enable_workbench_routing and needs_intermediate_for_reset(current_q, target_q)
-    stages = []
+    target_q = reset_data['target_q']
+    routed = via_high = False
+    if enable_workbench_routing:
+        routed, via_high = _reset_routing(current_q, target_q, high_retract)
+    waypoints = []
+    if via_high:
+        waypoints.append(('workbench_high_retract', WORKBENCH_HIGH_RETRACT_Q))
     if routed:
-        inter_q = list(WORKBENCH_INTERMEDIATE_Q)
-        delta_1 = max(abs(math.degrees(a - b)) for a, b in zip(current_q, inter_q))
-        dur_1 = duration_for_change(delta_1)
-        inter_q, dur_1 = validate_movej(inter_q, dur_1)
+        waypoints.append(('workbench_intermediate', WORKBENCH_INTERMEDIATE_Q))
+    waypoints.append(('home', target_q))
+
+    stages = []
+    for label, q in waypoints:
+        if routed:
+            delta = max(abs(math.degrees(a - b)) for a, b in zip(current_q, q))
+            duration = duration_for_change(delta)
+        else:
+            duration = reset_data['duration_seconds']
+        current_q, duration = validate_movej(list(q), duration)
         stages.append({
-            'label': 'workbench_intermediate',
-            'target_pose': 'workbench_intermediate',
-            'target_q': inter_q,
-            'duration': dur_1,
+            'label': label,
+            'target_pose': 'natural_home' if label == 'home' else label,
+            'target_q': current_q,
+            'duration': duration,
         })
-        delta_2 = max(abs(math.degrees(a - b)) for a, b in zip(inter_q, target_q))
-        dur_2 = duration_for_change(delta_2)
-        target_q, dur_2 = validate_movej(target_q, dur_2)
-        stages.append({
-            'label': 'home',
-            'target_pose': 'natural_home',
-            'target_q': target_q,
-            'duration': dur_2,
-        })
-        total_duration = dur_1 + dur_2
-    else:
-        target_q, dur = validate_movej(target_q, reset_data['duration_seconds'])
-        stages.append({
-            'label': 'home',
-            'target_pose': 'natural_home',
-            'target_q': target_q,
-            'duration': dur,
-        })
-        total_duration = dur
     return {
         **reset_data,
         'action': 'reset',
-        'duration_seconds': total_duration,
+        'duration_seconds': sum(stage['duration'] for stage in stages),
         'target_pose': 'natural_home',
         'routed_via_intermediate': routed,
+        'routed_via_high_retract': via_high,
         'stages_total': len(stages),
         'stages': stages,
     }
@@ -211,6 +230,9 @@ __all__ = [
     'DEFAULT_NATURAL_HOME_Q',
     'WORKBENCH_INTERMEDIATE_Q',
     'WORKBENCH_READY_Q',
+    'WORKBENCH_HIGH_RETRACT_Q',
+    'HIGH_RETRACT_GRASPER_X_M',
+    'HIGH_RETRACT_GRASPER_Z_M',
     'RAISE_TO_WORKBENCH_DEFAULT_TIME',
     'RAISE_TO_WORKBENCH_MIN_TIME',
     'RAISE_TO_WORKBENCH_MAX_TIME',
@@ -218,6 +240,7 @@ __all__ = [
     'validate_raise_time',
     'needs_intermediate_for_raise',
     'needs_intermediate_for_reset',
+    'needs_high_retract_for_reset',
     'plan_raise_to_workbench',
     'plan_reset_stages',
 ]

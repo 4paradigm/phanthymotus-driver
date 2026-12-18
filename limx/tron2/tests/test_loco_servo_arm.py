@@ -76,7 +76,7 @@ class Reader:
         self.sent.append(list(q))
         self.q = list(q)
 
-    async def send_arm_grippers(self, openings, token):
+    async def send_arm_grippers(self, openings, token, *, force):
         assert self._pose_servo is token
         self.gripper_sent.append(tuple(openings))
         return {'result': 'success'}
@@ -134,7 +134,14 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(MAX_CONFIGURABLE_OBS_AGE_MS, 5000)
         self.assertEqual(d.max_obs_age_ms, 300)
         self.assertEqual(set(t['inputSchema']['x-action-params']), {'pause', 'resume', 'config'})
-        self.assertEqual(t['inputSchema']['x-action-params']['config']['params'], ['dry_run', 'max_obs_age_ms'])
+        self.assertEqual(t['inputSchema']['x-action-params']['config']['params'],
+                         ['dry_run', 'max_obs_age_ms', 'gripper_force', 'expected_hz'])
+        for name, required in [('gripper_force', {'type': 'integer', 'minimum': 1, 'maximum': 100, 'default': 50}),
+                               ('expected_hz', {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 50, 'default': 30})]:
+            for schema in ('inputSchema', 'configSchema'):
+                self.assertLessEqual(required.items(), t[schema]['properties'][name].items())
+        configured = ArmServoPlugin(plugin().adapter, {'gripper_force': 100, 'expected_hz': 12.5})
+        self.assertEqual((configured.gripper_force, configured.descriptor.expected_hz), (100, 12.5))
         self.assertEqual(t['configSchema']['properties']['max_obs_age_ms']['default'], 300)
         self.assertEqual(t['configSchema']['properties']['max_obs_age_ms']['maximum'], 5000)
         self.assertIsNone(build_descriptor()['force_torque'])
@@ -274,6 +281,55 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.p.reader._pose_servo)
         self.assertEqual(self.p.reader.lease, 0)
 
+    async def test_invalid_force_or_hz_never_partially_applies_or_pauses(self):
+        await self.start()
+        for name, invalid in [('gripper_force', (None, True, 0, 101, 1.0, 15.5, '20', math.nan, math.inf)),
+                              ('expected_hz', (None, True, 0, -1, 50.1, '15', 5e-324, math.nan, math.inf))]:
+            for value in invalid:
+                with self.subTest(name=name, value=value):
+                    options = {'expected_hz': 15, 'gripper_force': 20, 'dry_run': True, 'max_obs_age_ms': 900}
+                    options[name] = value
+                    with self.assertRaises(ValueError):
+                        ArmServoPlugin(self.p.adapter, options)
+                    with self.assertRaises(ValueError):
+                        await self.p.call({'action': 'config', **options})
+                    self.assertFalse(self.p.paused or self.p.dry_run)
+                    self.assertEqual((self.p.gripper_force, self.p.expected_hz, self.p.max_obs_age_ms), (50, 30, 300))
+
+        with patch('arm_servo.parse_descriptor', side_effect=ValueError('invalid descriptor')):
+            with self.assertRaisesRegex(ValueError, 'invalid descriptor'):
+                await self.p.call({'action': 'config', 'expected_hz': 15, 'gripper_force': 10})
+        self.assertFalse(self.p.paused)
+        self.assertEqual((self.p.expected_hz, self.p.gripper_force), (30, 50))
+
+    async def test_expected_hz_changes_real_sink_step_without_resetting_history(self):
+        await self.start()
+        sink = self.p.sink
+        now = 1000
+        with patch.object(sink, '_clock', lambda: now):
+            sink.submit(message(1, offset=0))
+            now += 67
+            first = sink.submit(message(2, offset=.025))
+            self.assertEqual(first.verdict.value, 'clamped')
+            self.assertAlmostEqual(first.values[0], .5 / 30)
+            info = await self.p.call({'action': 'config', 'expected_hz': 15})
+            self.assertTrue(info['paused'])
+            self.assertIs(self.p.sink, sink)
+            self.assertEqual(info['counters'], {'applied': 1, 'clamped': 1})
+            self.assertAlmostEqual(info['control_interface']['limits']['max_delta_per_step'][0], .5 / 15)
+            self.assertAlmostEqual(sink.descriptor.max_delta_per_step[7], 2 / 15)
+            await self.p.call({'action': 'resume'})
+            now += 67
+            wanted = first.values[0] + .025
+            self.assertEqual(sink.submit(message(2, offset=wanted)).verdict.value, 'dropped')
+            result = sink.submit(message(3, offset=wanted))
+            self.assertEqual(result.verdict.value, 'applied')
+            self.assertAlmostEqual(result.values[0], wanted)
+            now += 67
+            limited = sink.submit(message(4, offset=wanted + .05))
+            self.assertEqual(limited.verdict.value, 'clamped')
+            self.assertAlmostEqual(limited.values[0], wanted + .5 / 15)
+
     async def test_config_dry_run_pauses_and_old_subscription_cannot_restart(self):
         await self.start()
         old = self.p.publisher.callback
@@ -302,7 +358,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_gripper_ack_wait_never_blocks_joint_loop_and_is_joined(self):
         await self.start()
         begun = asyncio.Event()
-        async def delayed(openings, token):
+        async def delayed(openings, token, *, force):
             begun.set()
             await asyncio.sleep(10)
         self.p.reader.send_arm_grippers = delayed
@@ -339,7 +395,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.start()
         release = asyncio.Event()
         sent = []
-        async def delayed(openings, token):
+        async def delayed(openings, token, *, force):
             sent.append(tuple(openings))
             await release.wait()
         self.p.reader.send_arm_grippers = delayed
@@ -391,7 +447,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(schema['properties']['max_obs_age_ms']['type'], 'integer')
             self.assertEqual(schema['properties']['max_obs_age_ms']['default'], 300)
             self.assertEqual(schema['properties']['max_obs_age_ms']['maximum'], 5000)
-            self.assertEqual(schema['x-action-params']['config']['params'], ['dry_run', 'max_obs_age_ms'])
+            self.assertEqual(schema['x-action-params']['config']['params'],
+                             ['dry_run', 'max_obs_age_ms', 'gripper_force', 'expected_hz'])
             self.assertEqual(card['topic_out'][0]['topic'], STATE_TOPIC)
             self.assertEqual(card['topic_out'][0]['format'], 'state/joint')
             error, result = await call(action='start', input_topic='/test/public_servo')
@@ -417,8 +474,11 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(a.arm_servo.dry_run)
             self.assertEqual(a.arm_servo.max_obs_age_ms, 300)
             self.assertFalse(a.arm_servo.paused)
-            error, result = await call(action='config', max_obs_age_ms=5000)
-            self.assertFalse(error); self.assertEqual(result['max_obs_age_ms'], 5000)
+            error, result = await call(action='config', gripper_force=1, expected_hz=15, max_obs_age_ms=5000)
+            self.assertFalse(error)
+            self.assertEqual((result['gripper_force'], result['expected_hz']), (1, 15))
+            self.assertEqual(result['control_interface']['rate']['expected_hz'], 15)
+            self.assertEqual(result['max_obs_age_ms'], 5000)
             self.assertEqual(result['control_interface']['rate']['max_obs_age_ms'], 5000)
             self.assertTrue(result['paused']); self.assertEqual(result['state'], 'ready')
             error, result = await call(action='config', dry_run=True)
@@ -483,6 +543,9 @@ class VendorTests(unittest.IsolatedAsyncioTestCase):
             await r.send_arm_grippers((0., 1.), token)
             self.assertEqual(socket.packets[-1]['data'], {'left_opening': 0, 'right_opening': 100,
                 'left_speed': 100, 'right_speed': 100, 'left_force': 50, 'right_force': 50})
+            for force in (True, 0, 101, 20., 1.1, None, '50', math.inf, math.nan):
+                with self.assertRaises(MoveError):
+                    await r.send_arm_grippers((0., 1.), token, force=force)
             for values in ((-1., 0.), (0., 101.), (True, 0.), (0.,)):
                 with self.assertRaises(MoveError):
                     await r.send_arm_grippers(values, token)
@@ -571,6 +634,21 @@ class PacketPathTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(.005)
             if self.socket.packets:
                 return
+
+    async def test_force_change_pauses_flushes_and_applies_to_next_command(self):
+        await feed(self.card, message())
+        same = await self.card.call({'action': 'config', 'gripper_force': 50, 'expected_hz': 30})
+        self.assertFalse(same['paused'])
+        changed = await self.card.call({'action': 'config', 'gripper_force': 12})
+        self.assertTrue(changed['paused'])
+        self.assertIsNone(self.card.output_task)
+        self.assertIsNone(self.card.gripper_task)
+        self.assertIsNone(self.card.target)
+        self.assertIsNone(self.card.gripper_target)
+        await self.card.call({'action': 'resume'})
+        await feed(self.card, message(2))
+        packets = [p['data'] for p in self.socket.packets if p['title'] == 'request_set_limx_2fclaw_cmd']
+        self.assertEqual([(p['left_force'], p['right_force']) for p in packets], [(50, 50), (12, 12)])
 
     async def test_receive_to_real_vendor_packet_and_joint_order(self):
         await self.publish(target())

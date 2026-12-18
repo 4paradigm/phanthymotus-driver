@@ -29,6 +29,9 @@ STATE_ACTIVE_PERIOD = 1 / STATE_ACTIVE_HZ
 STATE_IDLE_PERIOD = .25
 
 DEFAULT_EXPECTED_HZ = 30.0
+DEFAULT_GRIPPER_FORCE = 50
+MIN_GRIPPER_FORCE = 1
+MAX_GRIPPER_FORCE = 100
 MAX_HZ = 50.0
 OUTPUT_HZ = 300
 WATCHDOG_MS = 200
@@ -49,6 +52,19 @@ CONTROL_JOINT_NAMES = tuple(JOINT_NAMES[:7]) + ("left_gripper",) + tuple(JOINT_N
 ARM_INDICES = tuple(range(7)) + tuple(range(8, 15)) + (16, 17)
 GRIPPER_INDICES = (7, 15)
 GRIPPER_MAX_VELOCITY = 2.0  # normalized opening/s, application envelope
+
+
+def _validate_gripper_force(value):
+    if type(value) is not int or not MIN_GRIPPER_FORCE <= value <= MAX_GRIPPER_FORCE:
+        raise ValueError(f'gripper_force must be an integer in [{MIN_GRIPPER_FORCE}, {MAX_GRIPPER_FORCE}]')
+    return value
+
+
+def _validate_expected_hz(value):
+    if (isinstance(value, bool) or not isinstance(value, (float, int))
+            or not 0 < value <= MAX_HZ or not math.isfinite(GRIPPER_MAX_VELOCITY / value)):
+        raise ValueError(f'expected_hz must be in (0, {MAX_HZ}]')
+    return value
 
 
 def _validate_max_obs_age_ms(value, name='loco_servo_arm.max_obs_age_ms'):
@@ -118,13 +134,11 @@ class ArmServoPlugin:
     def __init__(self, adapter, config=None):
         self.adapter, self.reader = adapter, adapter.reader
         config = config or {}
-        hz = config.get('expected_hz', DEFAULT_EXPECTED_HZ)
-        if isinstance(hz, bool) or not isinstance(hz, (float, int)) or not math.isfinite(hz) or not 0 < hz <= MAX_HZ:
-            raise ValueError('loco_servo_arm.expected_hz must be in (0, 50]')
+        self.expected_hz = _validate_expected_hz(config.get('expected_hz', DEFAULT_EXPECTED_HZ))
+        self.gripper_force = _validate_gripper_force(config.get('gripper_force', DEFAULT_GRIPPER_FORCE))
         dry = config.get('dry_run', False)
         if type(dry) is not bool:
             raise ValueError('loco_servo_arm.dry_run must be boolean')
-        self.expected_hz = hz
         self.dry_run = dry
         self.max_obs_age_ms = _validate_max_obs_age_ms(config.get('max_obs_age_ms', DEFAULT_MAX_OBS_AGE_MS))
         self.descriptor_raw = build_descriptor(self.expected_hz, self.max_obs_age_ms)
@@ -154,17 +168,24 @@ class ArmServoPlugin:
         self._subscription_generation = 0
 
     def get_tool(self):
+        stream_options = {
+            'gripper_force': {'type': 'integer', 'minimum': MIN_GRIPPER_FORCE, 'maximum': MAX_GRIPPER_FORCE,
+                'default': DEFAULT_GRIPPER_FORCE, 'description': 'Force for both grippers (1–100). Resume after changing.'},
+            'expected_hz': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': MAX_HZ, 'default': DEFAULT_EXPECTED_HZ,
+                'description': 'Nominal target rate in Hz for per-step limits, not the ServoJ output rate. Resume after changing.'},
+        }
         return {'name': self.PREFIX, 'type': 'actuator', 'multiInstance': False,
-            'description': 'Stream motus.control/1 targets in official 18-value order: left arm (7), left gripper (1), right arm (7), right gripper (1), head pitch and yaw (2). Joint angles are in radians and gripper opening is 0–1. Recommended input rate is 30 Hz, maximum 50 Hz. The driver interpolates with speed limits and targets 300 Hz ServoJ. Gripper opening maps to 0–100 with default speed 100 and force 50. Publishes 18D state/joint feedback in the same order and units while started. stamp_ms is the earlier of the local joint and gripper receipt times. Stale targets or 200 ms without input halt new output without homing. Use arm_control or pose for discrete motion.',
+            'description': 'Stream motus.control/1 targets in official 18-value order: left arm (7), left gripper (1), right arm (7), right gripper (1), head pitch and yaw (2). Joint angles are in radians and gripper opening is 0–1. Set expected_hz to the target stream rate (default 30 Hz, maximum 50 Hz). The driver interpolates with speed limits and targets 300 Hz ServoJ. Gripper opening maps to 0–100 with speed 100 and shared gripper_force (1–100, default 50). Publishes 18D state/joint feedback in the same order and units while started. stamp_ms is the earlier of the local joint and gripper receipt times. Stale targets or 200 ms without input halt new output without homing. Use arm_control or pose for discrete motion.',
             'inputSchema': {'type': 'object', 'properties': {
                 'action': {'type': 'string', 'enum': ['start', 'stop', 'pause', 'resume', 'info', 'config']},
                 'input_topic': {'type': 'string', 'description': 'Topic carrying the control/joint command stream.'},
                 'dry_run': {'type': 'boolean', 'description': 'Optional for config. True validates only, false enables output. Resume after changing this option.'},
                 'max_obs_age_ms': {'type': 'integer', 'minimum': 1, 'maximum': MAX_CONFIGURABLE_OBS_AGE_MS, 'default': DEFAULT_MAX_OBS_AGE_MS,
-                    'description': f'Optional for config. Maximum accepted observation age in milliseconds (1–{MAX_CONFIGURABLE_OBS_AGE_MS}, default {DEFAULT_MAX_OBS_AGE_MS}). Raise for remote chunked VLA policies. Resume after changing this option.'}},
+                    'description': f'Optional for config. Maximum accepted observation age in milliseconds (1–{MAX_CONFIGURABLE_OBS_AGE_MS}, default {DEFAULT_MAX_OBS_AGE_MS}). Raise for remote chunked VLA policies. Resume after changing this option.'},
+                **stream_options},
                 'required': ['action'],
                 'x-action-params': {
-                    'config': {'params': ['dry_run', 'max_obs_age_ms'], 'description': f'Configure dry_run (boolean) and/or max_obs_age_ms (1–{MAX_CONFIGURABLE_OBS_AGE_MS} ms). Changing an option pauses output.'},
+                    'config': {'params': ['dry_run', 'max_obs_age_ms', *stream_options], 'description': 'Configure dry_run, max_obs_age_ms, gripper_force or expected_hz. Changing an option pauses output.'},
                     'pause': {'params': [], 'description': 'Pause joint and gripper output and clear old targets while keeping the subscription.'},
                     'resume': {'params': [], 'description': 'Resume with fresh targets and interpolate from measured joint angles.'}},
                 'x-hooks': {'on_interrupt_motion': {'action': 'pause'}, 'on_interrupt_all': {'action': 'pause'}},
@@ -174,13 +195,15 @@ class ArmServoPlugin:
             'configSchema': {'type': 'object', 'properties': {
                 'dry_run': {'type': 'boolean', 'default': False, 'description': 'Validate targets without sending motor commands. Resume after changing this option.'},
                 'max_obs_age_ms': {'type': 'integer', 'minimum': 1, 'maximum': MAX_CONFIGURABLE_OBS_AGE_MS, 'default': DEFAULT_MAX_OBS_AGE_MS,
-                    'description': f'Maximum accepted observation age in milliseconds (1–{MAX_CONFIGURABLE_OBS_AGE_MS}, default {DEFAULT_MAX_OBS_AGE_MS}). Resume after changing this option.'}}}}
+                    'description': f'Maximum accepted observation age in milliseconds (1–{MAX_CONFIGURABLE_OBS_AGE_MS}, default {DEFAULT_MAX_OBS_AGE_MS}). Resume after changing this option.'},
+                **stream_options}}}
 
     def info(self):
         return {'state': 'ready' if self.running else 'idle',
             'paused': self.running and self.paused,
             'input': self.input_topic, 'dry_run': self.dry_run,
             'max_obs_age_ms': self.max_obs_age_ms,
+            'gripper_force': self.gripper_force, 'expected_hz': self.expected_hz,
             'state_topic': STATE_TOPIC,
             'topic_out': [{'topic': STATE_TOPIC, 'format': 'state/joint'}],
             'state_published': self.state_published,
@@ -351,7 +374,7 @@ class ArmServoPlugin:
                     self._conflict(token)
                     self._feedback()
                     if not self.dry_run:
-                        await self.reader.send_arm_grippers(target, token)
+                        await self.reader.send_arm_grippers(target, token, force=self.gripper_force)
                         self.gripper_commands += 1
                     previous = target
                 await asyncio.sleep(1 / self.descriptor.expected_hz)
@@ -478,29 +501,26 @@ class ArmServoPlugin:
         if action == 'info':
             return self.info()
         if action == 'config':
-            has_dry = 'dry_run' in args
-            has_obs = 'max_obs_age_ms' in args
-            if not has_dry and not has_obs:
-                raise ValueError('config需要提供dry_run或max_obs_age_ms')
-            new_dry = self.dry_run
-            if has_dry:
-                if type(args['dry_run']) is not bool:
-                    raise ValueError('dry_run必须为布尔值')
-                new_dry = args['dry_run']
-            new_obs = self.max_obs_age_ms
-            if has_obs:
-                new_obs = _validate_max_obs_age_ms(args['max_obs_age_ms'], 'max_obs_age_ms')
-            changed_dry = new_dry != self.dry_run
-            changed_obs = new_obs != self.max_obs_age_ms
-            if changed_dry or changed_obs:
+            if not {'dry_run', 'max_obs_age_ms', 'gripper_force', 'expected_hz'}.intersection(args):
+                raise ValueError('config需要提供dry_run、max_obs_age_ms、gripper_force或expected_hz')
+            dry = args.get('dry_run', self.dry_run)
+            if type(dry) is not bool:
+                raise ValueError('dry_run必须为布尔值')
+            force = _validate_gripper_force(args.get('gripper_force', self.gripper_force))
+            hz = _validate_expected_hz(args.get('expected_hz', self.expected_hz))
+            obs = _validate_max_obs_age_ms(args.get('max_obs_age_ms', self.max_obs_age_ms), 'max_obs_age_ms')
+            rate_changed = hz != self.expected_hz or obs != self.max_obs_age_ms
+            if rate_changed:
+                raw = build_descriptor(hz, obs)
+                descriptor = parse_descriptor(raw)
+            if rate_changed or dry != self.dry_run or force != self.gripper_force:
                 await self.preempt()
-                self.dry_run = new_dry
-                if changed_obs:
-                    self.max_obs_age_ms = new_obs
-                    self.descriptor_raw = build_descriptor(self.expected_hz, self.max_obs_age_ms)
-                    self.descriptor = parse_descriptor(self.descriptor_raw)
+                if rate_changed:
                     if self.running:
-                        self.sink.reconfigure(self.descriptor)
+                        self.sink.reconfigure(descriptor)
+                    self.descriptor_raw, self.descriptor = raw, descriptor
+                    self.expected_hz, self.max_obs_age_ms = hz, obs
+                self.dry_run, self.gripper_force = dry, force
             return self.info()
         if action == 'start':
             if self.running:

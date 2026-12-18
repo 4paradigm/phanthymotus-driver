@@ -122,7 +122,17 @@ class ArmCompletion:
     async def dispatch_stages(self, action, stages, details):
         """Dispatch a 1- or multi-stage MoveJ sequence under one parent arm_control ACP job."""
         await self.ensure_available()
-        if not isinstance(stages, list) or not 1 <= len(stages) <= 2:
+        if isinstance(stages, list) and len(stages) == 3:
+            route = [('workbench_high_retract', 'workbench_high_retract'),
+                     ('workbench_intermediate', 'workbench_intermediate'),
+                     ('home', 'natural_home')]
+            if (action != 'reset' or not isinstance(details, dict)
+                    or details.get('routed_via_high_retract') is not True
+                    or any(not isinstance(stage, dict) or
+                           (stage.get('label'), stage.get('target_pose')) != expected
+                           for stage, expected in zip(stages, route))):
+                raise ValueError('Three arm stages require a high-retract reset via the workbench intermediate')
+        elif not isinstance(stages, list) or not 1 <= len(stages) <= 2:
             raise ValueError('Arm stage sequence must contain 1 or 2 stages')
         validated = []
         for stage in stages:

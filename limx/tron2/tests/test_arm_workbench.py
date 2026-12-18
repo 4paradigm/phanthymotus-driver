@@ -28,6 +28,7 @@ from test_sensors import info, joints, settings
 from vendor import MoveError, RobotReader, validate_movej
 from workbench import (
     RAISE_TO_WORKBENCH_DEFAULT_TIME,
+    WORKBENCH_HIGH_RETRACT_Q,
     WORKBENCH_INTERMEDIATE_Q,
     WORKBENCH_READY_Q,
     arm_ee_positions,
@@ -169,6 +170,15 @@ class WorkbenchKinematicsTests(unittest.TestCase):
         near_ready = list(ready)
         near_ready[0] += math.radians(0.5)
 
+        with self.subTest(must_route='work_high_to_home'):
+            self.assertTrue(needs_intermediate_for_reset(work_high, home))
+            plan = plan_reset_stages({'current_q': work_high, 'target_q': home, 'duration_seconds': 8.0})
+            self.assertTrue(plan['routed_via_intermediate'])
+            self.assertTrue(plan['routed_via_high_retract'])
+            self.assertEqual(plan['stages_total'], 3)
+            self.assertEqual([s['target_q'] for s in plan['stages']],
+                             [list(WORKBENCH_HIGH_RETRACT_Q), inter, home])
+
         # Must route via WORKBENCH_INTERMEDIATE_Q (2 stages):
         # - Hanging/low current -> forward/workbench target (e.g. home.json with WORKBENCH_READY_Q)
         # - Forward/workbench current -> hanging/low target
@@ -180,7 +190,6 @@ class WorkbenchKinematicsTests(unittest.TestCase):
             ('zeros_to_ready', [0.0] * 14, ready),
             ('home_to_work_high', home, work_high),
             ('ready_to_home', ready, home),
-            ('work_high_to_home', work_high, home),
             ('low_fwd_elb_to_home', low_fwd_elb, home),
             ('low_fwd_elb_to_ready', low_fwd_elb, ready),
             ('low_fwd_pitch_to_home', low_fwd_pitch, home),

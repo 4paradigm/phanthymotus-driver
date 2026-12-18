@@ -556,7 +556,8 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(props['joint']['type'], ['array', 'string'])
         self.assertEqual(props['joint']['maxLength'], 4096)
         self.assertEqual(arm['inputSchema']['x-action-params']['raise_to_workbench']['params'], ['time'])
-        self.assertEqual(arm['inputSchema']['x-action-params']['reset']['params'], [])
+        self.assertEqual(arm['inputSchema']['x-action-params']['reset']['params'],
+                         ['high_retract', 'release_gripper'])
         self.assertNotIn('pose_name', props)
         self.assertEqual(set(arm['inputSchema']['x-action-params']), {'move', 'raise_to_workbench', 'reset'})
 
@@ -778,8 +779,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         sent = []
         async def send(body):
             sent.append(body)
-            packet = {'title': 'response_movej', 'guid': body['guid'],
-                      'accid': reader.serial, 'data': {'result': 'success'}}
+            data = {'result': 'success'}
+            if body['title'] == 'request_get_limx_2fclaw_state':
+                data.update(timestamp=1234, left_opening=1, right_opening=93,
+                            left_speed=0, right_speed=0, left_force=0, right_force=0)
+            packet = {'title': body['title'].replace('request_', 'response_', 1),
+                      'guid': body['guid'], 'accid': reader.serial, 'data': data}
             ws = types.SimpleNamespace(receive=AsyncMock(return_value=types.SimpleNamespace(
                 type=aiohttp.WSMsgType.TEXT, data=json.dumps(packet))))
             await reader.receive(ws, time.monotonic()+1)
@@ -794,9 +799,10 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result['action'], 'reset')
             self.assertEqual(result['status'], 'accepted')
             self.assertFalse(result['arrival_verified'])
-            self.assertEqual(len(sent), 1)
-            self.assertEqual(sent[0]['data'], {'joint': [.1]*14, 'time': 8/1.2})
             await self.adapter.motion.task
+            self.assertEqual([p['title'] for p in sent], ['request_get_limx_2fclaw_state', 'request_movej'])
+            self.assertEqual(sent[0]['data'], {})
+            self.assertEqual(sent[1]['data'], {'joint': [.1]*14, 'time': 8/1.2})
             self.assertEqual(self.adapter.motion.report.await_args.args[:2],
                              (result['action_id'], 'completed'))
 
