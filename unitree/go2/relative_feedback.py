@@ -163,6 +163,9 @@ class RelativeController:
     STALL_SECONDS = 10.
     TURN_PROGRESS_WINDOW = .75
     TURN_SPEED_INCREMENT = .05
+    HEADING_DEADBAND = math.radians(.5)
+    HEADING_GAIN = 2.0
+    HEADING_RATE_LIMIT = .12
 
     def __init__(self, initial, target, speed, yaw_speed, now, min_speed=.2, min_yaw_speed=.3):
         if not math.isfinite(min_speed) or not 0 < min_speed <= speed:
@@ -206,7 +209,7 @@ class RelativeController:
         ea = wrap(heading_target - pose['yaw'])
         # At a half-turn both directions describe the same heading. Preserve the
         # requested direction around that tie, including small startup noise.
-        if (abs(abs(self.requested_turn) - math.pi) < 1e-9
+        if (self.final_turn_started and abs(abs(self.requested_turn) - math.pi) < 1e-9
                 and abs(abs(ea) - math.pi) <= self.ANGLE_TOLERANCE
                 and ea * self.requested_turn < 0):
             ea = math.copysign(2 * math.pi - abs(ea), self.requested_turn)
@@ -274,7 +277,14 @@ class RelativeController:
                 bounded = math.sqrt(self.min_speed ** 2 + scale * (value ** 2 - self.min_speed ** 2))
                 velocity[i] = math.copysign(bounded, errors[i])
         vx, vy = velocity
-        return (vx, vy, 0.), False
+        # Hold the starting heading while translating, including in reverse.
+        # Do not apply the in-place turn minimum to small steering corrections.
+        steering = 0.
+        if not self.final_turn_started and (vx or vy):
+            excess = max(0., abs(ea) - self.HEADING_DEADBAND)
+            steering = math.copysign(min(self.yaw_speed, self.HEADING_RATE_LIMIT,
+                                         self.HEADING_GAIN * excess), ea)
+        return (vx, vy, steering), False
 
     def _transition(self, phase, now):
         self.phase = phase

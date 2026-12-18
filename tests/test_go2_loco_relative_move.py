@@ -122,6 +122,57 @@ class TestContract(unittest.TestCase):
 
 
 class TestMotion(unittest.TestCase):
+    def test_heading_hold_tracks_start_not_pending_turn(self):
+        yaw = math.radians(179.)
+        initial = dict(x=0., y=0., yaw=yaw, odom_yaw=yaw)
+        for x in (.5, -.3):
+            for drift in (-3., 3.):
+                with self.subTest(x=x, drift=drift):
+                    target = dict(x=x, y=0., yaw=math.radians(90))
+                    ctrl = RelativeController(initial, target, .2, .4, 0.)
+                    pose = dict(initial, yaw=yaw + math.radians(drift))
+                    (vx, vy, omega), done = ctrl.step(pose, .1)
+                    self.assertFalse(done)
+                    self.assertGreater(vx * x, 0.)
+                    self.assertEqual(vy, 0.)
+                    self.assertLess(omega * drift, 0.)
+                    self.assertLessEqual(abs(omega), .12)
+                    pose["yaw"] = yaw + math.radians(.3)
+                    self.assertEqual(ctrl.step(pose, .2)[0][2], 0.)
+
+    def test_heading_hold_respects_cap_and_stops_at_settle(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        target = dict(x=.5, y=0., yaw=0.)
+        ctrl = RelativeController(initial, target, .2, .08, 0., min_yaw_speed=.06)
+        pose = dict(initial, yaw=math.radians(6.), speed=.1, angular_speed=.1, odom_stamp=.1)
+        self.assertAlmostEqual(ctrl.step(pose, .1)[0][2], -.08)
+        pose.update(x=.49, odom_stamp=.2)
+        self.assertEqual(ctrl.step(pose, .2), ((0., 0., 0.), False))
+
+    def test_straight_with_yaw_disturbance_settles_without_sidestep(self):
+        for direction in (-1, 1):
+            with self.subTest(direction=direction):
+                initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+                goal = dict(x=direction * .5, y=0., yaw=0.)
+                ctrl = RelativeController(initial, goal, .2, .4, 0.)
+                pose = dict(initial, speed=0., angular_speed=0.)
+                for i in range(160):
+                    t = i * .05
+                    pose["odom_stamp"] = t
+                    (vx, vy, omega), done = ctrl.step(pose, t)
+                    self.assertEqual(vy, 0.)
+                    if done:
+                        break
+                    self.assertLessEqual(abs(omega), .12)
+                    rate = omega + (math.radians(2.) if vx else 0.)
+                    pose["x"] += vx * math.cos(pose["yaw"]) * .05
+                    pose["y"] += vx * math.sin(pose["yaw"]) * .05
+                    pose["yaw"] += rate * .05
+                    pose.update(speed=abs(vx), angular_speed=abs(rate))
+                self.assertTrue(done)
+                self.assertLess(abs(pose["yaw"]), math.radians(2.))
+                self.assertLess(math.hypot(pose["x"]-goal["x"], pose["y"]), .05)
+
     def test_previous_short_stops_do_not_complete(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
         for distance, turn, x, y, angle in (
@@ -275,7 +326,8 @@ class TestMotion(unittest.TestCase):
         self.assertLessEqual(abs(summary["angle_error_deg"]), min(5., angle * .1) if angle else 5.)
         self.assertLess(len(__import__("json").dumps(summary)), 600)
         for vx, vy, vyaw in sim.sent:
-            self.assertFalse((vx or vy) and vyaw, "translation and rotation sent together")
+            if vx or vy:
+                self.assertLessEqual(abs(vyaw), .12, "only heading hold may accompany translation")
         return sim
 
     def test_translate_then_turn_completes(self):

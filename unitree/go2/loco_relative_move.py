@@ -95,7 +95,7 @@ class LocoRelativeMovePlugin:
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
             "description": "Closed-loop relative position and heading control using odometry only. "
                            "Translate to the target and settle first, then rotate and correct position drift. "
-                           "Do not interrupt translation for ordinary heading error; correct heading at the endpoint. Never command rotation and translation together. "
+                           "During translation, small yaw corrections hold the starting heading (up to 0.12 rad/s). "
                            "Pure turns correct their position drift only after rotation. "
                            "Calls SDK directly without obstacle avoidance. "
                            "Local checks stop and latch on stale feedback, pose jumps, tilt, overspeed "
@@ -104,7 +104,7 @@ class LocoRelativeMovePlugin:
                            "heading error must each be within 10% of the respective nonzero target. "
                            "Absolute limits of 8 cm and 5 degrees also apply, including for zero targets. "
                            "Nonzero translation components have a configurable minimum (default 0.2 m/s); "
-                           "rotation has a configurable minimum (default 0.3 rad/s).",
+                           "in-place rotation has a configurable minimum (default 0.3 rad/s).",
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
@@ -124,7 +124,7 @@ class LocoRelativeMovePlugin:
                 },
                 "x-action-params": {
                     "move": {"params": ["x", "y", "angle", "direction"],
-                             "description": "Translate to relative x/y, stop, then rotate and correct drift. Pure turns rotate directly. Correct heading only at the position endpoint after settling. Maximum execution time 120 seconds."},
+                             "description": "Translate to relative x/y, stop, then rotate and correct drift. Pure turns rotate directly. Hold the initial heading during translation. Apply the requested turn only after settling. Maximum execution time 120 seconds."},
                     "stop_move": {"params": [], "description": "Cancel the entire pose goal and stop movement."},
                 },
                 "x-resource": "base",
