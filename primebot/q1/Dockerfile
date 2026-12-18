@@ -63,8 +63,6 @@ profile = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_prof
 if not profile.is_file():
     raise FileNotFoundError(profile)
 PY
-RUN cp /usr/local/lib/python3.10/dist-packages/sitecustomize.py \
-      /usr/lib/python3/dist-packages/sitecustomize.py
 RUN PYTHONPATH=/work:/work/primebot/q1 /usr/bin/python3 -c "import common.vendor_runtime; import action_recording; import rclpy; from aimdk_msgs.msg import Bms; print('Q1 entrypoint imports: ok')"
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN command -v parec >/dev/null && /bin/bash -ec \
