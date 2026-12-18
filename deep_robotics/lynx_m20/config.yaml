@@ -18,8 +18,14 @@ basic_server:
 battery:
   enabled: true
   stale_after_s: 3.0
+localization_status:
+  enabled: true
+  stale_after_s: 3.0
 topics:
   battery: "/BATTERY_DATA"
+  localization_matching_error: "/LOCATION_STATUS/MATCHING_ERROR"
+  localization_accumulate_status: "/accumulate_cloud/status_code"
+  localization_status: "/LOCATION_STATUS"
   motion_info: "/MOTION_INFO"
   motion_state: "/MOTION_STATE"
   gait: "/GAIT"
