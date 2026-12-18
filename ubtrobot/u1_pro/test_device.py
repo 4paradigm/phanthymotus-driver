@@ -956,16 +956,27 @@ class U1CardContractTests(unittest.TestCase):
     def test_authorization_fails_closed_for_rejected_vendor_response(self):
         import device
 
-        for code in ("AUTHORIZE_FAILED", "AUTH_CREDENTIALS_INVALID", "AUTH_DEVICE_MISMATCH", "AUTH_LICENSE_INVALID"):
+        for code, summary in (
+            ("AUTHORIZE_FAILED", "authorization was rejected"),
+            ("AUTH_CREDENTIALS_INVALID", "authorization was rejected"),
+            ("AUTH_DEVICE_MISMATCH", "authorization was rejected"),
+            ("AUTH_LICENSE_INVALID", "authorization was rejected"),
+            ("FUTURE_AUTH_CODE", "authorization was rejected"),
+            ("DEVICE_BUSY", "device is busy"),
+            ("INTERNAL_ERROR", "internal error"),
+            ("INVALID\nCODE", "authorization was rejected"),
+        ):
             with self.subTest(code=code):
                 nodes = types.SimpleNamespace(
                     config={"auth": {key: "present" for key in ("appid", "api_key", "api_secret", "device_id", "license")}},
                     string_call=mock.Mock(return_value={"ok": False, "code": code, "message": "private detail"}),
                 )
-                with self.assertRaisesRegex(RuntimeError, "authorization was rejected") as rejected:
+                with self.assertRaisesRegex(RuntimeError, summary) as rejected:
                     device.U1Nodes.initialize_robot(nodes)
-                if code != "AUTHORIZE_FAILED":
+                if code != "INVALID\nCODE":
                     self.assertIn(code, str(rejected.exception))
+                else:
+                    self.assertNotIn("INVALID", str(rejected.exception))
                 self.assertNotIn("private detail", str(rejected.exception))
 
     def test_authorization_failure_does_not_disable_wakeup_or_expose_plugins(self):
@@ -1478,6 +1489,41 @@ class U1CardContractTests(unittest.TestCase):
             plugin._on_playback_state({"uuid": active["vendor_uuid"], "state": "SUCCEEDED"})
             self.assertIsNotNone(plugin._active)
             notify.assert_called_once()
+
+    def test_sdk_v1_state_takes_precedence_over_legacy_phase(self):
+        import device
+
+        plugin = device.AudioPlugin(FakeNodes())
+        for phase in (None, "result"):
+            with self.subTest(phase=phase), mock.patch.object(device, "_acp_notify") as notify:
+                plugin.dispatch("speak", {"text": "hello"})
+                vendor_uuid = plugin._active["vendor_uuid"]
+                plugin._on_playback_state({"uuid": vendor_uuid, "state": "RUNNING", "phase": "result"})
+                notify.assert_not_called()
+                plugin._on_playback_state({
+                    "uuid": vendor_uuid, "state": "SUCCEEDED", "phase": phase,
+                    "reason": "x" * 600, "progress": "START_READ_ALOUD",
+                })
+                notify.assert_called_once()
+                self.assertEqual(notify.call_args.args[1], "completed")
+                playback = notify.call_args.args[2]["playback"]
+                self.assertEqual(playback["reason"], "x" * 512)
+                self.assertNotIn("progress", playback)
+
+    def test_playback_timeout_uses_sent_text_length_for_long_utterances(self):
+        import device
+
+        for text, expected in (("hello", 120), ("字" * 600, 210), ("字" * 5000, 4096 / 3 + 10)):
+            with self.subTest(length=len(text)), mock.patch.object(device.threading, "Timer") as timer:
+                plugin = device.AudioPlugin(FakeNodes())
+                result = plugin.dispatch("speak", {"text": text})
+                self.assertEqual(set(result), {"state", "action_id", "request"})
+                self.assertEqual(timer.call_args.args[0], expected)
+
+        with mock.patch.object(device.threading, "Timer") as timer:
+            head = device.HeadPlugin(device.AudioPlugin(FakeNodes()))
+            head.dispatch("play", {"name": "nod"})
+            self.assertEqual(timer.call_args.args[0], 120)
 
     def test_speaker_callback_drops_audio_after_stop(self):
         import device

@@ -132,12 +132,11 @@ def _event_data(event: Any) -> dict:
 def _bounded_playback(data: dict) -> dict:
     """Forward only the bounded playback fields needed by Agent Core."""
     allowed = ("uuid", "request_type", "phase", "state", "state_name",
-               "progress", "reason", "code", "success", "message")
+               "reason", "code", "success", "message")
     result = {key: data[key] for key in allowed if key in data}
-    if isinstance(result.get("message"), str):
-        result["message"] = result["message"][:512]
-    if isinstance(result.get("uuid"), str):
-        result["uuid"] = result["uuid"][:128]
+    for key, limit in (("message", 512), ("reason", 512), ("uuid", 128)):
+        if isinstance(result.get(key), str):
+            result[key] = result[key][:limit]
     return result
 
 
@@ -666,8 +665,11 @@ class U1Nodes:
                 and isinstance(response.get("data"), dict)
                 and response["data"].get("authorized") is True):
             code = response.get("code") if isinstance(response, dict) else None
-            if code in ("AUTH_CREDENTIALS_INVALID", "AUTH_DEVICE_MISMATCH", "AUTH_LICENSE_INVALID",
-                        "DEVICE_BUSY", "INTERNAL_ERROR"):
+            if code == "DEVICE_BUSY":
+                raise RuntimeError("U1 Pro device is busy during authorization (DEVICE_BUSY)")
+            if code == "INTERNAL_ERROR":
+                raise RuntimeError("U1 Pro SDK reported an internal error during authorization (INTERNAL_ERROR)")
+            if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) and code != "OK":
                 raise RuntimeError(f"U1 Pro authorization was rejected ({code})")
             raise RuntimeError("U1 Pro authorization was rejected")
         print("[U1 init] authorization request completed", flush=True)
@@ -1475,6 +1477,8 @@ class AudioPlugin:
                 return
             self._clear_active_locked()
         action_id = active["action_id"]
+        safe_id = action_id.encode("unicode_escape").decode("ascii")[:128]
+        print(f"[U1 playback] terminal event timed out for action_id={safe_id}", flush=True)
         _acp_notify(action_id, "error", {"state": "timeout", "action_id": action_id,
                                          "message": "U1 Pro playback terminal event timed out"},
                     active["tool_name"])
@@ -1510,27 +1514,29 @@ class AudioPlugin:
             _acp_notify(action_id, "error", error, tool_name)
             raise RuntimeError(message)
         returned_uuid = _vendor_action_uuid(result)
+        timeout = PLAYBACK_TIMEOUT
+        if kind == "play_text":
+            # Match Agent Core's estimate for long utterances, using the text sent to the SDK.
+            timeout = max(timeout, len(payload["text"]) / 3 + 10)
         with self._lock:
             if self._active is active:
                 active["vendor_uuid"] = returned_uuid or vendor_uuid
-                self._playback_timer = threading.Timer(PLAYBACK_TIMEOUT, self._on_playback_timeout, args=(active,))
+                self._playback_timer = threading.Timer(timeout, self._on_playback_timeout, args=(active,))
                 self._playback_timer.daemon = True
                 self._playback_timer.start()
         return {"state": "queued", "action_id": action_id, "request": result}
 
     def _on_playback_state(self, event: dict) -> None:
         data = _event_data(event)
-        state_name = str(data.get("state_name") or data.get("state") or "").upper()
-        if "phase" in data:
-            if data["phase"] != "result":
+        state_name = str(data.get("state") or "").upper()
+        status = PLAYBACK_TERMINAL_STATUS.get(state_name)
+        if status is None:
+            if state_name in ("PENDING", "RUNNING") or data.get("phase") != "result":
                 return
+            state_name = str(data.get("state_name") or data.get("state") or "").upper()
             failed = state_name == "FAILED" or data.get("success") is False
             success = not failed and (data.get("success") is True or state_name == "COMPLETED")
             status = "completed" if success else "error"
-        else:
-            status = PLAYBACK_TERMINAL_STATUS.get(state_name)
-            if status is None:
-                return
         event_uuid = data.get("uuid")
         with self._lock:
             active = self._active
