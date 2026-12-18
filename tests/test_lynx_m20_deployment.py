@@ -4,6 +4,8 @@ from __future__ import annotations
 import importlib.util
 import os
 import queue
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,6 +34,20 @@ with patch.dict(sys.modules, {"device": device}):
 bridge = load("lynx_m20_foundation_bridge", DRIVER / "domain_bridge.py")
 
 class DeploymentTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required for the JPEG rate check")
+    def test_camera_caps_fast_input_without_duplicating_slow_frames(self):
+        from deep_robotics.lynx_m20.camera import _ffmpeg_command
+
+        command = _ffmpeg_command("rtsp://camera")
+        output = command[command.index("-i") + 2:]
+        for rate in (15, 30, 60):
+            with self.subTest(fps=rate):
+                source = f"testsrc2=size=320x240:rate={rate}:duration=3"
+                data = subprocess.check_output([
+                    "ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i", source, *output,
+                ], timeout=15)
+                self.assertEqual(3 * min(rate, 30), data.count(b"\xff\xd9"))
+
     def test_fragment_matches_company_runtime_and_image(self):
         svc, = yaml.safe_load((DRIVER / "deploy/service.yml").read_text()).values()
         env = dict(item.partition("=")[::2] for item in svc["environment"])
@@ -49,6 +65,9 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("camera.py", dockerfile)
+        self.assertIn("camera_specs.py", dockerfile)
+        self.assertRegex(dockerfile, r"ffmpeg -hide_banner -decoders \| grep .*hevc")
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -124,17 +143,22 @@ class RuntimeIntegrationTests(unittest.TestCase):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
+        removed = {"motion_info", "errors", "capabilities", "ros_graph"}
+        self.assertTrue(expected.isdisjoint(removed))
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
-            "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
+            "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {}),
+                                               CompressedImage=type("CompressedImage", (), {})),
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
+                native.latest_report.return_value = (None, {"state": "waiting"})
+                core.errors.return_value = {}
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -142,40 +166,60 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     plugins = device.build_plugins(config, "lynx_m20", ros2)
                     nodes = plugins[0].nodes
                     try:
-                        names = {card["name"] for card in DriverBundle(plugins).get_all_tools()}
-                        self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
+                        bundle = DriverBundle(plugins)
+                        cards = bundle.get_all_tools()
+                        extra = {"odometry", "odometry_raw", "navigation"} if variant == "pro" else set()
+                        self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
-                        for name in ("lidar", "lidar_rear", "state", "state/joints",
-                                     "errors", "capabilities", "ros_graph"):
-                            self.assertEqual(1, sum(call[0] == "create_publisher" and
-                                                    call.args[1] == f"/lynx_m20/lynx_m20/{name}"
-                                                    for call in core.method_calls[:-1]))
-                        self.assertEqual(1, sum(call[0] == "create_publisher" and
-                                                call.args[1] == "/lynx_m20/state/battery"
-                                                for call in core.method_calls[:-1]))
-                        self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
-                        self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
-                        # Exercise every actually registered Card for each model,
-                        # not just representative fake state-stream names.
-                        bundle = DriverBundle(plugins)
-                        with patch.object(nodes, "stop_velocity") as safe_stop:
-                            for card in bundle.get_all_tools():
+                        base = "/lynx_m20/lynx_m20"
+                        topics = [call.args[1] for call in core.create_publisher.call_args_list]
+                        cameras = ("camera_front", "camera_rear")
+                        sensors = (*cameras, *device.NATIVE_REPORTS, "imu")
+                        for name in ("lidar", "lidar_rear", "state", *sensors):
+                            self.assertEqual(1, topics.count(f"{base}/{name}"), name)
+                        self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
+                        self.assertTrue(set(topics).isdisjoint(f"{base}/{name}" for name in removed))
+                        self.assertIn("/MOTION_INFO", [call.args[1] for call in robot.create_subscription.call_args_list])
+                        self.assertEqual(1, topics.count(f"{base}/state/joints"))
+                        self.assertNotIn(f"{base}/joints", topics)
+                        port = {"topic": f"{base}/state/odom", "format": "state/odom"}
+                        if variant == "pro":
+                            core.create_publisher.assert_any_call(imports["nav_msgs.msg"].Odometry, f"{base}/odometry", 10)
+                            core.create_publisher.assert_any_call(imports["std_msgs.msg"].String, port["topic"], 10)
+                            query = bundle.dispatch("odometry", {})
+                            self.assertEqual(0, query["odom_interface"]["rate_hz"])
+                            self.assertNotIn("timing", query["odom_interface"])
+                            self.assertEqual([port], query["topic_out"])
+                            self.assertEqual(port, {k: query[k] for k in port})
+                            self.assertEqual("/MOTION_INFO", query["robot_topic"])
+                            self.assertEqual("/MOTION_INFO", query["stream_status"]["odom"]["robot_topic"])
+                        with patch.object(nodes, "stop_velocity") as safe_stop, patch.object(device.M20CameraPlugin, "_run"):
+                            for card in cards:
                                 name = card["name"]
-                                if card["type"] == "resource":
-                                    self.assertIn("urdf", bundle.dispatch(name, {}))
-                                    continue
                                 with self.subTest(card=name):
-                                    self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
-                                    start = "running" if card["type"] == "sensor" else "ready"
-                                    started = bundle.dispatch(name, {"action": "start"})
-                                    self.assertEqual(start, started["state"])
+                                    if name == "model":
+                                        self.assertIn("urdf", bundle.dispatch(name, {}))
+                                        continue
                                     if name == "joints":
-                                        ports = [{"topic": "/lynx_m20/lynx_m20/state/joints", "format": "sensor/skeleton"}]
-                                        self.assertEqual(ports, bundle.dispatch(name, {"action": "info"})["topic_out"])
-                                        self.assertEqual(ports, card["topic_out"])
-                                        self.assertEqual(ports, started["topic_out"])
-                                    self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
+                                        self.assertEqual([{"topic": f"{base}/state/joints", "format": "sensor/skeleton"}],
+                                                         card["topic_out"])
+                                    if name == "imu":
+                                        self.assertEqual([{"topic": f"{base}/imu", "format": "data/json"}], card["topic_out"])
+                                    start = "running" if card.get("topic_out") else "ready"
+                                    if name in cameras:
+                                        self.assertEqual(bundle.dispatch(name, {}), bundle.dispatch(name, {"action": "read"}))
+                                        start = "loading"  # No first frame from the mocked camera worker.
+                                    if name == "odometry":
+                                        self.assertEqual([port], card["topic_out"])
+                                    if name == "odometry_raw":
+                                        self.assertEqual([{"topic": f"{base}/odometry", "format": "data/odometry"}],
+                                                         card["topic_out"])
+                                    for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
+                                        reply = bundle.dispatch(name, {"action": action})
+                                        self.assertEqual(state, reply["state"])
+                                        if name in ("odometry", "odometry_raw", "joints", *sensors):
+                                            self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
                         native.request.assert_not_called()
                         native.close.assert_not_called()
@@ -188,10 +232,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 core.destroy_node.assert_called_once()
 
     def test_startup_failure_cleans_up_without_sending_stop_command(self):
-        nodes = Mock(is_pro=True)
+        nodes = Mock(is_pro=True, streams={})
         nodes.core.start.side_effect = RuntimeError("worker unavailable")
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes), patch.dict(
-                sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {}))}):
+                sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {})),
+                              "sensor_msgs.msg": SimpleNamespace(CompressedImage=type("CompressedImage", (), {}))}):
             with self.assertRaisesRegex(RuntimeError, "worker unavailable"):
                 device.build_plugins({}, "lynx_m20", Mock())
         nodes.close.assert_called_once_with(stop_motion=False)

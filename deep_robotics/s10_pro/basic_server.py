@@ -74,7 +74,17 @@ done
 fail "配置已保存，检测超时，请重启机器狗后重新执行本命令确认状态"'''
 
 
-from common.deep_robotics import protocol_int as _protocol_int
+def _protocol_int(value: object) -> int:
+    """Parse protocol integers, including spaced hex strings used by examples."""
+    if isinstance(value, int):
+        return value
+    text = "".join(str(value).strip().split())
+    try:
+        return int(text, 0)
+    except ValueError:
+        if text and all(char in "0123456789abcdefABCDEF" for char in text):
+            return int(text, 16)
+        raise
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:

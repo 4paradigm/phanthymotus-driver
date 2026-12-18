@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import math
 import os
@@ -12,21 +11,23 @@ import threading
 import time
 from array import array
 
-from basic_server import BasicServerClient, fault_report_state
+from basic_server import BasicServerClient
+from common.odom import build_interface, build_sample, resolve_stamp_ms
 from common.vendor_runtime import action_schema, jsonable, tool
+from deep_robotics.lynx_m20.camera import M20CameraPlugin
 from m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
 STREAM_STALE_AFTER_S = 3.0
-DIAGNOSTICS = {
-    "errors": "查询设备异常列表（Type=1002 Cmd=3）",
-    "capabilities": "查询按 M20/M20 Pro 区分的能力",
-    "ros_graph": "查看 M20 实时 ROS 2 图",
-}
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
+NATIVE_REPORTS = {
+    "native_motion_status": (4, "机器人上报的运控与 16 关节状态"),
+    "native_device_status": (5, "机器人上报的双电池、温度和相机状态，不含可用的灯光回读"),
+    "native_basic_status": (6, "机器人上报的运动、步态、模式、充电和休眠状态"),
+}
 
 
 def _state_json_value(value):
@@ -35,12 +36,6 @@ def _state_json_value(value):
     if isinstance(value, list):
         return [_state_json_value(item) for item in value]
     return None if isinstance(value, float) and not math.isfinite(value) else value
-
-
-def _log_drop(counts, name, exc):
-    count = counts[name] = counts.get(name, 0) + 1
-    if count == 1 or count % 100 == 0:
-        print(f"[lynx-m20] dropped {name} frame count={count} error={type(exc).__name__}", flush=True)
 
 
 def _joint_frame(value):
@@ -63,6 +58,18 @@ def _joint_frame(value):
                 joint[field] = reading if field == "temperature" else direction * reading
         joints.append(joint)
     return {"format": "sensor/skeleton", "joint_count": len(joints), "joints": joints}
+
+
+def _number(value):
+    # JSON booleans must not turn into 0 or 1 when build_sample calls float().
+    return value if type(value) in (int, float) else None
+
+
+def _motion_stamp_ms(stamp):
+    sec, ns = stamp.get("sec"), stamp.get("nanosec", 0)
+    if type(sec) is int and sec > 0 and type(ns) is int and 0 <= ns < 1_000_000_000:
+        return sec * 1000 + ns // 1_000_000
+    return None
 
 
 def pack_lidar_cloud(msg, *, reject_combined=True):
@@ -138,15 +145,10 @@ class M20Nodes:
         self._header_lock = threading.Lock()
         self.values = {}
         self._received_at = {}
+        self._publish_errors = {}
+        self._joint_invalid = False
+        self._joint_drops = 0
         self.streams = {}
-        self._joint_error = None
-        self._joint_drops = {}
-        self.string_type = String
-        self.diagnostic_topics, self.diagnostic_pubs = {}, {}
-        for name in DIAGNOSTICS:
-            topic = f"/{namespace}/lynx_m20/{name}"
-            self.diagnostic_topics[name] = [{"topic": topic, "format": "data/json"}]
-            self.diagnostic_pubs[name] = self.core.create_publisher(String, topic, 10)
         self.frame_id = 0
         self.native_velocity_command = 25
         self._motion_condition = threading.Condition(threading.Lock())
@@ -158,17 +160,16 @@ class M20Nodes:
         self._active_motion = None
         self._last_motion_state = None
         self._last_gait = None
-        self.rtsp_streams = {
-            "camera_front": {"url": f"rtsp://{self.native.host}:8554/video1", "format": "video/h265"},
-            "camera_rear": {"url": f"rtsp://{self.native.host}:8554/video2", "format": "video/h265"},
-        }
         self._motion_thread = threading.Thread(
             target=self._motion_stream_loop,
             daemon=True,
             name="m20-motion-stream",
         )
+        # Internal feedback for state, motion events and Pro odometry.
+        motion_topic = topics.get("motion_info", "/MOTION_INFO")
+        self.streams["motion_info"] = {"robot_topic": motion_topic, "topic": None}
+        self.robot.create_subscription(MotionInfo, motion_topic, self._callback("motion_info", None, string_type=String), 20)
         streams = [
-            ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
             ("imu", Imu, "/IMU", "data/json", 50),
             ("lidar", PointCloud2, "/LIDAR/POINTS", "sensor/pointcloud", 2),
             ("lidar_rear", PointCloud2, "/LIDAR/POINTS2", "sensor/pointcloud", 2),
@@ -181,9 +182,8 @@ class M20Nodes:
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
-            # The joints card publishes the canvas skeleton, as the other robots do.
-            core_topic = (f"/{namespace}/lynx_m20/state/joints" if key == "joints"
-                          else f"/{namespace}/lynx_m20/{key}")
+            path = "state/joints" if key == "joints" else key
+            core_topic = f"/{namespace}/lynx_m20/{path}"
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
             if msg_type is PointCloud2:
                 pub = self.core.create_publisher(UInt8MultiArray, core_topic, 1)
@@ -191,8 +191,8 @@ class M20Nodes:
                 qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
                 self.robot.create_subscription(msg_type, robot_topic, callback, qos)
                 continue
-            as_json = fmt == "data/json"
-            core_msg_type = String if as_json or key == "joints" else msg_type
+            as_json = fmt in ("data/json", "sensor/skeleton")
+            core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
             self.robot.create_subscription(
                 msg_type,
@@ -201,6 +201,20 @@ class M20Nodes:
                 depth,
             )
 
+        self.odom_publisher = None
+        if self.is_pro:
+            topic = f"/{namespace}/lynx_m20/state/odom"
+            self.odom_stream = {"robot_topic": motion_topic,
+                                "topic": topic, "format": "state/odom"}
+            self.odom_interface = build_interface(provides=["vx", "vy", "wz"])
+            self.odom_publisher = self.core.create_publisher(String, topic, 10)
+
+        self._native_publishers = {}
+        for name, (_, description) in NATIVE_REPORTS.items():
+            topic = f"/{namespace}/lynx_m20/{name}"
+            self.streams[name] = {"robot_topic": None, "topic": topic, "format": "data/json", "description": description}
+            self._native_publishers[name] = self.core.create_publisher(String, topic, 10)
+        self.robot.create_timer(0.2, self._publish_native_reports)
         self._start_state_stream(String, f"/{namespace}/lynx_m20/state")
         self._motion_thread.start()
 
@@ -251,59 +265,76 @@ class M20Nodes:
 
         return publish
 
-    def _publish_json(self, publisher, value, string_type):
-        output = string_type()
-        output.data = json.dumps(value, ensure_ascii=False, allow_nan=False)
-        publisher.publish(output)
-
-    def _publish_skeleton(self, value, publisher, string_type):
+    def _publish_json(self, key, publisher, string_type, value, received_at=None):
+        # Serialization and enqueue can fail before the DDS worker sees a sample.
         try:
+            payload = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            publisher.publish(string_type(data=payload))
+        except Exception as exc:
+            with self.lock:
+                self._publish_errors[key] = str(exc) or type(exc).__name__
+            if key == "joints":
+                self._log_joint_drop(exc)
+            return
+        with self.lock:
+            self._publish_errors.pop(key, None)
+            # Raw ROS streams already record receipt, even when forwarding fails.
+            if received_at is not None:
+                self._received_at[key] = received_at
+            if key == "odom":
+                self.values[key] = value
+
+    def _publish_native_reports(self):
+        from std_msgs.msg import String
+
+        for name, publisher in self._native_publishers.items():
+            received_at, report = self.native.latest_report(NATIVE_REPORTS[name][0])
+            if "PatrolDevice" not in report or received_at == self._received_at.get(name):
+                continue
+            items = _state_json_value(report["PatrolDevice"]["Items"])
+            self._publish_json(name, publisher, String, items, received_at)
+
+    def _log_joint_drop(self, exc):
+        self._joint_drops += 1
+        if self._joint_drops == 1 or self._joint_drops % 100 == 0:
+            print(f"[lynx-m20] dropped joints frame count={self._joint_drops} error={type(exc).__name__}", flush=True)
+
+    def _publish_skeleton(self, msg, publisher, string_type, received_at):
+        try:
+            value = self._record_stream("joints", jsonable(msg), received_at)
             frame = _joint_frame(value)
             if not any(joint["q"] is not None for joint in frame["joints"]):
                 raise ValueError("no usable joint positions")
         except Exception as exc:
-            _log_drop(self._joint_drops, "joints", exc)
+            self._log_joint_drop(exc)
             with self.lock:
-                self._joint_error = "invalid"
-            return
-        try:
-            self._publish_json(publisher, frame, string_type)
-        except Exception as exc:
-            _log_drop(self._joint_drops, "joints", exc)
-            with self.lock:
-                self._joint_error = "publish_error"
+                self._joint_invalid = True
+                self._publish_errors.pop("joints", None)
             return
         with self.lock:
-            self._joint_error = None
+            self._joint_invalid = False
+        self._publish_json("joints", publisher, string_type, frame)
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
             received_at = time.monotonic()
-            try:
-                value = jsonable(msg)
-            except Exception as exc:
-                if key != "joints":
-                    raise
-                _log_drop(self._joint_drops, key, exc)
-                with self.lock:
-                    self._joint_error = "invalid"
-                return
+            if key == "joints":
+                return self._publish_skeleton(msg, publisher, string_type, received_at)
+            received_ms = time.time_ns() // 1_000_000 if key == "motion_info" else None
+            value = jsonable(msg)
             if key == "motion_info":
                 header = value.get("header", {})
-                if not any(header.get("stamp", {}).values()):
+                stamp = header.get("stamp") or {}
+                if not any(stamp.values()):
                     header.pop("stamp", None)
                     if not header.get("frame_id"):
                         value.pop("header", None)
-                    value.update(timestamp=time.time(), stamp_source="received")
+                    value.update(timestamp=received_ms / 1000, stamp_source="received")
             value = self._record_stream(key, value, received_at)
-            if key == "joints":
-                self._publish_skeleton(value, publisher, string_type)
-            elif as_json:
-                self._publish_json(publisher, value, string_type)
-            else:
-                publisher.publish(msg)
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
+                if self.odom_publisher is not None:
+                    self._publish_odometry(data, string_type, received_at, received_ms, stamp)
                 motion_state = data.get("motion_state", {}).get("state")
                 gait = data.get("gait_state", {}).get("gait")
                 if motion_state is not None and motion_state != self._last_motion_state:
@@ -314,7 +345,31 @@ class M20Nodes:
                     previous = self._last_gait
                     self._last_gait = gait
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
+            elif as_json:
+                self._publish_json(key, publisher, string_type, value)
+            else:
+                publisher.publish(msg)
         return callback
+
+    def _publish_odometry(self, motion, string_type, received_at, received_ms, stamp):
+        vx, vy, wz = (_number(motion.get(key)) for key in ("vel_x", "vel_y", "vel_yaw"))
+        if vx is None and vy is None and wz is None:
+            return
+
+        stamp_ms, provenance = resolve_stamp_ms(vendor_ms=_motion_stamp_ms(stamp), received_ms=received_ms)
+        if stamp_ms > received_ms:  # common.odom.is_fresh rejects even a small future skew.
+            stamp_ms = received_ms
+            provenance.update(stamp_source="received", stamp_reason="robot stamp is ahead of receipt")
+        sample = build_sample(
+            stamp_ms=stamp_ms,
+            twist=[vx, vy, None, None, None, wz],
+            vendor={**provenance, "motion_state": motion.get("motion_state"), "gait_state": motion.get("gait_state"),
+                    "localization": self.native.localization()},
+        )
+        # Keep the timestamp and velocity visible in the monitor's short preview.
+        for key in ("schema", "frame", "units"):
+            sample[key] = sample.pop(key)
+        self._publish_json("odom", self.odom_publisher, string_type, sample, received_at)
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
@@ -514,7 +569,8 @@ class M20Nodes:
         errors = self.core.errors()
         with self.lock:
             now = time.monotonic()
-            values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in self.streams})
+            keys = [*self.streams, "odom"] if "odometry" in self.streams else self.streams
+            values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in keys})
         if errors:
             values["publish_errors"] = errors
         motion = values.get("motion_info", {})
@@ -525,27 +581,36 @@ class M20Nodes:
         return values
 
     def _stream_status(self, key, now, errors):
-        age = now - self._received_at[key] if key in self._received_at else None
-        state = "fresh"
-        if self.streams[key]["topic"] in errors:
-            state = "publish_error"
-        elif key == "joints" and self._joint_error:
-            state = self._joint_error
-        elif key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
-            state = "invalid"
-        elif age is None:
-            state = "waiting"
-        elif age >= STREAM_STALE_AFTER_S:
-            state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
-        return dict(robot_topic=self.streams[key]["robot_topic"], state=state,
-                    age_s=None if age is None else round(age, 3))
+        stream = self.odom_stream if key == "odom" else self.streams[key]
+        if key in NATIVE_REPORTS:
+            received_at, report = self.native.latest_report(NATIVE_REPORTS[key][0], now)
+            state, error = report.get("state", "fresh"), report.get("error")
+        else:
+            received_at, error = self._received_at.get(key), None
+            state = "fresh" if received_at is not None else "waiting"
+            if key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
+                state = "invalid"
+            elif key == "joints" and self._joint_invalid:
+                state = "invalid"
+            elif received_at is not None and now - received_at >= STREAM_STALE_AFTER_S:
+                state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
+        age = None if received_at is None else round(max(0, now - received_at), 3)
+        result = dict(robot_topic=stream["robot_topic"], state=state, age_s=age)
+        if failure := errors.get(stream["topic"]) or self._publish_errors.get(key):
+            result.update(state="publish_error", error=failure)
+        elif error:
+            result["error"] = error
+        return result
+
+    def stream_status(self, key):
+        errors = self.core.errors()
+        with self.lock:
+            return self._stream_status(key, time.monotonic(), errors)
 
     def lidar_status(self, key):
         errors = self.core.errors()
         with self.lock:
             status = {**self.values.get(key, {}), **self._stream_status(key, time.monotonic(), errors)}
-        if status["state"] == "publish_error":
-            status["error"] = errors[self.streams[key]["topic"]]
         status["source_publishers"] = self.robot.count_publishers(status["robot_topic"])
         return status
 
@@ -572,119 +637,67 @@ class M20Nodes:
 
 
 class M20StatePlugin:
+    LIFECYCLE_STATES = {"info": "ready", "start": "running", "stop": "idle"}
+    ODOM_KEYS = {"odometry": "odom", "odometry_raw": "odometry"}
+
     def __init__(self, nodes):
         self.nodes = nodes
-        self._diagnostic_drops = {}
+        self.streams = {key: stream for key, stream in nodes.streams.items() if stream["topic"]}
+        if "odometry" in self.streams:
+            # Separate cards keep the raw ROS port bindable without adding a second monitor to odometry.
+            self.streams["odometry_raw"] = self.streams["odometry"]
+            self.streams["odometry"] = nodes.odom_stream
 
     def _topic_out(self, name):
         if name == "state":
             return self.nodes.state_output
-        if name in DIAGNOSTICS:
-            return self.nodes.diagnostic_topics[name]
-        item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
-        if item:
-            return [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
+        stream = self.streams[name]
+        return [{"topic": stream["topic"], "format": stream["format"]}]
+
+    def _stream_response(self, name, state=None):
+        result = {"state": state, "topic_out": self._topic_out(name)}
+        if name in self.ODOM_KEYS:
+            key = self.ODOM_KEYS[name]
+            status = self.nodes.stream_status(key)
+            result.update(self.streams[name], stream_status={key: status})
+            if name == "odometry":
+                result["odom_interface"] = self.nodes.odom_interface
+        elif name in NATIVE_REPORTS:
+            status = self.nodes.stream_status(name)
+        else:
+            return result
+        result["stream_state"] = "running" if status["state"] == "fresh" else status["state"]
+        if "error" in status and state != "idle":
+            result.update(state="error", error=status["error"])
+        elif state is None:
+            result["state"] = result["stream_state"]
+        return result
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=self._topic_out(key)) for key in self.nodes.streams)
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=self._topic_out(key)) for key in self.nodes.rtsp_streams)
-        result.extend([
-            tool("model", "resource", "云深处山猫 M20 关节骨架模型"),
-            tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
-            tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
-            tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
-        ])
-        result.extend(tool(name, "sensor", desc, topic_out=self._topic_out(name))
-                      for name, desc in DIAGNOSTICS.items())
+        result.extend(
+            tool(key, "sensor", item.get("description", f"山猫 M20 {key} 数据流"),
+                 topic_out=self._topic_out(key))
+            for key, item in self.streams.items()
+        )
+        result.append(tool("model", "resource", "云深处山猫 M20 关节骨架模型"))
         return result
-
-    def start(self):
-        self.nodes.native.start()
-        self.nodes.robot.create_timer(1.0, self._publish_diagnostics)
-
-    def stop(self):
-        self.nodes.close()
-
-    def _publish_diagnostics(self):
-        for name, publisher in self.nodes.diagnostic_pubs.items():
-            try:
-                # Agent Core keeps one DDS subscription across canvas reconnects.
-                if not publisher.subscribers():
-                    continue
-                if name == "capabilities":
-                    data = self._capabilities_json
-                else:
-                    data = json.dumps(self._diagnostic(name), ensure_ascii=False, allow_nan=False)
-                publisher.publish(self.nodes.string_type(data=data))
-            except Exception as exc:
-                _log_drop(self._diagnostic_drops, name, exc)
-
-    def _fault_status(self, reply, stamp=None, error=None):
-        if not self.nodes.native.enabled:
-            return {"state": "disabled"}
-        age = max(0.0, time.monotonic() - stamp) if stamp is not None else None
-        stale = age is not None and age > STREAM_STALE_AFTER_S
-        if error or stale:
-            result = {"state": "stale" if stale else "unavailable", "age_s": round(age, 3) if age is not None else None}
-            if error:
-                result["error"] = error
-            return result
-        if reply is None:
-            return {"state": "waiting"}
-        items = reply.get("PatrolDevice", {}).get("Items")
-        return {**_state_json_value(reply), "state": fault_report_state(items)}
-
+    def start(self): self.nodes.native.start()
+    def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
-        if action in ("info", "start"):
-            result = {"state": "running" if action == "start" else "ready"}
-            if output := self._topic_out(name):
-                result["topic_out"] = output
-            return result
-        if action == "stop": return {"state": "idle"}
         if name == "model": return {"urdf": kinematic_urdf()}
+        if name != "state" and name not in self.streams:
+            return None
+        if state := self.LIFECYCLE_STATES.get(action):
+            return self._stream_response(name, state)
         if name == "state": return self.nodes.snapshot()
-        if name in LIDAR_CARDS: return {**self.nodes.streams[name], **self.nodes.lidar_status(name)}
-        if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
-        if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
-        if name in DIAGNOSTICS:
-            return self._diagnostic(name)
-        native_queries = {"native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
-        if name in native_queries: return self.nodes.native.request(*native_queries[name])
-
-    def _diagnostic(self, name):
-        if name == "errors":
-            return self._fault_status(*self.nodes.native.latest_fault_report())
-        if name == "ros_graph":
-            return self._ros_graph()
-        if name == "capabilities":
-            return self._capabilities()
-        raise ValueError(f"unknown diagnostic: {name}")
-
-    def _ros_graph(self):
-        sources = (self.nodes.streams[key]["robot_topic"] for key in ("motion_info", "imu", "joints"))
-        publishers = {topic: self.nodes.robot.count_publishers(topic) for topic in sources}
-        # The canvas truncates long lists. Show the monitored sources first.
-        topics = self.nodes.robot.get_topic_names_and_types()
-        return {"publishers": publishers,
-                "nodes": self.nodes.robot.get_node_names_and_namespaces(),
-                "topics": sorted(topics, key=lambda item: item[0] not in publishers)}
-
-    @functools.cached_property
-    def _capabilities_json(self):
-        return json.dumps(self._diagnostic("capabilities"), ensure_ascii=False, allow_nan=False)
-
-    def _capabilities(self):
-        return {
-            "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
-            "model_source": "configuration",
-            "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
-            "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
-            "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
-            "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
-            "hardware_validated": False,
-        }
+        if name in NATIVE_REPORTS:
+            return _state_json_value(self.nodes.native.report(NATIVE_REPORTS[name][0]))
+        if name in self.ODOM_KEYS:
+            return self._stream_response(name)
+        if name in LIDAR_CARDS: return {**self.streams[name], **self.nodes.lidar_status(name)}
+        return {"state": "running", **self.streams[name]}
 
 
 class M20MotionPlugin:
@@ -818,12 +831,100 @@ class M20ChargePlugin:
         return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
 
 
+LIGHT_SWITCHES = {"off": False, "on": True}
+
+
+def _light_reply(reply: object) -> dict:
+    """Preserve the native envelope. Only explicit zero ErrorCode acknowledges."""
+    if not isinstance(reply, dict):
+        return {"state": "invalid_reply"}
+    result = _state_json_value(reply)
+    if result.get("state") == "disabled":
+        return result
+    body = result.get("PatrolDevice")
+    # BasicServerClient.request already matched the reply's Type/Command.
+    if not isinstance(body, dict):
+        return {**result, "state": "invalid_reply"}
+    acknowledged = False
+    for section in (body.get("Items"), body, result):
+        if not isinstance(section, dict) or "ErrorCode" not in section:
+            continue
+        code = section["ErrorCode"]
+        if type(code) not in (int, str) or code == "":
+            return {**result, "state": "invalid_reply"}
+        if code not in (0, "0"):
+            return {**result, "state": "rejected", "vendor_error_code": code}
+        acknowledged = True
+    if not acknowledged:
+        return {**result, "state": "unconfirmed", "reason": "missing_result"}
+    return {**result, "state": "acknowledged"}
+
+
+def _send_lights(native, front: bool, rear: bool) -> dict:
+    try:
+        reply = native.request(1101, 2, {"Front": int(front), "Back": int(rear)})
+    except TimeoutError:
+        result = {"state": "unconfirmed", "reason": "reply_timeout"}
+    except OSError:
+        result = {"state": "unconfirmed", "reason": "transport_error"}
+    except ValueError:
+        result = {"state": "invalid_reply"}
+    else:
+        result = _light_reply(reply)
+    return {
+        **result,
+        "requested_front": front,
+        "requested_rear": rear,
+        "physical_state_confirmed": False,
+    }
+
+
+def _light_switch_prop(description: str) -> dict:
+    return {
+        "type": "string",
+        "enum": list(LIGHT_SWITCHES),
+        "default": "off",
+        "description": description,
+    }
+
+
+class M20LightsPlugin:
+    def __init__(self, nodes): self.nodes = nodes
+
+    def get_tool(self):
+        return tool("lights", "actuator", "Lynx M20 front and rear lights control", {
+            "type": "object",
+            "properties": {
+                "front": _light_switch_prop("Front lamp: on or off"),
+                "rear": _light_switch_prop("Rear lamp: on or off"),
+            },
+            "required": ["front", "rear"],
+        })
+
+    def start(self): pass
+    def stop(self): pass
+
+    def dispatch(self, action, args):
+        if action in ("start", "info"): return {"state": "ready"}
+        if action == "stop": return {"state": "idle"}
+        if action != "lights":
+            raise ValueError(f"Unsupported lights action: {action}")
+        front, rear = args.get("front"), args.get("rear")
+        if (
+            not isinstance(front, str)
+            or front not in LIGHT_SWITCHES
+            or not isinstance(rear, str)
+            or rear not in LIGHT_SWITCHES
+        ):
+            raise ValueError("front and rear must each be 'on' or 'off'")
+        return _send_lights(self.nodes.native, LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear])
+
+
 class M20DevicePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tool(self):
-        return tool("device", "actuator", "山猫 M20 灯光、使用模式和休眠管理", action_schema(
+        return tool("device", "actuator", "山猫 M20 使用模式和休眠管理", action_schema(
             {
-                "lights": (["front", "rear"], "独立设置前后照明灯"),
                 "mode": (["mode"], "切换常规、导航或辅助模式"),
                 "sleep": ([], "进入休眠；仅趴下且处于常规/辅助模式时允许"),
                 "wake": ([], "退出休眠"),
@@ -831,7 +932,6 @@ class M20DevicePlugin:
                 "sleep_status": ([], "查询休眠状态"),
             },
             {
-                "front": {"type": "boolean"}, "rear": {"type": "boolean"},
                 "mode": {"type": "string", "enum": ["normal", "navigation", "assist"]},
                 "enabled": {"type": "boolean"}, "minutes": {"type": "integer", "minimum": 5, "maximum": 30},
             },
@@ -841,7 +941,6 @@ class M20DevicePlugin:
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
-        if action == "lights": return self.nodes.native.request(1101, 2, {"Front": int(args["front"]), "Back": int(args["rear"])})
         if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
         if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
         if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
@@ -878,9 +977,12 @@ def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        for name, stream in (("camera_front", "video1"), ("camera_rear", "video2")):
+            url = f"rtsp://{nodes.native.host}:8554/{stream}"
+            plugins.append(M20CameraPlugin(nodes, namespace, name, url))
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 

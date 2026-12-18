@@ -27,7 +27,7 @@ Standard 和 Pro 的雷达卡都以 `sensor/pointcloud` 发布，每帧最多 10
 
 M20 Pro 需要在 **GOS** 的雷达驱动配置 `/opt/robot/share/node_driver/config/config.yaml` 中启用 `send_separately: true`。确认 `rsdriver.service` 已加载该配置，前雷达 `lidar` 订阅 `/LIDAR/POINTS`，后雷达 `lidar_rear` 订阅 `/LIDAR/POINTS2`。合流时无法可靠区分两颗雷达，驱动不会把一路数据复制到两张卡上。
 
-`state` 每秒推送一次。连续 3 秒没有有效新帧时雷达标记为 `stale`，源时钟回退后需观察到新时间戳继续递增才恢复。独立 `motion_info` 保留厂商的 `payload` 字段，聚合摘要仅省略零载荷。非有限浮点值统一显示为 `null`。
+`state` 每秒推送一次。连续 3 秒没有有效新帧时雷达标记为 `stale`，源时钟回退后需观察到新时间戳继续递增才恢复。`/MOTION_INFO` 仅用于聚合状态、运动反馈和 Pro 里程计，聚合摘要省略零载荷。非有限浮点值统一显示为 `null`。
 
 若 `stream_status` 报告 `publish_error`，可查询 `state.publish_errors` 定位失败的话题。单路发布成功后自动清除该路错误。Core 发布进程异常退出时驱动停止并由 Compose 的 `restart: always` 重启。
 
@@ -42,9 +42,22 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动：起立、趴下、软急停、4 种官方步态、归一化轴控制、导航速度与停止。`axis`/`velocity` 支持 `duration`：留空默认 1 秒，大于 0 时持续刷新并到期自动归零，明确设为 0 时持续到独立 `stop`；底层 0.5 秒失联看门狗保持生效。ROS 2 起立会按文档等待反馈后执行 `state=1 → state=17`。
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
-- 设备与状态：前后灯、常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表。
-- 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
-- M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
+- 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
+- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池和温度（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
+- `imu` 将 `/IMU` 的姿态、角速度和线加速度等字段以 `data/json` 发布到 `/<ns>/lynx_m20/imu`。
+- 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
+- 三张原生状态卡读取心跳触发的 `1002/4`、`1002/5`、`1002/6` 上报。直接查询返回缓存的原协议报文，画布只发布 `Items`。有效样本满 3 秒过期，错误或全空上报记入 `state.basic_server.report_errors`。等待回复超时不清空缓存，也不延长有效期。TCP 断开时清空缓存，重连后等待新上报。
+- 双路相机在启动卡片时拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。`info` 在启动前即可返回 `motus.camera/1` 声明，视场角未标定，`half_fov_rad` 为 `null`，`source` 为 `unknown`。查询中的 `source_url` 和 `source_format` 描述输入源，`topic_out` 只发布 `image/jpeg`。编码上限为 30 FPS，低帧率输入不补帧。断流后自动重连。重复启动不延长首帧等待时间，停止时工作线程尚未退出会返回 `stream_state=stopping`。
+- M20 Pro 额外开放里程计、定位初始化、单点导航、取消和状态查询。日常速度监控只添加 `odometry`。它将 `/MOTION_INFO` 的前向、侧向和偏航速度逐帧发布至 `/<ns>/lynx_m20/state/odom`（`motus.odom/1`），状态见 `state.stream_status.odom`。`rate_hz=0` 表示未指定固定频率。
+- 需要原始位姿时单独添加 Pro 的 `odometry_raw`。它声明从本体 `/ODOM` 转发到 Core 域 42 的 `/<ns>/lynx_m20/odometry`（`data/odometry`），状态见 `state.stream_status.odometry`。两张卡各有一个输出，原始话题无数据不影响速度流。
+- 标准速度流仅采用通过时钟偏差检查且不晚于接收时刻的机器人时间，否则使用回调入口的接收时间。每条样本的 `vendor.stamp_source` 标明来源。定位上报错误时，`vendor.localization.report_state` 标明异常，定位码和置信度置空，速度照常发布。
+
+### 已有调用方迁移
+
+- **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
+- **Standard 和 Pro** 的 `native_motion_status`、`native_device_status`、`native_basic_status` 由主动 TCP 查询改为读取心跳缓存。调用方需处理 `waiting`、`stale` 和错误状态。
+- **Standard 和 Pro** 的前后相机输出由 RTSP 地址改为 `image/jpeg`。旧画布需将原有连线改绑到 `camera_front` 或 `camera_rear` 的 JPEG 话题。直接拉流时，默认查询和 `action=read` 均用 `source_url`、`source_format` 取代原来的 `url`、`format`。
+- **仅 Pro** 的旧画布如需保留 `data/odometry` 连线，请将来源改绑到 `odometry_raw`。只需速度且支持 `state/odom` 的消费者使用 `odometry`。
 
 ## 型号边界
 
@@ -54,16 +67,13 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 ## 标准部署与共享运行时
 
+- 相机依赖 FFmpeg 解码 H.265。对比共用 15 个基础层的 ARM64 镜像 `release.261215.dd16289` 和 `release.261217.5651d44`，加入 FFmpeg 后，APT 层压缩大小从 3,341 字节增至 104,632,509 字节，增加约 99.8 MiB。该层未压缩的 tar 数据增加约 255.1 MiB，实际占用随基础镜像和依赖版本变化。
 - 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
 - 本体 ROS Domain 0 只启用 GOS 本机雷达使用的回环地址和经校验的机器人网卡地址（`10.21.31.0/24` 或 `10.21.33.0/24`）。父进程在创建 DDS 参与者前加载机器人配置，`ros.core_domain_id` 为 `null`。独立发布进程使用只读挂载的 `dds-local.xml` 接入 Core Domain 42。缺少该文件或机器人路由时启动失败。
 - 现场 M20 Pro 可通过持久环境变量 `M20_MODEL_VARIANT=pro` 或上文的宿主机配置选择型号。切换镜像后核对生效的型号，不要直接修改运行容器。
 - 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
-- `joints` 只输出 `sensor/skeleton` 骨架（`/<ns>/lynx_m20/state/joints`），与其它驱动一致；原始关节 JSON 只保留在 `state` 聚合快照里。
-- 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
-- `errors` 取自 [basic_server 协议](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/) 的 TCP 主动上报（`1002:3`）。每秒发布最新快照，手动查询也只读缓存，不发送故障查询或获取控制请求的 TCP 锁。两次刷新间出现并恢复的故障可能不会显示。首次上报前显示 `waiting`，超过 3 秒未更新显示 `stale`，心跳失败时清除旧报告并显示 `unavailable`。协议错误码非零显示 `error`，格式异常显示 `invalid`。只有新鲜、有效的空列表才表示未报告故障。
-- `errors`、`capabilities` 和 `ros_graph` 在各自话题有订阅者时每秒发布一次，内容不变也会刷新，方便画布重新连接。`capabilities` 复用配置快照。
-- 保留原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
-- Card 生命周期与业务动作分离：`info` 返回 `ready`，`start` 对传感器返回 `running`、对执行器返回 `ready`，`stop` 返回 `idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
+- 保留原厂协议和控制路径。传感器接口变化见[已有调用方迁移](#已有调用方迁移)。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
+- Card 生命周期与业务动作分离：`info`/`start`/`stop` 分别按公司契约返回 `ready`、`ready`（流式可为 `running`）、`idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
 - 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
 - 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。
 
@@ -71,13 +81,9 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 在 M20 Pro 上使用提交 `78cb6635` 的驱动，通过 Agent Core 监控 WebSocket 只读采样 10 秒，前后雷达各收到 101 帧，每帧 10,000 个有效点，状态收到 11 帧。统计可能包含连接时的缓存帧。该结果仅覆盖当时的传感器数据流，后续退出和故障恢复修改需单独验证。
 
-已在静止的 M20 Pro 实机上只读订阅 `/JOINTS_DATA` 和 `/IMU`，并确认现有驱动会持续转发原始关节数据。采集到的关节数据已在开发机回放，验证每帧能转换为完整的 16 关节骨架数据。另用官方 [SDK 编码公式](https://github.com/DeepRoboticsLab/sdk_deploy/blob/aebe93a7db39ecfec01af40ba269b8456b733d94/src/M20_sdk_deploy/interface/robot/simulation/mujoco_simulation_ros2.py) 和 [URDF](https://github.com/DeepRoboticsLab/deep_robotics_model/blob/d87167d022441480821c5b952781b51ff7521b4c/M20/urdf/M20.urdf) 离线核对了关节顺序、轴方向和零点偏移。
+已在静止的 M20 Pro 实机上只读订阅 `/JOINTS_DATA` 和 `/IMU`。采集到的关节数据已在开发机回放，验证每帧能转换为完整的 16 关节骨架数据。另用官方 [SDK 编码公式](https://github.com/DeepRoboticsLab/sdk_deploy/blob/aebe93a7db39ecfec01af40ba269b8456b733d94/src/M20_sdk_deploy/interface/robot/simulation/mujoco_simulation_ros2.py) 和 [URDF](https://github.com/DeepRoboticsLab/deep_robotics_model/blob/d87167d022441480821c5b952781b51ff7521b4c/M20/urdf/M20.urdf) 离线核对了关节顺序、轴方向和零点偏移。
 
-2026-12-17 在 M20 Pro（AOS 脱敏标识 `9e9897f79c`，发布记录 `1.1.7`）上只读验证。首次采样 6 秒仅发送 6 次心跳，收到 15 条 `1002:3` 主动上报，均含空的 `ErrorList`。随后本地驱动通过 SSH 转发连接实机，仅允许发送 `100:100`。第 4 次心跳在本地模拟接收超时，故障卡从 `received` 转为 `unavailable`，重连后经 `waiting` 恢复为 `received`。这轮收到 13 条故障上报，49 次手动读与发布结果的状态一致，观测到的 `BasicStatus.MotionState` 始终为 `0`。
-
-此次未下发运动、`stopmotion` 或 `soft_estop` 指令。原生软急停仅用模拟报文验证，未测实机响应时间。合并前仍需现场记录机器标识、固件与驱动版本、心跳超时和重连期间原生停止与软急停的指令回执、时间戳和独立运动状态反馈。现有心跳和原生控制请求仍共用 TCP 锁。
-
-当前版本仍需现场验证 Fast DDS 发现、骨架与实机的动态同步、速度方向、选配件、充电及 Pro 导航。联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+当前合并版本尚待真机回归，骨架与实机动态同步、Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
 ## Battery
 
@@ -105,3 +111,29 @@ source timestamps; `info` reports the stream status. Other BMS fields
 temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
+
+## Lights
+
+The standalone `lights` actuator card is registered on both Lynx M20 Standard
+and Pro variants. Because native `basic_server` command `1101/2` always writes
+both lamps together (`{"Front": 0|1, "Back": 0|1}`) and M20 Pro firmware
+provides no verified lamp readback (`1002/5` returns `ErrorCode: 57347`), the
+card exposes two required switch dropdowns directly without an extra `action`
+field:
+
+- `front`: `"off"` or `"on"` (default `"off"`)
+- `rear`: `"off"` or `"on"` (default `"off"`)
+
+Responses preserve the native reply, classify `acknowledged` (only on explicit
+zero `ErrorCode`), `rejected`, `unconfirmed` (timeout, transport error, or
+missing result), `invalid_reply`, or `disabled` (when `basic_server.enabled` is
+`false`), and always report `physical_state_confirmed: false`. Card lifecycle
+calls (`start`, `info`, `stop`) return `ready`/`idle` without transmitting lamp
+commands.
+
+**Breaking change:** the `device` card no longer exposes or dispatches `lights`,
+`front`, or `rear`, and the switch values changed from booleans to `"off"`/`"on"`.
+A canvas or Solution that switched lamps through `device` fails with
+`Unsupported device action: lights` after upgrading; replace that step with the
+standalone `lights` card. See
+`acceptance/basic-lights.md` for hardware acceptance checks.

@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from queue import Queue
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -166,15 +167,10 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_continuous_state_stream_info_returns_authoritative_topic_out(self):
         class FakeStateNodes:
             state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
-            diagnostic_topics = {name: [{"topic": f"/host/lynx_m20/{name}", "format": "data/json"}]
-                                 for name in m20.DIAGNOSTICS}
             streams = {
-                "motion_info": {"robot_topic": "/MOTION_INFO", "topic": "/host/lynx_m20/motion_info", "format": "data/json"},
+                "joints": {"robot_topic": "/JOINTS_DATA", "topic": "/host/lynx_m20/state/joints", "format": "sensor/skeleton"},
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
                 "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
-            }
-            rtsp_streams = {
-                "camera_front": {"url": "rtsp://10.21.31.103:8554/video1", "format": "video/h265"},
             }
 
         plugin = m20.M20StatePlugin(FakeStateNodes())
@@ -183,46 +179,106 @@ class LynxM20ContractTests(unittest.TestCase):
             for definition in plugin.get_tools()
             if "topic_out" in definition
         }
-        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "video/h265"}
+        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "sensor/skeleton"}
 
         for topic_out in static_topics.values():
             for output in topic_out:
                 self.assertIn(output["format"], canvas_formats)
 
-        for name in static_topics:
+        for name in FakeStateNodes.streams:
             info = plugin.dispatch("info", {"_tool_name": name})
             self.assertEqual("ready", info["state"])
             self.assertEqual(static_topics[name], info["topic_out"])
-        self.assertEqual(len(static_topics), len({outputs[0]["topic"] for outputs in static_topics.values()}))
+
+    def test_front_and_rear_camera_lifecycle_and_jpeg_output(self):
+        from common.camera_info import parse
+
+        frame = b"\xff\xd8jpeg\xff\xd9"
+        messages = SimpleNamespace(CompressedImage=lambda: SimpleNamespace(header=SimpleNamespace()))
+        for name, path in (("camera_front", "video1"), ("camera_rear", "video2")):
+            with (self.subTest(camera=name), patch.dict(sys.modules, {"sensor_msgs.msg": messages}),
+                  patch.object(threading, "Thread") as worker, patch.object(time, "monotonic", return_value=1) as clock):
+                nodes = Mock(native=protocol.BasicServerClient({}))
+                nodes.core.errors.return_value = {}
+                url = f"rtsp://10.21.31.103:8554/{path}"
+                camera = m20.M20CameraPlugin(nodes, "host", name, url)
+                port = {"topic": f"/host/lynx_m20/{name}", "format": "image/jpeg"}
+                expected = dict(port, schema="motus.camera/1", id=f"deep_robotics/lynx_m20/{name}",
+                                width=480, height=360, half_fov_rad=None, source="unknown")
+                self.assertEqual([port], camera.get_tool()["topic_out"])
+
+                def dispatch(action):
+                    reply = camera.dispatch(action, {})
+                    self.assertEqual([port], reply.pop("topic_out"))
+                    if action == "info":
+                        spec, = reply.pop("camera_info")
+                        self.assertEqual(expected, {k: spec[k] for k in expected})
+                        self.assertFalse(parse(spec).known)
+                    return reply
+
+                self.assertEqual({"state": "ready", "stream_state": "idle"}, dispatch("info"))
+                loading = {"state": "loading", "stream_state": "waiting", "message": "等待相机首帧"}
+                worker.return_value.is_alive.return_value = True
+                self.assertEqual(loading, dispatch("start"))
+                clock.return_value = 2
+                self.assertEqual(loading, dispatch("info"))
+                self.assertEqual(loading, dispatch("start"))
+                clock.return_value = 1 + camera.STARTUP_SECONDS
+                timeout = dispatch("info")
+                self.assertEqual("error", timeout["state"])
+                self.assertEqual(timeout, dispatch("start"))
+                worker.assert_called_once()
+
+                camera._process = Mock(**{"poll.return_value": None})
+                self.assertEqual({"state": "waiting", "source_url": url, "source_format": "video/h265"}, dispatch(name))
+                camera._read_frames([b"\xff\xd8partial", frame[:1], frame[1:-1], frame[-1:]])
+                publish = nodes.core.create_publisher.return_value.publish
+                publish.assert_called_once()
+                image = publish.call_args.args[0]
+                self.assertIs(nodes.robot.get_clock().now().to_msg(), image.header.stamp)
+                self.assertEqual(("jpeg", "B", frame), (image.format, image.data.typecode, image.data.tobytes()))
+                for action in (name, "info"):
+                    self.assertEqual("running", dispatch(action)["state"])
+                nodes.core.errors.return_value = {port["topic"]: "publish_failed"}
+                self.assertEqual({"state": "error", "stream_state": "publish_error", "error": "publish_failed"},
+                                 dispatch("info"))
+                nodes.core.errors.return_value = {}
+                self.assertEqual("running", dispatch("info")["state"])
+                for action in ("stop", "info"):
+                    self.assertEqual({"state": "idle", "stream_state": "stopping"}, dispatch(action))
+                self.assertEqual("error", dispatch("start")["state"])
+                worker.assert_called_once()
+                worker.return_value.is_alive.return_value = False
+                self.assertEqual({"state": "idle"}, dispatch("stop"))
+                self.assertEqual(loading, dispatch("start"))
+                self.assertEqual(2, worker.call_count)
 
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
-        class FakePublisher:
-            def __init__(self): self.messages = []
-            def publish(self, message): self.messages.append(message)
-
-        class FakeString:
-            def __init__(self): self.data = ""
-
         class FakeImu:
             def __init__(self):
                 self.orientation = {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}
 
         nodes = object.__new__(m20.M20Nodes)
         nodes.lock = threading.Lock()
-        nodes.values = {}
-        nodes._received_at = {}
-        publisher = FakePublisher()
-        callback = nodes._callback("imu", publisher, as_json=True, string_type=FakeString)
+        nodes.values, nodes._received_at, nodes._publish_errors = {}, {}, {}
+        publisher = Mock()
+        callback = nodes._callback("imu", publisher, as_json=True, string_type=SimpleNamespace)
         callback(FakeImu())
 
-        payload = json.loads(publisher.messages[0].data)
+        payload = json.loads(publisher.publish.call_args.args[0].data)
         self.assertEqual({"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, payload["orientation"])
         self.assertEqual(payload, nodes.values["imu"])
+
+    def test_json_state_streams_use_agent_core_compatible_format(self):
+        source = (DRIVER / "device.py").read_text()
+        self.assertNotIn('("imu", Imu, "/IMU", "data/imu"', source)
+        self.assertIn('("imu", Imu, "/IMU", "data/json"', source)
+        self.assertIn("core_msg_type = String if as_json else msg_type", source)
 
     def test_joint_mapping_matches_urdf_and_sdk_angles(self):
         import xml.etree.ElementTree as ET
 
-        urdf = m20.M20StatePlugin(None).dispatch("model", {"_tool_name": "model"})["urdf"]
+        urdf = m20.M20StatePlugin(SimpleNamespace(streams={})).dispatch("model", {"_tool_name": "model"})["urdf"]
         names = [joint.get("name") for joint in ET.fromstring(urdf).findall("joint")]
         encoded = (20, -290, 48, 370, -19, -69, 313, 380, -18, 292, -46, 390, 17, 67, -315, 400)
         angles = (-5, -61, 112, 370, 6, -62, 113, -380, -7, 63, -114, 390, 8, 64, -115, -400)
@@ -247,148 +303,6 @@ class LynxM20ContractTests(unittest.TestCase):
                 {"data_id": 3, "position": 42}]
         joints = m20._joint_frame({"data": {"joints_data": rows}})["joints"]
         self.assertEqual([4, -2, None, -8], [joint["q"] for joint in joints[3::4]])
-
-    def test_diagnostics_publish_independently_and_retry_without_tcp(self):
-        pubs = {name: Mock() for name in ("ros_graph", "errors", "capabilities")}
-        robot, native = Mock(), Mock(enabled=True)
-        robot.get_topic_names_and_types.return_value = [("/BATTERY_DATA", ["drdds/msg/BatteryData"]),
-                                                       ("/IMU", ["sensor_msgs/msg/Imu"])]
-        robot.get_node_names_and_namespaces.return_value = []
-        robot.count_publishers.side_effect = [RuntimeError("graph unavailable"), 1, 1, 1]
-        report = {"PatrolDevice": {"Items": {"ErrorList": []}}}
-        native.latest_fault_report.side_effect = [({"bad": object()}, None, None), (report, None, None)]
-        streams = {k: {"robot_topic": "/" + k.upper()} for k in ("imu", "motion_info", "joints")}
-        plugin = m20.M20StatePlugin(SimpleNamespace(native=native, robot=robot, streams=streams, is_pro=True,
-                                                    diagnostic_pubs=pubs, string_type=SimpleNamespace))
-        with patch.dict(sys.modules, {"std_msgs.msg": None}):
-            plugin._publish_diagnostics()
-            self.assertEqual([0, 0, 1], [p.publish.call_count for p in pubs.values()])
-            plugin._publish_diagnostics()
-        native.request.assert_not_called()
-        frames = {k: json.loads(p.publish.call_args.args[0].data) for k, p in pubs.items()}
-        self.assertEqual({"state": "received", **report}, frames["errors"])
-        self.assertEqual("configuration", frames["capabilities"]["model_source"])
-        self.assertEqual(1, frames["ros_graph"]["publishers"]["/IMU"])
-        self.assertEqual(["/IMU", "/BATTERY_DATA"], [t[0] for t in frames["ros_graph"]["topics"]])
-        self.assertEqual([1, 1, 2], [p.publish.call_count for p in pubs.values()])
-
-    def test_diagnostics_refresh_unchanged_data_only_while_subscribed(self):
-        pubs = {name: Mock() for name in ("ros_graph", "errors", "capabilities")}
-        for p in pubs.values():
-            p.subscribers.return_value = 0
-        robot, native = Mock(), Mock(enabled=True)
-        robot.get_topic_names_and_types.return_value = [("/IMU", ["sensor_msgs/msg/Imu"])]
-        robot.get_node_names_and_namespaces.return_value = []
-        robot.count_publishers.return_value = 1
-        streams = {k: {"robot_topic": "/IMU"} for k in ("imu", "motion_info", "joints")}
-        native.latest_fault_report.return_value = ({"PatrolDevice": {"Items": {"ErrorList": []}}}, None, None)
-        nodes = SimpleNamespace(native=native, robot=robot, streams=streams, is_pro=True,
-                                diagnostic_pubs=pubs, string_type=SimpleNamespace)
-        plugin = m20.M20StatePlugin(nodes)
-        plugin._publish_diagnostics()
-        self.assertEqual([0, 0, 0], [p.publish.call_count for p in pubs.values()])
-        native.latest_fault_report.assert_not_called()
-        robot.get_topic_names_and_types.assert_not_called()
-        for p in pubs.values():
-            p.subscribers.return_value = 1
-        plugin._publish_diagnostics()
-        plugin._publish_diagnostics()
-        self.assertEqual([2, 2, 2], [p.publish.call_count for p in pubs.values()])
-        pubs["ros_graph"].subscribers.return_value = 0
-        plugin._publish_diagnostics()
-        self.assertEqual([2, 3, 3], [p.publish.call_count for p in pubs.values()])
-
-    def test_fault_status(self):
-        native = protocol.BasicServerClient({})
-        status = m20.M20StatePlugin(SimpleNamespace(native=native))._fault_status
-        self.assertEqual({"state": "waiting"}, status(None))
-        self.assertEqual({"state": "unavailable", "age_s": None, "error": "timeout"}, status(None, error="timeout"))
-
-        def state(items):
-            result = status({"PatrolDevice": {"Items": items}})
-            json.dumps(result, allow_nan=False)
-            return result["state"]
-
-        for code in (0, "0", "0x0000"):
-            self.assertEqual("received", state({"ErrorCode": code, "ErrorList": []}))
-        self.assertEqual("error", state({"ErrorCode": 9}))
-        for code in (None, False, [], math.nan):
-            self.assertEqual("invalid", state({"ErrorCode": code, "ErrorList": []}))
-        for items in ({}, {"ErrorList": 0}, {"ErrorList": [None]}, {"ErrorList": [{}]}):
-            self.assertEqual("invalid", state(items))
-        native.enabled = False
-        self.assertEqual({"state": "disabled"}, status(None, error="timeout"))
-
-    def test_fault_reports_after_heartbeat_reply_refresh_the_cache(self):
-        native = protocol.BasicServerClient({})
-        plugin = m20.M20StatePlugin(SimpleNamespace(native=native, streams={}, rtsp_streams={}))
-        native._tcp = Mock()
-        for mid, (kind, command) in enumerate((("1002", "3"), ("0X0000 03EA", "0x0000 0003")), 1):
-            faults = [{"errorCode": 32769, "component": mid}]
-            body = {"Type": kind, "Command": command, "Items": {"ErrorList": faults}}
-            data = json.dumps({"PatrolDevice": body}).encode()
-            report = protocol.HEADER.pack(protocol.SYNC, len(data), 0, 1) + data
-            native._tcp.recv.side_effect = [protocol.encode_frame(mid, 100, 100) + report, TimeoutError()]
-            with patch.object(time, "monotonic", return_value=mid):
-                native.request(100, 100)
-                reply = plugin.dispatch("read", {"_tool_name": "errors"})
-                self.assertEqual("received", reply["state"])
-                self.assertEqual(faults, reply["PatrolDevice"]["Items"]["ErrorList"])
-        with patch.object(time, "monotonic", return_value=6):
-            self.assertEqual({"state": "stale", "age_s": 4}, plugin.dispatch("read", {"_tool_name": "errors"}))
-
-    @patch.object(protocol.socket, "create_connection")
-    def test_pending_fault_frame_does_not_delay_native_soft_estop(self, connect):
-        nodes = FakeNodes()
-        nodes.native = native = protocol.BasicServerClient({})
-        nodes.streams, nodes.rtsp_streams = {}, {}
-        errors = m20.M20StatePlugin(nodes)
-        report = protocol.encode_frame(0, 1002, 3, {"ErrorList": []})
-        tcp = connect.return_value
-        # A partial report is pending. Malformed neighbours must not consume the stop reply.
-        bad = b'{"PatrolDevice":null}'
-        malformed = protocol.HEADER.pack(protocol.SYNC, len(bad), 0, 1) + bad
-        tcp.recv.side_effect = [protocol.encode_frame(1, 100, 100) + report[:9],
-                                report[9:] + malformed + protocol.encode_frame(2, 2, 22, {"ErrorCode": 0}) + malformed,
-                                protocol.encode_frame(3, 100, 100)]
-        with patch.object(native._stop, "wait", side_effect=[False, True]):
-            native.start()
-            native._thread.join(1)
-        self.assertEqual(1, tcp.sendall.call_count)
-        self.assertEqual("waiting", errors.dispatch("read", {"_tool_name": "errors"})["state"])
-        reply = m20.M20MotionPlugin(nodes).dispatch("soft_estop", {"transport": "native"})
-        self.assertEqual(0, reply["PatrolDevice"]["Items"]["ErrorCode"])
-        sent = [protocol.decode_frame(c.args[0])[1]["PatrolDevice"] for c in tcp.sendall.call_args_list]
-        self.assertEqual([(100, 100), (2, 22)], [(p["Type"], p["Command"]) for p in sent])
-        self.assertEqual({"MotionParam": 2}, sent[1]["Items"])
-        self.assertEqual("received", errors.dispatch("read", {"_tool_name": "errors"})["state"])
-        self.assertEqual(100, native.request(100, 100)["PatrolDevice"]["Command"])
-        self.assertEqual(2, native.snapshot()["invalid_frames"])
-
-    @patch.object(protocol.socket, "create_connection")
-    def test_heartbeat_failure_invalidates_fault_reports_until_reconnect(self, connect):
-        native = protocol.BasicServerClient({})
-        first, second = Mock(), Mock()
-        connect.side_effect = [first, second]
-        report = protocol.encode_frame(0, 1002, 3, {"ErrorList": []})
-        first.recv.side_effect = [report + protocol.encode_frame(1, 100, 100), report[:9], TimeoutError()]
-        with patch.object(native._stop, "wait", side_effect=[False, False, True]):
-            native.start()
-            native._thread.join(1)
-        first.close.assert_called_once()
-        self.assertEqual((None, None, "TimeoutError"), native.latest_fault_report())
-        second.recv.return_value = report + protocol.encode_frame(3, 2, 22, {"ErrorCode": 0})
-        reply = native.request(2, 22, {"MotionParam": 2})
-        self.assertEqual(0, reply["PatrolDevice"]["Items"]["ErrorCode"])
-        cached, _, error = native.latest_fault_report()
-        self.assertIsNotNone(cached)
-        self.assertIsNone(error)
-
-    def test_json_state_streams_use_agent_core_compatible_format(self):
-        source = (DRIVER / "device.py").read_text()
-        self.assertNotIn('("imu", Imu, "/IMU", "data/imu"', source)
-        self.assertIn('("imu", Imu, "/IMU", "data/json"', source)
-        self.assertIn("core_msg_type = String if as_json or key == \"joints\" else msg_type", source)
 
     def test_motion_events_separate_request_acceptance_from_feedback(self):
         nodes = FakeNodes()
@@ -496,9 +410,10 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual(1, len(client._udp.sent))
 
     def test_device_commands_use_documented_native_protocol(self):
-        plugin = m20.M20DevicePlugin(FakeNodes())
-        lights = plugin.dispatch("lights", {"front": True, "rear": False})
+        nodes = FakeNodes()
+        lights = m20.M20LightsPlugin(nodes).dispatch("lights", {"front": "on", "rear": "off"})
         self.assertEqual((1101, 2, {"Front": 1, "Back": 0}), (lights["type"], lights["command"], lights["items"]))
+        plugin = m20.M20DevicePlugin(nodes)
         mode = plugin.dispatch("mode", {"mode": "assist"})
         self.assertEqual({"Mode": 2}, mode["items"])
         sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10})
@@ -512,22 +427,22 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
                          "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
-        nodes.rtsp_streams = {"camera_front": {"url": "rtsp://robot/front", "format": "video/h265"}}
-        nodes.diagnostic_topics = {name: [{"topic": f"/host/lynx_m20/{name}", "format": "data/json"}]
-                                   for name in m20.DIAGNOSTICS}
+        nodes.odom_stream = {"topic": "/host/lynx_m20/state/odom", "format": "state/odom"}
+        nodes.stream_status.return_value = {"state": "waiting"}
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
                    m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
-                   m20.M20DevicePlugin(nodes), m20.M20ProNavigationPlugin(nodes)]
+                   m20.M20DevicePlugin(nodes), m20.M20LightsPlugin(nodes),
+                   m20.M20ProNavigationPlugin(nodes)]
         bundle = DriverBundle(plugins)
         for definition in bundle.get_all_tools():
+            if definition["type"] == "resource":
+                continue
             name = definition["name"]
             with self.subTest(card=name):
                 nodes.reset_mock()
-                if definition["type"] == "resource":
-                    continue
                 self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
-                expected = "running" if definition["type"] == "sensor" else "ready"
+                expected = "running" if definition.get("topic_out") else "ready"
                 self.assertEqual(expected, bundle.dispatch(name, {"action": "start"})["state"])
                 self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
                 nodes.native.request.assert_not_called()
@@ -556,7 +471,7 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_unknown_device_and_navigation_actions_fail_without_commands(self):
         from unittest.mock import Mock
-        for cls in (m20.M20DevicePlugin, m20.M20ProNavigationPlugin):
+        for cls in (m20.M20DevicePlugin, m20.M20LightsPlugin, m20.M20ProNavigationPlugin):
             nodes = Mock()
             plugin = cls(nodes)
             with self.assertRaises(ValueError):
@@ -596,7 +511,6 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_container_preserves_repository_depth_for_entrypoint(self):
         dockerfile = (DRIVER / "Dockerfile").read_text()
-        self.assertIn("COPY resource/ /work/deep_robotics/lynx_m20/resource/", dockerfile)
         self.assertIn("/work/deep_robotics/lynx_m20/", dockerfile)
         self.assertIn("python3 /work/deep_robotics/lynx_m20/main.py", dockerfile)
         self.assertNotIn("python3 /work/main.py", dockerfile)
@@ -624,6 +538,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.nodes = object.__new__(m20.M20Nodes)
         self.nodes.lock = threading.Lock()
         self.nodes.values, self.nodes._received_at = {}, {}
+        self.nodes._publish_errors = {}
         self.nodes.robot = Mock()
         self.nodes.core = SimpleNamespace(errors=dict)
         self.nodes.native = protocol.BasicServerClient({})
@@ -652,11 +567,11 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
     def test_joint_stream_recovers_from_invalid_frames(self):
         nodes = self.nodes
-        nodes._joint_drops = {}
-        nodes._joint_error = None
+        nodes._joint_drops = 0
+        nodes._joint_invalid = False
         nodes.streams["joints"] = dict(topic="/skeleton", robot_topic="/JOINTS_DATA")
         skeleton = Mock()
-        receive = nodes._callback("joints", skeleton, as_json=False, string_type=SimpleNamespace)
+        receive = nodes._callback("joints", skeleton, string_type=SimpleNamespace)
         with patch("builtins.print") as log:
             receive({})
             receive({"data": {"joints_data": [{"data_id": 3, "position": 1}]}})
@@ -681,17 +596,169 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         status = nodes._stream_status("joints", time.monotonic(), {"/skeleton": "failed"})
         self.assertEqual("publish_error", status["state"])
 
-    def test_motion_json_keeps_payload_and_normalizes_nonfinite_values(self):
-        pub = Mock()
+    def test_state_omits_zero_payload_and_normalizes_nonfinite_values(self):
+        self.nodes.odom_publisher = None
         self.nodes._last_motion_state = self.nodes._last_gait = None
-        receive = self.nodes._callback("motion_info", pub, as_json=True, string_type=SimpleNamespace)
+        receive = self.nodes._callback("motion_info", None, string_type=SimpleNamespace)
         for load in (0.0, 6.25):
             receive({"data": {"payload": load, "vel_x": float("nan")}})
-            wire = json.loads(pub.publish.call_args.args[0].data)
-            self.assertEqual({"payload": load, "vel_x": None}, wire["data"])
             cached = self.nodes.snapshot()["motion_info"]["data"]
             self.assertIsNone(cached["vel_x"])
             self.assertEqual(load or None, cached.get("payload"))
+
+    def test_odometry_uses_measurement_or_arrival_time(self):
+        from common.odom import is_fresh
+
+        nodes = self.nodes
+        nodes.odom_publisher = Mock()
+        receive = nodes._callback("motion_info", None, string_type=SimpleNamespace)
+        now = 1_800_000_000_000
+        for sec, offset, origin in ((0, 0, "received"), (5, 0, "received"),
+                                    (1_799_999_999, -1000, "robot"), (1_800_000_001, 0, "received")):
+            with patch.object(time, "time_ns", return_value=now * 1_000_000):
+                receive({"header": {"stamp": {"sec": sec}}, "data": {"vel_x": 0}})
+            sample = nodes.values["odom"]
+            self.assertEqual((now + offset, origin), (sample["stamp_ms"], sample["vendor"]["stamp_source"]))
+            self.assertTrue(is_fresh(sample, now, 3000))
+            self.assertFalse(is_fresh(sample, now + 4500, 3000))
+            if sec * 1000 > now:
+                self.assertEqual(-1000, sample["vendor"]["stamp_skew_ms"])
+                self.assertTrue(sample["vendor"]["stamp_reason"])
+
+    def test_odometry_publish_failure_does_not_interrupt_motion_feedback(self):
+        nodes = self.nodes
+        nodes.streams["motion_info"] = {"topic": None, "robot_topic": "/MOTION_INFO"}
+        nodes.odom_stream = {"topic": "/core/state/odom", "robot_topic": "/MOTION_INFO"}
+        nodes.odom_publisher, nodes.publish_motion_event = Mock(), Mock()
+        nodes._last_motion_state = None
+        receive = nodes._callback("motion_info", None, string_type=SimpleNamespace)
+        nodes.odom_publisher.publish.side_effect = [None, RuntimeError("queue failed")]
+        receive({"data": {"vel_x": 0.25, "motion_state": {"state": 4}}})
+        self.assertEqual(0.25, nodes.values["motion_info"]["data"]["vel_x"])
+        self.assertEqual(0.25, nodes.values["odom"]["twist"][0])
+        receive({"data": {"vel_x": 0, "motion_state": {"state": 0}}})
+        self.assertEqual("fresh", nodes.stream_status("motion_info")["state"])
+        self.assertEqual("publish_error", nodes.stream_status("odom")["state"])
+        self.assertEqual(2, nodes.publish_motion_event.call_count)
+
+    def test_bad_localization_never_interrupts_motion_odometry(self):
+        nodes = self.nodes
+        nodes.odom_publisher = Mock()
+        nodes.streams["odometry"] = {"robot_topic": "/ODOM", "topic": "/core/odometry", "format": "data/odometry"}
+        nodes.odom_stream = {"robot_topic": "/MOTION_INFO", "topic": "/core/state/odom", "format": "state/odom"}
+        nodes.odom_interface = m20.build_interface(provides=["vx", "vy", "wz"])
+        receive = nodes._callback("motion_info", None, string_type=SimpleNamespace)
+        valid = {"LocationStatus": {"Location": 1, "Confidence": 0.0}}
+        nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 7, "Items": valid}})
+        receive({"data": {"vel_x": 0}})
+        self.assertEqual(0.0, nodes.values["odom"]["vendor"]["localization"]["confidence"])
+        for items in (None, [], {}, {"LocationStatus": None}, {"LocationStatus": {"Location": float("nan")}},
+                      {"ErrorCode": 57347}, {"ErrorCode": "9", "LocationStatus": {"Location": 1}}):
+            with self.subTest(items=items):
+                nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 7, "Items": items}})
+                nodes.odom_publisher.reset_mock()
+                receive({"data": {"vel_x": 0.25}})
+                nodes.odom_publisher.publish.assert_called_once()
+                sample = json.loads(nodes.odom_publisher.publish.call_args.args[0].data)
+                self.assertEqual([0.25, None, None, None, None, None], sample["twist"])
+                location = sample["vendor"]["localization"]
+                self.assertIn(location["report_state"], ("invalid", "error"))
+                self.assertIsNone(location["code"])
+        status = nodes.snapshot()["stream_status"]
+        self.assertEqual(("fresh", "waiting"), (status["odom"]["state"], status["odometry"]["state"]))
+        plugin = m20.M20StatePlugin(nodes)
+        args = {"_tool_name": "odometry"}
+        nodes.core.errors = Mock(return_value={"/core/odometry": "publish_failed"})
+        raw = plugin.dispatch("info", {"_tool_name": "odometry_raw"})
+        self.assertEqual("publish_error", raw["stream_state"])
+        self.assertNotIn("odom_interface", raw)
+        self.assertEqual("running", plugin.dispatch("odometry", args)["state"])
+        nodes.core.errors = Mock(return_value={"/core/state/odom": "worker_exited"})
+        for action in ("info", "start", "odometry"):
+            result = plugin.dispatch(action, args)
+            self.assertEqual(("publish_error", "worker_exited"), (result["stream_state"], result["error"]))
+            self.assertEqual("publish_error", result["stream_status"]["odom"]["state"])
+        nodes.core.errors = dict
+        self.assertEqual("running", plugin.dispatch("odometry", args)["state"])
+
+    def test_native_errors_do_not_publish_or_refresh_last_good_sample(self):
+        nodes, name = self.nodes, "native_motion_status"
+        nodes.streams[name] = {"topic": "/core/motion", "robot_topic": None, "format": "data/json"}
+        publisher = Mock()
+        nodes._native_publishers = {name: publisher}
+        plugin = m20.M20StatePlugin(nodes)
+
+        def dispatch(action):
+            return plugin.dispatch(action, {"_tool_name": name})
+
+        with (patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}),
+              patch.object(time, "monotonic", return_value=100) as clock):
+            def receive(items, delay=0):
+                nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 4, "Items": items}})
+                clock.return_value += delay
+                nodes._publish_native_reports()
+
+            for invalid in ({"ErrorCode": 57347}, {"BasicStatus": {"Gait": 0}}, {"MotionStatus": {}},
+                            {"MotorStatus": {"Joint": [None, {}, []]}}, []):
+                receive(invalid)
+                self.assertIn(dispatch("info")["stream_state"], ("error", "invalid"))
+                self.assertEqual("error", dispatch("start")["state"])
+            publisher.publish.assert_not_called()
+            good = {"ErrorCode": "0", "MotionStatus": {"Roll": 0}}
+            receive(good, delay=0.19)
+            receive({"ErrorCode": 57347, "MotionStatus": {"Roll": 9}})
+            receive({"MotionStatus": {"Roll": None}})
+            publisher.publish.assert_called_once()
+            self.assertEqual(good, dispatch(name)["PatrolDevice"]["Items"])
+            self.assertEqual(0.19, nodes.snapshot()["stream_status"][name]["age_s"])
+            nodes.core.errors = lambda: {"/core/motion": "publish_failed"}
+            self.assertEqual("publish_error", dispatch("info")["stream_state"])
+            nodes.core.errors = dict
+            clock.return_value = 103
+            self.assertEqual("stale", dispatch("info")["stream_state"])
+            self.assertEqual("stale", nodes.snapshot()["stream_status"][name]["state"])
+            receive(good)
+            self.assertEqual(2, publisher.publish.call_count)
+            self.assertEqual({}, nodes.native.snapshot()["report_errors"])
+
+    def test_tcp_timeout_preserves_reports_until_expiry(self):
+        client = self.nodes.native
+        client._tcp = Mock()
+        client._tcp.recv.side_effect = TimeoutError()
+        with patch.object(time, "monotonic", return_value=1) as clock:
+            for command, items in ((6, {"BasicStatus": {"Gait": 0}}), (7, {"LocationStatus": {"Location": 1}})):
+                client._remember({"PatrolDevice": {"Type": 1002, "Command": command, "Items": items}})
+            with self.assertRaises(TimeoutError):
+                client.request(1101, 2)
+            self.assertIn("PatrolDevice", client.report(6))
+            self.assertEqual(1, client.localization()["code"])
+            clock.return_value += protocol.REPORT_STALE_AFTER_S
+            self.assertEqual("stale", client.report(6)["state"])
+            self.assertEqual("stale", client.localization()["report_state"])
+
+    def test_tcp_disconnect_invalidates_pending_reports_until_reconnected(self):
+        nodes, name, publisher = self.nodes, "native_basic_status", Mock()
+        nodes._native_publishers = {name: publisher}
+        client, first, second = nodes.native, Mock(), Mock()
+        frame = protocol.encode_frame
+        first.recv.side_effect = [frame(0, 1002, 6, {"BasicStatus": {"Gait": 1}}) +
+                                  frame(0, 1002, 5, {"ErrorCode": 9}), b""]
+        second.recv.side_effect = [frame(2, 100, 100),
+                                   frame(3, 100, 100) + frame(0, 1002, 6, {"BasicStatus": {"Gait": 0}})]
+        with (patch.object(protocol.socket, "create_connection", side_effect=[first, second]),
+              patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)})):
+            with self.assertRaises(ConnectionError):
+                client.request(100, 100)
+            self.assertEqual("waiting", client.report(6)["state"])
+            self.assertEqual({}, client.snapshot()["report_errors"])
+            nodes._publish_native_reports()
+            publisher.publish.assert_not_called()
+            client.request(100, 100)
+            self.assertEqual("waiting", client.report(6)["state"])
+            client.request(100, 100)
+            nodes._publish_native_reports()
+            publisher.publish.assert_called_once()
+            self.assertEqual({"BasicStatus": {"Gait": 0}}, json.loads(publisher.publish.call_args.args[0].data))
 
     def test_compose_model_selection(self):
         import yaml
@@ -823,20 +890,37 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
     def test_dds_failure_is_local_and_clears_after_success(self):
         bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
-        front, rear, stop, node = Mock(), Mock(), Mock(), Mock()
-        front.publish.side_effect = [RuntimeError(), None]
-        node.create_publisher.side_effect = [front, rear]
-        lanes = [(Mock(), name, "std_msgs/msg/UInt8MultiArray", 1, SimpleNamespace(value=False),
-                  SimpleNamespace(value=0))
-                 for name in ("front", "rear")]
-        stop.is_set.side_effect = [False, False, True]
+        image, state = type("CompressedImage", (), {}), type("String", (), {})
+        types = {"sensor_msgs/msg/CompressedImage": image, "std_msgs/msg/String": state}
+        lanes = [(Queue(), topic, kind, depth, SimpleNamespace(value=False))
+                 for topic, kind, depth in (("camera_front", "sensor_msgs/msg/CompressedImage", 2),
+                                            ("state/odom", "std_msgs/msg/String", 10))]
+        for queue, topic, *_ in lanes:
+            queue.put_nowait(topic.encode())
+            queue.put_nowait(topic.encode())
+        first, second, stop, ready, node, ros = (Mock() for _ in range(6))
+        first.publish.side_effect = [RuntimeError(), None]
         errors = []
-        rear.publish.side_effect = lambda _: errors.append(bool(lanes[0][4].value))
-        modules = {"rclpy": Mock(), "rclpy.node": Mock(Node=Mock(return_value=node)),
-                   "rclpy.serialization": Mock(), "rosidl_runtime_py.utilities": Mock()}
+        second.publish.side_effect = lambda _: errors.append(lanes[0][-1].value)
+        node.create_publisher.side_effect = [first, second]
+        stop.is_set.side_effect = [False, False, True]
+        frame, sample = image(), state()
+        deserialize = Mock(side_effect=[frame, sample] * 2)
+        modules = {"rclpy": ros, "rclpy.node": Mock(Node=Mock(return_value=node)),
+                   "rclpy.serialization": Mock(deserialize_message=deserialize),
+                   "rosidl_runtime_py.utilities": Mock(get_message=types.__getitem__)}
         with patch.dict(sys.modules, modules), patch("common.logsafe.install"), patch.dict(os.environ):
-            bridge._publish_core("core.xml", 42, lanes, stop, Mock())
+            bridge._publish_core("core.xml", 42, lanes, stop, ready)
+        self.assertEqual([(image, "camera_front", 2), (state, "state/odom", 10)],
+                         [call.args for call in node.create_publisher.call_args_list])
+        self.assertEqual([(b"camera_front", image), (b"state/odom", state)] * 2,
+                         [call.args for call in deserialize.call_args_list])
+        self.assertEqual([(frame,)] * 2, [call.args for call in first.publish.call_args_list])
+        self.assertEqual([(sample,)] * 2, [call.args for call in second.publish.call_args_list])
         self.assertEqual([True, False], errors)
+        ready.set.assert_called_once_with()
+        node.destroy_node.assert_called_once_with()
+        ros.shutdown.assert_called_once_with()
 
     def test_dead_dds_worker_marks_stream_and_requests_restart_once(self):
         bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
