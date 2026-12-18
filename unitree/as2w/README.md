@@ -55,6 +55,17 @@ as `[vx, vy, vz, wx, wy, wz]`, with unmeasured axes represented by `null`.
 It reports vx, vy and yaw speed; no pose is declared. `start` and `info`
 return both output ports and the `odom_interface` declaration.
 
+The `device_diagnostics` sensor publishes `data/json` at
+`/<namespace>/state/device_diagnostics` while started. Its `read` action
+returns the same snapshot. The driver uses its existing
+`rt/lf/sportmodestate` subscription and preserves the raw `error_code`,
+including zero. `fresh` is true only for a valid code received less than one
+second ago. When feedback is missing, invalid, or at least one second old,
+the read result and stream both return `error_code: null`. `status`, `age_s`
+and `last_received_at_ms` describe the last sample. Fresh valid feedback
+restores the code automatically after a stream interruption.
+Interpret code values using the robot's firmware-specific documentation.
+
 The vendor-shaped `loco/state` JSON names its vectors explicitly as
 `velocity_x/y/z` and `position_x/y/z`; numeric suffixes are not published.
 Its planar velocity and position retain the firmware's odometry-world axes.
