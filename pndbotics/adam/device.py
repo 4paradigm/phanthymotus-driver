@@ -4789,6 +4789,12 @@ class ZedCameraPlugin:
         self._photo_waiters = 0
         self._latest_rgb = None
         self._rgb_sequence = 0
+        # Raw one-shot RGB-D snapshot for vision-guided alignment. Uses the
+        # same capture loop, returns uncropped left colour + full-resolution
+        # depth millimetres together with the left intrinsics.
+        self._grab_condition = threading.Condition(self._lock)
+        self._grab_waiter = 0
+        self._latest_grab = None
         self._state = {
             "state": "idle",
             "available": False,
@@ -5246,6 +5252,34 @@ class ZedCameraPlugin:
                 now = time.monotonic()
 
                 with self._lock:
+                    grab_requested = self._grab_waiter > 0
+                if grab_requested and self._capture_active():
+                    try:
+                        camera.retrieve_image(image, sl.VIEW.LEFT, sl.MEM.CPU)
+                        camera.retrieve_measure(depth, sl.MEASURE.DEPTH, sl.MEM.CPU)
+                        rgb = np.array(image.get_data(), copy=True)
+                        depth_m = np.array(depth.get_data(), copy=True)
+                        if depth_m.ndim == 3:
+                            depth_m = depth_m[:, :, 0]
+                        depth_mm = np.zeros(depth_m.shape, dtype=np.uint16)
+                        valid = np.isfinite(depth_m) & (depth_m > 0.0)
+                        depth_mm[valid] = np.clip(
+                            depth_m[valid] * 1000.0, 0.0, 65535.0).astype(np.uint16)
+                        with self._grab_condition:
+                            self._latest_grab = {
+                                "rgb": rgb,
+                                "depth_mm": depth_mm,
+                                "width": int(image.get_width()),
+                                "height": int(image.get_height()),
+                                "timestamp_ms": int(time.time() * 1000),
+                                "intrinsics": self._state.get("left_intrinsics"),
+                            }
+                            self._grab_condition.notify_all()
+                    except Exception as exc:
+                        if self._capture_active():
+                            self._set_error(f"grab capture failed: {exc}")
+
+                with self._lock:
                     rgb_enabled = (
                         self._card_enabled["camera_head"]
                         or self._photo_waiters > 0)
@@ -5559,6 +5593,8 @@ class ZedCameraPlugin:
 
 
     def dispatch(self, action, args):
+        if action == "grab":
+            return self._grab(args)
         tool_name = args.get("_tool_name", action)
         if tool_name not in self._CARD_NAMES:
             return {"state": self._state.get("state", "idle")}
@@ -5596,6 +5632,49 @@ class ZedCameraPlugin:
         if action in ("info", tool_name):
             return self._card_response(tool_name)
         return {"state": self._state.get("state", "idle")}
+
+    def _grab(self, args):
+        """Return one uncropped left RGB + full-resolution depth (mm) snapshot."""
+        import base64
+        try:
+            timeout = max(0.2, min(float(args.get("timeout_s", 3.0)), 10.0))
+        except (TypeError, ValueError):
+            timeout = 3.0
+        with self._lock:
+            if not self._running:
+                self.start()
+        with self._grab_condition:
+            self._grab_waiter += 1
+        try:
+            deadline = time.monotonic() + timeout
+            grab = None
+            with self._grab_condition:
+                while self._latest_grab is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._grab_condition.wait(min(0.05, remaining))
+                grab = self._latest_grab
+            if grab is None:
+                return {"success": False, "code": "CAMERA_TIMEOUT",
+                        "message": "no fresh ZED frame"}
+            rgb = grab["rgb"]
+            return {
+                "success": True,
+                "width": grab["width"],
+                "height": grab["height"],
+                "rgb_channels": int(rgb.shape[2]) if rgb.ndim == 3 else 1,
+                "rgb_b64": base64.b64encode(rgb.tobytes()).decode("ascii"),
+                "depth_mm_b64": base64.b64encode(
+                    grab["depth_mm"].tobytes()).decode("ascii"),
+                "timestamp_ms": grab["timestamp_ms"],
+                "intrinsics": grab["intrinsics"],
+            }
+        finally:
+            with self._grab_condition:
+                self._grab_waiter -= 1
+                if self._grab_waiter <= 0:
+                    self._latest_grab = None
 
 
 # ---------------------------------------------------------------------------
