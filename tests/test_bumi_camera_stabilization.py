@@ -46,10 +46,11 @@ def test_walking_and_finite_crop(fps, width):
     assert np.all(jitter(stable) < jitter(raw)*(.45 if width == 640 else 1.))
 
 
-@pytest.mark.parametrize('fps, gyro', [(15, False), (30, True)])
-def test_turn_retains_speed_and_damps_shake(fps, gyro):
+@pytest.mark.parametrize('fps, hz, min_used', [(15, 0, 0.), (30, 200, .9), (30, 20, .5)])
+def test_turn_retains_speed_and_damps_shake(fps, hz, min_used):
     # Render a cylindrical panorama through a Brown lens with 2 Hz yaw jitter.
     st, panorama = CameraStabilizer(BROWN), texture((440, 1000), 3621)
+    samples = st.body_gyro if hz == 20 else st.gyro
     xy = np.indices((240, 320), dtype=np.float32)[::-1].reshape(2, -1).T.copy()
     rays = cv2.undistortPoints(xy, K, np.array(BROWN['coeffs']))
     u, v = rays.reshape(240, 320, 2).transpose(2, 0, 1)
@@ -60,13 +61,12 @@ def test_turn_retains_speed_and_damps_shake(fps, gyro):
         t = i/fps
         yaw = speed*t+amp*math.sin(freq*t)
         frame = cv2.remap(panorama, 675+300*(np.arctan(u)-yaw), 220+300*v/np.hypot(u, 1.), cv2.INTER_CUBIC)
-        if gyro:
-            while sample/200 <= t:
-                rate = speed+amp*freq*math.cos(freq*sample/200)
-                st.gyro.extend([(100.+sample/200, [0, -rate, 0])])
+        if hz:
+            while sample/hz <= t:
+                # Controller reads can trail the motion they describe.
+                rate = speed+amp*freq*math.cos(freq*(sample/hz-(.02 if hz == 20 else 0.)))
+                samples.append((100.+sample/hz, [0, -rate, 0]))
                 sample += 1
-        else:
-            st.reset_imu()
         view = st.process(frame, None, t, capture_stamp=100+t)[60:180, 80:240, 0].astype(np.float32)
         if i > fps:
             steps.append(cv2.phaseCorrelate(previous, view)[0][0])
@@ -76,7 +76,7 @@ def test_turn_retains_speed_and_damps_shake(fps, gyro):
     expected = speed*300/.88/fps
     assert np.mean(steps) == pytest.approx(expected, rel=.06)
     assert np.std(steps) < .18*expected and np.mean(limited) <= .1
-    assert np.mean(used) >= .9 if gyro else not any(used)
+    assert np.mean(used) >= min_used if hz else not any(used)
 
 
 @pytest.mark.parametrize('model', ['brown_conrady', 'modified_brown_conrady', 'inverse_brown_conrady'])
@@ -125,10 +125,13 @@ def test_rolled_turn_keeps_vertical_compensation_at_side_limit(model, direction)
     assert abs(offsets[-1][0]) > 12.
 
 
+@pytest.mark.parametrize('body', [False, True])
 @pytest.mark.parametrize('direction', [-1, 0, 1])
-def test_only_visually_verified_gyro_bridges_short_dropouts(direction, monkeypatch):
+def test_only_visually_verified_gyro_bridges_short_dropouts(direction, body, monkeypatch):
     st, base = CameraStabilizer(INTR), texture()
-    st.gyro.extend((100.+i/200, [0, .3, 0]) for i in range(81))
+    hz = 20 if body else 200
+    samples = st.body_gyro if body else st.gyro
+    samples.extend((100.+i/hz, [0, .3, 0]) for i in range(int(.4*hz)+1))
     for i in (0, 1, 2, 12):
         if i == 2:
             monkeypatch.setattr(st, '_motion', lambda *args: None)
@@ -136,9 +139,47 @@ def test_only_visually_verified_gyro_bridges_short_dropouts(direction, monkeypat
         rotation = cv2.Rodrigues(np.array([0., -.01*i*direction, 0.]))[0]
         frame = cv2.warpPerspective(base, K @ rotation @ np.linalg.inv(K), (320, 240))
         out = st.process(frame, None, i/30, capture_stamp=100.+i/30)
-        assert (st.status['motion_model'] == 'gyro_bridge') == (i == 2 and direction == 1)
+        if i == 1:
+            assert (st.status['imu_frame'] == 'used') == (direction == 1)
+        assert (st.status['motion_model'] == 'gyro_bridge') == (i == 2 and direction == 1 and not body)
         if direction == 0:
             assert out is frame
+
+
+def test_dual_gyro_selects_by_visual_error_without_resetting_crop():
+    st, base = CameraStabilizer(INTR), texture()
+    st.process(base, None, 100.)
+    # Both rates can pass the visual gate. Prefer the more accurate one;
+    # do not carry camera confidence through a body-only frame.
+    cases = [(.3, .3, 'd435i'), (.21, .3, 'body'), (None, .3, 'body'),
+             (.3, -.3, 'd435i'), (-.3, -.3, 'none')]
+    for i, (camera, body, expected) in enumerate(cases, 1):
+        begin, end = 100.+(i-1)/30, 100.+i/30
+        for samples, rate in ((st.gyro, camera), (st.body_gyro, body)):
+            if rate is None:
+                st.reset_camera_gyro()
+                continue
+            samples.append((begin+1e-6 if samples else begin, [0, 0, rate]))
+            samples.append((end, [0, 0, rate]))
+        rot = cv2.Rodrigues(np.array([0., 0., -.01*i]))[0]
+        frame = cv2.warpPerspective(base, K @ rot @ np.linalg.inv(K), (320, 240))
+        st.process(frame, None, end)
+        assert st.status['imu_source'] == expected and st.status['zoom'] > 1.
+    assert st.status['imu_frame'] == 'visual_rejected'
+    assert st.status['d435i_used_frames'] == st.status['body_used_frames'] == 2
+    assert st.status['imu_used_pct'] == 80
+
+
+def test_missing_gyro_sample_counts_against_recent_usage_without_erasing_history():
+    st, base = CameraStabilizer(INTR), texture()
+    st.gyro.extend((100.+i/200, [0, .3, 0]) for i in range(28))
+    for i in range(6):
+        if i == 5:
+            st.reset_camera_gyro()
+        rot = cv2.Rodrigues(np.array([0., -.01*i, 0.]))[0]
+        frame = cv2.warpPerspective(base, K @ rot @ np.linalg.inv(K), (320, 240))
+        st.process(frame, None, i/30, capture_stamp=100.+i/30)
+    assert st.status['imu_frame'] == 'no_samples' and st.status['imu_used_pct'] == 80
 
 
 @pytest.mark.parametrize('near', [0, 500, 2900])
@@ -158,7 +199,7 @@ def test_rest_cache_keeps_fresh_pixels_and_resets_only_on_visual_discontinuity()
     assert st.process(base, None, 0) is base
     moved = np.roll(base, 6, axis=1)
     for i in range(1, 150):
-        st.reset_imu()
+        st.reset_camera_gyro()
         output = st.process(moved, None, i/30)
         assert st.status['zoom'] > 1
     assert st.status['render_path'] == 'crop' and st.status['render_map_cached']

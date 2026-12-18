@@ -188,9 +188,15 @@ sudo systemctl start noetix-video-capture.service
 在 `camera` 卡片设置中打开“预览防抖”（`stabilize`，默认关闭）并保存，再到 `camera_preview` 查看 640×480 JPEG 预览。
 关闭后停止发布 `/<namespace>/camera/preview`，原始画面仍可在 `camera` 查看。首次运动时四边各裁约 6%，停稳后保持视野。
 
-预览沿用彩色帧的采集时间。防抖结合背景光流、深度和 D435i 陀螺仪，陀螺仪不可用或时钟不匹配时自动回退到视觉。
-打开 `info` 查看 `stabilization`，`imu_frame=used` 表示本帧使用了陀螺仪，`crop_limited=true` 表示补偿受裁剪范围限制。
-预览处理跟不上时会跳帧，可查看 `preview_fps` 和 `preview_dropped_frames`。
+预览沿用彩色帧的采集时间，通过背景光流估计运动，只用与彩色帧相差不超过 20 ms 的深度图辅助判断。
+开启防抖后同时采集 D435i 陀螺仪和机身角速度（`/<namespace>/state/imu`，需有效的 `camera.calibration.camera_to_body`）。
+机身 SDK 没有硬件采样时间，只能用 `read_completion` 宿主时间估计采样时刻；可用 `camera.stabilization.body_time_offset_s`（默认 0，范围 ±0.1 s）补偿实测的传输/读取延迟，不能视为硬件同步。
+重复的 SDK 缓存读数不参与旋转积分，但新收到的重复消息仍用于判断 IMU 链路是否存活。
+每帧用背景光流比较两路旋转预测，误差接近时优先用 D435i。机身读数须经当前帧光流验证，两路均不可靠时回退到视觉。
+
+在 `camera` 的 `info` 中查看 `stabilization`。`d435i_capture` 和 `body_capture` 表示采集状态，`imu_source` 表示该次上报帧采用的来源（`d435i`、`body` 或 `none`）。
+`d435i_used_frames` 和 `body_used_frames` 是最近最多 60 次估计中各自采用的帧数，`imu_used_pct` 为合计采用率；`body_duplicate_reads` 是收到但未积分的重复 SDK 读数，`body_offset_ms` 为当前机身时间补偿。
+预览处理跟不上时会跳帧，可查看平均帧率 `preview_fps` 和累计跳帧数 `preview_dropped_frames`。
 
 预览仅供观看，像素映射会变化，没有配对的深度流。导航、VOP 和测量请连接原始 `camera` 与 `depth`。
 

@@ -44,12 +44,14 @@ plugins:
     enabled: true
   camera:
     enabled: true
-    # Enable /camera/preview and its optional gyro. RGB-D keeps the SDK clock settings.
+    # Preview compares D435i and body gyro rates per frame. RGB-D keeps the SDK clock settings.
     stabilize: false
     stabilization:
-      # D435i gyro uses SDK gyro-to-RGB extrinsics and common global_time.
-      # Extra measured offset only: image_time = imu_time + offset.
+      # D435i: image_time = imu_time + offset. The body SDK has no hardware
+      # sample clock, so body_time_offset_s is a measured transport/read-delay
+      # estimate (normally negative), not hardware synchronization.
       imu_time_offset_s: 0.0
+      body_time_offset_s: 0.0
     # Bumi supports either official App video transfer or Phanthy's direct
     # camera/depth Cards. To use these Cards, the Bumi deployment enters the
     # host mount namespace and runs:

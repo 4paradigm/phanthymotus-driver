@@ -13,53 +13,28 @@ else:  # Flat /work modules in the Bumi image.
     from camera_translation import fit_depth_translation
 
 
-class GyroBuffer:
-    """D435i rates in RGB optical axes. Image time = gyro time + offset."""
-
-    def __init__(self, *, imu_time_offset_s=0.0):
-        self.offset = float(imu_time_offset_s)
-        if not math.isfinite(self.offset) or abs(self.offset) > 1:
-            raise ValueError("imu_time_offset_s must be finite and within one second")
-        self.samples = deque(maxlen=256)
-
-    def extend(self, samples):
-        # Rates are already in RGB axes. Rounding to ns can collapse adjacent stamps.
-        for sample in samples:
-            try:
-                stamp, rate = sample
-                rate = np.asarray(rate, dtype=float)
-                if (isinstance(stamp, (float, int)) and 0 < stamp < math.inf
-                        and (not self.samples or stamp > self.samples[-1][0])
-                        and rate.shape == (3,) and np.linalg.norm(rate) <= 30):
-                    self.samples.append((stamp, rate))
-            except (TypeError, ValueError, OverflowError):
-                continue
-
-    def rotation(self, begin, end):
-        """Return image rotation and status, extrapolating at most 50 ms."""
-        begin, end = begin - self.offset, end - self.offset
-        if not self.samples:
-            return None, "no_samples"
-        if not 0 < end-begin <= 0.5 or begin < self.samples[0][0]:
-            return None, "outside_history"
-        if end > self.samples[-1][0]+0.05:
-            return None, "late_sample"
-        stamps, rates = zip(*self.samples)
-        times = np.asarray(stamps)
-        window = slice(np.searchsorted(times, begin, side="right")-1,
-                       np.searchsorted(times, end, side="left")+1)
-        times = times[window]
-        if np.any(np.diff(times) > .1):
-            return None, "sample_gap"
-        rates = np.asarray(rates[window])
-        knots = np.r_[begin, times[(times > begin) & (times < end)], end]
-        omega = np.column_stack([np.interp(knots, times, rates[:, axis]) for axis in range(3)])
-        rotation = np.eye(3)
-        for index, dt in enumerate(np.diff(knots)):
-            # Gyro is camera motion; image rays rotate in the opposite direction.
-            delta = -0.5*(omega[index]+omega[index+1])*dt
-            rotation = cv2.Rodrigues(delta)[0] @ rotation
-        return rotation, "available"
+def _gyro_rotation(samples, begin, end):
+    """Return image rotation and status, extrapolating at most 50 ms."""
+    if not 0 < end-begin <= 0.5 or begin < samples[0][0]:
+        return None, "outside_history"
+    if end > samples[-1][0]+0.05:
+        return None, "late_sample"
+    stamps, rates = zip(*samples)
+    times = np.asarray(stamps)
+    window = slice(np.searchsorted(times, begin, side="right")-1,
+                   np.searchsorted(times, end, side="left")+1)
+    times = times[window]
+    if np.any(np.diff(times) > .1):
+        return None, "sample_gap"
+    rates = np.asarray(rates[window])
+    knots = np.r_[begin, times[(times > begin) & (times < end)], end]
+    omega = np.column_stack([np.interp(knots, times, rates[:, axis]) for axis in range(3)])
+    rotation = np.eye(3)
+    for index, dt in enumerate(np.diff(knots)):
+        # Gyro is camera motion; image rays rotate in the opposite direction.
+        delta = -0.5*(omega[index]+omega[index+1])*dt
+        rotation = cv2.Rodrigues(delta)[0] @ rotation
+    return rotation, "available"
 
 
 class CameraStabilizer:
@@ -72,7 +47,9 @@ class CameraStabilizer:
     _PAN_WINDOW_S = 1.
 
     def __init__(self, intrinsics=None, *, imu_time_offset_s=0.0):
-        self.gyro = GyroBuffer(imu_time_offset_s=imu_time_offset_s)
+        # CameraMotion validates, orders and rotates samples before handing them off.
+        self.gyro, self.body_gyro = deque(maxlen=256), deque(maxlen=32)
+        self._offset = imu_time_offset_s
         self._intrinsics = intrinsics or {}
         self._previous = self._previous_depth = self._shape = None
         self._stamp = self._capture_stamp = self._imu_stamp = None
@@ -82,12 +59,10 @@ class CameraStabilizer:
         self._pan_history = deque(maxlen=60)
         self.status = {"mode": "rgb"}
 
-    def reset_imu(self):
-        """Discard inertial history without changing the visual path or crop."""
-        self.gyro.samples.clear()
-        self._imu_stamp = None
+    def reset_camera_gyro(self):
+        """A camera IMU fault must not interrupt body or visual tracking."""
+        self.gyro.clear()
         self._last_gyro_support = -math.inf
-        self._imu_recent.clear()
 
     def _prepare_camera(self, shape, ratio):
         self._shape = shape
@@ -250,7 +225,7 @@ class CameraStabilizer:
         return (bool(accepted.sum() >= max(10, 0.4*len(points)))
                 and np.all(np.ptp(points[accepted], axis=0) >= np.array(shape[::-1])*0.35))
 
-    def _motion(self, gray, ratio, capture_stamp=None):
+    def _motion(self, gray, ratio, capture_stamp):
         points = self._features()
         if points is None or len(points) < 10:
             return None
@@ -284,72 +259,80 @@ class CameraStabilizer:
         if (not 0.95 <= math.hypot(affine[0, 0], affine[1, 0]) <= 1.05
                 or abs(angle) > math.radians(10) or np.linalg.norm(shift) > min(gray.shape)*0.2):
             return None
-        if self._gyro_step is not None:
-            compensation = self._check_gyro(old, new, accepted, affine, depth_pixels, capture_stamp)
-            if compensation is not None:
-                return np.array([*compensation/ratio, 0.])
+        if self._gyro_step is not None or self._body_step is not None:
+            match = self._check_gyro(old, new, accepted, affine, depth_pixels, capture_stamp)
+            if match is not None:
+                return match[0]/ratio, match[1]
         rotation = cv2.Rodrigues(np.array([0., 0., angle]))[0]
         full_center = self._center[None]
         residual = shift/ratio - (self._project(self._k @ rotation @ self._ki, full_center)[0]
                                    - full_center[0])
-        return np.array([*residual, angle])
+        return residual, rotation
 
     def _check_gyro(self, old, new, accepted, affine, pixels, stamp):
-        # Judge direction after removing translation. Center flow alone may cancel yaw.
-        rot, k, ki = self._gyro_step, self._tracking_k, self._tracking_ki
-        flow = new-old
-        predicted = self._project(k @ rot @ ki, old)
-        angular, residual = predicted-old, new-predicted
-
+        # Score both rotations on exactly the same background tracks. Remove
+        # median translation so lateral steps do not look like camera yaw.
         def error(values, center=True):
             values = values[accepted]
             if center:
                 values = values-np.median(values, axis=0)
             return np.median(np.linalg.norm(values, axis=1))
 
-        size, gyro = error(flow, False), error(angular, False)
-        magnitude = error(residual, False) <= size and not (size < .15 < gyro)
-        forward, shape = error(residual), error(angular)
-        alternative = min(error(flow), error(new-self._project(k @ rot.T @ ki, old)))
-        directional = shape > .08 and forward < .65*alternative and alternative-forward > .05
-        agrees = magnitude and shape > .025 and forward < .8*alternative and alternative-forward > .025
-        # Weak continuation cannot extend the 150 ms bridge deadline.
-        recent = 0 <= stamp-self._last_gyro_support <= .15
-        support = None
-        if not (agrees or directional) and gyro > .15 and self._previous_depth is not None:
-            support = self._depth_support(old, new, pixels, affine)
-        if agrees or directional or support is not None or (recent and magnitude and forward <= alternative):
+        k, ki = self._tracking_k, self._tracking_ki
+        flow = new-old
+        size, baseline = error(flow, False), error(flow)
+        best, motion = math.inf, None
+        for source, rot in (("d435i", self._gyro_step), ("body", self._body_step)):
+            if rot is None:
+                continue
+            body = source == "body"
+            predicted = self._project(k @ rot @ ki, old)
+            angular, residual = predicted-old, new-predicted
+            gyro = error(angular, False)
+            if body and min(size, gyro) <= .15:
+                continue
+            forward = error(residual)
+            # The controller timestamps SDK reads, not exposures. Prefer D435i
+            # on ties; switch only for a measurable gain in tracking pixels.
+            if body and forward+.05 >= best:
+                continue
+            magnitude = error(residual, False) <= size and not (size < .15 < gyro)
+            shape = error(angular)
+            alternative = min(baseline, error(new-self._project(k @ rot.T @ ki, old)))
+            strong = shape > .08 and forward < .65*alternative and alternative-forward > .05
+            if body and not (strong and magnitude):
+                continue
+            agrees = magnitude and shape > .025 and forward < .8*alternative and alternative-forward > .025
+            support = None
+            if not (strong or agrees) and gyro > .15 and self._previous_depth is not None:
+                support = self._depth_support(old, new, pixels, affine, rot)
             depth = support is not None
-            if not depth:
+            recent = 0 <= stamp-self._last_gyro_support <= .15
+            if not depth and (strong or agrees or (recent and magnitude and forward <= alternative)):
                 offset = np.median(residual[accepted], axis=0)
                 support = accepted & (np.linalg.norm(residual-offset, axis=1) < 1.5)
-            if self._supported(old, support, self._previous.shape):
-                self._accepted_gyro, self._depth_motion = rot, depth
-                if gyro > .15 and (directional or depth):
-                    self._last_gyro_support = stamp
-                return np.median(residual[support], axis=0)
-        if forward > alternative+.025:
-            self._gyro_step, self._last_gyro_support = None, -math.inf
-        return None
+            if support is None or not self._supported(old, support, self._previous.shape):
+                if not body and forward > alternative+.025:
+                    self._last_gyro_support = -math.inf
+                continue
+            best, motion = forward, (np.median(residual[support], axis=0), rot)
+            self._source, self._depth_motion = source, depth
+            if body:
+                self._last_gyro_support = -math.inf
+            elif gyro > .15 and (strong or depth):
+                self._last_gyro_support = stamp
+        return motion
 
-    def _depth_support(self, old, new, pixels, affine):
+    def _depth_support(self, old, new, pixels, affine, rotation):
         # Sample depth in the original, distorted RGB grid.
         x, y = np.rint(pixels).astype(int).T
         h, w = self._previous_depth.shape
         inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
         depths = np.zeros(len(old))
         depths[inside] = self._previous_depth[y[inside], x[inside]]
-        tracks = old, new, depths, self._tracking_k
         reference = np.linalg.norm(new-(old @ affine[:, :2].T+affine[:, 2]), axis=1)
-        fit = fit_depth_translation(*tracks, self._gyro_step, reference_errors=reference)
-        if fit is None:
-            return None
-        for rotation in (np.eye(3), self._gyro_step.T):
-            other = fit_depth_translation(*tracks, rotation)
-            if other is not None and (fit["error_px"] >= .65*other["error_px"]
-                                      or other["error_px"]-fit["error_px"] <= .1):
-                return None
-        return fit["inliers"]
+        fit = fit_depth_translation(old, new, depths, self._tracking_k, rotation, reference_errors=reference)
+        return fit["inliers"] if fit else None
 
     def _translation(self, gray, ratio):
         # Global phase cannot distinguish near foreground or undo lens distortion.
@@ -375,7 +358,7 @@ class CameraStabilizer:
                 a, b, target = before[ys, xs], aligned[ys, xs], current[ys, xs]
                 supported += (min(a.std(), target.std()) > 5
                               and np.abs(b-target).mean() <= 0.8*np.abs(a-target).mean()+2)
-        return np.array([shift[0]/ratio, shift[1]/ratio, 0.]) if supported >= 3 else None
+        return (np.asarray(shift)/ratio, np.eye(3)) if supported >= 3 else None
 
     def _matrix(self, rotation, shift):
         matrix = self._k @ rotation @ self._ki
@@ -407,6 +390,10 @@ class CameraStabilizer:
             return np.all(rays @ self._planes.T >= 1e-7)
 
         full_inverse = self._k @ rotation.T @ self._ki
+        self._crop_limited = not fits(full_inverse, shift, self._zoom)
+        # With straight edges the smaller state rectangle is contained in the display crop.
+        if not self._crop_limited and self._distortion is None:
+            return self._crop @ requested, requested, rotation
         requested_center = self._project(requested, self._center[None])[0]
 
         def fraction(allowed):
@@ -455,7 +442,6 @@ class CameraStabilizer:
             scale = fraction(lambda t: fits(inverse, candidate(t), zoom))
             return self._matrix(reduced, candidate(scale)), reduced
 
-        self._crop_limited = not fits(full_inverse, shift, self._zoom)
         display = requested
         if self._crop_limited:
             display, _ = bounded(self._zoom, prefer_rotation=True)
@@ -502,15 +488,21 @@ class CameraStabilizer:
         return min(1., release/abs(correction))
 
     def _filter(self, motion, dt, *, tracked, observed_gyro):
-        step_rotation = (self._accepted_gyro if self._accepted_gyro is not None
-                         else cv2.Rodrigues(np.array([0., 0., motion[2]]))[0])
-        step = self._matrix(step_rotation, motion[:2])
+        displacement, step_rotation = motion
+        step = self._matrix(step_rotation, displacement)
         prior = self._correction @ np.linalg.inv(step)
         rotation = self._rotation @ step_rotation.T
         center = self._center[None]
         target = self._project(prior, center)[0]
         shift = target-self._project(self._k @ rotation @ self._ki, center)[0]
-        keep, vertical = math.exp(-dt/self._SMOOTHING_S), math.exp(-dt/self._VERTICAL_SMOOTHING_S)
+        decay_dt = dt
+        if self._source == "body":
+            # Smooth verified sway more near the centre. Restore normal pan
+            # response as any corner consumes the available crop.
+            travel = np.max(np.abs((self._project(prior, self._corners)-self._corners)/self._center))
+            decay_dt *= .5 + .5*min(1., travel/(1-1/self._ZOOM))
+        keep = math.exp(-decay_dt/self._SMOOTHING_S)
+        vertical = math.exp(-decay_dt/self._VERTICAL_SMOOTHING_S)
         angles = cv2.Rodrigues(rotation)[0].ravel()*[vertical, keep, keep]
         release = 0.
         if tracked:
@@ -568,11 +560,13 @@ class CameraStabilizer:
                       and 0 < dt <= 0.5 and 0 < capture_dt <= 0.5)
         if ((self._capture_stamp is not None and not capture_dt > 0)
                 or (self._imu_stamp is not None and not 0 < imu_stamp-self._imu_stamp <= .5)):
-            self.reset_imu()
-        self._accepted_gyro = self._gyro_step = None
+            self.reset_camera_gyro()
+            self.body_gyro.clear()
+            self._imu_stamp = None
+        self._source = "none"
+        self._gyro_step = self._body_step = None
         self._depth_used = self._depth_motion = False
-        observed_gyro = None
-        has_gyro = bool(self.gyro.samples)
+        has_gyro = bool(self.gyro or self.body_gyro)
         motion, model = None, "none"
         imu_frame = "no_history" if has_gyro else "no_samples"
         if not continuous:
@@ -580,17 +574,20 @@ class CameraStabilizer:
         else:
             if has_gyro and not self._calibrated_k:
                 imu_frame = "no_intrinsics"
-            elif has_gyro and self._imu_stamp is not None:
-                self._gyro_step, imu_frame = self.gyro.rotation(self._imu_stamp, imu_stamp)
-            observed_gyro = self._gyro_step
+            elif self._imu_stamp is not None:
+                if self.body_gyro:
+                    self._body_step, imu_frame = _gyro_rotation(self.body_gyro, self._imu_stamp, imu_stamp)
+                if self.gyro:
+                    self._gyro_step, imu_frame = _gyro_rotation(
+                        self.gyro, self._imu_stamp-self._offset, imu_stamp-self._offset)
             try:
                 motion = self._motion(gray, ratio, capture_stamp)
                 if motion is not None:
                     model = "depth_gyro_flow" if self._depth_motion else "background_flow"
                 elif (self._gyro_step is not None
                       and 0 <= capture_stamp-self._last_gyro_support <= 0.15):
-                    self._accepted_gyro = self._gyro_step
-                    motion = np.zeros(3)
+                    self._source = "d435i"
+                    motion = np.zeros(2), self._gyro_step
                     model = "gyro_bridge"
                 else:
                     motion = self._translation(gray, ratio)
@@ -598,28 +595,31 @@ class CameraStabilizer:
                         model = "phase_correlation"
             except cv2.error:
                 motion = None
-                self._accepted_gyro = None
-            if self._accepted_gyro is not None:
+                self._source = "none"
+            if self._source != "none":
                 imu_frame = "used"
-            elif imu_frame == "available":
+            elif self._gyro_step is not None or self._body_step is not None:
                 imu_frame = "visual_rejected"
-            self._imu_recent.append(imu_frame == "used")
+            self._imu_recent.append(self._source)
         if motion is None:
-            motion = np.zeros(3)  # Ease out compensation during a short dropout.
+            motion = np.zeros(2), np.eye(3)  # Ease out compensation during a short dropout.
         matrix, self._correction, self._rotation = self._filter(
             motion, capture_dt if continuous else 1/30,
-            tracked=model in ("background_flow", "depth_gyro_flow"), observed_gyro=observed_gyro)
+            tracked=model in ("background_flow", "depth_gyro_flow"), observed_gyro=self._gyro_step)
         matrix = self._rest_matrix(matrix)
         output = self._render(color, matrix)
         self._previous, self._stamp, self._capture_stamp = gray, stamp, capture_stamp
         self._imu_stamp = imu_stamp
         self._previous_depth = (cv2.resize(depth, gray.shape[::-1], interpolation=cv2.INTER_NEAREST)
                                 if depth is not None and depth.shape == (h, w) else None)
-        mode = ("rgbd" if self._depth_used else "rgb") + ("_imu" if self._accepted_gyro is not None else "")
-        self.status = dict(mode=mode, imu_source="d435i" if has_gyro else "none",
-                           imu_sync="sensor_clock" if has_gyro else "disabled", imu_frame=imu_frame,
-                           imu_offset_ms=round(1000*self.gyro.offset, 1), gyro_geometry=self._calibrated_k,
-                           imu_used_pct=round(100*sum(self._imu_recent)/max(1, len(self._imu_recent))),
+        mode = ("rgbd" if self._depth_used else "rgb") + ("_imu" if self._source != "none" else "")
+        sync = {"d435i": "sensor_clock", "body": "read_completion", "none": "disabled"}
+        body, camera = self._imu_recent.count("body"), self._imu_recent.count("d435i")
+        self.status = dict(mode=mode, imu_frame=imu_frame, imu_source=self._source, imu_sync=sync[self._source],
+                           imu_clock="read_completion" if self._source == "body" else "sdk_default",
+                           imu_offset_ms=round(1000*self._offset, 1) if self._source == "d435i" else 0.,
+                           gyro_geometry=self._calibrated_k, body_used_frames=body, d435i_used_frames=camera,
+                           imu_used_pct=round(100*(body+camera)/max(1, len(self._imu_recent))),
                            zoom=round(self._zoom, 3), crop_limited=self._crop_limited, pan_follow=self._pan_follow,
                            motion_model=model, lens_model=self._lens_model, depth_motion=self._depth_motion,
                            render_path=self._render_path, render_map_cached=self._map_cached)

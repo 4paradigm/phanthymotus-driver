@@ -15,6 +15,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from noetix.bumi import camera_motion
+
 BUMI = Path(__file__).resolve().parents[2]/'noetix/bumi'
 
 
@@ -59,27 +61,34 @@ def capture(monkeypatch):
                   get_depth_frame=lambda: frame(raw.depth, getattr(state, 'depth_ms', ms)))
 
     class CameraMotion:
-        gyro_enabled = False
-        motion_status = {'imu_source': 'd435i'}
+        motion_status = {'d435i_capture': 'ready'}
 
-        def __init__(self, rs, profile):
+        def __init__(self, rs, profile, body_from_camera, *, body_time_offset_s=0.):
             assert profile is state.profile
+            self.requested_enabled = None
 
-        def set_gyro(self, enabled):
-            self.gyro_enabled = enabled
+        def set_gyro(self, enabled, *, subscribe_body=None, release_body=None):
+            if enabled == self.requested_enabled or (not enabled and self.requested_enabled is None):
+                return
+            self.requested_enabled = enabled
             state.gyro.append(enabled)
+            if enabled:
+                subscribe_body(lambda message: None)
+            elif release_body is not None:
+                release_body()
             state.checkpoint('gyro')
 
-        def motion_for(self, color):
+        def motion_for(self, color, host_stamp_ns):
             self.visual_stamp = color.get_timestamp()/1000
-            return self.visual_stamp-.008, [state.iterations], False
+            return self.visual_stamp-.008, [state.iterations], [], False
 
     class Pipeline:
         def start(self, config):
             state.starts.append(config)
             intr = NS(width=640, height=480, fx=600., fy=601., ppx=320., ppy=240.,
                       model='distortion.brown_conrady', coeffs=[0.]*5)
-            state.profile = NS(get_stream=lambda stream: NS(as_video_stream_profile=lambda: NS(intrinsics=intr)))
+            state.profile = NS(get_stream=lambda stream: NS(as_video_stream_profile=lambda: NS(intrinsics=intr)),
+                               get_device=lambda: NS(query_sensors=lambda: []))
             return state.profile
 
         def wait_for_frames(self, timeout_ms):
@@ -140,10 +149,15 @@ def capture(monkeypatch):
             state.destroyed = True
 
         def create_subscription(self, cls, topic, callback, qos):
+            self.threads = getattr(self, 'threads', [])
+            self.threads.append(('capture', topic))
             self.subscriptions[topic] = callback
             self.subscription_qos = getattr(self, 'subscription_qos', {})
             self.subscription_qos[topic] = qos
-            return NS()
+            return topic
+
+        def destroy_subscription(self, topic):
+            del self.subscriptions[topic]
 
     monkeypatch.setattr(device, 'Node', Node)
     rclpy = sys.modules['rclpy']
@@ -183,7 +197,7 @@ def test_media_uses_byte_buffers_without_changing_encoded_payloads(capture, monk
 @pytest.fixture
 def preview(capture, monkeypatch):
     device, state = capture
-    state.seen, state.packets = [], []
+    state.seen, state.packets, state.body = [], [], []
 
     class Stabilizer:
         status = {'mode': 'rgbd_imu', 'imu_frame': 'used'}
@@ -192,6 +206,10 @@ def preview(capture, monkeypatch):
             state.config = intrinsics['fx'], imu_time_offset_s
 
         gyro = state.packets
+        body_gyro = state.body
+
+        def reset_camera_gyro(self):
+            self.gyro.clear()
 
         def process(self, color, depth, stamp, *, capture_stamp, imu_stamp):
             state.checkpoint('stabilize')
@@ -250,7 +268,30 @@ def test_preview_switch_capture_time_and_raw_geometry(preview):
     assert images[1].header.frame_id == 'robot_rgb_optical_stabilized'
 
 
-@pytest.mark.parametrize('stage,fail', [('gyro', False)] + [
+def test_preview_receives_body_rates_when_motion_module_missing(preview, monkeypatch):
+    from camera_specs import build_static_body_mount
+    device, state = preview
+    monkeypatch.setitem(sys.modules, 'camera_motion', camera_motion)
+    state.sync, state.frame_limit = True, 3
+
+    def on_spin(node):
+        if state.iterations == 1:
+            node.subscriptions['/robot/state/imu'](NS(data=(
+                '{"stamp_ns":2050000000,"timestamp_source":"read_completion",'
+                '"quaternion":[0,0,0,1],"angular_vel":[0,0,1]}')))
+
+    state.on_spin = on_spin
+    mount = build_static_body_mount('robot')['matrix']
+    device._camera_subprocess('robot', True, body_from_camera=mount)
+    assert not state.packets and len(state.body) == 1
+    assert '/robot/state/imu' not in state.node.subscriptions
+    assert abs(state.body[0][0]-1.05) < 1e-9
+    assert state.body[0][1].tolist() == mount[2][:3]
+    assert state.seen[1] == (1.066, 1.066, True)
+    assert len(state.raw_seen) == len(state.published['/robot/camera/preview']) == 3
+
+
+@pytest.mark.parametrize('stage,fail', [
     (stage, fail) for stage in ('stabilize', 'encode', 'publish') for fail in (False, True)])
 def test_slow_or_failed_preview_does_not_block_rgb_depth_or_odometry(preview, stage, fail, capsys):
     device, state = preview
@@ -282,6 +323,7 @@ def test_slow_or_failed_preview_does_not_block_rgb_depth_or_odometry(preview, st
         release.set()
         thread.join(2)
     assert state.stopped and state.destroyed and not thread.is_alive()
+    assert state.node.threads and all(origin == 'capture' for origin, _ in state.node.threads)
     if fail:
         assert not state.published['/robot/camera/preview']
         assert 'preview fault' in capsys.readouterr().out
@@ -302,6 +344,8 @@ def test_video_closes_even_if_preview_publication_is_blocked(preview):
     state.before_frame = lambda: entered.wait(2) if state.iterations == 2 else None
     try:
         device._camera_subprocess('robot', True)
+        # Shutdown has already destroyed ROS; the final gyro stop is serviced
+        # after the blocked worker unblocks, so it cannot happen here.
         assert entered.is_set() and state.stopped and not closed.is_set()
     finally:
         release.set()
@@ -310,18 +354,19 @@ def test_video_closes_even_if_preview_publication_is_blocked(preview):
 
 def test_preview_rejects_duplicate_rgb_and_falls_back_on_bad_depth(preview):
     device, state = preview
-    state.sync, state.frame_limit = True, 4
+    state.sync, state.frame_limit = True, 7
 
     def before_frame():
-        i = min(state.iterations-1, 3)
-        state.color_ms = [1000., 1000., 1066., 1099.][i]
-        state.depth_ms = [995., 1028., float('nan'), 1094.][i]
+        i = min(state.iterations-1, 6)
+        state.color_ms = [1000., 1000., 1066., 1099., 1132., 1165., 1198.][i]
+        # Aligned depth can still lead or lag RGB. Only preview rejects skew > 20 ms.
+        state.depth_ms = [995., 1028., float('nan'), 1079., 1111., 1186., 1218.][i]
 
     state.before_frame = before_frame
     device._camera_subprocess('robot', True)
-    assert [d for _, _, d in state.seen] == [True, False, True]
-    assert len(state.raw_seen) == 4
-    assert all(len(state.published['/robot/camera/'+s]) == 3 for s in ('color', 'depth', 'preview'))
+    assert [d for _, _, d in state.seen] == [True, False, True, False, False, True]
+    assert len(state.raw_seen) == 7
+    assert all(len(state.published['/robot/camera/'+s]) == 6 for s in ('color', 'depth', 'preview'))
 
 
 def test_preview_config_and_geometry(capture):
