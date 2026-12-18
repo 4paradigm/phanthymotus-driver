@@ -258,16 +258,16 @@ class WaistRobotTest(unittest.TestCase):
         paused = len(self.frames())
         result = self.expect(reply, "failed")
         self.assertIn("过期", result["message"])
-        yaw = [frame["waist_yaw_joint"] for _, frame, _ in self.frames()]
-        # 0.1 s at 100 Hz plus scheduling slack: after that the pose is only held while
-        # the card asks for WALK (the walking path's 0.5 s would have ramped ~50 frames).
-        settled = paused + 20
-        self.assertLess(settled, len(yaw))
-        self.assertEqual(set(yaw[settled:]), {yaw[settled]})
-        self.assertGreater(yaw[settled], -math.radians(40) + math.radians(5))
-        count = len(self.frames())
+        # After 0.1 s without MC updates, all frames stop, including hold frames.
+        # Allow 10 frames at 100 Hz plus 10 for scheduling jitter.
+        frames = self.frames()
+        count = len(frames)
+        self.assertLessEqual(count - paused, 20)
+        self.assertGreater(frames[-1][1]["waist_yaw_joint"], -math.radians(40) + math.radians(5))
         time.sleep(.4)
         self.assertEqual(len(self.frames()), count)
+        # The last MC sample is still within 0.5 s when cleanup requests WALK.
+        self.assertEqual(self.mode_requests[-3:], [WALK, CUSTOM, WALK])
 
     def test_mode_taken_away_stops_without_fighting(self):
         reply = self.call("turn", confirm=True, yaw_deg=30, hold_s=8)
@@ -296,10 +296,23 @@ class WaistRobotTest(unittest.TestCase):
         self.assertEqual(self.mode_requests, [WALK])
         self.assertEqual(self.mode, WALK)
 
+    def run_set_mode_separately(self, callback):
+        # Slow mode requests must not block MC telemetry or command recording.
+        self.robot.destroy_service(self.set_mode_service)
+        node = Node("simulated_q1_slow_mode", context=self.ros.ctx_robot)
+        self.addCleanup(node.destroy_node)
+        executor = SingleThreadedExecutor(context=self.ros.ctx_robot)
+        executor.add_node(node)
+
+        node.create_service(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction", callback)
+        thread = threading.Thread(target=executor.spin, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(executor.shutdown)
+
     def test_hold_frames_cover_the_switch_into_custom_upper(self):
         # The MC enters CUSTOM_UPPER and answers SetMcAction 0.3 s later: the arms must be
         # commanded throughout, not only once the call returns.
-        self.robot.destroy_service(self.set_mode_service)
         switched = []
 
         def slow_set_mode(req, res):
@@ -310,7 +323,7 @@ class WaistRobotTest(unittest.TestCase):
             return res
 
         set_mode = self.set_mode
-        self.robot.create_service(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction", slow_set_mode)
+        self.run_set_mode_separately(slow_set_mode)
         result = self.expect(self.call("turn", confirm=True, yaw_deg=10, hold_s=.2), "completed")
         self.assertTrue(result["transition_completed"])
         with self.lock:
@@ -400,15 +413,35 @@ class WaistRobotTest(unittest.TestCase):
         self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
         self.assertEqual(self.mode, WALK)
 
+    def test_fault_during_a_slow_exit_request_stops_frames_within_a_tenth_of_a_second(self):
+        self.mode = WALK
+        self.wait(lambda: self.call("info").get("last_mode") == WALK)
+
+        def slow_exit(req, res):
+            if req.command.action_desc == WALK:
+                self.mode_requests.append(WALK)
+                time.sleep(1.5)
+                res.response.state.value = CommonState.SUCCESS
+                return res
+            return self.set_mode(req, res)
+
+        self.run_set_mode_separately(slow_exit)
+        reply = self.call("turn", yaw_deg=10, hold_s=.2, duration_s=.5, confirm=True)
+        self.wait(lambda: WALK in self.mode_requests)
+        self.lifted = True
+        lifted = len(self.frames())
+        result = self.expect(reply, "failed")
+        self.assertIn("提起", result["message"])
+        self.assertIn("遥控器", result["message"])
+        count = len(self.frames())
+        self.assertLessEqual(count - lifted, 20)
+        time.sleep(.4)
+        self.assertEqual(len(self.frames()), count)
+
     def test_shutdown_with_a_hanging_mode_service_stays_within_the_budget(self):
         # Start in WALK so only the return request hangs. Keep MC telemetry on its own executor.
         self.mode = WALK
         self.wait(lambda: self.call("info").get("last_mode") == WALK)
-        self.robot.destroy_service(self.set_mode_service)
-        node = Node("simulated_q1_hanging_mode", context=self.ros.ctx_robot)
-        self.addCleanup(node.destroy_node)
-        executor = SingleThreadedExecutor(context=self.ros.ctx_robot)
-        executor.add_node(node)
 
         def hanging_set_mode(req, res):
             if req.command.action_desc == WALK:
@@ -418,12 +451,7 @@ class WaistRobotTest(unittest.TestCase):
                 return res
             return self.set_mode(req, res)
 
-        node.create_service(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction", hanging_set_mode)
-        thread = threading.Thread(target=executor.spin, daemon=True)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(executor.shutdown)
-
+        self.run_set_mode_separately(hanging_set_mode)
         self.call("turn", confirm=True, yaw_deg=-40, duration_s=10, hold_s=5)
         self.wait(lambda: self.call("status")["state"] == "turning")
         time.sleep(2)

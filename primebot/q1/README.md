@@ -373,9 +373,10 @@ firmware's joint protection.
 
 The card shares the locomotion worker, so a turn is refused while `loco`,
 `loco_relative_move`, a preset or an `action_recording` session is running, and the reverse.
-Because both cards use the same worker, calling `stop_move` or `stop` on `waist` also stops
+Because both cards use the same worker, calling `stop_move` on `waist` also stops
 an active `loco` action, and vice versa. This shared emergency stop is intentional and
-matches the `on_interrupt_motion` and `on_interrupt_all` bindings.
+matches the `on_interrupt_motion` and `on_interrupt_all` bindings. Calling `stop` disables
+that card and cancels the active task only if it belongs to that card.
 
 The card declares `x-resource`
 `base`, `waist`, `arm_l` and `arm_r`, and binds `on_interrupt_motion` / `on_interrupt_all`
@@ -389,12 +390,13 @@ confirmed, the card honors the stop and eases back to the starting pose.
 - If the robot falls, is lifted or another controller changes the mode, the card stops
   turning the waist within 0.1 s (MC state arrives at 50 Hz). It sends at most one more
   frame, then stops publishing and reports `error`. The upper body no longer receives
-  a command stream. The card sends no `SetMcAction`, so the robot stays in
-  `BIPED_CUSTOM_UPPER` or in the mode the other controller selected.
-- If the MC state goes stale, the card stops turning the waist. While the last sample is
-  less than 0.5 s old, the card streams hold frames and requests `BIPED_WALK_RUN` once.
-  It cannot confirm the mode switch until updates resume. If the sample reaches 0.5 s
-  without an update, the card stops publishing and reports `error`.
+  a command stream. The card sends no further `SetMcAction` requests. A mode switch
+  already requested may still take effect.
+- If the MC state goes stale (older than 0.1 s), the card stops publishing all waist
+  commands, including hold frames, and reports `error`. If the last sample still shows
+  `BIPED_CUSTOM_UPPER` and is at most 0.5 s old, the card requests `BIPED_WALK_RUN`
+  once on exit. It sends no hold frames while the state is stale and cannot confirm
+  the switch.
 
 To recover, use the remote control to switch to `BIPED_WALK_RUN` or the MC's damping or
 standing mode. Check that the robot is standing steadily before sending another command.

@@ -181,10 +181,18 @@ class MotionController:
             if keep is None:
                 self.executor.spin_until_future_complete(future, timeout_sec=self.budget(2))
             else:
-                deadline = time.monotonic() + self.budget(2)
-                while not future.done() and time.monotonic() < deadline:
-                    keep()
-                    self.executor.spin_once(timeout_sec=self.budget(1 / waist.RATE_HZ))
+                period = 1 / waist.RATE_HZ
+                next_tick = time.monotonic()
+                deadline = next_tick + self.budget(2)
+                while not future.done():
+                    now = time.monotonic()
+                    if now >= deadline:
+                        break
+                    if now >= next_tick:
+                        keep()
+                        next_tick = next_tick + period if next_tick + period > now else now + period
+                    remaining = min(next_tick, deadline) - time.monotonic()
+                    self.executor.spin_once(timeout_sec=self.budget(max(0, remaining)))
             self.budget(0)
             if not future.done():
                 raise RuntimeError(f"服务超时：{client.srv_name}")
@@ -366,7 +374,11 @@ class MotionController:
             qos_profile_sensor_data)
         publisher = None
         stream = {"sequence": 0, "pose": None}
-        keep = lambda: self.publish_upper(publisher, stream)
+
+        def keep():
+            self.custom_state((WALK, waist.CUSTOM_UPPER[0]), waist.MC_FRESH_S)
+            self.publish_upper(publisher, stream)
+
         error = None
         requested = False
         try:
@@ -413,10 +425,9 @@ class MotionController:
                     with self.lock:
                         self.state = {**self.state, "state": "leaving_custom_upper"}
                     # After a full return, hold the start pose until WALK is confirmed.
-                    # On stale MC state, hold the stopped pose and request WALK once
-                    # only while the last sample is less than 0.5 s old.
-                    # A fall, lift or mode takeover trips custom_state before keep():
-                    # the upper body loses its command stream. Recover with the remote.
+                    # A sample within 0.5 s still permits one WALK request, but keep()
+                    # sends no frames once the sample exceeds MC_FRESH_S or reports
+                    # a fall, lift or mode takeover.
                     self.switch_mode(WALK, WALK_ACTION, (waist.CUSTOM_UPPER[0],), keep=keep)
             except Exception as exc:
                 recovery = "机器人可能仍在 BIPED_CUSTOM_UPPER 或另一控制者选择的模式，请用遥控器切回走跑模式"
@@ -580,6 +591,8 @@ class MotionController:
                 print("[waist] 关闭时腰部动作仍在运行，机器人可能仍在 BIPED_CUSTOM_UPPER，请用遥控器切回走跑模式", flush=True)
             else:
                 print("[loco] 关闭时运动线程仍在运行，机器人状态未知，请确认 Q1 已停稳", flush=True)
+            # The worker may still be spinning this executor. Leave both objects to
+            # process exit rather than race it. The parent terminates us at 7 s.
+            return
         self.executor.shutdown()
-        if not running:
-            self.node.destroy_node()
+        self.node.destroy_node()
