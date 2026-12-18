@@ -205,37 +205,44 @@ cards; external vendor/remote-control publishers remain separate authorities.
 
 ## Continuous head velocity control: head_servo
 
-`head_servo` accepts a `control/velocity` (`motus.control/1`, 6-DOF `twist`)
-stream over an isolated FastDDS domain-42 receiver (default input
-`/actucore/navi/head_cmd`, matching ActuCore Navi head output in
-`4paradigm/phanthymotus#476`; `start(input_topic)` selects another canvas wire).
-Only `wy` (pitch angular velocity, `+down/-up`) and `wz` (yaw angular velocity,
-`+left/-right`) are actuated; nonzero `vx`/`vy`/`vz`/`wx` are rejected. Accepted
-velocities are integrated into bounded `[joint_head0, joint_head1]` position
-targets on `/head_forward_position_controller/commands`, clamped both to
-`max_lead_deg` (default `5.0°`) around live `/joint_states` feedback (requiring
-samples within `MAX_OBS_AGE_MS = 500 ms` in live mode) and to the intersection
-of configured head bounds and live `/robot_description` URDF limits.
+`head_servo` accepts a `control/head_velocity` (`motus.control/1`, 6-DOF `twist`)
+stream over an isolated FastDDS domain-42 receiver shared with `base_servo` in
+`servo_stream.py` (default input `/actucore/navi/head_cmd`, matching ActuCore
+Navi port 2 in `4paradigm/phanthymotus#476`; using `control/head_velocity`
+prevents canvas auto-wiring from binding the chassis `control/velocity` stream;
+`start(input_topic)` selects another canvas wire). Only `wy` (pitch angular
+velocity, `+down/-up`) and `wz` (yaw angular velocity, `+left/-right`) are
+actuated; nonzero `vx`/`vy`/`vz`/`wx` are rejected. Accepted velocities are
+integrated into bounded `[joint_head0, joint_head1]` position targets on
+`/head_forward_position_controller/commands`, clamped both to `max_lead_deg`
+(default `5.0°`) around live `/joint_states` feedback (requiring samples within
+`MAX_OBS_AGE_MS = 500 ms` in live mode) and to the intersection of configured
+head bounds and live `/robot_description` URDF limits.
 
 `head_servo` ships **disabled by default** (`enabled: false`) and locked to
 **dry-run validation mode** (`dry_run: true`, `LIVE_MOTION_VALIDATED = False`)
-until `4paradigm/phanthymotus#476` lands and controller/feedback latency plus
-low-speed stop behavior are measured on physical Panther hardware to validate
-the provisional TTL, observation-age, watchdog, speed, and lead-angle ceilings.
-On explicit zero commands, command TTL/observation expiry, 300 ms watchdog
-silence, `pause`, `stop`, receiver exit, or explicit `head` handover, the hold
-path emits feedback-anchored position hold commands (and if `/joint_states` is
-stale during a stop/watchdog, publishes the last verified safe measured pose to
-pull the controller off any forward lead target while surfacing
+until `4paradigm/phanthymotus#476` lands and controller/feedback latency,
+low-speed stop distance, and axis signs are measured on physical Panther
+hardware (recording machine name and observed values in `VALIDATION.md`) to
+validate the provisional TTL, observation-age, watchdog, speed, and lead-angle
+ceilings. On explicit zero commands, command TTL/observation expiry, 300 ms
+watchdog silence, `pause`, `stop`, receiver exit, or explicit `head` handover,
+the hold path latches the measured pose **once** on entry (clamped to effective
+limits) and re-publishes that fixed setpoint so `head_forward_position_controller`
+maintains restoring torque rather than drifting with measured motion (and if
+`/joint_states` is stale on entry, publishes the last verified safe measured
+pose to pull the controller off any forward lead target while surfacing
 `stop_unconfirmed` and the feedback error). `head` and `head_servo` share
 `_head_gate`: explicit `head` motion (`look`/`home`) pauses `head_servo` and
 refuses handover if hold confirmation fails, while explicit `head` `stop`/
 `cancel` always stops active `head` motion and reports `head_servo` hold state
 without failing on an unconfirmed servo hold. Offline unit tests cover
 descriptor validation, integration/lead clamping, 10 Hz/20 Hz admission ramps,
-watchdog/pause/stop hold publication (including stale-feedback fallback and
-thread exit), receiver exit, dry-run lock enforcement, and arbitration;
-physical hardware measurement is pending.
+fixed latched hold publication (including stale-feedback fallback and thread
+exit), receiver exit, dry-run lock enforcement, and arbitration; physical
+hardware measurement (machine name, controller/feedback latency, low-speed stop
+distance, and axis signs) is pending and must be recorded in `VALIDATION.md`
+before flipping `LIVE_MOTION_VALIDATED` or `enabled`.
 
 ## Controlled mapping and navigation
 

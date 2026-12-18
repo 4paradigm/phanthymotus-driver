@@ -34,6 +34,7 @@ from contracts import (
     degrees_vector_to_radians,
     finite_number,
     fresh,
+    head_config_limits_deg,
     head_target_from_degrees,
     intersect_joint_limits,
     json_float,
@@ -1682,15 +1683,10 @@ class PantherDevice:
 
     def head_servo_state(self, *, dry_run: bool = False, max_age_s: float = 0.5):
         cfg = self._cfg["plugins"].get("head", {})
+        cfg_limits_deg = head_config_limits_deg(cfg)
         cfg_limits = {
-            HEAD_JOINTS[0]: (
-                math.radians(float(cfg.get("yaw_min_deg", -90.0))),
-                math.radians(float(cfg.get("yaw_max_deg", 90.0))),
-            ),
-            HEAD_JOINTS[1]: (
-                math.radians(float(cfg.get("pitch_min_deg", -86.0))),
-                math.radians(float(cfg.get("pitch_max_deg", 20.0))),
-            ),
+            name: (math.radians(lo), math.radians(hi))
+            for name, (lo, hi) in cfg_limits_deg.items()
         }
         joint_msg, received = self._get("joints")
         measured = None
@@ -1786,7 +1782,6 @@ class PantherDevice:
             return self._stop_head("cancelled_by_request", wait_s=5.0)
         if action not in ("look", "home"):
             raise ValueError(f"unsupported head action: {action}")
-        self._ensure_motion_ready()
         self._require_controller("head_forward_position_controller")
         joint_msg, received = self._get("joints")
         if not fresh(received):
@@ -1803,10 +1798,9 @@ class PantherDevice:
                       math.radians(finite_number(home["pitch_deg"], "home_pose_deg.pitch_deg"))]
         else:
             target = head_target_from_degrees(args, current)
-        yaw_min = float(cfg.get("yaw_min_deg", -90.0))
-        yaw_max = float(cfg.get("yaw_max_deg", 90.0))
-        pitch_min = float(cfg.get("pitch_min_deg", -86.0))
-        pitch_max = float(cfg.get("pitch_max_deg", 20.0))
+        limits_deg = head_config_limits_deg(cfg)
+        yaw_min, yaw_max = limits_deg[HEAD_JOINTS[0]]
+        pitch_min, pitch_max = limits_deg[HEAD_JOINTS[1]]
         target_deg = [math.degrees(value) if value is not None else None for value in target]
         if target_deg[0] is not None and not yaw_min <= target_deg[0] <= yaw_max:
             raise ValueError(f"yaw_deg must be in [{yaw_min}, {yaw_max}]")

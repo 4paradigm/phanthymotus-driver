@@ -646,6 +646,7 @@ The Agent Core Web Dashboard automatically selects a renderer based on the `form
 | `sensor/mapping` | 2D Occupancy map | `hint === 'sensor/mapping'` |
 | `state/odom` | Text / KV panel | `motus.odom/1` — see "Robot Odometry" |
 | `control/velocity` | Text / KV panel | `motus.control/1` `twist` — see "Continuous Control" |
+| `control/head_velocity` | Text / KV panel | `motus.control/1` `twist` for continuous head servo (separate format from chassis `control/velocity`) |
 | `control/joint` | Text / KV panel | `motus.control/1` joint modes |
 | (no hint) | Activity stream | Fallback when no format specified |
 

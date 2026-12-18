@@ -131,6 +131,7 @@ class HeadServoSchemaTest(unittest.TestCase):
         self.assertIn({"name": "head_servo", "type": "actuator"}, driver_yaml["cards"])
         self.assertIn("head servo", driver_yaml["description"].lower())
         dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("servo_stream.py", dockerfile)
         self.assertIn("head_servo.py", dockerfile)
 
         device = FakeHeadDevice()
@@ -153,7 +154,7 @@ class HeadServoSchemaTest(unittest.TestCase):
         self.assertFalse(tool["multiInstance"])
         self.assertEqual(
             tool["topic_in"],
-            [{"format": "control/velocity", "default_topic": INPUT_TOPIC}],
+            [{"format": "control/head_velocity", "default_topic": INPUT_TOPIC}],
         )
         self.assertEqual(tool["inputSchema"]["x-resource"], "head")
         self.assertEqual(
@@ -308,12 +309,23 @@ class HeadServoStreamTest(unittest.TestCase):
         self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.2, 0.2]))
         self.assertTrue(self.device.published[-1][2])
 
+        # Entering hold latches the measured pose once.
         self.device.measured = (0.008, 0.006)
         self.send(make_cmd(self.clock, seq=2, values=list(ZERO)))
         yaw, pitch, moving = self.device.published[-1]
         self.assertFalse(moving)
         self.assertAlmostEqual(yaw, 0.008)
         self.assertAlmostEqual(pitch, 0.006)
+
+        # Subsequent hold ticks must keep the latched setpoint fixed even if measured drifts.
+        for drift in ((0.02, 0.03), (0.04, 0.05), (0.06, 0.07)):
+            self.device.measured = drift
+            self.clock.advance(0.06)
+            self.servo._step()
+            yaw, pitch, moving = self.device.published[-1]
+            self.assertFalse(moving)
+            self.assertAlmostEqual(yaw, 0.008)
+            self.assertAlmostEqual(pitch, 0.006)
 
     def test_watchdog_after_nonzero_command_publishes_feedback_anchored_hold(self):
         self.device.measured = (0.0, 0.0)
@@ -332,6 +344,15 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertAlmostEqual(pitch, 0.009)
         self.assertEqual(self.servo.info()["state"], "ready")
         self.assertGreaterEqual(self.servo._holds, 1)
+
+        # Gravity/backlash drift during idle hold must not shift the latched hold setpoint.
+        self.device.measured = (0.05, 0.04)
+        self.clock.advance(0.06)
+        self.servo._step()
+        yaw2, pitch2, moving2 = self.device.published[-1]
+        self.assertFalse(moving2)
+        self.assertAlmostEqual(yaw2, 0.012)
+        self.assertAlmostEqual(pitch2, 0.009)
 
     def test_pause_and_stop_publish_hold_and_detect_unconfirmed_stop(self):
         self.device.measured = (0.05, -0.02)
@@ -371,6 +392,7 @@ class HeadServoStreamTest(unittest.TestCase):
         self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.0, 0.2]))
         result = self.device.head({"action": "look", "yaw_deg": 0.0, "pitch_deg": 0.0})
         self.assertEqual(result["state"], "queued")
+        self.assertEqual(self.device._ensure_motion_ready.call_count, 1)
         self.assertFalse(self.servo._reserved)
         self.assertTrue(self.servo._stop_confirmed)
         self.assertFalse(self.device.published[-1][2])
@@ -407,6 +429,10 @@ class HeadServoStreamTest(unittest.TestCase):
         toggled = self.servo.dispatch("config", {"dry_run": True})
         self.assertEqual(toggled["state"], "idle")
         self.assertIs(toggled["dry_run"], True)
+        # Bare config call without arguments must return current info(), not an error.
+        noop = self.servo.dispatch("config", {})
+        self.assertEqual(noop["state"], "idle")
+        self.assertIs(noop["dry_run"], True)
 
     def test_watchdog_and_pause_publish_fallback_hold_when_joint_states_fail(self):
         # Issue a nonzero command so the controller receives a forward lead target,
