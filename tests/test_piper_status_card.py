@@ -7,7 +7,7 @@ import time
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agilex.piper.status_card import PiperStatusCard, split_status_card
-from agilex.piper.monitor import PiperMonitorPlugin
+from agilex.piper_shared.monitor import PiperMonitorPlugin
 from test_piper_monitor import Transport
 from common.vendor_runtime import DriverBundle
 

@@ -1,23 +1,18 @@
 """Automatic pose detector on the shared runtime; owns no control commands."""
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.monitor_bundle import read_passive_snapshot
-from agilex.piper.monitor import PiperMonitorPlugin
+from agilex.piper_shared.monitor import PiperMonitorPlugin
 from agilex.piper.direct_control import direct_schema, install_direct_control
-import threading
+from agilex.piper_shared.intent_monitor import MonitorConnection
 
 
-class PiperStatusCard:
+class PiperStatusCard(MonitorConnection):
     def __init__(self, runtime, monitor=None, *, auto_connect=False):
-        self.runtime = runtime
-        self.monitor = monitor or PiperMonitorPlugin(
+        monitor = monitor or PiperMonitorPlugin(
             lambda: read_passive_snapshot(runtime),
             namespace=runtime.topic.rsplit("/", 1)[0],
             device_name=runtime.config.get("name", "机械臂 1"))
-        self.auto_connect = auto_connect
-        self._connection_stop = threading.Event()
-        self._connection_thread = None
-        self._connection_lock = threading.Lock()
-        self._connection_error = None
+        super().__init__(runtime, monitor, auto_connect=auto_connect)
 
     def get_tools(self):
         actions = {"start": ([], "开始骨架监控"),
@@ -33,70 +28,6 @@ class PiperStatusCard:
                           schema, topic_out=self.monitor._topics()[:1])
         definition["title"] = "骨架动作检测"
         return [definition, self.monitor.get_tools()[1]]
-
-    def start(self):
-        with self._connection_lock:
-            if (self._connection_stop.is_set() and self._connection_thread is not None
-                    and self._connection_thread.is_alive()):
-                raise RuntimeError("只读连接仍在结束，请稍后重启检测")
-            self.monitor.start()
-            if self.auto_connect and self.runtime.driver is None:
-                if self._connection_thread is None or not self._connection_thread.is_alive():
-                    self._connection_stop.clear()
-                    self._connection_thread = threading.Thread(target=self._connect_shared, daemon=True,
-                                                               name="piper-pose-connection")
-                    self._connection_thread.start()
-        return self.info()
-
-    def stop(self):
-        with self._connection_lock:
-            self._connection_stop.set()
-            self.monitor.stop()
-            thread = self._connection_thread
-            if thread is not None:
-                thread.join(timeout=2)
-        return self.info()
-
-    def info(self):
-        info = self.monitor.info()
-        info["topic_out"] = self.monitor._topics()[:1]
-        info["connection_error"] = self._connection_error
-        thread = self._connection_thread
-        info["connection_stopping"] = bool(
-            self._connection_stop.is_set() and thread is not None and thread.is_alive())
-        if info["connection_stopping"]:
-            info["state"] = "stopping"
-        return info
-
-    def _connect_shared(self):
-        # The user requested automatic detection without a read button. Only
-        # initialize the same shared CAN listener, outside the sampler/ROS timer.
-        # Do not acquire the action lock, change permission, or send controls.
-        runtime = self.runtime
-        while not self._connection_stop.is_set():
-            if not runtime.closed and not runtime.gate.locked() and runtime.connection_lock.acquire(blocking=False):
-                try:
-                    if not self._connection_stop.is_set():
-                        previous_driver = runtime.driver
-                        try:
-                            runtime.connected(cancel_event=self._connection_stop)
-                        finally:
-                            # The event may be set just after connected's final
-                            # cancellation check. Roll back only a connection
-                            # created by this worker, while still holding the
-                            # shared connection lock. A control caller cannot
-                            # acquire/use it between creation and rollback.
-                            if (self._connection_stop.is_set() and previous_driver is None
-                                    and runtime.driver is not None):
-                                runtime.disconnect()
-                        self._connection_error = None
-                        return
-                except Exception as exc:
-                    if not self._connection_stop.is_set():
-                        self._connection_error = str(exc).replace("\n", " ")[:200]
-                finally:
-                    runtime.connection_lock.release()
-            self._connection_stop.wait(2)
 
     def dispatch(self, action, args):
         if args.get("_tool_name") == "model":

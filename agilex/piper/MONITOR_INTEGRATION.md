@@ -25,7 +25,7 @@
 ## 构造与注册
 
 ```python
-from agilex.piper.monitor import PiperMonitorPlugin
+from agilex.piper_shared.monitor import PiperMonitorPlugin
 
 runtime = ...  # 计划一已有的共享控制对象
 monitor = PiperMonitorPlugin(
@@ -146,16 +146,16 @@ plugins = add_monitor(existing_build_plugins(config, namespace, ros2), config, r
 采样重叠时跳过定时回调，手动读返回“采样正忙”，不排队。DDS 发布异常由 `info.publish_error` 显示，下一周期重试。
 发布使用现有 Core DDS context/executor、`std_msgs/String`、BEST_EFFORT/KEEP_LAST(1)/VOLATILE。
 
-模型详情见 `resource/SOURCE.md`。模型在构造时校验并导出，缺失/损坏时显式失败，避免 Core
+模型详情见 [模型来源](../piper_shared/resource/SOURCE.md)。模型在构造时校验并导出，缺失/损坏时显式失败，避免 Core
 悄悄使用人形骨架回退。六轴支持旋转；夹爪手指在 q=0 处固定，开度只显示数值。
 
-用户照片对应的简化外壳已加入 `resource/monitor_shapes.json`，导出为标准 URDF `<visual>`。
+用户照片对应的简化外壳已加入 `../piper_shared/resource/monitor_shapes.json`，导出为标准 URDF `<visual>`。
 底座/关节较粗、臂杆/腕部较细、夹爪为双指固定示意。用户明确保持 Core 不改；当前 Core
 忽略 `<visual>`，因此额外导出固定骨架分支，给主要模块画出有体积的轮廓。
 新增分支仅供显示，实际六轴名称、角度映射及运动链保持不变；现场已经显示这些轮廓。
 
-镜像需复制 `monitor.py`、`monitor_bundle.py`、`status_card.py`、`direct_control.py`
-和整个 `resource/` 到 `/work/agilex/piper/`。
+两套镜像均将监控代码和模型资源安装到 `/work/agilex/piper_shared/`。
+单臂镜像的 `monitor_bundle.py`、`status_card.py` 和 `direct_control.py` 位于 `/work/agilex/piper/`。
 使用现有 ROS/std_msgs 依赖，不新增 Pinocchio、网格、SDK 或前端库。此次集成包含现场既有
 PiPER runtime 接线，不修改跨驱动的 shared runtime 或 Agent Core。
 

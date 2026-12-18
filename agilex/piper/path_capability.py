@@ -12,22 +12,12 @@ from pathlib import Path
 @lru_cache(maxsize=1)
 def driver_digest():
     digest = hashlib.sha256()
-    for source in sorted(Path(__file__).parent.glob('*.py')):
-        digest.update(source.name.encode())
-        digest.update(source.read_bytes())
+    root = Path(__file__).parent
+    for package in (root, root.parent / 'piper_shared'):
+        for source in sorted(package.glob('*.py')):
+            digest.update(source.name.encode())
+            digest.update(source.read_bytes())
     return digest.hexdigest()
-
-
-def adapter_serial(interface):
-    try:
-        device = (Path('/sys/class/net') / interface / 'device').resolve(strict=True)
-        for parent in (device, *device.parents):
-            serial = parent / 'serial'
-            if serial.is_file():
-                return serial.read_text().strip()
-    except OSError:
-        pass
-    return None
 
 
 def configuration_digest(config):

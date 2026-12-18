@@ -10,7 +10,7 @@ import time
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.cards import build_tools, choice
-from agilex.piper.control import healthy, mode_name, ready_to_move, teaching_stopped
+from agilex.piper_shared.control import ready_to_move
 from agilex.piper.device import PiperPlugin
 from agilex.piper.runtime import PiperRuntime, confirm, number
 

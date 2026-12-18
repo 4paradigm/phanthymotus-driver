@@ -1,0 +1,21 @@
+id: agilex-piper-dual-system-driver
+name: PiPER Dual-Arm System
+category: driver
+hardware_provider: agilex
+hardware_model: piper_dual
+image_name: agilex-piper-dual
+port: 15752
+mcp_url: "http://localhost:15752/mcp"
+description: "One PiPER pair with two CAN interfaces, two wrist cameras, joint feedback and shared world calibration."
+build_context_extras:
+  - ../../common
+  - ../piper_shared
+cards:
+  - {name: left_joints, type: sensor}
+  - {name: right_joints, type: sensor}
+  - {name: left_camera, type: sensor}
+  - {name: right_camera, type: sensor}
+  - {name: dual_arm_joints, type: actuator}
+  - {name: calibration_pattern, type: resource}
+  - {name: piper_transform_pose, type: resource}
+  - {name: model, type: resource}

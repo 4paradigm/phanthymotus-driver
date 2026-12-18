@@ -7,7 +7,7 @@ from dataclasses import asdict
 import math
 import time
 
-from agilex.piper.control import healthy, mode_name, signature, teaching_stopped
+from agilex.piper_shared.control import healthy, mode_name, signature, teaching_stopped
 
 
 TEACHING_ACTIONS = {"enter_teaching": "进入拖动示教", "exit_teaching": "退出拖动示教"}

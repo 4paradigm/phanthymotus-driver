@@ -8,8 +8,8 @@ import time
 import zlib
 
 from common.camera_info import build
-from agilex.piper.camera_live import PiperCameraLive, camera_settings
-from agilex.piper.camera_worker import CameraSession, capture_frames
+from agilex.piper_shared.camera_live import PiperCameraLive, camera_settings
+from agilex.piper_shared.camera_worker import CameraSession, capture_frames
 
 
 WIDTH, HEIGHT, FPS = 640, 480, 15

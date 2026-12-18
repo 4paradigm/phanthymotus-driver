@@ -12,8 +12,8 @@ const { chromium } = require(process.env.PIPER_PLAYWRIGHT || 'playwright');
 const source = await readFile(path.join(process.env.PIPER_CORE_WEB, 'js/renderers/camera.js'));
 const generated = spawnSync(process.env.PIPER_PYTHON || 'python3', ['-c', `
 import base64,json,time,numpy as np
-from agilex.piper.camera_worker import encode_frame
-from agilex.piper.camera_live import offline_image
+from agilex.piper_shared.camera_worker import encode_frame
+from agilex.piper_shared.camera_live import offline_image
 images=[]
 for color in [(50,20,180),(20,180,50),(180,50,20)]:
  frame=np.zeros((480,640,3),np.uint8);frame[:]=color

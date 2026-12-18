@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Arm64BuildTests(unittest.TestCase):
-    def build(self, architecture, *, platform='linux/arm64', extra=(), buildx=False):
+    def build(self, architecture, *, platform='linux/arm64', extra=(), buildx=False, driver='piper'):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             log = folder / 'commands'
@@ -18,7 +18,9 @@ class Arm64BuildTests(unittest.TestCase):
 if [[ "$1 $2" == "buildx version" ]]; then exit "$TEST_BUILDX_STATUS"; fi
 printf '%s\\n' "$*" >> "$TEST_LOG"
 context="${@: -1}"
-test -f "$context/device.py" && test -f "$context/common/vendor_runtime.py"
+test -f "$context/main.py" && test -f "$context/common/vendor_runtime.py" &&
+test -f "$context/piper_shared/connection.py" && test -f "$context/piper_shared/resource/monitor_shapes.json" &&
+test ! -d "$context/piper" && test ! -d "$context/piper_dual"
 ''')
             uname = folder / 'uname'
             uname.write_text('#!/bin/bash\nprintf "%s\\n" "$TEST_ARCH"\n')
@@ -26,7 +28,7 @@ test -f "$context/device.py" && test -f "$context/common/vendor_runtime.py"
             env = {**os.environ, 'PATH': str(folder) + os.pathsep + os.environ['PATH'],
                    'TEST_LOG': str(log), 'TEST_ARCH': architecture,
                    'PIPER_BUILD_PLATFORM': platform, 'TEST_BUILDX_STATUS': '0' if buildx else '1'}
-            result = subprocess.run(['bash', str(ROOT/'agilex/piper/build-local.sh'), 'piper:test', *extra],
+            result = subprocess.run(['bash', str(ROOT/'agilex'/driver/'build-local.sh'), 'piper:test', *extra],
                                     env=env, text=True, capture_output=True)
             return result, log.read_text() if log.exists() else ''
 
@@ -36,6 +38,12 @@ test -f "$context/device.py" && test -f "$context/common/vendor_runtime.py"
         self.assertIn('build --platform linux/arm64 --tag piper:test', commands)
         self.assertIn('ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:', commands)
         self.assertNotIn('run', commands)
+
+    def test_dual_driver_stages_shared_sources_for_amd64(self):
+        result, commands = self.build('x86_64', platform='linux/amd64', driver='piper_dual', buildx=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('buildx build --platform linux/amd64', commands)
+        self.assertIn('ROS_BASE_IMAGE=ros:humble-ros-base@sha256:', commands)
 
     def test_cross_platform_without_buildx_rejects_before_build(self):
         result, commands = self.build('x86_64')

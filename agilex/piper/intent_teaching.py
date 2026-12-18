@@ -7,7 +7,7 @@ for position holding. Never fall back to ResetPiper or a zero-pose target.
 import re
 import time
 
-from agilex.piper.intent_motion import checked_state, fresh
+from agilex.piper_shared.intent_motion import checked_state, fresh
 
 
 def supports_seamless_exit(version):
