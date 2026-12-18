@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import replace
 import json
 import math
@@ -47,25 +48,33 @@ def _vector(values):
     return values
 
 
-def missing_motion_artifacts():
-    """Name the host artefacts motion needs and does not have, for `info()`.
-
-    A deployment reports this instead of refusing to start: the vendor SDK and
-    the machine ID belong to the robot, not to the image, so a Helios host or
-    test rig without them must still run joints, cameras, depth and odometry.
-    """
+def missing_native_artifacts():
+    """Report which host files are missing for the native SDK transport."""
     missing = []
     if not (INEX_SDK_DIR / "env.sh").is_file():
         missing.append(f"iNex SDK ({INEX_SDK_DIR}/env.sh)")
     if not INEX_MACHINE_ID_FILE.is_file():
         missing.append(f"machine ID ({INEX_MACHINE_ID_FILE})")
+    return missing
+
+
+def missing_motion_artifacts():
+    """Check SDK transport and the arm_control completion callback certificate."""
+    missing = missing_native_artifacts()
     certificate = os.environ.get("AGENT_CORE_CA_CERT")
     if not certificate or not Path(certificate).is_file():
         missing.append(f"Agent Core certificate ({certificate or 'AGENT_CORE_CA_CERT unset'})")
     return missing
 
 
+class NativeWorkerUnavailable(RuntimeError):
+    """The native worker closed its reply channel."""
+
+
 class InexSession:
+    topics = TOPICS
+    lease_name = "Motus Helios Joint Move"
+
     def __init__(self, side):
         self.part = PARTS[side]
         self.group = side + "_arm"
@@ -87,7 +96,7 @@ class InexSession:
     async def open_native(self, url, side):
         self.require_lease()
         root = INEX_SDK_DIR
-        missing = missing_motion_artifacts()
+        missing = missing_native_artifacts()
         if missing:
             raise RuntimeError("native motion needs host artefacts that are not mounted: "
                                + ", ".join(missing))
@@ -114,10 +123,11 @@ class InexSession:
             line = await asyncio.wait_for(self.native_reader.readline(), 4)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             if self.native.returncode is None:
-                self.native.kill()
+                with suppress(ProcessLookupError):
+                    self.native.kill()
             raise
         if not line:
-            raise RuntimeError("native iNex SDK worker exited before replying")
+            raise NativeWorkerUnavailable("native iNex SDK worker exited before replying")
         message = json.loads(line)
         if "error" in message:
             raise RuntimeError(message["error"])
@@ -138,28 +148,38 @@ class InexSession:
             raise RuntimeError("cannot verify iNex control lease")
 
     async def _native_command(self, action, args, *, phase=None, cancel=None):
-        request = json.dumps([action, args], allow_nan=False).encode() + b"\n"
         await self.renew_lease()
         if cancel is not None and cancel.is_set():
             raise RuntimeError("motion interrupted")
         if phase is not None:
             # A failed write or a missing acknowledgement can leave a queue.
             self.phase = phase
-        self.native_writer.write(request)
-        await asyncio.wait_for(self.native_writer.drain(), 1)
-        result = (await self._native_reply())["result"]
+        result = await self.exchange_native(action, args)
         if action in ("start", "resume"):
             # The SDK reply can arrive with pre-start feedback still buffered
             # on the WebSocket. Consume earlier frames before sampling again.
             await self._confirm_lease()
         return result
 
+    async def exchange_native(self, action, args):
+        self.require_lease()
+        request = json.dumps([action, args], allow_nan=False).encode() + b"\n"
+        self.native_writer.write(request)
+        await asyncio.wait_for(self.native_writer.drain(), 1)
+        return (await self._native_reply())["result"]
+
     async def open(self, url):
+        await self.connect_feedback(url)
+        await self.acquire_lease()
+
+    async def connect_feedback(self, url):
         self.client = aiohttp.ClientSession()
         self.socket = await asyncio.wait_for(self.client.ws_connect(url, max_msg_size=256 * 1024), 3)
-        await self.socket.send_json({"jsonrpc": "2.0", "method": "subscribe", "params": list(TOPICS)})
+        await self.socket.send_json({"jsonrpc": "2.0", "method": "subscribe", "params": list(self.topics)})
+
+    async def acquire_lease(self):
         await self.ready_feedback(lease=False)
-        reply = await self.rpc("session/acquire", {"name": "Motus Helios Joint Move", "force": False}, lease=False)
+        reply = await self.rpc("session/acquire", {"name": self.lease_name, "force": False}, lease=False)
         if reply.get("mine") is not True:
             raise RuntimeError("iNex control is already owned")
         self.owned = True
@@ -167,15 +187,26 @@ class InexSession:
         await self.ready_feedback()
         self.keepalive = asyncio.create_task(self.heartbeat())
 
-    async def close(self):
+    async def close_native(self):
         if self.native_writer is not None:
             self.native_writer.close()
         if self.native is not None:
             try:
                 await asyncio.wait_for(self.native.wait(), 1)
             except asyncio.TimeoutError:
-                self.native.kill()
-                await self.native.wait()
+                if self.native.returncode is None:
+                    with suppress(ProcessLookupError):
+                        self.native.kill()
+                await asyncio.wait_for(self.native.wait(), 1)
+        self.native = self.native_reader = self.native_writer = None
+
+    async def close(self):
+        try:
+            await self.close_native()
+        finally:
+            await self._close_feedback()
+
+    async def _close_feedback(self):
         if self.keepalive is not None:
             self.keepalive.cancel()
             await asyncio.gather(self.keepalive, return_exceptions=True)
@@ -219,7 +250,7 @@ class InexSession:
         if method == "session/control" and isinstance(data, dict) and data.get("mine") is False and self.owned:
             self.owned = False
             raise RuntimeError("iNex control lease was lost")
-        if method in TOPICS:
+        if method in self.topics:
             if not isinstance(data, dict):
                 raise RuntimeError(f"invalid iNex {method} feedback")
             self.messages[method] = (time.monotonic(), data)
@@ -235,7 +266,7 @@ class InexSession:
         if not self.owned:
             raise RuntimeError(self.lease_error or "iNex control lease is not held")
 
-    async def rpc(self, method, params, *, lease=True):
+    async def rpc(self, method, params, *, lease=True, allow_halt_state=False):
         if lease:
             self.require_lease()
         self.serial += 1
@@ -253,9 +284,15 @@ class InexSession:
             for field in ("status", "reject_reason", "error_code"):
                 if field in reply and _integer(reply[field], field) != 0:
                     raise RuntimeError(f"iNex rejected {method}: {field}={reply[field]}")
-            # The HMI lease messages use mine; motion messages must provide
-            # an explicit success code, not just a JSON-RPC result object.
-            if not method.startswith("session/") and not ({"status", "error_code"} & reply.keys()):
+            acknowledged = bool({"status", "error_code"} & reply.keys())
+            if allow_halt_state and method == "robot/halt" and not acknowledged:
+                # The HMI can return only the motion state. ServoL verifies
+                # standstill and mode exit independently before confirming stop.
+                mode = reply.get("motion_mode")
+                active = reply.get("motion_active")
+                acknowledged = (type(mode) is int and mode in (0, 1, 2)
+                                and type(active) is int and active in (0, 1))
+            if not method.startswith("session/") and not acknowledged:
                 fields = ", ".join(sorted(reply)[:12]) or "none"
                 raise RuntimeError(f"iNex {method} did not acknowledge success (result fields: {fields})")
             return reply
@@ -467,6 +504,10 @@ class InexJointController:
     def acquire(self, side):
         if self._session is not None:
             raise RuntimeError("iNex session already in use")
+        missing = self.motion_artifacts()
+        if missing:
+            raise RuntimeError("native motion needs host artefacts that are not mounted: "
+                               + ", ".join(missing))
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="helios-inex", daemon=True)
         self._thread.start()

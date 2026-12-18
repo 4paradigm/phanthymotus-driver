@@ -18,6 +18,8 @@ def serve(client, wire, side, requests, reply):
     rpc = InexSdkRpc(client, wire)
     if client.connect(timeout_ms=2000) != 0:
         raise RuntimeError("native iNex SDK could not connect")
+    servo_sequence = 0
+    servo_armed = False
     try:
         reply({"ready": True})
         for line in requests:
@@ -34,6 +36,19 @@ def serve(client, wire, side, requests, reply):
                 elif action in ("start", "halt", "resume"):
                     methods = {"start": rpc.start_waypoints, "halt": rpc.halt, "resume": rpc.resume_waypoints}
                     result = {"motion_active": int(methods[action](side, timeout_ms=2000).active)}
+                elif action == "servo_l_mode" and not servo_armed:
+                    rpc.set_servo_l(side)
+                    servo_armed = True
+                    result = {}
+                elif action == "servo_l_idle":
+                    rpc.set_servo_l(side, enabled=False)
+                    servo_armed = False
+                    result = {}
+                elif action == "servo_l_target" and servo_armed:
+                    pose, deadline = args
+                    servo_sequence += 1
+                    rpc.publish_servo_l(side, servo_sequence, pose, deadline)
+                    result = {}
                 elif action == "cancel":
                     rpc.cancel_waypoints(side, timeout_ms=2000)
                     result = {}

@@ -84,6 +84,8 @@ rokae-helios:
     # lacks the SDK or machine ID needs no override, the card reports why.
     - HELIOS_JOINT_MOVE_ENABLED=${HELIOS_JOINT_MOVE_ENABLED:-1}
     - HELIOS_INEX_NATIVE_MOTION=${HELIOS_INEX_NATIVE_MOTION:-1}
+    # Opt in only for validation until ServoL motion and halt are verified.
+    - HELIOS_SERVO_EEF_ENABLED=${HELIOS_SERVO_EEF_ENABLED:-0}
     - AGENT_CORE_CA_CERT=${AGENT_CORE_CA_CERT:-/run/helios-core-ca/cert.pem}
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -100,7 +102,6 @@ rokae-helios:
     options:
       max-size: "10m"
       max-file: "3"
-  # Shutdown confirms the arm is standing still: halt, up to 4 s of feedback
-  # polling, then cancel and a queue check, each RPC capped at 6 s.
-  stop_grace_period: 30s
+  # ServoL cleanup runs alongside the other cards (55 s max), followed by DDS teardown.
+  stop_grace_period: 65s
   restart: always
