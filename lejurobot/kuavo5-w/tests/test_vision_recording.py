@@ -48,7 +48,7 @@ class RecordingTests(unittest.TestCase):
         return result
 
     def test_reject_bad_arguments_camera_and_missing_encoder_before_admission(self):
-        for value in (True, 0, 31, 2.5, '1'):
+        for value in (True, 0, 301, 2.5, '1'):
             self.assertEqual(self.call('record_video', duration_s=value)['code'], 'INVALID_DURATION')
         for camera in ('camera_depth', 'camera_right', '../foo'):
             self.assertEqual(self.call('record_video', camera=camera)['state'], 'error')
@@ -76,7 +76,7 @@ class RecordingTests(unittest.TestCase):
         self.videos.mkdir(parents=True)
         older = self.videos / 'older.mp4'
         older.write_bytes(b'old')
-        aid = self.admit(30)
+        aid = self.admit(300)
         self.bundle.action_response_sent(aid)
         self.assertTrue(wait_until(lambda: len(list(self.videos.iterdir())) == 2))
         self.assertEqual(self.call('info')['active_recording']['action_id'], aid)

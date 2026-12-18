@@ -16,11 +16,19 @@ from camera_specs import jpeg_dimensions
 
 FIRST_FRAME_S = 5
 FPS = 10  # Head JPEG relay and side-camera rosbridge rate.
+# Five sampling periods tolerate brief jitter. This is an engineering cutoff
+# for frozen/late video, not a measured camera latency guarantee.
 MAX_GAP_S = 0.5
 DEFAULT_DURATION_S = 5
-MAX_DURATION_S = 30
-MAX_VIDEO_BYTES = 24 * 1024**2
+MAX_DURATION_S = 300
+MAX_VIDEO_BYTES = 128 * 1024**2
 MIN_FREE_BYTES = 64 * 1024**2
+
+
+def _video_limit(duration_s):
+    # 3 Mbit/s plus 20% mux/rate-control allowance. Keep the original budget
+    # for short clips and cap five-minute recordings at 128 MiB.
+    return min(MAX_VIDEO_BYTES, max(24 * 1024**2, duration_s * 450_000))
 
 ACTIONS = {
     'capture_photo': (['camera', 'image_name'], '从所选 RGB 相机拍摄一张新照片，保存为 JPEG。'),
@@ -86,7 +94,7 @@ class VisionCapturePlugin:
                        'description': 'camera_head 头部，camera_left 底盘左侧，camera_right 底盘右侧。'},
             'image_name': {'type': 'string', 'description': '可选，照片名不含 .jpg，留空自动命名。'},
             'duration_s': {'type': 'integer', 'minimum': 1, 'maximum': MAX_DURATION_S,
-                           'default': DEFAULT_DURATION_S, 'description': '录像时长（秒）'},
+                           'default': DEFAULT_DURATION_S, 'description': '录像时长（秒），1–300 秒，最长 5 分钟'},
             'name': {'type': 'string', 'description': '存档文件名，含 .jpg 或 .mp4 后缀。'},
         })
         schema['x-action-params']['delete']['required'] = ['name']
@@ -223,7 +231,8 @@ class VisionCapturePlugin:
     def _record(self, session, camera):
         folder = self._directory('videos')
         folder.mkdir(parents=True, exist_ok=True)
-        required = MIN_FREE_BYTES + MAX_VIDEO_BYTES
+        limit = _video_limit(session.duration_s)
+        required = MIN_FREE_BYTES + limit
         if shutil.disk_usage(folder).free < required:
             return archive.error('INSUFFICIENT_STORAGE', f'录像至少需要 {required // 1024**2} MiB 可用空间')
         stamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ')
@@ -238,7 +247,7 @@ class VisionCapturePlugin:
             if session.cancelled:
                 return {}
             size = os.fstat(tmp.fileno()).st_size
-            if not 0 < size < MAX_VIDEO_BYTES:
+            if not 0 < size < limit:
                 return archive.error('RECORD_FAILED', 'MP4 is empty or exceeded the size limit')
             os.fsync(tmp.fileno())
             archive.publish_file(tmp.name, path)
@@ -260,7 +269,7 @@ def _encode(session, source, output):
         'ffmpeg', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
         '-f', 'mjpeg', '-framerate', str(FPS), '-i', 'pipe:0', '-an',
         '-c:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
-        '-maxrate', '3M', '-bufsize', '3M', '-fs', str(MAX_VIDEO_BYTES),
+        '-maxrate', '3M', '-bufsize', '3M', '-fs', str(_video_limit(session.duration_s)),
         '-movflags', '+faststart', '-progress', 'pipe:1', '-stats_period', '60', '-f', 'mp4', output,
     ]
     # A private socket lets stop() kill ffmpeg without closing a buffered

@@ -257,7 +257,7 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 |---|---|
 | `info` | 在 `cameras` 中查看可选机位。确认目标相机 `running` 和 `valid` 都为 `true`。若已停用自动启动，先启动对应的 RGB 相机卡。 |
 | `capture_photo` | 选择 `camera`，默认优先头部。`image_name` 留空自动命名，或填 `desk_01` 等不带后缀的名字。最多等 5 秒，收到请求后的新帧才保存，成功返回 `captured`、实际宽高和文件路径。同名照片不覆盖。 |
-| `record_video` | 选择机位和整数秒数 `duration_s`，默认 5 秒，范围 1–30 秒。先返回 `queued` 和 `action_id`。等同一 ID 的 `completed` 事件，再取结果中的 MP4 路径。 |
+| `record_video` | 选择机位和整数秒数 `duration_s`，默认 5 秒，范围 1–300 秒（最长 5 分钟）。先返回 `queued` 和 `action_id`。等同一 ID 的 `completed` 事件，再取结果中的 MP4 路径。 |
 | `info` | 可在画布直接查看 `active_recording`、`last_capture` 和 `last_recording`。录像完成后可从 `last_recording.result` 取路径。 |
 | `cancel` | 取消本次录像，清理未完成文件。保持卡片可用。 |
 | `list` / `delete` | 按时间倒序列出照片和录像。删除时将 `filename` 原样填入 `name`，例如 `desk_01.jpg`。 |
@@ -269,7 +269,7 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 在同一台 Agent Core 上使用 `channel_reply` 发送媒体时选后者。
 
 录像使用 FFmpeg 编码无声 H.264 MP4，按 10 帧/秒采样。单次只允许一路录像，开录前需至少
-88 MiB 可用空间，拍照前需至少 66 MiB。单个视频限制为 24 MiB。存档不会自动轮换，请定期用 `list` 和 `delete` 管理。断流超过 0.5 秒、分辨率变化或编码跟不上时，录像失败并清理临时文件。
+64 MiB 的保留空间加本次视频预算。短视频预算至少 24 MiB，随时长增加，5 分钟预算最高 128 MiB，开录最多需要 192 MiB 可用空间。拍照前需至少 66 MiB。存档不会自动轮换，请定期用 `list` 和 `delete` 管理。断流超过 0.5 秒、分辨率变化或编码跟不上时，录像失败并清理临时文件。0.5 秒按 10 帧/秒下五个采样周期选取，用于容忍短时抖动并拒绝冻结画面，属于工程阈值，尚未测量相机延迟分布。
 检查失败时先看 `info` 中的 `cameras`、`encoder_available` 和 `last_recording.result`。
 
 在仓库根目录运行 `python3 -m unittest discover -s lejurobot/kuavo5-w/tests -p 'test_vision*.py' -v`
