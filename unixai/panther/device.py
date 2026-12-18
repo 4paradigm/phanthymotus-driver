@@ -47,6 +47,7 @@ from contracts import (
 )
 from common.odom import build_sample, mean_twist, resolve_stamp_ms
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
+from gripper_model import WidthCurve, clamp_negatives, judge_holding, settled
 from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
 from panther_media import VisionCapture
 from spatial_inputs import odom_pose, stamp_ns
@@ -144,6 +145,10 @@ def project_laser_scan(msg, mount=None) -> bytes:
     return bytes(points)
 
 
+# Gripper positions kept per side since the last command (settled() needs 4).
+GRIPPER_SAMPLES_KEPT = 8
+
+
 class PantherDevice:
     # Defaults for a device that has not subscribed to scans yet; __init__ sets
     # the real per-instance values and nothing mutates these.
@@ -179,6 +184,14 @@ class PantherDevice:
         self._cache: dict[str, tuple[object, float]] = {}
         self._last_card_publish: dict[str, float] = {}
         self._callback_errors: dict[str, dict] = {}
+        # Last position commanded to each gripper and when (monotonic), so
+        # feedback can tell whether the fingers stopped short of it.
+        self._gripper_commands: dict[str, tuple[float, float]] = {}
+        # Positions received since that command; holding is judged only on these.
+        self._gripper_since_command: dict[str, list] = {}
+        # One command at a time per side, so grasp judges the motion it sent.
+        self._gripper_busy = {"left": threading.Lock(), "right": threading.Lock()}
+        self._gripper_clamped = {"left": 0, "right": 0}
         self._laser_lock = threading.Lock()
         laser = config.get("plugins", {}).get("laser_scan", {})
         # Prefer the merged scan; fall back to the front lidar on units where
@@ -502,8 +515,28 @@ class PantherDevice:
             2.0,
         )
 
+    def _gripper_cfg(self) -> dict:
+        return self._cfg.get("plugins", {}).get("gripper", {})
+
     def _on_gripper(self, side: str, msg) -> None:
-        self._put(f"gripper_{side}", msg)
+        if self._gripper_cfg().get("clamp_negative_feedback", True):
+            # Vendor: negatives are overshoot past the open stop; read them as zero.
+            clamped = 0
+            for field in ("position", "effort"):
+                values, count = clamp_negatives(getattr(msg, field))
+                if count:
+                    setattr(msg, field, values)
+                    clamped += count
+            if clamped:
+                with self._lock:
+                    self._gripper_clamped[side] = self._gripper_clamped.get(side, 0) + clamped
+        position = self._gripper_value(msg, "position")
+        with self._lock:
+            self._put(f"gripper_{side}", msg)
+            since = self._gripper_since_command.get(side)
+            if since is not None:
+                since.append(position)
+                del since[:-GRIPPER_SAMPLES_KEPT]
         self._publish_cached_joints()
         self._publish_robot_state()
 
@@ -916,17 +949,106 @@ class PantherDevice:
         return {"available": True, **self._lifting_payload(message, received)}
 
     def gripper_state(self) -> dict:
-        out = {"timestamp_ms": int(time.time() * 1000), "source_topics": {}}
+        cfg = self._gripper_cfg()
+        out = {"timestamp_ms": int(time.time() * 1000), "source_topics": {},
+               "feedback_clamping": {
+                   "negative_to_zero": bool(cfg.get("clamp_negative_feedback", True)),
+                   "clamped_values": self._gripper_clamped_snapshot()}}
+        now = time.monotonic()
         for side in ("left", "right"):
             msg, received = self._get(f"gripper_{side}")
+            position = self._gripper_value(msg, "position")
+            curve = self._gripper_curve(side, required=False)
+            command, since = self._gripper_command_feedback(side)
+            holding = None
+            # Judge only feedback received after the command, once it has settled.
+            if (curve is not None and command is not None and fresh(received) and settled(since)
+                    and now - command[1] >= float(cfg.get("holding_settle_s", 1.0))):
+                holding = judge_holding(command[0], since[-1], curve.closed_position,
+                                        float(cfg.get("holding_threshold", 0.012)))
             out[side] = {
                 "available": msg is not None,
                 "fresh": fresh(received),
                 "age_ms": age_ms(received),
                 "data": _message_dict(msg),
+                "position": position,
+                "effort": self._gripper_value(msg, "effort"),
+                "width_mm": (round(curve.width(position), 1)
+                             if curve is not None and position is not None else None),
+                "width_calibrated": curve is not None,
+                "last_command_position": None if command is None else command[0],
+                "holding": holding,
             }
             out["source_topics"][side] = f"/{side}_gripper/joint_states"
         return out
+
+    def _gripper_command_feedback(self, side: str):
+        """Return the last command and the positions received since it."""
+        with self._lock:
+            return (self._gripper_commands.get(side),
+                    list(self._gripper_since_command.get(side, ())))
+
+    def _gripper_clamped_snapshot(self) -> dict:
+        with self._lock:
+            return dict(self._gripper_clamped)
+
+    @staticmethod
+    def _gripper_value(msg, field: str):
+        values = getattr(msg, field, None) if msg is not None else None
+        if not values:
+            return None
+        value = values[0]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        return json_float(value)
+
+    def _gripper_curve(self, side: str, *, required: bool = True):
+        calibration = (self._gripper_cfg().get("width_calibration") or {}).get(side)
+        if calibration is None:
+            if required:
+                raise ValueError(f"the {side} gripper has no width_calibration; "
+                                 "use position, or measure it and add plugins.gripper.width_calibration."
+                                 f"{side} to config.yaml")
+            return None
+        return WidthCurve(calibration)
+
+    def _send_gripper(self, sides, position: float) -> None:
+        from sensor_msgs.msg import JointState
+        from unix_msgs.msg import GripperCommand
+        for item in sides:
+            message = GripperCommand(); message.mode = "parallel"
+            command = JointState(); command.name = [""]; command.position = [position]
+            message.command = command
+            with self._lock:
+                self._gripper_commands[item] = (position, time.monotonic())
+                self._gripper_since_command[item] = []
+            (self._left_gripper_pub if item == "left" else self._right_gripper_pub).publish(message)
+
+    def _wait_gripper_settled(self, side: str, timeout_s: float):
+        """Poll feedback until the fingers stop; returns (position, settled)."""
+        # The vendor command has no completion; full travel takes about 0.4 s.
+        deadline = time.monotonic() + timeout_s
+        time.sleep(min(0.3, timeout_s))
+        while True:
+            # Only messages received after the command count, each once, so a
+            # quiet topic or a reading from before the command is not read as still.
+            _, samples = self._gripper_command_feedback(side)
+            if settled(samples):
+                return samples[-1], True
+            if time.monotonic() >= deadline:
+                return (samples[-1] if samples else None), False
+            time.sleep(0.05)
+
+    def _claim_grippers(self, sides) -> list:
+        claimed = []
+        for item in sides:
+            if not self._gripper_busy[item].acquire(blocking=False):
+                for done in claimed:
+                    self._gripper_busy[done].release()
+                raise RuntimeError(f"the {item} gripper is busy: a grasp is still waiting for the "
+                                   "fingers to stop; retry after it returns")
+            claimed.append(item)
+        return claimed
 
     def _ensure_motion_ready(self) -> None:
         status = self.robot_state()
@@ -1589,33 +1711,80 @@ class PantherDevice:
             if stale:
                 raise RuntimeError("fresh gripper feedback is required for: " + ", ".join(stale))
             return {"state": "ready", "feedback": feedback, "controllers": states}
-        if action not in ("set", "open", "close"):
+        if action not in ("set", "open", "close", "grasp"):
             raise ValueError(f"unsupported gripper action: {action}")
         self._ensure_motion_ready()
-        from sensor_msgs.msg import JointState
-        from unix_msgs.msg import GripperCommand
         side = args.get("side", "both")
         if side not in ("left", "right", "both"):
             raise ValueError("side must be left, right, or both")
+        if action == "grasp" and side == "both":
+            raise ValueError("grasp needs one side: left or right")
         sides = ("left", "right") if side == "both" else (side,)
         states = self.controller_states()
         unavailable = [name for name in (f"{item}_unix_gripper3_controller" for item in sides)
                        if states.get(name) != "active"]
         if unavailable:
             raise RuntimeError("inactive gripper controllers: " + ", ".join(unavailable))
-        cfg = self._cfg["plugins"].get("gripper", {})
-        position = (float(cfg.get("open_position", 0.0)) if action == "open" else
-                    float(cfg.get("closed_position", 1.0)) if action == "close" else
-                    finite_number(args.get("position"), "position"))
-        if not 0.0 <= position <= 1.0:
-            raise ValueError("position must be in [0, 1]")
-        mode = "parallel"
-        for item in sides:
-            message = GripperCommand(); message.mode = mode
-            command = JointState(); command.name = [""]; command.position = [position]
-            message.command = command
-            (self._left_gripper_pub if item == "left" else self._right_gripper_pub).publish(message)
-        return {"state": "commanded", "side": side, "mode": mode, "position": position}
+        claimed = self._claim_grippers(sides)
+        try:
+            return self._command_gripper(action, side, sides, args)
+        finally:
+            for item in claimed:
+                self._gripper_busy[item].release()
+
+    def _command_gripper(self, action: str, side: str, sides, args: dict) -> dict:
+        cfg = self._gripper_cfg()
+        if action == "grasp":
+            return self._grasp(side, args, cfg)
+        width_mm = None
+        if action == "set" and args.get("width_mm") is not None:
+            if args.get("position") is not None:
+                raise ValueError("set takes position or width_mm, not both")
+            width_mm = finite_number(args.get("width_mm"), "width_mm")
+            positions = {item: self._gripper_curve(item).position(width_mm) for item in sides}
+        else:
+            position = (float(cfg.get("open_position", 0.0)) if action == "open" else
+                        float(cfg.get("closed_position", 1.0)) if action == "close" else
+                        finite_number(args.get("position"), "position"))
+            if not 0.0 <= position <= 1.0:
+                raise ValueError("position must be in [0, 1]")
+            positions = {item: position for item in sides}
+        for item, position in positions.items():
+            self._send_gripper((item,), position)
+        result = {"state": "commanded", "side": side, "mode": "parallel",
+                  "position": positions[sides[0]] if len(set(positions.values())) == 1 else positions}
+        if width_mm is not None:
+            result["width_mm"] = width_mm
+        return result
+
+    def _grasp(self, side: str, args: dict, cfg: dict) -> dict:
+        curve = self._gripper_curve(side)
+        object_width = finite_number(args.get("width_mm"), "width_mm")
+        squeeze = finite_number(args.get("squeeze_mm", cfg.get("grasp_squeeze_mm", 5.0)), "squeeze_mm")
+        if not 0.0 <= squeeze <= 15.0:
+            raise ValueError("squeeze_mm must be in [0, 15]")
+        if not 0.0 < object_width <= curve.max_width:
+            raise ValueError(f"width_mm must be in (0, {curve.max_width:.0f}]")
+        target_width = max(object_width - squeeze, max(curve.min_width, 0.0))
+        command = curve.position(target_width)
+        self._send_gripper((side,), command)
+        stopped, steady = self._wait_gripper_settled(side, float(cfg.get("grasp_settle_timeout_s", 2.0)))
+        holding = judge_holding(command, stopped, curve.closed_position,
+                                float(cfg.get("holding_threshold", 0.012))) if steady else None
+        msg, _ = self._get(f"gripper_{side}")
+        return {
+            "state": "settled" if steady else "not_settled",
+            "side": side,
+            "holding": holding,
+            "object_width_mm": object_width,
+            "squeeze_mm": squeeze,
+            "commanded_position": round(command, 4),
+            "commanded_width_mm": round(target_width, 1),
+            "stopped_position": stopped,
+            "stopped_width_mm": None if stopped is None else round(curve.width(stopped), 1),
+            "effort": self._gripper_value(msg, "effort"),
+            "method": "finger_stop_position",
+        }
 
     def lifting(self, args: dict) -> dict:
         action = args.get("action", "set_position")
