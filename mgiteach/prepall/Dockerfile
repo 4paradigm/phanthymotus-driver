@@ -1,9 +1,7 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 FROM ${ROS_BASE_IMAGE}
-ARG PYPI_MIRROR=https://pypi.org/simple/
+# PyYAML (python3-yaml) is preinstalled in ros-base; no pip install needed.
 WORKDIR /work
-COPY requirements.txt ./
-RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r requirements.txt
 COPY common/ ./common/
 COPY main.py device.py config.yaml ./
 COPY deploy/ /deploy/

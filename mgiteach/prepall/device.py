@@ -8,12 +8,16 @@ import socket
 from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 from common.vendor_runtime import action_schema, tool
 
 
-class ISWTimeoutError(RuntimeError):
+class ISWTransportError(RuntimeError):
+    """Raised when an ISW HTTP call fails at transport level after the request may have been sent."""
+
+
+class ISWTimeoutError(ISWTransportError):
     """Raised when an ISW HTTP call times out after the request may have been sent."""
 
 
@@ -68,7 +72,8 @@ class ISWClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.control_timeout = ctrl_timeout
-        self.opener = build_opener(NoRedirect())
+        # Bypass container http_proxy/https_proxy env vars when talking to LAN ISW.
+        self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
     def read(self, action: str) -> dict:
         return self.request(READ_ENDPOINTS[action])
@@ -93,9 +98,9 @@ class ISWClient:
         except URLError as exc:
             if isinstance(exc.reason, (TimeoutError, socket.timeout)):
                 raise ISWTimeoutError(f"ISW {action} 请求超时") from exc
-            raise RuntimeError(f"无法完成 ISW {action} 请求") from exc
+            raise ISWTransportError(f"无法完成 ISW {action} 请求") from exc
         except OSError as exc:
-            raise RuntimeError(f"无法完成 ISW {action} 请求") from exc
+            raise ISWTransportError(f"无法完成 ISW {action} 请求") from exc
         except (ValueError, UnicodeError) as exc:
             raise RuntimeError(f"ISW {action} 返回了无效 JSON") from exc
         if not isinstance(data, dict):
@@ -119,6 +124,9 @@ class ISWDevice:
 
     def stop(self):
         self._stopping = True
+
+    def is_busy(self) -> bool:
+        return self.lock.locked()
 
     def dispatch(self, action, args):
         if self._stopping:
@@ -145,8 +153,8 @@ class ISWDevice:
         if str(self.field(device, "status")).lower() not in ("100", "200", "idle"):
             raise ValueError("仪器当前状态不允许初始化")
         # V16 p.93 spells the query key literally as "Instrumentname".
-        timed_out = self.control("LhsInstrument/Initialize", Instrumentname="")
-        return self.readback("initialization_status", "status", True, timed_out=timed_out)
+        transport_issue = self.control("LhsInstrument/Initialize", Instrumentname="")
+        return self.readback("initialization_status", "status", True, transport_issue=transport_issue)
 
     def switch_workstation(self, name):
         if not isinstance(name, str) or not name.strip():
@@ -161,22 +169,28 @@ class ISWDevice:
         if self.field(current, "usedworkstationname") == name:
             return {"state": "confirmed", "current_workstation": current}
         # V16 p.56: isSyncCalibrator="false" avoids overwriting calibration/position learning data.
-        timed_out = self.control("DeckApi/SwitchWorkstation", configName=name, isSyncCalibrator="false")
-        return self.readback("current_workstation", "usedworkstationname", name, timed_out=timed_out)
+        transport_issue = self.control("DeckApi/SwitchWorkstation", configName=name, isSyncCalibrator="false")
+        return self.readback("current_workstation", "usedworkstationname", name, transport_issue=transport_issue)
 
-    def control(self, endpoint, **params) -> bool:
-        # These ISW GET requests change device state. Never retry them on a timeout;
-        # treat a read timeout as accepted-pending-readback so callers do not re-issue.
+    def control(self, endpoint, **params) -> str | None:
+        # These ISW GET requests change device state. Never retry them on timeout or
+        # post-send transport errors (reset/RemoteDisconnected); fall through to readback.
         try:
             reply = self.client.request(endpoint, timeout=self.client.control_timeout, **params)
         except ISWTimeoutError:
-            return True
+            return "timeout"
+        except ISWTransportError:
+            return "transport_error"
         if as_bool(self.field(reply, "issuccess")) is not True:
             raise RuntimeError("ISW 未明确确认控制请求，请查询设备状态后处理")
-        return False
+        return None
 
-    def readback(self, action, key, expected, *, timed_out: bool = False):
-        extra = {"control_timeout": True} if timed_out else {}
+    def readback(self, action, key, expected, *, transport_issue: str | None = None):
+        extra = {}
+        if transport_issue == "timeout":
+            extra["control_timeout"] = True
+        elif transport_issue == "transport_error":
+            extra["control_transport_error"] = True
         try:
             status = self.client.read(action)
         except RuntimeError as exc:
@@ -206,6 +220,9 @@ class PrepALLSimulator:
 
     def stop(self):
         self._stopping = True
+
+    def is_busy(self) -> bool:
+        return self.lock.locked()
 
     def dispatch(self, action: str, args: dict) -> dict:
         with self.lock:
@@ -332,8 +349,12 @@ class PrepALLCard:
         return tool(self.name, "actuator", f"PrepALL {LABELS[self.name]}（{label}）", schema)
 
     def dispatch(self, action, args):
-        if action in ("start", "stop", "info"):
-            return {"state": "idle" if action == "stop" else "ready", "mode": self.mode}
+        if action == "stop":
+            busy_fn = getattr(self.backend, "is_busy", None)
+            state = "busy" if callable(busy_fn) and busy_fn() else "idle"
+            return {"state": state, "mode": self.mode}
+        if action in ("start", "info"):
+            return {"state": "ready", "mode": self.mode}
         if action not in self.actions:
             raise ValueError(f"{self.name} 不支持动作 {action}")
         result = self.backend.dispatch(action, args)

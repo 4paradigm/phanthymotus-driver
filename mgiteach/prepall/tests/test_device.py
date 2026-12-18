@@ -9,7 +9,9 @@ import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import ProxyHandler
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DRIVER_DIR = Path(__file__).resolve().parents[1]
@@ -75,6 +77,12 @@ class TestISWClientAndBool(unittest.TestCase):
             client, _ = make_client(lambda *_: {"id": 0, "isSuccess": good, "code": None, "Status": "Idle"})
             reply = client.read("device_status")
             self.assertEqual(reply["Status"], "Idle")
+
+    def test_client_bypasses_env_proxy(self):
+        with patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:9999", "https_proxy": "http://127.0.0.1:9999"}):
+            client = device.ISWClient("http://192.168.1.10:10090", 5.0)
+        proxy_handlers = [h for h in client.opener.handlers if isinstance(h, ProxyHandler)]
+        self.assertTrue(all(not h.proxies for h in proxy_handlers))
 
     def test_client_validates_url_and_timeout(self):
         with self.assertRaises(ValueError):
@@ -234,6 +242,38 @@ class TestISWDeviceSafety(unittest.TestCase):
         ctrl_calls = [c for c in opener.calls if c[0].endswith("/Initialize")]
         self.assertEqual(len(ctrl_calls), 1)
         self.assertEqual(ctrl_calls[0][2], 30.0)
+
+    def test_control_transport_reset_falls_through_to_readback_without_retry(self):
+        def handler(path, _params):
+            if path.endswith("GetInitializeStatus"):
+                return {"id": 0, "Status": False, "IsSuccess": True}
+            if path.endswith("GetInstrumentDeviceStatus"):
+                return {"id": 0, "Status": 100, "IsSuccess": True}
+            if path.endswith("/Initialize"):
+                return URLError(ConnectionResetError("RemoteDisconnected"))
+            raise AssertionError(path)
+
+        client, opener = make_client(handler)
+        client.control_timeout = 30.0
+        dev = device.ISWDevice(client, readonly=False)
+        res = dev.dispatch("initialize", {})
+        self.assertEqual(res["state"], "accepted")
+        self.assertTrue(res["control_transport_error"])
+        ctrl_calls = [c for c in opener.calls if c[0].endswith("/Initialize")]
+        self.assertEqual(len(ctrl_calls), 1)
+
+    def test_stop_dispatch_reports_busy_while_control_lock_held(self):
+        client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "IsSuccess": True})
+        dev = device.ISWDevice(client, readonly=False)
+        card = device.PrepALLCard("prepall_device", device.DEVICE, dev, "live")
+
+        self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "mode": "live"})
+        self.assertTrue(dev.lock.acquire(blocking=False))
+        try:
+            self.assertEqual(card.dispatch("stop", {}), {"state": "busy", "mode": "live"})
+        finally:
+            dev.lock.release()
+        self.assertEqual(card.dispatch("stop", {}), {"state": "idle", "mode": "live"})
 
     def test_stop_gate_rejects_new_dispatches(self):
         client, _ = make_client(lambda *_: {"id": 0, "Status": "Idle", "IsSuccess": True})
