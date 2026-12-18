@@ -246,7 +246,7 @@ class ResetGripperTests(unittest.IsolatedAsyncioTestCase):
         await self.reset(release_gripper=True)
         self.assertEqual(events, ['left', 'completed:left', 'right', 'completed:right', 'arm'])
         for side, call in zip(('left', 'right'), self.reader.send_gripper.await_args_list):
-            self.assertEqual(call.args[0], {side + '_opening': raw_from_mm(80), side + '_speed': 50, side + '_force': 20})
+            self.assertEqual(call.args[0], {side + '_opening': raw_from_mm(75), side + '_speed': 50, side + '_force': 30})
             owner = self.adapter.grippers['gripper_' + side]
             self.assertIsNone(owner.active)
             self.assertTrue(owner.last['target_opening_verified'])

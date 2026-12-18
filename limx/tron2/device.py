@@ -625,7 +625,7 @@ class Adapter:
         checkpoint()
         owner = self.grippers['gripper_' + side]
         previous = owner.task
-        admission = await owner.dispatch('open', {'opening_mm': 80, 'speed': 50, 'force': 20})
+        admission = await owner.dispatch('open', {'opening_mm': 75, 'speed': 50, 'force': 30})
         task = owner.task
         action_id = admission.get('action_id')
         if not action_id or task is None or task is previous:

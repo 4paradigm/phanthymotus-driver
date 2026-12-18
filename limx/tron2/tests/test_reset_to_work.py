@@ -102,6 +102,24 @@ class ResetToWorkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, [('request_movej', key, 0, list(RUA_WORK_READY_Q)),
                                      ('request_moveh', key, 1, [math.radians(50), 0.])])
 
+    async def test_moveh_yaw_first_accepted_then_verified_on_2_7_16(self):
+        self.reader.info['sw_version'] = 'robot-tron2-r-2.7.16.20261030202447'
+
+        async def send(packet):
+            if packet['title'] != 'request_moveh':
+                return await self.send(packet)
+            yaw, pitch = packet['data']['joint']
+            self.assertEqual([yaw, pitch], [0., math.radians(50)])
+            self.q[14:] = [pitch, yaw]  # Joint feedback is still pitch first.
+            self.reader.head_pending[1].set_result({'result': 'accepted'})
+
+        self.reader.ws.send_json = send
+        result = await self.terminal(await self.start(), 'completed')
+        self.assertEqual(result['completed_stages'], 2)
+        self.assertTrue(result['head_target_verified'])
+        self.assertAlmostEqual(result['reported_pitch_deg'], -50.)
+        self.assertEqual(result['reported_yaw_deg'], 0.)
+
     async def test_two_arm_stages_verify_before_head(self):
         self.q[:14] = DEFAULT_NATURAL_HOME_Q
         accepted = await self.start()

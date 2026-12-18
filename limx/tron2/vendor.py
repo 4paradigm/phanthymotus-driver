@@ -36,8 +36,16 @@ HEAD_DEG_LIMITS = ((-45, 60), (-90, 90))
 HEAD_YAW_COMMAND_LIMIT_DEG = 88
 
 
+def moveh_uses_yaw_first(sw_version):
+    """TRON2 firmware >= 2.7.16 expects request_moveh.data.joint in [yaw, pitch] order."""
+    if not isinstance(sw_version, str):
+        return False
+    match = re.search(r'(\d+)\.(\d+)\.(\d+)', sw_version)
+    return bool(match) and tuple(int(part) for part in match.groups()) >= (2, 7, 16)
+
+
 def validate_moveh(joint, duration):
-    # Protocol order is pitch,yaw (NOT URDF traversal order). Never clamp.
+    # Internal and feedback order is pitch,yaw. Only MoveH serialization varies. Never clamp.
     limits = HEAD_RAD_LIMITS
     if not isinstance(joint, list) or len(joint) != 2:
         raise ValueError('MoveH requires exactly pitch,yaw in radians')
@@ -397,7 +405,10 @@ class RobotReader:
             raise MoveError('机器人VR头部跟随已开启；请明确关闭厂家头部跟随后再使用手动转动卡片。驱动不会自动切换，未发送转动指令',False,'head_vr_follow_enabled')
         if data.get('working_mode') != 'developer_mode' or data.get('working_mode_valid') is not True:
             raise MoveError('厂家当前不是有效的上层开发模式，未发送头部转动指令',False,'vendor_not_ready')
-        return {'vr_head_follow':False,'source':'fresh_vendor_get_robot_info'}
+        control = {'vr_head_follow': False, 'source': 'fresh_vendor_get_robot_info'}
+        if isinstance(data.get('software_version'), str):
+            control['software_version'] = data['software_version']
+        return control
 
     async def send_moveh(self, q, move_time, *, guard=None):
         """Only a two-axis MoveH; one send and exact identity/GUID/title ACK."""
@@ -418,6 +429,8 @@ class RobotReader:
             raise MoveError('核对头部模式期间运动状态改变，未发送转动指令',False)
         if guard is not None:
             guard()  # Recheck follow ownership, deadline and feedback AFTER the awaited mode probe.
+        sw_version = status['data'].get('sw_version') or control.get('software_version')
+        wire_joint = [q[1], q[0]] if moveh_uses_yaw_first(sw_version) else q
         guid = str(uuid.uuid4()); future = asyncio.get_running_loop().create_future()
         self.head_pending = (guid, future)
         sent = False
@@ -425,15 +438,17 @@ class RobotReader:
             try:
                 await asyncio.wait_for(ws.send_json({'title':'request_moveh','accid':serial,
                     'guid':guid,'timestamp':int(time.time()*1000),
-                    'data':{'joint':q,'time':move_time}}), 5)
+                    'data':{'joint':wire_joint,'time':move_time}}), 5)
                 sent = True
                 reply = await asyncio.wait_for(future, self.settings['response_timeout_seconds'])
             except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise MoveError('Head send/ACK unconfirmed; no automatic retry', True if sent else None) from exc
             if self.ws is not ws or self.serial != serial or not self.connected:
                 raise MoveError('Head connection changed; result unknown', True)
-            if not isinstance(reply, dict) or reply.get('result') != 'success':
-                raise MoveError('Vendor rejected MoveH; no arrival confirmed', True, 'vendor_rejected')
+            result = reply.get('result') if isinstance(reply, dict) else None
+            if result not in ('success', 'accepted'):
+                detail = f': {result}' if result else ''
+                raise MoveError(f'Vendor rejected MoveH{detail}; no arrival confirmed', True, 'vendor_rejected')
             return {'status':'accepted','motion_sent':True,'arrival_verified':False,'head_control':control}
         finally:
             self.head_pending = None
