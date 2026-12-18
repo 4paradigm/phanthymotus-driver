@@ -123,9 +123,7 @@ def test_registration_and_lifecycle(enabled):
     nodes._received_at = {}
     nodes.values = {}
     nodes.native.latest_estop.return_value = (None, {"state": "waiting"})
-    with patch.object(m20, "M20Nodes", return_value=nodes), patch.object(
-        m20, "M20CameraPlugin", return_value=SimpleNamespace(get_tool=lambda: {"name": "camera"})
-    ):
+    with patch.object(m20, "M20Nodes", return_value=nodes):
         bundle = DriverBundle(m20.build_plugins(cfg, "test", Mock()))
     tools = [t for t in bundle.get_all_tools() if t["name"] == "relativeloco"]
     assert len(tools) == int(enabled is not False)

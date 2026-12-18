@@ -217,27 +217,38 @@ def test_basic_report_preserves_hes_for_guard_and_expires_on_disconnect(fields):
     wire.recv.side_effect = [protocol.encode_frame(1, 100, 100) + frame, b""]
     with patch.object(protocol.time, "monotonic", return_value=42.0):
         native.request(100, 100)
-    assert native.latest_report(6, now=42.1) == (42.0, protocol.decode_frame(frame)[1])
-    assert native.latest_report(6, now=45.0)[1]["state"] == "stale"
+    original = protocol.decode_frame(frame)[1]
+    assert native.latest_estop() == (42.0, original)
+    assert native.snapshot()["reports"]["1002:6"] == original
+    with patch.object(protocol.time, "monotonic", return_value=45.0):
+        partial = {"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"BasicStatus": {"Gait": 0}}}}
+        native._remember(partial)
+        assert native.latest_estop() == (42.0, original)
+        assert native.latest["1002:6"] == partial
     with pytest.raises(ConnectionError):
         native.request(100, 100)
-    assert native.latest_report(6) == (None, {"state": "waiting", "report": "1002:6"})
+    assert native.latest_estop() == (None, {})
+    assert "1002:6" not in native.snapshot()["reports"]
 
 
 @pytest.mark.parametrize("bad", [{}, {"HES": False}, {"BasicStatus": {"HES": "0"}},
                                   {"HES": 0, "ErrorCode": 57347}, {"BasicStatus": []}])
 def test_invalid_basic_report_cannot_reuse_a_previously_clear_hes(bad):
     native = client()
+
     def push(items):
         native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": items}})
+
     push({"HES": 0})
-    assert native.latest_report(6)[0] is not None
+    assert native.latest_estop()[0] is not None
     push(bad)
-    stamp, error = native.latest_report(6)
+    stamp, error = native.latest_estop()
     assert stamp is None and error["state"] in ("invalid", "error")
     assert "1002:6" not in native.snapshot()["reports"]
+    push({"Gait": 1})
+    assert native.latest_estop() == (stamp, error)
     push({"BasicStatus": {"HES": 1}})
-    assert native.report(6)["PatrolDevice"]["Items"]["BasicStatus"]["HES"] == 1
+    assert native.latest_estop()[1]["PatrolDevice"]["Items"]["BasicStatus"]["HES"] == 1
 
 
 def test_guarded_global_cancel_never_reconnects_after_disconnect():

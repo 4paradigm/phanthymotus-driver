@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import socket
 import struct
 import threading
@@ -16,52 +15,6 @@ from datetime import datetime
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
 NAVIGATION_GOAL = (1003, 1)
-REPORT_STALE_AFTER_S = 3.0
-REPORT_GROUPS = {
-    "1002:4": ("MotionStatus", "MotorStatus"),
-    "1002:5": ("BatteryStatus", "DeviceTemperature", "DevEnable", "GPS", "CPU"),
-    "1002:6": ("BasicStatus",),
-    "1002:7": ("LocationStatus",),
-}
-
-
-def _has_data(value):
-    if isinstance(value, dict):
-        return any(map(_has_data, value.values()))
-    if isinstance(value, list):
-        return any(map(_has_data, value))
-    return math.isfinite(value) if isinstance(value, float) else value not in (None, "")
-
-
-def _finite_number(value):
-    return type(value) is int or (type(value) is float and math.isfinite(value))
-
-
-def _report_error(key, items):
-    """Reject failed replies and reports with no data for this command."""
-    if not isinstance(items, dict):
-        return "invalid"
-    code = items.get("ErrorCode", 0)
-    if type(code) not in (int, str) or code not in (0, "0"):
-        return f"ErrorCode={code}"
-    if key == "1002:6":
-        # Preserve both HES layouts so the motion guard can detect conflicts.
-        basic = items.get("BasicStatus", {})
-        if not isinstance(basic, dict):
-            return "invalid"
-        if "HES" in items or "HES" in basic:
-            for fields in (items, basic):
-                if "HES" in fields and (type(fields["HES"]) is not int or fields["HES"] not in (0, 1)):
-                    return "invalid"
-            return None
-    if key == "1002:7":
-        location = items.get("LocationStatus")
-        value = location.get("Location") if isinstance(location, dict) else None
-        return None if _finite_number(value) else "invalid"
-    groups = [items.get(field) for field in REPORT_GROUPS[key]]
-    if key == "1002:5" and isinstance(items.get("BatteryList"), list):
-        groups.extend(items["BatteryList"])
-    return None if any(isinstance(group, dict) and _has_data(group) for group in groups) else "invalid"
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -143,10 +96,8 @@ class BasicServerClient:
         self._message_id = 0
         self._stop = threading.Event()
         self._thread = None
-        self._reports: dict[str, tuple[float, dict]] = {}
+        self.latest = {}
         self._estop = (None, {})
-        self._report_errors = {}
-        self._location = None
         self.last_error = None
 
     def _next_id(self, reserved: set[int] | None = None) -> int:
@@ -220,26 +171,13 @@ class BasicServerClient:
         kind = body.get("Type"), body.get("Command")
         if any(type(value) is not int for value in kind):
             return {}
-        key = f"{kind[0]}:{kind[1]}"
-        error = _report_error(key, body.get("Items")) if key in REPORT_GROUPS else None
+        items = body.get("Items")
         with self._state_lock:
-            if error:
-                if key == "1002:6":
-                    self._reports.pop(key, None)  # Never reuse obsolete HES after a bad report.
-                    self._estop = (None, {"state": "invalid"})
-                self._report_errors[key] = error
-                return body
-            self._report_errors.pop(key, None)
-            self._reports[key] = time.monotonic(), payload
-            if key == "1002:6":
-                # A partial update such as Gait alone must neither clear a veto
-                # nor refresh the age of the preceding clear HES reading.
-                items = body["Items"]
-                if "HES" in items or "HES" in items.get("BasicStatus", {}):
-                    self._estop = self._reports[key]
-            if kind == NAVIGATION_GOAL and message_id in self._pending_goal_ids:
+            self.latest[f"{kind[0]}:{kind[1]}"] = payload
+            if kind == (1002, 6):
+                self._remember_estop(items, payload)
+            elif kind == NAVIGATION_GOAL and message_id in self._pending_goal_ids:
                 # An acknowledgement or progress frame can precede completion in the same read.
-                items = body.get("Items")
                 code = items.get("ErrorCode") if isinstance(items, dict) else None
                 status = items.get("Status") if isinstance(items, dict) else None
                 if type(code) is int and (code != 0 or (type(status) is int and status == 4)):
@@ -247,48 +185,27 @@ class BasicServerClient:
                     goal = self._last_goal
                     if goal and goal["request_id"] == message_id and goal["reply_state"] == "pending":
                         goal.update(reply_state="received", reply=payload)
-            elif key == "1002:7":
-                location = body["Items"]["LocationStatus"]
-                confidence = location.get("Confidence")
-                self._location = {
-                    "code": location["Location"], "report_state": "received",
-                    "confidence": confidence if _finite_number(confidence) else None,
-                }
         return body
+
+    def _remember_estop(self, items, payload):
+        # Caller holds _state_lock. Preserve both HES layouts for conflict checks.
+        if isinstance(items, dict):
+            code = items.get("ErrorCode", 0)
+            basic = items.get("BasicStatus", {})
+            if type(code) in (int, str) and code in (0, "0") and isinstance(basic, dict):
+                values = [part["HES"] for part in (items, basic) if "HES" in part]
+                if values and all(type(v) is int and v in (0, 1) for v in values):
+                    self._estop = time.monotonic(), payload
+                    return
+                # Partial status must neither clear a veto nor refresh an old sample.
+                if not values and any(type(part.get("Gait")) is int for part in (items, basic)):
+                    return
+        self.latest.pop("1002:6", None)
+        self._estop = (None, {"state": "invalid"})
 
     def latest_estop(self):
         with self._state_lock:
             return self._estop
-
-    def latest_report(self, command: int, now=None) -> tuple[float | None, dict]:
-        """Return the receipt time and the last valid heartbeat report or its status."""
-        with self._state_lock:
-            return self._latest_report(command, now)
-
-    def _latest_report(self, command, now=None):
-        if not self.enabled:
-            return None, {"state": "disabled"}
-        key = f"1002:{command}"
-        received_at, payload = self._reports.get(key, (None, None))
-        error = self._report_errors.get(key)
-        # Never attach a previous fix to odometry after a failed location update.
-        if error and (received_at is None or command == 7):
-            return None, {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
-        if received_at is None:
-            return None, {"state": "waiting", "report": key}
-        if (time.monotonic() if now is None else now) - received_at >= REPORT_STALE_AFTER_S:
-            return received_at, {"state": "stale", "report": key}
-        return received_at, payload
-
-    def report(self, command: int) -> dict:
-        return self.latest_report(command)[1]
-
-    def localization(self):
-        with self._state_lock:
-            _, report = self._latest_report(7)
-            if "PatrolDevice" in report:
-                return self._location
-            return {"code": None, "confidence": None, "report_state": report["state"]}
 
     def request(
         self, message_type: int, command: int, items: dict | None = None,
@@ -360,21 +277,16 @@ class BasicServerClient:
 
     def snapshot(self) -> dict:
         with self._state_lock:
-            latest = {key: payload for key, (_, payload) in self._reports.items()}
-            errors = dict(self._report_errors)
-            connected = self._tcp is not None
-        return {"enabled": self.enabled, "host": self.host, "connected": connected,
-                "last_error": self.last_error, "reports": latest, "report_errors": errors}
+            latest = dict(self.latest)
+        return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None, "last_error": self.last_error, "reports": latest}
 
     def _disconnect_tcp_locked(self) -> None:
         self._decoder = StreamDecoder()
         self._pending_goal_ids.clear()
         with self._state_lock:
             tcp, self._tcp = self._tcp, None
-            self._reports.clear()
+            self.latest.pop("1002:6", None)
             self._estop = (None, {})
-            self._report_errors.clear()
-            self._location = None
             if self._last_goal is not None and self._last_goal["reply_state"] == "pending":
                 self._last_goal["reply_state"] = "connection_lost"
         if tcp is not None:
