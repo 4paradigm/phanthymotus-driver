@@ -161,9 +161,11 @@ class VisionCaptureTests(unittest.TestCase):
             self.assertEqual(list(Path(other).iterdir()), [existing])
 
     def test_low_storage_prevents_photo_without_touching_the_camera(self):
-        with patch('shutil.disk_usage') as usage, patch.object(self.bundle.peripherals, 'rgb_frame') as read:
-            usage.return_value.free = 65 * 1024**2
+        with patch('shutil.disk_usage') as usage, patch.object(self.bundle.peripherals, 'rgb_frame') as read, \
+                patch('vision_capture.MIN_FREE_BYTES', 96 * 1024**2):
+            usage.return_value.free = 97 * 1024**2
             self.assertEqual(self.call('capture_photo')['code'], 'INSUFFICIENT_STORAGE')
+            self.assertIn('98 MiB', self.call('capture_photo')['message'])
             read.assert_not_called()
         self.assertEqual(list(self.photos.iterdir()), [])
 

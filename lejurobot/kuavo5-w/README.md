@@ -265,6 +265,9 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 `cancel` 注册为已有的 `on_interrupt_recording` 录制中断钩子，使 LLM 的取消调用能够绕过录像的 ACP 等待。
 该钩子按录制资源限定中断范围。录制期间，LLM 对同卡的普通 `info/list/delete` 调用仍需等待录像结束；
 画布上的直接执行可即时查询或管理已完成文件。
+`stop` 仅在线程退出并完成拍照收尾后返回 `idle`。录制收尾超出等待窗口时，
+`stop/cancel` 返回 `error` 与 `RECORD_STOP_TIMEOUT`，并保持卡片停止。
+后续 `start` 会重新确认收尾完成，成功后才恢复 `ready`；也可重试 `stop`。
 
 机器人上的文件默认保存在 `/opt/phanthy-motus/data/vision_capture/kuavo5w/` 下的
 `photos/` 和 `videos/`。拍摄结果的 `file_path` 是机器人路径，`channel_reply_path`
@@ -277,8 +280,9 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 
 本 PR 的验证记录按版本区分。`dc6d178` 和 `c0ea613` 的真机记录涵盖三路拍照、20–30 秒录像及文件列表。
 其中 `list_cameras` 仅是 `dc6d178` 的历史接口，当前卡片通过 `info.cameras` 返回机位。
-`197c701` 才新增 300 秒上限与动态空间预算，`07ada06` 修复麦克风测试的 PID 发布及启动心跳竞争，
-`0566a22` 引入录制中断钩子和显式渠道挂载映射。这些后续改动的验证依据是离线测试，
+`197c701` 才新增 300 秒上限与动态空间预算，`0566a22` 引入录制中断钩子和显式渠道挂载映射。
+`07ada06` 的麦克风测试修复已从本 PR 移除，单独放在 `fix/kuavo5w-microphone-pid-handshake` 分支。
+这些后续改动的验证依据是离线测试，
 不能用先前真机日志代替新版或 5 分钟真机验收。
 
 录像使用 FFmpeg 编码无声 H.264 MP4，按 10 帧/秒采样。单次只允许一路录像，开录前需至少

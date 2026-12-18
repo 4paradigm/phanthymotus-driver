@@ -119,6 +119,43 @@ class RecordingTests(unittest.TestCase):
         self.event(aid, 'cancelled')
         self.assertFalse(list(self.videos.iterdir()))
 
+    @patch('shutil.which', return_value='/fake/ffmpeg')
+    def test_stop_timeout_blocks_restart_until_the_old_thread_exits(self, _):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'vision_capture')
+        for action in ('stop', 'cancel'):
+            with self.subTest(action=action):
+                entered, release = threading.Event(), threading.Event()
+
+                def encode(session, source, output):
+                    entered.set()
+                    release.wait(3)
+                    Path(output).write_bytes(b'late output')
+
+                join_timeout = plugin._recorder._join_timeout_s
+                try:
+                    with patch.object(vision, '_encode', encode):
+                        aid = self.admit()
+                        self.bundle.action_response_sent(aid)
+                        self.assertTrue(entered.wait(1))
+                        plugin._recorder._join_timeout_s = .02
+                        result = self.call(action)
+                        self.assertEqual(result['state'], 'error')
+                        self.assertEqual(result['code'], 'RECORD_STOP_TIMEOUT')
+                        self.assertEqual(self.call('info')['state'], 'error')
+                        self.assertEqual(self.call('start')['code'], 'RECORD_STOP_TIMEOUT')
+                        self.assertEqual(self.call('capture_photo')['code'], 'STOPPED')
+                        self.assertEqual(self.call('record_video')['code'], 'STOPPED')
+                        plugin._recorder._join_timeout_s = join_timeout
+                        release.set()
+                        self.assertEqual(self.call('stop'), {'state': 'idle'})
+                finally:
+                    release.set()
+                    plugin._recorder._join_timeout_s = join_timeout
+                self.event(aid, 'cancelled')
+                self.assertFalse(list(self.videos.iterdir()))
+                self.assertEqual(self.call('start'), {'state': 'ready'})
+                self.events.clear()
+
     @unittest.skipUnless(shutil.which('ffmpeg'), 'needs ffmpeg with libx264')
     def test_real_encoder_and_decode(self):
         image = self.image()

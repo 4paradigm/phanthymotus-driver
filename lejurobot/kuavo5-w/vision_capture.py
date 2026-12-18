@@ -97,6 +97,7 @@ class VisionCapturePlugin:
         self._photo = threading.Lock()
         self._last_capture = None
         self._recording = None
+        self._stop_error = None
 
     def get_tool(self):
         schema = action_schema(ACTIONS, {
@@ -117,16 +118,33 @@ class VisionCapturePlugin:
 
     def start(self):
         with self._lifecycle:
+            if self._stop_error is not None:
+                result = self._cancel_recording()
+                if result['state'] == 'error':
+                    return result
             self._stopped.clear()
         return {'state': 'ready'}
+
+    def _cancel_recording(self):
+        # Caller holds _lifecycle. A timed-out join must not advertise idle or
+        # let start() admit work before the previous thread has drained.
+        result = self._recorder.stop()
+        if result['state'] == 'idle':
+            self._stop_error = None
+            return result
+        self._stopped.set()
+        self._stop_error = archive.error(
+            'RECORD_STOP_TIMEOUT', '录制收尾尚未完成，请稍后重试 stop 或 start')
+        with self._photo:
+            return dict(self._stop_error)
 
     def stop(self):
         with self._lifecycle:
             self._stopped.set()
-            result = self._recorder.stop()
+            result = self._cancel_recording()
             # Drain an in-flight synchronous photo before acknowledging stop.
             with self._photo:
-                return {'state': result['state']}
+                return result if result['state'] == 'error' else {'state': 'idle'}
 
     def response_sent(self, action_id):
         self._recorder.response_sent(action_id)
@@ -140,11 +158,15 @@ class VisionCapturePlugin:
             last, active = self._recorder.last, self._recording
             if last and active and last['action_id'] == active['action_id']:
                 active = None
-        return archive.ok('idle' if self._stopped.is_set() else 'ready',
+        result = archive.ok('idle' if self._stopped.is_set() else 'ready',
                           camera=self._cameras[0], cameras=self._sources(),
                           output_dir=str(self._output), encoder_available=bool(shutil.which('ffmpeg')),
                           fps=FPS, max_duration_s=MAX_DURATION_S, active_recording=active,
                           last_capture=self._last_capture, last_recording=last)
+        stop_error = self._stop_error
+        if stop_error is not None:
+            result.update(stop_error)
+        return result
 
     def dispatch(self, action, args):
         if not isinstance(action, str) or action not in ACTIONS:
@@ -155,7 +177,7 @@ class VisionCapturePlugin:
             return self.stop()
         if action == 'cancel':
             with self._lifecycle:
-                return self._recorder.stop()
+                return self._cancel_recording()
         if action == 'info':
             return self._info()
         # Canvas also submits populated fields hidden by x-action-params.
@@ -203,8 +225,9 @@ class VisionCapturePlugin:
             self._check_dirs()
             folder = self._output / 'photos'
             folder.mkdir(parents=True, exist_ok=True)
-            if shutil.disk_usage(folder).free < MIN_FREE_BYTES + 2 * 1024**2:
-                return archive.error('INSUFFICIENT_STORAGE', '拍照至少需要 66 MiB 可用空间')
+            required = MIN_FREE_BYTES + 2 * 1024**2
+            if shutil.disk_usage(folder).free < required:
+                return archive.error('INSUFFICIENT_STORAGE', f'拍照至少需要 {required // 1024**2} MiB 可用空间')
             source = _Frames(self._peripherals, camera, self._stopped)
             result = archive.save_photo(source, self._output, args.get('image_name'),
                                         auto_prefix=camera, channel_root=self._channel_root())
