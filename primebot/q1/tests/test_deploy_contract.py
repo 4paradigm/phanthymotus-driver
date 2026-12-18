@@ -50,14 +50,20 @@ class DeployContract(unittest.TestCase):
         requirements = (HERE / 'tests' / 'requirements.txt').read_text(encoding='utf-8')
         self.assertIn('ENTRYPOINT []', dockerfile)
         # Direct review-runner invocations must work without overwriting the
-        # base image's ROS/CUDA environment or relying on inherited variables.
-        # They also keep working when the runner does not source setup.bash or
-        # runner does not source setup.bash or replaces PYTHONPATH.
+        # base image's ROS/CUDA environment or relying on a sourced setup file.
+        # They also keep working when the runner replaces PYTHONPATH.
         self.assertIn('> "$site/q1_ros_overlays.pth"', dockerfile)
         self.assertIn('/usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-packages', dockerfile)
         self.assertIn('sitecustomize.py', dockerfile)
-        self.assertIn('/etc/ld.so.conf.d/q1-ros.conf', dockerfile)
-        self.assertIn("env -i PATH=/usr/bin:/bin /usr/bin/python3 -c \"import rclpy; from aimdk_msgs.msg import Bms", dockerfile)
+        self.assertIn(
+            'ENV LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib:$LD_LIBRARY_PATH',
+            dockerfile,
+        )
+        self.assertIn(
+            'RUN /usr/bin/python3 -c \"import rclpy; from aimdk_msgs.msg import Bms',
+            dockerfile,
+        )
+        self.assertNotIn('ldconfig', dockerfile)
         self.assertNotIn('jsonschema>=4,<5', dockerfile)
         self.assertIn('jsonschema>=4,<5', requirements)
         # Audio messages come from the Core ROS overlay; this smoke check must
