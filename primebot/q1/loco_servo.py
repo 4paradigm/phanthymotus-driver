@@ -162,6 +162,7 @@ class LocoServoCard:
             "stop": ([], 'Stop the velocity stream and send zero velocity.'),
             "info": ([], 'Get velocity-interface and output status.'),
         }, properties)
+        schema["x-is-dangerous"] = True
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
                              "on_interrupt_all": {"action": "stop"}}
         definition = tool(self.PREFIX, "actuator", 'Q1 continuous velocity control. Dry-run is the default; live mode must be enabled on both the canvas and the robot.', schema,

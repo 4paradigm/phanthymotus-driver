@@ -109,6 +109,7 @@ class CardTest(unittest.TestCase):
         self.assertEqual(schema["properties"]["dry_run"]["default"], True)
         self.assertIn("confirm_hardware", schema["properties"])
         self.assertEqual(schema["x-resource"], ["base"])
+        self.assertTrue(schema["x-is-dangerous"])
         self.assertIn("input_topic", schema["x-action-params"]["start"]["params"])
         status = card.dispatch("info", {})
         self.assertTrue(status["dry_run"])

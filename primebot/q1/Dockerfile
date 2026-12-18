@@ -32,10 +32,10 @@ RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/se
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 COPY deploy/entrypoint.sh /usr/local/bin/q1-entrypoint
-# The review runner overrides CMD and installs only the pytest runner packages.
-RUN /usr/bin/python3 -m pip install --no-cache-dir --index-url https://pypi.org/simple 'jsonschema>=4,<5'
+# Test dependencies stay in primebot/q1/tests/requirements.txt; the review runner
+# mounts that file and installs it separately without changing the production image.
 RUN command -v parec >/dev/null && /bin/bash /usr/local/bin/q1-entrypoint /usr/bin/python3 -c \
-    'import rclpy; from aimdk_msgs.msg import Bms; from audio_msgs.msg import AudioChunk; from nav_msgs.msg import Odometry; from jsonschema import Draft202012Validator'
+    'import rclpy; from aimdk_msgs.msg import Bms; from audio_msgs.msg import AudioChunk; from nav_msgs.msg import Odometry'
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
     && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
