@@ -178,6 +178,19 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertIsNone(data["angular_velocity_rad_s"])
         json.dumps(data, allow_nan=False)
 
+        # A valid stream that later emits NaN must immediately stop reporting the old vector as fresh.
+        client._on_imu_gyro(_make_imu_msg(frame_id="camera_gyro_optical_frame", gyro=(0.01, 0.02, 0.03)))
+        self.assertTrue(client.sensor_snapshot("imu")["fresh"])
+        client._on_imu_gyro(_make_imu_msg(frame_id="camera_gyro_optical_frame", gyro=(float("nan"), 0.0, 0.0)))
+        after_nan = client.sensor_snapshot("imu")
+        self.assertFalse(after_nan["fresh"])
+        self.assertFalse(after_nan["streams"]["angular_velocity"]["fresh"])
+        self.assertIsNone(after_nan["streams"]["angular_velocity"]["value"])
+        after_nan_data = imu.build(after_nan)
+        self.assertFalse(after_nan_data["fresh"])
+        self.assertIsNone(after_nan_data["angular_velocity_rad_s"])
+        json.dumps(after_nan_data, allow_nan=False)
+
     def test_plugin_lifecycle_and_bus_bridge_registration(self):
         client = q5_sdk_client.Q5SdkClient()
         client._on_imu_accel(_make_imu_msg(frame_id="camera_accel_optical_frame", accel=(0.0, -9.8, 0.0)))

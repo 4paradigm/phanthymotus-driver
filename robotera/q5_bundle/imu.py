@@ -52,14 +52,15 @@ def _empty_stream(default_topic: str) -> dict:
 
 
 def _split_stream(stream: dict | None, default_topic: str) -> tuple[dict, list[float] | None]:
+    meta = _empty_stream(default_topic)
     if not isinstance(stream, dict):
-        return _empty_stream(default_topic), None
+        return meta, None
     raw_val = stream.get("value")
     vec = (
         [raw_val["x"], raw_val["y"], raw_val["z"]]
-        if isinstance(raw_val, dict) else None
+        if isinstance(raw_val, dict) and all(axis in raw_val for axis in ("x", "y", "z")) else None
     )
-    meta = {
+    meta.update({
         "available": bool(stream.get("available", False)),
         "fresh": bool(stream.get("fresh", False)),
         "stale": bool(stream.get("stale", False)),
@@ -68,7 +69,7 @@ def _split_stream(stream: dict | None, default_topic: str) -> tuple[dict, list[f
         "message_timestamp_ms": stream.get("message_timestamp_ms"),
         "frame_id": stream.get("frame_id"),
         "source_topic": stream.get("source_topic") or default_topic,
-    }
+    })
     return meta, vec
 
 

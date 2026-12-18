@@ -243,6 +243,9 @@ class Q5SdkClient:
 
     def _update_imu(self, field, value, msg):
         if value is None:
+            # A non-finite sample must immediately invalidate any previously cached vector.
+            with self._lock:
+                self._imu_streams.pop(field, None)
             return
         received_at_ms = int(time.time() * 1000)
         now_monotonic = time.monotonic()
@@ -307,32 +310,32 @@ class Q5SdkClient:
         for field, topic_key in (("linear_acceleration", "imu_accel"),
                                  ("angular_velocity", "imu_gyro")):
             entry = raw_streams.get(field)
-            if not entry or entry.get("value") is None:
-                streams[field] = {
-                    "available": False,
-                    "fresh": False,
-                    "stale": False,
-                    "age_ms": None,
-                    "received_at_ms": None,
-                    "message_timestamp_ms": None,
-                    "frame_id": None,
-                    "source_topic": _SENSOR_TOPICS[topic_key],
-                    "value": None,
-                }
-                continue
-            age_ms = max(0, round((now - entry["received_monotonic"]) * 1000))
-            fresh = age_ms <= IMU_STALE_THRESHOLD_MS
-            streams[field] = {
-                "available": True,
-                "fresh": fresh,
-                "stale": not fresh,
-                "age_ms": age_ms,
-                "received_at_ms": entry["received_at_ms"],
-                "message_timestamp_ms": entry["message_timestamp_ms"],
-                "frame_id": entry["frame_id"],
-                "source_topic": entry["source_topic"],
-                "value": dict(entry["value"]) if fresh else None,
+            stream = {
+                "available": False,
+                "fresh": False,
+                "stale": False,
+                "age_ms": None,
+                "received_at_ms": None,
+                "message_timestamp_ms": None,
+                "frame_id": None,
+                "source_topic": _SENSOR_TOPICS[topic_key],
+                "value": None,
             }
+            if entry and entry.get("value") is not None:
+                age_ms = max(0, round((now - entry["received_monotonic"]) * 1000))
+                fresh = age_ms <= IMU_STALE_THRESHOLD_MS
+                stream.update({
+                    "available": True,
+                    "fresh": fresh,
+                    "stale": not fresh,
+                    "age_ms": age_ms,
+                    "received_at_ms": entry["received_at_ms"],
+                    "message_timestamp_ms": entry["message_timestamp_ms"],
+                    "frame_id": entry["frame_id"],
+                    "source_topic": entry["source_topic"],
+                    "value": dict(entry["value"]) if fresh else None,
+                })
+            streams[field] = stream
 
         present = [item for item in streams.values() if item["available"]]
         if not present:
