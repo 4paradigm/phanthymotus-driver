@@ -195,7 +195,7 @@ class RelativeController:
         self.final_turn_started = not has_translation
         self.straight_leg = target["x"] != 0 and target["y"] == 0
         self.steering_since = None
-        self.steering_suspended = False
+        self.resume_steering_at = now
         self.phase = 'rotate' if not has_translation and target['yaw'] != 0 else 'translate'
         self.settle_since = None
         self.position_settling = False
@@ -295,15 +295,16 @@ class RelativeController:
             if self.steering_since is None:
                 self.steering_since = now
             if abs(ea) >= self.ANGLE_TOLERANCE * self.SETTLE_FRACTION:
-                self.steering_suspended = False
                 self.steering_since = now
+                self.resume_steering_at = now
             elif now - max(self.steering_since, self.progress_time) >= self.HEADING_PROGRESS_WINDOW:
-                self.steering_suspended = True
-            if self.steering_suspended:
+                # Allow a short straight interval before reintroducing steering.
+                self.resume_steering_at = now + .25
+            if now < self.resume_steering_at:
                 steering = 0.
         else:
             self.steering_since = None
-            self.steering_suspended = False
+            self.resume_steering_at = now
         return (vx, vy, steering), False
 
     def _transition(self, phase, now):

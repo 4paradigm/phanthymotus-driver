@@ -136,6 +136,16 @@ class TestMotion(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "No progress"):
                 ctrl.step(pose, 10.1)
 
+    def test_resume_heading_control_when_long_leg_progress_returns(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        ctrl = RelativeController(initial, dict(x=2., y=0., yaw=0.), .2, .4, 0.)
+        pose = dict(initial, x=.2, yaw=math.radians(1.))
+        self.assertLess(ctrl.step(pose, 1.)[0][2], 0.)
+        self.assertEqual(ctrl.step(pose, 1.55)[0][2], 0.)
+        pose["x"] += .01
+        self.assertEqual(ctrl.step(pose, 1.6)[0][2], 0.)
+        self.assertLess(ctrl.step(pose, 1.85)[0][2], 0.)
+
     def test_translation_recovers_when_simulated_base_stalls_on_combined_command(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
         ctrl = RelativeController(initial, dict(x=.5, y=0., yaw=0.), .2, .4, 0.)
