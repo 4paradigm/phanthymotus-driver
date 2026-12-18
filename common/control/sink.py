@@ -295,6 +295,9 @@ class ControlSink:
             return self._count(outcome)
 
         gripper = message.get("gripper")
+        # This is shared safety behavior: only a command whose apply succeeded
+        # may transfer the holder, consume its source sequence, or refresh the
+        # holder lease. A hard-limit rejection must leave all three unchanged.
         self._apply(values, float(gripper) if gripper is not None else None)
         self._commit_arbitration(message, now)
 

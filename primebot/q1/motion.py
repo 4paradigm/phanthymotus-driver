@@ -98,7 +98,12 @@ class MotionController:
             if action == "stop_move":
                 if self.servo_active:
                     self.servo_rearm_required = True
-                    self._stop_servo_locked()
+                    try:
+                        self._stop_servo_locked()
+                    except Exception as exc:
+                        # The zero was attempted; a dead SDK publisher must not
+                        # make the interrupt RPC take down the vendor link.
+                        print(f"[loco-servo] stop zero failed: {exc}", flush=True)
                 if self.state["busy"]:
                     self.cancel.set()
                     self.state = {**self.state, "state": "stopping"}

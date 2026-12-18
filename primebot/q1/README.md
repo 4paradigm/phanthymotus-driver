@@ -110,10 +110,13 @@ Add **Actuator → `loco_servo`** from the PrimeBot Q1 Explorer Bundle on port
 `15748`. Connect a `control/velocity` producer such as `navi`, or supply an
 absolute `input_topic` on the Core DDS domain. The card expects `motus.control/1`
 `twist` frames. It validates source priority, sequence, observation freshness,
-command TTL, rate, and slew. The card clamps diagonal planar commands to a
-`0.30 m/s` magnitude, rejects yaw magnitude above `0.30 rad/s` and nonzero `vz`, `wx`, or `wy`, and leaves gait
-deadband handling to the controller. The descriptor declares `0.20 m/s` as the
-minimum moving magnitude for policy producers.
+command TTL, and slew. The card clamps diagonal planar commands to a
+`0.30 m/s` magnitude before shared-sink admission; the normalized frame can
+still acquire the channel and the result reports `clamped`. This deliberately
+reshapes an upstream vector outside the radial envelope rather than rejecting it.
+It rejects yaw magnitude above `0.30 rad/s` and nonzero `vz`, `wx`, or `wy`, and
+leaves gait deadband handling to the controller. The descriptor declares `0.20
+m/s` as the minimum moving magnitude for policy producers.
 
 `start` defaults to dry-run while `Q1_ENABLE_LIVE_SERVO=0` (the deployment
 default). Setting `Q1_ENABLE_LIVE_SERVO=1` is the sole live-mode authorization;

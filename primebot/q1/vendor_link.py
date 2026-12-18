@@ -522,6 +522,8 @@ class VendorLink:
             seq, command = self._velocity_latest
             self._velocity_latest = None
             # Serialize writes with motion, light, TTS and shutdown messages.
+            # The driver and vendor child share CLOCK_MONOTONIC on this host;
+            # the child compares this deadline with its own monotonic clock.
             conn.send(("velocity", seq, command, time.monotonic() + MAX_AGE_MS / 1000))
             self._velocity_inflight = (seq, command["seq"])
 

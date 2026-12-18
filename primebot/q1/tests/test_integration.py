@@ -47,7 +47,7 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertTrue(vendor_target.keywords["locomotion"])
         driver = yaml.safe_load((Q1 / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn({"name": "loco_servo", "type": "actuator"}, driver["cards"])
-        self.assertIn("loco_servo.py", (Q1 / "Dockerfile").read_text(encoding="utf-8"))
+        self.assertIn("COPY *.py primebot/q1/", (Q1 / "Dockerfile").read_text(encoding="utf-8"))
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
         constructors["NativeTtsCard"].assert_called_once_with(link)
         constructors["LocoCard"].assert_called_once_with(link)

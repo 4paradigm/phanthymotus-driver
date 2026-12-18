@@ -41,7 +41,6 @@ class VelocityStream:
         self.velocity = ZERO
         self.output = output
         self.dry_run = bool(dry_run)
-        self.last_apply = -math.inf
         self.last = {}
         # Restarting the card must advance beyond the prior stream's sequence.
         self.vendor_seq = time.monotonic_ns()
@@ -90,8 +89,9 @@ class VelocityStream:
         self._emit(self.velocity, self._pending_frame)
 
     def submit(self, message):
-        # Clamp the Q1's radial speed envelope before ControlSink admission.
-        # Contract validation and arbitration remain owned by ControlSink.
+        # Clamp the Q1 radial speed envelope before ControlSink admission. This
+        # is intentional: the normalized frame may still win arbitration, and
+        # the result reports the clamp to the producer.
         values = message.get("values")
         planar_clamped = False
         if isinstance(values, list) and len(values) == DESCRIPTOR["dof"]:
@@ -112,12 +112,6 @@ class VelocityStream:
                     values[0] *= scale
                     values[1] *= scale
                     message = {**message, "values": values}
-        now = self.clock()
-        # A valid zero frame bypasses the rate limiter so it can brake promptly.
-        has_motion = isinstance(values, (list, tuple)) and any(values)
-        if has_motion and now - self.last_apply < 1 / DESCRIPTOR["rate"]["max_hz"]:
-            self.last = {"verdict": "dropped", "reason": 'Velocity stream exceeded the accepted input rate.'}
-            return self.last
         self._pending_frame = message
         try:
             outcome = self.sink.submit(message)
@@ -130,7 +124,6 @@ class VelocityStream:
         if outcome.applied:
             # The next frame must slew from the accepted output.
             self.rebase()
-            self.last_apply = now
         return self.last
 
     def info(self):
@@ -240,12 +233,22 @@ class LocoServoCard:
 
     def _stop(self):
         node = self.node
-        if self.stream is not None and not self.stream.dry_run:
-            self.stream.watchdog()
+        stream = self.stream
         self.node = self.topic = self.stream = None
+        if stream is not None and not stream.dry_run:
+            try:
+                stream.watchdog()
+            except Exception as exc:
+                print(f"[loco_servo] zero on stop failed: {exc}", flush=True)
         if node is not None:
-            self.executor.remove_node(node)
-            node.destroy_node()
+            try:
+                self.executor.remove_node(node)
+            except Exception as exc:
+                print(f"[loco_servo] remove subscription node failed: {exc}", flush=True)
+            try:
+                node.destroy_node()
+            except Exception as exc:
+                print(f"[loco_servo] destroy subscription node failed: {exc}", flush=True)
         return {"state": "idle"}
 
     def dispatch(self, action, args):

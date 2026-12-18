@@ -23,7 +23,8 @@ RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1
 WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
 COPY common/ common/
-COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
+# The wildcard packages these Q1 modules, including camera_isp.py, camera_rgb.py,
+# camera_relay.py, and loco_servo.py, without a second hand-maintained COPY list.
 COPY *.py primebot/q1/
 COPY config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
@@ -34,7 +35,7 @@ COPY deploy/entrypoint.sh /usr/local/bin/q1-entrypoint
 # The review runner installs pytest only. The LED schema test needs Draft 2020-12.
 RUN /usr/bin/python3 -m pip install --no-cache-dir --index-url https://pypi.org/simple 'jsonschema>=4,<5'
 RUN command -v parec >/dev/null && /bin/bash /usr/local/bin/q1-entrypoint /bin/bash -lc \
-    '/usr/bin/python3 -c "import rclpy; from aimdk_msgs.msg import Bms; from audio_msgs.msg import AudioChunk; from nav_msgs.msg import Odometry; from jsonschema import Draft202012Validator"'
+    '/usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
     && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"

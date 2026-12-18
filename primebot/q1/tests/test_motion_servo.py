@@ -81,6 +81,20 @@ class MotionServoOwnershipTest(unittest.TestCase):
         self.assertFalse(replayed["accepted"])
         self.assertIn("序号回退或重复", replayed["reason"])
 
+    def test_stop_move_keeps_interrupt_rpc_alive_when_zero_publish_fails(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        controller.servo_active = True
+        controller.cancel = Mock()
+
+        with patch.object(controller, "_stop_servo_locked", side_effect=RuntimeError("publisher gone")):
+            result = controller.handle("stop_move", {"_tool_name": "loco"})
+
+        self.assertEqual(result["state"], "idle")
+        self.assertTrue(controller.servo_rearm_required)
+        controller.cancel.set.assert_not_called()
+
     def test_failed_loco_precondition_does_not_require_servo_rearm(self):
         motion_module = load_motion_module()
         controller = self.controller(motion_module)

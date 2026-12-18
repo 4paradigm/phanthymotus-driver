@@ -114,11 +114,31 @@ class AdmissionTest(unittest.TestCase):
         self.stream.tick()
         self.assertEqual(self.stream.info()["output"], list(ZERO))
 
-    def test_zero_can_brake_before_next_rate_slot(self):
+    def test_zero_can_brake_immediately(self):
         self.stream.submit(command())
-        self.assertEqual(self.stream.submit(command(2))["verdict"], "dropped")
-        self.assertEqual(self.stream.submit(command(2, values=[0] * 6))["verdict"], "applied")
+        self.assertEqual(self.stream.submit(command(2))["verdict"], "applied")
+        self.assertEqual(self.stream.submit(command(3, values=[0] * 6))["verdict"], "applied")
         self.assertEqual(self.stream.velocity, ZERO)
+
+    def test_stop_returns_idle_when_teardown_steps_fail(self):
+        card = LocoServoCard.__new__(LocoServoCard)
+        node = Mock()
+        node.destroy_node.side_effect = RuntimeError("destroy failed")
+        stream = Mock(dry_run=False)
+        stream.watchdog.side_effect = RuntimeError("zero failed")
+        card.node = node
+        card.topic = "/control/velocity"
+        card.stream = stream
+        card.executor = Mock()
+        card.executor.remove_node.side_effect = RuntimeError("remove failed")
+
+        self.assertEqual(card._stop(), {"state": "idle"})
+        self.assertIsNone(card.node)
+        self.assertIsNone(card.topic)
+        self.assertIsNone(card.stream)
+        stream.watchdog.assert_called_once_with()
+        card.executor.remove_node.assert_called_once_with(node)
+        node.destroy_node.assert_called_once_with()
 
 
 class CardTest(unittest.TestCase):
