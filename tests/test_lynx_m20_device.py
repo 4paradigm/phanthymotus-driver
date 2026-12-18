@@ -7,9 +7,10 @@ import sys
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "deep_robotics/lynx_m20"
@@ -49,10 +50,10 @@ def _sleep_reply(sleep=0, auto=0, minutes=5, error_code=None) -> dict:
 class LocoCardTests(unittest.TestCase):
     def setUp(self):
         self.native = Mock()
-        self.motion = {"state": 4, "fresh": True, "age_s": 0.1}
+        self.motion = {"state": 4, "fresh": True, "age_s": 0.1, "vel_x": 0., "vel_y": 0., "vel_yaw": 0.}
         self.nodes = SimpleNamespace(
             native=self.native,
-            _active_motion=None,
+            motion_active=Mock(return_value=False), is_pro=False,
             motion_summary=lambda: dict(self.motion),
         )
         self.plugin = device.M20LocoPlugin(self.nodes)
@@ -87,6 +88,7 @@ class LocoCardTests(unittest.TestCase):
         self.assertEqual(
             ["clear_pending"], schema["x-action-params"]["sleep_status"]["params"]
         )
+        self.assertEqual(["mode", "confirm"], schema["x-action-params"]["mode"]["params"])
         self.assertEqual("normal", schema["properties"]["mode"]["default"])
         self.assertIs(True, schema["properties"]["enabled"]["default"])
         self.assertEqual(5, schema["properties"]["minutes"]["default"])
@@ -139,7 +141,7 @@ class LocoCardTests(unittest.TestCase):
             self.assertTrue(all(type(option) is bool for option in props[key]["enum"]))
         # Canvas sends values for hidden fields as well.
         self.assertTrue(self.call(**defaults)["sleep_ready"])
-        for action in ("sleep", "wake", "auto_sleep"):
+        for action in ("mode", "sleep", "wake", "auto_sleep"):
             response = self.call(**{**defaults, "action": action})
             self.assertEqual("confirmation_required", response["state"])
             self.assertIn("确认执行所选操作", response["message"])
@@ -147,7 +149,7 @@ class LocoCardTests(unittest.TestCase):
 
     def test_check_reports_all_blockers_and_never_sends_a_command(self):
         self.motion.update(fresh=False, age_s=9)
-        self.nodes._active_motion = {"action": "velocity"}
+        self.nodes.motion_active.return_value = True
         self.native.enabled = False
         info = self.call(action="check", confirm=True, clear_pending=True)
         self.assertEqual(self.call(action="info"), info)
@@ -164,9 +166,9 @@ class LocoCardTests(unittest.TestCase):
 
     def test_mode_timeout_does_not_report_requested_mode_as_acknowledged(self):
         self.native.request.return_value = _ack(5)
-        self.call(action="mode", mode="navigation")
+        self.call(action="mode", confirm=True, mode="navigation")
         self.native.request.side_effect = TimeoutError()
-        result = self.call(action="mode", mode="normal")
+        result = self.call(action="mode", confirm=True, mode="normal")
         self.assertIn("常规模式", result["message"])
         self.assertIn("超时", result["message"])
         info = self.call(action="check")
@@ -177,10 +179,10 @@ class LocoCardTests(unittest.TestCase):
         )
         self.native.request.side_effect = None
         self.native.request.return_value = _ack(5, 7)
-        self.assertEqual("rejected", self.call(action="mode", mode="normal")["state"])
+        self.assertEqual("rejected", self.call(action="mode", confirm=True, mode="normal")["state"])
         self.assertFalse(self.call(action="check")["sleep_ready"])
         self.native.request.return_value = _ack(5)
-        result = self.call(action="mode", mode="assist")
+        result = self.call(action="mode", confirm=True, mode="assist")
         self.assertEqual(["state", "message"], list(result)[:2])
         self.assertFalse(result["physical_state_confirmed"])
         self.assertTrue(self.call(action="check")["sleep_ready"])
@@ -221,7 +223,7 @@ class LocoCardTests(unittest.TestCase):
     def test_mode_validation_and_five_reply_classifications(self):
         for bad_mode in (None, "", "sport", 0, True):
             with self.subTest(bad_mode=bad_mode), self.assertRaises(ValueError):
-                self.call(action="mode", mode=bad_mode)
+                self.call(action="mode", confirm=True, mode=bad_mode)
         self.native.request.assert_not_called()
 
         # Five documented terminal reply states + non-dict / bool ErrorCode / exceptions.
@@ -241,7 +243,7 @@ class LocoCardTests(unittest.TestCase):
         for raw, expected in cases:
             with self.subTest(raw=raw):
                 self.native.request.return_value = raw
-                res = self.call(action="mode", mode="assist")
+                res = self.call(action="mode", confirm=True, mode="assist")
                 self.assertEqual((expected, "assist", False), (res["state"], res["requested_mode"], res["physical_state_confirmed"]))
                 self.native.request.assert_called_with(1101, 5, {"Mode": 2})
 
@@ -252,7 +254,7 @@ class LocoCardTests(unittest.TestCase):
         ):
             with self.subTest(exc=type(exc).__name__):
                 self.native.request.side_effect = exc
-                res = self.call(action="mode", mode="normal")
+                res = self.call(action="mode", confirm=True, mode="normal")
                 self.assertEqual(expected_state, res["state"])
                 self.assertEqual(expected_reason, res.get("reason"))
                 self.assertFalse(res["physical_state_confirmed"])
@@ -266,10 +268,10 @@ class LocoCardTests(unittest.TestCase):
         self.native.request.assert_not_called()
 
         # Active chassis motion blocks sleep.
-        self.nodes._active_motion = {"action": "velocity"}
+        self.nodes.motion_active.return_value = True
         res = self.call(action="sleep", confirm=True)
         self.assertEqual(("precondition_failed", "chassis_motion_active"), (res["state"], res["reason"]))
-        self.nodes._active_motion = None
+        self.nodes.motion_active.return_value = False
 
         # Non-lying or stale posture blocks sleep with named state and actionable guidance.
         for motion, expected_name in (
@@ -278,7 +280,7 @@ class LocoCardTests(unittest.TestCase):
             ({"state": None, "fresh": False, "age_s": None}, "unknown"),
         ):
             with self.subTest(motion=motion):
-                self.motion = motion
+                self.motion.update(motion)
                 res = self.call(action="sleep", confirm=True)
                 self.assertEqual(("precondition_failed", "fresh_lying_feedback_required", expected_name),
                                  (res["state"], res["reason"], res["motion_state_name"]))
@@ -289,13 +291,13 @@ class LocoCardTests(unittest.TestCase):
         self.native.request.assert_not_called()
 
         # Tracked navigation mode blocks sleep until switched back to normal/assist.
-        self.motion = {"state": 4, "fresh": True, "age_s": 0.1}
+        self.motion = {"state": 4, "fresh": True, "age_s": 0.1, "vel_x": 0., "vel_y": 0., "vel_yaw": 0.}
         self.native.request.return_value = _ack(5, 0)
-        self.assertEqual("acknowledged", self.call(action="mode", mode="navigation")["state"])
+        self.assertEqual("acknowledged", self.call(action="mode", confirm=True, mode="navigation")["state"])
         nav_blocked = self.call(action="sleep", confirm=True)
         self.assertEqual(("precondition_failed", "navigation_mode_active"), (nav_blocked["state"], nav_blocked["reason"]))
 
-        self.assertEqual("acknowledged", self.call(action="mode", mode="normal")["state"])
+        self.assertEqual("acknowledged", self.call(action="mode", confirm=True, mode="normal")["state"])
         self.native.request.return_value = _ack(6, 0)
         acked = self.call(action="sleep", confirm=True)
         self.assertEqual(("acknowledged", "sleep", False), (acked["state"], acked["pending_action"], acked["physical_state_confirmed"]))
@@ -422,16 +424,16 @@ class LocoCardTests(unittest.TestCase):
 
     def test_s10_aligned_motion_guards_and_age_validation(self):
         # Active motion stream blocks mode switch without sending any native request.
-        self.nodes._active_motion = {"action": "velocity"}
-        blocked_mode = self.call(action="mode", mode="navigation")
+        self.nodes.motion_active.return_value = True
+        blocked_mode = self.call(action="mode", confirm=True, mode="navigation")
         self.assertEqual(("precondition_failed", "chassis_motion_active", False),
                          (blocked_mode["state"], blocked_mode["reason"], blocked_mode["physical_state_confirmed"]))
         self.assertFalse(self.call(action="check")["mode_switch_ready"])
-        self.nodes._active_motion = None
+        self.nodes.motion_active.return_value = False
 
         # Fresh non-zero /MOTION_INFO velocity blocks both mode and sleep (even when _active_motion is None).
         self.motion = {"state": 4, "fresh": True, "age_s": 0.1, "vel_x": 0.2, "vel_y": 0.0, "vel_yaw": 0.0}
-        moving_mode = self.call(action="mode", mode="assist")
+        moving_mode = self.call(action="mode", confirm=True, mode="assist")
         self.assertEqual(("precondition_failed", "robot_moving"), (moving_mode["state"], moving_mode["reason"]))
         moving_sleep = self.call(action="sleep", confirm=True)
         self.assertEqual(("precondition_failed", "robot_moving"), (moving_sleep["state"], moving_sleep["reason"]))
@@ -439,7 +441,6 @@ class LocoCardTests(unittest.TestCase):
         self.assertEqual((False, True, False), (info["mode_switch_ready"], info["measured_moving"], info["sleep_ready"]))
         self.native.request.assert_not_called()
 
-        # Stale velocity does not block mode switch, and negative/NaN/over-limit age_s is never treated as fresh.
         for bad_age in (-0.1, float("nan"), 3.5):
             with self.subTest(bad_age=bad_age):
                 self.motion = {"state": 4, "fresh": True, "age_s": bad_age, "vel_x": 0.5}
@@ -451,8 +452,115 @@ class LocoCardTests(unittest.TestCase):
         self.motion = {"state": 4, "fresh": True, "age_s": 0.1, "vel_x": 0.0, "vel_y": 0.0, "vel_yaw": 0.0}
         self.native.request.return_value = _ack(6, 0)
         self.call(action="sleep", confirm=True)
-        self.assertEqual("command_unresolved", self.call(action="mode", mode="assist")["state"])
+        self.assertEqual("command_unresolved", self.call(action="mode", confirm=True, mode="assist")["state"])
         self.assertFalse(self.call(action="check")["mode_switch_ready"])
+
+    def test_invalid_velocity_or_age_blocks_mode_and_sleep(self):
+        for key, value in (("vel_x", None), ("vel_y", float("nan")), ("vel_yaw", True),
+                           ("age_s", None), ("age_s", 3.1)):
+            with self.subTest(key=key), patch.dict(self.motion, {key: value}):
+                check = self.call(action="check")
+                self.assertFalse(check["sleep_ready"] or check["mode_switch_ready"])
+                for action in ("mode", "sleep"):
+                    result = self.call(action=action, mode="assist", confirm=True)
+                    self.assertEqual("precondition_failed", result["state"])
+        for value in (None, False, "true", 1):
+            result = self.call(action="mode", mode="normal", confirm=value)
+            self.assertEqual("confirmation_required", result["state"])
+        self.native.request.assert_not_called()
+
+    def test_waiter_does_not_consume_another_commands_reply(self):
+        self.native.request.side_effect = [
+            _ack(6), _sleep_reply(0), _sleep_reply(1), _ack(6), _sleep_reply(0)
+        ]
+
+        def interleave(_):
+            self.assertEqual("confirmed", self.call(action="sleep_status")["state"])
+            self.call(action="wake", confirm=True)
+
+        with patch.object(device.time, "sleep", interleave):
+            result = self.call(action="sleep", confirm=True, wait_confirm_s=2)
+        self.assertEqual(("confirmed", True), (result["state"], result["sleep"]))
+        self.assertEqual("wake", self.call(action="check")["pending_action"])
+        self.assertEqual("confirmed", self.call(action="sleep_status")["state"])
+
+    def test_pro_requires_idle_navigation_and_fresh_feedback_at_write(self):
+        self.nodes.is_pro = True
+        for reply in (TimeoutError(), {}, {"ErrorCode": 0, "Status": 3},
+                      {"ErrorCode": 0, "Status": 255}, {"ErrorCode": 1, "Status": 0}):
+            with self.subTest(reply=reply):
+                self.native.request.side_effect = [
+                    reply if isinstance(reply, Exception) else {"PatrolDevice": {"Items": reply}}
+                ]
+                self.assertEqual("precondition_failed", self.call(action="sleep", confirm=True)["state"])
+                self.native.request.assert_called_with(1007, 1, None)
+        idle = {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 0}}}
+
+        def stale(*_):
+            self.motion["age_s"] = 4
+            return idle
+
+        self.native.request.side_effect = stale
+        result = self.call(action="mode", mode="normal", confirm=True)
+        self.assertEqual("precondition_failed", result["state"])
+        self.motion["age_s"] = 0
+        for code in (0x2300, "0x2302"):
+            terminal = {"PatrolDevice": {"Items": {"Status": 4, "ErrorCode": code}}}
+            self.native.request.side_effect = [terminal, _ack(5)]
+            self.assertEqual("acknowledged", self.call(action="mode", mode="normal", confirm=True)["state"])
+        self.native.request.side_effect = [idle, _ack(6)]
+        self.assertEqual("acknowledged", self.call(action="sleep", confirm=True)["state"])
+
+    def test_pending_and_confirmed_sleep_guard_motion_but_not_stop_or_cancel(self):
+        self.nodes.is_pro = True
+        self.nodes.publish_motion_event = Mock()
+        self.nodes.stop_velocity = Mock()
+        self.nodes.set_native_velocity = Mock(return_value={"state": "streaming"})
+        motion = device.M20MotionPlugin(self.nodes, self.plugin)
+        nav = device.M20ProNavigationPlugin(self.nodes, self.plugin)
+        goal = {"x": 1, "y": 2, "yaw": 0}
+        idle = {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 0}}}
+        self.native.request.side_effect = [idle, _ack(6)]
+        self.assertEqual("acknowledged", self.call(action="sleep", confirm=True)["state"])
+        self.native.request.side_effect = None
+        for phase in ("pending", "asleep"):
+            with self.subTest(phase=phase):
+                self.native.request.reset_mock()
+                self.assertEqual("sleep_not_cleared", nav.dispatch("goal", goal)["reason"])
+                self.assertEqual("sleep_not_cleared", motion.dispatch("axis", {})["reason"])
+                self.native.request.assert_not_called()
+                self.nodes.set_native_velocity.assert_not_called()
+                motion.dispatch("stopmotion", {})
+                self.nodes.stop_velocity.assert_called_with(reason="command")
+                motion.dispatch("soft_estop", {})
+                self.native.request.assert_called_with(2, 22, {"MotionParam": 2})
+                nav.dispatch("cancel", {})
+                self.native.request.assert_called_with(1004, 1)
+                self.native.request.return_value = _sleep_reply(1)
+                self.call(action="sleep_status")
+        self.native.request.side_effect = [_ack(6), _sleep_reply(0), _ack(1)]
+        self.call(action="wake", confirm=True, wait_confirm_s=1)
+        nav.dispatch("goal", goal)
+        self.assertEqual(1003, self.native.request.call_args.args[0])
+
+    def test_motion_is_not_queued_behind_sleep_write(self):
+        motion = device.M20MotionPlugin(self.nodes, self.plugin)
+        entered, release = threading.Event(), threading.Event()
+
+        def write(*_):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return _ack(6)
+
+        self.native.request.side_effect = write
+        with ThreadPoolExecutor(1) as pool:
+            sleep = pool.submit(self.call, action="sleep", confirm=True)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual("chassis_busy", motion.dispatch("axis", {})["reason"])
+            finally:
+                release.set()
+            self.assertEqual("acknowledged", sleep.result()["state"])
 
     def test_wait_confirm_s_polls_until_confirmed_or_times_out(self):
         self.plugin.CONFIRM_POLL_INTERVAL_S = 0.001

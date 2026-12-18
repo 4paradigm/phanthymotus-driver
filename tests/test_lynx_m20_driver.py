@@ -51,6 +51,7 @@ class FakeNative:
 class FakeNodes:
     def __init__(self):
         self.native = FakeNative()
+        self.native.enabled = True
         self.last_velocity = None
         self.motion_event_topic = "/host/lynx_m20/motion_events"
         self.events = []
@@ -69,7 +70,14 @@ class FakeNodes:
     def stop_velocity(self, reason="command"):
         self.last_velocity = ("stopped", reason)
         self.publish_motion_event("motion_stopped", reason=reason)
-    def motion_summary(self): return {"state": 17}
+    is_pro = False
+    def motion_active(self): return False
+    def motion_summary(self):
+        return {"state": 17, "fresh": True, "age_s": 0, "vel_x": 0, "vel_y": 0, "vel_yaw": 0}
+
+
+def motion_plugin(nodes):
+    return m20.M20MotionPlugin(nodes, m20.M20LocoPlugin(nodes))
 
 
 class LynxM20ContractTests(unittest.TestCase):
@@ -114,7 +122,7 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual([1, 2], [item[0] for item in decoded])
 
     def test_official_motion_commands_use_documented_values(self):
-        plugin = m20.M20MotionPlugin(FakeNodes())
+        plugin = motion_plugin(FakeNodes())
         self.assertEqual(1, plugin.dispatch("stand", {"transport": "native"})["items"]["MotionParam"])
         self.assertEqual(4, plugin.dispatch("lie", {"transport": "native"})["items"]["MotionParam"])
         gait = plugin.dispatch("gait", {"transport": "native", "gait": "agile_flat"})
@@ -133,7 +141,7 @@ class LynxM20ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError): plugin.dispatch("velocity", {"duration": 61})
 
     def test_g1_style_motion_card_exposes_contextual_parameters(self):
-        motion = m20.M20MotionPlugin(FakeNodes()).get_tool()
+        motion = motion_plugin(FakeNodes()).get_tool()
         self.assertEqual("actuator", motion["type"])
         self.assertEqual(["transport"], motion["inputSchema"]["x-action-params"]["stand"]["params"])
         self.assertEqual(["transport", "x", "y", "yaw", "duration"], motion["inputSchema"]["x-action-params"]["velocity"]["params"])
@@ -142,7 +150,7 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual((1, 60), (motion["inputSchema"]["properties"]["duration"]["default"], motion["inputSchema"]["properties"]["duration"]["maximum"]))
 
     def test_axis_schema_exposes_safe_hardware_guidance_without_motion_defaults(self):
-        properties = m20.M20MotionPlugin(FakeNodes()).get_tool()["inputSchema"]["properties"]
+        properties = motion_plugin(FakeNodes()).get_tool()["inputSchema"]["properties"]
         self.assertEqual([1, -1], properties["x"]["examples"])
         self.assertEqual([0.5, -0.5], properties["y"]["examples"])
         self.assertEqual([0.4, -0.4], properties["yaw"]["examples"])
@@ -223,14 +231,14 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_motion_events_separate_request_acceptance_from_feedback(self):
         nodes = FakeNodes()
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = motion_plugin(nodes)
         plugin.dispatch("gait", {"transport": "native", "gait": "basic"})
         self.assertEqual(["motion_requested", "gait_requested"], [event["event"] for event in nodes.events])
         self.assertNotIn("gait_changed", [event["event"] for event in nodes.events])
 
     def test_motion_failure_is_published_and_reraised(self):
         nodes = FakeNodes()
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = motion_plugin(nodes)
         with self.assertRaises(ValueError):
             plugin.dispatch("axis", {"x": 2, "y": 0, "yaw": 0})
         self.assertEqual("motion_command_failed", nodes.events[-1]["event"])
@@ -269,7 +277,7 @@ class LynxM20ContractTests(unittest.TestCase):
         with (patch.multiple(runtime, configure_cyclonedds=Mock(), DualDomainROS2=Mock(),
                              ThreadingHTTPServer=Mock(return_value=server), start_registration=Mock()),
               patch.object(runtime.signal, "signal", handlers.__setitem__), patch("common.logsafe.install")):
-            runtime.run_driver(__file__, "test", "test", lambda *_: [m20.M20MotionPlugin(nodes)],
+            runtime.run_driver(__file__, "test", "test", lambda *_: [motion_plugin(nodes)],
                                config={"mcp_port": 9000})
 
     def test_switching_transport_stops_old_stream_before_new_command(self):
@@ -333,7 +341,7 @@ class LynxM20ContractTests(unittest.TestCase):
         plugin = m20.M20LocoPlugin(nodes)
         with self.assertRaises(ValueError):
             plugin.dispatch("lights", {"front": True, "rear": False})
-        mode = plugin.dispatch("mode", {"mode": "assist"})
+        mode = plugin.dispatch("mode", {"mode": "assist", "confirm": True})
         self.assertEqual((1101, 5, {"Mode": 2}), (mode["type"], mode["command"], mode["items"]))
         sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10, "confirm": True})
         self.assertEqual((1101, 6, {"Auto": True, "Sleep": False, "Time": 10}), (sleep["type"], sleep["command"], sleep["items"]))
@@ -343,15 +351,16 @@ class LynxM20ContractTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle
 
         nodes = Mock()
+        nodes.motion_summary.return_value = {}
         nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
                          "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
         nodes.rtsp_streams = {"camera_front": {"url": "rtsp://robot/front", "format": "video/h265"}}
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
-        plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
+        loco = m20.M20LocoPlugin(nodes)
+        plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes, loco),
                    m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
-                   m20.M20LocoPlugin(nodes), m20.M20LightsPlugin(nodes),
-                   m20.M20ProNavigationPlugin(nodes)]
+                   loco, m20.M20LightsPlugin(nodes), m20.M20ProNavigationPlugin(nodes, loco)]
         bundle = DriverBundle(plugins)
         for definition in bundle.get_all_tools():
             name = definition["name"]
@@ -387,9 +396,9 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_unknown_actuator_actions_fail_without_commands(self):
         from unittest.mock import Mock
-        for cls in (m20.M20LocoPlugin, m20.M20LightsPlugin, m20.M20ProNavigationPlugin):
-            nodes = Mock()
-            plugin = cls(nodes)
+        nodes = Mock()
+        loco = m20.M20LocoPlugin(nodes)
+        for plugin in (loco, m20.M20LightsPlugin(nodes), m20.M20ProNavigationPlugin(nodes, loco)):
             with self.assertRaises(ValueError):
                 plugin.dispatch("unknown", {"enabled": True, "x": 1, "y": 2, "yaw": 0})
             nodes.native.request.assert_not_called()
