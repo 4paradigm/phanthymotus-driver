@@ -397,6 +397,12 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertTrue(self.servo._stop_confirmed)
         self.assertFalse(self.device.published[-1][2])
 
+        # A head look arriving when head_servo already holds a confirmed stop proceeds immediately.
+        self.device._head_impl.reset_mock()
+        res_after_stop = self.device.head({"action": "look", "yaw_deg": 5.0, "pitch_deg": 0.0})
+        self.assertEqual(res_after_stop["state"], "queued")
+        self.device._head_impl.assert_called_once()
+
         # Re-arm and break subscriber -> explicit head motion must be refused,
         # while explicit head stop/cancel must still succeed and report servo hold state.
         self.servo._arm()
@@ -486,6 +492,27 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertGreater(len(self.device.published), before)
         self.assertFalse(self.device.published[-1][2])
 
+    def test_dry_run_hold_surfaces_feedback_error_and_stays_unconfirmed(self):
+        dry_servo = HeadServoPlugin(self.device, {"dry_run": True})
+        dry_servo._running = True
+        dry_servo._arm()
+        # Stale feedback in dry-run must NOT silently report stop_confirmed=True.
+        self.device.fail_state = True
+        with patch.object(dry_servo._stopped, "wait", return_value=False):
+            paused = dry_servo.dispatch("pause", {})
+        self.assertEqual(paused["state"], "stop_unconfirmed")
+        self.assertFalse(paused["stop_confirmed"])
+        self.assertTrue(paused["measured_stale"])
+        self.assertIn("/joint_states", paused["error"])
+
+        # Exception from head_servo_state in dry-run must also surface error and stay unconfirmed.
+        with patch.object(self.device, "head_servo_state", side_effect=RuntimeError("state boom")):
+            with patch.object(dry_servo._stopped, "wait", return_value=False):
+                paused2 = dry_servo.dispatch("pause", {})
+        self.assertEqual(paused2["state"], "stop_unconfirmed")
+        self.assertFalse(paused2["stop_confirmed"])
+        self.assertIn("state boom", paused2["error"])
+
         # Once hold is confirmed, resume must still be refused until stop+start.
         self.clock.advance(0.06); self.servo._step()
         self.clock.advance(0.06); self.servo._step()
@@ -545,6 +572,27 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertIn("subscriber disappeared", self.servo.info()["error"])
         self.assertGreater(len(self.device.published), before)
         self.assertFalse(self.device.published[-1][2])
+
+    def test_dry_run_hold_surfaces_feedback_error_and_stays_unconfirmed(self):
+        dry_servo = HeadServoPlugin(self.device, {"dry_run": True})
+        dry_servo._running = True
+        dry_servo._arm()
+        # Stale feedback in dry-run must NOT silently report stop_confirmed=True.
+        self.device.fail_state = True
+        with patch.object(dry_servo._stopped, "wait", return_value=False):
+            paused = dry_servo.dispatch("pause", {})
+        self.assertEqual(paused["state"], "stop_unconfirmed")
+        self.assertFalse(paused["stop_confirmed"])
+        self.assertTrue(paused["measured_stale"])
+        self.assertIn("/joint_states", paused["error"])
+
+        # Exception from head_servo_state in dry-run must also surface error and stay unconfirmed.
+        with patch.object(self.device, "head_servo_state", side_effect=RuntimeError("state boom")):
+            with patch.object(dry_servo._stopped, "wait", return_value=False):
+                paused2 = dry_servo.dispatch("pause", {})
+        self.assertEqual(paused2["state"], "stop_unconfirmed")
+        self.assertFalse(paused2["stop_confirmed"])
+        self.assertIn("state boom", paused2["error"])
 
 
 class PantherDeviceHeadServoBridgeTest(unittest.TestCase):

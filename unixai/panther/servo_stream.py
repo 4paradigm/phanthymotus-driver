@@ -102,7 +102,9 @@ class ControlStreamPlugin:
         self._lifecycle_lock = threading.RLock()
         self._raw = raw_descriptor
         self._descriptor = parse_descriptor(self._raw)
-        self._admission_hz = float(self._raw["rate"]["max_hz"])
+        # Admit nonzero commands no faster than expected_hz so per-step
+        # acceleration clamps (derived from expected_hz) stay a hard ceiling.
+        self._admission_hz = float(self._raw["rate"]["expected_hz"])
         self._dry_run = False
         self._ctx = mp.get_context("spawn")
         self._process = self._inbox = self._closing = None
@@ -128,7 +130,8 @@ class ControlStreamPlugin:
 
     @property
     def reserved(self) -> bool:
-        return self._reserved
+        with self._lock:
+            return self._reserved
 
     def start(self):
         pass  # DriverBundle.start_all must never arm continuous motion.

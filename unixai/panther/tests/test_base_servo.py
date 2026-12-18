@@ -95,11 +95,11 @@ class StreamTest(unittest.TestCase):
 
     def test_sequence_regression_and_source_priority_are_checked(self):
         self.send(command(self.clock))
-        self.clock.advance(.06)
+        self.clock.advance(.11)
         self.send(command(self.clock))
         self.assertEqual(self.servo._applied, 1)
         message = command(self.clock, seq=2); message.update(source='other', priority=-1)
-        self.clock.advance(.06)
+        self.clock.advance(.11)
         self.send(message)
         self.assertEqual(self.servo._applied, 1)
 
@@ -141,7 +141,7 @@ class StreamTest(unittest.TestCase):
             self.send(command(self.clock, seq=2, values=list(ZERO)))
             log.assert_not_called()
 
-            self.clock.advance(.06)
+            self.clock.advance(.11)
             self.send(command(self.clock, seq=3))
             self.assertIn("watchdog hold", log.call_args.args[0])
             self.clock.advance(.31)
@@ -185,6 +185,18 @@ class StreamTest(unittest.TestCase):
             self.send(command(self.clock, seq=seq, values=list(ZERO)))
         self.assertFalse(self.servo._stop_confirmed)
         self.assertEqual(self.servo._confirm_count, 0)
+
+    def test_high_rate_burst_is_capped_at_expected_hz_acceleration_ceiling(self):
+        # Flooding at 20 Hz (50 ms) must still be admitted at expected_hz (10 Hz)
+        # so linear/angular acceleration never exceeds the configured 0.3 / 0.6 ceiling.
+        for seq in range(1, 7):
+            if seq > 1:
+                self.clock.advance(.05)
+            self.send(command(self.clock, seq=seq, values=[.5, 0., 0., 0., 0., .7]))
+        # 0.25 s elapsed -> 3 admitted steps (0.0, 0.1, 0.2 s) -> 0.09 m/s, 0.18 rad/s.
+        self.assertEqual(self.servo._applied, 3)
+        self.assertAlmostEqual(self.device.output[-1][0], .09, places=6)
+        self.assertAlmostEqual(self.device.output[-1][5], .18, places=6)
 
     def test_manual_motion_pauses_policy_and_precedes_fresh_resume(self):
         self.send(command(self.clock))

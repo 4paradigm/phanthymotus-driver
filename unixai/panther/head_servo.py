@@ -28,11 +28,11 @@ INPUT_FORMAT = "control/head_velocity"
 # machine name, controller/feedback latency, low-speed stop distance, and axis signs):
 # - MAX_INTEGRATION_S = 0.15 s: estimated upper bound on per-step integration dt
 #   (1.5x the default 10 Hz period) to prevent large jumps on scheduler stalls.
-# - FEEDBACK_MAX_AGE_S = 0.5 s: mirrors provisional MAX_OBS_AGE_MS = 500 ms.
+# - FEEDBACK_MAX_AGE_S: derived directly from servo_stream.MAX_OBS_AGE_MS.
 # - DEFAULT_MAX_LEAD_DEG = 5.0 deg: estimated conservative position lead ahead
 #   of /joint_states feedback (and descriptor defaults max_wy/wz = 0.34 rad/s
 #   <= head.high_speed_deg_s = 20 deg/s, angular_acceleration = 1.0 rad/s^2,
-#   WATCHDOG_MS = 300 ms are provisional pending hardware measurement).
+#   WATCHDOG_MS are provisional pending hardware measurement).
 MAX_INTEGRATION_S = 0.15
 FEEDBACK_MAX_AGE_S = MAX_OBS_AGE_MS / 1000.0
 DEFAULT_MAX_LEAD_DEG = 5.0
@@ -226,7 +226,9 @@ class HeadServoPlugin(ControlStreamPlugin):
         else:
             base_yaw, base_pitch = self._target
             dt = min(MAX_INTEGRATION_S, max(0.0, now - self._last_integrate))
-        # Panther verified mapping: wz (+left) -> joint_head0, wy (+down) -> joint_head1.
+        # Provisional axis mapping inherited from the head card channel order
+        # (wz -> joint_head0, wy -> joint_head1); sign polarity and URDF limit
+        # agreement must be verified on hardware before flipping LIVE_MOTION_VALIDATED.
         cand_yaw = base_yaw + values[5] * dt
         cand_pitch = base_pitch + values[4] * dt
         cand_yaw = _clamp(cand_yaw, meas_yaw - self._max_lead_rad, meas_yaw + self._max_lead_rad)
@@ -269,7 +271,6 @@ class HeadServoPlugin(ControlStreamPlugin):
     def _emit_stop(self):
         try:
             if self._dry_run:
-                matched = True
                 if self._hold_target is None:
                     try:
                         (meas_yaw, meas_pitch), (yaw_lim, pitch_lim), stale = (
@@ -277,18 +278,31 @@ class HeadServoPlugin(ControlStreamPlugin):
                                 dry_run=True, max_age_s=FEEDBACK_MAX_AGE_S
                             )
                         )
-                        self._measured_stale = stale
-                        hold_pose = (
-                            _clamp(meas_yaw, yaw_lim[0], yaw_lim[1]),
-                            _clamp(meas_pitch, pitch_lim[0], pitch_lim[1]),
+                    except Exception as state_exc:
+                        self._measured_stale = True
+                        self._confirm_count = 0
+                        self._stop_confirmed = False
+                        self._error = str(state_exc)
+                        self._last_publish = time.monotonic()
+                        return
+                    self._measured_stale = stale
+                    if stale:
+                        self._confirm_count = 0
+                        self._stop_confirmed = False
+                        self._error = (
+                            f"fresh /joint_states (<= {FEEDBACK_MAX_AGE_S:g}s) "
+                            "is unavailable during dry-run hold"
                         )
-                        self._hold_target = hold_pose
-                        if not stale:
-                            self._last_safe_hold = hold_pose
-                    except Exception:
-                        pass
-                if self._hold_target is not None:
-                    self._target = self._hold_target
+                        self._last_publish = time.monotonic()
+                        return
+                    hold_pose = (
+                        _clamp(meas_yaw, yaw_lim[0], yaw_lim[1]),
+                        _clamp(meas_pitch, pitch_lim[0], pitch_lim[1]),
+                    )
+                    self._hold_target = hold_pose
+                    self._last_safe_hold = hold_pose
+                self._target = self._hold_target
+                matched = True
             else:
                 # Latch the hold pose once on entry so the position controller
                 # maintains restoring torque instead of drifting with measured motion.
