@@ -14,17 +14,7 @@ SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
 
 
-def _protocol_int(value):
-    """Accept decimal and space-separated hexadecimal fields from basic_server."""
-    if type(value) is int and value >= 0:
-        return value
-    if isinstance(value, str):
-        text = value.strip()
-        if text.isdecimal():
-            return int(text)
-        if text.lower().startswith("0x"):
-            return int("".join(text.split()), 16)
-    raise ValueError("invalid basic_server integer")
+from common.deep_robotics import protocol_int as _protocol_int
 
 
 def fault_report_state(items):

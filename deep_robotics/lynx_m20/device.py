@@ -175,18 +175,16 @@ class M20Nodes:
             ("hard_estop", StdMsgInt32, "/HES_STATUS", "data/json", 10),
             ("charge_status", StdStatus, "/CHARGE_STATUS", "data/json", 10),
             ("gps", NavSat, "/GPS", "data/json", 10),
-            ("joints", JointsData, "/JOINTS_DATA", "data/json", 20),
+            ("joints", JointsData, "/JOINTS_DATA", "sensor/skeleton", 20),
         ]
         if self.is_pro:
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
-            core_topic = f"/{namespace}/lynx_m20/{key}"
+            # The joints card publishes the canvas skeleton, as the other robots do.
+            core_topic = (f"/{namespace}/lynx_m20/state/joints" if key == "joints"
+                          else f"/{namespace}/lynx_m20/{key}")
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
-            if key == "joints":
-                skeleton_topic = f"/{namespace}/lynx_m20/state/joints"
-                self.streams[key]["skeleton_topic"] = skeleton_topic
-                self.skeleton_pub = self.core.create_publisher(String, skeleton_topic, 10)
             if msg_type is PointCloud2:
                 pub = self.core.create_publisher(UInt8MultiArray, core_topic, 1)
                 callback = self._lidar_callback(key, pub, UInt8MultiArray, reject_combined=self.is_pro)
@@ -194,7 +192,7 @@ class M20Nodes:
                 self.robot.create_subscription(msg_type, robot_topic, callback, qos)
                 continue
             as_json = fmt == "data/json"
-            core_msg_type = String if as_json else msg_type
+            core_msg_type = String if as_json or key == "joints" else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
             self.robot.create_subscription(
                 msg_type,
@@ -253,33 +251,30 @@ class M20Nodes:
 
         return publish
 
-    def _publish_json(self, key, publisher, value, string_type):
-        try:
-            output = string_type()
-            output.data = json.dumps(value, ensure_ascii=False, allow_nan=False)
-            publisher.publish(output)
-        except Exception as exc:
-            if key not in ("joints", "skeleton"):
-                raise
-            _log_drop(self._joint_drops, key, exc)
-            return False
-        return True
+    def _publish_json(self, publisher, value, string_type):
+        output = string_type()
+        output.data = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        publisher.publish(output)
 
-    def _publish_skeleton(self, value, string_type, raw_ok):
+    def _publish_skeleton(self, value, publisher, string_type):
         try:
             frame = _joint_frame(value)
             if not any(joint["q"] is not None for joint in frame["joints"]):
                 raise ValueError("no usable joint positions")
         except Exception as exc:
-            _log_drop(self._joint_drops, "skeleton", exc)
-            error = "invalid"
-        else:
-            sent = self._publish_json("skeleton", self.skeleton_pub, frame, string_type)
-            error = None if sent else "publish_error"
+            _log_drop(self._joint_drops, "joints", exc)
+            with self.lock:
+                self._joint_error = "invalid"
+            return
+        try:
+            self._publish_json(publisher, frame, string_type)
+        except Exception as exc:
+            _log_drop(self._joint_drops, "joints", exc)
+            with self.lock:
+                self._joint_error = "publish_error"
+            return
         with self.lock:
-            if error is None:
-                self._received_at["skeleton"] = time.monotonic()
-            self._joint_error = error if raw_ok else "publish_error"
+            self._joint_error = None
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
@@ -301,10 +296,10 @@ class M20Nodes:
                         value.pop("header", None)
                     value.update(timestamp=time.time(), stamp_source="received")
             value = self._record_stream(key, value, received_at)
-            if as_json:
-                raw_ok = self._publish_json(key, publisher, value, string_type)
-                if key == "joints":
-                    self._publish_skeleton(value, string_type, raw_ok)
+            if key == "joints":
+                self._publish_skeleton(value, publisher, string_type)
+            elif as_json:
+                self._publish_json(publisher, value, string_type)
             else:
                 publisher.publish(msg)
             if key == "motion_info":
@@ -532,11 +527,7 @@ class M20Nodes:
     def _stream_status(self, key, now, errors):
         age = now - self._received_at[key] if key in self._received_at else None
         state = "fresh"
-        details = {}
-        if key == "joints":
-            stamp = self._received_at.get("skeleton")
-            details["skeleton_age_s"] = None if stamp is None else round(now - stamp, 3)
-        if self.streams[key]["topic"] in errors or self.streams[key].get("skeleton_topic") in errors:
+        if self.streams[key]["topic"] in errors:
             state = "publish_error"
         elif key == "joints" and self._joint_error:
             state = self._joint_error
@@ -547,7 +538,7 @@ class M20Nodes:
         elif age >= STREAM_STALE_AFTER_S:
             state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
         return dict(robot_topic=self.streams[key]["robot_topic"], state=state,
-                    age_s=None if age is None else round(age, 3), **details)
+                    age_s=None if age is None else round(age, 3))
 
     def lidar_status(self, key):
         errors = self.core.errors()
@@ -584,6 +575,7 @@ class M20StatePlugin:
     def __init__(self, nodes):
         self.nodes = nodes
         self._diagnostic_drops = {}
+        self._diagnostic_sent = {}
 
     def _topic_out(self, name):
         if name == "state":
@@ -591,10 +583,6 @@ class M20StatePlugin:
         if name in DIAGNOSTICS:
             return self.nodes.diagnostic_topics[name]
         item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
-        if item and "skeleton_topic" in item:
-            # The canvas previews the first output.
-            return [{"topic": item["skeleton_topic"], "format": "sensor/skeleton"},
-                    {"topic": item["topic"], "format": item["format"]}]
         if item:
             return [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
 
@@ -619,15 +607,27 @@ class M20StatePlugin:
     def stop(self):
         self.nodes.close()
 
+    def _diagnostic_json(self, name):
+        if name == "capabilities":
+            return self._capabilities_json
+        return json.dumps(self._diagnostic(name), ensure_ascii=False, allow_nan=False)
+
     def _publish_diagnostics(self):
         for name, publisher in self.nodes.diagnostic_pubs.items():
             try:
-                if name == "capabilities":
-                    data = self._capabilities_json
-                else:
-                    data = json.dumps(self._diagnostic(name), ensure_ascii=False, allow_nan=False)
+                # Only feed the canvas while something is watching, and only
+                # when the payload changed: capabilities is constant for the
+                # life of the process.
+                if not publisher.subscribers():
+                    self._diagnostic_sent.pop(name, None)
+                    continue
+                data = self._diagnostic_json(name)
+                if self._diagnostic_sent.get(name) == data:
+                    continue
                 publisher.publish(self.nodes.string_type(data=data))
+                self._diagnostic_sent[name] = data
             except Exception as exc:
+                self._diagnostic_sent.pop(name, None)
                 _log_drop(self._diagnostic_drops, name, exc)
 
     def _fault_status(self, reply, stamp=None, error=None):

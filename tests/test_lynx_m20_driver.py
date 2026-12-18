@@ -268,6 +268,37 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual({"state": "received", **report}, frames["errors"])
         self.assertEqual("configuration", frames["capabilities"]["model_source"])
         self.assertEqual(1, frames["ros_graph"]["publishers"]["/IMU"])
+        # Nothing changed since: static capabilities is not republished.
+        self.assertEqual([1, 1, 1], [p.publish.call_count for p in pubs.values()])
+
+    def test_diagnostics_wait_for_subscribers_and_republish_on_change_of_audience(self):
+        pubs = {name: Mock() for name in ("ros_graph", "errors", "capabilities")}
+        for p in pubs.values():
+            p.subscribers.return_value = 0
+        robot, native = Mock(), Mock(enabled=True)
+        robot.get_topic_names_and_types.return_value = [("/IMU", ["sensor_msgs/msg/Imu"])]
+        robot.get_node_names_and_namespaces.return_value = []
+        robot.count_publishers.return_value = 1
+        streams = {k: {"robot_topic": "/IMU"} for k in ("imu", "motion_info", "joints")}
+        native.latest_fault_report.return_value = ({"PatrolDevice": {"Items": {"ErrorList": []}}}, None, None)
+        nodes = SimpleNamespace(native=native, robot=robot, streams=streams, is_pro=True,
+                                diagnostic_pubs=pubs, string_type=SimpleNamespace)
+        plugin = m20.M20StatePlugin(nodes)
+        plugin._publish_diagnostics()
+        self.assertEqual([0, 0, 0], [p.publish.call_count for p in pubs.values()])
+        native.latest_fault_report.assert_not_called()
+        for p in pubs.values():
+            p.subscribers.return_value = 1
+        plugin._publish_diagnostics()
+        plugin._publish_diagnostics()
+        self.assertEqual([1, 1, 1], [p.publish.call_count for p in pubs.values()])
+        for p in pubs.values():
+            p.subscribers.return_value = 0
+        plugin._publish_diagnostics()
+        for p in pubs.values():
+            p.subscribers.return_value = 1
+        plugin._publish_diagnostics()
+        self.assertEqual([2, 2, 2], [p.publish.call_count for p in pubs.values()])
 
     def test_fault_status(self):
         native = protocol.BasicServerClient({})
@@ -359,7 +390,7 @@ class LynxM20ContractTests(unittest.TestCase):
         source = (DRIVER / "device.py").read_text()
         self.assertNotIn('("imu", Imu, "/IMU", "data/imu"', source)
         self.assertIn('("imu", Imu, "/IMU", "data/json"', source)
-        self.assertIn("core_msg_type = String if as_json else msg_type", source)
+        self.assertIn("core_msg_type = String if as_json or key == \"joints\" else msg_type", source)
 
     def test_motion_events_separate_request_acceptance_from_feedback(self):
         nodes = FakeNodes()
@@ -621,44 +652,36 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             status = self.nodes.lidar_status("lidar")
             self.assertEqual(("invalid", 1.0), (status["state"], status["age_s"]))
 
-    def test_joint_stream_recovers_and_updates_both_outputs(self):
+    def test_joint_stream_recovers_from_invalid_frames(self):
         nodes = self.nodes
         nodes._joint_drops = {}
-        nodes.skeleton_pub, raw = Mock(), Mock()
-        nodes.streams["joints"] = dict(topic="/raw", skeleton_topic="/skeleton", robot_topic="/JOINTS_DATA")
-        receive = nodes._callback("joints", raw, as_json=True, string_type=SimpleNamespace)
+        nodes._joint_error = None
+        nodes.streams["joints"] = dict(topic="/skeleton", robot_topic="/JOINTS_DATA")
+        skeleton = Mock()
+        receive = nodes._callback("joints", skeleton, as_json=False, string_type=SimpleNamespace)
         with patch("builtins.print") as log:
             receive({})
             receive({"data": {"joints_data": [{"data_id": 3, "position": 1}]}})
             log.assert_called_once()
-        nodes.skeleton_pub.publish.assert_not_called()
-        status = nodes.snapshot()["stream_status"]["joints"]
-        self.assertEqual("invalid", status["state"])
-        self.assertIsNone(status["skeleton_age_s"])
+        skeleton.publish.assert_not_called()
+        self.assertEqual("invalid", nodes.snapshot()["stream_status"]["joints"]["state"])
         for position in (0.3, 0.4):
             knee = {"name": "2", "position": position, "velocity": 0.5, "torque": -0.25, "motion_temp": 34}
             msg = {"data": {"joints_data": [knee, {"name": "1", "position": "bad"}]}}
             receive(msg)
-            self.assertEqual(msg, json.loads(raw.publish.call_args.args[0].data))
             self.assertEqual(msg, nodes.values["joints"])
-            joints = json.loads(nodes.skeleton_pub.publish.call_args.args[0].data)["joints"]
+            joints = json.loads(skeleton.publish.call_args.args[0].data)["joints"]
             self.assertIsNone(joints[1]["q"])
             self.assertAlmostEqual(math.radians(160) - position, joints[2]["q"])
             self.assertEqual((-0.5, 0.25, 34), (joints[2]["dq"], joints[2]["tau"], joints[2]["temperature"]))
-        for failed, other in ((nodes.skeleton_pub, raw), (raw, nodes.skeleton_pub)):
-            count = other.publish.call_count
-            failed.publish.side_effect = RuntimeError()
-            receive(msg)
-            failed.publish.side_effect = None
-            self.assertEqual(count + 1, other.publish.call_count)
-            self.assertEqual("publish_error", nodes.snapshot()["stream_status"]["joints"]["state"])
+        skeleton.publish.side_effect = RuntimeError()
         receive(msg)
-        status = nodes.snapshot()["stream_status"]["joints"]
-        self.assertEqual("fresh", status["state"])
-        self.assertIsNotNone(status["skeleton_age_s"])
-        for topic in ("/raw", "/skeleton"):
-            status = nodes._stream_status("joints", time.monotonic(), {topic: "failed"})
-            self.assertEqual("publish_error", status["state"])
+        skeleton.publish.side_effect = None
+        self.assertEqual("publish_error", nodes.snapshot()["stream_status"]["joints"]["state"])
+        receive(msg)
+        self.assertEqual("fresh", nodes.snapshot()["stream_status"]["joints"]["state"])
+        status = nodes._stream_status("joints", time.monotonic(), {"/skeleton": "failed"})
+        self.assertEqual("publish_error", status["state"])
 
     def test_motion_json_keeps_payload_and_normalizes_nonfinite_values(self):
         pub = Mock()
@@ -805,11 +828,12 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         front, rear, stop, node = Mock(), Mock(), Mock(), Mock()
         front.publish.side_effect = [RuntimeError(), None]
         node.create_publisher.side_effect = [front, rear]
-        lanes = [(Mock(), name, "std_msgs/msg/UInt8MultiArray", 1, SimpleNamespace(value=False))
+        lanes = [(Mock(), name, "std_msgs/msg/UInt8MultiArray", 1, SimpleNamespace(value=False),
+                  SimpleNamespace(value=0))
                  for name in ("front", "rear")]
         stop.is_set.side_effect = [False, False, True]
         errors = []
-        rear.publish.side_effect = lambda _: errors.append(bool(lanes[0][-1].value))
+        rear.publish.side_effect = lambda _: errors.append(bool(lanes[0][4].value))
         modules = {"rclpy": Mock(), "rclpy.node": Mock(Node=Mock(return_value=node)),
                    "rclpy.serialization": Mock(), "rosidl_runtime_py.utilities": Mock()}
         with patch.dict(sys.modules, modules), patch("common.logsafe.install"), patch.dict(os.environ):

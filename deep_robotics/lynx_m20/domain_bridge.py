@@ -5,6 +5,7 @@ import multiprocessing
 import os
 import signal
 import threading
+import time
 from pathlib import Path
 from queue import Empty, Full
 from types import SimpleNamespace
@@ -55,7 +56,8 @@ class CoreBridge:
         pending = self._context.Queue(maxsize=1 if latest_only else depth)
         package = msg_type.__module__.split(".", 1)[0]
         failed = self._context.RawValue("b", False)
-        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth, failed))
+        subscribers = self._context.RawValue("i", 0)
+        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth, failed, subscribers))
         dropped = 0
         lock = threading.Lock()
 
@@ -78,7 +80,7 @@ class CoreBridge:
                     if dropped == 1 or dropped % 100 == 0:
                         print(f"[dds-bridge] dropped samples topic={topic!r} count={dropped}", flush=True)
 
-        return SimpleNamespace(publish=publish)
+        return SimpleNamespace(publish=publish, subscribers=lambda: subscribers.value)
 
     def start(self):
         if self._worker is not None or self._stop.is_set():
@@ -107,7 +109,7 @@ class CoreBridge:
     def errors(self):
         dead = self._worker is not None and not self._worker.is_alive()
         return {topic: "worker_exited" if dead else "publish_failed"
-                for _, topic, _, _, failed in self._lanes if dead or failed.value}
+                for _, topic, _, _, failed, _ in self._lanes if dead or failed.value}
 
     def _monitor_worker(self):
         # Reuse the existing Driver shutdown/restart lifecycle, rather than
@@ -157,13 +159,21 @@ def _publish_core(profile, domain, lanes, stop, ready):
     node = Node("lynx_m20_driver_core")
     try:
         publishers = []
-        for pending, topic, type_name, depth, failed in lanes:
+        for pending, topic, type_name, depth, failed, subscribers in lanes:
             msg_type = get_message(type_name)
             # Preserve the existing integer-depth (reliable) publisher QoS.
-            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth), topic, failed))
+            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth), topic, failed,
+                               subscribers))
         ready.set()
+        polled = time.monotonic()
         while not stop.is_set():
-            for pending, msg_type, publisher, topic, failed in publishers:
+            now = time.monotonic()
+            sample = now - polled >= 0.5
+            if sample:
+                polled = now
+            for pending, msg_type, publisher, topic, failed, subscribers in publishers:
+                if sample:
+                    subscribers.value = publisher.get_subscription_count()
                 try:
                     data = pending.get_nowait()
                 except Empty:

@@ -146,7 +146,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
-                        for name in ("lidar", "lidar_rear", "state", "joints", "state/joints",
+                        for name in ("lidar", "lidar_rear", "state", "state/joints",
                                      "errors", "capabilities", "ros_graph"):
                             self.assertEqual(1, sum(call[0] == "create_publisher" and
                                                     call.args[1] == f"/lynx_m20/lynx_m20/{name}"
@@ -171,8 +171,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                     started = bundle.dispatch(name, {"action": "start"})
                                     self.assertEqual(start, started["state"])
                                     if name == "joints":
-                                        ports = [{"topic": "/lynx_m20/lynx_m20/state/joints", "format": "sensor/skeleton"},
-                                                 {"topic": "/lynx_m20/lynx_m20/joints", "format": "data/json"}]
+                                        ports = [{"topic": "/lynx_m20/lynx_m20/state/joints", "format": "sensor/skeleton"}]
                                         self.assertEqual(ports, bundle.dispatch(name, {"action": "info"})["topic_out"])
                                         self.assertEqual(ports, card["topic_out"])
                                         self.assertEqual(ports, started["topic_out"])
