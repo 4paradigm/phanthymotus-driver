@@ -60,7 +60,7 @@ class VisionCaptureTests(unittest.TestCase):
     def test_schema_and_existing_config_only_expose_enabled_rgb_sources(self):
         schema = self.schema()
         props = schema['properties']
-        self.assertEqual(set(props['action']['enum']), {'start', 'stop', 'info', 'list_cameras',
+        self.assertEqual(set(props['action']['enum']), {'start', 'stop', 'info',
                          'capture_photo', 'record_video', 'cancel', 'list', 'delete'})
         self.assertEqual(schema['x-completion']['actions'], ['record_video'])
         self.assertIn('camera', schema['x-action-params']['capture_photo']['params'])
@@ -70,7 +70,7 @@ class VisionCaptureTests(unittest.TestCase):
         camera = self.schema()['properties']['camera']
         self.assertEqual(camera['enum'], ['camera_right'])
         self.assertEqual(camera['default'], 'camera_right')
-        self.assertEqual([c['camera'] for c in self.call('list_cameras')['cameras']], ['camera_right'])
+        self.assertEqual([c['camera'] for c in self.call('info')['cameras']], ['camera_right'])
         for unavailable in ('camera_head', 'camera_depth', 'external'):
             self.assertEqual(self.call('capture_photo', camera=unavailable)['state'], 'error')
         self.make_bundle(camera_depth={})
@@ -158,3 +158,14 @@ class VisionCaptureTests(unittest.TestCase):
                                  ('capture_photo', {'image_name': 'new'})]:
                 self.assertEqual(self.call(action, **args)['code'], 'STORAGE_ERROR')
             self.assertEqual(list(Path(other).iterdir()), [existing])
+
+    def test_low_storage_prevents_photo_without_touching_the_camera(self):
+        with patch('shutil.disk_usage') as usage, patch.object(self.bundle.peripherals, 'rgb_frame') as read:
+            usage.return_value.free = 65 * 1024**2
+            self.assertEqual(self.call('capture_photo')['code'], 'INSUFFICIENT_STORAGE')
+            read.assert_not_called()
+        self.assertEqual(list(self.photos.iterdir()), [])
+
+    def test_removed_actions_and_parameters_are_rejected(self):
+        self.assertEqual(self.call('list_cameras')['code'], 'UNKNOWN_ACTION')
+        self.assertEqual(self.call('capture_photo', photo_name='old')['code'], 'INVALID_ARGUMENT')

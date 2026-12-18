@@ -25,7 +25,6 @@ MIN_FREE_BYTES = 64 * 1024**2
 ACTIONS = {
     'capture_photo': (['camera', 'image_name'], '从所选 RGB 相机拍摄一张新照片，保存为 JPEG。'),
     'record_video': (['camera', 'duration_s'], '录制无声 H.264 MP4，完成后返回文件路径。'),
-    'list_cameras': ([], '查看已启用的 RGB 相机、运行状态和帧是否有效。'),
     'info': ([], '查看相机、存档目录、当前录像及最近一次拍摄结果。'),
     'list': ([], '按时间倒序列出本卡的照片和录像。'),
     'delete': (['name'], '用 list 返回的完整文件名删除单个存档。'),
@@ -33,7 +32,7 @@ ACTIONS = {
     'start': ([], '启用拍摄卡，沿用已有相机流。'),
     'stop': ([], '停止拍摄，保留原相机流。'),
 }
-PARAMETERS = {key for keys, _ in ACTIONS.values() for key in keys} | {'photo_name'}
+PARAMETERS = {key for keys, _ in ACTIONS.values() for key in keys}
 
 
 class _Frames:
@@ -86,12 +85,13 @@ class VisionCapturePlugin:
             'camera': {'type': 'string', 'enum': list(self._cameras), 'default': self._cameras[0],
                        'description': 'camera_head 头部，camera_left 底盘左侧，camera_right 底盘右侧。'},
             'image_name': {'type': 'string', 'description': '可选，照片名不含 .jpg，留空自动命名。'},
-            'photo_name': {'type': 'string', 'deprecated': True, 'description': 'image_name 的兼容别名。'},
             'duration_s': {'type': 'integer', 'minimum': 1, 'maximum': MAX_DURATION_S,
                            'default': DEFAULT_DURATION_S, 'description': '录像时长（秒）'},
             'name': {'type': 'string', 'description': '存档文件名，含 .jpg 或 .mp4 后缀。'},
         })
         schema['x-action-params']['delete']['required'] = ['name']
+        # Capture reads a shared frame cache. This resource owns recording and
+        # archive operations, without claiming the camera producer exclusively.
         schema.update({'additionalProperties': False, 'x-resource': self.PREFIX,
                        'x-completion': {'actions': ['record_video'], 'timeout': MAX_DURATION_S + 45}})
         return tool(self.PREFIX, 'actuator', '库瓦索 5-W RGB 拍照、无声录像和存档管理。', schema)
@@ -143,8 +143,6 @@ class VisionCapturePlugin:
                 return self._recorder.stop()
         if action == 'info':
             return self._info()
-        if action == 'list_cameras':
-            return archive.ok('listed', cameras=self._sources())
         # Canvas also submits populated fields hidden by x-action-params.
         # Only read fields relevant to this action, e.g. never use a leftover
         # image_name as the filename for delete.
@@ -156,7 +154,7 @@ class VisionCapturePlugin:
                 return self._archive(action, args.get('name'))
             camera = args.get('camera', self._cameras[0])
             if camera not in self._cameras:
-                return archive.error('INVALID_CAMERA', '请选择 list_cameras 中的 RGB 相机')
+                return archive.error('INVALID_CAMERA', '请选择 info.cameras 中的 RGB 相机')
             if action == 'capture_photo':
                 return self._capture(camera, args)
             return self._admit(camera, args.get('duration_s', DEFAULT_DURATION_S))
@@ -181,17 +179,20 @@ class VisionCapturePlugin:
         return archive.ok('listed', files=files)
 
     def _capture(self, camera, args):
-        if any(not isinstance(args[key], str) for key in ('image_name', 'photo_name') if key in args):
+        if 'image_name' in args and not isinstance(args['image_name'], str):
             return archive.error('INVALID_ARGUMENT', 'Photo name must be a string')
         if not self._photo.acquire(blocking=False):
             return archive.error('CAPTURE_IN_PROGRESS', '请等待本次拍照完成')
         try:
             if self._stopped.is_set():
                 return archive.error('STOPPED', '请先启动 vision_capture')
-            self._directory('photos')
+            folder = self._directory('photos')
+            folder.mkdir(parents=True, exist_ok=True)
+            if shutil.disk_usage(folder).free < MIN_FREE_BYTES + 2 * 1024**2:
+                return archive.error('INSUFFICIENT_STORAGE', '拍照至少需要 66 MiB 可用空间')
             source = _Frames(self._peripherals, camera, self._stopped)
             result = archive.save_photo(source, self._output, args.get('image_name'),
-                                        photo_name=args.get('photo_name'), auto_prefix=camera)
+                                        auto_prefix=camera)
             if result['ok']:
                 result['camera'] = camera
                 result['image_width'], result['image_height'] = source.dimensions
@@ -229,6 +230,7 @@ class VisionCapturePlugin:
         path = folder / f'{camera}_{stamp}_{session.action_id[-8:]}.mp4'
         source = _Frames(self._peripherals, camera, session.cancel_event)
         with tempfile.NamedTemporaryFile(dir=folder, prefix='.recording-', suffix='.mp4') as tmp:
+            session.set_temp_output(tmp.name)
             try:
                 _encode(session, source, tmp.name)
             except archive.FrameUnavailable as exc:

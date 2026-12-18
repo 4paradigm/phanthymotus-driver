@@ -16,8 +16,7 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Users today: agibot/A3 only. With a single adapter the seam is still hypothetical;
-it becomes real when a second driver's card adopts it.
+Used by agibot/A3, primebot/q1 and lejurobot/kuavo5-w.
 """
 
 from __future__ import annotations
