@@ -1,0 +1,752 @@
+"""Offline unit tests for Panther's head_gesture semantic actuator card."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import sys
+import threading
+import time
+import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
+
+import yaml
+
+DRIVER = Path(__file__).resolve().parents[1]
+ROOT = DRIVER.parents[1]
+for path in (str(ROOT), str(DRIVER)):
+    if path not in sys.path:
+        sys.path.insert(0, path)
+
+import contracts
+import device as device_module
+import plugins
+from common.snapshot_archive import CompletionGate
+from common.vendor_runtime import DriverBundle, make_handler
+
+
+def _real_config() -> dict:
+    return yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+
+
+def _fake_ros_modules():
+    std_msgs = ModuleType("std_msgs")
+    std_msgs_msg = ModuleType("std_msgs.msg")
+
+    class Float64MultiArray:
+        def __init__(self):
+            self.data = []
+
+    std_msgs_msg.Float64MultiArray = Float64MultiArray
+    std_msgs.msg = std_msgs_msg
+    return {"std_msgs": std_msgs, "std_msgs.msg": std_msgs_msg}
+
+
+def _make_device(
+    *,
+    head_cfg: dict | None = None,
+    gesture_cfg: dict | None = None,
+    current_deg: tuple[float, float] = (0.0, 0.0),
+    live_limits_deg: dict[str, tuple[float, float]] | None = None,
+    controller_state: str = "active",
+    ready_for_motion: bool = True,
+):
+    device = object.__new__(device_module.PantherDevice)
+    cfg = {
+        "yaw_min_deg": -90.0,
+        "yaw_max_deg": 90.0,
+        "pitch_min_deg": -86.0,
+        "pitch_max_deg": 20.0,
+        "high_speed_deg_s": 200.0,
+        "low_speed_deg_s": 100.0,
+        "publish_rate_hz": 200.0,
+        "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0},
+    }
+    if head_cfg:
+        cfg.update(head_cfg)
+    device._cfg = {
+        "plugins": {
+            "head": cfg,
+            "head_gesture": {"enabled": True, **(gesture_cfg or {})},
+        }
+    }
+    device._lock = threading.RLock()
+    device._head_lock = threading.RLock()
+    device._head_arb_lock = threading.RLock()
+    device._head_gesture_gate = CompletionGate()
+    device._head_active = None
+    limits = live_limits_deg or {
+        "joint_head0": (-90.0, 90.0),
+        "joint_head1": (-86.0, 20.0),
+    }
+    device._joint_limits = {
+        name: (math.radians(lo), math.radians(hi)) for name, (lo, hi) in limits.items()
+    }
+    now = time.monotonic()
+    joint_msg = SimpleNamespace(
+        name=["joint_head0", "joint_head1"],
+        position=[math.radians(current_deg[0]), math.radians(current_deg[1])],
+    )
+    controllers = {"head_forward_position_controller": controller_state}
+    device._cache = {
+        "joints": (joint_msg, now),
+        "controllers": (controllers, now),
+    }
+    device.robot_state = lambda: {"ready_for_motion": ready_for_motion}
+    device.controller_states = lambda max_cache_age_s=2.0: dict(device._cache["controllers"][0])
+    published = []
+    device._head_pub = SimpleNamespace(publish=lambda msg: published.append(list(msg.data)))
+    return device, published
+
+
+class PantherHeadGestureSchemaTest(unittest.TestCase):
+    def test_schema_manifest_and_mcp_discovery(self):
+        cfg = _real_config()
+        # Ships disabled by default until real-machine validation is recorded in VALIDATION.md.
+        self.assertFalse(cfg["plugins"]["head_gesture"]["enabled"])
+        driver_yaml = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
+        self.assertIn({"name": "head_gesture", "type": "actuator"}, driver_yaml["cards"])
+
+        class FakeDevice:
+            topics = {}
+
+            def __getattr__(self, _name):
+                return lambda *_args, **_kwargs: None
+
+        default_built = plugins.build_plugins(
+            {
+                "plugins": {
+                    "head": cfg["plugins"]["head"],
+                    "head_gesture": cfg["plugins"]["head_gesture"],
+                }
+            },
+            "test",
+            FakeDevice(),
+        )
+        self.assertNotIn("head_gesture", {p.name for p in default_built})
+
+        minimal_cfg = {
+            "plugins": {
+                "head": cfg["plugins"]["head"],
+                "head_gesture": {**cfg["plugins"]["head_gesture"], "enabled": True},
+            }
+        }
+        built = plugins.build_plugins(minimal_cfg, "test", FakeDevice())
+        bundle = DriverBundle(built)
+        tools = {tool["name"]: tool for tool in bundle.get_all_tools()}
+        self.assertIn("head_gesture", tools)
+
+        tool = tools["head_gesture"]
+        encoded = json.dumps(tool, allow_nan=False)
+        self.assertIsNone(re.search(r"[\u4e00-\u9fff]", encoded))
+        self.assertNotIn("confirm_motion", encoded)
+        self.assertEqual(tool["type"], "actuator")
+        self.assertFalse(tool["multiInstance"])
+
+        schema = tool["inputSchema"]
+        self.assertEqual(
+            schema["properties"]["action"]["enum"],
+            ["start", "info", "nod", "shake", "scan", "reset", "stop"],
+        )
+        self.assertNotIn("cancel", schema["properties"]["action"]["enum"])
+        self.assertEqual(schema["x-resource"], "head")
+        self.assertEqual(
+            schema["x-hooks"],
+            {
+                "on_interrupt_motion": {"action": "stop"},
+                "on_interrupt_all": {"action": "stop"},
+            },
+        )
+        self.assertEqual(
+            set(schema["x-action-params"]),
+            {"start", "info", "nod", "shake", "scan", "reset", "stop"},
+        )
+        self.assertEqual(
+            schema["x-completion"]["actions"],
+            ["nod", "shake", "scan", "reset"],
+        )
+
+    def test_worst_case_duration_fits_declared_completion_timeout(self):
+        cfg = _real_config()
+        head_cfg = {**cfg["plugins"]["head"], **cfg["plugins"]["head_gesture"]}
+        declared_timeout = contracts.head_gesture_completion_timeout_s(head_cfg)
+        worst = contracts.head_gesture_worst_case_duration_s(head_cfg)
+        self.assertGreater(worst, 0.0)
+        self.assertLess(worst, declared_timeout)
+
+        # Slower configured low speed must automatically stretch completion timeout.
+        slower_cfg = {**head_cfg, "low_speed_deg_s": 5.0}
+        slower_worst = contracts.head_gesture_worst_case_duration_s(slower_cfg)
+        slower_timeout = contracts.head_gesture_completion_timeout_s(slower_cfg)
+        self.assertLess(slower_worst, slower_timeout)
+        self.assertGreater(slower_timeout, declared_timeout)
+
+
+class PantherHeadGesturePlanningTest(unittest.TestCase):
+    def setUp(self):
+        self.head_cfg = _real_config()["plugins"]["head"]
+
+    def test_waypoints_and_signs(self):
+        nod_pts, nod_meta = contracts.plan_head_gesture(
+            "nod", {"cycles": 2, "nod_amplitude_deg": 15.0}, self.head_cfg
+        )
+        self.assertEqual(nod_meta, {"speed": "high", "cycles": 2, "amplitude_deg": 15.0})
+        self.assertEqual(len(nod_pts), 4)
+        # Positive pitch nods downward on Panther.
+        self.assertAlmostEqual(math.degrees(nod_pts[0][1]), 15.0)
+        self.assertAlmostEqual(math.degrees(nod_pts[1][1]), 0.0)
+        self.assertAlmostEqual(math.degrees(nod_pts[2][1]), 15.0)
+        self.assertAlmostEqual(math.degrees(nod_pts[3][1]), 0.0)
+
+        shake_pts, shake_meta = contracts.plan_head_gesture(
+            "shake", {"cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}, self.head_cfg
+        )
+        self.assertEqual(shake_meta, {"speed": "low", "cycles": 2, "amplitude_deg": 25.0})
+        self.assertEqual(
+            [round(math.degrees(yaw), 3) for yaw, _pitch, _hold in shake_pts],
+            [25.0, -25.0, 25.0, -25.0, 0.0],
+        )
+
+        scan_pts, scan_meta = contracts.plan_head_gesture(
+            "scan", {"cycles": 1, "scan_amplitude_deg": 30.0, "scan_hold_s": 1.2}, self.head_cfg
+        )
+        self.assertEqual(
+            scan_meta,
+            {"speed": "high", "cycles": 1, "amplitude_deg": 30.0, "hold_s": 1.2},
+        )
+        self.assertEqual(
+            [(round(math.degrees(y), 3), round(h, 3)) for y, _p, h in scan_pts],
+            [(30.0, 1.2), (-30.0, 1.2), (0.0, 0.0)],
+        )
+
+        reset_pts, reset_meta = contracts.plan_head_gesture("reset", {}, self.head_cfg)
+        self.assertEqual(reset_meta, {"speed": "low"})
+        self.assertEqual(reset_pts, [(0.0, 0.0, 0.0)])
+
+    def test_rejects_invalid_parameters(self):
+        bad_calls = [
+            ("tilt", {}),
+            ("nod", {"cycles": 0}),
+            ("nod", {"cycles": 4}),
+            ("nod", {"cycles": True}),
+            ("nod", {"cycles": 1.5}),
+            ("nod", {"nod_amplitude_deg": 25.0}),
+            ("nod", {"nod_amplitude_deg": float("nan")}),
+            ("shake", {"shake_amplitude_deg": 40.0}),
+            ("scan", {"scan_amplitude_deg": 50.0}),
+            ("scan", {"scan_hold_s": 0.1}),
+            ("scan", {"scan_hold_s": 2.5}),
+            ("nod", {"speed": "turbo"}),
+            ("reset", {"speed": "high"}),
+            ("reset", {"speed": "turbo"}),
+        ]
+        for action, args in bad_calls:
+            with self.subTest(action=action, args=args), self.assertRaises(ValueError):
+                contracts.plan_head_gesture(action, args, self.head_cfg)
+
+    def test_cosine_easing_peak_velocity_is_bounded(self):
+        start = (0.0, 0.0)
+        target = (math.radians(45.0), math.radians(-15.0))
+        speed_rad_s = math.radians(20.0)
+        rate_hz = 20.0
+        steps, duration_s = contracts.head_gesture_segment_steps(
+            start, target, speed_rad_s, rate_hz
+        )
+        self.assertAlmostEqual(duration_s, steps / rate_hz)
+        prev = start
+        max_vel = 0.0
+        for index in range(1, steps + 1):
+            alpha = 0.5 * (1.0 - math.cos(math.pi * index / steps))
+            pos = (
+                start[0] + (target[0] - start[0]) * alpha,
+                start[1] + (target[1] - start[1]) * alpha,
+            )
+            vel = max(abs(pos[0] - prev[0]), abs(pos[1] - prev[1])) * rate_hz
+            max_vel = max(max_vel, vel)
+            prev = pos
+        self.assertLessEqual(max_vel, speed_rad_s + 1e-9)
+        self.assertAlmostEqual(prev[0], target[0])
+        self.assertAlmostEqual(prev[1], target[1])
+
+
+class PantherHeadGestureRuntimeTest(unittest.TestCase):
+    def test_preflight_checks_and_invalid_call_preserves_active_motion(self):
+        device, _ = _make_device(ready_for_motion=False)
+        with self.assertRaisesRegex(RuntimeError, "fresh joint and hardware state"):
+            device.head_gesture({"action": "nod"})
+
+        device, _ = _make_device(controller_state="inactive")
+        with self.assertRaisesRegex(RuntimeError, "head_forward_position_controller"):
+            device.head_gesture({"action": "nod"})
+
+        device, _ = _make_device(
+            live_limits_deg={"joint_head0": (-90.0, 90.0), "joint_head1": (-86.0, 10.0)}
+        )
+        sentinel_stop = threading.Event()
+        device._head_active = {"action_id": "keep-me", "stop": sentinel_stop}
+        with self.assertRaisesRegex(ValueError, "outside URDF limit"):
+            device.head_gesture({"action": "nod", "nod_amplitude_deg": 15.0})
+        self.assertFalse(sentinel_stop.is_set())
+        self.assertEqual(device._head_active["action_id"], "keep-me")
+
+    def test_rejects_out_of_limit_starting_pose_without_publishing_or_disrupting_active_motion(self):
+        for case, current_deg, live_limits_deg in (
+            ("exceeds_configured_yaw", (100.0, 0.0), {"joint_head0": (-120.0, 120.0), "joint_head1": (-86.0, 20.0)}),
+            ("exceeds_live_urdf_pitch", (0.0, 18.0), {"joint_head0": (-90.0, 90.0), "joint_head1": (-86.0, 15.0)}),
+        ):
+            with self.subTest(case=case):
+                device, published = _make_device(
+                    current_deg=current_deg,
+                    live_limits_deg=live_limits_deg,
+                )
+                sentinel_stop = threading.Event()
+                device._head_active = {"action_id": "keep-active", "stop": sentinel_stop}
+                with self.assertRaisesRegex(ValueError, "outside URDF limit"):
+                    device.head_gesture({"action": "nod", "nod_amplitude_deg": 10.0})
+                self.assertEqual(published, [])
+                self.assertFalse(sentinel_stop.is_set())
+                self.assertEqual(device._head_active["action_id"], "keep-active")
+
+    def test_nod_executes_smoothly_and_notifies_completion(self):
+        device, published = _make_device(current_deg=(5.0, 0.0))
+        done = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            done.set()
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            started = device.head_gesture(
+                {"action": "nod", "cycles": 1, "nod_amplitude_deg": 10.0, "speed": "high"}
+            )
+            device.head_gesture_response_sent(started["action_id"])
+            self.assertEqual(started["state"], "queued")
+            self.assertEqual(started["waypoints"], 2)
+            self.assertGreater(started["estimated_duration_s"], 0.0)
+            self.assertNotIn("expected_duration_s", started)
+            self.assertTrue(done.wait(3.0))
+
+        self.assertEqual(len(completions), 1)
+        action_id, status, result, tool = completions[0]
+        self.assertEqual(action_id, started["action_id"])
+        self.assertEqual(status, "completed")
+        self.assertEqual(tool, "head_gesture")
+        self.assertEqual(result["completed_waypoints"], 2)
+        self.assertIsNone(device._head_active)
+        self.assertGreater(len(published), 2)
+        self.assertAlmostEqual(published[-1][0], 0.0, places=5)
+        self.assertAlmostEqual(published[-1][1], 0.0, places=5)
+
+    def test_stop_cancels_during_scan_hold_and_returns_idle(self):
+        device, _ = _make_device(
+            head_cfg={"high_speed_deg_s": 500.0, "publish_rate_hz": 200.0}
+        )
+        done = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            done.set()
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            plugin = plugins.ActuatorPlugin(
+                device, "head_gesture", "test", {}, device.head_gesture
+            )
+            started = plugin.dispatch(
+                "scan",
+                {"cycles": 2, "scan_amplitude_deg": 15.0, "scan_hold_s": 1.5, "speed": "high"},
+            )
+            plugin.response_sent(started["action_id"])
+            self.assertEqual(started["state"], "queued")
+            time.sleep(0.15)
+            info = plugin.dispatch("info", {})
+            self.assertEqual(info["state"], "moving")
+            self.assertEqual(info["active"]["action_id"], started["action_id"])
+
+            self.assertIsNone(plugin.stop())
+            stopped = plugin.dispatch("info", {})
+            self.assertEqual(stopped["state"], "ready")
+            self.assertTrue(done.wait(2.0))
+
+        self.assertEqual(completions[0][1], "cancelled")
+        self.assertEqual(completions[0][3], "head_gesture")
+        self.assertIsNone(device._head_active)
+        self.assertEqual(plugin.dispatch("stop", {})["state"], "idle")
+
+    def test_head_and_head_gesture_arbitrate_shared_head_resource(self):
+        device, _ = _make_device(
+            head_cfg={"high_speed_deg_s": 20.0, "publish_rate_hz": 100.0}
+        )
+        events = []
+
+        def on_complete(action_id, status, result, tool):
+            events.append((action_id, status, tool))
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            g1 = device.head_gesture(
+                {"action": "shake", "cycles": 3, "shake_amplitude_deg": 30.0, "speed": "low"}
+            )
+            device.head_gesture_response_sent(g1["action_id"])
+            time.sleep(0.05)
+            h1 = device.head({"action": "look", "yaw_deg": 10.0, "pitch_deg": 0.0, "speed": "high"})
+            time.sleep(0.05)
+            device.head({"action": "stop"})
+
+        statuses = {aid: (status, tool) for aid, status, tool in events}
+        self.assertEqual(statuses[g1["action_id"]], ("cancelled", "head_gesture"))
+        self.assertIn(h1["action_id"], statuses)
+
+    def test_runtime_aborts_when_joint_states_go_stale(self):
+        device, _ = _make_device(
+            head_cfg={"high_speed_deg_s": 20.0, "publish_rate_hz": 100.0}
+        )
+        done = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            done.set()
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            started = device.head_gesture(
+                {"action": "shake", "cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}
+            )
+            device.head_gesture_response_sent(started["action_id"])
+            time.sleep(0.04)
+            joint_msg, _ = device._cache["joints"]
+            device._cache["joints"] = (joint_msg, time.monotonic() - 10.0)
+            self.assertTrue(done.wait(2.0))
+
+        self.assertEqual(completions[0][1], "error")
+        self.assertIn("/joint_states", completions[0][2]["error"])
+
+    def test_runtime_aborts_when_controller_becomes_inactive(self):
+        device, _ = _make_device(
+            head_cfg={"high_speed_deg_s": 20.0, "publish_rate_hz": 100.0}
+        )
+        done = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            done.set()
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            started = device.head_gesture(
+                {"action": "shake", "cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}
+            )
+            device.head_gesture_response_sent(started["action_id"])
+            time.sleep(0.04)
+            device._cache["controllers"] = (
+                {"head_forward_position_controller": "inactive"},
+                time.monotonic(),
+            )
+            self.assertTrue(done.wait(2.0))
+
+        self.assertEqual(completions[0][1], "error")
+        self.assertIn("head_forward_position_controller", completions[0][2]["error"])
+
+    def test_runtime_aborts_when_controller_cache_is_stale_or_missing(self):
+        for case, stale_entry in (
+            ("stale", ({"head_forward_position_controller": "active"}, time.monotonic() - 10.0)),
+            ("missing", None),
+        ):
+            with self.subTest(case=case):
+                device, _ = _make_device(
+                    head_cfg={"high_speed_deg_s": 20.0, "publish_rate_hz": 100.0}
+                )
+                done = threading.Event()
+                completions = []
+
+                def on_complete(action_id, status, result, tool):
+                    completions.append((action_id, status, result, tool))
+                    done.set()
+
+                with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+                    device_module, "_notify_completion", side_effect=on_complete
+                ):
+                    started = device.head_gesture(
+                        {"action": "shake", "cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}
+                    )
+                    device.head_gesture_response_sent(started["action_id"])
+                    time.sleep(0.04)
+                    if stale_entry is None:
+                        device._cache.pop("controllers", None)
+                    else:
+                        device._cache["controllers"] = stale_entry
+                    self.assertTrue(done.wait(2.0))
+
+                self.assertEqual(completions[0][1], "error")
+                self.assertIn("controller_manager", completions[0][2]["error"])
+
+    def test_concurrent_head_and_head_gesture_starts_never_overlap(self):
+        device, _ = _make_device(
+            head_cfg={"high_speed_deg_s": 30.0, "low_speed_deg_s": 20.0, "publish_rate_hz": 100.0}
+        )
+        running_threads = set()
+        overlap_detected = False
+        track_lock = threading.Lock()
+        events = []
+
+        orig_run_head = device._run_head_motion
+        orig_run_gesture = device._run_head_gesture
+
+        def tracked_head(*args):
+            nonlocal overlap_detected
+            tid = threading.get_ident()
+            with track_lock:
+                if running_threads:
+                    overlap_detected = True
+                running_threads.add(tid)
+            try:
+                orig_run_head(*args)
+            finally:
+                with track_lock:
+                    running_threads.discard(tid)
+
+        def tracked_gesture(*args):
+            nonlocal overlap_detected
+            tid = threading.get_ident()
+            with track_lock:
+                if running_threads:
+                    overlap_detected = True
+                running_threads.add(tid)
+            try:
+                orig_run_gesture(*args)
+            finally:
+                with track_lock:
+                    running_threads.discard(tid)
+
+        device._run_head_motion = tracked_head
+        device._run_head_gesture = tracked_gesture
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=lambda *a: events.append(a)
+        ):
+            for _ in range(5):
+                barrier = threading.Barrier(2)
+                results = []
+                errors = []
+
+                def call_head():
+                    try:
+                        barrier.wait(timeout=2.0)
+                        results.append(device.head({"action": "look", "yaw_deg": 20.0, "pitch_deg": 0.0}))
+                    except Exception as exc:
+                        errors.append(exc)
+
+                def call_gesture():
+                    try:
+                        barrier.wait(timeout=2.0)
+                        res = device.head_gesture({"action": "nod", "cycles": 1, "nod_amplitude_deg": 10.0})
+                        device.head_gesture_response_sent(res["action_id"])
+                        results.append(res)
+                    except Exception as exc:
+                        errors.append(exc)
+
+                t1 = threading.Thread(target=call_head)
+                t2 = threading.Thread(target=call_gesture)
+                t1.start()
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+                self.assertEqual(errors, [])
+                self.assertEqual(len(results), 2)
+                device.head({"action": "stop"})
+
+        self.assertFalse(overlap_detected)
+        self.assertIsNone(device._head_active)
+
+    def test_replacement_refused_when_previous_worker_still_stopping(self):
+        device, _ = _make_device()
+        sentinel_stop = threading.Event()
+        device._head_active = {"action_id": "stuck", "stop": sentinel_stop}
+        with patch.object(
+            device,
+            "_stop_head",
+            return_value={"state": "stopping", "stopped": True, "action_id": "stuck"},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "still stopping"):
+                device.head_gesture({"action": "nod"})
+            with self.assertRaisesRegex(RuntimeError, "still stopping"):
+                device.head({"action": "look", "yaw_deg": 10.0, "pitch_deg": 0.0})
+        self.assertEqual(device._head_active["action_id"], "stuck")
+
+    def test_reset_rejects_high_speed_at_runtime(self):
+        device, published = _make_device()
+        with self.assertRaisesRegex(ValueError, "low speed only"):
+            device.head_gesture({"action": "reset", "speed": "high"})
+        self.assertEqual(published, [])
+        self.assertIsNone(device._head_active)
+
+    def test_scan_hold_elapses_before_advancing_and_completing(self):
+        device, published = _make_device(
+            head_cfg={"high_speed_deg_s": 2000.0, "publish_rate_hz": 500.0}
+        )
+        done = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            done.set()
+
+        hold_s = 0.25
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            t0 = time.monotonic()
+            started = device.head_gesture(
+                {"action": "scan", "cycles": 1, "scan_amplitude_deg": 10.0, "scan_hold_s": hold_s}
+            )
+            device.head_gesture_response_sent(started["action_id"])
+            self.assertTrue(done.wait(3.0))
+            elapsed = time.monotonic() - t0
+
+        self.assertEqual(completions[0][1], "completed")
+        self.assertEqual(completions[0][2]["completed_waypoints"], 3)
+        # Two held waypoints (left + right), each waiting hold_s.
+        self.assertGreaterEqual(elapsed, 2 * hold_s * 0.85)
+        self.assertGreater(len(published), 2)
+
+    def test_failed_thread_start_does_not_wedge_head_or_head_gesture(self):
+        device, _ = _make_device()
+        done = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            done.set()
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            with patch.object(
+                threading.Thread, "start", side_effect=RuntimeError("can't start new thread")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+                    device.head_gesture({"action": "nod", "cycles": 1})
+
+            # State must be rolled back cleanly so stop and subsequent head commands work.
+            self.assertIsNone(device._head_active)
+            self.assertEqual(device.head({"action": "stop"})["state"], "idle")
+
+            started = device.head_gesture({"action": "reset"})
+            device.head_gesture_response_sent(started["action_id"])
+            self.assertTrue(done.wait(2.0))
+            self.assertEqual(completions[0][1], "completed")
+
+            head_res = device.head({"action": "home"})
+            self.assertEqual(head_res["state"], "queued")
+            self.assertEqual(device.head({"action": "stop"})["state"], "idle")
+
+    def test_acp_completion_waits_for_mcp_response_write_via_make_handler(self):
+        # Fast one-step reset finishes before the HTTP response write completes;
+        # the completion gate must hold _notify_completion until make_handler
+        # finishes writing the MCP reply and calls action_response_sent().
+        device, published = _make_device(
+            head_cfg={"low_speed_deg_s": 500.0, "high_speed_deg_s": 500.0, "publish_rate_hz": 500.0},
+            current_deg=(0.0, 0.0),
+        )
+        plugin = plugins.build_plugins(
+            {"plugins": {"head": device._cfg["plugins"]["head"], "head_gesture": {"enabled": True}}},
+            "test",
+            device,
+        )
+        bundle = DriverBundle([p for p in plugin if p.name == "head_gesture"])
+
+        write_entered = threading.Event()
+        allow_write = threading.Event()
+        notified = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            notified.set()
+
+        base_handler = make_handler(lambda: bundle, "panther-test", "unixai-panther-driver")
+
+        class GatedHandler(base_handler):
+            def send_json(self, code, data):
+                write_entered.set()
+                allow_write.wait(timeout=3.0)
+                super().send_json(code, data)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), GatedHandler)
+        port = server.server_address[1]
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(lambda: (server.shutdown(), server_thread.join(timeout=2.0)))
+
+        rpc_body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "head_gesture", "arguments": {"action": "reset"}},
+        }).encode("utf-8")
+
+        http_reply = {}
+
+        def send_request():
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/mcp",
+                data=rpc_body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                http_reply["body"] = json.loads(resp.read().decode("utf-8"))
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            client_thread = threading.Thread(target=send_request, daemon=True)
+            client_thread.start()
+
+            self.assertTrue(write_entered.wait(timeout=2.0))
+            # Wait for the fast 1-step reset worker to finish publishing and clear _head_active.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and (not published or device._head_active is not None):
+                time.sleep(0.01)
+            self.assertGreaterEqual(len(published), 1)
+            self.assertIsNone(device._head_active)
+
+            # Worker has completed, but HTTP reply has NOT been written yet -> ACP must be held!
+            self.assertFalse(notified.wait(timeout=0.15))
+            self.assertEqual(completions, [])
+
+            # Release HTTP response write -> make_handler fires action_response_sent -> ACP fires!
+            allow_write.set()
+            client_thread.join(timeout=3.0)
+            self.assertTrue(notified.wait(timeout=2.0))
+
+        payload = json.loads(http_reply["body"]["result"]["content"][0]["text"])
+        self.assertEqual(payload["state"], "queued")
+        self.assertIsInstance(payload["action_id"], str)
+        self.assertEqual(len(completions), 1)
+        self.assertEqual(completions[0][0], payload["action_id"])
+        self.assertEqual(completions[0][1], "completed")
+        self.assertEqual(completions[0][3], "head_gesture")
+
+
+if __name__ == "__main__":
+    unittest.main()
