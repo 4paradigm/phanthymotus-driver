@@ -16,7 +16,7 @@ HEADER = struct.Struct("<4sHHB7x")
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
 _BASIC_FIELDS = {
-    "MotionState": MOTION_STATES.values(), "Gait": GAITS.values(),
+    "MotionState": MOTION_STATES.values(), "Gait": (0, *GAITS.values()),
     "ControlUsageMode": (0, 1, 2), "HES": (0, 1),
 }
 _STOP_VALUES = {"HES": 1, "MotionState": MOTION_STATES["soft_estop"]}
@@ -140,7 +140,9 @@ class BasicServerClient:
             if "HES" in items:
                 fields.append(("HES", items["HES"]))
             updates = dict(fields)
-            if any(type(v) is not int or v not in _BASIC_FIELDS[k] or v != updates[k] for k, v in fields):
+            # Gait 0 was observed only while prone. Never use it as a command target.
+            invalid_gait = updates.get("Gait") == 0 and updates.get("MotionState") != MOTION_STATES["lie"]
+            if invalid_gait or any(type(v) is not int or v not in _BASIC_FIELDS[k] or v != updates[k] for k, v in fields):
                 # Inconsistent reports may assert a stop, never clear one or grant motion.
                 updates = {k: v for k, v in fields if type(v) is int and _STOP_VALUES.get(k) == v}
             now = time.monotonic()

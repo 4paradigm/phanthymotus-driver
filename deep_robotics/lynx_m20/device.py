@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 from array import array
+from collections import deque
 from contextlib import contextmanager
 
 from basic_server import GAITS, MOTION_STATES, BasicServerClient
@@ -19,10 +20,15 @@ from common.vendor_runtime import action_schema, jsonable, tool
 STREAM_STALE_AFTER_S = 3.0
 # Two 2 Hz BasicStatus periods, independent of dashboard staleness.
 MOTION_FEEDBACK_MAX_AGE_S = 1.0
-# Five missed 20 Hz samples. Noise allowances are driver limits, pending hardware calibration.
+# Three 20 Hz samples spanning at least one period, all within five periods.
+STILL_SAMPLES = 3
+STILL_MIN_SPAN_S = 0.05
 STILL_SAMPLE_MAX_AGE_S = 0.25
 STILL_SPEED_M_S = 0.01
 STILL_YAW_RAD_S = 0.01
+# Observed at rest on M20 Pro in agile_flat. Keep the normal zero band separate.
+PRO_AGILE_FLAT_REST_M_S = (0.031, -0.004)
+PRO_AGILE_FLAT_TOLERANCE_M_S = 0.003
 TRANSITION_TIMEOUT_S = 10.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
@@ -175,6 +181,8 @@ class M20Nodes:
             self.values[key] = value
             if received_at is not None:
                 self._received_at[key] = received_at
+                if key == "motion_info":
+                    self._motion_samples.append((received_at, value.get("data", {})))
         return value
 
     def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True):
@@ -265,6 +273,7 @@ class M20Nodes:
 
     def _init_motion(self):
         self.native_velocity_command = 25
+        self._motion_samples = deque(maxlen=STILL_SAMPLES)
         self._motion_condition = threading.Condition(threading.Lock())
         self._motion_command = None
         self._stand_started = None
@@ -450,11 +459,12 @@ class M20Nodes:
                     self._stop_stream_locked({"transport": "ros2"})
         self.publish_motion_event("motion_stopped", reason=reason, previous=active)
 
-    def _motion_feedback(self):
+    def _motion_feedback(self, *, check_still=False):
         with self.lock:
             data = self.values.get("motion_info", {}).get("data", {})
             received = self._received_at.get("motion_info", 0)
             estop = self.values.get("hard_estop", {}).get("value")
+            samples = tuple(self._motion_samples) if check_still else ()
         cutoff = time.monotonic() - MOTION_FEEDBACK_MAX_AGE_S
         basic = self.native.basic_status(since=cutoff, after=self._motion_after)
         if estop == 1 or basic.get("HES") == 1:
@@ -465,12 +475,41 @@ class M20Nodes:
             raise ValueError("MOTION_INFO 上报软急停")
         if received <= max(cutoff, self._motion_after):
             data = {}
-        return data, received, basic
+        if check_still and received <= time.monotonic() - STILL_SAMPLE_MAX_AGE_S:
+            raise ValueError("无法确认静止，/MOTION_INFO 速度反馈缺失或已过期")
+        return data, samples, basic
+
+    def _check_still(self, samples, basic):
+        cutoff = max(self._motion_after, self._stopped_at, time.monotonic() - STILL_SAMPLE_MAX_AGE_S)
+        waiting = "等待 /MOTION_INFO 连续稳定反馈确认静止"
+        if len(samples) < STILL_SAMPLES or samples[-1][0] - samples[0][0] < STILL_MIN_SPAN_S:
+            raise ValueError(waiting)
+        gait = samples[-1][1].get("gait_state", {}).get("gait")
+        calibrated = (self.is_pro and type(gait) is int and gait == GAITS["agile_flat"]
+                      and basic.get("Gait") == gait and basic.get("MotionState") == 17
+                      and basic.get("ControlUsageMode") == 0)
+        rest_bands = set()
+        for received, data in samples:
+            if (received <= cutoff or data.get("motion_state", {}).get("state") != 17
+                    or data.get("gait_state", {}).get("gait") != gait):
+                raise ValueError(waiting)
+            cutoff = received
+            x, y, yaw = (data.get(k) for k in ("vel_x", "vel_y", "vel_yaw"))
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y, yaw)):
+                raise ValueError("无法确认静止，/MOTION_INFO 速度字段缺失或无效")
+            speed = math.hypot(x, y)
+            near_bias = calibrated and math.dist((x, y), PRO_AGILE_FLAT_REST_M_S) <= PRO_AGILE_FLAT_TOLERANCE_M_S
+            if abs(yaw) > STILL_YAW_RAD_S or (speed > STILL_SPEED_M_S and not near_bias):
+                raise ValueError(f"未确认静止，最近反馈超限，平面速度 {speed:.4f} m/s，偏航角速度 {yaw:.4f} rad/s")
+            rest_bands.add(near_bias)
+        if len(rest_bands) != 1:
+            raise ValueError(waiting)
 
     def _check_motion_ready(self, action, *, sending=False):
         if self._changes_in_flight and not sending:
             raise ValueError("运动状态或步态切换中")
-        data, received, basic = self._motion_feedback()
+        check_still = action in ("lie", "gait")
+        data, samples, basic = self._motion_feedback(check_still=check_still)
         state = data.get("motion_state", {}).get("state")
         states = [s for s in (state, basic.get("MotionState")) if s is not None]
         if not states:
@@ -483,14 +522,9 @@ class M20Nodes:
         if mode is not None and ((action == "axis" and mode not in (0, 2)) or
                                  (action == "velocity" and mode != 1)):
             raise ValueError(f"ControlUsageMode={mode} 不允许 {action}")
-        if action in ("lie", "gait"):
-            velocities = [data.get(k) for k in ("vel_x", "vel_y", "vel_yaw")]
-            if (received <= max(self._stopped_at, time.monotonic() - STILL_SAMPLE_MAX_AGE_S)
-                    or not all(type(v) in (int, float) and math.isfinite(v) for v in velocities)
-                    or math.hypot(*velocities[:2]) > STILL_SPEED_M_S
-                    or abs(velocities[2]) > STILL_YAW_RAD_S):
-                raise ValueError("需要最新的 /MOTION_INFO 速度反馈确认机器人静止")
-        if action == "gait" and self._pending_gait:
+        if check_still:
+            self._check_still(samples, basic)
+        if check_still and self._pending_gait:
             target, deadline = self._pending_gait
             gaits = [g for g in (data.get("gait_state", {}).get("gait"), basic.get("Gait")) if g is not None]
             if not gaits or any(type(g) is not int or g != target for g in gaits):
