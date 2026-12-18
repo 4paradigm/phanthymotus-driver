@@ -9,7 +9,8 @@ coffee:
   wxmini_admin_token: ""
   equipment_id: 0
   lang: "zh_cn"
-  menu_poll_interval_s: 3.0
+  menu_poll_interval_s: 1.0
+  menu_poll_max_interval_s: 30.0
   request_timeout_s: 10.0
   order_poll_interval_s: 2.0
   order_timeout_s: 600.0

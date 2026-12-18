@@ -182,7 +182,12 @@ class CoffeePlugin:
         cfg = self.config.get("coffee", {})
         self.client = client if client is not None else CoffeeApiClient(self.config)
 
-        self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 3.0) or 3.0))
+        self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 1.0) or 1.0))
+        self._menu_poll_max_interval_s = max(
+            self._menu_poll_interval_s,
+            float(cfg.get("menu_poll_max_interval_s", 30.0) or 30.0),
+        )
+        self._menu_version = 0
         self._order_poll_interval_s = max(1.0, float(cfg.get("order_poll_interval_s", 2.0) or 2.0))
         self._order_timeout_s = max(10.0, float(cfg.get("order_timeout_s", 600.0) or 600.0))
         self._max_cups_per_order = max(1, min(10, int(cfg.get("max_cups_per_order", 10) or 10)))
@@ -391,6 +396,8 @@ class CoffeePlugin:
         )
 
     def start(self) -> None:
+        # Process-level restart only clears the order shutdown flag; stop() cleared
+        # _active_tools, so the menu poller is re-armed lazily when a card calls start_card().
         with self._lock:
             self._order_shutdown_event.clear()
 
@@ -445,17 +452,38 @@ class CoffeePlugin:
         elif prev is not None:
             print(f"[coffee] {label} recovered", flush=True)
 
+    def acp_status(self) -> dict[str, Any]:
+        """Report whether ACP completion callback prerequisites are currently valid."""
+        if self._notify is not None:
+            return {"acp_ready": True, "acp_error": None}
+        try:
+            validate_acp_config()
+            return {"acp_ready": True, "acp_error": None}
+        except ValueError as exc:
+            return {"acp_ready": False, "acp_error": str(exc)}
+
     def _menu_poll_loop(self, stop_event: threading.Event) -> None:
-        failures = 0
-        while not stop_event.wait(max(self._menu_poll_interval_s, min(30, self._menu_poll_interval_s * 2 ** failures))):
-            if self.client.configured:
-                try:
-                    payload = self._refresh_menu(stop_event=stop_event)
-                    failures = min(4, failures + 1) if payload.get("error") else 0
-                except Exception as exc:
-                    failures = min(4, failures + 1)
-                    if not stop_event.is_set():
-                        self._log_error_transition("_last_menu_log_err", "menu poll", self._format_cloud_error(exc))
+        interval = self._menu_poll_interval_s
+        while not stop_event.wait(interval):
+            if not self.client.configured:
+                interval = min(self._menu_poll_max_interval_s, interval * 2)
+                continue
+            with self._lock:
+                version_before = self._menu_version
+            try:
+                payload = self._refresh_menu(stop_event=stop_event)
+                with self._lock:
+                    changed = self._menu_version != version_before
+                if payload.get("error"):
+                    interval = min(self._menu_poll_max_interval_s, interval * 2)
+                elif changed:
+                    interval = self._menu_poll_interval_s
+                else:
+                    interval = min(self._menu_poll_max_interval_s, interval * 2)
+            except Exception as exc:
+                interval = min(self._menu_poll_max_interval_s, interval * 2)
+                if not stop_event.is_set():
+                    self._log_error_transition("_last_menu_log_err", "menu poll", self._format_cloud_error(exc))
 
     def _state_payload(self) -> dict[str, Any]:
         with self._lock:
@@ -484,6 +512,8 @@ class CoffeePlugin:
             return decorated
 
     def _menu_changed(self) -> None:
+        with self._lock:
+            self._menu_version += 1
         if self._tools_changed is not None:
             self._tools_changed()
 
@@ -1513,6 +1543,7 @@ class CoffeePlugin:
                     "config": self.client.config_summary(),
                     "max_cups_per_order": self._max_cups_per_order,
                     "order_in_progress": order_active,
+                    **self.acp_status(),
                 }
             if action == "start":
                 self.start_card("coffee_maker")

@@ -97,6 +97,7 @@ class CoffeeApiError(RuntimeError):
 def compute_md5_sign(params: dict[str, Any], secret: str) -> str:
     """Compute ArmCafe MD5 signature: md5(f'{secret}&{k=v&...}&{secret}').
 
+    MD5 is mandated by the vendor's cloud API specification (not a local choice).
     Null values and existing 'sign' keys are excluded; keys are sorted ascending.
     """
     items: list[str] = []

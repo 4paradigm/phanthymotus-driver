@@ -47,6 +47,7 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
             "supported_device_operations": sorted(SIMPLE_DEVICE_OPERATIONS),
             "ops_password_configured": plugin.ops_password_configured,
             "supported_order_operations": sorted(ORDER_OPERATIONS),
+            **plugin.acp_status(),
         }
     if action == "start":
         plugin.start_card("coffee_ops")

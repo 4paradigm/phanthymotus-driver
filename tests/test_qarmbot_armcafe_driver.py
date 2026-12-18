@@ -2450,3 +2450,58 @@ def test_make_and_try_make_record_last_order_when_tracking_thread_start_fails(mo
         assert "do not blindly retry" in coffee._last_order["error"]
     finally:
         coffee.stop()
+
+
+def test_menu_poll_loop_backs_off_when_unchanged_and_resets_on_change(monkeypatch):
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    requester, _ = _make_fake_coffee_requester()
+    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester))
+    waits: list[float] = []
+    poll_count = [0]
+
+    class FakeStopEvent:
+        def is_set(self) -> bool:
+            return False
+
+        def wait(self, timeout: float) -> bool:
+            waits.append(timeout)
+            return len(waits) > 8
+
+    def fake_refresh(*, stop_event=None):
+        poll_count[0] += 1
+        # Simulate a menu change on the 6th poll (after reaching 30s cap).
+        if poll_count[0] == 6:
+            coffee._menu_changed()
+        return {"count": 1, "menu": []}
+
+    monkeypatch.setattr(coffee, "_refresh_menu", fake_refresh)
+    coffee._menu_poll_loop(FakeStopEvent())
+    # 1 -> 2 -> 4 -> 8 -> 16 -> 30 (change on 6th poll) -> reset to 1 -> 2 -> 4
+    assert waits == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 1.0, 2.0, 4.0]
+
+
+def test_info_surfaces_acp_readiness(tmp_path, monkeypatch):
+    import qarmbot.armcafe.coffee_plugin as cp_mod
+
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
+    coffee = CoffeePlugin({"coffee": {"account": "u", "password": "p", "equipment_id": 12}})
+    bundle = DriverBundle([coffee])
+    for card in ("coffee_maker", "coffee_ops"):
+        info = bundle.dispatch(card, {"action": "info"})
+        assert info["acp_ready"] is False
+        assert "AGENT_CORE_CA_CERT" in info["acp_error"]
+
+    cert = tmp_path / "cert.pem"
+    cert.write_text("dummy", encoding="utf-8")
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(cert))
+    for card in ("coffee_maker", "coffee_ops"):
+        info = bundle.dispatch(card, {"action": "info"})
+        assert info["acp_ready"] is False
+        assert "valid AGENT_CORE_CA_CERT" in info["acp_error"]
+
+    monkeypatch.setattr(cp_mod.ssl, "create_default_context", lambda cafile=None: None)
+    for card in ("coffee_maker", "coffee_ops"):
+        info = bundle.dispatch(card, {"action": "info"})
+        assert info["acp_ready"] is True
+        assert info["acp_error"] is None
