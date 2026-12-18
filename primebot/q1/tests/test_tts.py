@@ -1,15 +1,19 @@
 """TTS contract, real-terminal correlation, RPC failures and shared-link isolation."""
+import json
+import os
+import ssl
 import sys
+import threading
 import time
 import multiprocessing as mp
 from pathlib import Path
 from types import SimpleNamespace as N
 from concurrent.futures import Future
 from contextlib import ExitStack
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import pytest
 sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 3)]
-from tts import DOMAIN, MAX_TEXT_LENGTH, NativeTtsCard, SERVICES, SpeechAction, TtsSession
+from tts import DOMAIN, HOOK_TIMEOUT_S, MAX_TEXT_LENGTH, NativeTtsCard, SERVICES, SpeechAction, TtsSession, _HookSender
 from loco import LocoCard
 
 
@@ -25,7 +29,7 @@ def env():
         c.service_is_ready.return_value, c.call_async.side_effect = True, lambda _: Future()
     modules = {"aimdk_msgs": N(srv=N(**{SERVICES[a]: k for a, k in kinds.items()})),
                "aimdk_msgs.msg": N(TtsStatus=object), "rclpy.qos": N(qos_profile_sensor_data=None)}
-    with patch.dict(sys.modules, modules):
+    with patch.dict(sys.modules, modules), patch("tts._HookSender"):
         session = TtsSession(node, replies.append)
     yield session, clients, replies
     session.close()
@@ -86,6 +90,10 @@ def test_firmware_terminal(env, stop_mode, terminal, result):
             session.tick()
         assert reader.poll() and reader.recv()["state"] == result
         assert trace not in session.playing and trace not in session.stop_requests
+        assert session._hooks.fire.call_args_list == [
+            call("on_speaking", {"q1_native_trace": trace}),
+            call("on_idle", {"after_speech": True, "q1_native_trace": trace}),
+        ]
 
 
 @pytest.mark.parametrize("sequence", ["8", "28", "100"], ids=["22-chars", "23-chars", "24-chars"])
@@ -112,8 +120,10 @@ def test_terminal_before_play_tts_reply(env, terminal, state):
     with reader, writer:
         args = {"text": "test", "_trace": trace, "_completion": writer}
         session.handle("speech", ("speak", args), time.monotonic() + 13)
+        observe(session, trace, 1)
         observe(session, trace, terminal)
         assert not reader.poll()   # a queued request has not reached the firmware
+        session._hooks.fire.assert_not_called()
 
         session.tick()
         clients["speak"].call_async.assert_called_once()
@@ -129,6 +139,113 @@ def test_terminal_before_play_tts_reply(env, terminal, state):
         result = reader.recv()
         assert (result["trace_id"], result["state"]) == (trace, state)
         assert trace not in session.playing
+        session._hooks.fire.assert_not_called()
+
+
+def test_speech_hooks_track_only_latest_started_trace(env):
+    session, _, _ = env
+    with ExitStack() as cleanup:
+        readers = {}
+        for trace in ("old", "new", "queued"):
+            reader, writer = mp.Pipe(duplex=False)
+            cleanup.enter_context(reader)
+            cleanup.enter_context(writer)
+            readers[trace] = reader
+            begin(env, args={"text": trace, "_trace": trace, "_completion": writer}, rid=trace)
+
+        observe(session, "old", 1)
+        observe(session, "old", 2)
+        observe(session, "new", 2)  # PLAYING may be the first observed progress.
+        observe(session, "old", 2)
+        observe(session, "old", 4)
+        observe(session, "queued", 4)
+        assert readers["old"].poll() and readers["queued"].poll() and not readers["new"].poll()
+        assert session._hooks.fire.call_args_list == [
+            call("on_speaking", {"q1_native_trace": "old"}),
+            call("on_speaking", {"q1_native_trace": "new"}),
+        ]
+        observe(session, "new", 1)
+        observe(session, "new", 3)
+        observe(session, "new", 3)
+        assert readers["new"].poll() and readers["new"].recv()["state"] == "completed"
+        assert session._hooks.fire.call_args_list == [
+            call("on_speaking", {"q1_native_trace": "old"}),
+            call("on_speaking", {"q1_native_trace": "new"}),
+            call("on_idle", {"after_speech": True, "q1_native_trace": "new"}),
+        ]
+
+
+def test_speech_hooks_clear_active_trace_on_session_close(env):
+    session, _, _ = env
+    reader, writer = mp.Pipe(duplex=False)
+    with reader, writer:
+        item = begin(env, args={"text": "speech", "_trace": "active", "_completion": writer})
+        item["future"].set_result(N(header=N(header=N(code=0), status=N(value=1), message=""),
+                                    tts_resp=N(is_success=True, trace_id="active")))
+        session.tick()
+        session._hooks.fire.assert_not_called()  # SDK acceptance does not indicate playback.
+        observe(session, "active", 1)
+        session.close()
+        assert reader.poll() and reader.recv()["state"] == "failed"
+        assert session._hooks.fire.call_args_list == [
+            call("on_speaking", {"q1_native_trace": "active"}),
+            call("on_idle", {"after_speech": True, "q1_native_trace": "active"}),
+        ]
+        session._hooks.close.assert_called_once()
+
+
+def test_speech_hooks_clear_progress_when_sdk_rejects(env):
+    session, _, replies = env
+    reader, writer = mp.Pipe(duplex=False)
+    with reader, writer:
+        item = begin(env, args={"text": "speech", "_trace": "active", "_completion": writer})
+        observe(session, "active", 2)
+        item["future"].set_result(N(header=N(header=N(code=0), status=N(value=1), message=""),
+                                    tts_resp=N(is_success=False, error_message="rejected")))
+        session.tick()
+        assert replies[-1][2]["error"] == "vendor_rejected"
+        assert reader.poll() and reader.recv()["state"] == "failed"
+        assert session._hooks.fire.call_args_list == [
+            call("on_speaking", {"q1_native_trace": "active"}),
+            call("on_idle", {"after_speech": True, "q1_native_trace": "active"}),
+        ]
+
+
+@pytest.mark.parametrize("url,verify_mode", [("https://localhost:15678/", ssl.CERT_NONE),
+                                             ("https://core.example", ssl.CERT_REQUIRED)])
+def test_hook_sender_is_nonblocking_ordered_and_survives_failed_request(url, verify_mode):
+    entered, release, completed = threading.Event(), threading.Event(), threading.Event()
+    response = Mock()
+
+    def post(request, **kwargs):
+        if json.loads(request.data)["hook"] == "on_speaking":
+            entered.set()
+            release.wait(timeout=3)
+            completed.set()
+            raise OSError("Agent Core unavailable")
+        return response
+
+    with patch.dict(os.environ, AGENT_CORE_URL=url), patch("tts.urllib.request.urlopen", side_effect=post) as send:
+        sender = _HookSender()
+        try:
+            sender.fire("on_speaking", {"q1_native_trace": "speech"})
+            assert entered.wait(timeout=1) and not completed.is_set()
+            sender.fire("on_idle", {"after_speech": True, "q1_native_trace": "speech"})
+            assert send.call_count == 1  # the second hook queues while the first HTTP request is blocked
+        finally:
+            release.set()
+            sender.close()
+        response.close.assert_called_once()
+        assert [json.loads(c.args[0].data) for c in send.call_args_list] == [
+            {"hook": "on_speaking", "params": {"q1_native_trace": "speech"}},
+            {"hook": "on_idle", "params": {"after_speech": True, "q1_native_trace": "speech"}},
+        ]
+        for posted in send.call_args_list:
+            request = posted.args[0]
+            assert request.full_url == url.rstrip("/") + "/api/hooks/fire"
+            assert request.method == "POST" and request.get_header("Content-type") == "application/json"
+            assert posted.kwargs["timeout"] == HOOK_TIMEOUT_S
+            assert posted.kwargs["context"].verify_mode == verify_mode
 
 
 @pytest.mark.parametrize("replacement_rejected,state", [(False, "stopped"), (True, "completed")])

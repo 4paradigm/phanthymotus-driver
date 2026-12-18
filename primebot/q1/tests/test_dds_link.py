@@ -14,7 +14,7 @@ import unittest
 from io import BytesIO
 from multiprocessing import Pipe
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -118,7 +118,7 @@ class DdsLinkTest(unittest.TestCase):
         from rclpy.qos import qos_profile_sensor_data
         from aimdk_msgs.msg import TtsStatus
         from aimdk_msgs.srv import PlayTts
-        from tts import DOMAIN, TtsSession
+        from tts import BEGIN, DOMAIN, END, PLAYING, TtsSession
 
         rclpy.init(domain_id=93)
         firmware = rclpy.create_node("q1_fake_tts")
@@ -127,7 +127,8 @@ class DdsLinkTest(unittest.TestCase):
         executor.add_node(firmware)
         executor.add_node(driver)
         replies = []
-        session = TtsSession(driver, replies.append)
+        with patch("tts._HookSender") as hook_sender:
+            session = TtsSession(driver, replies.append)
 
         def play(request, response):
             response.tts_resp.is_success = True
@@ -151,11 +152,21 @@ class DdsLinkTest(unittest.TestCase):
                                "_completion": writer}), time.monotonic() + 4)
                 wait(lambda: bool(replies))
                 self.assertTrue(replies[-1][2]["accepted"])
+                hook_sender.return_value.fire.assert_not_called()
                 result = TtsStatus(domain=DOMAIN, trace_id="test")
-                result.tts_status.value = 4
+                result.tts_status.value = BEGIN
+                status.publish(result)
+                wait(lambda: hook_sender.return_value.fire.call_count == 1)
+                result.tts_status.value = PLAYING
+                status.publish(result)
+                result.tts_status.value = END
                 status.publish(result)
                 wait(reader.poll)
                 self.assertEqual(reader.recv()["state"], "completed")
+                self.assertEqual(hook_sender.return_value.fire.call_args_list, [
+                    call("on_speaking", {"q1_native_trace": "test"}),
+                    call("on_idle", {"after_speech": True, "q1_native_trace": "test"}),
+                ])
         finally:
             session.close()
             executor.shutdown()
@@ -331,7 +342,7 @@ class DdsLinkTest(unittest.TestCase):
                         rclpy.spin_once(node, timeout_sec=.05)
 
                 spinner = threading.Thread(target=spin)
-                screen = ExpressionCard(93)
+                screen = ExpressionCard(93, {"effects": {"on_speaking": {"emotion": "speaking", "repeat": 0}}})
                 media = ScreenMediaCard(screen, {"image_host": "127.0.0.1", "image_port": 0})
                 spinner.start()
                 try:
@@ -352,6 +363,23 @@ class DdsLinkTest(unittest.TestCase):
                     status = media.dispatch("info", {})["last_request"]
                     self.assertEqual(status["action"], "reset")
                     self.assertIsNone(status["playback_completed"])
+
+                    self.assertTrue(screen.dispatch("effect", {"hook_id": "on_speaking",
+                                                               "q1_native_trace": "fixture"})["accepted"])
+                    self.assertEqual(calls[-1], ("emotion", [3027], [], 0, 0))
+                    self.assertEqual(screen.dispatch("effect", {"hook_id": "on_idle"})["state"], "skipped")
+                    self.assertEqual(screen.dispatch("effect", {"hook_id": "on_idle", "after_speech": True,
+                                                               "q1_native_trace": "fixture"})["state"], "scheduled")
+                    release_deadline = time.monotonic() + 4
+                    while True:
+                        release = media.dispatch("info", {})
+                        if (release.get("last_request", {}).get("action") == "on_idle"
+                                and release["speech_effect"]["showing"] is None):
+                            break
+                        self.assertLess(time.monotonic(), release_deadline, "Speech face release timed out")
+                        time.sleep(.05)
+                    self.assertEqual(len(calls), 6)
+                    self.assertEqual(calls[-1], ("emotion", [3001], [], 0, 1))
                 finally:
                     media.stop()
                     screen.stop()

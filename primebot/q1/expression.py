@@ -7,6 +7,8 @@ import time
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
+from speech_face import SpeakingArbiter
+
 EMOTIONS = {
     "calm": 3001, "cool": 3002, "happy": 3003, "curious": 3004, "confused": 3005,
     "playful": 3006, "admire": 3007, "cute": 3008, "sleepy": 3009, "blink": 3010,
@@ -21,6 +23,11 @@ SERVICE = os.environ.get("Q1_EXPRESSION_SERVICE", "/aimdk_5Fmsgs/srv/PlayEmotion
 CALL_TIMEOUT = 6.0
 REPLY_TIMEOUT = 15.0
 WARMING = "表情服务仍在后台连接，请稍等几秒再试"
+
+def loop_count(value):
+    if type(value) is not int or not 0 <= value <= 2147483647:
+        raise ValueError("loop_count 必须为 0 至 2147483647 的整数，0 表示循环播放")
+    return value
 
 def playback_spec(action, args):
     if action in ("show_image", "play_video"):
@@ -38,18 +45,44 @@ def playback_spec(action, args):
                 raise ValueError("图片支持 JPG/PNG/WEBP/BMP，视频支持 MP4")
         else:
             raise ValueError("请使用 Q1 本机绝对路径，图片也支持 HTTP(S) URL")
-        loops = 1 if image else args.get("loop_count", 1)
-        if type(loops) is not int or not 0 <= loops <= 2147483647:
-            raise ValueError("loop_count 必须为 0 至 2147483647 的整数，0 表示循环播放")
+        loops = 1 if image else loop_count(args.get("loop_count", 1))
         return {"type": "image" if image else "file", "emotion_ids": [], "file_paths": [path],
                 "priority": 0, "loop_count": loops}
-    if action not in ("play", "reset"):
+    if action not in ("play", "reset", "play_effect"):
         raise ValueError("未知表情动作")
     emotion = "calm" if action == "reset" else args.get("emotion")
     if not isinstance(emotion, str) or emotion not in EMOTIONS:
         raise ValueError("请选择有效的内置表情")
+    loops = loop_count(args.get("loop_count", 0)) if action == "play_effect" else 1
     return {"type": "emotion", "emotion_ids": [EMOTIONS[emotion]], "file_paths": [],
-            "priority": 0, "loop_count": 1, "emotion": emotion}
+            "priority": 0, "loop_count": loops, "emotion": emotion}
+
+def speaking_requests(config):
+    """Compile the optional A3-style speech binding to validated Q1 requests."""
+    config = {} if config is None else config
+    if not isinstance(config, dict):
+        raise ValueError("expression 配置必须为字典")
+    effects = config.get("effects", {})
+    if not isinstance(effects, dict):
+        raise ValueError("expression.effects 必须为字典")
+    effect = effects.get("on_speaking", {})
+    if not isinstance(effect, dict):
+        raise ValueError("expression.effects.on_speaking 必须为字典")
+    emotion, path = effect.get("emotion", ""), effect.get("e_path", "")
+    if not isinstance(emotion, str) or not isinstance(path, str) or (emotion and path):
+        raise ValueError("on_speaking 的 emotion 和 e_path 须为字符串，且只能选择一种")
+    if not emotion and not path:
+        return None
+    repeat = loop_count(effect.get("repeat", 0))
+    speaking = ("play_video", {"path": path, "loop_count": repeat}) if path else (
+        "play_effect", {"emotion": emotion, "loop_count": repeat})
+    idle_path, idle_hold = config.get("idle_e_path", ""), config.get("idle_hold", False)
+    if not isinstance(idle_path, str) or type(idle_hold) is not bool or (idle_hold and not idle_path):
+        raise ValueError("idle_e_path 须为字符串，idle_hold 须为布尔值且开启时需要 idle_e_path")
+    idle = ("play_video", {"path": idle_path, "loop_count": 0 if idle_hold else 1}) if idle_path else ("reset", {})
+    playback_spec(*speaking)
+    playback_spec(*idle)
+    return speaking, idle
 
 def interpret_response(code, status, message, spec):
     accepted = code == 0 and status == 1
@@ -140,7 +173,7 @@ def expression_worker(domain, channel, stopping):
 class ExpressionCard:
     PREFIX = "expression"
 
-    def __init__(self, robot_domain):
+    def __init__(self, robot_domain, config=None):
         ctx = multiprocessing.get_context("spawn")
         self.channel, child = ctx.Pipe()
         self.child = child
@@ -152,24 +185,44 @@ class ExpressionCard:
         self.closed = threading.Event()
         self.counter = 0
         self.last_request = None
+        self.speech_effect = None
+        self.speech_error = None
+        try:
+            requests = speaking_requests(config)
+        except ValueError as exc:
+            self.speech_error = str(exc)
+        else:
+            if requests is not None:
+                self.speech_effect = SpeakingArbiter(self.lock, self.closed, self._hook_request, *requests)
 
     def get_tool(self):
         from common.vendor_runtime import action_schema, tool
         # No x-completion: PlayEmotion exposes no animation-finished event, so
         # the call stays synchronous and reports request admission only.
-        return tool(self.PREFIX, "actuator",
-                    "Q1 内置屏幕表情。播放一次或恢复平静，不驱动身体，不自动播放。",
-                    action_schema({"info": ([], "查询表情服务及支持列表，不改变屏幕"),
-                                   "play": (["emotion"], "播放所选内置表情一次"),
-                                   "reset": ([], "播放平静表情一次，不是硬件复位")},
-                                  {"emotion": {"type": "string", "enum": list(EMOTIONS),
-                                               "description": "内置表情名称；状态类表情仅改变显示，不启动对应功能"}}))
+        schema = action_schema({"info": ([], "查询表情服务及支持列表，不改变屏幕"),
+                                "play": (["emotion"], "播放所选内置表情一次"),
+                                "reset": ([], "播放平静表情一次")},
+                               {"emotion": {"type": "string", "enum": list(EMOTIONS),
+                                            "description": "内置表情名称；状态类表情仅改变显示，不启动对应功能"}})
+        description = "Q1 内置屏幕表情。播放一次或恢复平静，不驱动身体。"
+        if self.speech_effect is not None:
+            schema["x-hooks"] = {hook: {"action": "effect", "params": {"hook_id": hook}}
+                                 for hook in SpeakingArbiter.HOOKS}
+            description += "已启用说话状态表情联动。"
+        return tool(self.PREFIX, "actuator", description, schema)
 
     def start(self):
         self.worker.start()
         self.child.close()
 
     def stop(self):
+        if self.speech_effect is not None:
+            # As on A3, try to release our loop before tearing down the link.
+            # Do not wait for an in-flight manual/media operation at shutdown.
+            try:
+                self.speech_effect.stop_canvas(blocking=False, close=True)
+            except Exception as exc:
+                print(f"[expression] speech release during shutdown failed: {exc}", flush=True)
         self.closed.set()
         self.stopping.set()
         if self.worker.pid:
@@ -219,12 +272,25 @@ class ExpressionCard:
 
     def dispatch(self, action, args):
         if action in ("start", "stop"):
+            if action == "stop" and self.speech_effect is not None:
+                release = self.speech_effect.stop_canvas()
+                return {**release, "state": "idle", "speech_release": release}
             return {"state": "ready" if action == "start" else "idle",
                     "request_sent": False,
                     "message": "画布生命周期不播放、不清空表情；需要恢复平静时选择 reset"}
+        if action == "effect":
+            if self.speech_effect is None:
+                return {"state": "skipped", "request_sent": False}
+            return self.speech_effect.on_hook(args.get("hook_id"), args)
         if action not in ("info", "play", "reset"):
             return None
         return self.submit(action, args, "expression")
+
+    def _hook_request(self, action, args, *, hook):
+        # SpeakingArbiter holds the same lock as both manual screen cards.
+        result = self._request(action, args)
+        self.last_request = {"card": "expression", "action": hook, **result}
+        return result
 
     def submit(self, action, args, origin, requested_action=None, prepare=None):
         """Serialize both screen cards on the same worker and remember the last request."""
@@ -243,9 +309,16 @@ class ExpressionCard:
             result = self._request(action, args)
             if action != "info":
                 self.last_request = {"card": origin, "action": requested_action or action, **result}
-            elif origin == "screen_media":
-                result = {**result, "busy": False, "last_request": self.last_request,
-                          "playback_completed": None}
+                if self.speech_effect is not None:
+                    loops = playback_spec(action, args)["loop_count"]
+                    self.speech_effect.note_manual(action, loops, result)
+            else:
+                speech_info = self.speech_effect.info() if self.speech_effect is not None else {"enabled": False}
+                if self.speech_error is not None:
+                    speech_info["config_error"] = self.speech_error
+                result = {**result, "speech_effect": speech_info}
+                if origin == "screen_media":
+                    result.update(busy=False, last_request=self.last_request, playback_completed=None)
             return result
         finally:
             self.lock.release()

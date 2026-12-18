@@ -40,6 +40,8 @@ class ScreenMediaTests(unittest.TestCase):
         self.screen.lock = threading.Lock()
         self.screen.closed = threading.Event()
         self.screen.last_request = None
+        self.screen.speech_effect = None
+        self.screen.speech_error = None
         self.screen._request = Mock(return_value={"state": "accepted", "accepted": True,
                                                   "request_sent": True, "playback_completed": None})
         self.media = ScreenMediaCard(self.screen, {"image_host": "127.0.0.1", "image_port": 0,

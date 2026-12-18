@@ -43,6 +43,7 @@ class IntegratedEntryContract(unittest.TestCase):
                           "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "JointsCard", "ExpressionCard",
                           "ScreenMediaCard", "CameraRgbCard", "VisionCaptureCard"])
         constructors["ScreenMediaCard"].assert_called_once_with(constructors["ExpressionCard"].return_value, {})
+        constructors["ExpressionCard"].assert_called_once_with(17, {})
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=constructors["VendorLink"].return_value)
         constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)
 
@@ -50,7 +51,7 @@ class IntegratedEntryContract(unittest.TestCase):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")
         self.assertEqual(result, ["JointsCard", "ExpressionCard", "ScreenMediaCard"])
         constructors["BatteryCard"].assert_not_called()
-        constructors["ExpressionCard"].assert_called_once_with(17)
+        constructors["ExpressionCard"].assert_called_once_with(17, {})
         constructors["ScreenMediaCard"].assert_called_once_with(constructors["ExpressionCard"].return_value, {})
 
 

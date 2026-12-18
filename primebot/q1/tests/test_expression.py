@@ -47,6 +47,8 @@ class ExpressionContracts(unittest.TestCase):
         card.channel = NS(close=lambda: None, closed=False)
         card.child = NS(close=lambda: None)
         card.counter = 0
+        card.speech_effect = None
+        card.speech_error = None
         return card
 
     def test_prefix_matches_tool_name(self):

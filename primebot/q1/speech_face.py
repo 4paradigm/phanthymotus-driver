@@ -1,0 +1,119 @@
+"""Speaking subset of A3 FaceArbiter (PR #716), on Q1's shared screen lock."""
+import threading
+import time
+
+
+def _start_timer(delay, callback):
+    timer = threading.Timer(delay, callback)
+    timer.daemon = True
+    timer.start()
+
+
+class SpeakingArbiter:
+    HOOKS = ("on_speaking", "on_idle")
+    SPEECH_END_GRACE_SEC = 0.3
+    THROTTLE_SEC = 0.5
+    MANUAL_HOLD_SEC = 10.0
+
+    def __init__(self, lock, closed, send, speaking_request, idle_request, *,
+                 clock=time.monotonic, schedule=_start_timer):
+        self.lock = lock
+        self.closed = closed
+        self.send = send
+        self.speaking_request = speaking_request
+        self.idle_request = idle_request
+        self.clock = clock
+        self.schedule = schedule
+        self.speech_seq = 0
+        self.pending_release = None
+        self.speaking = False
+        self.native_trace = None
+        self.showing = None
+        self.manual_until = 0.0
+        self.last_speaking = None
+
+    def on_hook(self, hook, args):
+        if hook not in self.HOOKS:
+            raise ValueError(f"未知屏幕状态钩子: {hook}")
+        trace = args.get("q1_native_trace")
+        if trace is not None and (not isinstance(trace, str) or not trace):
+            raise ValueError("q1_native_trace 须为非空字符串")
+        with self.lock:
+            if self.closed.is_set():
+                return {"state": "skipped", "request_sent": False}
+            if hook == "on_idle":
+                # A3 perception TTS emits an unmarked idle event. On Q1's native
+                # TTS we have a correlated real terminal and need not interpret
+                # a Core turn-end (also on_idle) as the end of actual speech.
+                if ((trace is not None and (trace != self.native_trace or args.get("after_speech") is not True))
+                        or (trace is None and self.native_trace is not None)
+                        or not (self.speaking or self.showing == "on_speaking")):
+                    return {"state": "skipped", "request_sent": False}
+                seq = self.speech_seq
+                if self.pending_release == seq:
+                    return {"state": "skipped", "request_sent": False}
+                self.pending_release = seq
+                self.schedule(self.SPEECH_END_GRACE_SEC, lambda: self.release_after_speech(seq))
+                return {"state": "scheduled", "request_sent": False}
+
+            if self.native_trace is not None and (trace == self.native_trace or (
+                    trace is None and self.pending_release != self.speech_seq)):
+                return {"state": "skipped", "request_sent": False}
+            self.speech_seq += 1
+            self.speaking = True
+            self.native_trace = trace
+            now = self.clock()
+            if (self.showing == "on_speaking" or now < self.manual_until
+                    or (self.last_speaking is not None and now - self.last_speaking < self.THROTTLE_SEC)):
+                return {"state": "skipped", "request_sent": False}
+            result = self.send(*self.speaking_request, hook="on_speaking")
+            if result.get("accepted") is True or result.get("state") == "unknown":
+                self.showing = "on_speaking"
+                self.manual_until = 0.0
+                self.last_speaking = now
+            return result
+
+    def release_after_speech(self, seq):
+        with self.lock:
+            if self.closed.is_set() or seq != self.speech_seq:
+                return
+            self.pending_release = None
+            self.speaking = False
+            self.native_trace = None
+            self._release()
+
+    def _release(self):
+        if self.closed.is_set() or self.showing != "on_speaking":
+            return {"state": "skipped", "request_sent": False}
+        result = self.send(*self.idle_request, hook="on_idle")
+        if result.get("accepted") is True or result.get("state") == "unknown":
+            self.showing = None
+        return result
+
+    def stop_canvas(self, *, blocking=True, close=False):
+        if not self.lock.acquire(blocking=blocking):
+            if close:
+                self.closed.set()
+            return {"state": "busy", "request_sent": False}
+        try:
+            self.speech_seq += 1
+            self.pending_release = None
+            self.speaking = False
+            self.native_trace = None
+            return self._release()
+        finally:
+            if close:
+                self.closed.set()
+            self.lock.release()
+
+    def note_manual(self, action, loop_count, result):
+        """Called with the shared screen lock held, after a manual request."""
+        if result.get("accepted") is not True and result.get("state") != "unknown":
+            return
+        self.showing = None if action == "reset" else "manual"
+        self.manual_until = 0.0 if action == "reset" else self.clock() + self.MANUAL_HOLD_SEC * max(loop_count, 1)
+
+    def info(self):
+        """Caller holds the shared screen lock."""
+        return {"enabled": True, "speaking": self.speaking, "showing": self.showing,
+                "speech_seq": self.speech_seq, "native_speech": self.native_trace is not None}

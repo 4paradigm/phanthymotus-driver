@@ -4,3 +4,9 @@ ros_namespace: primebot_q1
 ros:
   robot_domain_id: 0
   core_domain_id: 42
+expression:
+  # Optional conversation speech hook (events from the connected Core).
+  effects:
+    on_speaking: {emotion: "", e_path: "", repeat: 0}
+  idle_e_path: ""
+  idle_hold: false

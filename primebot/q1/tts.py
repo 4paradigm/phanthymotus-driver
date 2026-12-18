@@ -1,8 +1,14 @@
 """Q1 native speech, volume and ACP completion over the vendor DDS link."""
+import json
+import os
 import re
+import ssl
 import threading
 import time
+import urllib.request
 from contextlib import ExitStack, suppress
+from queue import SimpleQueue
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from acp import PipeAction
@@ -14,6 +20,7 @@ DOMAIN = "motus_q1_native_tts"
 MAX_TEXT_LENGTH = 360  # At 4 characters/s, leaves 30 seconds in the playback timeout.
 PLAYBACK_TIMEOUT_S = 120
 REQUEST_TIMEOUT_S = 13
+HOOK_TIMEOUT_S = 2
 MAX_PLAYING = 16
 PRIORITY_LEVEL = 6
 BEGIN, PLAYING, END, STOP = 1, 2, 3, 4
@@ -28,6 +35,51 @@ def failure(code, message, uncertain=False, **extra):
 
 class SpeechAction(PipeAction):
     """A sentence accepted by the firmware, awaiting its terminal status."""
+
+
+class _HookSender:
+    """Send A3's speech hooks to Agent Core in order, outside the DDS loop."""
+
+    def __init__(self):
+        self._events = SimpleQueue()
+        self._thread = None
+
+    def fire(self, hook, params):
+        if self._thread is None:
+            thread = threading.Thread(target=self._run, name="agent-core-hooks", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                print(f"[hooks] {hook} failed to start sender: {exc}", flush=True)
+                return
+            self._thread = thread
+        self._events.put({"hook": hook, "params": params})
+
+    def _run(self):
+        while True:
+            body = self._events.get()
+            if body is None:
+                return
+            try:
+                url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+                context = ssl.create_default_context()
+                parts = urlsplit(url)
+                # The local Agent Core uses a self-signed certificate.
+                if parts.scheme == "https" and parts.hostname in ("localhost", "127.0.0.1"):
+                    context.check_hostname = False
+                    context.verify_mode = ssl.CERT_NONE
+                request = urllib.request.Request(url + "/api/hooks/fire", data=json.dumps(body).encode(),
+                                                 headers={"Content-Type": "application/json"}, method="POST")
+                urllib.request.urlopen(request, timeout=HOOK_TIMEOUT_S, context=context).close()
+            except Exception as exc:
+                print(f"[hooks] {body['hook']} failed: {exc}", flush=True)
+
+    def close(self):
+        if self._thread is not None:
+            self._events.put(None)
+            # Allow the last speaking/idle pair to drain during link shutdown.
+            self._thread.join(timeout=2 * HOOK_TIMEOUT_S)
+            self._thread = None
 
 
 def _payload(action, args):
@@ -144,6 +196,9 @@ class TtsSession:
         self.clients = {action: node.create_client(getattr(srv, name), "/aimdk_5Fmsgs/srv/" + name)
                         for action, name in SERVICES.items()}
         self.active_trace = None
+        self._hooks = _HookSender()
+        self._started_speech = set()
+        self._hook_trace = None
         self.stop_requests = {}  # trace -> set of local RPC IDs that can stop it
         node.create_subscription(TtsStatus, "/interaction/tts_status", self.observe, qos_profile_sensor_data)
 
@@ -154,6 +209,10 @@ class TtsSession:
         self.stop_requests.pop(trace, None)
         if self.active_trace == trace:
             self.active_trace = None
+        self._started_speech.discard(trace)
+        if self._hook_trace is not None and self._hook_trace == trace:
+            self._hook_trace = None
+            self._hooks.fire("on_idle", {"after_speech": True, "q1_native_trace": trace})
         if item is not None:
             with item[0] as writer, suppress(BrokenPipeError, OSError):
                 writer.send({"state": state, "trace_id": trace, "message": message,
@@ -171,6 +230,12 @@ class TtsSession:
             return
         if status in (BEGIN, PLAYING):
             self.active_trace = trace
+            # Only the first progress for each sentence starts a hook. A stale
+            # status or terminal from an older sentence must not clear the new one.
+            if trace not in self._started_speech:
+                self._started_speech.add(trace)
+                self._hook_trace = trace
+                self._hooks.fire("on_speaking", {"q1_native_trace": trace})
         elif status in (END, STOP):
             stopped = status == STOP and self.stop_requests.get(trace)
             self.ended(trace, "stopped" if stopped else "completed")
@@ -180,6 +245,7 @@ class TtsSession:
     def close(self):
         for trace in list(self.playing):
             self.ended(trace, "failed", "厂家连接关闭，无法确认播报结束")
+        self._hooks.close()
 
     # -- requests --------------------------------------------------------------
 

@@ -1,0 +1,391 @@
+"""Speech state hooks over the shared Q1 screen, with no robot or ROS worker."""
+import sys
+import threading
+import unittest
+from collections import deque
+from pathlib import Path
+from unittest.mock import Mock
+
+Q1_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[3]
+for path in (Q1_DIR, REPO_ROOT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+from expression import EMOTIONS, ExpressionCard, playback_spec
+from screen_media import ScreenMediaCard
+
+
+BUILTIN = {"effects": {"on_speaking": {"emotion": "speaking", "repeat": 0}}}
+ACCEPTED = {"state": "accepted", "accepted": True, "request_sent": True,
+            "playback_completed": None}
+REJECTED = {"state": "rejected", "accepted": False, "request_sent": True,
+            "playback_completed": None}
+UNKNOWN = {"state": "unknown", "accepted": None, "request_sent": None,
+           "playback_completed": None}
+
+
+class ScreenFixture:
+    def __init__(self, config):
+        self.card = ExpressionCard(93, config)
+        self.media = ScreenMediaCard(self.card, {})
+        self.playbacks = []
+        self.responses = deque()
+        self.timers = []
+        self.now = 100.0
+        self.card._request = Mock(side_effect=self.transport)
+        if self.card.speech_effect is not None:
+            self.card.speech_effect.clock = lambda: self.now
+            self.card.speech_effect.schedule = lambda delay, run: self.timers.append((delay, run))
+
+    def close(self):
+        self.media.stop()
+        self.card.stop()
+
+    def transport(self, action, args):
+        if action == "info":
+            return {"state": "ready", "request_sent": False}
+        self.playbacks.append(playback_spec(action, args))
+        return dict(self.responses.popleft() if self.responses else ACCEPTED)
+
+    def start(self, trace=None):
+        args = {"hook_id": "on_speaking"}
+        if trace is not None:
+            args["q1_native_trace"] = trace
+        return self.card.dispatch("effect", args)
+
+    def idle(self, trace=None, after_speech=None):
+        args = {"hook_id": "on_idle"}
+        if trace is not None:
+            args["q1_native_trace"] = trace
+        if after_speech is not None:
+            args["after_speech"] = after_speech
+        return self.card.dispatch("effect", args)
+
+    def run_timers(self):
+        timers, self.timers = self.timers, []
+        for _, run in timers:
+            run()
+
+    def info(self):
+        return self.card.dispatch("info", {})["speech_effect"]
+
+
+class SpeechFaceTest(unittest.TestCase):
+    def fixture(self, config=BUILTIN):
+        fixture = ScreenFixture(config)
+        self.addCleanup(fixture.close)
+        return fixture
+
+    def assert_emotion(self, spec, emotion, repeat):
+        self.assertEqual(spec["type"], "emotion")
+        self.assertEqual(spec["emotion_ids"], [EMOTIONS[emotion]])
+        self.assertEqual(spec["loop_count"], repeat)
+
+    def test_hooks_are_internal_and_require_configuration(self):
+        enabled = self.fixture()
+        schema = enabled.card.get_tool()["inputSchema"]
+        self.assertNotIn("effect", schema["properties"]["action"]["enum"])
+        self.assertNotIn("effect", schema["x-action-params"])
+        self.assertNotIn("x-completion", schema)
+        self.assertEqual(schema["x-hooks"], {
+            hook: {"action": "effect", "params": {"hook_id": hook}}
+            for hook in ("on_speaking", "on_idle")
+        })
+        self.assertTrue(enabled.info()["enabled"])
+
+        for config in (None, {}, {"effects": {"on_speaking": {"e_path": "", "emotion": ""}}}):
+            with self.subTest(config=config):
+                disabled = self.fixture(config)
+                schema = disabled.card.get_tool()["inputSchema"]
+                self.assertNotIn("x-hooks", schema)
+                self.assertFalse(disabled.info()["enabled"])
+                disabled.card._request.reset_mock()
+                disabled.start()
+                disabled.idle(after_speech=True)
+                disabled.card.dispatch("start", {})
+                disabled.card.dispatch("stop", {})
+                disabled.card._request.assert_not_called()
+
+    def test_builtin_speaking_deduplicates_and_releases_once_after_grace(self):
+        f = self.fixture()
+        f.start()
+        f.start()
+        self.assertEqual(len(f.playbacks), 1)
+        self.assert_emotion(f.playbacks[0], "speaking", 0)
+        self.assertTrue(f.info()["speaking"])
+        self.assertEqual(f.info()["speech_seq"], 2)
+
+        f.idle()
+        f.idle()
+        self.assertTrue(f.timers)
+        for delay, _ in f.timers:
+            self.assertEqual(delay, 0.3)
+        self.assertEqual(len(f.playbacks), 1)
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[-1], "calm", 1)
+        self.assertFalse(f.info()["speaking"])
+        self.assertIsNone(f.info()["showing"])
+
+    def test_stale_idle_timer_cannot_clear_new_speech(self):
+        f = self.fixture()
+        f.start("first")
+        f.idle("first", True)
+        f.start("second")
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 1)
+        self.assertTrue(f.info()["speaking"])
+
+        f.idle("first", True)
+        self.assertFalse(f.timers)
+        f.idle("second", True)
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[-1], "calm", 1)
+
+    def test_switching_speech_source_during_the_grace_window_keeps_face(self):
+        for first, second in (("native", None), (None, "native")):
+            with self.subTest(first=first, second=second):
+                f = self.fixture()
+                f.start(first)
+                f.idle(first, True if first else None)
+                f.start(second)
+                f.run_timers()
+                self.assertEqual(len(f.playbacks), 1)
+                self.assertTrue(f.info()["speaking"])
+                self.assertEqual(f.info()["native_speech"], second is not None)
+                f.idle(second, True if second else None)
+                f.run_timers()
+                self.assertEqual(len(f.playbacks), 2)
+                self.assert_emotion(f.playbacks[-1], "calm", 1)
+
+    def test_native_speech_ignores_unmarked_core_idle_and_requires_true_terminal(self):
+        f = self.fixture()
+        f.start("native")
+        f.start("native")
+        f.start()
+        self.assertEqual(f.info()["speech_seq"], 1)
+        f.idle()
+        f.idle(after_speech=True)
+        f.idle("native")
+        f.idle("native", False)
+        f.idle("some-other-trace", True)
+        self.assertFalse(f.timers)
+        self.assertTrue(f.info()["native_speech"])
+        self.assertEqual(len(f.playbacks), 1)
+
+        f.idle("native", True)
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assertFalse(f.info()["native_speech"])
+        # Perception speech still understands the upstream unmarked end hook.
+        f.now += 1.0
+        f.start()
+        f.idle()
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 4)
+
+    def test_new_manual_drawing_uses_the_same_ownership_as_video(self):
+        f = self.fixture()
+        f.start()
+        f.idle()
+        f.media.images.publish = Mock(return_value="http://fixture.invalid/drawing.png")
+        result = f.media.dispatch("draw", {"drawing": "[]"})
+        self.assertTrue(result["accepted"])
+        f.media.images.publish.assert_called_once()
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assertEqual(f.playbacks[-1]["file_paths"], ["http://fixture.invalid/drawing.png"])
+        self.assertEqual(f.media.dispatch("info", {})["last_request"]["action"], "draw")
+        self.assertEqual(f.info()["showing"], "manual")
+
+    def test_pending_manual_prepare_is_atomic_with_speech_hook(self):
+        f = self.fixture()
+        preparing, may_finish, hook_started = (threading.Event() for _ in range(3))
+        results = {}
+
+        def prepare():
+            preparing.set()
+            if not may_finish.wait(2):
+                raise RuntimeError("test did not release preparation")
+            return {"path": "/opt/drawing.png"}
+
+        def manual():
+            results["manual"] = f.card.submit("show_image", {}, "screen_media",
+                                               requested_action="draw", prepare=prepare)
+
+        def hook():
+            hook_started.set()
+            results["hook"] = f.start()
+
+        manual_thread = threading.Thread(target=manual, daemon=True)
+        hook_thread = threading.Thread(target=hook, daemon=True)
+        manual_thread.start()
+        try:
+            self.assertTrue(preparing.wait(2))
+            hook_thread.start()
+            self.assertTrue(hook_started.wait(2))
+        finally:
+            may_finish.set()
+            manual_thread.join(2)
+            if hook_thread.ident is not None:
+                hook_thread.join(2)
+        self.assertFalse(manual_thread.is_alive())
+        self.assertFalse(hook_thread.is_alive())
+        self.assertTrue(results["manual"]["accepted"])
+        self.assertFalse(results["hook"]["request_sent"])
+        self.assertEqual(len(f.playbacks), 1)
+        self.assertEqual(f.playbacks[0]["file_paths"], ["/opt/drawing.png"])
+        self.assertEqual(f.info()["showing"], "manual")
+
+    def test_manual_media_takes_priority_over_pending_release_and_new_hooks(self):
+        f = self.fixture()
+        f.start("native")
+        f.idle("native", True)
+        f.media.dispatch("play_video", {"path": "/opt/demo.mp4", "loop_count": 3})
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assertEqual(f.playbacks[-1]["file_paths"], ["/opt/demo.mp4"])
+        self.assertEqual(f.info()["showing"], "manual")
+
+        f.now += 29.9
+        f.start("next")
+        f.idle("next", True)
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        f.now += 0.2
+        f.start("third")
+        self.assertEqual(len(f.playbacks), 3)
+        self.assert_emotion(f.playbacks[-1], "speaking", 0)
+
+    def test_manual_unknown_conservatively_preempts_but_rejected_does_not(self):
+        for response in (UNKNOWN, REJECTED):
+            with self.subTest(response=response):
+                f = self.fixture()
+                f.start()
+                f.idle()
+                f.responses.append(response)
+                f.media.dispatch("show_image", {"path": "/opt/demo.png"})
+                f.run_timers()
+                if response is UNKNOWN:
+                    self.assertEqual(len(f.playbacks), 2)
+                    self.assertEqual(f.info()["showing"], "manual")
+                else:
+                    self.assertEqual(len(f.playbacks), 3)
+                    self.assert_emotion(f.playbacks[-1], "calm", 1)
+
+    def test_rejected_automatic_request_does_not_claim_screen(self):
+        f = self.fixture()
+        f.responses.append(REJECTED)
+        f.start()
+        self.assertIsNone(f.info()["showing"])
+        f.idle()
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 1)
+
+    def test_unknown_automatic_request_is_released_conservatively(self):
+        f = self.fixture()
+        f.responses.append(UNKNOWN)
+        f.start()
+        self.assertEqual(f.info()["showing"], "on_speaking")
+        f.idle()
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[-1], "calm", 1)
+
+    def test_reset_releases_manual_protection_and_stop_only_clears_auto_screen(self):
+        f = self.fixture()
+        f.card.dispatch("play", {"emotion": "happy"})
+        f.card.dispatch("stop", {})
+        self.assertEqual(len(f.playbacks), 1)
+        f.now += 1.0
+        f.start()
+        self.assertEqual(len(f.playbacks), 1)
+        f.media.dispatch("reset", {})
+        f.start()
+        self.assertEqual(len(f.playbacks), 3)
+        self.assert_emotion(f.playbacks[-1], "speaking", 0)
+        f.idle()
+        f.card.dispatch("stop", {})
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 4)
+        self.assert_emotion(f.playbacks[-1], "calm", 1)
+
+    def test_custom_video_and_idle_hold_use_robot_local_paths(self):
+        f = self.fixture({"effects": {"on_speaking": {"e_path": "/opt/face/speaking.mp4", "repeat": 0}},
+                          "idle_e_path": "/opt/face/idle.mp4", "idle_hold": True})
+        # Configuration alone must not start screen playback.
+        f.card.dispatch("start", {})
+        self.assertFalse(f.playbacks)
+        f.start()
+        f.idle()
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        for spec, path in zip(f.playbacks, ("/opt/face/speaking.mp4", "/opt/face/idle.mp4")):
+            self.assertEqual(spec["type"], "file")
+            self.assertEqual(spec["file_paths"], [path])
+            self.assertEqual(spec["loop_count"], 0)
+
+    def test_driver_shutdown_prevents_late_timer_from_using_the_transport(self):
+        f = self.fixture()
+        f.start()
+        f.idle()
+        f.card.stop()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[-1], "calm", 1)
+        f.card._request.reset_mock()
+        f.run_timers()
+        f.start()
+        f.idle()
+        f.card._request.assert_not_called()
+
+    def test_busy_shutdown_does_not_wait_for_manual_screen_request(self):
+        f = self.fixture()
+        f.start()
+        f.card.lock.acquire()
+        shutdown_thread = threading.Thread(target=f.card.stop, daemon=True)
+        try:
+            shutdown_thread.start()
+            shutdown_thread.join(2)
+            self.assertFalse(shutdown_thread.is_alive())
+            self.assertTrue(f.card.closed.is_set())
+        finally:
+            f.card.lock.release()
+            shutdown_thread.join(2)
+        self.assertEqual(len(f.playbacks), 1)
+
+    def test_invalid_config_disables_hooks_and_keeps_manual_screen_working(self):
+        bad_effects = (
+            {"emotion": "not-an-emotion"},
+            {"emotion": "speaking", "repeat": -1},
+            {"emotion": "speaking", "repeat": True},
+            {"emotion": "speaking", "repeat": 2147483648},
+            {"e_path": "http://fixture.invalid/speaking.mp4"},
+            {"e_path": "relative.mp4"},
+            {"e_path": "/opt/speaking.png"},
+            {"emotion": "speaking", "e_path": "/opt/speaking.mp4"},
+        )
+        for spec in bad_effects:
+            with self.subTest(spec=spec):
+                f = self.fixture({"effects": {"on_speaking": spec}})
+                self.assertNotIn("x-hooks", f.card.get_tool()["inputSchema"])
+                info = f.info()
+                self.assertFalse(info["enabled"])
+                self.assertTrue(info["config_error"])
+                f.start()
+                f.idle()
+                self.assertFalse(f.playbacks)
+                f.card.dispatch("play", {"emotion": "happy"})
+                self.assertEqual(len(f.playbacks), 1)
+                self.assert_emotion(f.playbacks[0], "happy", 1)
+
+        for idle in ({"idle_hold": True}, {"idle_hold": 1}, {"idle_e_path": "idle.mp4"}):
+            with self.subTest(idle=idle):
+                f = self.fixture({**BUILTIN, **idle})
+                self.assertTrue(f.info()["config_error"])
+                self.assertNotIn("x-hooks", f.card.get_tool()["inputSchema"])
+
+
+if __name__ == "__main__":
+    unittest.main()

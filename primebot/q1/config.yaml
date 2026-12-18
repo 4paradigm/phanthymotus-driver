@@ -20,6 +20,13 @@ camera_rgb:
   isp_jpeg_quality: 80
   max_width: 640
   autostart: true
+expression:
+  # Optional conversation speech hook. Set emotion: speaking to enable the
+  # built-in Q1 animation, or set e_path to an MP4 accessible to Q1 firmware.
+  effects:
+    on_speaking: {emotion: "", e_path: "", repeat: 0}
+  idle_e_path: ""
+  idle_hold: false
 screen_media:
   # Defaults to the local IPv4 selected by the Q1 SDK's wired link.
   # image_host: "<local IPv4 reachable from Q1>"
