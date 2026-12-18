@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -129,18 +129,14 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
             "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
-            "std_msgs.msg": SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=type("UInt8MultiArray", (), {})),
-            "rclpy.qos": Mock(QoSProfile=SimpleNamespace),
-            "rclpy.qos_event": Mock(SubscriptionEventCallbacks=SimpleNamespace),
+            "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
+            "rclpy.qos": Mock(QoSProfile=SimpleNamespace), "rclpy.qos_event": Mock(),
         }
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
-                robot.create_subscription.return_value = MagicMock()
-                robot.create_subscription.return_value.handle.take_message.return_value = None
-                robot.get_publishers_info_by_topic.return_value = []
+                robot.get_publishers_info_by_topic.return_value = [SimpleNamespace(endpoint_gid=[1])]
                 native.status_report.return_value = None
-                native.take_status_changes.return_value = ()
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -161,19 +157,14 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                 for call in core.method_calls[:-1]))
                         self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
                         self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
-                        qos = {c.args[1]: c.args[3] for c in robot.create_subscription.call_args_list}
-                        policies = imports["rclpy.qos"]
-                        self.assertEqual(policies.ReliabilityPolicy.RELIABLE, qos["/HES_STATUS"].reliability)
-                        durability = policies.DurabilityPolicy
-                        self.assertEqual(durability.VOLATILE, qos["/HES_STATUS"].durability)
-                        writer = SimpleNamespace(endpoint_gid=[1], qos_profile=SimpleNamespace(durability=durability.TRANSIENT_LOCAL))
-                        robot.get_publishers_info_by_topic.return_value = [writer]
-                        nodes._publish_monitor_frames()
-                        live, history = [c.args[3] for c in robot.create_subscription.call_args_list if c.args[1] == "/HES_STATUS"][-2:]
-                        self.assertEqual((10, durability.VOLATILE), (live.depth, live.durability))
-                        self.assertEqual((1, durability.TRANSIENT_LOCAL), (history.depth, history.durability))
-                        robot.get_publishers_info_by_topic.return_value = []
-                        self.assertEqual(policies.ReliabilityPolicy.BEST_EFFORT, qos["/GPS"].reliability)
+                        hes = next(c.args[3] for c in robot.create_subscription.call_args_list if c.args[1] == "/HES_STATUS")
+                        self.assertEqual(imports["rclpy.qos"].ReliabilityPolicy.RELIABLE, hes.reliability)
+                        self.assertEqual(imports["rclpy.qos"].DurabilityPolicy.VOLATILE, hes.durability)
+                        nodes._retained_estop = nodes._writers("hard_estop"), {"value": 0}
+                        self.assertEqual("last_known", nodes.stream_observation("hard_estop")["data_status"])
+                        report = (device.time.monotonic(), "basic_server:1002:6", {"value": 1})
+                        native.status_report.side_effect = {"hard_estop": report}.get
+                        self.assertEqual({"value": 1}, nodes.stream_observation("hard_estop")["sample"])
                         # Exercise every actually registered Card for each model,
                         # not just representative fake state-stream names.
                         bundle = DriverBundle(plugins)
@@ -182,13 +173,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                 name = card["name"]
                                 with self.subTest(card=name):
                                     if name in ("hard_estop", "charge_status", "gps", "motion_events"):
-                                        ports = [dict(topic=f"/lynx_m20/lynx_m20/monitor/{name}", format="data/json")]
-                                        self.assertEqual(ports, card["topic_out"])
+                                        output = [dict(topic=f"/lynx_m20/lynx_m20/monitor/{name}", format="data/json")]
+                                        self.assertEqual(output, card["topic_out"])
                                         for action in ("info", "start", "read"):
-                                            result = bundle.dispatch(name, {"action": action})
-                                            self.assertEqual(ports, result["topic_out"])
-                                            if action != "start":
-                                                self.assertEqual(ports[0]["topic"], result["topic"])
+                                            self.assertEqual(output, bundle.dispatch(name, {"action": action})["topic_out"])
                                     self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
                                     start = "running" if card.get("topic_out") else "ready"
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])

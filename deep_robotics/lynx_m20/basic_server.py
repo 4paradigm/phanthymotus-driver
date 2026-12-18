@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import socket
 import struct
 import threading
@@ -16,11 +15,6 @@ SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
 GPS_FIELDS = ("Latitude", "Longitude", "Speed", "Course", "FixQuality", "NumSatellites",
               "Altitude", "HDOP", "VDOP", "PDOP", "VisibleSatellites")
-
-
-def _finite_float(token):
-    value = float(token)
-    return value if math.isfinite(value) else None
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -49,7 +43,7 @@ def decode_frame(frame: bytes) -> tuple[int, dict]:
         raise ValueError("当前 Driver 仅支持官方推荐的 JSON ASDU")
     if len(frame) != HEADER.size + length:
         raise ValueError("basic_server ASDU 长度不匹配")
-    return message_id, json.loads(frame[HEADER.size:].decode("utf-8"), parse_float=_finite_float, parse_constant=_finite_float)
+    return message_id, json.loads(frame[HEADER.size:].decode("utf-8"))
 
 
 class StreamDecoder:
@@ -101,8 +95,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
-        self._status_reports = {}
-        self._status_changes = deque(maxlen=20)
+        self._status_reports, self._status_changes = {}, deque(maxlen=20)
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -118,21 +111,20 @@ class BasicServerClient:
     def _remember(self, payload: dict, received_at: float | None = None) -> None:
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
-        items = body.get("Items")
-        samples = {}
         with self._state_lock:
             self.latest[key] = payload
+            items = body.get("Items")
             if not isinstance(items, dict) or items.get("ErrorCode"):
                 return
-            # Partial reports must not refresh the age of an omitted field.
             now = time.monotonic() if received_at is None else received_at
+            samples = {}
             basic, gps = items.get("BasicStatus"), items.get("GPS")
             if key == "1002:6" and isinstance(basic, dict):
                 if type(basic.get("HES")) is int and basic["HES"] in (0, 1):
                     samples["hard_estop"] = {"value": basic["HES"]}
                 if type(basic.get("Charge")) is int:
                     samples["charge_status"] = {"state": basic["Charge"], "error_code": None}
-            if key == "1002:5" and isinstance(gps, dict) and gps:
+            if key == "1002:5" and isinstance(gps, dict) and gps.keys() & GPS_FIELDS:
                 samples["gps"] = {"data": {k.lower(): gps[k] for k in GPS_FIELDS if k in gps}}
             for name, sample in samples.items():
                 report = now, f"basic_server:{key}", sample
@@ -141,7 +133,7 @@ class BasicServerClient:
                     self._status_changes.append((name, report))
 
     def take_status_changes(self):
-        # TCP takes _tcp_lock then _state_lock. Release both before any ROS work.
+        # Read this queue on the ROS executor, never call ROS under _tcp_lock.
         with self._state_lock:
             changes = tuple(self._status_changes)
             self._status_changes.clear()
@@ -161,7 +153,6 @@ class BasicServerClient:
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
                 chunk = self._tcp.recv(65536)
-                # One receive time, even if a DDS update interleaves with frame processing.
                 received_at = time.monotonic()
                 frames = self._decoder.feed(chunk)
                 for _, payload in frames:

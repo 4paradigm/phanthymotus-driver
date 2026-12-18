@@ -46,25 +46,12 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
-## 状态和运动事件的 JSON 契约
-
-以下话题以 `/<ns>/lynx_m20/` 为前缀。`key` 取 `hard_estop`、`charge_status` 或 `gps`。这三张卡和 `motion_events` 在注册、`info`、`start` 和查询时各声明一个 `data/json` 输出 `monitor/<卡名>`。画布预览和监控页订阅同一条流。驱动继续向原始 ROS 2 话题 `<卡名>` 发布 DDS 样本或有序运动事件，供直接订阅的程序使用。
-
-**从双端口版本升级时，请先检查原始数据连线。** Agent Core 可能将旧端口 1 的连线解析到唯一的端口 0。重新启动项目前，移除旧原始连线或调整下游读取逻辑。监控数据在 `sample` 下，`last_event` 可能重复或跳过中间事件。需要逐条处理事件的程序应直接订阅原始 `motion_events`。在配置页以编辑身份刷新并保存画布，确认每卡只有一个输出，再进入监控页。旧布局保存的原始话题也会生成面板。
-
-两种型号的急停实时订阅均保持 `RELIABLE + VOLATILE`，队列深度为 10。若只有一个发布端、支持 `TRANSIENT_LOCAL` 且还没有实时样本，定时器使用独立的深度 1 订阅读取最新保留值。保留值只用于 `last_known`，年龄未知时 `sample_age_sec` 为 `null`，不会覆盖有效原生报告，也不会进入原始话题或触发变化通知。
-
-- `<key>` 每次 DDS 回调保留原始结构。三种样本分别形如 `{"value":0}`、`{"state":2,"error_code":35}`、`{"data":{"fixquality":0}}`。
-- `monitor/<key>` 每秒发送一次，急停、充电状态或故障码变化时另行推送。TCP 线程只缓存报告，ROS 执行器每 20 ms 按序取走急停和充电报告，缓冲区保留最近 20 条。输出端的急停和充电各用深度 10 的 FIFO，队满时丢弃新帧并记录日志。GPS 只保留最新帧。示例为 `{"data_status":"received","source":"/HES_STATUS","publisher_count":1,"sample_age_sec":0.2,"sample":{"value":0}}`。
-- `motion_events` 仅发布运动事件，首次状态和步态样本建立基线。示例为 `{"event":"gait_changed","seq":1,"timestamp":1760000000.5,"previous":2,"current":0,"confirmed":true}`。
-- `monitor/motion_events` 每秒发送当前运动反馈和本次驱动启动以来的最近事件。示例为 `{"data_status":"received","source":"/MOTION_INFO","publisher_count":1,"sample_age_sec":0.02,"sample":{"data":{"vel_x":0.0,"motion_state":{"state":0}}},"last_event":null}`。
-
-`publisher_count` 只计 DDS 发布端。急停和充电逐帧核对发布端标识，GPS 和运动反馈在首帧和每秒监控时复核，运动事件产生前再核对一次。确认失联或标识变化后，驱动丢弃来源无法确认的在途样本和旧队列，等待新样本。这个窗口内首次发出的非保留值可能被丢弃。运动状态和步态在重连后重新建立基线。主动查询只比较标识，不改缓存。若同一发布端短暂离线且中间件没有报告变化，驱动无法辨认这次中断。
-ROS 图查询失败时，卡片仍声明同一监控话题。观测结果为 `data_status=graph_error`，发布端数量、来源、样本和样本年龄均为 `null`。运动卡查询的观测结果位于 `feedback`。单次查询失败不作为断线依据，恢复后重新校验发布端标识和样本年龄。监控仅在故障状态变化和成功恢复时记录日志。
-监控与 `state.stream_status` 共用同一次采样和 3 秒过期线。两处的 `data_status`、`source` 和样本年龄一致，聚合卡保留原有的 `state=fresh`、`waiting` 等显示字段。优先使用年龄小于 3 秒且发布端仍匹配的 DDS 样本。回退要求原生样本也小于 3 秒，且接收时间晚于最近一次 DDS 样本（如有）。同一次 TCP 读取中收齐的所有帧共用读取完成时间。`basic_server:1002:6` 的急停、充电独立计时，充电故障码为 `null`。GPS 来自 `basic_server:1002:5`，缺报或空对象不刷新缓存，非空报告整帧替换。`fix_status` 为 `reported`、`no_fix` 或 `unknown`，后两者的监控经纬度均为 `null`。
-
-`received` 表示近期收到实时样本或有效原生报告。没有有效回退或保留值时，未发现发布端为 `no_publisher`，等待首帧或重连后的新帧为 `waiting_for_sample`，两者的来源、年龄和样本均为 `null`。实时样本达到 3 秒后急停值标为 `last_known`，其他数据标为 `stale`。监控帧的样本为空时，聚合卡同步省略该样本，避免回显旧 DDS 值。主动查询单卡保留可用的历史值和原始零值，非有限数字统一转为 `null`。
-事件按 `event` 分类，`seq` 在一次驱动运行中从 1 递增，`timestamp` 为 Unix 秒。`last_event` 在首个事件前为 `null`，之后保留最近事件的名称、序号、时间及可用的原因或动作。动作依次取自 `action`、`current.action`、`previous.action`。连续运动数据订阅 `motion_info`。查询 `motion_events` 时反馈位于 `feedback.sample.data`，最近事件位于 `feedback.last_event`。
+**四卡监控**　`hard_estop`、`charge_status`、`gps`、`motion_events` 各声明一个 `/<ns>/lynx_m20/monitor/<卡名>` 输出，每秒推送 JSON 快照，急停、充电或故障码变化时额外推送。原始 ROS 话题 `/<ns>/lynx_m20/<卡名>` 保持原格式。
+**升级前检查旧连线。** Agent Core 可能把旧端口重定向到唯一的监控输出。改用 `sample` 读取状态，逐条处理事件的程序应直接订阅原始 `motion_events`。以编辑身份刷新并保存画布，清除旧布局中的多余面板。
+- 示例 `{"data_status":"received","source":"/HES_STATUS","publisher_count":1,"sample_age_sec":0.2,"sample":{"value":0}}`。充电读取 `sample.state` 和 `sample.error_code`。GPS 在 `sample.data` 中，仅 `fix_status=reported` 展示坐标，`no_fix` 和 `unknown` 时经纬度为 null。
+- `publisher_count` 仅统计 DDS 端点。与 `state` 共用 3 秒时效，优先实时 DDS，缺失或过期时可采用更新的 `basic_server:1002:6` 急停或充电报告及 `1002:5` GPS 报告。Pro 旧版 `a34940b` 实测 26 条基本报告间隔 0.940 至 1.061 秒。
+- 只将 `received` 视作近期数据。急停历史值标记为 `last_known`，保留样本年龄未知。无发布端、未收到样本、过期和图查询失败分别为 `no_publisher`、`waiting_for_sample`、`stale`、`graph_error`。以当前 JSON 为准，旧版“最新”面板可能残留字段。
+- 运动快照包含 `sample.data` 和本次启动的 `last_event`，查询时位于 `feedback` 下。摘要初始为 null，可能重复或跳过事件。真实事件按 `seq` 递增，重连后首帧仅建立基线。
 
 ## 型号边界
 
@@ -84,15 +71,6 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 - 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。
 
 ## 验证状态
-
-Pro 旧版 `2ac106e8` 已验证 `/HES_STATUS` 的 `RELIABLE + TRANSIENT_LOCAL` 和晚加入订阅，尚未确认急停发布周期。`d9d02eb0` 只读采样 14 秒，三条状态监控流各收到 15 帧（含连接时首帧），充电和 GPS 均无 DDS 发布端，原生 GPS 未定位。事件话题回放了一条早于容器启动的记录。
-
-2026-12-17 在 M20 Pro 上只读观察 `a34940b` 镜像的 `state` 流，约 25 秒收到 26 个时间戳不同的 `1002:6` 报告，观测间隔为 0.940 至 1.061 秒。沿用聚合卡的 3 秒过期线可容纳一次漏报及本次观测到的抖动。此值用于显示接收时效，未测得急停开关的物理响应时间或 DDS 固定发布周期。
-
-同日使用分离实时和历史读取后的订阅及监控函数在 Pro 单独只读订阅 `/HES_STATUS`，未启用原生回退，输出仅在内存中采集。发现 1 个 `RELIABLE + TRANSIENT_LOCAL` 发布端。约 7 秒内实时端口没有新帧，监控与聚合判定均从 `waiting_for_sample` 转为 `last_known`，保留值为 `{"value":0}`，样本年龄为 `null`。
-
-ROS 2 Humble / Fast DDS 多线程回环测试覆盖四帧历史回放与新原生报告冲突、实时连续变化、旧队列尚未处理时更换发布端。已加载 ROS 环境时可运行 `ROS_LOCALHOST_ONLY=1 python3 -m unittest discover -s tests -p 'test_lynx_m20_driver.py' -k M20DDSQueueTests`。Standard 实机、两款设备的真实发布端重启以及完整新版镜像的画布验收仍待现场验证。
-在 Agent Core `d7dab14` 的 Chrome 回放中，监控帧从 `sample.value` 变为 `sample: null` 后，“最新”面板仍可能保留旧单元格。请先看 `data_status`，断线时可在“日志”中核对当前帧，不能据残留值判断急停状态。
 
 在 M20 Pro 上使用提交 `78cb6635` 的驱动，通过 Agent Core 监控 WebSocket 只读采样 10 秒，前后雷达各收到 101 帧，每帧 10,000 个有效点，状态收到 11 帧。统计可能包含连接时的缓存帧。该结果仅覆盖当时的传感器数据流，后续退出和故障恢复修改需单独验证。
 
