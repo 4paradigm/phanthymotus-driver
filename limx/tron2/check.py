@@ -111,12 +111,22 @@ def run_check(timeout=20, camera=False):
         raise ValueError('Expected skeleton sensor, optional camera/arm_control and model resource')
     camera_tools = {tool['name']: tool for tool in tools if tool['name'] in CAMERA_SOURCES}
     for name, camera_tool in camera_tools.items():
-        if camera_tool['topic_out'] != [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}] \
-                or camera_tool['inputSchema']['properties']['action']['enum'] != ['info', 'start', 'stop']:
-            raise ValueError('Unexpected camera topic, format or lifecycle')
+        topic = CAMERA_SOURCES[name][0]
+        config = camera_tool.get('configSchema', {})
+        if (camera_tool['inputSchema']['properties']['action']['enum'] != ['info', 'start', 'stop', 'config']
+                or config.get('scope') != 'instance' or set(config.get('properties', {})) != {'camera_role', 'camera_id'}):
+            raise ValueError('Unexpected camera lifecycle or configuration')
         camera_info = rpc('tools/call', {'name': name, 'arguments': {'action': 'info'}})
-        if camera_info.get('isError') or json.loads(camera_info['content'][0]['text']).get('read_only') is not True:
+        if camera_info.get('isError'):
             raise ValueError('Camera information request failed')
+        info = json.loads(camera_info['content'][0]['text'])
+        role, view = info.get('camera_role'), info.get('camera_id')
+        declaration = {'schema': 'motus.camera/1', 'topic': topic, 'format': 'image/jpeg',
+                       'id': view, 'vendor': {'role': role}}
+        if (info.get('read_only') is not True or role not in ('head', 'left_wrist', 'right_wrist', 'external')
+                or not isinstance(view, str) or not view or info.get('topic_out') != camera_tool['topic_out']
+                or camera_tool['topic_out'] != [{'topic': topic, 'format': 'image/jpeg', 'camera_info': declaration}]):
+            raise ValueError('Unexpected camera topic, format or declaration')
     if 'model' not in names:
         raise ValueError('Skeleton model resource is missing')
     model_reply = rpc('tools/call', {'name': 'model', 'arguments': {}})
@@ -139,12 +149,19 @@ def run_check(timeout=20, camera=False):
     joint_tool = next(tool for tool in tools if tool['name'] == 'joints')
     if joint_tool['topic_out'] != [{'topic': '/limx_tron2/state/joints', 'format': 'sensor/skeleton'}]:
         raise ValueError('Joint card must use the native sensor/skeleton protocol')
+    servo_tool = next((tool for tool in tools if tool['name'] == 'loco_servo_arm'), None)
+    if servo_tool:
+        ports = servo_tool.get('topic_out')
+        if (not isinstance(ports, list) or len(ports) != 1 or not isinstance(ports[0], dict)
+                or ports[0].get('topic') != '/limx_tron2/servo/state' or ports[0].get('format') != 'state/joint'):
+            raise ValueError('loco_servo_arm must declare /limx_tron2/servo/state as state/joint')
     arm_tool = next((tool for tool in tools if tool['name'] == 'arm_control'), None)
     if arm_tool and (arm_tool['inputSchema'].get('x-completion') != {
-            'actions': ['move', 'reset'], 'timeout': 120}
+            'actions': ['move', 'raise_to_workbench', 'reset', 'reset_to_work'], 'timeout': 200}
             or arm_tool['inputSchema'].get('x-resource') != ['arm_l', 'arm_r']
-            or arm_tool['inputSchema']['properties']['action']['enum'] != ['move', 'reset']
-            or set(arm_tool['inputSchema']['x-action-params']) != {'move', 'reset'}):
+            or arm_tool['inputSchema']['properties']['action']['enum'] != ['move', 'raise_to_workbench', 'reset', 'reset_to_work']
+            or set(arm_tool['inputSchema']['x-action-params']) != {'move', 'raise_to_workbench', 'reset', 'reset_to_work'}
+            or arm_tool['inputSchema']['x-action-params']['reset_to_work']['params'] != ['high_retract', 'release_gripper', 'reset_head']):
         raise ValueError('Arm completion tracking or physical resources are missing')
     head_tool = next((tool for tool in tools if tool['name'] == 'move_head'), None)
     if head_tool:
