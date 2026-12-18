@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Collection, Iterator
 
 from common.snapshot_archive import AdmittedAction, CompletionGate, acp_notify
 
@@ -128,7 +128,10 @@ def _drink_availability(
 
     kind = item.get("name")
     # Recipe and material codes were observed on ArmCafe device 12.
-    # Older menu responses can omit the vendor recipe type.
+    # Older menu responses can omit the vendor recipe type (`name`); the Chinese
+    # display-name fallback keywords ("玫瑰", "榛果", "拿铁", "卡布奇诺", "澳白咖啡", "美式")
+    # also come from device-12 menu observations. If a kiosk renames or adds drinks,
+    # re-check `name`, `nameCn`, `goodsName`, and `materialLabels` (cup/syrup).
     display_name = str(item.get("nameCn") or item.get("goodsName") or "")
     known_kind = kind in _COFFEE_TYPES or kind in _MILK_TYPES
     needs_syrup = "syrup" in str(kind) or (
@@ -889,7 +892,11 @@ class CoffeePlugin:
 
     @contextlib.contextmanager
     def acquire_hardware_op(
-        self, caller: str, *, equipment_id: int | None, allow_not_operating: bool = False,
+        self,
+        caller: str,
+        *,
+        equipment_id: int | None,
+        allowed_statuses: Collection[int] = (200,),
     ) -> Iterator[int]:
         """Reserve local access and check the cloud state before issuing a device command."""
         with self._lock:
@@ -904,7 +911,7 @@ class CoffeePlugin:
                 raise CoffeeBusyError(
                     f"{caller} blocked: could not verify machine state ({self._format_cloud_error(exc)})"
                 ) from None
-            if status != 200 and not (allow_not_operating and status == 415):
+            if status not in allowed_statuses:
                 label = BUSY_STATUS_DESCRIPTIONS.get(status, "unknown")
                 raise CoffeeBusyError(f"{caller} blocked by machine state {status} ({label})")
             yield target_id
@@ -1220,7 +1227,24 @@ class CoffeePlugin:
             order_thread = threading.Thread(target=worker, daemon=True, name=f"coffee_{action_id}")
             with self._lock:
                 self._order_thread = order_thread
-            order_thread.start()
+            try:
+                order_thread.start()
+            except Exception as exc:
+                err_msg = (
+                    f"cloud order was accepted (order_code={order.get('orderCode')}, "
+                    f"order_uuid={order.get('orderUUID')}, otd_uuids={otd_uuids}) "
+                    f"but tracking thread failed to start ({type(exc).__name__}: {exc}); "
+                    "do not blindly retry without checking status"
+                )
+                with self._lock:
+                    finished = dict(order_record)
+                    finished["status"] = "error"
+                    finished["finished_at"] = time.time()
+                    finished["error"] = err_msg
+                    self._last_order = finished
+                    if self._order_thread is order_thread:
+                        self._order_thread = None
+                raise RuntimeError(err_msg) from exc
             return {
                 "state": "running",
                 "action_id": admitted,
@@ -1387,7 +1411,24 @@ class CoffeePlugin:
             order_thread = threading.Thread(target=worker, daemon=True, name=f"coffee_{action_id}")
             with self._lock:
                 self._order_thread = order_thread
-            order_thread.start()
+            try:
+                order_thread.start()
+            except Exception as exc:
+                err_msg = (
+                    f"cloud try_make was accepted (incafe_make_config_id={cfg_id}, "
+                    f"equipment_id={res.get('equipment_id')}) "
+                    f"but tracking thread failed to start ({type(exc).__name__}: {exc}); "
+                    "do not blindly retry without checking machine status"
+                )
+                with self._lock:
+                    finished = dict(order_record)
+                    finished["status"] = "error"
+                    finished["finished_at"] = time.time()
+                    finished["error"] = err_msg
+                    self._last_order = finished
+                    if self._order_thread is order_thread:
+                        self._order_thread = None
+                raise RuntimeError(err_msg) from exc
             out: dict[str, Any] = {
                 "state": "running",
                 "action_id": admitted,
@@ -1415,7 +1456,10 @@ class CoffeePlugin:
             action = "info"
         if action == "config":
             if tool_name != "coffee_ops":
-                raise ValueError(f"action='config' is only supported on coffee_ops, not {tool_name}")
+                return {
+                    "state": "unsupported",
+                    "message": f"action='config' is only supported on coffee_ops, not {tool_name}",
+                }
             if "base_url" in args and str(args.get("base_url") or "").strip():
                 raise ValueError("base_url can only be configured via ARMCAFE_API_BASE_URL environment variable")
             if "price_overrides_json" in args:

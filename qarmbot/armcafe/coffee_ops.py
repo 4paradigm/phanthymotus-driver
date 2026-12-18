@@ -12,6 +12,29 @@ else:
 if TYPE_CHECKING:
     from .coffee_plugin import CoffeePlugin
 
+# Allowed isBusy status codes per hardware operation.
+# 200=idle, 406=out_of_materials, 415=not_operating.
+# 423 (busy/making), 410 (offline), 409 (config_error), 0/unknown, and query
+# failures remain blocked for every hardware op.
+_MAINTENANCE_ALLOWED_STATUSES: frozenset[int] = frozenset({200, 406, 415})
+HARDWARE_OP_ALLOWED_STATUSES: dict[str, frozenset[int]] = {
+    "turnOn": _MAINTENANCE_ALLOWED_STATUSES,
+    "turnOff": _MAINTENANCE_ALLOWED_STATUSES,
+    "poweron": _MAINTENANCE_ALLOWED_STATUSES,
+    "poweroff": _MAINTENANCE_ALLOWED_STATUSES,
+    "armreset": _MAINTENANCE_ALLOWED_STATUSES,
+    "recovery": _MAINTENANCE_ALLOWED_STATUSES,
+    "clean": _MAINTENANCE_ALLOWED_STATUSES,
+    "disinfection": _MAINTENANCE_ALLOWED_STATUSES,
+    "jugclean": _MAINTENANCE_ALLOWED_STATUSES,
+    "jugback": _MAINTENANCE_ALLOWED_STATUSES,
+    "sinkclean": _MAINTENANCE_ALLOWED_STATUSES,
+    "syrupclean": _MAINTENANCE_ALLOWED_STATUSES,
+    "zero_init": _MAINTENANCE_ALLOWED_STATUSES,
+    "unit_door": _MAINTENANCE_ALLOWED_STATUSES,
+    "pump_clean": _MAINTENANCE_ALLOWED_STATUSES,
+}
+
 def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dict[str, Any]:
     """Handle all coffee_ops actions on behalf of CoffeePlugin."""
     if action == "info":
@@ -63,26 +86,40 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
                 f"unsupported operation {operation!r}; expected one of {sorted(SIMPLE_DEVICE_OPERATIONS)}"
             )
         with plugin.acquire_hardware_op(
-            f"coffee_ops.operate({operation})", equipment_id=eq_id, allow_not_operating=operation == "turnOn",
+            f"coffee_ops.operate({operation})",
+            equipment_id=eq_id,
+            allowed_statuses=HARDWARE_OP_ALLOWED_STATUSES.get(operation, frozenset({200})),
         ) as target_id:
             res = plugin.client.operate_device(operation, equipment_id=target_id)
         return {"state": "ok", "operation": operation, "result": res}
     if action == "zero_init":
-        with plugin.acquire_hardware_op("coffee_ops.zero_init", equipment_id=eq_id) as target_id:
+        with plugin.acquire_hardware_op(
+            "coffee_ops.zero_init",
+            equipment_id=eq_id,
+            allowed_statuses=HARDWARE_OP_ALLOWED_STATUSES["zero_init"],
+        ) as target_id:
             res = plugin.client.zero_init(equipment_id=target_id)
         return {"state": "ok", "result": res}
     if action == "unit_door":
         door_action = str(args.get("door_action") or "").strip().lower()
         if door_action not in ("open", "close"):
             raise ValueError("door_action must be 'open' or 'close'")
-        with plugin.acquire_hardware_op("coffee_ops.unit_door", equipment_id=eq_id) as target_id:
+        with plugin.acquire_hardware_op(
+            "coffee_ops.unit_door",
+            equipment_id=eq_id,
+            allowed_statuses=HARDWARE_OP_ALLOWED_STATUSES["unit_door"],
+        ) as target_id:
             res = plugin.client.control_unit_door(door_action, equipment_id=target_id)
         return {"state": "ok", "door_action": door_action, "result": res}
     if action == "pump_clean":
         pumps = args.get("pumps")
         if not isinstance(pumps, list) or not pumps:
             raise ValueError("pumps must be a non-empty list of objects")
-        with plugin.acquire_hardware_op("coffee_ops.pump_clean", equipment_id=eq_id) as target_id:
+        with plugin.acquire_hardware_op(
+            "coffee_ops.pump_clean",
+            equipment_id=eq_id,
+            allowed_statuses=HARDWARE_OP_ALLOWED_STATUSES["pump_clean"],
+        ) as target_id:
             res = plugin.client.pump_clean(pumps, equipment_id=target_id)
         return {"state": "ok", "result": res}
     if action == "set_welcome":

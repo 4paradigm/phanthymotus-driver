@@ -1741,7 +1741,7 @@ def test_try_make_does_not_complete_without_seeing_busy(monkeypatch):
     {"action": "unit_door", "door_action": "open"},
     {"action": "pump_clean", "pumps": [{"id": 1, "seconds": 5}]},
 ])
-@pytest.mark.parametrize("cloud_status", [423, 410, None, "timeout"])
+@pytest.mark.parametrize("cloud_status", [423, 410, 409, None, "timeout"])
 def test_hardware_ops_require_confirmed_cloud_state(action, cloud_status):
     base_requester, calls = _make_fake_coffee_requester()
     checks = []
@@ -1763,29 +1763,48 @@ def test_hardware_ops_require_confirmed_cloud_state(action, cloud_status):
     assert not coffee._order_in_progress
 
 
-def test_turn_on_allows_stopped_operations_and_keeps_checked_target():
+@pytest.mark.parametrize("cloud_status", [406, 415])
+def test_maintenance_ops_allow_not_operating_and_out_of_materials_and_keep_checked_target(cloud_status):
     base_requester, _ = _make_fake_coffee_requester()
     target_calls = []
 
     def requester(url, payload, headers, timeout):
         if url.endswith("/order/place/isBusy"):
             target_calls.append(("check", payload["equipmentId"]))
-            return {"code": 200, "result": {"status": 415}}
-        if url.endswith("/armCafe/operate/turnOn"):
-            target_calls.append(("turnOn", payload["id"]))
+            return {"code": 200, "result": {"status": cloud_status}}
+        if "/armCafe/operate/" in url:
+            op = url.rsplit("/", 1)[-1]
+            target_calls.append((op, payload.get("id", payload.get("equipmentId"))))
             return {"code": 200, "result": {}}
         return base_requester(url, payload, headers, timeout)
 
     cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "ops_pw"}}
-    bundle = DriverBundle([CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester))])
-    with pytest.raises(CoffeeBusyError, match="415"):
-        bundle.dispatch("coffee_ops", {"action": "zero_init", "ops_password": "ops_pw"})
+    bundle = DriverBundle([CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester), notify=lambda *_: None)])
+    assert bundle.dispatch("coffee_ops", {"action": "zero_init", "ops_password": "ops_pw"})["state"] == "ok"
     assert bundle.dispatch("coffee_ops", {
         "action": "operate", "operation": "turnOn", "equipment_id": " ", "ops_password": "ops_pw",
     })["state"] == "ok"
+    assert bundle.dispatch("coffee_ops", {
+        "action": "operate", "operation": "poweroff", "ops_password": "ops_pw",
+    })["state"] == "ok"
+    assert bundle.dispatch("coffee_ops", {
+        "action": "unit_door", "door_action": "open", "ops_password": "ops_pw",
+    })["state"] == "ok"
+    assert bundle.dispatch("coffee_ops", {
+        "action": "pump_clean", "pumps": [{"id": 1, "seconds": 5}], "ops_password": "ops_pw",
+    })["state"] == "ok"
+    # Ordering and try_make still require 200 / idle.
+    with pytest.raises(CoffeeApiError):
+        bundle.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101, "ops_password": "ops_pw"})
     with pytest.raises(ValueError, match="equipment_id must be a positive integer"):
         bundle.dispatch("coffee_ops", {"action": "zero_init", "equipment_id": "abc", "ops_password": "ops_pw"})
-    assert target_calls == [("check", 12), ("check", 12), ("turnOn", 12)]
+    assert target_calls[:10] == [
+        ("check", 12), ("zeroInit", 12),
+        ("check", 12), ("turnOn", 12),
+        ("check", 12), ("poweroff", 12),
+        ("check", 12), ("unitDoor", 12),
+        ("check", 12), ("pumpclean", 12),
+    ]
 
 
 def test_hardware_op_mutex_blocks_concurrent_make_during_in_flight_op():
@@ -2079,11 +2098,12 @@ def test_config_action_rejected_on_ordering_card():
     coffee = CoffeePlugin(cfg, client=client)
     bundle = DriverBundle([coffee])
     try:
-        with pytest.raises(ValueError, match="only supported on coffee_ops"):
-            bundle.dispatch(
-                "coffee_maker",
-                {"action": "config", "ops_password": "hacked", "price_overrides_json": '{"拿铁": 0}'},
-            )
+        res = bundle.dispatch(
+            "coffee_maker",
+            {"action": "config", "ops_password": "hacked", "price_overrides_json": '{"拿铁": 0}'},
+        )
+        assert res["state"] == "unsupported"
+        assert "only supported on coffee_ops" in res["message"]
         # Verify state remained intact.
         with pytest.raises(ValueError, match="密码错误"):
             coffee.verify_ops_password("hacked")
@@ -2375,3 +2395,58 @@ def test_sale_actions_check_password_update_portal_record_and_refresh_choices():
     assert result["sale_state"] == "OFF"
     assert result["menu_refreshed"] is False
     assert records[102]["status"] == "OFF"
+
+
+def test_make_and_try_make_record_last_order_when_tracking_thread_start_fails(monkeypatch):
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "拿铁", "price": 18.0}]}
+        if url.endswith("/order/place/create"):
+            return {
+                "code": 200,
+                "result": {"orderCode": "ORD-ORPHAN", "orderUUID": "ou-orphan", "items": [{"otdUUID": "otd-orphan"}]},
+            }
+        if url.endswith("/armCafe/operate/tryMake"):
+            return {"code": 200, "result": {"ok": True}}
+        raise AssertionError(url)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "ops_pw"}}
+    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester), notify=lambda *_: None)
+    bundle = DriverBundle([coffee])
+
+    def fail_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    try:
+        with pytest.raises(RuntimeError, match="ORD-ORPHAN.*tracking thread failed to start"):
+            bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "拿铁"})
+        assert coffee._active_order is None
+        assert coffee._order_in_progress is False
+        assert coffee._order_thread is None
+        assert coffee._last_order is not None
+        assert coffee._last_order["status"] == "error"
+        assert coffee._last_order["order_code"] == "ORD-ORPHAN"
+        assert coffee._last_order["order_uuid"] == "ou-orphan"
+        assert coffee._last_order["otd_uuids"] == ["otd-orphan"]
+        assert "do not blindly retry" in coffee._last_order["error"]
+
+        with pytest.raises(RuntimeError, match="incafe_make_config_id=101.*tracking thread failed to start"):
+            bundle.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101, "ops_password": "ops_pw"})
+        assert coffee._active_order is None
+        assert coffee._order_in_progress is False
+        assert coffee._order_thread is None
+        assert coffee._last_order is not None
+        assert coffee._last_order["kind"] == "try_make"
+        assert coffee._last_order["status"] == "error"
+        assert coffee._last_order["incafe_make_config_id"] == 101
+        assert coffee._last_order["equipment_id"] == 12
+        assert "do not blindly retry" in coffee._last_order["error"]
+    finally:
+        coffee.stop()
