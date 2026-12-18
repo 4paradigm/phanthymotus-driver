@@ -23,6 +23,7 @@ q5_bridge_worker.py — 独立子进程 DDS bridge，将 Q5 sensor snapshot 发�
     Queue 对象由 spawn target 函数接收。
 """
 
+import json
 import multiprocessing as mp
 import os
 import queue
@@ -31,6 +32,104 @@ import threading
 import time
 
 from fastdds_transport import configure_bundled_fastdds_transport
+
+
+HEAD_ZERO_QUEUE_DEPTH = 8
+
+
+class _HeadServoInbox:
+    """Bounded FIFO for stop candidates and a latest-motion slot across processes."""
+
+    _MAX_BYTES = 8192
+    _LOCK_TIMEOUT_S = 0.005
+
+    def __init__(self, ctx):
+        self._lock = ctx.Lock()
+        self._session = ctx.Value("q", 0, lock=False)
+        self._zeros = tuple(ctx.Array("c", self._MAX_BYTES + 1, lock=False)
+                            for _ in range(HEAD_ZERO_QUEUE_DEPTH))
+        self._overflow = ctx.Value("b", False, lock=False)
+        # Only the bridge callback writes this latch, even if the lock is stuck.
+        self._stop_timeout = ctx.Value("b", False, lock=False)
+        self._zero_head = ctx.Value("i", 0, lock=False)
+        self._zero_count = ctx.Value("i", 0, lock=False)
+        self._motion = ctx.Array("c", self._MAX_BYTES + 1, lock=False)
+
+    def activate(self, session):
+        if not self._lock.acquire(timeout=self._LOCK_TIMEOUT_S):
+            raise RuntimeError("head_servo inbox activation timed out")
+        try:
+            self._session.value = session
+            self._stop_timeout.value = False
+            self._overflow.value = False
+            self._zero_head.value = self._zero_count.value = 0
+            self._motion.value = b""
+        finally:
+            self._lock.release()
+
+    def put(self, session, data):
+        if len(data) > self._MAX_BYTES:
+            return
+        encoded = data.encode("utf-8")
+        if len(encoded) > self._MAX_BYTES or b"\0" in encoded:
+            return
+        try:
+            payload = json.loads(data)
+        except (ValueError, RecursionError):
+            payload = None
+        values = payload.get("values") if isinstance(payload, dict) else None
+        zero = (isinstance(values, list) and len(values) == 6
+                and all(type(value) in (int, float) and value == 0 for value in values))
+        if not self._lock.acquire(timeout=self._LOCK_TIMEOUT_S):
+            if zero and self._session.value == session:
+                self._stop_timeout.value = True
+            return
+        try:
+            if self._session.value != session or self._overflow.value:
+                return
+            if zero:
+                # Under this lock any pending motion predates this stop candidate.
+                # Never replay it, even if ControlSink later rejects the stop.
+                self._motion.value = b""
+                # A later candidate has not been validated and must not evict
+                # an earlier stop when this bounded inbox is full.
+                if self._zero_count.value == HEAD_ZERO_QUEUE_DEPTH:
+                    # We cannot tell which stop is valid here. Fail closed until
+                    # a new session instead of releasing queued motion.
+                    self._overflow.value = True
+                    return
+                tail = (self._zero_head.value + self._zero_count.value) % HEAD_ZERO_QUEUE_DEPTH
+                self._zeros[tail].value = encoded
+                self._zero_count.value += 1
+            else:
+                self._motion.value = encoded
+        finally:
+            self._lock.release()
+
+    def pop(self, session, *, stops_only=False):
+        # The child may exit while holding the lock. Leave the servo's watchdog
+        # and bridge-exit check able to run.
+        if not self._lock.acquire(timeout=self._LOCK_TIMEOUT_S):
+            return None
+        try:
+            if self._session.value != session:
+                return None
+            if self._stop_timeout.value:
+                raise RuntimeError("head_servo stop enqueue timed out")
+            if self._overflow.value:
+                raise RuntimeError("head_servo stop queue overflow")
+            if self._zero_count.value:
+                head = self._zero_head.value
+                self._zero_head.value = (head + 1) % HEAD_ZERO_QUEUE_DEPTH
+                self._zero_count.value -= 1
+                return self._zeros[head].value, True
+            if stops_only:
+                return None
+            data = self._motion.value
+            self._motion.value = b""
+            return (data, False) if data else None
+        finally:
+            self._lock.release()
 
 
 class BridgeWorker:
@@ -51,6 +150,8 @@ class BridgeWorker:
         self._media_lock = threading.Lock()
         self._audio_q = self._ctx.Queue(maxsize=100)
         self._speaker_q = self._ctx.Queue(maxsize=64)
+        self._head_inbox = _HeadServoInbox(self._ctx)
+        self._head_subscription = self._ctx.Value("q", 0)
         self._proc = None
         self._debug = debug
         self._namespace = namespace
@@ -59,8 +160,8 @@ class BridgeWorker:
         """Spawn the bridge subprocess."""
         self._proc = self._ctx.Process(
             target=_run_bridge_subprocess,
-            args=(self._cmd_q, self._sensor_q, self._media_qs, self._audio_q, self._speaker_q,
-                  self._debug, self._namespace),
+            args=(self._cmd_q, self._sensor_q, self._media_qs, self._audio_q, self._speaker_q, self._head_inbox,
+                  self._head_subscription, self._debug, self._namespace),
             name="q5_bridge_worker", daemon=True,
         )
         self._proc.start()
@@ -116,6 +217,25 @@ class BridgeWorker:
         except Exception:
             return None
 
+    def configure_head_servo(self, topic, session):
+        if self._proc is None or not self._proc.is_alive():
+            return False
+        self._cmd_q.put_nowait({"kind": "head_servo_config", "topic": topic, "session": session})
+        return True
+
+    def head_servo_subscription(self, session):
+        if self._proc is None or not self._proc.is_alive():
+            return "bridge_exited"
+        subscription = self._head_subscription.value
+        if subscription == session:
+            return "ready"
+        if subscription == -session:
+            return "failed"
+        return "pending"
+
+    def pop_head_command(self, session, *, stops_only=False):
+        return self._head_inbox.pop(session, stops_only=stops_only)
+
     def shutdown(self):
         """Gracefully stop the bridge subprocess."""
         try:
@@ -130,7 +250,8 @@ class BridgeWorker:
 
 
 def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[str, mp.Queue],
-                           audio_q: mp.Queue, speaker_q: mp.Queue, debug: bool, namespace: str):
+                           audio_q: mp.Queue, speaker_q: mp.Queue, head_inbox: _HeadServoInbox,
+                           head_subscription, debug: bool, namespace: str):
     """Subprocess entry point — runs in separate process with own DDS domain."""
     try:
         from common import logsafe
@@ -150,7 +271,6 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     profile = configure_bundled_fastdds_transport()
 
     import hashlib
-    import json
     import signal
 
     import rclpy
@@ -184,6 +304,11 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
         history=HistoryPolicy.KEEP_LAST,
         depth=20,
     )
+    QOS_HEAD = QoSProfile(
+        reliability=ReliabilityPolicy.BEST_EFFORT,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=8,
+    )
 
     # ── Publishers ─────────────────────────────────────────────────────────────
     def _pub(topic):
@@ -210,6 +335,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     # a reliability negotiation mismatch or unnecessary retransmission delay.
     pub_mic = node.create_publisher(AudioChunk, f"{prefix}/mic/audio", QOS_AUDIO)
     speaker_sub = None
+    head_sub = None
     mic_frames_published = 0
     speaker_frames_received = 0
     speaker_duplicate_frames_dropped = 0
@@ -392,6 +518,24 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
                     AudioChunk, str(cmd["topic"]), _on_speaker, QOS_AUDIO)
                 node.get_logger().info(
                     f"speaker subscribed to {cmd['topic']} (BEST_EFFORT)")
+            elif isinstance(cmd, dict) and cmd.get("kind") == "head_servo_config":
+                session = cmd["session"]
+                head_subscription.value = 0
+                try:
+                    if head_sub is not None:
+                        node.destroy_subscription(head_sub)
+                        head_sub = None
+                    head_inbox.activate(session if cmd["topic"] else 0)
+                    if cmd["topic"]:
+                        head_sub = node.create_subscription(
+                            String, cmd["topic"],
+                            lambda msg, session=session: head_inbox.put(session, msg.data),
+                            QOS_HEAD)
+                        head_subscription.value = session
+                except Exception as exc:
+                    if session is not None:
+                        head_subscription.value = -session
+                    node.get_logger().error(f"head_servo subscription update failed: {exc}")
             elif debug:
                 node.get_logger().debug(f"bridge cmd: {cmd}")
         except Exception:

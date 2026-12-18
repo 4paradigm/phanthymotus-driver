@@ -552,7 +552,7 @@ class Q5BasicSensorTests(unittest.TestCase):
     def test_head_completion_holds_target_not_delayed_feedback(self):
         plugin = head_control.Plugin({"hold_repetitions": 1, "publish_rate_hz": 1000}, "test", None, _Client())
         published = []
-        plugin._router.publish = lambda positions: published.append(dict(positions)) or True
+        plugin._router.publish = lambda positions, **kwargs: published.append(dict(positions)) or True
         plugin._run(threading.Event(), "neck_yaw_joint", 0.0, 0.05, 0.0)
         self.assertEqual(published[-1], {"neck_yaw_joint": 0.05})
 
