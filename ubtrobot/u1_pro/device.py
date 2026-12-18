@@ -1428,6 +1428,7 @@ class AudioPlugin:
         self._lock = threading.Lock()
         self._active: dict | None = None
         self._active_uuid_confirmed = False
+        self._active_timing_out = False
         self._early_terminal_events: dict[str, tuple[str, str, dict]] = {}
         self._playback_timer: Any = None
         self._timer_factory = timer_factory
@@ -1472,6 +1473,7 @@ class AudioPlugin:
     def _clear_active_locked(self) -> None:
         self._active = None
         self._active_uuid_confirmed = False
+        self._active_timing_out = False
         self._early_terminal_events.clear()
         if self._playback_timer is not None:
             self._playback_timer.cancel()
@@ -1479,9 +1481,12 @@ class AudioPlugin:
 
     def _on_playback_timeout(self, active: dict) -> None:
         with self._lock:
-            if self._active is not active:
+            if self._active is not active or self._active_timing_out:
                 return
-            self._clear_active_locked()
+            self._active_timing_out = True
+            if self._playback_timer is not None:
+                self._playback_timer.cancel()
+                self._playback_timer = None
         action_id = active["action_id"]
         safe_id = action_id.encode("unicode_escape").decode("ascii")[:128]
         print(f"[U1 playback] terminal event timed out for action_id={safe_id}", flush=True)
@@ -1489,6 +1494,10 @@ class AudioPlugin:
             self.nodes.trigger_call("interrupt")
         except Exception:
             pass
+        with self._lock:
+            if self._active is not active:
+                return
+            self._clear_active_locked()
         _acp_notify(action_id, "error", {"state": "timeout", "action_id": action_id,
                                          "message": "U1 Pro playback terminal event timed out"},
                     active["tool_name"])
@@ -1556,16 +1565,25 @@ class AudioPlugin:
         if status is None:
             if state_name in ("PENDING", "RUNNING") or data.get("phase") != "result":
                 return
-            state_name = str(data.get("state_name") or data.get("state") or "").upper()
-            failed = state_name == "FAILED" or data.get("success") is False
-            success = not failed and (data.get("success") is True or state_name == "COMPLETED")
+            legacy_state = str(data.get("state_name") or "").upper()
+            has_legacy_signal = (
+                isinstance(data.get("success"), bool)
+                or legacy_state in ("COMPLETED", "FAILED")
+                or state_name == "COMPLETED"
+            )
+            if not has_legacy_signal:
+                return
+            effective_state = legacy_state or state_name
+            failed = effective_state == "FAILED" or data.get("success") is False
+            success = not failed and (data.get("success") is True or effective_state == "COMPLETED")
             status = "completed" if success else "error"
+            state_name = effective_state
         event_uuid = data.get("uuid")
         if not event_uuid:
             return
         with self._lock:
             active = self._active
-            if not active:
+            if not active or self._active_timing_out:
                 return
             if event_uuid != active["vendor_uuid"]:
                 if not self._active_uuid_confirmed:

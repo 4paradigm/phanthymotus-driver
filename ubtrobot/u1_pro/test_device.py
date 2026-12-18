@@ -1530,6 +1530,48 @@ class U1CardContractTests(unittest.TestCase):
             self.assertIsNone(plugin._active)
             self.assertEqual(notify.call_args.args[2]["state"], "timeout")
 
+    def test_timeout_holds_slot_during_interrupt_and_reports_timeout(self):
+        import device
+
+        timers = []
+
+        class FakeTimer:
+            def __init__(self, interval, callback, args=()):
+                self.interval = interval
+                self.callback = callback
+                self.args = args
+                self.daemon = False
+                timers.append(self)
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+
+        nodes = FakeNodes()
+        plugin = device.AudioPlugin(nodes, timer_factory=FakeTimer)
+        concurrent_result = {}
+
+        def interrupt_with_concurrent_calls(name):
+            self.assertEqual(name, "interrupt")
+            concurrent_result["dispatch"] = plugin.dispatch("speak", {"text": "next"})
+            plugin._on_playback_state({"data": {"uuid": plugin._active["vendor_uuid"], "state": "CANCELLED"}})
+            nodes.interrupts += 1
+            return {"success": True}
+
+        nodes.trigger_call = interrupt_with_concurrent_calls
+        with mock.patch.object(device, "_acp_notify") as notify:
+            plugin.dispatch("speak", {"text": "hello", "action_id": "slow-1"})
+            timers[-1].callback(*timers[-1].args)
+            self.assertEqual(concurrent_result["dispatch"]["state"], "error")
+            self.assertIn("another U1 Pro audio action is active", concurrent_result["dispatch"]["message"])
+            self.assertEqual(nodes.interrupts, 1)
+            self.assertIsNone(plugin._active)
+            notify.assert_called_once()
+            self.assertEqual(notify.call_args.args[1], "error")
+            self.assertEqual(notify.call_args.args[2]["state"], "timeout")
+
     def test_early_terminal_event_before_vendor_uuid_return_completes_action(self):
         import device
 
@@ -1573,7 +1615,9 @@ class U1CardContractTests(unittest.TestCase):
                 plugin.dispatch("speak", {"text": "hello"})
                 vendor_uuid = plugin._active["vendor_uuid"]
                 plugin._on_playback_state({"uuid": vendor_uuid, "state": "RUNNING", "phase": "result"})
+                plugin._on_playback_state({"uuid": vendor_uuid, "state": "PAUSED", "phase": "result"})
                 notify.assert_not_called()
+                self.assertIsNotNone(plugin._active)
                 plugin._on_playback_state({
                     "uuid": vendor_uuid, "state": "SUCCEEDED", "phase": phase,
                     "reason": "x" * 600, "progress": "START_READ_ALOUD",
