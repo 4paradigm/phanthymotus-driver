@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 from common.camera_info import build as build_camera_info
-from contracts import ARM_JOINT_FIELDS, ARM_MAX_SPEED_DEG_S, odom_interface
+from contracts import (
+    ARM_JOINT_FIELDS,
+    ARM_MAX_SPEED_DEG_S,
+    HEAD_PITCH_JOINT,
+    HEAD_YAW_JOINT,
+    head_config_limits_deg,
+    odom_interface,
+)
 from panther_media import ENCODE_TIMEOUT_S, MAX_DURATION_S
 
 
@@ -339,6 +346,12 @@ def build_plugins(config, namespace, device):
         device._base_servo = servo
         plugins.append(servo)
 
+    if on("head_servo"):
+        from head_servo import HeadServoPlugin
+        head_servo = HeadServoPlugin(device, enabled["head_servo"])
+        device._head_servo = head_servo
+        plugins.append(head_servo)
+
     if on("base_drive"):
         cfg = enabled["base_drive"]
         schema = _action_schema(
@@ -474,14 +487,17 @@ def build_plugins(config, namespace, device):
              "info": {"params": [], "description": "Read controller and feedback readiness"}}, "waist")
         plugins.append(ActuatorPlugin(device, "lifting", "Panther lifting position control", schema, device.lifting))
     if on("head"):
+        head_limits = head_config_limits_deg(enabled["head"])
+        yaw_min, yaw_max = head_limits[HEAD_YAW_JOINT]
+        pitch_min, pitch_max = head_limits[HEAD_PITCH_JOINT]
         schema = _action_schema(
             ["start", "info", "look", "home", "stop"],
-            {"yaw_deg": {"type": "number", "minimum": enabled["head"].get("yaw_min_deg", -90.0),
-                         "maximum": enabled["head"].get("yaw_max_deg", 90.0),
-                         "description": f"[{enabled['head'].get('yaw_min_deg', -90.0):g}, {enabled['head'].get('yaw_max_deg', 90.0):g}] deg; +left, -right"},
-             "pitch_deg": {"type": "number", "minimum": enabled["head"].get("pitch_min_deg", -86.0),
-                           "maximum": enabled["head"].get("pitch_max_deg", 20.0),
-                           "description": f"[{enabled['head'].get('pitch_min_deg', -86.0):g}, {enabled['head'].get('pitch_max_deg', 20.0):g}] deg; +down, -up"},
+            {"yaw_deg": {"type": "number", "minimum": yaw_min,
+                         "maximum": yaw_max,
+                         "description": f"[{yaw_min:g}, {yaw_max:g}] deg; +left, -right"},
+             "pitch_deg": {"type": "number", "minimum": pitch_min,
+                           "maximum": pitch_max,
+                           "description": f"[{pitch_min:g}, {pitch_max:g}] deg; +down, -up"},
              "speed": {"type": "string", "enum": ["low", "high"], "default": "high",
                        "description": f"low={enabled['head'].get('low_speed_deg_s', 10.0):g} deg/s; high={enabled['head'].get('high_speed_deg_s', 20.0):g} deg/s"}},
             {"look": {"params": ["yaw_deg", "pitch_deg", "speed"], "description": "Move smoothly to a pan/tilt target"},

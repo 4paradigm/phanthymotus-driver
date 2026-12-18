@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, and `head`.
+- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, `head`, and `head_servo` (disabled by default until hardware validation).
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
@@ -202,6 +202,50 @@ stream first and refuses handover if zero output is unconfirmed. Once paused,
 old queued commands cannot resume the stream. A Nav2 cancellation retains
 ownership until its terminal result. This arbitration covers this driver's
 cards; external vendor/remote-control publishers remain separate authorities.
+
+## Continuous head velocity control: head_servo
+
+`head_servo` accepts a `control/head_velocity` (`motus.control/1`, 6-DOF `twist`)
+stream over an isolated FastDDS domain-42 receiver shared with `base_servo` in
+`servo_stream.py` (default input `/actucore/navi/head_cmd`, matching ActuCore
+Navi port 2 in `4paradigm/phanthymotus#476`; using `control/head_velocity`
+prevents canvas auto-wiring from binding the chassis `control/velocity` stream;
+`start(input_topic)` selects another canvas wire). Only `wy` (pitch angular
+velocity, provisional sign polarity pending hardware verification) and `wz` (yaw
+angular velocity, provisional sign polarity pending hardware verification) are
+actuated; nonzero `vx`/`vy`/`vz`/`wx` are rejected. Accepted velocities are
+integrated into bounded `[joint_head0, joint_head1]` position targets on
+`/head_forward_position_controller/commands`, clamped both to `max_lead_deg`
+(default `5.0°`) around live `/joint_states` feedback (requiring samples within
+provisional `FEEDBACK_MAX_AGE_S = 0.15 s` so lag stays strictly inside the lead
+window) and to the intersection of configured
+head bounds and live `/robot_description` URDF limits.
+
+`head_servo` ships **disabled by default** (`enabled: false`) and locked to
+**dry-run validation mode** (`dry_run: true`, `LIVE_MOTION_VALIDATED = False`)
+until `4paradigm/phanthymotus#476` lands and controller/feedback latency,
+low-speed stop distance, and axis signs are measured on physical Panther
+hardware (recording machine name and observed values in `VALIDATION.md`) to
+validate the provisional TTL, observation-age, watchdog, speed, and lead-angle
+ceilings. On explicit zero commands, command TTL/observation expiry, 300 ms
+watchdog silence, `pause`, `stop`, receiver exit, or explicit `head` handover,
+the hold path latches the measured pose **once** on entry (clamped to effective
+limits) and re-publishes that fixed setpoint so `head_forward_position_controller`
+maintains restoring torque rather than drifting with measured motion (and if
+`/joint_states` is stale on entry, publishes the last verified safe measured
+pose from the current session to pull the controller off any forward lead target
+while surfacing `stop_unconfirmed` and the feedback error). `head` and
+`head_servo` share
+`_head_gate`: explicit `head` motion (`look`/`home`) pauses `head_servo` and
+refuses handover if hold confirmation fails, while explicit `head` `stop`/
+`cancel` always stops active `head` motion and reports `head_servo` hold state
+without failing on an unconfirmed servo hold. Offline unit tests cover
+descriptor validation, integration/lead clamping, 10 Hz/20 Hz admission ramps,
+fixed latched hold publication (including stale-feedback fallback and thread
+exit), receiver exit, dry-run lock enforcement, and arbitration; physical
+hardware measurement (machine name, controller/feedback latency, low-speed stop
+distance, and axis signs) is pending and must be recorded in `VALIDATION.md`
+before flipping `LIVE_MOTION_VALIDATED` or `enabled`.
 
 ## Controlled mapping and navigation
 

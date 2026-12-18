@@ -34,6 +34,7 @@ from contracts import (
     degrees_vector_to_radians,
     finite_number,
     fresh,
+    head_config_limits_deg,
     head_target_from_degrees,
     intersect_joint_limits,
     json_float,
@@ -174,7 +175,9 @@ class PantherDevice:
         self.namespace = namespace
         self._lock = threading.RLock()
         self._base_gate = threading.RLock()
+        self._head_gate = threading.RLock()
         self._base_servo = None
+        self._head_servo = None
         self._controlled_spatial = None
         self._cache: dict[str, tuple[object, float]] = {}
         self._last_card_publish: dict[str, float] = {}
@@ -368,6 +371,8 @@ class PantherDevice:
             return
         if self._base_servo is not None:
             self._base_servo.stop()
+        if self._head_servo is not None:
+            self._head_servo.stop()
         base_cfg = self._cfg.get("plugins", {}).get("base_drive", {})
         stop_wait = (float(base_cfg.get("stop_match_timeout_s", 3.0))
                      + float(base_cfg.get("stop_publish_duration_s", 1.0)))
@@ -1034,14 +1039,14 @@ class PantherDevice:
                 self._drive_topic = selected
             publisher = self._drive_pub
         match_deadline = time.monotonic() + timeout_s
-        while not self._drive_publisher_matched(publisher) and time.monotonic() < match_deadline:
+        while not self._publisher_matched(publisher) and time.monotonic() < match_deadline:
             time.sleep(0.05)
-        if not self._drive_publisher_matched(publisher):
+        if not self._publisher_matched(publisher):
             raise RuntimeError(f"Panther base publisher did not match a subscriber on {selected}")
         return selected, self._drive_topic_status()
 
     @staticmethod
-    def _drive_publisher_matched(publisher) -> bool:
+    def _publisher_matched(publisher) -> bool:
         try:
             return publisher is not None and publisher.get_subscription_count() > 0
         except Exception:
@@ -1078,7 +1083,7 @@ class PantherDevice:
                     return
                 publisher = self._drive_pub
                 topic = self._drive_topic
-            if not self._drive_publisher_matched(publisher):
+            if not self._publisher_matched(publisher):
                 if request.get("publish_while_unmatched") and publisher is not None:
                     try:
                         publisher.publish(Twist())
@@ -1093,7 +1098,7 @@ class PantherDevice:
                 with self._drive_lock:
                     if self._drive_stop_request is not request:
                         return
-                if not self._drive_publisher_matched(publisher):
+                if not self._publisher_matched(publisher):
                     sent = 0
                     break
                 try:
@@ -1164,7 +1169,7 @@ class PantherDevice:
             if not fresh(received, 3.) or not states or states.get("movebase3_drive_controller") != "active":
                 raise RuntimeError("base controller state is stale or inactive")
         with self._drive_lock:
-            matched = self._drive_publisher_matched(self._drive_pub)
+            matched = self._publisher_matched(self._drive_pub)
             if moving and (not matched or self._closed):
                 raise RuntimeError("base command subscriber disappeared or device is closing")
             if self._drive_pub is not None:
@@ -1227,7 +1232,7 @@ class PantherDevice:
                         if generation != self._drive_generation:
                             return
                         publisher = self._drive_pub
-                        if not self._drive_publisher_matched(publisher):
+                        if not self._publisher_matched(publisher):
                             subscriber_lost = True
                         else:
                             subscriber_lost = False
@@ -1657,7 +1662,106 @@ class PantherDevice:
                 "limits_m": [minimum, maximum], "limit_source": limit_source,
                 "joint_name": joint_name}
 
+    def head_check_available(self, owner: str) -> None:
+        """Called under _head_gate: prevent head and head_servo from fighting."""
+        if self._closed:
+            raise RuntimeError("Panther device is closing")
+        if owner != "head_servo" and self._head_servo is not None and self._head_servo.reserved:
+            raise RuntimeError("head_servo owns the head; confirm its hold stop first")
+        with self._head_lock:
+            head_active = self._head_active is not None
+        if owner != "head" and head_active:
+            raise RuntimeError("explicit head motion is still active; call stop first")
+
+    def head_servo_prepare(self, dry_run: bool = False, max_age_s: float = 0.5) -> None:
+        if not dry_run:
+            self._ensure_motion_ready()
+            self._require_controller("head_forward_position_controller")
+            self.head_servo_state(dry_run=False, max_age_s=max_age_s)
+            if not self._publisher_matched(self._head_pub):
+                raise RuntimeError("head command publisher has no matched subscriber")
+
+    def head_servo_state(self, *, dry_run: bool = False, max_age_s: float = 0.5):
+        cfg = self._cfg["plugins"].get("head", {})
+        cfg_limits_deg = head_config_limits_deg(cfg)
+        cfg_limits = {
+            name: (math.radians(lo), math.radians(hi))
+            for name, (lo, hi) in cfg_limits_deg.items()
+        }
+        joint_msg, received = self._get("joints")
+        measured = None
+        measured_stale = False
+        if joint_msg is not None and fresh(received, max_age_s):
+            current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
+            if all(name in current for name in HEAD_JOINTS):
+                measured = (
+                    finite_number(current[HEAD_JOINTS[0]], f"current.{HEAD_JOINTS[0]}"),
+                    finite_number(current[HEAD_JOINTS[1]], f"current.{HEAD_JOINTS[1]}"),
+                )
+        if measured is None:
+            if not dry_run:
+                raise RuntimeError(
+                    f"fresh /joint_states (<= {max_age_s:g}s) with head joints is required for head_servo"
+                )
+            measured_stale = True
+            measured = (0.0, 0.0)
+
+        with self._lock:
+            live_limits = dict(self._joint_limits)
+        effective = {}
+        for name in HEAD_JOINTS:
+            c_lo, c_hi = cfg_limits[name]
+            if name in live_limits:
+                l_lo, l_hi = live_limits[name]
+                lo, hi = max(c_lo, l_lo), min(c_hi, l_hi)
+            elif not dry_run:
+                raise RuntimeError(f"live URDF limits are required for {name}")
+            else:
+                lo, hi = c_lo, c_hi
+            if lo > hi:
+                raise RuntimeError(f"configured and live URDF limits do not overlap for {name}")
+            effective[name] = (lo, hi)
+        return measured, (effective[HEAD_JOINTS[0]], effective[HEAD_JOINTS[1]]), measured_stale
+
+    def head_servo_publish(
+        self, yaw_rad: float, pitch_rad: float, *, moving: bool = True, max_age_s: float = 0.5
+    ) -> bool:
+        """Publish a bounded head position target on domain 0."""
+        if moving:
+            self._ensure_motion_ready()
+            states, received = self._get("controllers")
+            if (not fresh(received, max_age_s) or not states
+                    or states.get("head_forward_position_controller") != "active"):
+                raise RuntimeError("head controller state is stale or inactive")
+        matched = self._publisher_matched(self._head_pub)
+        if moving and (not matched or self._closed):
+            raise RuntimeError("head command subscriber disappeared or device is closing")
+        if self._head_pub is not None:
+            from std_msgs.msg import Float64MultiArray
+            message = Float64MultiArray()
+            message.data = [float(yaw_rad), float(pitch_rad)]
+            self._head_pub.publish(message)
+        return matched
+
     def head(self, args: dict) -> dict:
+        action = args.get("action", "look")
+        if action in ("look", "home"):
+            self._ensure_motion_ready()
+        with self._head_gate:
+            if action in ("stop", "cancel"):
+                result = self._head_impl(args)
+                if self._head_servo is not None:
+                    result["head_servo"] = self._head_servo.pause_for_explicit_command(
+                        require_confirmed=False
+                    )
+                return result
+            if action in ("look", "home"):
+                if self._head_servo is not None:
+                    self._head_servo.pause_for_explicit_command(require_confirmed=True)
+                self.head_check_available("head")
+            return self._head_impl(args)
+
+    def _head_impl(self, args: dict) -> dict:
         action = args.get("action", "look")
         if action in ("start", "info"):
             with self._head_lock:
@@ -1678,7 +1782,6 @@ class PantherDevice:
             return self._stop_head("cancelled_by_request", wait_s=5.0)
         if action not in ("look", "home"):
             raise ValueError(f"unsupported head action: {action}")
-        self._ensure_motion_ready()
         self._require_controller("head_forward_position_controller")
         joint_msg, received = self._get("joints")
         if not fresh(received):
@@ -1695,10 +1798,9 @@ class PantherDevice:
                       math.radians(finite_number(home["pitch_deg"], "home_pose_deg.pitch_deg"))]
         else:
             target = head_target_from_degrees(args, current)
-        yaw_min = float(cfg.get("yaw_min_deg", -90.0))
-        yaw_max = float(cfg.get("yaw_max_deg", 90.0))
-        pitch_min = float(cfg.get("pitch_min_deg", -86.0))
-        pitch_max = float(cfg.get("pitch_max_deg", 20.0))
+        limits_deg = head_config_limits_deg(cfg)
+        yaw_min, yaw_max = limits_deg[HEAD_JOINTS[0]]
+        pitch_min, pitch_max = limits_deg[HEAD_JOINTS[1]]
         target_deg = [math.degrees(value) if value is not None else None for value in target]
         if target_deg[0] is not None and not yaw_min <= target_deg[0] <= yaw_max:
             raise ValueError(f"yaw_deg must be in [{yaw_min}, {yaw_max}]")

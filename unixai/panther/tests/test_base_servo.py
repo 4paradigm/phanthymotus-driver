@@ -184,7 +184,7 @@ class StreamTest(unittest.TestCase):
             self.clock.advance(.06)
             self.send(command(self.clock, seq=seq, values=list(ZERO)))
         self.assertFalse(self.servo._stop_confirmed)
-        self.assertEqual(self.servo._zero_count, 0)
+        self.assertEqual(self.servo._confirm_count, 0)
 
     def test_manual_motion_pauses_policy_and_precedes_fresh_resume(self):
         self.send(command(self.clock))
@@ -218,6 +218,34 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(result['state'], 'error')
         self.assertFalse(self.servo._dry_run)
 
+    def test_unconfirmed_stop_recovers_when_subscriber_returns(self):
+        self.send(command(self.clock))
+        self.device.matched = False
+        self.servo._thread_end.clear()
+        worker = threading.Thread(target=self.servo._loop, daemon=True)
+        self.servo._thread = worker
+        worker.start()
+        try:
+            with patch.object(self.servo._stopped, "wait", return_value=False):
+                unconfirmed = self.servo.dispatch("stop", {})
+            self.assertEqual(unconfirmed["state"], "stop_unconfirmed")
+            self.assertTrue(unconfirmed["reserved"])
+            self.assertTrue(worker.is_alive())
+
+            # Once a subscriber returns, the output thread confirms 3 zeros and exits cleanly.
+            self.device.matched = True
+            for _ in range(3):
+                self.clock.advance(0.06)
+                self.servo._step()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            self.assertTrue(self.servo._stop_confirmed)
+            self.assertFalse(self.servo._reserved)
+            self.assertEqual(self.servo.info()["state"], "idle")
+        finally:
+            self.servo._thread_end.set()
+            worker.join(timeout=1.0)
+
 
 class LifecycleTest(unittest.TestCase):
     def test_bundle_start_is_inert_and_descriptor_matches_navi(self):
@@ -235,7 +263,7 @@ class LifecycleTest(unittest.TestCase):
     def test_explicit_start_arms_and_reports_ready(self):
         device = Device()
         servo = BaseServoPlugin(device, {})
-        with patch.object(servo, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+        with patch.object(servo, "_ctx") as ctx, patch("servo_stream.threading.Thread"):
             ctx.Event.return_value.wait.return_value = True
             ctx.Process.return_value.is_alive.return_value = True
             result = servo.dispatch("start", {})
