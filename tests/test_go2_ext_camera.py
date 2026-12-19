@@ -1,6 +1,7 @@
 """Camera discovery regression tests using V4L2 output from the Go2 host."""
 import itertools
 import sys
+import tempfile
 from contextlib import nullcontext
 import threading
 import types
@@ -194,6 +195,9 @@ class CameraChannelTests(unittest.TestCase):
         self.enumeration = mock.patch.object(ext, '_enumerate_ext_cameras', return_value=self.devices)
         self.enumeration.start()
         self.addCleanup(self.enumeration.stop)
+        self.serial = mock.patch.object(ext, '_usb_serial', return_value='camera-1')
+        self.serial.start()
+        self.addCleanup(self.serial.stop)
         self.rgb = mock.patch.object(ext, '_ExtCameraNode', FakeRGB)
         self.rgb.start()
         self.addCleanup(self.rgb.stop)
@@ -394,7 +398,37 @@ class CameraInfoTests(unittest.TestCase):
         self.assertEqual(seen[0]['state'], 'running')
 
 
-    def test_concurrent_probes_run_once_and_an_error_never_replaces_a_result(self):
+    def test_replacement_at_same_usb_port_never_inherits_calibration(self):
+        self.serial.stop()  # use real sysfs-style files in this test
+        with tempfile.TemporaryDirectory() as port:
+            self.devices[0]['usb_path'] = port
+            serial = Path(port) / 'serial'
+            serial.write_text('first\n')
+            args = {'instance_id': 'card-a', 'channel': 'depth'}
+            self.plugin.dispatch('config', args)
+            self.assertEqual(self.declaration()[0]['K'], FACTORY['K'])
+            serial.unlink()
+            self.assertIsNone(self.declaration()[0]['K'])
+            serial.write_text('second\n')
+            self.assertIsNone(self.declaration()[0]['K'])
+            replacement = {**FACTORY, 'K': [400., *FACTORY['K'][1:]]}
+            self.probe.return_value = {**INTRINSICS, 'depth': replacement}
+            self.plugin.dispatch('start', args)
+            self.assertEqual(self.declaration()[0]['K'], replacement['K'])
+            self.assertEqual(self.probe.call_count, 2)
+
+    def test_replacement_during_probe_discards_result(self):
+        def swap_camera(usb_path):
+            ext._usb_serial.return_value = 'camera-2'
+            return INTRINSICS
+
+        self.probe.side_effect = swap_camera
+        self.plugin.dispatch('config', {'instance_id': 'card-a', 'channel': 'depth'})
+        self.assertIsNone(self.declaration()[0]['K'])
+        ext._usb_serial.return_value = 'camera-1'
+        self.assertIsNone(self.declaration()[0]['K'])
+
+    def test_concurrent_probes_run_once_and_reuse_the_result(self):
         gate, entered = threading.Event(), threading.Event()
 
         def slow_probe(usb_path):
@@ -412,9 +446,8 @@ class CameraInfoTests(unittest.TestCase):
         gate.set()
         first.join(2)
         self.assertEqual(self.probe.call_count, 1)
-        self.plugin._intrinsics['test-a'] = INTRINSICS
-        self.probe.side_effect = RuntimeError('late failure')
         self.plugin._read_intrinsics('card-a', {})
+        self.assertEqual(self.probe.call_count, 1)
         decl, result = self.declaration()
         self.assertEqual(decl['source'], 'derived-from-K')
         self.assertNotIn('camera_info_error', result)

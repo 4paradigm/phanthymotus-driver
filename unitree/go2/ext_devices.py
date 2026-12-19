@@ -158,6 +158,14 @@ def _realsense_usb_path(device_path: str) -> str:
     return ''
 
 
+def _usb_serial(usb_path: str) -> str:
+    """Identify the current camera without opening the SDK or exposing its serial."""
+    try:
+        return (Path(usb_path) / 'serial').read_text().strip()
+    except (OSError, UnicodeError):
+        return ''
+
+
 def _enumerate_ext_cameras() -> list[dict]:
     """List V4L2 cameras, including only the color interfaces of RealSense."""
     devices = []
@@ -719,8 +727,8 @@ class ExtCameraPlugin:
         self._nodes = {}
         self._instance_configs = {}
         self._sessions = {}
-        self._intrinsics = {}  # usb_path -> factory intrinsics, or an error string
-        self._probing = set()  # usb_paths with a probe in flight
+        self._intrinsics = {}  # (usb_path, serial) -> factory intrinsics or an error
+        self._probing = set()  # camera keys with a probe in flight
         self._available_devices = _enumerate_ext_cameras()
         # A measured RealSense mount enables the dynamic depth body_mount;
         # a malformed one is reported and treated as not measured.
@@ -786,7 +794,12 @@ class ExtCameraPlugin:
             width, height = map(int, size.split('x')) if size else (None, None)
         else:
             from realsense import WIDTH as width, HEIGHT as height
-        factory = self._intrinsics.get(device.get('usb_path')) if realsense else None
+        factory = None
+        if realsense:
+            usb_path = device['usb_path']
+            serial = _usb_serial(usb_path)
+            factory = (self._intrinsics.get((usb_path, serial)) if serial else
+                       'RealSense USB serial unavailable')
         error = factory if isinstance(factory, str) else None
         if isinstance(factory, dict):
             factory = factory['rgb'].get(f'{width}x{height}') if channel == 'rgb' else factory.get(channel)
@@ -814,10 +827,13 @@ class ExtCameraPlugin:
             device = next((d for d in devices if d['path'] == path), None) if path else (
                 devices[0] if devices else None)
             usb_path = (device or {}).get('usb_path')
-            if not device or not device.get('realsense') or not usb_path \
-                    or isinstance(self._intrinsics.get(usb_path), dict) or usb_path in self._probing:
+            if not device or not device.get('realsense') or not usb_path:
                 return
-            self._probing.add(usb_path)  # one probe per device; others read its result
+            serial = _usb_serial(usb_path)
+            key = (usb_path, serial)
+            if not serial or isinstance(self._intrinsics.get(key), dict) or key in self._probing:
+                return
+            self._probing.add(key)
         from realsense import read_intrinsics
         try:
             result = read_intrinsics(usb_path)
@@ -825,9 +841,10 @@ class ExtCameraPlugin:
             result = f'RealSense intrinsics unavailable: {exc}'
             log.warning(f'[ext_camera] {result}')
         with self._lock:
-            self._probing.discard(usb_path)
-            if not isinstance(self._intrinsics.get(usb_path), dict):
-                self._intrinsics[usb_path] = result
+            self._probing.discard(key)
+            # Unplug/replug can race the out-of-process probe.
+            if _usb_serial(usb_path) == serial:
+                self._intrinsics[key] = result
 
     def _info(self, instance_id):
         cfg = self._instance_configs.get(instance_id, {})

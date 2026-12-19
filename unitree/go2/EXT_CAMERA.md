@@ -132,10 +132,15 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
   not with `registration_to_color` (whose `unknown` `navi` reads as BLIND);
   the differing color id is what refuses a color+depth pairing.
   Every pipeline is `["unitree/go2/ext_camera"]`: the driver is the only stage.
-- The probe runs once per camera: concurrent `config`/`start` calls share one
-  probe, a later failure never replaces intrinsics already read, and the
-  device list is re-enumerated first, so a RealSense plugged in after the
-  driver started is still probed on its first `start`.
+- Concurrent `config`/`start` calls share a probe per USB path and camera
+  serial. The driver checks the sysfs serial again after probing and on
+  `info`. A replacement camera on the same port gets no previous calibration.
+  If the serial is unreadable, intrinsics stay unknown until the device can
+  be identified and probed on a subsequent `config`/`start`.
+- Both depth and left IR request `global_time_enabled` when supported, even
+  without a mount. Headers use valid SDK global/system capture timestamps
+  mapped to host realtime. Otherwise they use host processing time and the
+  depth frame cannot be paired with a pose.
 - A plain USB camera, an RGB size without SDK intrinsics, or a failed probe is
   declared with `K: null`, `source: unknown`; a probe failure is also reported
   as `camera_info_error` and retried on the next `config`/`start`. Streaming is
@@ -158,16 +163,17 @@ a dynamic, ground-projected `motus.camera_mount/1`:
 - With a mount, the capture process subscribes `rt/sportmodestate` and, for
   every depth frame, publishes on `<depth topic>/body_mount` (std_msgs/String
   JSON, before the frame, same `stamp_ns` as its header) the transform
-  levelled by IMU roll/pitch and lifted by `body_height`. A pose older than
-  100 ms relative to the frame, a `body_height` outside 0.10–0.60 m (lying
-  down), or a missing feed is published as `status: "unavailable"` with a
+  levelled by IMU roll/pitch and lifted by `body_height`. More than 100 ms
+  between DDS receipt and frame capture in either direction, a `body_height`
+  outside 0.10–0.60 m, or a missing feed yields `status: "unavailable"` with a
   reason. Counts are in `info().body_mount`.
-- Depth headers carry the RealSense capture time mapped to host realtime
-  (`global_time_enabled`), declared as `timestamp_semantics:
-  source_capture_mapped` with a `clock_reference`, which is what lets `navi`
-  pair each frame with its mount.
-- `accuracy_validated` is `false`: the mount is hand-measured. Check it on the
-  robot by confirming the standing floor projects to about 0 m.
+  The limit is estimated. At 6 fps over USB 2, just one frame of buffering
+  (~167 ms) can exceed it even while state messages keep arriving.
+- Only mounted depth declares `timestamp_semantics: source_capture_mapped`
+  and a `clock_reference`. Check the matching mount status for each frame.
+- `accuracy_validated` is `false`. Keep the mount disabled for navigation
+  until the floor projects to about 0 m on this robot both level and tilted.
+  The level-trunk test alone does not establish the IMU roll/pitch signs.
 
 ## Build and verification
 

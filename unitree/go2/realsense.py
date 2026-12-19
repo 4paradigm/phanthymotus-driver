@@ -9,6 +9,7 @@ import multiprocessing as mp
 import copy
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import queue
@@ -139,7 +140,7 @@ def capture_ns(rs, frame):
 
 
 def _start_pose_feed(network_iface):
-    """Subscribe `rt/sportmodestate` in this process, as the speaker worker does."""
+    """Read DDS directly: the 10 Hz ROS relay already spans the 100 ms skew limit."""
     from body_mount import PoseCache
     from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber
     from unitree_sdk2py.idl.unitree_go.msg.dds_ import SportModeState_
@@ -190,13 +191,18 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
             raise RuntimeError("RealSense reported an invalid depth scale")
         status["device_name"] = device.get_info(rs.camera_info.name)
         status["depth_scale_m"] = scale
+        # Both stereo streams use capture timestamps, even without a mount.
+        try:
+            if sensor.supports(rs.option.global_time_enabled):
+                sensor.set_option(rs.option.global_time_enabled, 1)
+        except RuntimeError as exc:
+            # Keep streaming. Each frame's actual time domain decides usability.
+            logging.warning("RealSense global time unavailable: %s", exc)
         poses = state_subscriber = None
         if mount:
             from std_msgs.msg import String
             from body_mount import sample as mount_sample
             try:
-                if sensor.supports(rs.option.global_time_enabled):
-                    sensor.set_option(rs.option.global_time_enabled, 1)
                 poses, state_subscriber = _start_pose_feed(network_iface)
             except Exception as exc:  # Mounts go out as unavailable; depth keeps streaming.
                 status["body_mount"]["error"] = f"body pose feed unavailable: {exc}"

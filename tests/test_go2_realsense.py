@@ -180,7 +180,8 @@ class StereoLifecycleTests(unittest.TestCase):
 class StereoCaptureTests(unittest.TestCase):
     """Exercise the real worker loop with timed SDK frames and no ROS hardware."""
 
-    def capture(self, samples, usb_path='/sys/devices/usb1/1-1', physical_port=None):
+    def capture(self, samples, usb_path='/sys/devices/usb1/1-1', physical_port=None,
+                clock_error=None):
         clock = [100.0]
         quit_event = threading.Event()
         statuses = queue.Queue()
@@ -207,6 +208,7 @@ class StereoCaptureTests(unittest.TestCase):
 
         sensor = mock.Mock()
         sensor.get_depth_scale.return_value = .001
+        sensor.set_option.side_effect = clock_error
         sensor.get_stream_profiles.return_value = profiles
         device = types.SimpleNamespace(
             supports=lambda key: True,
@@ -214,6 +216,7 @@ class StereoCaptureTests(unittest.TestCase):
                                   'usb_type_descriptor': '2.1', 'name': 'D435i'}[key],
             first_depth_sensor=lambda: sensor)
         sdk = types.SimpleNamespace(
+            option=types.SimpleNamespace(global_time_enabled='global_time_enabled'),
             context=lambda: types.SimpleNamespace(query_devices=lambda: [device]),
             camera_info=types.SimpleNamespace(physical_port='physical_port',
                 usb_type_descriptor='usb_type_descriptor', name='name'),
@@ -232,6 +235,8 @@ class StereoCaptureTests(unittest.TestCase):
             # Empty routes still require both SDK streams to remain healthy.
             rs._capture('robot_a', usb_path, {}, queue.Queue(), quit_event, statuses)
         logsafe.install.assert_called_once_with(check_fd=False)
+        # No mount configured: stereo capture must still request global time.
+        sensor.set_option.assert_called_once_with(sdk.option.global_time_enabled, 1)
         sensor.stop.assert_called_once()
         sensor.close.assert_called_once()
         errors = [s['error'] for s in list(statuses.queue) if s.get('error')]
@@ -242,6 +247,12 @@ class StereoCaptureTests(unittest.TestCase):
         with mock.patch.object(rs.Path, 'read_text', autospec=True,
                                side_effect=lambda p: fields[p.name]):
             errors, _ = self.capture([(.1, 'depth'), (.2, 'infrared')], physical_port='1-1-4')
+        self.assertEqual(errors, [])
+
+    def test_global_time_failure_does_not_stop_streaming(self):
+        with self.assertLogs(level='WARNING'):
+            errors, _ = self.capture([(.1, 'depth'), (.2, 'infrared')],
+                                     clock_error=RuntimeError('clock unavailable'))
         self.assertEqual(errors, [])
 
     def test_slow_usb_first_frames_get_the_startup_window(self):

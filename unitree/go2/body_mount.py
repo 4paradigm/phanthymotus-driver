@@ -26,7 +26,10 @@ VERSION = "1"
 SOURCE = "go2_sportmodestate_body_height_imu"
 #: The capture process maps RealSense global-time stamps onto this clock.
 CLOCK_ID = "go2_realsense_global_time_host_realtime"
-#: The newest pose may be at most this far from the frame it is paired with.
+# Estimated freshness limit, not a measured synchronization guarantee. Compare
+# DDS receipt with mapped capture time (both host realtime). At USB 2's 6 fps
+# a single queued frame (~167 ms) can exceed it even with a live pose feed.
+# Reject that pairing rather than projecting with a potentially newer attitude.
 MAX_POSE_SKEW_NS = 100_000_000
 #: A standing Go2 carries its trunk ~0.3 m up; below this it is lying down.
 MIN_BODY_HEIGHT_M = 0.10
@@ -107,7 +110,7 @@ def declaration(*, topic, frame_id, epoch):
 
 
 def sample(*, frame_id, epoch, stamp_ns, body_from_camera, pose, reason=None):
-    """One per-frame message; `pose` is `PoseCache.at()` or None."""
+    """One per-frame message from the pose and reason returned by PoseCache.at()."""
     payload = {
         "schema": SCHEMA, "mode": "dynamic", "length_unit": "m",
         "transform_direction": "body_from_camera", "parent_frame": "base_link",

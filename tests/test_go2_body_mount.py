@@ -111,6 +111,13 @@ class PoseCacheTests(unittest.TestCase):
         self.assertIsNone(pose)
         self.assertIn('stale', reason)
 
+    def test_one_queued_usb2_frame_cannot_use_a_newer_pose(self):
+        self.cache.on_state(state())
+        self.assertIsNotNone(self.cache.at(self.now - 100_000_000)[0])
+        pose, reason = self.cache.at(self.now - 1_000_000_000 // 6)
+        self.assertIsNone(pose)
+        self.assertIn('stale', reason)
+
     def test_lying_down_is_not_a_mount(self):
         self.cache.on_state(state(height=0.06))
         pose, reason = self.cache.at(self.now)
