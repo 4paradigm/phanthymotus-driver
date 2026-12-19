@@ -34,7 +34,7 @@ cards:
   - { name: capabilities,          type: sensor }
   - { name: ros_graph,             type: sensor }
   - { name: motion_events,         type: sensor }
-  - { name: motion,                type: actuator }
+  - { name: loco,                  type: actuator }
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
   - { name: lights,                type: actuator }

@@ -132,12 +132,12 @@ class LynxM20ContractTests(unittest.TestCase):
             nodes = make_nodes()
             if action == "stand":
                 nodes.feedback(4)
-            result = m20.M20MotionPlugin(nodes).dispatch(action, {"gait": "agile_flat"} if action == "gait" else {})
+            result = m20.M20LocoPlugin(nodes).dispatch(action, {"gait": "agile_flat"} if action == "gait" else {})
             self.assertEqual([(2, command, items)], nodes.native.requests)
             self.assertEqual("acknowledged", result["state"])
             self.assertFalse(result["physical_state_confirmed"])
         nodes = make_nodes()
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = m20.M20LocoPlugin(nodes)
         axis = plugin.dispatch("axis", {"x": 0.5, "y": 0, "yaw": -0.2})
         self.assertEqual(21, axis["command"])
         timed = plugin.dispatch("axis", {"x": 0.1, "y": 0, "yaw": 0, "duration": 2})
@@ -146,6 +146,7 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual((1.0, True), (safe_default["duration"], safe_default["auto_stop"]))
         continuous = plugin.dispatch("velocity", {"x": 0.1, "duration": 0})
         self.assertEqual((0, False), (continuous["duration"], continuous["auto_stop"]))
+        self.assertNotIn("action_id", continuous)
         stopped = plugin.dispatch("stopmotion", {"transport": "native"})
         self.assertEqual({"state": "stopped"}, stopped)
         self.assertEqual([(25, nodes._native_zero())] * 3, nodes.native.velocity_calls[-3:])
@@ -158,7 +159,7 @@ class LynxM20ContractTests(unittest.TestCase):
             with self.subTest(items=items):
                 nodes = make_nodes()
                 nodes.native._tcp.recv.side_effect = [protocol.encode_frame(1, 2, 22, items)]
-                result = m20.M20MotionPlugin(nodes).dispatch("lie", {})
+                result = m20.M20LocoPlugin(nodes).dispatch("lie", {})
                 self.assertEqual(expected, result["state"])
                 self.assertFalse(result["physical_state_confirmed"])
                 self.assertEqual("motion_command_failed", nodes.events[-1]["event"])
@@ -181,7 +182,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.basic({"MotionState": 17})
         nodes.basic({"HES": False})
         nodes.native._close_tcp()
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = m20.M20LocoPlugin(nodes)
         with self.assertRaisesRegex(ValueError, "急停"):
             plugin.dispatch("velocity", {"x": 0.2})
         nodes.basic({"MotionState": 17, "Gait": 0, "HES": 0, "ControlUsageMode": 1})
@@ -195,7 +196,7 @@ class LynxM20ContractTests(unittest.TestCase):
         for cancel in (True, False):
             nodes = make_nodes()
             nodes.feedback(4)
-            plugin = m20.M20MotionPlugin(nodes)
+            plugin = m20.M20LocoPlugin(nodes)
             plugin.dispatch("stand", {"transport": "ros2"})
             now.return_value += 0.1
             nodes.feedback(1)
@@ -212,7 +213,7 @@ class LynxM20ContractTests(unittest.TestCase):
             with self.subTest(action=action), ThreadPoolExecutor(2) as pool:
                 nodes = make_nodes()
                 nodes.feedback(4)
-                plugin = m20.M20MotionPlugin(nodes)
+                plugin = m20.M20LocoPlugin(nodes)
                 queued = threading.Event()
                 request = nodes.native.request
 
@@ -239,12 +240,12 @@ class LynxM20ContractTests(unittest.TestCase):
                 if not fields:
                     now.return_value += 0.5
                 with self.assertRaisesRegex(ValueError, error):
-                    m20.M20MotionPlugin(nodes).dispatch(action, {"transport": transport, "gait": "basic"})
+                    m20.M20LocoPlugin(nodes).dispatch(action, {"transport": transport, "gait": "basic"})
                 self.assertFalse(nodes.native.requests or nodes.states)
 
     def test_pro_rest_bias_requires_matching_native_feedback(self):
         nodes = make_nodes(pro=True)
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = m20.M20LocoPlugin(nodes)
         nodes.settled(gait_state={"gait": 12290}, vel_x=0.031, vel_y=-0.004)
         nodes.basic({"MotionState": 17, "ControlUsageMode": 0, "Gait": 4097})
         with self.assertRaisesRegex(ValueError, "静止"):
@@ -254,7 +255,7 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_velocity_replacement_rechecks_after_zero_frames(self):
         nodes = make_nodes()
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = m20.M20LocoPlugin(nodes)
         plugin.dispatch("axis", {"x": 0.4})
         nodes.native._udp.sendto.side_effect = lambda *_: nodes.basic({"HES": 1})
         with self.assertRaisesRegex(ValueError, "急停"):
@@ -266,7 +267,7 @@ class LynxM20ContractTests(unittest.TestCase):
     @patch.object(time, "monotonic", return_value=10.0)
     def test_gait_change_requires_confirmation_before_another_request(self, now):
         nodes = make_nodes()
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = m20.M20LocoPlugin(nodes)
         plugin.dispatch("gait", {"gait": "agile_flat", "transport": "ros2"})
         now.return_value += 0.2
         nodes.settled(gait_state={"gait": 12290})
@@ -278,17 +279,50 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.basic({"Gait": 12290})
         self.assertEqual("acknowledged", plugin.dispatch("gait", {"gait": "basic"})["state"])
 
-    def test_g1_style_motion_card_exposes_contextual_parameters(self):
-        motion = m20.M20MotionPlugin(make_nodes()).get_tool()
-        self.assertEqual("actuator", motion["type"])
-        self.assertEqual(["transport"], motion["inputSchema"]["x-action-params"]["stand"]["params"])
-        self.assertEqual(["transport", "x", "y", "yaw", "duration"], motion["inputSchema"]["x-action-params"]["velocity"]["params"])
-        self.assertEqual([], motion["inputSchema"]["x-action-params"]["stopmotion"]["params"])
-        self.assertNotIn("stop", motion["inputSchema"]["x-action-params"])
-        self.assertEqual((1, 60), (motion["inputSchema"]["properties"]["duration"]["default"], motion["inputSchema"]["properties"]["duration"]["maximum"]))
+    def test_loco_card_exposes_contextual_parameters(self):
+        loco = m20.M20LocoPlugin(make_nodes()).get_tool()
+        self.assertEqual(("loco", "actuator"), (loco["name"], loco["type"]))
+        schema = loco["inputSchema"]
+        self.assertEqual("base", schema["x-resource"])
+        self.assertEqual({"axis", "velocity"}, set(schema["x-completion"]["actions"]))
+        self.assertGreater(schema["x-completion"]["timeout"], schema["properties"]["duration"]["maximum"])
+        for hook in ("on_interrupt_motion", "on_interrupt_all"):
+            self.assertEqual({"action": "stopmotion"}, schema["x-hooks"][hook])
+        self.assertEqual(["transport"], schema["x-action-params"]["stand"]["params"])
+        self.assertEqual(["transport", "x", "y", "yaw", "duration"], schema["x-action-params"]["velocity"]["params"])
+        self.assertEqual([], schema["x-action-params"]["stopmotion"]["params"])
+        self.assertNotIn("stop", schema["x-action-params"])
+        self.assertEqual((1, 60), (schema["properties"]["duration"]["default"], schema["properties"]["duration"]["maximum"]))
+
+    def test_timed_loco_reports_the_stop_outcome_after_the_mcp_reply(self):
+        from common.vendor_runtime import DriverBundle, marked_strings
+
+        for cause, expected in (("expiry", "completed"), ("stop", "cancelled"), ("zero_failed", "error")):
+            nodes = make_nodes()
+            bundle = DriverBundle([m20.M20LocoPlugin(nodes)])
+            sent = threading.Event()
+            with self.subTest(cause=cause), patch.object(m20, "acp_notify") as notify:
+                notify.side_effect = lambda *args, **kwargs: sent.set()
+                reply = bundle.dispatch("loco", {"action": "velocity", "transport": "ros2", "x": 0.2, "duration": 5})
+                self.assertEqual([reply["action_id"]], marked_strings(reply))
+                if cause == "stop":
+                    bundle.dispatch("loco", {"action": "stopmotion"})
+                else:
+                    if cause == "zero_failed":
+                        nodes._publish_nav_cmd = Mock(side_effect=RuntimeError("DDS down"))
+                    with nodes._motion_condition:
+                        nodes._motion_command["deadline"] = 0
+                        nodes._refresh_velocity_locked(nodes._motion_command, watchdog=0.5)
+                notify.assert_not_called()
+                bundle.action_response_sent(reply["action_id"])
+                self.assertTrue(sent.wait(1))
+                notify.assert_called_once()
+                self.assertEqual((reply["action_id"], expected), notify.call_args.args[:2])
+                self.assertEqual("loco", notify.call_args.args[3])
+                self.assertFalse(notify.call_args.args[2]["physical_state_confirmed"])
 
     def test_axis_schema_exposes_safe_hardware_guidance_without_motion_defaults(self):
-        properties = m20.M20MotionPlugin(make_nodes()).get_tool()["inputSchema"]["properties"]
+        properties = m20.M20LocoPlugin(make_nodes()).get_tool()["inputSchema"]["properties"]
         self.assertEqual([1, -1], properties["x"]["examples"])
         self.assertEqual([0.5, -0.5], properties["y"]["examples"])
         self.assertEqual([0.4, -0.4], properties["yaw"]["examples"])
@@ -369,21 +403,21 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_motion_events_separate_request_acceptance_from_feedback(self):
         nodes = make_nodes()
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = m20.M20LocoPlugin(nodes)
         plugin.dispatch("gait", {"transport": "native", "gait": "basic"})
         self.assertEqual(["motion_requested", "gait_requested"], [event["event"] for event in nodes.events])
         self.assertNotIn("gait_changed", [event["event"] for event in nodes.events])
 
     def test_motion_failure_is_published_and_reraised(self):
         nodes = make_nodes()
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = m20.M20LocoPlugin(nodes)
         with self.assertRaises(ValueError):
             plugin.dispatch("axis", {"x": 2, "y": 0, "yaw": 0})
         self.assertEqual("motion_command_failed", nodes.events[-1]["event"])
 
     def test_failed_zero_during_posture_change_reports_disarmed_stream(self):
         nodes = make_nodes()
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = m20.M20LocoPlugin(nodes)
         plugin.dispatch("velocity", {"transport": "ros2", "x": 0})
         nodes._publish_nav_cmd = Mock(side_effect=RuntimeError("DDS down"))
         with self.assertRaisesRegex(RuntimeError, "DDS down"):
@@ -398,7 +432,7 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_running_stream_disarms_on_loss_of_feedback(self):
         nodes = self.make_stream_nodes()
         self.addCleanup(self.stop_stream_nodes, nodes)
-        m20.M20MotionPlugin(nodes).dispatch("axis", {"x": 0.2, "duration": 0})
+        m20.M20LocoPlugin(nodes).dispatch("axis", {"x": 0.2, "duration": 0})
         with nodes._motion_condition:
             nodes.feedback(17, age=1.1)
             self.assertTrue(nodes._motion_condition.wait_for(lambda: nodes._motion_command is None, timeout=1))
@@ -439,7 +473,7 @@ class LynxM20ContractTests(unittest.TestCase):
         with (patch.multiple(runtime, configure_cyclonedds=Mock(), DualDomainROS2=Mock(),
                              ThreadingHTTPServer=Mock(return_value=server), start_registration=Mock()),
               patch.object(runtime.signal, "signal", handlers.__setitem__), patch("common.logsafe.install")):
-            runtime.run_driver(__file__, "test", "test", lambda *_: [m20.M20MotionPlugin(nodes)],
+            runtime.run_driver(__file__, "test", "test", lambda *_: [m20.M20LocoPlugin(nodes)],
                                config={"mcp_port": 9000})
 
     def test_switching_transport_stops_old_stream_before_new_command(self):
@@ -474,7 +508,7 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_motion_stream_is_not_a_ros_timer(self):
         source = (DRIVER / "device.py").read_text()
-        self.assertIn('name="m20-motion-stream"', source)
+        self.assertIn('name="m20-loco-stream"', source)
         self.assertNotIn("create_timer(0.05, self._send_active_native_velocity)", source)
         self.assertNotIn("create_timer(0.1, self._publish_active_velocity)", source)
 
@@ -516,7 +550,7 @@ class LynxM20ContractTests(unittest.TestCase):
                          "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
         nodes.rtsp_streams = {"camera_front": {"url": "rtsp://robot/front", "format": "video/h265"}}
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
-        plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
+        plugins = [m20.M20StatePlugin(nodes), m20.M20LocoPlugin(nodes),
                    m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
                    m20.M20DevicePlugin(nodes), m20.M20LightsPlugin(nodes),
                    m20.M20ProNavigationPlugin(nodes)]
@@ -533,7 +567,7 @@ class LynxM20ContractTests(unittest.TestCase):
                 nodes.charge_pub.publish.assert_not_called()
                 nodes.publish_motion_state.assert_not_called()
                 nodes.publish_motion_event.assert_not_called()
-                if name == "motion":
+                if name == "loco":
                     nodes.stop_velocity.assert_called_once()
                 else:
                     nodes.stop_velocity.assert_not_called()

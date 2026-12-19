@@ -11,12 +11,16 @@ import threading
 import time
 from array import array
 from collections import deque
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import contextmanager
+from uuid import uuid4
 
 from basic_server import GAITS, MOTION_STATES, BasicServerClient, error_code
+from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
+LOCO_TOOL = "loco"
 STREAM_STALE_AFTER_S = 3.0
 # Heartbeat reads wait 0.5 s between requests. Leave margin for the TCP round trip.
 MOTION_FEEDBACK_MAX_AGE_S = 1.0
@@ -27,6 +31,7 @@ STILL_SAMPLE_MAX_AGE_S = 0.25
 STILL_SPEED_M_S = 0.01
 STILL_YAW_RAD_S = 0.01
 TRANSITION_TIMEOUT_S = 10.0
+MAX_MOTION_DURATION_S = 60
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
 
@@ -83,6 +88,23 @@ def resolve_model_variant(config):
     return variant
 
 
+class _TimedMove(str):
+    """The runtime releases this action_id only after writing the MCP response."""
+    response_mark = "m20_loco_move"
+
+    def __new__(cls):
+        action_id = super().__new__(cls, f"m20_loco_{uuid4().hex}")
+        action_id.outcome = Future()
+        return action_id
+
+    def report(self):
+        try:
+            status, result = self.outcome.result(timeout=MAX_MOTION_DURATION_S + 5)
+        except FutureTimeout:
+            status, result = "error", {"reason": "motion_timeout"}
+        acp_notify(self, status, {**result, "physical_state_confirmed": False}, LOCO_TOOL, verify_ack=True)
+
+
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
@@ -127,7 +149,7 @@ class M20Nodes:
         self._motion_thread = threading.Thread(
             target=self._motion_stream_loop,
             daemon=True,
-            name="m20-motion-stream",
+            name="m20-loco-stream",
         )
         streams = [
             ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
@@ -258,7 +280,7 @@ class M20Nodes:
                 msg.data = json.dumps(_state_json_value(payload), ensure_ascii=False, allow_nan=False)
                 self.motion_event_pub.publish(msg)
             except Exception as exc:
-                print(f"[motion] event {event} failed: {exc}", flush=True)
+                print(f"[{LOCO_TOOL}] event {event} failed: {exc}", flush=True)
         return payload
 
     def _header(self, msg):
@@ -333,7 +355,7 @@ class M20Nodes:
             return result
         self._publish_nav_cmd((0.0, 0.0, 0.0) if zero else command["values"])
 
-    def _stop_stream_locked(self, command):
+    def _stop_stream_locked(self, command, reason="stopmotion", *, error=None):
         """Disarm first. Return the last send error after attempting all three zero frames."""
         self._motion_command = None
         self._motion_condition.notify_all()
@@ -345,6 +367,16 @@ class M20Nodes:
                 failure = exc
         if command.get("moving"):
             self._stopped_at = time.monotonic()
+        if action_id := command.get("action_id"):
+            result = {"reason": reason}
+            if error is not None:
+                result["error"] = str(error)
+            if failure is not None:
+                result["stop_error"] = str(failure)
+            status = "completed" if reason == "duration_expired" else "cancelled"
+            if error is not None or failure is not None or reason == "stream_watchdog_expired":
+                status = "error"
+            action_id.outcome.set_result((status, result))
         return failure
 
     @contextmanager
@@ -366,7 +398,8 @@ class M20Nodes:
 
             self._stand_started = None
             previous = command["motion"] if command else None
-            error = self._stop_stream_locked(command) if command else None
+            reason = action if stopping else "replaced"
+            error = self._stop_stream_locked(command, reason) if command else None
             if error is None or action == "soft_estop":
                 # Feedback can change while sending the old stream's zero frames.
                 if previous and require_feedback and not stopping:
@@ -389,11 +422,14 @@ class M20Nodes:
                 "motion": motion,
                 "moving": moving,
             }
+            action_id = _TimedMove() if duration > 0 else None
             result = self._send_stream_frame_locked(command)
             if transport == "native":
                 self.native_velocity_command = native_command
             else:
                 result = {"topic": self.config.get("topics", {}).get("nav_cmd", "/NAV_CMD")}
+            if action_id is not None:
+                command["action_id"] = result["action_id"] = action_id
             started = time.monotonic()
             command.update({
                 "started": started,
@@ -435,14 +471,15 @@ class M20Nodes:
             return
         gap = now - command["last_send"]
         if gap >= watchdog or now >= command["deadline"]:
-            error = self._stop_stream_locked(command)
+            reason = "stream_watchdog_expired" if gap >= watchdog else "duration_expired"
+            error = self._stop_stream_locked(command, reason)
             details = {"stop_error": str(error)} if error else {"stop_frames": 3}
-            details["previous"] = command["motion"]
+            details.update(previous=command["motion"], reason=reason)
             if gap >= watchdog:
-                details.update(reason="stream_watchdog_expired", stream_gap_seconds=gap)
+                details["stream_gap_seconds"] = gap
             else:
                 actual = time.monotonic() - command["started"]
-                details.update(reason="duration_expired", requested_duration=command["duration"],
+                details.update(requested_duration=command["duration"],
                                actual_stream_duration=actual, stop_delay=max(0.0, actual - command["duration"]))
             return "motion_stopped", details
         try:
@@ -452,7 +489,7 @@ class M20Nodes:
             command["last_send"] = time.monotonic()
             command["next_send"] = command["last_send"] + command["interval"]
         except Exception as exc:
-            failure = self._stop_stream_locked(command)
+            failure = self._stop_stream_locked(command, "refresh_failed", error=exc)
             error = f"{exc}; zero command failed: {failure}" if failure else str(exc)
             return "motion_command_failed", {
                 "action": command["motion"]["action"], "transport": command["transport"], "error": error,
@@ -728,7 +765,7 @@ class M20StatePlugin:
         }
 
 
-class M20MotionPlugin:
+class M20LocoPlugin:
     ACTIONS = {
         "stand": (["transport"], "起立（状态 0/3/4）；ROS 2 根据新反馈按 1→17 推进"),
         "lie": (["transport"], "状态 17 且静止后趴下"),
@@ -741,7 +778,7 @@ class M20MotionPlugin:
     def __init__(self, nodes):
         self.nodes = nodes
     def get_tool(self):
-        return tool("motion", "actuator", "山猫 M20 官方运动状态、步态和速度控制", action_schema(self.ACTIONS, {
+        schema = action_schema(self.ACTIONS, {
             "transport": {"type": "string", "enum": ["native", "ros2"], "default": "native", "description": "控制通道；推荐 native，axis 仅支持 native"},
             "gait": {"type": "string", "enum": list(GAITS), "description": "basic=基础，standard_stairs=标准楼梯，agile_flat=敏捷平地，agile_stairs=敏捷楼梯"},
             "x": {
@@ -759,8 +796,19 @@ class M20MotionPlugin:
                 "examples": [0.4, -0.4],
                 "description": "Use +/-0.4; +/-1 ~= 45deg; blank=0. Normalized axis example only. Rotation depends on duration. For velocity use rad/s.",
             },
-            "duration": {"type": "number", "minimum": 0, "maximum": 60, "default": 1, "description": "持续秒数；留空默认 1 秒，正数到期自动停止，明确输入 0 表示持续到显式 stopmotion"},
-    }))
+            "duration": {"type": "number", "minimum": 0, "maximum": MAX_MOTION_DURATION_S, "default": 1,
+                         "description": "持续秒数，留空默认 1 秒，正数到期自动停止，明确输入 0 表示持续到显式 stopmotion"},
+        })
+        schema["x-resource"] = "base"
+        schema["x-completion"] = {"actions": ["axis", "velocity"], "timeout": MAX_MOTION_DURATION_S + 10}
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stopmotion"},
+                             "on_interrupt_all": {"action": "stopmotion"}}
+        return tool(LOCO_TOOL, "actuator", "山猫 M20 官方运动状态、步态和速度控制", schema)
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, _TimedMove):
+            threading.Thread(target=action_id.report, name="m20-loco-acp", daemon=False).start()
+
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
 
@@ -797,9 +845,9 @@ class M20MotionPlugin:
             self.nodes.stop_velocity(reason="command")
             return {"state": "stopped"}
         if transport not in ("native", "ros2"):
-            raise ValueError(f"Unsupported motion transport: {transport}")
+            raise ValueError(f"Unsupported loco transport: {transport}")
         if action not in self.ACTIONS:
-            raise ValueError(f"Unsupported motion action: {action}")
+            raise ValueError(f"Unsupported loco action: {action}")
         if action in ("stand", "lie", "soft_estop", "gait"):
             if action == "gait":
                 gait = args.get("gait")
@@ -823,8 +871,8 @@ class M20MotionPlugin:
         for name in ("X", "Y", "Yaw"):
             values[name] = self._number(args, name.lower(), 0.0)
         duration = self._number(args, "duration", 1.0)
-        if not 0 <= duration <= 60:
-            raise ValueError("duration 必须在 [0, 60] 秒；0 表示持续到显式 stopmotion")
+        if not 0 <= duration <= MAX_MOTION_DURATION_S:
+            raise ValueError(f"duration 必须在 [0, {MAX_MOTION_DURATION_S}] 秒，0 表示持续到显式 stopmotion")
         if not all(-1 <= values[key] <= 1 for key in ("X", "Y", "Yaw")):
             raise ValueError(f"{action} 的 x/y/yaw 必须在 [-1, 1]")
         if transport == "native":
@@ -1022,7 +1070,7 @@ def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
+    plugins = [M20StatePlugin(nodes), M20LocoPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
         if config.get("battery", {}).get("enabled", True) is True:

@@ -39,7 +39,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 
 - `basic_server` 通过 TCP `10.21.31.103:30001` 发送可靠指令与心跳，通过 UDP `10.21.31.103:30000` 发送高频运动指令。驱动解析官方 16 字节帧头与 JSON ASDU，匹配回执并缓存状态上报。
 - ROS 2 / Fast DDS：`/MOTION_STATE`、`/GAIT`、`/NAV_CMD`、`/MOTION_INFO`、`/IMU`、前后雷达、硬急停、选配充电和 GNSS。
-- 运动控制由 [motion](#motion) 动作卡提供，支持原生协议与 ROS 2。
+- 运动控制由 [loco](#loco) 动作卡提供，支持原生协议与 ROS 2。
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
@@ -47,9 +47,11 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
-## Motion
+## Loco
 
-`motion` 默认使用 `native`。普通姿态、步态和每帧非零速度都要求最近 1 秒内收到有效的 `BasicStatus` 或 `/MOTION_INFO` 运动状态，独立于仪表盘的 3 秒显示门限。姿态或步态请求后须等待新反馈。
+原 `motion` 动作卡已更名为 `loco`。旧画布和 MCP 调用需将工具名改为 `loco`，动作名和参数保持不变。
+
+`loco` 默认使用 `native`。普通姿态、步态和每帧非零速度都要求最近 1 秒内收到有效的 `BasicStatus` 或 `/MOTION_INFO` 运动状态，独立于仪表盘的 3 秒显示门限。姿态或步态请求后须等待新反馈。
 
 驱动在读取 TCP 回执时处理 `BasicStatus` 上报。每次[原生心跳](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/)请求结束后等待 0.5 秒再发起下一次，实际间隔还包括 TCP 往返和等待共享连接的时间。ROS 2 的 [`/MOTION_INFO`](https://developer.deeprobotics.cn/docs/m20/guide/communication/ros2-dds/) 独立接收，两个通道均按实际接收时间判断有效性。
 
@@ -60,13 +62,14 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - `gait` 可选 `basic`、`standard_stairs`、`agile_flat`、`agile_stairs`。再次切换或趴下前，须有请求后的 `gait_state.gait` 或 `BasicStatus.Gait` 与目标一致，两者冲突时继续等待。明确拒绝会解除等待。10 秒后仍未确认时，下一次请求返回超时，需核实后重试。趴下时上报的 `Gait=0` 仅作为反馈保留。
 - `axis` 仅用原生通道，适用于常规或辅助模式，输入为归一化轴值。`velocity` 适用于导航模式，`x/y` 为 m/s，`yaw` 为 rad/s。两者的非零指令要求状态 17。卡片沿用各分量 [-1, 1] 的输入范围，有模式上报时会检查匹配关系，不自动切换模式。
 - `duration` 单位为秒，留空默认 1，正数最多 60，到期发送零速度。显式设为 0 时持续刷新，使用 `stopmotion` 停止。反馈过期、状态不再允许或刷新超时也会结束发送。
+- `loco` 声明底盘资源 `base`。定时 `axis` 和 `velocity` 返回 `action_id`，归零后通过 ACP 通知 Agent Core。按时结束且归零发送成功上报 `completed`，提前停止或被替换上报 `cancelled`，刷新、看门狗或归零异常上报 `error`。这些结果只描述驱动执行情况。持续移动（`duration=0`）不登记等待。系统中断 `on_interrupt_motion` 和 `on_interrupt_all` 均调用 `stopmotion`。
 - `stopmotion`、生命周期 `stop`、`soft_estop` 和关闭驱动会取消排队中的普通姿态和步态请求及 ROS 2 起立后续指令。停止和软急停无需反馈。原生软急停仍需等待共享连接可用，排队期间仅关闭驱动会取消它。已写入 TCP 的请求无法撤回。
 - 原生状态按字段计时，错误回执不能刷新运动许可。未知步态会清除缓存的步态，保留同帧有效的运动状态、模式和急停字段。TCP 超时会断开连接，已知控制模式限制和急停状态保留至同一来源明确更新，均不能替代新鲜运动状态。
 - 定时到期或看门狗触发时，`motion_stopped.reason` 记录停止原因。主动停止或切换普通指令时，若活动速度流的归零帧发送失败，驱动记录 `motion_stopped` 和 `stop_error`，此时只能确认驱动已停止刷新。
 
 原生 TCP 返回保留厂商报文，按 [basic_server 回执](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/)区分 `acknowledged`、`rejected`、`unconfirmed`、`invalid_reply` 和 `disabled`。只有明确的零错误码表示请求已被接受。ROS 2 的 `published`、速度流的 `streaming` 和本地停止的 `stopped` 只描述驱动操作。请通过后续 `motion_info` 的状态、步态及速度字段核实实机结果。
 
-[M20 Pro 运动验收记录](acceptance/basic-motion.md) 包含静止样本、默认偏置的计算依据和待验证的实机动作。
+[M20 Pro `loco` 运动验收记录](acceptance/basic-loco.md) 包含静止样本、默认偏置的计算依据和待验证的实机动作。
 
 ## 型号边界
 
