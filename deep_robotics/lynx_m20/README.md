@@ -31,6 +31,14 @@ M20 Pro 需要在 **GOS** 的雷达驱动配置 `/opt/robot/share/node_driver/co
 
 若 `stream_status` 报告 `publish_error`，可查询 `state.publish_errors` 定位失败的话题。单路发布成功后自动清除该路错误。Core 发布进程异常退出时驱动停止并由 Compose 的 `restart: always` 重启。
 
+## 遥控器输入 `remote_controller`
+
+在画布启动卡片后，驱动订阅 `/HANDLE_STEER`（`drdds/msg/Steer`），将收到的每帧输入按顺序转发到 `/{namespace}/lynx_m20/remote_controller`（`data/json`）。订阅与 Core 转发队列各保留最多 16 帧。等待和过期期间约每秒刷新一次状态。`info` 和 `read` 可查询当前状态。停止卡片会释放订阅并清空本次记录。
+
+`axis_x`、`axis_y`、`axis_z`、`axis_roll`、`axis_pitch`、`axis_yaw` 保留原始归一化值。任一轴绝对值超过 0.05 时，`nonzero_input` 为真。`input_stream_status` 为 `receiving` 时，全零也是有效样本。等待首帧（`waiting`）、轴值缺失或超出 [-1, 1]（`invalid`）、3 秒未收到新帧（`stale`）以及停止（`stopped`）时，轴值和 `nonzero_input` 均为 `null`。该话题无法确认按键、遥控器连接或控制权归属。卡片不发送运动指令。
+
+实机静置时可能长时间没有新消息。`last_valid_axes` 保存最近一次有效读数（含回中），`last_deflection_axes` 保存最近一次超过阈值的偏转。`last_valid_age_s` 和 `last_deflection_age_s` 分别表示距接收这两帧的秒数。两组历史读数仅供回看，实时输入请看 `fresh` 和 `axis_*`。
+
 ## 已实现接口
 
 Compose 部署的 Standard 和 Pro 都按到 `basic_server.host` 的 IPv4 路由选取机器人侧 DDS 源地址。多网卡部署也可在 `ros.robot_dds_address` 指定宿主机上已配置的机器人侧 IPv4 地址。Agent Core 使用单独挂载的回环配置。

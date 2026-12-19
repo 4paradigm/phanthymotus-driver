@@ -126,11 +126,12 @@ class RuntimeIntegrationTests(unittest.TestCase):
         expected = {card["name"] for card in manifest["cards"]}
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
-                ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
+                ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus", "Steer")}),
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
             "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
+            "rclpy.callback_groups": Mock(),
         }
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
@@ -146,7 +147,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
-                        for name in ("lidar", "lidar_rear", "state"):
+                        for name in ("lidar", "lidar_rear", "state", "remote_controller"):
                             self.assertEqual(1, sum(call[0] == "create_publisher" and
                                                     call.args[1] == f"/lynx_m20/lynx_m20/{name}"
                                                     for call in core.method_calls[:-1]))
