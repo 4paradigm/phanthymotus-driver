@@ -31,7 +31,12 @@ def _state_json_value(value):
 
 
 def pack_lidar_cloud(msg, *, reject_combined=True):
-    """Read strided PointCloud2 fields and pack the canvas's little-endian XYZ records."""
+    """Pack the Canvas preview directly from a PointCloud2 message."""
+    return _pack_xyz(_lidar_xyz(msg, reject_combined=reject_combined))
+
+
+def _lidar_xyz(msg, *, reject_combined):
+    """Decode a full PointCloud2 sweep before sampling for the Canvas preview."""
     import numpy as np
 
     w, h, step, row = msg.width, msg.height, msg.point_step, msg.row_step
@@ -56,12 +61,16 @@ def pack_lidar_cloud(msg, *, reject_combined=True):
         # Lynx Pro's combined output contains overlapping or consecutive 100 ms sweeps.
         if captured.size and ((np.diff(captured) < -0.025).any() or np.ptp(captured) > 0.15):
             raise ValueError("combined LiDAR cloud: enable send_separately on the robot")
-    indices = np.flatnonzero(valid)
-    if not len(indices):
+    if not valid.any():
         raise ValueError("PointCloud2 has no valid XYZ points")
-    if len(indices) > MAX_LIDAR_POINTS:
-        indices = indices[np.arange(MAX_LIDAR_POINTS) * len(indices) // MAX_LIDAR_POINTS]
-    xyz = xyz[indices]
+    return xyz if valid.all() else xyz[valid]
+
+
+def _pack_xyz(xyz):
+    import numpy as np
+
+    if len(xyz) > MAX_LIDAR_POINTS:
+        xyz = xyz[np.arange(MAX_LIDAR_POINTS) * len(xyz) // MAX_LIDAR_POINTS]
     return struct.pack("<II", 12, len(xyz)) + xyz.astype("<f4", copy=False).tobytes(), len(xyz)
 
 
@@ -135,6 +144,9 @@ class M20Nodes:
             ("joints", JointsData, "/JOINTS_DATA", "data/json", 20),
         ]
         if self.is_pro:
+            from deep_robotics.lynx_m20.laser_scan import M20LaserScanPlugin
+
+            self.laser_scan = M20LaserScanPlugin(self.core, namespace, STREAM_STALE_AFTER_S)
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
@@ -142,7 +154,8 @@ class M20Nodes:
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
             if msg_type is PointCloud2:
                 pub = self.core.create_publisher(UInt8MultiArray, core_topic, 1)
-                callback = self._lidar_callback(key, pub, UInt8MultiArray, reject_combined=self.is_pro)
+                callback = self._lidar_callback(key, pub, UInt8MultiArray, reject_combined=self.is_pro,
+                                                scan=self.laser_scan if self.is_pro else None)
                 qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
                 self.robot.create_subscription(msg_type, robot_topic, callback, qos)
                 continue
@@ -175,7 +188,7 @@ class M20Nodes:
                 self._received_at[key] = received_at
         return value
 
-    def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True):
+    def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True, scan=None):
         last_stamp, last_at, reset_stamp = 0, float("-inf"), None
 
         def publish(msg):
@@ -195,14 +208,17 @@ class M20Nodes:
             value = dict(received=True, frame_id=msg.header.frame_id, timestamp=time.time(),
                          point_count=msg.width * msg.height, output_points=0)
             try:
-                packet, value["output_points"] = pack_lidar_cloud(msg, reject_combined=reject_combined)
+                xyz = _lidar_xyz(msg, reject_combined=reject_combined)
+                packet, value["output_points"] = _pack_xyz(xyz)
             except ValueError as exc:
                 value["error"] = str(exc)
-                received_at = None
+                xyz = None
             else:
                 publisher.publish(array_type(data=array("B", packet)))
                 last_stamp, last_at, reset_stamp = stamp, received_at, None
-            self._record_stream(key, value, received_at)
+            self._record_stream(key, value, received_at if xyz is not None else None)
+            if scan is not None:
+                scan.observe(key, msg.header.frame_id, stamp, received_at, xyz)
 
         return publish
 
@@ -535,7 +551,7 @@ class M20StatePlugin:
             "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
             "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
             "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
-            "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
+            "pro_only_enabled": ["odometry", "localization", "navigation", "laser_scan"] if self.nodes.is_pro else [],
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
         }
@@ -819,7 +835,8 @@ def build_plugins(config, namespace, ros2):
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
-    if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if nodes.is_pro:
+        plugins.extend([M20ProNavigationPlugin(nodes), nodes.laser_scan])
     try:
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin

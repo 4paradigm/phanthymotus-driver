@@ -49,6 +49,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("laser_scan.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -143,7 +144,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     nodes = plugins[0].nodes
                     try:
                         names = {card["name"] for card in DriverBundle(plugins).get_all_tools()}
-                        self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
+                        pro_only = {"odometry", "navigation", "laser_scan"}
+                        self.assertEqual(expected | (pro_only if variant == "pro" else set()), names)
+                        cloud_type = imports["sensor_msgs.msg"].PointCloud2
+                        self.assertCountEqual([c.args[1] for c in robot.create_subscription.call_args_list
+                                               if c.args[0] is cloud_type], ["/LIDAR/POINTS", "/LIDAR/POINTS2"])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         for name in ("lidar", "lidar_rear", "state"):
