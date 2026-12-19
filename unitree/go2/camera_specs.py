@@ -17,7 +17,6 @@ clock and a dynamic `vendor.body_mount` (see body_mount.py).
 from __future__ import annotations
 
 import math
-import socket
 
 from common.camera_info import build
 
@@ -92,7 +91,7 @@ def declaration(*, topic: str, format: str, channel: str, namespace: str, width=
             if mount_epoch:
                 vendor.update(
                     clock_id=body_mount.CLOCK_ID,
-                    clock_reference={'domain_id': socket.gethostname() or 'go2_host',
+                    clock_reference={'domain_id': namespace or 'go2_host',
                                      'clock_id': 'host_realtime',
                                      'timestamp_basis': 'host_realtime'},
                     timestamp_semantics='source_capture_mapped',

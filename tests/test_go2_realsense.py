@@ -300,7 +300,11 @@ class StereoCaptureTests(unittest.TestCase):
                 self.assertIn(reason, sample['reason'])
                 self.assertEqual(self.info['body_mount']['unavailable'], 1)
                 self.assertEqual(self.info['body_mount']['last_reason'], sample['reason'])
-                source = 'host_processing' if domain == 'hardware' else 'source_capture_mapped'
+                if domain == 'hardware':
+                    stamp = self.published[1][1].header.stamp
+                    self.assertEqual((stamp.sec, stamp.nanosec, sample['stamp_ns']), (0, 0, 0))
+                    self.assertEqual(sample['stamp_source'], 'unavailable')
+                source = 'unavailable' if domain == 'hardware' else 'source_capture_mapped'
                 self.assertEqual(self.info['last_timestamp'], {'domain': domain, 'source': source})
 
     def test_worker_can_bind_the_rsusb_backend_identifier(self):

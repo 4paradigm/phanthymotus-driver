@@ -458,7 +458,7 @@ class CameraInfoTests(unittest.TestCase):
         gate.set()
         first.join(2)
         self.assertEqual(self.probe.call_count, 1)
-        self.plugin._read_intrinsics('card-a', {})
+        self.plugin.dispatch('config', {'instance_id': 'card-a'})
         self.assertEqual(self.probe.call_count, 1)
         decl, result = self.declaration()
         self.assertEqual(decl['source'], 'derived-from-K')
@@ -469,7 +469,9 @@ class CameraInfoTests(unittest.TestCase):
         ext._enumerate_ext_cameras.side_effect = itertools.chain([[]], itertools.repeat(self.devices))
         plugin = ext.ExtCameraPlugin({}, 'robot_a', None)
         self.assertEqual(plugin._available_devices, [])
+        ext._enumerate_ext_cameras.reset_mock()
         plugin.dispatch('start', {'instance_id': 'card-a', 'device_path': '/dev/video4', 'channel': 'depth'})
+        ext._enumerate_ext_cameras.assert_called_once_with()
         self.probe.assert_called_once_with('test-a')
         decl = plugin.dispatch('info', {'instance_id': 'card-a'})['camera_info'][0]
         self.assertEqual(decl['source'], 'derived-from-K')
@@ -496,7 +498,7 @@ class BodyMountDeclarationTests(unittest.TestCase):
         # The checks navi's camera.mount_topic() applies before using a mount.
         self.assertEqual(vendor['clock_reference']['clock_id'], 'host_realtime')
         self.assertEqual(vendor['clock_reference']['timestamp_basis'], 'host_realtime')
-        self.assertTrue(vendor['clock_reference']['domain_id'])
+        self.assertEqual(vendor['clock_reference']['domain_id'], 'robot_a')
         self.assertEqual(vendor['timestamp_semantics'], 'source_capture_mapped')
         self.assertEqual((mount['schema'], mount['mode'], mount['length_unit']),
                          ('motus.camera_mount/1', 'dynamic', 'm'))

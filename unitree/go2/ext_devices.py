@@ -812,7 +812,7 @@ class ExtCameraPlugin:
         except ValueError as exc:
             return [], str(exc)
 
-    def _read_intrinsics(self, instance_id, args):
+    def _read_intrinsics(self, instance_id, args, devices):
         """Probe the selected RealSense before `dispatch` takes the lock.
 
         A probe can take seconds; holding the lock for it would stall `info`
@@ -820,9 +820,7 @@ class ExtCameraPlugin:
         """
         with self._lock:
             path = args.get('device_path') or self._instance_configs.get(instance_id, {}).get('device_path')
-            # Re-enumerate as `_validate` does: a camera plugged in after start
-            # must be probed, not skipped from the startup list.
-            self._available_devices = devices = _enumerate_ext_cameras()
+            self._available_devices = devices
             device = next((d for d in devices if d['path'] == path), None) if path else (
                 devices[0] if devices else None)
             usb_path = (device or {}).get('usb_path')
@@ -863,14 +861,13 @@ class ExtCameraPlugin:
                                          'error': self._mount_error}
         return result
 
-    def _validate(self, cfg):
+    def _validate(self, cfg, devices):
         cfg = dict(cfg)
         channel = cfg.setdefault('channel', 'rgb')
         if channel not in ('rgb', 'depth', 'infrared'):
             raise ValueError('channel must be rgb, depth or infrared')
-        self._available_devices = _enumerate_ext_cameras()
-        path = cfg.get('device_path') or (self._available_devices[0]['path'] if self._available_devices else '')
-        device = next((d for d in self._available_devices if d['path'] == path), None)
+        path = cfg.get('device_path') or (devices[0]['path'] if devices else '')
+        device = next((d for d in devices if d['path'] == path), None)
         if device is None:
             raise ValueError('Selected external camera is unavailable')
         cfg['device_path'] = path
@@ -918,7 +915,11 @@ class ExtCameraPlugin:
     def dispatch(self, action, args):
         instance_id = args.get('instance_id', '')
         if action in ('config', 'start'):
-            self._read_intrinsics(instance_id, args)
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,127}', instance_id):
+                raise ValueError('A valid instance_id is required')
+            # One V4L2 snapshot for the probe and validation, outside the plugin lock.
+            devices = _enumerate_ext_cameras()
+            self._read_intrinsics(instance_id, args, devices)
         with self._lock:
             if action == 'info':
                 return self._info(instance_id)
@@ -932,15 +933,13 @@ class ExtCameraPlugin:
                 return self._info(instance_id)
             if action not in ('config', 'start'):
                 return None
-            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,127}', instance_id):
-                raise ValueError('A valid instance_id is required')
             if any(key != instance_id and key.replace('-', '_') == instance_id.replace('-', '_')
                    for key in self._instance_configs):
                 raise ValueError('instance_id collides with an existing ROS topic')
             supplied = {k: v for k, v in args.items() if k in
                         ('channel', 'device_path', 'device_name', 'fps', 'resolution', 'pixel_format')}
             previous = self._instance_configs.get(instance_id, {})
-            cfg, device = self._validate({**previous, **supplied})
+            cfg, device = self._validate({**previous, **supplied}, devices)
             changed = cfg != previous
             node = self._nodes.get(instance_id)
             if node is not None and changed:

@@ -272,12 +272,18 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
             msg = CompressedImage()
             stamp_ns = capture_ns(rs, frame)
             mapped = stamp_ns is not None
+            source = "source_capture_mapped"
+            if not mapped:
+                # Mounted depth promises a capture stamp. ROS zero means unset;
+                # processing time would make a queued frame look freshly captured.
+                if stream == "depth" and mount:
+                    stamp_ns, source = 0, "unavailable"
+                else:
+                    stamp_ns, source = time.time_ns(), "host_processing"
             status["timestamps"][stream] = {
                 "domain": str(frame.get_frame_timestamp_domain()),
-                "source": "source_capture_mapped" if mapped else "host_processing",
+                "source": source,
             }
-            if not mapped:
-                stamp_ns = time.time_ns()
             msg.header.stamp.sec = stamp_ns // 1_000_000_000
             msg.header.stamp.nanosec = stamp_ns % 1_000_000_000
             msg.header.frame_id = f"{namespace}_{stream}_optical"

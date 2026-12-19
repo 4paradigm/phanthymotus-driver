@@ -119,7 +119,7 @@ def sample(*, frame_id, epoch, stamp_ns, body_from_camera, pose, reason=None):
         "transform_direction": "body_from_camera", "parent_frame": "base_link",
         "origin": "ground_projected", "child_frame": frame_id,
         "epoch": epoch, "version": VERSION, "clock_id": CLOCK_ID,
-        "stamp_ns": stamp_ns, "stamp_source": "measurement",
+        "stamp_ns": stamp_ns, "stamp_source": "measurement" if stamp_ns else "unavailable",
     }
     if pose is None:
         payload["status"] = "unavailable"
