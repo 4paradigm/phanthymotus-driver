@@ -45,7 +45,13 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
 - 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
-- M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
+- M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、二维占据地图、定位初始化、单点导航、取消和状态查询。
+
+## 二维占据地图（仅 M20 Pro）
+
+在画布启动 `grid_map`，打开端口 0 查看障碍物、机器人位置和朝向。卡片复用 `/ODOM`，按最高 1 Hz 向 `/{namespace}/spatial/grid_map` 发布 `sensor/mapping`。停止卡片会暂停地图输出，其他卡片仍可使用里程计。
+
+卡片以 `RELIABLE + TRANSIENT_LOCAL` 订阅 `topics.grid_map`（默认 `/GRID_MAP`）。地图可为零时间戳的缓存帧。仅绘制占用值 ≥ 50 的栅格中心，最多 50,000 点。地图和位姿均须在 `map` 坐标系下。缺少有效位姿时不发送新画面，画布可能保留上一帧。通过 `info` 查看 `data_status`，连续 3 秒未收到更新的位姿时为 `stale_odometry`。卡片不启动建图或导航。
 
 ## 型号边界
 

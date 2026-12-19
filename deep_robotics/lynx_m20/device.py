@@ -135,6 +135,9 @@ class M20Nodes:
             ("joints", JointsData, "/JOINTS_DATA", "data/json", 20),
         ]
         if self.is_pro:
+            from deep_robotics.lynx_m20.grid_map import M20GridMapPlugin
+
+            self.grid_map = M20GridMapPlugin(self, namespace, topics.get("grid_map", "/GRID_MAP"))
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
@@ -226,6 +229,8 @@ class M20Nodes:
                 publisher.publish(output)
             else:
                 publisher.publish(msg)
+            if key == "odometry":
+                self.grid_map.on_odometry(msg, received_at)
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 motion_state = data.get("motion_state", {}).get("state")
@@ -535,7 +540,7 @@ class M20StatePlugin:
             "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
             "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
             "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
-            "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
+            "pro_only_enabled": ["odometry", "grid_map", "localization", "navigation"] if self.nodes.is_pro else [],
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
         }
@@ -819,7 +824,8 @@ def build_plugins(config, namespace, ros2):
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
-    if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if nodes.is_pro:
+        plugins.extend([nodes.grid_map, M20ProNavigationPlugin(nodes)])
     try:
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
