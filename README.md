@@ -14,6 +14,7 @@ Each driver is a standalone [MCP](https://modelcontextprotocol.io) HTTP server t
 | [`rokae/helios`](rokae/helios/README.md) | ROKAE Helios-2.1 | 15747 | Read-only 20-axis joints and dual-battery status with freshness information; closed-loop relative base motion; microphone array and speaker |
 | [`dobot/cra`](dobot/cra/README.md) | Dobot CRA V4 | 15746 | Official SDK; 30 Hz joint skeleton/angles and absolute joint motion |
 | `pico/4ultra` | PICO 4 Ultra | 15742 | Independent teleop_device; signed App, pairing, DDS controller input |
+| [`sony/dualsense`](sony/dualsense/README.md) | Sony DualSense (PS5) | 15752 | Independent teleop_device; pure-Python Linux evdev (USB-C/BT), unified motus.teleop.command/1 gamepad DDS stream |
 | `unitree/g1` | Unitree G1 Humanoid | 15701 | Locomotion, arm control, mic, speaker, LED, state monitoring |
 | `unitree/go1` | Unitree Go1 (EDU) Quadruped | 15715 | State, locomotion, camera (RGB/depth/pointcloud), ext peripherals, URDF |
 | `unitree/go2` | Unitree Go2 Quadruped | 15703 | Locomotion, obstacle avoidance, voice, video, navigation |

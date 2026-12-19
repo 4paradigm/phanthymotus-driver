@@ -19,6 +19,7 @@ FAKE_SDK = r'''
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 namespace franka {
 struct Duration { double seconds = 0.001; double toSec() const { return seconds; } };
 enum class RobotMode { kOther, kIdle, kMove, kGuiding, kReflex, kUserStopped, kAutomaticErrorRecovery };
@@ -35,6 +36,11 @@ struct JointPositions {
   bool motion_finished=false;
   explicit JointPositions(std::array<double,7> a):q(a){}
 };
+struct CartesianVelocities {
+  std::array<double,6> O_dP_EE;
+  bool motion_finished=false;
+  explicit CartesianVelocities(std::array<double,6> v):O_dP_EE(v){}
+};
 inline std::array<double,7> computeUpperLimitsJointVelocity(const std::array<double,7>&) {
   return {2,2,2,2,2,2,2};
 }
@@ -42,6 +48,7 @@ inline std::array<double,7> computeLowerLimitsJointVelocity(const std::array<dou
   return {-2,-2,-2,-2,-2,-2,-2};
 }
 inline JointPositions MotionFinished(JointPositions q) { q.motion_finished=true; return q; }
+inline CartesianVelocities MotionFinished(CartesianVelocities v) { v.motion_finished=true; return v; }
 struct ControlException:std::runtime_error { using std::runtime_error::runtime_error; };
 inline bool hasRealtimeKernel() { return std::getenv("FR3_FAKE_RT") != nullptr; }
 inline bool setCurrentThreadToHighestSchedulerPriority(std::string* error) {
@@ -85,8 +92,10 @@ class Robot {
           state_.current_errors=true; throw ControlException("Simulated collision");
         }
         auto command=cb(state_, Duration{tick++ == 0 ? 0.0 : 0.001});
-        state_.q_d=command.q;
-        if (!std::getenv("FR3_FAKE_NO_TRACKING")) state_.q=command.q;
+        if constexpr (std::is_same_v<decltype(command), JointPositions>) {
+          state_.q_d=command.q;
+          if (!std::getenv("FR3_FAKE_NO_TRACKING")) state_.q=command.q;
+        }
         if(command.motion_finished) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
@@ -281,6 +290,27 @@ class NativeSessionTest(NativeProcessCase):
         result = self.terminal(item)
         self.assertEqual(result["status"], "failed")
         self.assertIn("errors", result["error"])
+
+    def test_cartesian_vel_stream_and_stop(self):
+        item = self.start()
+        self.send(item, "CART_VEL_START cv1 0.18 0.65 150")
+        self.wait_for(item, lambda r: r.get("command_id") == "cv1" and r.get("status") == "running")
+        self.send(item, "CART_VEL 0.08 -0.04 0 0 0.2 0")
+        self.send(item, "CART_VEL_STOP cv1")
+        result = self.terminal(item)
+        self.assertEqual(result["command_id"], "cv1")
+        self.assertEqual(result["status"], "cancelled")
+
+    def test_cartesian_vel_watchdog_finishes_cleanly(self):
+        item = self.start()
+        self.send(item, "CART_VEL_START cv2 0.18 0.65 50")
+        self.wait_for(item, lambda r: r.get("command_id") == "cv2" and r.get("status") == "running")
+        self.send(item, "CART_VEL 0.05 0 0 0 0 0")
+        # Stop feeding: watchdog trips after 50ms and ramps smoothly to zero -> succeeded
+        result = self.terminal(item)
+        self.assertEqual(result["command_id"], "cv2")
+        self.assertEqual(result["status"], "succeeded")
+        self.assertIn("native_watchdog_timeout", result.get("error") or "")
 
 
 if __name__ == "__main__":

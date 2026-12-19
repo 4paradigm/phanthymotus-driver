@@ -1,7 +1,8 @@
 #include <franka/rate_limiting.h>
-// One connection per robot: idle state reads and joint control never overlap.
-// stdin: MOVE id speed_rad_s tolerance_rad timeout_s q1..q7 | STOP id | QUIT
+// One connection per robot: idle state reads and joint/Cartesian control never overlap.
+// stdin: MOVE id speed_rad_s tolerance_rad timeout_s q1..q7 | CART_VEL_START id max_lin max_ang watchdog_ms | CART_VEL vx vy vz wx wy wz | CART_VEL_STOP id | STOP id | QUIT
 // stdout: newline-delimited state JSON and asynchronous motion/stop events.
+#include "cartesian_vel.h"
 #include "joint_motion.h"
 
 #include <franka/control_tools.h>
@@ -179,13 +180,18 @@ class Session {
           return !quitting_ && !interrupted && !pending_;
         });
         if (pending_) {
+          bool run_cart_vel = false;
           fr3::Command command;
+          fr3::CartVelCommand cart_cmd;
           {
             std::lock_guard<std::mutex> lock(command_mutex_);
-            command = command_;
+            run_cart_vel = is_cart_vel_;
+            if (run_cart_vel) cart_cmd = cart_vel_command_;
+            else command = command_;
             pending_ = false;
           }
-          execute(command);
+          if (run_cart_vel) execute_cart_vel(cart_cmd);
+          else execute(command);
         }
       }
     } catch (...) {
@@ -240,7 +246,7 @@ class Session {
           std::cout << ",\"captured_ns\":" << ns(current.captured)
                     << ",\"published_ns\":" << ns(Clock::now())
                     << ",\"robot_mode\":" << current.mode
-                    << ",\"capabilities\":[\"joint_position\"],";
+                    << ",\"capabilities\":[\"joint_position\",\"cartesian_velocity\"],";
           write_realtime(std::cout, rt_);
           std::cout << "}\n";
         }
@@ -264,6 +270,60 @@ class Session {
   }
 
   void accept(const std::string& line) {
+    if (fr3::is_cart_vel_line(line)) {
+      fr3::CartVelCommand incoming;
+      try { incoming = fr3::parse_cart_vel_command(line); }
+      catch (const std::exception& error) {
+        std::istringstream input(line);
+        std::string action, id;
+        input >> action >> id;
+        if (action == "CART_VEL") {
+          std::lock_guard<std::mutex> lock(command_mutex_);
+          if (busy_ && is_cart_vel_) {
+            cart_vel_mailbox_.write(fr3::Twist{});
+            cart_vel_stop_ = true;
+          }
+        } else {
+          event("motion", fr3::valid_cart_id(id) ? id : "", "rejected", error.what());
+        }
+        return;
+      }
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      if (incoming.action == fr3::CartVelAction::kUpdate) {
+        if (busy_ && is_cart_vel_ && !cart_vel_stop_ && !cancelled_ && !quitting_) {
+          cart_vel_mailbox_.write(
+              fr3::clamp_twist(incoming.velocity, cart_vel_command_.max_lin, cart_vel_command_.max_ang));
+        }
+        return;
+      }
+      if (incoming.action == fr3::CartVelAction::kStop) {
+        if (!busy_ || !is_cart_vel_ || incoming.id != cart_vel_command_.id) {
+          event("stop", incoming.id, "idle");
+        } else {
+          cart_vel_mailbox_.write(fr3::Twist{});
+          cart_vel_stop_ = true;
+        }
+        return;
+      }
+      if (!rt_.ready() || quitting_ || busy_) {
+        event("motion", incoming.id, "rejected", !rt_.ready() ? rt_.error :
+              (busy_ ? "Robot already has an active motion" : "Session is stopping"));
+        return;
+      }
+      cart_vel_command_ = incoming;
+      command_ = fr3::Command{};
+      command_.id = incoming.id;
+      is_cart_vel_ = true;
+      busy_ = true;
+      cancelled_ = false;
+      cart_vel_stop_ = false;
+      stop_called_ = false;
+      stop_error_.clear();
+      cart_vel_mailbox_.reset();
+      event("motion", cart_vel_command_.id, "accepted");
+      pending_ = true;
+      return;
+    }
     fr3::Command incoming;
     try { incoming = fr3::parse_command(line); }
     catch (const std::exception& error) {
@@ -274,12 +334,13 @@ class Session {
       return;
     }
     std::lock_guard<std::mutex> lock(command_mutex_);
-    if (incoming.action == "QUIT") { quitting_ = true; cancelled_ = true; return; }
+    if (incoming.action == "QUIT") { quitting_ = true; cancelled_ = true; cart_vel_stop_ = true; return; }
     if (incoming.action == "STOP") {
       if (!busy_ || incoming.id != command_.id) {
         event("stop", incoming.id, "idle");
       } else {
         cancelled_ = true;
+        cart_vel_stop_ = true;
       }
       return;
     }
@@ -289,8 +350,10 @@ class Session {
       return;
     }
     command_ = incoming;
+    is_cart_vel_ = false;
     busy_ = true;
     cancelled_ = false;
+    cart_vel_stop_ = false;
     stop_called_ = false;
     stop_error_.clear();
     event("motion", command_.id, "accepted", "", &command_.target);
@@ -460,9 +523,115 @@ class Session {
     busy_ = false;
   }
 
+  void execute_cart_vel(const fr3::CartVelCommand& cmd) {
+    std::string failure;
+    bool watchdog_tripped = false;
+    std::uint64_t step_count = 0;
+    bool first_cmd_received = false;
+    try {
+      if (!cancelled_ && !cart_vel_stop_ && !quitting_ && !interrupted) {
+        auto initial = robot_.readOnce();
+        sample(initial);
+        if (!stationary(initial)) {
+          throw std::runtime_error("Robot must be idle and stationary before motion");
+        }
+        fr3::CartesianVelController controller(cmd.max_lin, cmd.max_ang, cmd.watchdog_ms);
+        std::uint64_t last_seq = 0;
+        bool first = true;
+        event("motion", cmd.id, "running");
+        robot_.control([&](const franka::RobotState& state,
+                           franka::Duration period) -> franka::CartesianVelocities {
+          sample(state);
+          if (abort_control_) {
+            throw std::runtime_error("Control aborted because its command/stop channel failed");
+          }
+          if (first) {
+            first = false;
+            if (!stationary(state) && state.robot_mode != franka::RobotMode::kMove) {
+              throw std::runtime_error("Robot changed mode before control startup");
+            }
+            if (cancelled_ || cart_vel_stop_ || quitting_ || interrupted) {
+              return franka::MotionFinished(
+                  franka::CartesianVelocities({0.0, 0.0, 0.0, 0.0, 0.0, 0.0}));
+            }
+          }
+          in_control_ = true;
+          fr3::Twist next_target{};
+          if (cart_vel_mailbox_.try_read(last_seq, next_target)) {
+            first_cmd_received = true;
+            controller.set_target(next_target);
+          }
+          if (cart_vel_stop_ || cancelled_ || quitting_ || interrupted) {
+            controller.request_stop();
+          }
+          ++step_count;
+          const auto result = controller.step(period.toSec());
+          if (result.watchdog_tripped) {
+            watchdog_tripped = true;
+          }
+          franka::CartesianVelocities output(result.velocity);
+          if (result.finished) {
+            return franka::MotionFinished(output);
+          }
+          return output;
+        }, franka::ControllerMode::kJointImpedance, true);
+      }
+    } catch (const franka::ControlException& exception) {
+      if (!cancelled_) failure = exception.what();
+    } catch (const std::exception& exception) {
+      failure = exception.what();
+    }
+    in_control_ = false;
+    if (abort_control_ && failure.empty()) {
+      failure = "Control aborted because its command/stop channel failed";
+    }
+    {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      if (!stop_error_.empty()) failure = "Backend stop failed: " + stop_error_;
+    }
+    try {
+      const auto deadline = Clock::now() + std::chrono::seconds(2);
+      bool settled = false;
+      do {
+        const auto state = robot_.readOnce();
+        sample(state);
+        settled = stationary(state);
+        if (settled) break;
+        if (static_cast<bool>(state.current_errors)) {
+          std::ostringstream details;
+          details << state.current_errors;
+          const std::string errors = "Robot motion errors: " + details.str();
+          failure = failure.empty() ? errors : failure + "; " + errors;
+          break;
+        }
+      } while (Clock::now() < deadline);
+      if (!settled && failure.empty()) {
+        failure = "Robot did not confirm an idle, stationary state";
+      }
+    } catch (const std::exception& exception) {
+      failure = exception.what();
+    }
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    if (!failure.empty()) {
+      event("motion", cmd.id, "failed", failure);
+    } else if (cancelled_ || cart_vel_stop_) {
+      event("motion", cmd.id, "cancelled");
+      event("stop", cmd.id, "stopped");
+    } else if (watchdog_tripped) {
+      event("motion", cmd.id, "succeeded",
+            "native_watchdog_timeout (steps=" + std::to_string(step_count) +
+            ", cmd_rx=" + (first_cmd_received ? "1" : "0") + ")");
+    } else {
+      event("motion", cmd.id, "succeeded");
+    }
+    is_cart_vel_ = false;
+    busy_ = false;
+  }
+
   void finish_threads() {
     quitting_ = true;
     cancelled_ = true;
+    cart_vel_stop_ = true;
     input_done_ = true;
     if (input_.joinable()) input_.join();
     output_done_ = true;
@@ -474,11 +643,15 @@ class Session {
   Samples samples_;
   Clock::time_point next_sample_{};
   std::atomic<bool> quitting_{false}, pending_{false}, cancelled_{false}, in_control_{false};
+  std::atomic<bool> cart_vel_stop_{false};
   std::atomic<bool> abort_control_{false};
   std::atomic<bool> input_done_{false}, output_done_{false};
   std::atomic<Clock::duration::rep> last_output_{Clock::now().time_since_epoch().count()};
   std::mutex command_mutex_, event_mutex_;
   fr3::Command command_;
+  fr3::CartVelCommand cart_vel_command_;
+  fr3::CartVelMailbox cart_vel_mailbox_;
+  bool is_cart_vel_ = false;
   bool busy_ = false, stop_called_ = false;
   std::string stop_error_;
   std::deque<std::string> events_;

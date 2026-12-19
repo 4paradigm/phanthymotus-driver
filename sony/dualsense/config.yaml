@@ -1,0 +1,5 @@
+mcp_port: 15752
+device_path: ""
+publish_hz: 50
+deadzone: 0.08
+reader_watchdog_ms: 500

@@ -5,6 +5,8 @@ import pytest
 from common.teleop_contract import (
     COMMAND_SCHEMA, FEEDBACK_SCHEMA, COMMAND_TOPIC, STATE_TOPIC, TRACKING_FRAME, command_from_input,
     topics, binding_from_topic, validate_input, validate_operation, validate_feedback,
+    GAMEPAD_KIND, GAMEPAD_FORMAT, GAMEPAD_TOPIC, MAX_GAMEPAD_AGE_NS,
+    GAMEPAD_AXES, GAMEPAD_BUTTONS, host_clock_id, build_gamepad_input, validate_gamepad_input,
 )
 
 NOW = 1_000_000_000
@@ -197,3 +199,71 @@ def test_extension_keeps_finite_json_object_contract(extension):
     frame['extensions'] = extension
     with pytest.raises(ValueError):
         validate_input(frame, **OPTIONS)
+
+
+def gamepad_frame():
+    return build_gamepad_input(
+        instance_id="dualsense_0",
+        device_id="dualsense-usb0",
+        clock_id="boot-test",
+        sequence=1,
+        connection_epoch=1,
+        space_epoch=0,
+        received_monotonic_ns=NOW,
+        last_event_monotonic_ns=NOW - 5_000_000,
+        connected=True,
+        active=True,
+        deadman_left=True,
+        deadman_right=False,
+        boost=False,
+        axes={name: 0.0 for name in GAMEPAD_AXES},
+        buttons={name: (name == "l1") for name in GAMEPAD_BUTTONS},
+    )
+
+
+def test_gamepad_input_round_trip_and_constants():
+    assert GAMEPAD_KIND == "gamepad"
+    assert GAMEPAD_FORMAT == "data/teleop-gamepad"
+    assert GAMEPAD_TOPIC == "/teleop/gamepad"
+    assert MAX_GAMEPAD_AGE_NS == 150_000_000
+    assert isinstance(host_clock_id(), str) and len(host_clock_id()) > 0
+
+    raw = json.loads(json.dumps(gamepad_frame()))
+    admitted = validate_gamepad_input(raw, clock_id="boot-test", now_ns=NOW, instance_id="dualsense_0")
+    assert admitted == raw
+    raw["controls"]["axes"]["ly"]["value"][0] = 0.9
+    assert admitted["controls"]["axes"]["ly"]["value"] == [0.0]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("schema", "motus.gamepad/1"),
+    ("kind", "input"),
+    ("clock_id", "other-boot"),
+    ("received_monotonic_ns", NOW + 1),
+    ("received_monotonic_ns", NOW - MAX_GAMEPAD_AGE_NS - 1),
+    ("connected", "true"),
+    ("deadman_left", 1),
+    ("last_event_monotonic_ns", -1),
+])
+def test_gamepad_input_rejects_bad_header_or_stale(key, value):
+    frame = gamepad_frame()
+    frame[key] = value
+    with pytest.raises(ValueError):
+        validate_gamepad_input(frame, clock_id="boot-test", now_ns=NOW)
+
+
+def test_gamepad_input_rejects_bad_axes_and_buttons():
+    bad_trigger = gamepad_frame()
+    bad_trigger["controls"]["axes"]["l2"]["value"] = [-0.1]
+    with pytest.raises(ValueError):
+        validate_gamepad_input(bad_trigger, clock_id="boot-test", now_ns=NOW)
+
+    bad_dpad = gamepad_frame()
+    bad_dpad["controls"]["axes"]["dpad_x"]["value"] = [0.5]
+    with pytest.raises(ValueError):
+        validate_gamepad_input(bad_dpad, clock_id="boot-test", now_ns=NOW)
+
+    missing_btn = gamepad_frame()
+    del missing_btn["controls"]["buttons"]["ps"]
+    with pytest.raises(ValueError):
+        validate_gamepad_input(missing_btn, clock_id="boot-test", now_ns=NOW)
