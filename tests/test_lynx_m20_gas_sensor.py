@@ -116,6 +116,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_authorized_deployment_starts_relay(self):
         import os
+        from gas_sensor import gas_config
         from unittest.mock import patch, Mock
         fake=Mock()
         fake.recv.side_effect=[packet(),OSError("closed")]
@@ -123,8 +124,8 @@ class DeploymentTests(unittest.TestCase):
         msg=types.ModuleType("std_msgs.msg")
         msg.String=type("String",(),{"data":""})
         std.msg=msg
-        with patch.dict(os.environ,{"M20_GAS_RELAY_EXCLUSIVE":"true"}):
-            card=GasSensorPlugin(Mock(),"test",{"enabled":True,"allow_exclusive_registration":False})
+        with patch.dict(os.environ,{"M20_GAS_RELAY_EXCLUSIVE":"true"},clear=True):
+            card=GasSensorPlugin(Mock(),"test",gas_config({}))
         with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":msg}),patch("gas_sensor.socket.socket",return_value=fake):
             card.start()
             card.worker.join(1)
@@ -172,7 +173,7 @@ class DeploymentTests(unittest.TestCase):
         spec.loader.exec_module(device)
         with patch.dict(os.environ, {"CONFIG_PATH": str(DRIVER/"config.yaml")}):
             config=load_config(str(DRIVER/"main.py"))
-        self.assertIs(config["gas_sensor"]["enabled"],False)
+        self.assertIs(config["gas_sensor"]["enabled"],True)
         self.assertIs(config["gas_sensor"]["allow_exclusive_registration"],False)
         def make_nodes(cfg, namespace, ros2):
             pro=cfg.get("model_variant")=="pro"
@@ -181,10 +182,11 @@ class DeploymentTests(unittest.TestCase):
         enabled={"enabled":True}
         # (variant, gas_sensor section or None=missing, M20_GAS_SENSOR_ENABLED, registered)
         for mode, section, env, expected_gas in [
-            ("pro", None, None, False), ("pro", config["gas_sensor"], None, False),
+            ("pro", None, None, True), ("pro", config["gas_sensor"], None, True),
             ("pro", enabled, None, True), ("pro", {"enabled":False}, None, False),
             ("pro", None, "true", True), ("pro", config["gas_sensor"], "true", True),
             ("pro", enabled, "false", False), ("pro", enabled, "typo", False),
+            ("standard", None, None, False), ("standard", config["gas_sensor"], None, False),
             ("standard", enabled, None, False), ("standard", enabled, "true", False),
         ]:
             cfg={**config}
@@ -201,6 +203,20 @@ class DeploymentTests(unittest.TestCase):
                 self.assertEqual(expected_gas,prepare.called)
                 self.assertEqual(mode=="pro","navigation" in names)
                 self.assertEqual(mode=="pro","odometry" in names)
+
+    def test_default_pro_card_explains_blocked_relay_without_opening_socket(self):
+        import os
+        from gas_sensor import gas_config
+        with patch.dict(os.environ, {}, clear=True), patch("gas_sensor.socket.socket") as sock:
+            card=GasSensorPlugin(None,"test",gas_config({}))
+            self.assertEqual("error",card.start()["state"])
+            for action in ("info", "query", "gas_sensor"):
+                info=card.dispatch(action,{})
+                self.assertEqual("error",info["state"])
+                self.assertIn("M20_GAS_RELAY_EXCLUSIVE",info["error"])
+                self.assertFalse(info["fresh"])
+                self.assertEqual("—",info["Oxygen"])
+            sock.assert_not_called()
 
     def test_deployment_switches_come_only_from_env_file(self):
         import yaml

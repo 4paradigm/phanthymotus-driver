@@ -106,18 +106,22 @@ or unverified hardware metrics are provided. It has no public action, query
 button or arguments: the bundle lifecycle starts it, it publishes `data/json`
 samples on `/<ns>/lynx_m20/gas_sensor`, and `info` reports the latest values.
 
-It is off by default and registers only when all of these hold:
+On M20 Pro, the card is discoverable by default, including when its config
+section is absent. Standard never registers it. Set
+`M20_GAS_SENSOR_ENABLED=false` in `/opt/phanthy-motus/.env` (or
+`gas_sensor.enabled: false` in YAML) to explicitly hide it.
 
-- `M20_MODEL_VARIANT=pro` (Standard never registers the card);
-- `M20_GAS_SENSOR_ENABLED=true` in `/opt/phanthy-motus/.env`
-  (or `gas_sensor.enabled: true` in the image config);
-- for the receiver to open, `M20_GAS_RELAY_EXCLUSIVE=true` in the same `.env`.
+Discovery never acquires the relay. The vendor relay keeps only its last
+receiver, so the operator must confirm on site that nothing else consumes it
+before setting `M20_GAS_RELAY_EXCLUSIVE=true` in the host's persistent
+`/opt/phanthy-motus/.env`. Without that authorization, the registered card
+reports an error with unavailable values and does not create a UDP socket.
 
-The vendor relay keeps only its last receiver, so set `M20_GAS_RELAY_EXCLUSIVE`
-only after on-site confirmation that nothing else consumes the relay. Both
-variables reach the container through `env_file`; `service.yml` deliberately
-does not list them, because a Compose default would override `.env`. An absent
-variable keeps the YAML default; `false` or any value other than `true` fails
+Both variables reach the container through the standard `env_file`, so the
+device-specific authorization is reused across official PR-image switches
+until explicitly revoked. `service.yml` deliberately does not list them in
+`environment`, because a Compose default would override `.env`. An absent
+variable keeps its YAML default; `false` or any value other than `true` fails
 closed. MCP arguments cannot authorize the takeover.
 
 `start` registers the receiver once (repeated start does not register twice).

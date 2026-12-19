@@ -143,7 +143,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     nodes = plugins[0].nodes
                     try:
                         names = {card["name"] for card in DriverBundle(plugins).get_all_tools()}
-                        self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
+                        self.assertEqual(expected | ({"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()), names)
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         for name in ("lidar", "lidar_rear", "state"):
@@ -162,9 +162,18 @@ class RuntimeIntegrationTests(unittest.TestCase):
                             for card in bundle.get_all_tools():
                                 name = card["name"]
                                 with self.subTest(card=name):
-                                    self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
-                                    start = "running" if card.get("topic_out") else "ready"
-                                    self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
+                                    if name == "gas_sensor":
+                                        info = bundle.dispatch(name, {"action": "info"})
+                                        self.assertEqual("error", info["state"])
+                                        self.assertIn("M20_GAS_RELAY_EXCLUSIVE", info["error"])
+                                        self.assertFalse(info["fresh"])
+                                        with patch("gas_sensor.socket.socket") as sock:
+                                            self.assertEqual("error", bundle.dispatch(name, {"action": "start"})["state"])
+                                            sock.assert_not_called()
+                                    else:
+                                        self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
+                                        start = "running" if card.get("topic_out") else "ready"
+                                        self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
                                     self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
                             safe_stop.assert_called_once_with(reason="command")
                         native.request.assert_not_called()

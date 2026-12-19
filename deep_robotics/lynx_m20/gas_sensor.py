@@ -1,4 +1,4 @@
-"""Opt-in read-only interface to the installed gas-modbus UDP relay."""
+"""Read-only gas telemetry with opt-in exclusive UDP relay acquisition."""
 import json
 import math
 import os
@@ -28,7 +28,7 @@ def env_flag(name, default):
 
 def gas_config(config):
     """Image defaults plus the deployment switch delivered through env_file."""
-    cfg = {"enabled": False, **config.get("gas_sensor", {})}
+    cfg = {"enabled": True, **config.get("gas_sensor", {})}
     cfg["enabled"] = env_flag("M20_GAS_SENSOR_ENABLED", cfg["enabled"] is True)
     return cfg
 
@@ -116,9 +116,13 @@ class GasSensorPlugin:
                 label: _format_display_value(self.sample.get(key), unit) if fresh else "—"
                 for key, label, unit in DISPLAY_CHANNELS
             }
-            state = "error" if self.error or self._stop_pending else ("running" if running else "ready")
-            return {**values, "state": state, "fresh": fresh, "age_s": age,
-                    "topic_out": self.get_tool()["topic_out"]}
+            blocked = self.cfg.get("enabled") is True and not self.exclusive_authorized
+            state = "error" if blocked or self.error or self._stop_pending else ("running" if running else "ready")
+            result = {**values, "state": state, "fresh": fresh, "age_s": age,
+                      "topic_out": self.get_tool()["topic_out"]}
+            if blocked:
+                result["error"] = "Exclusive relay registration requires on-site confirmation and M20_GAS_RELAY_EXCLUSIVE=true"
+            return result
 
     def _publish(self, stopped=False):
         from std_msgs.msg import String
@@ -195,10 +199,7 @@ class GasSensorPlugin:
                     return {"state": "error", "error": "gas worker still stopping"}
                 return self._info()
             if not self.exclusive_authorized:
-                return {
-                    "state": "error",
-                    "error": "Exclusive relay registration requires on-site confirmation and M20_GAS_RELAY_EXCLUSIVE=true",
-                }
+                return self._info()
             self.prepare_publisher()
             self._clear_sample()
             self.cancel.clear()
