@@ -33,11 +33,13 @@ M20 Pro 需要在 **GOS** 的雷达驱动配置 `/opt/robot/share/node_driver/co
 
 ## 遥控器输入 `remote_controller`
 
-在画布启动卡片后，驱动订阅 `/HANDLE_STEER`（`drdds/msg/Steer`），将收到的每帧输入按顺序转发到 `/{namespace}/lynx_m20/remote_controller`（`data/json`）。订阅与 Core 转发队列各保留最多 16 帧。等待和过期期间约每秒刷新一次状态。`info` 和 `read` 可查询当前状态。停止卡片会释放订阅并清空本次记录。
+Standard 和 Pro 驱动启动时即订阅 `/HANDLE_STEER`（`drdds/msg/Steer`），可用 `config.yaml` 的 `topics.remote_controller` 覆盖输入话题。画布的 `start` 和 `stop` 只标记卡片生命周期，订阅和历史记录随驱动保留。输入按接收顺序转发到 `/{namespace}/lynx_m20/remote_controller`（`data/json`），订阅和 Core 转发队列的深度均为 16。
 
-`axis_x`、`axis_y`、`axis_z`、`axis_roll`、`axis_pitch`、`axis_yaw` 保留原始归一化值。任一轴绝对值超过 0.05 时，`nonzero_input` 为真。`input_stream_status` 为 `receiving` 时，全零也是有效样本。等待首帧（`waiting`）、轴值缺失或超出 [-1, 1]（`invalid`）、3 秒未收到新帧（`stale`）以及停止（`stopped`）时，轴值和 `nonzero_input` 均为 `null`。该话题无法确认按键、遥控器连接或控制权归属。卡片不发送运动指令。
+`axis_x`、`axis_y`、`axis_z`、`axis_roll`、`axis_pitch`、`axis_yaw` 为归一化输入。`input_stream_status` 为 `receiving` 时，全零也是有效样本。任一轴绝对值严格超过 0.05 时 `nonzero_input` 为真，阈值按原厂 float32 精度比较。
 
-实机静置时可能长时间没有新消息。`last_valid_axes` 保存最近一次有效读数（含回中），`last_deflection_axes` 保存最近一次超过阈值的偏转。`last_valid_age_s` 和 `last_deflection_age_s` 分别表示距接收这两帧的秒数。两组历史读数仅供回看，实时输入请看 `fresh` 和 `axis_*`。
+等待首帧（`waiting`）、轴值缺失或超出 [-1, 1]（`invalid`）、3 秒未收到新帧（`stale`）时，实时轴值和 `nonzero_input` 均为 `null`。`state.remote_controller` 和 `state.stream_status.remote_controller` 每秒更新，等待和过期状态同步到卡片。静置时话题可能长时间无新帧，无法据此判断遥控器连接或控制权。卡片不发送运动指令。
+
+画布未启动时也可通过 `info` 和 `read` 查询发布端数量、当前输入和历史读数。`last_valid_axes` 包含最近有效帧（含回中），`last_deflection_axes` 保存最近一次超过阈值的偏转，对应的 `last_valid_age_s` 和 `last_deflection_age_s` 为距接收时刻的秒数。历史字段只随查询返回。
 
 ## 已实现接口
 
@@ -46,7 +48,7 @@ Compose 部署的 Standard 和 Pro 都按到 `basic_server.host` 的 IPv4 路由
 Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 HTTP 端口再注册。退出时由同一处停止插件，回收 M20 的 DDS 发布进程，再关闭 ROS 上下文并等待执行器线程退出。
 
 - `basic_server` 原生协议：TCP `10.21.31.103:30001` 可靠指令与 1 Hz 心跳，UDP `10.21.31.103:30000` 高频运动指令；包含官方 16 字节帧头、JSON ASDU、响应关联与状态上报缓存。
-- ROS 2 / Fast DDS：`/MOTION_STATE`、`/GAIT`、`/NAV_CMD`、`/MOTION_INFO`、`/IMU`、前后雷达、硬急停、选配充电和 GNSS。
+- ROS 2 / Fast DDS：`/MOTION_STATE`、`/GAIT`、`/NAV_CMD`、`/MOTION_INFO`、`/IMU`、`/HANDLE_STEER`（遥控器输入）、前后雷达、硬急停、选配充电和 GNSS。
 - 运动：起立、趴下、软急停、4 种官方步态、归一化轴控制、导航速度与停止。`axis`/`velocity` 支持 `duration`：留空默认 1 秒，大于 0 时持续刷新并到期自动归零，明确设为 0 时持续到独立 `stop`；底层 0.5 秒失联看门狗保持生效。ROS 2 起立会按文档等待反馈后执行 `state=1 → state=17`。
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。

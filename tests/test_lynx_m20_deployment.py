@@ -131,11 +131,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
-            "rclpy.callback_groups": Mock(),
         }
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
+                core.errors.return_value = {}
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -156,9 +156,13 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                 for call in core.method_calls[:-1]))
                         self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
                         self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
+                        self.assertEqual("/HANDLE_STEER", nodes.streams["remote_controller"]["robot_topic"])
+                        core.create_publisher.assert_any_call(imports["std_msgs.msg"].String,
+                                                              "/lynx_m20/lynx_m20/remote_controller", 16, latest_only=False)
                         # Exercise every actually registered Card for each model,
                         # not just representative fake state-stream names.
                         bundle = DriverBundle(plugins)
+                        self.assertIn("remote_controller", bundle.dispatch("capabilities", {})["standard"])
                         with patch.object(nodes, "stop_velocity") as safe_stop:
                             for card in bundle.get_all_tools():
                                 name = card["name"]

@@ -20,6 +20,23 @@ MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4,
 STREAM_STALE_AFTER_S = 3.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
+STEER_AXES = ("x", "y", "z", "roll", "pitch", "yaw")
+# SteerValue is float32. Its encoded 0.05 is slightly larger than Python's 0.05.
+STEER_DEADZONE = array("f", [0.05])[0]
+
+
+def _remote_frame(data, state="fresh", age_s=0.0):
+    if state == "fresh" and not all(
+        type(data.get(k)) in (float, int) and -1 <= data[k] <= 1 for k in STEER_AXES
+    ):
+        state = "invalid"
+    fresh = state == "fresh"
+    return {
+        "input_stream_status": "receiving" if fresh else state,
+        "fresh": fresh, "valid": fresh, "last_sample_age_s": age_s,
+        "nonzero_input": any(abs(data[k]) > STEER_DEADZONE for k in STEER_AXES) if fresh else None,
+        **{f"axis_{k}": data[k] if fresh else None for k in STEER_AXES},
+    }
 
 
 def _state_json_value(value):
@@ -76,7 +93,7 @@ def resolve_model_variant(config):
 
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
-        from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
+        from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus, Steer
         from nav_msgs.msg import Odometry
         from sensor_msgs.msg import Imu, PointCloud2
         from std_msgs.msg import String, UInt8MultiArray
@@ -103,6 +120,7 @@ class M20Nodes:
         self._header_lock = threading.Lock()
         self.values = {}
         self._received_at = {}
+        self._remote_history = {}
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -133,6 +151,7 @@ class M20Nodes:
             ("charge_status", StdStatus, "/CHARGE_STATUS", "data/json", 10),
             ("gps", NavSat, "/GPS", "data/json", 10),
             ("joints", JointsData, "/JOINTS_DATA", "data/json", 20),
+            ("remote_controller", Steer, "/HANDLE_STEER", "data/json", 16),
         ]
         if self.is_pro:
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
@@ -148,12 +167,18 @@ class M20Nodes:
                 continue
             as_json = fmt == "data/json"
             core_msg_type = String if as_json else msg_type
-            pub = self.core.create_publisher(core_msg_type, core_topic, depth)
+            qos = depth
+            if key == "remote_controller":
+                # Preserve brief deflections followed by a return to center.
+                qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
+                self._remote_pub = pub = self.core.create_publisher(core_msg_type, core_topic, depth, latest_only=False)
+            else:
+                pub = self.core.create_publisher(core_msg_type, core_topic, depth)
             self.robot.create_subscription(
                 msg_type,
                 robot_topic,
                 self._callback(key, pub, as_json=as_json, string_type=String),
-                depth,
+                qos,
             )
 
         self._start_state_stream(String, f"/{namespace}/lynx_m20/state")
@@ -163,8 +188,13 @@ class M20Nodes:
         self.state_output = [{"topic": topic, "format": "data/json"}]
         publisher = self.core.create_publisher(string_type, topic, 1)
         def publish():
-            payload = json.dumps(self.snapshot(), ensure_ascii=False, allow_nan=False)
+            snapshot = self.snapshot()
+            payload = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
             publisher.publish(string_type(data=payload))
+            # HANDLE_STEER can go silent at rest. Clear old live axes on the same 1 Hz tick.
+            remote = snapshot["remote_controller"]
+            if remote["input_stream_status"] in ("waiting", "stale"):
+                self._remote_pub.publish(string_type(data=json.dumps(remote, allow_nan=False)))
         self.robot.create_timer(1.0, publish)
 
     def _record_stream(self, key, value, received_at):
@@ -173,6 +203,11 @@ class M20Nodes:
             self.values[key] = value
             if received_at is not None:
                 self._received_at[key] = received_at
+            if key == "remote_controller" and value["valid"]:
+                axes = {k: value[f"axis_{k}"] for k in STEER_AXES}
+                self._remote_history["last_valid"] = axes, received_at
+                if value["nonzero_input"]:
+                    self._remote_history["last_deflection"] = axes, received_at
         return value
 
     def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True):
@@ -217,6 +252,9 @@ class M20Nodes:
                     if not header.get("frame_id"):
                         value.pop("header", None)
                     value.update(timestamp=time.time(), stamp_source="received")
+            elif key == "remote_controller":
+                data = value.get("data")
+                value = _remote_frame(data if isinstance(data, dict) else {})
             value = self._record_stream(key, value, received_at)
             if as_json:
                 if string_type is None:
@@ -439,6 +477,8 @@ class M20Nodes:
         with self.lock:
             now = time.monotonic()
             values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in self.streams})
+            if "remote_controller" in self.streams:
+                values["remote_controller"] = self._remote_view(values["stream_status"]["remote_controller"])
         if errors:
             values["publish_errors"] = errors
         motion = values.get("motion_info", {})
@@ -459,8 +499,29 @@ class M20Nodes:
             state = "waiting"
         elif age >= STREAM_STALE_AFTER_S:
             state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
+        elif key == "remote_controller" and not self.values[key]["valid"]:
+            state = "invalid"
         return dict(robot_topic=self.streams[key]["robot_topic"], state=state,
                     age_s=None if age is None else round(age, 3))
+
+    def _remote_view(self, status):
+        if status["state"] == "fresh":
+            return dict(self.values["remote_controller"], last_sample_age_s=status["age_s"])
+        return _remote_frame({}, status["state"], status["age_s"])
+
+    def remote_status(self):
+        errors = self.core.errors()
+        with self.lock:
+            now = time.monotonic()
+            status = self._stream_status("remote_controller", now, errors)
+            result = self._remote_view(status)
+            for name in ("last_valid", "last_deflection"):
+                axes, stamp = self._remote_history.get(name, (None, None))
+                result[f"{name}_axes"] = axes.copy() if axes is not None else None
+                result[f"{name}_age_s"] = None if stamp is None else round(now - stamp, 3)
+        result["robot_topic"] = status["robot_topic"]
+        result["source_publishers"] = self.robot.count_publishers(status["robot_topic"])
+        return result
 
     def lidar_status(self, key):
         errors = self.core.errors()
@@ -519,6 +580,11 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == "remote_controller" and action not in ("start", "stop"):
+            if action not in ("info", "read", name):
+                raise ValueError(f"Unsupported remote_controller action: {action}")
+            return {"state": "ready" if action == "info" else "running",
+                    "topic_out": self._topic_out(name), **self.nodes.remote_status()}
         if action in ("info", "start"):
             if output := self._topic_out(name):
                 return {"state": "running" if action == "start" else "ready", "topic_out": output}
@@ -534,7 +600,7 @@ class M20StatePlugin:
         if name == "capabilities": return {
             "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
             "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
-            "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
+            "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "remote_controller", "hard_estop", "optional_gps", "optional_autonomous_charging"],
             "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
@@ -648,140 +714,6 @@ class M20MotionEventsPlugin:
             return {"state": "idle"}
         return {"state": "ready" if action == "info" else "running",
                 "topic": self.nodes.motion_event_topic, "format": "data/json"}
-
-
-class M20RemoteControllerPlugin:
-    """Observe HANDLE_STEER only while the Canvas card is running."""
-
-    AXES = ("x", "y", "z", "roll", "pitch", "yaw")
-    QUEUE_DEPTH = 16
-    DEADZONE = array("f", [0.05])[0]  # Compare against the same float32 value as Steer.
-
-    def __init__(self, nodes, namespace):
-        from std_msgs.msg import String
-
-        self._robot = nodes.robot
-        self._topic = f"/{namespace}/lynx_m20/remote_controller"
-        # A short deflection and its release are separate input events.
-        self._publisher = nodes.core.create_publisher(String, self._topic, self.QUEUE_DEPTH, latest_only=False)
-        self._lock = threading.Lock()
-        self._closed = False
-        self._session = None
-        self._clear_input()
-
-    def _clear_input(self):
-        self._axes = self._received = self._nonzero = None
-        self._last_valid = self._valid_at = None
-        self._last_deflection = self._deflected_at = None
-
-    def get_tool(self):
-        return tool("remote_controller", "sensor", "山猫 M20 遥控器六轴输入（仅观测，不判定接管）",
-                    topic_out=[{"topic": self._topic, "format": "data/json"}])
-
-    def start(self):
-        pass  # The bundle starts before Canvas requests a subscription.
-
-    def _subscribe(self):
-        from drdds.msg import Steer
-        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-        from rclpy.qos import QoSProfile, ReliabilityPolicy
-
-        # Keep input ordered without waiting behind LiDAR callbacks. The group
-        # also identifies the session so callbacks from a previous start expire.
-        session = MutuallyExclusiveCallbackGroup()
-        qos = QoSProfile(depth=self.QUEUE_DEPTH, reliability=ReliabilityPolicy.BEST_EFFORT)
-        self._sub = self._robot.create_subscription(
-            Steer, "/HANDLE_STEER", lambda msg: self._receive(session, msg), qos, callback_group=session)
-        try:
-            self._timer = self._robot.create_timer(0.1, lambda: self._heartbeat(session), callback_group=session)
-        except Exception:
-            self._robot.destroy_subscription(self._sub)
-            raise
-        self._session = session
-        self._last_status = None
-
-    def _unsubscribe(self):
-        if self._session is not None:
-            self._session = None
-            self._clear_input()
-            self._robot.destroy_timer(self._timer)
-            self._robot.destroy_subscription(self._sub)
-
-    def stop(self):
-        with self._lock:
-            self._closed = True
-            self._unsubscribe()
-
-    def _receive(self, session, msg):
-        with self._lock:
-            if session is not self._session:
-                return
-            data = getattr(msg, "data", None)
-            axes = tuple(getattr(data, key, None) for key in self.AXES)
-            valid = all(type(v) in (int, float) and -1 <= v <= 1 for v in axes)
-            self._axes = axes if valid else None
-            self._received = time.monotonic()
-            if valid:
-                self._last_valid, self._valid_at = axes, self._received
-                self._nonzero = any(abs(v) > self.DEADZONE for v in axes)
-                if self._nonzero:
-                    self._last_deflection, self._deflected_at = axes, self._received
-            self._publish_locked(self._received)
-
-    def _snapshot(self, now):
-        age = None if self._received is None else now - self._received
-        if self._session is None:
-            status = "stopped"
-        elif age is None:
-            status = "waiting"
-        elif age >= STREAM_STALE_AFTER_S:
-            status = "stale"
-        elif self._axes is None:
-            status = "invalid"
-        else:
-            status = "receiving"
-        axes = self._axes if status == "receiving" else None
-        return {
-            "input_stream_status": status, "fresh": axes is not None,
-            "last_sample_age_s": None if age is None else round(age, 3),
-            "nonzero_input": self._nonzero if axes is not None else None,
-            **{f"axis_{key}": axes[i] if axes is not None else None for i, key in enumerate(self.AXES)},
-            "last_valid_axes": dict(zip(self.AXES, self._last_valid)) if self._last_valid else None,
-            "last_valid_age_s": None if self._valid_at is None else round(now - self._valid_at, 3),
-            "last_deflection_axes": dict(zip(self.AXES, self._last_deflection)) if self._last_deflection else None,
-            "last_deflection_age_s": None if self._deflected_at is None else round(now - self._deflected_at, 3),
-        }
-
-    def _publish_locked(self, now):
-        from std_msgs.msg import String
-
-        sample = self._snapshot(now)
-        self._publisher.publish(String(data=json.dumps(sample, allow_nan=False)))
-        self._last_status, self._published_at = sample["input_stream_status"], now
-
-    def _heartbeat(self, session):
-        with self._lock:
-            if session is not self._session:
-                return
-            now = time.monotonic()
-            if self._received is not None and now - self._received < STREAM_STALE_AFTER_S:
-                return
-            # Announce expiry once, then refresh the age for late viewers.
-            if self._last_status not in ("waiting", "stale") or now - self._published_at >= 1:
-                self._publish_locked(now)
-
-    def dispatch(self, action, args):
-        with self._lock:
-            if action == "stop":
-                self._unsubscribe()
-                return {"state": "idle"}
-            if action == "start" and self._session is None and not self._closed:
-                self._subscribe()
-            if action in ("start", "info", "read", "remote_controller"):
-                state = "running" if self._session else "ready"
-                return {"state": "closed" if self._closed else state,
-                        "topic_out": self.get_tool()["topic_out"], **self._snapshot(time.monotonic())}
-        return None
 
 
 class M20ChargePlugin:
@@ -955,7 +887,6 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
-        plugins.append(M20RemoteControllerPlugin(nodes, namespace))
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 

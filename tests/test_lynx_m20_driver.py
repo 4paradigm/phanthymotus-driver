@@ -74,140 +74,119 @@ class FakeNodes:
 
 class RemoteControllerTests(unittest.TestCase):
     def setUp(self):
-        self.modules = {
-            "std_msgs.msg": SimpleNamespace(String=SimpleNamespace),
-            "drdds.msg": SimpleNamespace(Steer=object),
-            "rclpy.callback_groups": SimpleNamespace(MutuallyExclusiveCallbackGroup=object),
-            "rclpy.qos": Mock(),
-        }
-        imports = patch.dict(sys.modules, self.modules)
-        imports.start()
-        self.addCleanup(imports.stop)
-        self.nodes = Mock()
-        self.card = m20.M20RemoteControllerPlugin(self.nodes, "host")
-        self.addCleanup(self.card.stop)
-        self.robot = self.nodes.robot
-        self.publish = self.nodes.core.create_publisher.return_value.publish
+        from common.vendor_runtime import DriverBundle
 
-    def start_card(self):
-        self.card.dispatch("start", {})
-        return self.robot.create_subscription.call_args.args[2], self.robot.create_timer.call_args.args[1]
+        self.robot, core, outputs = Mock(), Mock(), {}
+        self.robot.count_publishers.return_value = 1
+        core.errors.return_value = {}
+        core.create_publisher.side_effect = lambda cls, topic, depth, **kw: outputs.setdefault(topic, Mock())
+        modules = {name: Mock() for name in ("drdds.msg", "nav_msgs.msg", "sensor_msgs.msg", "rclpy.qos")}
+        modules["rclpy.qos"].QoSProfile = SimpleNamespace
+        modules["rclpy.node"] = Mock(Node=Mock(return_value=self.robot))
+        modules["domain_bridge"] = Mock(CoreBridge=Mock(return_value=core))
+        modules["std_msgs.msg"] = SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=object)
+        config = {"topics": {"remote_controller": "/test/handle"}, "basic_server": {"enabled": False}}
+        with patch.dict(sys.modules, modules), patch("threading.Thread"):
+            plugins = m20.build_plugins(config, "host", Mock())
+        self.addCleanup(plugins[0].nodes.close, stop_motion=False)
+        self.bundle = DriverBundle(plugins)
+        sub, = (call for call in self.robot.create_subscription.call_args_list
+                if call.args[:2] == (modules["drdds.msg"].Steer, "/test/handle"))
+        self.assertEqual(16, sub.args[3].depth)
+        self.assertEqual(modules["rclpy.qos"].ReliabilityPolicy.BEST_EFFORT, sub.args[3].reliability)
+        self.receive = sub.args[2]
+        self.tick = self.robot.create_timer.call_args.args[1]
+        self.publish = outputs["/host/lynx_m20/remote_controller"].publish
+        self.state = outputs["/host/lynx_m20/state"].publish
 
-    @staticmethod
-    def steer(**axes):
+    def query(self, action):
+        return self.bundle.dispatch("remote_controller", {"action": action})
+
+    def steer(self, **axes):
         data = dict(x=0., y=0., z=0., roll=0., pitch=0., yaw=0.)
-        return SimpleNamespace(data=SimpleNamespace(**{**data, **axes}))
+        self.receive(SimpleNamespace(data=SimpleNamespace(**{**data, **axes})))
 
     def output(self):
         return json.loads(self.publish.call_args.args[0].data)
 
+    def test_subscription_is_independent_of_canvas_lifecycle(self):
+        count = self.robot.create_subscription.call_count
+        card, = (t for t in self.bundle.get_all_tools() if t["name"] == "remote_controller")
+        self.assertEqual(("sensor", False), (card["type"], card["multiInstance"]))
+        self.assertEqual([{"topic": "/host/lynx_m20/remote_controller", "format": "data/json"}], card["topic_out"])
+        self.assertEqual("waiting", self.query("info")["input_stream_status"])
+        self.assertIsNone(self.query("read")["last_deflection_axes"])
+        self.steer(x=.5)
+        self.assertEqual(.5, self.query("read")["axis_x"])
+        self.assertEqual("/test/handle", self.query("info")["robot_topic"])
+        self.robot.count_publishers.assert_called_with("/test/handle")
+        self.assertEqual("running", self.query("start")["state"])
+        self.assertEqual("idle", self.query("stop")["state"])
+        self.steer()
+        self.assertEqual(0., self.bundle.dispatch("remote_controller", {})["axis_x"])
+        self.assertEqual(.5, self.query("info")["last_deflection_axes"]["x"])
+        self.assertEqual(count, self.robot.create_subscription.call_count)
+        self.robot.destroy_subscription.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "Unsupported remote_controller action"):
+            self.query("unknown")
+
     def test_short_steering_burst_reaches_core_before_return_to_center(self):
-        receive, tick = self.start_card()
-        self.nodes.core.create_publisher.assert_called_once_with(
-            SimpleNamespace, "/host/lynx_m20/remote_controller", 16, latest_only=False)
-        sub = self.robot.create_subscription.call_args
-        self.assertGreaterEqual(self.modules["rclpy.qos"].QoSProfile.call_args.kwargs["depth"], 8)
-        self.assertIs(sub.kwargs["callback_group"], self.robot.create_timer.call_args.kwargs["callback_group"])
-        # No timer tick between deflection and release, even with identical receipt times.
         boundary, = struct.unpack("<f", struct.pack("<f", -.05))
         values = [-.01, -.02, -.035, -.04, boundary, -.08, -.06, 0.]
-        with patch.object(m20.time, "monotonic", return_value=10.):
+        with patch.object(m20.time, "monotonic", return_value=10.) as clock:
             for x in values:
-                receive(self.steer(x=x))
-            tick()
+                self.steer(x=x)
+            self.tick()
+            clock.return_value = 14.
+            info = self.query("read")
         frames = [json.loads(call.args[0].data) for call in self.publish.call_args_list]
         self.assertEqual(values, [frame["axis_x"] for frame in frames])
-        self.assertFalse(frames[4]["nonzero_input"])
-        self.assertTrue(frames[-2]["nonzero_input"])
-        self.assertFalse(frames[-1]["nonzero_input"])
-        with patch.object(m20.time, "monotonic", return_value=14.):
-            tick()
-        self.assertIsNone(self.output()["axis_x"])
-        self.assertEqual(0., self.output()["last_valid_axes"]["x"])
-        self.assertEqual(-.06, self.output()["last_deflection_axes"]["x"])
-        self.assertEqual(4., self.output()["last_deflection_age_s"])
+        self.assertEqual([False] * 5 + [True, True, False], [frame["nonzero_input"] for frame in frames])
+        self.assertFalse(any("last_deflection_axes" in f or "last_valid_axes" in f for f in frames))
+        self.assertEqual(0., info["last_valid_axes"]["x"])
+        self.assertEqual(-.06, info["last_deflection_axes"]["x"])
+        self.assertEqual(4., info["last_deflection_age_s"])
 
-    def test_waiting_neutral_latest_axes_and_expiry(self):
-        definition = self.card.get_tool()
-        self.assertEqual(("remote_controller", "sensor", False),
-                         (definition["name"], definition["type"], definition["multiInstance"]))
-        self.assertEqual([{"topic": "/host/lynx_m20/remote_controller", "format": "data/json"}],
-                         definition["topic_out"])
-        self.card.start()
-        self.robot.create_subscription.assert_not_called()
-        receive, tick = self.start_card()
-        self.assertEqual((object, "/HANDLE_STEER"), self.robot.create_subscription.call_args.args[:2])
-        self.assertEqual(0.1, self.robot.create_timer.call_args.args[0])
-        tick()
+    def test_state_and_remote_share_freshness_and_one_timer(self):
+        self.robot.create_timer.assert_called_once_with(1.0, self.tick)
+        self.tick()
         self.assertEqual("waiting", self.output()["input_stream_status"])
         self.assertIsNone(self.output()["axis_x"])
+        axes = dict(x=-1., y=1., z=.04, roll=-.3, pitch=.5, yaw=-.7)
         with patch.object(m20.time, "monotonic", return_value=10.) as clock:
-            receive(self.steer())
-            tick()
-            self.assertTrue(self.output()["fresh"])
-            self.assertFalse(self.output()["nonzero_input"])
-            clock.return_value = 10.1
-            receive(self.steer(x=.1))
-            axes = dict(x=-1., y=1., z=.04, roll=-.3, pitch=.5, yaw=-.7)
-            receive(self.steer(**axes))
-            tick()
-            tick()
-            self.assertEqual(4, self.publish.call_count)
-            self.assertTrue(self.output()["nonzero_input"])
+            self.steer(**axes)
             self.assertEqual(axes, {k: self.output()["axis_" + k] for k in axes})
-            self.assertEqual(-1., self.card.dispatch("read", {})["axis_x"])
-            clock.return_value = 13.1
-            tick()
+            self.tick()
+            state = json.loads(self.state.call_args.args[0].data)
+            self.assertEqual("fresh", state["stream_status"]["remote_controller"]["state"])
+            self.assertEqual(self.output(), state["remote_controller"])
+            clock.return_value = 13.
+            self.tick()
+            state = self.bundle.dispatch("state", {"action": "read"})
+            self.assertEqual("stale", state["stream_status"]["remote_controller"]["state"])
+            self.assertEqual(self.output(), state["remote_controller"])
             self.assertEqual("stale", self.output()["input_stream_status"])
             self.assertIsNone(self.output()["axis_x"])
-            self.assertIsNone(self.card.dispatch("info", {})["nonzero_input"])
-            self.assertEqual(axes, self.output()["last_valid_axes"])
-            self.assertEqual(3., self.output()["last_valid_age_s"])
-            clock.return_value = 14.2
-            tick()
-            self.assertEqual(4.1, self.output()["last_valid_age_s"])
-            self.assertFalse(self.output()["fresh"])
+            self.assertIsNone(self.query("info")["nonzero_input"])
+            self.assertEqual(axes, self.query("info")["last_valid_axes"])
+            self.assertEqual(3., self.query("read")["last_valid_age_s"])
 
     def test_bad_input_clears_all_axes_then_recovers(self):
-        receive, tick = self.start_card()
+        self.steer(x=1.)
         for value in (None, True, 1.01, -1.01, float("nan"), float("inf")):
             with self.subTest(value=value):
-                receive(self.steer(x=1.))
-                receive(self.steer(yaw=value))
-                tick()
-                self.assertEqual("invalid", self.output()["input_stream_status"])
+                self.steer(yaw=value)
+                self.assertFalse(self.output()["valid"])
                 self.assertIsNone(self.output()["axis_x"])
-                self.assertEqual(1., self.output()["last_valid_axes"]["x"])
                 self.assertIsNone(self.output()["nonzero_input"])
-                self.assertFalse(self.output()["fresh"])
-        receive(self.steer(roll=.04))
-        tick()
+                self.assertEqual(1., self.query("read")["last_valid_axes"]["x"])
+        self.receive(SimpleNamespace(data=SimpleNamespace(x=0.)))
+        state = self.bundle.dispatch("state", {"action": "read"})
+        self.assertEqual("invalid", state["stream_status"]["remote_controller"]["state"])
+        self.assertEqual("invalid", self.query("info")["input_stream_status"])
+        self.steer(roll=.04)
         self.assertEqual(.04, self.output()["axis_roll"])
         self.assertFalse(self.output()["nonzero_input"])
-
-    def test_restart_rejects_callbacks_from_previous_subscription(self):
-        receive, tick = self.start_card()
-        self.start_card()
-        self.robot.create_subscription.assert_called_once()
-        receive(self.steer(x=1.))
-        self.publish.assert_called_once()
-        self.publish.reset_mock()
-        for _ in range(2):
-            self.card.dispatch("stop", {})
-        self.robot.destroy_subscription.assert_called_once_with(self.robot.create_subscription.return_value)
-        self.robot.destroy_timer.assert_called_once_with(self.robot.create_timer.return_value)
-        _, new_tick = self.start_card()
-        receive(self.steer(x=-1.))
-        tick()
-        self.publish.assert_not_called()
-        new_tick()
-        self.assertEqual("waiting", self.output()["input_stream_status"])
-        self.assertIsNone(self.output()["last_valid_axes"])
-        self.assertIsNone(self.output()["last_deflection_axes"])
-        self.card.stop()
-        self.assertEqual("closed", self.card.dispatch("start", {})["state"])
-        self.robot.create_publisher.assert_not_called()
-        self.nodes.native.request.assert_not_called()
 
 
 class LynxM20ContractTests(unittest.TestCase):
@@ -481,7 +460,9 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes = Mock()
         nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
+                         "remote_controller": {"topic": "/host/lynx_m20/remote_controller", "format": "data/json"},
                          "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
+        nodes.remote_status.return_value = {}
         nodes.rtsp_streams = {"camera_front": {"url": "rtsp://robot/front", "format": "video/h265"}}
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
@@ -542,7 +523,7 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_ros2_uses_official_fastdds_topics_and_pinned_drdds(self):
         config = (DRIVER / "config.yaml").read_text()
         dockerfile = (DRIVER / "Dockerfile").read_text()
-        for topic in ("/MOTION_STATE", "/GAIT", "/NAV_CMD", "/MOTION_INFO", "/IMU", "/LIDAR/POINTS", "/HES_STATUS", "/CHARGE", "/JOINTS_DATA"):
+        for topic in ("/MOTION_STATE", "/GAIT", "/NAV_CMD", "/MOTION_INFO", "/IMU", "/LIDAR/POINTS", "/HES_STATUS", "/CHARGE", "/JOINTS_DATA", "/HANDLE_STEER"):
             self.assertIn(topic, config)
         self.assertIn("rmw_fastrtps_cpp", dockerfile)
         self.assertIn("a0d1a29eec5c4db5a9107595bb51e3be8122b86c", dockerfile)
