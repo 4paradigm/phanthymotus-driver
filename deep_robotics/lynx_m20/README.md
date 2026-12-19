@@ -121,15 +121,16 @@ M20_MODEL_VARIANT=pro
 M20_INSPECTION_CAMERA_ENABLED=true
 M20_HIKVISION_ALLOW_INSECURE_RTSP=true
 M20_HIKVISION_TLS_SERVER_NAME=<CN of this robot's camera certificate>
-M20_HIKVISION_CREDENTIAL_FILE=<host path of the credential JSON>
-M20_HIKVISION_CA_FILE=<host path of the device TLS certificate>
 ```
 
-and place the two host files: the credential JSON
-(`{"username": ..., "password": ...}`) and the device certificate. They are
-bound read-only to `/run/secrets/m20_hikvision.json` and
-`/run/secrets/m20_hikvision_device_cert.pem`; unset paths fall back to
-`/dev/null`, which keeps the container startable with the card disabled.
+Provision the root-owned directory
+`/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision` (mode 0700)
+once, containing `m20_hikvision.json` (`{"username": ..., "password": ...}`,
+mode 0600) and `m20_hikvision_device_cert.pem` (mode 0600).
+The directory is bound read-only to `/run/secrets` in both standard
+deployments and `run-pr-image.sh`. Existing installations can copy the two
+files here with the indicated permissions; host-path variables are no longer needed.
+If unprovisioned, Compose creates an empty directory; other cards still start.
 Never put credentials in YAML, `.env` or Git.
 
 These variables overlay only the `inspection_camera` section of the image
