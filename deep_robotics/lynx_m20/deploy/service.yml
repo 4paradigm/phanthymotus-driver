@@ -4,6 +4,19 @@ deep-robotics-lynx-m20:
   network_mode: host
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # Optional inspection_camera secrets; paths come from /opt/phanthy-motus/.env.
+    - type: bind
+      source: ${M20_HIKVISION_CREDENTIAL_FILE:-/dev/null}
+      target: /run/secrets/m20_hikvision.json
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${M20_HIKVISION_CA_FILE:-/dev/null}
+      target: /run/secrets/m20_hikvision_device_cert.pem
+      read_only: true
+      bind:
+        create_host_path: false
   env_file:
     - /opt/phanthy-motus/.env
   environment:
