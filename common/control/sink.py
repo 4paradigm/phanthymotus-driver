@@ -167,9 +167,12 @@ class ControlSink:
             holding an arm in the air indefinitely while the agent believes the
             action is still running.
         escalate_after: consecutive watchdog periods before escalating.
-        hold_on_command_expiry: for velocity sinks, also call on_watchdog when
+        hold_on_command_expiry: also call on_watchdog when
             the applied command or its observation expires. These holds do not
-            count toward the command-loss watchdog escalation.
+            count toward the command-loss watchdog escalation. An all-zero
+            twist is already a stop, but a zero joint position is a target.
+        reject_out_of_range_targets: check requested position bounds before
+            step clamping as well as checking the applied command afterward.
         clock: `() -> int` milliseconds, monotonic — 内部计时（看门狗、速度）。
             Injected for tests.
         wall_clock: `() -> int` Unix 毫秒 —— **只**用来和消息里的 `stamp_ms` /
@@ -191,6 +194,7 @@ class ControlSink:
         on_abort=None,
         escalate_after: int = 5,
         hold_on_command_expiry: bool = False,
+        reject_out_of_range_targets: bool = False,
         clock=None,
         wall_clock=None,
         max_ttl_ms: float | None = None,
@@ -224,6 +228,7 @@ class ControlSink:
         self._on_abort = on_abort if on_abort is not None else on_watchdog
         self._escalate_after = escalate_after
         self._hold_on_command_expiry = hold_on_command_expiry
+        self._reject_out_of_range_targets = reject_out_of_range_targets
         self._clock = clock or _monotonic_ms
         # **故意不回退到 `clock`。** 「只注入 clock 就让两个时钟合一」正是让这个
         # bug 活下来的那个条件：测试于是永远在「stamp 和 now 同一个纪元」的前提下
@@ -271,17 +276,23 @@ class ControlSink:
         if outcome is not None:
             return self._count(outcome)
 
-        hold_on_expiry = self._hold_on_command_expiry and any(message["values"])
+        hold_on_expiry = self._hold_on_command_expiry and (
+            self.descriptor.mode != "twist" or any(message["values"]))
         freshness = self._check_freshness(message, self._wall_clock(), hold_on_expiry=hold_on_expiry)
         if isinstance(freshness, Outcome):
             return self._count(freshness)
         expires_at_ms = now + freshness
 
+        values = tuple(float(v) for v in message["values"])
+        if self._reject_out_of_range_targets:
+            outcome = self._check_position_bounds(values)
+            if outcome is not None:
+                return self._count(outcome)
+
         outcome = self._check_arbitration(message, now)
         if outcome is not None:
             return self._count(outcome)
 
-        values = tuple(float(v) for v in message["values"])
         warnings: list[str] = []
 
         values, clamped = self._clamp_step(values)
@@ -683,7 +694,7 @@ class ControlSink:
                 clamped.append(self.descriptor.joint_names[offset])
         return tuple(out), clamped
 
-    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+    def _check_position_bounds(self, values: tuple[float, ...]) -> Outcome | None:
         """5. Physical limits. Reject the whole command; never clamp to the bound.
 
         The opposite of step clamping, and deliberately so. Clamping to a joint
@@ -711,7 +722,12 @@ class ControlSink:
                     f"{self.descriptor.joint_names[i]} at {value} outside "
                     f"[{lo}, {hi}]",
                 )
+        return None
 
+    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+        outcome = self._check_position_bounds(values)
+        if outcome is not None:
+            return outcome
         max_velocity = self.descriptor.max_velocity
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
             return None

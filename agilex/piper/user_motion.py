@@ -229,7 +229,7 @@ def _status(driver):
 
 def send_target(driver, target, speed, kind, require_permission, *, hold=False,
                 motion_mode='linear', require_path_permission=None, on_submission=lambda: None,
-                on_target_submission=lambda: None):
+                on_target_submission=lambda: None, max_joint_error_deg=None):
     """Stop and the final cancellation check share the same submission lock."""
     if motion_mode not in {'linear', 'point_to_point'} or kind != 'pose' and motion_mode != 'linear':
         raise ValueError('Invalid motion path.')
@@ -251,9 +251,14 @@ def send_target(driver, target, speed, kind, require_permission, *, hold=False,
             raw = tuple(round(v * 1000) for v in values)
             end_pose(driver)
         else:
+            if hold:
+                target = ready_state.joints_deg
             raw = tuple(round(v * 1000) for v in target)
             if driver._bounded_target(raw) != raw:
                 raise ValueError('Joint target exceeds effective limits.')
+            if max_joint_error_deg is not None and any(
+                    abs(a - b) > max_joint_error_deg for a, b in zip(ready_state.joints_deg, target)):
+                raise RuntimeError('Target exceeds the measured joint tracking envelope.')
         sent_at = time.time()
         mode = (0x00 if motion_mode == 'point_to_point' and not hold else 0x02) if kind == 'pose' else 0x01
         on_submission()
@@ -271,6 +276,13 @@ def send_target(driver, target, speed, kind, require_permission, *, hold=False,
             on_target_submission()
             driver.arm.EndPoseCtrl(*raw)
         else:
+            if hold:
+                raw = tuple(round(v * 1000) for v in final_state.joints_deg)
+                if driver._bounded_target(raw) != raw:
+                    raise ValueError('Measured hold position exceeds effective limits.')
+            elif max_joint_error_deg is not None and any(
+                    abs(a - b) > max_joint_error_deg for a, b in zip(final_state.joints_deg, target)):
+                raise RuntimeError('Target exceeds the measured joint tracking envelope.')
             on_target_submission()
             driver.arm.JointCtrl(*raw)
         return sent_at
@@ -387,7 +399,7 @@ def execute_target(driver, target, speed, kind, *, require_permission, report=la
                              'cartesian_start_at_joint_limit', 'cartesian_start_near_wrist_alignment'})
         if attempted and not suppress_hold:
             try:
-                measured = end_pose(driver) if kind == 'pose' else checked_state(driver, ready=True).joints_deg
+                measured = end_pose(driver) if kind == 'pose' else None
                 send_target(driver, measured, speed, kind, require_permission, hold=True)
                 held = True
             except Exception:
