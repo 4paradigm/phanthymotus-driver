@@ -6317,6 +6317,38 @@ class VoicePlayActuatorPlugin:
                     "timestamp_ms": int(time.time() * 1000)}
 
 
+def _give_up_poll(plugin, tool: str, action_id: str, chassis_id, result: dict):
+    """Report a poll loop's failure and cancel the chassis action it started.
+
+    Does nothing when the poll is no longer active (card stopped, explicit
+    cancel or a newer action): that poll would have exited silently anyway.
+    The chassis action is cancelled only while ``actions/:current`` still
+    reports ``chassis_id``; an action that replaced it is left alone. Checking
+    and cancelling are two requests, so an action that becomes current in the
+    milliseconds between them would be the one cancelled.
+    """
+    with plugin._poll_lock:
+        if plugin._active_poll != action_id:
+            return
+    result["chassis_cancelled"] = False
+    try:
+        if chassis_id is None:
+            result["chassis_cancel_error"] = "start response had no action_id"
+        else:
+            current = plugin._slamtec.get_nav_status()
+            if isinstance(current, dict) and current.get("error"):
+                result["chassis_cancel_error"] = f"status unavailable: {current['error']}"
+            elif str(current.get("action_id")) == str(chassis_id):
+                cancel = plugin._slamtec.cancel_action()
+                if isinstance(cancel, dict) and cancel.get("error"):
+                    result["chassis_cancel_error"] = cancel["error"]
+                else:
+                    result["chassis_cancelled"] = True
+    except Exception as exc:
+        result["chassis_cancel_error"] = str(exc)
+    _acp_notify(action_id, "error", result, tool)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # NavPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -6327,6 +6359,7 @@ class NavPlugin:
     _ACP_ACTIONS = frozenset(("move_to", "rotate", "rotate_to"))
     _POLL_INTERVAL = 1.0
     _STALL_TIMEOUT = 60.0
+    _ACTION_TIMEOUT = 180.0
 
     def __init__(self, plugin_config: dict, namespace: str, ros2, slamtec_client):
         self._ns = namespace
@@ -6472,14 +6505,15 @@ class NavPlugin:
         action_id = f"nav_{action}_{uuid4().hex[:8]}"
         with self._poll_lock:
             self._active_poll = action_id
+        chassis_id = api_result.get("action_id") if isinstance(api_result, dict) else None
         threading.Thread(
             target=self._poll_loop,
-            args=(action_id, action, context),
+            args=(action_id, action, context, chassis_id),
             daemon=True,
         ).start()
         return action_id
 
-    def _poll_loop(self, action_id: str, action: str, context: dict):
+    def _poll_loop(self, action_id: str, action: str, context: dict, chassis_id=None):
         """Poll Slamtec for action completion, then fire ACP callback."""
         t0 = time.time()
         last_pose = None
@@ -6499,11 +6533,11 @@ class NavPlugin:
                 current = {"error": str(exc)}
 
             if current.get("error"):
-                if elapsed > 180:
-                    _acp_notify(action_id, "error", {
+                if elapsed > self._ACTION_TIMEOUT:
+                    _give_up_poll(self, "nav", action_id, chassis_id, {
                         "action": action, "error": current["error"],
                         "elapsed": round(elapsed, 1), **context,
-                    }, "nav")
+                    })
                     return
                 continue
 
@@ -6542,10 +6576,10 @@ class NavPlugin:
                             last_pose = pose
                             last_move_time = time.time()
                         elif time.time() - last_move_time > self._STALL_TIMEOUT:
-                            _acp_notify(action_id, "error", {
+                            _give_up_poll(self, "nav", action_id, chassis_id, {
                                 "action": action, "error": "stall_timeout",
                                 "elapsed": round(elapsed, 1), **context,
-                            }, "nav")
+                            })
                             return
                     else:
                         last_pose = pose
@@ -6554,10 +6588,10 @@ class NavPlugin:
                     pass
 
             # Hard timeout
-            if elapsed > 180:
-                _acp_notify(action_id, "error", {
-                    "action": action, "error": "timeout", "elapsed": 180, **context,
-                }, "nav")
+            if elapsed > self._ACTION_TIMEOUT:
+                _give_up_poll(self, "nav", action_id, chassis_id, {
+                    "action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context,
+                })
                 return
 
 
@@ -6709,10 +6743,11 @@ class HomePlugin:
         action_id = f"home_{action}_{uuid4().hex[:8]}"
         with self._poll_lock:
             self._active_poll = action_id
-        threading.Thread(target=self._poll_loop, args=(action_id, action, context), daemon=True).start()
+        chassis_id = api_result.get("action_id") if isinstance(api_result, dict) else None
+        threading.Thread(target=self._poll_loop, args=(action_id, action, context, chassis_id), daemon=True).start()
         return action_id
 
-    def _poll_loop(self, action_id: str, action: str, context: dict):
+    def _poll_loop(self, action_id: str, action: str, context: dict, chassis_id=None):
         t0 = time.time()
         last_pose = None
         last_move_time = t0
@@ -6728,7 +6763,7 @@ class HomePlugin:
                 current = {"error": str(exc)}
             if current.get("error"):
                 if elapsed > self._ACTION_TIMEOUT:
-                    _acp_notify(action_id, "error", {"action": action, "error": current["error"], **context}, "home")
+                    _give_up_poll(self, "home", action_id, chassis_id, {"action": action, "error": current["error"], **context})
                     return
                 continue
 
@@ -6755,7 +6790,7 @@ class HomePlugin:
                 return
             if state == 3:
                 if elapsed > self._ACTION_TIMEOUT:
-                    _acp_notify(action_id, "error", {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context}, "home")
+                    _give_up_poll(self, "home", action_id, chassis_id, {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context})
                     return
                 continue
             if state is None or state == -1:
@@ -6788,12 +6823,12 @@ class HomePlugin:
                         last_pose = pose
                         last_move_time = time.time()
                     elif time.time() - last_move_time > self._STALL_TIMEOUT:
-                        _acp_notify(action_id, "error", {"action": action, "error": "stall_timeout", "elapsed": round(elapsed, 1), **context}, "home")
+                        _give_up_poll(self, "home", action_id, chassis_id, {"action": action, "error": "stall_timeout", "elapsed": round(elapsed, 1), **context})
                         return
                 except Exception:
                     pass
             if elapsed > self._ACTION_TIMEOUT:
-                _acp_notify(action_id, "error", {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context}, "home")
+                _give_up_poll(self, "home", action_id, chassis_id, {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context})
                 return
 
 
