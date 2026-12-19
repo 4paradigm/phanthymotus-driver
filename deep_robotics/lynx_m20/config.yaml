@@ -3,6 +3,10 @@ ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
 velocity_command_timeout: 0.5
+# M20 Pro, normal mode and agile_flat only. Set to null on uncalibrated units.
+pro_agile_flat_rest:
+  center_m_s: [0.031, -0.004]
+  tolerance_m_s: 0.003
 ros:
   robot_domain_id: 0
   # null: the parent process opens no Core participant; domain_bridge.py

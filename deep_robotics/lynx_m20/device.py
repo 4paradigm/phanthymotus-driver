@@ -11,14 +11,14 @@ import threading
 import time
 from array import array
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
-from basic_server import GAITS, MOTION_STATES, BasicServerClient
+from basic_server import GAITS, MOTION_STATES, BasicServerClient, error_code
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
 STREAM_STALE_AFTER_S = 3.0
-# Two 2 Hz BasicStatus periods, independent of dashboard staleness.
+# Heartbeat reads wait 0.5 s between requests. Leave margin for the TCP round trip.
 MOTION_FEEDBACK_MAX_AGE_S = 1.0
 # Three 20 Hz samples spanning at least one period, all within five periods.
 STILL_SAMPLES = 3
@@ -26,9 +26,6 @@ STILL_MIN_SPAN_S = 0.05
 STILL_SAMPLE_MAX_AGE_S = 0.25
 STILL_SPEED_M_S = 0.01
 STILL_YAW_RAD_S = 0.01
-# Observed at rest on M20 Pro in agile_flat. Keep the normal zero band separate.
-PRO_AGILE_FLAT_REST_M_S = (0.031, -0.004)
-PRO_AGILE_FLAT_TOLERANCE_M_S = 0.003
 TRANSITION_TIMEOUT_S = 10.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
@@ -272,16 +269,29 @@ class M20Nodes:
         msg.header.stamp = self.robot.get_clock().now().to_msg()
 
     def _init_motion(self):
+        profile = self.config.get("pro_agile_flat_rest") if self.is_pro else None
+        self._rest_center = None
+        if profile is not None:
+            center = profile.get("center_m_s") if isinstance(profile, dict) else None
+            tolerance = profile.get("tolerance_m_s") if isinstance(profile, dict) else None
+            if (not isinstance(center, (list, tuple)) or len(center) != 2
+                    or not all(type(v) in (int, float) and math.isfinite(v) for v in (*center, tolerance))
+                    or not 0 < tolerance <= STILL_SPEED_M_S):
+                raise ValueError("pro_agile_flat_rest 需要二维静止速度和有效容差")
+            self._rest_center, self._rest_tolerance = tuple(center), tolerance
         self.native_velocity_command = 25
         self._motion_samples = deque(maxlen=STILL_SAMPLES)
         self._motion_condition = threading.Condition(threading.Lock())
         self._motion_command = None
+        # ROS stand needs a follow-up publish. A gait change needs target feedback.
         self._stand_started = None
         self._pending_gait = None
+        # Stops invalidate queued ordinary writes. In-flight requests also cover the reply wait.
         self._motion_generation = 0
-        self._stopped_at = 0.0
         self._changes_in_flight = 0
+        # Require new state after a transition, and new speed samples after stopping.
         self._motion_after = 0.0
+        self._stopped_at = 0.0
         self._motion_shutdown = False
 
     def publish_motion_state(self, state: int) -> dict:
@@ -323,7 +333,7 @@ class M20Nodes:
             return result
         self._publish_nav_cmd((0.0, 0.0, 0.0) if zero else command["values"])
 
-    def _stop_stream_locked(self, command):
+    def _stop_stream_locked(self, command, *, on_exit=None):
         # Repeat the zero frame like G1 SmartMotion's StopMove safeguard.  All
         # frames are serialized by the condition lock, so an old non-zero
         # command can never be sent after this stop sequence.
@@ -339,12 +349,16 @@ class M20Nodes:
         if command.get("moving"):
             self._stopped_at = time.monotonic()
         if failure is not None:
+            # Synchronous callers re-raise after disarming. Publish outside the motion lock.
+            if on_exit is not None:
+                on_exit.callback(self.publish_motion_event, "motion_stopped", reason="zero_failed",
+                                 previous=command["motion"], stop_error=str(failure))
             raise failure
 
     def _start_motion_stream(self, native_command, values, motion):
         transport, duration = motion["transport"], motion["duration"]
         frequency_hz = 20 if transport == "native" else 10
-        with self._motion_condition:
+        with ExitStack() as on_exit, self._motion_condition:
             if self._motion_shutdown:
                 raise RuntimeError("Driver is stopping")
             moving = any(motion[key] for key in ("x", "y", "yaw"))
@@ -354,7 +368,7 @@ class M20Nodes:
             previous_command = self._motion_command
             previous = previous_command["motion"] if previous_command else None
             if previous_command:
-                self._stop_stream_locked(previous_command)
+                self._stop_stream_locked(previous_command, on_exit=on_exit)
                 if moving:
                     self._check_motion_ready(motion["action"])
             command = {
@@ -441,13 +455,13 @@ class M20Nodes:
             }
 
     def stop_velocity(self, reason="command"):
-        with self._motion_condition:
+        with ExitStack() as on_exit, self._motion_condition:
             self._motion_generation += 1
             self._stand_started = None
             command = self._motion_command
             active = command["motion"] if command else None
             if command:
-                self._stop_stream_locked(command)
+                self._stop_stream_locked(command, on_exit=on_exit)
             else:
                 # A stop remains useful even after an event was missed: clear
                 # both possible transports, using the last native command.
@@ -480,12 +494,13 @@ class M20Nodes:
         return data, samples, basic
 
     def _check_still(self, samples, basic):
+        # Every sample must be recent and follow both the last transition and the last moving stream.
         cutoff = max(self._motion_after, self._stopped_at, time.monotonic() - STILL_SAMPLE_MAX_AGE_S)
         waiting = "等待 /MOTION_INFO 连续稳定反馈确认静止"
         if len(samples) < STILL_SAMPLES or samples[-1][0] - samples[0][0] < STILL_MIN_SPAN_S:
             raise ValueError(waiting)
         gait = samples[-1][1].get("gait_state", {}).get("gait")
-        calibrated = (self.is_pro and type(gait) is int and gait == GAITS["agile_flat"]
+        calibrated = (self._rest_center is not None and type(gait) is int and gait == GAITS["agile_flat"]
                       and basic.get("Gait") == gait and basic.get("MotionState") == 17
                       and basic.get("ControlUsageMode") == 0)
         rest_bands = set()
@@ -498,7 +513,7 @@ class M20Nodes:
             if not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y, yaw)):
                 raise ValueError("无法确认静止，/MOTION_INFO 速度字段缺失或无效")
             speed = math.hypot(x, y)
-            near_bias = calibrated and math.dist((x, y), PRO_AGILE_FLAT_REST_M_S) <= PRO_AGILE_FLAT_TOLERANCE_M_S
+            near_bias = calibrated and math.dist((x, y), self._rest_center) <= self._rest_tolerance
             if abs(yaw) > STILL_YAW_RAD_S or (speed > STILL_SPEED_M_S and not near_bias):
                 raise ValueError(f"未确认静止，最近反馈超限，平面速度 {speed:.4f} m/s，偏航角速度 {yaw:.4f} rad/s")
             rest_bands.add(near_bias)
@@ -538,7 +553,7 @@ class M20Nodes:
     def _guard_motion_send(self, generation, action, target):
         # The TCP lock is held here. Only the write needs to be atomic with stop.
         with self._motion_condition:
-            if self._motion_shutdown or generation != self._motion_generation:
+            if self._motion_shutdown or (action != "soft_estop" and generation != self._motion_generation):
                 yield "stopped_or_superseded"
                 return
             if action != "soft_estop":
@@ -560,7 +575,7 @@ class M20Nodes:
 
     def change_motion(self, action, transport, target):
         stop_error = None
-        with self._motion_condition:
+        with ExitStack() as on_exit, self._motion_condition:
             if self._motion_shutdown:
                 raise RuntimeError("Driver is stopping")
             if action == "soft_estop":
@@ -574,7 +589,7 @@ class M20Nodes:
             self._stand_started = None
             if self._motion_command:
                 try:
-                    self._stop_stream_locked(self._motion_command)
+                    self._stop_stream_locked(self._motion_command, on_exit=None if action == "soft_estop" else on_exit)
                 except Exception as exc:
                     if action != "soft_estop":
                         raise
@@ -904,18 +919,14 @@ def _native_reply(reply: object) -> dict:
     # BasicServerClient.request already matched the reply's Type/Command.
     if not isinstance(body, dict):
         return {**result, "state": "invalid_reply"}
-    acknowledged = False
-    for section in (body.get("Items"), body, result):
-        if not isinstance(section, dict) or "ErrorCode" not in section:
-            continue
-        code = section["ErrorCode"]
-        if type(code) not in (int, str) or code == "":
-            return {**result, "state": "invalid_reply"}
-        if code not in (0, "0"):
-            return {**result, "state": "rejected", "vendor_error_code": code}
-        acknowledged = True
-    if not acknowledged:
+    try:
+        code = error_code(body.get("Items"), body, result)
+    except ValueError:
+        return {**result, "state": "invalid_reply"}
+    if code is None:
         return {**result, "state": "unconfirmed", "reason": "missing_result"}
+    if code != 0:
+        return {**result, "state": "rejected", "vendor_error_code": code}
     return {**result, "state": "acknowledged"}
 
 
