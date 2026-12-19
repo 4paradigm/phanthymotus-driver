@@ -361,13 +361,18 @@ class CameraInfoTests(unittest.TestCase):
         decl, _ = self.declaration()
         self.assertEqual((decl['K'], decl['source']), (None, 'unknown'))
 
-    def test_probe_failure_is_reported_retried_and_does_not_stop_streaming(self):
+    @mock.patch.object(ext.time, 'monotonic', return_value=100.)
+    def test_probe_failure_is_reported_retried_and_does_not_stop_streaming(self, clock):
         self.probe.side_effect = [RuntimeError('probe timed out'), INTRINSICS]
-        result = self.plugin.dispatch('start', {'instance_id': 'card-a', 'channel': 'depth'})
+        self.plugin.dispatch('config', {'instance_id': 'card-a', 'channel': 'depth'})
+        result = self.plugin.dispatch('start', {'instance_id': 'card-a'})
         self.assertEqual(result['state'], 'running')
         self.assertIn('probe timed out', result['camera_info_error'])
         self.assertEqual(result['camera_info'][0]['source'], 'unknown')
+        self.assertEqual(self.probe.call_count, 1)
+        clock.return_value += 5
         self.plugin.dispatch('start', {'instance_id': 'card-a'})
+        self.assertEqual(self.probe.call_count, 2)
         decl, result = self.declaration()
         self.assertEqual(decl['source'], 'derived-from-K')
         self.assertNotIn('camera_info_error', result)
@@ -422,11 +427,15 @@ class CameraInfoTests(unittest.TestCase):
             self.assertIsNone(decl['K'])
             self.assertIn('serial unavailable', info['camera_info_error'])
             serial.write_text('second\n')
-            self.assertIsNone(self.declaration()[0]['K'])
+            decl, info = self.declaration()
+            self.assertIsNone(decl['K'])
+            self.assertIn('config/start', info['camera_info_error'])
             replacement = {**FACTORY, 'K': [400., *FACTORY['K'][1:]]}
             self.probe.return_value = {**INTRINSICS, 'depth': replacement}
             self.plugin.dispatch('start', args)
-            self.assertEqual(self.declaration()[0]['K'], replacement['K'])
+            decl, info = self.declaration()
+            self.assertEqual(decl['K'], replacement['K'])
+            self.assertNotIn('camera_info_error', info)
             self.assertEqual(self.probe.call_count, 2)
 
     def test_replacement_during_probe_discards_result(self):

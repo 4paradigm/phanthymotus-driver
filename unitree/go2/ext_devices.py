@@ -41,6 +41,8 @@ _LOW_LAT_QOS = QoSProfile(
 )
 
 JPEG_QUALITY = 80
+# Share a failed probe across the immediate config/start pair for one camera.
+INTRINSICS_RETRY_SECONDS = 5.0
 
 # Preferred pixel format order when auto-selecting
 _FOURCC_PRIORITY = ['MJPG', 'H264', 'YUYV']
@@ -727,7 +729,7 @@ class ExtCameraPlugin:
         self._nodes = {}
         self._instance_configs = {}
         self._sessions = {}
-        self._intrinsics = {}  # (usb_path, serial) -> factory intrinsics or an error
+        self._intrinsics = {}  # (usb_path, serial) -> (factory dict or error, retry deadline)
         self._probing = set()  # camera keys with a probe in flight
         self._available_devices = _enumerate_ext_cameras()
         # A measured RealSense mount enables the dynamic depth body_mount;
@@ -805,8 +807,10 @@ class ExtCameraPlugin:
                 factory = 'RealSense USB serial unavailable'
             elif key in self._probing:
                 factory = 'RealSense intrinsics probe in progress; query info again'
+            elif key not in self._intrinsics:
+                factory = 'No intrinsics cached for this camera; re-run config/start'
             else:
-                factory = self._intrinsics.get(key)
+                factory, _ = self._intrinsics[key]
         error = factory if isinstance(factory, str) else None
         if isinstance(factory, dict):
             factory = factory['rgb'].get(f'{width}x{height}') if channel == 'rgb' else factory.get(channel)
@@ -836,8 +840,12 @@ class ExtCameraPlugin:
                 return
             serial = _usb_serial(usb_path)
             key = (usb_path, serial)
-            if not serial or isinstance(self._intrinsics.get(key), dict) or key in self._probing:
+            if not serial or key in self._probing:
                 return
+            if key in self._intrinsics:
+                _, retry_at = self._intrinsics[key]
+                if retry_at is None or time.monotonic() < retry_at:
+                    return
             self._probing.add(key)
         from realsense import read_intrinsics
         try:
@@ -849,7 +857,8 @@ class ExtCameraPlugin:
             self._probing.discard(key)
             # Unplug/replug can race the out-of-process probe.
             if _usb_serial(usb_path) == serial:
-                self._intrinsics[key] = result
+                retry_at = time.monotonic() + INTRINSICS_RETRY_SECONDS if isinstance(result, str) else None
+                self._intrinsics[key] = (result, retry_at)
 
     def _info(self, instance_id):
         cfg = self._instance_configs.get(instance_id, {})

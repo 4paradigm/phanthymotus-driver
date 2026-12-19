@@ -137,6 +137,7 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
   `camera_info_error` reporting the pending probe. Query `info` again for
   the result. The driver checks the sysfs serial again after probing and on
   `info`. A replacement camera on the same port gets no previous calibration.
+  Until probed, `camera_info_error` asks the operator to run `config` or `start`.
   If the serial is unreadable, intrinsics stay unknown until the device can
   be identified and probed on a subsequent `config`/`start`.
 - By default, depth and left IR keep the ROS node's current time in
@@ -150,8 +151,10 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
   reports each stream's domain and source, or null before its first frame.
 - A plain USB camera, an RGB size without SDK intrinsics, or a failed probe is
   declared with `K: null`, `source: unknown`; a probe failure is also reported
-  as `camera_info_error` and retried on the next `config`/`start`. Streaming is
-  never blocked by it.
+  as `camera_info_error`. The probe timeout is 5 s. For 5 s after failure,
+  calls for the same USB path and serial reuse the error without blocking on
+  another probe. The next `config` or `start` after that interval retries.
+  Capture can still start without calibration.
 
 ## Experimental camera mount (`body_mount`)
 
