@@ -142,8 +142,9 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
 - By default, depth and left IR keep the ROS node's current time in
   `header.stamp` (`ros_now`). An absent or invalid mount leaves SDK clock
   options untouched. Only a valid measured mount requests `global_time_enabled`
-  when supported and uses SDK capture times mapped to host realtime for both
-  streams (`source_capture_mapped`). If mapping fails, mounted depth leaves
+  when supported. Only SDK `GLOBAL_TIME` qualifies as mapped camera time for
+  both streams (`source_capture_mapped`). `SYSTEM_TIME` alone does not establish
+  capture time. If mapping fails, mounted depth leaves
   the stamp unset (zero) and marks the mount `unavailable`. Mounted IR falls
   back to host processing time (`host_processing`). `info().last_timestamp`
   reports each stream's domain and source, or null before its first frame.
@@ -152,7 +153,11 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
   as `camera_info_error` and retried on the next `config`/`start`. Streaming is
   never blocked by it.
 
-## Camera mount (`body_mount`)
+## Experimental camera mount (`body_mount`)
+
+Keep this disabled for navigation pending tilted-body verification. The
+single mount applies to every RealSense session, so use only the measured
+camera during validation. Do not enable it with multiple RealSense devices.
 
 `navi` drops floor pixels by height only when it knows where the camera is
 relative to the ground. Without that it stays in 2D camera mode, and on a

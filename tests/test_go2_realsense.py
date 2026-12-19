@@ -317,6 +317,7 @@ class StereoCaptureTests(unittest.TestCase):
 
     def test_unmapped_time_and_failed_pose_feed_keep_depth_but_refuse_mount(self):
         for domain, error, reason in [('hardware', None, 'no host-mapped'),
+                                      ('system', None, 'no host-mapped'),
                                       ('global', RuntimeError('DDS failed'), 'DDS failed')]:
             with self.subTest(domain=domain):
                 self.capture([(.1, 'depth')], mounted=True, domain=domain, pose_error=error)
@@ -326,11 +327,11 @@ class StereoCaptureTests(unittest.TestCase):
                 self.assertIn(reason, sample['reason'])
                 self.assertEqual(self.info['body_mount']['unavailable'], 1)
                 self.assertEqual(self.info['body_mount']['last_reason'], sample['reason'])
-                if domain == 'hardware':
+                if domain != 'global':
                     stamp = self.published[1][1].header.stamp
                     self.assertEqual((stamp.sec, stamp.nanosec, sample['stamp_ns']), (0, 0, 0))
                     self.assertEqual(sample['stamp_source'], 'unavailable')
-                source = 'unavailable' if domain == 'hardware' else 'source_capture_mapped'
+                source = 'source_capture_mapped' if domain == 'global' else 'unavailable'
                 self.assertEqual(self.info['last_timestamp'], {'domain': domain, 'source': source})
 
     def test_worker_can_bind_the_rsusb_backend_identifier(self):

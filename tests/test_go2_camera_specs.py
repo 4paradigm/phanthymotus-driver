@@ -129,6 +129,9 @@ class CaptureStampTests(unittest.TestCase):
         self.assertIsNone(realsense.capture_ns(self.sdk, self.frame('hw', 123456.0)))
         self.assertIsNone(realsense.capture_ns(self.sdk, self.frame('global', float('nan'))))
 
+    def test_system_time_is_not_proof_of_mapped_capture_time(self):
+        self.assertIsNone(realsense.capture_ns(self.sdk, self.frame('system', 1797500643261.5)))
+
 
 if __name__ == '__main__':
     unittest.main()

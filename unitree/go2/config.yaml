@@ -49,5 +49,4 @@ plugins:
     #   forward_m 向前、left_m 向左、up_m 向上（米，量到镜头），pitch_down_deg 向下俯角（度），
     #   measured_on 实测日期。未实测时保持 null：不声明 body_mount，navi 退回 2D 模式。
     # 在本机确认机身倾斜时地面仍投影到约 0 m 之前，导航部署保持 null。
-    # 例：realsense_mount: {forward_m: 0.30, left_m: 0.0, up_m: 0.10, pitch_down_deg: 15, measured_on: "2026-12-18"}
     realsense_mount: null

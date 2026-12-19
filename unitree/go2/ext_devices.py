@@ -738,6 +738,9 @@ class ExtCameraPlugin:
         except ValueError as exc:
             self._mount_error = str(exc)
             log.warning(f'[ext_camera] {exc}; depth body_mount disabled')
+        if self._mount:
+            log.warning('[ext_camera] Experimental body_mount: IMU tilt signs are unverified on Go2. '
+                        'Verify floor projection on this robot before navigating.')
         self._mount_epoch = f'go2-ext-camera-{uuid.uuid4().hex[:12]}' if self._mount else None
 
     def get_tools(self) -> list:

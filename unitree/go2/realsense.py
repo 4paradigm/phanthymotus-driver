@@ -129,11 +129,10 @@ def read_intrinsics(usb_path, timeout=PROBE_SECONDS):
 def capture_ns(rs, frame):
     """Capture time on the host realtime clock, or None if the SDK cannot map it.
 
-    With `global_time_enabled` the SDK translates the device clock into host
-    system time; only those domains are capture stamps on `host_realtime`.
+    Only GLOBAL_TIME identifies camera time converted to the host clock.
+    SYSTEM_TIME alone does not tell us when the camera exposed the frame.
     """
-    if frame.get_frame_timestamp_domain() not in (rs.timestamp_domain.global_time,
-                                                  rs.timestamp_domain.system_time):
+    if frame.get_frame_timestamp_domain() != rs.timestamp_domain.global_time:
         return None
     stamp = frame.get_timestamp()
     return int(round(stamp * 1e6)) if math.isfinite(stamp) and stamp > 0 else None
