@@ -797,8 +797,13 @@ class ExtCameraPlugin:
         factory = None
         if realsense:
             serial = _usb_serial(usb_path)
-            factory = (self._intrinsics.get((usb_path, serial)) if serial else
-                       'RealSense USB serial unavailable')
+            key = (usb_path, serial)
+            if not serial:
+                factory = 'RealSense USB serial unavailable'
+            elif key in self._probing:
+                factory = 'RealSense intrinsics probe in progress; query info again'
+            else:
+                factory = self._intrinsics.get(key)
         error = factory if isinstance(factory, str) else None
         if isinstance(factory, dict):
             factory = factory['rgb'].get(f'{width}x{height}') if channel == 'rgb' else factory.get(channel)

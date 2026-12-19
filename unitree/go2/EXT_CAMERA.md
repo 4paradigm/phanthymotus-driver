@@ -133,7 +133,9 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
   the differing color id is what refuses a color+depth pairing.
   Every pipeline is `["unitree/go2/ext_camera"]`: the driver is the only stage.
 - Concurrent `config`/`start` calls share a probe per USB path and camera
-  serial. The driver checks the sysfs serial again after probing and on
+  serial. While the probe is in progress, other callers see `K: null` and
+  `camera_info_error` reporting the pending probe. Query `info` again for
+  the result. The driver checks the sysfs serial again after probing and on
   `info`. A replacement camera on the same port gets no previous calibration.
   If the serial is unreadable, intrinsics stay unknown until the device can
   be identified and probed on a subsequent `config`/`start`.
