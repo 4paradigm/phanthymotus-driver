@@ -408,7 +408,9 @@ class CameraInfoTests(unittest.TestCase):
             self.plugin.dispatch('config', args)
             self.assertEqual(self.declaration()[0]['K'], FACTORY['K'])
             serial.unlink()
-            self.assertIsNone(self.declaration()[0]['K'])
+            decl, info = self.declaration()
+            self.assertIsNone(decl['K'])
+            self.assertIn('serial unavailable', info['camera_info_error'])
             serial.write_text('second\n')
             self.assertIsNone(self.declaration()[0]['K'])
             replacement = {**FACTORY, 'K': [400., *FACTORY['K'][1:]]}
@@ -501,6 +503,10 @@ class BodyMountDeclarationTests(unittest.TestCase):
         plugin.dispatch('start', {'instance_id': 'card-a'})
         session = plugin._sessions['test-a']
         self.assertEqual((session.mount['epoch'], session.network_iface), (mount['epoch'], 'eth0'))
+        counts = {'available': 4, 'unavailable': 1, 'last_reason': 'stale'}
+        with mock.patch.object(session, 'info', return_value={'body_mount': counts}):
+            info = plugin.dispatch('info', {'instance_id': 'card-a'})
+        self.assertEqual(info['body_mount'], counts)
 
     def test_infrared_and_color_never_carry_a_mount(self):
         plugin = ext.ExtCameraPlugin({'realsense_mount': MOUNT}, 'robot_a', None)

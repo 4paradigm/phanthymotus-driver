@@ -166,7 +166,7 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
 
     sensor = node = None
     opened = streaming = False
-    status = {"frames": {}, "last_frame": {}, "channels": {}, "error": None}
+    status = {"frames": {}, "last_frame": {}, "channels": {}, "timestamps": {}, "error": None}
     if mount:
         status["body_mount"] = {"available": 0, "unavailable": 0, "last_reason": None,
                                 "error": None}
@@ -272,6 +272,10 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
             msg = CompressedImage()
             stamp_ns = capture_ns(rs, frame)
             mapped = stamp_ns is not None
+            status["timestamps"][stream] = {
+                "domain": str(frame.get_frame_timestamp_domain()),
+                "source": "source_capture_mapped" if mapped else "host_processing",
+            }
             if not mapped:
                 stamp_ns = time.time_ns()
             msg.header.stamp.sec = stamp_ns // 1_000_000_000
@@ -439,6 +443,7 @@ class RealSenseSession:
                 'unit': 'mm' if channel == 'depth' else 'intensity',
                 'depth_scale_m': self._status.get('depth_scale_m') if channel == 'depth' else None,
                 'frames_published': self._status.get('frames', {}).get(instance_id, 0),
+                'last_timestamp': self._status.get('timestamps', {}).get(channel),
                 'body_mount': self._status.get('body_mount') if channel == 'depth' else None,
                 'last_frame_age_s': None if last is None else max(0, now-last),
                 'topic_in': [],

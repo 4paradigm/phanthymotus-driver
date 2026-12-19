@@ -140,7 +140,9 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
 - Both depth and left IR request `global_time_enabled` when supported, even
   without a mount. Headers use valid SDK global/system capture timestamps
   mapped to host realtime. Otherwise they use host processing time and the
-  depth frame cannot be paired with a pose.
+  depth frame cannot be paired with a pose. Check `info().last_timestamp`
+  for the observed SDK `domain` and actual header `source` per stream
+  (`source_capture_mapped` or `host_processing`, null before the first frame).
 - A plain USB camera, an RGB size without SDK intrinsics, or a failed probe is
   declared with `K: null`, `source: unknown`; a probe failure is also reported
   as `camera_info_error` and retried on the next `config`/`start`. Streaming is
@@ -169,6 +171,12 @@ a dynamic, ground-projected `motus.camera_mount/1`:
   reason. Counts are in `info().body_mount`.
   The limit is estimated. At 6 fps over USB 2, just one frame of buffering
   (~167 ms) can exceed it even while state messages keep arriving.
+- **Once a mount is declared, navi requires a matching usable sample.**
+  It can wait or stop instead of switching to 2D. Repeated USB 2 queue
+  delays or unmapped timestamps can keep it waiting. If DDS initialization
+  fails, every sample is unavailable until the capture process restarts.
+  Check `info().body_mount.error` and `last_reason`. To use 2D navigation,
+  set `realsense_mount` to `null`, restart the driver and rebind navi.
 - Only mounted depth declares `timestamp_semantics: source_capture_mapped`
   and a `clock_reference`. Check the matching mount status for each frame.
 - `accuracy_validated` is `false`. Keep the mount disabled for navigation
