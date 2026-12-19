@@ -122,3 +122,11 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## PTZ control
+
+The optional Pro-only `ptz` actuator remains disabled until the complete control authorization, exclusive ownership, installation clearance and stop verification flags are approved. The card validates relative and absolute bounds, preserves omitted axes from the latest real device position, and latches a failed stop until an explicit stop request is acknowledged.
+
+The same PTZ plugin exposes an internal `ptz_state` MCP compatibility query for the existing Dashboard PTZ panel. It shares the PTZ client, lock and lifecycle with `ptz`, and is not declared as an independent card in `driver.yaml`, does not have a separate deployment contract, and does not create another device connection. The query returns native `azimuth`, `elevation` and `absoluteZoom` values in `raw_status`. `pan_deg`, `tilt_deg`, `zoom_ratio` and `focal_length_mm` remain `null` until the corresponding conversion is explicitly verified in configuration. `moving` remains `null` when the device does not provide a reliable flag.
+
+When the Dashboard PTZ extension contract is present, the Driver declares `x-ptz-pad` on the `ptz` tool. The Dashboard can then use its existing PTZ panel without a Core change. `absolute_step_verified`, `angle_units_verified`, `step_degrees`, `active_axes` and the optical zoom conversion settings remain disabled or empty by default. Enabling them requires the M20 Pro device capability and installation limits to have been verified. The default image therefore exposes the card and its status contract while keeping motion and zoom actions unavailable.
