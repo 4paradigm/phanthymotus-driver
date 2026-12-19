@@ -139,14 +139,14 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
   `info`. A replacement camera on the same port gets no previous calibration.
   If the serial is unreadable, intrinsics stay unknown until the device can
   be identified and probed on a subsequent `config`/`start`.
-- Both depth and left IR request `global_time_enabled` when supported, even
-  without a mount. Headers use valid SDK global/system capture timestamps
-  mapped to host realtime. Without a mapping, mounted depth leaves the ROS
-  stamp unset (zero), marks the matching mount unavailable and never presents
-  processing time as capture time. IR and unmounted depth fall back to host
-  processing time. Check `info().last_timestamp`
-  for the observed SDK `domain` and actual header `source` per stream
-  (`source_capture_mapped`, `unavailable` or `host_processing`, null before the first frame).
+- By default, depth and left IR keep the ROS node's current time in
+  `header.stamp` (`ros_now`). An absent or invalid mount leaves SDK clock
+  options untouched. Only a valid measured mount requests `global_time_enabled`
+  when supported and uses SDK capture times mapped to host realtime for both
+  streams (`source_capture_mapped`). If mapping fails, mounted depth leaves
+  the stamp unset (zero) and marks the mount `unavailable`. Mounted IR falls
+  back to host processing time (`host_processing`). `info().last_timestamp`
+  reports each stream's domain and source, or null before its first frame.
 - A plain USB camera, an RGB size without SDK intrinsics, or a failed probe is
   declared with `K: null`, `source: unknown`; a probe failure is also reported
   as `camera_info_error` and retried on the next `config`/`start`. Streaming is

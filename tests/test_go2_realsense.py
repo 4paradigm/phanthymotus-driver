@@ -182,7 +182,9 @@ class StereoCaptureTests(unittest.TestCase):
     """Exercise the real worker loop with timed SDK frames and no ROS hardware."""
 
     def capture(self, samples, usb_path='/sys/devices/usb1/1-1', physical_port=None,
-                clock_error=None, mounted=False, domain='global', pose_error=None):
+                clock_error=None, mounted=False, domain='global', pose_error=None, channel=None):
+        if mounted and channel is None:
+            channel = 'depth'
         clock = [100.0]
         quit_event = threading.Event()
         statuses = queue.Queue()
@@ -208,11 +210,14 @@ class StereoCaptureTests(unittest.TestCase):
                 return False, None
             clock[0] = 100.0 + elapsed
             p = next((p for p in profiles if p.stream_type() == kind), None)
-            if mounted and kind == 'depth':
+            if p and kind == channel:
                 commands.put({})  # remove the route on the next worker iteration
-                return True, types.SimpleNamespace(
-                    profile=p, get_data=lambda: np.zeros((480, 640), dtype=np.uint16),
-                    get_frame_timestamp_domain=lambda: domain, get_timestamp=lambda: 1234.5)
+                dtype = np.uint16 if kind == 'depth' else np.uint8
+                frame = types.SimpleNamespace(profile=p, get_data=lambda: np.zeros((480, 640), dtype=dtype))
+                if mounted:
+                    frame.get_frame_timestamp_domain = lambda: domain
+                    frame.get_timestamp = lambda: 1234.5
+                return True, frame
             return (True, types.SimpleNamespace(profile=p)) if p else (False, None)
 
         sensor = mock.Mock()
@@ -237,6 +242,8 @@ class StereoCaptureTests(unittest.TestCase):
                                     shutdown=mock.Mock())
         logsafe = types.SimpleNamespace(install=mock.Mock())
         node = ros.create_node.return_value
+        self.ros_stamp = types.SimpleNamespace(sec=42, nanosec=123)
+        node.get_clock.return_value.now.return_value.to_msg.return_value = self.ros_stamp
         node.create_publisher.side_effect = lambda cls, topic, qos: types.SimpleNamespace(
             topic=topic, publish=lambda msg: self.published.append((topic, msg)))
         node.destroy_publisher.side_effect = lambda pub: self.destroyed.append(pub.topic)
@@ -244,7 +251,8 @@ class StereoCaptureTests(unittest.TestCase):
         def image():
             return types.SimpleNamespace(header=types.SimpleNamespace(stamp=types.SimpleNamespace()))
 
-        modules = {'common': types.SimpleNamespace(logsafe=logsafe), 'cv2': types.SimpleNamespace(),
+        cv2 = types.SimpleNamespace(IMWRITE_JPEG_QUALITY=1, imencode=lambda *a: (True, np.array([1])))
+        modules = {'common': types.SimpleNamespace(logsafe=logsafe), 'cv2': cv2,
                    'pyrealsense2': sdk, 'rclpy': ros,
                    'rclpy.qos': types.SimpleNamespace(qos_profile_sensor_data=None),
                    'sensor_msgs.msg': types.SimpleNamespace(CompressedImage=image),
@@ -261,20 +269,38 @@ class StereoCaptureTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, modules), \
              mock.patch.object(rs, '_start_pose_feed', return_value=(poses, None), side_effect=pose_error), \
              mock.patch.object(rs.time, 'monotonic', side_effect=lambda: clock[0]):
-            routes = {'card-a': 'depth'} if mounted else {}
+            routes = {'card-a': channel} if channel else {}
             rs._capture('robot_a', usb_path, routes, commands, quit_event, statuses, mount)
         logsafe.install.assert_called_once_with(check_fd=False)
-        # Stereo capture must request global time with or without a mount.
-        sensor.set_option.assert_called_once_with(sdk.option.global_time_enabled, 1)
+        if mounted:
+            sensor.set_option.assert_called_once_with(sdk.option.global_time_enabled, 1)
+        else:
+            sensor.supports.assert_not_called()
+            sensor.set_option.assert_not_called()
         sensor.stop.assert_called_once()
         sensor.close.assert_called_once()
         errors = [s['error'] for s in list(statuses.queue) if s.get('error')]
-        if mounted:
+        if channel:
             self.assertEqual(errors, [])
             session = rs.RealSenseSession('robot_a', usb_path)
             session._queue = statuses
-            self.info = session.info('card-a', 'depth')
+            self.info = session.info('card-a', channel)
         return errors, ros.create_node.call_args.args[0]
+
+    def test_unmounted_stereo_keeps_ros_stamp_without_reading_sdk_time(self):
+        for channel in ('depth', 'infrared'):
+            with self.subTest(channel=channel):
+                self.capture([(.1, channel)], channel=channel)
+                self.assertEqual(len(self.published), 1)
+                self.assertIs(self.published[0][1].header.stamp, self.ros_stamp)
+                self.assertEqual(self.info['last_timestamp'], {'domain': 'ros', 'source': 'ros_now'})
+                self.assertIsNone(self.info['body_mount'])
+
+    def test_mounted_infrared_uses_sdk_capture_time(self):
+        self.capture([(.1, 'infrared')], channel='infrared', mounted=True)
+        stamp = self.published[0][1].header.stamp
+        self.assertEqual((stamp.sec, stamp.nanosec), (1, 234_500_000))
+        self.assertEqual(self.info['last_timestamp']['source'], 'source_capture_mapped')
 
     def test_mount_precedes_depth_with_equal_stamp_and_both_publishers_are_removed(self):
         self.capture([(.1, 'depth'), (.4, 'depth')], mounted=True)
@@ -316,7 +342,7 @@ class StereoCaptureTests(unittest.TestCase):
 
     def test_global_time_failure_does_not_stop_streaming(self):
         with self.assertLogs(level='WARNING'):
-            errors, _ = self.capture([(.1, 'depth'), (.2, 'infrared')],
+            errors, _ = self.capture([(.1, 'depth'), (.2, 'infrared')], mounted=True,
                                      clock_error=RuntimeError('clock unavailable'))
         self.assertEqual(errors, [])
 

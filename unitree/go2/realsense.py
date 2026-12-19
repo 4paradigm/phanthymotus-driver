@@ -191,17 +191,16 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
             raise RuntimeError("RealSense reported an invalid depth scale")
         status["device_name"] = device.get_info(rs.camera_info.name)
         status["depth_scale_m"] = scale
-        # Both stereo streams use capture timestamps, even without a mount.
-        try:
-            if sensor.supports(rs.option.global_time_enabled):
-                sensor.set_option(rs.option.global_time_enabled, 1)
-        except RuntimeError as exc:
-            # Keep streaming. Each frame's actual time domain decides usability.
-            logging.warning("RealSense global time unavailable: %s", exc)
         poses = state_subscriber = None
         if mount:
             from std_msgs.msg import String
             from body_mount import sample as mount_sample
+            try:
+                if sensor.supports(rs.option.global_time_enabled):
+                    sensor.set_option(rs.option.global_time_enabled, 1)
+            except RuntimeError as exc:
+                # Each frame's actual time domain decides usability.
+                logging.warning("RealSense global time unavailable: %s", exc)
             try:
                 poses, state_subscriber = _start_pose_feed(network_iface)
             except Exception as exc:  # Mounts go out as unavailable; depth keeps streaming.
@@ -270,28 +269,29 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
                 continue
             raw = np.asanyarray(frame.get_data())
             msg = CompressedImage()
-            stamp_ns = capture_ns(rs, frame)
-            mapped = stamp_ns is not None
-            source = "source_capture_mapped"
-            if not mapped:
-                # Mounted depth promises a capture stamp. ROS zero means unset;
-                # processing time would make a queued frame look freshly captured.
-                if stream == "depth" and mount:
+            if not mount:
+                msg.header.stamp = node.get_clock().now().to_msg()
+                status["timestamps"][stream] = {"domain": "ros", "source": "ros_now"}
+            else:
+                stamp_ns = capture_ns(rs, frame)
+                if stamp_ns is not None:
+                    source = "source_capture_mapped"
+                elif stream == "depth":
+                    # Never present processing time as the depth measurement time.
                     stamp_ns, source = 0, "unavailable"
                 else:
                     stamp_ns, source = time.time_ns(), "host_processing"
-            status["timestamps"][stream] = {
-                "domain": str(frame.get_frame_timestamp_domain()),
-                "source": source,
-            }
-            msg.header.stamp.sec = stamp_ns // 1_000_000_000
-            msg.header.stamp.nanosec = stamp_ns % 1_000_000_000
+                status["timestamps"][stream] = {
+                    "domain": str(frame.get_frame_timestamp_domain()),
+                    "source": source,
+                }
+                msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
             msg.header.frame_id = f"{namespace}_{stream}_optical"
-            if stream == "depth" and mount_publishers:
+            if mount and stream == "depth" and mount_publishers:
                 counts = status["body_mount"]
                 pose, reason = None, counts["error"]
                 if reason is None:
-                    pose, reason = (poses.at(stamp_ns) if mapped else
+                    pose, reason = (poses.at(stamp_ns) if stamp_ns else
                                     (None, "depth frame has no host-mapped capture timestamp"))
                 payload = mount_sample(frame_id=msg.header.frame_id, epoch=mount["epoch"],
                                        stamp_ns=stamp_ns, body_from_camera=mount["matrix"],
