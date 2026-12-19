@@ -3,7 +3,7 @@ from unittest.mock import patch
 from pathlib import Path
 DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
 sys.path.insert(0,str(DRIVER))
-from gas_sensor import GasSensorPlugin, decode_frame, UNITS, MAGIC
+from deep_robotics.lynx_m20.gas_sensor import GasSensorPlugin, decode_frame, UNITS, MAGIC
 
 def packet(rows=None):
     if rows is None:
@@ -26,7 +26,7 @@ class Tests(unittest.TestCase):
     def test_disabled_no_socket(self):
         from unittest.mock import patch
         card=GasSensorPlugin(None,"test",{})
-        with patch("gas_sensor.socket.socket") as s:
+        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as s:
             self.assertEqual("error",card.dispatch("start",{})["state"])
             s.assert_not_called()
         info = card.dispatch("info",{})
@@ -57,7 +57,7 @@ class Tests(unittest.TestCase):
                          "exclusive_registration_authorized","received_at"}.isdisjoint(info))
     def test_no_public_diagnostic_action_opens_a_socket(self):
         card=GasSensorPlugin(None,"test",{"enabled":True,"allow_exclusive_registration":True})
-        with patch("gas_sensor.socket.socket") as s:
+        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as s:
             for action in ("read","refresh","register"):
                 self.assertIsNone(card.dispatch(action,{}))
             s.assert_not_called()
@@ -79,13 +79,18 @@ class RelayTests(unittest.TestCase):
         stdmsg=types.ModuleType("std_msgs.msg");stdmsg.String=fake_string;std.msg=stdmsg
         nodes=Mock()
         card=GasSensorPlugin(nodes,"test",{"enabled":True,"allow_exclusive_registration":True})
-        with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":stdmsg}),patch("gas_sensor.socket.socket",return_value=fake):
+        with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":stdmsg}),patch("deep_robotics.lynx_m20.gas_sensor.socket.socket",return_value=fake):
             card.dispatch("start",{})
             card.worker.join(1)
             self.assertFalse(card.worker.is_alive())
             fake.connect.assert_called_once_with(("127.0.0.1",8686))
             fake.send.assert_called_once_with(b"read")
             published=[json.loads(c.args[0].data) for c in card.publisher.publish.call_args_list]
+            self.assertEqual({
+                "Carbon Monoxide", "Hydrogen Sulfide", "Oxygen", "Combustible Gas",
+                "Carbon Dioxide", "Nitrogen Oxides", "state", "fresh", "age_s",
+            }, set(next(p for p in published if p["fresh"])))
+            self.assertEqual("gas relay disconnected", published[-1]["error"])
             self.assertTrue(any(p["fresh"] and p["Oxygen"]=="20.910 %VOL" for p in published))
             self.assertEqual("—", card.dispatch("info",{})["Oxygen"])
             self.assertEqual("idle",card.dispatch("stop",{})["state"])
@@ -109,14 +114,14 @@ class DeploymentTests(unittest.TestCase):
                 self.assertIs(card.exclusive_authorized,expected)
                 self.assertIs(cfg["allow_exclusive_registration"],yaml_allowed)
                 if not expected:
-                    with patch("gas_sensor.socket.socket") as sock:
+                    with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as sock:
                         result=card.dispatch("start",{"allow_exclusive_registration":True})
                         self.assertEqual("error",result["state"])
                         sock.assert_not_called()
 
     def test_authorized_deployment_starts_relay(self):
         import os
-        from gas_sensor import gas_config
+        from deep_robotics.lynx_m20.gas_sensor import gas_config
         from unittest.mock import patch, Mock
         fake=Mock()
         fake.recv.side_effect=[packet(),OSError("closed")]
@@ -126,7 +131,7 @@ class DeploymentTests(unittest.TestCase):
         std.msg=msg
         with patch.dict(os.environ,{"M20_GAS_RELAY_EXCLUSIVE":"true"},clear=True):
             card=GasSensorPlugin(Mock(),"test",gas_config({}))
-        with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":msg}),patch("gas_sensor.socket.socket",return_value=fake):
+        with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":msg}),patch("deep_robotics.lynx_m20.gas_sensor.socket.socket",return_value=fake):
             card.start()
             card.worker.join(1)
             fake.send.assert_called_once_with(b"read")
@@ -156,7 +161,7 @@ class DeploymentTests(unittest.TestCase):
         std.msg = msg
         card = GasSensorPlugin(Mock(), "test", {"enabled": True, "allow_exclusive_registration": True})
         with patch.dict(sys.modules, {"std_msgs": std, "std_msgs.msg": msg}), \
-                patch("gas_sensor.socket.socket", return_value=fake):
+                patch("deep_robotics.lynx_m20.gas_sensor.socket.socket", return_value=fake):
             result = card.start()
             card.worker.join(1)
             stopped = card.stop()
@@ -196,7 +201,7 @@ class DeploymentTests(unittest.TestCase):
             if env is not None: environ["M20_GAS_SENSOR_ENABLED"]=env
             with self.subTest(mode=mode, section=section, env=env), patch.dict(os.environ,environ,clear=True), \
                     patch.object(device,"M20Nodes",side_effect=make_nodes), \
-                    patch("gas_sensor.GasSensorPlugin.prepare_publisher") as prepare:
+                    patch("deep_robotics.lynx_m20.gas_sensor.GasSensorPlugin.prepare_publisher") as prepare:
                 bundle=DriverBundle(device.build_plugins({**cfg,"battery":{"enabled":False}},"test",Mock()))
                 names={t["name"] for t in bundle.get_all_tools()}
                 self.assertEqual(expected_gas,"gas_sensor" in names)
@@ -206,10 +211,17 @@ class DeploymentTests(unittest.TestCase):
 
     def test_default_pro_card_explains_blocked_relay_without_opening_socket(self):
         import os
-        from gas_sensor import gas_config
-        with patch.dict(os.environ, {}, clear=True), patch("gas_sensor.socket.socket") as sock:
-            card=GasSensorPlugin(None,"test",gas_config({}))
+        from deep_robotics.lynx_m20.gas_sensor import gas_config
+        from unittest.mock import Mock
+        msg = types.SimpleNamespace(String=type("String", (), {}))
+        with patch.dict(os.environ, {}, clear=True), patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as sock, \
+                patch.dict(sys.modules, {"std_msgs.msg": msg}):
+            card=GasSensorPlugin(types.SimpleNamespace(core=Mock()),"test",gas_config({}))
+            card.prepare_publisher()
             self.assertEqual("error",card.start()["state"])
+            blocked = json.loads(card.publisher.publish.call_args.args[0].data)
+            self.assertEqual(("error", False, "—"), (blocked["state"], blocked["fresh"], blocked["Oxygen"]))
+            self.assertIn("M20_GAS_RELAY_EXCLUSIVE", blocked["error"])
             for action in ("info", "query", "gas_sensor"):
                 info=card.dispatch(action,{})
                 self.assertEqual("error",info["state"])
@@ -246,7 +258,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual("error", card.dispatch("stop", {})["state"])
         self.assertEqual("error", card.dispatch("info", {})["state"])
         card.worker.is_alive.return_value = False
-        with patch("gas_sensor.socket.socket") as sock:
+        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as sock:
             self.assertEqual("error", card.dispatch("start", {})["state"])
             sock.assert_not_called()
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
@@ -261,7 +273,7 @@ class RecoveryTests(unittest.TestCase):
         self._patch_modules({
             "std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
         self.addCleanup(card.stop)
-        with patch("gas_sensor.socket.socket", return_value=relay) as socket_factory:
+        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket", return_value=relay) as socket_factory:
             card.dispatch("start", {})
             card.worker.join(1)
             core.create_publisher.return_value.publish.side_effect = [RuntimeError("publish failed"), None]
@@ -291,8 +303,8 @@ class RecoveryTests(unittest.TestCase):
                 clients.append(self.sock)
 
             def connect(self, address):
-                assert address == ("127.0.0.1", 8686)
-                self.sock.connect(relay.getsockname())
+                assert address == relay.getsockname()
+                self.sock.connect(address)
 
             def __getattr__(self, name):
                 return getattr(self.sock, name)
@@ -311,10 +323,11 @@ class RecoveryTests(unittest.TestCase):
         nodes.core.create_publisher.return_value.publish.side_effect = publish
         self._patch_modules({
             "std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
-        socket_patcher = patch("gas_sensor.socket.socket", LocalReceiver)
+        socket_patcher = patch("deep_robotics.lynx_m20.gas_sensor.socket.socket", LocalReceiver)
         self.addCleanup(socket_patcher.stop)
         socket_patcher.start()
-        card = GasSensorPlugin(nodes, "test", {"enabled": True, "allow_exclusive_registration": True})
+        card = GasSensorPlugin(nodes, "test", {"enabled": True, "allow_exclusive_registration": True,
+                                              "host": relay.getsockname()[0], "udp_port": relay.getsockname()[1]})
         self.addCleanup(card.stop)
         self.assertEqual("running", card.dispatch("start", {})["state"])
         command, peer = relay.recvfrom(64)
@@ -345,7 +358,7 @@ class RecoveryTests(unittest.TestCase):
         from unittest.mock import patch
         card = GasSensorPlugin(None, "test", {
             "enabled": False, "allow_exclusive_registration": True})
-        with patch("gas_sensor.socket.socket") as sock:
+        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as sock:
             self.assertEqual("error", card.dispatch("start", {})["state"])
             sock.assert_not_called()
         self.assertEqual(card.get_tool()["inputSchema"], {"type": "object", "properties": {}})
@@ -364,7 +377,7 @@ class RecoveryTests(unittest.TestCase):
         self._patch_modules({"std_msgs.msg": msg})
         self.addCleanup(card.stop)
         with patch(
-                "gas_sensor.socket.socket", return_value=relay):
+                "deep_robotics.lynx_m20.gas_sensor.socket.socket", return_value=relay):
             card.dispatch("start", {})
             card.worker.join(1)
             self.assertEqual(3, len(frames))
@@ -376,7 +389,7 @@ class RecoveryTests(unittest.TestCase):
             relay.close.assert_called_once()
         next_relay = Mock()
         next_relay.recv.side_effect = [packet(), OSError("disconnected again")]
-        with patch("gas_sensor.socket.socket", return_value=next_relay):
+        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket", return_value=next_relay):
             self.assertEqual("running", card.dispatch("start", {})["state"])
             card.worker.join(1)
             next_relay.send.assert_called_once_with(b"read")
@@ -401,7 +414,7 @@ class RecoveryTests(unittest.TestCase):
         card = GasSensorPlugin(nodes, "test", {"enabled": True, "allow_exclusive_registration": True})
         card.RESEND_INTERVAL_S = 0.05
         self.addCleanup(card.stop)
-        with patch("gas_sensor.socket.socket", return_value=relay) as socket_factory:
+        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket", return_value=relay) as socket_factory:
             self.assertEqual("running", card.dispatch("start", {})["state"])
             self.assertTrue(resent.wait(2))
             card.worker.join(1)

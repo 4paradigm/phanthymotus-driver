@@ -10,11 +10,10 @@ description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces,
 build_context_extras:
   - ../../common
 # Cards this bundle exposes, for resource-center's driver marketplace listing.
-# Kept in sync by hand with config.yaml's `model_variant` — this bundle has no
-# per-plugin enabled flags; M20ProNavigationPlugin (tool: navigation) and the
-# Pro-only "odometry" sensor stream are gated purely by `model_variant: pro`
-# in device.py's build_plugins()/M20Nodes, and are excluded here because
-# config.yaml currently sets model_variant: "standard".
+# This listing follows config.yaml's default Standard variant and per-card
+# enabled flags. Navigation and odometry require Pro; gas_sensor requires Pro
+# and gas_sensor.enabled. These Pro-only tools are intentionally unlisted here;
+# runtime discovery uses device.py's build_plugins()/M20Nodes.
 cards:
   - { name: state,                 type: sensor }
   - { name: motion_info,           type: sensor }

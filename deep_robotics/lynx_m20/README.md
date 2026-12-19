@@ -100,11 +100,14 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 ## gas_sensor
 
 M20 Pro only. The `gas_sensor` sensor card reads six verified concentrations
-from the GOS gas-modbus UDP relay (`127.0.0.1:8686`): CO/H2S/CO2/NOX in PPM,
+from the local GOS gas-modbus UDP relay (default `127.0.0.1:8686`, configured
+by `gas_sensor.host` / `gas_sensor.udp_port` in YAML): CO/H2S/CO2/NOX in PPM,
 O2 in %VOL and EX in %LEL. No serial access, Modbus writes, alarm interpretation
 or unverified hardware metrics are provided. It has no public action, query
 button or arguments: the bundle lifecycle starts it, it publishes `data/json`
-samples on `/<ns>/lynx_m20/gas_sensor`, and `info` reports the latest values.
+flat samples on `/<ns>/lynx_m20/gas_sensor`; internal `start`/`stop`/`info`
+and legacy `query` are still dispatched for lifecycle/diagnostics. MCP `info`
+retains `topic_out` metadata; published samples do not.
 
 On M20 Pro, the card is discoverable by default, including when its config
 section is absent. Standard never registers it. Set
@@ -115,7 +118,8 @@ Discovery never acquires the relay. The vendor relay keeps only its last
 receiver, so the operator must confirm on site that nothing else consumes it
 before setting `M20_GAS_RELAY_EXCLUSIVE=true` in the host's persistent
 `/opt/phanthy-motus/.env`. Without that authorization, the registered card
-reports an error with unavailable values and does not create a UDP socket.
+publishes an error status at start with unavailable values and does not create
+a UDP socket. `info` also reports the authorization error.
 
 Both variables reach the container through the standard `env_file`, so the
 device-specific authorization is reused across official PR-image switches
@@ -128,7 +132,13 @@ closed. MCP arguments cannot authorize the takeover.
 If the relay stays silent for 15 s (for example after it restarts and forgets
 its receiver), the card re-sends the registration on the same socket; no extra
 socket is opened. Samples older than three seconds or invalid/disconnected data
-expose `—` values and `fresh=false`. `stop` releases the local worker and socket
+expose `—` values and `fresh=false`. The 3 s freshness window is a conservative
+operational estimate (on-site fresh readings were observed with sub-second age;
+the maximum frame interval is not validated). The 15 s silence retry is a
+rate-limited recovery default, not a vendor timing guarantee. Non-transient
+socket errors terminate the worker, clear readings and fail closed; retry the
+system lifecycle start or restart the driver through the official deployment
+workflow if recovery is needed. `stop` releases the local worker and socket
 without destroying the shared DDS Bridge; it does not guarantee vendor-side
 unregistration. Start after stop/disconnect opens a new receiver and waits for
 a new sample.

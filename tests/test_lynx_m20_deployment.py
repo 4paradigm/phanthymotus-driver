@@ -167,7 +167,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                         self.assertEqual("error", info["state"])
                                         self.assertIn("M20_GAS_RELAY_EXCLUSIVE", info["error"])
                                         self.assertFalse(info["fresh"])
-                                        with patch("gas_sensor.socket.socket") as sock:
+                                        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as sock:
                                             self.assertEqual("error", bundle.dispatch(name, {"action": "start"})["state"])
                                             sock.assert_not_called()
                                     else:

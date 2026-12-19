@@ -827,7 +827,7 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
-        from gas_sensor import GasSensorPlugin, gas_config
+        from deep_robotics.lynx_m20.gas_sensor import GasSensorPlugin, gas_config
         gas_cfg = gas_config(config)
         # The gas module and its relay exist only on M20 Pro.
         if nodes.is_pro and gas_cfg["enabled"] is True:

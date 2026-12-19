@@ -69,7 +69,8 @@ def _format_display_value(value, unit):
 
 class GasSensorPlugin:
     PREFIX = "gas_sensor"
-    # The relay forgets its receiver when it restarts; re-register on silence.
+    # Operational defaults, not vendor timing guarantees; see README.
+    STALE_AFTER_S = 3.0
     RESEND_INTERVAL_S = 15.0
 
     def __init__(self, nodes, namespace, cfg):
@@ -107,27 +108,32 @@ class GasSensorPlugin:
         # relay is exclusive, so this is the only place the receiver opens.
         return self._open()
 
-    def _info(self):
+    def _telemetry(self):
         with self.lock:
             running = self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
             age = None if self.received_mono is None else time.monotonic()-self.received_mono
-            fresh = running and not self.error and age is not None and age <= 3
+            fresh = running and not self.error and age is not None and age <= self.STALE_AFTER_S
             values = {
                 label: _format_display_value(self.sample.get(key), unit) if fresh else "—"
                 for key, label, unit in DISPLAY_CHANNELS
             }
             blocked = self.cfg.get("enabled") is True and not self.exclusive_authorized
             state = "error" if blocked or self.error or self._stop_pending else ("running" if running else "ready")
-            result = {**values, "state": state, "fresh": fresh, "age_s": age,
-                      "topic_out": self.get_tool()["topic_out"]}
+            result = {**values, "state": state, "fresh": fresh, "age_s": age}
             if blocked:
                 result["error"] = "Exclusive relay registration requires on-site confirmation and M20_GAS_RELAY_EXCLUSIVE=true"
+            elif self.error:
+                result["error"] = self.error
             return result
+
+    def _info(self):
+        return {**self._telemetry(), "topic_out": self.get_tool()["topic_out"]}
 
     def _publish(self, stopped=False):
         from std_msgs.msg import String
         message = String()
-        sample = self._info()
+        # Canvas renders each field; keep MCP topic metadata out of samples.
+        sample = self._telemetry()
         if stopped:
             sample["state"] = "idle"
         message.data = json.dumps(sample, allow_nan=False)
@@ -199,6 +205,12 @@ class GasSensorPlugin:
                     return {"state": "error", "error": "gas worker still stopping"}
                 return self._info()
             if not self.exclusive_authorized:
+                # The bundle has already prepared the lane; report why it has no readings.
+                if self.publisher is not None:
+                    try:
+                        self._publish()
+                    except Exception:
+                        self.error = "gas blocked status publication failed"
                 return self._info()
             self.prepare_publisher()
             self._clear_sample()
@@ -209,7 +221,7 @@ class GasSensorPlugin:
                 return {"state": "error", "error": "gas relay unavailable"}
             try:
                 sock.settimeout(0.25)
-                sock.connect(("127.0.0.1", 8686))
+                sock.connect((self.cfg.get("host", "127.0.0.1"), self.cfg.get("udp_port", 8686)))
                 sock.send(b"read")
                 self.worker = threading.Thread(
                     target=self._loop, args=(sock,), name="m20-gas_sensor-receiver", daemon=True)
@@ -232,11 +244,10 @@ class GasSensorPlugin:
                     with self.lock:
                         self.error = "gas worker has not stopped; retry stop"
                     return {"state": "error", "error": self.error}
+                self._stop_needs_publish = True
             with self.lock:
                 self.worker = None
                 self._clear_sample()
-                if worker is not None:
-                    self._stop_pending = self._stop_needs_publish = True
                 if self._stop_needs_publish:
                     try:
                         self._publish(stopped=True)
