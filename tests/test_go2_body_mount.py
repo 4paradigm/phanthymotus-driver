@@ -38,6 +38,11 @@ class ConfigTests(unittest.TestCase):
     def test_valid_mount_round_trips(self):
         self.assertEqual(body_mount.parse_config(MOUNT), MOUNT)
 
+    def test_rejects_unmodelled_axes_and_misspelled_fields(self):
+        for key in ('roll_deg', 'yaw_deg', 'lateral_m'):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                body_mount.parse_config({**MOUNT, key: 3})
+
     def test_rejects_what_cannot_be_a_measured_mount(self):
         for bad in ({**MOUNT, 'up_m': 'high'}, {**MOUNT, 'forward_m': float('nan')},
                     {**MOUNT, 'left_m': True}, {**MOUNT, 'forward_m': 1.5},

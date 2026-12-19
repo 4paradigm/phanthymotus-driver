@@ -159,7 +159,8 @@ a dynamic, ground-projected `motus.camera_mount/1`:
 - Set `plugins.ext_camera.realsense_mount` in `config.yaml` to the **measured**
   lens position relative to the trunk centre (`base_link`): `forward_m`,
   `left_m`, `up_m`, `pitch_down_deg`, and `measured_on`. Roll and yaw of the
-  mount are taken as zero. Left at `null` (the default), nothing is declared
+  mount are taken as zero. Extra keys (including roll and yaw) invalidate
+  the mount. Left at `null` (the default), nothing is declared
   and `navi` says so in `degraded`; a malformed value is reported under
   `info().realsense_mount.error` and treated the same way.
 - With a mount, the capture process subscribes `rt/sportmodestate` and, for

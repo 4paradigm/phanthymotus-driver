@@ -398,6 +398,16 @@ class CameraInfoTests(unittest.TestCase):
         self.assertEqual(seen[0]['state'], 'running')
 
 
+    def test_rgb_identity_survives_another_instances_partial_enumeration(self):
+        self.plugin.dispatch('config', {'instance_id': 'card-a', 'device_path': '/dev/video4'})
+        original, _ = self.declaration()
+        self.assertEqual(original['id'], 'unitree/go2/realsense_color')
+        ext._enumerate_ext_cameras.return_value = [self.devices[1]]
+        self.plugin.dispatch('config', {'instance_id': 'card-b', 'device_path': '/dev/video8'})
+        self.assertEqual(self.declaration()[0]['id'], original['id'])
+        self.plugin.dispatch('config', {'instance_id': 'card-a', 'device_path': '/dev/video8'})
+        self.assertEqual(self.declaration()[0]['id'], 'unitree/go2/usb_camera')
+
     def test_replacement_at_same_usb_port_never_inherits_calibration(self):
         self.serial.stop()  # use real sysfs-style files in this test
         with tempfile.TemporaryDirectory() as port:

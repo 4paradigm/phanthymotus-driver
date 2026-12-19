@@ -44,6 +44,9 @@ def parse_config(raw):
         return None
     if not isinstance(raw, dict):
         raise ValueError("realsense_mount must be a mapping")
+    unknown = set(raw).difference(_FIELDS, {"measured_on"})
+    if unknown:
+        raise ValueError("Unknown realsense_mount fields: " + ", ".join(sorted(map(str, unknown))))
     out = {}
     for key in _FIELDS:
         value = raw.get(key)

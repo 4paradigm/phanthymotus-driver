@@ -786,9 +786,9 @@ class ExtCameraPlugin:
             # Never configured: no camera was selected, so there is nothing to declare.
             return [], None
         channel = cfg.get('channel', 'rgb')
-        device = next((d for d in self._available_devices
-                       if d['path'] == cfg.get('device_path')), {})
-        realsense = bool(device.get('realsense'))
+        # Another instance's V4L2 scan can temporarily miss this node.
+        usb_path = cfg.get('realsense_usb_path')
+        realsense = bool(usb_path)
         if channel == 'rgb':
             size = cfg.get('resolution')
             width, height = map(int, size.split('x')) if size else (None, None)
@@ -796,7 +796,6 @@ class ExtCameraPlugin:
             from realsense import WIDTH as width, HEIGHT as height
         factory = None
         if realsense:
-            usb_path = device['usb_path']
             serial = _usb_serial(usb_path)
             factory = (self._intrinsics.get((usb_path, serial)) if serial else
                        'RealSense USB serial unavailable')
@@ -875,6 +874,7 @@ class ExtCameraPlugin:
         if device is None:
             raise ValueError('Selected external camera is unavailable')
         cfg['device_path'] = path
+        cfg['realsense_usb_path'] = device.get('usb_path') if device.get('realsense') else None
         if channel != 'rgb':
             if not device.get('realsense') or not device.get('usb_path'):
                 raise ValueError('depth/infrared requires a RealSense camera with a resolvable physical USB path')
