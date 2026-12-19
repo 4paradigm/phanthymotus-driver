@@ -827,6 +827,12 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        from inspection_camera import build, camera_config
+        camera_cfg = camera_config(config)
+        if nodes.is_pro and camera_cfg.get("enabled") is True:
+            camera = build(nodes, namespace, camera_cfg)
+            camera.prepare_core()
+            plugins.append(camera)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

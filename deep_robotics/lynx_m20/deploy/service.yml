@@ -4,6 +4,14 @@ deep-robotics-lynx-m20:
   network_mode: host
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # Fixed driver-local directory: env_file is container environment, not
+    # Compose path interpolation. An unprovisioned robot gets an empty bind.
+    - type: bind
+      source: /opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision
+      target: /run/secrets
+      read_only: true
+      bind:
+        create_host_path: true
   env_file:
     - /opt/phanthy-motus/.env
   environment:
