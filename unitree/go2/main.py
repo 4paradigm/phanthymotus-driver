@@ -147,7 +147,8 @@ class Go2DeviceBundle:
         external_camera = None
         if plugins_cfg.get("ext_camera", {}).get("enabled", False):
             from ext_devices import ExtCameraPlugin
-            external_camera = ExtCameraPlugin(plugins_cfg["ext_camera"], namespace, executor)
+            external_camera = ExtCameraPlugin(plugins_cfg["ext_camera"], namespace, executor,
+                                             network_iface=network_iface)
             self._plugins.append(external_camera)
             print("[bundle] ExtCameraPlugin loaded")
 
