@@ -16,13 +16,13 @@ from common.control import ControlSink, parse_descriptor
 from slamtec_velocity import (ChassisBusy, CommandLeaseExpired,
                               SlamtecVelocityBackend, StaleVelocityCommand)
 
-INPUT_TOPIC = "/actucore/navi/cmd"
 WATCHDOG_MS = 500
 MAX_OBS_AGE_MS = 600
 CANCEL_AFTER_MS = 1000
 FOLLOW_KEYS = ("wz_limit",)
 SPEED_PRESETS = {"slow": 0.15, "normal": 0.30, "fast": 0.50}
 FOOTPRINT_HALF_WIDTH_M = 0.275  # Measured 0.55 m full width (Navi adds planning clearance).
+FOOTPRINT_TURN_RADIUS_M = 0.32  # Measured rounded Slamtec chassis turning radius.
 # Measured standstill yaw deadband: |wz| < 0.08 rad/s produces zero chassis rotation;
 # >= 0.15 rad/s turns reliably while min_magnitude_moving keeps walking yaw smooth.
 DEFAULT_MIN_WZ = 0.15
@@ -225,8 +225,11 @@ def build_descriptor(hz=10.0, max_vx=0.3, max_wz=1.0, min_vx=0.0,
                  "cancel_after_ms": CANCEL_AFTER_MS},
         "force_torque": None,
         # Measured static chassis half-width for the normal navigation posture.
+        # Tianyi's Slamtec base is rounded rather than a sharp square; declare
+        # turn_radius_m so in-place pivot checks do not inflate phantom corners.
         # Navi adds its own separate dynamic clearance margin.
         "footprint": {"half_width": FOOTPRINT_HALF_WIDTH_M,
+                      "turn_radius_m": FOOTPRINT_TURN_RADIUS_M,
                       "source": "measured"},
     }
     if response is not None:
@@ -329,7 +332,7 @@ class LocoServoPlugin:
                 "properties": {
                     "action": {"type": "string", "enum":
                                ["start", "stop", "pause", "resume", "info", "config"]},
-                    "input_topic": {"type": "string", "default": INPUT_TOPIC}},
+                    "input_topic": {"type": "string"}},
                 "x-resource": ["base"], "x-is-dangerous": True,
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
@@ -342,7 +345,7 @@ class LocoServoPlugin:
                     "info": {"params": [], "description": "查看状态、动作空间及执行诊断"},
                     "config": {"params": list(CONFIG_KEYS),
                                "description": "更新空跑、执行限制及标称加速度；设置变化前先停车"}}},
-            "topic_in": [{"topic": INPUT_TOPIC, "format": "control/velocity",
+            "topic_in": [{"format": "control/velocity",
                           "desc": "motus.control/1 twist [vx,vy,vz,wx,wy,wz]"}],
             "configSchema": {"type": "object", "properties": {
                 "speed_preset": {"type": "string", "default": self._speed_preset,
@@ -459,11 +462,15 @@ class LocoServoPlugin:
     def _start(self, args):
         if self._closing:
             return {"state": "error", "error": "previous control worker is stopping; retry stop before restart"}
-        topic = args.get("input_topic")
+        raw_topic = args.get("input_topic")
+        topic = raw_topic.strip() if isinstance(raw_topic, str) else ""
         if not topic:
             topics = args.get("input_topics")
-            topic = topics[0] if isinstance(topics, list) and topics else INPUT_TOPIC
-        if not isinstance(topic, str) or not topic.strip().startswith("/"):
+            if isinstance(topics, list) and topics and isinstance(topics[0], str):
+                topic = topics[0].strip()
+        if not topic:
+            return {"state": "error", "error": "input_topic is required; connect a control/velocity source"}
+        if not topic.startswith("/"):
             return {"state": "error", "error": "input_topic must be an absolute ROS topic"}
         if self._running:
             if self._input_topic != topic.strip():
