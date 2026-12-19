@@ -2,6 +2,7 @@
 
 import errno
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -10,9 +11,11 @@ import sys
 import threading
 import time
 import types
+import urllib.error
 
 import pytest
 
+from test_tianyi_loco_servo import load_bundle
 from test_tianyi_sdk_worker import native_worker
 
 
@@ -157,6 +160,211 @@ def test_process_start_is_inert_and_parent_keeps_ros_subscription(process_setup)
     assert node.subscriptions[0][1] == "/actucore/navi/cmd"
     assert info["backend"]["state"] == "ready"
     assert info["counts"]["accepted"] == 0
+
+
+@pytest.mark.parametrize(("opening", "action_reply"), [
+    ("start", b'{"state":{"status":4}}'),
+    ("start", b""),
+    ("start", None),  # HTTP 404, the documented no-current-action response.
+    ("config", b'{"state":{"status":4}}'),
+    ("resume", b'{"state":{"status":4}}'),
+])
+def test_bundle_exits_map_localization_before_enabling_velocity(
+        process_setup, native_worker, monkeypatch, opening, action_reply):
+    from nav_client import SlamtecClient
+
+    calls = []
+    localization_enabled = True
+    localization_path = "/api/core/slam/v1/localization/:enable"
+    action_path = "/api/core/motion/v1/actions/:current"
+
+    def open_url(request, *, timeout):
+        nonlocal localization_enabled
+        calls.append((request.method, request.full_url.removeprefix("http://chassis")))
+        if request.method == "PUT":
+            assert not bundle._loco_servo.reserves_chassis() or opening == "config"
+            assert json.loads(request.data) == {"enable": False}
+            localization_enabled = False
+            reply = True
+        elif request.full_url.endswith(localization_path):
+            reply = localization_enabled
+        else:
+            assert request.full_url.endswith(action_path)
+            if action_reply is None:
+                raise urllib.error.HTTPError(request.full_url, 404, "Action Not Found", {}, None)
+            return io.BytesIO(action_reply)
+        return io.BytesIO(json.dumps(reply).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", open_url)
+    monkeypatch.setitem(sys.modules, "loco_servo_process", process_setup.module)
+    client = SlamtecClient("http://chassis")
+    bundle = load_bundle()(
+        {"plugins": {"loco_servo": {"enabled": True, "dry_run": True,
+                                   "sdk_binary": str(native_worker), "sdk_host": "ok"}}},
+        "ubuntu", process_setup.ros, client)
+    bundle.start_all()
+    try:
+        assert not calls
+        invalid = bundle.dispatch("loco_servo", {"action": "start", "dry_run": False,
+                                                "input_topic": "invalid"})
+        assert invalid["state"] == "error" and not calls
+        if opening != "start":
+            assert bundle.dispatch("loco_servo", {"action": "start"})["state"] == "running"
+            if opening == "resume":
+                assert bundle.dispatch("loco_servo", {"action": "pause"})["state"] == "paused"
+                assert bundle.dispatch("loco_servo", {"action": "config", "dry_run": False})["ok"]
+            assert not calls
+
+        args = {"action": opening}
+        if opening != "resume":
+            args["dry_run"] = False
+        result = bundle.dispatch("loco_servo", args)
+        assert result["state"] == "running" and result["dry_run"] is False, result
+        assert bundle._loco_servo.reserves_chassis()
+        assert not localization_enabled
+        assert calls == [("GET", localization_path), ("GET", action_path),
+                         ("PUT", localization_path), ("GET", localization_path)]
+        assert bundle.dispatch("loco_servo", {"action": "start"})["state"] == "running"
+        assert len(calls) == 4
+        assert bundle.dispatch("loco_servo", {"action": "stop"})["state"] == "idle"
+        assert bundle.dispatch("loco_servo", {"action": "start"})["state"] == "running"
+        assert calls[4:] == [("GET", localization_path)]
+    finally:
+        bundle.stop_all()
+
+
+@pytest.mark.parametrize("action_reply", [
+    b"<html>Temporary proxy error</html>",
+    b"null",
+    b"[]",
+    b'{"state":{"status":4.0}}',
+    b'{"action_state":-1,"error":"unknown action"}',
+])
+def test_malformed_current_action_does_not_disable_localization(
+        process_setup, native_worker, monkeypatch, action_reply):
+    from nav_client import SlamtecClient
+
+    calls = []
+    localization_path = "/api/core/slam/v1/localization/:enable"
+    action_path = "/api/core/motion/v1/actions/:current"
+
+    def open_url(request, *, timeout):
+        path = request.full_url.removeprefix("http://chassis")
+        calls.append((request.method, path))
+        return io.BytesIO(action_reply if path == action_path else b"true")
+
+    monkeypatch.setattr("urllib.request.urlopen", open_url)
+    config = {"dry_run": False, "sdk_binary": str(native_worker), "sdk_host": "ok"}
+    card = process_setup.module.LocoServoPlugin(
+        config, "ubuntu", process_setup.ros, slamtec_client=SlamtecClient("http://chassis"))
+    try:
+        result = card.dispatch("start", {})
+        assert calls == [("GET", localization_path), ("GET", action_path)]
+        assert result["state"] == "error" and "busy or unknown" in result["error"], result
+        assert card._process is None and card._sender is None
+        assert not card.reserves_chassis()
+    finally:
+        card.stop()
+
+
+@pytest.mark.parametrize("blocked", ["active_navigation", "readback"])
+def test_process_does_not_arm_if_map_localization_cannot_be_disabled(
+        process_setup, native_worker, blocked):
+    writes = []
+    client = types.SimpleNamespace(
+        get_localization_enabled=lambda: {"raw": True},
+        get_nav_status=lambda *, strict: {"action_state": 1 if blocked == "active_navigation" else -1},
+        set_localization_enabled=lambda enable: writes.append(enable) or {"raw": True},
+    )
+    config = {"dry_run": False, "sdk_binary": str(native_worker), "sdk_host": "ok"}
+    card = process_setup.module.LocoServoPlugin(
+        config, "ubuntu", process_setup.ros, slamtec_client=client)
+    try:
+        result = card.dispatch("start", {})
+        assert result["state"] == "error" and "map localization" in result["error"], result
+        assert writes == ([] if blocked == "active_navigation" else [False])
+        assert not card.reserves_chassis()
+        assert not process_setup.ros.executor_core.nodes
+    finally:
+        card.stop()
+
+
+class MapLocalization:
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.writes = []
+        self.action_state = -1
+
+    def get_localization_enabled(self):
+        return {"raw": self.enabled}
+
+    def set_localization_enabled(self, enabled):
+        self.enabled = enabled
+        self.writes.append(enabled)
+        return {}
+
+    def get_nav_status(self, *, strict):
+        return {"action_state": self.action_state}
+
+
+@pytest.mark.parametrize("failure", ["spawn", "readback", "start", "already_disabled"])
+def test_failed_live_takeover_leaves_original_localization(process_setup, monkeypatch, failure):
+    card = process_setup.create(start=False, sdk_binary="/missing-sdk")
+    client = card._slamtec = MapLocalization(enabled=failure != "already_disabled")
+    if failure == "readback":
+        get = client.get_localization_enabled
+        monkeypatch.setattr(client, "get_localization_enabled",
+                            lambda: {"error": "readback unavailable"} if client.writes == [False] else get())
+    if failure == "spawn":
+        def fail():
+            raise OSError("worker unavailable")
+        monkeypatch.setattr(card, "_spawn", fail)
+
+    result = card.dispatch("start", {})
+    assert result["state"] == "error"
+    assert client.enabled == (failure != "already_disabled")
+    assert client.writes == ([] if failure in ("spawn", "already_disabled") else [False, True])
+    assert not card.reserves_chassis()
+    assert card._process is None and card._sender is None
+
+
+def test_failed_live_config_keeps_existing_dry_run_controller(process_setup):
+    card = process_setup.create(dry_run=True, sdk_binary="/missing-sdk")
+    worker = card._process
+    client = card._slamtec = MapLocalization()
+    result = card.dispatch("config", {"dry_run": False})
+    assert result["state"] == "error"
+    assert client.writes == [False, True]
+    assert card._process is worker and worker.poll() is None
+    assert card.dispatch("info", {})["dry_run"] is True
+
+
+def test_lost_live_reply_defers_localization_restore_until_release(process_setup, monkeypatch):
+    card = process_setup.create(start=False)
+    client = card._slamtec = MapLocalization()
+    rpc = card._rpc
+
+    def lose_ack(op, **args):
+        result = rpc(op, **args)
+        if op == "start":
+            assert result["state"] == "running"
+            raise OSError("lost live acknowledgement")
+        return result
+
+    monkeypatch.setattr(card, "_rpc", lose_ack)
+    result = card.dispatch("start", {})
+    assert result["state"] == "error" and result["localization_rollback_pending"]
+    assert not card.pause_for_explicit_command() and card.stop()["state"] == "error"
+    assert client.writes == [False]
+    card._process.wait(timeout=2)
+    monkeypatch.setattr(card, "_unsafe_until", time.monotonic() - 1)
+    # A new chassis owner must not have its localization changed during rollback.
+    client.action_state = 1
+    assert "rollback pending" in card.stop()["error"]
+    assert client.writes == [False]
+    client.action_state = -1
+    assert card.stop()["state"] == "idle"
+    assert client.writes == [False, True]
 
 
 def test_continuous_10hz_commands_keep_one_native_action(process_setup):
