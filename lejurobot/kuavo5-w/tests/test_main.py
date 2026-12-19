@@ -266,7 +266,8 @@ class DeploymentTests(unittest.TestCase):
         for line in (ROOT / "Dockerfile").read_text().splitlines():
             if line.startswith("COPY "):
                 for source in shlex.split(line)[1:-1]:
-                    candidate = extras.get(source.rstrip('/'), ROOT / source)
+                    parts = Path(source).parts
+                    candidate = extras.get(parts[0], ROOT / parts[0]).joinpath(*parts[1:])
                     self.assertTrue(candidate.exists(), f"COPY source missing: {source}")
         self.assertIn("COPY deploy/ /deploy/", (ROOT / "Dockerfile").read_text())
         self.assertIn("COPY resource/ /work/resource/", (ROOT / "Dockerfile").read_text())

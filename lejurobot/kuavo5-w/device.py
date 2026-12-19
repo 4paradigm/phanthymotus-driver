@@ -1267,6 +1267,16 @@ class KuavoBundle:
             self._enabled.add('kuavo5w_teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
+        # Existing configurations keep their RGB allowlist. Exposing capture
+        # does not start a sensor or record anything at boot. Unlike teleop,
+        # this card never enables motion and only writes media on request.
+        rgb = [name for name in ('camera_head', 'camera_left', 'camera_right') if name in self._enabled]
+        if rgb and ('vision_capture' not in plugins_cfg or 'vision_capture' in self._enabled):
+            from vision_capture import VisionCapturePlugin
+            self.plugins.append(VisionCapturePlugin(self.peripherals, rgb))
+            self._enabled.add('vision_capture')
+        else:
+            self._enabled.discard('vision_capture')
 
     def twist(self, topic, x=0.0, y=0.0, z=0.0, pitch=0.0, yaw=0.0):
         self.ros1.publish(topic, "geometry_msgs/Twist", {

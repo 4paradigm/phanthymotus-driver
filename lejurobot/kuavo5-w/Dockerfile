@@ -31,13 +31,24 @@ RUN set -eu; \
     pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/kuavo-requirements.txt; \
     rm /tmp/kuavo-requirements.txt; \
     python3 -c 'import yaml, websocket'
+# vision_capture only needs the executable. The self-contained ARM64 wheel
+# avoids installing Ubuntu's graphics stack on a headless robot.
+COPY common/requirements.media.lock /tmp/kuavo-requirements.media.lock
+RUN set -eu; \
+    if ! command -v ffmpeg >/dev/null; then \
+        pip3 install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
+            -i ${PYPI_MIRROR} -r /tmp/kuavo-requirements.media.lock; \
+        ln -s "$(python3 -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" /usr/local/bin/ffmpeg; \
+    fi; \
+    rm /tmp/kuavo-requirements.media.lock; \
+    ffmpeg -nostdin -v error -f lavfi -i color=size=16x16 -frames:v 1 -c:v libx264 -f null -
 # The existing ros-base audio_msgs overlay is shared with Agent Core; reuse it.
 RUN /bin/bash -c 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && python3 -c "from audio_msgs.msg import AudioChunk"'
 WORKDIR /work
 COPY common/ /work/common/
 # Only runtime modules. The offline demo and standalone ROS preview live in the test image.
 COPY kuavo_teleop/__init__.py kuavo_teleop/live.py kuavo_teleop/model.py kuavo_teleop/session.py kuavo_teleop/teach.py kuavo_teleop/teaching.py kuavo_teleop/transport.py /work/kuavo_teleop/
-COPY main.py device.py base_servo.py base_limits.py rosbridge_client.py kuavo_sensors.py peripherals.py camera_specs.py spatial_telemetry.py speaker.py microphone.py startup.py bootstrap.py connection_defaults.py controlled_spatial.py spatial_client.py map_storage.py spatial_map.py config.yaml driver.yaml /work/
+COPY main.py device.py base_servo.py base_limits.py rosbridge_client.py kuavo_sensors.py peripherals.py camera_specs.py vision_capture.py spatial_telemetry.py speaker.py microphone.py startup.py bootstrap.py connection_defaults.py controlled_spatial.py spatial_client.py map_storage.py spatial_map.py config.yaml driver.yaml /work/
 COPY host/ /work/host/
 COPY resource/ /work/resource/
 COPY deploy/ /deploy/
