@@ -10,9 +10,12 @@ import struct
 import threading
 import time
 from array import array
+from contextlib import contextmanager, nullcontext
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
+from heading_hold import HeadingHold
+from heading_hold_plugin import HeadingHoldPlugin
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -75,6 +78,8 @@ def resolve_model_variant(config):
 
 
 class M20Nodes:
+    heading_hold = None
+
     def __init__(self, config, namespace, ros2):
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
         from nav_msgs.msg import Odometry
@@ -109,12 +114,16 @@ class M20Nodes:
         self._motion_condition = threading.Condition(threading.Lock())
         self._motion_command = None
         self._motion_shutdown = False
+        self._chassis_requests = 0
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
         self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
         self._motion_event_seq = 0
         self._active_motion = None
         self._last_motion_state = None
         self._last_gait = None
+        self.heading_hold = HeadingHold(config.get("heading_hold", {}))
+        self.heading_hold_topic = "/lynx_m20/heading_hold/state"
+        self.heading_hold_pub = self.core.create_publisher(String, self.heading_hold_topic, 10)
         self.rtsp_streams = {
             "camera_front": {"url": f"rtsp://{self.native.host}:8554/video1", "format": "video/h265"},
             "camera_rear": {"url": f"rtsp://{self.native.host}:8554/video2", "format": "video/h265"},
@@ -208,6 +217,9 @@ class M20Nodes:
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
+            if (self.heading_hold and self.heading_hold.config.get("enabled") is True
+                    and key in ("imu", "joints", "hard_estop", "motion_info", "charge_status")):
+                self._observe_heading_hold(key, msg)
             received_at = time.monotonic()
             value = jsonable(msg)
             if key == "motion_info":
@@ -279,7 +291,6 @@ class M20Nodes:
         }
 
     def set_native_velocity(self, command: int, values: dict, duration: float = 0) -> dict:
-        self.native_velocity_command = int(command)
         action = "axis" if int(command) == 21 else "velocity"
         motion = {"action": action, "transport": "native", "x": values.get("X", 0.0), "y": values.get("Y", 0.0), "yaw": values.get("Yaw", 0.0), "duration": duration}
         previous, result = self._start_motion_stream("native", int(command), dict(values), duration, motion, return_result=True)
@@ -322,6 +333,8 @@ class M20Nodes:
         with self._motion_condition:
             if self._motion_shutdown:
                 raise RuntimeError("Driver is stopping")
+            if self.heading_hold and self.heading_hold.active:
+                raise ValueError("chassis busy: heading_hold")
             previous_command = self._motion_command
             previous = previous_command["motion"] if previous_command else None
             if previous_command:
@@ -334,6 +347,8 @@ class M20Nodes:
                 "motion": motion,
             }
             result = self._send_stream_frame_locked(command)
+            if transport == "native":
+                self.native_velocity_command = native_command
             started = time.monotonic()
             command.update({
                 "started": started,
@@ -349,13 +364,25 @@ class M20Nodes:
 
     def _motion_stream_loop(self):
         watchdog = float(self.config.get("velocity_command_timeout", 0.5))
+        heartbeat = min(0.1, watchdog / 2)
         while True:
             event = None
             with self._motion_condition:
-                while not self._motion_shutdown and self._motion_command is None:
+                while not self._motion_shutdown and self._motion_command is None and not (
+                    self.heading_hold and self.heading_hold.active
+                ):
                     self._motion_condition.wait()
                 if self._motion_shutdown:
                     return
+                if self.heading_hold and self.heading_hold.active:
+                    self._run_heading_hold_locked(watchdog)
+                    if self.heading_hold.active:
+                        hold = self.heading_hold
+                        now = time.monotonic()
+                        wake_at = min(now + hold.INTERVAL, hold.deadline,
+                                      hold.last_sent + heartbeat, hold.updated + watchdog)
+                        self._motion_condition.wait(max(0, wake_at - now))
+                    continue
                 command = self._motion_command
                 now = time.monotonic()
                 wake_at = min(command["next_send"], command["deadline"])
@@ -406,8 +433,116 @@ class M20Nodes:
             if event:
                 self.publish_motion_event(event[0], **event[1])
 
+    def _observe_heading_hold(self, key, msg):
+        with self._motion_condition:
+            now = time.monotonic()
+            hold = self.heading_hold
+            source_now = self.robot.get_clock().now().nanoseconds if key in ("imu", "joints") else None
+            hold.observe(key, msg, now, source_now=source_now)
+            if hold.active and (fault := hold.fault(now)):
+                self._stop_heading_hold_locked(fault)
+
+    def enable_heading_hold(self, **args):
+        with self._motion_condition:
+            if self._motion_shutdown or self._motion_command is not None or self._chassis_requests:
+                raise ValueError("chassis busy or driver shutting down")
+            if self.heading_hold.config.get("enabled") is not True:
+                raise ValueError("heading_hold disabled by configuration")
+            topic = self.nav_cmd_pub.topic_name
+            endpoints = self.robot.get_publishers_info_by_topic(topic)
+            count = self.robot.count_publishers(topic)
+            local_node = (self.robot.get_name(), self.robot.get_namespace())
+            if len(endpoints) > 1 or count > 1 or any(
+                (endpoint.node_name, endpoint.node_namespace) != local_node for endpoint in endpoints
+            ):
+                raise ValueError(f"heading_hold preflight: other NAV_CMD publishers detected on {topic}")
+            if not endpoints or count == 0:
+                raise ValueError(f"heading_hold preflight: driver NAV_CMD publisher not yet discovered on {topic}; "
+                                 "wait for DDS discovery and retry")
+            self.heading_hold.enable(time.monotonic(), **args)
+            self._motion_condition.notify_all()
+            return self._publish_heading_hold_state()
+
+    def heading_hold_state(self):
+        with self._motion_condition:
+            return self.heading_hold.state(time.monotonic())
+
+    def disable_heading_hold(self, reason="disabled"):
+        with self._motion_condition:
+            self._stop_heading_hold_locked(reason)
+            return self.heading_hold.state(time.monotonic())
+
+    @contextmanager
+    def chassis_request(self, *, emergency=False, invalidate=None):
+        with self._motion_condition:
+            if self.heading_hold.active:
+                if not emergency:
+                    raise ValueError("chassis busy: heading_hold")
+                self._stop_heading_hold_locked("soft_estop")
+            self._chassis_requests += 1
+        try:
+            yield
+        finally:
+            with self._motion_condition:
+                if invalidate:
+                    self.heading_hold.samples.pop(invalidate, None)
+                self._chassis_requests -= 1
+
+    def _publish_heading_hold_state(self):
+        from std_msgs.msg import String
+        state = self.heading_hold.state(time.monotonic())
+        try:
+            msg = String()
+            msg.data = json.dumps(state, allow_nan=False)
+            self.heading_hold_pub.publish(msg)
+        except Exception as exc:
+            self.core.get_logger().error(f"heading_hold state publication failed: {exc}")
+        return state
+
+    def _stop_heading_hold_locked(self, reason):
+        hold = self.heading_hold
+        if not hold or not hold.active:
+            return
+        try:
+            self._stop_stream_locked({"transport": "ros2", "values": (0.0, 0.0, 0.0)})
+        except Exception as exc:
+            self.robot.get_logger().error(f"heading_hold zero-frame publication failed: {exc}")
+        finally:
+            hold.deactivate(time.monotonic())
+            self._motion_condition.notify_all()
+        self.robot.get_logger().info(f"heading_hold stopped: {reason}")
+        self._publish_heading_hold_state()
+
+    def _run_heading_hold_locked(self, watchdog):
+        hold = self.heading_hold
+        now = time.monotonic()
+        previous = hold.updated
+        try:
+            reason = "stream_watchdog_expired" if now - previous >= watchdog else hold.tick(now, time.time())
+            if reason:
+                self._stop_heading_hold_locked(reason)
+                return
+            updated = hold.updated != previous
+            if updated or now >= hold.last_sent + min(0.1, watchdog / 2):
+                outstanding = now - hold.updated + watchdog
+                if hold.travel + abs(hold.correction) * outstanding >= hold.MAX_TRAVEL:
+                    self._stop_heading_hold_locked("cumulative_correction_limit")
+                    return
+                self._send_stream_frame_locked({
+                    "transport": "ros2",
+                    "values": (0.0, 0.0, hold.correction * hold.nav_yaw_scale),
+                })
+                hold.last_sent = time.monotonic()
+            if updated:
+                self._publish_heading_hold_state()
+        except Exception as exc:
+            self._stop_heading_hold_locked(f"control error: {exc}")
+
     def stop_velocity(self, reason="command"):
         with self._motion_condition:
+            if self.heading_hold and self.heading_hold.active:
+                self._stop_heading_hold_locked(reason)
+                return
             command = self._motion_command
             active = command["motion"] if command else self._active_motion
             if command:
@@ -577,8 +712,11 @@ class M20MotionPlugin:
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
     def dispatch(self, action, args):
+        guard = getattr(self.nodes, "chassis_request", None)
+        reserve = action in ("stand", "lie", "gait", "soft_estop")
         try:
-            return self._dispatch(action, args)
+            with guard(emergency=action == "soft_estop", invalidate="motion_info") if guard and reserve else nullcontext():
+                return self._dispatch(action, args)
         except Exception as exc:
             self.nodes.publish_motion_event(
                 "motion_command_failed", action=action,
@@ -605,7 +743,13 @@ class M20MotionPlugin:
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline:
                         if self.nodes.motion_summary()["state"] == 1:
-                            self.nodes.publish_motion_state(17); return
+                            guard = getattr(self.nodes, "chassis_request", None)
+                            try:
+                                with guard(invalidate="motion_info") if guard else nullcontext():
+                                    self.nodes.publish_motion_state(17)
+                            except ValueError:
+                                self.nodes.publish_motion_event("rl_transition_rejected", reason="chassis_busy")
+                            return
                         time.sleep(0.1)
                 threading.Thread(target=enter_rl, daemon=True).start()
                 result["transition"] = [1, 17]
@@ -662,6 +806,11 @@ class M20ChargePlugin:
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
+        guard = getattr(self.nodes, "chassis_request", None)
+        with guard(invalidate="charge_status") if guard else nullcontext():
+            return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         values = {"stop_charging": 0, "start_charging": 1, "reset": 2}
         if action not in values:
             raise ValueError(f"Unsupported charging action: {action}")
@@ -782,6 +931,11 @@ class M20DevicePlugin:
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
+        guard = getattr(self.nodes, "chassis_request", None)
+        with guard(invalidate="motion_info") if guard and action in ("mode", "sleep", "wake") else nullcontext():
+            return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
         if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
         if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
@@ -805,6 +959,11 @@ class M20ProNavigationPlugin:
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
+        guard = getattr(self.nodes, "chassis_request", None)
+        with guard() if guard and action in ("goal", "localize") else nullcontext():
+            return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action == "cancel": return self.nodes.native.request(1004, 1)
         if action == "status": return self.nodes.native.request(1007, 1)
         if action == "localize": return self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
@@ -833,4 +992,5 @@ def build_plugins(config, namespace, ros2):
         # No native heartbeat or motion command has been started yet.
         nodes.close(stop_motion=False)
         raise
+    plugins.append(HeadingHoldPlugin(nodes))
     return plugins
