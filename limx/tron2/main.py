@@ -63,7 +63,7 @@ def load_settings():
     if settings['stale_after_seconds'] < settings['poll_interval_seconds']:
         raise ValueError('Stale threshold must cover the poll interval')
     plugins = config.get('plugins', {})
-    allowed = {'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow'} | set(CAMERA_SOURCES)
+    allowed = {'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow', 'rua'} | set(CAMERA_SOURCES)
     if not isinstance(plugins, dict) or set(plugins) - allowed:
         raise ValueError('Only TRON2 sensor, arm_control and gripper plugins may be configured')
     enabled = []
@@ -120,6 +120,10 @@ async def run():
                 timeout=aiohttp.ClientTimeout(total=8)) as session:
             adapter = Adapter(publisher.publish, settings, session=session)
             adapter.arm_servo.publisher = publisher
+            if 'rua' in adapter.enabled:
+                from rua.runtime import Runtime as RuaRuntime
+                adapter.rua_runtime = RuaRuntime()
+                await adapter.rua_runtime.call('start')
             if 'head_visual_follow' in adapter.enabled:
                 from head_follow.runtime import Runtime
                 adapter.follow_runtime = Runtime(adapter, publisher)
@@ -159,6 +163,8 @@ async def run():
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
     finally:
+        if adapter is not None and adapter.rua_runtime is not None:
+            await adapter.rua_runtime.close()
         if adapter is not None and adapter.follow_runtime is not None:
             await adapter.follow_runtime.close()
         if adapter is not None:

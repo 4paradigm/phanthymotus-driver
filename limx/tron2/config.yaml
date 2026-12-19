@@ -18,4 +18,5 @@ plugins:
   camera: {enabled: true}
   camera_left: {enabled: true}
   camera_right: {enabled: true}
+  rua: {enabled: true}
   head_visual_follow: {enabled: true}

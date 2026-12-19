@@ -10,6 +10,7 @@ description: "TRON2 configuration detection, battery telemetry, skeleton, wheel-
 build_context_extras:
   - ../../common
 cards:
+  - {name: rua, type: actuator}
   - {name: loco_servo_arm, type: actuator}
   - {name: loco_leg, type: actuator}
   - {name: battery, type: sensor}
