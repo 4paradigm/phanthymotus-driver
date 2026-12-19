@@ -41,7 +41,9 @@ class Session:
             self.next_frame = time.monotonic() + .05
         return dict(sequence=self.sequence, timestamp=time.time(), width=640, height=480, capture_fps=15.,
                     payload=b'depth-' + str(self.sequence).encode(),
-                    metadata=dict(K=K, D=[0.] * 5, distortion_model='pinhole')), None
+                    metadata=dict(usb_serial='USB-TEST', sdk_serial='SDK-TEST',
+                                  depth=dict(K=K, D=[0.] * 5, distortion_model='pinhole',
+                                             vendor={'realsense_distortion_model': 'none'}))), None
     def close(self):
         return True
     def dispose(self):
@@ -86,6 +88,48 @@ class DepthCardTests(unittest.TestCase):
         self.wait(lambda: len(self.transports[0].messages) >= 2)
         self.assertTrue(all(payload.startswith(b'depth-') for payload, _ in self.transports[0].messages))
 
+    def test_factory_metadata_travels_on_depth_port(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        sdk = DepthCalibrationTests()
+        plugin = self.make()
+        with patch('agilex.piper.camera_depth.usb_serial_from_sysfs', return_value='USB-A'):
+            plugin._metadata = calibration_metadata(sdk.device(), sdk.rs(), sdk.profile(2))
+        port, = plugin.info()['camera_info']
+        self.assertEqual(port['K'], K)
+        self.assertEqual(port['topic'], '/agilex/piper/camera/depth')
+        self.assertEqual((port['vendor']['serial'], port['vendor']['sdk_serial']), ('USB-A', 'SDK-123'))
+        pair = port['vendor']['realsense_rgbd']
+        self.assertEqual(set(pair), {'color', 'depth_to_color'})
+        for absent in ('serial', 'depth', 'depth_scale_m'):
+            self.assertNotIn(absent, pair)
+        self.assertEqual(port['vendor']['realsense_distortion_model'], 'none')
+        self.assertEqual(pair['depth_to_color']['translation'], [.015, 0., 0.])
+        self.assertEqual(pair['depth_to_color']['rotation_order'], 'column-major')
+        self.assertEqual(pair['depth_to_color']['translation_unit'], 'm')
+        pair['color']['K'].clear()
+        self.assertEqual(plugin._metadata['color']['K'], K)
+
+    def test_depth_identity_survives_unmatched_color_resolution(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        sdk = DepthCalibrationTests()
+        plugin = self.make()
+        with patch('agilex.piper.camera_depth.usb_serial_from_sysfs', return_value='USB-A'):
+            plugin._metadata = calibration_metadata(sdk.device(), sdk.rs(), sdk.profile(2), (320, 240))
+        port, = plugin.info()['camera_info']
+        self.assertEqual(port['vendor']['serial'], 'USB-A')
+        self.assertEqual(port['K'], K)
+        self.assertNotIn('realsense_rgbd', port['vendor'])
+
+    def test_missing_usb_identity_is_null_and_never_uses_the_sdk_serial(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        sdk = DepthCalibrationTests()
+        plugin = self.make()
+        plugin._metadata = calibration_metadata(sdk.device(physical_port=None), sdk.rs(), sdk.profile(2))
+        port, = plugin.info()['camera_info']
+        self.assertIsNone(port['vendor']['serial'])
+        self.assertEqual(port['vendor']['sdk_serial'], 'SDK-123')
+        self.assertNotEqual(port['vendor']['serial'], port['vendor']['sdk_serial'])
+
     def test_camera_consent_and_depth_override_are_both_required(self):
         for camera_enabled, depth_enabled in ((False, '1'), (True, '0')):
             with self.subTest(camera=camera_enabled, depth=depth_enabled), \
@@ -104,6 +148,8 @@ class DepthCardTests(unittest.TestCase):
         self.assertEqual((info['id'], info['topic'], info['format']),
                          ('intel/realsense/depth', '/agilex/piper/camera/depth', 'image/depth-zlib'))
         self.assertEqual((info['K'], info['source'], info['width'], info['height']), (K, 'derived-from-K', 640, 480))
+        self.assertEqual((info['vendor']['serial'], info['vendor']['sdk_serial']), ('USB-TEST', 'SDK-TEST'))
+        self.assertNotIn('realsense_rgbd', info['vendor'])
 
     def test_outage_publishes_no_fake_depth_frame_and_retries(self):
         plugin = self.make(lambda settings: Session(settings, error='RealSense unplugged'))
@@ -178,6 +224,92 @@ class DepthDeviceTests(unittest.TestCase):
         for bad in ({'fx': 0}, {'ppx': float('nan')}):
             with self.subTest(**bad), self.assertRaises(ValueError):
                 intrinsics(profile(**bad))
+
+
+class DepthCalibrationTests(unittest.TestCase):
+    def rs(self):
+        return SimpleNamespace(
+            stream=SimpleNamespace(color=1, depth=2),
+            format=SimpleNamespace(yuyv=10, rgb8=11, bgr8=12),
+            camera_info=SimpleNamespace(serial_number='serial_number', physical_port='physical_port'))
+
+    def profile(self, kind=1, rotation=None, translation=None):
+        intr = SimpleNamespace(fx=600., fy=601., ppx=320., ppy=240., coeffs=[0.] * 5,
+                               model='distortion.none')
+        extr = SimpleNamespace(rotation=rotation or np.eye(3).reshape(9, order='F').tolist(),
+                               translation=translation or [.015, 0., 0.])
+        result = SimpleNamespace(
+            as_video_stream_profile=lambda: result,
+            stream_type=lambda: kind, format=lambda: 10, fps=lambda: 30,
+            width=lambda: 640, height=lambda: 480,
+            get_intrinsics=lambda: intr, get_extrinsics_to=lambda _: extr)
+        return result
+
+    def device(self, *videos, physical_port='/sys/devices/usb1/1-2/video4linux/video0'):
+        # SDK base profiles expose dimensions only after conversion to video.
+        def base(video):
+            return SimpleNamespace(stream_type=video.stream_type, format=video.format,
+                                   fps=video.fps, as_video_stream_profile=lambda: video)
+        profiles = [base(video) for video in (videos or [self.profile()])]
+        sensor = SimpleNamespace(get_stream_profiles=lambda: profiles)
+        info = {'serial_number': 'SDK-123'}
+        if physical_port is not None:
+            info['physical_port'] = physical_port
+        return SimpleNamespace(first_color_sensor=lambda: sensor,
+                               supports=lambda field: field in info, get_info=lambda field: info[field])
+
+    def test_usb_serial_is_resolved_from_physical_port(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        with patch('agilex.piper.camera_depth.usb_serial_from_sysfs', return_value='USB-123') as resolve:
+            metadata = calibration_metadata(self.device(), self.rs(), self.profile(2))
+        resolve.assert_called_once_with('/sys/devices/usb1/1-2/video4linux/video0')
+        self.assertEqual((metadata['usb_serial'], metadata['sdk_serial']), ('USB-123', 'SDK-123'))
+
+    def test_missing_physical_port_leaves_usb_serial_unresolved(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        with patch('agilex.piper.camera_depth.usb_serial_from_sysfs') as resolve:
+            metadata = calibration_metadata(self.device(physical_port=None), self.rs(), self.profile(2))
+        resolve.assert_not_called()
+        self.assertIsNone(metadata['usb_serial'])
+        self.assertEqual(metadata['sdk_serial'], 'SDK-123')
+
+    def test_factory_color_alignment_is_published(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        metadata = calibration_metadata(self.device(), self.rs(), self.profile(2))
+        self.assertIsNone(metadata['usb_serial'])
+        self.assertEqual(metadata['sdk_serial'], 'SDK-123')
+        self.assertEqual(metadata['color']['width'], 640)
+        self.assertEqual(metadata['depth']['K'], K)
+        self.assertEqual(metadata['depth_to_color']['translation'], [.015, 0., 0.])
+
+    def test_calibration_matches_live_size_without_resizing_depth(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        settings = depth_settings({'camera': {'live': {'width': 1280, 'height': 720}}})
+        hd = self.profile()
+        hd.width, hd.height = lambda: 1280, lambda: 720
+        hd.get_intrinsics().fx = 950.
+        data = calibration_metadata(self.device(self.profile(), hd), self.rs(), self.profile(2),
+                                    settings['color_size'])
+        self.assertEqual((data['color']['width'], data['color']['height']), (1280, 720))
+        self.assertEqual(data['color']['K'][0], 950.)
+        self.assertEqual((data['depth']['width'], data['depth']['height']), (640, 480))
+
+    def test_missing_color_sensor_keeps_depth_only(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        device = self.device()
+        device.first_color_sensor = lambda: (_ for _ in ()).throw(RuntimeError('no color'))
+        metadata = calibration_metadata(device, self.rs(), self.profile(2))
+        self.assertNotIn('color', metadata)
+        self.assertNotIn('depth_to_color', metadata)
+
+    def test_invalid_extrinsics_are_rejected(self):
+        from agilex.piper.camera_depth import depth_to_color
+        with self.assertRaises(ValueError):
+            depth_to_color(self.profile(2, rotation=np.diag([-1, 1, 1]).flatten().tolist()), self.profile(1))
+        with self.assertRaises(ValueError):
+            depth_to_color(self.profile(2, translation=[0., 0., 2.]), self.profile(1))
+        with self.assertRaises(ValueError):
+            depth_to_color(self.profile(2, rotation=[0.] * 9), self.profile(1))
 
 
 if __name__ == '__main__':

@@ -12,7 +12,8 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from agilex.piper.camera_live import PiperCameraLive, add_camera_live, camera_settings, offline_image
+from agilex.piper.camera_live import (PiperCameraLive, add_camera_live, camera_settings, offline_image,
+                                      usb_serial_from_sysfs, video_serial)
 from agilex.piper.camera_owner import CameraOwner
 from agilex.piper.camera_worker import CameraSession, Mailbox, encode_frame
 from common.vendor_runtime import DriverBundle
@@ -262,6 +263,49 @@ class LiveCameraTests(unittest.TestCase):
         self.assertEqual(self.sessions[0].closed, 1)
         with CameraOwner(self.tmp.name, '/dev/piper-camera-1'):
             pass
+
+    def test_color_camera_info_declares_port_identity_and_size(self):
+        from common.camera_info import parse
+        with patch('agilex.piper.camera_live.video_serial', return_value='USB-COLOR') as serial:
+            plugin = self.make()
+            port, = plugin.info()['camera_info']
+            plugin.info()
+        parsed = parse(port)
+        self.assertEqual((port['schema'], port['id'], port['topic'], port['format']),
+                         ('motus.camera/1', 'agilex/piper/color', '/agilex/piper/camera/live', 'image/jpeg'))
+        self.assertEqual((parsed.width, parsed.height, parsed.source), (640, 480, 'unknown'))
+        self.assertEqual((parsed.K, parsed.D, parsed.half_fov_rad), (None, None, None))
+        self.assertEqual(parsed.vendor, {'serial': 'USB-COLOR'})
+        self.assertEqual(serial.call_count, 1)
+
+    def test_color_camera_info_serial_is_null_when_sysfs_cannot_resolve(self):
+        with patch('agilex.piper.camera_live.video_serial', return_value=None):
+            port, = self.make().info()['camera_info']
+        self.assertEqual(port['vendor'], {'serial': None})
+
+    def test_video_serial_returns_none_for_missing_device(self):
+        self.assertIsNone(video_serial(Path(self.tmp.name) / 'missing-camera'))
+
+    def test_usb_serial_is_read_from_fake_sysfs_usb_parent(self):
+        usb = Path(self.tmp.name) / 'devices' / 'pci0000' / 'usb1' / '1-2'
+        node = usb / 'video4linux' / 'video0'
+        node.mkdir(parents=True)
+        (usb / 'idVendor').write_text('8086\n', encoding='ascii')
+        (usb / 'serial').write_text('USB-123\n', encoding='ascii')
+        self.assertEqual(usb_serial_from_sysfs(node), 'USB-123')
+        (usb / 'serial').write_text('\n', encoding='ascii')
+        self.assertIsNone(usb_serial_from_sysfs(node))
+
+    def test_video_serial_maps_char_device_to_sysfs_path(self):
+        root = Path(self.tmp.name) / 'sys'
+        device = Path(self.tmp.name) / 'camera1'
+        device.write_bytes(b'')
+        expected = root / 'dev' / 'char' / '81:0'
+        with patch('agilex.piper.camera_live.os.major', return_value=81, create=True), \
+                patch('agilex.piper.camera_live.os.minor', return_value=0, create=True), \
+                patch('agilex.piper.camera_live.usb_serial_from_sysfs', return_value='USB-123') as resolve:
+            self.assertEqual(video_serial(device, sysfs_root=root), 'USB-123')
+        resolve.assert_called_once_with(expected)
 
     def test_color_frame_encoding_is_jpeg_with_stamp_and_invalid_settings_are_rejected(self):
         frame = np.zeros((480, 640, 3), np.uint8)
