@@ -105,8 +105,8 @@ visible-light RTSP channel 102 as one `image/jpeg` output on
 `config`; no snapshot action or output is exposed. `preview_width` /
 `preview_height` bound the output without cropping or upscaling, `target_fps`
 caps the rate, and Core may push them through `config`. `jpeg_fallback` is off
-by default; when enabled it reports a degraded state. `thermal_camera` is a
-separate contribution (PR #764) and is not registered by this image.
+by default; when enabled it reports a degraded state. The thermal lane of the
+same device is the separate `thermal_camera` card below.
 
 The card is disabled in `config.yaml` and is not listed in `driver.yaml`'s
 static catalogue; when enabled it appears through the live MCP tool list.
@@ -132,7 +132,7 @@ bound read-only to `/run/secrets/m20_hikvision.json` and
 `/dev/null`, which keeps the container startable with the card disabled.
 Never put credentials in YAML, `.env` or Git.
 
-These variables overlay only the `inspection_camera` section of the image
+These variables overlay only the camera card sections of the image
 `config.yaml`; every other default still comes from the image, so no full
 driver YAML is mounted. The two flags accept only `true`; any other value
 fails closed. Without a TLS name the device IP is verified instead.
@@ -155,6 +155,33 @@ PyAV 15.1.0 is pinned in `requirements.txt` because the RTSP decoder needs
 libav; this adds one binary wheel to the M20 image. Dependencies are installed
 before source copies with the pip cache disabled; no second decoder, model or
 archive is included.
+
+## thermal_camera (HIKMICRO thermal video)
+
+M20 Pro only. The optional `thermal_camera` sensor card is the thermal lane
+of the same HIKMICRO gimbal: it previews the 640×512 WhiteHot RTSP sub-stream
+202 (device input 2) as one `image/jpeg` output on
+`/<ns>/lynx_m20/thermal_camera`. Actions, preview settings, explicit
+`jpeg_fallback` (channel 201), reconnect and `info` fields are the same as
+`inspection_camera`; it shares the backend modules but owns its own decoder
+child, worker and lifecycle, so starting, stopping or losing one lane does not
+affect the other. Each card only accepts channels of its own physical input
+(1xx visible, 2xx thermal). The picture is a display image only; temperatures
+are not derived from it.
+
+It is disabled in `config.yaml`, not listed in `driver.yaml`, and registered
+only on Pro when `/opt/phanthy-motus/.env` sets:
+
+```
+M20_THERMAL_CAMERA_ENABLED=true
+```
+
+Any other value fails closed. Everything else is the `inspection_camera`
+standard deployment above: `M20_MODEL_VARIANT=pro`, the same two read-only
+host files, and the device-wide `M20_HIKVISION_ALLOW_INSECURE_RTSP` /
+`M20_HIKVISION_TLS_SERVER_NAME` switches, which apply to both lanes (the
+plaintext-RTSP risk is identical for 202). The two cards can be enabled
+independently or together; no further mount, dependency or YAML is needed.
 
 ## Lights
 

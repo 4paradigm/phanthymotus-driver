@@ -53,3 +53,25 @@ inspection_camera:
   preview_width: 704
   preview_height: 576
   jpeg_fallback: false
+
+# Same HIKMICRO device as inspection_camera; input 2 (WhiteHot thermal) lane.
+# Live preview uses the 640x512 RTSP sub-stream 202; 201 serves only the
+# explicit JPEG fallback. Temperatures are not derived from this video.
+thermal_camera:
+  enabled: false
+  host: 10.21.31.64
+  http_port: 80
+  https_port: 443
+  scheme: https
+  tls_server_name: null
+  tls_ca_file: /run/secrets/m20_hikvision_device_cert.pem
+  allow_plain_http: false
+  credential_file: /run/secrets/m20_hikvision.json
+  snapshot_channel_id: 201
+  rtsp_channel_id: 202
+  rtsp_port: 554
+  allow_insecure_rtsp: false
+  target_fps: 25
+  preview_width: 704
+  preview_height: 576
+  jpeg_fallback: false

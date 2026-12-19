@@ -1,14 +1,33 @@
-"""Continuous preview for the visible-light camera."""
+"""Continuous preview for one HIKMICRO camera lane (visible or thermal)."""
+import os
 import threading
 import time
 from array import array
 
 from common.vendor_runtime import action_schema, tool
 from hikvision_client import Client, positive_id
-from hikvision_video import Video, video_settings
+from hikvision_video import CAMERA_INPUTS, Video, video_settings
 
 MAX_FRAME = 8 * 1024 * 1024
 SOF = {0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf}
+# Device-wide switches shared by both lanes of the one HIKMICRO gimbal.
+ENV_INSECURE_RTSP = "M20_HIKVISION_ALLOW_INSECURE_RTSP"
+ENV_TLS_SERVER_NAME = "M20_HIKVISION_TLS_SERVER_NAME"
+
+
+def camera_config(config, name, enabled_env):
+    """Overlay /opt/phanthy-motus/.env switches on one card's image config section.
+
+    Everything else keeps the image config.yaml defaults, so image upgrades are
+    never masked by a full YAML. Any flag value other than "true" fails closed.
+    """
+    cfg = dict(config.get(name) or {})
+    for key, env in (("enabled", enabled_env), ("allow_insecure_rtsp", ENV_INSECURE_RTSP)):
+        if (value := os.environ.get(env)) is not None:
+            cfg[key] = value.strip().lower() == "true"
+    if (server := os.environ.get(ENV_TLS_SERVER_NAME, "").strip()):
+        cfg["tls_server_name"] = server
+    return cfg
 
 
 def jpeg_dimensions(raw):
@@ -103,7 +122,7 @@ class Camera:
 
     def _read(self):
         channel = positive_id(self.cfg.get("snapshot_channel_id"))
-        if self.name != "inspection_camera" or channel // 100 != 1:
+        if CAMERA_INPUTS.get(self.name) != channel // 100:
             raise ValueError("snapshot channel does not belong to this physical camera")
         frame = self.client.request(f"/ISAPI/Streaming/channels/{channel}/picture", max_bytes=MAX_FRAME)
         return frame, jpeg_dimensions(frame)
