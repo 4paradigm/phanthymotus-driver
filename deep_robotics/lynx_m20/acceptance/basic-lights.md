@@ -19,4 +19,4 @@ The vendor specifies command 1101/2 in the [Lynx M20 Software Development Manual
 
 1. Deploy this build with `basic_server` enabled and add the `lights` card. Confirm the Canvas card shows only `front` and `rear` (`off`/`on`) dropdowns with no `action` dropdown, and confirm card `start`, `info`, and `stop` send no lamp commands.
 2. With the robot stationary and approved for testing, execute `front="on", rear="off"`, `front="off", rear="on"`, `front="on", rear="on"`, and `front="off", rear="off"`. Visually verify both lamps after each command and record the captured raw `1101/2` reply shape alongside the reported classification.
-3. Confirm `device` no longer exposes or accepts `lights` in Canvas or MCP dispatch.
+3. Confirm the `loco` card exposes only mode and sleep actions. Lamp commands belong to the standalone `lights` card.

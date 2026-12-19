@@ -36,6 +36,6 @@ cards:
   - { name: motion_events,         type: sensor }
   - { name: motion,                type: actuator }
   - { name: charging,              type: actuator }
-  - { name: device,                type: actuator }
+  - { name: loco,                  type: actuator }
   - { name: lights,                type: actuator }
   - { name: battery,               type: sensor }

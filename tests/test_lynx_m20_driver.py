@@ -51,6 +51,7 @@ class FakeNative:
 class FakeNodes:
     def __init__(self):
         self.native = FakeNative()
+        self.native.enabled = True
         self.last_velocity = None
         self.motion_event_topic = "/host/lynx_m20/motion_events"
         self.events = []
@@ -69,7 +70,14 @@ class FakeNodes:
     def stop_velocity(self, reason="command"):
         self.last_velocity = ("stopped", reason)
         self.publish_motion_event("motion_stopped", reason=reason)
-    def motion_summary(self): return {"state": 17}
+    is_pro = False
+    def motion_active(self): return False
+    def motion_summary(self):
+        return {"state": 17, "fresh": True, "age_s": 0, "vel_x": 0, "vel_y": 0, "vel_yaw": 0}
+
+
+def motion_plugin(nodes):
+    return m20.M20MotionPlugin(nodes, m20.M20LocoPlugin(nodes))
 
 
 class LynxM20ContractTests(unittest.TestCase):
@@ -114,7 +122,7 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual([1, 2], [item[0] for item in decoded])
 
     def test_official_motion_commands_use_documented_values(self):
-        plugin = m20.M20MotionPlugin(FakeNodes())
+        plugin = motion_plugin(FakeNodes())
         self.assertEqual(1, plugin.dispatch("stand", {"transport": "native"})["items"]["MotionParam"])
         self.assertEqual(4, plugin.dispatch("lie", {"transport": "native"})["items"]["MotionParam"])
         gait = plugin.dispatch("gait", {"transport": "native", "gait": "agile_flat"})
@@ -133,7 +141,7 @@ class LynxM20ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError): plugin.dispatch("velocity", {"duration": 61})
 
     def test_g1_style_motion_card_exposes_contextual_parameters(self):
-        motion = m20.M20MotionPlugin(FakeNodes()).get_tool()
+        motion = motion_plugin(FakeNodes()).get_tool()
         self.assertEqual("actuator", motion["type"])
         self.assertEqual(["transport"], motion["inputSchema"]["x-action-params"]["stand"]["params"])
         self.assertEqual(["transport", "x", "y", "yaw", "duration"], motion["inputSchema"]["x-action-params"]["velocity"]["params"])
@@ -142,7 +150,7 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual((1, 60), (motion["inputSchema"]["properties"]["duration"]["default"], motion["inputSchema"]["properties"]["duration"]["maximum"]))
 
     def test_axis_schema_exposes_safe_hardware_guidance_without_motion_defaults(self):
-        properties = m20.M20MotionPlugin(FakeNodes()).get_tool()["inputSchema"]["properties"]
+        properties = motion_plugin(FakeNodes()).get_tool()["inputSchema"]["properties"]
         self.assertEqual([1, -1], properties["x"]["examples"])
         self.assertEqual([0.5, -0.5], properties["y"]["examples"])
         self.assertEqual([0.4, -0.4], properties["yaw"]["examples"])
@@ -223,14 +231,14 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_motion_events_separate_request_acceptance_from_feedback(self):
         nodes = FakeNodes()
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = motion_plugin(nodes)
         plugin.dispatch("gait", {"transport": "native", "gait": "basic"})
         self.assertEqual(["motion_requested", "gait_requested"], [event["event"] for event in nodes.events])
         self.assertNotIn("gait_changed", [event["event"] for event in nodes.events])
 
     def test_motion_failure_is_published_and_reraised(self):
         nodes = FakeNodes()
-        plugin = m20.M20MotionPlugin(nodes)
+        plugin = motion_plugin(nodes)
         with self.assertRaises(ValueError):
             plugin.dispatch("axis", {"x": 2, "y": 0, "yaw": 0})
         self.assertEqual("motion_command_failed", nodes.events[-1]["event"])
@@ -269,7 +277,7 @@ class LynxM20ContractTests(unittest.TestCase):
         with (patch.multiple(runtime, configure_cyclonedds=Mock(), DualDomainROS2=Mock(),
                              ThreadingHTTPServer=Mock(return_value=server), start_registration=Mock()),
               patch.object(runtime.signal, "signal", handlers.__setitem__), patch("common.logsafe.install")):
-            runtime.run_driver(__file__, "test", "test", lambda *_: [m20.M20MotionPlugin(nodes)],
+            runtime.run_driver(__file__, "test", "test", lambda *_: [motion_plugin(nodes)],
                                config={"mcp_port": 9000})
 
     def test_switching_transport_stops_old_stream_before_new_command(self):
@@ -308,6 +316,85 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertNotIn("create_timer(0.05, self._send_active_native_velocity)", source)
         self.assertNotIn("create_timer(0.1, self._publish_active_velocity)", source)
 
+    def test_mode_feedback_uses_only_reports_after_ack_in_same_tcp_batch(self):
+        client = protocol.BasicServerClient({})
+        sock = client._tcp = Mock()
+        nodes = FakeNodes()
+        nodes.native = client
+        loco = m20.M20LocoPlugin(nodes)
+        modes = {"normal": 0, "navigation": 1, "assist": 2}
+        for seq, (mode, code) in enumerate(modes.items(), 1):
+            with self.subTest(mode=mode):
+                report = {"ControlUsageMode": code}
+                if code:
+                    report = {"BasicStatus": report}
+                sock.recv.return_value = (
+                    protocol.encode_frame(0, 1002, 6, {"ControlUsageMode": (code + 1) % 3})
+                    + protocol.encode_frame(seq, 1101, 5, {"ErrorCode": 0})
+                    + protocol.encode_frame(0, 1002, 6, report)
+                )
+                result = loco.dispatch("mode", {"mode": mode, "confirm": True})
+                self.assertEqual(("confirmed", mode, True), (
+                    result["state"], result["actual_mode"], result["physical_state_confirmed"]))
+                self.assertEqual(0, result["PatrolDevice"]["Items"]["ErrorCode"])
+        with patch.object(m20, "STREAM_STALE_AFTER_S", 0):
+            info = loco.dispatch("check", {})
+            self.assertIsNone(info["actual_mode"])
+            self.assertFalse(info["sleep_ready"])
+        self.assertEqual(3, sock.sendall.call_count)
+
+        sock.recv.return_value = (protocol.encode_frame(0, 1002, 6, {"ControlUsageMode": 0})
+                                  + protocol.encode_frame(4, 1101, 5, {"ErrorCode": 0}))
+        with patch.object(loco, "MODE_CONFIRM_TIMEOUT_S", 0.01):
+            result = loco.dispatch("mode", {"mode": "normal", "confirm": True})
+        self.assertIsNone(result["actual_mode"])
+        self.assertFalse(result["physical_state_confirmed"])
+        self.assertTrue(loco.dispatch("check", {})["mode_uncertain"])
+
+    def test_wake_needs_fresh_normal_mode_before_next_sleep(self):
+        nodes = FakeNodes()
+        nodes.motion_summary = Mock(return_value={**nodes.motion_summary(), "state": 4})
+        client = nodes.native = protocol.BasicServerClient({})
+        sock = client._tcp = Mock()
+        loco = m20.M20LocoPlugin(nodes)
+        frame = protocol.encode_frame
+        sock.recv.side_effect = [
+            frame(1, 1101, 5, {"ErrorCode": 0}) + frame(0, 1002, 6, {"ControlUsageMode": 2}),
+            frame(2, 1101, 7, {"Sleep": True}),
+            frame(3, 1101, 6, {"ErrorCode": 0}),
+            frame(4, 1101, 7, {"Code": "0x0000", "Sleep": False}),
+            frame(0, 1002, 6, {"ControlUsageMode": 0}) + frame(5, 1101, 7, {"Sleep": False}),
+            frame(6, 1101, 5, {"ErrorCode": 0}) + frame(0, 1002, 6, {"ControlUsageMode": 2}),
+        ]
+        self.assertEqual("confirmed", loco.dispatch("mode", {"mode": "assist", "confirm": True})["state"])
+        self.assertTrue(loco.dispatch("sleep_status", {})["sleep"])
+        result = loco.dispatch("wake", {"confirm": True, "wait_confirm_s": 1})
+        self.assertEqual("confirmed", result["state"])
+        pending = loco.dispatch("check", {})
+        self.assertIsNone(pending["actual_mode"])
+        self.assertIn("mode_unconfirmed", pending["sleep_blockers"])
+        loco.dispatch("sleep_status", {})
+        ready = loco.dispatch("check", {})
+        self.assertEqual(("assist", "normal", True), (
+            ready["last_mode"], ready["actual_mode"], ready["sleep_ready"]))
+        self.assertEqual("confirmed", loco.dispatch("mode", {"mode": "assist", "confirm": True})["state"])
+        self.assertTrue(loco.dispatch("check", {})["sleep_ready"])
+        self.assertEqual(6, sock.sendall.call_count)
+
+    def test_late_report_is_available_to_next_check_only(self):
+        client = protocol.BasicServerClient({})
+        report = {"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": 2}}}
+
+        def delayed_report(_):
+            clock.return_value = 5.0
+            client._remember(report)
+
+        with patch.object(protocol.time, "perf_counter", return_value=1.0) as clock:
+            with patch.object(client._state_lock, "wait", delayed_report):
+                result = client.read_report("1002:6", after="1101:5", max_age=3, matches=bool, timeout=3)
+            self.assertIsNone(result)
+            self.assertEqual(report, client.read_report("1002:6", after="1101:5", max_age=3))
+
     def test_tcp_wait_cannot_block_udp_velocity(self):
         class FakeUdp:
             def __init__(self): self.sent = []
@@ -326,30 +413,33 @@ class LynxM20ContractTests(unittest.TestCase):
         worker.join(1)
         self.assertEqual(1, len(client._udp.sent))
 
-    def test_device_commands_use_documented_native_protocol(self):
+    def test_loco_commands_use_documented_native_protocol(self):
         nodes = FakeNodes()
         lights = m20.M20LightsPlugin(nodes).dispatch("lights", {"front": "on", "rear": "off"})
         self.assertEqual((1101, 2, {"Front": 1, "Back": 0}), (lights["type"], lights["command"], lights["items"]))
-        plugin = m20.M20DevicePlugin(nodes)
-        mode = plugin.dispatch("mode", {"mode": "assist"})
-        self.assertEqual({"Mode": 2}, mode["items"])
-        sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10})
-        self.assertEqual({"Auto": True, "Sleep": False, "Time": 10}, sleep["items"])
+        plugin = m20.M20LocoPlugin(nodes)
+        with self.assertRaises(ValueError):
+            plugin.dispatch("lights", {"front": True, "rear": False})
+        mode = plugin.dispatch("mode", {"mode": "assist", "confirm": True})
+        self.assertEqual((1101, 5, {"Mode": 2}), (mode["type"], mode["command"], mode["items"]))
+        sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10, "confirm": True})
+        self.assertEqual((1101, 6, {"Auto": True, "Sleep": False, "Time": 10}), (sleep["type"], sleep["command"], sleep["items"]))
 
     def test_all_card_lifecycle_dispatch_is_separate_from_business_commands(self):
         from unittest.mock import Mock
         from common.vendor_runtime import DriverBundle
 
         nodes = Mock()
+        nodes.motion_summary.return_value = {}
         nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
                          "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
         nodes.rtsp_streams = {"camera_front": {"url": "rtsp://robot/front", "format": "video/h265"}}
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
-        plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
+        loco = m20.M20LocoPlugin(nodes)
+        plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes, loco),
                    m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
-                   m20.M20DevicePlugin(nodes), m20.M20LightsPlugin(nodes),
-                   m20.M20ProNavigationPlugin(nodes)]
+                   loco, m20.M20LightsPlugin(nodes), m20.M20ProNavigationPlugin(nodes, loco)]
         bundle = DriverBundle(plugins)
         for definition in bundle.get_all_tools():
             name = definition["name"]
@@ -383,11 +473,11 @@ class LynxM20ContractTests(unittest.TestCase):
             plugin.dispatch("unknown", {})
         nodes.native.request.assert_not_called()
 
-    def test_unknown_device_and_navigation_actions_fail_without_commands(self):
+    def test_unknown_actuator_actions_fail_without_commands(self):
         from unittest.mock import Mock
-        for cls in (m20.M20DevicePlugin, m20.M20LightsPlugin, m20.M20ProNavigationPlugin):
-            nodes = Mock()
-            plugin = cls(nodes)
+        nodes = Mock()
+        loco = m20.M20LocoPlugin(nodes)
+        for plugin in (loco, m20.M20LightsPlugin(nodes), m20.M20ProNavigationPlugin(nodes, loco)):
             with self.assertRaises(ValueError):
                 plugin.dispatch("unknown", {"enabled": True, "x": 1, "y": 2, "yaw": 0})
             nodes.native.request.assert_not_called()

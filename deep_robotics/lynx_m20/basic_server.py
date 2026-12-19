@@ -87,7 +87,8 @@ class BasicServerClient:
         self._tcp_lock = threading.Lock()
         self._udp_lock = threading.Lock()
         self._message_id_lock = threading.Lock()
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.Condition()
+        self._received_at = {}
         self._message_id = 0
         self._stop = threading.Event()
         self._thread = None
@@ -109,6 +110,23 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            self._received_at[key] = time.perf_counter()
+            self._state_lock.notify_all()
+
+    def read_report(self, key, *, after, max_age, since=0.0, matches=None, timeout=0.0):
+        """Wait for a pushed report newer than the specified reply, without holding TCP."""
+        deadline = time.perf_counter() + timeout
+        with self._state_lock:
+            boundary = max(since, self._received_at.get(after, 0))
+            while not self._stop.is_set():
+                now = time.perf_counter()
+                stamp = self._received_at.get(key, 0)
+                fresh = boundary < stamp <= deadline and now - stamp <= max_age
+                report = self.latest.get(key) if fresh else None
+                if now >= deadline or matches is None or matches(report):
+                    return report
+                self._state_lock.wait(deadline - now)
+        return None
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -119,11 +137,15 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
+                reply = None
                 for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
                     self._remember(payload)
                     body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
-                        return payload
+                        reply = payload
+                # Reports can follow the matching reply in the same TCP read.
+                if reply is not None:
+                    return reply
             raise TimeoutError("basic_server TCP 响应超时")
 
     def send_velocity(self, command: int, items: dict) -> dict:
@@ -176,4 +198,6 @@ class BasicServerClient:
 
     def close(self) -> None:
         self._stop.set()
+        with self._state_lock:
+            self._state_lock.notify_all()
         self._close_sockets()
