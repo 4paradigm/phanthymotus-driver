@@ -529,6 +529,8 @@ class M20StatePlugin:
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
         native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
+        if name == "errors":
+            return self._query_fault_list()
         if name in native_queries: return self.nodes.native.request(*native_queries[name])
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
         if name == "capabilities": return {
@@ -539,6 +541,30 @@ class M20StatePlugin:
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
         }
+
+
+    def _query_fault_list(self):
+        try:
+            reply = self.nodes.native.request(1002, 3)
+        except TimeoutError:
+            return {"fault_readout": {"state": "timeout", "fault_count": None}}
+        except (OSError, ValueError):
+            return {"fault_readout": {"state": "query_failed", "fault_count": None}}
+        result = dict(reply) if isinstance(reply, dict) else {}
+        readout = {"state": "invalid_reply", "fault_count": None}
+        if result.get("state") == "disabled":
+            readout["state"] = "disabled"
+        body = result.get("PatrolDevice")
+        if isinstance(body, dict):
+            items = body.get("Items")
+            if isinstance(items, dict):
+                codes = [section["ErrorCode"] for section in (body, items) if "ErrorCode" in section]
+                if any(type(code) is not int or code != 0 for code in codes):
+                    readout["state"] = "device_error"
+                elif isinstance(items.get("ErrorList"), list):
+                    readout.update(state="received", fault_count=len(items["ErrorList"]))
+        result["fault_readout"] = readout
+        return result
 
 
 class M20MotionPlugin:
