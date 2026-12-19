@@ -827,14 +827,10 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
-        if nodes.is_pro and config.get("inspection_camera", {}).get("enabled") is True:
-            from inspection_camera import build
-            camera = build(nodes, namespace, config["inspection_camera"])
-            camera.prepare_core()
-            plugins.append(camera)
-        if nodes.is_pro and config.get("thermal_camera", {}).get("enabled") is True:
-            from thermal_camera import build
-            camera = build(nodes, namespace, config["thermal_camera"])
+        from inspection_camera import build, camera_config
+        camera_cfg = camera_config(config)
+        if nodes.is_pro and camera_cfg.get("enabled") is True:
+            camera = build(nodes, namespace, camera_cfg)
             camera.prepare_core()
             plugins.append(camera)
         nodes.core.start()

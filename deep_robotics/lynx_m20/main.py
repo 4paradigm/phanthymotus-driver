@@ -40,19 +40,7 @@ def configure_body_dds(path, config):
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(path)
 
 
-def select_hikvision_config():
-    """Use the approved mounted YAML when Compose supplied no explicit path."""
-    override = os.environ.get("CONFIG_PATH")
-    if override:
-        return
-    os.environ.pop("CONFIG_PATH", None)
-    mounted = Path("/run/secrets/m20_hikvision_driver.yaml")
-    if mounted.is_file():
-        os.environ["CONFIG_PATH"] = str(mounted)
-
-
 def main():
-    select_hikvision_config()
     config = load_config(__file__)
     name = str(config.get("name", ""))
     if resolve_model_variant(config) == "pro" and name and not name.endswith(" Pro"):

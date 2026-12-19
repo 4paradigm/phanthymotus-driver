@@ -97,6 +97,65 @@ temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
+## inspection_camera (HIKMICRO visible video)
+
+M20 Pro only. The optional `inspection_camera` sensor card previews the
+visible-light RTSP channel 102 as one `image/jpeg` output on
+`/<ns>/lynx_m20/inspection_camera`. Actions are `start`, `info`, `stop` and
+`config`; no snapshot action or output is exposed. `preview_width` /
+`preview_height` bound the output without cropping or upscaling, `target_fps`
+caps the rate, and Core may push them through `config`. `jpeg_fallback` is off
+by default; when enabled it reports a degraded state. `thermal_camera` is a
+separate contribution (PR #764) and is not registered by this image.
+
+The card is disabled in `config.yaml` and is not listed in `driver.yaml`'s
+static catalogue; when enabled it appears through the live MCP tool list.
+
+### Standard deployment
+
+Agent Core consumes only `deploy/service.yml`. To enable the card on a Pro
+robot, add to `/opt/phanthy-motus/.env` (read through `env_file`):
+
+```
+M20_MODEL_VARIANT=pro
+M20_INSPECTION_CAMERA_ENABLED=true
+M20_HIKVISION_ALLOW_INSECURE_RTSP=true
+M20_HIKVISION_TLS_SERVER_NAME=<CN of this robot's camera certificate>
+M20_HIKVISION_CREDENTIAL_FILE=<host path of the credential JSON>
+M20_HIKVISION_CA_FILE=<host path of the device TLS certificate>
+```
+
+and place the two host files: the credential JSON
+(`{"username": ..., "password": ...}`) and the device certificate. They are
+bound read-only to `/run/secrets/m20_hikvision.json` and
+`/run/secrets/m20_hikvision_device_cert.pem`; unset paths fall back to
+`/dev/null`, which keeps the container startable with the card disabled.
+Never put credentials in YAML, `.env` or Git.
+
+These variables overlay only the `inspection_camera` section of the image
+`config.yaml`; every other default still comes from the image, so no full
+driver YAML is mounted. The two flags accept only `true`; any other value
+fails closed. Without a TLS name the device IP is verified instead.
+
+`M20_HIKVISION_ALLOW_INSECURE_RTSP` is a separate approval from
+`allow_plain_http` (ISAPI only): the verified RTSP 102 feed is plaintext TCP,
+so Digest credentials and video cross the robot LAN without transport
+encryption. Enable it only on the isolated robot network. No Canvas action can
+enable it. The decoder child reads credentials through its private stdin, never
+process arguments, and its stderr is discarded.
+
+### Time
+
+`header.stamp` is the driver host's Unix time (UTC) when the frame is
+published; the driver does not apply a time zone. Beijing-time display is the
+Dashboard's job. The clock burned into the picture (OSD) is the camera's own
+time and time-zone setting and is not changed by this driver.
+
+PyAV 15.1.0 is pinned in `requirements.txt` because the RTSP decoder needs
+libav; this adds one binary wheel to the M20 image. Dependencies are installed
+before source copies with the pip cache disabled; no second decoder, model or
+archive is included.
+
 ## Lights
 
 The standalone `lights` actuator card is registered on both Lynx M20 Standard
@@ -122,7 +181,3 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
-
-## Thermal camera card
-
-The optional Pro-only thermal_camera card uses RTSP channel 202 for the thermal JPEG preview and ISAPI channel 201 for the corresponding thermal input. It publishes one image/jpeg output and owns its preview lifecycle, reconnect loop and decoder cleanup. Numeric temperature data uses the separate thermometry card. The complete approved Pro configuration must provide the read-only HIKMICRO credential and certificate mounts, and plaintext RTSP requires explicit per-camera approval.

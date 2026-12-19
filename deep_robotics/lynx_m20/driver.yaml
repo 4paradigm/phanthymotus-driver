@@ -9,9 +9,12 @@ mcp_url: "http://localhost:15716/mcp"
 description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, native basic_server TCP/UDP control, and Standard/Pro capability isolation"
 build_context_extras:
   - ../../common
-# Cards available with the default configuration. Optional HIKMICRO cards
-# appear through live MCP registration only after approved Pro configuration.
-# Pro odometry/navigation remain gated by model_variant.
+# Cards this bundle exposes, for resource-center's driver marketplace listing.
+# Kept in sync by hand with config.yaml's `model_variant` — this bundle has no
+# per-plugin enabled flags; M20ProNavigationPlugin (tool: navigation) and the
+# Pro-only "odometry" sensor stream are gated purely by `model_variant: pro`
+# in device.py's build_plugins()/M20Nodes, and are excluded here because
+# config.yaml currently sets model_variant: "standard".
 cards:
   - { name: state,                 type: sensor }
   - { name: motion_info,           type: sensor }

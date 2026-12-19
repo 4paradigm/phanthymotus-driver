@@ -1,4 +1,5 @@
 """Physical-source, secret transport and independent video lifecycle contracts."""
+import importlib.util
 import io
 import json
 import os
@@ -18,10 +19,17 @@ from hikvision_video import Video, video_settings
 JPEG = bytes.fromhex("ffd8ffc0000b080002000301011100ffd9")
 
 
-def config(name="inspection_camera"):
-    return {"enabled": True, "host": "127.0.0.1", "camera_name": name,
-            "rtsp_channel_id": 102 if name == "inspection_camera" else 202,
-            "snapshot_channel_id": 101 if name == "inspection_camera" else 201,
+def m20_device():
+    # Other drivers' tests leave their own top-level `device` in sys.modules.
+    spec = importlib.util.spec_from_file_location("lynx_m20_camera_device", DRIVER / "device.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def config():
+    return {"enabled": True, "host": "127.0.0.1", "camera_name": "inspection_camera",
+            "rtsp_channel_id": 102, "snapshot_channel_id": 101,
             "allow_insecure_rtsp": True}
 
 
@@ -42,39 +50,34 @@ class Stream:
 
 
 class VideoTests(unittest.TestCase):
-    def test_each_camera_exposes_only_its_own_live_video_port(self):
+    def test_visible_camera_exposes_one_live_video_port(self):
         from inspection_camera import build as visible
-        from thermal_camera import build as thermal
+        card = visible(None, "test", config())
+        definition = card.get_tool()
+        self.assertEqual([{"topic": "/test/lynx_m20/inspection_camera", "format": "image/jpeg"}],
+                         definition["topic_out"])
+        self.assertNotIn("snapshot", definition["inputSchema"]["properties"]["action"]["enum"])
+        card.client.request = Mock()
+        self.assertIsNone(card.dispatch("snapshot", {}))
+        card.client.request.assert_not_called()
 
-        for build, name in ((visible, "inspection_camera"), (thermal, "thermal_camera")):
-            card = build(None, "test", config(name))
-            definition = card.get_tool()
-            self.assertEqual([{"topic": f"/test/lynx_m20/{name}", "format": "image/jpeg"}],
-                             definition["topic_out"])
-            self.assertNotIn("snapshot", definition["inputSchema"]["properties"]["action"]["enum"])
-            card.client.request = Mock()
-            self.assertIsNone(card.dispatch("snapshot", {}))
-            card.client.request.assert_not_called()
-
-    def card(self, name="inspection_camera"):
+    def card(self):
         client = Mock()
         client.credentials.return_value = ("synthetic-user", "synthetic-password")
         client.request.return_value = JPEG
-        card = Camera(None, "test", name, config(name), client)
+        card = Camera(None, "test", "inspection_camera", config(), client)
         card.pub = Mock()
         card._message = lambda frame: frame
         return card
 
     def test_physical_lanes_cannot_alias(self):
-        for name, wrong in (("inspection_camera", 202), ("thermal_camera", 102)):
-            with self.subTest(name=name):
-                with self.assertRaises(ValueError):
-                    video_settings({**config(name), "rtsp_channel_id": wrong})
-                card = self.card(name)
-                card.cfg["snapshot_channel_id"] = wrong
-                with self.assertRaises(ValueError):
-                    card._read()
-                card.client.request.assert_not_called()
+        with self.assertRaises(ValueError):
+            video_settings({**config(), "rtsp_channel_id": 202})
+        card = self.card()
+        card.cfg["snapshot_channel_id"] = 201
+        with self.assertRaises(ValueError):
+            card._read()
+        card.client.request.assert_not_called()
 
     def test_invalid_configuration_rejected(self):
         for key, value in (("target_fps", 0), ("target_fps", True), ("preview_width", 1),
@@ -130,31 +133,24 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(JPEG, video.next_frame()[0])
             video.close()
 
-    def test_start_stop_idempotent_and_lanes_independent(self):
-        visible, thermal = self.card(), self.card("thermal_camera")
+    def test_start_stop_idempotent_and_restart(self):
+        visible = self.card()
         with patch("hikvision_camera.Video", Stream):
             try:
                 visible.dispatch("start", {})
-                thermal.dispatch("start", {})
                 worker = visible.worker
                 visible.dispatch("start", {})
                 self.assertIs(worker, visible.worker)
                 time.sleep(.05)
-                before = thermal.count
                 self.assertEqual("idle", visible.stop()["state"])
                 self.assertEqual("idle", visible.stop()["state"])
-                time.sleep(.03)
-                self.assertGreater(thermal.count, before)
-                self.assertTrue(thermal.info()["ready"])
                 self.assertIsNone(visible.worker)
                 self.assertIsNone(visible.video)
                 visible.dispatch("start", {})
                 self.assertIsNot(worker, visible.worker)
             finally:
                 visible.stop()
-                thermal.stop()
         visible.client.request.assert_not_called()
-        thermal.client.request.assert_not_called()
 
     def test_reconnect_and_explicit_degraded_fallback(self):
         card = self.card()
@@ -173,7 +169,7 @@ class VideoTests(unittest.TestCase):
 
     def test_preview_dimensions_and_no_snapshot_configuration_required(self):
         self.assertEqual((3, 2), jpeg_dimensions(JPEG))
-        card = self.card("thermal_camera")
+        card = self.card()
         card.cfg.pop("snapshot_channel_id")
         with patch("hikvision_camera.Video", Stream):
             try:
@@ -200,6 +196,28 @@ class VideoTests(unittest.TestCase):
             finally:
                 card.stop()
 
+    def test_decoder_close_failure_is_reported_and_stop_recovers(self):
+        card = self.card()
+        class Stuck(Stream):
+            attempts = 0
+            def next_frame(self):
+                raise RuntimeError("RTSP decoder exited")
+            def close(self):
+                Stuck.attempts += 1
+                if Stuck.attempts == 1:
+                    raise RuntimeError("RTSP reader did not stop")
+        with patch("hikvision_camera.Video", Stuck):
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            card.worker.join(1)
+        info = card.info()
+        self.assertEqual("error", info["state"])
+        self.assertEqual("RTSP decoder did not stop", info["error"])
+        self.assertIsNotNone(card.video)
+        self.assertEqual("idle", card.dispatch("stop", {})["state"])
+        self.assertEqual(2, Stuck.attempts)
+        self.assertIsNone(card.worker)
+        self.assertIsNone(card.video)
+
     def test_failed_stop_blocks_restart(self):
         card = self.card()
         with patch.object(card, "stop", return_value={"state": "error"}), patch("hikvision_camera.Video") as spawn:
@@ -217,46 +235,41 @@ class VideoTests(unittest.TestCase):
 
     def test_camera_ports_register_before_bridge_only_when_enabled(self):
         import yaml
-        from device import build_plugins
+        device = m20_device()
 
         defaults = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        for enabled in (set(), {"inspection_camera"}, {"thermal_camera"},
-                        {"inspection_camera", "thermal_camera"}):
+        for enabled in (False, True):
             with self.subTest(enabled=enabled):
                 core = Mock()
                 nodes = SimpleNamespace(core=core, core_bridge=core, is_pro=True, robot=Mock(), close=Mock())
                 cfg = {**defaults}
-                enabled = enabled & defaults.keys()
                 cfg["battery"] = {"enabled": False}
-                for name in ("inspection_camera", "thermal_camera"):
-                    if name not in defaults:
-                        continue
-                    cfg[name] = {**cfg[name], "enabled": name in enabled}
+                cfg["inspection_camera"] = {**cfg["inspection_camera"],
+                                            "enabled": enabled}
                 image = SimpleNamespace(CompressedImage=type("CompressedImage", (), {}))
-                with patch("device.M20Nodes", return_value=nodes), \
+                with patch.object(device, "M20Nodes", return_value=nodes), \
                      patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), \
                      patch.dict(sys.modules, {"sensor_msgs.msg": image}):
-                    plugins = build_plugins(cfg, "test", Mock())
+                    plugins = device.build_plugins(cfg, "test", Mock())
                 ports = {call.args[1] for call in core.create_publisher.call_args_list}
-                self.assertEqual({f"/test/lynx_m20/{name}" for name in enabled}, ports)
-                self.assertEqual(enabled, {p.name for p in plugins if isinstance(p, Camera)})
+                self.assertEqual({"/test/lynx_m20/inspection_camera"} if enabled else set(), ports)
+                self.assertEqual({"inspection_camera"} if enabled else set(),
+                                 {p.name for p in plugins if isinstance(p, Camera)})
                 self.assertEqual("start", core.method_calls[-1][0])
 
     def test_pro_cameras_do_not_register_on_standard_model(self):
         import yaml
-        from device import build_plugins
+        device = m20_device()
 
         cfg = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         cfg["battery"] = {"enabled": False}
-        for name in ("inspection_camera", "thermal_camera"):
-            if name in cfg:
-                cfg[name]["enabled"] = True
+        cfg["inspection_camera"]["enabled"] = True
         core = Mock()
         nodes = SimpleNamespace(core=core, core_bridge=core, is_pro=False,
                                 robot=Mock(), close=Mock())
-        with patch("device.M20Nodes", return_value=nodes), \
+        with patch.object(device, "M20Nodes", return_value=nodes), \
              patch.dict(os.environ, {"M20_MODEL_VARIANT": "standard"}, clear=True):
-            plugins = build_plugins(cfg, "test", Mock())
+            plugins = device.build_plugins(cfg, "test", Mock())
         self.assertFalse(any(isinstance(plugin, Camera) for plugin in plugins))
         core.create_publisher.assert_not_called()
         core.start.assert_called_once()

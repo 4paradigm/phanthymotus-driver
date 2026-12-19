@@ -32,6 +32,12 @@ class HikvisionClientTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Client({}).request("/ISAPI/test",timeout=timeout)
 
+    def test_unset_tls_name_verifies_the_device_ip(self):
+        for name in (None, ""):
+            self.assertEqual(("10.21.31.64", None), tls_settings({"host": "10.21.31.64", "tls_server_name": name}))
+        with self.assertRaises(ValueError):
+            tls_settings({"host": "10.21.31.64", "tls_server_name": "device-cert-name"})
+
     def test_https_connects_to_device_ip_and_verifies_configured_name(self):
         raw = Mock()
         wrapped = Mock()

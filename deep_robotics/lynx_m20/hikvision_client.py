@@ -36,7 +36,7 @@ def credentials_from_config(cfg):
 
 def tls_settings(cfg, *, require_ca=False):
     host = str(ipaddress.IPv4Address(cfg.get("host", "10.21.31.64")))
-    name = cfg.get("tls_server_name", host)
+    name = cfg.get("tls_server_name") or host
     if (not isinstance(name, str) or not name or len(name) > 253
             or any(c in name for c in "/\\:@?#\r\n")):
         raise ValueError("invalid TLS server name")
