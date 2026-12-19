@@ -167,13 +167,12 @@ class BasicServerClient:
             now = time.monotonic()
             self._basic_status.update({k: (now, v) for k, v in updates.items()})
 
-    def basic_status(self, *, since=0.0, after=0.0):
+    def basic_status(self, *, since=0.0):
         """Partial reports refresh only their fields. Stops require explicit release."""
         with self._state_lock:
             return {
                 key: value for key, (received, value) in self._basic_status.items()
-                if _is_motion_constraint(key, value) or
-                (received > since and (key not in ("MotionState", "Gait") or received > after))
+                if received > since or _is_motion_constraint(key, value)
             }
 
     def request(self, message_type: int, command: int, items: dict | None = None, *, send_guard=None) -> dict:
