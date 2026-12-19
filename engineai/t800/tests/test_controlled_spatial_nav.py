@@ -277,6 +277,39 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
 
     # ── Cancel / interrupt / failure paths ───────────────────────────
 
+    def test_stop_nav_cancels_queued_navigation_before_dispatch(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import Mock
+        from test_contracts import load_main_without_ros
+
+        bundle_type = load_main_without_ros().T800DeviceBundle
+        bundle = bundle_type.__new__(bundle_type)
+        bundle._motion_events = None
+        bundle._motion_gate = threading.Lock()
+        group = bundle._motion_interrupt_group = device.MotionInterruptGroup()
+        queued = threading.Event()
+        original_ticket = group.motion_ticket
+
+        def ticket(tool):
+            value = original_ticket(tool)
+            queued.set()
+            return value
+
+        group.motion_ticket = ticket
+        spatial = self.make_spatial()
+        spatial.dispatch = Mock(side_effect=lambda action, args: {"action": action})
+        bundle._active_plugins = [spatial]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with bundle._motion_gate:
+                pending = pool.submit(bundle.dispatch, "controlled_spatial", {"action": "navigate_to_pose"})
+                self.assertTrue(queued.wait(2))
+                stopped = bundle.dispatch("controlled_spatial", {"action": "stop_nav"})
+                self.assertEqual(stopped["action"], "stop_nav")
+            self.assertEqual(pending.result(timeout=2).get("code"), "motion_cancelled")
+        self.assertEqual([call.args[0] for call in spatial.dispatch.call_args_list], ["stop_nav"])
+        retry = bundle.dispatch("controlled_spatial", {"action": "navigate_to_tag"})
+        self.assertEqual(retry["action"], "navigate_to_tag")
+
     def test_stop_nav_cancels_navigation(self):
         locomotion = SimulatedLocomotion(None)
         spatial = self.make_spatial(locomotion=locomotion)
