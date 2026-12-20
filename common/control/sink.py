@@ -13,7 +13,8 @@ for.
   1. contract        schema / mode / dof / unit quaternions      → REJECTED
   2. freshness       ttl expiry, stale observation, seq regress  → DROPPED
   3. arbitration     priority, then latest seq                   → DROPPED
-  4. step clamp      max_delta_per_step                          → CLAMPED
+  4. step clamp      max_delta_per_step (or min with max_velocity*dt when
+                     clamp_joint_velocity=True, after position bounds) → CLAMPED
   5. hard limits     position bounds, max_velocity               → REJECTED
   6. collision       *not implemented* — see below
   7. force-torque    per-axis absolute threshold                 → ABORTED

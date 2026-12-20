@@ -897,6 +897,11 @@ class JointControlPlugin(FrankaPlugin):
                 or acknowledgement.get("action_id") != action_id):
             raise RuntimeError("Agent Core did not acknowledge this action_id")
 
+    def _pause_servo_peer(self, instance):
+        servo = getattr(self, "_servo_peer", None)
+        if servo is not None:
+            servo.pause_for_robot(instance.config.get("robot_ip"))
+
     def _dispatch(self, action, args):
         if args.get("_tool_name", action) != self.PREFIX:
             return None
@@ -944,6 +949,7 @@ class JointControlPlugin(FrankaPlugin):
             if action in ("set", "jog"):
                 self._check_execution(args.get("_execution_epoch", self._execution_epoch))
                 target, speed = self._prepare_target(action, args, instance)
+                self._pause_servo_peer(instance)
                 session = instance.session
                 action_id = session.move(self._owner_key(instance_id), target,
                                          speed_rad_s=speed, tolerance_rad=math.radians(0.5), timeout_s=120)
@@ -1000,6 +1006,8 @@ def build_plugins(config, namespace, ros2, access_configured=None):
                                manager=gripper_manager)
         servo = FrankaServoPlugin(standalone, namespace, ros2, manager=sensor._manager,
                                   gripper_manager=gripper_manager)
+        controller._servo_peer = servo
+        gripper._servo_peer = servo
         return [sensor, controller, gripper,
                 ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2),
                 PnpRemoteTeleopPlugin(), servo]
@@ -1019,6 +1027,8 @@ def build_plugins(config, namespace, ros2, access_configured=None):
     servo = FrankaServoPlugin(config, namespace, ros2, manager=sensor._manager,
                               gripper_manager=gripper_manager,
                               controller_configuration=controller_configuration)
+    controller._servo_peer = servo
+    gripper._servo_peer = servo
 
     return [controller_configuration, sensor, controller, gripper, camera, pick,
             PnpRemoteTeleopPlugin(controller_configuration=controller_configuration,

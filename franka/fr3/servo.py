@@ -60,10 +60,9 @@ STATE_MAX_AGE_MS = 500
 # Exceeds Ros2Runtime's 0.1 s spin_once timeout so destroying a detached node
 # does not race an active executor_core cycle and stop the core spin thread.
 NODE_DESTROY_GRACE_S = 0.15
-# Allow a full closure target change in 25 ms at the command boundary. The
-# physical Hand uses the existing gripper card's default opening speed.
-GRIPPER_MAX_VELOCITY = 40.0  # normalized closure units / s
 GRIPPER_OPEN_WIDTH_M = 0.08
+# Physical Franka Hand closure rate at DEFAULT_GRIPPER_SPEED_M_S (0.02 m/s / 0.08 m = 0.25 /s).
+GRIPPER_MAX_VELOCITY = DEFAULT_GRIPPER_SPEED_M_S / GRIPPER_OPEN_WIDTH_M  # normalized closure units / s
 GRIPPER_MIN_DELTA_M = 0.004
 
 
@@ -588,7 +587,7 @@ class FrankaServoPlugin:
         if len(q) != ARM_DOF or not all(math.isfinite(v) for v in q):
             return None
         values = [float(v) for v in q]
-        arm_ts = arm_snap.get("capture_timestamp_ms", arm_snap.get("timestamp_ms"))
+        arm_ts = arm_snap.get("capture_timestamp_ms")
         if not isinstance(arm_ts, (int, float)) or not math.isfinite(arm_ts) or arm_ts <= 0:
             return None
         stamp_ms = int(arm_ts)
@@ -611,7 +610,7 @@ class FrankaServoPlugin:
             denom = min(float(max_width), GRIPPER_OPEN_WIDTH_M)
             closure = max(0.0, min(1.0, 1.0 - float(width) / denom))
             values.append(closure)
-            grip_ts = grip_snap.get("capture_timestamp_ms", grip_snap.get("timestamp_ms"))
+            grip_ts = grip_snap.get("capture_timestamp_ms")
             if not isinstance(grip_ts, (int, float)) or not math.isfinite(grip_ts) or grip_ts <= 0:
                 return None
             stamp_ms = min(stamp_ms, int(grip_ts))
@@ -1032,6 +1031,14 @@ class FrankaServoPlugin:
             **sink_kwargs,
         )
         return sink
+
+    def pause_for_robot(self, robot_ip: str | None) -> None:
+        """Pause an active or starting servo stream on robot_ip before a call-shaped move."""
+        with self._lock:
+            active = (self._running and not self._paused) or self._starting
+            same_robot = not robot_ip or not self._robot_ip or self._robot_ip == robot_ip
+        if active and same_robot:
+            self._halt(True)
 
     def _halt(self, pause: bool):
         if not pause:

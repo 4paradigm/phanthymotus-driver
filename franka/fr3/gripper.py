@@ -184,6 +184,7 @@ class GripperPlugin(JointControlPlugin):
                     speed_source="argument")
             if action == "grasp":
                 options.update(self._grasp_options(args))
+            self._pause_servo_peer(instance)
             action_id = session.command(self._owner_key(instance_id), action, **options)
             instance.last_action_id = action_id
             instance.acp = {"action_id": action_id, "state": "waiting_for_motion"}
