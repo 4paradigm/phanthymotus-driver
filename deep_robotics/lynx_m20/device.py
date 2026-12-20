@@ -175,8 +175,8 @@ class M20Nodes:
         self.odom_publisher = None
         if self.is_pro:
             topic = f"/{namespace}/lynx_m20/state/odom"
-            self.odom_stream = {"robot_topic": self.streams["motion_info"]["robot_topic"],
-                                "topic": topic, "format": "state/odom"}
+            self.streams["odom"] = {"robot_topic": self.streams["motion_info"]["robot_topic"],
+                                    "topic": topic, "format": "state/odom"}
             self.odom_interface = build_interface(provides=["vx", "vy", "wz"])
             self.odom_publisher = self.core.create_publisher(String, topic, 10)
 
@@ -302,10 +302,9 @@ class M20Nodes:
         if vx is None and vy is None and wz is None:
             return
 
-        stamp_ms, provenance = resolve_stamp_ms(vendor_ms=_motion_stamp_ms(stamp), received_ms=received_ms)
-        if stamp_ms > received_ms:  # common.odom.is_fresh rejects even a small future skew.
-            stamp_ms = received_ms
-            provenance.update(stamp_source="received", stamp_reason="robot stamp is ahead of receipt")
+        stamp_ms, provenance = resolve_stamp_ms(
+            vendor_ms=_motion_stamp_ms(stamp), received_ms=received_ms, allow_future=False,
+        )
         sample = build_sample(
             stamp_ms=stamp_ms,
             twist=[vx, vy, None, None, None, wz],
@@ -515,8 +514,8 @@ class M20Nodes:
         errors = self.core.errors()
         with self.lock:
             now = time.monotonic()
-            keys = [*self.streams, "odom"] if "odometry" in self.streams else self.streams
-            values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in keys})
+            statuses = {key: self._stream_status(key, now, errors) for key in self.streams}
+            values = dict(self.values, stream_status=statuses)
         if errors:
             values["publish_errors"] = errors
         motion = values.get("motion_info", {})
@@ -526,25 +525,28 @@ class M20Nodes:
         values["basic_server"] = _state_json_value(self.native.snapshot())
         return values
 
-    def _stream_status(self, key, now, errors):
-        stream = self.odom_stream if key == "odom" else self.streams[key]
+    def _source_status(self, key, now):
         if key in NATIVE_REPORTS:
             received_at, report = self.native.latest_report(NATIVE_REPORTS[key][0], now)
-            state, error = report.get("state", "fresh"), report.get("error")
+            return received_at, {"state": "fresh"} if "PatrolDevice" in report else report
+        received_at = self._received_at.get(key)
+        if key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
+            state = "invalid"
+        elif received_at is None:
+            state = "waiting"
+        elif now - received_at >= STREAM_STALE_AFTER_S:
+            state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
         else:
-            received_at, error = self._received_at.get(key), None
-            state = "fresh" if received_at is not None else "waiting"
-            if key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
-                state = "invalid"
-            elif received_at is not None and now - received_at >= STREAM_STALE_AFTER_S:
-                state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
+            state = "fresh"
+        return received_at, {"state": state}
+
+    def _stream_status(self, key, now, errors):
+        stream = self.streams[key]
+        received_at, status = self._source_status(key, now)
         age = None if received_at is None else round(max(0, now - received_at), 3)
-        result = dict(robot_topic=stream["robot_topic"], state=state, age_s=age)
         if failure := errors.get(stream["topic"]) or self._publish_errors.get(key):
-            result.update(state="publish_error", error=failure)
-        elif error:
-            result["error"] = error
-        return result
+            status = {"state": "publish_error", "error": failure}
+        return dict(robot_topic=stream["robot_topic"], age_s=age, **status)
 
     def stream_status(self, key):
         errors = self.core.errors()
@@ -587,10 +589,10 @@ class M20StatePlugin:
     def __init__(self, nodes):
         self.nodes = nodes
         self.streams = nodes.streams.copy()
-        if "odometry" in self.streams:
+        if "odom" in self.streams:
             # Separate cards keep the raw ROS port bindable without adding a second monitor to odometry.
             self.streams["odometry_raw"] = self.streams["odometry"]
-            self.streams["odometry"] = nodes.odom_stream
+            self.streams["odometry"] = self.streams.pop("odom")
 
     def _topic_out(self, name):
         if name == "state":
@@ -600,16 +602,14 @@ class M20StatePlugin:
 
     def _stream_response(self, name, state=None):
         result = {"state": state, "topic_out": self._topic_out(name)}
+        if name not in self.ODOM_KEYS and name not in NATIVE_REPORTS:
+            return result
+        key = self.ODOM_KEYS.get(name, name)
+        status = self.nodes.stream_status(key)
         if name in self.ODOM_KEYS:
-            key = self.ODOM_KEYS[name]
-            status = self.nodes.stream_status(key)
             result.update(self.streams[name], stream_status={key: status})
             if name == "odometry":
                 result["odom_interface"] = self.nodes.odom_interface
-        elif name in NATIVE_REPORTS:
-            status = self.nodes.stream_status(name)
-        else:
-            return result
         result["stream_state"] = "running" if status["state"] == "fresh" else status["state"]
         if "error" in status and state != "idle":
             result.update(state="error", error=status["error"])

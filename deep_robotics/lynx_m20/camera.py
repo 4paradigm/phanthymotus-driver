@@ -6,6 +6,7 @@ import threading
 import time
 from array import array
 
+from common.rtsp_jpeg import camera_process, jpeg_frames
 from common.vendor_runtime import tool
 from deep_robotics.lynx_m20.camera_specs import HEIGHT, WIDTH, declare as declare_camera
 
@@ -83,33 +84,27 @@ class M20CameraPlugin:
         with self._lock:
             result = self._status(action)
         result["topic_out"] = self.topic_out
-        stream = result.get("stream_state", result["state"])
-        if stream in ("waiting", "unavailable") and result["state"] in ("error", "unavailable"):
-            result["error"] = self._camera_error(result["error"])
         if action == "info":
-            result["camera_info"] = self.camera_info
+            result.update(camera_info=self.camera_info, power_on=self._power_on())
         elif action not in ("start", "stop"):
             result.update(source_url=self.url, source_format="video/h265")
         return result
 
-    def _camera_error(self, error):
-        side, label = ("Front", "前") if self.name == "camera_front" else ("Back", "后")
+    def _power_on(self):
+        side = "Front" if self.name == "camera_front" else "Back"
         power = self.native.report(5)
         for key in ("PatrolDevice", "Items", "DevEnable", "Video", side):
             power = power.get(key) if isinstance(power, dict) else None
-        return f"机器人上报{label}相机电源关闭。{error}" if type(power) is int and power == 0 else error
+        return bool(power) if type(power) is int and power in (0, 1) else None
 
     def _run(self):
         command = _ffmpeg_command(self.url)
         while not self._stop.is_set():
             try:
-                process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-                try:
+                with camera_process(command, stderr=subprocess.PIPE) as process:
                     with self._lock:
                         self._process, self._last_frame_at = process, None
                     self._read_frames(self._read_pipe(process))
-                finally:
-                    self._close_process(process)
                 code = process.returncode
                 failure = None if code in (None, 0, -15) else f"ffmpeg exited with {code}"
             except (OSError, ValueError) as exc:
@@ -119,19 +114,6 @@ class M20CameraPlugin:
                 if failure and not self._stop.is_set():
                     self._last_error = failure
             self._stop.wait(1.0)
-
-    @staticmethod
-    def _close_process(process):
-        try:
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-        finally:
-            process.stdout.close()
-            process.stderr.close()
 
     def _read_pipe(self, process):
         stderr_tail = b""
@@ -166,23 +148,10 @@ class M20CameraPlugin:
             raise ValueError(log[-1].replace(self.url, "RTSP")[:180])
 
     def _read_frames(self, chunks):
-        buffer = bytearray()
-        for chunk in chunks:
-            if not chunk or self._stop.is_set():
+        for frame in jpeg_frames(chunks, latest_only=True):
+            if self._stop.is_set():
                 return
-            buffer.extend(chunk)
-            # Prefer the newest complete JPEG when the pipe has backed up.
-            end = buffer.rfind(b"\xff\xd9")
-            if end >= 0:
-                start = buffer.rfind(b"\xff\xd8", 0, end)
-                if start >= 0:
-                    finish = buffer.find(b"\xff\xd9", start) + 2
-                    self._publish(buffer[start:finish])
-                del buffer[:end + 2]
-            # Without a start marker, keep one byte for a marker split across reads.
-            del buffer[:buffer.rfind(b"\xff\xd8")]
-            if len(buffer) > 8 * 1024 * 1024:
-                buffer.clear()
+            self._publish(frame)
 
     def _publish(self, frame):
         message = self._image_type()

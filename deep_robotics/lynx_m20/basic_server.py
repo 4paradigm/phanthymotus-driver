@@ -117,6 +117,7 @@ class BasicServerClient:
         self.timeout = float(native.get("timeout", 1.5))
         self.enabled = bool(native.get("enabled", True))
         self._tcp = None
+        self._reply_timeouts = 0
         self._udp = None
         self._decoder = StreamDecoder()
         # Reliable TCP requests may block for up to ``timeout`` while waiting
@@ -131,7 +132,6 @@ class BasicServerClient:
         self._thread = None
         self._reports: dict[str, tuple[float, dict]] = {}
         self._report_errors = {}
-        self._location = None
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -158,32 +158,22 @@ class BasicServerClient:
         error = _report_error(key, body.get("Items")) if key in REPORT_GROUPS else None
         with self._state_lock:
             if error:
+                self._reports.pop(key, None)
                 self._report_errors[key] = error
                 return body
             self._report_errors.pop(key, None)
             self._reports[key] = time.monotonic(), payload
-            if key == "1002:7":
-                location = body["Items"]["LocationStatus"]
-                confidence = location.get("Confidence")
-                self._location = {
-                    "code": location["Location"], "report_state": "received",
-                    "confidence": confidence if _finite_number(confidence) else None,
-                }
         return body
 
     def latest_report(self, command: int, now=None) -> tuple[float | None, dict]:
-        """Return the receipt time and the last valid heartbeat report or its status."""
-        with self._state_lock:
-            return self._latest_report(command, now)
-
-    def _latest_report(self, command, now=None):
+        """Return the current heartbeat report or its status."""
         if not self.enabled:
             return None, {"state": "disabled"}
         key = f"1002:{command}"
-        received_at, payload = self._reports.get(key, (None, None))
-        error = self._report_errors.get(key)
-        # Never attach a previous fix to odometry after a failed location update.
-        if error and (received_at is None or command == 7):
+        with self._state_lock:
+            received_at, payload = self._reports.get(key, (None, None))
+            error = self._report_errors.get(key)
+        if error:
             return None, {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
         if received_at is None:
             return None, {"state": "waiting", "report": key}
@@ -195,11 +185,13 @@ class BasicServerClient:
         return self.latest_report(command)[1]
 
     def localization(self):
-        with self._state_lock:
-            _, report = self._latest_report(7)
-            if "PatrolDevice" in report:
-                return self._location
+        report = self.report(7)
+        if "PatrolDevice" not in report:
             return {"code": None, "confidence": None, "report_state": report["state"]}
+        location = report["PatrolDevice"]["Items"]["LocationStatus"]
+        confidence = location.get("Confidence")
+        return {"code": location["Location"], "report_state": "received",
+                "confidence": confidence if _finite_number(confidence) else None}
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -212,7 +204,7 @@ class BasicServerClient:
                 try:
                     data = tcp.recv(65536)
                 except TimeoutError:
-                    break  # Keep the session and partial frame. Late replies have their own message ID.
+                    break
                 if not data:
                     raise ConnectionError("basic_server TCP 连接已关闭")
                 response = None
@@ -221,7 +213,12 @@ class BasicServerClient:
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
                         response = payload
                 if response is not None:
+                    self._reply_timeouts = 0
                     return response
+            # Allow one late reply, but never keep a half-open socket indefinitely.
+            self._reply_timeouts += 1
+            if self._reply_timeouts >= 2:
+                self._close_tcp()
         raise TimeoutError("basic_server TCP 响应超时")
 
     def send_velocity(self, command: int, items: dict) -> dict:
@@ -259,9 +256,9 @@ class BasicServerClient:
         # Caller holds _tcp_lock. Invalidate reports before another request can reconnect.
         with self._state_lock:
             tcp, self._tcp = self._tcp, None
+            self._reply_timeouts = 0
             self._reports.clear()
             self._report_errors.clear()
-            self._location = None
         self._decoder = StreamDecoder()
         if tcp is not None:
             try: tcp.close()

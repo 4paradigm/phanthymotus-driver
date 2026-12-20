@@ -34,9 +34,15 @@ with patch.dict(sys.modules, {"device": device}):
 bridge = load("lynx_m20_foundation_bridge", DRIVER / "domain_bridge.py")
 
 class DeploymentTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required for the JPEG rate check")
     def test_camera_caps_fast_input_without_duplicating_slow_frames(self):
         from deep_robotics.lynx_m20.camera import _ffmpeg_command
+
+        exe = shutil.which("ffmpeg")
+        if not exe and importlib.util.find_spec("imageio_ffmpeg"):
+            import imageio_ffmpeg
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if not exe:
+            self.skipTest("FFmpeg required for the JPEG rate check")
 
         command = _ffmpeg_command("rtsp://camera")
         output = command[command.index("-i") + 2:]
@@ -44,7 +50,7 @@ class DeploymentTests(unittest.TestCase):
             with self.subTest(fps=rate):
                 source = f"testsrc2=size=320x240:rate={rate}:duration=3"
                 data = subprocess.check_output([
-                    "ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i", source, *output,
+                    exe, "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i", source, *output,
                 ], timeout=15)
                 self.assertEqual(3 * min(rate, 30), data.count(b"\xff\xd9"))
 

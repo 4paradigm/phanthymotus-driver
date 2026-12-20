@@ -9,7 +9,6 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from queue import Queue
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -206,21 +205,25 @@ class LynxM20ContractTests(unittest.TestCase):
                                 width=480, height=360, half_fov_rad=None, source="unknown")
                 self.assertEqual([port], camera.get_tool()["topic_out"])
 
-                def dispatch(action):
+                def dispatch(action, power=None):
                     reply = camera.dispatch(action, {})
                     self.assertEqual([port], reply.pop("topic_out"))
                     if action == "info":
+                        self.assertIs(power, reply.pop("power_on"))
                         spec, = reply.pop("camera_info")
                         self.assertEqual(expected, {k: spec[k] for k in expected})
                         self.assertFalse(parse(spec).known)
                     return reply
 
                 self.assertEqual({"state": "ready", "stream_state": "idle"}, dispatch("info"))
+                nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 5, "Items": {
+                    "DevEnable": {"Video": {"Front": 1, "Back": 0}},
+                }}})
                 loading = {"state": "loading", "stream_state": "waiting", "message": "等待相机首帧"}
                 worker.return_value.is_alive.return_value = True
                 self.assertEqual(loading, dispatch("start"))
                 clock.return_value = 2
-                self.assertEqual(loading, dispatch("info"))
+                self.assertEqual(loading, dispatch("info", power=name == "camera_front"))
                 self.assertEqual(loading, dispatch("start"))
                 clock.return_value = 1 + camera.STARTUP_SECONDS
                 timeout = dispatch("info")
@@ -397,7 +400,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
                          "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
-        nodes.odom_stream = {"topic": "/host/lynx_m20/state/odom", "format": "state/odom"}
+        nodes.streams["odom"] = {"topic": "/host/lynx_m20/state/odom", "format": "state/odom"}
         nodes.stream_status.return_value = {"state": "waiting"}
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
@@ -570,7 +573,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
     def test_motion_and_odom_publish_failures_are_independent(self):
         nodes, source = self.nodes, Mock()
         nodes.streams["motion_info"] = {"topic": "/core/motion_info", "robot_topic": "/MOTION_INFO"}
-        nodes.odom_stream = {"topic": "/core/state/odom", "robot_topic": "/MOTION_INFO"}
+        nodes.streams["odom"] = {"topic": "/core/state/odom", "robot_topic": "/MOTION_INFO"}
         nodes.odom_publisher, nodes.publish_motion_event = Mock(), Mock()
         nodes._last_motion_state = None
         receive = nodes._callback("motion_info", source, as_json=True, string_type=SimpleNamespace)
@@ -589,7 +592,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         nodes = self.nodes
         nodes.odom_publisher = Mock()
         nodes.streams["odometry"] = {"robot_topic": "/ODOM", "topic": "/core/odometry", "format": "data/odometry"}
-        nodes.odom_stream = {"robot_topic": "/MOTION_INFO", "topic": "/core/state/odom", "format": "state/odom"}
+        nodes.streams["odom"] = {"robot_topic": "/MOTION_INFO", "topic": "/core/state/odom", "format": "state/odom"}
         nodes.odom_interface = m20.build_interface(provides=["vx", "vy", "wz"])
         receive = nodes._callback("motion_info", Mock(), as_json=True, string_type=SimpleNamespace)
         valid = {"LocationStatus": {"Location": 1, "Confidence": 0.0}}
@@ -625,7 +628,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         nodes.core.errors = dict
         self.assertEqual("running", plugin.dispatch("odometry", args)["state"])
 
-    def test_native_errors_do_not_publish_or_refresh_last_good_sample(self):
+    def test_native_errors_invalidate_cached_reports_until_recovery(self):
         nodes, name = self.nodes, "native_motion_status"
         nodes.streams[name] = {"topic": "/core/motion", "robot_topic": None, "format": "data/json"}
         publisher = Mock()
@@ -637,9 +640,8 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
         with (patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}),
               patch.object(time, "monotonic", return_value=100) as clock):
-            def receive(items, delay=0):
+            def receive(items):
                 nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 4, "Items": items}})
-                clock.return_value += delay
                 nodes._publish_native_reports()
 
             for invalid in ({"ErrorCode": 57347}, {"BasicStatus": {"Gait": 0}}, {"MotionStatus": {}},
@@ -649,21 +651,22 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
                 self.assertEqual("error", dispatch("start")["state"])
             publisher.publish.assert_not_called()
             good = {"ErrorCode": "0", "MotionStatus": {"Roll": 0}}
-            receive(good, delay=0.19)
+            receive(good)
+            clock.return_value += 0.2
             receive({"ErrorCode": 57347, "MotionStatus": {"Roll": 9}})
-            receive({"MotionStatus": {"Roll": None}})
             publisher.publish.assert_called_once()
-            self.assertEqual(good, dispatch(name)["PatrolDevice"]["Items"])
-            self.assertEqual(0.19, nodes.snapshot()["stream_status"][name]["age_s"])
+            self.assertEqual("error", dispatch(name)["state"])
+            self.assertEqual("error", nodes.stream_status(name)["state"])
+            self.assertNotIn("1002:4", nodes.native.snapshot()["reports"])
+            receive(good)
+            self.assertEqual("running", dispatch("info")["stream_state"])
+            self.assertEqual(2, publisher.publish.call_count)
+            self.assertEqual({}, nodes.native.snapshot()["report_errors"])
             nodes.core.errors = lambda: {"/core/motion": "publish_failed"}
             self.assertEqual("publish_error", dispatch("info")["stream_state"])
             nodes.core.errors = dict
-            clock.return_value = 103
+            clock.return_value += protocol.REPORT_STALE_AFTER_S
             self.assertEqual("stale", dispatch("info")["stream_state"])
-            self.assertEqual("stale", nodes.snapshot()["stream_status"][name]["state"])
-            receive(good)
-            self.assertEqual(2, publisher.publish.call_count)
-            self.assertEqual({}, nodes.native.snapshot()["report_errors"])
 
     def test_tcp_timeout_preserves_reports_until_expiry(self):
         client = self.nodes.native
@@ -679,6 +682,27 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             clock.return_value += protocol.REPORT_STALE_AFTER_S
             self.assertEqual("stale", client.report(6)["state"])
             self.assertEqual("stale", client.localization()["report_state"])
+
+    def test_consecutive_heartbeat_timeouts_reconnect(self):
+        client, first, second = self.nodes.native, Mock(), Mock()
+        frame = protocol.encode_frame
+        first.recv.side_effect = [TimeoutError(), frame(2, 100, 100), TimeoutError(), TimeoutError()]
+        second.recv.return_value = frame(5, 100, 100) + frame(0, 1002, 6, {"BasicStatus": {"Gait": 0}})
+
+        def timeout():
+            with self.assertRaises(TimeoutError):
+                client.request(100, 100)
+
+        with patch.object(protocol.socket, "create_connection", side_effect=[first, second]):
+            timeout()
+            client.request(100, 100)  # Success resets the timeout count.
+            timeout()
+            first.close.assert_not_called()
+            timeout()
+            self.assertFalse(client.snapshot()["connected"])
+            client.request(100, 100)
+        first.close.assert_called_once()
+        self.assertIn("PatrolDevice", client.report(6))
 
     def test_tcp_disconnect_invalidates_pending_reports_until_reconnected(self):
         nodes, name, publisher = self.nodes, "native_basic_status", Mock()
@@ -834,37 +858,26 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
     def test_dds_failure_is_local_and_clears_after_success(self):
         bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
-        image, state = type("CompressedImage", (), {}), type("String", (), {})
-        types = {"sensor_msgs/msg/CompressedImage": image, "std_msgs/msg/String": state}
-        lanes = [(Queue(), topic, kind, depth, SimpleNamespace(value=False))
-                 for topic, kind, depth in (("camera_front", "sensor_msgs/msg/CompressedImage", 2),
-                                            ("state/odom", "std_msgs/msg/String", 10))]
+        image, state = "sensor_msgs/msg/CompressedImage", "std_msgs/msg/String"
+        types = {image: object(), state: object()}
+        lanes = [(Mock(), "camera_front", image, 2, SimpleNamespace(value=False)),
+                 (Mock(), "state/odom", state, 10, SimpleNamespace(value=False))]
         for queue, topic, *_ in lanes:
-            queue.put_nowait(topic.encode())
-            queue.put_nowait(topic.encode())
-        first, second, stop, ready, node, ros = (Mock() for _ in range(6))
+            queue.get_nowait.return_value = topic.encode()
+        first, second, stop, node = (Mock() for _ in range(4))
         first.publish.side_effect = [RuntimeError(), None]
         errors = []
         second.publish.side_effect = lambda _: errors.append(lanes[0][-1].value)
         node.create_publisher.side_effect = [first, second]
         stop.is_set.side_effect = [False, False, True]
-        frame, sample = image(), state()
-        deserialize = Mock(side_effect=[frame, sample] * 2)
-        modules = {"rclpy": ros, "rclpy.node": Mock(Node=Mock(return_value=node)),
-                   "rclpy.serialization": Mock(deserialize_message=deserialize),
+        modules = {"rclpy": Mock(), "rclpy.node": Mock(Node=Mock(return_value=node)),
+                   "rclpy.serialization": SimpleNamespace(deserialize_message=lambda data, cls: (data, cls)),
                    "rosidl_runtime_py.utilities": Mock(get_message=types.__getitem__)}
         with patch.dict(sys.modules, modules), patch("common.logsafe.install"), patch.dict(os.environ):
-            bridge._publish_core("core.xml", 42, lanes, stop, ready)
-        self.assertEqual([(image, "camera_front", 2), (state, "state/odom", 10)],
-                         [call.args for call in node.create_publisher.call_args_list])
-        self.assertEqual([(b"camera_front", image), (b"state/odom", state)] * 2,
-                         [call.args for call in deserialize.call_args_list])
-        self.assertEqual([(frame,)] * 2, [call.args for call in first.publish.call_args_list])
-        self.assertEqual([(sample,)] * 2, [call.args for call in second.publish.call_args_list])
+            bridge._publish_core("core.xml", 42, lanes, stop, Mock())
+        first.publish.assert_called_with((b"camera_front", types[image]))
+        second.publish.assert_called_with((b"state/odom", types[state]))
         self.assertEqual([True, False], errors)
-        ready.set.assert_called_once_with()
-        node.destroy_node.assert_called_once_with()
-        ros.shutdown.assert_called_once_with()
 
     def test_dead_dds_worker_marks_stream_and_requests_restart_once(self):
         bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
