@@ -358,18 +358,29 @@ class RobotReferenceBus:
             self.transmitted = False
 
 
-class JointRepeatChannel:
-    """Replace legacy per-call arm repeat threads with one cancellable owner.
+class _NoLease:
+    def acquire(self):
+        pass
 
-    This is for the existing arm_control compatibility entry, not PICO IK.
+    def release(self):
+        pass
+
+
+class JointRepeatChannel:
+    """Replace legacy per-call joint repeat threads with one cancellable owner.
+
+    Used by the arm_control compatibility entry (not PICO IK) and head_control.
     A new command joins the previous repeater before sending; stop returning
-    confirms software write completion, not physical stopping.
+    confirms software write completion, not physical stopping. Only arm
+    writers take the cross-process arm lease; pass lock_path=None otherwise.
     """
     def __init__(self, lock_path):
         self.lock = threading.RLock()
         self.cancel = threading.Event()
         self.thread = None
-        self.lease = ArmLease(lock_path)
+        self.lease = ArmLease(lock_path) if lock_path is not None else _NoLease()
+        self.stop_unconfirmed = ("arm_write_thread_stop_unconfirmed" if lock_path is not None
+                                 else "joint_write_thread_stop_unconfirmed")
         self.last_error = None
 
     def _stop(self):
@@ -377,7 +388,7 @@ class JointRepeatChannel:
         if self.thread:
             self.thread.join(1.)
             if self.thread.is_alive():
-                raise RuntimeError("arm_write_thread_stop_unconfirmed")
+                raise RuntimeError(self.stop_unconfirmed)
             self.thread = None
         self.lease.release()
 

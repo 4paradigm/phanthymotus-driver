@@ -1939,6 +1939,15 @@ class A3Nodes:
                 channel = self._arm_repeat_channel
             channel.send(lambda: publisher.publish(frame()), int(duration_ms or 0))
             return
+        if pub_attr == "neck_command_pub":
+            from agibot.A3.teleop_output import JointRepeatChannel
+            with self.lock:
+                if not hasattr(self, "_neck_repeat_channel"):
+                    # The head is not an arm writer: no cross-process arm lease.
+                    self._neck_repeat_channel = JointRepeatChannel(None)
+                channel = self._neck_repeat_channel
+            channel.send(lambda: publisher.publish(frame()), int(duration_ms or 0))
+            return
         publisher.publish(frame())
         if duration_ms:
             total = max(int(duration_ms), 0)
@@ -4586,12 +4595,18 @@ class HeadControlPlugin:
         pass
 
     def stop(self):
-        pass
+        channel = getattr(self.nodes, "_neck_repeat_channel", None)
+        if channel is not None:
+            channel.stop()
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            try:
+                self.stop()
+            except RuntimeError as exc:
+                return {"state": "error", "error": str(exc)}
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready"}
