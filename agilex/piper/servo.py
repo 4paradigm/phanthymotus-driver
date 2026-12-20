@@ -191,7 +191,10 @@ class PiperServo:
             with self._lock:
                 self._node, self._binding, self._topic = node, binding, topic
                 if self._status['state'] != 'stop_unconfirmed':
+                    previous_hold_error = self._status.get('previous_hold_error')
                     self._status = {'state': 'ready'}
+                    if previous_hold_error is not None:
+                        self._status['previous_hold_error'] = previous_hold_error
             return self.info()
 
     def _receive(self, binding, payload):
@@ -241,19 +244,24 @@ class PiperServo:
                 if self._status['state'] != 'stop_unconfirmed':
                     self._status['state'] = 'idle'
             if node is not None:
-                self.runtime.ros2.executor_core.remove_node(node)
-                node.destroy_node()
+                self._destroy_node(node)
             return self.info()
+
+    def _destroy_node(self, node):
+        try:
+            self.runtime.ros2.executor_core.remove_node(node)
+        finally:
+            node.destroy_node()
 
     def stop(self):
         with self._lifecycle:
-            result = self._unbind()
-            with self._lock:
-                node, self._feedback_node = self._feedback_node, None
-            if node is not None:
-                self.runtime.ros2.executor_core.remove_node(node)
-                node.destroy_node()
-            return result
+            try:
+                return self._unbind()
+            finally:
+                with self._lock:
+                    node, self._feedback_node = self._feedback_node, None
+                if node is not None:
+                    self._destroy_node(node)
 
     def _active(self):
         if self._cancel.is_set() or self.runtime.cancel.is_set():

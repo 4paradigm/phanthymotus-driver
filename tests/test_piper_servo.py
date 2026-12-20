@@ -350,3 +350,25 @@ def test_lost_feedback_reports_hold_unconfirmed(servo):
     assert len(joint_writes(sdk)) == 1
     assert arm(call)['previous_hold_error'] == 'feedback lost'
     assert call('disarm')['previous_hold_error'] == 'feedback lost'
+    call('stop')
+    assert call('start', input_topic='/test/rebound')['previous_hold_error'] == 'feedback lost'
+
+
+def test_bundle_stop_destroys_both_nodes_if_executor_removal_fails(servo):
+    _, _, _, runtime, bundle = servo
+    plugin = bundle.plugins[-1]
+    command_node, feedback_node = plugin._node, plugin._feedback_node
+    remove = runtime.ros2.executor_core.remove_node
+
+    def remove_then_fail(node):
+        remove(node)
+        if node is command_node:
+            raise RuntimeError('executor removal failed')
+
+    with patch.object(runtime.ros2.executor_core, 'remove_node', side_effect=remove_then_fail):
+        with patch.object(command_node, 'destroy_node') as destroy_command, \
+                patch.object(feedback_node, 'destroy_node') as destroy_feedback:
+            with pytest.raises(RuntimeError, match='executor removal failed'):
+                plugin.stop()
+            destroy_command.assert_called_once()
+            destroy_feedback.assert_called_once()
