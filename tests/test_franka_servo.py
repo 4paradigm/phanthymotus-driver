@@ -19,6 +19,7 @@ from franka.fr3.servo import (
     ARM_JOINT_NAMES,
     FrankaServoPlugin,
     GRIPPER_JOINT_NAME,
+    NODE_DESTROY_GRACE_S,
     build_descriptor,
 )
 
@@ -1500,6 +1501,61 @@ class FrankaServoTests(unittest.TestCase):
         )
         self.assertEqual(restarted["state"], "running")
         plugin.dispatch("stop", {})
+
+    def test_stop_waits_grace_period_before_destroying_detached_node(self):
+        events = []
+
+        class FakeExecutor:
+            def remove_node(self, node):
+                events.append(("remove", time.monotonic()))
+
+        class FakeNode:
+            def destroy_node(self):
+                events.append(("destroy", time.monotonic()))
+
+        class DummySession:
+            def snapshot(self):
+                return {
+                    "connected": True,
+                    "q": [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0],
+                    "data_age_ms": 5,
+                    "timestamp_ms": 1000,
+                }
+
+            def stop_motion(self, _cid):
+                pass
+
+            def wait(self, _cid, timeout=None):
+                return {"status": "cancelled"}
+
+        class DummyManager:
+            def acquire(self, _ip, _owner):
+                return DummySession()
+
+            def release(self, _ip, _owner):
+                pass
+
+        clock = FakeClock()
+        ros2 = types.SimpleNamespace(executor_core=FakeExecutor())
+        plugin = FrankaServoPlugin(
+            {"servo": {"gripper": False}},
+            namespace="franka",
+            ros2=ros2,
+            manager=DummyManager(),
+            clock=clock,
+            wall_clock=clock,
+        )
+        fake_node = FakeNode()
+        plugin._open = lambda _topic, _epoch=None: setattr(plugin, "_node", fake_node)
+        res = plugin.dispatch(
+            "start",
+            {"input_topic": "/vla/control/joint", "confirm_motion": True, "robot_ip": "172.16.0.3"},
+        )
+        self.assertEqual(res["state"], "running")
+        stopped = plugin.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertEqual([e[0] for e in events], ["remove", "destroy"])
+        self.assertGreaterEqual(events[1][1] - events[0][1], NODE_DESTROY_GRACE_S * 0.8)
 
 
 if __name__ == "__main__":

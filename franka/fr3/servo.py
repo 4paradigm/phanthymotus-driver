@@ -57,6 +57,9 @@ STATE_READY_TIMEOUT_S = 2.0
 # Minimum spacing between native SERVO_START re-arms after a failed/rejected session.
 NATIVE_REARM_INTERVAL_S = 1.0
 STATE_MAX_AGE_MS = 500
+# Exceeds Ros2Runtime's 0.1 s spin_once timeout so destroying a detached node
+# does not race an active executor_core cycle and stop the core spin thread.
+NODE_DESTROY_GRACE_S = 0.15
 # Allow a full closure target change in 25 ms at the command boundary. The
 # physical Hand uses the existing gripper card's default opening speed.
 GRIPPER_MAX_VELOCITY = 40.0  # normalized closure units / s
@@ -915,15 +918,27 @@ class FrankaServoPlugin:
                 self._state_pub = state_pub
         except Exception:
             if added:
-                try:
-                    self._ros2.executor_core.remove_node(node)
-                except Exception:
-                    pass
-            try:
-                node.destroy_node()
-            except Exception:
-                pass
+                if self._detach_node(node):
+                    time.sleep(NODE_DESTROY_GRACE_S)
+            self._destroy_node(node)
             raise
+
+    def _detach_node(self, node) -> bool:
+        executor = getattr(self._ros2, "executor_core", None)
+        if executor is None:
+            return False
+        try:
+            executor.remove_node(node)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _destroy_node(node) -> None:
+        try:
+            node.destroy_node()
+        except Exception:
+            pass
 
     def _tick(self):
         with self._command_lock:
@@ -1091,23 +1106,21 @@ class FrankaServoPlugin:
             robot_ip = self._robot_ip
             self._sink = None
             self._input_topic = ""
-        if node is not None:
-            executor = getattr(self._ros2, "executor_core", None)
-            try:
-                if executor is not None:
-                    executor.remove_node(node)
-            except Exception:
-                pass
-            try:
-                node.destroy_node()
-            except Exception:
-                pass
+        removed_at = None
+        if node is not None and self._detach_node(node):
+            removed_at = time.monotonic()
         if abort_worker is not None:
             abort_worker.join()
         elif was_running:
             self._stop_and_wait(session, gripper_session, servo_cmd)
         with self._command_lock:
             try:
+                if node is not None:
+                    if removed_at is not None:
+                        remaining = NODE_DESTROY_GRACE_S - (time.monotonic() - removed_at)
+                        if remaining > 0:
+                            time.sleep(remaining)
+                    self._destroy_node(node)
                 self._release_sessions(robot_ip, session, gripper_session)
             finally:
                 with self._lock:
