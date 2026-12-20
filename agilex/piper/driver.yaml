@@ -11,6 +11,7 @@ build_context_extras:
   - ../../common
 cards:
   - { name: arm_control, type: actuator }
+  # Optional card. The runtime exposes it only with servo.enabled: true.
   - { name: piper_servo, type: actuator }
   - { name: joints, type: sensor }
   - { name: piper_camera_live, type: sensor }

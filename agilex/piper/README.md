@@ -81,8 +81,10 @@ with a fresh measured hold when stopping, including after motion permission is
 revoked. The hold still requires session ownership and healthy, ready CAN feedback.
 A submitted hold does not confirm standstill. If it cannot
 be submitted, `info` reports `stop_unconfirmed`. The card requires explicit
-arming for each session. These rates and stopping behavior still need supervised
-validation on the installed firmware and CAN setup.
+arming for each session. After rearming, the previous hold failure remains
+visible as `previous_hold_error` until the new session submits a successful
+hold. These rates and stopping behavior still need supervised validation on
+the installed firmware and CAN setup.
 
 ## Three-view live video on ALOHA
 

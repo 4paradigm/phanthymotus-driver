@@ -123,7 +123,6 @@ def test_cold_info_advertises_configured_bounds_without_opening_can(tmp_path):
     assert PiperServo(runtime, '/test/').info()['topic_out'] == info['topic_out']
     assert info['control_interface']['limits']['lower'] == [math.radians(-30)] * 6
     assert info['control_interface']['limits']['upper'] == [math.radians(30)] * 6
-    assert info['control_interface']['limit_validation'] == 'initial_estimates_pending_supervised_validation'
 
 
 def test_feedback_is_available_without_an_armed_session_and_uses_packet_timestamp(servo):
@@ -213,6 +212,30 @@ def test_stream_does_not_accumulate_target_lead_when_feedback_stays_still(servo)
     assert joint_writes(sdk)[-1] == initial
 
 
+def test_stream_stops_if_the_measured_lead_and_step_limits_cannot_both_be_met(servo):
+    call, feed, sdk, _, _ = servo
+    arm(call)
+    feed()
+    await_status(call, lambda result: result.get('applied_frames') == 1)
+    sdk.raw = (sdk.raw[0] + 201, *sdk.raw[1:])
+    feed(seq=2)
+    result = await_status(call, lambda result: result['state'] == 'disarmed')
+    assert result['reason'] == 'Measured joints diverged from the last servo target.'
+    assert result['applied_frames'] == 1
+    assert joint_writes(sdk)[1:] == [sdk.raw]
+
+
+def test_duplicate_frame_is_a_drop_not_a_rejection(servo):
+    call, feed, _, _, _ = servo
+    arm(call)
+    feed()
+    await_status(call, lambda result: result.get('applied_frames') == 1)
+    feed()
+    result = await_status(call, lambda result: result.get('last_drop'))
+    assert 'not newer' in result['last_drop']
+    assert 'last_rejection' not in result
+
+
 def test_stop_uses_feedback_sampled_after_mode_submission(servo):
     call, feed, sdk, _, _ = servo
     arm(call)
@@ -244,15 +267,18 @@ def test_stream_rechecks_tracking_after_mode_submission(servo):
     assert joint_writes(sdk) == [drifted_pose]  # Only the measured hold was sent.
 
 
-@pytest.mark.parametrize('invalid', [
-    {'stamp_ms': 0}, {'obs_stamp_ms': 0}, {'gripper': .015},
-    {'values': [100, 0, 0, 0, 0, 0]}, {'dof': 7},
+@pytest.mark.parametrize(('invalid', 'diagnostic'), [
+    ({'stamp_ms': 0}, 'last_rejection'),
+    ({'obs_stamp_ms': 0}, 'last_drop'),
+    ({'gripper': .015}, 'last_rejection'),
+    ({'values': [100, 0, 0, 0, 0, 0]}, 'last_rejection'),
+    ({'dof': 7}, 'last_rejection'),
 ])
-def test_invalid_commands_do_not_reach_can(servo, invalid):
+def test_invalid_commands_do_not_reach_can(servo, invalid, diagnostic):
     call, feed, sdk, _, _ = servo
     arm(call)
     feed(**invalid)
-    await_status(call, lambda result: result.get('last_rejection'))
+    await_status(call, lambda result: result.get(diagnostic))
     assert call('disarm')['state'] == 'disarmed'
     assert sdk.calls == []
 
@@ -304,7 +330,7 @@ def test_pending_stop_is_visible_while_hold_submission_is_in_flight(servo):
 
     with patch.object(sdk, 'JointCtrl', side_effect=slow_hold):
         try:
-            assert call('disarm')['state'] == 'stopping'
+            assert call('disarm')['state'] == 'disarming'
             assert hold_started.is_set()
             result = call('info')
             assert result['state'] == 'disarming'
@@ -352,6 +378,12 @@ def test_lost_feedback_reports_hold_unconfirmed(servo):
     assert call('disarm')['previous_hold_error'] == 'feedback lost'
     call('stop')
     assert call('start', input_topic='/test/rebound')['previous_hold_error'] == 'feedback lost'
+    arm(call)
+    feed()
+    await_status(call, lambda result: result.get('applied_frames') == 1)
+    result = call('disarm')
+    assert result['hold_submitted'] is True
+    assert 'previous_hold_error' not in result
 
 
 def test_bundle_stop_destroys_both_nodes_if_executor_removal_fails(servo):

@@ -5,7 +5,7 @@ import math
 import threading
 import time
 
-from common.control import ControlSink, parse_descriptor
+from common.control import ControlSink, Verdict, parse_descriptor
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.intent_motion import checked_state
 from agilex.piper.monitor import JOINT_NAMES
@@ -37,7 +37,6 @@ def descriptor(bounds):
         },
         'rate': {'max_hz': RATE_HZ, 'expected_hz': RATE_HZ,
                  'watchdog_ms': WATCHDOG_MS, 'max_obs_age_ms': OBS_AGE_MS},
-        'limit_validation': 'initial_estimates_pending_supervised_validation',
         'force_torque': None,
     }
 
@@ -159,6 +158,10 @@ class PiperServo:
 
     def _set_status(self, **fields):
         with self._lock:
+            if self._cancel.is_set() and fields.get('state') in ('armed', 'streaming'):
+                fields.pop('state')
+            if fields.get('hold_submitted'):
+                self._status.pop('previous_hold_error', None)
             self._status.update(fields)
 
     def _bind(self, topic):
@@ -168,7 +171,7 @@ class PiperServo:
             if self._topic == topic:
                 return self.info()
             result = self._unbind()
-            if result['state'] == 'stopping':
+            if result['state'] == 'disarming':
                 raise RuntimeError('Previous PiPER servo session is still stopping.')
             ros = self.runtime.ros2
             if ros is None or ros.executor_core is None:
@@ -225,15 +228,18 @@ class PiperServo:
         with self._lifecycle:
             self._cancel.set()
             if self._thread is not None and self._thread.is_alive():
+                with self._lock:
+                    if self._status['state'] in ('arming', 'armed', 'streaming'):
+                        self._status['state'] = 'disarming'
                 self._thread.join(timeout=1.)
                 if self._thread.is_alive():
-                    return {**self.info(), 'state': 'stopping'}
+                    return {**self.info(), 'state': 'disarming'}
             return self.info()
 
     def _unbind(self):
         with self._lifecycle:
             result = self.disarm()
-            if result['state'] == 'stopping':
+            if result['state'] == 'disarming':
                 return result
             if self._topic:
                 self.runtime.request_stop(NAME)
@@ -294,16 +300,19 @@ class PiperServo:
 
         contract = parse_descriptor(descriptor(driver.joint_bounds_deg()))
 
+        step_deg = tuple(map(math.degrees, contract.max_delta_per_step))
+
         def apply(values, _gripper):
             nonlocal last_target
             measured = checked_state(driver, ready=True).joints_deg
             target = []
-            for value, actual, previous in zip(values, measured, last_target):
-                # Bound both the stream's change and its lead over measured feedback.
-                lower = round(max(actual, previous) - STEP_DEG, 3)
-                upper = round(min(actual, previous) + STEP_DEG, 3)
-                if lower > upper:
+            for value, actual, previous, step in zip(values, measured, last_target, step_deg):
+                # The sink limits change from the previous target. Stop if
+                # no target within that step can also stay close to feedback.
+                if round(abs(actual - previous), 3) > round(2 * step, 3):
                     raise RuntimeError('Measured joints diverged from the last servo target.')
+                lower = round(actual - step, 3)
+                upper = round(actual + step, 3)
                 target.append(round(min(max(math.degrees(value), lower), upper), 3))
             target = tuple(target)
             send_target(driver, target, SPEED_PERCENT, 'joints', self._active,
@@ -370,6 +379,8 @@ class PiperServo:
             self._set_status(last_rejection=str(exc))
             return None
         outcome = sink.submit(message)
-        if not outcome.applied:
+        if outcome.verdict in (Verdict.REJECTED, Verdict.ABORTED):
             self._set_status(last_rejection=outcome.reason)
+        elif outcome.verdict == Verdict.DROPPED:
+            self._set_status(last_drop=outcome.reason)
         return outcome
