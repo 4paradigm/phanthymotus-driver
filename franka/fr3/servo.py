@@ -188,6 +188,7 @@ class FrankaServoPlugin:
         self._owner = f"servo-{id(self)}"
         self._lifecycle_epoch = 0
         self._starting = False
+        self._starting_robot_ip = ""
         self._stopping = False
         self._pause_pending = False
         self._abort_worker: threading.Thread | None = None
@@ -796,6 +797,7 @@ class FrankaServoPlugin:
             if self._stopping:
                 return {"state": "error", "message": "Previous servo session is still stopping"}
             self._starting = True
+            self._starting_robot_ip = robot_ip
             self._lifecycle_epoch += 1
             epoch = self._lifecycle_epoch
 
@@ -851,6 +853,7 @@ class FrankaServoPlugin:
                     self._input_topic = topic
                     self._running = True
                     self._starting = False
+                    self._starting_robot_ip = ""
                     self._paused = False
                     self._hold_reason = None
                     self._last_outcome = None
@@ -885,6 +888,7 @@ class FrankaServoPlugin:
             if not committed:
                 with self._lock:
                     self._starting = False
+                    self._starting_robot_ip = ""
         return self._info()
 
     def _open(self, topic: str, epoch: int | None = None):
@@ -940,7 +944,9 @@ class FrankaServoPlugin:
             pass
 
     def _tick(self):
-        with self._command_lock:
+        if not self._command_lock.acquire(blocking=False):
+            return
+        try:
             with self._lock:
                 sink = self._sink if (self._running and not self._paused) else None
             if sink is not None:
@@ -948,6 +954,8 @@ class FrankaServoPlugin:
                     sink.tick()
                 except Exception as exc:
                     self._record_callback_error("watchdog_error", exc)
+        finally:
+            self._command_lock.release()
 
     def _record_callback_error(self, kind: str, exc: Exception):
         with self._lock:
@@ -1036,7 +1044,8 @@ class FrankaServoPlugin:
         """Pause an active or starting servo stream on robot_ip before a call-shaped move."""
         with self._lock:
             active = (self._running and not self._paused) or self._starting
-            same_robot = not robot_ip or not self._robot_ip or self._robot_ip == robot_ip
+            target_ip = self._robot_ip if self._running else self._starting_robot_ip
+            same_robot = not robot_ip or not target_ip or target_ip == robot_ip
         if active and same_robot:
             self._halt(True)
 

@@ -302,7 +302,10 @@ class ControlSink:
             if outcome is not None:
                 return self._count(outcome)
 
-        values, clamped = self._clamp_step(values, now)
+        if self._clamp_joint_velocity:
+            values, clamped = self._clamp_step(values, now)
+        else:
+            values, clamped = self._clamp_step(values)
         if clamped:
             warnings.append(
                 f"step clamped on {len(clamped)} joint(s): {', '.join(clamped)}"
@@ -654,7 +657,7 @@ class ControlSink:
         self._holder_seen_ms = now
         return None
 
-    def _clamp_step(self, values: tuple[float, ...], now: int):
+    def _clamp_step(self, values: tuple[float, ...], now: int | None = None):
         """4. Limit how far one step may move. Clamp, do not reject.
 
         A clamped point is still going where the policy meant to go, just more
@@ -665,9 +668,19 @@ class ControlSink:
         if limits is None or self._last_values is None:
             return values, []
         velocities = self.descriptor.max_velocity
-        if self._clamp_joint_velocity and velocities is not None and self._last_apply_ms is not None:
+        if (
+            self._clamp_joint_velocity
+            and velocities is not None
+            and self._last_apply_ms is not None
+            and now is not None
+        ):
             dt = max(0.0, (now - self._last_apply_ms) / 1000.0)
-            limits = tuple(min(step, speed * dt) for step, speed in zip(limits, velocities))
+            # Tiny inward margin prevents float round-trip in (prev + speed*dt - prev)/dt
+            # from exceeding max_velocity in step 5 without loosening _check_hard_limits.
+            limits = tuple(
+                min(step, speed * dt * (1.0 - 1e-12))
+                for step, speed in zip(limits, velocities)
+            )
 
         out = list(values)
         clamped = []
@@ -742,9 +755,7 @@ class ControlSink:
             if i in self._advisory_indices or i in self._quat_component_indices:
                 continue             # 不执行的维；四元数的角速度在下面单独算
             speed = abs(value - previous) / dt
-            if speed > max_velocity[i] and not (
-                self._clamp_joint_velocity and math.isclose(speed, max_velocity[i], rel_tol=1e-9)
-            ):
+            if speed > max_velocity[i]:
                 return Outcome(
                     Verdict.REJECTED,
                     f"{self.descriptor.joint_names[i]} would move at {speed:.3f} "
