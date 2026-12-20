@@ -33,11 +33,11 @@ M20 Pro 需要在 **GOS** 的雷达驱动配置 `/opt/robot/share/node_driver/co
 
 ## 遥控器输入 `remote_controller`
 
-Standard 和 Pro 驱动启动时即订阅 `/HANDLE_STEER`（`drdds/msg/Steer`），可用 `config.yaml` 的 `topics.remote_controller` 覆盖输入话题。画布的 `start` 和 `stop` 只标记卡片生命周期，订阅和历史记录随驱动保留。输入按接收顺序转发到 `/{namespace}/lynx_m20/remote_controller`（`data/json`），订阅和 Core 转发队列的深度均为 16。
+Standard 和 Pro 驱动启动时即订阅 `/HANDLE_STEER`（`drdds/msg/Steer`），可用 `config.yaml` 的 `topics.remote_controller` 覆盖输入话题。画布的 `start` 和 `stop` 只标记卡片生命周期，订阅和历史记录随驱动保留。驱动按原厂消息的接收频率逐帧转发到 `/{namespace}/lynx_m20/remote_controller`（`data/json`），不额外限频。订阅和 Core 转发队列的深度均为 16。Core 按顺序处理，队列满时丢弃新帧并记录丢帧计数。
 
-`axis_x`、`axis_y`、`axis_z`、`axis_roll`、`axis_pitch`、`axis_yaw` 为归一化输入。`input_stream_status` 为 `receiving` 时，全零也是有效样本。任一轴绝对值严格超过 0.05 时 `nonzero_input` 为真，阈值按原厂 float32 精度比较。
+`axis_x`、`axis_y`、`axis_z`、`axis_roll`、`axis_pitch`、`axis_yaw` 为归一化输入。仅当 `input_stream_status` 为 `receiving` 时，`valid` 为真，表示当前六轴读数可用。全零也是有效样本。任一轴绝对值严格超过 0.05 时 `nonzero_input` 为真，阈值按原厂 float32 精度比较。
 
-等待首帧（`waiting`）、轴值缺失或超出 [-1, 1]（`invalid`）、3 秒未收到新帧（`stale`）时，实时轴值和 `nonzero_input` 均为 `null`。`state.remote_controller` 和 `state.stream_status.remote_controller` 每秒更新，等待和过期状态同步到卡片。静置时话题可能长时间无新帧，无法据此判断遥控器连接或控制权。卡片不发送运动指令。
+等待首帧（`waiting`）、轴值缺失或超出 [-1, 1]（`invalid`）、3 秒未收到新帧（`stale`）或查询发现 Core 发布异常（`publish_error`）时，实时轴值和 `nonzero_input` 均为 `null`。`state.remote_controller` 和 `state.stream_status.remote_controller` 每秒更新，等待和过期状态同步到卡片。静置时话题可能长时间无新帧，无法据此判断遥控器连接或控制权。卡片不发送运动指令。
 
 画布未启动时也可通过 `info` 和 `read` 查询发布端数量、当前输入和历史读数。`last_valid_axes` 包含最近有效帧（含回中），`last_deflection_axes` 保存最近一次超过阈值的偏转，对应的 `last_valid_age_s` 和 `last_deflection_age_s` 为距接收时刻的秒数。历史字段只随查询返回。
 

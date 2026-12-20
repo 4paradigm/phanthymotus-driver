@@ -30,12 +30,12 @@ def _remote_frame(data, state="fresh", age_s=0.0):
         type(data.get(k)) in (float, int) and -1 <= data[k] <= 1 for k in STEER_AXES
     ):
         state = "invalid"
-    fresh = state == "fresh"
+    valid = state == "fresh"
     return {
-        "input_stream_status": "receiving" if fresh else state,
-        "fresh": fresh, "valid": fresh, "last_sample_age_s": age_s,
-        "nonzero_input": any(abs(data[k]) > STEER_DEADZONE for k in STEER_AXES) if fresh else None,
-        **{f"axis_{k}": data[k] if fresh else None for k in STEER_AXES},
+        "input_stream_status": "receiving" if valid else state,
+        "valid": valid, "last_sample_age_s": age_s,
+        "nonzero_input": any(abs(data[k]) > STEER_DEADZONE for k in STEER_AXES) if valid else None,
+        **{f"axis_{k}": data[k] if valid else None for k in STEER_AXES},
     }
 
 
@@ -477,8 +477,7 @@ class M20Nodes:
         with self.lock:
             now = time.monotonic()
             values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in self.streams})
-            if "remote_controller" in self.streams:
-                values["remote_controller"] = self._remote_view(values["stream_status"]["remote_controller"])
+            values["remote_controller"] = self._remote_view(values["stream_status"]["remote_controller"])
         if errors:
             values["publish_errors"] = errors
         motion = values.get("motion_info", {})

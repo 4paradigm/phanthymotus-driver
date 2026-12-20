@@ -151,10 +151,13 @@ class RemoteControllerTests(unittest.TestCase):
         self.robot.create_timer.assert_called_once_with(1.0, self.tick)
         self.tick()
         self.assertEqual("waiting", self.output()["input_stream_status"])
+        self.assertFalse(self.output()["valid"])
         self.assertIsNone(self.output()["axis_x"])
         axes = dict(x=-1., y=1., z=.04, roll=-.3, pitch=.5, yaw=-.7)
         with patch.object(m20.time, "monotonic", return_value=10.) as clock:
             self.steer(**axes)
+            self.assertTrue(self.output()["valid"])
+            self.assertNotIn("fresh", self.output())
             self.assertEqual(axes, {k: self.output()["axis_" + k] for k in axes})
             self.tick()
             state = json.loads(self.state.call_args.args[0].data)
@@ -166,6 +169,7 @@ class RemoteControllerTests(unittest.TestCase):
             self.assertEqual("stale", state["stream_status"]["remote_controller"]["state"])
             self.assertEqual(self.output(), state["remote_controller"])
             self.assertEqual("stale", self.output()["input_stream_status"])
+            self.assertFalse(self.query("read")["valid"])
             self.assertIsNone(self.output()["axis_x"])
             self.assertIsNone(self.query("info")["nonzero_input"])
             self.assertEqual(axes, self.query("info")["last_valid_axes"])
@@ -574,7 +578,10 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.nodes.robot = Mock()
         self.nodes.core = SimpleNamespace(errors=dict)
         self.nodes.native = protocol.BasicServerClient({})
-        self.nodes.streams = {"lidar": {"topic": "/core/lidar", "robot_topic": "/LIDAR/POINTS"}}
+        self.nodes.streams = {
+            "lidar": {"topic": "/core/lidar", "robot_topic": "/LIDAR/POINTS"},
+            "remote_controller": {"topic": "/core/remote_controller", "robot_topic": "/HANDLE_STEER"},
+        }
 
     def test_replayed_cloud_goes_stale_and_reset_needs_progress(self):
         publisher = Mock()
