@@ -33,3 +33,7 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+vision_capture:
+  output_dir: "/opt/phanthy-motus/data/vision_capture"
+  timeout_s: 5.0

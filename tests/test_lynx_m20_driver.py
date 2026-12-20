@@ -543,7 +543,16 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         array_type = Mock(side_effect=SimpleNamespace)
         modules["std_msgs.msg"] = SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=array_type)
         with (patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True), patch("threading.Thread")):
-            state = m20.build_plugins({"basic_server": {"enabled": False}}, "host", Mock())[0]
+            plugins = m20.build_plugins({"basic_server": {"enabled": False}}, "host", Mock())
+        state = plugins[0]
+        camera, = [p for p in plugins if isinstance(p, m20.M20CameraPlugin)]
+        self.assertEqual("rtsp://10.21.31.103:8554/video1", camera.url)
+        self.assertEqual([dict(topic="/host/lynx_m20/camera_front", format="image/jpeg")],
+                         camera.get_tool()["topic_out"])
+        self.assertNotIn("camera_front", [t["name"] for t in state.get_tools()])
+        self.assertEqual({"state": "ready", "url": "rtsp://10.21.31.103:8554/video2", "format": "video/h265"},
+                         state.dispatch("camera_rear", {"_tool_name": "camera_rear"}))
+        self.assertNotIn("/host/lynx_m20/camera_rear", outputs)
         receive = {topic: callback for (cls, topic, callback, qos), _ in robot.create_subscription.call_args_list
                    if cls is modules["sensor_msgs.msg"].PointCloud2}
         scan = self.cloud([(1, 2, 3, 0)] * m20.MAX_LIDAR_POINTS + [(1, 2, 3, .2)])

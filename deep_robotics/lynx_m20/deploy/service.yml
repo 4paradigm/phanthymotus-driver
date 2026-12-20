@@ -3,6 +3,7 @@ deep-robotics-lynx-m20:
   container_name: embodied-deep-robotics-lynx-m20
   network_mode: host
   volumes:
+    - /opt/phanthy-motus/data:/opt/phanthy-motus/data
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   env_file:
     - /opt/phanthy-motus/.env
@@ -10,6 +11,7 @@ deep-robotics-lynx-m20:
     - ROS_DOMAIN_ID=42
     - ROS_NAMESPACE=lynx_m20
     - M20_MODEL_VARIANT
+    - M20_VISION_CAPTURE_OUTPUT_DIR=/opt/phanthy-motus/data/vision_capture
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
     - M20_CORE_FASTDDS_PROFILE=/opt/phanthy-motus/dds-local.xml
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
