@@ -108,7 +108,7 @@ def controller_speed_rate(speed_percent):
     return max(1, min(100, int(math.ceil(speed_percent))))
 
 
-def intermediate_joints(driver, path, durations):
+def intermediate_joints(driver, path, durations, follow_tolerance=3.0):
     # Never catch up with a jump after a scheduling pause. execute_target
     # submits the last point and waits for fresh, stable feedback once.
     previous = path[0]
@@ -120,8 +120,8 @@ def intermediate_joints(driver, path, durations):
             if i == 0 and step == 1:
                 require_controller_idle(driver)
             actual = checked_state(driver, ready=True).joints_deg
-            if any(abs(a-b) > 3 for a, b in zip(actual, previous)):
-                raise RuntimeError('关节跟随偏差超过 3°，已取消旧目标')
+            if any(abs(a-b) > follow_tolerance for a, b in zip(actual, previous)):
+                raise RuntimeError(f'关节跟随偏差超过 {follow_tolerance:g}°，已取消旧目标')
             if step == steps and i == len(durations) - 1:
                 return
             u = step / steps
@@ -411,11 +411,15 @@ class BundledMoveItBackend(MoveItBackend):
             raise RuntimeError('按当前速度执行需 %.0f 秒，超过 %.0f 秒预算；请提高速度百分比或选择更近的目标，未下发运动指令'
                                % (sum(durations) + .5, budget))
         traversed = any(abs(goal - q) > .05 for point in path[1:] for goal, q in zip(point, actual))
+        # Streaming targets advance up to interp_speed() deg/s; the controller
+        # needs a proportional lag budget or a fast 100% move aborts on the
+        # fixed 3° gate. Slow moves keep 3°.
+        follow_tolerance = max(3.0, interp_speed(self.speed_percent) * .5)
         if traversed:
             outcome = execute_target(
                 driver, path[-1], controller_speed_rate(self.speed_percent), 'joints',
                 require_permission=self.runtime.require_motion_permission, check_progress=check_progress,
-                intermediate_joints=intermediate_joints(driver, path, durations),
+                intermediate_joints=intermediate_joints(driver, path, durations, follow_tolerance),
                 clock=time.monotonic, sleep=time.sleep)
             actual = outcome['actual']
         return {**super()._result(result, code), 'joints_deg': list(actual),
