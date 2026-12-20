@@ -378,9 +378,11 @@ class JointRepeatChannel:
         self.lock = threading.RLock()
         self.cancel = threading.Event()
         self.thread = None
+        kind = "arm" if lock_path is not None else "joint"
         self.lease = ArmLease(lock_path) if lock_path is not None else _NoLease()
-        self.stop_unconfirmed = ("arm_write_thread_stop_unconfirmed" if lock_path is not None
-                                 else "joint_write_thread_stop_unconfirmed")
+        # Arm and head writers stay distinguishable in errors and thread dumps.
+        self.stop_unconfirmed = f"{kind}_write_thread_stop_unconfirmed"
+        self.thread_name = f"a3-{kind}-repeat"
         self.last_error = None
 
     def _stop(self):
@@ -429,7 +431,7 @@ class JointRepeatChannel:
                     self.last_error = str(exc)
                 finally:
                     self.lease.release()
-            self.thread = threading.Thread(target=repeat, name="a3-arm-repeat", daemon=True)
+            self.thread = threading.Thread(target=repeat, name=self.thread_name, daemon=True)
             try:
                 self.thread.start()
             except BaseException:
