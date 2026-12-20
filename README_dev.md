@@ -833,12 +833,15 @@ If `imu_quat` (quaternion `[w, x, y, z]`) is included in the joint data, the ren
 # Build from the drivers/ root directory
 ./build.sh <provider>/<model>   # e.g. ./build.sh unitree/g1
 
+# Explicit AMD64 build (PiPER only)
+./build.sh --arch amd64 agilex/piper
+
 # Or manual Docker build
 cd drivers/unitree/g1
 docker build -t g1-driver .
 ```
 
-- All Dockerfiles are based on ARM64 architecture
+- ARM64 remains the default; explicit AMD64 builds are currently supported only for `agilex/piper`.
 - Tencent Cloud mirror sources are used for acceleration
 - Image naming format: `${REGISTRY}/${IMAGE_NAMESPACE}/${image_name}:${TAG}`
 - See `.env.example` for environment variable configuration
