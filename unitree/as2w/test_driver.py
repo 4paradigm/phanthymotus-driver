@@ -503,6 +503,221 @@ class TestDriverContracts(unittest.TestCase):
     def test_led_keepalive_interval_is_half_a_second(self):
         self.assertEqual(0.5, self.device.LedPlugin.KEEPALIVE_INTERVAL_S)
 
+    def _led_state_fixture(self):
+        calls = []
+        proxy = types.SimpleNamespace(
+            Audio_LedControl=lambda *args: calls.append(args) or 0)
+        plugin = self.device.LedPlugin({}, "test", None, proxy)
+        self.addCleanup(plugin.stop)
+        clock_patch = patch.object(self.device.time, "monotonic", return_value=100.0)
+        clock = clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        # Advance the worker explicitly through _refresh: no threads or sleeps.
+        start_patch = patch.object(plugin, "start")
+        start = start_patch.start()
+        self.addCleanup(start_patch.stop)
+        return plugin, calls, clock, start
+
+    @staticmethod
+    def _led_hook(plugin, state):
+        hook = plugin.get_tool()["inputSchema"]["x-hooks"][f"on_{state}"]
+        return plugin.dispatch(hook["action"], hook["params"])
+
+    def test_led_default_thinking_effect_matches_g1(self):
+        plugin, calls, clock, _start = self._led_state_fixture()
+        g1 = _load("g1_led_reference", ROOT.parent / "g1" / "led_control.py")
+        reference = g1.LedPlugin({}, "test", None, None)
+        reference._state = "thinking"
+        reference._state_ts = clock.return_value
+        self._led_hook(plugin, "thinking")
+        for elapsed in (0.0, 0.03, 0.5, 1.5, 3.0, 4.5, 5.99, 6.0, 59.9):
+            with self.subTest(elapsed=elapsed):
+                clock.return_value = 100.0 + elapsed
+                plugin._refresh()
+                self.assertEqual(reference._semantic_rgb(clock.return_value), calls[-1])
+        self.assertIsNone(plugin.dispatch("info", {})["state_colors"]["thinking"])
+
+    def test_led_default_idle_releases_but_off_keeps_black(self):
+        plugin, calls, _clock, _start = self._led_state_fixture()
+        self._led_hook(plugin, "idle")
+        plugin._refresh()
+        self.assertEqual([], calls)
+        self.assertIsNone(plugin.dispatch("info", {})["state_colors"]["idle"])
+        plugin.dispatch("off", {})
+        plugin._refresh()
+        self.assertEqual([(0, 0, 0), (0, 0, 0)], calls)
+        plugin.dispatch("auto", {})
+        plugin._refresh()
+        self.assertEqual(2, len(calls))
+        self._led_hook(plugin, "thinking")
+        plugin._refresh()
+        self.assertEqual(3, len(calls))
+        self.assertNotEqual((0, 0, 0), calls[-1])
+
+    def test_led_set_color_is_manual_and_preserves_state_effects(self):
+        plugin, calls, clock, _start = self._led_state_fixture()
+        schema = plugin.get_tool()["inputSchema"]
+        self.assertNotIn("target", schema["properties"])
+        self.assertEqual(["red", "green", "blue"],
+                         schema["x-action-params"]["set_color"]["params"])
+        self._led_hook(plugin, "thinking")
+        preset = plugin.dispatch("info", {})["state_colors"]
+        # Targets left in saved cards cannot configure or switch a state.
+        for target in ("default", *plugin.STATE_COLORS):
+            with self.subTest(target=target):
+                clock.return_value += 0.5
+                result = plugin.dispatch("set_color", {
+                    "target": target, "red": 255, "green": 255, "blue": 0})
+                self.assertEqual("manual", result["mode"])
+                self.assertEqual("thinking", result["interaction_state"])
+                self.assertEqual(preset, result["state_colors"])
+                self.assertEqual([255, 255, 0], result["color"])
+                self.assertEqual((255, 255, 0), calls[-1])
+                self.assertEqual(100.0, plugin._state_ts)
+                result = plugin.dispatch("auto", {})
+                self.assertEqual("auto", result["mode"])
+                self.assertEqual(preset, result["state_colors"])
+                plugin._refresh()
+                self.assertNotEqual((255, 255, 0), calls[-1])
+
+    def test_led_idle_ends_ordinary_states_before_timeout(self):
+        plugin, calls, clock, _start = self._led_state_fixture()
+        for state, elapsed in (("hearing", 0.25), ("thinking", 0.25),
+                               ("speaking", 1.0)):
+            with self.subTest(state=state):
+                clock.return_value += 10.0
+                result = self._led_hook(plugin, state)
+                plugin._refresh()
+                self.assertEqual(tuple(result["color"]), calls[-1])
+                count = len(calls)
+                clock.return_value += elapsed
+                result = self._led_hook(plugin, "idle")
+                self.assertEqual("idle", result["interaction_state"])
+                plugin._refresh()
+                self.assertEqual(count, len(calls))
+
+    def test_led_priority_and_speaking_idle_hold(self):
+        plugin, calls, clock, _start = self._led_state_fixture()
+        self._led_hook(plugin, "thinking")
+        for state in ("hearing", "thinking"):
+            clock.return_value += 0.1
+            result = self._led_hook(plugin, state)
+            self.assertFalse(result["applied"])
+            self.assertEqual("thinking", result["interaction_state"])
+            self.assertEqual(100.0, plugin._state_ts)
+        clock.return_value = 101.0
+        self._led_hook(plugin, "speaking")
+        plugin._refresh()
+        count = len(calls)
+        clock.return_value = 101.5
+        result = self._led_hook(plugin, "idle")
+        self.assertFalse(result["applied"])
+        self.assertEqual("speaking", result["interaction_state"])
+        clock.return_value = 102.0
+        self.assertEqual("idle", self._led_hook(plugin, "idle")["interaction_state"])
+        plugin._refresh()
+        self.assertEqual(count, len(calls))
+
+    def test_led_state_timeouts_return_to_idle(self):
+        plugin, calls, clock, _start = self._led_state_fixture()
+        for state in ("hearing", "thinking", "speaking"):
+            with self.subTest(state=state):
+                started = clock.return_value + 10.0
+                clock.return_value = started
+                self._led_hook(plugin, state)
+                clock.return_value = started + plugin._TIMEOUT[state] - 0.01
+                count = len(calls)
+                plugin._refresh()
+                self.assertEqual(state, plugin.dispatch("info", {})["interaction_state"])
+                self.assertEqual(count + 1, len(calls))
+                if state != "thinking":
+                    self.assertEqual(plugin.STATE_COLORS[state], calls[-1])
+                clock.return_value += 0.02
+                plugin._refresh()
+                self.assertEqual("idle", plugin.dispatch("info", {})["interaction_state"])
+                self.assertEqual(count + 1, len(calls))
+
+    def test_led_repeated_error_does_not_extend_hold(self):
+        plugin, calls, clock, _start = self._led_state_fixture()
+        self._led_hook(plugin, "error")
+        for instant in (100.5, 101.0, 102.9):
+            clock.return_value = instant
+            self._led_hook(plugin, "error")
+            self.assertEqual(100.0, plugin._state_ts)
+            result = self._led_hook(plugin, "idle")
+            self.assertFalse(result["applied"])
+            self.assertEqual("error", result["interaction_state"])
+            plugin._refresh()
+            self.assertEqual(plugin.STATE_COLORS["error"], calls[-1])
+        clock.return_value = 103.0
+        count = len(calls)
+        plugin._refresh()
+        self.assertEqual("idle", plugin.dispatch("info", {})["interaction_state"])
+        self.assertEqual(count, len(calls))
+        self._led_hook(plugin, "error")
+        self.assertEqual(103.0, plugin._state_ts)
+        self.assertEqual("error", plugin.dispatch("info", {})["interaction_state"])
+
+    def test_led_manual_and_off_allow_only_error_preemption(self):
+        plugin, calls, clock, _start = self._led_state_fixture()
+        for action, args, rgb in (
+                ("set_color", {"red": 255, "green": 255, "blue": 255}, (255, 255, 255)),
+                ("off", {}, (0, 0, 0))):
+            with self.subTest(action=action):
+                clock.return_value += 10.0
+                plugin.dispatch(action, args)
+                count = len(calls)
+                for state in ("idle", "hearing", "thinking", "speaking"):
+                    result = self._led_hook(plugin, state)
+                    self.assertFalse(result["applied"])
+                    self.assertEqual("manual", result["mode"])
+                    self.assertEqual(list(rgb), result["color"])
+                self.assertEqual(count, len(calls))
+                result = self._led_hook(plugin, "error")
+                self.assertEqual("auto", result["mode"])
+                self.assertEqual("error", result["interaction_state"])
+                plugin._refresh()
+                self.assertEqual(plugin.STATE_COLORS["error"], calls[-1])
+                clock.return_value += plugin.ERROR_HOLD_S
+                count = len(calls)
+                plugin._refresh()
+                self.assertEqual("idle", plugin.dispatch("info", {})["interaction_state"])
+                self.assertEqual(count, len(calls))
+
+    def test_led_error_reasserts_after_manual_override_without_renewal(self):
+        plugin, calls, clock, _start = self._led_state_fixture()
+        self._led_hook(plugin, "error")
+        clock.return_value = 101.0
+        plugin.dispatch("set_color", {"red": 255, "green": 255, "blue": 255})
+        self.assertEqual((255, 255, 255), calls[-1])
+        clock.return_value = 102.0
+        result = self._led_hook(plugin, "error")
+        self.assertEqual("auto", result["mode"])
+        self.assertEqual(100.0, plugin._state_ts)
+        plugin._refresh()
+        self.assertEqual(plugin.STATE_COLORS["error"], calls[-1])
+        clock.return_value = 103.0
+        count = len(calls)
+        plugin._refresh()
+        self.assertEqual("idle", plugin.dispatch("info", {})["interaction_state"])
+        self.assertEqual(count, len(calls))
+
+    def test_led_stopped_hooks_do_not_restart_output(self):
+        plugin, calls, _clock, start = self._led_state_fixture()
+        self._led_hook(plugin, "thinking")
+        plugin._refresh()
+        plugin.dispatch("stop", {})
+        start.reset_mock()
+        previous_calls = list(calls)
+        for state in plugin.STATE_COLORS:
+            result = self._led_hook(plugin, state)
+            self.assertFalse(result["applied"])
+            self.assertFalse(plugin._enabled)
+            plugin._refresh()
+        start.assert_not_called()
+        self.assertIsNone(plugin._keepalive_thread)
+        self.assertEqual(previous_calls, calls)
+
     def test_rpc_channel_ignores_late_timed_out_results(self):
         rpc = _load("as2w_rpc_under_test", ROOT / "rpc_proxy.py")
         channel = rpc._RpcChannel.__new__(rpc._RpcChannel)
