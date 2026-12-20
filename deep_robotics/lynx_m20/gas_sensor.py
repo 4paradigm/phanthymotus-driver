@@ -1,5 +1,6 @@
 """Read-only gas telemetry with opt-in exclusive UDP relay acquisition."""
 import json
+import logging
 import math
 import os
 import socket
@@ -28,7 +29,11 @@ def env_flag(name, default):
 
 def gas_config(config):
     """Image defaults plus the deployment switch delivered through env_file."""
-    cfg = {"enabled": True, **config.get("gas_sensor", {})}
+    section = config.get("gas_sensor")
+    if section is not None and not isinstance(section, dict):
+        logging.getLogger(__name__).warning("Invalid gas_sensor configuration; card disabled")
+        return {"enabled": False}
+    cfg = {"enabled": True, **(section or {})}
     cfg["enabled"] = env_flag("M20_GAS_SENSOR_ENABLED", cfg["enabled"] is True)
     return cfg
 
@@ -155,7 +160,7 @@ class GasSensorPlugin:
                     # Timeouts and ICMP port-unreachable while the relay restarts
                     # are transient; values go stale and the receiver re-registers
                     # on the same socket once the relay has been silent long enough.
-                    if last_fresh and not self._info()["fresh"]:
+                    if last_fresh and not self._telemetry()["fresh"]:
                         self._publish()
                         last_fresh = False
                     if time.monotonic()-last_activity >= self.RESEND_INTERVAL_S:
@@ -222,7 +227,11 @@ class GasSensorPlugin:
             try:
                 sock.settimeout(0.25)
                 sock.connect((self.cfg.get("host", "127.0.0.1"), self.cfg.get("udp_port", 8686)))
-                sock.send(b"read")
+                try:
+                    sock.send(b"read")
+                except (ConnectionRefusedError, ConnectionResetError):
+                    # The worker retries registration after the usual silence interval.
+                    pass
                 self.worker = threading.Thread(
                     target=self._loop, args=(sock,), name="m20-gas_sensor-receiver", daemon=True)
                 self.worker.start()
@@ -265,5 +274,5 @@ class GasSensorPlugin:
         if action == "start":
             with self.lifecycle_lock: return self._open()
         if action == "stop": return self.stop()
-        if action in ("info", "query", self.PREFIX): return self._info()
+        if action in ("info", self.PREFIX): return self._info()
         return None

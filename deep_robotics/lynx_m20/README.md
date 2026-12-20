@@ -106,11 +106,12 @@ O2 in %VOL and EX in %LEL. No serial access, Modbus writes, alarm interpretation
 or unverified hardware metrics are provided. It has no public action, query
 button or arguments: the bundle lifecycle starts it, it publishes `data/json`
 flat samples on `/<ns>/lynx_m20/gas_sensor`; internal `start`/`stop`/`info`
-and legacy `query` are still dispatched for lifecycle/diagnostics. MCP `info`
-retains `topic_out` metadata; published samples do not.
+and the tool-name default cover lifecycle/diagnostics; MCP `info` retains
+`topic_out` metadata, published samples do not.
 
 On M20 Pro, the card is discoverable by default, including when its config
-section is absent. Standard never registers it. Set
+section is absent or null. A non-mapping section disables only the gas card.
+Standard never registers it. Set
 `M20_GAS_SENSOR_ENABLED=false` in `/opt/phanthy-motus/.env` (or
 `gas_sensor.enabled: false` in YAML) to explicitly hide it.
 
@@ -129,6 +130,7 @@ variable keeps its YAML default; `false` or any value other than `true` fails
 closed. MCP arguments cannot authorize the takeover.
 
 `start` registers the receiver once (repeated start does not register twice).
+If initial registration is refused or reset, the worker uses the same retry path.
 If the relay stays silent for 15 s (for example after it restarts and forgets
 its receiver), the card re-sends the registration on the same socket; no extra
 socket is opened. Samples older than three seconds or invalid/disconnected data

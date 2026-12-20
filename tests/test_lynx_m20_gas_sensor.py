@@ -1,8 +1,9 @@
 import json, sys, unittest, socket, threading, time, types
 from unittest.mock import patch
 from pathlib import Path
-DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
-sys.path.insert(0,str(DRIVER))
+ROOT=Path(__file__).resolve().parents[1]
+DRIVER=ROOT/"deep_robotics"/"lynx_m20"
+sys.path.insert(0,str(ROOT))
 from deep_robotics.lynx_m20.gas_sensor import GasSensorPlugin, decode_frame, UNITS, MAGIC
 
 def packet(rows=None):
@@ -52,13 +53,13 @@ class Tests(unittest.TestCase):
             "Carbon Dioxide", "Nitrogen Oxides", "state", "fresh", "age_s", "topic_out",
         }, set(info))
     def test_unverified_alarm_and_device_fields_are_not_exposed(self):
-        info=GasSensorPlugin(None,"test",{}).dispatch("query",{})
+        info=GasSensorPlugin(None,"test",{}).dispatch("info",{})
         self.assertTrue({"co_alarm","temperature_c","humidity_pct","instrument_fault",
                          "exclusive_registration_authorized","received_at"}.isdisjoint(info))
     def test_no_public_diagnostic_action_opens_a_socket(self):
         card=GasSensorPlugin(None,"test",{"enabled":True,"allow_exclusive_registration":True})
         with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as s:
-            for action in ("read","refresh","register"):
+            for action in ("read","refresh","register","query"):
                 self.assertIsNone(card.dispatch(action,{}))
             s.assert_not_called()
 
@@ -145,11 +146,12 @@ class DeploymentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_frame(packet(rows))
 
-    def test_prefix_and_legacy_query(self):
+    def test_prefix_and_info(self):
         card=GasSensorPlugin(None,"test",{})
         self.assertEqual("gas_sensor",type(card).PREFIX)
         self.assertEqual(card.get_tool()["name"],card.PREFIX)
-        self.assertFalse(card.dispatch("query",{})["fresh"])
+        self.assertEqual(card.dispatch("info",{}), card.dispatch(card.PREFIX,{}))
+        self.assertFalse(card.dispatch(card.PREFIX,{})["fresh"])
 
     def test_driver_lifecycle_start_opens_authorized_relay(self):
         from unittest.mock import Mock, patch
@@ -175,7 +177,10 @@ class DeploymentTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle, load_config
         spec=importlib.util.spec_from_file_location("gas_test_device",DRIVER/"device.py")
         device=importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(device)
+        from deep_robotics.lynx_m20 import basic_server
+        # device.py imports the script-local protocol by its top-level name.
+        with patch.dict(sys.modules, {"basic_server": basic_server}):
+            spec.loader.exec_module(device)
         with patch.dict(os.environ, {"CONFIG_PATH": str(DRIVER/"config.yaml")}):
             config=load_config(str(DRIVER/"main.py"))
         self.assertIs(config["gas_sensor"]["enabled"],True)
@@ -185,17 +190,22 @@ class DeploymentTests(unittest.TestCase):
             streams={"odometry":{"robot_topic":"/ODOM","topic":"/test/odom","format":"data/odometry"}} if pro else {}
             return types.SimpleNamespace(is_pro=pro,streams=streams,rtsp_streams={},motion_event_topic="/test/events", core=Mock(), robot=Mock(), close=Mock(), state_output=[])
         enabled={"enabled":True}
-        # (variant, gas_sensor section or None=missing, M20_GAS_SENSOR_ENABLED, registered)
+        missing = object()
+        # (variant, gas_sensor section, M20_GAS_SENSOR_ENABLED, registered)
         for mode, section, env, expected_gas in [
-            ("pro", None, None, True), ("pro", config["gas_sensor"], None, True),
+            ("pro", missing, None, True), ("pro", None, None, True),
+            ("pro", {}, None, True), ("pro", config["gas_sensor"], None, True),
             ("pro", enabled, None, True), ("pro", {"enabled":False}, None, False),
-            ("pro", None, "true", True), ("pro", config["gas_sensor"], "true", True),
+            ("pro", None, "false", False), ("pro", missing, "true", True),
+            ("pro", config["gas_sensor"], "true", True),
             ("pro", enabled, "false", False), ("pro", enabled, "typo", False),
+            ("pro", False, "true", False), ("pro", "invalid", None, False),
+            ("pro", [], None, False), ("standard", missing, None, False),
             ("standard", None, None, False), ("standard", config["gas_sensor"], None, False),
             ("standard", enabled, None, False), ("standard", enabled, "true", False),
         ]:
             cfg={**config}
-            if section is not None: cfg["gas_sensor"]=section
+            if section is not missing: cfg["gas_sensor"]=section
             else: cfg.pop("gas_sensor",None)
             environ={"M20_MODEL_VARIANT":mode}
             if env is not None: environ["M20_GAS_SENSOR_ENABLED"]=env
@@ -206,6 +216,7 @@ class DeploymentTests(unittest.TestCase):
                 names={t["name"] for t in bundle.get_all_tools()}
                 self.assertEqual(expected_gas,"gas_sensor" in names)
                 self.assertEqual(expected_gas,prepare.called)
+                self.assertTrue({"state", "motion", "charging", "device", "lights"}.issubset(names))
                 self.assertEqual(mode=="pro","navigation" in names)
                 self.assertEqual(mode=="pro","odometry" in names)
 
@@ -222,7 +233,7 @@ class DeploymentTests(unittest.TestCase):
             blocked = json.loads(card.publisher.publish.call_args.args[0].data)
             self.assertEqual(("error", False, "—"), (blocked["state"], blocked["fresh"], blocked["Oxygen"]))
             self.assertIn("M20_GAS_RELAY_EXCLUSIVE", blocked["error"])
-            for action in ("info", "query", "gas_sensor"):
+            for action in ("info", "gas_sensor"):
                 info=card.dispatch(action,{})
                 self.assertEqual("error",info["state"])
                 self.assertIn("M20_GAS_RELAY_EXCLUSIVE",info["error"])
@@ -280,7 +291,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual("error", card.dispatch("stop", {})["state"])
             published = core.create_publisher.return_value.publish.call_count
             self.assertEqual("error", card.dispatch("start", {})["state"])
-            self.assertFalse(card.dispatch("query", {})["fresh"])
+            self.assertFalse(card.dispatch("info", {})["fresh"])
             self.assertEqual("idle", card.dispatch("stop", {})["state"])
             self.assertEqual(published + 1, core.create_publisher.return_value.publish.call_count)
             socket_factory.assert_called_once()
@@ -336,9 +347,9 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(1, len(clients))
         relay.sendto(packet(), peer)
         wait_frame(lambda frame: frame["fresh"])
-        self.assertEqual("20.910 %VOL", card.dispatch("query", {})["Oxygen"])
+        self.assertEqual("20.910 %VOL", card.dispatch("info", {})["Oxygen"])
         wait_frame(lambda frame: not frame["fresh"], timeout=4.5)
-        self.assertEqual("—", card.dispatch("query", {})["Oxygen"])
+        self.assertEqual("—", card.dispatch("info", {})["Oxygen"])
         relay.sendto(packet(), peer)
         wait_frame(lambda frame: frame["fresh"])
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
@@ -346,7 +357,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(frames[-1]["fresh"])
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
         self.assertEqual("running", card.dispatch("start", {})["state"])
-        self.assertFalse(card.dispatch("query", {})["fresh"])
+        self.assertFalse(card.dispatch("info", {})["fresh"])
         self.assertEqual(b"read", relay.recvfrom(64)[0])
         self.assertEqual(2, len(clients))
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
@@ -421,6 +432,49 @@ class RecoveryTests(unittest.TestCase):
             socket_factory.assert_called_once()
         self.assertEqual([((b"read",),), ((b"read",),)], [c[:1] for c in relay.send.call_args_list])
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
+
+
+    def test_initial_registration_refused_recovers_on_same_socket(self):
+        from unittest.mock import Mock
+        relay = Mock()
+        relay.send.side_effect = [ConnectionRefusedError(), None]
+        def recv(_size):
+            time.sleep(0.01)
+            if relay.send.call_count >= 2:
+                return packet()
+            raise socket.timeout()
+        relay.recv.side_effect = recv
+        fresh = threading.Event()
+        nodes = types.SimpleNamespace(core=Mock())
+        nodes.core.create_publisher.return_value.publish.side_effect = (
+            lambda msg: fresh.set() if json.loads(msg.data)["fresh"] else None)
+        self._patch_modules({"std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
+        card = GasSensorPlugin(nodes, "test", {"enabled": True, "allow_exclusive_registration": True})
+        card.RESEND_INTERVAL_S = 0.05
+        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket", return_value=relay) as factory:
+            try:
+                self.assertEqual("running", card.dispatch("start", {})["state"])
+                self.assertTrue(fresh.wait(2))
+                self.assertTrue(card.dispatch("info", {})["fresh"])
+            finally:
+                self.assertEqual("idle", card.stop()["state"])
+            factory.assert_called_once()
+            relay.close.assert_called_once()
+            self.assertEqual(2, relay.send.call_count)
+
+    def test_initial_registration_hard_error_closes_socket(self):
+        from unittest.mock import Mock
+        relay = Mock()
+        relay.send.side_effect = OSError("permission denied")
+        nodes = types.SimpleNamespace(core=Mock())
+        self._patch_modules({"std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
+        card = GasSensorPlugin(nodes, "test", {"enabled": True, "allow_exclusive_registration": True})
+        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket", return_value=relay):
+            self.assertEqual("error", card.dispatch("start", {})["state"])
+        self.assertIsNone(card.worker)
+        self.assertFalse(card.dispatch("info", {})["fresh"])
+        relay.close.assert_called_once()
+        relay.recv.assert_not_called()
 
 
 if __name__=="__main__": unittest.main()
