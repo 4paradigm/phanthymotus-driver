@@ -64,7 +64,9 @@ armed the servo holds the same operation reservation used by Arm control.
 
 The worker uses the SDK joint position path at 1% speed, up to 20 targets per
 second. Each target stays within 0.1° per axis of both the previous target and
-fresh measured angles. If those ranges stop overlapping, the session ends.
+fresh measured angles. If the last target and feedback differ by more than
+two steps (0.2° at the current limit), the two ranges cannot overlap. The
+worker stops and attempts a measured hold if it previously attempted a command.
 The send path also aborts if feedback moves more than 0.5° from the proposed
 target during submission. The step size and rate imply at most 2°/s of target
 change. Actual joint speed at the 1% SDK setting needs a hardware measurement.
@@ -74,7 +76,9 @@ produce its first chunk. At 20 Hz, the 250 ms command/watchdog budget and
 300 ms observation age correspond to five and six nominal periods. These
 are initial limits for supervised validation. An expired lease, stream loss,
 interruption or device fault ends the session. `disarm` keeps the topic bound.
-`stop` also removes the subscription.
+`stop` revokes manual motion permission and removes the command subscription.
+Wait for supervised acceptance to be completed and recorded before enabling the
+card on hardware.
 
 After a command write is attempted, the active session may replace its last target
 with a fresh measured hold when stopping, including after motion permission is

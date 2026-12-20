@@ -160,7 +160,11 @@ def test_feedback_is_available_without_an_armed_session_and_uses_packet_timestam
 
 def test_rebinding_reopens_the_servo_runtime_lifecycle(servo):
     call, _, _, runtime, _ = servo
+    runtime.manual_motion_permission = True
+    assert call('start', input_topic='/test/rebound')['state'] == 'ready'
+    assert runtime.motion_enabled
     call('stop')
+    assert not runtime.motion_enabled and not runtime.manual_motion_permission
     assert 'piper_servo' in runtime.stopped_cards
     assert call('start', input_topic='/test/control')['state'] == 'ready'
     assert 'piper_servo' not in runtime.stopped_cards
@@ -314,7 +318,8 @@ def test_scoped_halt_cancels_servo_only_for_arm_targets(servo, target):
 
 
 def test_pending_stop_is_visible_while_hold_submission_is_in_flight(servo):
-    call, feed, sdk, _, bundle = servo
+    call, feed, sdk, runtime, bundle = servo
+    runtime.manual_motion_permission = True
     arm(call)
     feed()
     await_status(call, lambda result: result.get('applied_frames') == 1)
@@ -330,7 +335,8 @@ def test_pending_stop_is_visible_while_hold_submission_is_in_flight(servo):
 
     with patch.object(sdk, 'JointCtrl', side_effect=slow_hold):
         try:
-            assert call('disarm')['state'] == 'disarming'
+            assert call('stop')['state'] == 'disarming'
+            assert not runtime.motion_enabled
             assert hold_started.is_set()
             result = call('info')
             assert result['state'] == 'disarming'

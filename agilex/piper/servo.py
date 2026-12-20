@@ -119,8 +119,9 @@ class PiperServo:
                 'stamp_ms': int(snapshot['feedback_time'] * 1000),
             })
             with self._lock:
-                if self._feedback_node is node:
-                    publisher.publish(message)
+                if self._feedback_node is not node:
+                    return
+            publisher.publish(message)
         except Exception:
             # Drop one broken sample without terminating the shared executor.
             return
@@ -137,7 +138,7 @@ class PiperServo:
         if action == 'disarm':
             return self.disarm()
         if action == 'stop':
-            return self._unbind()
+            return self._unbind(stopping=True)
         raise ValueError(f'Unsupported {NAME} action: {action}')
 
     def info(self):
@@ -202,9 +203,12 @@ class PiperServo:
 
     def _receive(self, binding, payload):
         with self._lock:
-            if binding is self._binding and not self._cancel.is_set() and len(payload) <= 4096:
-                if self._status['state'] in ('armed', 'streaming'):
-                    self._latest = payload
+            if binding is not self._binding or self._cancel.is_set():
+                return
+            if len(payload) > 4096:
+                self._status['last_drop'] = 'Control frame exceeds 4096 bytes.'
+            elif self._status['state'] in ('armed', 'streaming'):
+                self._latest = payload
 
     def _arm(self):
         with self._lifecycle:
@@ -236,12 +240,17 @@ class PiperServo:
                     return {**self.info(), 'state': 'disarming'}
             return self.info()
 
-    def _unbind(self):
+    def _unbind(self, *, stopping=False):
         with self._lifecycle:
+            if stopping and self._topic:
+                # Close manual permission even if the hold is still pending
+                # when disarm returns. Changing topics uses disarm alone.
+                with self.runtime.lifecycle:
+                    self.runtime.revoke_manual_permission()
             result = self.disarm()
             if result['state'] == 'disarming':
                 return result
-            if self._topic:
+            if stopping and self._topic:
                 self.runtime.request_stop(NAME)
             with self._lock:
                 node, self._node = self._node, None
@@ -262,7 +271,7 @@ class PiperServo:
     def stop(self):
         with self._lifecycle:
             try:
-                return self._unbind()
+                return self._unbind(stopping=True)
             finally:
                 with self._lock:
                     node, self._feedback_node = self._feedback_node, None
@@ -308,7 +317,8 @@ class PiperServo:
             target = []
             for value, actual, previous, step in zip(values, measured, last_target, step_deg):
                 # The sink limits change from the previous target. Stop if
-                # no target within that step can also stay close to feedback.
+                # the two intervals (previous ± step and measured ± step)
+                # are disjoint. Their centers can be at most two steps apart.
                 if round(abs(actual - previous), 3) > round(2 * step, 3):
                     raise RuntimeError('Measured joints diverged from the last servo target.')
                 lower = round(actual - step, 3)
