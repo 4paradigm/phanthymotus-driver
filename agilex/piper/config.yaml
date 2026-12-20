@@ -56,6 +56,10 @@ three_view:
     front: /aloha_lab/camera/front/jpeg
     left: /aloha_lab/camera/left/jpeg
     right: /aloha_lab/camera/right/jpeg
+# Opt-in effort telemetry and contact-triggered handover card. Keep disabled by
+# default until on-robot effort thresholds have been verified on the host.
+force_interact:
+  enabled: false
 ros:
   robot_domain_id: 42
   core_domain_id: 42
