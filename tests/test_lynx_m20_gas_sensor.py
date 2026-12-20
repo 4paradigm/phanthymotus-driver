@@ -477,4 +477,44 @@ class RecoveryTests(unittest.TestCase):
         relay.recv.assert_not_called()
 
 
+    def test_exceptional_worker_exit_attempts_final_invalidation(self):
+        from unittest.mock import Mock
+        self._patch_modules({"std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
+        for scenario in ("transient_publish", "persistent_publish", "resend_error"):
+            with self.subTest(scenario=scenario):
+                relay, nodes = Mock(), types.SimpleNamespace(core=Mock())
+                card = GasSensorPlugin(nodes, "test", {"enabled": True, "allow_exclusive_registration": True})
+                card.worker = Mock()
+                card.prepare_publisher()
+                now, attempted, delivered = [0.0], [], []
+
+                def recv(_size):
+                    if relay.recv.call_count == 1:
+                        return packet()
+                    now[0] = 16.0
+                    raise socket.timeout()
+
+                def publish(msg):
+                    frame = json.loads(msg.data)
+                    attempted.append(frame)
+                    if not frame["fresh"] and (scenario == "persistent_publish" or
+                            (scenario == "transient_publish" and len(attempted) == 2)):
+                        raise RuntimeError("publish failed")
+                    delivered.append(frame)
+
+                relay.recv.side_effect = recv
+                relay.send.side_effect = PermissionError("registration failed")
+                card.publisher.publish.side_effect = publish
+                with patch("deep_robotics.lynx_m20.gas_sensor.time.monotonic", side_effect=lambda: now[0]):
+                    card._loop(relay)
+                relay.close.assert_called_once()
+                self.assertTrue(attempted[0]["fresh"])
+                self.assertEqual(3, len(attempted))
+                final = attempted[-1]
+                self.assertEqual(("error", False, "—"), (final["state"], final["fresh"], final["Oxygen"]))
+                self.assertFalse(card.dispatch("info", {})["fresh"])
+                if scenario != "persistent_publish":
+                    self.assertEqual(final, delivered[-1])
+
+
 if __name__=="__main__": unittest.main()

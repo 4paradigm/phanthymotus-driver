@@ -196,6 +196,11 @@ class GasSensorPlugin:
         except Exception:
             # A publisher failure must also release the exclusive receiver.
             self._clear_sample("gas telemetry unavailable")
+            try:
+                # Best effort: revoke the last valid frame before releasing the socket.
+                self._publish()
+            except Exception:
+                logging.getLogger(__name__).warning("Could not publish final gas invalidation")
         finally:
             sock.close()
 
@@ -203,6 +208,7 @@ class GasSensorPlugin:
         with self.lock:
             if self._stop_pending:
                 return {"state": "error", "error": "gas stop not confirmed; retry stop"}
+            # Keep resource acquisition safe even when constructed outside the bundle.
             if self.cfg.get("enabled") is not True:
                 return {"state": "error", "error": "disabled"}
             if self.worker is not None and self.worker.is_alive():
