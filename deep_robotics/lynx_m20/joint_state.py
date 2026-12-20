@@ -7,31 +7,28 @@ import threading
 from array import array
 from functools import lru_cache
 
+from common.deep_robotics_joints import AXES, JOINT_KEYS, LEGS, joint_index, joint_name, one_based_indices
 from common.vendor_runtime import action_schema, tool
-
-LEGS = ("fl", "fr", "hl", "hr")
-AXES = ("hipx", "hipy", "knee", "wheel")
-NAMES = [f"{leg}_{axis}" for leg in LEGS for axis in AXES]
-# The physical controller sends four ASCII bytes, e.g. b"10\0\0".
-INDEX = {str(i): i for i in range(16)}
 
 
 def _ordered(rows):
-    """Hardware data_id changes between samples. Only name identifies the joint."""
-    if not isinstance(rows, list) or len(rows) != 16 or not all(isinstance(r, dict) for r in rows):
-        return [{}] * 16
-    # The SDK simulator uses four spaces and zero IDs for the entire fixed-size array.
-    if all(r.get("name") == [32] * 4 and r.get("data_id") == 0 for r in rows):
-        return rows
-    ordered = [None] * 16
-    for row in rows:
-        name = row.get("name")
-        if isinstance(name, list) and len(name) == 4:
-            try:
-                name = bytes(name).split(b"\0", 1)[0].decode("ascii")
-            except (TypeError, ValueError):
-                continue
-        if isinstance(name, str) and (index := INDEX.get(name.strip())) is not None:
+    """M20 data_id changes between samples and must never override a name."""
+    size = len(JOINT_KEYS)
+    if not isinstance(rows, list) or len(rows) != size or not all(isinstance(r, dict) for r in rows):
+        return [{}] * size
+    names = [joint_name(row) for row in rows]
+    if all(name == "" for name in names):
+        # Only the SDK's all-space, zero-ID placeholder array has positional order.
+        if all(r.get("name") == [32] * 4 and r.get("data_id") == 0 for r in rows):
+            return rows
+        indices = one_based_indices(rows)
+        if indices is None:
+            return [{}] * size
+    else:
+        indices = map(joint_index, names)
+    ordered = [None] * size
+    for row, index in zip(rows, indices):
+        if index is not None:
             ordered[index] = row if ordered[index] is None else {}
     return [row or {} for row in ordered]
 
@@ -39,7 +36,7 @@ def _ordered(rows):
 def readings(rows):
     """Controller angles are encoder readings, without URDF offsets or sign changes."""
     result = {}
-    for name, row in zip(NAMES, _ordered(rows)):
+    for name, row in zip(JOINT_KEYS, _ordered(rows)):
         wheel = name.endswith("_wheel")
         value = row.get("velocity" if wheel else "position")
         if not wheel and _finite(value):
@@ -148,10 +145,11 @@ class M20JointStatePlugin:
         self._stream = None
         self._closed = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True, name="m20-joint-state")
+        self._sample_error = None
         self._errors = {}
 
     def get_tool(self):
-        return tool("joint_state", "sensor", "山猫 M20 四腿关节角度、轮速、电机与驱动器温度",
+        return tool("joint_state", "sensor", "山猫 M20 四腿编码器读数、轮速、电机与驱动器温度",
                     action_schema({"query": ([], "查询四腿关节参数和温度"),
                                    "info": ([], "查询关节数据流状态"),
                                    "start": ([], "开启关节监控"), "stop": ([], "停止关节监控")}, {}),
@@ -188,14 +186,14 @@ class M20JointStatePlugin:
                 return {"state": "idle"}
             if action == "start" and self._stream is None and not self._closed.is_set():
                 self._stream = object()
+                self._sample_error = None
                 self._errors.clear()
             if action in ("info", "start"):
                 errors = {topic: error for topic, error in self.nodes.core.errors().items()
                           if topic in (self._image_topic, self._data_topic)}
                 errors.update(self._errors)
                 return {"state": "running" if self._stream else "ready", "topic_out": self._outputs,
-                        "data_state": self._sample()["state"], "publish_errors": errors,
-                        "last_publish_error": next(reversed(errors.values()), None)}
+                        "data_state": self._sample()["state"], "publish_errors": errors}
         raise ValueError(f"Unsupported joint_state action: {action}")
 
     def _run(self):
@@ -205,10 +203,16 @@ class M20JointStatePlugin:
                 stream = self._stream
             if stream is None:
                 continue
+            error = None
             try:
                 self._publish(stream, self._sample())
             except Exception as exc:
-                print(f"[joint_state] sample failed ({type(exc).__name__})", flush=True)
+                error = type(exc).__name__
+            with self._lock:
+                if stream is self._stream and error != self._sample_error:
+                    self._sample_error = error
+                    if error:
+                        print(f"[joint_state] sample failed ({error})", flush=True)
 
     def _publish(self, stream, sample):
         from sensor_msgs.msg import CompressedImage

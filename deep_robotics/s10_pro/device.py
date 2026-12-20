@@ -17,6 +17,7 @@ from uuid import uuid4
 from pathlib import Path
 
 from basic_server import BasicServerClient, _protocol_int
+from common.deep_robotics_joints import JOINT_NAMES, joint_index, joint_name, one_based_indices
 from common.vendor_runtime import action_schema, tool
 from domain_bridge import CoreBridge
 from media_workers import MediaWorkers, encode_pointcloud
@@ -736,12 +737,6 @@ class S10Nodes:
 
 
 LOCO_STATES = {"stand_up": 1, "damp": 2, "stand_down": 4}
-JOINT_NAMES = (
-    "fl_hipx_joint", "fl_hipy_joint", "fl_knee_joint", "fl_wheel_joint",
-    "fr_hipx_joint", "fr_hipy_joint", "fr_knee_joint", "fr_wheel_joint",
-    "hl_hipx_joint", "hl_hipy_joint", "hl_knee_joint", "hl_wheel_joint",
-    "hr_hipx_joint", "hr_hipy_joint", "hr_knee_joint", "hr_wheel_joint",
-)
 URDF_PATH = Path(__file__).with_name("resource") / "S10_kinematic.urdf"
 MAX_LIDAR_RENDER_POINTS = 10000
 JOINT_DIRECTIONS = (1, 1, -1, 1, 1, -1, 1, -1,
@@ -774,42 +769,12 @@ def _joint_value(joint, *keys):
     return None
 
 
-def _joint_name(value):
-    if isinstance(value, (list, tuple)):
-        try:
-            return bytes(int(item) & 0xff for item in value).decode("ascii", "ignore").rstrip("\x00").upper()
-        except (TypeError, ValueError):
-            return ""
-    return str(value or "").strip().upper()
-
-
-_JOINT_ALIASES = {name.upper(): index for index, name in enumerate(JOINT_NAMES)}
-_JOINT_ALIASES.update({
-    f"{prefix}{axis}": index
-    for index, (prefix, axis) in enumerate((
-        ("FL", "HX"), ("FL", "HY"), ("FL", "KN"), ("FL", "WH"),
-        ("FR", "HX"), ("FR", "HY"), ("FR", "KN"), ("FR", "WH"),
-        ("HL", "HX"), ("HL", "HY"), ("HL", "KN"), ("HL", "WH"),
-        ("HR", "HX"), ("HR", "HY"), ("HR", "KN"), ("HR", "WH"),
-    ))
-})
-
-
 def _joint_index(joint):
     if not isinstance(joint, dict):
         return None
-    name = _joint_name(joint.get("name", joint.get("Name", "")))
-    # S10 firmware encodes motor indices as ASCII bytes (for example
-    # [49, 53] -> "15").  data_id is a vendor message id, not an index.
-    if name.isdigit():
-        numeric = int(name)
-        if 0 <= numeric < len(JOINT_NAMES):
-            return numeric
-    if name in _JOINT_ALIASES:
-        return _JOINT_ALIASES[name]
-    compact = name.replace("_JOINT", "").replace("_", "")
-    if compact in _JOINT_ALIASES:
-        return _JOINT_ALIASES[compact]
+    index = joint_index(joint_name(joint))
+    if index is not None:
+        return index
     try:
         data_id = int(joint.get("data_id", joint.get("DataId", -1)))
     except (TypeError, ValueError):
@@ -823,27 +788,8 @@ def _order_joints(raw_joints):
     if not isinstance(raw_joints, list):
         return [None] * len(JOINT_NAMES)
     ordered = [None] * len(JOINT_NAMES)
-    names = [_joint_name(joint.get("name", joint.get("Name", "")))
-             if isinstance(joint, dict) else "" for joint in raw_joints]
-    numeric_names = [int(name) for name in names if name.isdigit()]
-    use_numeric_names = (len(numeric_names) == len(JOINT_NAMES)
-                         and len(set(numeric_names)) == len(JOINT_NAMES)
-                         and set(numeric_names) == set(range(len(JOINT_NAMES))))
-    indexed = ([int(name) if name.isdigit() else None for name in names]
-               if use_numeric_names else [_joint_index(joint) for joint in raw_joints])
-    usable = sum(index is not None for index in indexed)
-    if usable:
-        # Some firmware revisions number data_id from one through sixteen;
-        # detect that convention only when the complete set is present.
-        raw_ids = []
-        for joint in raw_joints:
-            try:
-                raw_ids.append(int(joint.get("data_id", joint.get("DataId", -1))))
-            except (AttributeError, TypeError, ValueError):
-                pass
-        if len(raw_ids) == len(JOINT_NAMES) and set(raw_ids) == set(range(1, len(JOINT_NAMES) + 1)):
-            indexed = [int(joint.get("data_id", joint.get("DataId"))) - 1
-                       if isinstance(joint, dict) else None for joint in raw_joints]
+    indexed = one_based_indices(raw_joints) or [_joint_index(joint) for joint in raw_joints]
+    if any(index is not None for index in indexed):
         for joint, index in zip(raw_joints, indexed):
             if index is not None and 0 <= index < len(ordered) and ordered[index] is None:
                 ordered[index] = joint

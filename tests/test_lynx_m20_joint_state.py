@@ -68,6 +68,20 @@ class JointStateTests(unittest.TestCase):
                 self.assertEqual(30 + i, sample[base + "_motor_c"])
                 self.assertEqual(40 + i, sample[base + "_driver_c"])
 
+    def test_names_take_precedence_over_ids_and_only_complete_unnamed_ids_are_used(self):
+        rows = sample_rows()
+        expected = card.readings(rows)
+        for i, row in enumerate(rows):
+            row["data_id"] = 16 - i
+        rows[0]["name"] = list(b"FLHX")
+        rows[15]["name"] = "HRWH"
+        self.assertEqual(expected, card.readings(rows[::-1]))
+        for i, row in enumerate(rows):
+            row.update(name=[0] * 4, data_id=i + 1)
+        self.assertEqual(expected, card.readings(rows[::-1]))
+        rows[0]["data_id"] = 2
+        self.assertTrue(all(value is None for value in card.readings(rows).values()))
+
     def test_missing_temperatures_and_bad_names_never_become_real_zeros(self):
         rows = sample_rows()
         rows[0]["motion_temp"] = float("nan")
@@ -134,6 +148,16 @@ class JointStateTests(unittest.TestCase):
         self.data.publish.assert_called_once()
         self.preview.publish.assert_not_called()
 
+    def test_sample_errors_log_only_on_change_or_after_recovery(self):
+        self.call("start")
+        samples = [ValueError, ValueError, OSError, {}, OSError]
+        with patch.object(self.plugin._closed, "wait", side_effect=[False] * len(samples) + [True]), \
+                patch.object(self.plugin, "_sample", side_effect=samples), \
+                patch.object(self.plugin, "_publish"), patch("builtins.print") as log:
+            self.plugin._run()
+        self.assertEqual([f"[joint_state] sample failed ({name})" for name in ("ValueError", "OSError", "OSError")],
+                         [call.args[0] for call in log.call_args_list])
+
     def test_outputs_fail_and_recover_independently(self):
         image, data = (out["topic"] for out in self.call("start")["topic_out"])
         self.data.publish.side_effect = [ValueError, None, None]
@@ -151,14 +175,15 @@ class JointStateTests(unittest.TestCase):
         self.receive(sample_rows())
         image, data = (out["topic"] for out in self.call("start")["topic_out"])
         errors = self.nodes.core.errors.return_value
-        errors.update({image: "publish_failed", data: "publish_failed", "/raw/joints": "publish_failed"})
+        errors.update({image: "publish_failed", data: "worker_exited", "/raw/joints": "publish_failed"})
         info = self.call("info")
         self.assertEqual(("running", "fresh"), (info["state"], info["data_state"]))
-        self.assertEqual({image: "publish_failed", data: "publish_failed"}, info["publish_errors"])
+        self.assertEqual({image: "publish_failed", data: "worker_exited"}, info["publish_errors"])
+        self.assertNotIn("last_publish_error", info)
         del errors[image]
-        self.assertEqual({data: "publish_failed"}, self.call("info")["publish_errors"])
+        self.assertEqual({data: "worker_exited"}, self.call("info")["publish_errors"])
         del errors[data]
-        self.assertIsNone(self.call("info")["last_publish_error"])
+        self.assertEqual({}, self.call("info")["publish_errors"])
 
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "preview requires the image's python3-pil")
     def test_jpeg_contains_a_full_frame_even_while_waiting(self):
