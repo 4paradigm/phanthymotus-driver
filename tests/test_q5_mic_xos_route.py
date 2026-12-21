@@ -155,8 +155,6 @@ def _mic_env(mic, **overrides):
         try:
             yield mocks
         finally:
-            if "_stop_remote_mic_capture" not in mocks:
-                stack.enter_context(patch.object(ld, "_stop_remote_mic_capture"))
             mic.dispatch("stop", {})
 
 
@@ -257,7 +255,8 @@ def test_xos_chat_wait_cancel_and_timeout_budget():
         + ld.MicPlugin._CHAT_POLL_TIMEOUT_S
         + ld.MicPlugin._DEVICE_PROBE_TIMEOUT_S
     )
-    assert budget < 25.0
+    # Keep worst-case start budget below agent-core's 30s sensor MCP timeout.
+    assert budget < 30.0
 
 
 def test_retry_after_stop_does_not_resurrect_or_close_xos_chat():
@@ -725,3 +724,80 @@ def test_non_dict_json_and_tool_description():
 
     desc = _make_mic().get_tool()["description"].lower()
     assert "xos voice chat" in desc and "project start" in desc
+
+
+def test_pause_for_audio_does_not_promote_passive_boot_mic():
+    mic = _make_mic()
+    with _mic_env(mic, _q5_xos_chat_is_on={"return_value": (True, None)}) as m, \
+         patch.object(mic, "_schedule_retry"):
+        mic.start()
+        assert mic.dispatch("info", {})["state"] == "loading"
+        mic.pause_for_audio()
+        mic.resume_after_audio()
+        assert mic.dispatch("info", {})["state"] == "loading"
+        m["_q5_xos_chat_set"].assert_not_called()
+        m["Popen"].assert_not_called()
+
+
+def test_double_pause_for_audio_preserves_resume_and_explicit_owner():
+    mic = _make_mic()
+    chat_state = {"on": False}
+    set_calls = []
+    with _mic_env(
+        mic,
+        _q5_xos_chat_is_on={"side_effect": lambda *_a, **_kw: (chat_state["on"], None)},
+        _q5_xos_chat_set={"side_effect": lambda _b, p, **_kw: set_calls.append(p) or (True, None)},
+    ) as m, patch.object(mic, "_schedule_retry"):
+        mic.dispatch("start", {})
+        assert _wait_running(mic)["state"] == "running"
+        mic.pause_for_audio()
+        mic.pause_for_audio()
+        chat_state["on"] = True
+        mic.resume_after_audio()
+        assert _wait_running(mic)["state"] == "running"
+        assert set_calls == ["/robot/chat/quit_chat?lang=zh"]
+        assert m["Popen"].call_count == 2
+
+
+def test_stop_remote_mic_capture_logs_timeout(capsys):
+    import inspect
+    assert inspect.signature(ld._stop_remote_mic_capture).parameters["timeout"].default >= 5.0
+    assert ld.MicPlugin._DEVICE_PROBE_TIMEOUT_S == 15.0
+    with patch.object(
+        ld, "_q5_remote_command",
+        side_effect=ld.subprocess.TimeoutExpired(cmd="ssh", timeout=5.0),
+    ):
+        ld._stop_remote_mic_capture()
+    assert "timed out" in capsys.readouterr().out
+
+
+def test_pause_for_audio_on_idle_mic_stays_idle():
+    mic = _make_mic()
+    with _mic_env(mic) as m:
+        mic.pause_for_audio()
+        mic.resume_after_audio()
+        assert mic.dispatch("info", {})["state"] == "idle"
+        m["Popen"].assert_not_called()
+
+
+def test_audio_play_resumes_mic_after_releasing_xos_chat_lock():
+    plugin = object.__new__(ld.AudioPlugin)
+    plugin._xos_chat_start_for_playback = lambda: (None, "boom")
+    lock_free_on_resume = []
+
+    def fake_start_mic():
+        def probe():
+            acquired = ld._Q5_XOS_CHAT_LOCK.acquire(blocking=False)
+            lock_free_on_resume.append(acquired)
+            if acquired:
+                ld._Q5_XOS_CHAT_LOCK.release()
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=1.0)
+
+    with patch.object(ld, "_stop_active_speaker_plugin"), \
+         patch.object(ld, "_stop_active_mic_plugin"), \
+         patch.object(ld, "_start_active_mic_plugin", side_effect=fake_start_mic):
+        res = plugin._play({"path": "/tmp/a.wav"}, 1)
+    assert res["state"] == "error"
+    assert lock_free_on_resume == [True]
