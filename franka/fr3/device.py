@@ -118,6 +118,11 @@ class FrankaPlugin:
         resource = Path(__file__).with_name("resource") / "fr3.urdf"
         self._urdf = resource.read_text(encoding="utf-8")
 
+    @property
+    def session_manager(self):
+        """Shared session registry for sibling cards in this driver bundle."""
+        return self._manager
+
     def get_tools(self):
         with self._lock:
             configs = [self._validate(self._defaults),
@@ -993,26 +998,26 @@ def build_plugins(config, namespace, ros2, access_configured=None):
         standalone = {key: value for key, value in config.items() if key != "motion_arm_ips"}
         sensor = FrankaPlugin(standalone, namespace, ros2)
         controller = JointControlPlugin(standalone, namespace, ros2,
-            manager=sensor._manager, discovery=sensor._discovery)
+            manager=sensor.session_manager, discovery=sensor._discovery)
         gripper = GripperPlugin(standalone, namespace, ros2, discovery=sensor._discovery)
         return [sensor, controller, gripper,
                 ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2),
-                PnpRemoteTeleopPlugin(), HealthCheck(sensor._manager, gripper._manager)]
+                PnpRemoteTeleopPlugin(), HealthCheck(sensor.session_manager, gripper.session_manager)]
     from franka.fr3.pick_place import PickPlacePlugin
     controller_configuration = ControllerConfiguration(config.get("motion_arm_ips", {}))
     controller_configuration.start()
     sensor = PnpJointStatesPlugin(config, namespace, ros2, controller_configuration)
     controller = JointControlPlugin(config, namespace, ros2,
-        manager=sensor._manager, discovery=sensor._discovery, controller_configuration=controller_configuration)
+        manager=sensor.session_manager, discovery=sensor._discovery, controller_configuration=controller_configuration)
     gripper = GripperPlugin(config, namespace, ros2, discovery=sensor._discovery,
                            controller_configuration=controller_configuration)
     controller._arm_ip_peer = gripper
     gripper._arm_ip_peer = controller
     camera = ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2)
-    pick = PickPlacePlugin(config, sensor._manager, camera, ros2, gripper_manager=gripper._manager,
+    pick = PickPlacePlugin(config, sensor.session_manager, camera, ros2, gripper_manager=gripper.session_manager,
                            controller_configuration=controller_configuration, acquire_gripper=gripper.acquire_for_vision)
 
     return [controller_configuration, sensor, controller, gripper, camera, pick,
             PnpRemoteTeleopPlugin(controller_configuration=controller_configuration,
                                  joint_streams=sensor.joint_streams),
-            HealthCheck(sensor._manager, gripper._manager, controller_configuration)]
+            HealthCheck(sensor.session_manager, gripper.session_manager, controller_configuration)]

@@ -242,7 +242,8 @@ class JointStreams:
     def active_snapshots(self):
         with self.lock:
             readers = {ip: entry[0] for ip, entry in self.streams.items()}
-        return {ip: reader.snapshot() for ip, reader in readers.items()}
+        return {ip: dict(reader.snapshot(), readiness_source="pnp_stream")
+                for ip, reader in readers.items()}
 
     def open(self, host, user, password, side, address):
         with self.lock:

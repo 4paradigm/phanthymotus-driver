@@ -11,6 +11,22 @@ external RealSense cameras over USB. It registers with Agent Core as
 | `joint_control` | Actuator | Absolute joint targets, single-axis jog, and controlled stop |
 | `gripper` | Actuator | Franka Hand opening, grasp, calibration, and stop |
 | `ext_camera` | Sensor | RGB, depth, or left near-infrared from a selected RealSense |
+| `health_check` | Actuator | Read-only diagnostics from existing FR3 and Hand sessions |
+
+## Health check
+
+Run `summary` to inspect active sessions without opening connections. With PNP,
+results cover the bound arms. Otherwise they cover observed IPs. Each entry
+includes a reason, readiness source and independent Hand status. `info` reports
+only the diagnostic card lifecycle. Stopping this card leaves sessions intact.
+
+- `true` requires idle local FCI feedback, control readiness and a clear error flag.
+- `false` indicates a blocker such as a missing session, stale data or active motion.
+- `null` means insufficient evidence. A live PNP joint stream alone supplies
+  positions but cannot establish control readiness.
+
+A known blocker takes precedence over unknown status. Only explicit `true`
+counts as ready. This advisory result never authorizes motion.
 
 ## PNP Teach
 

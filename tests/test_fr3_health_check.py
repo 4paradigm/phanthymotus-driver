@@ -8,6 +8,7 @@ import pytest
 from common.vendor_runtime import DriverBundle
 from franka.fr3.hardware import RobotSession, SessionManager
 from franka.fr3.health_check import HealthCheck
+from franka.fr3.joint_monitor import JointStreams
 
 IP = "192.0.2.1"
 
@@ -17,7 +18,9 @@ def test_passive_lifecycle_and_no_session():
     bundle = DriverBundle([HealthCheck(manager, manager)])
     bundle.start_all()
     assert bundle.dispatch("health_check", {"action": "summary"})["ready"] is False
-    assert bundle.dispatch("health_check", {"action": "stop"})["state"] == "stopped"
+    for action, expected in (("start", "ready"), ("info", "ready"), ("stop", "idle"),
+                             ("stop", "idle"), ("info", "idle")):
+        assert bundle.dispatch("health_check", {"action": action}) == {"state": expected}
     with pytest.raises(ValueError):
         bundle.dispatch("health_check", {"action": "move"})
     bundle.stop_all()
@@ -44,13 +47,47 @@ def test_bound_arm_and_hand_use_cached_values_only():
     arm["current_errors"] = True
     assert not card.summary()["ready"]
     arm.pop("current_errors")
-    assert not card.summary()["ready"]
+    assert card.summary()["ready"] is None
     arm.update(connected=False, state="stale")
     hand.update(connected=False)
     robot = card.summary()["robots"][0]
     assert robot["arm"]["tau_J"] is None and robot["hand"]["homed"] is None
     ctrl.snapshot.side_effect = RuntimeError("secret")
     assert card.summary()["robots"] == []
+    assert "secret" not in str(card.summary())
+    ctrl.snapshot.side_effect = RuntimeError("No trusted PNP controller returned both arm addresses")
+    assert "No trusted PNP" in card.summary()["reason"]
+
+
+def test_bound_stream_unknown_missing_and_stale():
+    streams = JointStreams()
+    ctrl = Mock()
+    binding = {"left": IP}
+    ctrl.snapshot.return_value = ("host", binding, "user", "password")
+    card = HealthCheck(SessionManager(joint_streams=streams), SessionManager(), ctrl)
+    missing = card.summary()
+    assert missing["ready"] is False and "joint_states" in missing["reason"]
+    assert missing["robots"][0]["readiness_source"] == "none"
+
+    def snapshot():
+        assert not streams.lock._is_owned()
+        return {"state": "streaming", "connected": True, "data_age_ms": 15}
+
+    reader = Mock()
+    reader.snapshot.side_effect = snapshot
+    streams.streams[IP] = reader, 1
+    result = card.summary()
+    robot = result["robots"][0]
+    assert result["ready"] is None and robot["ready"] is None
+    assert robot["arm"]["control_ready"] is None
+    assert robot["readiness_source"] == "pnp_stream" and "PNP" in robot["reason"]
+    binding["right"] = "192.0.2.2"
+    assert card.summary()["ready"] is False
+    del binding["right"]
+    reader.snapshot.side_effect = None
+    reader.snapshot.return_value = {"state": "waiting", "connected": False}
+    assert card.summary()["ready"] is False
+    reader.close.assert_not_called()
 
 
 def test_native_state_error_flag_and_expiration():
