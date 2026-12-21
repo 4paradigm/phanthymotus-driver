@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import unittest
 from unittest import mock
+
+import yaml
 
 import imu
 import q5_bus_bridge
@@ -305,6 +308,7 @@ class Q5CameraImuTests(unittest.TestCase):
             {"ssh_host": "192.168.8.100", "ssh_port": 2222, "ssh_user": "developer", "ssh_pass": "developer"},
             10.0,
         )
+        self.addCleanup(reader.stop)
         now = [200.0]
         wall = [1700000100.0]
         with mock.patch("q5_sdk_client.time.monotonic", side_effect=lambda: now[0]), \
@@ -367,6 +371,7 @@ class Q5CameraImuTests(unittest.TestCase):
             {"ssh_host": "192.168.8.100", "ssh_port": 2222, "ssh_user": "developer", "ssh_pass": "developer"},
             10.0,
         )
+        self.addCleanup(reader.stop)
         now = [50.0]
         wall = [1700000200.0]
         with mock.patch("imu.time.monotonic", side_effect=lambda: now[0]), \
@@ -454,6 +459,11 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=accept-new", cmd)
         self.assertIn("UserKnownHostsFile=/tmp/test-known-hosts", cmd)
         self.assertEqual(cmd[-3:], ["python3", "-", "10.000"])
+
+        strict_cmd, _ = imu._build_ssh_command(cfg, 10.0, "/etc/ssh/q5_known_hosts", strict_host_key=True)
+        self.assertIn("StrictHostKeyChecking=yes", strict_cmd)
+        self.assertIn("UserKnownHostsFile=/etc/ssh/q5_known_hosts", strict_cmd)
+
         self.assertNotIn("s3cret-pw", imu._redact_secret("auth failed for s3cret-pw", "s3cret-pw"))
         self.assertIn("***", imu._redact_secret("auth failed for s3cret-pw", "s3cret-pw"))
 
@@ -488,14 +498,27 @@ class Q5CameraImuTests(unittest.TestCase):
             "ssh_pass": "envpass",
         })
         tool = plugin.get_tool()
+        self.assertIs(plugin.get_tool(), tool)
         props = tool["configSchema"]["properties"]
         self.assertEqual(set(props.keys()), {"ssh_host", "ssh_port", "ssh_user", "ssh_pass"})
         for key in ("ssh_host", "ssh_port", "ssh_user", "ssh_pass"):
             self.assertEqual(props[key]["scope"], "shared")
             self.assertIn(key, tool["inputSchema"]["properties"])
             self.assertNotIn("default", tool["inputSchema"]["properties"][key])
+        self.assertEqual(props["ssh_host"]["default"], "")
+        self.assertEqual(props["ssh_user"]["default"], "")
         self.assertEqual(props["ssh_pass"]["format"], "password")
-        self.assertIs(props["ssh_pass"]["x-sensitive"], False)
+        self.assertNotIn("x-sensitive", props["ssh_pass"])
+        self.assertNotIn("default", props["ssh_pass"])
+
+        action_params = tool["inputSchema"]["x-action-params"]
+        self.assertEqual(set(action_params.keys()), {"info", "start", "stop", "config"})
+        for simple_action in ("info", "start", "stop"):
+            self.assertEqual(action_params[simple_action]["params"], [])
+        self.assertEqual(
+            action_params["config"]["params"],
+            ["ssh_host", "ssh_port", "ssh_user", "ssh_pass"],
+        )
 
         started = []
         stopped = []
@@ -573,6 +596,15 @@ class Q5CameraImuTests(unittest.TestCase):
             self.assertFalse(third_reader.alive)
             self.assertEqual(started, ["192.168.8.100", "192.168.8.101", "192.168.8.102"])
             self.assertEqual(stopped, ["192.168.8.100", "192.168.8.101", "192.168.8.102"])
+
+    def test_shipped_config_yaml_disables_ssh_fallback_by_default(self):
+        cfg_path = Path(__file__).resolve().with_name("config.yaml")
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        imu_cfg = cfg["plugins"]["imu"]
+        self.assertTrue(imu_cfg["enabled"])
+        self.assertEqual(imu_cfg["ssh_host"], "")
+        self.assertEqual(imu_cfg["ssh_user"], "")
+        self.assertEqual(imu_cfg["ssh_pass"], "")
 
 
 if __name__ == "__main__":

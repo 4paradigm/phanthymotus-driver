@@ -3,10 +3,10 @@
 Primary source: RealSense ROS 2 topics `/camera/camera/accel/sample` and
 `/camera/camera/gyro/sample` via `Q5SdkClient.sensor_snapshot("imu")`.
 
-Fallback source (configurable via `configSchema` / `action: "config"`,
-`Q5_IMU_SSH_*` environment variables, or `config.yaml`, following Tianyi's
-`ext_mic` pattern): read-only HID-IIO sysfs (`accel_3d` / `gyro_3d`) over SSH
-for Q5 deployments where the container's `/sys` mount is read-only.
+Optional fallback (fail-closed by default; enabled only when an operator sets
+`ssh_host` via `configSchema` / `action: "config"`, `Q5_IMU_SSH_*` env vars, or
+`config.yaml`): read-only HID-IIO sysfs (`accel_3d` / `gyro_3d`) over SSH for
+Q5 deployments where the container's `/sys` mount is read-only.
 
 RealSense D455 exposes a 6-axis IMU without orientation, so
 `orientation_xyzw` and `euler_rpy_rad` are always `None`.
@@ -19,11 +19,18 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
-from q5_sdk_client import IMU_SOURCE_TOPICS, IMU_STALE_THRESHOLD_MS, empty_imu_stream
+from q5_sdk_client import (
+    IMU_SOURCE_TOPICS,
+    empty_imu_stream,
+    snapshot_imu_streams,
+    summarize_imu_streams,
+)
 from sensor_contract import topic_out
 
 try:
@@ -44,13 +51,10 @@ TOPIC = "/{ns}/q5/imu"
 FMT = "data/json"
 HZ = 10.0
 NODE = "q5_imu"
-DESC = "Q5 相机 IMU：RealSense 线加速度与角速度实时数据（10 Hz，只读，无姿态输出；支持共享 SSH 配置回退读取 HID-IIO；常驻采集，start/stop 不中断）"
+DESC = "Q5 相机 IMU：RealSense 线加速度与角速度实时数据（10 Hz，只读，无姿态输出；可选共享 SSH 配置回退读取 HID-IIO，默认关闭；常驻采集）"
 
-DEFAULT_SSH_HOST = "192.168.8.100"
 DEFAULT_SSH_PORT = 2222
-DEFAULT_SSH_USER = "developer"
-DEFAULT_SSH_PASS = "developer"
-DEFAULT_KNOWN_HOSTS_PATH = "/tmp/q5-imu-ssh-known_hosts"
+SSH_KNOWN_HOSTS_ENV = "Q5_IMU_SSH_KNOWN_HOSTS"
 
 SSH_ENV_KEYS = {
     "ssh_host": "Q5_IMU_SSH_HOST",
@@ -68,6 +72,7 @@ IIO_MAX_ABS_VALUE = 10000.0
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 _SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 _SSH_BACKOFF_SCHEDULE = (2.0, 4.0, 8.0, 10.0)
+_MAX_STDERR_READ_BYTES = 4096
 
 _REMOTE_IIO_SCRIPT = r"""import json, sys, time
 from pathlib import Path
@@ -150,6 +155,16 @@ def _parse_iio_vec3(raw) -> dict[str, float] | None:
     return {"x": coords[0], "y": coords[1], "z": coords[2]}
 
 
+def _parse_iio_object(obj: dict) -> dict:
+    ts_raw = obj.get("ts_ms")
+    ts_ms = ts_raw if isinstance(ts_raw, int) and not isinstance(ts_raw, bool) and ts_raw > 0 else None
+    return {
+        "linear_acceleration": _parse_iio_vec3(obj.get("accel")),
+        "angular_velocity": _parse_iio_vec3(obj.get("gyro")),
+        "message_timestamp_ms": ts_ms,
+    }
+
+
 def _parse_iio_line(line: str) -> dict | None:
     if not isinstance(line, str):
         return None
@@ -162,13 +177,7 @@ def _parse_iio_line(line: str) -> dict | None:
         return None
     if not isinstance(obj, dict):
         return None
-    ts_raw = obj.get("ts_ms")
-    ts_ms = ts_raw if isinstance(ts_raw, int) and not isinstance(ts_raw, bool) and ts_raw > 0 else None
-    return {
-        "linear_acceleration": _parse_iio_vec3(obj.get("accel")),
-        "angular_velocity": _parse_iio_vec3(obj.get("gyro")),
-        "message_timestamp_ms": ts_ms,
-    }
+    return _parse_iio_object(obj)
 
 
 def _validate_ssh_config(ssh_host, ssh_port, ssh_user, ssh_pass) -> dict:
@@ -215,8 +224,8 @@ def _resolve_initial_ssh_config(plugin_config: dict | None) -> dict:
     defaults = {
         "ssh_host": "",
         "ssh_port": DEFAULT_SSH_PORT,
-        "ssh_user": DEFAULT_SSH_USER,
-        "ssh_pass": DEFAULT_SSH_PASS,
+        "ssh_user": "",
+        "ssh_pass": "",
     }
     resolved = {}
     for key, env_name in SSH_ENV_KEYS.items():
@@ -241,16 +250,25 @@ def _redact_secret(text: str, secret: str) -> str:
     return value
 
 
-def _build_ssh_command(cfg: dict, hz: float, known_hosts_path: str = DEFAULT_KNOWN_HOSTS_PATH) -> tuple[list[str], dict[str, str]]:
+def _build_ssh_command(
+    cfg: dict,
+    hz: float,
+    known_hosts_path: str,
+    *,
+    strict_host_key: bool = False,
+) -> tuple[list[str], dict[str, str]]:
     validated = _validate_ssh_config(
         cfg.get("ssh_host", ""),
         cfg.get("ssh_port", DEFAULT_SSH_PORT),
-        cfg.get("ssh_user", DEFAULT_SSH_USER),
+        cfg.get("ssh_user", ""),
         cfg.get("ssh_pass", ""),
     )
     if not validated["ssh_host"]:
         raise ValueError("ssh_host is required to build SSH command")
+    if not known_hosts_path:
+        raise ValueError("known_hosts_path is required to build SSH command")
     safe_hz = float(hz) if isinstance(hz, (int, float)) and not isinstance(hz, bool) and hz > 0 else HZ
+    host_key_mode = "yes" if strict_host_key else "accept-new"
     cmd = [
         "sshpass", "-e", "ssh", "-T",
         "-p", str(validated["ssh_port"]),
@@ -260,7 +278,7 @@ def _build_ssh_command(cfg: dict, hz: float, known_hosts_path: str = DEFAULT_KNO
         "-o", "ConnectTimeout=5",
         "-o", "ServerAliveInterval=5",
         "-o", "ServerAliveCountMax=3",
-        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f"StrictHostKeyChecking={host_key_mode}",
         "-o", f"UserKnownHostsFile={known_hosts_path}",
         "--",
         f"{validated['ssh_user']}@{validated['ssh_host']}",
@@ -285,18 +303,32 @@ class _RemoteIioReader:
         self._cfg = _validate_ssh_config(
             cfg.get("ssh_host", ""),
             cfg.get("ssh_port", DEFAULT_SSH_PORT),
-            cfg.get("ssh_user", DEFAULT_SSH_USER),
+            cfg.get("ssh_user", ""),
             cfg.get("ssh_pass", ""),
         )
         self._hz = float(hz) if isinstance(hz, (int, float)) and not isinstance(hz, bool) and hz > 0 else HZ
         self._popen_factory = popen_factory
-        self._known_hosts_path = known_hosts_path or DEFAULT_KNOWN_HOSTS_PATH
+        configured_kh = (known_hosts_path if known_hosts_path is not None else os.environ.get(SSH_KNOWN_HOSTS_ENV, "")).strip()
+        self._known_hosts_path = configured_kh or None
+        self._strict_host_key = bool(configured_kh)
+        self._owned_known_hosts_dir: str | None = None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._proc = None
         self._streams: dict[str, dict] = {}
         self._failures = 0
+
+    def _ensure_known_hosts_path(self) -> tuple[str, bool]:
+        with self._lock:
+            if self._known_hosts_path:
+                return self._known_hosts_path, self._strict_host_key
+            # Private 0o700 directory avoids world-writable /tmp/<fixed-name>.
+            owned_dir = tempfile.mkdtemp(prefix="q5-imu-ssh-")
+            self._owned_known_hosts_dir = owned_dir
+            self._known_hosts_path = os.path.join(owned_dir, "known_hosts")
+            self._strict_host_key = False
+            return self._known_hosts_path, False
 
     def is_running(self) -> bool:
         with self._lock:
@@ -333,8 +365,15 @@ class _RemoteIioReader:
         with self._lock:
             if self._proc is proc:
                 self._proc = None
-            if self._thread is thread and not thread.is_alive():
+            owned_dir = None
+            if self._thread is thread and (thread is None or not thread.is_alive()):
                 self._thread = None
+                owned_dir = self._owned_known_hosts_dir
+                self._owned_known_hosts_dir = None
+                if owned_dir is not None:
+                    self._known_hosts_path = None
+        if owned_dir is not None:
+            shutil.rmtree(owned_dir, ignore_errors=True)
 
     def ingest_line(self, line: str) -> bool:
         if not isinstance(line, str):
@@ -349,10 +388,7 @@ class _RemoteIioReader:
         if not isinstance(raw_obj, dict):
             return False
 
-        parsed = _parse_iio_line(text)
-        if parsed is None:
-            return False
-
+        parsed = _parse_iio_object(raw_obj)
         now_monotonic = time.monotonic()
         received_at_ms = int(time.time() * 1000)
         message_ts_ms = parsed["message_timestamp_ms"]
@@ -386,15 +422,24 @@ class _RemoteIioReader:
         backoff_idx = 0
         while not self._stop_event.is_set():
             proc = None
+            stderr_file = None
             err_detail = ""
             got_sample = False
             try:
-                cmd, env = _build_ssh_command(self._cfg, self._hz, self._known_hosts_path)
+                known_hosts_path, strict_host_key = self._ensure_known_hosts_path()
+                cmd, env = _build_ssh_command(
+                    self._cfg,
+                    self._hz,
+                    known_hosts_path,
+                    strict_host_key=strict_host_key,
+                )
+                # Use a temporary file for stderr so verbose remote errors cannot deadlock stdout.
+                stderr_file = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
                 proc = self._popen_factory(
                     cmd,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stderr=stderr_file,
                     text=True,
                     env=env,
                 )
@@ -420,13 +465,13 @@ class _RemoteIioReader:
                             got_sample = True
                             self._failures = 0
                             backoff_idx = 0
-                if proc.stderr is not None and not self._stop_event.is_set():
-                    try:
-                        err_detail = proc.stderr.read() or ""
-                    except Exception:
-                        err_detail = ""
                 rc = proc.wait(timeout=1.0)
                 if not self._stop_event.is_set() and (rc != 0 or not got_sample):
+                    try:
+                        stderr_file.seek(0)
+                        err_detail = stderr_file.read(_MAX_STDERR_READ_BYTES)
+                    except Exception:
+                        err_detail = ""
                     detail = err_detail or f"ssh exited with status {rc}"
                     self._log_failure(detail)
             except Exception as exc:
@@ -439,12 +484,17 @@ class _RemoteIioReader:
                             proc.terminate()
                     except Exception:
                         pass
-                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    for pipe in (proc.stdin, proc.stdout):
                         if pipe is not None:
                             try:
                                 pipe.close()
                             except Exception:
                                 pass
+                if stderr_file is not None:
+                    try:
+                        stderr_file.close()
+                    except Exception:
+                        pass
                 with self._lock:
                     if self._proc is proc:
                         self._proc = None
@@ -456,65 +506,9 @@ class _RemoteIioReader:
             self._stop_event.wait(delay)
 
     def snapshot(self) -> dict:
-        now = time.monotonic()
         with self._lock:
             raw_streams = {k: dict(v) for k, v in self._streams.items()}
-
-        streams = {}
-        for field, source_topic in IIO_SOURCE_TOPICS.items():
-            stream = empty_imu_stream(source_topic)
-            entry = raw_streams.get(field)
-            if entry and entry.get("value") is not None:
-                age_ms = max(0, round((now - entry["received_monotonic"]) * 1000))
-                fresh = age_ms <= IMU_STALE_THRESHOLD_MS
-                stream.update({
-                    "available": True,
-                    "fresh": fresh,
-                    "stale": not fresh,
-                    "age_ms": age_ms,
-                    "received_at_ms": entry["received_at_ms"],
-                    "message_timestamp_ms": entry["message_timestamp_ms"],
-                    "frame_id": None,
-                    "source_topic": entry.get("source_topic") or source_topic,
-                    "value": dict(entry["value"]) if fresh else None,
-                })
-            streams[field] = stream
-
-        present = [item for item in streams.values() if item["available"]]
-        if not present:
-            return {
-                "available": False,
-                "fresh": False,
-                "stale": False,
-                "age_ms": None,
-                "received_at_ms": None,
-                "streams": streams,
-            }
-
-        received_times = [item["received_at_ms"] for item in present if item["received_at_ms"] is not None]
-        return {
-            "available": True,
-            "fresh": all(item["fresh"] for item in streams.values()),
-            "stale": any(item["stale"] for item in present),
-            "age_ms": max(item["age_ms"] for item in present if item["age_ms"] is not None),
-            "received_at_ms": min(received_times) if received_times else None,
-            "streams": streams,
-        }
-
-
-def _split_stream(stream: dict | None, default_topic: str) -> tuple[dict, list[float] | None]:
-    meta = empty_imu_stream(default_topic)
-    if isinstance(stream, dict):
-        for key in meta:
-            if key != "value" and key in stream:
-                meta[key] = stream[key]
-        meta["source_topic"] = stream.get("source_topic") or default_topic
-        meta["available"] = bool(meta["available"])
-        meta["fresh"] = bool(meta["fresh"])
-        meta["stale"] = bool(meta["stale"])
-    vec = _vec3(stream.get("value")) if isinstance(stream, dict) and meta["available"] and meta["fresh"] else None
-    meta.pop("value")
-    return meta, vec
+        return snapshot_imu_streams(raw_streams, IIO_SOURCE_TOPICS, time.monotonic())
 
 
 def _normalize_stream(stream: dict | None, default_topic: str) -> dict:
@@ -540,7 +534,7 @@ def _normalize_stream(stream: dict | None, default_topic: str) -> dict:
 
 
 def merge_snapshots(ros_snap: dict | None, iio_snap: dict | None) -> dict:
-    """Merge primary ROS 2 and fallback SSH-IIO snapshots independently per vector."""
+    """Merge primary ROS 2 and optional SSH-IIO snapshots independently per vector."""
     ros_streams = ros_snap.get("streams") if isinstance(ros_snap, dict) and isinstance(ros_snap.get("streams"), dict) else {}
     iio_streams = iio_snap.get("streams") if isinstance(iio_snap, dict) and isinstance(iio_snap.get("streams"), dict) else {}
 
@@ -561,36 +555,16 @@ def merge_snapshots(ros_snap: dict | None, iio_snap: dict | None) -> dict:
             chosen = empty_imu_stream(ros_topic)
         merged[field] = chosen
 
-    present = [item for item in merged.values() if item["available"]]
-    if not present:
-        return {
-            "available": False,
-            "fresh": False,
-            "stale": False,
-            "age_ms": None,
-            "received_at_ms": None,
-            "streams": merged,
-        }
-
-    ages = [item["age_ms"] for item in present if item.get("age_ms") is not None]
-    received_times = [item["received_at_ms"] for item in present if item.get("received_at_ms") is not None]
-    return {
-        "available": True,
-        "fresh": all(item["fresh"] for item in merged.values()),
-        "stale": any(item["stale"] for item in merged.values()),
-        "age_ms": max(ages) if ages else None,
-        "received_at_ms": min(received_times) if received_times else None,
-        "streams": merged,
-    }
+    return summarize_imu_streams(merged)
 
 
 def build(snap: dict | None) -> dict:
     snap = snap if isinstance(snap, dict) else {}
     raw_streams = snap.get("streams") if isinstance(snap.get("streams"), dict) else {}
-    accel_meta, accel_vec = _split_stream(
-        raw_streams.get("linear_acceleration"), IMU_SOURCE_TOPICS["linear_acceleration"])
-    gyro_meta, gyro_vec = _split_stream(
-        raw_streams.get("angular_velocity"), IMU_SOURCE_TOPICS["angular_velocity"])
+    accel_meta = _normalize_stream(raw_streams.get("linear_acceleration"), IMU_SOURCE_TOPICS["linear_acceleration"])
+    accel_vec = _vec3(accel_meta.pop("value"))
+    gyro_meta = _normalize_stream(raw_streams.get("angular_velocity"), IMU_SOURCE_TOPICS["angular_velocity"])
+    gyro_vec = _vec3(gyro_meta.pop("value"))
 
     streams = {
         "linear_acceleration": accel_meta,
@@ -647,8 +621,8 @@ def _build_config_schema() -> dict:
             "ssh_host": {
                 "type": "string",
                 "scope": "shared",
-                "description": "Remote NUC host for read-only HID-IIO IMU fallback (empty string disables fallback)",
-                "default": DEFAULT_SSH_HOST,
+                "description": "Optional remote NUC host for read-only HID-IIO IMU fallback (empty string disables fallback)",
+                "default": "",
             },
             "ssh_port": {
                 "type": "integer",
@@ -662,17 +636,59 @@ def _build_config_schema() -> dict:
                 "type": "string",
                 "scope": "shared",
                 "description": "SSH username for the Q5 developer container",
-                "default": DEFAULT_SSH_USER,
+                "default": "",
             },
             "ssh_pass": {
                 "type": "string",
                 "format": "password",
-                "x-sensitive": False,  # Fixed documented factory default, matching ext_mic convention.
                 "scope": "shared",
                 "description": "SSH password for the Q5 developer container",
-                "default": DEFAULT_SSH_PASS,
             },
         },
+    }
+
+
+def _build_tool(topic: str) -> dict:
+    config_schema = _build_config_schema()
+    action_settings = copy.deepcopy(config_schema["properties"])
+    for field in action_settings.values():
+        field.pop("default", None)
+        field.pop("scope", None)
+    properties = {
+        "action": {"type": "string", "enum": ["info", "start", "stop", "config"]},
+    }
+    properties.update(action_settings)
+    return {
+        "name": CARD,
+        "type": TYPE,
+        "multiInstance": False,
+        "description": DESC,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": ["action"],
+            "additionalProperties": False,
+            "x-action-params": {
+                "info": {
+                    "params": [],
+                    "description": "Read current Q5 IMU snapshot",
+                },
+                "start": {
+                    "params": [],
+                    "description": "Ensure IMU sensor card is running",
+                },
+                "stop": {
+                    "params": [],
+                    "description": "Acknowledge canvas stop without interrupting always-on publishing",
+                },
+                "config": {
+                    "params": ["ssh_host", "ssh_port", "ssh_user", "ssh_pass"],
+                    "description": "Configure optional read-only SSH HID-IIO fallback credentials (empty ssh_host disables fallback)",
+                },
+            },
+        },
+        "configSchema": config_schema,
+        "topic_out": topic_out(topic, FMT),
     }
 
 
@@ -680,6 +696,7 @@ class Plugin:
     def __init__(self, plugin_config, namespace, executor, client):
         self._client = client
         self._topic = TOPIC.format(ns=namespace)
+        self._tool = _build_tool(self._topic)
         rate = (plugin_config or {}).get("publish_rate_hz", HZ)
         self._hz = float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0 else HZ
         self._ssh_cfg = _resolve_initial_ssh_config(plugin_config)
@@ -722,29 +739,7 @@ class Plugin:
                 print(f"[{CARD}] publish skipped ({self._publish_errors}): {exc}", flush=True)
 
     def get_tool(self):
-        config_schema = _build_config_schema()
-        action_settings = copy.deepcopy(config_schema["properties"])
-        for field in action_settings.values():
-            field.pop("default", None)
-            field.pop("scope", None)
-        properties = {
-            "action": {"type": "string", "enum": ["info", "start", "stop", "config"]},
-        }
-        properties.update(action_settings)
-        return {
-            "name": CARD,
-            "type": TYPE,
-            "multiInstance": False,
-            "description": DESC,
-            "inputSchema": {
-                "type": "object",
-                "properties": properties,
-                "required": ["action"],
-                "additionalProperties": False,
-            },
-            "configSchema": config_schema,
-            "topic_out": topic_out(self._topic, FMT),
-        }
+        return self._tool
 
     def start(self):
         with self._cfg_lock:
@@ -755,6 +750,8 @@ class Plugin:
         return {"state": "running"}
 
     def stop(self):
+        # Container-shutdown hook (called by Q5Bundle.stop_all()): terminates the SSH
+        # reader and removes its private known_hosts dir. Distinct from dispatch("stop").
         with self._cfg_lock:
             reader = self._iio_reader
         if reader is not None:
@@ -796,7 +793,8 @@ class Plugin:
         if action == "start":
             return self.start()
         if action == "stop":
-            # Always-on sensor: canvas stop is a lifecycle no-op so q5_bus_bridge stays live.
+            # Canvas stop action: no-op for always-on sensor so q5_bus_bridge stays live.
+            # Disable the SSH fallback at runtime via action="config" with ssh_host="".
             return {"state": "idle"}
         if action == "config":
             return self._apply_config(args)

@@ -46,6 +46,55 @@ def empty_imu_stream(source_topic: str) -> dict:
     }
 
 
+def summarize_imu_streams(streams: dict) -> dict:
+    """Roll up per-vector IMU stream states into one top-level snapshot dict."""
+    present = [item for item in streams.values() if item["available"]]
+    if not present:
+        return {
+            "available": False,
+            "fresh": False,
+            "stale": False,
+            "age_ms": None,
+            "received_at_ms": None,
+            "streams": streams,
+        }
+
+    ages = [item["age_ms"] for item in present if item.get("age_ms") is not None]
+    received_times = [item["received_at_ms"] for item in present if item.get("received_at_ms") is not None]
+    return {
+        "available": True,
+        "fresh": all(item["fresh"] for item in streams.values()),
+        "stale": any(item["stale"] for item in present),
+        "age_ms": max(ages) if ages else None,
+        "received_at_ms": min(received_times) if received_times else None,
+        "streams": streams,
+    }
+
+
+def snapshot_imu_streams(raw_streams: dict, source_topics: dict, now: float) -> dict:
+    """Evaluate per-vector IMU freshness against IMU_STALE_THRESHOLD_MS."""
+    streams = {}
+    for field, source_topic in source_topics.items():
+        stream = empty_imu_stream(source_topic)
+        entry = raw_streams.get(field)
+        if entry and entry.get("value") is not None:
+            age_ms = max(0, round((now - entry["received_monotonic"]) * 1000))
+            fresh = age_ms <= IMU_STALE_THRESHOLD_MS
+            stream.update({
+                "available": True,
+                "fresh": fresh,
+                "stale": not fresh,
+                "age_ms": age_ms,
+                "received_at_ms": entry["received_at_ms"],
+                "message_timestamp_ms": entry["message_timestamp_ms"],
+                "frame_id": entry["frame_id"],
+                "source_topic": entry.get("source_topic") or source_topic,
+                "value": dict(entry["value"]) if fresh else None,
+            })
+        streams[field] = stream
+    return summarize_imu_streams(streams)
+
+
 class Q5SdkClient:
     """Q5 只读 ROS2 客户端：订阅 /joint_states 等 topic → 线程安全 snapshot()。"""
 
@@ -321,53 +370,9 @@ class Q5SdkClient:
 
     def _imu_snapshot(self) -> dict:
         """Return per-vector IMU snapshots with independent frames and freshness."""
-        now = time.monotonic()
         with self._lock:
             raw_streams = {k: dict(v) for k, v in self._imu_streams.items()}
-
-        streams = {}
-        for field, source_topic in IMU_SOURCE_TOPICS.items():
-            stream = empty_imu_stream(source_topic)
-            entry = raw_streams.get(field)
-            if entry and entry.get("value") is not None:
-                age_ms = max(0, round((now - entry["received_monotonic"]) * 1000))
-                fresh = age_ms <= IMU_STALE_THRESHOLD_MS
-                stream.update({
-                    "available": True,
-                    "fresh": fresh,
-                    "stale": not fresh,
-                    "age_ms": age_ms,
-                    "received_at_ms": entry["received_at_ms"],
-                    "message_timestamp_ms": entry["message_timestamp_ms"],
-                    "frame_id": entry["frame_id"],
-                    "source_topic": entry.get("source_topic") or source_topic,
-                    "value": dict(entry["value"]) if fresh else None,
-                })
-            streams[field] = stream
-
-        present = [item for item in streams.values() if item["available"]]
-        if not present:
-            return {
-                "available": False,
-                "fresh": False,
-                "stale": False,
-                "age_ms": None,
-                "received_at_ms": None,
-                "streams": streams,
-            }
-
-        stale = any(item["stale"] for item in present)
-        fresh = all(item["fresh"] for item in streams.values())
-        age_ms = max(item["age_ms"] for item in present)
-        received_times = [item["received_at_ms"] for item in present if item["received_at_ms"] is not None]
-        return {
-            "available": True,
-            "fresh": fresh,
-            "stale": stale,
-            "age_ms": age_ms,
-            "received_at_ms": min(received_times) if received_times else None,
-            "streams": streams,
-        }
+        return snapshot_imu_streams(raw_streams, IMU_SOURCE_TOPICS, time.monotonic())
 
     def sensor_snapshot(self, name: str) -> dict:
         """Return a sensor snapshot with a local receive-age/freshness verdict."""
