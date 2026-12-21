@@ -127,21 +127,43 @@ class _MotorBuffer:
         self._samples.append((stamp_ns, entry))
 
     def sample_at(self, stamp_ns: int) -> dict[int, float] | None:
-        if not self._samples:
+        samples = self._samples
+        n = len(samples)
+        if n == 0:
             return None
-        items = list(self._samples)
-        # Bracket interpolation first.
-        for (ta, pa), (tb, pb) in zip(items, items[1:]):
-            if ta <= stamp_ns <= tb:
-                if tb - ta > _MAX_BRACKET_GAP_NS or tb == ta:
-                    return None
-                alpha = (stamp_ns - ta) / float(tb - ta)
-                return {mid: pa[mid] + alpha * (pb[mid] - pa[mid]) for mid in self._required}
+        last_t, last_p = samples[-1]
+        if stamp_ns >= last_t:
+            if stamp_ns - last_t <= _MAX_HOLD_AGE_NS:
+                return dict(last_p)
+            return None
+        # Bracket interpolation first (scan newest-first since capture stamps
+        # are almost always near the stream head).
+        if n >= 2 and stamp_ns >= samples[0][0]:
+            for idx in range(n - 2, -1, -1):
+                ta, pa = samples[idx]
+                tb, pb = samples[idx + 1]
+                if ta <= stamp_ns <= tb:
+                    if tb - ta > _MAX_BRACKET_GAP_NS or tb == ta:
+                        return None
+                    alpha = (stamp_ns - ta) / float(tb - ta)
+                    return {mid: pa[mid] + alpha * (pb[mid] - pa[mid]) for mid in self._required}
         # Bounded head hold for minor arrival skew between camera and body controller.
-        last_t, last_p = items[-1]
         if abs(stamp_ns - last_t) <= _MAX_HOLD_AGE_NS:
             return dict(last_p)
         return None
+
+
+def estimate_accel_pitch_down(linear_acceleration) -> float | None:
+    """Estimate downward camera pitch (rad) from an Orbbec optical-frame accel vector."""
+    if linear_acceleration is None:
+        return None
+    ax = linear_acceleration.x
+    ay = linear_acceleration.y
+    az = linear_acceleration.z
+    norm = math.sqrt(ax * ax + ay * ay + az * az)
+    if not 8.0 <= norm <= 11.5:
+        return None  # Reject dynamic acceleration spikes.
+    return math.atan2(-az, -ay)
 
 
 class HeadBodyMountSource:
@@ -156,11 +178,15 @@ class HeadBodyMountSource:
         body_frame: str = "base_link",
         clock_id: str = "host_realtime",
         clock_fn=None,
+        joint_source=None,
+        accel_source=None,
     ):
         self.topic = topic
         self.body_frame = body_frame
         self.clock_id = clock_id
         self._clock_fn = clock_fn or time.time_ns
+        self._joint_source = joint_source
+        self._accel_source = accel_source
         self.epoch = uuid.uuid4().hex
         self._lock = threading.Lock()
         self._leg = _MotorBuffer((51, 52))
@@ -183,29 +209,31 @@ class HeadBodyMountSource:
             except Exception as exc:
                 self._last_reason = f"body mount publisher unavailable: {exc}"
         if sub_node is not None:
-            try:
-                from bodyctrl_msgs.msg import MotorStatusMsg
-                from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
-                qos = QoSProfile(
-                    reliability=ReliabilityPolicy.RELIABLE,
-                    history=HistoryPolicy.KEEP_LAST,
-                    depth=10,
-                )
-                self._subs.append(sub_node.create_subscription(
-                    MotorStatusMsg, "/leg/status", lambda m: self._on_motors(self._leg, m), qos))
-                self._subs.append(sub_node.create_subscription(
-                    MotorStatusMsg, "/waist/status", lambda m: self._on_motors(self._waist, m), qos))
-                self._subs.append(sub_node.create_subscription(
-                    MotorStatusMsg, "/head/status", lambda m: self._on_motors(self._head, m), qos))
-            except Exception as exc:
-                self._last_reason = f"joint status subscriptions unavailable: {exc}"
-            try:
-                from sensor_msgs.msg import Imu
-                from rclpy.qos import qos_profile_sensor_data
-                self._subs.append(sub_node.create_subscription(
-                    Imu, "/ob_camera_head/accel/sample", self._on_accel, qos_profile_sensor_data))
-            except Exception:
-                pass  # IMU cross-check is advisory; FK still operates without it.
+            if self._joint_source is None:
+                try:
+                    from bodyctrl_msgs.msg import MotorStatusMsg
+                    from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+                    qos = QoSProfile(
+                        reliability=ReliabilityPolicy.RELIABLE,
+                        history=HistoryPolicy.KEEP_LAST,
+                        depth=10,
+                    )
+                    self._subs.append(sub_node.create_subscription(
+                        MotorStatusMsg, "/leg/status", lambda m: self._on_motors(self._leg, m), qos))
+                    self._subs.append(sub_node.create_subscription(
+                        MotorStatusMsg, "/waist/status", lambda m: self._on_motors(self._waist, m), qos))
+                    self._subs.append(sub_node.create_subscription(
+                        MotorStatusMsg, "/head/status", lambda m: self._on_motors(self._head, m), qos))
+                except Exception as exc:
+                    self._last_reason = f"joint status subscriptions unavailable: {exc}"
+            if self._accel_source is None:
+                try:
+                    from sensor_msgs.msg import Imu
+                    from rclpy.qos import qos_profile_sensor_data
+                    self._subs.append(sub_node.create_subscription(
+                        Imu, "/ob_camera_head/accel/sample", self._on_accel, qos_profile_sensor_data))
+                except Exception:
+                    pass  # IMU cross-check is advisory; FK still operates without it.
 
     def _on_motors(self, buf: _MotorBuffer, msg, *, stamp_ns: int | None = None) -> None:
         # Body controller (/leg, /waist, /head) runs on a separate machine whose
@@ -227,11 +255,9 @@ class HeadBodyMountSource:
         `(0, -g*cos(theta), -g*sin(theta))`. Using `atan2(-a.z, -a.y)` preserves
         the full signed quadrant instead of aliasing `asin` when inverted/rolled.
         """
-        a = msg.linear_acceleration
-        norm = math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
-        if not 8.0 <= norm <= 11.5:
-            return  # Reject dynamic acceleration spikes.
-        pitch = math.atan2(-a.z, -a.y)
+        pitch = estimate_accel_pitch_down(msg.linear_acceleration)
+        if pitch is None:
+            return
         if stamp_ns is None:
             stamp_ns = int(self._clock_fn())
         with self._lock:
@@ -285,12 +311,22 @@ class HeadBodyMountSource:
                 self._last_status, self._last_reason = "unavailable", packet["reason"]
             return packet
 
-        with self._lock:
-            leg = self._leg.sample_at(stamp_ns)
-            waist = self._waist.sample_at(stamp_ns)
-            head = self._head.sample_at(stamp_ns)
-            imu_pitch = self._imu_pitch_down
-            imu_stamp = self._imu_stamp_ns
+        if self._joint_source is not None:
+            leg = self._joint_source.sample_motor_positions("leg", stamp_ns)
+            waist = self._joint_source.sample_motor_positions("waist", stamp_ns)
+            head = self._joint_source.sample_motor_positions("head", stamp_ns)
+        else:
+            with self._lock:
+                leg = self._leg.sample_at(stamp_ns)
+                waist = self._waist.sample_at(stamp_ns)
+                head = self._head.sample_at(stamp_ns)
+
+        if self._accel_source is not None:
+            imu_pitch, imu_stamp = self._accel_source()
+        else:
+            with self._lock:
+                imu_pitch = self._imu_pitch_down
+                imu_stamp = self._imu_stamp_ns
 
         missing = [name for name, val in (("leg", leg), ("waist", waist), ("head", head)) if val is None]
         if missing:

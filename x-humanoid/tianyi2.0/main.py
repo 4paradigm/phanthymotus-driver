@@ -19,6 +19,20 @@ x-humanoid/tianyi2.0/main.py — 天轶2.0 Pro 设备 bundle 统一入口。
 
 from __future__ import annotations
 
+# Pin BLAS/OpenMP/OpenCV thread pools to 1 before any numpy/cv2 import.
+# Without this, libscipy_openblas and opencv's OpenBLAS spawn nproc-1
+# spin-waiting pthreads (~45k nvcs/s on Jetson Orin), starving the Python GIL
+# and causing multi-second head depth stalls.
+import os
+for _thread_env in (
+    "OPENBLAS_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "OPENCV_FOR_THREADS_NUM",
+):
+    os.environ.setdefault(_thread_env, "1")
+
 # Make every log line one atomic, control-character-free write, so concurrent
 # writers cannot tear a Docker log record. Must run before anything prints.
 try:
@@ -31,7 +45,6 @@ except ImportError as _e:  # running outside the container image
 
 import json
 import base64
-import os
 import queue as _queue
 import re
 import signal
@@ -337,13 +350,19 @@ class TianyiDeviceBundle:
                 clock_step_fn=CameraPlugin._orbbec_host_clock_step_ns,
                 restart_camera_fn=CameraPlugin._restart_orbbec_service)
 
+        state_plugin = None
         if plugins_cfg.get("state", {}).get("enabled", False):
             from device import StatePlugin
             state_cfg = dict(plugins_cfg["state"])
             if cfg.get("joints_bridge", {}).get("enabled", False):
                 state_cfg["publish_joints"] = False
-            self._plugins.append(StatePlugin(state_cfg, namespace, ros2))
+            state_plugin = StatePlugin(state_cfg, namespace, ros2)
+            self._plugins.append(state_plugin)
             print("[bundle] StatePlugin loaded")
+        if rgbd_source is not None and state_plugin is not None:
+            # Share StatePlugin's motor history with HeadBodyMountSource so
+            # TF-absent FK fallback never opens duplicate 1,400 msg/s motor subs.
+            rgbd_source.joint_source = state_plugin
 
         if plugins_cfg.get("camera", {}).get("enabled", False):
             from device import CameraPlugin

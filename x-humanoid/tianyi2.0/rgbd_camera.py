@@ -12,6 +12,7 @@ import json
 import math
 import os
 import queue
+import struct
 import threading
 import time
 import uuid
@@ -117,6 +118,26 @@ def _stamp(msg):
     return msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
 
 
+def _cdr_header_stamp_ns(raw):
+    """Extract std_msgs/Header stamp (ns) from CDRv1-encoded ROS 2 Image bytes.
+
+    Returns None if the payload does not start with a recognized CDRv1
+    encapsulation header so callers fall back to full deserialization.
+    """
+    if len(raw) < 12 or raw[0] != 0:
+        return None
+    endian = raw[1]
+    if endian == 1:
+        sec, nanosec = struct.unpack_from('<iI', raw, 4)
+    elif endian == 0:
+        sec, nanosec = struct.unpack_from('>iI', raw, 4)
+    else:
+        return None
+    if nanosec >= 1_000_000_000:
+        return None
+    return sec * 1_000_000_000 + nanosec
+
+
 class _MountNode:
     """TF stays on robot domain 0; mount packets follow images to domain 42."""
     def __init__(self, source, output):
@@ -179,6 +200,8 @@ class _TianyiBodyMount(BodyMountSource):
     """Release TF subscriptions only after their executor has finished taking messages."""
     def __init__(self, context, output, root, **kwargs):
         from rclpy.node import Node
+        joint_source = kwargs.pop('joint_source', None)
+        accel_source = kwargs.pop('accel_source', None)
         with ExitStack() as rollback:
             source = Node('tianyi_body_mount_tf', context=context)
             rollback.callback(source.destroy_node)
@@ -190,14 +213,24 @@ class _TianyiBodyMount(BodyMountSource):
                 with fk_lock:
                     if fk_source is None:
                         from head_body_mount import HeadBodyMountSource
+                        fk_kwargs = {'body_frame': body_frame}
+                        if joint_source is not None:
+                            fk_kwargs['joint_source'] = joint_source
+                        if accel_source is not None:
+                            fk_kwargs['accel_source'] = accel_source
+                        fk_sub_node = (
+                            None if (joint_source is not None and accel_source is not None)
+                            else source
+                        )
                         fk_source = HeadBodyMountSource(
-                            source, None, root + '/body_mount',
-                            body_frame=body_frame,
+                            fk_sub_node, None, root + '/body_mount',
+                            **fk_kwargs,
                         )
                         self._fk_source = fk_source
-                        runner = getattr(self, '_runner', None)
-                        if runner is not None:
-                            runner.executor.wake()
+                        if fk_sub_node is not None:
+                            runner = getattr(self, '_runner', None)
+                            if runner is not None:
+                                runner.executor.wake()
                 pkt = fk_source.compute_packet(stamp_ns, child_frame)
                 if pkt.get('status') == 'available' and 'matrix' in pkt:
                     return pkt['matrix'], 'calibrated_joint_fk'
@@ -231,6 +264,12 @@ _MIN_IMAGE_AGE_NS = -50_000_000
 _MAX_IMAGE_AGE_NS = 500_000_000
 _STARTUP_CLOCK_MIN_FRAMES = 15
 _IMAGE_PAIR_SKEW_NS = 20_000_000
+# Camera gyro/accel and color optical sensors are rigidly mounted on the same
+# PCB (published via /tf_static). Refresh cached TF extrinsics periodically and
+# immediately on set_transform_static, frame change, or lifecycle restart.
+_IMU_EXTRINSICS_CACHE_TTL_S = 10.0
+_IMU_EXTRINSICS_MISSING_TRANS_TTL_S = 1.0
+_FK_ACCEL_UPDATE_INTERVAL_S = 0.05  # 20 Hz advisory gravity pitch cross-check
 
 
 def _fresh_images(*images, reserve_ns=0):
@@ -240,7 +279,8 @@ def _fresh_images(*images, reserve_ns=0):
 
 
 class RgbdCameraPlugin:
-    def __init__(self, config, namespace, ros2, *, clock_step_fn=None, restart_camera_fn=None):
+    def __init__(self, config, namespace, ros2, *, clock_step_fn=None, restart_camera_fn=None,
+                 joint_source=None):
         import rclpy
         from rclpy.context import Context
         from rclpy.node import Node
@@ -249,6 +289,13 @@ class RgbdCameraPlugin:
         self.client_epochs = {}
         self._clock_step_fn = clock_step_fn
         self._restart_camera_fn = restart_camera_fn
+        self.joint_source = joint_source
+        self._fk_accel_lock = threading.Lock()
+        self._fk_imu_pitch_down = None
+        self._fk_imu_stamp_ns = 0
+        self._fk_imu_last_update_mono = 0.0
+        self._imu_extrinsics_cache = {}
+        self._imu_tf_generation = 0
         self.lifecycle_lock = threading.RLock()
         self.image_publish_lock = threading.Lock()
         self.frame_interval_ns = round(1_000_000_000 / max(1., min(float(config.get('hz', 10)), 15.)))
@@ -350,6 +397,7 @@ class RgbdCameraPlugin:
                 if kind == 'imu':
                     self.imu_epoch = uuid.uuid4().hex
                     self.imu_last_stamp = 0
+                    self._imu_extrinsics_cache.clear()
                     for samples in self.imu_samples.values():
                         samples.clear()
             try:
@@ -467,13 +515,27 @@ class RgbdCameraPlugin:
                     # Keep the latest images without draining a long backlog after a callback stall.
                     image_qos = copy(qos_profile_sensor_data)
                     image_qos.depth = 2
+                    try:
+                        from rclpy.serialization import deserialize_message as _deserialize_image
+                    except ImportError:
+                        _deserialize_image = None
                     for kind in ('color', 'depth'):
                         for name, msg_type, callback, qos in (('camera_info', CameraInfo, self._info, qos_profile_sensor_data),
                                                               ('image_raw', Image, self._image, image_qos)):
                             topic = f'/ob_camera_head/{kind}/{name}'
                             if topic not in self.image_subscriptions:
-                                self.sub_node.create_subscription(msg_type, topic,
-                                    lambda msg, k=kind, cb=callback: cb(k, msg), qos)
+                                if name == 'image_raw' and _deserialize_image is not None:
+                                    try:
+                                        self.sub_node.create_subscription(
+                                            msg_type, topic,
+                                            lambda msg, k=kind, mt=msg_type, ds=_deserialize_image: self._image_raw(k, msg, mt, ds),
+                                            qos, raw=True)
+                                    except TypeError:
+                                        self.sub_node.create_subscription(msg_type, topic,
+                                            lambda msg, k=kind, cb=callback: cb(k, msg), qos)
+                                else:
+                                    self.sub_node.create_subscription(msg_type, topic,
+                                        lambda msg, k=kind, cb=callback: cb(k, msg), qos)
                                 self.image_subscriptions.add(topic)
                     if self.client is None:
                         self.client = self.sub_node.create_client(GetParameters, '/ob_camera_head/ob_camera_head/get_parameters')
@@ -499,6 +561,11 @@ class RgbdCameraPlugin:
                 self.imu_last_stamp = 0
                 self.imu_publication_attempts = self.imu_max_capture_gap_ns = 0
                 self.imu_translation_reason = 'waiting for camera motion TF translation'
+                self._imu_extrinsics_cache.clear()
+                with self._fk_accel_lock:
+                    self._fk_imu_pitch_down = None
+                    self._fk_imu_stamp_ns = 0
+                    self._fk_imu_last_update_mono = 0.0
                 for samples in self.imu_samples.values():
                     samples.clear()
                 self.imu_reason = 'waiting for camera motion samples and TF'
@@ -506,12 +573,20 @@ class RgbdCameraPlugin:
                 if self.body_mount is not None:
                     self.body_mount.close()
                 body_frame = os.environ.get('CAMERA_BODY_FRAME', 'base_link')
-                self.body_mount = _TianyiBodyMount(self._source_context, self.pub_node, self.root,
+                mount_kwargs = dict(
                     body_frame=body_frame,
                     camera_frame=lambda: self.geometry['frame_id'] if self.geometry is not None else None,
                     clock_id=lambda: self.clock,
                     fixed_matrix=self.body_mount_fixed_matrix,
-                    origin='ground_projected' if body_frame == 'base_link' else None)
+                    origin='ground_projected' if body_frame == 'base_link' else None,
+                )
+                joint_source = getattr(self, 'joint_source', None)
+                if joint_source is not None:
+                    mount_kwargs['joint_source'] = joint_source
+                if self.imu_enabled:
+                    mount_kwargs['accel_source'] = self._latest_fk_accel
+                self.body_mount = _TianyiBodyMount(
+                    self._source_context, self.pub_node, self.root, **mount_kwargs)
                 self.stop_event.clear()
                 worker = threading.Thread(target=self._work, name='tianyi_rgbd_source', daemon=True)
                 worker.start()
@@ -537,31 +612,84 @@ class RgbdCameraPlugin:
                     self.imu_subscriptions.add(kind)
             from tf2_ros import Buffer, TransformListener
             if not hasattr(self, 'imu_listener'):
-                self.imu_buffer = Buffer()
+                if isinstance(Buffer, type):
+                    plugin = self
+                    class _StaticTrackingBuffer(Buffer):
+                        def set_transform_static(self, transform, authority):
+                            if hasattr(Buffer, 'set_transform_static'):
+                                super().set_transform_static(transform, authority)
+                            plugin._imu_tf_generation += 1
+                    self.imu_buffer = _StaticTrackingBuffer()
+                else:
+                    self.imu_buffer = Buffer()
                 self.imu_listener = TransformListener(self.imu_buffer, self.imu_node)
             self.imu_pub = self.pub_node.create_publisher(String, self.root + '/imu', qos_profile_sensor_data)
             self.imu_attached = True
         except Exception as error:
             self.imu_reason = 'camera motion unavailable: ' + str(error)
 
+    def _update_fk_accel(self, msg):
+        lock = getattr(self, '_fk_accel_lock', None)
+        if lock is None:
+            return
+        now_mono = time.monotonic()
+        if self._fk_imu_stamp_ns and (now_mono - self._fk_imu_last_update_mono) < _FK_ACCEL_UPDATE_INTERVAL_S:
+            return
+        a = getattr(msg, 'linear_acceleration', None)
+        if a is None:
+            return
+        norm = math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+        if not 8.0 <= norm <= 11.5:
+            return
+        pitch = math.atan2(-a.z, -a.y)
+        stamp_ns = time.time_ns()
+        with lock:
+            self._fk_imu_last_update_mono = now_mono
+            if self._fk_imu_pitch_down is None:
+                self._fk_imu_pitch_down = pitch
+            else:
+                # At 20 Hz (50 ms), alpha=0.55 matches 1 - 0.85^5 of the 100 Hz
+                # EMA so fast head tilts (~34 deg/s) keep <2 deg tracking lag.
+                self._fk_imu_pitch_down = 0.45 * self._fk_imu_pitch_down + 0.55 * pitch
+            self._fk_imu_stamp_ns = stamp_ns
+
+    def _latest_fk_accel(self):
+        with self._fk_accel_lock:
+            return self._fk_imu_pitch_down, self._fk_imu_stamp_ns
+
     def _motion_sample(self, kind, msg):
+        if kind == 'accel':
+            self._update_fk_accel(msg)
         if self.imu_observer is not None:
             self.imu_observer(kind, msg)
         if self.imu_attached:
             self._imu(kind, msg)
 
     def _imu_extrinsics(self, msg):
+        frame = msg.header.frame_id
+        if not frame:
+            raise ValueError('camera motion frame is missing')
+        target = self.geometry['frame_id']
+        cache = getattr(self, '_imu_extrinsics_cache', None)
+        if cache is None:
+            cache = self._imu_extrinsics_cache = {}
+        tf_gen = getattr(self, '_imu_tf_generation', 0)
+        cache_key = (target, frame)
+        now_mono = time.monotonic()
+        cached = cache.get(cache_key)
+        if cached is not None:
+            c_gen, c_ts, c_rot, c_trans = cached
+            ttl = _IMU_EXTRINSICS_CACHE_TTL_S if c_trans is not None else _IMU_EXTRINSICS_MISSING_TRANS_TTL_S
+            if c_gen == tf_gen and (now_mono - c_ts) < ttl:
+                return c_rot, c_trans
         time_cls = getattr(self, '_rclpy_time_cls', None)
         if time_cls is None:
             from rclpy.time import Time as time_cls
             self._rclpy_time_cls = time_cls
-        frame = msg.header.frame_id
-        if not frame:
-            raise ValueError('camera motion frame is missing')
         # Each motion stream has its own real frame and capture timestamp.
         transform = self.imu_buffer.lookup_transform(
-            self.geometry['frame_id'], frame, time_cls.from_msg(msg.header.stamp))
-        if (transform.header.frame_id != self.geometry['frame_id'] or
+            target, frame, time_cls.from_msg(msg.header.stamp))
+        if (transform.header.frame_id != target or
                 transform.child_frame_id != frame):
             raise ValueError('camera motion TF frame mismatch')
         if _stamp(msg) <= 0 or _stamp(transform) != _stamp(msg):
@@ -577,6 +705,7 @@ class RgbdCameraPlugin:
                 raise ValueError('nonfinite camera motion TF translation')
         except (AttributeError, TypeError, ValueError):
             translation = None
+        cache[cache_key] = (tf_gen, now_mono, rotation, translation)
         return rotation, translation
 
     def _imu(self, kind, msg):
@@ -717,6 +846,66 @@ class RgbdCameraPlugin:
         with self.lock:
             if self.running:
                 self.infos[kind] = msg
+
+    def _image_raw(self, kind, raw, msg_type, deserialize_fn):
+        """Filter raw CDR Image bytes by header stamp before deserializing pixels.
+
+        Orbbec publishes 30 Hz RGB (921 KB) + 30 Hz depth (614 KB) = 46 MB/s.
+        Skipping full ROS Image deserialization on stopped, stale, and throttled
+        frames avoids allocating ~34 MB/s of discarded Python array('B') buffers
+        under the GIL while keeping watchdog, counters, and cadence identical.
+        """
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            return self._image(kind, raw)
+        if not self.running:
+            if kind == 'color' and self.color_monitor is not None:
+                self.color_monitor(None)
+            return
+        capture = _cdr_header_stamp_ns(raw)
+        if capture is not None:
+            skip = False
+            with self.lock:
+                if not self.running:
+                    if kind == 'color' and self.color_monitor is not None:
+                        self.color_monitor(None)
+                    return
+                stream = self.image_streams[kind]
+                previous = stream.get('last_capture_ns')
+                arrival = time.time_ns()
+                age = arrival - capture
+                future_streak = (stream.get('future_streak', 0) + 1
+                                 if capture > 0 and age < _MIN_IMAGE_AGE_NS else 0)
+                if capture <= 0 or not _MIN_IMAGE_AGE_NS <= age <= _MAX_IMAGE_AGE_NS:
+                    skip = True
+                elif not self.registered or set(self.infos) != {'color', 'depth'}:
+                    skip = True
+                elif self.signature is not None:
+                    signature = tuple((tuple(self.infos[k].k), tuple(self.infos[k].d),
+                                       self.infos[k].width, self.infos[k].height,
+                                       self.infos[k].header.frame_id) for k in ('color', 'depth'))
+                    if signature == self.signature:
+                        last = stream.get('sampled_capture_ns', 0)
+                        if not self._publishes(kind, capture) or capture - last < self.frame_interval_ns:
+                            skip = True
+                        else:
+                            peer = 'depth' if kind == 'color' else 'color'
+                            peer_stream = self.image_streams[peer]
+                            peer_stamp = peer_stream.get('sampled_capture_ns', 0)
+                            skew = capture - peer_stamp
+                            if capture < stream.get('resume_at_ns', 0) and abs(skew) > _IMAGE_PAIR_SKEW_NS:
+                                peer_raw = peer_stream.get('last_capture_ns')
+                                if peer_raw and any(abs(peer_raw - stamp) <= _IMAGE_PAIR_SKEW_NS
+                                                    for stamp in (capture, previous) if stamp is not None):
+                                    skip = True
+                if skip:
+                    stream.update(received=stream['received'] + 1, last_capture_ns=capture,
+                                  last_arrival_ns=arrival, future_streak=future_streak)
+            if skip:
+                if kind == 'color' and self.color_monitor is not None:
+                    self.color_monitor(None)
+                return
+        msg = deserialize_fn(bytes(raw), msg_type)
+        return self._image(kind, msg)
 
     def _image(self, kind, msg):
         if kind == 'color' and self.color_monitor is not None:
@@ -871,8 +1060,11 @@ class RgbdCameraPlugin:
         if kind == 'color':
             if image.encoding not in ('rgb8', 'bgr8'):
                 return None
-            pixels = np.frombuffer(image.data, np.uint8).reshape(image.height, image.step)[:, :image.width * bpp]
-            rgb = pixels.reshape(image.height, image.width, 3)
+            if image.step == image.width * bpp:
+                rgb = np.frombuffer(image.data, np.uint8).reshape(image.height, image.width, 3)
+            else:
+                pixels = np.frombuffer(image.data, np.uint8).reshape(image.height, image.step)[:, :image.width * bpp]
+                rgb = pixels.reshape(image.height, image.width, 3)
             if image.encoding == 'rgb8':
                 rgb = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             cmaps = g.get('_color_maps')
@@ -957,12 +1149,18 @@ class RgbdCameraPlugin:
                             continue
                         outputs = {kind: msg for kind, msg in outputs.items()
                                    if self._publishes(kind, _stamp(msg), batch[kind][1]) and _fresh_images(msg)}
+                    if not outputs:
+                        continue
                     for stamp in sorted({_stamp(msg) for msg in outputs.values()}):
                         self.body_mount.publish(stamp)
                     first_sent = True
                     for kind, msg in outputs.items():
                         publisher = self.color_pub if kind == 'color' else self.depth_pub
-                        if not _fresh_images(msg) or publisher.publish(msg) is False:
+                        # Freshness was already validated for the whole synchronized
+                        # batch above before emitting body_mount/color; do not drop
+                        # an already-encoded depth frame if body_mount or color
+                        # bridge serialization pushed the wall clock past 500 ms.
+                        if publisher.publish(msg) is False:
                             continue
                         published = time.time_ns()
                         with self.lock:
@@ -1001,6 +1199,8 @@ class RgbdCameraPlugin:
             with self.lock, self.imu_lock:
                 if self.body_mount is not None:
                     self.body_mount.close()
+                if hasattr(self, '_imu_extrinsics_cache'):
+                    self._imu_extrinsics_cache.clear()
                 for samples in self.imu_samples.values():
                     samples.clear()
                 while True:

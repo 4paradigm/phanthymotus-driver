@@ -56,6 +56,7 @@ x-humanoid/tianyi2.0/device.py — 天轶2.0 Pro 设备插件。
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
 import re as _re
@@ -84,6 +85,61 @@ _RELIABLE_QOS = QoSProfile(
     depth=10,
     durability=DurabilityPolicy.VOLATILE,
 )
+
+_RELIABLE_LATEST_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    durability=DurabilityPolicy.VOLATILE,
+)
+
+
+def _subscribe_throttled_raw(node, msg_type, topic: str, callback, qos, min_interval_s: float):
+    """Subscribe with raw=True and skip excess messages before CDR deserialization.
+
+    High-rate bodyctrl topics (/arm, /waist, /leg at ~497 Hz; /head at ~400 Hz;
+    /arm_6dof_* at ~100 Hz) otherwise burn 31-57% CPU deserializing thousands of
+    nested ROS messages/s under the Python GIL. Keeping raw CDR bytes and
+    deserializing at most once per `min_interval_s` matches the pattern proven
+    in weigh.py while staying compatible with offline test mocks that do not
+    accept `raw=True` or pass pre-built message objects directly.
+    """
+    last = [None]
+
+    def _make_raw_cb(deserialize_fn):
+        def _on_raw(data):
+            now = time.monotonic()
+            if min_interval_s > 0.0 and last[0] is not None and (now - last[0]) < min_interval_s:
+                return
+            msg = (
+                deserialize_fn(bytes(data), msg_type)
+                if isinstance(data, (bytes, bytearray, memoryview))
+                else data
+            )
+            last[0] = now
+            callback(msg)
+        return _on_raw
+
+    try:
+        from rclpy.serialization import deserialize_message
+    except ImportError:
+        deserialize_message = None
+
+    if deserialize_message is not None:
+        try:
+            return node.create_subscription(
+                msg_type, topic, _make_raw_cb(deserialize_message), qos, raw=True)
+        except TypeError:
+            pass
+
+    def _on_msg(msg):
+        now = time.monotonic()
+        if min_interval_s > 0.0 and last[0] is not None and (now - last[0]) < min_interval_s:
+            return
+        last[0] = now
+        callback(msg)
+
+    return node.create_subscription(msg_type, topic, _on_msg, qos)
 
 # ── Motor ID → Joint Name 映射 ───────────────────────────────────────────────
 
@@ -552,6 +608,27 @@ class _JointCommandFeedback:
 class StatePlugin:
     """关节状态 + 电池 + 急停 + 力传感器 + URDF 模型"""
 
+    # Timestamped motor history shared with HeadBodyMountSource so TF-absent
+    # FK fallback does not open duplicate /leg, /waist, /head subscriptions.
+    _MOTOR_HISTORY_REQUIRED = {
+        "leg": (51, 52),
+        "waist": (31, 32),
+        "head": (1, 2, 3),
+    }
+    _MOTOR_HISTORY_MAX_BRACKET_GAP_NS = 200_000_000  # 200 ms
+    _MOTOR_HISTORY_MAX_HOLD_AGE_NS = 100_000_000     # 100 ms
+    # Raw-CDR decode intervals for high-rate bodyctrl topics:
+    # 50 Hz (20 ms) for leg/waist/head keeps FK bracket gap 10x tighter than the
+    # 200 ms tolerance and serves 30 Hz skeleton output; 40 Hz (25 ms) for arm
+    # (14 motors/msg) feeds 30 Hz skeleton; 5 Hz (200 ms) matches force publish.
+    _MOTOR_SUB_INTERVALS_S = {
+        "head": ("/head/status", 0.02),
+        "waist": ("/waist/status", 0.02),
+        "leg": ("/leg/status", 0.02),
+        "arm": ("/arm/status", 0.025),
+    }
+    _FORCE_SUB_INTERVAL_S = 0.2
+
     def __init__(self, plugin_config: dict, namespace: str, ros2):
         self._ns = namespace
         self._ros2 = ros2
@@ -565,6 +642,11 @@ class StatePlugin:
         self._force_left = {}
         self._force_right = {}
         self._lock = threading.Lock()
+        self._motor_history_lock = threading.Lock()
+        self._motor_history = {
+            group: deque(maxlen=128) for group in self._MOTOR_HISTORY_REQUIRED
+        }
+        self._host_clock_fn = time.time_ns
         self._joints_only = bool(plugin_config.get("joints_only", False))
         self._publish_joints_enabled = bool(plugin_config.get("publish_joints", True))
         self._last_joints_publish_at = 0.0
@@ -649,10 +731,17 @@ class StatePlugin:
             from bodyctrl_msgs.msg import MotorStatusMsg, PowerBatteryStatus, PowerBoardKeyStatus
             from geometry_msgs.msg import WrenchStamped
 
-            # Subscribe to motor status topics
-            for topic in ["/head/status", "/arm/status", "/waist/status", "/leg/status"]:
-                self._sub_node.create_subscription(
-                    MotorStatusMsg, topic, self._on_motor_status, _RELIABLE_QOS)
+            # Subscribe to high-rate motor status topics with raw=True throttling
+            # so excess ~400-497 Hz frames are dropped before CDR deserialization.
+            for group, (topic, min_interval_s) in self._MOTOR_SUB_INTERVALS_S.items():
+                _subscribe_throttled_raw(
+                    self._sub_node,
+                    MotorStatusMsg,
+                    topic,
+                    lambda msg, g=group: self._on_motor_status(msg, group=g),
+                    _RELIABLE_LATEST_QOS,
+                    min_interval_s,
+                )
 
             if not self._joints_only:
                 # Battery
@@ -663,11 +752,13 @@ class StatePlugin:
                 self._sub_node.create_subscription(
                     PowerBoardKeyStatus, "/power/board/key_status", self._on_estop, _RELIABLE_QOS)
 
-                # Force sensors (100Hz, throttle to 5Hz in callback)
-                self._sub_node.create_subscription(
-                    WrenchStamped, "/arm_6dof_left", self._on_force_left, _RELIABLE_QOS)
-                self._sub_node.create_subscription(
-                    WrenchStamped, "/arm_6dof_right", self._on_force_right, _RELIABLE_QOS)
+                # Force sensors (100Hz raw, deserialize at 5Hz before CDR decode)
+                _subscribe_throttled_raw(
+                    self._sub_node, WrenchStamped, "/arm_6dof_left",
+                    self._on_force_left, _RELIABLE_LATEST_QOS, self._FORCE_SUB_INTERVAL_S)
+                _subscribe_throttled_raw(
+                    self._sub_node, WrenchStamped, "/arm_6dof_right",
+                    self._on_force_right, _RELIABLE_LATEST_QOS, self._FORCE_SUB_INTERVAL_S)
 
             print("[StatePlugin] subscriptions created")
         except ImportError as e:
@@ -692,17 +783,85 @@ class StatePlugin:
     def stop(self):
         self._running = False
 
-    def _on_motor_status(self, msg):
+    def _record_motor_history(
+        self, group: str, positions: dict[int, float], *, stamp_ns: int | None = None
+    ) -> None:
+        required = self._MOTOR_HISTORY_REQUIRED.get(group)
+        if required is None:
+            return
+        if stamp_ns is None:
+            stamp_ns = int(self._host_clock_fn())
+        if type(stamp_ns) is not int or stamp_ns <= 0:
+            return
+        if not all(mid in positions and math.isfinite(positions[mid]) for mid in required):
+            return
+        entry = {mid: float(positions[mid]) for mid in required}
+        with self._motor_history_lock:
+            buf = self._motor_history[group]
+            if buf and stamp_ns <= buf[-1][0]:
+                if stamp_ns == buf[-1][0]:
+                    buf[-1] = (stamp_ns, entry)
+                return
+            buf.append((stamp_ns, entry))
+
+    def sample_motor_positions(self, group: str, stamp_ns: int) -> dict[int, float] | None:
+        """Interpolate cached Orin host_realtime-stamped motor positions at `stamp_ns`."""
+        required = self._MOTOR_HISTORY_REQUIRED.get(group)
+        if required is None or type(stamp_ns) is not int or stamp_ns <= 0:
+            return None
+        with self._motor_history_lock:
+            buf = self._motor_history[group]
+            n = len(buf)
+            if n == 0:
+                return None
+            last_t, last_p = buf[-1]
+            if stamp_ns >= last_t:
+                if stamp_ns - last_t <= self._MOTOR_HISTORY_MAX_HOLD_AGE_NS:
+                    return dict(last_p)
+                return None
+            if n >= 2 and stamp_ns >= buf[0][0]:
+                for idx in range(n - 2, -1, -1):
+                    ta, pa = buf[idx]
+                    tb, pb = buf[idx + 1]
+                    if ta <= stamp_ns <= tb:
+                        if tb - ta > self._MOTOR_HISTORY_MAX_BRACKET_GAP_NS or tb == ta:
+                            return None
+                        alpha = (stamp_ns - ta) / float(tb - ta)
+                        return {mid: pa[mid] + alpha * (pb[mid] - pa[mid]) for mid in required}
+            if abs(stamp_ns - last_t) <= self._MOTOR_HISTORY_MAX_HOLD_AGE_NS:
+                return dict(last_p)
+            return None
+
+    def _on_motor_status(self, msg, *, group: str | None = None, stamp_ns: int | None = None):
+        # Stamp on Orin host_realtime receipt so motor history shares the exact
+        # clock domain as Orbbec depth headers (body controller clock can differ).
+        host_stamp_ns = int(self._host_clock_fn()) if stamp_ns is None else stamp_ns
+        updates = {}
+        positions = {}
+        for s in msg.status:
+            pos = float(s.pos)
+            try:
+                positions[int(s.name)] = pos
+            except (TypeError, ValueError):
+                pass
+            updates[s.name] = {
+                "pos": pos,
+                "speed": s.speed,
+                "current": s.current,
+                "temp": s.temperature,
+                "error": s.error,
+            }
+        if group is not None:
+            self._record_motor_history(group, positions, stamp_ns=host_stamp_ns)
+        else:
+            for inferred_group, required in self._MOTOR_HISTORY_REQUIRED.items():
+                if all(mid in positions for mid in required):
+                    self._record_motor_history(inferred_group, positions, stamp_ns=host_stamp_ns)
         with self._lock:
-            for s in msg.status:
-                self._joint_data[s.name] = {
-                    "pos": s.pos,
-                    "speed": s.speed,
-                    "current": s.current,
-                    "temp": s.temperature,
-                    "error": s.error,
-                }
-            self._publish_joints_locked()
+            self._joint_data.update(updates)
+            out_msg = self._take_joints_message_locked()
+        if out_msg is not None:
+            self._pub_joints.publish(out_msg)
 
     def _on_hand_state(self, side: str, msg) -> None:
         values = {finger: None for finger in _SKELETON_HAND_ORDER}
@@ -737,7 +896,9 @@ class StatePlugin:
                 "received_timestamp_ms": int(time.time() * 1000),
                 "message_timestamp_ms": message_timestamp_ms,
             }
-            self._publish_joints_locked()
+            out_msg = self._take_joints_message_locked()
+        if out_msg is not None:
+            self._pub_joints.publish(out_msg)
 
     def _on_battery(self, msg):
         with self._lock:
@@ -765,10 +926,7 @@ class StatePlugin:
     _force_last_right = 0.0
 
     def _on_force_left(self, msg):
-        now = time.monotonic()
-        if now - self._force_last_left < 0.2:  # 5Hz throttle
-            return
-        self._force_last_left = now
+        self._force_last_left = time.monotonic()
         with self._lock:
             self._force_left = {
                 "fx": msg.wrench.force.x,
@@ -780,10 +938,7 @@ class StatePlugin:
             }
 
     def _on_force_right(self, msg):
-        now = time.monotonic()
-        if now - self._force_last_right < 0.2:  # 5Hz throttle
-            return
-        self._force_last_right = now
+        self._force_last_right = time.monotonic()
         with self._lock:
             self._force_right = {
                 "fx": msg.wrench.force.x,
@@ -866,17 +1021,23 @@ class StatePlugin:
 
         return {"joints": joints, "timestamp_ms": now_ms, "hands": hands}
 
-    def _publish_joints_locked(self, force: bool = False) -> None:
-        """Publish a fresh skeleton as soon as feedback arrives, capped at 30 Hz."""
+    def _take_joints_message_locked(self, force: bool = False):
+        """Build a skeleton String message when due (capped at 30 Hz); publish outside lock."""
         if not self._publish_joints_enabled or self._pub_joints is None or not self._joint_data:
-            return
+            return None
         now = time.monotonic()
         if not force and now - self._last_joints_publish_at < self._joints_publish_interval:
-            return
+            return None
         msg = String()
         msg.data = json.dumps(self._build_joints_payload_locked())
-        self._pub_joints.publish(msg)
         self._last_joints_publish_at = now
+        return msg
+
+    def _publish_joints_locked(self, force: bool = False) -> None:
+        """Publish a fresh skeleton as soon as feedback arrives, capped at 30 Hz."""
+        msg = self._take_joints_message_locked(force=force)
+        if msg is not None:
+            self._pub_joints.publish(msg)
 
     def _publish_loop(self):
         """Publish aggregated state at 10Hz for joints, 1Hz for battery/estop."""
@@ -885,29 +1046,37 @@ class StatePlugin:
             time.sleep(0.1)  # 10Hz
             joint_counter += 1
 
-            # Publish joints
+            # Publish joints (socket I/O outside self._lock)
             with self._lock:
-                self._publish_joints_locked(force=True)
+                joints_msg = self._take_joints_message_locked(force=True)
+            if joints_msg is not None:
+                self._pub_joints.publish(joints_msg)
 
-            # 1Hz for battery/estop/force
+            # 1Hz for battery/estop
             if joint_counter % 10 == 0:
                 with self._lock:
-                    if self._battery:
-                        msg = String()
-                        msg.data = json.dumps(self._battery)
-                        self._pub_battery.publish(msg)
-                    if self._estop:
-                        msg = String()
-                        msg.data = json.dumps(self._estop)
-                        self._pub_estop.publish(msg)
+                    battery_data = json.dumps(self._battery) if self._battery else None
+                    estop_data = json.dumps(self._estop) if self._estop else None
+                if battery_data is not None and self._pub_battery is not None:
+                    msg = String()
+                    msg.data = battery_data
+                    self._pub_battery.publish(msg)
+                if estop_data is not None and self._pub_estop is not None:
+                    msg = String()
+                    msg.data = estop_data
+                    self._pub_estop.publish(msg)
 
             # 5Hz for force
             if joint_counter % 2 == 0:
                 with self._lock:
-                    if self._force_left or self._force_right:
-                        msg = String()
-                        msg.data = json.dumps({"left": self._force_left, "right": self._force_right})
-                        self._pub_force.publish(msg)
+                    force_data = (
+                        json.dumps({"left": self._force_left, "right": self._force_right})
+                        if (self._force_left or self._force_right) else None
+                    )
+                if force_data is not None and self._pub_force is not None:
+                    msg = String()
+                    msg.data = force_data
+                    self._pub_force.publish(msg)
 
     def dispatch(self, action_or_tool: str, args: dict) -> dict:
         # Resource tool: model
@@ -6649,9 +6818,14 @@ class MotorStatePlugin:
                 "leg": "/leg/status",
             }
             for key, topic in topics.items():
-                self._sub_node.create_subscription(
-                    MotorStatusMsg, topic,
-                    lambda m, k=key: self._on_motor(k, m), _RELIABLE_QOS)
+                _subscribe_throttled_raw(
+                    self._sub_node,
+                    MotorStatusMsg,
+                    topic,
+                    lambda m, k=key: self._on_motor(k, m),
+                    _RELIABLE_LATEST_QOS,
+                    0.25,  # 2 Hz card; decode at most 4 Hz instead of ~497 Hz
+                )
             print("[MotorStatePlugin] subscriptions created")
         except ImportError as e:
             print(f"[MotorStatePlugin] WARNING: import failed ({e}), stub mode")
