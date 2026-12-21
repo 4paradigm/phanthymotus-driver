@@ -20,7 +20,7 @@ class EefFeedbackTests(unittest.TestCase):
             runtime.stop()
             try:
                 feedback.start()
-                feedback._connection_thread.join(timeout=2)
+                feedback.arms[None]._connection_thread.join(timeout=2)
                 self.assertIsNotNone(runtime.driver)
                 self.assertIn('arm_control', runtime.stopped_cards)
                 self.assertEqual(joints.info()['state'], 'idle')
@@ -40,12 +40,12 @@ class EefFeedbackTests(unittest.TestCase):
             self.addCleanup(feedback.stop)
             runtime.factory = IntentDriver
             sdk = runtime.connected().arm
-            feedback.monitor.ros2 = object()
-            feedback.monitor.publisher_factory = Transport
+            feedback.arms[None].monitor.ros2 = object()
+            feedback.arms[None].monitor.publisher_factory = Transport
             bundle = DriverBundle(plugins)
             started = bundle.dispatch('eef_feedback', {'action': 'start'})
             self.assertEqual(started['state'], 'running')
-            transport = feedback.monitor.transport
+            transport = feedback.arms[None].monitor.transport
             self.assertEqual(transport.period, .1)
             stamp = time.time()
             original = sdk.GetArmEndPoseMsgs
@@ -108,4 +108,87 @@ class EefFeedbackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bundle.dispatch('eef_feedback', {'action': 'move'})
             bundle.dispatch('eef_feedback', {'action': 'start'})
-            self.assertIsNot(feedback.monitor.transport, transport)
+            self.assertIsNot(feedback.arms[None].monitor.transport, transport)
+
+    def test_dual_arm_publications_and_failures_are_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = {'data_dir': directory, 'can_interface': 'can_a',
+                      'eef_feedback_can_interfaces': {'left': 'can_b', 'right': 'can_a'}}
+            plugins = build_plugins(config, 'dual', None)
+            runtime, *_, feedback = plugins
+            self.addCleanup(runtime.stop)
+            self.addCleanup(feedback.stop)
+            left, right = (feedback.arms[side] for side in ('left', 'right'))
+            self.assertIs(right.runtime, runtime)
+            self.assertNotEqual(left.runtime.data_dir, right.runtime.data_dir)
+            right.runtime.factory = IntentDriver
+            left_can_available = threading.Event()
+            failed_to_open = threading.Event()
+
+            def open_left(interface):
+                if not left_can_available.is_set():
+                    failed_to_open.set()
+                    raise RuntimeError('CAN interface is unavailable')
+                return IntentDriver(interface)
+
+            left.runtime.factory = open_left
+            for arm in (left, right):
+                arm.monitor.ros2 = object()
+                arm.monitor.publisher_factory = Transport
+            bundle = DriverBundle(plugins)
+            definitions = [item for item in bundle.get_all_tools() if item['name'] == 'eef_feedback']
+            self.assertEqual(len(definitions), 1)
+            self.assertEqual([item['topic'] for item in definitions[0]['topic_out']], [
+                '/dual/piper/state/eef_feedback/left', '/dual/piper/state/eef_feedback/right'])
+            bundle.dispatch('eef_feedback', {'action': 'start'})
+            self.assertTrue(failed_to_open.wait(2))
+            right._connection_thread.join(timeout=2)
+            left_transport, right_transport = (arm.monitor.transport for arm in (left, right))
+            left_transport.callback()
+            right_transport.callback()
+            self.assertEqual(left_transport.messages, [])
+            self.assertEqual(right_transport.messages[-1][1]['arm'], 'right')
+            self.assertIn('CAN interface is unavailable', feedback.info()['arms']['left']['connection_error'])
+            self.assertIsNone(feedback.info()['arms']['right']['publish_error'])
+
+            left_can_available.set()
+            left._connection_thread.join(timeout=4)
+            self.assertIsNotNone(left.runtime.driver)
+            left_sdk, right_sdk = left.runtime.driver.arm, runtime.driver.arm
+            left_sdk.pose = (300000, 0, 250000, 0, 0, 0)
+            left_transport.callback()
+            self.assertEqual(left_transport.messages[-1][1]['arm'], 'left')
+            self.assertEqual(left_transport.messages[-1][1]['position_m'][0], .3)
+            left_sdk.pose_frozen = True
+            left_transport.callback()
+            right_transport.callback()
+            self.assertEqual(len(left_transport.messages), 1)
+            self.assertEqual(len(right_transport.messages), 2)
+            self.assertIn('stale', feedback.info()['arms']['left']['publish_error'])
+            self.assertIsNone(feedback.info()['arms']['right']['publish_error'])
+
+            left_sdk.pose_frozen = False
+            right_sdk.pose_frozen = True
+            left_transport.callback()
+            right_transport.callback()
+            self.assertEqual(len(left_transport.messages), 2)
+            self.assertEqual(len(right_transport.messages), 2)
+            self.assertIn('stale', feedback.info()['arms']['right']['publish_error'])
+            self.assertIsNone(feedback.info()['arms']['left']['publish_error'])
+            self.assertEqual(left_sdk.calls, [])
+            self.assertEqual(right_sdk.calls, [])
+
+            bundle.dispatch('eef_feedback', {'action': 'stop'})
+            self.assertIsNone(left.runtime.driver)
+            self.assertIs(runtime.driver.arm, right_sdk)
+            for transport in (left_transport, right_transport):
+                transport.callback()
+                self.assertEqual(len(transport.messages), 2)
+                self.assertEqual(transport.closed, 1)
+
+    def test_dual_arm_config_rejects_duplicate_and_incomplete_maps(self):
+        for mapping in ({'left': 'can_a', 'right': 'can_a'}, {'left': 'can_a'},
+                        {'left': 'can_a', 'right': ' can_b'}, ['can_a', 'can_b']):
+            with self.subTest(mapping=mapping), self.assertRaisesRegex(
+                    ValueError, 'distinct left and right'):
+                build_plugins({'eef_feedback_can_interfaces': mapping}, 'dual', None)

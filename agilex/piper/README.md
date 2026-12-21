@@ -85,6 +85,34 @@ stopped independently through its sensor lifecycle. Invalid, stale (>0.5 s)
 and duplicate samples are suppressed; inspect sensor Info for the latest
 publication or connection error.
 
+### Dual-arm end-effector feedback
+
+Configure both physical CAN interfaces in the deployment YAML. For example,
+if `can_a` is wired to the left arm and `can_b` to the right:
+
+```yaml
+can_interface: can_a
+eef_feedback_can_interfaces:
+  left: can_a
+  right: can_b
+```
+
+`can_interface` selects the arm used by the existing Arm control and Joints
+cards. End-effector feedback shares that CAN receiver when its interface matches
+one side and opens independent read-only receivers for other configured sides.
+The deployment uses one Driver and one `eef_feedback` card. Its two output ports
+publish the same pose contract, with an additional `arm` field set to `left` or
+`right`, on:
+
+- `/<namespace>/piper/state/eef_feedback/left`
+- `/<namespace>/piper/state/eef_feedback/right`
+
+Each side publishes at up to 10 Hz using its own feedback timestamp. Info
+reports each side's interface, timestamp, data age and errors under `arms`.
+A missing or stale side leaves the other output running. Consumers that require
+paired samples can match them by `timestamp_ms`. With
+`eef_feedback_can_interfaces: null`, the existing single-port behavior applies.
+
 On camera publishes the existing JPEG topic when its configured live stream and
 camera permission are enabled. Optional photo capture/import remains available.
 Depth camera publishes `image/depth-zlib` on the sibling `/camera/depth` topic:
