@@ -9,6 +9,7 @@ document, so each side tests against it.
 import importlib
 import json
 import math
+import sys
 import time
 import types
 
@@ -98,6 +99,14 @@ class TestSample:
         assert sample["vendor"]["samples"] == buffered
         assert odom_format.axis(sample, "vx") == pytest.approx(
             sum(range(10, buffered + 10)) / buffered)
+
+    def test_message_without_a_frame_name_is_rejected_not_raised(self, stream):
+        # Every other malformed reading returns False from inside the ROS
+        # callback; a missing frame name must not raise out of it.
+        msg = make_msg()
+        del msg.child_frame_id
+        assert stream.collect(msg) is False
+        assert stream.sample() is None
 
     def test_unverified_axes_are_null_not_zero(self, stream):
         # The robot's node fills vz/wx/wy too; they are not declared until
@@ -345,6 +354,18 @@ class TestWiring:
         assert info["samples"] == 0
         assert info["last_sample_ago_ms"] is None
         assert "frame=body" in info["odom_measured"]
+
+    def test_card_reports_unavailable_when_the_subscription_could_not_be_created(self, harness, monkeypatch):
+        # Without nav_msgs no subscription exists, so no sample will ever
+        # arrive; the card says why instead of reporting running.
+        for name in ("nav_msgs", "nav_msgs.msg"):
+            monkeypatch.setitem(sys.modules, name, None)
+        card = self.build(harness)["odom"]
+        info = card.dispatch("info", {})
+        assert info["state"] == "unavailable"
+        assert info["topic_out"] == card.stream and "nav_msgs" in info["reason"]
+        assert card.dispatch("start", {})["state"] == "unavailable"
+        assert card.dispatch("stop", {}) == {"state": "idle"}
 
     @pytest.mark.parametrize("scale, accepted",
                              [(0.94, False), (0.95, True), (1.04, True), (1.06, False)])

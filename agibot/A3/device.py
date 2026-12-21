@@ -901,6 +901,8 @@ class A3Nodes:
         # confirmation and the odom card's stream; create it when either is on.
         from leg_odometry import SOURCE_TOPIC, LegOdometryStream
         self.leg_odom = LegOdometryStream(config.get("plugins", {}).get("odom"))
+        # Why the leg-odometry subscription is missing; None once it exists.
+        self.leg_odom_error = None
         if (config.get("plugins", {}).get("loco", {}).get("enabled")
                 or self.leg_odom.enabled):
             try:
@@ -909,6 +911,7 @@ class A3Nodes:
                                                self._on_loco_odometry, sensor_qos)
             except ImportError as exc:
                 print(f"[loco] leg odometry unavailable: {exc}", flush=True)
+                self.leg_odom_error = str(exc)
         # The A3 audio publisher is RELIABLE. BEST_EFFORT does not match it in
         # DDS, so the old subscription could be discovered but receive zero
         # samples. Keep camera/lidar on sensor QoS, audio on a reliable profile.
@@ -3446,11 +3449,23 @@ class OdomPlugin:
     def stop(self):
         pass
 
+    def unavailable(self):
+        """Why no sample will ever arrive, or None once the subscription exists."""
+        error = self.nodes.leg_odom_error
+        if not error:
+            return None
+        return {"state": "unavailable", "topic_out": self.stream,
+                "reason": f"腿部里程计订阅未创建（{error}）；请重新构建并部署镜像后重启驱动"}
+
     def dispatch(self, action, args):
-        if action == "start":
-            return {"state": "running"}
         if action == "stop":
             return {"state": "idle"}
+        missing = self.unavailable()
+        if missing:
+            # No subscription means no sample; say so rather than report running.
+            return missing
+        if action == "start":
+            return {"state": "running"}
         if action == "info":
             # odom_interface tells a consumer which axes this card measures (motus.odom/1).
             return {"state": "running", "topic_out": self.stream,

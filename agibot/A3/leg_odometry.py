@@ -64,10 +64,11 @@ class LegOdometryStream:
     """Buffers raw leg-odometry readings; `sample()` drains them into one sample."""
 
     # What the robot test of 2026-12-18 settled, surfaced by the card's info().
-    MEASURED = ("frame=body 已于 2026-12-18 在 A3 真机确认（左横移 1.03 m 读作左移 1.01 m；"
-                "右转约 80° 后直行，读数始终为前进）。2026-12-21 对照外部基准复核：卷尺量得略多于"
-                " 3 m 的直走，位姿读 3.02 m、速度积分 2.99 m；原地转回原朝向的一整圈，转向积分"
-                " -353°，与 360° 相差约 2%。")
+    MEASURED = ("frame=body 已于 2026-12-18 在 A3 真机 a3-016（远征 A3 Ultra）上确认"
+                "（左横移 1.03 m 读作左移 1.01 m；右转约 80° 后直行，读数始终为前进）。"
+                "2026-12-21 在同一台机器上对照外部基准复核：卷尺量得略多于 3 m 的直走，"
+                "位姿读 3.02 m、速度积分 2.99 m；原地转回原朝向的一整圈，转向积分 -353°，"
+                "与 360° 相差约 2%。")
 
     def __init__(self, config=None):
         config = config or {}
@@ -111,6 +112,7 @@ class LegOdometryStream:
             # Integer arithmetic: a float quotient of the ~1e18 nanosecond count
             # rounds 1 ms off on one stamp in eight.
             source_stamp_ms = (stamp.sec * 1_000_000_000 + stamp.nanosec) // 1_000_000
+            frames = (header.frame_id, msg.child_frame_id)
         except (AttributeError, TypeError):
             return False
         if not _finite(*values) or not math.isfinite(source_stamp_ms):
@@ -136,8 +138,8 @@ class LegOdometryStream:
                 del self._burst[0]
             self._burst.append([body_vx, body_vy, None, None, None, wz])
             self._latest = {"pose": (x, y, z), "yaw": yaw, "twist_odom": (vx, vy, wz),
-                            "frame_id": header.frame_id,
-                            "child_frame_id": msg.child_frame_id,
+                            "frame_id": frames[0],
+                            "child_frame_id": frames[1],
                             "stamp_ms": stamp_ms, "provenance": provenance}
         return True
 
