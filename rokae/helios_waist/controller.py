@@ -33,7 +33,10 @@ SYSTEM, PLAN, ESTOP, JOINT = (
 )
 TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
 STATIONARY_DEG_S = 0.1
-LEASE_RELEASE_TIMEOUT_S = 3
+# The vendor iNex server can take several seconds to acknowledge session/release
+# on the real robot. Keep this generous but bounded; the caller's close() budget
+# is larger still so the inner lease RPC never races the outer wait.
+LEASE_RELEASE_TIMEOUT_S = 12
 RESOURCE_CLOSE_TIMEOUT_S = 1
 CANCEL_SETTLE_TIMEOUT_S = 15
 SAFE_STOP_TIMEOUT_S = 4.0
@@ -666,7 +669,10 @@ class InexWaistController:
         failure = None
         try:
             if self._session is not None:
-                self._wait(self._session.close(), 12)
+                # Must exceed the inner session/release budget (12s) plus the
+                # transport-close budgets, so the outer wait never fires first
+                # and reports a misleading timeout on a healthy cleanup.
+                self._wait(self._session.close(), 20)
         except Exception as exc:
             failure = exc
         if self._session is not None and any(

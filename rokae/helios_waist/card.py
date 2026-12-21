@@ -72,10 +72,10 @@ class WaistCard:
         self.async_actions = bool(config.get("async_actions", True))
         self.motion_timeout = float(config.get("motion_timeout_s", 60))
         # Acquire (20s) + bounded motion (timeout + 20s) + release/cleanup
-        # (15s) + response-sent wait (10s), with the configured 150s floor.
+        # (20s) + response-sent wait (10s), with the configured 150s floor.
         self.completion_timeout = max(
             float(config.get("completion_timeout_s", 150)),
-            20 + (self.motion_timeout + 20) + 15 + 10,
+            20 + (self.motion_timeout + 20) + 20 + 10,
         )
         self._lock = threading.Lock()
         self._accepting = True
