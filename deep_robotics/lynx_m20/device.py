@@ -827,6 +827,18 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        from inspection_camera import build, camera_config
+        camera_cfg = camera_config(config)
+        if nodes.is_pro and camera_cfg.get("enabled") is True:
+            camera = build(nodes, namespace, camera_cfg)
+            camera.prepare_core()
+            plugins.append(camera)
+        from thermal_camera import build as build_thermal, camera_config as thermal_config
+        thermal_cfg = thermal_config(config)
+        if nodes.is_pro and thermal_cfg.get("enabled") is True:
+            thermal = build_thermal(nodes, namespace, thermal_cfg)
+            thermal.prepare_core()
+            plugins.append(thermal)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
