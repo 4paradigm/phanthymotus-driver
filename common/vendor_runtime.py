@@ -356,9 +356,12 @@ def start_registration(
     config: dict,
     driver_id: str,
     advertise_host: str = "localhost",
+    *,
+    ca_cert: str | None = None,
 ) -> None:
     import ssl
     import time
+    import urllib.parse
     import urllib.request
 
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
@@ -369,9 +372,24 @@ def start_registration(
         "transport": "http",
         "category": "driver",
     }).encode()
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    if ca_cert is None:
+        # Default for every existing driver: unverified TLS, same as before.
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    else:
+        # Opt-in CA pinning for a driver that requires it (e.g. the waist card).
+        # Registration is best-effort: never raise into main() before serving.
+        if urllib.parse.urlsplit(url).scheme != "https" or not ca_cert:
+            print("[register] CA-pinned registration needs an https URL and a CA file; skipping",
+                  flush=True)
+            return
+        try:
+            context = ssl.create_default_context(cafile=ca_cert)
+        except (OSError, ValueError):
+            print("[register] cannot load CA file; skipping registration", flush=True)
+            return
+        context.check_hostname = False
 
     def loop():
         announced = False

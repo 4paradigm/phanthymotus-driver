@@ -707,6 +707,7 @@ class InexWaistController:
     def release(self):
         if self._loop is None:
             return
+        self.cleanup_benign = False
         failure = None
         try:
             if self._session is not None:
@@ -748,7 +749,7 @@ class InexWaistController:
             raise RuntimeError(self.cleanup_error)
         self._loop.close()
         self._session = self._loop = self._thread = None
-        self.cleanup_error = str(failure) if failure is not None else None
+        self.cleanup_error = (str(failure) or type(failure).__name__) if failure is not None else None
         # Every local resource is closed and the loop stopped. If the only
         # complaint is a bare TimeoutError from the server not answering
         # session/release, the lease is released by the connection close and
@@ -780,11 +781,20 @@ class InexWaistController:
                 limits = None
             return sample, owner, limits
 
+        warnings = []
         try:
             sample, owner, limits = reader._wait(read(), 10)
         finally:
-            reader.release()
+            try:
+                reader.release()
+            except RuntimeError:
+                # The probe never owns a lease. Only tolerate a timeout after
+                # release has verified that the reader is fully closed.
+                if not reader.cleanup_benign:
+                    raise
+                warnings.append(f"status cleanup: {reader.cleanup_error}")
         return {
+            **({"warnings": warnings} if warnings else {}),
             "state": sample.state,
             "powered": sample.powered,
             "robot_mode": sample.robot_mode,

@@ -124,6 +124,34 @@ def test_read_only_open_failure_also_closes_partial_session(monkeypatch):
     assert closed.is_set()
 
 
+@pytest.mark.parametrize("case", ["timeout", "read_failure", "close_failure"])
+def test_status_reader_cleanup(monkeypatch, case):
+    sample = SimpleNamespace(state="ready", powered=True, robot_mode=3, system_state=1,
+                             planner_state=0, global_active=0, estop=0, not_ready=None,
+                             angles_deg=(1, 2, 3, 4), speeds_deg_s=(0,) * 4)
+    session = SimpleNamespace(open=AsyncMock(), sample=AsyncMock(return_value=sample),
+                              session_owner=AsyncMock(return_value=None),
+                              soft_limits=AsyncMock(return_value=None),
+                              close=AsyncMock(side_effect=TimeoutError()))
+    monkeypatch.setattr(controller, "InexWaistSession", lambda: session)
+    backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
+    if case == "read_failure":
+        session.sample.side_effect = RuntimeError("feedback failed")
+        with pytest.raises(RuntimeError, match="feedback failed"):
+            backend.status()
+    elif case == "close_failure":
+        session.close.side_effect = RuntimeError("socket close failed")
+        with pytest.raises(RuntimeError, match="socket close failed"):
+            backend.status()
+    else:
+        result = backend.status()
+        assert result["angles_deg"] == [1, 2, 3, 4]
+        assert result["warnings"] == ["status cleanup: TimeoutError"]
+        assert result["cleanup_error"] is None
+    assert session.open.await_args.kwargs["acquire"] is False
+    session.close.assert_awaited_once()
+
+
 def test_repeated_timeout_and_release_do_not_leave_threads():
     baseline = {thread.ident for thread in threading.enumerate()}
     backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
@@ -312,6 +340,8 @@ def test_deployment_guards_ca_and_power_cleanup_deadline():
         (root / "rokae/helios_waist/deploy/service.yml").read_text()
     )["rokae-helios-waist"]
     volumes = service["volumes"]
+    endpoints = [v for v in service["environment"] if v.startswith("HELIOS_STATE_URL=")]
+    assert len(endpoints) == 1 and endpoints[0].startswith("HELIOS_STATE_URL=${HELIOS_STATE_URL:?")
     ca_mounts = [
         volume for volume in volumes
         if isinstance(volume, dict)

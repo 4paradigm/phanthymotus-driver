@@ -33,7 +33,7 @@ rokae-helios-waist:
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
     - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
-    - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
+    - "HELIOS_STATE_URL=${HELIOS_STATE_URL:?Set HELIOS_STATE_URL to the verified robot controller URL}"
     - HELIOS_INEX_SDK_ROOT=/opt/helios-inex-sdk
     - HELIOS_MACHINE_ID_FILE=/opt/helios-inex-config/machine_id
     - AGENT_CORE_CA_CERT=/run/helios-core-ca/cert.pem

@@ -228,8 +228,7 @@ class WaistCard:
                 "home_leg_lift": (["preset_speed", "confirm_move"], "Move the leg lift to height 0"),
                 "request_stop": (
                     [],
-                    "Request cancellation of the current waist motion; the original "
-                    "action's completion reports the final result",
+                    "Request stop; the final result comes from the original action completion",
                 ),
                 "power_on": (["confirm_move"], "Power on the body group without changing robot mode"),
                 "power_off": (["confirm_move"], "Power off the body group"),
@@ -247,59 +246,6 @@ class WaistCard:
         }
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "request_stop", "params": {}}
-        }
-        schema["x-action-params"] = {
-            "info": {"params": [], "description": "Show capabilities, parameters, limits and safety notes"},
-            "status": {"params": [], "description": "Read-only status"},
-            "move_waist_absolute": {
-                "params": [*ANGLES, "speed", "confirm_move"],
-                "description": (
-                    f"Absolute angle motion; speed {self.min_speed}-{self.max_speed}% only. "
-                    f"{self._current_note()}"
-                ),
-            },
-            "move_waist_relative": {
-                "params": [*ANGLES, "speed", "confirm_move"],
-                "description": (
-                    f"Relative angle motion within soft limits; speed "
-                    f"{self.min_speed}-{self.max_speed}% only"
-                ),
-            },
-            "set_leg_height": {
-                "params": ["height", "preset_speed", "confirm_move"],
-                "description": (
-                    f"Three-motor leg lift, height 0-100; speed "
-                    f"{self.min_speed}-{self.preset_max_speed}%"
-                ),
-            },
-            "rotate_waist_absolute": {
-                "params": ["angle", "preset_speed", "confirm_move"],
-                "description": (
-                    f"Absolute yaw rotation; speed {self.min_speed}-{self.preset_max_speed}%"
-                ),
-            },
-            "rotate_waist_relative": {
-                "params": ["angle", "preset_speed", "confirm_move"],
-                "description": (
-                    f"Relative yaw rotation; speed {self.min_speed}-{self.preset_max_speed}%"
-                ),
-            },
-            "home_waist_yaw": {
-                "params": ["preset_speed", "confirm_move"],
-                "description": "Move waist yaw axis to zero",
-            },
-            "home_leg_lift": {
-                "params": ["preset_speed", "confirm_move"],
-                "description": "Move leg lift to height zero",
-            },
-            "request_stop": {
-                "params": [],
-                "description": "Request stop; final result comes from the original action completion",
-            },
-            "power_on": {"params": ["confirm_move"], "description": "Power on the body group"},
-            "power_off": {"params": ["confirm_move"], "description": "Power off the body group"},
-            "start": {"params": [], "description": "Start the waist card without sending motion"},
-            "stop": {"params": [], "description": "Stop the waist card"},
         }
         return tool(
             self.PREFIX,
@@ -414,7 +360,7 @@ class WaistCard:
             if getattr(self.control, "cleanup_benign", False):
                 # All resources were released; the server merely skipped the
                 # session/release ack. Report it as a warning, not a fault.
-                result["warnings"] = [result["cleanup_error"]]
+                result.setdefault("warnings", []).append(result["cleanup_error"])
             else:
                 result["state"] = "error"
                 result["not_ready"] = result["cleanup_error"]

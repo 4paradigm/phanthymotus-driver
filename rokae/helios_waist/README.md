@@ -83,12 +83,15 @@ The image installs `aiohttp` and `PyYAML` explicitly because the base runtime
 does not guarantee those Python packages for this standalone module.
 MCP listens on loopback port `15752`. The deployment includes the standard
 domain-42 loopback DDS profile wiring for the repository deployment contract.
-The iNex state endpoint is supplied by `HELIOS_STATE_URL` in `deploy/service.yml`,
-which defaults to the controller address (`ws://192.168.0.161:8888/ws`), matching
-the sibling `rokae/helios` driver on the same host. `config.yaml` carries a
-loopback fallback used only when no environment variable is set (e.g. local
-development). No robot IP is baked into the image: set `HELIOS_STATE_URL` to the
-target controller when deploying to another machine.
+Before deploying, set `HELIOS_STATE_URL` in the environment used by Compose
+or its `.env` file to the verified endpoint for this robot, for example
+`ws://<controller-host>:8888/ws`. Compose rejects missing or empty values.
+The loopback fallback in `config.yaml` is for direct local development only.
+
+If a completion is lost, ACP can hold the shared arm channel for the full
+230 s timeout. Check the waist ACP log for the action ID before retrying.
+Read-only status retains feedback with a warning when a cleanup timeout
+occurs after local resources have been closed. Other cleanup failures propagate.
 
 The card acquires the iNex HMI control lease for each motion and releases it
 afterwards. It refuses to move while another HMI client owns control. Long

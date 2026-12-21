@@ -378,30 +378,30 @@ def test_waist_requires_ca_before_binding(monkeypatch):
 
 
 def test_bad_registration_config_does_not_raise(monkeypatch):
-    from rokae.helios_waist import registration
+    from common import vendor_runtime
     thread = MagicMock()
-    monkeypatch.setattr(registration.threading, "Thread", thread)
+    monkeypatch.setattr(vendor_runtime.threading, "Thread", thread)
     # Registration must never block the MCP endpoint: a bad URL / missing CA
     # is reported and skipped, not raised into main() before serve_forever().
     monkeypatch.setenv("AGENT_CORE_URL", "http://localhost:15678")
-    assert registration.start_registration(15752, {}, "rokae-helios-waist",
-                                           ca_cert="/fake/ca.pem") is None
+    assert vendor_runtime.start_registration(15752, {}, "rokae-helios-waist",
+                                             ca_cert="/fake/ca.pem") is None
     monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
-    registration.start_registration(15752, {}, "rokae-helios-waist", ca_cert="")
-    registration.start_registration(15752, {}, "rokae-helios-waist", ca_cert="/missing/ca.pem")
+    vendor_runtime.start_registration(15752, {}, "rokae-helios-waist", ca_cert="")
+    vendor_runtime.start_registration(15752, {}, "rokae-helios-waist", ca_cert="/missing/ca.pem")
     thread.assert_not_called()
 
 
 def test_registration_preserves_ca_verification(monkeypatch):
     import ssl
-    from rokae.helios_waist import registration
+    from common import vendor_runtime
     monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
     context = ssl.create_default_context()
     factory = MagicMock(return_value=context)
     monkeypatch.setattr(ssl, "create_default_context", factory)
     thread = MagicMock()
-    monkeypatch.setattr(registration.threading, "Thread", thread)
-    registration.start_registration(15752, {}, "waist", ca_cert="/test/ca.pem")
+    monkeypatch.setattr(vendor_runtime.threading, "Thread", thread)
+    vendor_runtime.start_registration(15752, {}, "waist", ca_cert="/test/ca.pem")
     factory.assert_called_once_with(cafile="/test/ca.pem")
     assert context.verify_mode == ssl.CERT_REQUIRED
     thread.return_value.start.assert_called_once()
