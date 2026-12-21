@@ -405,7 +405,7 @@ class PiperForceInteractTests(unittest.TestCase):
             self.assertFalse(runtime.cancel.is_set())
             self.assertFalse(driver.cancelled.is_set())
 
-    def test_receive_measured_contact_above_target_width(self):
+    def test_receive_echoed_torque_cannot_confirm_contact(self):
         driver = _FakeDriver()
         driver.gripper_width_mm = 65.
         driver._send_lock = threading.RLock()
@@ -437,10 +437,10 @@ class PiperForceInteractTests(unittest.TestCase):
         driver.refresh_timestamps(0.)
         with patch("agilex.piper.arm.time.time", return_value=.008), patch(
                 "agilex.piper.arm.time.sleep", side_effect=blocked):
-            result = card.dispatch("handover_receive", args)
+            with self.assertRaisesRegex(RuntimeError, "contact unverified"):
+                card.dispatch("handover_receive", args)
         self.assertEqual(driver.now, .03)
-        self.assertEqual(result["completion_reason"], "torque_contact")
-        self.assertEqual(result["gripper"]["width_mm"], 28.)
+        self.assertEqual(driver.arm.GripperCtrl.call_args.args[0], 28000)
         self.assertFalse(hasattr(driver, "require_control_permission"))
 
     def test_revocation_prevents_followup_and_sends_only_measured_hold(self):
@@ -460,7 +460,7 @@ class PiperForceInteractTests(unittest.TestCase):
         self.assertAlmostEqual(delta, 0.5, places=6)
         self.assertEqual(src, "J3")
 
-    def test_bundle_start_all_and_stopmotion_revokes_manual_permission(self):
+    def test_only_full_stop_revokes_manual_permission(self):
         from common.vendor_runtime import DriverBundle
         from agilex.piper.unified_control import UnifiedControlPlugin
 
@@ -477,6 +477,9 @@ class PiperForceInteractTests(unittest.TestCase):
 
         card.dispatch("start", {"_tool_name": "force_interact"})
         card.dispatch("stopmotion", {"_tool_name": "force_interact"})
+        self.assertTrue(runtime.motion_enabled)
+        self.assertTrue(runtime.manual_motion_permission)
+        card.dispatch("stop", {"_tool_name": "force_interact"})
         self.assertFalse(runtime.motion_enabled)
         self.assertFalse(runtime.manual_motion_permission)
 
@@ -490,7 +493,7 @@ class PiperForceInteractTests(unittest.TestCase):
         driver = _FakeDriver()
         now = time.time()
         hi_msgs = [ArmMsgFeedbackHighSpd(can_id=0x251 + i, motor_speed=100, current=250, pos=0, effort=350) for i in range(6)]
-        lo_msgs = [ArmMsgFeedbackLowSpd(can_id=0x261 + i, vol=242, foc_temp=36, motor_temp=31, foc_status_code=0, bus_current=50) for i in range(6)]
+        lo_msgs = [ArmMsgFeedbackLowSpd(can_id=0x261 + i, vol=242, foc_temp=36, motor_temp=31, foc_status=0, bus_current=50) for i in range(6)]
         hi_ns = types.SimpleNamespace(time_stamp=now, **{f"motor_{i + 1}": hi_msgs[i] for i in range(6)})
         lo_ns = types.SimpleNamespace(time_stamp=now, **{f"motor_{i + 1}": lo_msgs[i] for i in range(6)})
         driver.arm.GetArmHighSpdInfoMsgs = lambda: hi_ns

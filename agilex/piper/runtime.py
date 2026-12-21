@@ -200,7 +200,7 @@ class PiperRuntime:
 
     def request_stop(self, name=None, *, interrupt_only=False):
         with self.lifecycle:
-            if name is None or name in _REVOKE_PERMISSION_CARDS:
+            if not interrupt_only and (name is None or name in _REVOKE_PERMISSION_CARDS):
                 self.revoke_manual_permission()
             if interrupt_only:
                 if not name or name != self.active_card:

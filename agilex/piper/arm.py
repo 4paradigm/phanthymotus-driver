@@ -616,12 +616,9 @@ class PiperDriver:
                             contact_count = 0
                         contact_count += 1
                         if contact_count >= contact_samples:
-                            from agilex.piper.control import ready_to_move
-                            ready_to_move(self.get_state())
-                            self._check_cancelled()
-                            if require_permission is not None:
-                                require_permission()
-                            return grip
+                            # Firmware may echo the requested torque. Stop via the
+                            # measured-width hold below, never infer a successful grasp.
+                            raise RuntimeError("Gripper stopped short of target; contact unverified")
                     else:
                         contact_width = None
                         contact_count = 0

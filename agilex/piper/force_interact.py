@@ -25,7 +25,8 @@ from contextlib import ExitStack
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.control import ready_to_move
-from agilex.piper.runtime import confirm
+from agilex.piper.runtime import confirm, number
+from agilex.piper.intent_control import public_error
 from agilex.piper.completion import run_async
 
 PREFIX = "force_interact"
@@ -41,18 +42,6 @@ DEFAULT_GIVE_OPEN_WIDTH_MM = 65.0
 DEFAULT_RECEIVE_CLOSE_WIDTH_MM = 5.0
 DEFAULT_GRIPPER_TORQUE_NM = 0.5
 HIGH_SPD_CAN_IDS = tuple(range(0x251, 0x257))
-
-
-def _finite_number(args: dict, key: str, default: float, lo: float, hi: float, *, integer: bool = False):
-    raw = args.get(key, default)
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        raise ValueError(f"{key} must be a {'integer' if integer else 'number'}")
-    if integer and not isinstance(raw, int):
-        raise ValueError(f"{key} must be an integer")
-    value = int(raw) if integer else float(raw)
-    if not math.isfinite(value) or not (lo <= value <= hi):
-        raise ValueError(f"{key} must be between {lo} and {hi}")
-    return value
 
 
 def read_effort_snapshot(driver, *, now: float | None = None) -> dict:
@@ -242,7 +231,7 @@ class PiperForceInteractPlugin:
                     ["workspace_clear", "threshold_nm", "timeout_s", "confirm_samples", "close_width_mm", "torque_nm"],
                     "Monitor a pre-positioned arm for sustained object contact and close the gripper to receive it.",
                 ),
-                "stopmotion": ([], "Interrupt this handover and revoke manual motion permission; keep the card started without releasing motor torque."),
+                "stopmotion": ([], "Interrupt this handover without closing the card or revoking manual permission."),
                 "info": ([], "Read card state, latest handover result, and passive effort snapshot."),
             },
             properties,
@@ -276,7 +265,7 @@ class PiperForceInteractPlugin:
                 return None, "PiPER CAN receiver is not connected"
             return read_effort_snapshot(self.runtime.driver), None
         except Exception as exc:
-            return None, str(exc)
+            return None, public_error(exc)
         finally:
             self.runtime.connection_lock.release()
 
@@ -314,18 +303,18 @@ class PiperForceInteractPlugin:
         return self._cancel_active(stop_card=True)
 
     def _validate_handover_args(self, action: str, args: dict) -> dict:
-        threshold_nm = _finite_number(args, "threshold_nm", DEFAULT_THRESHOLD_NM, 0.05, 5.0)
-        timeout_s = _finite_number(args, "timeout_s", DEFAULT_TIMEOUT_S, 1.0, 90.0)
-        confirm_samples = _finite_number(
+        threshold_nm = number(args, "threshold_nm", DEFAULT_THRESHOLD_NM, 0.05, 5.0)
+        timeout_s = number(args, "timeout_s", DEFAULT_TIMEOUT_S, 1.0, 90.0)
+        confirm_samples = number(
             args, "confirm_samples", DEFAULT_CONFIRM_SAMPLES, 1, 20, integer=True
         )
-        torque_nm = _finite_number(args, "torque_nm", DEFAULT_GRIPPER_TORQUE_NM, 0.05, 1.0)
+        torque_nm = number(args, "torque_nm", DEFAULT_GRIPPER_TORQUE_NM, 0.05, 1.0)
         if action == "handover_give":
-            target_width_mm = _finite_number(
+            target_width_mm = number(
                 args, "open_width_mm", DEFAULT_GIVE_OPEN_WIDTH_MM, 0.0, 70.0
             )
         else:
-            target_width_mm = _finite_number(
+            target_width_mm = number(
                 args, "close_width_mm", DEFAULT_RECEIVE_CLOSE_WIDTH_MM, 0.0, 70.0
             )
         return {
@@ -400,15 +389,23 @@ class PiperForceInteractPlugin:
             contact_samples=params["confirm_samples"] if action == "handover_receive" else 0,
         )
         self._check_motion()
-        contact = action == "handover_receive" and actual.width_mm > target + .5
         return {"state": "completed", "action": action, "triggered": True,
                 "gripper_moved": abs(actual.width_mm - current.width_mm) > .5,
-                "completion_reason": "torque_contact" if contact else "target_width",
+                "completion_reason": "target_width",
                 "trigger_delta_nm": delta, "trigger_source": source,
                 "target_width_mm": target, "gripper": asdict(actual),
                 "effort_at_trigger": snap, "motor_torque_released": False}
 
     def dispatch(self, action, args):
+        try:
+            return self._dispatch(action, args)
+        except (RuntimeError, ValueError, TimeoutError) as exc:
+            message = public_error(exc)
+            if message == str(exc):
+                raise
+            raise RuntimeError(message) from exc
+
+    def _dispatch(self, action, args):
         if args.get("_tool_name", action) != PREFIX:
             return None
         if action == "start":
@@ -436,13 +433,14 @@ class PiperForceInteractPlugin:
                     raise RuntimeError("Start force_interact before handover")
                 self.runtime.require_motion_permission()
                 if self.config.get("async_actions", True):
-                    return run_async(self.runtime, PREFIX, action, params, execute=self._run_handover)
+                    return run_async(self.runtime, PREFIX, action, params, execute=self._run_handover,
+                                     error_text=public_error)
                 reservation.enter_context(self.runtime.operation(PREFIX, action))
             try:
                 result = self._run_handover(action, params)
             except Exception as exc:
                 status = "cancelled" if self.runtime.cancel.is_set() else "error"
-                self.runtime.last_actions[PREFIX] = {"status": status, "result": {"error": str(exc)}}
+                self.runtime.last_actions[PREFIX] = {"status": status, "result": {"error": public_error(exc)}}
                 raise
             self.runtime.last_actions[PREFIX] = {"status": "completed", "result": result}
             return result
