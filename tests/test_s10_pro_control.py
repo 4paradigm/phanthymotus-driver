@@ -1703,10 +1703,15 @@ def test_controlled_spatial_uses_fixed_drmap_commands_and_confirmation(monkeypat
     assert "drmap --format json map list" in calls.pop()[0][-1]
     assert plugin.dispatch("stop", {}) == {"state": "idle"}
     assert plugin.dispatch("unknown", {}) is None
-    assert plugin.dispatch("mapping_start", {})["code"] == "INVALID_ARGUMENT"
-    assert calls == []
+    started = plugin.dispatch("mapping_start", {"map_name": "survey"})
+    assert started["status"] == "mapping"
+    assert "drmap mapping start survey" in calls[-1][0][-1]
+    stopped = plugin.dispatch("mapping_stop", {})
+    assert stopped["status"] == "stopped"
+    assert "drmap mapping stop" in calls[-2][0][-1]
     listed = plugin.dispatch("map_list", {})
-    assert listed["data"] == {"maps": []}
+    assert len(listed["data"]["maps"]) == 1
+    assert listed["data"]["maps"][0]["is_valid"] is True
     command = calls[-1][0]
     assert command[:3] == ["ssh", "-o", "BatchMode=yes"]
     assert "StrictHostKeyChecking=yes" in command
@@ -1848,6 +1853,13 @@ def test_controlled_spatial_tianyi_menu_and_legacy_aliases(spatial_card):
     assert set(actions) == set(schema["x-action-params"])
     params = {p for item in schema["x-action-params"].values() for p in item["params"]}
     assert params == set(schema["properties"]) - {"action"}
+    action_params = schema["x-action-params"]
+    assert action_params["start_mapping"]["params"] == ["map_name"]
+    assert action_params["stop_mapping"]["params"] == []
+    assert action_params["tag_place"]["params"] == ["name", "description"]
+    assert not {"no_activate", "no_rviz", "overwrite"}.intersection(schema["properties"])
+    assert "confirm" not in action_params["start_mapping"]["params"]
+    assert "confirm" not in action_params["stop_mapping"]["params"]
     for legacy, canonical in card.LEGACY_ACTIONS.items():
         if canonical in card.CONFIRM_ACTIONS:
             for action in (legacy, canonical):
@@ -1856,10 +1868,10 @@ def test_controlled_spatial_tianyi_menu_and_legacy_aliases(spatial_card):
     assert listed["active_map"] == "office"
     assert listed["maps"] == card.dispatch("map_list", {})["data"]["maps"]
     assert card.dispatch("load_map", {"map_name": "office", "confirm": True})["status"] == "loaded"
-    start = card.dispatch("start_mapping", {"map_name": "survey", "no_activate": True, "confirm": True})
+    start = card.dispatch("start_mapping", {"map_name": "survey", "no_activate": True})
     assert start["status"] == "mapping"
     assert card.dispatch("get_pose", {})["code"] == "MAPPING_ACTIVE"
-    stop = card.dispatch("stop_mapping", {"confirm": True})
+    stop = card.dispatch("stop_mapping", {})
     assert stop["status"] == "stopped" and stop["map_name"] == "survey-1234"
     assert stop["saved"] is True and stop["activated"] is False
 
@@ -1868,11 +1880,11 @@ def test_spatial_map_summary_precedes_details(spatial_card, monkeypatch):
     card = spatial_card()
     inventory = {"active_map": "old", "maps": [{"name": "old", "is_valid": True, "is_active": True}]}
     monkeypatch.setattr(card, "_run_drmap", lambda *args: {"ok": True, "data": inventory, "stdout": "x" * 5000})
-    assert card.dispatch("start_mapping", {"confirm": True})["ok"]
+    assert card.dispatch("start_mapping", {})["ok"]
     inventory["maps"][0]["is_active"] = False
     inventory["active_map"] = "survey-1234"
     inventory["maps"].append({"name": "survey-1234", "is_valid": True, "is_active": True})
-    stop = card.dispatch("stop_mapping", {"confirm": True})
+    stop = card.dispatch("stop_mapping", {})
     assert stop["ok"] and stop["saved"] and stop["activated"] and "stdout" not in stop
     listed = card.dispatch("list_maps", {})
     assert listed["map_count"] == 2 and "stdout" not in listed

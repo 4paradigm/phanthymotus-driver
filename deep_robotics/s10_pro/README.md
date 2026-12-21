@@ -537,11 +537,12 @@ mode, basic gait before mapping starts. `controlled_spatial` exposes `map_disk`,
 `load_map`, `start_mapping`, and `stop_mapping`. The guide documents
 `drmap map activate MAP_NAME` after mapping and `drmap map apply MAP_NAME`
 followed by a localization restart when switching an existing map; the card
-preserves those two workflows separately. Start accepts an optional map name,
-`no_activate`, and
-`no_rviz`, matching the documented `drmap mapping start` options. A map started
-with `no_activate` can later be activated through the card's confirmed
-`map_activate` action.
+preserves those two workflows separately. The canvas exposes only an optional
+map name for `start_mapping`; execution is the operator's acknowledgement of
+the documented stationary posture, sensor, and route preconditions. Mapping
+starts with the normal activation and RViz defaults. `stop_mapping` has no
+extra confirmation field; execute it only when intentionally ending the
+current mapping session.
 Stopping mapping is documented to restart localization automatically; status
 uses `drmap mapping status` plus both systemd services and
 `/tmp/mapping_path.env` for operator verification. The vendor CLI has no
@@ -587,7 +588,7 @@ and the raw `pose` query. Use the following names for new workflows.
   After a successful stop command, `map_name`, `saved` and `activated` report
   the verified result; null means unknown, not a confirmed failure.
 - `start_mapping` snapshots valid maps. `stop_mapping` returns `new_maps` and
-  `active_map`. With `no_activate=true` the previous map should remain active.
+  `active_map`. The canvas does not expose `no_activate` or `no_rviz` options.
   If activation or the newly saved map cannot be verified, check `list_maps` and
   `mapping_status` before retrying. A command may already have taken effect.
 - Use `load_map` for an existing map. `delete_map` removes a map's tags only
@@ -599,9 +600,12 @@ and the raw `pose` query. Use the following names for new workflows.
   A lost fix cannot supply a pose or quality. This score is informational.
   When localization is lost, verify the map and use the operator-confirmed
   `localize` action with a known map pose. Do not infer the pose from a lost fix.
-- Use `tag_place` at a known location. To replace an existing name on the same
-  map, explicitly set `overwrite=true`. Check `list_tags` after switching maps.
-  A failed save leaves the previously committed points unchanged.
+- Use `tag_place` at a known localized location. The canvas does not expose an
+  overwrite control; a duplicate name returns `TAG_EXISTS` and leaves the old
+  point unchanged. Check `list_tags` after switching maps. Tagging during
+  mapping remains blocked because the driver has no verified map-frame SLAM
+  pose source for that session; stop mapping and wait for valid localization
+  before saving points.
   `list_tags` includes yaw in radians and, when localized, distance in meters
   and bearing relative to the robot. `untag_place` removes one tag by name.
 - `navigate_to_tag` takes `tag_name`. Both `navigate_to_*` actions use free

@@ -47,10 +47,10 @@ class S10ControlledSpatialPlugin:
         "cancel": "stop_nav",
     }
     ACTIONS = {
-        "start_mapping": (["map_name", "confirm", "no_activate", "no_rviz"],
+        "start_mapping": (["map_name"],
                           "Start mapping while stationary in normal mode and basic gait. Check LiDAR/IMU and plan a loop."),
-        "stop_mapping": (["confirm"], "Stop mapping and verify the saved map."),
-        "tag_place": (["name", "description", "overwrite"], "Tag the current localized pose. Set overwrite=true to replace a tag."),
+        "stop_mapping": ([], "Stop mapping and verify the saved map."),
+        "tag_place": (["name", "description"], "Tag the current localized pose. Existing names are not replaced."),
         "untag_place": (["name", "confirm"], "Remove a tag from the current map."),
         "list_tags": ([], "List current map tags with relative positions when localized."),
         "list_maps": ([], "List saved maps and the verified active map."),
@@ -72,7 +72,7 @@ class S10ControlledSpatialPlugin:
         "goal": (["x", "y", "z", "yaw_degrees", "point_type", "gait", "speed", "reverse", "avoid_obstacles", "autonomous", "confirm"], "Navigate to one map-coordinate goal."),
         "route": (["waypoints", "gait", "speed", "reverse", "avoid_obstacles", "autonomous", "confirm"], "Navigate through a sequence of map-coordinate waypoints."),
     }
-    CONFIRM_ACTIONS = {"stop_nav", "map_activate", "load_map", "start_mapping", "stop_mapping", "delete_map",
+    CONFIRM_ACTIONS = {"stop_nav", "map_activate", "load_map", "delete_map",
                        "localize", "goal", "route", "untag_place", "navigate_to_tag", "navigate_to_pose"}
     TAG_ACTIONS = {"tag_place", "list_tags", "untag_place", "navigate_to_tag"}
     GOAL_ACTIONS = {"goal", "route", "navigate_to_tag", "navigate_to_pose"}
@@ -141,10 +141,8 @@ class S10ControlledSpatialPlugin:
         result = tool(self.PREFIX, "actuator",
                       "山猫 S10 本体建图、地图管理、定位、打点和导航。请在定位正常后打点或导航。建图建议限于 50m×50m；开始前需确认机器人静止站立并处于常规模式-敏捷-基础步态、雷达无遮挡、IMU/雷达在线、环境静态且路线规划为闭环。激活/切换地图会重启定位；启动/停止建图也会切换 mapping/localization 服务，均需显式 confirm=true。",
                       action_schema(self.ACTIONS, {
-                          "confirm": {"type": "boolean", "description": "Required true for map activation/application, mapping start/stop and navigation including stop_nav. For mapping start, confirms the documented robot posture/mode, sensor, environment, area-size, and loop-route preconditions."},
+                          "confirm": {"type": "boolean", "description": "Required true for map activation/application and navigation including stop_nav. Mapping start/stop are explicit operator actions without this field. For mapping start, confirms the documented robot posture/mode, sensor, environment, area-size, and loop-route preconditions."},
                           "map_name": {"type": "string", "description": "Optional map name; drmap appends a timestamp."},
-                          "no_activate": {"type": "boolean", "description": "Create the map without activating it for localization/navigation."},
-                          "no_rviz": {"type": "boolean", "description": "Disable RViz when running headless or remotely."},
                           "x": {"type": "number"}, "y": {"type": "number"},
                           "z": {"type": "number", "default": 0},
                           "yaw": {"type": "number", "description": "Target yaw in radians for navigate_to_pose."},
@@ -157,7 +155,6 @@ class S10ControlledSpatialPlugin:
                           "autonomous": {"type": "boolean", "default": False},
                           "waypoints": {"type": "array", "minItems": 1, "maxItems": 64,
                                          "items": {"type": "object"}},
-                          "overwrite": {"type": "boolean", "default": False},
                           "name": {"type": "string"}, "description": {"type": "string"},
                           "tag_name": {"type": "string", "description": "Target tag on the active map."},
                           "mode": {"type": "integer", "enum": [0], "default": 0,
@@ -410,7 +407,8 @@ class S10ControlledSpatialPlugin:
             return self._run_drmap(["map", "disk"])
         if action == "mapping_status":
             return self._mapping_status()
-        if action not in self.CONFIRM_ACTIONS | self.TAG_ACTIONS | {"get_pose", "get_localization_quality"}:
+        if action not in self.CONFIRM_ACTIONS | self.TAG_ACTIONS | {
+                "start_mapping", "stop_mapping", "get_pose", "get_localization_quality"}:
             return None
         if not self._spatial_lock.acquire(blocking=False):
             return {"ok": False, "code": "BUSY", "error": "another spatial operation is in progress"}
