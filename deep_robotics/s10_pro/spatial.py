@@ -305,7 +305,7 @@ class S10ControlledSpatialPlugin:
             return None
         return active
 
-    def _run_command(self, command, *, parse_json=False):
+    def _run_command(self, command, *, parse_json=False, grid=False):
         env = None
         if self.mode == "local":
             argv = ["/bin/sh", "-lc", command]
@@ -325,10 +325,12 @@ class S10ControlledSpatialPlugin:
             else:
                 argv = [ssh_args[0], "-o", "BatchMode=yes", *ssh_args[1:]]
         try:
-            result = subprocess.run(argv, capture_output=True, text=True, timeout=self.timeout,
+            result = subprocess.run(argv, capture_output=True, text=not grid, timeout=self.timeout,
                                     check=False, env=env)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "code": "EXECUTION_FAILED", "error": str(exc), "mode": self.mode}
+        if grid:
+            return {"ok": result.returncode == 0, "grid": result.stdout}
         payload = {"ok": result.returncode == 0, "mode": self.mode,
                    "exit_code": result.returncode,
                    "stdout": _safe_remote_value(result.stdout[-12000:]),
@@ -346,6 +348,22 @@ class S10ControlledSpatialPlugin:
         command = "cd -- {} && exec drmap {}".format(
             shlex.quote(self.directory), " ".join(shlex.quote(part) for part in args))
         return self._run_command(command, parse_json=args[:2] == ["--format", "json"])
+
+    def saved_grid(self, requested):
+        inventory = self._map_inventory()
+        name = requested or self._active_map(inventory)
+        if not inventory or not name or name not in self._valid_maps(inventory):
+            raise ValueError("MAP_UNAVAILABLE")
+        if name in (".", "..") or "/" in name or "\\" in name or not name.isprintable():
+            raise ValueError("INVALID_MAP_NAME")
+        limit = 16 * 1024 * 1024
+        command = (f'cd -- {shlex.quote(self.directory)} && dir={shlex.quote(name)} && '
+                   'test ! -L "$dir" && file="$dir/occ_grid.pgm" && '
+                   f'test ! -L "$file" && test -f "$file" && head -c {limit + 1} -- "$file"')
+        result = self._run_command(command, grid=True)
+        if not result.get("ok") or not 0 < len(result["grid"]) <= limit:
+            raise ValueError("GRID_UNAVAILABLE")
+        return name, result["grid"]
 
     def _mapping_status(self):
         # All commands are fixed and read-only; do not accept shell fragments from MCP.

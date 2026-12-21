@@ -24,6 +24,7 @@ from undistortion import CameraUndistortion
 from chassis_settings import GAITS, MODES, NAVIGATION, S10ChassisSettings
 from loco_servo import S10LocoServoPlugin
 from spatial import S10ControlledSpatialPlugin
+from map_view import SavedMapView
 from common.odom import build_interface, build_sample
 from common.camera_info import build as build_camera_info
 from deep_robotics.s10_pro.front_depth import FrontDepthPlugin
@@ -1821,7 +1822,8 @@ def build_plugins(config, namespace=None, ros2=None):
                S10ChargePlugin(native)]
     if str(config.get("model_variant", "standard")).lower() == "pro":
         from audio import S10MicPlugin, S10SpeakerPlugin
-        plugins.extend([S10ControlledSpatialPlugin(config, navigation),
+        spatial = S10ControlledSpatialPlugin(config, navigation)
+        plugins.extend([spatial, SavedMapView(spatial, namespace or "", nodes),
                         S10MicPlugin(config, namespace or "", nodes), S10SpeakerPlugin(config),
                         FrontDepthPlugin(config, namespace or "", nodes)])
     return plugins

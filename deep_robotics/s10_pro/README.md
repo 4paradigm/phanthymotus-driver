@@ -469,6 +469,15 @@ locators. Jetson therefore cannot discover them through the physical subnet,
 even in domain 0 with compatible sensor QoS. Changing Jetson subscriber QoS or
 silently choosing `/ALIGNED_POINTS` cannot fix that publishing boundary.
 
+## Saved map monitor
+
+Add `map_view` to the canvas and select `start` to see the saved occupancy map
+as a JPEG tile in Monitor. Leave `map_name` empty to follow the active map, or set
+the exact name from `controlled_spatial.list_maps` to preview another saved map.
+Use `info` to check the selected map or a load error. Stop and restart to change
+the selection. The card publishes at 1 Hz and checks the NOS map every 10 seconds.
+It does not require localization, change the active map, or display live SLAM.
+
 ## Image and deployment
 
 Build with the repository's normal driver build workflow. `driver.yaml` declares
