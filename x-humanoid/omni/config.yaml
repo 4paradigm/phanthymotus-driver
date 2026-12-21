@@ -31,11 +31,11 @@ plugins:
     enabled: true
     cmd_vel_topic: "/hric/robot/cmd_vel"
     set_mode_service: "/hric/motion/set_motion_mode"
-    # Conservative Agent operating limits (vendor LocoMode.yaml max is [-0.5, 1.0], ±0.5, ±1.0)
+    # Conservative Agent operating limits (vendor LocoMode.yaml max is [-0.5, 1.0], ±0.5, ±1.0 rad/s)
     max_vx_forward: 0.6
     max_vx_backward: 0.4
     max_vy: 0.3
-    max_vyaw: 0.8
+    max_vyaw_deg: 45.0
     # Maximum allowed duration for timed move() calls (seconds)
     max_move_duration_s: 15.0
     # Publish rate while executing timed move() (Hz; rl_control timeout is 0.5s)

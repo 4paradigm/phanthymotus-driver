@@ -325,10 +325,20 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     # Start loco_servo first
     assert servo.dispatch("start", {"input_topic": "/test/cmd"})["state"] == "running"
 
-    # loco.move must preempt loco_servo, clamp vx to 0.5, publish velocity, stop with 0, and fire ACP
-    res = loco.dispatch("move", {"vx": 1.2, "vy": 0.0, "vyaw": 0.2, "duration": 0.12})
+    # Tool & move descriptions must clearly state velocity bounds and deg/s unit
+    loco_tool = loco.get_tools()[0]
+    assert "deg/s" in loco_tool["description"]
+    assert "[-0.4, 0.5]" in loco_tool["description"]
+    assert "deg/s" in loco_tool["inputSchema"]["x-action-params"]["move"]["description"]
+    assert loco_tool["inputSchema"]["properties"]["vyaw"]["maximum"] == 45.0
+
+    # loco.move must preempt loco_servo, clamp vx to 0.5 & vyaw to 45 deg/s, convert vyaw to rad/s for backend, and fire ACP
+    res = loco.dispatch("move", {"vx": 1.2, "vy": 0.0, "vyaw": 90.0, "duration": 0.12})
     assert res["state"] == "moving"
     assert res["vx"] == 0.5
+    assert res["vyaw"] == 45.0
+    assert res["vyaw_unit"] == "deg/s"
+    assert res["vyaw_rad_s"] == pytest.approx(math.radians(45.0), abs=1e-3)
     assert res["preempted_loco_servo"] is True
     assert servo.dispatch("info", {})["state"] == "paused"
     assert "action_id" in res
@@ -336,6 +346,11 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     assert _wait_for(lambda: len(notified) == 1, timeout=2.0)
     assert notified[0][0] == res["action_id"]
     assert notified[0][1] == "completed"
+    # Active published angular velocity must be converted to rad/s (45 deg/s == pi/4 rad/s)
+    assert any(
+        math.isclose(vx, 0.5) and math.isclose(wz, math.radians(45.0), abs_tol=1e-4)
+        for vx, _vy, wz in backend.velocities
+    )
     # Final published velocity must be explicit zero stop
     assert backend.velocities[-1] == (0.0, 0.0, 0.0)
     # Must NEVER call SetMotionMode(STOP)

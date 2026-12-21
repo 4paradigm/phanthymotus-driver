@@ -218,7 +218,12 @@ class LocoPlugin:
         self._max_vx_fwd = float(self._cfg.get("max_vx_forward", 0.6))
         self._max_vx_bwd = float(self._cfg.get("max_vx_backward", 0.4))
         self._max_vy = float(self._cfg.get("max_vy", 0.3))
-        self._max_vyaw = float(self._cfg.get("max_vyaw", 0.8))
+        if "max_vyaw_deg" in self._cfg:
+            self._max_vyaw_deg = float(self._cfg["max_vyaw_deg"])
+        elif "max_vyaw" in self._cfg:
+            self._max_vyaw_deg = round(math.degrees(float(self._cfg["max_vyaw"])), 2)
+        else:
+            self._max_vyaw_deg = 45.0
         self._max_move_duration_s = float(self._cfg.get("max_move_duration_s", 15.0))
         self._cmd_publish_hz = max(5.0, float(self._cfg.get("cmd_publish_hz", 20.0)))
         self._status_stale_s = float(self._cfg.get("status_stale_s", 1.5))
@@ -266,15 +271,20 @@ class LocoPlugin:
         return [self._loco_tool(), self._switch_mode_tool()]
 
     def _loco_tool(self) -> dict:
+        limits_text = (
+            f"速度范围：vx [{-self._max_vx_bwd}, {self._max_vx_fwd}] m/s（正前负后），"
+            f"vy [{-self._max_vy}, {self._max_vy}] m/s（正左负右），"
+            f"vyaw [{-self._max_vyaw_deg}, {self._max_vyaw_deg}] deg/s（角度制，正左转负右转），"
+            f"duration (0, {self._max_move_duration_s}] s（<=0 持续行走到 stop_move）"
+        )
         return {
             "name": "loco",
             "type": "actuator",
             "multiInstance": False,
             "description": (
-                "Omni bipedal locomotion control — move, stop_move, get_motion_state. "
-                "Requires rl_control in LOCOMODE (STAND/WALK), AUTO authority (RC E+F+A), "
-                "and no active estop. stop_move sends zero velocity while staying balanced "
-                "(it does NOT trigger damping stop)."
+                f"Omni 双足行走控制 — move / stop_move / get_motion_state。{limits_text}。"
+                "要求 rl_control 处于 LOCOMODE (STAND/WALK)、遥控器已切 AUTO (E+F+A) 且无急停。"
+                "stop_move 仅发送零速保持平衡站立（不会触发阻尼急停）。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -286,21 +296,28 @@ class LocoPlugin:
                     },
                     "vx": {
                         "type": "number",
-                        "description": f"Forward velocity m/s [{-self._max_vx_bwd}, {self._max_vx_fwd}]",
+                        "minimum": -self._max_vx_bwd,
+                        "maximum": self._max_vx_fwd,
+                        "description": f"前后线速度 m/s，范围 [{-self._max_vx_bwd}, {self._max_vx_fwd}]（正值前进，负值后退）",
                     },
                     "vy": {
                         "type": "number",
-                        "description": f"Lateral velocity m/s [{-self._max_vy}, {self._max_vy}]",
+                        "minimum": -self._max_vy,
+                        "maximum": self._max_vy,
+                        "description": f"左右平移速度 m/s，范围 [{-self._max_vy}, {self._max_vy}]（正值向左，负值向右）",
                     },
                     "vyaw": {
                         "type": "number",
-                        "description": f"Yaw rotation rad/s [{-self._max_vyaw}, {self._max_vyaw}]",
+                        "minimum": -self._max_vyaw_deg,
+                        "maximum": self._max_vyaw_deg,
+                        "description": f"旋转角速度 deg/s（角度制，非弧度），范围 [{-self._max_vyaw_deg}, {self._max_vyaw_deg}]（正值逆时针左转，负值顺时针右转）",
                     },
                     "duration": {
                         "type": "number",
+                        "maximum": self._max_move_duration_s,
                         "description": (
-                            f"Move duration in seconds (0 < duration <= {self._max_move_duration_s} "
-                            "for timed move with automatic stop; 0 or negative = continuous until stop_move)"
+                            f"行走时长（秒），定时移动范围 (0, {self._max_move_duration_s}]（到期自动停步）；"
+                            "0 或负数表示持续行走直至调用 stop_move"
                         ),
                     },
                 },
@@ -313,7 +330,7 @@ class LocoPlugin:
                 "x-action-params": {
                     "move": {
                         "params": ["vx", "vy", "vyaw", "duration"],
-                        "description": "Walk with specified velocities (clamped to safe Agent caps); duration>0 stops automatically.",
+                        "description": f"按指定速度行走（超限自动钳位）。{limits_text}。",
                     },
                     "stop_move": {
                         "params": [],
@@ -635,11 +652,11 @@ class LocoPlugin:
             try:
                 vx = float(args.get("vx", 0.0))
                 vy = float(args.get("vy", 0.0))
-                vyaw = float(args.get("vyaw", 0.0))
+                vyaw_deg = float(args.get("vyaw", 0.0))
                 duration = float(args.get("duration", 0.0))
             except (TypeError, ValueError):
                 return {"error": "Motion parameters must be numeric"}
-            if not all(math.isfinite(v) for v in (vx, vy, vyaw, duration)):
+            if not all(math.isfinite(v) for v in (vx, vy, vyaw_deg, duration)):
                 return {"error": "Motion parameters must be finite"}
 
             if duration > self._max_move_duration_s:
@@ -653,17 +670,18 @@ class LocoPlugin:
 
             vx = max(-self._max_vx_bwd, min(self._max_vx_fwd, vx))
             vy = max(-self._max_vy, min(self._max_vy, vy))
-            vyaw = max(-self._max_vyaw, min(self._max_vyaw, vyaw))
+            vyaw_deg = max(-self._max_vyaw_deg, min(self._max_vyaw_deg, vyaw_deg))
+            vyaw_rad = math.radians(vyaw_deg)
 
             # Explicit call-shaped command always preempts streaming loco_servo first
-            preempted = self._pause_loco_servo(f"loco.move({vx}, {vy}, {vyaw})")
+            preempted = self._pause_loco_servo(f"loco.move({vx}, {vy}, {vyaw_deg}deg/s)")
             self._cancel_active_move(send_zero=False, notify_cancelled=True)
 
             cancel = threading.Event()
             action_id = f"omni_move_{uuid4().hex[:8]}" if duration > 0.0 else None
             thread = threading.Thread(
                 target=self._run_move_loop,
-                args=(vx, vy, vyaw, duration, cancel, action_id),
+                args=(vx, vy, vyaw_rad, duration, cancel, action_id),
                 daemon=True,
                 name="omni_loco_move",
             )
@@ -672,14 +690,16 @@ class LocoPlugin:
                 self._move_thread = thread
                 self._move_active = True
                 self._move_action_id = action_id
-                self._move_vel = (vx, vy, vyaw)
+                self._move_vel = (vx, vy, vyaw_rad)
             thread.start()
 
             out = {
                 "state": "moving",
                 "vx": vx,
                 "vy": vy,
-                "vyaw": vyaw,
+                "vyaw": vyaw_deg,
+                "vyaw_unit": "deg/s",
+                "vyaw_rad_s": round(vyaw_rad, 4),
                 "duration": duration,
             }
             if action_id is not None:
