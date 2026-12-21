@@ -206,6 +206,12 @@ class BumiDeviceBundle:
                                                    and media_ctrl is not None)))
             print("[bundle] VisionCapturePlugin loaded")
 
+        if plugins_cfg.get("visual_call", {}).get("enabled", False):
+            from visual_call import VisualCallPlugin
+            self._plugins.append(VisualCallPlugin(
+                plugins_cfg["visual_call"], namespace, executor, loco_plugin))
+            print("[bundle] VisualCallPlugin loaded (unarmed)")
+
         if plugins_cfg.get("live_stream", {}).get("enabled", False):
             from live_stream import LiveStreamPlugin
             self._plugins.append(LiveStreamPlugin(

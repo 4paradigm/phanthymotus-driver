@@ -573,3 +573,9 @@ media cards and motion cards keep running.
 
 The output contract, quality states, assumed body-axis calibration, validation
 status and the ROS probe live in [VISUAL_ODOMETRY.md](VISUAL_ODOMETRY.md).
+
+## 视觉呼唤响应
+
+新增可选 `visual_call` 卡片：默认仅明确挥手，经连续确认后在空闲时挥手并向现有 TTS
+提交简短应答。默认关闭，不自动使能或抢占导航；方位输出为画面水平偏移。
+接线、配置、发布时间新鲜度边界、离线测试及实验室验收表见 [VISUAL_CALL.md](VISUAL_CALL.md)。
