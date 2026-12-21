@@ -1,5 +1,7 @@
 """Supervised bounded arm_control adapter. No vendor publisher is created."""
 from copy import deepcopy
+import threading
+import time
 from .composed import RIGHT_ARM
 from .visual_servo import VisualServo
 
@@ -21,6 +23,10 @@ class LiveArmServo:
         self.last_send = None
         self.last_tracking_error = None
         self.stop_confirmed = None
+        self.cancel_event = threading.Event()
+        self.io_lock = threading.RLock()
+        self.rate_clock = config.get("rate_clock", time.monotonic)
+        self.last_attempt = None
 
     def status(self):
         return {"ok": self.state != "fault", "state": self.state, "code": self.error,
@@ -29,19 +35,24 @@ class LiveArmServo:
                 "scope": "supervised_right_arm_approach", "controller": self.controller.status()}
 
     def _stop(self):
-        if self.owned:
-            result = self.arm.dispatch("stop", {})
-            self.stop_confirmed = isinstance(result, dict) and result.get("state") == "idle"
-            if self.stop_confirmed:
-                self.owned = False
+        with self.io_lock:
+            if self.owned:
+                result = self.arm.dispatch("stop", {})
+                self.stop_confirmed = isinstance(result, dict) and result.get("state") == "idle"
+                if self.stop_confirmed:
+                    self.owned = False
+                else:
+                    self.state, self.error = "fault", "SOFTWARE_STOP_UNCONFIRMED"
 
     def cancel(self):
+        self.cancel_event.set()
         self.state = "cancelled"
         self.controller.cancel()
         try:
             self._stop()
         except Exception as error:
             self.stop_confirmed = False
+            self.state = "fault"
             self.error = str(error)
         return self.status()
 
@@ -50,11 +61,8 @@ class LiveArmServo:
             return self.status()
         try:
             now = self.clock()
-            if self.last_send is not None and now - self.last_send < .2 - 1e-8:
+            if self.last_attempt is not None and self.rate_clock() - self.last_attempt < 5.:
                 return self.status()
-            mode = self.mode.dispatch("get_state", {})
-            if mode.get("current") != "MOTION" or not mode.get("ready_for_motion"):
-                raise ValueError("MODE_NOT_READY")
             measured = self.feedback()
             if not measured or not 0 <= now - measured["captured_at_s"] <= .2:
                 raise ValueError("JOINT_FEEDBACK_STALE")
@@ -86,10 +94,21 @@ class LiveArmServo:
                 raise ValueError("JOINT_FEEDBACK_EXPIRED_DURING_IK")
             if self.clock() - observation["image_stamp"] > .5:
                 raise ValueError("VISUAL_FEEDBACK_EXPIRED_DURING_IK")
-            self.owned = True  # Also stop a send that failed after partial submission.
-            result = self.arm.dispatch("send", {"right": [target[n] for n in RIGHT_ARM], "duration_ms": 200})
-            if not isinstance(result, dict) or result.get("state") != "published" or result.get("ok") is False:
-                raise ValueError("ARM_SEND_REJECTED")
+            with self.io_lock:
+                if self.cancel_event.is_set():
+                    return self.status()
+                self.last_attempt = self.rate_clock()
+                # arm_control.send owns the MOTION gate and existing output lease.
+                # Include both arms as required by the vendor JointState contract.
+                left = [target[n.replace("right_", "left_", 1)] for n in RIGHT_ARM]
+                self.owned = True
+                result = self.arm.dispatch("send", {"left": left,
+                    "right": [target[n] for n in RIGHT_ARM], "duration_ms": 200})
+                if not isinstance(result, dict) or result.get("state") != "published" or result.get("ok") is False:
+                    raise ValueError("ARM_SEND_REJECTED")
+                if self.cancel_event.is_set():
+                    self._stop()
+                    return self.status()
             self.sent += 1
             self.last_send = self.clock()
             self.last_target = dict(target)

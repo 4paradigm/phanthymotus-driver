@@ -48,10 +48,16 @@ class PickPlacePlugin:
         self.joint_history = None
         self.servo_composed = None
         self.live_arm_servo = None
+        self.arm_test = None
 
     def get_tool(self):
         actions = {
             "offline": (["operation"], "Recommended checked offline flow: prepare/step/status/cancel/reset; virtual time only"),
+            "arm_test_hold": (["confirm"], "Supervised 200 ms current-pose send; physical motion interface"),
+            "arm_test_move": (["confirm", "test_joint", "delta_rad"], "Supervised bounded right joint increment, max 0.01 rad"),
+            "arm_test_status": ([], "Read empty-hand test receipt; not physical completion"),
+            "arm_test_stop": ([], "Stop the stream owned by this card"),
+            "arm_test_reset": ([], "Reset stopped test state without motion"),
             "servo_live_prepare": (["confirm"], "Prepare config-gated supervised right-arm approach"),
             "servo_live_step": (["confirm"], "Send one bounded checked arm target; physical motion"),
             "servo_live_status": ([], "Read real arm adapter status"),
@@ -89,6 +95,10 @@ class PickPlacePlugin:
         }
         properties = {k: {"type": "string", "minLength": 1}
                       for k in ("target_id", "target_label", "place_id", "plan_id", "request_id", "startup_id", "trajectory_id")}
+        properties["test_duration_ms"] = {"type": "integer", "minimum": 100, "maximum": 1000, "default": 200}
+        properties["test_joint"] = {"type": "string", "enum": ["right_" + name + "_joint" for name in (
+            "shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll", "wrist_pitch", "wrist_yaw")]}
+        properties["delta_rad"] = {"type": "number", "minimum": -.01, "maximum": .01}
         properties["confirm"] = {"type": "string", "enum": ["SOFT_OBJECT_SUPERVISED"],
                                  "description": "现场监护、软轻物体、急停可用的显式确认"}
         properties.update(operation={"type": "string", "enum": ["prepare", "step", "status", "cancel", "reset"]}, sample_id={"type": "string"}, ticks={"type": "integer", "minimum": 1, "maximum": 100, "default": 1})
@@ -103,6 +113,8 @@ class PickPlacePlugin:
                           root_frame={"type": "string"}, tip_link={"type": "string"},
                           backend={"type": "string", "enum": ["numpy_reference", "common"], "default": "numpy_reference"})
         schema = action_schema(actions, properties)
+        for action in ("arm_test_hold", "arm_test_move"):
+            schema["x-action-params"][action]["params"].append("test_duration_ms")
         schema["x-action-params"]["stream_observe"]["params"].append("target_id")
         for preview_action in ("preview", "preview_cached"):
             schema["x-action-params"][preview_action]["params"] += ["target_id", "target_label"]
@@ -135,6 +147,8 @@ class PickPlacePlugin:
     def stop(self):
         with self.lock:
             self.closed = True
+            if self.arm_test is not None:
+                self.arm_test.stop()
             if self.live_arm_servo is not None:
                 self.live_arm_servo.cancel()
             if self.servo_composed is not None:
@@ -155,6 +169,12 @@ class PickPlacePlugin:
         return deepcopy(self.task or {"state": "idle", "verification_level": "offline_only"})
 
     def dispatch(self, action, args):
+        # Mark cancellation before waiting for the bundle lock / in-flight RPC.
+        if action in ("stop", "cancel", "arm_test_stop", "servo_live_cancel"):
+            if self.arm_test is not None:
+                self.arm_test.request_stop()
+            if self.live_arm_servo is not None:
+                self.live_arm_servo.cancel_event.set()
         try:
             return self._dispatch(action, args)
         except (ValueError, KeyError, TypeError, OverflowError, zlib.error) as error:
@@ -168,6 +188,31 @@ class PickPlacePlugin:
             if action == "stop":
                 self.stop()
                 return {"state": "idle"}
+            if action.startswith("arm_test_"):
+                if self.closed:
+                    return {"ok": False, "code": "PLUGIN_STOPPED"}
+                if self.arm_test is None:
+                    from .arm_test import ArmCardProbe
+                    self.arm_test = ArmCardProbe(self.arm_control, lambda: self._joint_feedback("arm_state"),
+                                                 self.config, self.clock)
+                if action == "arm_test_stop":
+                    return self.arm_test.stop()
+                if action == "arm_test_status":
+                    return self.arm_test.status()
+                if action == "arm_test_reset":
+                    if self.arm_test.owned:
+                        return {"ok": False, "code": "STOP_REQUIRED"}
+                    self.arm_test.cancelled.clear()
+                    self.arm_test.result.update(ok=True, state="idle", code=None)
+                    return self.arm_test.status()
+                if action not in ("arm_test_hold", "arm_test_move"):
+                    raise ValueError("unknown arm test action")
+                if (self.live_arm_servo is not None and self.live_arm_servo.state in ("ready", "tracking")) or (self.task and self.task["state"] in ("executing", "simulating")):
+                    return {"ok": False, "code": "BUSY"}
+                return self.arm_test.run(action, args.get("confirm"), args.get("test_joint"), args.get("delta_rad", 0.), args.get("test_duration_ms", 200))
+            if self.arm_test is not None and self.arm_test.owned and action not in (
+                    "cancel", "inspect", "info", "status", "stream_frame", "stream_observe", "stream_status", "stream_joint"):
+                return {"ok": False, "code": "ARM_TEST_STOP_REQUIRED"}
             if (self.live_arm_servo is not None and self.live_arm_servo.state in ("ready", "tracking")
                     and action not in ("servo_live_step", "servo_live_status", "servo_live_cancel", "cancel",
                                        "inspect", "info", "status", "stream_frame", "stream_observe", "stream_status",
@@ -334,6 +379,8 @@ class PickPlacePlugin:
             if action == "status":
                 return self._status()
             if action == "cancel":
+                if self.arm_test is not None:
+                    self.arm_test.stop()
                 if self.live_arm_servo is not None:
                     self.live_arm_servo.cancel()
                 if self.servo_composed is not None:
