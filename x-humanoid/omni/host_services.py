@@ -185,25 +185,30 @@ def _telemetry_already_live(hub: Any, key: str | None) -> bool:
 
 
 def _relax_fastdds_shm_permissions(shm_dir: str = "/dev/shm") -> int:
-    """Make root-owned FastDDS SHM files readable/writable by User=nvidia.
+    """Make FastDDS SHM segments and POSIX semaphores accessible across root & nvidia.
 
     On Omni, `body_control.service` runs as `User=root` and creates `0644`
-    `/dev/shm/fastrtps_*` segments, while `rl_control.service` runs as
-    `User=nvidia` and stalls with `No valid robot data` unless those SHM files
-    are writable (which is why vendor `omni_run.sh` runs `chmod -R 777 /dev/shm`).
-    Scoped strictly to `fastrtps_*` entries; requires `ipc: host`.
+    `/dev/shm/fastrtps_*` AND `/dev/shm/sem.fastrtps_*` files, while
+    `rl_control.service` runs as `User=nvidia`. Without `0666` on `fastrtps_*`,
+    `rl_control` stalls on `/body/status`; without `0666` on `sem.fastrtps_*`
+    (e.g. `sem.fastrtps_port7004_mutex`), `rl_control` gets EACCES when pushing
+    `/body/cmd_ctrl` descriptors into `body_control_node`'s SHM port, leaving
+    motors unactuated even while `rl_control` switches FSM states.
+    Scoped strictly to `fastrtps_*` and `sem.fastrtps_*`; requires `ipc: host`.
     """
     changed = 0
-    for path in glob.glob(os.path.join(shm_dir, "fastrtps_*")):
-        try:
-            st = os.stat(path)
-            if (st.st_mode & 0o666) != 0o666:
-                os.chmod(path, 0o666)
-                changed += 1
-        except OSError:
-            pass
+    patterns = ("fastrtps_*", "sem.fastrtps_*")
+    for pattern in patterns:
+        for path in glob.glob(os.path.join(shm_dir, pattern)):
+            try:
+                st = os.stat(path)
+                if (st.st_mode & 0o666) != 0o666:
+                    os.chmod(path, 0o666)
+                    changed += 1
+            except OSError:
+                pass
     if changed:
-        print(f"[host_services] relaxed permissions on {changed} FastDDS SHM file(s) in {shm_dir}", flush=True)
+        print(f"[host_services] relaxed permissions on {changed} FastDDS SHM/sem file(s) in {shm_dir}", flush=True)
     return changed
 
 
@@ -302,11 +307,15 @@ def ensure_host_services(
                 step = min(poll_step, wait_telemetry_s - waited)
                 sleep_fn(step)
                 waited += step
+                if unit in ("body_control.service", "rl_control.service"):
+                    _relax_fastdds_shm_permissions(shm_dir)
         if ok and after_delay > 0.0:
             sleep_fn(after_delay)
-        if ok and unit == "body_control.service":
+        if ok:
             _relax_fastdds_shm_permissions(shm_dir)
 
+    # Final pass so any newly created root/nvidia SHM segments & semaphores are mutually accessible
+    _relax_fastdds_shm_permissions(shm_dir)
     return {"enabled": True, "backend": client.backend, "results": results}
 
 

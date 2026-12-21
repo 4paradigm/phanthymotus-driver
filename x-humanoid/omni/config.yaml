@@ -19,12 +19,14 @@ host_services:
       # Wait for live /body/status (up to 10s) + 2.0s settle, matching omni_run.sh
       wait_for_telemetry_s: 10.0
       after_start_delay_s: 2.0
-    - unit: "rl_control.service"
-      telemetry_key: "motion"
-      after_start_delay_s: 0.0
     - unit: "livox_mid360s.service"
       telemetry_key: null
-      after_start_delay_s: 0.0
+      after_start_delay_s: 0.5
+    - unit: "rl_control.service"
+      telemetry_key: "motion"
+      # Wait for /hric/motion/status while relaxing new SHM + sem.fastrtps_* permissions
+      wait_for_telemetry_s: 10.0
+      after_start_delay_s: 1.0
 
 plugins:
   state:

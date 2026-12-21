@@ -553,23 +553,36 @@ class LocoPlugin:
             else False
         )
         balanced = (fsm_state == FSM_LOCO_MODE) or (walk_mode in LOCO_BALANCED_MODES)
+        fsm_desc_map = {
+            FSM_PASSIVE: "PASSIVE 保护态（无动态平衡；需在 MANUAL 权限且有人扶机/吊架下执行 enter_fixed_pose）",
+            FSM_FIXED_POSE: "FIXEDPOSE 回零站姿保持（尚无动态平衡；切 AUTO 且直立 <= 20° 后执行 enter_loco）",
+            FSM_LOCO_MODE: "LOCOMODE 平衡行走态（切 AUTO 后可执行 loco.move）",
+            FSM_RUN_MODE: "RUN_MODE 高速奔跑态（未暴露给 Agent，请减速后切回 LOCOMODE）",
+            FSM_TRANSITIONAL: "模式切换过渡中，请等待稳定",
+        }
+        if walk_mode == WalkMode.STOP and fsm_state in fsm_desc_map:
+            desc = fsm_desc_map[fsm_state]
+        else:
+            desc = walk_mode_description(walk_mode)
+
         snap = {
-            "motion_available": fresh,
-            "motion_age_s": round(motion_age, 3) if motion_age is not None else None,
-            "walk_mode": walk_mode,
-            "walk_mode_name": walk_mode_name(walk_mode),
             "fsm_state": fsm_state,
-            "fsm_state_source": fsm_source,
-            "description": walk_mode_description(walk_mode),
-            "is_console_control": is_console,
             "authority": authority,
             "balanced": balanced,
-            "estop_active": estop_active,
-            "estop_detail": estop_detail,
-            "env_stopped_latched": env_latched,
             "posture": posture.get("posture"),
             "tilt_deg": posture.get("tilt_deg"),
             "upright": bool(posture.get("upright", False)),
+            "estop_active": estop_active,
+            "recommended_next_action": "",
+            "description": desc,
+            "fsm_state_source": fsm_source,
+            "walk_mode": walk_mode,
+            "walk_mode_name": walk_mode_name(walk_mode),
+            "is_console_control": is_console,
+            "motion_available": fresh,
+            "motion_age_s": round(motion_age, 3) if motion_age is not None else None,
+            "estop_detail": estop_detail,
+            "env_stopped_latched": env_latched,
             "posture_detail": posture,
             "fsm_transition_in_flight": self._fsm_busy.locked(),
         }
@@ -636,23 +649,30 @@ class LocoPlugin:
             return "密码错误（Incorrect password）。请向现场操作员确认正确密码后重试。"
         return None
 
+    @staticmethod
+    def _reply(snap: dict, **front: Any) -> dict:
+        """Build response with outcome fields (error/info/next_action) first so UI previews never truncate them."""
+        out = dict(front)
+        out.update(snap)
+        return out
+
     def _check_loco_walk_admission(self) -> tuple[bool, dict]:
         snap = self._snapshot()
         if snap["env_stopped_latched"]:
-            return False, {
-                **snap,
-                "error": "已触发不可逆 emergency_stop 阻尼锁死，拒绝行走。请先重启宿主机 rl_control.service 后重新起立。",
-                "next_action": "重启 rl_control.service -> enter_fixed_pose -> enable_auto -> enter_loco",
-            }
+            return False, self._reply(
+                snap,
+                error="已触发不可逆 emergency_stop 阻尼锁死，拒绝行走。请先重启宿主机 rl_control.service 后重新起立。",
+                next_action="重启 rl_control.service -> enter_fixed_pose -> enable_auto -> enter_loco",
+            )
         estop_err = self._estop_gate_error(snap)
         if estop_err is not None:
-            return False, {**snap, "error": estop_err, "next_action": "解除急停并确认 /power/status 正常"}
+            return False, self._reply(snap, error=estop_err, next_action="解除急停并确认 /power/status 正常")
         if not snap["motion_available"]:
-            return False, {
-                **snap,
-                "error": "未收到实时 /hric/motion/status，拒绝下发速度指令。请确认宿主机 rl_control.service 正在运行。",
-                "next_action": "检查宿主机 rl_control.service 状态",
-            }
+            return False, self._reply(
+                snap,
+                error="未收到实时 /hric/motion/status，拒绝下发速度指令。请确认宿主机 rl_control.service 正在运行。",
+                next_action="检查宿主机 rl_control.service 状态",
+            )
         fsm = snap["fsm_state"]
         auth = snap["authority"]
         if not snap["balanced"]:
@@ -672,71 +692,71 @@ class LocoPlugin:
                         "② switch_mode(mode='enable_auto', password=...) 切到 AUTO → "
                         "③ switch_mode(mode='enter_loco') 进入平衡行走。"
                     )
-                return False, {
-                    **snap,
-                    "error": f"当前处于 PASSIVE（零力矩保护态，{auth}），不能直接行走。请按顺序执行：{detail_steps}",
-                    "next_action": step_hint,
-                }
+                return False, self._reply(
+                    snap,
+                    error=f"当前处于 PASSIVE（零力矩保护态，{auth}），不能直接行走。请按顺序执行：{detail_steps}",
+                    next_action=step_hint,
+                )
             if fsm == FSM_FIXED_POSE:
                 if auth != "AUTO":
-                    return False, {
-                        **snap,
-                        "error": (
+                    return False, self._reply(
+                        snap,
+                        error=(
                             "当前处于 FIXEDPOSE（站立回零态，MANUAL 权限），不能直接行走。"
                             "请先调用 switch_mode(mode='enable_auto', password=...) 切到 AUTO，"
                             "再确认直立后调用 switch_mode(mode='enter_loco') 进入 LOCOMODE。"
                         ),
-                        "next_action": "switch_mode(mode='enable_auto', password=...) -> switch_mode(mode='enter_loco')",
-                    }
-                return False, {
-                    **snap,
-                    "error": (
+                        next_action="switch_mode(mode='enable_auto', password=...) -> switch_mode(mode='enter_loco')",
+                    )
+                return False, self._reply(
+                    snap,
+                    error=(
                         "当前处于 FIXEDPOSE（站立回零态，尚无动态平衡），不能直接行走。"
                         "请先确认机身直立后调用 switch_mode(mode='enter_loco') 进入 LOCOMODE。"
                     ),
-                    "next_action": "switch_mode(mode='enter_loco')",
-                }
+                    next_action="switch_mode(mode='enter_loco')",
+                )
             if fsm == FSM_RUN_MODE:
                 if auth != "AUTO":
-                    return False, {
-                        **snap,
-                        "error": (
+                    return False, self._reply(
+                        snap,
+                        error=(
                             "当前处于高速 RUN_MODE（MANUAL 权限），禁止直接下发 loco.move。"
                             "请先由操作员用遥控器减速停稳切回 LOCOMODE（或按 C 回 PASSIVE）。"
                         ),
-                        "next_action": "遥控器减速切回 LOCOMODE 或按 C 回 PASSIVE",
-                    }
-                return False, {
-                    **snap,
-                    "error": (
+                        next_action="遥控器减速切回 LOCOMODE 或按 C 回 PASSIVE",
+                    )
+                return False, self._reply(
+                    snap,
+                    error=(
                         "当前处于高速 RUN_MODE，禁止直接下发 loco.move。"
                         "请先减速停稳并调用 switch_mode(mode='enter_loco') 切回 LOCOMODE。"
                     ),
-                    "next_action": "switch_mode(mode='enter_loco')",
-                }
-            return False, {
-                **snap,
-                "error": (
+                    next_action="switch_mode(mode='enter_loco')",
+                )
+            return False, self._reply(
+                snap,
+                error=(
                     f"当前状态为 {fsm}（walk_mode={snap['walk_mode_name']}），不在平衡 LOCOMODE，"
                     "拒绝下发速度。请先切入 LOCOMODE 后再移动。"
                 ),
-                "next_action": snap["recommended_next_action"],
-            }
+                next_action=snap["recommended_next_action"],
+            )
         if auth != "AUTO":
-            return False, {
-                **snap,
-                "error": (
+            return False, self._reply(
+                snap,
+                error=(
                     "当前处于 LOCOMODE 但权限为 MANUAL（遥控器控制，is_console_control=false），无法接收画布速度指令。"
                     "请先调用 switch_mode(mode='enable_auto', password=...)（或遥控器按 E下+F下+A）切换到 AUTO 权限。"
                 ),
-                "next_action": "switch_mode(mode='enable_auto', password=...)",
-            }
+                next_action="switch_mode(mode='enable_auto', password=...)",
+            )
         if self._fsm_busy.locked():
-            return False, {
-                **snap,
-                "error": f"当前有模式切换任务（{self._fsm_active}）正在执行，请等待完成后再移动。",
-                "next_action": "等待当前模式切换完成",
-            }
+            return False, self._reply(
+                snap,
+                error=f"当前有模式切换任务（{self._fsm_active}）正在执行，请等待完成后再移动。",
+                next_action="等待当前模式切换完成",
+            )
         return True, snap
 
     # ── Move worker lifecycle ────────────────────────────────────────────────
@@ -993,11 +1013,20 @@ class LocoPlugin:
                     time.sleep(min(0.1, max(0.01, ramp_end - time.monotonic())))
 
             final = self._snapshot()
+            # Check if physical joints actually tracked FixedPose targets (detects SHM / motor-enable block)
+            tracking_err_rad = self._fixed_pose_tracking_error_rad()
             status = "completed"
             result["fsm_state"] = final["fsm_state"]
             result["authority"] = final["authority"]
             result["confirmed_by_telemetry"] = confirmed
             result["ramp_s"] = self._fixed_pose_ramp_s
+            if tracking_err_rad is not None:
+                result["max_leg_tracking_error_rad"] = round(tracking_err_rad, 4)
+                if tracking_err_rad > 0.35:
+                    result["warning"] = (
+                        f"rl_control 已进入 FIXEDPOSE，但实测腿部关节最大跟踪误差仍达 {tracking_err_rad:.2f} rad。"
+                        "请检查 body_control.service 是否正常收到 /body/cmd_ctrl（可重启 body_control 与 rl_control 服务后重试）。"
+                    )
             result["next_action"] = final["recommended_next_action"]
         except Exception as exc:
             result["error"] = f"{type(exc).__name__}: {exc}"
@@ -1036,6 +1065,22 @@ class LocoPlugin:
             "from_walk_mode_name": walk_mode_name(start_walk_mode),
             "action_id": action_id,
         }
+
+    def _fixed_pose_tracking_error_rad(self) -> float | None:
+        """Max |actual_q - cmd_pos| across key leg joints (detects severed /body/cmd_ctrl -> body_control)."""
+        if not hasattr(self._hub, "get_cmd_ctrl"):
+            return None
+        cmd_ctrl, cmd_age = self._hub.get_cmd_ctrl()
+        body, body_age = self._hub.get_body()
+        if cmd_ctrl is None or body is None or (cmd_age is not None and cmd_age > 1.5) or (body_age is not None and body_age > 1.5):
+            return None
+        motors_by_id = body.get("motors_by_id") or {}
+        errs = [
+            abs(float(cmd_ctrl[mid]) - float(motors_by_id[mid]["q"]))
+            for mid in (51, 54, 61, 64)
+            if mid in cmd_ctrl and mid in motors_by_id
+        ]
+        return max(errs) if errs else None
 
     def _cmd_ctrl_left_static_fixed_pose(self) -> bool:
         """True when live /body/cmd_ctrl has moved away from static FixedPose default angles."""
@@ -1344,194 +1389,194 @@ class LocoPlugin:
         # ── enable_auto / disable_auto (E+F+A) ───────────────────────────────
         if mode == "enable_auto":
             if snap["env_stopped_latched"]:
-                return {
-                    **snap,
-                    "error": "已触发不可逆 emergency_stop 锁死，切入 AUTO 无效。请先重启宿主机 rl_control.service。",
-                    "next_action": "重启宿主机 rl_control.service",
-                }
+                return self._reply(
+                    snap,
+                    error="已触发不可逆 emergency_stop 锁死，切入 AUTO 无效。请先重启宿主机 rl_control.service。",
+                    next_action="重启宿主机 rl_control.service",
+                )
             estop_err = self._estop_gate_error(snap)
             if estop_err is not None:
-                return {**snap, "error": f"无法切入 AUTO：{estop_err}", "next_action": "解除急停并确认 /power/status 正常"}
+                return self._reply(snap, error=f"无法切入 AUTO：{estop_err}", next_action="解除急停并确认 /power/status 正常")
             if not snap["motion_available"]:
-                return {
-                    **snap,
-                    "error": "未收到实时 /hric/motion/status，无法切换 AUTO 权限。请确认宿主机 rl_control.service 正在运行。",
-                    "next_action": "检查宿主机 rl_control.service",
-                }
+                return self._reply(
+                    snap,
+                    error="未收到实时 /hric/motion/status，无法切换 AUTO 权限。请确认宿主机 rl_control.service 正在运行。",
+                    next_action="检查宿主机 rl_control.service",
+                )
             if snap["authority"] == "AUTO":
-                return {
-                    **snap,
-                    "info": "当前已是 AUTO 上位机控制权限，无需重复切换。",
-                    "next_action": snap["recommended_next_action"],
-                }
+                return self._reply(
+                    snap,
+                    info="当前已是 AUTO 上位机控制权限，无需重复切换。",
+                    next_action=snap["recommended_next_action"],
+                )
             fsm = snap["fsm_state"]
             if fsm == FSM_PASSIVE:
-                return {
-                    **snap,
-                    "error": (
+                return self._reply(
+                    snap,
+                    error=(
                         "当前处于 PASSIVE（零力矩保护态），拒绝提前切入 AUTO："
                         "rl_control 在 AUTO 权限下会忽略 D 键回零指令，且不允许从 PASSIVE 直接 enter_loco。"
                         "请先确认有人扶机/吊架后调用 switch_mode(mode='enter_fixed_pose', password=...) 进入 FIXEDPOSE 回零站立，"
                         "再调用 enable_auto。"
                     ),
-                    "next_action": "switch_mode(mode='enter_fixed_pose', password=...) -> switch_mode(mode='enable_auto', password=...) -> switch_mode(mode='enter_loco')",
-                }
+                    next_action="switch_mode(mode='enter_fixed_pose', password=...) -> switch_mode(mode='enable_auto', password=...) -> switch_mode(mode='enter_loco')",
+                )
             if fsm == FSM_RUN_MODE:
-                return {
-                    **snap,
-                    "error": (
+                return self._reply(
+                    snap,
+                    error=(
                         "当前处于高速 RUN_MODE（MANUAL 权限），拒绝直接切入 AUTO 交权。"
                         "请先由操作员用遥控器减速停稳切回 LOCOMODE（E拨中+按A），或按 C 退回 PASSIVE。"
                     ),
-                    "next_action": "遥控器减速切回 LOCOMODE 后再调用 enable_auto",
-                }
+                    next_action="遥控器减速切回 LOCOMODE 后再调用 enable_auto",
+                )
             if fsm == FSM_TRANSITIONAL:
-                return {
-                    **snap,
-                    "error": f"当前处于过渡态（{snap['walk_mode_name']}），请等待过渡完成后再切换 AUTO 权限。",
-                    "next_action": "等待当前过渡完成",
-                }
+                return self._reply(
+                    snap,
+                    error=f"当前处于过渡态（{snap['walk_mode_name']}），请等待过渡完成后再切换 AUTO 权限。",
+                    next_action="等待当前过渡完成",
+                )
             if fsm not in (FSM_FIXED_POSE, FSM_LOCO_MODE):
-                return {
-                    **snap,
-                    "error": f"当前状态为 {fsm}，仅允许在 FIXEDPOSE 或 LOCOMODE 下切入 AUTO 权限。",
-                    "next_action": snap["recommended_next_action"],
-                }
+                return self._reply(
+                    snap,
+                    error=f"当前状态为 {fsm}，仅允许在 FIXEDPOSE 或 LOCOMODE 下切入 AUTO 权限。",
+                    next_action=snap["recommended_next_action"],
+                )
             return self._toggle_authority_closed_loop(True)
 
         if mode == "disable_auto":
             if snap["env_stopped_latched"]:
-                return {
-                    **snap,
-                    "error": "已触发不可逆 emergency_stop 锁死，rl_control 主循环已停止。请先重启宿主机 rl_control.service。",
-                    "next_action": "重启宿主机 rl_control.service",
-                }
+                return self._reply(
+                    snap,
+                    error="已触发不可逆 emergency_stop 锁死，rl_control 主循环已停止。请先重启宿主机 rl_control.service。",
+                    next_action="重启宿主机 rl_control.service",
+                )
             if not snap["motion_available"]:
-                return {
-                    **snap,
-                    "error": "未收到实时 /hric/motion/status，无法确认权限切换。请确认宿主机 rl_control.service 正在运行。",
-                    "next_action": "检查宿主机 rl_control.service",
-                }
+                return self._reply(
+                    snap,
+                    error="未收到实时 /hric/motion/status，无法确认权限切换。请确认宿主机 rl_control.service 正在运行。",
+                    next_action="检查宿主机 rl_control.service",
+                )
             if snap["authority"] == "MANUAL":
-                return {
-                    **snap,
-                    "info": "当前已是 MANUAL 遥控器控制权限，无需重复切换。",
-                    "next_action": snap["recommended_next_action"],
-                }
+                return self._reply(
+                    snap,
+                    info="当前已是 MANUAL 遥控器控制权限，无需重复切换。",
+                    next_action=snap["recommended_next_action"],
+                )
             return self._toggle_authority_closed_loop(False)
 
         # ── return_passive (C key, recoverable) ──────────────────────────────
         if mode == "return_passive":
             if snap["env_stopped_latched"]:
-                return {
-                    **snap,
-                    "error": "已触发不可逆 emergency_stop 锁死，return_passive 无法恢复。请先重启宿主机 rl_control.service。",
-                    "next_action": "重启宿主机 rl_control.service",
-                }
+                return self._reply(
+                    snap,
+                    error="已触发不可逆 emergency_stop 锁死，return_passive 无法恢复。请先重启宿主机 rl_control.service。",
+                    next_action="重启宿主机 rl_control.service",
+                )
             if not snap["motion_available"]:
-                return {
-                    **snap,
-                    "error": "未收到实时 /hric/motion/status，无法确认 return_passive（如属紧急情况请直接调用 emergency_stop）。",
-                    "next_action": "检查 rl_control.service，或紧急时直接调用 switch_mode(mode='emergency_stop')",
-                }
+                return self._reply(
+                    snap,
+                    error="未收到实时 /hric/motion/status，无法确认 return_passive（如属紧急情况请直接调用 emergency_stop）。",
+                    next_action="检查 rl_control.service，或紧急时直接调用 switch_mode(mode='emergency_stop')",
+                )
             if snap["fsm_state"] == FSM_PASSIVE and snap["authority"] == "MANUAL":
-                return {
-                    **snap,
-                    "info": "当前已在 PASSIVE 保护态（MANUAL 权限），无需重复操作。",
-                    "next_action": snap["recommended_next_action"],
-                }
+                return self._reply(
+                    snap,
+                    info="当前已在 PASSIVE 保护态（MANUAL 权限），无需重复操作。",
+                    next_action=snap["recommended_next_action"],
+                )
             return self._handle_return_passive()
 
         # ── enter_fixed_pose (D key: PASSIVE + MANUAL -> FIXEDPOSE) ──────────
         if mode == "enter_fixed_pose":
             if snap["env_stopped_latched"]:
-                return {
-                    **snap,
-                    "error": "已触发不可逆 emergency_stop 锁死，无法回零起立。请先重启宿主机 rl_control.service。",
-                    "next_action": "重启宿主机 rl_control.service",
-                }
+                return self._reply(
+                    snap,
+                    error="已触发不可逆 emergency_stop 锁死，无法回零起立。请先重启宿主机 rl_control.service。",
+                    next_action="重启宿主机 rl_control.service",
+                )
             estop_err = self._estop_gate_error(snap)
             if estop_err is not None:
-                return {**snap, "error": f"拒绝回零起立：{estop_err}", "next_action": "解除急停并确认 /power/status 正常"}
+                return self._reply(snap, error=f"拒绝回零起立：{estop_err}", next_action="解除急停并确认 /power/status 正常")
             if not snap["motion_available"]:
-                return {
-                    **snap,
-                    "error": "未收到实时 /hric/motion/status，拒绝回零起立。请确认宿主机 rl_control.service 正在运行。",
-                    "next_action": "检查宿主机 rl_control.service",
-                }
+                return self._reply(
+                    snap,
+                    error="未收到实时 /hric/motion/status，拒绝回零起立。请确认宿主机 rl_control.service 正在运行。",
+                    next_action="检查宿主机 rl_control.service",
+                )
             fsm = snap["fsm_state"]
             if fsm == FSM_FIXED_POSE:
-                return {
-                    **snap,
-                    "info": "当前已在 FIXEDPOSE 回零站立态，无需重复回零。",
-                    "next_action": snap["recommended_next_action"],
-                }
+                return self._reply(
+                    snap,
+                    info="当前已在 FIXEDPOSE 回零站立态，无需重复回零。",
+                    next_action=snap["recommended_next_action"],
+                )
             if fsm in (FSM_LOCO_MODE, FSM_RUN_MODE):
-                return {
-                    **snap,
-                    "error": (
+                return self._reply(
+                    snap,
+                    error=(
                         f"当前处于 {fsm} 行走/奔跑模式，严禁直接回零（官方安全规范：行走/奔跑中不能直接按 D）。"
                         "请先调用 loco.stop_move 停步，确认有人扶机/吊架后调用 switch_mode(mode='return_passive', password=...) 回到 PASSIVE，再执行 enter_fixed_pose。"
                     ),
-                    "next_action": "loco.stop_move -> switch_mode(mode='return_passive', password=...) -> switch_mode(mode='enter_fixed_pose', password=...)",
-                }
+                    next_action="loco.stop_move -> switch_mode(mode='return_passive', password=...) -> switch_mode(mode='enter_fixed_pose', password=...)",
+                )
             if fsm == FSM_TRANSITIONAL:
-                return {
-                    **snap,
-                    "error": f"当前处于过渡态（{snap['walk_mode_name']}），请等待过渡完成后再操作。",
-                    "next_action": "等待当前状态过渡完成",
-                }
+                return self._reply(
+                    snap,
+                    error=f"当前处于过渡态（{snap['walk_mode_name']}），请等待过渡完成后再操作。",
+                    next_action="等待当前状态过渡完成",
+                )
             if fsm != FSM_PASSIVE:
-                return {
-                    **snap,
-                    "error": f"当前状态为 {fsm}，仅允许从 PASSIVE 保护态执行 enter_fixed_pose。",
-                    "next_action": "先在护机下调用 switch_mode(mode='return_passive', password=...) 回到 PASSIVE",
-                }
+                return self._reply(
+                    snap,
+                    error=f"当前状态为 {fsm}，仅允许从 PASSIVE 保护态执行 enter_fixed_pose。",
+                    next_action="先在护机下调用 switch_mode(mode='return_passive', password=...) 回到 PASSIVE",
+                )
             # Critical rl_control rule (main.py:332): D key is ignored while in AUTO mode!
             if snap["authority"] != "MANUAL":
-                return {
-                    **snap,
-                    "error": (
+                return self._reply(
+                    snap,
+                    error=(
                         "当前处于 AUTO（上位机控制，is_console_control=true），rl_control 底层会忽略 D 键回零指令。"
                         "请先调用 switch_mode(mode='disable_auto', password=...) 切回 MANUAL 权限，再调用 enter_fixed_pose。"
                     ),
-                    "next_action": "switch_mode(mode='disable_auto', password=...) -> switch_mode(mode='enter_fixed_pose', password=...)",
-                }
+                    next_action="switch_mode(mode='disable_auto', password=...) -> switch_mode(mode='enter_fixed_pose', password=...)",
+                )
             return self._launch_enter_fixed_pose()
 
         # ── enter_loco (SetMotionMode(3): FIXEDPOSE/RUN_MODE + AUTO -> LOCO) ─
         if snap["env_stopped_latched"]:
-            return {
-                **snap,
-                "error": "已触发不可逆 emergency_stop 锁死，无法切入 LOCOMODE。请先重启宿主机 rl_control.service。",
-                "next_action": "重启宿主机 rl_control.service",
-            }
+            return self._reply(
+                snap,
+                error="已触发不可逆 emergency_stop 锁死，无法切入 LOCOMODE。请先重启宿主机 rl_control.service。",
+                next_action="重启宿主机 rl_control.service",
+            )
 
         estop_err = self._estop_gate_error(snap)
         if estop_err is not None:
-            return {**snap, "error": f"Cannot enter_loco: {estop_err}", "next_action": "解除急停并确认 /power/status 正常"}
+            return self._reply(snap, error=f"Cannot enter_loco: {estop_err}", next_action="解除急停并确认 /power/status 正常")
 
         if not snap["motion_available"]:
-            return {
-                **snap,
-                "error": "Cannot read fresh /hric/motion/status from rl_control. Refusing mode switch.",
-                "next_action": "检查宿主机 rl_control.service 状态",
-            }
+            return self._reply(
+                snap,
+                error="Cannot read fresh /hric/motion/status from rl_control. Refusing mode switch.",
+                next_action="检查宿主机 rl_control.service 状态",
+            )
 
         fsm = snap["fsm_state"]
         if fsm == FSM_LOCO_MODE:
-            return {
-                **snap,
-                "info": f"当前已在 LOCOMODE 平衡行走模式（{snap['walk_mode_name']}）。",
-                "next_action": snap["recommended_next_action"],
-            }
+            return self._reply(
+                snap,
+                info=f"当前已在 LOCOMODE 平衡行走模式（{snap['walk_mode_name']}）。",
+                next_action=snap["recommended_next_action"],
+            )
 
         if fsm == FSM_TRANSITIONAL:
-            return {
-                **snap,
-                "error": f"Robot is mid-transition ({snap['walk_mode_name']}). Wait for transition to finish.",
-                "next_action": "等待当前过渡完成",
-            }
+            return self._reply(
+                snap,
+                error=f"Robot is mid-transition ({snap['walk_mode_name']}). Wait for transition to finish.",
+                next_action="等待当前过渡完成",
+            )
 
         if fsm == FSM_PASSIVE:
             if snap["authority"] == "AUTO":
@@ -1547,39 +1592,39 @@ class LocoPlugin:
                     "② switch_mode(mode='enable_auto', password=...) 切到 AUTO → "
                     "③ switch_mode(mode='enter_loco')"
                 )
-            return {
-                **snap,
-                "error": f"当前处于 PASSIVE（零力矩保护态），不能直接进 LOCOMODE。请按顺序执行：{step_hint}",
-                "next_action": step_hint,
-            }
+            return self._reply(
+                snap,
+                error=f"当前处于 PASSIVE（零力矩保护态），不能直接进 LOCOMODE。请按顺序执行：{step_hint}",
+                next_action=step_hint,
+            )
 
         if fsm not in (FSM_FIXED_POSE, FSM_RUN_MODE):
-            return {
-                **snap,
-                "error": f"当前状态 {fsm}（walk_mode={snap['walk_mode']}）不允许直接 enter_loco。",
-                "next_action": snap["recommended_next_action"],
-            }
+            return self._reply(
+                snap,
+                error=f"当前状态 {fsm}（walk_mode={snap['walk_mode']}）不允许直接 enter_loco。",
+                next_action=snap["recommended_next_action"],
+            )
 
         if snap["authority"] != "AUTO":
-            return {
-                **snap,
-                "error": (
+            return self._reply(
+                snap,
+                error=(
                     "当前处于 MANUAL（遥控器控制，is_console_control=false），rl_control 会拒绝 ROS SetMotionMode。"
                     "请先调用 switch_mode(mode='enable_auto', password=...)（或遥控器按 E下+F下+A）切换到 AUTO 权限后再执行 enter_loco。"
                 ),
-                "next_action": "switch_mode(mode='enable_auto', password=...) -> switch_mode(mode='enter_loco')",
-            }
+                next_action="switch_mode(mode='enable_auto', password=...) -> switch_mode(mode='enter_loco')",
+            )
 
         tilt = snap.get("tilt_deg")
         if tilt is not None and tilt > self._max_enter_loco_tilt_deg:
-            return {
-                **snap,
-                "error": (
+            return self._reply(
+                snap,
+                error=(
                     f"机身倾角为 {tilt:.1f}°（超过安全上限 {self._max_enter_loco_tilt_deg:.1f}°，posture={snap['posture']}）。"
                     "请先扶正机器人直立站稳后再执行 enter_loco。"
                 ),
-                "next_action": "扶正机器人保持直立（倾角 <= 20°）后重试 switch_mode(mode='enter_loco')",
-            }
+                next_action="扶正机器人保持直立（倾角 <= 20°）后重试 switch_mode(mode='enter_loco')",
+            )
 
         self._pause_loco_servo("switch_mode.enter_loco")
         self._cancel_active_move(send_zero=True, notify_cancelled=True)

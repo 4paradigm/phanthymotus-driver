@@ -350,11 +350,12 @@ def test_switch_mode_refuses_passive_manual_estop_tilted_stale_and_forbidden():
     res = loco.dispatch("enter_loco", {})
     assert "error" in res and "急停" in res["error"] and not backend.mode_calls
 
-    # 5) FIXEDPOSE + AUTO but tilted 30 deg -> refused
+    # 5) FIXEDPOSE + AUTO but tilted 30 deg -> refused, with error & next_action FIRST in dict
     q30 = (math.cos(math.radians(15)), math.sin(math.radians(15)), 0.0, 0.0)
     _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=True, quat=q30)
     res = loco.dispatch("enter_loco", {})
     assert "error" in res and "倾角" in res["error"] and not backend.mode_calls
+    assert list(res.keys())[:2] == ["error", "next_action"]
 
     # 6) Forbidden raw / non-existent modes -> refused
     for bad in ("damp", "zero_torque", "passive", "run", "run_mode", "lie2standup", "standup2lie"):
@@ -806,6 +807,10 @@ def test_fsm_state_resolution_when_walk_mode_stuck_at_zero():
     hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active)
     fsm2, src2 = hub.resolve_fsm_state()
     assert fsm2 == FSM_FIXED_POSE and src2 == "cmd_ctrl_fixed_pose"
+    # description in get_current_mode MUST reflect FIXEDPOSE, never contradict with "PASSIVE"
+    snap_fp = LocoPlugin({}, "omni_test", hub, FakeMotionBackend()).dispatch("get_current_mode", {})
+    assert snap_fp["fsm_state"] == FSM_FIXED_POSE
+    assert "FIXEDPOSE" in snap_fp["description"] and "PASSIVE" not in snap_fp["description"]
 
     # 3) Switch to AUTO (walk_mode STILL 0, actual q ALREADY at FIXED_POSE target!) -> enter_loco accepted,
     #    and once /body/cmd_ctrl diverges from static FixedPose angles, enter_loco confirms LOCOMODE!
@@ -1350,17 +1355,21 @@ def test_remote_event_prefers_sbus_and_does_not_flicker_against_body_status(tmp_
     assert hb["source"] == "/sbus_data/event"
     assert hb["btn_a"] == -1
 
-    # Also verify _relax_fastdds_shm_permissions relaxes 0644 fastrtps_* files only
+    # Also verify _relax_fastdds_shm_permissions relaxes BOTH fastrtps_* AND sem.fastrtps_* only
     import os
     import host_services
     shm_f = tmp_path / "fastrtps_test123"
+    sem_f = tmp_path / "sem.fastrtps_port7004_mutex"
     other_f = tmp_path / "other_file"
     shm_f.write_bytes(b"x")
+    sem_f.write_bytes(b"s")
     other_f.write_bytes(b"y")
     os.chmod(shm_f, 0o644)
+    os.chmod(sem_f, 0o644)
     os.chmod(other_f, 0o644)
-    assert host_services._relax_fastdds_shm_permissions(str(tmp_path)) == 1
+    assert host_services._relax_fastdds_shm_permissions(str(tmp_path)) == 2
     assert (os.stat(shm_f).st_mode & 0o777) == 0o666
+    assert (os.stat(sem_f).st_mode & 0o777) == 0o666
     assert (os.stat(other_f).st_mode & 0o777) == 0o644
 
 
