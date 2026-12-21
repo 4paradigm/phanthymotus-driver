@@ -49,7 +49,7 @@
 
 - **对称坐标**：画布输入（`move` / `move_separate`）、`info.current_deg` 与返回 `target_deg` 均为度且采用对称坐标——左臂等于 URDF 原始角度，右臂等于原始角度乘实时 URDF 推导的矢状面镜像符号 `(-1, 1, -1, 1, -1, 1, -1)`，同一数值在左右臂产生对称动作；`config.yaml` 中的 `home_pose_deg` 属工程配置，按 URDF 关节名使用原始角度。URDF 缺失时 fail-closed 拒绝；镜像推导失败时拒绝 `right`/`both`/`r_*`，仅保留左臂。
 - **安全限制与默认状态**：按实时 URDF 限位、单步转角上限 `max_step_deg`（默认 30°）、单关节限速 `max_speed_deg_s`（默认 30°/s；未填时长按 20°/s 估算，超出 `max_duration_s` 拒绝）及关节反馈新鲜度校验。`config.yaml` 默认 `enabled: false` 且未加入 `driver.yaml`。
-- **实机状态（2026-12-21）**：已实机验证 `move_components_json mode=1`、7 关节命名与物理方向、`side=both` 对称镜像及 `max_step_deg` 越步拦截；未验证：`home` 预设 `avatar_downward` 尚未实机执行，长时间/大角度运动未测。
+- **实机状态（2026-12-21）**：已实机验证 `move_components_json mode=1`、7 关节命名与物理方向、`side=both` 对称镜像及 `max_step_deg` 越步拦截；`home` 预设 `avatar_downward` 已实机执行；未验证：英文文案、右臂对称坐标与预设 `home` 忽略画布默认 `side` 的修复（4ec8497b）尚未重新上机（右臂换算沿用已实机验证的 `both` 镜像符号），长时间/大角度运动未测。
 
 ### lifting — 与 Panther 参数一致
 
