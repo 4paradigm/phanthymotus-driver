@@ -169,6 +169,8 @@ plugins:
     playback_stiffness: [200.0, 30.0, 30.0, 15.0, 30.0, 15.0, 40.0, 40.0, 20.0, 40.0, 20.0, 100.0, 100.0]
     playback_damping: [3.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 3.0, 3.0]
     recordings_dir: "/opt/phanthy-motus/data/recordings"
+  motion_speed_control:
+    enabled: true
   teleop_control:
     enabled: true
     mode: "shadow"           # shadow (safe VR preview) | live (100Hz dual-arm override)

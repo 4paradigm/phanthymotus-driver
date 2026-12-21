@@ -183,6 +183,7 @@ class T800DeviceBundle:
             _t800_acp_preflight,
             _t800_acp_status,
         )
+        from playback_speed import PlaybackSpeedCard
         from teleop_control import TeleopControlPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
@@ -302,6 +303,10 @@ class T800DeviceBundle:
                 motion_recorder.interrupt_motion,
                 motion_recorder.motion_active,
             )
+            if plugins.get("motion_speed_control", {}).get("enabled", True):
+                speed_card = PlaybackSpeedCard(motion_recorder)
+                instances[speed_card.PREFIX] = speed_card
+                self._plugins.append(speed_card)
 
         head_config = plugins.get("head", {})
         if head_config.get("enabled", True) and "joint_plan" in instances:

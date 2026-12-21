@@ -63,4 +63,5 @@ cards:
   - { name: depth,                   type: sensor }
   - { name: gait,                    type: actuator }
   - { name: motion_recorder,         type: actuator }
+  - { name: motion_speed_control,    type: actuator }
   - { name: teleop_control,          type: actuator }

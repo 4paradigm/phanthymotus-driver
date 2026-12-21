@@ -47,6 +47,7 @@ from control import (
     T800_JOINT_INDEX,
     T800_JOINT_NAMES,
     ControlValidationError,
+    JointTrajectoryInterpolator,
     RepeatingCommand,
     action_schema,
     array_property,
@@ -55,7 +56,7 @@ from control import (
     joint_payload,
     list_or_default,
     optional_floats,
-    resample_joint_trajectory,
+    prepare_joint_trajectory,
     sensor_action_schema,
     sensor_tool,
     validate_joint_indices,
@@ -66,6 +67,7 @@ from control import (
     validate_recording_frames,
 )
 from native_sdk import NativeSdkManager
+from playback_speed import COMPLETION_TIMEOUT, ReplayTempo, speed_error, validate_speed_scale
 
 
 _BEST_EFFORT = QoSProfile(
@@ -8178,6 +8180,11 @@ class MotionRecorderPlugin:
         self._playback_thread: threading.Thread | None = None
         self._playback_stop = threading.Event()
         self._playback_generation = 0
+        # Some platforms have a monotonic clock coarser than a playback tick.
+        self._coarse_clock = time.get_clock_info("monotonic").resolution >= 1 / self._playback_rate_hz
+        self._playback_clock_ns = time.perf_counter_ns if self._coarse_clock else time.monotonic_ns
+        self._replay_tempo: ReplayTempo | None = None
+        self._replay_phase = "idle"
         self._playing = False
         self._playback_label = ""
         self._playback_frame = 0
@@ -8225,9 +8232,12 @@ class MotionRecorderPlugin:
             },
             "运动录制/回放动作",
         )
+        # Without a holder resource Core also blocks the independent tempo card.
+        # Both actions switch balance mode and reset before upper-body control.
+        input_schema["x-resource"] = ["base", "leg", "waist", "arm_l", "arm_r", "head"]
         input_schema["x-completion"] = {
             "actions": ["record_start", "play"],
-            "timeout": 3600,
+            "timeout": COMPLETION_TIMEOUT,
         }
         input_schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_playback"},
@@ -9038,6 +9048,36 @@ class MotionRecorderPlugin:
             ),
         }
 
+    def set_playback_speed(self, requested) -> dict:
+        try:
+            requested = validate_speed_scale(requested)
+        except ValueError as exc:
+            return speed_error(str(exc))
+        with self._lock:
+            if not self._playing or self._playback_stop.is_set() or self._replay_phase == "idle":
+                return speed_error("no_adjustable_replay")
+            if self._replay_phase == "blending":
+                return speed_error("replay_blending")
+            if self._replay_phase != "playing" or self._replay_tempo is None:
+                return speed_error("unadjustable_initial_speed")
+            return {
+                "state": "playing",
+                "action_id": self._playback_action_id,
+                **self._replay_tempo.set_speed(requested, self._playback_clock_ns),
+            }
+
+    def playback_speed_status(self) -> dict:
+        with self._lock:
+            if not self._playing or self._playback_stop.is_set() or self._replay_phase == "idle":
+                return {"active": False, "phase": "idle", "action_id": None}
+            tempo = self._replay_tempo
+            return {
+                "active": tempo is not None,
+                "phase": self._replay_phase,
+                "action_id": self._playback_action_id,
+                **(tempo.status(self._playback_clock_ns()) if tempo else {}),
+            }
+
     def _start_playback_after_reset(
         self,
         frames: list[dict],
@@ -9048,17 +9088,26 @@ class MotionRecorderPlugin:
     ) -> None:
         with self._lock:
             current_positions = list(self._latest_joint_positions or [])
-        samples = resample_joint_trajectory(
-            frames,
-            joint_indices=self._upper_indices,
+        trajectory = JointTrajectoryInterpolator(frames, self._upper_indices)
+        minimum, maximum = trajectory.speed_bounds(speed_scale)
+        realtime = ReplayTempo.MIN_SCALE <= speed_scale <= ReplayTempo.MAX_SCALE
+        samples = prepare_joint_trajectory(
+            trajectory,
             current_positions=current_positions,
             playback_rate_hz=self._playback_rate_hz,
             speed_scale=speed_scale,
             entry_blend_sec=self._entry_blend_sec,
             max_samples=self._MAX_PLAYBACK_SAMPLES,
+            realtime=realtime,
         )
+        if realtime:
+            # A later slowdown must still respect the recorder's sample cap.
+            body_seconds = (self._MAX_PLAYBACK_SAMPLES - len(samples) - 1) / self._playback_rate_hz
+            minimum = max(minimum, trajectory.duration_1x / body_seconds)
 
         with self._lock:
+            if stop_event.is_set():
+                raise RuntimeError("playback cancelled")
             active_thread = self._playback_thread
             if active_thread is not None and active_thread.is_alive():
                 if self._playback_stop.is_set():
@@ -9070,6 +9119,8 @@ class MotionRecorderPlugin:
             generation = self._playback_generation
             self._playback_stop = stop_event
             self._playing = True
+            self._replay_phase = "blending"
+            self._replay_tempo = None
             self._playback_label = label
             self._playback_frame = 0
             self._playback_action_id = action_id
@@ -9078,40 +9129,69 @@ class MotionRecorderPlugin:
         def run():
             published = 0
             try:
-                period = 1.0 / self._playback_rate_hz
-                deadline = time.monotonic()
-                for i, (position, velocity) in enumerate(samples):
+                period_ns = round(1e9 / self._playback_rate_hz)
+                deadline = self._playback_clock_ns()
+                entry_ticks = math.ceil(self._entry_blend_sec * self._playback_rate_hz)
+                while not stop_event.is_set():
+                    wait_time = (deadline - self._playback_clock_ns()) / 1e9
+                    if wait_time > 0:
+                        if self._coarse_clock:
+                            time.sleep(wait_time)
+                        elif stop_event.wait(wait_time):
+                            break
                     if stop_event.is_set():
                         break
                     mode_error = self._lower_body_balance_error("playback")
                     if mode_error:
                         raise RuntimeError(mode_error["error"])
-                    now = time.monotonic()
-                    if now - deadline > period:
-                        deadline = now
-                    wait_time = deadline - time.monotonic()
-                    if wait_time > 0 and stop_event.wait(wait_time):
-                        break
-
                     with self._lock:
-                        if generation != self._playback_generation:
+                        if stop_event.is_set() or generation != self._playback_generation:
                             break
-                        self._playback_frame = min(
-                            len(frames) - 1,
-                            int(i * len(frames) / max(1, len(samples))),
-                        )
-                        self._playback_label = label
-                    if stop_event.is_set():
-                        break
+                        now_ns = self._playback_clock_ns()
+                        if published == entry_ticks:
+                            self._replay_phase = "playing"
+                            if realtime:
+                                self._replay_tempo = ReplayTempo(
+                                    now_ns, max_scale=maximum,
+                                    min_scale=minimum, initial_scale=speed_scale,
+                                )
+                        tempo = self._replay_tempo
+                        if tempo is not None:
+                            cursor, scale = tempo.sample(now_ns)
+                    if tempo is None:
+                        position, velocity = samples[published]
+                        finished = published == len(samples) - 1 and not realtime
+                        frame = int(published * len(frames) / len(samples)) if not realtime else 0
+                    else:
+                        t = min(trajectory.duration_1x, cursor / 1e9)
+                        pos, vel = trajectory.sample(t)
+                        position = pos.tolist()
+                        velocity = (vel * scale).tolist()
+                        frame = int(np.searchsorted(trajectory.timestamps, t, side="right")) - 1
+                        finished = t >= trajectory.duration_1x
+                    with self._lock:
+                        if stop_event.is_set() or generation != self._playback_generation:
+                            break
+                        self._playback_frame = frame
+                    # Never hold the recorder lock across a potentially blocking ROS
+                    # publish: interrupt_motion must be able to release immediately.
                     self._publish_override(position, velocity, weight=1.0)
                     published += 1
-                    deadline += period
+                    if finished:
+                        break
+                    deadline += period_ns
+                    if deadline <= now_ns:
+                        deadline = now_ns + period_ns
             except Exception as exc:
                 with self._lock:
-                    self._last_playback_error = str(exc)
+                    if generation == self._playback_generation:
+                        self._last_playback_error = str(exc)
             finally:
                 with self._lock:
                     owns_generation = generation == self._playback_generation
+                    if owns_generation:
+                        self._replay_tempo = None
+                        self._replay_phase = "idle"
                 try:
                     if owns_generation:
                         self._publish_override_release()
@@ -9124,7 +9204,7 @@ class MotionRecorderPlugin:
                         if owns_generation:
                             self._playing = False
                             self._playback_label = ""
-                        error = self._last_playback_error
+                        error = self._last_playback_error if owns_generation else None
                         if owns_generation and self._playback_action_id == action_id:
                             self._playback_action_id = None
                     completion = (
