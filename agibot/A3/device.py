@@ -899,13 +899,13 @@ class A3Nodes:
         self.loco_odometry = None
         # One leg-odometry subscription feeds both the loco card's turn
         # confirmation and the odom card's stream; create it when either is on.
-        from leg_odometry import LegOdometryStream
+        from leg_odometry import SOURCE_TOPIC, LegOdometryStream
         self.leg_odom = LegOdometryStream(config.get("plugins", {}).get("odom"))
         if (config.get("plugins", {}).get("loco", {}).get("enabled")
                 or self.leg_odom.enabled):
             try:
                 from nav_msgs.msg import Odometry
-                self.robot.create_subscription(Odometry, "/legged_odometry_node/legged_odometry",
+                self.robot.create_subscription(Odometry, SOURCE_TOPIC,
                                                self._on_loco_odometry, sensor_qos)
             except ImportError as exc:
                 print(f"[loco] leg odometry unavailable: {exc}", flush=True)
@@ -936,11 +936,13 @@ class A3Nodes:
         self._imu_pub = self.core.create_publisher(
             String, _core_topic(namespace, "state/imu"), 5)
         self._odom_pub = None
+        self._odom_timer = None
         if self.leg_odom.enabled:
             self._odom_pub = self.core.create_publisher(
                 String, _core_topic(namespace, "state/odom"), 5)
             if hasattr(self.robot, "create_timer"):
-                self.robot.create_timer(1.0 / self.leg_odom.rate_hz, self._publish_odom)
+                self._odom_timer = self.robot.create_timer(
+                    1.0 / self.leg_odom.rate_hz, self._publish_odom)
         self._media_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="a3_media")
         # rclpy's default callback group is mutually exclusive.  A high-rate
         # JointState callback can otherwise occupy the only group while image

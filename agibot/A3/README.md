@@ -155,21 +155,18 @@ newest pose, so every reading is averaged rather than sampled.
   published as `null` until they have been measured against a known trajectory
   on the robot.
 - The node publishes its twist in the **odometry frame**, not in
-  `child_frame_id`. Measured on the robot (2026-12-18): over one straight walk
-  the integral of the twist equalled the change in pose to 5 mm, `(-1.22,
-  -2.47)` m for both. The card rotates each reading's twist by that reading's
-  own yaw into the body frame, so `frame: body` describes what it publishes;
-  the node's own values are in `vendor.twist_odom`, with the yaw used in
-  `vendor.yaw`. `frame: body` rests on a robot test the same day, which settles
-  the rotation but not the scale: every distance and angle in it is the node's
-  own reading. A 1.03 m strafe left integrated to 1.01 m left and -0.18 m
-  forward, and a walk after a right turn integrated to 1.61 m forward and
-  0.03 m right while the heading changed by -83°, so the twist follows the
-  robot and not a fixed axis. A 2.98 m walk integrated to 2.93 m forward and
-  0.16 m left. A left turn read +102° in pose and +102° integrated, a right
-  turn -83° and -80°. **Not yet measured**: the scale of the twist and of the
-  pose against ground truth, which takes a tape-measured walk and a full turn
-  in place (README_dev.md, "Verifying `frame`").
+  `child_frame_id`: passed on unchanged, a walk straight ahead did not read as
+  forward motion (2026-12-18). The card rotates each reading's twist by that
+  reading's own yaw into the body frame, so `frame: body` describes what it
+  publishes; the node's own values are in `vendor.twist_odom`, with the yaw
+  used in `vendor.yaw`.
+- `frame: body` was checked on the robot the same day by a strafe left and by
+  a walk after a right turn: in both, the integrated twist followed the
+  robot's heading rather than a fixed axis. The node's own pose change is not
+  taken as evidence, as README_dev.md ("Verifying `frame`") rules out. The
+  readings are in `info()` under `odom_measured`.
+- **Not yet measured**: the scale of the twist and of the pose against ground
+  truth, which takes a tape-measured walk and a full turn in place.
 - `pose` is dead reckoning from wherever the node started (`pose_drift`:
   `unbounded`), in the node's own frame (`vendor.frame_id`). It is not a map
   pose; `controlled_spatial` is the card for that.
@@ -186,8 +183,11 @@ newest pose, so every reading is averaged rather than sampled.
   because agent-core does not forward `info()["odom_interface"]` to navi.
   Declaring `stamp_source: robot` is not the fix: the robot's clock may run up
   to 2 s ahead of the host, and navi drops a sample stamped after its own
-  clock. navi should accept a declaration without `timing` as receipt-time
-  semantics; that change belongs to phanthymotus.
+  clock. The fix belongs to phanthymotus: navi should accept a declaration
+  without `timing` as receipt-time semantics. **It must land before** the
+  agent-core change that forwards `info()["odom_interface"]` to navi, otherwise
+  the first deployment of that forwarding makes navi on an A3 report this
+  declaration invalid.
 
 The subscription is shared with `loco`, which reads the same topic to confirm
 relative turns; it exists when either card is enabled.

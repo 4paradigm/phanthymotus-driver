@@ -15,15 +15,15 @@ Only vx/vy/wz are declared. They are the axes this leg odometry is used for
 measured against a known trajectory on the robot.
 
 The node states its twist in the odometry frame, not in ``child_frame_id`` as
-nav_msgs/Odometry prescribes. Measured on the robot (2026-12-18): over one
-straight walk the integral of the twist equalled the change in pose to 5 mm,
-``(-1.22, -2.47)`` m for both. Passed on unchanged, that split a forward walk
-into -1.22 m forward and -2.47 m left. So each reading's twist is rotated by
+nav_msgs/Odometry prescribes: passed on unchanged, a walk straight ahead did
+not read as forward motion (2026-12-18). So each reading's twist is rotated by
 that reading's own yaw into the body frame before the window is averaged. That
-this body frame has x forward and y left was confirmed on the robot the same
-day by a strafe and by a walk after a turn; the scale of the twist and of the
-pose against ground truth is not measured yet (README_dev.md, "Verifying
-`frame`").
+this body frame has x forward and y left was checked on the robot the same
+day by a strafe and by a walk after a turn, in which the integrated twist
+followed the robot's heading; the readings are in ``LegOdometryStream.MEASURED``.
+The node's own pose change is not taken as evidence (README_dev.md, "Verifying
+``frame``"). The scale of the twist and of the pose against ground truth is not
+measured yet.
 """
 
 from __future__ import annotations
@@ -39,6 +39,8 @@ AXES = ("vx", "vy", "wz")
 DEFAULT_RATE_HZ = 10.0
 # Above this the publish timer would only replay the vendor stream's own rate.
 MAX_RATE_HZ = 50.0
+# Readings kept while nothing drains the buffer, e.g. without a publish timer.
+MAX_BUFFERED = 50
 # The orientation envelope of LocoOdometry.from_odometry in device.py, which
 # reads the same orientation through orientation_yaw.
 MIN_QUAT_NORM_SQ = 0.9
@@ -129,6 +131,8 @@ class LegOdometryStream:
         with self._lock:
             # Unmeasured axes stay None: zero would claim the robot measured no
             # vertical motion, roll rate or pitch rate.
+            if len(self._burst) >= MAX_BUFFERED:
+                del self._burst[0]
             self._burst.append([body_vx, body_vy, None, None, None, wz])
             self._latest = {"pose": (x, y, z), "yaw": yaw, "twist_odom": (vx, vy, wz),
                             "frame_id": header.frame_id,

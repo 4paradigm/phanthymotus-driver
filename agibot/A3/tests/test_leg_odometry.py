@@ -88,6 +88,17 @@ class TestSample:
         assert odom_format.axis(sample, "wz") == pytest.approx(0.2)
         assert sample["vendor"]["samples"] == 2
 
+    def test_buffer_stays_bounded_when_nothing_drains_it(self, stream):
+        # Without a publish timer nothing calls sample(), so the vendor's
+        # stream must not accumulate for the life of the process.
+        buffered = importlib.import_module("agibot.A3.leg_odometry").MAX_BUFFERED
+        for index in range(buffered + 10):
+            stream.collect(make_msg(vx=index))
+        sample = stream.sample()
+        assert sample["vendor"]["samples"] == buffered
+        assert odom_format.axis(sample, "vx") == pytest.approx(
+            sum(range(10, buffered + 10)) / buffered)
+
     def test_unverified_axes_are_null_not_zero(self, stream):
         # The robot's node fills vz/wx/wy too; they are not declared until
         # measured on the robot, so they must not be passed on as numbers.
@@ -281,8 +292,7 @@ class TestNaviContract:
         # ages samples by its own receipt time, dropping the declaration and
         # reporting a degradation (see the README). Declaring `robot` would be
         # worse: a robot clock ahead of navi's gets its samples dropped.
-        timing = stream.interface.get("timing") or {}
-        assert timing.get("stamp_source") not in ("robot", "received")
+        assert "timing" not in stream.interface
 
     def test_interface_declares_the_axes_navi_reads(self, stream):
         # navi's `interface_provides(info, name)`: the schema and the provides list.
@@ -365,6 +375,7 @@ class TestWiring:
         nodes._on_loco_odometry(make_msg(vx=0.5, wz=0.1))
         assert publisher.published == []
         timer = next(t for t in nodes.robot.timers if t.callback == nodes._publish_odom)
+        assert timer is nodes._odom_timer
         assert timer.period == pytest.approx(0.1)
 
         timer.callback()
