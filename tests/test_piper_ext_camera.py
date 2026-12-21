@@ -23,7 +23,9 @@ from agilex.piper.ext_camera import (
     PiperExtCameraPlugin,
     SharedRealSenseSession,
     _Route,
+    _capture_worker,
     _channel_metadata,
+    _close_ipc,
     _drain_commands,
     _enumerate_in_child,
     _frame_id,
@@ -143,6 +145,7 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
 
     def test_status_reports_exited_worker_and_clears_error_on_recovery(self):
         session = SharedRealSenseSession("piper", "263122075308", domain_id=42)
+        session._last_spawn_mono = time.monotonic()  # inside backoff window so no auto-restart yet
         dead_proc = MagicMock()
         dead_proc.is_alive.return_value = False
         session._proc = dead_proc
@@ -161,6 +164,9 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
                 "routes": {"cam1": {"channel": "rgb", "frames": 3, "age_s": 0.05, "timeout_error": None}},
                 "metadata": {},
                 "profiles": {"rgb": {"width": 1280, "height": 720, "fps": 15}},
+                "device_name": "Intel RealSense D435",
+                "usb_type": "3.2",
+                "depth_scale_m": 0.001,
                 "error": None,
                 "reported_at": time.time(),
             }
@@ -169,6 +175,63 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
         self.assertEqual(st2["state"], "running")
         self.assertTrue(st2["fresh"])
         self.assertIsNone(st2["error"])
+        self.assertEqual(st2["device_name"], "Intel RealSense D435")
+        self.assertEqual(st2["usb_type"], "3.2")
+
+    def test_dead_worker_auto_restarts_after_backoff_and_closes_old_ipc(self):
+        session = SharedRealSenseSession("piper", "263122075308", domain_id=42)
+        dead_proc = MagicMock()
+        dead_proc.is_alive.return_value = False
+        old_cmds = MagicMock()
+        old_sq = MagicMock()
+        old_sq.get_nowait.side_effect = queue.Empty
+        session._proc = dead_proc
+        session._commands = old_cmds
+        session._status_queue = old_sq
+        session._routes["cam1"] = "rgb"
+        session._last_spawn_mono = time.monotonic() - 10.0  # past backoff
+
+        with patch.object(session, "_spawn_locked") as spawn_mock:
+            st = session.status_for("cam1")
+        spawn_mock.assert_called_once()
+        dead_proc.close.assert_called_once()
+        old_cmds.cancel_join_thread.assert_called_once()
+        old_cmds.close.assert_called_once()
+        old_sq.cancel_join_thread.assert_called_once()
+        old_sq.close.assert_called_once()
+        self.assertEqual(st["state"], "starting")
+
+    def test_capture_worker_reconnects_same_serial_and_clears_error(self):
+        attempts = []
+        cmds = queue.Queue()
+        status_q = queue.Queue(maxsize=10)
+        quit_ev = MagicMock()
+        quit_ev.is_set.side_effect = [False, False, True]
+        quit_ev.wait.return_value = False
+
+        def fake_once(ns, serial, routes, commands, qev, sq, *, domain_id=None, last_state=None):
+            attempts.append(serial)
+            if len(attempts) == 1:
+                raise RuntimeError("USB disconnected")
+            sq.put({"routes": {"cam1": {"channel": "rgb", "frames": 5, "age_s": 0.05, "timeout_error": None}},
+                    "metadata": {}, "profiles": {}, "error": None, "reported_at": time.time()})
+
+        with patch.object(camera, "_capture_once", side_effect=fake_once):
+            _capture_worker("piper", "263122075308", {"cam1": "rgb"}, cmds, quit_ev, status_q, domain_id=42)
+
+        self.assertEqual(attempts, ["263122075308", "263122075308"])
+        statuses = []
+        while not status_q.empty():
+            statuses.append(status_q.get_nowait())
+        self.assertEqual(statuses[0]["error"], "USB disconnected")
+        self.assertIsNone(statuses[-1]["error"])
+
+    def test_get_tools_does_not_block_or_spawn_synchronously_before_start(self):
+        called = []
+        plugin = PiperExtCameraPlugin(namespace="piper", enumerator=lambda: called.append(1) or [])
+        plugin.get_tools()
+        self.assertEqual(called, [])
+        plugin.stop()
 
     def test_terminate_process_escalates_on_wedged_worker(self):
         proc = MagicMock()

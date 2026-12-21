@@ -196,7 +196,13 @@ def _capture_worker(
 
     logsafe.install(check_fd=False)
     routes = {k: _Route(ch, time.monotonic()) for k, ch in initial_routes.items()}
-    last_state: dict[str, Any] = {"metadata": {}, "profiles": {}}
+    last_state: dict[str, Any] = {
+        "metadata": {},
+        "profiles": {},
+        "device_name": None,
+        "usb_type": None,
+        "depth_scale_m": None,
+    }
     while not quit_event.is_set():
         _drain_commands(commands, routes)
         if not routes:
@@ -213,7 +219,15 @@ def _capture_worker(
                 r.last_frame = None
             _push_status(
                 status_queue,
-                _build_worker_status(routes, last_state["metadata"], last_state["profiles"], str(exc)),
+                _build_worker_status(
+                    routes,
+                    last_state["metadata"],
+                    last_state["profiles"],
+                    str(exc),
+                    device_name=last_state["device_name"],
+                    usb_type=last_state["usb_type"],
+                    depth_scale_m=last_state["depth_scale_m"],
+                ),
             )
             if quit_event.wait(2.0):
                 break
@@ -224,6 +238,10 @@ def _build_worker_status(
     metadata: dict[str, dict[str, Any]],
     profiles: dict[str, dict[str, int]],
     error: str | None,
+    *,
+    device_name: str | None = None,
+    usb_type: str | None = None,
+    depth_scale_m: float | None = None,
 ) -> dict[str, Any]:
     now = time.monotonic()
     return {
@@ -238,6 +256,9 @@ def _build_worker_status(
         },
         "metadata": metadata,
         "profiles": profiles,
+        "device_name": device_name,
+        "usb_type": usb_type,
+        "depth_scale_m": depth_scale_m,
         "error": error,
         "reported_at": time.time(),
     }
@@ -278,6 +299,11 @@ def _capture_once(
 
     ctx = rs.context()
     dev = _select_realsense_by_serial(rs, ctx, serial_number)
+    device_name = (
+        str(dev.get_info(rs.camera_info.name)).strip()
+        if dev.supports(rs.camera_info.name)
+        else "Intel RealSense"
+    )
     usb_type = (
         str(dev.get_info(rs.camera_info.usb_type_descriptor)).strip()
         if dev.supports(rs.camera_info.usb_type_descriptor)
@@ -318,6 +344,9 @@ def _capture_once(
         if last_state is not None:
             last_state["metadata"] = metadata
             last_state["profiles"] = profiles
+            last_state["device_name"] = device_name
+            last_state["usb_type"] = usb_type
+            last_state["depth_scale_m"] = scale
 
         rclpy.init(domain_id=domain_id)
         rclpy_started = True
@@ -328,7 +357,13 @@ def _capture_once(
         for r in routes.values():
             r.requested = now_mono
         last_report = 0.0
-        _push_status(status_queue, _build_worker_status(routes, metadata, profiles, None))
+        _push_status(
+            status_queue,
+            _build_worker_status(
+                routes, metadata, profiles, None,
+                device_name=device_name, usb_type=usb_type, depth_scale_m=scale,
+            ),
+        )
 
         while not quit_event.is_set():
             _drain_commands(commands, routes)
@@ -399,7 +434,13 @@ def _capture_once(
                     route.last_frame = time.monotonic()
 
             if now_mono - last_report >= 0.2:
-                _push_status(status_queue, _build_worker_status(routes, metadata, profiles, None))
+                _push_status(
+                    status_queue,
+                    _build_worker_status(
+                        routes, metadata, profiles, None,
+                        device_name=device_name, usb_type=usb_type, depth_scale_m=scale,
+                    ),
+                )
                 last_report = now_mono
     finally:
         if ros_node is not None:
@@ -429,10 +470,32 @@ def _terminate_process(proc: Any) -> None:
     if proc.is_alive() and hasattr(proc, "kill"):
         proc.kill()
         proc.join(timeout=1.0)
+    if hasattr(proc, "close"):
+        try:
+            proc.close()
+        except Exception:
+            pass
+
+
+def _close_ipc(proc: Any, *queues: Any) -> None:
+    """Reap a worker process and close all associated multiprocessing queues without leaking."""
+    _terminate_process(proc)
+    for pipe_queue in queues:
+        if pipe_queue is not None:
+            try:
+                pipe_queue.cancel_join_thread()
+            except Exception:
+                pass
+            try:
+                pipe_queue.close()
+            except Exception:
+                pass
 
 
 class SharedRealSenseSession:
     """Parent-side handle to one spawned librealsense child process per USB serial."""
+
+    RESTART_BACKOFF_S = 2.0
 
     def __init__(self, namespace: str, serial_number: str, domain_id: int | None = None) -> None:
         self.namespace = namespace
@@ -445,6 +508,7 @@ class SharedRealSenseSession:
         self._quit: Any = None
         self._status_queue: Any = None
         self._proc: Any = None
+        self._last_spawn_mono: float = 0.0
         self._status: dict[str, Any] = {"routes": {}, "metadata": {}, "profiles": {}, "error": None}
 
     def is_empty(self) -> bool:
@@ -460,36 +524,49 @@ class SharedRealSenseSession:
             except queue.Empty:
                 break
 
+    def _detach_handles(self) -> tuple[Any, Any, Any]:
+        proc, cmds, sq = self._proc, self._commands, self._status_queue
+        self._proc = self._commands = self._status_queue = self._quit = None
+        return proc, cmds, sq
+
+    def _spawn_locked(self) -> None:
+        self._commands = self._ctx.Queue()
+        self._quit = self._ctx.Event()
+        self._status_queue = self._ctx.Queue(maxsize=4)
+        self._status = {"routes": {}, "metadata": {}, "profiles": {}, "error": None}
+        self._last_spawn_mono = time.monotonic()
+        self._proc = self._ctx.Process(
+            target=_capture_worker,
+            args=(
+                self.namespace,
+                self.serial_number,
+                dict(self._routes),
+                self._commands,
+                self._quit,
+                self._status_queue,
+                self.domain_id,
+            ),
+            name=f"piper-realsense-{self.serial_number}",
+            daemon=True,
+        )
+        self._proc.start()
+
     def register(self, instance_id: str, channel: str) -> None:
+        old_handles = None
         with self._lock:
             alive = self._proc is not None and self._proc.is_alive()
             if alive and self._quit is not None and self._quit.is_set():
                 raise RuntimeError("Previous RealSense capture is still stopping")
             self._routes[instance_id] = channel
             if not alive:
-                self._commands = self._ctx.Queue()
-                self._quit = self._ctx.Event()
-                self._status_queue = self._ctx.Queue(maxsize=4)
-                self._status = {"routes": {}, "metadata": {}, "profiles": {}, "error": None}
-                self._proc = self._ctx.Process(
-                    target=_capture_worker,
-                    args=(
-                        self.namespace,
-                        self.serial_number,
-                        dict(self._routes),
-                        self._commands,
-                        self._quit,
-                        self._status_queue,
-                        self.domain_id,
-                    ),
-                    name=f"piper-realsense-{self.serial_number}",
-                    daemon=True,
-                )
-                self._proc.start()
+                old_handles = self._detach_handles()
+                self._spawn_locked()
             else:
                 self._commands.put(dict(self._routes))
+        if old_handles is not None and any(h is not None for h in old_handles):
+            _close_ipc(*old_handles)
 
-    def unregister(self, instance_id: str) -> Any:
+    def unregister(self, instance_id: str) -> tuple[Any, Any, Any] | None:
         with self._lock:
             self._routes.pop(instance_id, None)
             if self._commands is not None and self._proc is not None and self._proc.is_alive():
@@ -500,16 +577,24 @@ class SharedRealSenseSession:
             if not self._routes and self._proc is not None:
                 if self._quit is not None:
                     self._quit.set()
-                return self._proc
+                return self._detach_handles()
         return None
 
     def status_for(self, instance_id: str) -> dict[str, Any]:
+        old_handles = None
         with self._lock:
             self._drain_status()
             channel = self._routes.get(instance_id)
             active = channel is not None
+            worker_alive = self._proc is not None and self._proc.is_alive()
+            # Auto-restart after an unexpected child crash (e.g. librealsense segfault) with backoff.
+            if active and not worker_alive and (self._quit is None or not self._quit.is_set()):
+                if time.monotonic() - self._last_spawn_mono >= self.RESTART_BACKOFF_S:
+                    old_handles = self._detach_handles()
+                    self._spawn_locked()
+                    worker_alive = True
+
             rstat = (self._status.get("routes") or {}).get(instance_id)
-            # Ignore stale status from a previous channel after a hot channel switch.
             if rstat is not None and rstat.get("channel") != channel:
                 rstat = None
             meta = dict((self._status.get("metadata") or {}).get(channel, {})) if channel else {}
@@ -517,7 +602,7 @@ class SharedRealSenseSession:
             err = None
             if active:
                 err = self._status.get("error") or (rstat or {}).get("timeout_error")
-                if not err and not (self._proc is not None and self._proc.is_alive()):
+                if not err and not worker_alive:
                     err = "RealSense capture worker exited"
             frames = int((rstat or {}).get("frames", 0)) if active else 0
             age = (rstat or {}).get("age_s") if active else None
@@ -525,6 +610,12 @@ class SharedRealSenseSession:
             if age is not None and reported_at is not None:
                 age = round(max(0.0, age + (time.time() - reported_at)), 3)
             fresh = bool(active and age is not None and age <= STALE_SECONDS and not err)
+            device_name = self._status.get("device_name")
+            usb_type = self._status.get("usb_type")
+            depth_scale_m = self._status.get("depth_scale_m") if channel == "depth" else None
+        if old_handles is not None and any(h is not None for h in old_handles):
+            _close_ipc(*old_handles)
+
         if not active:
             state = "idle"
         elif err:
@@ -539,6 +630,10 @@ class SharedRealSenseSession:
             "width": prof.get("width", DEPTH_WIDTH),
             "height": prof.get("height", DEPTH_HEIGHT),
             "fps": prof.get("fps", 0) if fresh else 0,
+            "device_name": device_name,
+            "serial_number": self.serial_number,
+            "usb_type": usb_type,
+            "depth_scale_m": depth_scale_m,
             "metadata": meta,
             "error": err,
         }
@@ -548,8 +643,8 @@ class SharedRealSenseSession:
             self._routes.clear()
             if self._quit is not None:
                 self._quit.set()
-            proc = self._proc
-        _terminate_process(proc)
+            handles = self._detach_handles()
+        _close_ipc(*handles)
 
 
 class PiperExtCameraPlugin:
@@ -577,10 +672,16 @@ class PiperExtCameraPlugin:
         self._sessions: dict[str, Any] = {}
         self._available_devices: list[dict[str, str]] = []
         self._last_enum_mono = -self._enum_cache_ttl_s - 1.0
+        self._enum_inflight = False
+        self._started = False
         self._closed = False
 
     def start(self) -> None:
-        pass
+        with self._lock:
+            if self._closed:
+                return
+            self._started = True
+        self._trigger_async_enum()
 
     def stop(self) -> None:
         with self._lock:
@@ -591,16 +692,35 @@ class PiperExtCameraPlugin:
         for session in sessions:
             session.close()
 
+    def _trigger_async_enum(self) -> None:
+        with self._lock:
+            if self._closed or self._enum_inflight:
+                return
+            self._enum_inflight = True
+
+        def _scan() -> None:
+            try:
+                devices = list(self._enumerator())
+            except Exception:
+                devices = []
+            with self._lock:
+                if not self._closed:
+                    self._available_devices = devices
+                    self._last_enum_mono = time.monotonic()
+                self._enum_inflight = False
+
+        threading.Thread(target=_scan, name="piper-realsense-enum-bg", daemon=True).start()
+
     def _refresh_devices(self, *, force: bool = False) -> list[dict[str, str]]:
         now = time.monotonic()
         with self._lock:
-            if not force and (now - self._last_enum_mono) < self._enum_cache_ttl_s:
-                return list(self._available_devices)
-        devices = self._enumerator()
-        with self._lock:
-            self._available_devices = list(devices)
-            self._last_enum_mono = time.monotonic()
-            return list(self._available_devices)
+            cached = list(self._available_devices)
+            stale = force or (now - self._last_enum_mono) >= self._enum_cache_ttl_s
+            should_scan = self._started and stale and not self._enum_inflight and not self._closed
+        if should_scan:
+            # Refresh asynchronously so DriverBundle.dispatch / tools/list never blocks on a spawned child.
+            self._trigger_async_enum()
+        return cached
 
     def get_tools(self) -> list[dict[str, Any]]:
         devices = self._refresh_devices()
@@ -710,9 +830,12 @@ class PiperExtCameraPlugin:
             ],
         }
 
-    def _finish_detach(self, serial: str, session: Any, proc: Any) -> None:
-        # Route removal is atomic with _active. Terminate/join outside the plugin lock.
-        _terminate_process(proc)
+    def _finish_detach(self, serial: str, session: Any, handles: Any) -> None:
+        # Route removal is atomic with _active. Terminate/join/close IPC outside the plugin lock.
+        if isinstance(handles, tuple):
+            _close_ipc(*handles)
+        else:
+            _terminate_process(handles)
         with self._lock:
             if self._sessions.get(serial) is session and session.is_empty():
                 del self._sessions[serial]

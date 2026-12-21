@@ -153,19 +153,22 @@ non-privileged `/dev:/dev:ro`, `c 81:* rw`, `c 189:* rw`, and `/dev/shm` tmpfs,
 re-enumeration without recreating the container.
 
 The legacy single-instance `piper_camera_depth` card remains available behind
-`PIPER_DEPTH_ENABLED=1` (via `deploy/depth.compose.yml`). Each RealSense camera
-needs one capture owner: do not run `piper_camera_depth` and `ext_camera`
-against the same RealSense serial simultaneously.
+`PIPER_DEPTH_ENABLED=1` (via `deploy/depth.compose.yml`, which still requires
+`PIPER_DEPTH_VIDEO_DEVICE`, `PIPER_DEPTH_METADATA_DEVICE`, and
+`PIPER_DEPTH_USB_DEVICE` to be set when that override is merged; with multiple
+RealSense devices visible, set `camera.depth.serial` to the SDK serial). Each
+RealSense camera needs one capture owner: do not run `piper_camera_depth` and
+`ext_camera` against the same RealSense serial simultaneously.
 
 Image-only upgrades preserve old Compose grants. When adopting this fragment,
 remove any old `privileged` entry from the site service as well.
 Existing deployments are not rewritten by a source/PR update.
 
-On the ARM64 Jetson, an isolated container with all capabilities dropped received
-a CAN frame without sending one. A second isolated container with only the exact
-camera node opened it and completed V4L2 QUERYCAP without starting capture. CAN TX
-was unchanged. These passive probes establish minimum access; they do not certify
-camera streaming/replug, physical motion or full deployment acceptance.
+Note: `deploy/service.yml` grants non-privileged `/dev:/dev:ro` with V4L2/USB
+cgroup rules (`c 81:* rw`, `c 189:* rw`) and `/dev/shm` tmpfs so `ext_camera`
+can discover and stream RealSense cameras after the operator selects a serial
+in the Canvas card configuration. Keep physical CAN/motion verification
+separate from camera streaming checks.
 
 ## Verification and operational records
 
