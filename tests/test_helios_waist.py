@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import yaml
 
-from rokae.helios_waist import card, controller, rpc
+from rokae.helios_waist import card, controller, rpc, worker
 
 
 @pytest.fixture
@@ -395,6 +395,27 @@ def test_close_cancels_heartbeat_before_release():
         assert session.keepalive is None
 
     asyncio.run(run())
+
+
+def test_body_waypoint_targets_land_in_body6_field():
+    # The vendor SDK defines FMT_JOINT_WP_ENTRY as "body6 + head6 + arm7 + blend".
+    # The waist drives the BODY group (part 0), so its j1..j4 must occupy the
+    # first 6 doubles, NOT the arm7 segment used by the arm driver. Lock the
+    # offsets so a future edit cannot silently command all-zero joints.
+    wire = SimpleNamespace(FMT_JOINT_WP_ENTRY="<6d6d7dd", PLAN_MAX_WAYPOINTS=8)
+    target = (-45.5, 91.0, -45.5, 12.0)
+    data = worker._load_for_body(wire, target, 0.5)
+    entry_size = struct.calcsize(wire.FMT_JOINT_WP_ENTRY)
+    # data = part(4) + count(4) + entry*N + scale(8)
+    first = data[8:8 + entry_size]
+    fields = struct.unpack(wire.FMT_JOINT_WP_ENTRY, first)
+    assert fields[0:4] == target          # body6 field holds j1..j4
+    assert fields[4:6] == (0.0, 0.0)      # remaining body6 slots
+    assert fields[6:12] == (0.0,) * 6     # head6 untouched
+    assert fields[12:19] == (0.0,) * 7    # arm7 untouched (NOT the target)
+    assert fields[19] == 0.0              # blend
+    assert struct.unpack("<II", data[0:8]) == (worker.BODY_PART, 1)
+    assert struct.unpack("<d", data[-8:])[0] == 0.5
 
 
 def test_worker_socket_ipc_is_independent_of_sdk_stdout(tmp_path, monkeypatch, capfd):
