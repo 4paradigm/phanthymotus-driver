@@ -132,6 +132,7 @@ class _FakeState:
         self,
         *,
         motion: str = "lower_body_balance",
+        motion_stale: bool = False,
         battery_stale: bool = False,
         battery_enabled: bool = True,
         battery_error: int = 0,
@@ -141,6 +142,7 @@ class _FakeState:
         error_idx: int | None = None,
     ):
         self.motion = motion
+        self.motion_stale = motion_stale
         self.battery_stale = battery_stale
         self.battery_enabled = battery_enabled
         self.battery_error = battery_error
@@ -159,6 +161,8 @@ class _FakeState:
         return self.motion, ["passive", "lower_body_balance", "rl_basic"]
 
     def _snapshot(self, name: str) -> dict:
+        if name == "motion_state":
+            return {"current_motion_task": self.motion, "stale": self.motion_stale}
         if name == "battery":
             return {
                 "stale": self.battery_stale,
@@ -723,11 +727,28 @@ def test_trajectory_path_mode_and_stop_motion_keeps_partial_recording(tmp_path: 
 def test_safety_gates_fail_closed_and_release_failed_recovery(tmp_path: Path) -> None:
     env = _TeachHarness(tmp_path)
 
-    # 1. Wrong lower-body motion state rejected.
+    # 1. Wrong or stale lower-body motion state rejected.
     env.state.motion = "rl_basic"
     res = env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})
     assert res["code"] == "not_ready" and "lower_body_balance" in res["error"]
     env.state.motion = "lower_body_balance"
+
+    env.state.motion_stale = True
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["code"] == "not_ready"
+    env.state.motion_stale = False
+
+    # 1b. Fresh BMS fault/disabled is rejected, while transient BMS topic pause stays operational.
+    env.state.battery_error = 5
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["code"] == "not_ready"
+    env.state.battery_error = 0
+    env.state.battery_enabled = False
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["code"] == "not_ready"
+    env.state.battery_enabled = True
+    env.state.battery_stale = True
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["state"] == "dragging"
+    _wait_until(lambda: env.p2p.motion_active())
+    assert env.p2p.dispatch("end_drag", {})["state"] == "drag_ended"
+    env.state.battery_stale = False
 
     # 2. Motor fault rejected.
     env.state.error_code[TD.ARM_INDICES["right"][1]] = 9

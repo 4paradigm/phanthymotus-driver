@@ -502,10 +502,13 @@ class T800ArmTeachController:
             if motion != "lower_body_balance":
                 raise RuntimeError(f"需要处于 lower_body_balance 模式（当前: {motion or 'unknown'}）")
             if hasattr(self._state, "_snapshot"):
+                motion_snap = self._state._snapshot("motion_state")
+                if motion_snap.get("stale", True):
+                    raise RuntimeError("运动状态反馈不可用或已过期")
                 battery = self._state._snapshot("battery")
-                if battery.get("stale", True):
-                    raise RuntimeError("电源状态反馈不可用或已过期")
-                if not battery.get("enabled") or int(battery.get("error_code", 0) or 0) != 0:
+                if not battery.get("stale", True) and (
+                    not battery.get("enabled") or int(battery.get("error_code", 0) or 0) != 0
+                ):
                     raise RuntimeError(f"电源未使能或存在错误码 {battery.get('error_code')}")
                 motor = self._state._snapshot("motor_health")
                 if motor.get("stale", True):
