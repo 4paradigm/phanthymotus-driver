@@ -146,26 +146,35 @@ class LocoServoCard:
 
     def get_tools(self):
         properties = {
-            "input_topic": {"type": "string", "description": 'Upstream control/velocity topic.'},
+            "input_topic": {
+                "type": "string",
+                "description": "motus.control/1 twist input from a control/velocity producer. The canvas supplies the connected topic automatically.",
+            },
         }
         schema = action_schema({
-            "start": (list(properties), 'Subscribe to the velocity stream using the deployment-selected mode.'),
-            "stop": ([], 'Stop the velocity stream and send zero velocity.'),
-            "info": ([], 'Get velocity-interface and output status.'),
-            "pause": ([], 'Pause the subscription and send a live zero velocity.'),
-            "resume": ([], 'Resume a paused velocity subscription.'),
+            "start": (list(properties), "Subscribe to the connected velocity stream. The deployment setting selects dry-run or live mode."),
+            "stop": ([], "Stop the stream and command zero velocity."),
+            "info": ([], "Read stream state, active source, last command and output."),
+            "pause": ([], "Pause the stream and send a live zero velocity while keeping the subscription."),
+            "resume": ([], "Resume the paused velocity stream."),
         }, properties)
-        # start/stop/pause/resume are canvas lifecycle operations. Exposing
-        # them as LLM actions would let a model choose a topic, tear down the
-        # subscription, or re-arm it unexpectedly. Keep only read-only info
-        # in x-action-params, as the R1 navigation servo does.
+        # Keep lifecycle operations in the canvas so a model cannot choose a
+        # topic, stop a live stream, or re-arm hardware control unexpectedly.
         for lifecycle_action in ("start", "stop", "pause", "resume"):
             schema["x-action-params"].pop(lifecycle_action)
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "pause"},
                              "on_interrupt_all": {"action": "pause"}}
-        definition = tool(self.PREFIX, "actuator", 'Q1 continuous velocity control. Live mode is disabled unless Q1_ENABLE_LIVE_SERVO=1 is set in the deployment.', schema,
-                          topic_in=[{"format": "control/velocity", "desc": 'motus.control/1 body velocity'}])
+        definition = tool(
+            self.PREFIX,
+            "actuator",
+            "Q1 base velocity servo for continuous control. The input is a motus.control/1 twist stream; live motion is enabled only when Q1_ENABLE_LIVE_SERVO=1 is set in the deployment.",
+            schema,
+            topic_in=[{
+                "format": "control/velocity",
+                "desc": "motus.control/1 twist [vx, vy, vz, wx, wy, wz] in base_link; Q1 uses vx, vy and wz",
+            }],
+        )
         definition["inputSchema"]["x-resource"] = list(parse_descriptor(DESCRIPTOR).resources)
         return [definition]
 
