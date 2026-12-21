@@ -97,6 +97,7 @@ def test_measured_pose_and_displacement_follow_tianyi(rig, topic):
     assert b["rpy"] == pytest.approx([0., 0., -3.1])
     assert b["imu"]["euler_angle"][2] == pytest.approx(math.pi/2)
     if topic == ODOM:
+        assert b["source"] == "s10_motion_info+odom"
         assert b["length"] is None and b["unavailable_fields"] == ["mode", "body_height"]
         assert b["errors"] == {"length": "missing_or_invalid_total_odometry"}
         assert "length" not in b["sample_timestamps_ms"]
@@ -320,12 +321,37 @@ def test_mileage_file_restart_lock_and_corruption(rig, monkeypatch, tmp_path):
             q = rig.send(120)
             assert q["available"] and q["length"] is None
             assert q["errors"]["length"] == "lio_mileage_storage_unavailable"
+            assert q["errors"]["storage"] == "lio_mileage_storage_unavailable"
+            assert q["source"] == "s10_motion_info+lio_pose"
+            rig.nodes._display_pose._checkpoint(store)
             assert file.read_text() == bad
         finally:
             store.close()
 
 
-def test_failed_checkpoint_preserves_saved_value_and_other_outputs(rig, monkeypatch, tmp_path):
+def test_locked_counter_is_never_overwritten(rig, monkeypatch, tmp_path):
+    from display_odometry import _MileageFile
+    file = tmp_path / "counter.json"
+    monkeypatch.setenv("S10_LIO_MILEAGE_FILE", str(file))
+    owner, other = _MileageFile(), _MileageFile()
+    meter = rig.nodes._display_pose
+    try:
+        owner.load()
+        owner.save(14.25)
+        meter._checkpoint(other, load=True)
+        rig.send(0, pose(0))
+        sample = rig.send(100, pose(100, (.1, 0., 0.)))
+        assert sample["length"] is None
+        assert sample["errors"]["storage"] == "lio_mileage_storage_unavailable"
+        meter._checkpoint(other)
+        assert json.loads(file.read_text())["length_m"] == 14.25
+    finally:
+        other.close()
+        owner.close()
+
+
+@pytest.mark.parametrize("restart_reader", [False, True])
+def test_failed_checkpoint_keeps_total_and_retries(rig, monkeypatch, tmp_path, restart_reader):
     from display_odometry import _MileageFile
     file = tmp_path / "counter.json"
     monkeypatch.setenv("S10_LIO_MILEAGE_FILE", str(file))
@@ -338,15 +364,61 @@ def test_failed_checkpoint_preserves_saved_value_and_other_outputs(rig, monkeypa
         meter = rig.nodes._display_pose
         meter._checkpoint(store, load=True)
         rig.send(0, pose(0))
-        rig.send(100, pose(100, (.1, .2, 0.)))
-        monkeypatch.setattr("os.replace", fail)
+        rig.send(100, pose(100, (.1, 0., 0.)))
         meter._checkpoint(store)
-        q = rig.send(200, pose(200, (.2, .2, 0.)), inertial=True)
-        assert q["length"] is None and q["errors"]["length"] == "lio_mileage_storage_unavailable"
-        assert q["available"] and q["imu"]["available"] and q["position"] == [.2, .2, 0.]
-        assert last(rig.nodes, "odom")["twist"][0] == -.2
-        assert json.loads(file.read_text())["length_m"] == 0.
-        assert not list(tmp_path.glob(".lio_mileage.*"))
+        rig.send(200, pose(200, (.2, 0., 0.)))
+        with monkeypatch.context() as mp:
+            mp.setattr("os.replace", fail)
+            meter._checkpoint(store)
+            q = rig.send(300, pose(300, (.3, 0., 0.)), inertial=True)
+            assert q["length"] == pytest.approx(.3)
+            assert q["sample_timestamps_ms"]["length"] == q["sample_timestamps_ms"]["pose"]
+            assert q["errors"] == {"storage": "lio_mileage_save_failed"}
+            assert q["available"] and q["imu"]["available"] and q["position"] == [.3, 0., 0.]
+            assert odom_info(rig)["state"] == "running"
+            assert last(rig.nodes, "odom")["twist"][0] == -.2
+            assert json.loads(file.read_text())["length_m"] == pytest.approx(.1)
+            assert not list(tmp_path.glob(".lio_mileage.*"))
+        if restart_reader:
+            store.close()
+            store = _MileageFile()
+            meter._checkpoint(store, load=True)
+        assert meter.storage_error == "lio_mileage_save_failed"
+        meter._checkpoint(store)
+        assert json.loads(file.read_text())["length_m"] == pytest.approx(.3)
+        recovered = rig.send(400, pose(400, (.4, 0., 0.)))
+        assert "storage" not in recovered["errors"] and meter.storage_error is None
+        assert recovered["length"] == pytest.approx(.4)
+    finally:
+        store.close()
+
+
+def test_first_save_failure_and_pose_gap_keep_in_memory_total(rig, monkeypatch, tmp_path):
+    from display_odometry import _MileageFile
+    file = tmp_path / "counter.json"
+    monkeypatch.setenv("S10_LIO_MILEAGE_FILE", str(file))
+    store = _MileageFile()
+    meter = rig.nodes._display_pose
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    try:
+        meter._checkpoint(store, load=True)
+        with monkeypatch.context() as mp:
+            mp.setattr("os.replace", fail)
+            meter._checkpoint(store)
+        rig.send(0, pose(0))
+        q = rig.send(100, pose(100, (.1, 0., 0.)))
+        assert q["length"] == pytest.approx(.1) and not file.exists()
+        stale = rig.send(800)
+        assert stale["length"] == q["length"]
+        assert stale["errors"]["storage"] == "lio_mileage_save_failed"
+        assert stale["errors"]["length"] == "stale_lio_mileage"
+        meter._checkpoint(store)
+        assert json.loads(file.read_text())["length_m"] == pytest.approx(.1)
+        after = rig.send(850)
+        assert "storage" not in after["errors"] and after["length"] == q["length"]
     finally:
         store.close()
 
@@ -501,6 +573,40 @@ def odom_info(rig):
     return rig.bundle.dispatch("odom", {"action": "info"})
 
 
+def test_velocity_health_is_independent_of_optional_pose(rig):
+    rig.nodes.robot.count_publishers = lambda topic: 2 if topic == "/MOTION_INFO" else 1
+    q = rig.send(0)
+    info = odom_info(rig)
+    assert info["state"] == "running" and info["velocity_available"]
+    assert not info["pose_available"] and not info["available"] and not q["available"]
+    assert last(rig.nodes, "odom")["twist"][0] == -.2
+    status = rig.nodes.stream_status()["odom_state"]
+    assert status["motion_source"] == "/MOTION_INFO"
+    assert status["pose_source"] is None and status["pose_reason"] == q["errors"]["pose"]
+    rig.send(50, pose(50), ODOM)
+    rig.send(100, pose(100), ODOM)
+    info = odom_info(rig)
+    assert info["state"] == "running" and info["pose_available"] and info["available"]
+    status = rig.nodes.stream_status()["odom_state"]
+    assert status["pose_source"] == ODOM and status["pose_reason"] is None
+    assert status["motion_publishers"] == 2 and status["pose_publishers"] == 1
+    rig.send(750)
+    info = odom_info(rig)
+    assert info["state"] == "running" and not info["pose_available"]
+    assert rig.nodes.stream_status()["odom_state"]["pose_reason"] == "stale_odometry_pose"
+
+
+def test_invalid_speed_does_not_imply_a_pose_failure(rig):
+    rig.send(0, pose(0))
+    invalid = speed()
+    del invalid["data"]["vel_x"]
+    rig.send(50, pose(50), motion=invalid)
+    info = odom_info(rig)
+    assert info["state"] == "waiting" and not info["velocity_available"]
+    assert not info["available"] and info["pose_available"]
+    assert info["errors"]["speed"] == "missing_or_invalid_measured_speed"
+
+
 def test_snapshot_lifecycle_and_health(rig, monkeypatch):
     initial = odom_info(rig)
     assert initial["state"] == "waiting" and initial["samples"] == 0
@@ -539,6 +645,7 @@ def test_snapshot_lifecycle_and_health(rig, monkeypatch):
     assert len(rig.nodes.publishers["odom_state"].messages) == 6
     assert len(rig.nodes.publishers["odom"].messages) == 5
     info = odom_info(rig)
+    assert info["state"] == "waiting" and not info["velocity_available"]
     assert info["samples"] == 5 and info["last_sample_ago_ms"] == 660
     assert info["sampling"]["pose_speed_hz"] == 0.
     assert not info["available"] and info["errors"] == stale["errors"]
@@ -731,5 +838,7 @@ def test_missing_publisher_keeps_original_odom_available(pro_bundle, monkeypatch
     info = odom_info(pro_bundle)
     assert info["topic_out"] == OUTPUTS[:1]
     assert info["errors"]["output"] == "odom_publisher_unavailable"
+    assert info["velocity_available"] and info["state"] == "error"
+    assert "speed" not in info["errors"]
     assert last(nodes, "odom")["twist"] == [-.2, .07, None, None, None, -.03]
     assert last(nodes, "loco_state") == speed()["data"]

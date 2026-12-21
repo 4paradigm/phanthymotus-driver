@@ -358,6 +358,8 @@ class S10Nodes:
                 # Probe every PointCloud2 source, but keep the configured map
                 # lane separate and publish only the selected cloud candidate.
                 self._subscribe_lidar_candidate(topic, PointCloud2, discovered=True)
+        # Reuse the graph scan only for discovery. Odometry has its own reader
+        # and never runs on a LiDAR or camera callback.
         if "odom_state" in self.publishers:
             self._display_pose.observe(self.robot, discovered, self._sensor_qos)
 
@@ -432,6 +434,18 @@ class S10Nodes:
                         self.robot.count_publishers(topic) for topic in sources)
                 except (AttributeError, RuntimeError, TypeError, ValueError):
                     result[key]["robot_publishers"] = None
+            if key == "odom_state":
+                # MotionInfo triggers each snapshot. Pose is independently optional.
+                info = self._odom_telemetry.info()
+                pose_source = info["pose_source"]
+                try:
+                    pose_publishers = self.robot.count_publishers(pose_source) if pose_source else None
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    pose_publishers = None
+                result[key].update(motion_source=self._source_topics[key],
+                                   motion_publishers=result[key]["robot_publishers"],
+                                   pose_source=pose_source, pose_publishers=pose_publishers,
+                                   pose_reason=info["errors"].get("pose"))
             lane = self.bridge.stats(key)
             result[key]["bridge_enqueued"] = lane["enqueued"]
             result[key]["bridge_dropped"] = lane["dropped"]
@@ -478,9 +492,6 @@ class S10Nodes:
         message.data = self.json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
         self.publishers[key].publish(message)
         self._record_stream(key, "published")
-        # Share the existing body measurement without a second IMU subscription.
-        if key == "imu" and "odom_state" in self.publishers:
-            self._odom_telemetry.observe_body(value)
 
     def _odom_failure(self, stage, exc):
         # Expose the stage and exception type, never the input or exception payload.
@@ -540,6 +551,9 @@ class S10Nodes:
             with self._motion_lock:
                 self._imu_samples.append((source_stamp_ns, time.monotonic(), attitude[0], attitude[1]))
         self._publish_json("imu", payload)
+        # Reuse the published body measurement without a second subscription.
+        if "odom_state" in self.publishers:
+            self._odom_telemetry.observe_body(payload)
 
     def body_pose_sample(self, source_stamp_ns=None, max_age_s=1.0):
         """Return latest ground-relative body height and IMU roll/pitch, or None if stale."""
@@ -676,6 +690,7 @@ class S10Nodes:
             vendor={"motion_state": motion, "gait_state": gait, **stamp_provenance}))
 
         self.odom_stamp_source = stamp_provenance["stamp_source"]
+        self._odom_telemetry.observe_velocity(twist)
         self._publish_odom_state(twist, vendor_ms)
 
     def _forward_lidar(self, source, msg=None):

@@ -200,6 +200,16 @@ Snapshot and publication failures set `errors.output` with the failing stage
 and exception type. A new successful motion publication clears the error.
 Repeated failures are logged at most once per stage per minute.
 
+`info.state` is `running` with fresh valid body velocity and `waiting` while
+waiting for it. An output failure takes precedence and sets `error`.
+`velocity_available` and `pose_available` report the two inputs separately.
+Without a valid pose the original velocity port continues to run and the
+JSON snapshot has `available: false`. The second stream's diagnostics list
+the MotionInfo trigger and its publisher count separately from the active
+`pose_source`, its publisher count and any `pose_reason`. A pose from
+`/ODOM` adds `+odom` to `source`. Cached LIO mileage keeps its original
+timestamp and carries `errors.length` when stale.
+
 - `available` requires fresh position, attitude and measured velocity.
   Position and RPY come from two consecutive valid odometry samples.
   The embedded `imu` uses the latest body IMU sample independently.
@@ -221,6 +231,13 @@ Repeated failures are logged at most once per stage per minute.
   changes to `/opt/phanthy-motus/data/s10_pro/lio_mileage.json` once a second
   and on clean shutdown. Override with `S10_LIO_MILEAGE_FILE` and keep the
   directory on a persistent volume to retain totals across deployments.
+  The adjacent `.lock` file stays on disk. Its OS lock permits a single writer.
+  If a save fails after initialization, the in-memory total keeps updating.
+  `errors.storage` reports `lio_mileage_save_failed` until a retry succeeds.
+  A restart before that retry can lose unsaved progress. If the initial total
+  cannot be read or the lock is held elsewhere, `length` stays null and
+  `lio_mileage_storage_unavailable` is reported. The driver leaves the file
+  intact. Resolve the file or lock issue before restarting the reader.
 - `displacement.distance` is the 3D distance from the current segment origin.
   After a gap of up to 2 s the same publisher and frame can resume that
   origin when the position differs by at most 0.30 m, yaw by at most

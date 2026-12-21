@@ -15,6 +15,8 @@ CANDIDATES = (*LIO_TOPICS, "/ODOM")
 MIN_STEP_M = 0.02
 MILEAGE_PATH = "/opt/phanthy-motus/data/s10_pro/lio_mileage.json"
 MAX_AGE_S = 0.5
+STORAGE_UNAVAILABLE = "lio_mileage_storage_unavailable"
+SAVE_FAILED = "lio_mileage_save_failed"
 RESUME_S = 2.0
 
 
@@ -117,6 +119,7 @@ class _MileageFile:
         self.path = Path(os.getenv("S10_LIO_MILEAGE_FILE", MILEAGE_PATH))
         self.lock = None
         self.saved = None
+        self.ready = False
 
     def load(self):
         import fcntl
@@ -126,16 +129,20 @@ class _MileageFile:
         try:
             data = json.loads(self.path.read_text())
         except FileNotFoundError:
-            self.save(0.)
+            # The lock is held and there is no previous total to protect.
+            self.ready = True
             return 0.
         value = data["length_m"]
         if (data["version"] != 1 or type(value) not in (int, float)
                 or not math.isfinite(value) or value < 0):
             raise ValueError("invalid LIO mileage")
         self.saved = float(value)
+        self.ready = True
         return self.saved
 
     def save(self, total):
+        if not self.ready:
+            raise RuntimeError("mileage store not initialized")
         if self.saved == total:
             return
         tmp = tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent,
@@ -151,6 +158,7 @@ class _MileageFile:
             Path(tmp.name).unlink(missing_ok=True)
 
     def close(self):
+        self.ready = False
         if self.lock is not None:
             self.lock.close()
 
@@ -217,14 +225,20 @@ class DisplayOdometry:
             if load:
                 total = store.load()
                 with self._lock:
-                    self._length = total
-                    self._storage_error = None
-            else:
-                store.save(self._length)
+                    # Keep unsaved progress if just the reader thread restarted.
+                    if self._storage_error != SAVE_FAILED or total >= self._length:
+                        self._length = total
+                        self._storage_error = None
+                return
+            if not store.ready:
+                return  # Never replace a corrupt file or another writer's total.
+            store.save(self._length)
+            with self._lock:
+                self._storage_error = None
         except Exception as exc:
             with self._lock:
-                self._storage_error = "lio_mileage_storage_unavailable"
-            self._warn_unavailable("LIO mileage", exc)
+                self._storage_error = STORAGE_UNAVAILABLE if load else SAVE_FAILED
+            self._warn_unavailable(f"LIO mileage ({store.path})", exc)
 
     def _run(self, context, qos):
         node = executor = store = None
@@ -249,7 +263,7 @@ class DisplayOdometry:
                 # Poll a bounded number even when a source is much faster.
                 for _ in range(len(self._handles)):
                     executor.spin_once(timeout_sec=0.)
-                if store and not self._storage_error and now >= next_save:
+                if store and now >= next_save:
                     self._checkpoint(store)
                     next_save = now + 1.
                 self._stop.wait(.024)
@@ -258,8 +272,7 @@ class DisplayOdometry:
                 self._warn_unavailable("display odometry", exc)
         finally:
             if store:
-                if not self._storage_error:
-                    self._checkpoint(store)
+                self._checkpoint(store)
                 store.close()
             with self._lock:
                 self._meter_key = self._anchor = None
@@ -412,8 +425,9 @@ class DisplayOdometry:
             if self._meter_key in ready:
                 key = self._meter_key
             sample, first = ready[key]
-            length = self._length if key == self._meter_key and not self._storage_error else None
-            length_error = self._storage_error
+            storage_error = self._storage_error
+            trusted = key == self._meter_key and storage_error != STORAGE_UNAVAILABLE
+            length = self._length if trusted else None
             if self._active != key:
                 self._active = key
                 self._origin = first if now - first.arrival <= MAX_AGE_S else sample
@@ -428,7 +442,7 @@ class DisplayOdometry:
         return {
             "received_at": sample.arrival,
             "pose_source": key, "frame_id": sample.frame, "child_frame_id": sample.child,
-            "length": length, "length_error": length_error,
+            "length": length, "storage_error": storage_error,
             "position": list(sample.xyz), "rpy": list(sample.rpy),
             "displacement": {
                 "stamp_ms": sample.wall_ms, "frame_id": sample.frame,

@@ -4,7 +4,7 @@ import threading
 import time
 from collections import deque
 
-from display_odometry import MAX_AGE_S, attitude
+from display_odometry import MAX_AGE_S, STORAGE_UNAVAILABLE, attitude
 
 IMU_AGE_S = .25
 
@@ -31,6 +31,17 @@ def _chassis_imu(payload, state):
     return {"available": bool(mask), "availibilityBitMap": mask, **ordered}
 
 
+def _source(pose_source, length):
+    source = "s10_motion_info"
+    if pose_source == "/ODOM":
+        source += "+odom"
+    elif pose_source and length is None:
+        source += "+lio_pose"
+    if length is not None:
+        source += "+lio_xy_estimate"
+    return source
+
+
 def _motion_snapshot(twist, received_ms, imu_sample, now, pose=None, reason=None, storage_error=None):
     """Tianyi loco_state semantics using actual S10 sources and receipt times."""
     vx, vy, wz = twist[0], twist[1], twist[5]
@@ -55,17 +66,18 @@ def _motion_snapshot(twist, received_ms, imu_sample, now, pose=None, reason=None
     if not imu["available"]:
         errors["imu"] = "no_valid_chassis_imu_fields"
     length = pose.get("length") if pose else None
+    if storage_error:
+        errors["storage"] = storage_error
     if length is None:
-        errors["length"] = ((pose or {}).get("length_error")
-                            or storage_error
-                            or "missing_or_invalid_total_odometry")
+        errors["length"] = (STORAGE_UNAVAILABLE if storage_error == STORAGE_UNAVAILABLE
+                            else "missing_or_invalid_total_odometry")
     else:
         stamps["length"] = stamps["pose"]
     snapshot = {
         "timestamp_ms": max(stamps.values(), default=None), "sample_timestamps_ms": stamps,
         # Tianyi's flag requires complete odometry pose AND velocity.
         "available": bool(pose) and None not in (vx, vy, wz),
-        "source": "s10_motion_info+lio_xy_estimate" if length is not None else "s10_motion_info",
+        "source": _source(pose["pose_source"] if pose else None, length),
         "pose_source": pose["pose_source"] if pose else None,
         "frame_id": pose["frame_id"] if pose else None,
         "child_frame_id": pose["child_frame_id"] if pose else None,
@@ -93,11 +105,17 @@ class OdomTelemetry:
         self._lock = threading.Lock()
         self._latest = empty_snapshot()
         self._body = None
+        self._velocity_at = None
         self._samples = 0
         self._last = self._pose_at = self._imu_at = None
         self._mileage = None
         self._updates = deque(maxlen=100)
         self._speed_stamp = self._speed_advanced = self._speed_received = None
+
+    def observe_velocity(self, twist):
+        # Port 0 can be healthy even if there is no second publisher.
+        valid = None not in (twist[0], twist[1], twist[5])
+        self._velocity_at = time.monotonic() if valid else None
 
     def observe_body(self, payload):
         self._body = (time.monotonic(), int(time.time() * 1000), payload)
@@ -122,7 +140,7 @@ class OdomTelemetry:
         now, imu = time.monotonic(), self._body_imu()
         try:
             pose, reason = odometry.read(now, robot_ms)
-            storage_error = odometry.storage_error if not pose else None
+            storage_error = pose.get("storage_error") if pose else odometry.storage_error
         except Exception:
             pose, reason, storage_error = None, "odometry_reader_unavailable", None
         snapshot = _motion_snapshot(twist, received_ms, imu, now, pose, reason, storage_error)
@@ -154,11 +172,11 @@ class OdomTelemetry:
 
             if snapshot["length"] is not None:
                 self._mileage = snapshot["length"], stamps["length"]
-            elif errors.get("length") == "lio_mileage_storage_unavailable":
+            elif errors.get("length") == STORAGE_UNAVAILABLE:
                 self._mileage = None
             elif self._mileage is not None:
                 snapshot["length"], stamps["length"] = self._mileage
-                snapshot["source"] = "s10_motion_info+lio_xy_estimate"
+                snapshot["source"] = _source(snapshot["pose_source"], snapshot["length"])
                 errors["length"] = "stale_lio_mileage"
 
             self._last, self._pose_at, self._imu_at = now, pose_at, imu_at
@@ -176,6 +194,7 @@ class OdomTelemetry:
         if self._pose_at is not None and now - self._pose_at > MAX_AGE_S:
             sample.update(available=False, position=None, rpy=None, displacement=None,
                           pose_source=None, frame_id=None, child_frame_id=None)
+            sample["source"] = _source(None, sample["length"])
             errors["pose"] = "stale_odometry_pose"
             if sample["length"] is not None:
                 errors["length"] = "stale_lio_mileage"
@@ -207,9 +226,17 @@ class OdomTelemetry:
                     return 0.
                 return round((len(times)-1)/(times[-1]-times[0]), 2)
 
+            velocity_at = self._velocity_at
+            velocity_ok = (velocity_at is not None and now - velocity_at <= MAX_AGE_S
+                           and view["errors"].get("speed") != "frozen_motion_stamp")
+            if velocity_ok:
+                # A missing or failed second output can leave the snapshot empty.
+                view["errors"].pop("speed", None)
             return {
-                "state": ("waiting" if not self._samples else
-                          "running" if view["available"] else "error"),
+                "state": "running" if velocity_ok else "waiting",
+                "velocity_available": velocity_ok,
+                "pose_available": view["position"] is not None,
+                "pose_source": view["pose_source"],
                 "available": view["available"], "samples": self._samples,
                 "last_sample_ago_ms": age, "errors": view["errors"],
                 "sampling": {"transport": "ros2", "pose_speed_hz": rate(0),
