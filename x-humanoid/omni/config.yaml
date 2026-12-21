@@ -49,9 +49,6 @@ plugins:
 
   loco:
     enabled: true
-    # Fail closed by default until loco.move & switch_mode(enter_loco) are verified on hardware
-    # (emergency_stop remains unconditional and live even when dry_run=true).
-    dry_run: true
     cmd_vel_topic: "/hric/robot/cmd_vel"
     set_mode_service: "/hric/motion/set_motion_mode"
     # Conservative Agent operating limits (vendor LocoMode.yaml max is [-0.5, 1.0], ±0.5, ±1.0 rad/s)
@@ -113,8 +110,6 @@ plugins:
 
   speaker:
     enabled: true
-    # Leave empty for auto-detecting first available ALSA playback device
-    alsa_device: ""
     sample_rate: 16000
     channels: 1
 

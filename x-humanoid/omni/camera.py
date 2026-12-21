@@ -367,6 +367,7 @@ class CameraPlugin:
             self._running = True
 
         if self._ros2 is not None and self._sub_node is None:
+            from rclpy.callback_groups import ReentrantCallbackGroup
             from rclpy.node import Node
             from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
             from sensor_msgs.msg import CameraInfo, CompressedImage, Image
@@ -385,14 +386,15 @@ class CameraPlugin:
             )
             self._sub_node = Node("omni_camera_sub", context=self._ros2.ctx_robot)
             self._pub_node = Node("omni_camera_pub", context=self._ros2.ctx_core)
+            cb_group = ReentrantCallbackGroup()
 
             self._rgb_pub = self._pub_node.create_publisher(CompressedImage, self._rgb_out_topic, pub_qos)
             self._depth_pub = self._pub_node.create_publisher(CompressedImage, self._depth_out_topic, pub_qos)
 
-            self._sub_node.create_subscription(Image, self._rgb_in_topic, self._on_rgb_msg, sub_qos)
-            self._sub_node.create_subscription(CameraInfo, self._rgb_info_topic, self._on_rgb_info_msg, sub_qos)
-            self._sub_node.create_subscription(Image, self._depth_in_topic, self._on_depth_msg, sub_qos)
-            self._sub_node.create_subscription(CameraInfo, self._depth_info_topic, self._on_depth_info_msg, sub_qos)
+            self._sub_node.create_subscription(Image, self._rgb_in_topic, self._on_rgb_msg, sub_qos, callback_group=cb_group)
+            self._sub_node.create_subscription(CameraInfo, self._rgb_info_topic, self._on_rgb_info_msg, sub_qos, callback_group=cb_group)
+            self._sub_node.create_subscription(Image, self._depth_in_topic, self._on_depth_msg, sub_qos, callback_group=cb_group)
+            self._sub_node.create_subscription(CameraInfo, self._depth_info_topic, self._on_depth_info_msg, sub_qos, callback_group=cb_group)
 
             self._ros2.executor_robot.add_node(self._sub_node)
             self._ros2.executor_core.add_node(self._pub_node)

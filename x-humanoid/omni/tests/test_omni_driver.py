@@ -320,7 +320,7 @@ def test_switch_mode_enter_loco_async_acp_and_single_flight():
     backend = FakeMotionBackend(on_set_mode=_on_mode)
     notified = []
     loco = LocoPlugin(
-        {"dry_run": False, "enter_loco_timeout_s": 2.0, "enter_loco_settle_s": 0.15},
+        {"enter_loco_timeout_s": 2.0, "enter_loco_settle_s": 0.15},
         "omni_test", hub, backend,
         acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
     )
@@ -356,7 +356,7 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
         "vx": 0.0, "vy": 0.0, "vz": 0.0, "wx": 0.0, "wy": 0.0, "wz": 0.0,
     })
     backend = FakeMotionBackend()
-    loco = LocoPlugin({"dry_run": False}, "omni_test", hub, backend)
+    loco = LocoPlugin({}, "omni_test", hub, backend)
     servo = OmniLocoServoPlugin(
         {"dry_run": False, "expected_hz": 10.0}, "omni_test", None, hub, backend,
         clock=lambda: now_ms, wall_clock=lambda: now_ms,
@@ -416,34 +416,70 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
     assert all(v == (0.0, 0.0, 0.0) for v in backend.velocities)
 
 
-def test_loco_defaults_dry_run_while_emergency_stop_stays_live():
+def test_loco_has_no_dry_run_and_executes_when_safe():
     hub = OmniTelemetryHub(ros2=None)
     backend = FakeMotionBackend()
-    loco = LocoPlugin({}, "omni_test", hub, backend)
+    loco = LocoPlugin({"cmd_publish_hz": 50.0, "move_ramp_s": 0.0}, "omni_test", hub, backend)
 
-    # Default dry_run=True blocks hardware writes for both move and enter_loco
+    # loco card must NOT expose dry_run configSchema or config action
+    loco_tool = loco.get_tools()[0]
+    assert "configSchema" not in loco_tool
+    assert "config" not in loco_tool["inputSchema"]["properties"]["action"]["enum"]
+    assert "dry_run" not in loco_tool["inputSchema"]["properties"]
+
+    # With safe state (AUTO + STAND + fresh non-estop), move immediately publishes live velocity
     _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
-    move_r = loco.dispatch("move", {"vx": 0.3, "vyaw": 30.0, "duration": 1.0})
-    assert move_r["state"] == "dry_run" and move_r["dry_run"] is True
-    assert "action_id" not in move_r
-    assert backend.velocities == []
+    move_r = loco.dispatch("move", {"vx": 0.3, "vyaw": 30.0, "duration": 0.08})
+    assert move_r["state"] == "moving"
+    assert "action_id" in move_r
+    assert _wait_for(lambda: any(v[0] > 0.0 for v in backend.velocities), timeout=1.0)
+    loco.dispatch("stop_move", {})
 
-    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False)
-    enter_r = loco.dispatch("enter_loco", {})
-    assert enter_r["state"] == "dry_run" and enter_r["dry_run"] is True
-    assert backend.mode_calls == []
-
-    # emergency_stop MUST remain live & unconditional even when dry_run=True
+    # emergency_stop stays live & unconditional
     estop_r = loco.dispatch("emergency_stop", {})
     assert backend.mode_calls == [(SetModeRequest.STOP, False)]
     assert "warning" in estop_r
+
+
+def test_speaker_auto_discovers_usb_speaker_skipping_hub_and_has_no_config_schema():
+    from audio_devices import SpeakerPlugin, _select_playback_device_from_output
+
+    omni_aplay_l_no_ext = (
+        "**** List of PLAYBACK Hardware Devices ****\n"
+        "card 0: Hub [USB2 Controller Hub], device 0: USB Audio [USB Audio]\n"
+        "card 1: HDA [NVIDIA Jetson Thor AGX HDA], device 3: HDMI 0 [HDMI 0]\n"
+        "card 2: APE [NVIDIA Jetson Thor AGX APE], device 0: fe.admaif@9610000.ADMAIF1 (*) []\n"
+    )
+    omni_aplay_l_with_ext = (
+        omni_aplay_l_no_ext
+        + "card 3: UACDemoV10 [UACDemoV1.0], device 0: USB Audio [USB Audio]\n"
+    )
+    aplay_cap_l = "null\n    Discard\ndefault\n    Tegra APE Soundcard\npipewire\n    PipeWire\n"
+
+    # When a real USB speaker is plugged in, MUST skip Hub/HDA/APE and pick plughw:3,0
+    dev, src = _select_playback_device_from_output(omni_aplay_l_with_ext, aplay_cap_l)
+    assert dev == "plughw:3,0"
+    assert src == "external_usb"
+
+    # When only Hub + Tegra HDA/APE exist, falls back to software route rather than hub stub
+    dev2, src2 = _select_playback_device_from_output(omni_aplay_l_no_ext, aplay_cap_l)
+    assert dev2 == "pipewire"
+    assert src2 == "alsa_pipewire"
+
+    # Speaker card must NOT expose manual configSchema
+    sp = SpeakerPlugin({}, "omni_test", ros2=None, discover_fn=lambda: ("plughw:3,0", "external_usb"))
+    tool = sp.get_tool()
+    assert "configSchema" not in tool
+    info = sp.dispatch("info", {})
+    assert info["alsa_device"] == "plughw:3,0"
+    assert info["device_source"] == "external_usb"
 
 
 def test_emergency_stop_is_unconditional_and_sync_while_stop_move_never_calls_stop_mode():
     hub = OmniTelemetryHub(ros2=None)
     # Even with NO telemetry and MANUAL mode, emergency_stop MUST execute immediately
     backend = FakeMotionBackend()
-    loco = LocoPlugin({"dry_run": False}, "omni_test", hub, backend)
+    loco = LocoPlugin({}, "omni_test", hub, backend)
 
     # Normal stop_move sends zero velocity and NEVER invokes SetMotionMode(STOP)
     stop_res = loco.dispatch("stop_move", {})
@@ -466,7 +502,7 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     backend = FakeMotionBackend()
     notified = []
     loco = LocoPlugin(
-        {"dry_run": False, "max_vx_forward": 0.5, "max_move_duration_s": 5.0, "cmd_publish_hz": 50.0},
+        {"max_vx_forward": 0.5, "max_move_duration_s": 5.0, "cmd_publish_hz": 50.0},
         "omni_test", hub, backend,
         acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
     )
@@ -515,7 +551,7 @@ def test_smart_motion_interrupt_stops_safely_without_emergency_latch():
     hub = OmniTelemetryHub(ros2=None)
     _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
     backend = FakeMotionBackend()
-    loco = LocoPlugin({"dry_run": False}, "omni_test", hub, backend)
+    loco = LocoPlugin({}, "omni_test", hub, backend)
     servo = OmniLocoServoPlugin({"dry_run": True}, "omni_test", None, hub, backend)
     loco.set_loco_servo(servo)
     sm = SmartMotionPlugin("omni_test", loco_plugin=loco, loco_servo_plugin=servo)

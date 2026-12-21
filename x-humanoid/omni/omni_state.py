@@ -200,21 +200,23 @@ class OmniTelemetryHub:
                 return
             self._started = True
 
+        from rclpy.callback_groups import ReentrantCallbackGroup
         from rclpy.node import Node
 
         self._node = Node("omni_telemetry_hub", context=self._ros2.ctx_robot)
+        cb_group = ReentrantCallbackGroup()
         self._ros2.executor_robot.add_node(self._node)
 
         try:
             from xhumanoid_msgs.msg import BodyStatus, PowerStatus
             self._subs.append(
                 self._node.create_subscription(
-                    BodyStatus, "/body/status", self._on_body_status, _qos_reliable(5)
+                    BodyStatus, "/body/status", self._on_body_status, _qos_reliable(5), callback_group=cb_group
                 )
             )
             self._subs.append(
                 self._node.create_subscription(
-                    PowerStatus, "/power/status", self._on_power_status, _qos_reliable(5)
+                    PowerStatus, "/power/status", self._on_power_status, _qos_reliable(5), callback_group=cb_group
                 )
             )
             print("[telemetry] subscribed /body/status, /power/status (domain 0)", flush=True)
@@ -225,7 +227,7 @@ class OmniTelemetryHub:
             from bodyctrl_msgs.msg import SbusData
             self._subs.append(
                 self._node.create_subscription(
-                    SbusData, "/sbus_data/event", self._on_sbus_event, _qos_reliable(5)
+                    SbusData, "/sbus_data/event", self._on_sbus_event, _qos_reliable(5), callback_group=cb_group
                 )
             )
             print("[telemetry] subscribed /sbus_data/event (domain 0)", flush=True)
@@ -236,7 +238,7 @@ class OmniTelemetryHub:
             from hric_msgs.msg import MotionStatus
             self._subs.append(
                 self._node.create_subscription(
-                    MotionStatus, self._status_topic, self._on_motion_status, _qos_reliable(5)
+                    MotionStatus, self._status_topic, self._on_motion_status, _qos_reliable(5), callback_group=cb_group
                 )
             )
             print(f"[telemetry] subscribed {self._status_topic} (domain 0)", flush=True)

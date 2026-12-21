@@ -12,7 +12,7 @@ All cards are defined in [driver.yaml](driver.yaml) and controlled via [config.y
 
 | Category | Cards | Notes |
 |---|---|---|
-| Motion & Mode | `loco`, `switch_mode`, `loco_servo`, `smart_motion` | Agent-ready bipedal velocity control (`vyaw` in deg/s, `dry_run: true` default until hardware verification), safe mode switch, `motus.control/1` twist servo (`dry_run: true` default), unified safe interrupt |
+| Motion & Mode | `loco`, `switch_mode`, `loco_servo`, `smart_motion` | Agent-ready bipedal velocity control (`vyaw` in deg/s, fail-closed e-stop/AUTO/LOCOMODE gates), safe mode switch, `motus.control/1` twist servo (`dry_run: true` default), unified safe interrupt |
 | Light & Audio | `light`, `speaker` | Power-board semantic LED (`/power/ctrl` + `x-hooks`), ALSA `audio/pcm-16k` playback |
 | Robot State | `model`, `joints`, `imu`, `posture`, `battery`, `motors`, `power_board`, `remote_event`, `loco_state` | 21-DOF URDF + `sensor/skeleton`, IMU/posture, battery/estop/power board, motor temperatures/faults, RC events, `motus.odom/1` (`state/odom`) |
 | Built-in Camera | `camera_rgb`, `camera_depth` | Bridges host `realsense_camera.service` (`/camera/camera/*`) to `image/jpeg`, 640×480 `image/depth-zlib`, and `motus.camera/1` `camera_info`; degrades gracefully (`available: false`) when no RealSense is attached |
