@@ -231,8 +231,16 @@ def build_plugins(config, namespace, ros2):
     from agilex.piper.unified_control import UnifiedControlPlugin
     from agilex.piper.intent_monitor import add_intent_monitor
     from agilex.piper.camera_live import add_camera_live
+    from agilex.piper.camera_depth import PiperCameraDepth
     from agilex.piper.eef_feedback import EefFeedback
 
-    plugins = add_intent_monitor([UnifiedControlPlugin(config, namespace, ros2)], config, ros2, joints_card=True)
+    runtime = UnifiedControlPlugin(config, namespace, ros2)
+    plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
+    plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2)]
+    three_view = config.get('three_view') or {}
+    if three_view.get('enabled', False):
+        from agilex.piper.three_view_card import ThreeViewLive
 
-    return [*add_camera_live(plugins, config, ros2, sensor_card=True), EefFeedback(plugins[0], ros2)]
+        plugins.append(ThreeViewLive(namespace, ros2, three_view))
+    plugins.append(EefFeedback(runtime, ros2))
+    return plugins

@@ -4,3 +4,8 @@
 services:
   rokae-helios:
     network_mode: "container:${HELIOS_CORE_CONTAINER:?Set HELIOS_CORE_CONTAINER to the running Core container name}"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

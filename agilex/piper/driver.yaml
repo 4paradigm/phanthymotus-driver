@@ -6,7 +6,7 @@ hardware_model: piper
 image_name: agilex-piper
 port: 15741
 mcp_url: "http://localhost:15741/mcp"
-description: "PiPER Arm control, independent read-only Joints, End-effector feedback and On camera sensor cards."
+description: "PiPER Arm control with Joints, end-effector feedback, color camera and RealSense depth sensor cards."
 build_context_extras:
   - ../../common
 cards:
@@ -14,5 +14,7 @@ cards:
   - { name: joints, type: sensor }
   - { name: eef_feedback, type: sensor }
   - { name: piper_camera_live, type: sensor }
+  - { name: piper_camera_depth, type: sensor }
+  - { name: piper_three_view, type: sensor }
   - { name: piper_photo, type: actuator }
   - { name: model, type: resource }
