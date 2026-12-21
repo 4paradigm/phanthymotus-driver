@@ -43,7 +43,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
-- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
+- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（使用模式与休眠管理使用 `loco` 卡，灯光控制使用 `lights` 卡）。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
@@ -116,9 +116,51 @@ missing result), `invalid_reply`, or `disabled` (when `basic_server.enabled` is
 calls (`start`, `info`, `stop`) return `ready`/`idle` without transmitting lamp
 commands.
 
-**Breaking change:** the `device` card no longer exposes or dispatches `lights`,
-`front`, or `rear`, and the switch values changed from booleans to `"off"`/`"on"`.
-A canvas or Solution that switched lamps through `device` fails with
-`Unsupported device action: lights` after upgrading; replace that step with the
-standalone `lights` card. See
+Existing canvases or Solutions that call `device` for lamp control should
+use the standalone `lights` card with `"off"`/`"on"` switches. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## 使用模式与休眠管理（`loco`）
+
+山猫 M20 标准版和 Pro 均可在画布上单独使用这张执行卡（声明 `x-is-dangerous: true`
+与底盘共享资源 `x-resource: "base"`）。该卡专注**使用模式切换、休眠条件检查与休眠管理**，
+不接管 `motion` 底盘速度/步态控制，也不改动 `motion_info` / `motion_events` 遥测卡。
+升级后，请将画布和 Solution 中原有的 `device` 模式切换与休眠操作改用 `loco`。MCP 调用也使用
+`loco`，切换模式、休眠、唤醒及设置自动休眠均须传布尔值 `confirm=true`。首次打开时默认选择**检查休眠条件（只读）**。执行后只查看本地记录，
+不向机器人发指令。结果开头的 `state` 和 `message` 给出判断和下一步。灯光控制请使用独立的 `lights` 卡。
+
+| 画布操作 | MCP action | 填写和验证 |
+| --- | --- | --- |
+| 检查休眠条件（只读） | `check` | 无需填参。查看最近上报的 `actual_mode`、`mode_switch_ready`、`sleep_ready` 和全部 `sleep_blockers`。MCP `info` 返回相同信息。 |
+| 切换使用模式 | `mode` | 从 `mode` 下拉框选择常规（`normal`）、导航（`navigation`）或辅助（`assist`）。底盘静止后选择“确认执行所选操作”。收到成功应答后自动等待最多 3 秒，对照 `actual_mode` 核实切换结果。 |
+| 查询休眠状态 | `sleep_status` | 保留“仅查询”并执行。通过 `1101/7` 读取休眠、自动休眠开关和时长。 |
+| 进入休眠 | `sleep` | 先检查休眠条件，确认机器人静止、已趴下并退出导航。可选 `wait_confirm_s`（0–15 秒）自动轮询确认。 |
+| 唤醒机器人 | `wake` | 确认周围安全后执行，可设置 `wait_confirm_s` 或随后手动查询休眠状态。 |
+| 设置自动休眠 | `auto_sleep` | 选择开启或关闭。开启时填写 5 至 30 的整数分钟数，留空为 5。关闭时忽略时长。可选 `wait_confirm_s` 自动轮询确认。 |
+
+### 操作示例
+
+将自动休眠设为 15 分钟时，选择“设置自动休眠” → “开启自动休眠”，在
+`minutes` 填 `15`。核对参数和现场条件，选择“确认执行所选操作”，再点执行
+（默认 `wait_confirm_s=0` 立即返回；若填入 `3` 或 `5` 秒，将在单次调用内自动轮询 `1101/7` 直到确认或超时）。
+手动核对时选择“查询休眠状态” → “仅查询”，检查 `state=confirmed`、
+`auto_sleep=true` 和 `auto_sleep_minutes=15`。切换动作后请重新核对确认选项，
+画布可能保留上次选择。
+
+### 回执和保护条件
+
+- 休眠、唤醒和自动休眠设置共用 `1101/6`，只有布尔值 `confirm=true` 才发送。
+  进入休眠还要求已启用 `basic_server`、无活跃速度流、`/MOTION_INFO` 新鲜实测速度静止（`|vel| <= 0.05`）、
+  无待确认操作、本卡无导航或模式不明记录，且最近 3 秒内（`0 <= age_s <= 3.0`）收到 `/MOTION_INFO` 的趴下反馈（`state=4`）。
+- 切换模式与进入休眠均要求底盘无活跃速度流、无待确认休眠操作，且最近 3 秒内收到的三轴速度均为有效数值，绝对值均不超过 0.05。切换模式无需趴下。
+- Pro 的 `check` 仅检查本地条件。执行模式切换或休眠前还会查询导航状态（`1007/1`），只有确认空闲或已结束才继续，并再次检查运动反馈。导航中、暂停、未知或超时均拦截。
+- 休眠类写入待核实或已确认处于休眠时，拒绝新运动和导航目标。唤醒后查询 `sleep_status` 确认已醒。底盘忙时新运动请求直接返回 `chassis_busy`，不排队。停止、软急停、查询和取消导航不受此限制。
+- 模式切换使用 `1101/5`。`last_mode` 记录上次成功应答的请求。驱动复用心跳链路，从应答后的 `1002/6` 基础状态上报读取 `ControlUsageMode`。只有实际值与目标一致才返回 `state=confirmed` 和 `physical_state_confirmed=true`。
+- 从休眠回读到已唤醒时，按[设备协议](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)等待新的常规模式上报。`last_mode` 保留上次切换记录。收到新上报前，`actual_mode` 为 `null`，手动休眠保持受限。
+- 等待超时保留 `acknowledged` 和 `physical_state_confirmed=false`。点击「检查休眠条件」即可查看最新 `actual_mode`，无需重复下发。上报缺失、无效或超过 3 秒时显示 `null`。模式切换未核实时阻止休眠。若写入本身超时或应答无效，先核对设备状态，待通信恢复后再确认常规或辅助模式。
+- 休眠相关写入返回 `acknowledged`、`unconfirmed` 或 `invalid_reply` 时，
+  `pending_action` 会阻止重复写入与模式切换。`rejected` 和 `disabled` 不产生待确认操作。
+  查询结果与目标一致（或在 `wait_confirm_s` 内轮询匹配）时自动解除限制；若 `wait_confirm_s` 超时未核实，仍保留 `pending_action` 并附带 `confirmation_timed_out=true` 与 `last_status`。
+- 只有在现场已核实上次指令未生效且回读字段齐全时，才选择“核实后解除待确认限制”
+  （`clear_pending=true`）。`pending_cleared` 仅解除本地限制，不撤销设备指令。
+  查询失败、休眠状态返回码异常或缺少目标字段时仍保留限制。
