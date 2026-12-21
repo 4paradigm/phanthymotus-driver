@@ -21,6 +21,7 @@ FPS = 10  # Head JPEG relay and side-camera rosbridge rate.
 MAX_GAP_S = 0.5
 DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 300
+COMPLETION_GRACE_S = 45  # First-frame wait, encoder flush and ACP delivery.
 MAX_VIDEO_BYTES = 128 * 1024**2
 MIN_FREE_BYTES = 64 * 1024**2
 ARCHIVE_SUBDIR = 'kuavo5w'
@@ -113,7 +114,9 @@ class VisionCapturePlugin:
         # archive operations, without claiming the camera producer exclusively.
         schema.update({'additionalProperties': False, 'x-resource': self.PREFIX,
                        'x-hooks': {'on_interrupt_recording': {'action': 'cancel'}},
-                       'x-completion': {'actions': ['record_video'], 'timeout': MAX_DURATION_S + 45}})
+                       'x-completion': {'actions': ['record_video'],
+                                        'timeout': MAX_DURATION_S + COMPLETION_GRACE_S,
+                                        'grace': COMPLETION_GRACE_S}})
         return tool(self.PREFIX, 'actuator', '库瓦索 5-W RGB 拍照、无声录像和存档管理。', schema)
 
     def start(self):
@@ -255,7 +258,8 @@ class VisionCapturePlugin:
                 reply.pop('action_id', None)
                 return reply
             self._recording = {'action_id': str(reply['action_id']), 'camera': camera, 'duration_s': duration}
-            return {**reply, 'camera': camera, 'media_type': 'video', 'requested_duration_s': duration}
+            return {**reply, 'camera': camera, 'media_type': 'video',
+                    'requested_duration_s': duration, 'expected_duration_s': duration}
 
     def _record(self, session, camera):
         self._check_dirs()

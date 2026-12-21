@@ -37,6 +37,7 @@ class RecordingTests(unittest.TestCase):
     def admit(self, seconds=1):
         reply = self.call('record_video', duration_s=seconds, image_name='last_photo', _trace_id='test')
         self.assertEqual(reply['state'], 'queued', reply)
+        self.assertEqual(reply['expected_duration_s'], seconds)
         self.assertEqual(marked_strings(reply), [reply['action_id']])
         self.addCleanup(self.bundle.action_response_sent, reply['action_id'])
         return reply['action_id']

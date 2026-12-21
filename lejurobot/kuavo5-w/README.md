@@ -265,6 +265,8 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 `cancel` 注册为已有的 `on_interrupt_recording` 录制中断钩子，使 LLM 的取消调用能够绕过录像的 ACP 等待。
 该钩子按录制资源限定中断范围。录制期间，LLM 对同卡的普通 `info/list/delete` 调用仍需等待录像结束；
 画布上的直接执行可即时查询或管理已完成文件。
+录像受理结果的 `expected_duration_s` 等于本次请求秒数，ACP 等待按该时长加 45 秒余量计算，
+覆盖首帧等待、编码封装和完成回调。5 秒录像的等待上限因此为 50 秒，300 秒录像为 345 秒。
 `stop` 仅在线程退出并完成拍照收尾后返回 `idle`。录制收尾超出等待窗口时，
 `stop/cancel` 返回 `error` 与 `RECORD_STOP_TIMEOUT`，并保持卡片停止。
 后续 `start` 会重新确认收尾完成，成功后才恢复 `ready`；也可重试 `stop`。
@@ -276,6 +278,7 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 共用存档新增可选的 `channel_root` 参数，把此机型子目录映射到渠道挂载点；拍照和列表在生成结果时直接使用该映射。
 现有调用未传参数时，仍按 `PHANTHY_CHANNEL_OUTPUT_DIR` 或原有默认路径生成结果。
 这是对 `common/snapshot_archive.py` 的共用接口扩展，用于避免驱动覆盖共用模块生成的路径。
+保留此兼容接口，可在不改变既有部署及自定义渠道前缀语义的情况下映射机型子目录。
 存档子目录由 `ARCHIVE_SUBDIR` 统一定义，磁盘路径和渠道路径使用同一名称。
 
 本 PR 的验证记录按版本区分。`dc6d178` 和 `c0ea613` 的真机记录涵盖三路拍照、20–30 秒录像及文件列表。

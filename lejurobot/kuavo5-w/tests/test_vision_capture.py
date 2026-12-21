@@ -64,6 +64,7 @@ class VisionCaptureTests(unittest.TestCase):
                          'capture_photo', 'record_video', 'cancel', 'list', 'delete'})
         self.assertEqual(schema['x-completion']['actions'], ['record_video'])
         self.assertEqual(schema['x-hooks'], {'on_interrupt_recording': {'action': 'cancel'}})
+        self.assertEqual(schema['x-resource'], 'vision_capture')
         self.assertIn('camera', schema['x-action-params']['capture_photo']['params'])
         self.assertEqual(set(props['camera']['enum']), {'camera_head', 'camera_left', 'camera_right'})
         self.assertEqual(props['camera']['default'], 'camera_head')
