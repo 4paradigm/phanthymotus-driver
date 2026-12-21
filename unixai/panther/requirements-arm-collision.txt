@@ -1,0 +1,4 @@
+# CPython 3.10 Linux wheels for ARM64 and x86-64, respectively.
+python-fcl==0.7.0.11 \
+    --hash=sha256:f17a99f5686952452e1ac56729a33d8a2659b16b29eaae2a70ebc6f2b74a6842 \
+    --hash=sha256:f12e028d8de44f9aa6a3b34d44ca6757c9ef9f252aa477161559fe2a91d5a47c

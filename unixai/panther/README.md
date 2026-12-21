@@ -360,10 +360,9 @@ New captures are refused with `STORAGE_FULL` once saved media reach
 
 ## Container dependencies
 
-Runtime Python and ROS dependencies are installed only through apt; there is no
-second pip requirements layer. This avoids duplicate NumPy/OpenCV binaries and
-keeps their ABI aligned with ROS Humble. The non-obvious packages are retained
-for these concrete runtime paths:
+ROS and the shared Python numerical stack come from apt, keeping NumPy and
+OpenCV aligned with ROS Humble. Panther's arm collision check has one
+wheel-only exception, listed below.
 
 | Package | Runtime reason | Image impact policy |
 |---|---|---|
@@ -376,6 +375,8 @@ for these concrete runtime paths:
 | `ros-humble-rmw-cyclonedds-cpp` | Robot-facing domain 0 process | Required |
 | `ros-humble-rmw-fastrtps-cpp` | Agent Core domain 42 bridge process | Required |
 | `python3-numpy`, `python3-opencv` | RGB/depth conversion | Apt-only; no duplicate pip wheels |
+| `python3-scipy` | Rotations for the collision model's URDF kinematics | Installed from apt in its own layer; adds SciPy and its required libraries |
+| `python-fcl` | Native triangle-mesh collision and distance queries for the pre-command arm sweep | Ubuntu Jammy provides the C++ FCL library but no `python3-fcl` binding. The Panther requirements file pins the Linux Python 3.10 wheels and their SHA-256 hashes. The download is about 4.5–4.6 MB depending on architecture; only installed wheel files are copied from the builder, with no runtime pip, virtualenv, or duplicate NumPy added by this dependency. |
 | `ffmpeg` | H.264 MP4 encoding for `vision_capture` | Runtime only |
 | `util-linux` | `nsenter` into the host namespaces for the lazy camera source | Required |
 | `systemd` | `systemctl`/`systemd-run` clients for the owned host transient unit | Required; the driver does not run systemd in the container |
@@ -383,7 +384,25 @@ for these concrete runtime paths:
 For a base-image update, measure package-layer changes with `docker history`
 instead of recording a size that becomes stale with the moving base image.
 These ROS packages can increase image size when absent from the base; no
-zero-growth claim is made. The follow-up review fix adds no packages or mounts.
+zero-growth claim is made.
+
+The arm collision checker loads mesh paths from the **live** `/robot_description`.
+It builds cached FCL bounding-volume trees over the original STL triangles,
+preserving the collision mesh's concavities as well as its URDF scale and origin.
+The model is built in the background when the live description arrives.
+`arm_control info` reports `collision_model_ready`, and arm commands require
+the model to be ready. Action completion reports `collision_check_ms` including
+the wait for fresh controller references but excluding model construction.
+The sweep checks for contact with no added clearance margin. The original
+vendor meshes preserve tight assembly gaps; a blanket 10 mm margin would block
+the observed clear torso-to-left-shoulder resting gap (about 4.39 mm). This is
+a nominal self-contact check and does not budget for tracking or model error.
+The Compose service mounts the host's `/opt/ros/humble/share` read-only at
+`/opt/vendor-ros-share`, preserving both `mh3_description/meshes` and
+`pmm_urdf/meshes` layouts. The host must have the mesh package referenced by
+its live description; the bundled display URDF does not supply collision
+meshes. A missing mesh prevents the arm goal from being sent. The mount adds
+no files to the image.
 
 Physical capabilities are registered only when their plugin has
 `enabled: true`. Motion cards are declared as `type: actuator`, so Agent Core

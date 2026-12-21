@@ -14,7 +14,7 @@ import threading
 import time
 import unittest
 import xml.etree.ElementTree as ET
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -310,6 +310,8 @@ class PantherDriverTest(unittest.TestCase):
             device._arm_lock = threading.RLock()
             device._arm_active = None
             names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
+            device._arm_collision_model = object()
+            device._arm_collision_error = None
             device._model_joint_limits = (model_limits or
                                           dict.fromkeys(names, (-math.pi, math.pi)))
             device._joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
@@ -393,6 +395,8 @@ class PantherDriverTest(unittest.TestCase):
             device._arm_lock = threading.RLock()
             device._arm_active = None
             device._model_joint_limits = vendor_limits
+            device._arm_collision_model = object()
+            device._arm_collision_error = None
             device._joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
             joint_msg = SimpleNamespace(name=names, position=[0.0] * len(names))
             device._cache = {"joints": (joint_msg, time.monotonic())}
@@ -544,6 +548,8 @@ class PantherDriverTest(unittest.TestCase):
 
     def test_render_model_and_joint_indices_share_one_snapshot(self):
         device = object.__new__(device_module.PantherDevice)
+        device._cfg = {}
+        device._urdf = ""
         device._lock = threading.RLock()
         device._cache = {}
         device._callback_errors = {}
@@ -869,6 +875,7 @@ class PantherDriverTest(unittest.TestCase):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         laser = config["plugins"]["laser_scan"]
         device = object.__new__(device_module.PantherDevice)
+        device._cfg = {}
         device._lock = threading.RLock()
         device._laser_lock = threading.Lock()
         device._cache = {}
@@ -1130,7 +1137,7 @@ class PantherDriverTest(unittest.TestCase):
         self.assertIn("#200:", lines[2])
         self.assertTrue(all(len(line) < 300 for line in lines))
 
-    def test_container_dependency_contract_is_apt_only_and_explained(self):
+    def test_container_dependency_contract_documents_locked_fcl_exception(self):
         dockerfile = (DRIVER / "Dockerfile").read_text()
         readme = (DRIVER / "README.md").read_text()
         self.assertFalse((DRIVER / "requirements.txt").exists())
@@ -1138,8 +1145,87 @@ class PantherDriverTest(unittest.TestCase):
         self.assertRegex(dockerfile, r"(?m)^\s+systemd\s*\\$")
         self.assertIn("nav_msgs/msg/Odometry", readme)
         self.assertIn("systemctl`/`systemd-run` clients", readme)
-        self.assertIn("dependencies are installed only through apt", readme)
-        self.assertIn("second pip requirements layer", readme)
+        requirements = (DRIVER / "requirements-arm-collision.txt").read_text()
+        builder, runtime = dockerfile.split("FROM ${ROS_BASE_IMAGE}\n", 1)
+        self.assertIn("--no-deps --require-hashes", builder)
+        self.assertIn("-r requirements-arm-collision.txt", builder)
+        self.assertIn("COPY --from=interface-builder /panther-fcl /opt/panther-fcl", runtime)
+        self.assertNotIn("pip install", runtime)
+        self.assertRegex(requirements, r"(?m)^python-fcl==\d+(?:\.\d+)+")
+        self.assertIn("SHA-256", readme)
+
+    def test_arm_worker_checks_post_switch_reference_and_sweep_before_dispatch(self):
+        left = contracts.LEFT_ARM_JOINTS
+        right = contracts.RIGHT_ARM_JOINTS
+        modules = {
+            "builtin_interfaces.msg": SimpleNamespace(Duration=SimpleNamespace),
+            "control_msgs.action": SimpleNamespace(FollowJointTrajectory=SimpleNamespace(Goal=SimpleNamespace)),
+            "trajectory_msgs.msg": SimpleNamespace(JointTrajectory=SimpleNamespace,
+                                                  JointTrajectoryPoint=SimpleNamespace),
+        }
+        for case in ("missing", "stale", "collision", "clear"):
+            with self.subTest(case=case):
+                device = object.__new__(device_module.PantherDevice)
+                device._lock = threading.RLock()
+                device._arm_lock = threading.RLock()
+                device._arm_collision_error = None
+                pair = ("body_link", "link_la1") if case == "collision" else None
+                check = Mock(return_value=pair)
+                device._arm_collision_model = SimpleNamespace(collision=check)
+                forward = "dual_arm_forward_position_controller"
+                trajectory = "left_arm_joint_trajectory_position_controller"
+                device.controller_states = lambda: {forward: "active", trajectory: "inactive"}
+                device._switch_controllers_exact = Mock()
+                joints = SimpleNamespace(name=[*left, *right], position=[0.0] * (len(left) + len(right)))
+                device._cache = {"joints": (joints, 100.03)}
+                for key in ("lifting", "gripper_left", "gripper_right"):
+                    device._cache[key] = (SimpleNamespace(name=[""], position=[0.0], velocity=[], effort=[]), 100.03)
+                if case != "missing":
+                    reference = SimpleNamespace(joint_names=left, reference=SimpleNamespace(positions=[0.0] * len(left)))
+                    device._cache["arm_reference_left"] = (reference, 99.99 if case == "stale" else 100.03)
+                completed = SimpleNamespace(status=4, result=SimpleNamespace(error_code=0, error_string=""))
+                handle = SimpleNamespace(accepted=True, get_result_async=lambda: completed)
+                client = SimpleNamespace(wait_for_server=Mock(return_value=True),
+                                         send_goal_async=Mock(return_value=handle))
+                device._arm_actions = {"left": client}
+                device._wait_future = lambda future, timeout: future
+                active = {"action_id": "test", "side": "left", "duration_s": 1.0,
+                          "stop": threading.Event(), "handles": {}}
+                device._arm_active = active
+                targets = [0.1] * len(left)
+
+                def check_before_send(start, finish):
+                    client.send_goal_async.assert_not_called()
+                    self.assertEqual(finish, dict(zip(left, targets)))
+                    return pair
+
+                check.side_effect = check_before_send
+                ticks = [100.0]
+                def monotonic():
+                    ticks[0] += 0.02
+                    return ticks[0]
+
+                with patch.dict(sys.modules, modules), patch.object(device_module.time, "monotonic", monotonic), \
+                     patch.object(device_module.time, "sleep"), patch.object(device_module, "_notify_completion") as notify:
+                    device._run_arm(active, {"left": targets})
+
+                _, status, result, _ = notify.call_args.args
+                self.assertTrue(result["controllers_restored"])
+                self.assertIn("collision_check_ms", result)
+                if case == "clear":
+                    self.assertEqual(status, "completed", result)
+                    check.assert_called_once()
+                    client.send_goal_async.assert_called_once()
+                    self.assertEqual(client.send_goal_async.call_args.args[0].trajectory.points[0].positions, targets)
+                else:
+                    self.assertEqual(status, "error", result)
+                    client.send_goal_async.assert_not_called()
+                    if case == "collision":
+                        check.assert_called_once()
+                        self.assertIn("arm self-collision", result["error"])
+                    else:
+                        check.assert_not_called()
+                        self.assertIn("fresh arm controller reference", result["error"])
 
     def test_canvas_registration_identity_matches_known_good_release(self):
         config = (DRIVER / "config.yaml").read_text()
@@ -1251,4 +1337,3 @@ class PantherDriverTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
