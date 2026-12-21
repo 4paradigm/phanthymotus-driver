@@ -159,6 +159,18 @@ def test_power_reply_is_plain_dict_and_session_released(waist, action, on):
     backend.release.assert_called_once()
 
 
+@pytest.mark.parametrize("action,on", [("power_off", False), ("power_on", True)])
+@pytest.mark.parametrize("extra", [{"preset_speed": None}, {"preset_speed": 5, "speed": 5}])
+def test_power_ignores_motion_fields_but_requires_confirmation(waist, action, on, extra):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="confirm_move"):
+        plugin.dispatch(action, extra)
+    backend.power.assert_not_called()
+    plugin.dispatch(action, dict(extra, confirm_move=True))
+    backend.power.assert_called_once_with(on)
+    backend.move.assert_not_called()
+
+
 def test_benign_cleanup_timeout_does_not_fail_a_successful_action(waist):
     plugin, backend = waist
     backend.release.side_effect = RuntimeError(

@@ -364,6 +364,12 @@ class WaistCard:
             return self.stop()
         if action == "request_stop":
             return self._request_stop()
+        if action in POWER_ACTIONS:
+            # Clients may include defaults from the shared motion schema.
+            self._validate_power_args(args)
+            if self.async_actions:
+                return self._start_job(action, args)
+            return self._power(action == "power_on", args)
         # Older canvases send speed for presets. Normalize before validation.
         if "preset_speed" in args:
             if action not in (*LEG_ACTIONS, *ROTATION_ACTIONS) or "speed" in args:
@@ -385,11 +391,6 @@ class WaistCard:
             if self.async_actions:
                 return self._start_job(action, args)
             return self._move(action, args)
-        if action in ("power_on", "power_off"):
-            self._validate_power_args(args)
-            if self.async_actions:
-                return self._start_job(action, args)
-            return self._power(action == "power_on", args)
         # Unknown actions follow the driver plugin contract: returning None lets
         # the runtime report an unsupported action (-32601). Invalid arguments
         # to a known action still raise ValueError above (-32602).
