@@ -107,6 +107,38 @@ def test_release_reports_failure_after_closing_all_resources(monkeypatch):
     assert backend.cleanup_error is not None
 
 
+def test_release_marks_wrapped_release_timeout_benign(monkeypatch):
+    """The vendor server may not ack session/release. InexWaistSession.close()
+    re-raises the bare TimeoutError as RuntimeError('...cleanup failed') `from`
+    the original. That wrapped form must still be recognised as benign so a
+    successful action is not turned into an error on the robot.
+    """
+    backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
+    backend._start_loop()
+
+    async def prepare():
+        session = backend._session = controller.InexWaistSession()
+        session.socket = SimpleNamespace(close=AsyncMock())
+        session.client = SimpleNamespace(close=AsyncMock())
+
+        async def close_wrapped_timeout():
+            # A real close() drops every local resource even when the server
+            # fails to ack session/release.
+            session.socket = session.client = None
+            raise RuntimeError("iNex session release/cleanup failed: TimeoutError") from TimeoutError()
+
+        session.close = close_wrapped_timeout
+        return session
+
+    session = backend._wait(prepare(), 1)
+    with pytest.raises(RuntimeError, match="release/cleanup failed"):
+        backend.release()
+    assert backend.cleanup_benign is True
+    assert backend.cleanup_error == "iNex session release/cleanup failed: TimeoutError"
+    assert session.socket is None and session.client is None
+    assert backend._session is None and backend._loop is None
+
+
 def test_read_only_open_failure_also_closes_partial_session(monkeypatch):
     closed = threading.Event()
 

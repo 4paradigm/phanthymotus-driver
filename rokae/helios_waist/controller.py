@@ -751,10 +751,29 @@ class InexWaistController:
         self._session = self._loop = self._thread = None
         self.cleanup_error = (str(failure) or type(failure).__name__) if failure is not None else None
         # Every local resource is closed and the loop stopped. If the only
-        # complaint is a bare TimeoutError from the server not answering
+        # complaint is a TimeoutError from the server not answering
         # session/release, the lease is released by the connection close and
-        # this is a benign teardown, not a failed action.
-        self.cleanup_benign = failure is not None and isinstance(failure, TimeoutError)
+        # this is a benign teardown, not a failed action. InexWaistSession.close()
+        # re-raises the bare TimeoutError as RuntimeError("...cleanup failed")
+        # `from` the original, so walk the cause chain instead of only checking
+        # the top-level type (which is always RuntimeError on the robot).
+        cause = failure
+        while cause is not None and not isinstance(cause, TimeoutError):
+            cause = cause.__cause__
+        # concurrent.futures.Future drops the __cause__ chain across the thread
+        # boundary, so the wrapped form also has to be recognised by its text.
+        # InexWaistSession.close() always renders a bare release TimeoutError
+        # as "...cleanup failed: TimeoutError".
+        benign_timeout = (
+            isinstance(failure, TimeoutError)
+            or isinstance(cause, TimeoutError)
+            or (
+                failure is not None
+                and "iNex session release/cleanup failed" in str(failure)
+                and "TimeoutError" in str(failure)
+            )
+        )
+        self.cleanup_benign = failure is not None and benign_timeout
         if failure is not None:
             raise RuntimeError(self.cleanup_error) from failure
 
