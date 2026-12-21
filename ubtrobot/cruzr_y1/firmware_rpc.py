@@ -48,25 +48,35 @@ class FirmwareRpc:
         self.channels = {k: grpc.insecure_channel(v, options=[('grpc.max_receive_message_length', 16*1024*1024)])
                          for k, v in self.endpoints.items()}
 
-    def discover(self, service):
+    def providers(self, service):
         # An explicit empty key is the firmware's read-only list-all query.
         result = self.call('registry', 'rosa.service.grpc.ServiceResolver', 'ResolveServices', {'key': {}})
         endpoints = [endpoint['grpc'] for entry in result.get('ok', {}).get('value', [])
                      for endpoint in entry.get('endpoints', [])
                      if endpoint.get('grpc', {}).get('service_fqn') == service]
-        if len(endpoints) != 1:
-            raise RuntimeError('native_service_missing_or_ambiguous: '+service)
-        endpoint = endpoints[0]
-        # This robot's providers must stay on its LAN, never follow arbitrary registry hosts.
-        if endpoint['host'] not in ('192.168.1.4', '192.168.1.112', '192.168.1.111'):
-            raise RuntimeError('native_service_outside_robot_subnet')
-        key = endpoint['host']+':'+str(endpoint['port'])
+        keys = []
+        for endpoint in endpoints:
+            # This robot's providers must stay on its LAN, never follow arbitrary registry hosts.
+            if endpoint['host'] not in ('192.168.1.4', '192.168.1.112', '192.168.1.111'):
+                raise RuntimeError('native_service_outside_robot_subnet')
+            keys.append(endpoint['host']+':'+str(endpoint['port']))
         with self.lock:
             if self.closed:
                 raise RuntimeError('firmware_rpc_closed')
-            if key not in self.channels:
-                self.channels[key] = self.grpc.insecure_channel(key, options=[('grpc.max_receive_message_length', 16*1024*1024)])
-        return key
+            for key in keys:
+                if key not in self.channels:
+                    self.channels[key] = self.grpc.insecure_channel(key, options=[('grpc.max_receive_message_length', 16*1024*1024)])
+        return keys
+
+    def discover(self, service, joint_id=None):
+        keys = self.providers(service)
+        if joint_id is not None:
+            # rosa mode registers one joint provider per board; select by the joint it owns.
+            keys = [key for key in keys
+                    if joint_id in self.call(key, service, 'GetJointIds').get('ok', {}).get('value', [])]
+        if len(keys) != 1:
+            raise RuntimeError('native_service_missing_or_ambiguous: '+service)
+        return keys[0]
 
     def call(self, board, service, method, args=None, timeout=3):
         descriptor = self.pool.FindServiceByName(service).methods_by_name[method]

@@ -25,6 +25,11 @@ plugins:
     hz: 1
   arm_gesture:
     enabled: true
+  arm_joint:
+    enabled: true
+    max_step_deg: 20
+    settle_tolerance_deg: 1
+    timeout_s: 30
   joints:
     enabled: true
     hz: 30

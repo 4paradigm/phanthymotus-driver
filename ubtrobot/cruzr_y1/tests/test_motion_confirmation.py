@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 from common.vendor_runtime import DriverBundle
 from canvas_lifecycle import CanvasCard
+from arm_joint import ArmJointPlugin
 from cards import BaseDrivePlugin, FactoryMotionPlugin, MotionGate
 from chest_panel import ChestPanelPlugin
 from controlled_spatial import ControlledSpatial
@@ -17,6 +18,9 @@ class MotionConfirmationTests(unittest.TestCase):
             (BaseDrivePlugin, ('move_relative', {'x':1,'y':0,'yaw':0})),
             (LiftPlugin, ('set_position', {'position_m':.1})),
             (LiftPlugin, ('home', {})),
+            (ArmJointPlugin, ('set_positions', {'left':[0]*7,'right':[0]*7})),
+            (ArmJointPlugin, ('enable', {})),
+            (ArmJointPlugin, ('disable', {})),
             (ChestPanelPlugin, ('open', {})),
             (ChestPanelPlugin, ('close', {})),
             *[(FactoryMotionPlugin,(c['id'],{c['id']+'_preset':c['presets'][0]['id']}))

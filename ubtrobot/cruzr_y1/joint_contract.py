@@ -40,3 +40,14 @@ def lift_limits(urdf=None):
 def lift_identity():
     return {'joint_id': LIFT_MODEL_NAME, 'native_joint_id': LIFT_NATIVE_ID,
             'position_scale': 1., 'position_offset_m': 0., 'units': 'm'}
+
+
+ARM_JOINT_ORDER = ('shoulder-pitch', 'shoulder-roll', 'shoulder-yaw', 'elbow-roll',
+                   'elbow-yaw', 'wrist-roll', 'wrist-pitch')
+
+
+def arm_joint_ids(side):
+    return ['joint-%s-%s' % (side, name) for name in ARM_JOINT_ORDER]
+
+
+ARM_JOINT_IDS = arm_joint_ids('l') + arm_joint_ids('r')

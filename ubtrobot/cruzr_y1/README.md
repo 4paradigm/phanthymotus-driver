@@ -43,11 +43,24 @@
 
 [完整预设用途目录](PRESET_CATALOG.md)。原industrial_action仍合并在本卡，长短边准备目标确实不同。home显示为“双臂平举”，底层avatar_home双臂零角目标不变，非标定。新增resource/motion_presets.json为约20KB文本，Docker仅复制该运行目录，无新增依赖；切勿只更新cards.py而漏掉该文件。
 
+### arm_joint — 双臂关节角度控制
+
+`set_positions(left,right,confirm_motion)`、`enable(confirm_motion)`、`disable(confirm_motion)`，以及start/info/action_status/stop/cancel。运动请求必须显式传布尔值 `confirm_motion=true`。
+
+- `left`、`right` 各为7个角度，单位是**度**，依次是肩部俯仰、肩部横滚、肩部偏航、肘部横滚、肘部偏航、腕部横滚、腕部俯仰；两臂都必须填写，不希望移动的手臂填入它当前的角度。关节ID从 `joint-l-shoulder-pitch` 到 `joint-r-wrist-pitch`，顺序见 `joint_contract.ARM_JOINT_ORDER`，info返回的 `positions_rad` 为弧度。
+- 每个关节单次变化不超过 `max_step_deg`（默认20°，上限90°），变化量按当前测量角度计算；超限、非有限数值或长度不是7时，在占用MotionGate之前拒绝。
+- 运动前先Enable双臂14个关节再SetTargets。反馈进入 `settle_tolerance_deg`（默认1°）并连续两次稳定后完成；`timeout_s`（默认30秒）内未到位则保持当前位置并报错，保留MotionGate直到显式stop。stop/cancel读取当前位置并作为目标下发，使双臂保持。
+- 关节限位由运控板固件检查：超出限位的SetTargets被固件整体拒绝（`SET_JOINT_TARGET_ERROR_TARGET_OUT_OF_LIMIT`）。驱动不依据URDF复制限位，因为avatar URDF与关节服务的正负方向并不一致。
+- 可用性取决于运控板 `/etc/robot/hardware/config.toml` 的 `[hardware_interface].mode`。`rosa` 模式下运控板注册含手臂关节的JointControlService，本卡可用；默认的 `container` 模式下该服务不注册，本卡的start/info/set_positions返回 `arm_joint_unavailable`，其他卡片不受影响。预设动作 `arm_gesture` 依赖原厂运动容器，仅在 `container` 模式下可用。
+- 与底盘、升降、预设动作共用MotionGate。本轮仅离线测试，尚未执行实机手臂运动验收。
+
 ### lifting — 与 Panther 参数一致
 
 `set_position(position_m,confirm_motion)`、`home(confirm_motion)`、start/info/stop；运动请求必须显式传布尔值 `confirm_motion=true`。position_m为原厂关节绝对坐标（米），不是离地高度。home使用配置 `home_position_m`（默认0），不是硬件归零标定。
 
 原生 `joint-torso-lift` 显式映射为 ROS/URDF `prismatic_joint`，scale=1、offset=0。硬件范围[-0.4,0.43]与URDF范围[-0.35,0.4]取交集，再取用户更窄限位；默认只允许**[-0.35,0.4]m**。工具和worker双重检查，0.42m被拒绝。自定义模型缺关节、非prismatic或限位无效时禁止控制。越界反馈可读取并标记within_limits=false，但不作为unchecked hold目标下发。未执行升降运动验收。
+
+运控板处于 `rosa` 模式时，导航板和运控板各注册一个JointControlService。驱动按关节归属选择服务：升降始终使用列出 `joint-torso-lift` 的那个提供方，`container` 模式下只有一个提供方，行为不变。
 
 ### chest_panel — 胸前盖板
 

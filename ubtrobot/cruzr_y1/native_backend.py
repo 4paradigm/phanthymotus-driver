@@ -9,7 +9,7 @@ import time
 from factory_ros import CAMERAS, FactorySensors
 from firmware_rpc import FirmwareRpc
 from native_skills import NativeSkills
-from joint_contract import LIFT_NATIVE_ID, lift_limits, lift_identity
+from joint_contract import ARM_JOINT_IDS, LIFT_NATIVE_ID, lift_limits, lift_identity
 from spatial_backend import SpatialBackend,MapTags
 from telemetry import source_timing
 
@@ -58,7 +58,8 @@ class NativeBackend:
             return self.spatial.call(method,params)
         if method in ('lift.status', 'lift.hold', 'lift.set_target'):
             service = 'rosa.hardware.grpc.JointControlService'
-            ids = self.rpc.call('discovered', service, 'GetJointIds')['ok']['value']
+            board = self.rpc.discover(service, LIFT_NATIVE_ID)
+            ids = self.rpc.call(board, service, 'GetJointIds')['ok']['value']
             if LIFT_NATIVE_ID not in ids:
                 raise RuntimeError('lift_joint_missing')
             low, high = lift_limits()
@@ -67,9 +68,9 @@ class NativeBackend:
                 if isinstance(target, bool) or not isinstance(target, (int,float)) or not math.isfinite(target) or not low <= target <= high:
                     raise ValueError('lift_target_outside_installed_limits')
                 self.skills.assert_factory_idle()
-                self.rpc.call('discovered', service, 'SetTargets', {'targets': [{'joint_id': LIFT_NATIVE_ID, 'position': target}]})
+                self.rpc.call(board, service, 'SetTargets', {'targets': [{'joint_id': LIFT_NATIVE_ID, 'position': target}]})
                 return {'accepted': True}
-            raw = self.rpc.call('discovered', service, 'ObserveStates', {'joint_ids': [LIFT_NATIVE_ID]})
+            raw = self.rpc.call(board, service, 'ObserveStates', {'joint_ids': [LIFT_NATIVE_ID]})
             if 'current' not in raw:
                 raise RuntimeError('lift_state_stale')
             states = raw['current'].get('states', [])
@@ -82,9 +83,11 @@ class NativeBackend:
             if method == 'lift.hold':
                 if not low <= position <= high:
                     raise ValueError('lift_hold_outside_model_hardware_limits')
-                self.rpc.call('discovered', service, 'SetTargets', {'targets': [{'joint_id': LIFT_NATIVE_ID, 'position': position}]})
+                self.rpc.call(board, service, 'SetTargets', {'targets': [{'joint_id': LIFT_NATIVE_ID, 'position': position}]})
             return {**lift_identity(), 'position':position, 'source':LIFT_NATIVE_ID,
                     'limits_m':[low,high], 'within_limits':low <= position <= high}
+        if method.startswith('arm_joint.'):
+            return self._arm_joint(method, params)
         if method.startswith('skills.'):
             return self.skills.call(method, params)
         if method == 'battery.latest':
@@ -150,6 +153,46 @@ class NativeBackend:
             return self.factory.read()
         if method.startswith('camera.'):
             return self._camera(method, params)
+        raise RuntimeError('native_method_not_yet_available: '+method)
+
+    def _arm_joint(self, method, params):
+        service = 'rosa.hardware.grpc.JointControlService'
+        try:
+            board = self.rpc.discover(service, ARM_JOINT_IDS[0])
+        except RuntimeError as exc:
+            raise RuntimeError('arm_joint_unavailable: '+str(exc)) from exc
+        ids = self.rpc.call(board, service, 'GetJointIds')['ok']['value']
+        missing = [joint for joint in ARM_JOINT_IDS if joint not in ids]
+        if missing:
+            raise RuntimeError('arm_joints_missing: '+','.join(missing))
+        if method in ('arm_joint.states', 'arm_joint.statuses'):
+            kind = 'States' if method.endswith('states') else 'Statuses'
+            raw = self.rpc.call(board, service, 'Observe'+kind, {'joint_ids': ARM_JOINT_IDS})
+            if 'current' not in raw:
+                raise RuntimeError('arm_'+kind.lower()+'_stale')
+            group = raw['current'].get('states' if kind == 'States' else 'statuses', [])
+            if kind == 'States':
+                return {state['joint_id']: state['position'] for state in group if 'position' in state}
+            return {state['joint_id']: {key: state.get(key) for key in ('enabled', 'estop', 'fault', 'moving')}
+                    for state in group}
+        if method in ('arm_joint.enable', 'arm_joint.disable'):
+            self.rpc.call(board, service, 'Enable' if method.endswith('enable') else 'Disable',
+                          {'joint_ids': ARM_JOINT_IDS})
+            return {'accepted': True}
+        if method == 'arm_joint.hold':
+            measured = self._arm_joint('arm_joint.states', {})
+            if len(measured) != len(ARM_JOINT_IDS) or any(not math.isfinite(value) for value in measured.values()):
+                raise RuntimeError('arm_measured_position_invalid')
+            params = {'targets': [{'joint_id': joint, 'position': measured[joint]} for joint in ARM_JOINT_IDS]}
+        if method in ('arm_joint.set_targets', 'arm_joint.hold'):
+            targets = params.get('targets')
+            if (not isinstance(targets, list) or not targets or
+                    any(not isinstance(target, dict) or target.get('joint_id') not in ARM_JOINT_IDS or
+                        isinstance(target.get('position'), bool) or not isinstance(target.get('position'), (int, float)) or
+                        not math.isfinite(target['position']) for target in targets)):
+                raise ValueError('arm_targets_invalid')
+            self.rpc.call(board, service, 'SetTargets', {'targets': targets})
+            return {'accepted': True}
         raise RuntimeError('native_method_not_yet_available: '+method)
 
     def _chest_panel(self, method, params=None):
