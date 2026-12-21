@@ -14,6 +14,7 @@ factory intrinsics extractor:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 import re
 import threading
@@ -88,6 +89,48 @@ def enumerate_realsense_devices() -> list[dict[str, str]]:
     return devices
 
 
+# Match the FR3 wire contract without requiring the Franka driver image.
+def optical_frame_id(namespace, serial, channel):
+    if channel not in ("rgb", "depth", "infrared"):
+        raise ValueError("Unsupported camera channel")
+    if not serial:
+        return None
+    # Distinct encodings prevent punctuation-normalization collisions.
+    identity = "serial_" + serial if serial.isascii() and serial.isalnum() else "hex_" + serial.encode("utf-8").hex()
+    return f"{namespace}_{identity}_{channel}_optical"
+
+
+def stream_semantics(namespace, serial, channel):
+    result = {
+        "frame_id": optical_frame_id(namespace, serial, channel),
+        "timestamp_source": "publication_clock",
+        "hardware_capture_timestamp_available": False,
+        "image_semantics": {
+            "rgb": "color", "depth": "native_depth_distance",
+            "infrared": "left_near_infrared_intensity_not_temperature",
+        }[channel],
+    }
+    if channel == "depth":
+        result.update(depth_aligned_to_rgb=False, depth_unit="mm", invalid_depth_value=0)
+    return result
+
+
+@dataclass
+class _Route:
+    channel: str
+    requested: float
+    frames: int = 0
+    last_frame: float | None = None
+
+    def timeout(self, now: float) -> str | None:
+        if self.last_frame is None:
+            if now - self.requested >= STARTUP_SECONDS:
+                return f"{self.channel} startup timed out"
+        elif now - self.last_frame >= STALE_SECONDS:
+            return f"{self.channel} stream stalled"
+        return None
+
+
 class SharedRealSenseSession:
     """Owns one pyrealsense2 pipeline per serial and fans frames out to card routes."""
 
@@ -96,11 +139,9 @@ class SharedRealSenseSession:
         self.serial_number = serial_number
         self.ros = ros
         self._lock = threading.RLock()
-        self._routes: dict[str, str] = {}
+        self._routes: dict[str, _Route] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._frames: dict[str, int] = {}
-        self._last_frame: dict[str, float] = {}
         self._metadata: dict[str, dict[str, Any]] = {}
         self._error: str | None = None
         self._width = RGB_WIDTH
@@ -109,50 +150,59 @@ class SharedRealSenseSession:
 
     def is_empty(self) -> bool:
         with self._lock:
-            return not self._routes
+            return not self._routes and not (self._thread and self._thread.is_alive())
 
     def register(self, instance_id: str, channel: str) -> None:
         with self._lock:
-            self._routes[instance_id] = channel
-            self._frames.setdefault(instance_id, 0)
-            if self._thread is None or not self._thread.is_alive():
+            alive = self._thread is not None and self._thread.is_alive()
+            if alive and self._stop.is_set():
+                raise RuntimeError("Previous RealSense capture is still stopping")
+            current = self._routes.get(instance_id)
+            if not alive or current is None or current.channel != channel:
+                self._routes[instance_id] = _Route(channel, time.monotonic())
+            if not alive:
                 self._stop.clear()
+                self._error = None
                 self._thread = threading.Thread(
                     target=self._run, name=f"piper-realsense-{self.serial_number}", daemon=True
                 )
-                self._thread.start()
+                try:
+                    self._thread.start()
+                except Exception:
+                    self.unregister(instance_id)
+                    raise
 
-    def unregister(self, instance_id: str) -> None:
+    def unregister(self, instance_id: str) -> threading.Thread | None:
         thread = None
         with self._lock:
             self._routes.pop(instance_id, None)
-            self._frames.pop(instance_id, None)
-            self._last_frame.pop(instance_id, None)
             if not self._routes and self._thread is not None:
                 self._stop.set()
                 thread = self._thread
-                self._thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=3.0)
+        return thread
 
     def status_for(self, instance_id: str) -> dict[str, Any]:
         with self._lock:
-            active = instance_id in self._routes
-            channel = self._routes.get(instance_id)
-            count = self._frames.get(instance_id, 0)
-            last = self._last_frame.get(instance_id)
+            route = self._routes.get(instance_id)
+            active = route is not None
+            channel = route.channel if route else None
+            count = route.frames if route else 0
+            last = route.last_frame if route else None
             meta = dict(self._metadata.get(channel, {})) if channel else {}
-            err = self._error
-        age = None if last is None else round(max(0.0, time.time() - last), 3)
-        fresh = bool(active and age is not None and age <= STALE_SECONDS)
+            now = time.monotonic()
+            err = None
+            if route:
+                err = self._error or route.timeout(now)
+                if not err and not (self._thread and self._thread.is_alive()):
+                    err = "RealSense capture thread exited"
+        age = None if last is None else round(max(0.0, now - last), 3)
+        fresh = bool(active and last is not None and not err)
         if not active:
             state = "idle"
-        elif fresh:
-            state = "running"
         elif err:
             state = "error"
         else:
-            state = "starting"
+            state = "running" if fresh else "starting"
         return {
             "state": state,
             "fresh": fresh,
@@ -170,7 +220,6 @@ class SharedRealSenseSession:
             self._routes.clear()
             self._stop.set()
             thread = self._thread
-            self._thread = None
         if thread is not None and thread.is_alive():
             thread.join(timeout=3.0)
 
@@ -181,6 +230,8 @@ class SharedRealSenseSession:
             except Exception as exc:
                 with self._lock:
                     self._error = str(exc)
+                    for route in self._routes.values():
+                        route.last_frame = None
                 if self._stop.wait(2.0):
                     break
 
@@ -206,6 +257,12 @@ class SharedRealSenseSession:
 
         pipeline = rs.pipeline()
         profile = pipeline.start(cfg)
+        try:
+            self._publish(pipeline, profile, rs, cv2, scale)
+        finally:
+            pipeline.stop()
+
+    def _publish(self, pipeline, profile, rs, cv2, scale) -> None:
 
         metadata: dict[str, dict[str, Any]] = {}
         stream_specs = (
@@ -237,8 +294,8 @@ class SharedRealSenseSession:
             with self._lock:
                 self._error = None
                 self._metadata = metadata
-            started_at = time.monotonic()
-            last_frame_mono: float | None = None
+                for route in self._routes.values():
+                    route.requested = time.monotonic()
             while not self._stop.is_set():
                 with self._lock:
                     routes = dict(self._routes)
@@ -246,9 +303,10 @@ class SharedRealSenseSession:
                     break
                 if ros_node is not None and CompressedImage is not None:
                     for key in list(publishers):
-                        if key not in routes or publishers[key][0] != routes[key]:
+                        if key not in routes or publishers[key][0] != routes[key].channel:
                             ros_node.destroy_publisher(publishers.pop(key)[1])
-                    for key, channel in routes.items():
+                    for key, route in routes.items():
+                        channel = route.channel
                         if key not in publishers:
                             topic = f"/{self.namespace}/ext_camera/{key.replace('-', '_')}/{channel}"
                             publishers[key] = (
@@ -261,20 +319,19 @@ class SharedRealSenseSession:
                 except RuntimeError:
                     frameset = None
 
-                now_mono = time.monotonic()
+                with self._lock:
+                    for route in self._routes.values():
+                        error = route.timeout(time.monotonic())
+                        if error:
+                            raise RuntimeError(error)
                 if frameset is None:
-                    if last_frame_mono is None and now_mono - started_at >= STARTUP_SECONDS:
-                        raise RuntimeError("RealSense RGB/depth/infrared startup timed out")
-                    if last_frame_mono is not None and now_mono - last_frame_mono >= STALE_SECONDS:
-                        raise RuntimeError("RealSense frame stream stalled")
                     continue
 
-                last_frame_mono = now_mono
                 now = time.time()
                 sec = int(now)
                 nsec = int((now - sec) * 1e9)
                 encoded: dict[str, tuple[str, bytes]] = {}
-                needed = set(routes.values())
+                needed = {route.channel for route in routes.values()}
 
                 if "rgb" in needed:
                     cf = frameset.get_color_frame()
@@ -297,31 +354,31 @@ class SharedRealSenseSession:
                         if ok:
                             encoded["infrared"] = ("jpeg", jpg.tobytes())
 
-                for key, channel in routes.items():
+                for key, route in routes.items():
+                    channel = route.channel
                     if channel not in encoded:
                         continue
                     fmt, payload = encoded[channel]
-                    if key in publishers and CompressedImage is not None:
+                    with self._lock:
+                        if self._routes.get(key) is not route:
+                            continue
+                        if key not in publishers:
+                            continue
                         msg = CompressedImage()
                         msg.header.stamp.sec = sec
                         msg.header.stamp.nanosec = nsec
-                        msg.header.frame_id = f"{self.namespace}_{self.serial_number}_{channel}_optical_frame"
+                        msg.header.frame_id = optical_frame_id(self.namespace, self.serial_number, channel)
                         msg.format = fmt
                         msg.data = payload
                         publishers[key][1].publish(msg)
-                    with self._lock:
-                        self._frames[key] = self._frames.get(key, 0) + 1
-                        self._last_frame[key] = now
+                        route.frames += 1
+                        route.last_frame = time.monotonic()
         finally:
             if ros_node is not None:
                 try:
                     ros_node.destroy_node()
                 except Exception:
                     pass
-            try:
-                pipeline.stop()
-            except Exception:
-                pass
 
 
 class PiperExtCameraPlugin:
@@ -459,6 +516,7 @@ class PiperExtCameraPlugin:
         out = topic_out[0]
         return {
             **status,
+            **stream_semantics(self._namespace, cfg.get("device_path", "").removeprefix("realsense://"), channel),
             "channel": channel,
             "device_path": cfg.get("device_path", ""),
             "topic_in": [],
@@ -479,11 +537,15 @@ class PiperExtCameraPlugin:
             ],
         }
 
-    def _prune_session(self, serial: str, session: Any) -> None:
-        if hasattr(session, "is_empty") and session.is_empty():
-            with self._lock:
-                if self._sessions.get(serial) is session and session.is_empty():
-                    self._sessions.pop(serial, None)
+    def _finish_detach(self, serial, session, thread) -> None:
+        # Route removal is atomic with _active. Never join under the plugin lock.
+        if thread is not None:
+            thread.join(timeout=3.0)
+            if thread.is_alive():
+                raise RuntimeError(f"RealSense capture for {serial} did not stop within 3 seconds")
+        with self._lock:
+            if self._sessions.get(serial) is session and session.is_empty():
+                del self._sessions[serial]
 
     def dispatch(self, action: str, args: dict[str, Any]) -> dict[str, Any] | None:
         if args.get("_tool_name", self.PREFIX) != self.PREFIX:
@@ -493,21 +555,17 @@ class PiperExtCameraPlugin:
         instance_id = self._instance_id(args)
 
         if action == "stop":
-            session_to_stop = None
-            old_serial = None
             with self._lock:
-                old_serial = self._active.pop(instance_id, None)
-                if old_serial and old_serial in self._sessions:
-                    session_to_stop = self._sessions[old_serial]
-            # Unregister / join capture thread outside self._lock so sibling cards are not blocked.
-            if session_to_stop is not None:
-                session_to_stop.unregister(instance_id)
-                self._prune_session(old_serial, session_to_stop)
+                serial = self._active.pop(instance_id, None)
+                if serial is None:
+                    return self._info(instance_id)
+                session = self._sessions[serial]
+                thread = session.unregister(instance_id)
+            self._finish_detach(serial, session, thread)
             with self._lock:
                 return self._info(instance_id)
 
-        old_session_to_detach = None
-        old_serial_to_detach = None
+        detached = None
         with self._lock:
             if action == "info":
                 return self._info(instance_id)
@@ -522,26 +580,20 @@ class PiperExtCameraPlugin:
             cfg, serial = self._validate({**previous, **supplied})
             old_serial = self._active.get(instance_id)
             restart = old_serial is not None and cfg != self._instance_configs.get(instance_id)
-            self._instance_configs[instance_id] = cfg
-
-            if restart and old_serial != serial and old_serial in self._sessions:
-                old_session_to_detach = self._sessions[old_serial]
-                old_serial_to_detach = old_serial
-                self._active.pop(instance_id, None)
-
             if action == "start" or restart:
                 if serial not in self._sessions:
                     self._sessions[serial] = self._session_factory(self._namespace, serial, self._ros)
                 self._sessions[serial].register(instance_id, cfg["channel"])
+                if old_serial and old_serial != serial:
+                    old = self._sessions[old_serial]
+                    detached = (old_serial, old, old.unregister(instance_id))
                 self._active[instance_id] = serial
-
+            self._instance_configs[instance_id] = cfg
             result = self._info(instance_id)
             if action == "start" and result["state"] in ("starting", "running"):
                 result["readiness"] = result["state"]
                 result["state"] = "running"
 
-        if old_session_to_detach is not None:
-            old_session_to_detach.unregister(instance_id)
-            self._prune_session(old_serial_to_detach, old_session_to_detach)
-
+        if detached:
+            self._finish_detach(*detached)
         return result
