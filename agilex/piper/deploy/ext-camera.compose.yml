@@ -1,0 +1,14 @@
+# Optional Compose override enabling the multi-instance RealSense ext_camera card.
+# Grants non-privileged V4L2 (major 81) and USB (major 189) device access matching
+# realman/rm75_6f_v, with a container-private /dev/shm tmpfs.
+services:
+  agilex-piper:
+    device_cgroup_rules:
+      - "c 81:* rmw"
+      - "c 189:* rmw"
+    volumes:
+      - /dev:/dev:ro
+    tmpfs:
+      - /dev/shm:rw,size=128m
+    environment:
+      - PIPER_EXT_CAMERA_ENABLED=1

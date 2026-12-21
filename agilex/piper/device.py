@@ -241,4 +241,10 @@ def build_plugins(config, namespace, ros2):
         from agilex.piper.three_view_card import ThreeViewLive
 
         plugins.append(ThreeViewLive(namespace, ros2, three_view))
+    import os
+    ext_cam = config.get('ext_camera') or {}
+    if ext_cam.get('enabled', False) or os.environ.get('PIPER_EXT_CAMERA_ENABLED') == '1':
+        from agilex.piper.ext_camera import PiperExtCameraPlugin
+
+        plugins.append(PiperExtCameraPlugin(namespace=namespace, ros=ros2))
     return plugins
