@@ -3184,14 +3184,197 @@ class RpcDispatchTests(unittest.TestCase):
                 msg = self.nodes.neck_command_pub.published[-1]
                 self.assertEqual(dict(zip(msg.name, msg.position)), expected)
 
-    def test_hand_control_publishes_with_hand_type(self):
+    O10_NAMES = [f"{side}_{name}" for side in ("left", "right") for name in (
+        "thumb_rotation_0", "thumb_wiggles_1", "thumb_bent_2", "index_wiggles_0", "index_bent_1",
+        "middle_bent", "ring_wiggles_0", "ring_bent_1", "pinky_wiggles_0", "pinky_bent_1")]
+
+    def _o10_feedback(self):
+        current = [1000.0 + i for i in range(20)]
+        self.nodes._joint_cache["hand_state"] = {
+            "header": {"frame_id": "O10Hand"}, "name": list(self.O10_NAMES), "position": current}
+        return dict(zip(self.O10_NAMES, current))
+
+    def test_hand_control_agihand_without_feedback_keeps_indexed_names(self):
         hand = find_plugin(self.plugins, "hand_control")
-        hand.dispatch("send", {"right": [100, 200], "hand_type": "O10Hand"})
+        hand.dispatch("send", {"right": [100, 200]})
         (msg,) = self.nodes.hand_command_pub.published
         self.assertEqual(msg.name, ["right_hand_joint_0", "right_hand_joint_1"])
-        self.assertEqual(msg.header.frame_id, "O10Hand")
+        self.assertEqual(msg.header.frame_id, "AgiHand")
         with self.assertRaises(ValueError):
             hand.dispatch("send", {"left": [3000]})
+
+    def test_o10hand_one_side_command_carries_both_hands(self):
+        # A frame with only one hand's channels makes the O10Hand jump to a
+        # fixed pose; the other hand must be filled from its feedback.
+        current = self._o10_feedback()
+        hand = find_plugin(self.plugins, "hand_control")
+        hand.dispatch("send", {"right": [100, 200], "duration_ms": 100})
+        msg = self.nodes.hand_command_pub.published[0]
+        self.assertEqual(msg.header.frame_id, "O10Hand")
+        frame = dict(zip(msg.name, msg.position))
+        self.assertEqual(sorted(frame), sorted(self.O10_NAMES))
+        expected = {**current, "right_thumb_rotation_0": 100.0, "right_thumb_wiggles_1": 200.0}
+        self.assertEqual(frame, expected)
+
+    def test_o10hand_open_close_use_vendor_poses(self):
+        current = self._o10_feedback()
+        hand = find_plugin(self.plugins, "hand_control")
+        hand.dispatch("close", {"side": "right", "duration_ms": 100})
+        frame = dict(zip(*(lambda m: (m.name, m.position))(self.nodes.hand_command_pub.published[0])))
+        right = [frame[n] for n in self.O10_NAMES[10:]]
+        self.assertEqual(right, [4000, 4000, 0, 0, 0, 0, 0, 0, 4095, 0])
+        self.assertEqual([frame[n] for n in self.O10_NAMES[:10]], [current[n] for n in self.O10_NAMES[:10]])
+        hand.dispatch("open", {"side": "left", "duration_ms": 100})
+        frame = dict(zip(*(lambda m: (m.name, m.position))(self.nodes.hand_command_pub.published[-1])))
+        # Left open mirrors the four wiggles channels of the right open pose.
+        self.assertEqual([frame[n] for n in self.O10_NAMES[:10]],
+                         [4000, 95, 3000, 4095, 3766, 3766, 4095, 3706, 0, 3730])
+
+    def _hold_hand(self):
+        hand = find_plugin(self.plugins, "hand_control")
+        self.addCleanup(hand.stop)
+        patcher = patch.multiple(hand.stream, PERIOD_S=0.002, GATE_PERIOD_S=0.01)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return hand
+
+    def _last_hand_frame(self):
+        msg = self.nodes.hand_command_pub.published[-1]
+        return dict(zip(msg.name, msg.position))
+
+    def test_hand_hold_streams_until_release(self):
+        # The O10Hand returns to its default pose 3-4 s after commands stop, so
+        # a held grasp is streamed by the driver until it is released.
+        self._o10_feedback()
+        hand = self._hold_hand()
+        result = hand.dispatch("close", {"side": "right", "hold": True})
+        self.assertEqual((result["state"], result["holding"]), ("holding", ["right"]))
+        self.assertNotIn("duration_ms", result)
+        published = self.nodes.hand_command_pub.published
+        self._wait_until(lambda: len(published) > 20)
+        self.assertEqual(hand.dispatch("info", {})["holding"], ["right"])
+        released = hand.dispatch("release", {})
+        self.assertEqual((released["state"], released["holding"], released["hold_ended"]),
+                         ("released", [], "released"))
+        time.sleep(0.02)
+        count = len(published)
+        time.sleep(0.03)
+        self.assertEqual(len(published), count)
+
+    def test_hand_timed_command_still_ends(self):
+        self._o10_feedback()
+        hand = self._hold_hand()
+        result = hand.dispatch("open", {"side": "left", "duration_ms": 100})
+        self.assertEqual((result["state"], result["duration_ms"]), ("published", 100))
+        self._wait_until(lambda: hand.stream.ended == "completed")
+        self.assertEqual(hand.dispatch("info", {})["holding"], [])
+
+    def test_hand_hold_survives_command_to_other_hand(self):
+        # Feedback of a hand stopped short on an object is not its command:
+        # refilling the held hand from feedback would loosen the grasp.
+        current = self._o10_feedback()
+        hand = self._hold_hand()
+        hand.dispatch("close", {"side": "right", "hold": True})
+        result = hand.dispatch("open", {"side": "left", "duration_ms": 100})
+        self.assertEqual((result["state"], result["holding"]), ("holding", ["right"]))
+        frame = self._last_hand_frame()
+        self.assertEqual([frame[n] for n in self.O10_NAMES[10:]], [4000, 4000, 0, 0, 0, 0, 0, 0, 4095, 0])
+        self.assertEqual(frame[self.O10_NAMES[0]], 4000)
+        self.assertNotEqual(frame[self.O10_NAMES[12]], current[self.O10_NAMES[12]])
+        time.sleep(0.15)
+        self.assertTrue(hand.stream.snapshot()[1], "the right hand hold must outlive the left command")
+        # Commanding the held hand without hold ends its hold.
+        result = hand.dispatch("open", {"side": "right", "duration_ms": 100})
+        self.assertEqual((result["state"], result["holding"]), ("published", []))
+
+    def test_agihand_release_one_side_keeps_other_hold(self):
+        hand = self._hold_hand()
+        hand.dispatch("close", {"side": "both", "hold": True})
+        result = hand.dispatch("release", {"side": "left"})
+        self.assertEqual(result["holding"], ["right"])
+        published = self.nodes.hand_command_pub.published
+        self._wait_until(lambda: not any(n.startswith("left_") for n in published[-1].name))
+        self.assertTrue(all(v == device.HAND_COMMAND_MAX for v in published[-1].position))
+
+    def test_hand_hold_ends_when_robot_leaves_motion(self):
+        self._o10_feedback()
+        hand = self._hold_hand()
+        hand.dispatch("close", {"side": "right", "hold": True})
+        self.transport.responses["MotionControlActionService/GetAction"] = {
+            "info": {"current_action": "MotionControlAction_PASSIVE"}}
+        self._wait_until(lambda: str(hand.stream.ended).startswith("gate_rejected"))
+        self.assertEqual(hand.dispatch("info", {})["holding"], [])
+
+    def test_hand_hold_tolerates_unreadable_motion_state(self):
+        self._o10_feedback()
+        hand = self._hold_hand()
+        hand.dispatch("close", {"side": "right", "hold": True})
+        calls = []
+
+        def flaky(*_):
+            calls.append(1)
+            return {"state": "rejected", "current": "UNKNOWN", "reason": "rpc"} if len(calls) <= 2 else None
+
+        with patch.object(hand.stream, "gate", side_effect=flaky):
+            self._wait_until(lambda: len(calls) >= 4)
+        self.assertTrue(hand.stream.snapshot()[1], "two unreadable checks in a row must not end the hold")
+        with patch.object(hand.stream, "gate", return_value={"state": "rejected", "current": "UNKNOWN"}):
+            self._wait_until(lambda: hand.stream.ended is not None)
+        self.assertTrue(hand.stream.ended.startswith("gate_rejected"))
+
+    def test_hand_hold_keeps_streaming_while_gate_blocks(self):
+        # A slow state query must not open a gap: the hand lets go 3-4 s
+        # after commands stop, and the streaming contract is <=30 ms.
+        self._o10_feedback()
+        hand = find_plugin(self.plugins, "hand_control")
+        self.addCleanup(hand.stop)
+        entered = threading.Event()
+
+        def slow_gate():
+            entered.set()
+            time.sleep(4)
+            return None
+
+        stamps = []
+        publish = self.nodes.hand_command_pub.publish
+        with patch.object(hand.stream, "GATE_PERIOD_S", 0.01), \
+                patch.object(hand.stream, "gate", side_effect=slow_gate), \
+                patch.object(self.nodes.hand_command_pub, "publish",
+                             side_effect=lambda msg: (stamps.append(time.monotonic()), publish(msg))):
+            hand.dispatch("close", {"side": "right", "hold": True})
+            self.assertTrue(entered.wait(2))
+            begin = time.monotonic()
+            time.sleep(4)
+            window = [t for t in stamps if t >= begin]
+        self.assertGreater(len(window), 200)
+        gaps = [b - a for a, b in zip(window, window[1:])]
+        self.assertLess(max(gaps), 0.1, "publishing stalled behind the state query")
+        self.assertTrue(hand.stream.snapshot()[1])
+
+    def test_hand_hold_gate_uses_short_rpc_timeout(self):
+        hand = find_plugin(self.plugins, "hand_control")
+        info = {"action": "MOTION", "status": "RUNNING", "stage": ""}
+        with patch.object(device, "_mc_info", return_value=info) as mc_info:
+            self.assertIsNone(hand.stream.gate())
+        mc_info.assert_called_once_with(self.nodes.rpc, hand.GATE_RPC_TIMEOUT_S)
+        self.assertLess(hand.GATE_RPC_TIMEOUT_S, 1.0)
+
+    def test_hand_lifecycle_stop_releases_hold(self):
+        self._o10_feedback()
+        hand = self._hold_hand()
+        hand.dispatch("close", {"side": "right", "hold": True})
+        self.assertEqual(hand.dispatch("stop", {}), {"state": "idle"})
+        self.assertEqual(hand.stream.ended, "card_stopped")
+        self.assertFalse(hand.stream.snapshot()[1])
+
+    def test_o10hand_rejects_without_full_feedback(self):
+        hand = find_plugin(self.plugins, "hand_control")
+        with self.assertRaises(ValueError):
+            hand.dispatch("send", {"right": [100], "hand_type": "O10Hand"})
+        self._o10_feedback()
+        with self.assertRaises(ValueError):
+            hand.dispatch("send", {"right": [100] * 11})
+        self.assertEqual(self.nodes.hand_command_pub.published, [])
 
     def test_hand_control_rejects_unknown_type(self):
         hand = find_plugin(self.plugins, "hand_control")
