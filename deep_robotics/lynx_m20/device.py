@@ -827,6 +827,11 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if config.get("thermometry", {}).get("enabled") is True:
+            from thermometry import build
+            card = build(nodes, namespace, config["thermometry"])
+            card.prepare_core()
+            plugins.append(card)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

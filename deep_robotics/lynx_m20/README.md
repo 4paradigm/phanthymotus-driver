@@ -122,3 +122,7 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## Thermometry card
+
+The optional Pro-only thermometry card retains the 640x512 float32 little-endian Celsius matrix on /<namespace>/lynx_m20/thermometry/matrix as output 0 and the compact summary on /<namespace>/lynx_m20/thermometry as output 1. Both outputs come from one acquisition. Failed, truncated or invalid responses clear the matrix and summary. The card uses only the authenticated ISAPI client and its local QueryCard lifecycle, without video decoding or thermal-camera registration.
