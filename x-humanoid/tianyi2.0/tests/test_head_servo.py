@@ -1054,3 +1054,303 @@ def test_head_servo_tracks_live_roll_feedback_and_caps_ttl(monkeypatch):
     by_id = {c.name: c for c in published[-1].cmds}
     assert by_id[1].pos == pytest.approx(0.05, abs=1e-5)
     plugin.stop()
+
+
+def test_paused_stop_and_dry_run_config_do_not_publish_head_cmd(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [1000.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(dry_run=False, expected_hz=10.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.05))
+    plugin._on_power_status(_power_msg())
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.4])
+    assert len(published) == 1
+
+    # Pause publishes one hold and yields head ownership; repeated pause is a no-op.
+    assert plugin.dispatch("pause", {})["state"] == "paused"
+    assert not plugin.reserves_head()
+    assert len(published) == 2
+    assert plugin.dispatch("pause", {})["state"] == "paused"
+    assert len(published) == 2
+
+    # Switching dry_run while paused must NOT stomp /head/cmd_pos.
+    assert plugin.dispatch("config", {"dry_run": True})["dry_run"] is True
+    assert len(published) == 2
+    assert plugin.dispatch("config", {"dry_run": False})["dry_run"] is False
+    assert len(published) == 2
+
+    # Stopping while already paused must NOT publish another /head/cmd_pos.
+    assert plugin.stop()["state"] == "idle"
+    assert len(published) == 2
+
+
+def test_actual_outside_soft_limits_does_not_snap_or_violate_max_lead(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [1100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(
+        dry_run=False, expected_hz=10.0,
+        pitch_min_deg=-18.0, pitch_max_deg=22.0,
+        yaw_min_deg=-30.0, yaw_max_deg=30.0,
+        max_lead_deg=8.0,
+    )
+    plugin._cmd_pub = pub
+    # Actual head parked outside soft limits (e.g. head.look_at("up")=-20 deg, yaw=-45 deg).
+    actual_pitch = math.radians(-20.0)
+    actual_yaw = math.radians(-45.0)
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=actual_pitch, yaw=actual_yaw))
+    plugin._on_power_status(_power_msg())
+
+    # 1) Pure yaw recovery (wy=0, wz=+0.5): pitch must NOT snap to -18 deg; yaw moves smoothly inward.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.5])
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[2].pos == pytest.approx(actual_pitch, abs=1e-5)
+    assert by_id[3].pos == pytest.approx(actual_yaw + 0.05, abs=1e-4)
+
+    # 2) Commanding further outward (wy=-0.5, wz=-0.5) must never push deeper past actual.
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=actual_pitch, yaw=actual_yaw))
+    plugin._on_power_status(_power_msg())
+    plugin._apply([0.0, 0.0, 0.0, 0.0, -0.5, -0.5])
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[2].pos >= actual_pitch - 1e-6
+    assert by_id[3].pos >= actual_yaw - 1e-6
+
+    # 3) Repeated inward yaw while actual stays at -45 deg must cap at -45 + 8 = -37 deg (respect max_lead).
+    for _ in range(10):
+        now[0] += 0.1
+        plugin._on_head_status(_status_msg(roll=0.0, pitch=actual_pitch, yaw=actual_yaw))
+        plugin._on_power_status(_power_msg())
+        plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[2].pos == pytest.approx(actual_pitch, abs=1e-5)
+    assert by_id[3].pos == pytest.approx(math.radians(-37.0), abs=1e-4)
+
+
+def test_failed_zero_and_watchdog_holds_are_retried_until_published(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [1200.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    class FailingPub:
+        def publish(self, _msg):
+            raise RuntimeError("transient dds error")
+
+    plugin = _make_plugin(dry_run=False, expected_hz=10.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.10))
+    plugin._on_power_status(_power_msg())
+
+    # 1) Active motion -> zero brake publish fails -> next zero retries and succeeds.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.5])
+    assert len(published) == 1
+    assert plugin._moving_cmd is True
+
+    plugin._cmd_pub = FailingPub()
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.12))
+    plugin._on_power_status(_power_msg())
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert len(published) == 1
+    assert plugin._moving_cmd is True
+    assert plugin._counts["publish_errors"] == 1
+
+    plugin._cmd_pub = pub
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.13))
+    plugin._on_power_status(_power_msg())
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert len(published) == 2
+    assert plugin._moving_cmd is False
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[3].pos == pytest.approx(0.13, abs=1e-4)
+
+    # 2) Active motion -> first watchdog hold fails -> next watchdog tick retries, then deduplicates.
+    now[0] += 0.1
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.5])
+    assert len(published) == 3
+
+    plugin._cmd_pub = FailingPub()
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.15))
+    plugin._on_power_status(_power_msg())
+    plugin._hold(source="watchdog")
+    assert len(published) == 3
+    assert plugin._holding_state == "watchdog_hold"
+    assert plugin._watchdog_hold_published is False
+
+    plugin._cmd_pub = pub
+    plugin._hold(source="watchdog")
+    assert len(published) == 4
+    assert plugin._watchdog_hold_published is True
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[3].pos == pytest.approx(0.15, abs=1e-4)
+
+    # Once published, subsequent watchdog ticks do not spam.
+    plugin._hold(source="watchdog")
+    assert len(published) == 4
+    plugin.stop()
+
+
+def test_safety_block_preflights_before_sink_and_preserves_zero_ramp_baseline(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [1300.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    # expected_hz=15, angular_accel=3.0 => max_delta_per_step = 0.2 rad/s.
+    plugin = _make_plugin(dry_run=False, expected_hz=15.0, max_wy=0.6, max_wz=1.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
+
+    # 1) Command arriving before /head/status must block before ControlSink:
+    #    must not increment accepted, activate sink, or report non-zero last_command.
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(_twist_msg(0.0, 0.6, seq=1))))
+    assert len(published) == 0
+    assert plugin._counts["accepted"] == 0
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert plugin._last_command == [0.0] * 6
+    assert plugin._sink.stats()["active"] is False
+
+    # 2) Healthy status arrives -> ramp up to wz=0.4 over two steps.
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
+    plugin._on_power_status(_power_msg())
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(_twist_msg(0.0, 0.6, seq=2))))
+    assert plugin._last_command[5] == pytest.approx(0.2, abs=1e-4)
+    now[0] += 0.07
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.02))
+    plugin._on_power_status(_power_msg())
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(_twist_msg(0.0, 0.6, seq=3))))
+    assert plugin._last_command[5] == pytest.approx(0.4, abs=1e-4)
+    assert len(published) == 2
+
+    # 3) E-stop trips while commands keep arriving -> blocked, rebased to 0, target/dt cleared.
+    now[0] += 0.1
+    plugin._on_power_status(_power_msg(estop=True))
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(_twist_msg(0.0, 0.6, seq=4))))
+    assert len(published) == 2
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert plugin._last_command == [0.0] * 6
+    assert plugin._target_rad is None
+    assert plugin._last_apply_at is None
+    assert plugin._counts["accepted"] == 2
+
+    # 4) E-stop clears 2s later at yaw=0.20 -> must ramp smoothly from 0 (0.2 rad/s)
+    #    and integrate from actual 0.20 with nominal dt=1/15, not jump at 0.6 with dt=0.25.
+    now[0] += 2.0
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.20))
+    plugin._on_power_status(_power_msg(estop=False, power_on=True))
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(_twist_msg(0.0, 0.6, seq=5))))
+    assert len(published) == 3
+    assert plugin._last_command[5] == pytest.approx(0.2, abs=1e-4)
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[3].pos == pytest.approx(0.20 + 0.2 / 15.0, abs=1e-3)
+    plugin.stop()
+
+
+def test_destroy_subscription_prefers_node_api_and_cleans_bridged_registry():
+    calls = []
+
+    class FakeRclpySub:
+        def destroy(self):
+            calls.append("sub.destroy")
+
+    class FakeRclpyNode:
+        def __init__(self, owns_sub: bool):
+            self._owns_sub = owns_sub
+            self._bridged_subscriptions = []
+
+        def destroy_subscription(self, sub):
+            calls.append(("node.destroy_subscription", sub))
+            return self._owns_sub
+
+    # 1) Native rclpy subscription: node.destroy_subscription returns True, no direct sub.destroy().
+    plugin = _make_plugin()
+    native_sub = FakeRclpySub()
+    plugin._sub_node = FakeRclpyNode(owns_sub=True)
+    plugin._destroy_subscription(native_sub)
+    assert calls == [("node.destroy_subscription", native_sub)]
+
+    # 2) BridgedSubscription: node.destroy_subscription returns False -> calls sub.destroy()
+    #    and prunes _bridged_subscriptions on the persistent node.
+    calls.clear()
+    bridged_sub = FakeRclpySub()
+    node = FakeRclpyNode(owns_sub=False)
+    node._bridged_subscriptions.append(bridged_sub)
+    plugin._sub_node = node
+    plugin._destroy_subscription(bridged_sub)
+    assert calls == [("node.destroy_subscription", bridged_sub), "sub.destroy"]
+    assert node._bridged_subscriptions == []
+
+
+def test_session_stamp_barrier_rejects_commands_predating_start_resume_and_arm(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now_mono = [1400.0]
+    now_wall = [1_700_000_000.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now_mono[0])
+    monkeypatch.setattr(HS.time, "time", lambda: now_wall[0])
+
+    plugin = _make_plugin(dry_run=True, expected_hz=15.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
+    plugin._on_power_status(_power_msg())
+
+    # 1) Command stamped 50 ms before start (still within 500 ms TTL) is rejected by min_stamp_ms.
+    pre_start = _twist_msg(0.0, 0.2, seq=1, now_ms=int(now_wall[0] * 1000) - 50)
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(pre_start)))
+    assert plugin._counts["accepted"] == 0
+    assert plugin._counts["rejected"] == 1
+    assert "predates" in plugin._last["reason"]
+
+    # Fresh command after start is accepted in dry_run.
+    now_wall[0] += 0.02
+    post_start = _twist_msg(0.0, 0.2, seq=2, now_ms=int(now_wall[0] * 1000))
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(post_start)))
+    assert plugin._counts["accepted"] == 1
+
+    # 2) Arm dry_run True -> False advances session barrier; command stamped before arming is rejected.
+    now_wall[0] += 0.05
+    pre_arm_ms = int(now_wall[0] * 1000) - 20
+    assert plugin.dispatch("config", {"dry_run": False})["dry_run"] is False
+    pre_arm = _twist_msg(0.0, 0.2, seq=3, now_ms=pre_arm_ms)
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(pre_arm)))
+    assert len(published) == 0
+    assert plugin._counts["rejected"] == 2
+    assert "predates" in plugin._last["reason"]
+
+    # 3) Pause -> advance clock -> resume advances session barrier; command stamped during pause is rejected.
+    assert plugin.dispatch("pause", {})["state"] == "paused"
+    now_wall[0] += 0.05
+    during_pause_ms = int(now_wall[0] * 1000)
+    now_wall[0] += 0.05
+    assert plugin.dispatch("resume", {})["state"] == "running"
+
+    pre_resume = _twist_msg(0.0, 0.2, seq=4, now_ms=during_pause_ms)
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(pre_resume)))
+    assert len(published) == 1  # only the pause hold
+    assert plugin._counts["rejected"] == 3
+    assert "predates" in plugin._last["reason"]
+
+    # Fresh command after resume is accepted and published.
+    now_wall[0] += 0.02
+    post_resume = _twist_msg(0.0, 0.2, seq=5, now_ms=int(now_wall[0] * 1000))
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(post_resume)))
+    assert len(published) == 2
+    plugin.stop()
