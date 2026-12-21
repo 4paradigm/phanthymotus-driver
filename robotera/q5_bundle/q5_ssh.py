@@ -88,20 +88,16 @@ def escape_log_text(text: str, secret: str = "", limit: int = 300) -> str:
     return safe.encode("unicode_escape").decode("ascii")[:limit]
 
 
-def resolve_known_hosts(known_hosts_path: str | None = None) -> tuple[str, bool]:
+def resolve_known_hosts() -> tuple[str, bool]:
     """Return (UserKnownHostsFile, strict_host_key).
 
     Default mode creates a per-process ephemeral 0o700 temp directory with
     StrictHostKeyChecking=accept-new (trusts the first key seen for the process
     lifetime; not persistent across container restarts). Setting
-    Q5_SSH_KNOWN_HOSTS (or passing known_hosts_path) is the only mode that
-    enforces persistent strict host-key pinning (StrictHostKeyChecking=yes).
+    Q5_SSH_KNOWN_HOSTS is the only mode that enforces persistent strict
+    host-key pinning (StrictHostKeyChecking=yes).
     """
-    explicit = (
-        known_hosts_path
-        if known_hosts_path is not None
-        else os.environ.get(SSH_KNOWN_HOSTS_ENV, "")
-    ).strip()
+    explicit = os.environ.get(SSH_KNOWN_HOSTS_ENV, "").strip()
     if explicit:
         return explicit, True
 
@@ -116,8 +112,6 @@ def build_ssh_command(
     cfg: dict,
     remote_argv: list[str],
     *,
-    known_hosts_path: str | None = None,
-    strict_host_key: bool | None = None,
     extra_ssh_opts: list[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build an sshpass -e command keeping credentials out of argv."""
@@ -130,8 +124,7 @@ def build_ssh_command(
     if not validated["ssh_host"]:
         raise ValueError("ssh_host is required to build SSH command")
 
-    resolved_kh, default_strict = resolve_known_hosts(known_hosts_path)
-    use_strict = default_strict if strict_host_key is None else bool(strict_host_key)
+    resolved_kh, use_strict = resolve_known_hosts()
     host_key_mode = "yes" if use_strict else "accept-new"
 
     cmd = [

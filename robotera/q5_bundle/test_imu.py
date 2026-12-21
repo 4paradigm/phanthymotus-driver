@@ -573,35 +573,42 @@ class Q5CameraImuTests(unittest.TestCase):
             self.assertEqual(plugin.dispatch("stop", {}), {"state": "idle"})
             self.assertTrue(first_reader.alive)
 
-            # Invalid config returns error dict without disturbing the running reader.
-            bad_res = plugin.dispatch("config", {"ssh_port": 99999})
-            self.assertFalse(bad_res["configured"])
-            self.assertIn("error", bad_res)
-            self.assertIs(plugin._iio_reader, first_reader)
-            self.assertTrue(first_reader.alive)
-
-            # Unchanged endpoint with string port "2222" normalizes cleanly without requiring ssh_pass.
-            same_res = plugin.dispatch("config", {
-                "ssh_host": "192.168.8.100",
-                "ssh_port": "2222",
-                "ssh_user": "developer",
-            })
-            self.assertTrue(same_res["configured"])
-            self.assertEqual(same_res["ssh_port"], 2222)
-            first_reader = plugin._iio_reader
-
-            # Changing host, port (even as string), or user without ssh_pass must fail closed to block password exfiltration.
-            for redirect in (
-                {"ssh_host": "10.0.0.9"},
-                {"ssh_port": "2229"},
-                {"ssh_user": "attacker"},
-            ):
-                redir_res = plugin.dispatch("config", redirect)
-                self.assertFalse(redir_res["configured"])
-                self.assertIn("ssh_pass", redir_res["error"])
+            # Invalid config returns error dict and logs without disturbing the running reader.
+            with mock.patch("builtins.print") as cfg_log:
+                bad_res = plugin.dispatch("config", {"ssh_port": 99999})
+                self.assertFalse(bad_res["configured"])
+                self.assertIn("error", bad_res)
                 self.assertIs(plugin._iio_reader, first_reader)
                 self.assertTrue(first_reader.alive)
-                self.assertEqual(plugin._ssh_cfg["ssh_host"], "192.168.8.100")
+
+                # Unchanged endpoint with string port "2222" normalizes cleanly without requiring ssh_pass.
+                same_res = plugin.dispatch("config", {
+                    "ssh_host": "192.168.8.100",
+                    "ssh_port": "2222",
+                    "ssh_user": "developer",
+                })
+                self.assertTrue(same_res["configured"])
+                self.assertEqual(same_res["ssh_port"], 2222)
+                first_reader = plugin._iio_reader
+
+                # Changing host, port (even as string), or user without ssh_pass must fail closed to block password exfiltration.
+                for redirect in (
+                    {"ssh_host": "10.0.0.9"},
+                    {"ssh_port": "2229"},
+                    {"ssh_user": "attacker"},
+                ):
+                    redir_res = plugin.dispatch("config", redirect)
+                    self.assertFalse(redir_res["configured"])
+                    self.assertIn("ssh_pass", redir_res["error"])
+                    self.assertIs(plugin._iio_reader, first_reader)
+                    self.assertTrue(first_reader.alive)
+                    self.assertEqual(plugin._ssh_cfg["ssh_host"], "192.168.8.100")
+
+            self.assertEqual(cfg_log.call_count, 4)
+            for call in cfg_log.call_args_list:
+                line = " ".join(str(arg) for arg in call[0])
+                self.assertIn("rejected SSH fallback config", line)
+                self.assertNotIn("developer", line)
 
             # Valid config replaces and starts a new reader without echoing ssh_pass.
             res = plugin.dispatch("config", {

@@ -18,6 +18,14 @@ container, `/sys` is mounted read-only (blocking `realsense2_camera_node` from
 enabling HID scan elements), and RobotEra confirmed neither `/livox/imu`
 (no navigation license) nor D455 ROS IMU is currently available on the unit.
 
+Expected source path:
+The ROS 2 RealSense topics (`/camera/camera/accel/sample`,
+`/camera/camera/gyro/sample`) are currently inactive on shipped Q5 units, so
+out of the box with `ssh_host: ""` this card publishes `available: false`.
+The ROS 2 path is the intended long-term source once RobotEra fixes the NUC
+container's `/sys` mount; the opt-in SSH HID-IIO reader is only the interim
+workaround until then.
+
 Default host-key mode uses a per-process ephemeral `0o700` temp directory with
 `StrictHostKeyChecking=accept-new` (trusts the first key seen for the process
 lifetime; not persistent across container restarts). Set `Q5_SSH_KNOWN_HOSTS`
@@ -222,7 +230,6 @@ class _RemoteIioReader:
         hz: float = HZ,
         *,
         popen_factory=subprocess.Popen,
-        known_hosts_path: str | None = None,
     ):
         self._cfg = q5_ssh.validate_ssh_config(
             cfg.get("ssh_host", ""),
@@ -232,7 +239,6 @@ class _RemoteIioReader:
         )
         self._hz = float(hz) if isinstance(hz, (int, float)) and not isinstance(hz, bool) and hz > 0 else HZ
         self._popen_factory = popen_factory
-        self._known_hosts_path = known_hosts_path
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -319,7 +325,6 @@ class _RemoteIioReader:
                 cmd, env = q5_ssh.build_ssh_command(
                     self._cfg,
                     ["python3", "-", f"{self._hz:.3f}"],
-                    known_hosts_path=self._known_hosts_path,
                     extra_ssh_opts=list(_SSH_KEEPALIVE_OPTS),
                 )
                 # Use a temporary file for stderr so verbose remote errors cannot deadlock stdout.
@@ -663,6 +668,9 @@ class Plugin:
                 if validated["ssh_host"] and endpoint_changed and "ssh_pass" not in updates:
                     raise ValueError("ssh_pass must be provided when changing ssh_host, ssh_port, or ssh_user")
             except ValueError as exc:
+                secret = updates.get("ssh_pass") if isinstance(updates.get("ssh_pass"), str) else current.get("ssh_pass", "")
+                safe = q5_ssh.escape_log_text(str(exc), secret)
+                print(f"[{CARD}] rejected SSH fallback config: {safe}", flush=True)
                 return {"configured": False, "error": str(exc)}
 
             old_reader = self._iio_reader
