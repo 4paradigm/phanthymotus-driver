@@ -3,7 +3,6 @@ x-humanoid-omni:
   container_name: embodied-x-humanoid-omni
   network_mode: host
   ipc: host
-  pid: host
   privileged: true
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro

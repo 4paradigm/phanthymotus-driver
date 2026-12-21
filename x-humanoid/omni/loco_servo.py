@@ -142,8 +142,6 @@ class OmniLocoServoPlugin:
 
         self._dry_run = bool(cfg.get("dry_run", True))
         self._rotate_only = bool(cfg.get("rotate_only", False))
-        self._require_loco_mode = bool(cfg.get("require_loco_mode", True))
-        self._require_auto_mode = bool(cfg.get("require_auto_mode", True))
         self._status_stale_s = float(cfg.get("status_stale_s", 1.5))
 
         self._descriptor_raw = build_descriptor(
@@ -228,16 +226,6 @@ class OmniLocoServoPlugin:
                         "default": False,
                         "description": "原地转向模式：抑制线速度 vx/vy，仅允许转向 wz",
                     },
-                    "require_loco_mode": {
-                        "type": "boolean",
-                        "default": True,
-                        "description": "要求机器人处于平衡 LOCOMODE (STAND/WALK)",
-                    },
-                    "require_auto_mode": {
-                        "type": "boolean",
-                        "default": True,
-                        "description": "要求遥控器已切入 AUTO 权限 (is_console_control=false)",
-                    },
                 },
             },
             "inputSchema": {
@@ -251,8 +239,6 @@ class OmniLocoServoPlugin:
                     "input_topic": {"type": "string", "description": "Incoming control/velocity topic"},
                     "dry_run": {"type": "boolean", "description": "Toggle dry-run mode"},
                     "rotate_only": {"type": "boolean", "description": "Toggle rotate-only mode"},
-                    "require_loco_mode": {"type": "boolean", "description": "Require balanced LOCOMODE"},
-                    "require_auto_mode": {"type": "boolean", "description": "Require AUTO authority"},
                 },
                 "required": ["action"],
                 "x-resource": ["base"],
@@ -265,7 +251,7 @@ class OmniLocoServoPlugin:
                     "stop":   {"params": [], "description": "Stop velocity servo and send zero velocity"},
                     "pause":  {"params": [], "description": "Pause velocity forwarding and hold zero"},
                     "resume": {"params": [], "description": "Resume paused velocity servo"},
-                    "config": {"params": ["dry_run", "rotate_only", "require_loco_mode", "require_auto_mode"], "description": "Update live safety toggles"},
+                    "config": {"params": ["dry_run", "rotate_only"], "description": "Update dry_run / rotate_only settings (AUTO & LOCOMODE gates are always enforced)"},
                     "info":   {"params": [], "description": "Inspect descriptor, settings, and counters"},
                 },
             },
@@ -291,17 +277,21 @@ class OmniLocoServoPlugin:
         return True
 
     def _check_hardware_admission(self) -> str | None:
-        estop_active, _ = self._hub.is_estop_active()
+        # Fail-closed hardware safety contract: always require fresh, non-estop
+        # /power/status AND fresh /hric/motion/status in AUTO + balanced LOCOMODE.
+        estop_active, estop_detail = self._hub.is_estop_active()
         if estop_active is True:
             return "estop_active"
-        if not self._require_loco_mode and not self._require_auto_mode:
-            return None
+        if estop_active is None or not estop_detail.get("available"):
+            return "estop_status_unavailable"
+        if estop_detail.get("stale"):
+            return "estop_status_stale"
         motion, age = self._hub.get_motion()
         if motion is None or age is None or age > self._status_stale_s:
             return "motion_status_stale"
-        if self._require_auto_mode and motion.get("is_console_control") is True:
+        if motion.get("is_console_control") is True:
             return "manual_mode_only"
-        if self._require_loco_mode and motion.get("walk_mode") not in LOCO_BALANCED_MODES:
+        if motion.get("walk_mode") not in LOCO_BALANCED_MODES:
             return f"not_in_loco_mode({walk_mode_name(motion.get('walk_mode'))})"
         return None
 
@@ -440,10 +430,6 @@ class OmniLocoServoPlugin:
             self._dry_run = new_dry
         if "rotate_only" in args and args["rotate_only"] is not None:
             self._rotate_only = bool(args["rotate_only"])
-        if "require_loco_mode" in args and args["require_loco_mode"] is not None:
-            self._require_loco_mode = bool(args["require_loco_mode"])
-        if "require_auto_mode" in args and args["require_auto_mode"] is not None:
-            self._require_auto_mode = bool(args["require_auto_mode"])
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "info":
@@ -456,8 +442,7 @@ class OmniLocoServoPlugin:
                     "settings": {
                         "dry_run": self._dry_run,
                         "rotate_only": self._rotate_only,
-                        "require_loco_mode": self._require_loco_mode,
-                        "require_auto_mode": self._require_auto_mode,
+                        "enforced_gates": ["fresh_power_no_estop", "auto_authority", "balanced_loco_mode"],
                     },
                     "counts": dict(self._counts),
                     "sink_stats": self._sink.stats(),
@@ -473,8 +458,6 @@ class OmniLocoServoPlugin:
                     "state": self._state,
                     "dry_run": self._dry_run,
                     "rotate_only": self._rotate_only,
-                    "require_loco_mode": self._require_loco_mode,
-                    "require_auto_mode": self._require_auto_mode,
                 }
 
         if action == "start":

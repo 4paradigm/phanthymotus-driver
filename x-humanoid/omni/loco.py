@@ -450,10 +450,23 @@ class LocoPlugin:
             "fsm_transition_in_flight": self._fsm_busy.locked(),
         }
 
+    @staticmethod
+    def _estop_gate_error(snap: dict) -> str | None:
+        estop_active = snap.get("estop_active")
+        detail = snap.get("estop_detail") or {}
+        if estop_active is True:
+            return "E-stop is active. Clear estop before moving."
+        if estop_active is None or not detail.get("available"):
+            return "Cannot confirm e-stop state: no /power/status received from body_control (fail-closed)."
+        if detail.get("stale"):
+            return f"Cannot confirm e-stop state: /power/status is stale ({detail.get('age_s')}s; fail-closed)."
+        return None
+
     def _check_loco_walk_admission(self) -> tuple[bool, dict]:
         snap = self._snapshot()
-        if snap["estop_active"] is True:
-            return False, {**snap, "error": "E-stop is active. Clear estop before moving."}
+        estop_err = self._estop_gate_error(snap)
+        if estop_err is not None:
+            return False, {**snap, "error": estop_err}
         if not snap["motion_available"]:
             return False, {
                 **snap,
@@ -532,10 +545,11 @@ class LocoPlugin:
                     detail["error"] = snap["error"]
                     break
 
-                # Smooth soft-start ramp (official manual: "先站稳、慢推，禁止满杆起步")
+                # Linear soft-start ramp from 0 over effective_ramp_s
+                # (official manual: "先站稳、慢推，禁止满杆起步"; first tick at t=0 is period/ramp).
                 if effective_ramp_s > 0.0:
                     elapsed = max(0.0, time.monotonic() - start_mono)
-                    alpha = min(1.0, max(0.1, elapsed / effective_ramp_s))
+                    alpha = min(1.0, (elapsed + period) / effective_ramp_s)
                 else:
                     alpha = 1.0
                 self._backend.publish_velocity(vx * alpha, vy * alpha, vyaw * alpha)
@@ -564,8 +578,9 @@ class LocoPlugin:
 
     def _check_loco_walk_admission_during_move(self) -> tuple[bool, dict]:
         snap = self._snapshot()
-        if snap["estop_active"] is True:
-            return False, {"error": "E-stop triggered during move"}
+        estop_err = self._estop_gate_error(snap)
+        if estop_err is not None:
+            return False, {"error": f"E-stop gate tripped during move: {estop_err}"}
         if not snap["motion_available"]:
             return False, {"error": "Lost /hric/motion/status during move"}
         if snap["is_console_control"] is True:
@@ -618,8 +633,9 @@ class LocoPlugin:
             deadline = time.monotonic() + self._enter_loco_timeout_s
             while time.monotonic() < deadline:
                 snap = self._snapshot()
-                if snap["estop_active"] is True:
-                    result["error"] = "E-stop became active during enter_loco"
+                estop_err = self._estop_gate_error(snap)
+                if estop_err is not None:
+                    result["error"] = f"E-stop gate tripped during enter_loco: {estop_err}"
                     result["walk_mode"] = snap["walk_mode"]
                     return
                 if snap["is_console_control"] is True:
@@ -634,8 +650,9 @@ class LocoPlugin:
                         while time.monotonic() < settle_end:
                             self._backend.publish_velocity(0.0, 0.0, 0.0)
                             s2 = self._snapshot()
-                            if s2["estop_active"] is True:
-                                result["error"] = "E-stop became active during enter_loco settle"
+                            estop_err2 = self._estop_gate_error(s2)
+                            if estop_err2 is not None:
+                                result["error"] = f"E-stop gate tripped during enter_loco settle: {estop_err2}"
                                 result["walk_mode"] = s2["walk_mode"]
                                 return
                             if s2["is_console_control"] is True:
@@ -838,8 +855,9 @@ class LocoPlugin:
         # ── Strict safety gates for enter_loco ───────────────────────────────
         snap = self._snapshot()
 
-        if snap["estop_active"] is True:
-            return {**snap, "error": "Cannot enter_loco while estop is active."}
+        estop_err = self._estop_gate_error(snap)
+        if estop_err is not None:
+            return {**snap, "error": f"Cannot enter_loco: {estop_err}"}
 
         if not snap["motion_available"]:
             return {

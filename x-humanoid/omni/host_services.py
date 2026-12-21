@@ -35,12 +35,6 @@ _SYSTEMD_MGR = "org.freedesktop.systemd1.Manager"
 _SYSTEMD_UNIT_IFACE = "org.freedesktop.systemd1.Unit"
 _DBUS_PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
-DEFAULT_HOST_UNITS: tuple[dict[str, Any], ...] = (
-    {"unit": "body_control.service", "telemetry_key": "body", "after_start_delay_s": 1.0},
-    {"unit": "rl_control.service", "telemetry_key": "motion", "after_start_delay_s": 0.0},
-    {"unit": "livox_mid360s.service", "telemetry_key": None, "after_start_delay_s": 0.0},
-)
-
 
 def _env_enabled(cfg: dict) -> bool:
     raw_env = os.environ.get("OMNI_AUTO_START_HOST_SERVICES")
@@ -217,7 +211,9 @@ def ensure_host_services(
         return {"enabled": True, "skipped": "dbus_cli_missing", "results": {}}
 
     raw_units = cfg.get("units")
-    units = list(raw_units) if isinstance(raw_units, list) and raw_units else list(DEFAULT_HOST_UNITS)
+    units = list(raw_units) if isinstance(raw_units, list) else []
+    if not units:
+        return {"enabled": True, "skipped": "no_units_configured", "results": {}}
 
     results: dict[str, Any] = {}
     for entry in units:

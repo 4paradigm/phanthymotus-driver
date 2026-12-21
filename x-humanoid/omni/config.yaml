@@ -74,10 +74,9 @@ plugins:
   loco_servo:
     enabled: true
     # Always default to dry_run=true until velocity sign/magnitude is verified on hardware.
+    # AUTO authority, balanced LOCOMODE, and fresh non-estop /power/status are hard-enforced.
     dry_run: true
     rotate_only: false
-    require_loco_mode: true
-    require_auto_mode: true
     expected_hz: 10.0
     # Estimated defaults (verify on real hardware):
     # watchdog_ms=300 (3 ticks @ 10Hz, < rl_control's 500ms cmd_vel timeout)

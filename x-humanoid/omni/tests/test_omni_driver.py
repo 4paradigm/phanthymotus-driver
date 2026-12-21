@@ -253,6 +253,7 @@ def test_loco_state_odom_interface_and_null_unmeasured_axes():
     assert len(published) == 2
     odom = published[1]
     assert odom["schema"] == "motus.odom/1"
+    assert odom["vendor"]["stamp_source"] == "received"
     assert odom_axis(odom, "vx") == pytest.approx(0.35)
     assert odom_axis(odom, "vy") == pytest.approx(-0.1)
     assert odom_axis(odom, "wz") == pytest.approx(0.25)
@@ -341,6 +342,78 @@ def test_switch_mode_enter_loco_async_acp_and_single_flight():
     assert detail["settled_s"] == pytest.approx(0.15)
     # Zero velocity must be held during settle
     assert backend.velocities[-1] == (0.0, 0.0, 0.0)
+
+
+def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
+    """Both loco and loco_servo MUST refuse motion when /power/status is missing or stale."""
+    now_ms = 1_750_000_000_000
+    hub = OmniTelemetryHub(ros2=None)
+    # Seed ONLY /hric/motion/status (AUTO + STAND), with NO /power/status at all
+    hub.ingest_motion_dict({
+        "vendor_stamp_ms": now_ms, "received_ms": now_ms,
+        "walk_mode": WalkMode.STAND, "is_console_control": False,
+        "is_swing_arm": False, "error_code": 0,
+        "vx": 0.0, "vy": 0.0, "vz": 0.0, "wx": 0.0, "wy": 0.0, "wz": 0.0,
+    })
+    backend = FakeMotionBackend()
+    loco = LocoPlugin({"dry_run": False}, "omni_test", hub, backend)
+    servo = OmniLocoServoPlugin(
+        {"dry_run": False, "expected_hz": 10.0}, "omni_test", None, hub, backend,
+        clock=lambda: now_ms, wall_clock=lambda: now_ms,
+    )
+    # 1a) Missing /power/status -> loco_servo refuses to start in live mode
+    start_missing = servo.dispatch("start", {"input_topic": "/test/cmd"})
+    assert "error" in start_missing and "estop_status_unavailable" in start_missing["error"]
+
+    # Start in dry_run then flip to live so we also exercise submit_command() gate directly
+    assert servo.dispatch("start", {"input_topic": "/test/cmd", "dry_run": True})["state"] == "running"
+    servo.dispatch("config", {"dry_run": False})
+    backend.velocities.clear()
+
+    # 1b) Missing /power/status -> loco.move, switch_mode(enter_loco), and loco_servo ALL refuse
+    r_move = loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
+    assert "error" in r_move and "power/status" in r_move["error"]
+    assert backend.velocities == []
+
+    hub.ingest_motion_dict({
+        "vendor_stamp_ms": now_ms, "received_ms": now_ms,
+        "walk_mode": WalkMode.ZERO, "is_console_control": False,
+        "is_swing_arm": False, "error_code": 0,
+        "vx": 0.0, "vy": 0.0, "vz": 0.0, "wx": 0.0, "wy": 0.0, "wz": 0.0,
+    })
+    r_enter = loco.dispatch("enter_loco", {})
+    assert "error" in r_enter and "power/status" in r_enter["error"]
+    assert backend.mode_calls == []
+
+    # Back to STAND + AUTO, test loco_servo with missing power status
+    hub.ingest_motion_dict({
+        "vendor_stamp_ms": now_ms, "received_ms": now_ms,
+        "walk_mode": WalkMode.STAND, "is_console_control": False,
+        "is_swing_arm": False, "error_code": 0,
+        "vx": 0.0, "vy": 0.0, "vz": 0.0, "wx": 0.0, "wy": 0.0, "wz": 0.0,
+    })
+    cmd = {
+        "schema": "motus.control/1", "seq": 1, "stamp_ms": now_ms, "obs_stamp_ms": now_ms,
+        "ttl_ms": 200, "source": "navi", "priority": 50,
+        "mode": "twist", "dof": 6, "values": [0.2, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+    r_servo_missing = servo.submit_command(cmd)
+    assert r_servo_missing["verdict"] == "BLOCKED"
+    assert r_servo_missing["reason"] == "estop_status_unavailable"
+    # Blocking in live mode may publish zero-stop, NEVER non-zero velocity
+    assert all(v == (0.0, 0.0, 0.0) for v in backend.velocities)
+
+    # 2) Stale /power/status (10s old > 3.0s max_age_s) -> BOTH loco and loco_servo STILL refuse
+    hub.ingest_power_dict(
+        {"estop": {"active": False, "is_estop": False, "is_remote_estop": False, "estop_sta": 0}, "is_power_on": True},
+        now_mono=time.monotonic() - 10.0,
+    )
+    r_move_stale = loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
+    assert "error" in r_move_stale and "stale" in r_move_stale["error"].lower()
+    r_servo_stale = servo.submit_command(dict(cmd, seq=2))
+    assert r_servo_stale["verdict"] == "BLOCKED"
+    assert r_servo_stale["reason"] == "estop_status_stale"
+    assert all(v == (0.0, 0.0, 0.0) for v in backend.velocities)
 
 
 def test_loco_defaults_dry_run_while_emergency_stop_stays_live():
@@ -504,13 +577,25 @@ def test_loco_servo_descriptor_dry_run_and_live_gates():
     assert res2["verdict"] == "BLOCKED"
     assert res2["reason"] == "manual_mode_only"
 
-    # Switch to AUTO + STAND -> live velocity reaches backend
+    # Switch to AUTO + STAND -> live velocity reaches backend, and ControlSink clamps step to max_delta_per_step (0.08)
     _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
+    # Attempting to disable AUTO/LOCOMODE via config must NOT be exposed or honored
+    servo_tool = servo.get_tool()
+    assert "require_auto_mode" not in servo_tool["configSchema"]["properties"]
+    assert "require_loco_mode" not in servo_tool["configSchema"]["properties"]
+    servo.dispatch("config", {"require_auto_mode": False, "require_loco_mode": False})
+
     now_ms_box[0] += 100
-    cmd3 = dict(cmd, seq=3, stamp_ms=now_ms_box[0], obs_stamp_ms=now_ms_box[0])
+    cmd3 = dict(cmd, seq=3, stamp_ms=now_ms_box[0], obs_stamp_ms=now_ms_box[0], values=[0.5, 0.0, 0.0, 0.0, 0.0, 0.0])
     res3 = servo.submit_command(cmd3)
-    assert res3["verdict"] in ("applied", "clamped")
-    assert len(backend.velocities) >= 1
+    assert res3["verdict"] == "clamped"
+    assert backend.velocities[-1][0] == pytest.approx(0.08, abs=1e-4)
+
+    # Watchdog expiry (> 300ms without fresh command) must publish explicit zero velocity
+    now_ms_box[0] += 350
+    servo._sink.tick()
+    assert servo.dispatch("info", {})["counts"]["watchdog_stops"] >= 1
+    assert backend.velocities[-1] == (0.0, 0.0, 0.0)
 
 
 # ── 6. Light Plugin ──────────────────────────────────────────────────────────
@@ -792,9 +877,10 @@ def test_host_services_bootstrap_is_idempotent_and_respects_live_telemetry(tmp_p
             return 0, "/org/freedesktop/systemd1/job/42", ""
         return 1, "", "unexpected"
 
+    cfg = yaml.safe_load((OMNI_DIR / "config.yaml").read_text(encoding="utf-8"))
     monkeypatch.delenv("OMNI_AUTO_START_HOST_SERVICES", raising=False)
     res = host_services.ensure_host_services(
-        {"auto_start": True, "startup_wait_s": 0.0},
+        {**cfg["host_services"], "startup_wait_s": 0.0},
         hub=hub,
         socket_path=str(fake_sock),
         runner=fake_runner,

@@ -505,6 +505,9 @@ class CameraPlugin:
         step: int = 0,
         now_mono: float | None = None,
     ) -> None:
+        with self._lock:
+            if self._running and "camera_rgb" not in self._active_streams:
+                return
         item = {
             "raw": raw,
             "width": width,
@@ -527,6 +530,9 @@ class CameraPlugin:
         step: int = 0,
         now_mono: float | None = None,
     ) -> None:
+        with self._lock:
+            if self._running and "camera_depth" not in self._active_streams:
+                return
         item = {
             "raw": raw,
             "width": width,

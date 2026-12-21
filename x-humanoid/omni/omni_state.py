@@ -1032,7 +1032,7 @@ class StatePlugin:
             return {"state": "idle"}
         if action == "info":
             if tool_name not in self._topics:
-                return None
+                return {"error": f"Unknown state topic: {tool_name}"}
             out: dict[str, Any] = {
                 "state": "running",
                 "topic_out": [{
@@ -1161,8 +1161,11 @@ class LocoStatePlugin:
             burst, self._burst = self._burst, []
 
         avg_twist = mean_twist(burst)
+        # Use arrival time (vendor_ms=None) so emitted samples strictly match
+        # odom_interface.timing.stamp_source == "received"; preserve raw header
+        # timestamp under vendor metadata for diagnostics.
         stamp_ms, provenance = resolve_stamp_ms(
-            vendor_ms=sample.get("vendor_stamp_ms"),
+            vendor_ms=None,
             received_ms=int(sample.get("received_ms") or time.time() * 1000),
         )
         walk_mode = int(sample["walk_mode"])
@@ -1175,6 +1178,7 @@ class LocoStatePlugin:
             pose=None,
             vendor={
                 **provenance,
+                "vendor_stamp_ms": sample.get("vendor_stamp_ms"),
                 "samples": len(burst),
                 "walk_mode": walk_mode,
                 "walk_mode_name": walk_mode_name(walk_mode),

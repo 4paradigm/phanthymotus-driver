@@ -1,3 +1,4 @@
-pyyaml>=5.4
+# pyyaml is preinstalled in ros-base; keep numpy<2 pin so OpenCV never upgrades
+# ros-base's numpy 1.21.5 and breaks Humble C extensions.
 numpy>=1.21,<2
 opencv-python-headless>=4.8,<4.11

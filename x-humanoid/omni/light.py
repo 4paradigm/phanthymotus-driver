@@ -171,7 +171,7 @@ class LightPlugin:
                     "available": self._pub is not None,
                 }
         if action not in self._COMMANDS:
-            return None
+            return {"error": f"Unknown light action: {action!r}. Available: {', '.join(self._COMMANDS)}"}
 
         raw_dur = args.get("duration", self._default_duration)
         try:
