@@ -98,7 +98,7 @@ class PiperDriver:
             raise
         return self
 
-    def _raw_state(self):
+    def _raw_state(self, *, diagnostics=False):
         if self.arm is None:
             raise RuntimeError("请先 connect()")
         joints = self.arm.GetArmJointMsgs()
@@ -129,7 +129,34 @@ class PiperDriver:
             str(msg._teach_status), int(msg._err_code),
             min(frame_times) if frame_times else min(joints.time_stamp, status.time_stamp, motors.time_stamp), faults
         )
+        if diagnostics:
+            if any(not 0 <= now - stamp <= .5 for stamp in
+                   (joints.time_stamp, status.time_stamp, motors.time_stamp)):
+                raise RuntimeError("Invalid CAN aggregate timestamp")
+            if frame_times is None:
+                raise RuntimeError("Per-frame CAN timestamps unavailable")
+            ages = {}
+            for can_id, stamp in zip(required, frame_times):
+                age = now - stamp
+                if not 0 <= age <= .5:
+                    raise RuntimeError(f"Invalid CAN timestamp for {can_id:#x}")
+                ages[hex(can_id)] = round(age * 1000, 1)
+            if len(enabled) != 6 or not all(math.isfinite(v) for v in state.joints_deg):
+                raise RuntimeError("Incomplete six-axis feedback")
+            rows = []
+            for i, active in enumerate(enabled, 1):
+                motor = getattr(motors, f"motor_{i}")
+                values = (motor.motor_temp, motor.foc_temp, motor.vol)
+                if motor.can_id != 0x260 + i or not all(math.isfinite(v) for v in values):
+                    raise RuntimeError(f"Invalid motor feedback for J{i}")
+                rows.append(dict(joint=i, enabled=active, motor_temp_c=values[0],
+                                 driver_temp_c=values[1], bus_voltage_v=values[2] / 10))
+            return state, rows, ages
         return raw, state, int(msg._arm_status)
+
+    def health_feedback(self):
+        """Capture diagnostic fields from the same low-speed messages as the fault flags."""
+        return self._raw_state(diagnostics=True)
 
     def get_state(self):
         """Return fresh feedback, without sending a movement command."""
