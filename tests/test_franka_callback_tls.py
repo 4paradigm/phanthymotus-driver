@@ -80,3 +80,15 @@ def test_remote_core_requires_mounted_ca(monkeypatch):
     monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
     with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
         _core_tls_context("https://phanthy-motus:15678")
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf"), object()])
+def test_fr3_rejects_non_json_completion_before_transport(monkeypatch, invalid):
+    monkeypatch.setenv("AGENT_CORE_URL", "http://127.0.0.1:15678")
+    result = {"feedback": {"positions": [0.1, invalid]}}
+    plugin = object.__new__(device.JointControlPlugin)
+    with mock.patch("urllib.request.build_opener") as opener:
+        with pytest.raises(RuntimeError):
+            plugin._post_completion("invalid-joint", "completed", result)
+        assert not VisionCapturePlugin._notify_core("invalid-capture", "completed", result)
+        opener.return_value.open.assert_not_called()

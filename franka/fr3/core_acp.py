@@ -40,4 +40,4 @@ def _core_tls_context(url):
 def post_completion(action_id, status, result, tool, *, retries=0):
     url = os.environ.get("AGENT_CORE_URL") or "https://localhost:15678"
     return acp_notify(action_id, status, result, tool, retries=retries, verify_ack=True,
-                      url=url, context=_core_tls_context(url), direct=True)
+                      url=url, context=_core_tls_context(url), direct=True, strict_json=True)

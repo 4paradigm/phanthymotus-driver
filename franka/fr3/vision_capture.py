@@ -104,7 +104,10 @@ class FreshPhoto:
     frames: JpegFrames
     captured_at: str = ""
 
-    def take_frame(self):
+    def frame_info(self) -> dict:
+        return {"frame_available": bool(self.captured_at), "captured_at": self.captured_at}
+
+    def take_frame(self) -> Frame:
         import cv2
         import numpy as np
 
@@ -112,9 +115,9 @@ class FreshPhoto:
         if frame is None:
             raise RuntimeError("No fresh RGB JPEG received after the request")
         _, received, data = frame
-        self.captured_at = timestamp()
         if cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
             raise RuntimeError("Invalid JPEG from selected RGB camera")
+        self.captured_at = timestamp()
         return Frame(data, time.monotonic() - received)
 
 

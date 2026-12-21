@@ -272,7 +272,7 @@ def _publish(path, data, *, publish_guard=nullcontext):
 
 def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
                hostname_whitelist=("localhost", "127.0.0.1"), url=None, context=None,
-               direct=False):
+               direct=False, strict_json=False):
     """POST one terminal event to Agent Core's ``/api/acp/complete``.
 
     Never raises: a lost callback is logged and reported as False. TLS checks are
@@ -280,10 +280,16 @@ def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
     (the local self-signed Core), never by substring. An adapter-supplied
     *context* is used as-is for the entire delivery, including retries.
     Set *direct* to bypass proxies for a driver-local Core endpoint.
+    With *strict_json*, reject non-finite numbers and non-JSON objects before sending.
     """
     url = (url or os.environ.get("AGENT_CORE_URL", "https://localhost:15678")).rstrip("/")
-    payload = json.dumps({"action_id": action_id, "status": status, "result": result,
-                          "tool": tool, "ts": time.time()}, default=str).encode()
+    body = {"action_id": action_id, "status": status, "result": result,
+            "tool": tool, "ts": time.time()}
+    try:
+        payload = json.dumps(body, allow_nan=not strict_json, default=None if strict_json else str).encode()
+    except (ValueError, TypeError):
+        print(f"[{tool}] ACP callback failed for action {action_id}: invalid JSON payload", flush=True)
+        return False
     if context is None:
         context = ssl.create_default_context()
         parts = urlsplit(url)

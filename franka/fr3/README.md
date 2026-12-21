@@ -38,6 +38,12 @@ path in completed results points to the corresponding Core data mount. Set
 A custom output directory outside the data mount returns only the local
 `file_path` for both photos and videos, without a `channel_reply_path`.
 
+Completed files persist across driver restarts until an operator removes them.
+Monitor free space on the host data volume, especially during repeated video
+captures. Archive files you need before removing old completed files from
+`photos/` or `videos/`. Wait for active recordings and attachment transfers
+to finish and leave hidden temporary files alone.
+
 The FR3 image installs Ubuntu's FFmpeg runtime for libx264 encoding and
 ffprobe validation. The shared ROS base omits these tools. OpenCV's bundled
 libraries do not supply the ffprobe CLI, and the encoder-only wheel used by
