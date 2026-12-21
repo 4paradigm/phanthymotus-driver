@@ -406,7 +406,10 @@ class ArmControlTests(unittest.TestCase):
                 worker = FakeArmWorker()
                 worker.joint_reply_override = override
                 card, worker, gate, _, _ = self._make_card(worker=worker)
-                self.assertEqual('error', card.dispatch('start', {})['state'])
+                started = card.dispatch('start', {})
+                self.assertEqual('ready', started['state'])
+                self.assertIs(False, started['joints_ready'])
+                self.assertTrue(started.get('joints_error'))
                 res = card.dispatch('move', {'side': 'left', 'shoulder_pitch': 10.0, 'confirm_motion': True})
                 self.assertEqual('error', res['state'])
                 self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
@@ -563,11 +566,15 @@ class ArmControlTests(unittest.TestCase):
             worker = BackendWorker()
             card, _, _, _, _ = self._make_card(worker=worker)
 
-            # Start arm_control alone before first frame arrives -> explicit loading error (no sleep).
+            # Start arm_control alone before first frame arrives -> ready with joints_ready=False, move rejected.
             res_loading = card.dispatch('start', {})
-            self.assertEqual('error', res_loading['state'])
-            self.assertIn('factory_source_loading', res_loading['error'])
+            self.assertEqual('ready', res_loading['state'])
+            self.assertIs(False, res_loading['joints_ready'])
+            self.assertIn('factory_source_loading', res_loading['joints_error'])
             self.assertEqual({'arm_control'}, factory.joint_owners)
+            res_early_move = card.dispatch('move', {'side': 'left', 'shoulder_pitch': 10.0, 'confirm_motion': True})
+            self.assertEqual('error', res_early_move['state'])
+            self.assertIn('factory_source_loading', res_early_move['error'])
 
             # Populate fresh joint frame; also simulate joints sensor card starting (default owner).
             reader = factory.readers[('joints', '')]
@@ -578,7 +585,10 @@ class ArmControlTests(unittest.TestCase):
             reader.received = time.monotonic()
             backend.call('joints.start', {})
             self.assertEqual({'default', 'arm_control'}, factory.joint_owners)
-            self.assertEqual('ready', card.dispatch('start', {})['state'])
+            started_ok = card.dispatch('start', {})
+            self.assertEqual('ready', started_ok['state'])
+            self.assertIs(True, started_ok['joints_ready'])
+            self.assertNotIn('joints_error', started_ok)
 
             # Stopping joints sensor card must NOT close the subscription while arm_control still owns it.
             stop_joints = backend.call('joints.stop', {})

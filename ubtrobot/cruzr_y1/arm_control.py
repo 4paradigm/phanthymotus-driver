@@ -704,17 +704,27 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 return {'state': 'error', 'error': 'arm_urdf_limits_unavailable:' + (self.urdf_error or 'missing')}
             try:
                 self.worker.call('joints.start', owner=self.NAME)
-                with self.lock:
-                    self._joints_subscribed = True
-                self._read_current_joints(ALL_ARM_JOINTS)
             except (ValueError, RuntimeError, WorkerError) as exc:
                 return {'state': 'error', 'error': str(exc)}
-            return {
+            with self.lock:
+                self._joints_subscribed = True
+            joints_ready = False
+            joints_error = ''
+            try:
+                self._read_current_joints(ALL_ARM_JOINTS)
+                joints_ready = True
+            except (ValueError, RuntimeError, WorkerError) as exc:
+                joints_error = str(exc)
+            out = {
                 'state': 'ready',
                 'limits_loaded': True,
                 'mirror_supported': self.mirror_signs is not None,
                 'home_configured': bool(self.home_pose_deg or self.home_preset),
+                'joints_ready': joints_ready,
             }
+            if joints_error:
+                out['joints_error'] = joints_error
+            return out
 
         if action == 'info':
             with self.lock:
