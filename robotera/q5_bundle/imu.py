@@ -29,8 +29,11 @@ workaround until then.
 Default host-key mode persists `known_hosts` under `/opt/phanthy-motus/data/q5_ssh_known_hosts`
 with `StrictHostKeyChecking=accept-new` (verified across container restarts
 after initial trust; falls back to an ephemeral `0o700` temp directory only
-when that mount is absent, e.g. in offline tests). Set `Q5_SSH_KNOWN_HOSTS`
-to a pre-seeded file to enforce `StrictHostKeyChecking=yes` from first connect.
+when that mount is absent, e.g. in offline tests). After reflashing the NUC or
+if the file is corrupted, delete `/opt/phanthy-motus/data/q5_ssh_known_hosts`
+(or remove the stale entry with `ssh-keygen -R`) to re-trust the new key. Set
+`Q5_SSH_KNOWN_HOSTS` to a pre-seeded file to enforce `StrictHostKeyChecking=yes`
+from first connect.
 
 RealSense D455 exposes a 6-axis IMU without orientation, so
 `orientation_xyzw` and `euler_rpy_rad` are always `None`.
@@ -362,8 +365,19 @@ class _RemoteIioReader:
                                 print(f"[{CARD}] ssh-iio fallback recovered after {self._failures} failure(s)", flush=True)
                                 self._failures = 0
                             backoff_idx = 0
-                rc = proc.wait(timeout=1.0)
-                if not self._stop_event.is_set() and (rc != 0 or not got_sample):
+                try:
+                    rc = proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    rc = None
+                if not self._stop_event.is_set() and ((rc is not None and rc != 0) or not got_sample):
                     try:
                         stderr_file.seek(0)
                         err_detail = stderr_file.read(_MAX_STDERR_READ_BYTES)
@@ -541,16 +555,16 @@ def _build_config_schema() -> dict:
                 "type": "string",
                 "format": "password",
                 "scope": "shared",
-                "description": "SSH password for the Q5 developer container (required again when host, port, or user changes)",
+                "description": "SSH password for the Q5 developer container (must be re-entered whenever host, port, or user changes; rejections show in data.config_error and logs)",
             },
         },
     }
 
 
 def _build_tool(topic: str) -> dict:
-    # Keep `config` out of inputSchema/x-action-params so Agent Core does not
-    # expose SSH credential settings to the LLM as a sensor action. Canvas uses
-    # configSchema (matching Tianyi's ext_mic) and dispatches action="config".
+    # Keep `config` out of inputSchema.enum (even with additionalProperties: False):
+    # Agent Core dispatches action="config" directly from configSchema without
+    # validating against inputSchema, so credentials stay hidden from the LLM.
     return {
         "name": CARD,
         "type": TYPE,
@@ -576,9 +590,11 @@ class Plugin:
         self._tool = _build_tool(self._topic)
         rate = (plugin_config or {}).get("publish_rate_hz", HZ)
         self._hz = float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0 else HZ
+        self._last_config_error: str | None = None
         try:
             self._ssh_cfg = _resolve_initial_ssh_config(plugin_config)
         except ValueError as exc:
+            self._last_config_error = str(exc)
             print(f"[{CARD}] invalid initial SSH fallback config ({exc}); fallback disabled", flush=True)
             self._ssh_cfg = {
                 "ssh_host": "",
@@ -606,8 +622,15 @@ class Plugin:
         ros_snap = self._client.sensor_snapshot("imu")
         with self._cfg_lock:
             reader = self._iio_reader
+            last_err = self._last_config_error
         iio_snap = reader.snapshot() if reader is not None else None
-        return build(merge_snapshots(ros_snap, iio_snap))
+        data = build(merge_snapshots(ros_snap, iio_snap))
+        if last_err:
+            data["config_error"] = last_err
+            if not data["available"]:
+                base_msg = data.get("message", "")
+                data["message"] = f"{base_msg}；SSH 配置错误: {last_err}" if base_msg else f"SSH 配置错误: {last_err}"
+        return data
 
     def _tick(self):
         if self._pub is None:
@@ -669,10 +692,13 @@ class Plugin:
                 if validated["ssh_host"] and endpoint_changed and "ssh_pass" not in updates:
                     raise ValueError("ssh_pass must be provided when changing ssh_host, ssh_port, or ssh_user")
             except ValueError as exc:
+                self._last_config_error = str(exc)
                 secret = updates.get("ssh_pass") if isinstance(updates.get("ssh_pass"), str) else current.get("ssh_pass", "")
                 safe = q5_ssh.escape_log_text(str(exc), secret)
                 print(f"[{CARD}] rejected SSH fallback config: {safe}", flush=True)
                 return {"configured": False, "error": str(exc)}
+
+            self._last_config_error = None
 
             if validated == current and (self._iio_reader is not None) == bool(validated["ssh_host"]):
                 existing = self._iio_reader
@@ -710,7 +736,7 @@ class Plugin:
             return {"state": "idle"}
         if action == "config":
             return self._apply_config(args)
-        if action in ("info", "read", "get", CARD):
+        if action == "info":
             return {
                 "state": "running",
                 "data": self._data(),

@@ -14,6 +14,7 @@ DEFAULT_SSH_PORT = 2222
 SSH_KNOWN_HOSTS_ENV = "Q5_SSH_KNOWN_HOSTS"
 PERSISTENT_DATA_DIR = "/opt/phanthy-motus/data"
 PERSISTENT_KNOWN_HOSTS_NAME = "q5_ssh_known_hosts"
+_PASSTHROUGH_ENV_KEYS = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TZ", "TMPDIR")
 
 _SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 
@@ -97,7 +98,11 @@ def resolve_known_hosts() -> tuple[str, bool]:
        (StrictHostKeyChecking=yes on first connect and across restarts).
     2. Otherwise, when /opt/phanthy-motus/data is mounted writable, persists
        known_hosts there with StrictHostKeyChecking=accept-new so the host key
-       is verified across container restarts after initial trust.
+       is verified across container restarts after initial trust. After a NUC
+       reflash or if the file is corrupted, delete
+       /opt/phanthy-motus/data/q5_ssh_known_hosts (or run
+       `ssh-keygen -R '[192.168.8.100]:2222' -f /opt/phanthy-motus/data/q5_ssh_known_hosts`)
+       to re-trust the new host key.
     3. Otherwise (e.g. offline tests without the data mount), falls back to a
        per-process ephemeral 0o700 temp directory cleaned up on exit.
     """
@@ -151,6 +156,6 @@ def build_ssh_command(
     ])
     cmd.extend(remote_argv)
 
-    env = dict(os.environ)
+    env = {key: os.environ[key] for key in _PASSTHROUGH_ENV_KEYS if key in os.environ}
     env["SSHPASS"] = validated["ssh_pass"]
     return cmd, env

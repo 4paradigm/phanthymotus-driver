@@ -309,6 +309,9 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertEqual(info["state"], "running")
         self.assertTrue(info["data"]["fresh"])
         self.assertEqual(info["data"]["linear_acceleration_m_s2"], [0.0, -9.8, 0.0])
+        self.assertIsNone(plugin.dispatch("read", {}))
+        self.assertIsNone(plugin.dispatch("get", {}))
+        self.assertIsNone(plugin.dispatch("imu", {}))
         self.assertIsNone(plugin.dispatch("unknown", {}))
 
     def test_hybrid_merge_prefers_ros_and_fills_missing_or_stale_vector_from_iio(self):
@@ -479,6 +482,14 @@ class Q5CameraImuTests(unittest.TestCase):
         shell_cmd, _ = q5_ssh.build_ssh_command(cfg, [f"bash -lc {shlex.quote('echo hi')}"])
         self.assertEqual(shell_cmd[-1], "bash -lc 'echo hi'")
 
+        with mock.patch.dict("os.environ", {"AGENT_CORE_TOKEN": "top-secret-token", "PATH": os.environ.get("PATH", "")}, clear=True):
+            bash_cmd, bash_env = q5_ssh.build_ssh_command(cfg, ["bash", "-s"])
+        self.assertEqual(bash_cmd[:2], ["sshpass", "-e"])
+        self.assertNotIn("s3cret-pw", bash_cmd)
+        self.assertEqual(bash_env["SSHPASS"], "s3cret-pw")
+        self.assertNotIn("AGENT_CORE_TOKEN", bash_env)
+        self.assertEqual(bash_cmd[-2:], ["bash", "-s"])
+
         with mock.patch.dict("os.environ", {q5_ssh.SSH_KNOWN_HOSTS_ENV: "/etc/ssh/q5_known_hosts"}):
             strict_cmd, _ = q5_ssh.build_ssh_command(cfg, ["python3", "-", "10.000"])
         self.assertIn("StrictHostKeyChecking=yes", strict_cmd)
@@ -614,6 +625,7 @@ class Q5CameraImuTests(unittest.TestCase):
                     self.assertIs(plugin._iio_reader, first_reader)
                     self.assertTrue(first_reader.alive)
                     self.assertEqual(plugin._ssh_cfg["ssh_host"], "192.168.8.100")
+                    self.assertIn("ssh_pass", plugin.dispatch("info", {})["data"]["config_error"])
 
             self.assertEqual(cfg_log.call_count, 4)
             for call in cfg_log.call_args_list:
@@ -628,6 +640,7 @@ class Q5CameraImuTests(unittest.TestCase):
                 "ssh_user": "dev2",
                 "ssh_pass": "secret2",
             })
+            self.assertNotIn("config_error", plugin.dispatch("info", {})["data"])
             self.assertEqual(res, {
                 "configured": True,
                 "ssh_host": "192.168.8.101",
@@ -672,6 +685,7 @@ class Q5CameraImuTests(unittest.TestCase):
             self.assertEqual(info["state"], "running")
             self.assertTrue(info["data"]["fresh"])
             self.assertEqual(info["data"]["linear_acceleration_m_s2"], [0.0, -9.8, 0.0])
+            self.assertTrue(info["data"]["config_error"])
         self.assertEqual(log.call_count, 2)
 
     def test_remote_iio_reader_run_loop_redacts_stderr_backs_off_and_stops_cleanly(self):

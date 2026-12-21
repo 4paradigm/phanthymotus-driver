@@ -153,6 +153,11 @@ plugins:
     # Out of the box it publishes available: false until RobotEra enables the
     # RealSense ROS 2 IMU topics or an operator supplies NUC SSH settings.
     # imu.ssh_* targets the same Q5 NUC developer container as camera_rgb.remote_start above.
+    # Changing ssh_host, ssh_port, or ssh_user requires re-entering ssh_pass
+    # (rejections appear in data.config_error and container logs).
+    # SSH host keys persist in /opt/phanthy-motus/data/q5_ssh_known_hosts
+    # (accept-new); delete that file after reflashing the NUC to re-trust it,
+    # or set Q5_SSH_KNOWN_HOSTS to a managed file for strict pinning.
     ssh_host: ""
     ssh_port: 2222
     ssh_user: ""
