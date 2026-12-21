@@ -28,6 +28,7 @@ from agilex.piper.camera_depth import (
     encode_depth,
     intrinsics as extract_intrinsics,
 )
+from common.camera_contract import optical_frame_id, stream_semantics
 from common.camera_info import build as build_camera_info
 
 log = logging.getLogger(__name__)
@@ -43,33 +44,9 @@ RGB_USB3_WIDTH, RGB_USB3_HEIGHT = 1280, 720
 RGB_USB2_WIDTH, RGB_USB2_HEIGHT = 640, 480
 STARTUP_SECONDS = 10.0
 STALE_SECONDS = 3.0
-ENUM_CACHE_TTL_S = 2.0
+ENUM_CACHE_TTL_S = 30.0
 
 _last_enum_error: str | None = None
-
-
-def _frame_id(namespace: str, serial: str, channel: str) -> str | None:
-    if not serial:
-        return None
-    identity = f"serial_{serial}" if serial.isascii() and serial.isalnum() else f"hex_{serial.encode('utf-8').hex()}"
-    return f"{namespace}_{identity}_{channel}_optical"
-
-
-def _channel_metadata(namespace: str, serial: str, channel: str) -> dict[str, Any]:
-    semantics = {
-        "rgb": "color",
-        "depth": "native_depth_distance",
-        "infrared": "left_near_infrared_intensity_not_temperature",
-    }[channel]
-    info: dict[str, Any] = {
-        "frame_id": _frame_id(namespace, serial, channel),
-        "timestamp_source": "publication_clock",
-        "hardware_capture_timestamp_available": False,
-        "image_semantics": semantics,
-    }
-    if channel == "depth":
-        info.update(depth_aligned_to_rgb=False, depth_unit="mm", invalid_depth_value=0)
-    return info
 
 
 def _enumerate_in_child(result_queue: Any) -> None:
@@ -109,28 +86,21 @@ def enumerate_realsense_devices(timeout_s: float = 3.0) -> list[dict[str, str]]:
     ctx = mp.get_context("spawn")
     q = ctx.Queue(maxsize=1)
     proc = ctx.Process(target=_enumerate_in_child, args=(q,), name="piper-realsense-enum", daemon=True)
-    proc.start()
-    proc.join(timeout=timeout_s)
-    if proc.is_alive():
-        _terminate_process(proc)
-        err = f"RealSense USB enumeration timed out after {timeout_s:g}s"
-        if err != _last_enum_error:
-            _last_enum_error = err
-            log.warning("%s", err)
-        return []
     try:
-        payload = q.get_nowait()
-    except queue.Empty:
-        err = f"RealSense enumeration child exited with code {proc.exitcode}"
-        if err != _last_enum_error:
-            _last_enum_error = err
-            log.warning("%s", err)
-        return []
+        proc.start()
+        try:
+            payload = q.get(timeout=timeout_s)
+        except queue.Empty:
+            payload = {"error": (f"USB scan timed out after {timeout_s:g}s" if proc.is_alive()
+                                 else f"USB scan exited with code {proc.exitcode}")}
+    finally:
+        _close_ipc(proc if proc.pid is not None else None, q)
     err = payload.get("error")
     if err:
+        err = " ".join(str(err).splitlines())[:300]
         if err != _last_enum_error:
             _last_enum_error = err
-            log.warning("RealSense enumeration failed (check /dev mount and USB cgroup rules): %s", err)
+            log.warning("RealSense enumeration failed: %s", err)
         return []
     _last_enum_error = None
     return list(payload.get("devices") or [])
@@ -140,6 +110,7 @@ def enumerate_realsense_devices(timeout_s: float = 3.0) -> list[dict[str, str]]:
 class _Route:
     channel: str
     requested: float
+    generation: int = 0
     frames: int = 0
     last_frame: float | None = None
 
@@ -185,7 +156,7 @@ def _push_status(status_queue: Any, payload: dict[str, Any]) -> None:
 def _capture_worker(
     namespace: str,
     serial_number: str,
-    initial_routes: dict[str, str],
+    routes: dict[str, _Route],
     commands: Any,
     quit_event: Any,
     status_queue: Any,
@@ -195,7 +166,6 @@ def _capture_worker(
     from common import logsafe
 
     logsafe.install(check_fd=False)
-    routes = {k: _Route(ch, time.monotonic()) for k, ch in initial_routes.items()}
     last_state: dict[str, Any] = {
         "metadata": {},
         "profiles": {},
@@ -249,7 +219,8 @@ def _build_worker_status(
             k: {
                 "channel": r.channel,
                 "frames": r.frames,
-                "age_s": None if r.last_frame is None else round(max(0.0, now - r.last_frame), 3),
+                "generation": r.generation,
+                "last_frame": r.last_frame,
                 "timeout_error": r.timeout(now),
             }
             for k, r in routes.items()
@@ -260,7 +231,7 @@ def _build_worker_status(
         "usb_type": usb_type,
         "depth_scale_m": depth_scale_m,
         "error": error,
-        "reported_at": time.time(),
+        "reported_at": now,
     }
 
 
@@ -274,10 +245,9 @@ def _drain_commands(commands: Any, routes: dict[str, _Route]) -> None:
         for key in list(routes):
             if key not in updated:
                 del routes[key]
-        for key, ch in updated.items():
-            cur = routes.get(key)
-            if cur is None or cur.channel != ch:
-                routes[key] = _Route(ch, now)
+        for key, route in updated.items():
+            if key not in routes or routes[key].generation != route.generation:
+                routes[key] = _Route(route.channel, now, route.generation)
 
 
 def _capture_once(
@@ -426,7 +396,7 @@ def _capture_once(
                     msg = CompressedImage()
                     msg.header.stamp.sec = sec
                     msg.header.stamp.nanosec = nsec
-                    msg.header.frame_id = _frame_id(namespace, serial_number, route.channel)
+                    msg.header.frame_id = optical_frame_id(namespace, serial_number, route.channel)
                     msg.format = fmt
                     msg.data = payload
                     publishers[key][1].publish(msg)
@@ -470,6 +440,11 @@ def _terminate_process(proc: Any) -> None:
     if proc.is_alive() and hasattr(proc, "kill"):
         proc.kill()
         proc.join(timeout=1.0)
+    if proc.is_alive():
+        # A kernel USB wait can outlive SIGKILL. Only the per-camera daemon
+        # waits here. Keep ownership until exit; callers use a bounded join.
+        log.error("RealSense worker still alive after kill; waiting for USB release")
+        proc.join()
     if hasattr(proc, "close"):
         try:
             proc.close()
@@ -503,148 +478,175 @@ class SharedRealSenseSession:
         self.domain_id = domain_id
         self._ctx = mp.get_context("spawn")
         self._lock = threading.RLock()
-        self._routes: dict[str, str] = {}
-        self._commands: Any = None
-        self._quit: Any = None
-        self._status_queue: Any = None
-        self._proc: Any = None
-        self._last_spawn_mono: float = 0.0
-        self._status: dict[str, Any] = {"routes": {}, "metadata": {}, "profiles": {}, "error": None}
+        self._routes: dict[str, _Route] = {}
+        self._generation = 0
+        self._stop = threading.Event()
+        self._monitor: threading.Thread | None = None
+        self._status: dict[str, Any] = {}
+        self._error: str | None = None
 
     def is_empty(self) -> bool:
         with self._lock:
-            return not self._routes and not (self._proc is not None and self._proc.is_alive())
-
-    def _drain_status(self) -> None:
-        if self._status_queue is None:
-            return
-        while True:
-            try:
-                self._status = self._status_queue.get_nowait()
-            except queue.Empty:
-                break
-
-    def _detach_handles(self) -> tuple[Any, Any, Any]:
-        proc, cmds, sq = self._proc, self._commands, self._status_queue
-        self._proc = self._commands = self._status_queue = self._quit = None
-        return proc, cmds, sq
-
-    def _spawn_locked(self) -> None:
-        self._commands = self._ctx.Queue()
-        self._quit = self._ctx.Event()
-        self._status_queue = self._ctx.Queue(maxsize=4)
-        self._status = {"routes": {}, "metadata": {}, "profiles": {}, "error": None}
-        self._last_spawn_mono = time.monotonic()
-        self._proc = self._ctx.Process(
-            target=_capture_worker,
-            args=(
-                self.namespace,
-                self.serial_number,
-                dict(self._routes),
-                self._commands,
-                self._quit,
-                self._status_queue,
-                self.domain_id,
-            ),
-            name=f"piper-realsense-{self.serial_number}",
-            daemon=True,
-        )
-        self._proc.start()
+            return not self._routes and not (self._monitor and self._monitor.is_alive())
 
     def register(self, instance_id: str, channel: str) -> None:
-        old_handles = None
         with self._lock:
-            alive = self._proc is not None and self._proc.is_alive()
-            if alive and self._quit is not None and self._quit.is_set():
+            if self._stop.is_set():
                 raise RuntimeError("Previous RealSense capture is still stopping")
-            self._routes[instance_id] = channel
-            if not alive:
-                old_handles = self._detach_handles()
-                self._spawn_locked()
-            else:
-                self._commands.put(dict(self._routes))
-        if old_handles is not None and any(h is not None for h in old_handles):
-            _close_ipc(*old_handles)
-
-    def unregister(self, instance_id: str) -> tuple[Any, Any, Any] | None:
-        with self._lock:
-            self._routes.pop(instance_id, None)
-            if self._commands is not None and self._proc is not None and self._proc.is_alive():
+            current = self._routes.get(instance_id)
+            if current is None or current.channel != channel:
+                self._generation += 1
+                self._routes[instance_id] = _Route(channel, time.monotonic(), self._generation)
+            if self._monitor is None:
+                self._monitor = threading.Thread(
+                    target=self._supervise, name=f"piper-camera-{self.serial_number}", daemon=True
+                )
                 try:
-                    self._commands.put(dict(self._routes))
+                    self._monitor.start()
                 except Exception:
-                    pass
-            if not self._routes and self._proc is not None:
-                if self._quit is not None:
-                    self._quit.set()
-                return self._detach_handles()
+                    self._monitor = None
+                    self._routes.pop(instance_id, None)
+                    raise
+
+    def unregister(self, instance_id: str) -> threading.Thread | None:
+        with self._lock:
+            if self._routes.pop(instance_id, None) is not None:
+                self._generation += 1
+            if not self._routes:
+                self._stop.set()
+                return self._monitor
         return None
 
-    def status_for(self, instance_id: str) -> dict[str, Any]:
-        old_handles = None
+    def _snapshot(self) -> dict[str, _Route]:
+        # Queue serialization is asynchronous. Never share mutable frame stats.
+        return {key: _Route(r.channel, r.requested, r.generation) for key, r in self._routes.items()}
+
+    def _observe(self, report: dict[str, Any]) -> None:
+        self._status = report
+        for key, route in self._routes.items():
+            sample = report.get("routes", {}).get(key)
+            if sample and sample["generation"] == route.generation and sample["channel"] == route.channel:
+                route.last_frame = sample["last_frame"]
+                route.frames = sample["frames"]
+                if report.get("error"):
+                    route.requested = report["reported_at"]
+
+    def _watchdog(self, now: float, started: float) -> str | None:
+        # A disconnected camera reports errors during its own retry loop. Only
+        # replace that worker if it too stops reporting (e.g. stuck in start).
+        if self._status.get("error"):
+            if now - self._status["reported_at"] >= STARTUP_SECONDS:
+                return "RealSense reconnect stalled"
+            return None
+        for route in self._routes.values():
+            error = route.timeout(now)
+            if error:
+                return error
+        if now - self._status.get("reported_at", started) >= STARTUP_SECONDS:
+            return "RealSense worker stopped reporting"
+        return None
+
+    def _supervise(self) -> None:
+        # Only this thread owns the process and queues. No joins in dispatch,
+        # and no replacement until the previous USB owner has been reaped.
+        while not self._stop.is_set():
+            try:
+                self._run_worker()
+            except Exception as exc:
+                with self._lock:
+                    self._error = str(exc)
+                if not self._stop.is_set():
+                    log.warning("RealSense worker: %s", " ".join(str(exc).splitlines())[:300])
+            if self._stop.wait(self.RESTART_BACKOFF_S):
+                return
+
+    def _run_worker(self) -> None:
+        started = time.monotonic()
         with self._lock:
-            self._drain_status()
-            channel = self._routes.get(instance_id)
-            active = channel is not None
-            worker_alive = self._proc is not None and self._proc.is_alive()
-            # Auto-restart after an unexpected child crash (e.g. librealsense segfault) with backoff.
-            if active and not worker_alive and (self._quit is None or not self._quit.is_set()):
-                if time.monotonic() - self._last_spawn_mono >= self.RESTART_BACKOFF_S:
-                    old_handles = self._detach_handles()
-                    self._spawn_locked()
-                    worker_alive = True
+            if not self._routes:
+                return
+            self._status = {}
+            self._error = None
+            for route in self._routes.values():
+                route.requested, route.last_frame, route.frames = started, None, 0
+            generation, initial = self._generation, self._snapshot()
+        commands = self._ctx.Queue()
+        statuses = self._ctx.Queue(maxsize=4)
+        quit_event = self._ctx.Event()
+        proc = self._ctx.Process(
+            target=_capture_worker,
+            args=(self.namespace, self.serial_number, initial, commands, quit_event, statuses, self.domain_id),
+            name=f"piper-realsense-{self.serial_number}", daemon=True,
+        )
+        try:
+            proc.start()
+            while not self._stop.is_set():
+                if not proc.is_alive():
+                    raise RuntimeError(f"RealSense capture worker exited ({proc.exitcode})")
+                with self._lock:
+                    if generation != self._generation:
+                        generation, update = self._generation, self._snapshot()
+                        commands.put_nowait(update)
+                try:
+                    report = statuses.get(timeout=0.1)
+                except queue.Empty:
+                    report = None
+                with self._lock:
+                    if report is not None:
+                        self._observe(report)
+                    error = self._watchdog(time.monotonic(), started)
+                    if error:
+                        raise RuntimeError(error)
+        except Exception as exc:
+            with self._lock:
+                self._error = str(exc)
+            raise
+        finally:
+            quit_event.set()
+            _close_ipc(proc if proc.pid is not None else None, commands, statuses)
 
-            rstat = (self._status.get("routes") or {}).get(instance_id)
-            if rstat is not None and rstat.get("channel") != channel:
-                rstat = None
-            meta = dict((self._status.get("metadata") or {}).get(channel, {})) if channel else {}
-            prof = (self._status.get("profiles") or {}).get(channel, {}) if channel else {}
+    def status_for(self, instance_id: str) -> dict[str, Any]:
+        with self._lock:
+            route = self._routes.get(instance_id)
+            channel = route.channel if route else None
+            now = time.monotonic()
             err = None
-            if active:
-                err = self._status.get("error") or (rstat or {}).get("timeout_error")
-                if not err and not worker_alive:
-                    err = "RealSense capture worker exited"
-            frames = int((rstat or {}).get("frames", 0)) if active else 0
-            age = (rstat or {}).get("age_s") if active else None
-            reported_at = self._status.get("reported_at")
-            if age is not None and reported_at is not None:
-                age = round(max(0.0, age + (time.time() - reported_at)), 3)
-            fresh = bool(active and age is not None and age <= STALE_SECONDS and not err)
-            device_name = self._status.get("device_name")
-            usb_type = self._status.get("usb_type")
-            depth_scale_m = self._status.get("depth_scale_m") if channel == "depth" else None
-        if old_handles is not None and any(h is not None for h in old_handles):
-            _close_ipc(*old_handles)
-
-        if not active:
-            state = "idle"
-        elif err:
-            state = "error"
-        else:
-            state = "running" if fresh else "starting"
-        return {
-            "state": state,
-            "fresh": fresh,
-            "age_s": age,
-            "frames_published": frames,
-            "width": prof.get("width", DEPTH_WIDTH),
-            "height": prof.get("height", DEPTH_HEIGHT),
-            "fps": prof.get("fps", 0) if fresh else 0,
-            "device_name": device_name,
-            "serial_number": self.serial_number,
-            "usb_type": usb_type,
-            "depth_scale_m": depth_scale_m,
-            "metadata": meta,
-            "error": err,
-        }
+            if route:
+                err = self._error or self._status.get("error") or route.timeout(now)
+                if not err and not (self._monitor and self._monitor.is_alive()):
+                    err = "RealSense supervisor exited"
+            last = route.last_frame if route else None
+            fresh = last is not None and not err
+            if not route:
+                state = "idle"
+            elif err:
+                state = "error"
+            else:
+                state = "running" if fresh else "starting"
+            prof = self._status.get("profiles", {}).get(channel, {})
+            return {
+                "state": state,
+                "fresh": fresh,
+                "age_s": None if last is None else round(max(0.0, now - last), 3),
+                "frames_published": route.frames if route else 0,
+                "width": prof.get("width", DEPTH_WIDTH),
+                "height": prof.get("height", DEPTH_HEIGHT),
+                "fps": prof.get("fps", 0) if fresh else 0,
+                "device_name": self._status.get("device_name"),
+                "serial_number": self.serial_number,
+                "usb_type": self._status.get("usb_type"),
+                "depth_scale_m": self._status.get("depth_scale_m") if channel == "depth" else None,
+                "metadata": dict(self._status.get("metadata", {}).get(channel, {})),
+                "error": err,
+            }
 
     def close(self) -> None:
         with self._lock:
             self._routes.clear()
-            if self._quit is not None:
-                self._quit.set()
-            handles = self._detach_handles()
-        _close_ipc(*handles)
+            self._stop.set()
+            monitor = self._monitor
+        if monitor:
+            monitor.join(timeout=6.0)
 
 
 class PiperExtCameraPlugin:
@@ -715,7 +717,8 @@ class PiperExtCameraPlugin:
         now = time.monotonic()
         with self._lock:
             cached = list(self._available_devices)
-            stale = force or (now - self._last_enum_mono) >= self._enum_cache_ttl_s
+            ttl = self._enum_cache_ttl_s * (1 if cached else 2)
+            stale = force or (now - self._last_enum_mono) >= ttl
             should_scan = self._started and stale and not self._enum_inflight and not self._closed
         if should_scan:
             # Refresh asynchronously so DriverBundle.dispatch / tools/list never blocks on a spawned child.
@@ -809,7 +812,7 @@ class PiperExtCameraPlugin:
         out = topic_out[0]
         return {
             **status,
-            **_channel_metadata(self._namespace, cfg.get("device_path", "").removeprefix("realsense://"), channel),
+            **stream_semantics(self._namespace, cfg.get("device_path", "").removeprefix("realsense://"), channel),
             "channel": channel,
             "device_path": cfg.get("device_path", ""),
             "topic_in": [],
@@ -830,12 +833,12 @@ class PiperExtCameraPlugin:
             ],
         }
 
-    def _finish_detach(self, serial: str, session: Any, handles: Any) -> None:
+    def _finish_detach(self, serial: str, session: Any, monitor: threading.Thread | None) -> None:
         # Route removal is atomic with _active. Terminate/join/close IPC outside the plugin lock.
-        if isinstance(handles, tuple):
-            _close_ipc(*handles)
-        else:
-            _terminate_process(handles)
+        if monitor is not None:
+            monitor.join(timeout=6.0)
+            if monitor.is_alive():
+                raise RuntimeError("RealSense supervisor did not stop")
         with self._lock:
             if self._sessions.get(serial) is session and session.is_empty():
                 del self._sessions[serial]
@@ -853,8 +856,8 @@ class PiperExtCameraPlugin:
                 if serial is None:
                     return self._info(instance_id)
                 session = self._sessions[serial]
-                proc = session.unregister(instance_id)
-            self._finish_detach(serial, session, proc)
+                monitor = session.unregister(instance_id)
+            self._finish_detach(serial, session, monitor)
             with self._lock:
                 return self._info(instance_id)
 
@@ -874,7 +877,7 @@ class PiperExtCameraPlugin:
             old_serial = self._active.get(instance_id)
             restart = old_serial is not None and cfg != self._instance_configs.get(instance_id)
             if action == "start" or restart:
-                if serial not in self._sessions:
+                if serial not in self._sessions or self._sessions[serial].is_empty():
                     self._sessions[serial] = self._session_factory(self._namespace, serial, self._domain_id)
                 self._sessions[serial].register(instance_id, cfg["channel"])
                 if old_serial and old_serial != serial:

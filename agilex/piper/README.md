@@ -114,16 +114,39 @@ credential or site configuration is committed.
 ## Device access and optional camera
 
 `deploy/service.yml` uses host networking for host SocketCAN and loopback DDS,
-with all Linux capabilities dropped and `no-new-privileges`. To support the
-multi-instance RealSense `ext_camera` card out of the box (matching
-`realman/rm75_6f_v`), it mounts `/dev:/dev:ro` with non-privileged cgroup rules
-for V4L2 (`c 81:* rw`) and USB (`c 189:* rw`), plus a container-private
-`/dev/shm` tmpfs so POSIX semaphores and DDS shared memory remain writable
-under the read-only `/dev` mount. RealSense selection stays bound strictly by
-USB serial number (`realsense://<serial>`), and no privileged mode or
-`NET_ADMIN` is granted. Configure and bring up the CAN interface on the host
-before starting the driver. The standard fragment keeps `PIPER_CAMERA_ENABLED=0`
-for the legacy single-camera V4L2 cards.
+with all Linux capabilities dropped and `no-new-privileges`. SocketCAN alone
+requires no device mounts. Configure the CAN interface on the host.
+
+RealSense hotplug changes the V4L2 and USB node numbers. The standard fragment
+therefore mounts `/dev:/dev:ro` with `c 81:* rw` and `c 189:* rw`, and provides
+a private writable `/dev/shm` for POSIX semaphores and DDS. The read-only
+directory mount still permits device I/O across both classes. Enumeration
+can see other cameras on the host. Reserve the selected serial for this driver
+before starting capture, including on machines shared with other containers.
+Sites requiring device isolation should omit these grants and use explicit
+device mappings, updating them when USB node numbers change.
+
+### Deployment evidence
+
+On the ARM64 Jetson, an isolated container with all capabilities dropped received
+a CAN frame without sending one. A second isolated container with only the exact
+camera node opened it and completed V4L2 QUERYCAP without starting capture. CAN TX
+was unchanged. These passive probes establish minimum access.
+
+The [PR #980 Jetson Orin NX record](https://github.com/4paradigm/phanthymotus-driver/pull/980#issuecomment-7900720065)
+covers image `01eabdb`, a D435 on USB 3, privileged mode off, all capabilities
+dropped, and the two rules above. The operator selected one serial and observed
+RGB, depth and infrared streams together, then stopped the instances. That
+record does not cover physical replug or the current worker implementation.
+For a new image verify enumeration, three advancing frame counts, disconnect
+errors, recovery on the original serial only, and release after the final stop.
+
+### Legacy camera overrides
+
+The standard fragment disables the legacy cards (`PIPER_CAMERA_ENABLED=0`).
+The two Compose overrides below are for legacy cards only. Their device
+mappings add no access to the standard fragment. They also set the legacy
+enable flags. Neither override is required for `ext_camera`.
 
 For legacy single-camera V4L2 deployments (`piper_camera_live` / `piper_photo`),
 merge `deploy/camera.compose.yml` into the site's Compose configuration and set
@@ -153,7 +176,7 @@ non-privileged `/dev:/dev:ro`, `c 81:* rw`, `c 189:* rw`, and `/dev/shm` tmpfs,
 re-enumeration without recreating the container.
 
 The legacy single-instance `piper_camera_depth` card remains available behind
-`PIPER_DEPTH_ENABLED=1` (via `deploy/depth.compose.yml`, which still requires
+both `PIPER_CAMERA_ENABLED=1` and `PIPER_DEPTH_ENABLED=1` (via `deploy/depth.compose.yml`, which still requires
 `PIPER_DEPTH_VIDEO_DEVICE`, `PIPER_DEPTH_METADATA_DEVICE`, and
 `PIPER_DEPTH_USB_DEVICE` to be set when that override is merged; with multiple
 RealSense devices visible, set `camera.depth.serial` to the SDK serial). Each
@@ -164,11 +187,9 @@ Image-only upgrades preserve old Compose grants. When adopting this fragment,
 remove any old `privileged` entry from the site service as well.
 Existing deployments are not rewritten by a source/PR update.
 
-Note: `deploy/service.yml` grants non-privileged `/dev:/dev:ro` with V4L2/USB
-cgroup rules (`c 81:* rw`, `c 189:* rw`) and `/dev/shm` tmpfs so `ext_camera`
-can discover and stream RealSense cameras after the operator selects a serial
-in the Canvas card configuration. Keep physical CAN/motion verification
-separate from camera streaming checks.
+Device discovery runs asynchronously at startup. Tool requests refresh the
+cached list after 30 seconds, or 60 seconds for an empty list. Active capture
+retries its selected serial independently of this cache.
 
 ## Verification and operational records
 

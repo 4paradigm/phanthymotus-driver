@@ -1,11 +1,9 @@
 agilex-piper:
   container_name: embodied-agilex-piper
   image: __IMAGE__
-  # Use host SocketCAN/loopback DDS. Non-privileged RealSense V4L2/USB access
-  # matches realman/rm75_6f_v so ext_camera works out of the box with run-pr-image.sh.
+  # Host SocketCAN and loopback DDS. CAN alone needs no device nodes.
   network_mode: host
-  # Non-privileged V4L2 (major 81) and USB (major 189) device access matching
-  # realman/rm75_6f_v so ext_camera discovers and streams RealSense out of the box.
+  # RealSense hotplug changes V4L2/USB node numbers. Keep cap_drop ALL.
   device_cgroup_rules:
     - "c 81:* rw"
     - "c 189:* rw"
