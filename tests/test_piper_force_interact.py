@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from agilex.piper.unified_control import UnifiedControlPlugin
 from pathlib import Path
 import threading
 import time
@@ -84,6 +84,7 @@ class _FakeArm:
 
 class _FakeDriver:
     def __init__(self, *, now=None):
+        self.cancelled = threading.Event()
         self.arm = _FakeArm(now=now)
         self.now = time.time() if now is None else now
         self.gripper_width_mm = 20.0
@@ -97,6 +98,9 @@ class _FakeDriver:
         self.arm_status = "NORMAL"
         self.teach_status = "DISABLED"
         self.gripper_moves: list[tuple[float, float]] = []
+
+    def cancel_motion(self):
+        self.cancelled.set()
 
     def refresh_timestamps(self, now=None):
         ts = time.time() if now is None else now
@@ -136,36 +140,18 @@ class _FakeDriver:
         return self.get_gripper()
 
 
-class _FakeRuntime:
+class _FakeRuntime(UnifiedControlPlugin):
     def __init__(self, driver=None, *, motion_enabled=True, async_actions=False):
+        super().__init__({"async_actions": async_actions, "can_interface": "can0"}, "test", None)
         self.driver = driver
-        self.closed = False
         self.motion_enabled = motion_enabled
-        self.connection_lock = threading.Lock()
-        self.cancel = threading.Event()
-        self.config = {"async_actions": async_actions, "can_interface": "can0"}
-        self.operations: list[tuple[str, str]] = []
-        self.completions: list[tuple[str, str, dict, str]] = []
+        self.receipts = []
 
-    def require_motion_permission(self):
-        if not self.motion_enabled:
-            raise RuntimeError("PIPER_MOTION_ENABLED=0; motion is disabled")
-
-    @contextmanager
-    def operation(self, name, action):
-        self.operations.append((name, action))
-        yield
-
-    def connected(self):
-        if self.driver is None:
-            raise RuntimeError("not connected")
+    def connected(self, **kwargs):
         return self.driver
 
-    def read_state(self):
-        return self.connected().get_state()
-
     def acp_complete(self, action_id, status, result, name):
-        self.completions.append((action_id, status, result, name))
+        self.receipts.append((action_id, status, result, name))
 
 
 class PiperForceInteractTests(unittest.TestCase):
@@ -242,6 +228,7 @@ class PiperForceInteractTests(unittest.TestCase):
             "handover_give",
             {
                 "_tool_name": "force_interact",
+                "workspace_clear": True,
                 "threshold_nm": 0.4,
                 "timeout_s": 5.0,
                 "confirm_samples": 3,
@@ -254,7 +241,7 @@ class PiperForceInteractTests(unittest.TestCase):
         self.assertEqual(res["trigger_source"], "J3")
         self.assertEqual(driver.gripper_moves, [(64.0, 0.45)])
         self.assertFalse(res["motor_torque_released"])
-        self.assertEqual(runtime.operations, [("force_interact", "handover_give")])
+        self.assertFalse(runtime.gate.locked())
 
     def test_handover_receive_closes_gripper_on_gripper_torque_contact(self):
         driver = _FakeDriver()
@@ -274,6 +261,7 @@ class PiperForceInteractTests(unittest.TestCase):
             "handover_receive",
             {
                 "_tool_name": "force_interact",
+                "workspace_clear": True,
                 "threshold_nm": 0.35,
                 "timeout_s": 5.0,
                 "confirm_samples": 2,
@@ -290,8 +278,10 @@ class PiperForceInteractTests(unittest.TestCase):
         runtime = _FakeRuntime(driver, motion_enabled=False, async_actions=False)
         plugin = PiperForceInteractPlugin(runtime, clock=lambda: 0.0, sleeper=lambda _dt: None)
         plugin.dispatch("start", {"_tool_name": "force_interact"})
-        denied = plugin.dispatch("handover_give", {"_tool_name": "force_interact"})
-        self.assertIn("PIPER_MOTION_ENABLED", denied["error"])
+        with self.assertRaisesRegex(ValueError, "workspace_clear"):
+            plugin.dispatch("handover_give", {"_tool_name": "force_interact"})
+        with self.assertRaises(RuntimeError):
+            plugin.dispatch("handover_give", {"_tool_name": "force_interact", "workspace_clear": True})
         self.assertEqual(driver.gripper_moves, [])
 
         # With permission enabled, no contact -> times out without moving gripper.
@@ -304,12 +294,9 @@ class PiperForceInteractTests(unittest.TestCase):
 
         plugin = PiperForceInteractPlugin(runtime, clock=lambda: now[0], sleeper=advance)
         plugin.dispatch("start", {"_tool_name": "force_interact"})
-        res = plugin.dispatch(
-            "handover_give",
-            {"_tool_name": "force_interact", "threshold_nm": 0.5, "timeout_s": 1.0},
-        )
-        self.assertFalse(res["triggered"])
-        self.assertTrue(res["timed_out"])
+        with self.assertRaises(TimeoutError):
+            plugin.dispatch("handover_give", {"_tool_name": "force_interact", "workspace_clear": True,
+                                              "threshold_nm": 0.5, "timeout_s": 1.0})
         self.assertEqual(driver.gripper_moves, [])
 
     def test_async_stopmotion_cancels_wait_and_reports_acp_cancelled(self):
@@ -326,16 +313,18 @@ class PiperForceInteractTests(unittest.TestCase):
         plugin.dispatch("start", {"_tool_name": "force_interact"})
         started = plugin.dispatch(
             "handover_give",
-            {"_tool_name": "force_interact", "timeout_s": 30.0},
+            {"_tool_name": "force_interact", "workspace_clear": True, "timeout_s": 30.0},
         )
         self.assertEqual(started["state"], "running")
         self.assertTrue(entered.wait(1.0))
+        plugin.dispatch("start", {"_tool_name": "force_interact"})
         stopped = plugin.dispatch("stopmotion", {"_tool_name": "force_interact"})
-        self.assertTrue(stopped["cancelled"])
+        self.assertTrue(stopped["cancel_requested"])
+        runtime.completions.wait()
         self.assertFalse(stopped["motor_torque_released"])
         self.assertEqual(driver.gripper_moves, [])
-        self.assertEqual(len(runtime.completions), 1)
-        self.assertEqual(runtime.completions[0][1], "cancelled")
+        self.assertEqual(len(runtime.receipts), 1)
+        self.assertEqual(runtime.receipts[0][1], "cancelled")
 
     def test_hardware_fault_aborts_handover_without_moving_gripper(self):
         driver = _FakeDriver()
@@ -350,10 +339,57 @@ class PiperForceInteractTests(unittest.TestCase):
 
         plugin = PiperForceInteractPlugin(runtime, clock=lambda: now[0], sleeper=inject_fault)
         plugin.dispatch("start", {"_tool_name": "force_interact"})
-        res = plugin.dispatch("handover_give", {"_tool_name": "force_interact", "timeout_s": 5.0})
-        self.assertFalse(res["triggered"])
-        self.assertIn("driver_overcurrent", res["error"])
+        with self.assertRaisesRegex(RuntimeError, "driver_overcurrent"):
+            plugin.dispatch("handover_give", {"_tool_name": "force_interact", "workspace_clear": True})
         self.assertEqual(driver.gripper_moves, [])
+
+    def test_interrupt_during_gripper_and_permission_revocation(self):
+        for interrupt in ("stopmotion", "stop", "block_motion"):
+            with self.subTest(interrupt=interrupt):
+                driver = _FakeDriver()
+                runtime = _FakeRuntime(driver, async_actions=True)
+                entered = threading.Event()
+                ticks = 0
+
+                def advance(dt):
+                    nonlocal ticks
+                    ticks += 1
+                    driver.refresh_timestamps(driver.now + .001)
+                    if ticks >= 5:
+                        driver.gripper_effort_nm = 1.
+
+                def moving(width, torque):
+                    entered.set()
+                    driver.cancelled.wait(2)
+                    raise RuntimeError("Interrupted")
+
+                driver.move_gripper = moving
+                card = PiperForceInteractPlugin(runtime, sleeper=advance)
+                args = {"_tool_name": "force_interact", "workspace_clear": True}
+                card.dispatch("start", args)
+                response = card.dispatch("handover_receive", args)
+                self.assertTrue(entered.wait(1))
+                if interrupt == "block_motion":
+                    runtime.motion_permission(interrupt)
+                else:
+                    card.dispatch(interrupt, args)
+                self.assertTrue(driver.cancelled.is_set())
+                runtime.completions.wait()
+                self.assertEqual(runtime.receipts[0][:2], (response["action_id"], "cancelled"))
+                self.assertFalse(runtime.gate.locked())
+
+    def test_fast_failure_returns_directly(self):
+        driver = _FakeDriver()
+        driver.gripper_enabled = False
+        runtime = _FakeRuntime(driver, async_actions=True)
+        card = PiperForceInteractPlugin(runtime)
+        args = {"_tool_name": "force_interact", "workspace_clear": True}
+        card.dispatch("start", args)
+        with self.assertRaisesRegex(RuntimeError, "Gripper disabled"):
+            card.dispatch("handover_receive", args)
+        runtime.completions.wait()
+        self.assertFalse(runtime.receipts)
+        self.assertEqual(runtime.completions.snapshot()[-1]["delivery"], "not_required")
 
     def test_effort_delta_helper(self):
         sample = {"joint_effort_nm": [0.1, 0.2, -0.5, 0.0, 0.0, 0.0], "gripper_effort_nm": 0.1}

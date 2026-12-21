@@ -21,10 +21,12 @@ from dataclasses import asdict
 import math
 import threading
 import time
-import uuid
+from contextlib import ExitStack
 
 from common.vendor_runtime import action_schema, tool
-from agilex.piper.control import healthy, ready_to_move
+from agilex.piper.control import ready_to_move
+from agilex.piper.runtime import confirm
+from agilex.piper.completion import run_async
 
 PREFIX = "force_interact"
 MOTION_ACTIONS = ("handover_give", "handover_receive")
@@ -39,16 +41,6 @@ DEFAULT_GIVE_OPEN_WIDTH_MM = 65.0
 DEFAULT_RECEIVE_CLOSE_WIDTH_MM = 5.0
 DEFAULT_GRIPPER_TORQUE_NM = 0.5
 HIGH_SPD_CAN_IDS = tuple(range(0x251, 0x257))
-LOW_SPD_CAN_IDS = tuple(range(0x261, 0x267))
-MOTOR_FAULT_FLAGS = (
-    "voltage_too_low",
-    "motor_overheating",
-    "driver_overcurrent",
-    "driver_overheating",
-    "collision_status",
-    "driver_error_status",
-    "stall_status",
-)
 
 
 def _finite_number(args: dict, key: str, default: float, lo: float, hi: float, *, integer: bool = False):
@@ -184,15 +176,10 @@ class PiperForceInteractPlugin:
         self._sleep = sleeper or time.sleep
         self._lock = threading.RLock()
         self._started = False
-        self._running = False
-        self._stopping = False
-        self._cancel = threading.Event()
-        self._worker: threading.Thread | None = None
-        self._active_action: dict | None = None
-        self._last_result: dict | None = None
 
     def get_tools(self):
         properties = {
+            "workspace_clear": {"type": "boolean", "description": "Operator confirmed the gripper area is clear for this handover."},
             "threshold_nm": {
                 "type": "number",
                 "title": "Contact torque threshold (N·m)",
@@ -246,11 +233,11 @@ class PiperForceInteractPlugin:
             {
                 "read_effort": ([], "Read fresh 6-axis motor effort, gripper torque, temperatures, and collision/stall flags (read-only)."),
                 "handover_give": (
-                    ["threshold_nm", "timeout_s", "confirm_samples", "open_width_mm", "torque_nm"],
+                    ["workspace_clear", "threshold_nm", "timeout_s", "confirm_samples", "open_width_mm", "torque_nm"],
                     "Monitor a pre-positioned arm for a sustained human tug and open the gripper to hand over the object.",
                 ),
                 "handover_receive": (
-                    ["threshold_nm", "timeout_s", "confirm_samples", "close_width_mm", "torque_nm"],
+                    ["workspace_clear", "threshold_nm", "timeout_s", "confirm_samples", "close_width_mm", "torque_nm"],
                     "Monitor a pre-positioned arm for sustained object contact and close the gripper to receive it.",
                 ),
                 "stopmotion": ([], "Cancel any active handover wait immediately; never release motor torque."),
@@ -261,6 +248,8 @@ class PiperForceInteractPlugin:
         schema["additionalProperties"] = False
         schema["x-completion"] = {"actions": list(MOTION_ACTIONS), "timeout": 120}
         schema["x-resource"] = "arm"
+        schema["x-manual-execution"] = True
+        schema["x-stop"] = {"pending_states": ["running", "stopping"]}
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {
             key: {"action": "stopmotion"}
@@ -291,22 +280,18 @@ class PiperForceInteractPlugin:
 
     def _info(self) -> dict:
         effort, effort_error = self._passive_read()
-        with self._lock:
-            if self._stopping:
-                state = "stopping"
-            elif self._running:
-                state = "running"
-            elif self._started:
-                state = "ready"
-            else:
-                state = "idle"
+        with self._lock, self.runtime.lifecycle:
+            running = self.runtime.active_card == PREFIX
+            state = "ready" if self._started else "idle"
+            if running:
+                state = "stopping" if self.runtime.cancel.is_set() else "running"
             return {
                 "state": state,
-                "active_action": dict(self._active_action) if self._active_action else None,
-                "last_result": dict(self._last_result) if self._last_result else None,
+                "active_action": self.runtime.active_action if running else None,
+                "last_result": self.runtime.last_actions.get(PREFIX),
                 "effort": effort,
                 "effort_error": effort_error,
-                "motion_enabled": bool(getattr(self.runtime, "motion_enabled", False)),
+                "motion_enabled": self.runtime.motion_enabled,
                 "motor_torque_released": False,
                 "topic_in": [],
                 "topic_out": [],
@@ -314,23 +299,10 @@ class PiperForceInteractPlugin:
 
     def _cancel_active(self, *, stop_card: bool) -> dict:
         with self._lock:
-            worker = self._worker
-            was_running = self._running
-            if was_running:
-                self._stopping = True
-                self._cancel.set()
             if stop_card:
                 self._started = False
-        if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=2.0)
-        with self._lock:
-            if self._worker is worker and (worker is None or not worker.is_alive()):
-                self._stopping = False
-        return {
-            **self._info(),
-            "cancelled": was_running,
-            "motor_torque_released": False,
-        }
+            result = self.runtime.request_stop(PREFIX, interrupt_only=not stop_card)
+            return {**self._info(), "cancel_requested": result["operation_stopping"]}
 
     def stop(self):
         return self._cancel_active(stop_card=True)
@@ -358,187 +330,112 @@ class PiperForceInteractPlugin:
             "torque_nm": torque_nm,
         }
 
-    def _run_handover(self, action: str, params: dict, action_id: str | None = None) -> dict:
-        """Execute baseline sampling, sustained contact monitoring, and gripper action."""
-        status = "error"
-        result: dict = {
-            "action": action,
-            "triggered": False,
-            "gripper_moved": False,
-            "motor_torque_released": False,
-        }
+    def _check_motion(self):
+        if self.runtime.cancel.is_set():
+            raise RuntimeError("Handover cancelled")
+        self.runtime.require_motion_permission()
+
+    def _run_handover(self, action, params):
+        # The caller has reserved the shared operation gate for this handover.
+        self._check_motion()
+        driver = self.runtime.connected()
+        ready_to_move(driver.get_state())
+        target = params["target_width_mm"]
+        low, high = driver.gripper_range()
+        if not low <= target <= high:
+            raise ValueError("Target outside deployed gripper limits")
+
+        def sample():
+            self._check_motion()
+            # Stale feedback invalidates the consecutive contact evidence.
+            snap = read_effort_snapshot(driver)
+            if snap["error_code"] or snap["motor_faults"]:
+                raise RuntimeError(f"Arm fault: {snap['error_code']} {snap['motor_faults']}")
+            if not snap["gripper_enabled"] or snap["gripper_error_code"]:
+                raise RuntimeError("Gripper disabled or faulted")
+            return snap
+
+        baseline = []
+        deadline = self._clock() + params["timeout_s"]
+        last_stamp = None
+        consecutive = 0
+        while self._clock() < deadline:
+            snap = sample()
+            stamp = snap["feedback_time"]
+            if last_stamp is not None and stamp <= last_stamp:
+                self._sleep(POLL_INTERVAL_S)
+                continue
+            last_stamp = stamp
+            if len(baseline) < BASELINE_SAMPLES:
+                baseline.append(snap)
+                if len(baseline) == BASELINE_SAMPLES:
+                    joints = [sum(axis) / BASELINE_SAMPLES for axis in
+                              zip(*(item["joint_effort_nm"] for item in baseline))]
+                    grip = sum(item["gripper_effort_nm"] for item in baseline) / BASELINE_SAMPLES
+            else:
+                delta, source = effort_delta_nm(snap, joints, grip)
+                consecutive = consecutive + 1 if delta >= params["threshold_nm"] else 0
+                if consecutive >= params["confirm_samples"]:
+                    break
+            self._sleep(POLL_INTERVAL_S)
+        else:
+            raise TimeoutError("Timed out waiting for sustained contact")
+
+        self._check_motion()
+        ready_to_move(driver.get_state())
+        current = driver.get_gripper()
+        if not current.enabled or current.error_code:
+            raise RuntimeError("Gripper disabled or faulted")
+        if (target <= current.width_mm if action == "handover_give" else target >= current.width_mm):
+            raise ValueError("Target width conflicts with the handover direction")
+        previous = getattr(driver, "require_control_permission", None)
+        driver.require_control_permission = self.runtime.require_motion_permission
         try:
-            self.runtime.require_motion_permission()
-            with self.runtime.operation(self.PREFIX, action):
-                driver = self.runtime.connected()
-                state = self.runtime.read_state()
-                healthy(state)
-                ready_to_move(state)
-                grip = driver.get_gripper()
-                if not grip.enabled:
-                    raise RuntimeError("Gripper is not enabled; enable the gripper before handover")
-                if grip.error_code:
-                    raise RuntimeError(f"Gripper reports fault code {grip.error_code}")
-                lo_mm, hi_mm = driver.gripper_range()
-                target_width = params["target_width_mm"]
-                if not (lo_mm <= target_width <= hi_mm):
-                    raise ValueError(
-                        f"Target gripper width {target_width:.1f} mm outside allowed range [{lo_mm:.1f}, {hi_mm:.1f}] mm"
-                    )
-
-                # Sample fresh idle effort baseline.
-                joint_sums = [0.0] * 6
-                grip_sum = 0.0
-                for idx in range(BASELINE_SAMPLES):
-                    if self._cancel.is_set() or self.runtime.cancel.is_set():
-                        status = "cancelled"
-                        result["message"] = "Handover cancelled during baseline sampling; motor torque preserved."
-                        return result
-                    snap = read_effort_snapshot(driver)
-                    for i, val in enumerate(snap["joint_effort_nm"]):
-                        joint_sums[i] += val
-                    grip_sum += snap["gripper_effort_nm"]
-                    if idx + 1 < BASELINE_SAMPLES:
-                        self._sleep(POLL_INTERVAL_S)
-
-                baseline_joints = [v / BASELINE_SAMPLES for v in joint_sums]
-                baseline_grip = grip_sum / BASELINE_SAMPLES
-                result["baseline_joint_effort_nm"] = [round(v, 4) for v in baseline_joints]
-                result["baseline_gripper_effort_nm"] = round(baseline_grip, 4)
-
-                # Monitor for sustained contact above threshold_nm.
-                deadline = self._clock() + params["timeout_s"]
-                consecutive = 0
-                peak_delta = 0.0
-                peak_source = "none"
-                last_snap = None
-                while self._clock() < deadline:
-                    if self._cancel.is_set() or self.runtime.cancel.is_set():
-                        status = "cancelled"
-                        result["peak_delta_nm"] = round(peak_delta, 4)
-                        result["peak_source"] = peak_source
-                        result["message"] = "Handover cancelled while waiting for contact; motor torque preserved."
-                        return result
-                    snap = read_effort_snapshot(driver)
-                    last_snap = snap
-                    # Abort immediately on real hardware faults (excluding collision_status).
-                    non_collision_faults = [
-                        f for f in snap["motor_faults"] if not f.endswith(":collision_status")
-                    ]
-                    if snap["error_code"] or non_collision_faults:
-                        raise RuntimeError(
-                            f"Aborting handover due to robot fault (code={snap['error_code']}, faults={non_collision_faults})"
-                        )
-                    delta, source = effort_delta_nm(snap, baseline_joints, baseline_grip)
-                    if delta > peak_delta:
-                        peak_delta = delta
-                        peak_source = source
-                    if delta >= params["threshold_nm"]:
-                        consecutive += 1
-                        if consecutive >= params["confirm_samples"]:
-                            break
-                    else:
-                        consecutive = 0
-                    self._sleep(POLL_INTERVAL_S)
-                else:
-                    status = "error"
-                    result["timed_out"] = True
-                    result["peak_delta_nm"] = round(peak_delta, 4)
-                    result["peak_source"] = peak_source
-                    result["message"] = (
-                        f"Timed out after {params['timeout_s']:.1f} s without sustained contact "
-                        f"(peak {peak_delta:.3f} N·m < {params['threshold_nm']:.3f} N·m); gripper not moved."
-                    )
-                    return result
-
-                # Re-check cancellation right before actuating the gripper.
-                if self._cancel.is_set() or self.runtime.cancel.is_set():
-                    status = "cancelled"
-                    result["message"] = "Handover cancelled before gripper actuation; motor torque preserved."
-                    return result
-
-                grip_after = driver.move_gripper(target_width, params["torque_nm"])
-                status = "completed"
-                result.update(
-                    triggered=True,
-                    gripper_moved=True,
-                    trigger_delta_nm=round(peak_delta, 4),
-                    trigger_source=peak_source,
-                    target_width_mm=target_width,
-                    torque_nm=params["torque_nm"],
-                    gripper=asdict(grip_after),
-                    effort_at_trigger=last_snap,
-                    message=(
-                        f"{action} triggered at {peak_delta:.3f} N·m ({peak_source}); "
-                        f"gripper commanded to {target_width:.1f} mm."
-                    ),
-                )
-                return result
-        except Exception as exc:
-            status = "error"
-            result["error"] = str(exc)
-            return result
+            self._check_motion()
+            actual = driver.move_gripper(target, params["torque_nm"])
+            self._check_motion()
         finally:
-            record = {"action_id": action_id, "status": status, "result": dict(result)}
-            with self._lock:
-                self._last_result = record
-                self._running = False
-                self._stopping = False
-                self._active_action = None
-                self._worker = None
-            if action_id is not None and hasattr(self.runtime, "acp_complete"):
-                self.runtime.acp_complete(action_id, status, result, self.PREFIX)
+            driver.require_control_permission = previous
+        return {"state": "completed", "action": action, "triggered": True,
+                "gripper_moved": True, "trigger_delta_nm": delta, "trigger_source": source,
+                "target_width_mm": target, "gripper": asdict(actual),
+                "effort_at_trigger": snap, "motor_torque_released": False}
 
     def dispatch(self, action, args):
-        if args.get("_tool_name", action) != self.PREFIX:
+        if args.get("_tool_name", action) != PREFIX:
             return None
         if action == "start":
             with self._lock:
-                self._started = True
-                self._cancel.clear()
+                # Core also sends start immediately before a manual stopmotion.
+                if not self._started:
+                    self.runtime.start(PREFIX)
+                    self._started = True
             return self._info()
-        if action == "stop":
-            return self._cancel_active(stop_card=True)
-        if action == "stopmotion":
-            return self._cancel_active(stop_card=False)
-        if action == "info":
-            return self._info()
-        if action == "read_effort":
-            effort, error = self._passive_read()
-            if error is not None:
-                raise RuntimeError(error)
-            return {"state": self._info()["state"], "effort": effort, "motor_torque_released": False}
+        if action in ("stop", "stopmotion"):
+            return self._cancel_active(stop_card=action == "stop")
+        if action in ("info", "read_effort"):
+            info = self._info()
+            if action == "read_effort" and info["effort_error"]:
+                raise RuntimeError(info["effort_error"])
+            return info
         if action not in MOTION_ACTIONS:
             raise ValueError(f"Unsupported force_interact action: {action!r}")
 
-        with self._lock:
-            if not self._started:
-                raise RuntimeError("Start force_interact card before requesting handover")
-            if self._running or self._stopping:
-                raise RuntimeError("A force_interact handover is already active; stop it first")
-            params = self._validate_handover_args(action, args)
-            self._cancel.clear()
-            self._running = True
-            action_id = uuid.uuid4().hex
-            self._active_action = {"action_id": action_id, "action": action, **params}
-
-        if self.config.get("async_actions", True):
-            worker = threading.Thread(
-                target=self._run_handover,
-                args=(action, params, action_id),
-                name=f"piper-force-{action}",
-                daemon=True,
-            )
+        confirm(args, "workspace_clear")
+        params = self._validate_handover_args(action, args)
+        with ExitStack() as reservation:
             with self._lock:
-                self._worker = worker
-            worker.start()
-            return {
-                "state": "running",
-                "action_id": action_id,
-                "action": action,
-                **params,
-                "motor_torque_released": False,
-            }
-
-        res = self._run_handover(action, params, action_id=None)
-        return {"state": "ready", "action_id": action_id, **res}
+                if not self._started:
+                    raise RuntimeError("Start force_interact before handover")
+                self.runtime.require_motion_permission()
+                if self.config.get("async_actions", True):
+                    return run_async(self.runtime, PREFIX, action, params, execute=self._run_handover)
+                reservation.enter_context(self.runtime.operation(PREFIX, action))
+            try:
+                result = self._run_handover(action, params)
+            except Exception as exc:
+                status = "cancelled" if self.runtime.cancel.is_set() else "error"
+                self.runtime.last_actions[PREFIX] = {"status": status, "result": {"error": str(exc)}}
+                raise
+            self.runtime.last_actions[PREFIX] = {"status": "completed", "result": result}
+            return result

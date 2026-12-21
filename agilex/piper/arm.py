@@ -582,6 +582,9 @@ class PiperDriver:
                     or not math.isfinite(torque) or not 0 < torque <= 1):
                 raise ValueError("夹爪开度或力矩超过限位")
             self._check_cancelled()
+            permission = getattr(self, "require_control_permission", None)
+            if permission is not None:
+                permission()
             self.arm.GripperCtrl(round(width*1000), round(torque*1000), 1 if enabled else 0, 0)
 
     def hold_gripper(self, torque=.5):
