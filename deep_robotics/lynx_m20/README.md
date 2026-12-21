@@ -44,8 +44,23 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
 - 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
-- 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
+- 前相机按需发布 JPEG。后相机 `camera_rear` 继续返回官方 H.265 RTSP 地址 `video2`。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
+
+## 前相机预览与单次取证
+
+驱动启动时不拉流。启动 `camera_front` 后，FFmpeg 通过 TCP 读取 `rtsp://<basic_server.host>:8554/video1` 的 H.265 视频，等待关键帧，等比缩放并补边至 480×360，以最多 30 帧/秒向 `/<namespace>/lynx_m20/camera_front` 发布 `sensor_msgs/msg/CompressedImage`（`image/jpeg`）。每次连接等待首帧最多 10 秒，收到首帧后连续 5 秒无帧会回收进程并重连。
+
+独立 Actuator `vision_capture` 仅支持 `info`、`start`、`stop` 和 `capture_photo`。这些操作都不会启停或重启预览。拍照只等待请求后序号和接收时间均推进的前相机 JPEG，不提供录像或后相机拍照。Pillow 校验并完整解码后，FFmpeg 再严格解码，最多用 2 秒且受请求剩余时间限制。驱动在同目录写临时文件并同步到磁盘，再用硬链接创建目标，重名时原文件保持不变。
+
+省略 `photo_name`、传入空字符串 `""` 或 `null` 时自动命名。仅含空白字符的名称会被拒绝。手动命名时填 1–100 个字符，以英文字母或数字开头，其余可用英文字母、数字、点、下划线和连字符。禁止 `.jpg` 后缀、连续两点、末尾点、Windows 保留名及路径。非空白环境变量 `M20_VISION_CAPTURE_OUTPUT_DIR` 优先于 `vision_capture.output_dir`，默认根目录为 `/opt/phanthy-motus/data/vision_capture`。照片写入其下的 `photos/`，宿主机与容器共享同一路径。配置 `vision_capture.timeout_s` 默认 5.0 秒，范围为 (0, 30]。
+
+### 真机验收
+
+1. 在前镜头放置运行中的秒表。启动 `camera_front`，通过 `info` 确认 `stream_state` 进入 `running`，并检查预览。此时 `vision_capture` 的 `info` 应返回 `ready`。
+2. 向 `vision_capture` 发送 `{"action":"capture_photo","photo_name":"check_01"}`，再发送 `{"action":"capture_photo"}`。确认两次均返回 `ok: true`、`media_type: photo`、`file_path`、`captured_at` 和 `frame_age_s`。在宿主机打开两张照片，核对秒表读数递增。`captured_at` 是写入成功时的本机时间，`frame_age_s` 从驱动收到 JPEG 起算。
+3. 再用相同名称拍照，确认返回 `{"ok":false,"code":"CAPTURE_FAILED","message":"..."}`，原文件内容不变，无 `.capture-*.tmp` 残留。启停抓拍卡片，确认前相机预览连续。
+4. 停止前相机再抓拍，应立即失败且无新文件。恢复预览后模拟前相机断流，确认等待中的抓拍失败、恢复后可重新拍照。检查后相机仍返回原有 `video2` 地址。
 
 ## 型号边界
 
