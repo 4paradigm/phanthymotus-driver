@@ -193,9 +193,14 @@ class InexWaistSession:
             if self.keepalive is not None:
                 heartbeat, self.keepalive = self.keepalive, None
                 heartbeat.cancel()
+                # The heartbeat holds self.lock across two RPCs (heartbeat +
+                # status). A cancel that lands mid-RPC needs longer than the
+                # 1s transport budget to unwind; an over-eager timeout here
+                # raises a bare TimeoutError that used to be mislabelled as a
+                # lease-release failure.
                 await asyncio.wait_for(
                     asyncio.gather(heartbeat, return_exceptions=True),
-                    RESOURCE_CLOSE_TIMEOUT_S,
+                    LEASE_RELEASE_TIMEOUT_S,
                 )
             if self.owned and self.socket is not None:
                 async def release_lease():
@@ -225,6 +230,10 @@ class InexWaistSession:
             raise failure
         if failure is not None or errors:
             detail = (str(failure) or type(failure).__name__) if failure is not None else ""
+            # Surface the precise failure stage in the container log so an
+            # on-robot cleanup fault can be diagnosed without guesswork.
+            print(f"[waist] cleanup: failure={type(failure).__name__ if failure else 'none'}:{detail} "
+                  f"resource_errors={errors}", flush=True)
             raise RuntimeError(
                 "iNex session release/cleanup failed: " + "; ".join(
                     part for part in (detail, *errors) if part
