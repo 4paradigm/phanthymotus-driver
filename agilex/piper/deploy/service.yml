@@ -1,15 +1,21 @@
 agilex-piper:
   container_name: embodied-agilex-piper
   image: __IMAGE__
-  # Use host SocketCAN/loopback DDS. Host CAN setup is an operator task; the
-  # driver does not need device mounts, NET_ADMIN or privileged mode for it.
+  # Use host SocketCAN/loopback DDS. Non-privileged RealSense V4L2/USB access
+  # matches realman/rm75_6f_v so ext_camera works out of the box with run-pr-image.sh.
   network_mode: host
+  device_cgroup_rules:
+    - "c 81:* rw"
+    - "c 189:* rw"
+  tmpfs:
+    - /dev/shm:rw,nosuid,nodev,noexec,size=128m,mode=1777
   cap_drop:
     - ALL
   security_opt:
     - no-new-privileges:true
   volumes:
     - /opt/phanthy-motus/data/piper:/opt/phanthy-motus/data/piper
+    - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
     - ROS_DOMAIN_ID=42

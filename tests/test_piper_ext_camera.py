@@ -104,26 +104,17 @@ class PiperExtCameraTests(unittest.TestCase):
             encode_depth_zlib(np.zeros((10, 10), dtype=np.uint16), 0.001)
 
     @unittest.skipIf(sys.platform == "win32", "agilex.piper.runtime requires POSIX fcntl")
-    def test_build_plugins_opt_in_registration(self):
+    def test_build_plugins_registers_ext_camera_by_default(self):
         from agilex.piper.device import build_plugins
 
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.dict(os.environ, {"PIPER_MOTION_ENABLED": "0", "PIPER_EXT_CAMERA_ENABLED": "0"}):
-                default_plugins = build_plugins({"data_dir": tmp, "async_actions": False}, "piper", None)
+            with patch.dict(os.environ, {"PIPER_MOTION_ENABLED": "0"}):
+                plugins = build_plugins({"data_dir": tmp, "async_actions": False}, "piper", None)
                 try:
-                    names = {t["name"] for p in default_plugins for t in p.get_tools()}
-                    self.assertNotIn("ext_camera", names)
-                finally:
-                    for p in default_plugins:
-                        p.stop()
-
-            with patch.dict(os.environ, {"PIPER_MOTION_ENABLED": "0", "PIPER_EXT_CAMERA_ENABLED": "1"}):
-                opt_in_plugins = build_plugins({"data_dir": tmp, "async_actions": False}, "piper", None)
-                try:
-                    names = {t["name"] for p in opt_in_plugins for t in p.get_tools()}
+                    names = {t["name"] for p in plugins for t in p.get_tools()}
                     self.assertIn("ext_camera", names)
                 finally:
-                    for p in opt_in_plugins:
+                    for p in plugins:
                         p.stop()
 
 

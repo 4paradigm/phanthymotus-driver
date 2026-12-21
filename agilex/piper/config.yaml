@@ -45,9 +45,6 @@ camera:
   device: ""
   warmup_seconds: 3
   min_contrast: 8
-# External RealSense multi-instance camera (RGB, depth, infrared).
-ext_camera:
-  enabled: false
 # Three-View Live: relays three existing CompressedImage JPEG streams. Set
 # `sources` to the topics the workstation's camera bridge publishes.
 three_view:
