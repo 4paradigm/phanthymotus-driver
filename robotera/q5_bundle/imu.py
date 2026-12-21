@@ -5,8 +5,22 @@ Primary source: RealSense ROS 2 topics `/camera/camera/accel/sample` and
 
 Optional fallback (fail-closed by default; enabled only when an operator sets
 `ssh_host` via `configSchema` / `action: "config"`, `Q5_IMU_SSH_*` env vars, or
-`config.yaml`): read-only HID-IIO sysfs (`accel_3d` / `gyro_3d`) over SSH for
-Q5 deployments where the container's `/sys` mount is read-only.
+`config.yaml`): read-only HID-IIO sysfs (`accel_3d` / `gyro_3d`) over SSH via
+the bundle's shared `q5_ssh` helper.
+
+Why a local `/sys/bus/iio` read inside `embodied-robotera-q5` does not work:
+Q5 uses a two-host hardware topology (same as `mic`, `speaker`, and
+`camera_rgb`). This driver container runs on the external Jetson Orin
+(`nvidia-desktop`), while the RealSense D455 USB camera and its HID-IIO
+`accel_3d`/`gyro_3d` sysfs nodes are physically attached to the separate
+internal x86 NUC (`192.168.8.100:2222`). On that NUC's vendor `developer`
+container, `/sys` is mounted read-only (blocking `realsense2_camera_node` from
+enabling HID scan elements), and RobotEra confirmed neither `/livox/imu`
+(no navigation license) nor D455 ROS IMU is currently available on the unit.
+
+Set `Q5_SSH_KNOWN_HOSTS` to a pinned known_hosts file to enforce
+`StrictHostKeyChecking=yes` instead of a private process-local `accept-new`
+known_hosts directory.
 
 RealSense D455 exposes a 6-axis IMU without orientation, so
 `orientation_xyzw` and `euler_rpy_rad` are always `None`.
@@ -18,13 +32,12 @@ import copy
 import json
 import math
 import os
-import re
-import shutil
 import subprocess
 import tempfile
 import threading
 import time
 
+import q5_ssh
 from q5_sdk_client import (
     IMU_SOURCE_TOPICS,
     empty_imu_stream,
@@ -53,9 +66,6 @@ HZ = 10.0
 NODE = "q5_imu"
 DESC = "Q5 相机 IMU：RealSense 线加速度与角速度实时数据（10 Hz，只读，无姿态输出；可选共享 SSH 配置回退读取 HID-IIO，默认关闭；常驻采集）"
 
-DEFAULT_SSH_PORT = 2222
-SSH_KNOWN_HOSTS_ENV = "Q5_IMU_SSH_KNOWN_HOSTS"
-
 SSH_ENV_KEYS = {
     "ssh_host": "Q5_IMU_SSH_HOST",
     "ssh_port": "Q5_IMU_SSH_PORT",
@@ -69,8 +79,7 @@ IIO_SOURCE_TOPICS = {
 }
 
 IIO_MAX_ABS_VALUE = 10000.0
-_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
-_SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+_SSH_KEEPALIVE_OPTS = ("-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3")
 _SSH_BACKOFF_SCHEDULE = (2.0, 4.0, 8.0, 10.0)
 _MAX_STDERR_READ_BYTES = 4096
 
@@ -155,17 +164,8 @@ def _parse_iio_vec3(raw) -> dict[str, float] | None:
     return {"x": coords[0], "y": coords[1], "z": coords[2]}
 
 
-def _parse_iio_object(obj: dict) -> dict:
-    ts_raw = obj.get("ts_ms")
-    ts_ms = ts_raw if isinstance(ts_raw, int) and not isinstance(ts_raw, bool) and ts_raw > 0 else None
-    return {
-        "linear_acceleration": _parse_iio_vec3(obj.get("accel")),
-        "angular_velocity": _parse_iio_vec3(obj.get("gyro")),
-        "message_timestamp_ms": ts_ms,
-    }
-
-
-def _parse_iio_line(line: str) -> dict | None:
+def _parse_iio_line(line: str) -> tuple[dict, set[str]] | None:
+    """Parse one JSON line from the remote HID-IIO reader; returns (parsed, present_keys)."""
     if not isinstance(line, str):
         return None
     text = line.strip()
@@ -177,53 +177,22 @@ def _parse_iio_line(line: str) -> dict | None:
         return None
     if not isinstance(obj, dict):
         return None
-    return _parse_iio_object(obj)
-
-
-def _validate_ssh_config(ssh_host, ssh_port, ssh_user, ssh_pass) -> dict:
-    if not isinstance(ssh_host, str):
-        raise ValueError("ssh_host must be a string")
-    host = ssh_host.strip()
-    if host and not _SSH_HOST_RE.fullmatch(host):
-        raise ValueError("invalid ssh_host")
-
-    if isinstance(ssh_port, bool):
-        raise ValueError("ssh_port must be an integer between 1 and 65535")
-    if isinstance(ssh_port, int):
-        port = ssh_port
-    elif isinstance(ssh_port, str) and ssh_port.strip().isdigit():
-        port = int(ssh_port.strip())
-    else:
-        raise ValueError("ssh_port must be an integer between 1 and 65535")
-    if not (1 <= port <= 65535):
-        raise ValueError("ssh_port must be between 1 and 65535")
-
-    if not isinstance(ssh_user, str):
-        raise ValueError("ssh_user must be a string")
-    user = ssh_user.strip()
-    if host and not _SSH_USER_RE.fullmatch(user):
-        raise ValueError("invalid ssh_user")
-
-    if not isinstance(ssh_pass, str):
-        raise ValueError("ssh_pass must be a string")
-    if any(ch in ssh_pass for ch in ("\x00", "\r", "\n")):
-        raise ValueError("ssh_pass contains invalid control characters")
-    if host and not ssh_pass:
-        raise ValueError("ssh_pass is required when ssh_host is set")
-
-    return {
-        "ssh_host": host,
-        "ssh_port": port,
-        "ssh_user": user,
-        "ssh_pass": ssh_pass,
+    ts_raw = obj.get("ts_ms")
+    ts_ms = ts_raw if isinstance(ts_raw, int) and not isinstance(ts_raw, bool) and ts_raw > 0 else None
+    parsed = {
+        "linear_acceleration": _parse_iio_vec3(obj.get("accel")),
+        "angular_velocity": _parse_iio_vec3(obj.get("gyro")),
+        "message_timestamp_ms": ts_ms,
     }
+    present = {key for key in ("accel", "gyro") if key in obj}
+    return parsed, present
 
 
 def _resolve_initial_ssh_config(plugin_config: dict | None) -> dict:
     cfg = plugin_config if isinstance(plugin_config, dict) else {}
     defaults = {
         "ssh_host": "",
-        "ssh_port": DEFAULT_SSH_PORT,
+        "ssh_port": q5_ssh.DEFAULT_SSH_PORT,
         "ssh_user": "",
         "ssh_pass": "",
     }
@@ -235,58 +204,12 @@ def _resolve_initial_ssh_config(plugin_config: dict | None) -> dict:
             resolved[key] = cfg[key]
         else:
             resolved[key] = defaults[key]
-    return _validate_ssh_config(
+    return q5_ssh.validate_ssh_config(
         resolved["ssh_host"],
         resolved["ssh_port"],
         resolved["ssh_user"],
         resolved["ssh_pass"],
     )
-
-
-def _redact_secret(text: str, secret: str) -> str:
-    value = str(text)
-    if secret:
-        value = value.replace(secret, "***")
-    return value
-
-
-def _build_ssh_command(
-    cfg: dict,
-    hz: float,
-    known_hosts_path: str,
-    *,
-    strict_host_key: bool = False,
-) -> tuple[list[str], dict[str, str]]:
-    validated = _validate_ssh_config(
-        cfg.get("ssh_host", ""),
-        cfg.get("ssh_port", DEFAULT_SSH_PORT),
-        cfg.get("ssh_user", ""),
-        cfg.get("ssh_pass", ""),
-    )
-    if not validated["ssh_host"]:
-        raise ValueError("ssh_host is required to build SSH command")
-    if not known_hosts_path:
-        raise ValueError("known_hosts_path is required to build SSH command")
-    safe_hz = float(hz) if isinstance(hz, (int, float)) and not isinstance(hz, bool) and hz > 0 else HZ
-    host_key_mode = "yes" if strict_host_key else "accept-new"
-    cmd = [
-        "sshpass", "-e", "ssh", "-T",
-        "-p", str(validated["ssh_port"]),
-        "-o", "BatchMode=no",
-        "-o", "PreferredAuthentications=password",
-        "-o", "PubkeyAuthentication=no",
-        "-o", "ConnectTimeout=5",
-        "-o", "ServerAliveInterval=5",
-        "-o", "ServerAliveCountMax=3",
-        "-o", f"StrictHostKeyChecking={host_key_mode}",
-        "-o", f"UserKnownHostsFile={known_hosts_path}",
-        "--",
-        f"{validated['ssh_user']}@{validated['ssh_host']}",
-        "python3", "-", f"{safe_hz:.3f}",
-    ]
-    env = dict(os.environ)
-    env["SSHPASS"] = validated["ssh_pass"]
-    return cmd, env
 
 
 class _RemoteIioReader:
@@ -300,39 +223,21 @@ class _RemoteIioReader:
         popen_factory=subprocess.Popen,
         known_hosts_path: str | None = None,
     ):
-        self._cfg = _validate_ssh_config(
+        self._cfg = q5_ssh.validate_ssh_config(
             cfg.get("ssh_host", ""),
-            cfg.get("ssh_port", DEFAULT_SSH_PORT),
+            cfg.get("ssh_port", q5_ssh.DEFAULT_SSH_PORT),
             cfg.get("ssh_user", ""),
             cfg.get("ssh_pass", ""),
         )
         self._hz = float(hz) if isinstance(hz, (int, float)) and not isinstance(hz, bool) and hz > 0 else HZ
         self._popen_factory = popen_factory
-        configured_kh = (known_hosts_path if known_hosts_path is not None else os.environ.get(SSH_KNOWN_HOSTS_ENV, "")).strip()
-        self._known_hosts_path = configured_kh or None
-        self._strict_host_key = bool(configured_kh)
-        self._owned_known_hosts_dir: str | None = None
+        self._known_hosts_path = known_hosts_path
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._proc = None
         self._streams: dict[str, dict] = {}
         self._failures = 0
-
-    def _ensure_known_hosts_path(self) -> tuple[str, bool]:
-        with self._lock:
-            if self._known_hosts_path:
-                return self._known_hosts_path, self._strict_host_key
-            # Private 0o700 directory avoids world-writable /tmp/<fixed-name>.
-            owned_dir = tempfile.mkdtemp(prefix="q5-imu-ssh-")
-            self._owned_known_hosts_dir = owned_dir
-            self._known_hosts_path = os.path.join(owned_dir, "known_hosts")
-            self._strict_host_key = False
-            return self._known_hosts_path, False
-
-    def is_running(self) -> bool:
-        with self._lock:
-            return self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
 
     def start(self) -> None:
         if not self._cfg["ssh_host"]:
@@ -365,30 +270,14 @@ class _RemoteIioReader:
         with self._lock:
             if self._proc is proc:
                 self._proc = None
-            owned_dir = None
             if self._thread is thread and (thread is None or not thread.is_alive()):
                 self._thread = None
-                owned_dir = self._owned_known_hosts_dir
-                self._owned_known_hosts_dir = None
-                if owned_dir is not None:
-                    self._known_hosts_path = None
-        if owned_dir is not None:
-            shutil.rmtree(owned_dir, ignore_errors=True)
 
     def ingest_line(self, line: str) -> bool:
-        if not isinstance(line, str):
+        result = _parse_iio_line(line)
+        if result is None:
             return False
-        text = line.strip()
-        if not text:
-            return False
-        try:
-            raw_obj = json.loads(text)
-        except Exception:
-            return False
-        if not isinstance(raw_obj, dict):
-            return False
-
-        parsed = _parse_iio_object(raw_obj)
+        parsed, present_keys = result
         now_monotonic = time.monotonic()
         received_at_ms = int(time.time() * 1000)
         message_ts_ms = parsed["message_timestamp_ms"]
@@ -406,7 +295,7 @@ class _RemoteIioReader:
                         "source_topic": IIO_SOURCE_TOPICS[field],
                     }
                     accepted = True
-                elif raw_key in raw_obj:
+                elif raw_key in present_keys:
                     # Explicitly invalid/non-finite vector invalidates any cached sample.
                     self._streams.pop(field, None)
         return accepted
@@ -414,7 +303,7 @@ class _RemoteIioReader:
     def _log_failure(self, detail: str) -> None:
         self._failures += 1
         if self._failures == 1 or self._failures % 10 == 0:
-            safe = _redact_secret(detail.strip(), self._cfg["ssh_pass"])
+            safe = q5_ssh.escape_log_text(detail.strip(), self._cfg["ssh_pass"])
             print(f"[{CARD}] ssh-iio fallback failed ({self._failures}): {safe}", flush=True)
 
     def _run(self) -> None:
@@ -426,12 +315,11 @@ class _RemoteIioReader:
             err_detail = ""
             got_sample = False
             try:
-                known_hosts_path, strict_host_key = self._ensure_known_hosts_path()
-                cmd, env = _build_ssh_command(
+                cmd, env = q5_ssh.build_ssh_command(
                     self._cfg,
-                    self._hz,
-                    known_hosts_path,
-                    strict_host_key=strict_host_key,
+                    ["python3", "-", f"{self._hz:.3f}"],
+                    known_hosts_path=self._known_hosts_path,
+                    extra_ssh_opts=list(_SSH_KEEPALIVE_OPTS),
                 )
                 # Use a temporary file for stderr so verbose remote errors cannot deadlock stdout.
                 stderr_file = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
@@ -476,7 +364,7 @@ class _RemoteIioReader:
                     self._log_failure(detail)
             except Exception as exc:
                 if not self._stop_event.is_set():
-                    self._log_failure(_redact_secret(str(exc), secret))
+                    self._log_failure(q5_ssh.redact_secret(str(exc), secret))
             finally:
                 if proc is not None:
                     try:
@@ -630,7 +518,7 @@ def _build_config_schema() -> dict:
                 "maximum": 65535,
                 "scope": "shared",
                 "description": "SSH port for the Q5 developer container",
-                "default": DEFAULT_SSH_PORT,
+                "default": q5_ssh.DEFAULT_SSH_PORT,
             },
             "ssh_user": {
                 "type": "string",
@@ -642,7 +530,7 @@ def _build_config_schema() -> dict:
                 "type": "string",
                 "format": "password",
                 "scope": "shared",
-                "description": "SSH password for the Q5 developer container",
+                "description": "SSH password for the Q5 developer container (required again when host, port, or user changes)",
             },
         },
     }
@@ -751,7 +639,7 @@ class Plugin:
 
     def stop(self):
         # Container-shutdown hook (called by Q5Bundle.stop_all()): terminates the SSH
-        # reader and removes its private known_hosts dir. Distinct from dispatch("stop").
+        # reader subprocess. Distinct from dispatch("stop").
         with self._cfg_lock:
             reader = self._iio_reader
         if reader is not None:
@@ -761,17 +649,32 @@ class Plugin:
     def _apply_config(self, args: dict | None) -> dict:
         updates = args if isinstance(args, dict) else {}
         with self._cfg_lock:
-            merged = dict(self._ssh_cfg)
+            current = dict(self._ssh_cfg)
+            merged = dict(current)
             for key in SSH_ENV_KEYS:
                 if key in updates:
                     merged[key] = updates[key]
-            # Validate before stopping or replacing the current reader.
-            validated = _validate_ssh_config(
-                merged["ssh_host"],
-                merged["ssh_port"],
-                merged["ssh_user"],
-                merged["ssh_pass"],
-            )
+            try:
+                # Never carry a saved password over to a different host, port, or user.
+                target_host = merged["ssh_host"].strip() if isinstance(merged["ssh_host"], str) else merged["ssh_host"]
+                target_user = merged["ssh_user"].strip() if isinstance(merged["ssh_user"], str) else merged["ssh_user"]
+                endpoint_changed = (
+                    target_host != current["ssh_host"]
+                    or merged["ssh_port"] != current["ssh_port"]
+                    or target_user != current["ssh_user"]
+                )
+                if target_host and endpoint_changed and "ssh_pass" not in updates:
+                    raise ValueError("ssh_pass must be provided when changing ssh_host, ssh_port, or ssh_user")
+
+                validated = q5_ssh.validate_ssh_config(
+                    merged["ssh_host"],
+                    merged["ssh_port"],
+                    merged["ssh_user"],
+                    merged["ssh_pass"],
+                )
+            except ValueError as exc:
+                return {"configured": False, "error": str(exc)}
+
             old_reader = self._iio_reader
             self._ssh_cfg = validated
             new_reader = _RemoteIioReader(validated, self._hz) if validated["ssh_host"] else None

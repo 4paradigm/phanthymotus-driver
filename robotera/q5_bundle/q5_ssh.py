@@ -1,0 +1,145 @@
+"""Shared hardened SSH command builder for RobotEra Q5 developer-container access."""
+
+from __future__ import annotations
+
+import atexit
+import os
+import re
+import shutil
+import tempfile
+import threading
+
+DEFAULT_SSH_PORT = 2222
+SSH_KNOWN_HOSTS_ENV = "Q5_SSH_KNOWN_HOSTS"
+
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+_SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+
+_known_hosts_lock = threading.Lock()
+_process_known_hosts_dir: str | None = None
+
+
+def _cleanup_process_known_hosts_dir() -> None:
+    global _process_known_hosts_dir
+    with _known_hosts_lock:
+        path = _process_known_hosts_dir
+        _process_known_hosts_dir = None
+    if path:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+atexit.register(_cleanup_process_known_hosts_dir)
+
+
+def validate_ssh_config(ssh_host, ssh_port, ssh_user, ssh_pass) -> dict:
+    """Validate SSH connection parameters; empty ssh_host disables opt-in callers."""
+    if not isinstance(ssh_host, str):
+        raise ValueError("ssh_host must be a string")
+    host = ssh_host.strip()
+    if host and not _SSH_HOST_RE.fullmatch(host):
+        raise ValueError("invalid ssh_host")
+
+    if isinstance(ssh_port, bool):
+        raise ValueError("ssh_port must be an integer between 1 and 65535")
+    if isinstance(ssh_port, int):
+        port = ssh_port
+    elif isinstance(ssh_port, str) and ssh_port.strip().isdigit():
+        port = int(ssh_port.strip())
+    else:
+        raise ValueError("ssh_port must be an integer between 1 and 65535")
+    if not (1 <= port <= 65535):
+        raise ValueError("ssh_port must be between 1 and 65535")
+
+    if not isinstance(ssh_user, str):
+        raise ValueError("ssh_user must be a string")
+    user = ssh_user.strip()
+    if host and not _SSH_USER_RE.fullmatch(user):
+        raise ValueError("invalid ssh_user")
+
+    if not isinstance(ssh_pass, str):
+        raise ValueError("ssh_pass must be a string")
+    if any(ch in ssh_pass for ch in ("\x00", "\r", "\n")):
+        raise ValueError("ssh_pass contains invalid control characters")
+    if host and not ssh_pass:
+        raise ValueError("ssh_pass is required when ssh_host is set")
+
+    return {
+        "ssh_host": host,
+        "ssh_port": port,
+        "ssh_user": user,
+        "ssh_pass": ssh_pass,
+    }
+
+
+def redact_secret(text: str, secret: str) -> str:
+    value = str(text)
+    if secret:
+        value = value.replace(secret, "***")
+    return value
+
+
+def escape_log_text(text: str, secret: str = "", limit: int = 300) -> str:
+    safe = redact_secret(text, secret)
+    return safe.encode("unicode_escape").decode("ascii")[:limit]
+
+
+def resolve_known_hosts(known_hosts_path: str | None = None) -> tuple[str, bool]:
+    """Return (UserKnownHostsFile, strict_host_key) using pinned env/arg or a private 0o700 dir."""
+    explicit = (
+        known_hosts_path
+        if known_hosts_path is not None
+        else os.environ.get(SSH_KNOWN_HOSTS_ENV, "")
+    ).strip()
+    if explicit:
+        return explicit, True
+
+    global _process_known_hosts_dir
+    with _known_hosts_lock:
+        if _process_known_hosts_dir is None:
+            _process_known_hosts_dir = tempfile.mkdtemp(prefix="q5-ssh-")
+        return os.path.join(_process_known_hosts_dir, "known_hosts"), False
+
+
+def build_ssh_command(
+    cfg: dict,
+    remote_argv: list[str],
+    *,
+    known_hosts_path: str | None = None,
+    strict_host_key: bool | None = None,
+    extra_ssh_opts: list[str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build an sshpass -e command keeping credentials out of argv."""
+    validated = validate_ssh_config(
+        cfg.get("ssh_host", ""),
+        cfg.get("ssh_port", DEFAULT_SSH_PORT),
+        cfg.get("ssh_user", ""),
+        cfg.get("ssh_pass", ""),
+    )
+    if not validated["ssh_host"]:
+        raise ValueError("ssh_host is required to build SSH command")
+
+    resolved_kh, default_strict = resolve_known_hosts(known_hosts_path)
+    use_strict = default_strict if strict_host_key is None else bool(strict_host_key)
+    host_key_mode = "yes" if use_strict else "accept-new"
+
+    cmd = [
+        "sshpass", "-e", "ssh", "-T",
+        "-p", str(validated["ssh_port"]),
+        "-o", "BatchMode=no",
+        "-o", "PreferredAuthentications=password",
+        "-o", "PubkeyAuthentication=no",
+        "-o", "ConnectTimeout=5",
+    ]
+    if extra_ssh_opts:
+        cmd.extend(extra_ssh_opts)
+    cmd.extend([
+        "-o", f"StrictHostKeyChecking={host_key_mode}",
+        "-o", f"UserKnownHostsFile={resolved_kh}",
+        "--",
+        f"{validated['ssh_user']}@{validated['ssh_host']}",
+    ])
+    cmd.extend(remote_argv)
+
+    env = dict(os.environ)
+    env["SSHPASS"] = validated["ssh_pass"]
+    return cmd, env

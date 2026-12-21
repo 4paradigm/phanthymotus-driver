@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
+import threading
 import unittest
 from unittest import mock
 
@@ -12,6 +14,7 @@ import yaml
 import imu
 import q5_bus_bridge
 import q5_sdk_client
+import q5_ssh
 
 
 def _make_imu_msg(*, frame_id="", sec=100, nanosec=500_000_000, accel=None, gyro=None):
@@ -419,27 +422,30 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertIsNone(imu._parse_iio_line('"hello"'))
         self.assertIsNone(imu._parse_iio_line("123"))
 
-        parsed_bad = imu._parse_iio_line(json.dumps({
+        parsed_bad, keys_bad = imu._parse_iio_line(json.dumps({
             "ts_ms": True,
             "accel": [float("nan"), 0.0, 0.0],
             "gyro": [1e9, 0.0, 0.0],
         }))
+        self.assertEqual(keys_bad, {"accel", "gyro"})
         self.assertIsNone(parsed_bad["linear_acceleration"])
         self.assertIsNone(parsed_bad["angular_velocity"])
         self.assertIsNone(parsed_bad["message_timestamp_ms"])
 
-        parsed_shape = imu._parse_iio_line(json.dumps({
+        parsed_shape, keys_shape = imu._parse_iio_line(json.dumps({
             "accel": [True, 0.0, 0.0],
             "gyro": [1.0, 2.0],
         }))
+        self.assertEqual(keys_shape, {"accel", "gyro"})
         self.assertIsNone(parsed_shape["linear_acceleration"])
         self.assertIsNone(parsed_shape["angular_velocity"])
 
-        parsed_ok = imu._parse_iio_line(json.dumps({
+        parsed_ok, keys_ok = imu._parse_iio_line(json.dumps({
             "ts_ms": 1700000000000,
             "accel": [0.1, -9.8, 0.2],
             "gyro": [0.0, 0.01, -0.01],
         }))
+        self.assertEqual(keys_ok, {"accel", "gyro"})
         self.assertEqual(parsed_ok["linear_acceleration"], {"x": 0.1, "y": -9.8, "z": 0.2})
         self.assertEqual(parsed_ok["angular_velocity"], {"x": 0.0, "y": 0.01, "z": -0.01})
         self.assertEqual(parsed_ok["message_timestamp_ms"], 1700000000000)
@@ -451,21 +457,30 @@ class Q5CameraImuTests(unittest.TestCase):
             "ssh_user": "developer",
             "ssh_pass": "s3cret-pw",
         }
-        cmd, env = imu._build_ssh_command(cfg, 10.0, "/tmp/test-known-hosts")
+        with mock.patch.dict("os.environ", {}, clear=False):
+            os_env = dict(__import__("os").environ)
+            os_env.pop(q5_ssh.SSH_KNOWN_HOSTS_ENV, None)
+            with mock.patch.dict("os.environ", os_env, clear=True):
+                cmd, env = q5_ssh.build_ssh_command(cfg, ["python3", "-", "10.000"])
         self.assertEqual(cmd[:2], ["sshpass", "-e"])
         self.assertNotIn("s3cret-pw", cmd)
         self.assertEqual(env["SSHPASS"], "s3cret-pw")
         self.assertIn("--", cmd)
         self.assertIn("StrictHostKeyChecking=accept-new", cmd)
-        self.assertIn("UserKnownHostsFile=/tmp/test-known-hosts", cmd)
         self.assertEqual(cmd[-3:], ["python3", "-", "10.000"])
 
-        strict_cmd, _ = imu._build_ssh_command(cfg, 10.0, "/etc/ssh/q5_known_hosts", strict_host_key=True)
+        with mock.patch.dict("os.environ", {q5_ssh.SSH_KNOWN_HOSTS_ENV: "/etc/ssh/q5_known_hosts"}):
+            strict_cmd, _ = q5_ssh.build_ssh_command(cfg, ["python3", "-", "10.000"])
         self.assertIn("StrictHostKeyChecking=yes", strict_cmd)
         self.assertIn("UserKnownHostsFile=/etc/ssh/q5_known_hosts", strict_cmd)
 
-        self.assertNotIn("s3cret-pw", imu._redact_secret("auth failed for s3cret-pw", "s3cret-pw"))
-        self.assertIn("***", imu._redact_secret("auth failed for s3cret-pw", "s3cret-pw"))
+        self.assertNotIn("s3cret-pw", q5_ssh.redact_secret("auth failed for s3cret-pw", "s3cret-pw"))
+        self.assertIn("***", q5_ssh.redact_secret("auth failed for s3cret-pw", "s3cret-pw"))
+        escaped = q5_ssh.escape_log_text("\x1b[31merr s3cret-pw\n", "s3cret-pw")
+        self.assertNotIn("s3cret-pw", escaped)
+        self.assertNotIn("\x1b", escaped)
+        self.assertIn("\\x1b[31m", escaped)
+        self.assertIn("***", escaped)
 
         for bad in (
             {**cfg, "ssh_host": "-oProxyCommand=id"},
@@ -479,7 +494,7 @@ class Q5CameraImuTests(unittest.TestCase):
             {**cfg, "ssh_pass": "bad\npass"},
         ):
             with self.assertRaises(ValueError):
-                imu._validate_ssh_config(bad["ssh_host"], bad["ssh_port"], bad["ssh_user"], bad["ssh_pass"])
+                q5_ssh.validate_ssh_config(bad["ssh_host"], bad["ssh_port"], bad["ssh_user"], bad["ssh_pass"])
 
     def test_config_schema_env_override_and_lifecycle(self):
         client = q5_sdk_client.Q5SdkClient()
@@ -557,11 +572,25 @@ class Q5CameraImuTests(unittest.TestCase):
             self.assertEqual(plugin.dispatch("stop", {}), {"state": "idle"})
             self.assertTrue(first_reader.alive)
 
-            # Invalid config must fail without disturbing the running reader.
-            with self.assertRaises(ValueError):
-                plugin.dispatch("config", {"ssh_port": 99999})
+            # Invalid config returns error dict without disturbing the running reader.
+            bad_res = plugin.dispatch("config", {"ssh_port": 99999})
+            self.assertFalse(bad_res["configured"])
+            self.assertIn("error", bad_res)
             self.assertIs(plugin._iio_reader, first_reader)
             self.assertTrue(first_reader.alive)
+
+            # Changing host, port, or user without ssh_pass must fail closed to block password exfiltration.
+            for redirect in (
+                {"ssh_host": "10.0.0.9"},
+                {"ssh_port": 2229},
+                {"ssh_user": "attacker"},
+            ):
+                redir_res = plugin.dispatch("config", redirect)
+                self.assertFalse(redir_res["configured"])
+                self.assertIn("ssh_pass", redir_res["error"])
+                self.assertIs(plugin._iio_reader, first_reader)
+                self.assertTrue(first_reader.alive)
+                self.assertEqual(plugin._ssh_cfg["ssh_host"], "192.168.8.100")
 
             # Valid config replaces and starts a new reader without echoing ssh_pass.
             res = plugin.dispatch("config", {
@@ -589,13 +618,106 @@ class Q5CameraImuTests(unittest.TestCase):
             self.assertIsNone(plugin._iio_reader)
 
             # Plugin.stop() shuts down active reader.
-            plugin.dispatch("config", {"ssh_host": "192.168.8.102"})
+            plugin.dispatch("config", {"ssh_host": "192.168.8.102", "ssh_pass": "secret3"})
             third_reader = plugin._iio_reader
             self.assertTrue(third_reader.alive)
             self.assertEqual(plugin.stop(), {"state": "idle"})
             self.assertFalse(third_reader.alive)
             self.assertEqual(started, ["192.168.8.100", "192.168.8.101", "192.168.8.102"])
             self.assertEqual(stopped, ["192.168.8.100", "192.168.8.101", "192.168.8.102"])
+
+    def test_remote_iio_reader_run_loop_redacts_stderr_backs_off_and_stops_cleanly(self):
+        attempts = []
+        waits = []
+        sample_seen = threading.Event()
+        release_second = threading.Event()
+
+        class _FakeProc:
+            def __init__(self, idx, stderr_file):
+                self.idx = idx
+                self.stdin = io.StringIO()
+                self.terminated = False
+                self._rc = 255 if idx == 1 else None
+                if idx == 1:
+                    stderr_file.write("\x1b[31mPermission denied for s3cret-pw\n")
+                    stderr_file.flush()
+                    self.stdout = iter(())
+                else:
+                    def _gen():
+                        yield json.dumps({
+                            "ts_ms": 1700000300000,
+                            "accel": [0.1, -9.8, 0.2],
+                            "gyro": [0.0, 0.01, -0.01],
+                        }) + "\n"
+                        sample_seen.set()
+                        release_second.wait(timeout=2.0)
+
+                    self.stdout = _gen()
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self.terminated = True
+                self._rc = -15
+                release_second.set()
+
+            def kill(self):
+                self.terminated = True
+                self._rc = -9
+                release_second.set()
+
+            def wait(self, timeout=None):
+                del timeout
+                return 0 if self._rc is None else self._rc
+
+        def _fake_popen(cmd, **kwargs):
+            attempts.append((cmd, kwargs.get("env")))
+            return _FakeProc(len(attempts), kwargs["stderr"])
+
+        reader = imu._RemoteIioReader(
+            {
+                "ssh_host": "192.168.8.100",
+                "ssh_port": 2222,
+                "ssh_user": "developer",
+                "ssh_pass": "s3cret-pw",
+            },
+            10.0,
+            popen_factory=_fake_popen,
+        )
+        self.addCleanup(reader.stop)
+
+        def _fake_wait(delay):
+            waits.append(delay)
+            return False
+
+        with mock.patch.object(reader._stop_event, "wait", side_effect=_fake_wait), \
+                mock.patch("builtins.print") as log:
+            reader.start()
+            self.assertTrue(sample_seen.wait(timeout=2.0))
+            snap = reader.snapshot()
+            reader.stop()
+
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(waits, [2.0])
+        self.assertTrue(snap["fresh"])
+        self.assertEqual(snap["streams"]["linear_acceleration"]["value"], {"x": 0.1, "y": -9.8, "z": 0.2})
+        self.assertEqual(log.call_count, 1)
+        logged_line = " ".join(str(arg) for arg in log.call_args[0])
+        self.assertNotIn("s3cret-pw", logged_line)
+        self.assertNotIn("\x1b", logged_line)
+        self.assertIn("***", logged_line)
+
+    def test_legacy_device_uses_q5_ssh_and_main_binds_loopback(self):
+        bundle_dir = Path(__file__).resolve().parent
+        legacy_src = (bundle_dir / "legacy_device.py").read_text(encoding="utf-8")
+        self.assertIn("import q5_ssh", legacy_src)
+        self.assertIn("q5_ssh.build_ssh_command", legacy_src)
+        self.assertNotIn('"sshpass", "-p"', legacy_src)
+
+        main_src = (bundle_dir / "main.py").read_text(encoding="utf-8")
+        self.assertIn('bind_host = os.environ.get("MCP_BIND_HOST", "127.0.0.1")', main_src)
+        self.assertIn("ThreadingHTTPServer((bind_host, mcp_port), make_handler())", main_src)
 
     def test_shipped_config_yaml_disables_ssh_fallback_by_default(self):
         cfg_path = Path(__file__).resolve().with_name("config.yaml")

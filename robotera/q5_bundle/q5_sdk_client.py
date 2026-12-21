@@ -16,7 +16,7 @@ import time
 
 # 消息新鲜度阈值（ms）
 STALE_THRESHOLD_MS = 5000
-# One-second staleness threshold, chosen to sit near the 10 Hz card display cadence.
+# Estimated 1 s display staleness ceiling (~10 card periods at 10 Hz; live Q5 readings arrive in ~45-50 ms).
 IMU_STALE_THRESHOLD_MS = 1000
 
 _SENSOR_TOPICS = {

@@ -33,6 +33,7 @@ from xbot_common_interfaces.srv import SetVolume
 # control cards here as explicit exports while their implementation remains
 # consolidated in direct_control.py.
 import camera_specs
+import q5_ssh
 from legacy_direct_control import (
     ArmControlPlugin,
 )
@@ -66,19 +67,22 @@ _LATEST_QOS = QoSProfile(
     durability=DurabilityPolicy.VOLATILE,
 )
 
-def _q5_ssh_args(command: str):
-    return [
-        "sshpass", "-p", "developer", "ssh", "-p", "2222",
-        "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no",
-        "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null", "developer@192.168.8.100",
-        f"bash -lc {shlex.quote(command)}",
-    ]
+def _q5_ssh_command(command: str) -> tuple[list[str], dict[str, str]]:
+    return q5_ssh.build_ssh_command(
+        {
+            "ssh_host": "192.168.8.100",
+            "ssh_port": q5_ssh.DEFAULT_SSH_PORT,
+            "ssh_user": "developer",
+            "ssh_pass": "developer",
+        },
+        [f"bash -lc {shlex.quote(command)}"],
+    )
 
 
 def _q5_remote_command(command: str, timeout: float = 20.0, stdin=None):
     """Run a noninteractive command in Q5's documented developer container."""
-    return subprocess.run(_q5_ssh_args(command), input=stdin, capture_output=True, timeout=timeout)
+    ssh_cmd, ssh_env = _q5_ssh_command(command)
+    return subprocess.run(ssh_cmd, input=stdin, capture_output=True, timeout=timeout, env=ssh_env)
 
 
 _Q5_MIC_PIDFILE = "/tmp/phanthymotus-q5-mic-capture.pid"
@@ -463,9 +467,10 @@ class MicPlugin:
                 device = self._device if self._device is not None else _find_remote_mic_device()
                 command = _q5_alsa_mic_command(device, self._rate, self._channels)
                 _stop_remote_mic_capture()
+                ssh_cmd, ssh_env = _q5_ssh_command(_q5_mic_capture_shell(command))
                 self._process = subprocess.Popen(
-                    _q5_ssh_args(_q5_mic_capture_shell(command)), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    bufsize=0)
+                    ssh_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    bufsize=0, env=ssh_env)
                 _raise_if_remote_process_exited(self._process, "microphone")
                 self._running = True
                 self._frames_sent = 0
@@ -629,8 +634,9 @@ class SpeakerPlugin:
             command = _q5_alsa_speaker_command(self._device, self._output_rate, self._output_channels)
             # Use the exact tagged shell used by the live speaker. The bare
             # helper exited before SSH's stdin pipe was ready on Q5.
-            proc = subprocess.Popen(_q5_ssh_args(_q5_speaker_playback_shell(command)), stdin=subprocess.PIPE,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)
+            ssh_cmd, ssh_env = _q5_ssh_command(_q5_speaker_playback_shell(command))
+            proc = subprocess.Popen(ssh_cmd, stdin=subprocess.PIPE,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0, env=ssh_env)
             _raise_if_remote_process_exited(proc, "speaker self-check")
             # The remote ALSA helper accepts the public 16 kHz mono contract
             # and converts it at the hardware boundary.
@@ -703,9 +709,10 @@ class SpeakerPlugin:
             self._device, self._output_rate, self._output_channels)
         last_error = None
         for attempt in range(3):
+            ssh_cmd, ssh_env = _q5_ssh_command(_q5_speaker_playback_shell(command))
             self._process = subprocess.Popen(
-                _q5_ssh_args(_q5_speaker_playback_shell(command)), stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)
+                ssh_cmd, stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0, env=ssh_env)
             try:
                 _raise_if_remote_process_exited(self._process, "speaker")
                 break
@@ -1044,12 +1051,11 @@ fi
 echo 'RealSense process is running'
 cat /tmp/q5-realsense.pid 2>/dev/null || true
 '''
-        command = ["sshpass", "-p", password, "ssh", "-p", str(port),
-                   "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no",
-                   "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
-                   "-o", "UserKnownHostsFile=/dev/null",
-                   f"{user}@{host}", "bash", "-s"]
-        result = subprocess.run(command, input=remote, capture_output=True, text=True, timeout=20)
+        command, ssh_env = q5_ssh.build_ssh_command(
+            {"ssh_host": host, "ssh_port": port, "ssh_user": user, "ssh_pass": password},
+            ["bash", "-s"],
+        )
+        result = subprocess.run(command, input=remote, capture_output=True, text=True, timeout=20, env=ssh_env)
         if result.returncode:
             detail = (result.stderr or result.stdout).strip()
             raise RuntimeError(f"remote RealSense launch failed: {detail}")

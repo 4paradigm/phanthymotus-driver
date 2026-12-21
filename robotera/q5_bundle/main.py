@@ -335,8 +335,9 @@ def main():
 
     _start_registration(mcp_port, cfg.get("name", "RobotEra Q5 (Bundle)"), "driver")
 
-    server = ThreadingHTTPServer(("", mcp_port), make_handler())
-    print(f"[bundle] MCP server -> http://localhost:{mcp_port}")
+    bind_host = os.environ.get("MCP_BIND_HOST", "127.0.0.1")
+    server = ThreadingHTTPServer((bind_host, mcp_port), make_handler())
+    print(f"[bundle] MCP server -> http://{bind_host}:{mcp_port}")
 
     def _shutdown(signum, frame):
         print(f"[bundle] signal {signum}, shutting down")
