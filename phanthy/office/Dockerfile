@@ -31,8 +31,8 @@ RUN mkdir -p /work/windows/deps && cd /work/windows/deps && \
 COPY common/       /work/common/
 COPY windows/      /work/windows/
 COPY main.py device.py frontdesk.py config.yaml /work/
-COPY fanshi_http.py /work/
 COPY fanshi_message_receive.py fanshi_callback.py /work/
+COPY fanshi_http.py /work/
 COPY deploy/       /deploy/
 
 ENV PYTHONUNBUFFERED=1

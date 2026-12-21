@@ -19,20 +19,10 @@ def _error(message, status="failed"):
 
 
 def _message_event(payload):
-    """Describe one inbound group message for the agent as an Agent Core event."""
-    sender = payload["from_userid"]
-    text = payload["text"].strip()
-    if payload["text_truncated"]:
-        text += "（内容过长，已截断）"
+    # Core reads the event priority from JSON in text before source-name rules.
     return {
-        # Agent Core routes event sources containing "message" to the main agent
-        # (priority 1), so a group request starts a turn instead of waiting in the
-        # background buffer until some other completion wakes the agent.
         "source": f"mcp:{FanshiMessageReceivePlugin.PREFIX}",
-        "text": (f"范式+群 {payload['group_id']} 的成员 {sender} @了本机群机器人 {payload['robot_account']}，"
-                 f"消息 ID {payload['message_id']}：\n{text}\n"
-                 "请把这条消息当作该成员的请求立即处理。如果画布已接入 fanshi_message_send，需要在群里答复时可调用 send，"
-                 f"可用 at_userid=\"{sender}\" @回对方。这条消息已在收件箱，无需为它再调用 receive。"),
+        "text": json.dumps({**payload, "priority": 1}, ensure_ascii=False),
         "payload": payload,
     }
 

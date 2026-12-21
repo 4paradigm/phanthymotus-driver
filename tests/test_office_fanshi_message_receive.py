@@ -31,7 +31,7 @@ sensor = load_module("office_fanshi_sensor_under_test", "fanshi_message_receive.
 def load_office():
     """Load the real Office entry point without affecting other device imports."""
     frontdesk = load_module("office_test_frontdesk", "frontdesk.py")
-    with patch.dict(sys.modules, {"frontdesk": frontdesk, "fanshi_message_receive": sensor}):
+    with patch.object(sys, "path", [str(DRIVER), *sys.path]), patch.dict(sys.modules, {"frontdesk": frontdesk, "fanshi_message_receive": sensor}):
         device = load_module("office_test_device", "device.py")
         with patch.dict(sys.modules, {"device": device}):
             main = load_module("office_test_main", "main.py")
@@ -175,15 +175,12 @@ class GroupReceiveTests(OfficeMCPTestCase):
         self.assertEqual(self.call("stop")["state"], "idle")
         self.assertFalse(self.call("info")["ros_publishing"])
 
-    def test_sensor_settings_take_precedence_over_legacy_yaml_binding(self):
+    def test_sensor_starts_with_its_yaml_binding(self):
         _, device, _ = load_office()
-        legacy = {"fanshi_message_send": self.config}
-        for receive_config, expected in (({}, self.config), (self.settings(2), self.settings(2))):
-            with self.subTest(account=expected["robot_account"]):
-                config = {"plugins": {**legacy, "fanshi_message_receive": receive_config}}
-                receiver = next(p for p in device.build_plugins(config) if p.PREFIX == self.TOOL)
-                self.assertIsNotNone(receiver.callback_binding(self.path(expected)))
-                self.assertEqual(receiver.dispatch("start", {})["state"], "running")
+        config = {"plugins": {self.TOOL: self.config}}
+        receiver = next(p for p in device.build_plugins(config) if p.PREFIX == self.TOOL)
+        self.assertIsNotNone(receiver.callback_binding(self.path(self.config)))
+        self.assertEqual(receiver.dispatch("start", {})["state"], "running")
 
     def test_container_hostname_starting_with_digit_has_valid_ros_topic(self):
         receiver = sensor.FanshiMessageReceivePlugin({}, "3container")
@@ -318,11 +315,8 @@ class GroupReceiveTests(OfficeMCPTestCase):
         self.assertEqual([json.loads(call.args[0].data) for call in self.publish.call_args_list],
                          [event["payload"] for event in events])
         event = events[1]
-        # Agent Core sends sources containing "message" to the main agent.
         self.assertEqual(event["source"], "mcp:fanshi_message_receive")
-        self.assertIn("message", event["source"])
-        self.assertIn("/拍一张现场照片\n", event["text"])
-        self.assertIn('at_userid="tester"', event["text"])
+        self.assertEqual(json.loads(event["text"]), {**event["payload"], "priority": 1})
         self.assertEqual(event["payload"], {"type": "fanshi_group_message", "robot_account": "test_robot_1",
                                             "message_id": "12", "group_id": "815", "from_userid": "tester",
                                             "text": " /拍一张现场照片 ", "text_truncated": False,
@@ -406,12 +400,15 @@ class AgentCoreEventTests(unittest.TestCase):
             "message_id": "51", "group_id": "815", "from_userid": "tester", "text": "你好",
             "text_truncated": False, "types": ["AT", "TEXT"]})
 
-    def test_posts_event_with_core_token(self):
+    def test_posts_event_with_deployed_token(self):
+        import yaml
         from common import file_intake
+        service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["phanthy-office"]
+        self.assertIn("/opt/phanthy-motus/.env", service["env_file"])
         url, received = self.serve()
         for token, expected in (("core-token", "Bearer core-token"), ("", None)):
-            with self.subTest(token=token), patch.dict("os.environ", {"AGENT_CORE_URL": url}), \
-                    patch.object(file_intake, "access_token", return_value=token):
+            with self.subTest(token=token), patch.dict("os.environ", {"AGENT_CORE_URL": url, "ACCESS_TOKEN": token}), \
+                    patch.object(file_intake, "_ENV_CANDIDATES", ()):
                 sensor._notify_agent(self.event())
                 path, auth, body = received.pop()
                 self.assertEqual((path, auth), ("/api/event", expected))

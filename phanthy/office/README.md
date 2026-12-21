@@ -1,13 +1,10 @@
 # Phanthy 办公室场景（phanthy/office）
 
-办公室场景的通用 MCP 驱动，提供 `visitor_badge` actuator 卡片和 `fanshi_message_receive` sensor 卡片。
-两张卡共用端口 15750，不依赖某一机型的控制 SDK。
+Office 卡片共用 MCP 端口 15750，可与不同机型的硬件驱动一起部署。
 
 Office 在分发任何 MCP `tools/call` 之前统一鉴权，包括各卡的首次配置。
 本机 Agent Core 从回环地址发起且不带 `Origin` 的调用可直接使用。远程调用或带 `Origin` 的调用
 要求 Office 已配置 `ACCESS_TOKEN`，且请求头 `X-Access-Token` 与其匹配。
-
-群消息卡片的配置、调用和部署方法见下方「范式+群消息」。前台电脑设置只用于访客贴。
 
 机器人查询当天的访客（默认未入场，也可按状态查已入场/已离场/全部），并在前台打印机上打印访客贴。
 
@@ -24,7 +21,7 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 
 ## 卡片
 
-`visitor_badge` 卡片（actuator），与群发卡共用 Office 驱动端口 15750。
+`visitor_badge` 卡片（actuator）使用 Office 驱动端口 15750。
 
 | 动作 | 用途 |
 |---|---|
@@ -70,23 +67,7 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 `windows/visitor_site.py` 是针对一套具体访客系统写的：它通过 `/smart-admin-api/visitInfo/page/query`
 读访客，靠「查看」和「打印访客贴」这些页面文字定位按钮。换一套访客系统，只需要改这一个文件。
 
-## 结构
-
-| 文件 | 运行在 | 作用 |
-|---|---|---|
-| `device.py` | 机器人 | MCP 卡片、异步打印和 ACP 回报 |
-| `fanshi_message_receive.py` | 机器人 | 接收绑定、游标收件箱、ROS 2 发布和 Agent Core 通知 |
-| `fanshi_callback.py` | 机器人 | 范式+回调地址验证、消息解密和群消息解析 |
-| `frontdesk.py` | 机器人 | SSH/SCP（密码走 `SSH_ASKPASS`，主机指纹固定在数据卷里） |
-| `windows/install.ps1` | 前台电脑 | 校验依赖、装 Python/Playwright、注册桌面会话里的计划任务、写入版本号 |
-| `windows/run_job.ps1` | 前台电脑 | SSH 调用入口：把任务交给桌面会话里的 worker 并取回结果 |
-| `windows/worker.py` | 前台电脑 | 在用户桌面会话里执行 `list`/`print`/`login`，空闲几秒后退出 |
-| `windows/visitor_site.py` | 前台电脑 | 访客系统适配：查询、定位访客、打印、确认状态 |
-| `windows/deps.txt` | 构建时 | Windows 依赖清单（sha256 固定），构建镜像时下载 |
-
-前台电脑上的日志在 `C:\ProgramData\VisitorBadge\app\data\worker.log`。
-
-## 范式+群消息
+## 范式+群消息接收
 
 `fanshi_message_receive` 位于画布的 sensor 模块，使用平台的 EncodingAESKey 解密群成员 @ 本机群机器人
 或使用其斜杠命令时产生的回调。
@@ -145,24 +126,23 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 `info` 返回 `topic_out` 和 `ros_publishing`。本机开发环境缺少 ROS 2 时，仍可测试回调和补读。
 
 每条带文字的新消息入收件箱后，Office 会立刻向本机 Agent Core 的 `POST /api/event` 推送一条事件，
-`source` 为 `mcp:fanshi_message_receive`。Agent Core 把来源含 `message` 的事件交给主智能体，
-收到文字消息即可唤醒智能体。事件文字写明群、发送者、消息 ID 和内容，
+`source` 为 `mcp:fanshi_message_receive`。事件的 `text` 是 JSON 字符串，包含消息字段和驱动设置的整数 `priority: 1`。
+Agent Core 优先读取这个优先级，将消息交给主智能体。群成员的原文保存在内层 `text` 字段，处理和回复规则由技能决定。
 `payload` 与 `receive` 返回的单条消息相同，另加 `type: fanshi_group_message` 和 `robot_account`。
 
 - 推送在后台线程按到达顺序进行，不拖慢对平台回调的应答；同一消息 ID 的重复回调只推送一次。
 - 只有 `@` 没有文字的消息仍会发布到 ROS 2 并可补读。带文字的消息才会唤醒 Agent Core。
   接收卡停止或更换绑定时，尚在队列中的 Agent Core 通知会被丢弃。
 - Agent Core 配置了 `ACCESS_TOKEN` 时，`/api/event` 需要 `Authorization: Bearer <ACCESS_TOKEN>`。
-  Office 读取同一个 `ACCESS_TOKEN`（环境变量或 `/opt/phanthy-motus/.env`）并自动携带。
+  Office 的 Compose 服务通过 `env_file` 载入宿主机的 `/opt/phanthy-motus/.env`，从环境读取同一令牌并随请求发送。
+  更新令牌后需重新创建 Office 容器。
 - 推送失败时日志打印 `agent_notify_failed`，消息仍留在收件箱。`info` 的 `agent_notify` 给出 `sent`、`failed`、`dropped` 计数。
 - 群内任何能 @ 这个群机器人的成员都能发起请求。只把机器人放进可信的群。
 
-### 跨机型使用和迁移
+### 跨机型使用
 
-从旧版合并卡迁移时，在画布添加接收卡，把原有的群 ID、机器人账号、回调路径密钥和
-EncodingAESKey 保存到接收卡，并把技能里的 `receive` 调用改到 `fanshi_message_receive`。
-沿用同一组绑定值时，平台回调 URL 可继续使用。手动运行时可将四个字段移到
-`config.yaml` 的 `plugins.fanshi_message_receive`。该段配置为空时兼容旧版 YAML 的发送卡绑定。
+在画布上保存接收卡的四项配置；手动运行时，将同样的字段填入
+`config.yaml` 的 `plugins.fanshi_message_receive`。
 
 各机器人保留原有硬件驱动，同时部署同一份 Office 驱动即可调用该卡。
 代码不绑定天轶、A3 或 Q5，但镜像仍需匹配主机架构；仓库当前 Docker 构建目标为 ARM64。
@@ -181,3 +161,19 @@ python3 -m pytest tests/test_dockerfile_copies.py -k office -q
 
 测试使用本机模拟回调和 Agent Core HTTP 服务。实际群回调和不同机器人部署仍需联调验证。
 群机器人协议参考：[范式+群机器人设置文档](https://www.qingzhouim.com/st0/robotSetDoc/index.html)。
+
+## 结构
+
+| 文件 | 运行在 | 作用 |
+|---|---|---|
+| `fanshi_message_receive.py` | 机器人 | 范式+回调收件箱、ROS 2 发布和 Agent Core 通知 |
+| `fanshi_callback.py` | 机器人 | 回调校验、解密和群消息解析 |
+| `device.py` | 机器人 | MCP 卡片、异步打印和 ACP 回报 |
+| `frontdesk.py` | 机器人 | SSH/SCP（密码走 `SSH_ASKPASS`，主机指纹固定在数据卷里） |
+| `windows/install.ps1` | 前台电脑 | 校验依赖、装 Python/Playwright、注册桌面会话里的计划任务、写入版本号 |
+| `windows/run_job.ps1` | 前台电脑 | SSH 调用入口：把任务交给桌面会话里的 worker 并取回结果 |
+| `windows/worker.py` | 前台电脑 | 在用户桌面会话里执行 `list`/`print`/`login`，空闲几秒后退出 |
+| `windows/visitor_site.py` | 前台电脑 | 访客系统适配：查询、定位访客、打印、确认状态 |
+| `windows/deps.txt` | 构建时 | Windows 依赖清单（sha256 固定），构建镜像时下载 |
+
+前台电脑上的日志在 `C:\ProgramData\VisitorBadge\app\data\worker.log`。

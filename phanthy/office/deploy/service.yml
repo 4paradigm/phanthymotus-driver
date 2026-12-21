@@ -2,6 +2,8 @@ phanthy-office:
   image: __IMAGE__
   container_name: embodied-phanthy-office
   network_mode: host
+  env_file:
+    - /opt/phanthy-motus/.env
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     # Pinned SSH host key of the front-desk PC.

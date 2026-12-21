@@ -20,8 +20,8 @@ import uuid
 from pathlib import Path
 
 from common.vendor_runtime import action_schema, resolve_namespace, tool
-from frontdesk import FrontDesk, FrontDeskError
 from fanshi_message_receive import FanshiMessageReceivePlugin
+from frontdesk import FrontDesk, FrontDeskError
 
 
 WINDOWS_PACKAGE = Path(__file__).resolve().parent / "windows"
@@ -39,12 +39,10 @@ _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序�
 
 def build_plugins(config: dict, node=None) -> list:
     plugins = config.get("plugins", {})
-    receive_config = plugins.get("fanshi_message_receive", {})
-    if not any(receive_config.values()):
-        # Read the old combined YAML binding when no sensor settings are supplied.
-        receive_config = plugins.get("fanshi_message_send", {})
-    return [VisitorBadgePlugin(plugins.get("visitor_badge", {})),
-            FanshiMessageReceivePlugin(receive_config, resolve_namespace(config), node)]
+    return [
+        FanshiMessageReceivePlugin(plugins.get("fanshi_message_receive", {}), resolve_namespace(config), node),
+        VisitorBadgePlugin(plugins.get("visitor_badge", {})),
+    ]
 
 
 class VisitorBadgePlugin:
