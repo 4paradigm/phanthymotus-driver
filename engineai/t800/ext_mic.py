@@ -16,7 +16,9 @@ _FORMAT = "audio/pcm-16k"
 _FRAME_BYTES = 1024  # 512 mono samples, S16_LE
 _FRAME_NS = 32_000_000
 _PROBE_SEC = 1.5
-_MUTE_SEC = 0.6  # Keep the read, write and verification within the Core stop deadline.
+_LIST_TIMEOUT_SEC = 0.6
+_LIST_TTL_SEC = 3.0
+_MUTE_SEC = 0.6  # Three restore calls plus pipe teardown share the 4.5 s stop join.
 _FIRST_FRAME_SEC = 3.0
 
 
@@ -153,14 +155,25 @@ class ExtMicPlugin:
         self._lock = threading.RLock()
         self._devices = {}
         self._probe_error = ""
+        self._next_refresh = 0.0
         self._selection: dict[str, str] = {}
         self._auto_unmute: dict[str, bool] = {}
         self._captures: dict[str, _Capture] = {}
         self._closed = False
 
     def refresh_devices(self):
+        # A Core ping lists tools and then queries info. Coalesce concurrent
+        # calls and cache even a timeout so an unavailable server is probed once.
+        with self._lock:
+            now = time.monotonic()
+            if now < self._next_refresh:
+                return
+            self._next_refresh = now + _LIST_TTL_SEC
+        self._probe(_LIST_TIMEOUT_SEC)
+
+    def _probe(self, timeout):
         try:
-            devices, error = _discover(), ""
+            devices, error = _discover(timeout=timeout), ""
         except (OSError, subprocess.SubprocessError) as exc:
             devices, error = {}, f"PulseAudio discovery failed: {exc}"
         with self._lock:
@@ -179,6 +192,10 @@ class ExtMicPlugin:
                 capture.cancel.set()
         for capture in running:
             capture.thread.join(timeout=_FIRST_FRAME_SEC + _PROBE_SEC)
+        with self._lock:
+            for key, capture in list(self._captures.items()):
+                if not capture.thread.is_alive() and not capture.restore_error:
+                    self._captures.pop(key)
 
     def get_tool(self) -> dict:
         # The bundle also calls this on unrelated motion/stop dispatches. No I/O here.
@@ -247,6 +264,7 @@ class ExtMicPlugin:
         devices = _discover(timeout=_MUTE_SEC)
         with self._lock:
             self._devices = devices
+            self._probe_error = ""
         source = devices.get(cap.device)
         if not source or source["source_id"] != source_id:
             raise RuntimeError("USB microphone disconnected or replaced")
@@ -266,7 +284,8 @@ class ExtMicPlugin:
 
     def _run(self, key, cap):
         try:
-            devices, error = self.refresh_devices()
+            # Never use a selector snapshot to open or unmute a device.
+            devices, error = self._probe(_PROBE_SEC)
             if cap.cancel.is_set():
                 return
             if error:
