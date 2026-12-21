@@ -37,6 +37,7 @@ class CoreBridge:
             "state_joints": self._ctx.Queue(maxsize=1),
             "state_joint_state": self._ctx.Queue(maxsize=1),
             "state_imu": self._ctx.Queue(maxsize=1),
+            "state_odom": self._ctx.Queue(maxsize=1),
             "state_battery": self._ctx.Queue(maxsize=1),
             "state_estop": self._ctx.Queue(maxsize=1),
             "state_motor": self._ctx.Queue(maxsize=1),
@@ -93,6 +94,8 @@ class CoreBridge:
                 lane = "state_joint_state"
             elif topic.endswith("/state/imu"):
                 lane = "state_imu"
+            elif topic.endswith("/state/odom"):
+                lane = "state_odom"
             elif topic.endswith(("/arm_state", "/hand_state", "/neck_state", "/leg_state")):
                 lane = "state_motor"
             elif topic.endswith("/battery"):

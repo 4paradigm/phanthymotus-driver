@@ -161,7 +161,7 @@ which no reading arrives publishes nothing: silence rather than a sample with
   forward motion (2026-12-18). The card rotates each reading's twist by that
   reading's own yaw into the body frame, so `frame: body` describes what it
   publishes; the node's own values are in `vendor.twist_odom`, with the yaw
-  used in `vendor.yaw`.
+  used in `pose.yaw`.
 - `frame: body` was checked on `a3-016` (2026-12-18) by a strafe left and by
   a walk after a right turn: in both, the integrated twist followed the
   robot's heading rather than a fixed axis. The node's own pose change is not
@@ -172,8 +172,8 @@ which no reading arrives publishes nothing: silence rather than a sample with
   of both, inside the 20% margin navi's stuck detector works with. The figures
   are in `info()` under `odom_measured`.
 - `pose` is dead reckoning from wherever the node started (`pose_drift`:
-  `unbounded`), in the node's own frame (`vendor.frame_id`). It is not a map
-  pose; `controlled_spatial` is the card for that.
+  `unbounded`), in the node's own frame, named by `pose.frame_id`. It is not a
+  map pose; `controlled_spatial` is the card for that.
 - `stamp_ms` follows `common.odom.resolve_stamp_ms`. The robot's own stamp is
   quoted when it is a plausible wall clock within 2 s of the host's, so a
   reading delayed in transport keeps its true age; otherwise the host receive

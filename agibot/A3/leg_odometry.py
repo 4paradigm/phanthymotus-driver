@@ -166,13 +166,10 @@ class LegOdometryStream:
             pose={"x": x, "y": y, "z": z, "yaw": yaw,
                   "frame_id": latest["frame_id"], "child_frame_id": latest["child_frame_id"]},
             vendor={"source": SOURCE_TOPIC,
-                    "frame_id": latest["frame_id"],
-                    "child_frame_id": latest["child_frame_id"],
                     # How many raw readings the mean came from.
                     "samples": len(burst),
-                    # The node's own twist and the yaw it was rotated by.
+                    # The node's own twist, before it was rotated by `pose.yaw`.
                     "twist_odom": list(latest["twist_odom"]),
-                    "yaw": yaw,
                     **latest["provenance"]})
         with self._lock:
             self._last_sample = sample

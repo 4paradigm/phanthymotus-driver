@@ -109,12 +109,6 @@ class TestSample:
         assert stream.collect(msg) is False
         assert stream.sample() is None
 
-    def test_pose_names_its_own_frame(self, stream):
-        # The pose is in the node's odometry frame, not the twist's body frame.
-        stream.collect(make_msg(frame_id="leg_odom", child_frame_id="pelvis"))
-        pose = stream.sample()["pose"]
-        assert (pose["frame_id"], pose["child_frame_id"]) == ("leg_odom", "pelvis")
-
     def test_unverified_axes_are_null_not_zero(self, stream):
         # The robot's node fills vz/wx/wy too; they are not declared until
         # measured on the robot, so they must not be passed on as numbers.
@@ -142,7 +136,7 @@ class TestSample:
         assert odom_format.axis(sample, "vx") == pytest.approx(0.3)
         assert odom_format.axis(sample, "vy") == pytest.approx(0.0)
         assert sample["vendor"]["twist_odom"] == [-0.3, 0.0, 0.0]
-        assert sample["vendor"]["yaw"] == pytest.approx(math.pi)
+        assert sample["pose"]["yaw"] == pytest.approx(math.pi)
 
     def test_rotation_holds_when_the_heading_crosses_180_degrees(self, stream):
         # Each reading is rotated by its own yaw, so the ±180° seam in the
@@ -202,12 +196,14 @@ class TestSample:
         monkeypatch.setattr(time, "time", lambda: (host_ms + 400) / 1000)
         assert stream.stats()["last_sample_ago_ms"] == 400
 
-    def test_vendor_names_the_robot_frames(self, stream):
+    def test_vendor_names_the_source_and_the_pose_names_the_frames(self, stream):
+        # The pose is in the node's odometry frame, not the twist's body frame;
+        # its frame names are stated once, with the pose.
         stream.collect(make_msg(frame_id="odom", child_frame_id="pelvis"))
-        vendor = stream.sample()["vendor"]
-        assert vendor["source"] == "/legged_odometry_node/legged_odometry"
-        assert vendor["frame_id"] == "odom"
-        assert vendor["child_frame_id"] == "pelvis"
+        sample = stream.sample()
+        assert sample["vendor"]["source"] == "/legged_odometry_node/legged_odometry"
+        assert (sample["pose"]["frame_id"], sample["pose"]["child_frame_id"]) == ("odom", "pelvis")
+        assert "frame_id" not in sample["vendor"] and "yaw" not in sample["vendor"]
 
     def test_disabled_stream_records_nothing(self):
         stream = _stream(enabled=False)
@@ -374,6 +370,13 @@ class TestWiring:
         assert card.dispatch("start", {})["state"] == "unavailable"
         assert card.dispatch("stop", {}) == {"state": "idle"}
 
+    def test_card_reports_unavailable_without_a_publish_timer(self, harness, monkeypatch):
+        # Nothing would drain the buffer, so no sample would ever be published.
+        monkeypatch.delattr(harness.FakeNode, "create_timer")
+        card = self.build(harness)["odom"]
+        info = card.dispatch("info", {})
+        assert info["state"] == "unavailable" and "定时器" in info["reason"]
+
     @pytest.mark.parametrize("scale, accepted",
                              [(0.94, False), (0.95, True), (1.04, True), (1.06, False)])
     def test_stream_and_loco_share_one_orientation_envelope(self, stream, harness, scale, accepted):
@@ -402,6 +405,7 @@ class TestWiring:
         nodes._on_loco_odometry(make_msg(vx=0.3, wz=0.1))
         nodes._on_loco_odometry(make_msg(vx=0.5, wz=0.1))
         assert publisher.published == []
+        assert card.dispatch("odom", {})["odom"] is None
         timer = next(t for t in nodes.robot.timers if t.callback == nodes._publish_odom)
         assert timer is nodes._odom_timer
         assert timer.period == pytest.approx(0.1)

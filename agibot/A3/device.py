@@ -946,6 +946,10 @@ class A3Nodes:
             if hasattr(self.robot, "create_timer"):
                 self._odom_timer = self.robot.create_timer(
                     1.0 / self.leg_odom.rate_hz, self._publish_odom)
+            else:
+                # Without a timer nothing drains the buffer, so no sample
+                # would ever be published.
+                self.leg_odom_error = "运行环境不支持定时器，无法按固定频率发布"
         self._media_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="a3_media")
         # rclpy's default callback group is mutually exclusive.  A high-rate
         # JointState callback can otherwise occupy the only group while image
