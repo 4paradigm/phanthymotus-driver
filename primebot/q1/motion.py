@@ -143,15 +143,18 @@ class MotionController:
             self.state = {"state": "preparing", "busy": True, "action": action}
             if action == "move":
                 self.state.update(requested_duration_s=args["duration"], applied_duration_s=args["publish_duration"])
+            # Set the handoff guard before starting the worker. Very short actions
+            # can finish before Thread.start() returns; setting it afterwards
+            # would re-arm a completed action and block the next servo frame.
+            self.servo_rearm_required = True
             self.worker = Thread(target=self.run, args=(action, args, completion), daemon=True)
             try:
                 self.worker.start()
             except RuntimeError as exc:
                 self.worker = None
+                self.servo_rearm_required = False
                 self.state = {"state": "failed", "busy": False, "message": str(exc)}
                 return {"error": str(exc), **self.state}
-            # Require a fresh zero before streaming can reacquire the base.
-            self.servo_rearm_required = True
             return {**self.state, "accepted": True}
 
     def run(self, action, args, completion):
@@ -165,6 +168,13 @@ class MotionController:
         with self.lock:
             if self.cancel.is_set() and outcome["state"] != "failed":
                 outcome["state"] = "stopped"
+            # move() publishes a zero velocity and releases the vendor input
+            # source in its finally block. Once that handoff completed normally,
+            # the next fresh Navi frame may reacquire the base directly. Keep the
+            # guard after an abnormal cleanup so a failed zero/cleanup path still
+            # requires an explicit zero frame before live servo control resumes.
+            if outcome["state"] in {"completed", "stopped"}:
+                self.servo_rearm_required = False
             self.state = {**self.state, **outcome, "action": action}
             final = {**self.state, "tool": self.active_tool}
         with completion:

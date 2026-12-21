@@ -151,6 +151,45 @@ class MotionServoOwnershipTest(unittest.TestCase):
         self.assertTrue(controller.servo_rearm_required)
         worker.return_value.start.assert_called_once()
 
+    def test_loco_worker_sets_rearm_before_start_and_releases_after_success(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.disabled_tools = set()
+        controller.cancel = threading.Event()
+        controller.servo_external_motion = False
+        worker = Mock()
+        worker.start.side_effect = lambda: self.assertTrue(controller.servo_rearm_required)
+        with patch.object(controller, "standing_mode"), patch.object(motion_module, "Thread", return_value=worker):
+            result = controller.handle("move", {"_tool_name": "loco", "duration": 1.0, "publish_duration": 1.0})
+        self.assertTrue(result["accepted"])
+        self.assertTrue(controller.servo_rearm_required)
+
+        completion = Mock()
+        completion.__enter__ = Mock(return_value=completion)
+        completion.__exit__ = Mock(return_value=False)
+        with patch.object(controller, "move", return_value={}):
+            controller.run("move", {}, completion)
+
+        self.assertFalse(controller.servo_rearm_required)
+        self.assertEqual(controller.state["state"], "completed")
+        completion.send.assert_called_once()
+
+    def test_failed_loco_worker_keeps_servo_rearm_guard(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.state = {"state": "publishing", "busy": True}
+        controller.active_tool = "loco"
+        controller.servo_rearm_required = True
+        controller.cancel = threading.Event()
+        completion = Mock()
+        completion.__enter__ = Mock(return_value=completion)
+        completion.__exit__ = Mock(return_value=False)
+        with patch.object(controller, "move", side_effect=RuntimeError("cleanup failed")):
+            controller.run("move", {}, completion)
+
+        self.assertTrue(controller.servo_rearm_required)
+        self.assertEqual(controller.state["state"], "failed")
+
     def test_guard_has_single_owner_until_explicit_release(self):
         motion_module = load_motion_module()
         controller = self.controller(motion_module)
