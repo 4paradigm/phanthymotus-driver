@@ -95,6 +95,7 @@ class HeliosSpatialMap:
             "map_name": {"type": "string", "description": "Map name for select_map or record_cloud"},
             "overwrite": {"type": "boolean", "default": False, "description": "Whether record_cloud may overwrite an existing cached cloud"},
         }}
+        # The workbench calls inspect directly; it is not a selectable canvas action.
         schema["x-workbench"] = {"protocol": WORKBENCH_PROTOCOL, "entry": RELOCALIZATION_UI,
                                  "title": "地图重定位", "actions": ["info", "stop", "inspect", "relocalize"]}
         return tool(self.PREFIX, "sensor", "Controlled spatial map view — saved maps, tags, live robot pose, "
@@ -404,16 +405,20 @@ class HeliosSpatialMap:
             result["pcd_path"] = None
             result["warning"] = (result.get("warning", "") + f" Map saved on chassis; local PCD export failed: {exc}").strip()
 
+    def _catalog_names(self):
+        # Workbench info runs outside _operations and must not use the SQLite connection.
+        cached = (unquote(p.stem) for p in self.control.path.parent.glob("*.pcd"))
+        unsaved = self._unsaved_cloud[0] if self._unsaved_cloud else None
+        names = (*self._map_names, *cached, self.recording, self.control.building, unsaved)
+        return dict.fromkeys(name for name in names if name)
+
     def maps(self, refresh=False, tags=False):
         if refresh:
             self._map_names = tuple(self.command("list_maps")["maps"])
         with self._lock:
             owned = dict(self.control.db.execute("SELECT name, created_at FROM owned_maps")) if self.control.db else {}
-            cached = (unquote(p.stem) for p in self.control.path.parent.glob("*.pcd"))
-            unsaved = self._unsaved_cloud[0] if self._unsaved_cloud else None
-            names = dict.fromkeys((*self._map_names, *cached, self.recording, self.control.building, unsaved))
             rows = [{"name": name, "pcd_path": str(self.native_path(name) if name in self._map_names else self.cloud_path(name)), "created_at": owned.get(name)}
-                    for name in names if name]
+                    for name in self._catalog_names()]
             if tags:
                 for row in rows:
                     row["tags"] = self.control.tags(row["name"])
@@ -495,7 +500,7 @@ class HeliosSpatialMap:
             busy = self._navigation_uncertain or bool(self._navigation) or any(
                 action in ("navigate", "relocalize") for action, _ in self._pending.values())
             return {"state": state, "busy": busy, "topic_out": self.get_tool()["topic_out"],
-                    **self._catalog_info(len(self.maps())), "slam_info_count": self._sample_count,
+                    **self._catalog_info(len(self._catalog_names())), "slam_info_count": self._sample_count,
                     "startup_error": self._data.get("message")}
 
     def _catalog_info(self, count):

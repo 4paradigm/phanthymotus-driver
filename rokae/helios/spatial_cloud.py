@@ -27,8 +27,9 @@ def read_pcd(stream):
                 break
     fields = header.get("FIELDS", [])
     if (fields not in (["x", "y", "z"], ["x", "y", "z", "rgb"])
-            or header.get("DATA") != ["binary"] or header["SIZE"] != ["4"] * len(fields)
-            or header["TYPE"][:3] != ["F"] * 3 or header["COUNT"] != ["1"] * len(fields)):
+            or header.get("DATA") != ["binary"] or header.get("SIZE") != ["4"] * len(fields)
+            or header.get("TYPE", [])[:3] != ["F"] * 3 or header.get("COUNT") != ["1"] * len(fields)
+            or len(header.get("POINTS", [])) != 1):
         raise ValueError("Unsupported Helios binary XYZ PCD")
     count = int(header["POINTS"][0])
     width = 4 * len(fields)

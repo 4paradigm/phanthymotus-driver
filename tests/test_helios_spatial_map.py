@@ -458,6 +458,49 @@ def test_helios_mapping_workflow(vmr_sensor, monkeypatch):
     assert sensor._process is None
 
 
+def test_info_does_not_query_the_tag_transaction(vmr_sensor):
+    sensor = vmr_sensor
+    bundle = DriverBundle([sensor])
+    control = "controlled_spatial"
+    bundle.dispatch(control, {"action": "start"})
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    save_pcd(sensor.cloud_path("preview"), XYZ.pack(1, 2, 3))
+    catalog = bundle.dispatch(sensor.PREFIX, {"action": "list_maps"})
+    assert catalog["map_count"] == 2
+
+    committing, release = threading.Event(), threading.Event()
+    def trace(statement):
+        if statement == "COMMIT":
+            committing.set()
+            release.wait(5)
+
+    sensor.control.db.set_trace_callback(trace)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tag = pool.submit(bundle.dispatch, control, {"action": "tag_place", "name": "desk"})
+        try:
+            assert committing.wait(3)
+            info = pool.submit(bundle.dispatch, sensor.PREFIX, {"action": "info"}).result(timeout=2)
+            assert info["state"] == "running" and info["map_count"] == catalog["map_count"]
+        finally:
+            release.set()
+        assert tag.result(timeout=3)["status"] == "tagged"
+    assert bundle.dispatch(control, {"action": "list_tags"})["tags"][0]["name"] == "desk"
+
+
+@pytest.mark.parametrize("field", ["SIZE", "TYPE", "COUNT", "POINTS", "empty_points"])
+def test_inspect_returns_card_error_for_incomplete_pcd_header(vmr_sensor, field):
+    path = vmr_sensor.native_path("lab")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = ["FIELDS x y z", "SIZE 4 4 4", "TYPE F F F", "COUNT 1 1 1", "POINTS 1", "DATA binary"]
+    if field == "empty_points":
+        header[4] = "POINTS"
+    else:
+        header = [line for line in header if not line.startswith(field)]
+    path.write_bytes(("\n".join(header) + "\n").encode() + XYZ.pack(1, 2, 3))
+    result = DriverBundle([vmr_sensor]).dispatch(vmr_sensor.PREFIX, {"action": "inspect"})
+    assert "PCD" in result["error"]
+
+
 @pytest.mark.parametrize("caller", ["controlled_spatial", "controlled_spatial_map"])
 def test_workbench_info_during_relocalization(vmr_sensor, mcp_http, caller):
     sensor = vmr_sensor
