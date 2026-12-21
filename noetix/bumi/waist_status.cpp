@@ -71,7 +71,17 @@ struct Source {
     }
 };
 
-void append_frame(std::ostream& out, const RobotStatus_StatusData& frame) {
+std::string publication_id(const dds_guid_t& guid) {
+    const dds_guid_t unknown{};
+    if (!std::memcmp(&guid, &unknown, sizeof guid)) throw INVALID_DATA;
+    std::ostringstream id;
+    id << std::hex << std::setfill('0');
+    for (auto byte : guid.v) id << std::setw(2) << static_cast<unsigned>(byte);
+    return id.str();
+}
+
+void append_frame(std::ostream& out, const RobotStatus_StatusData& frame,
+                  const std::string& writer_id) {
     const auto& motors = frame.motorstatearray.motorstates;
     if (motors._length != 21 || !motors._buffer) throw INVALID_DATA;
     bool seen[21]{};
@@ -80,7 +90,7 @@ void append_frame(std::ostream& out, const RobotStatus_StatusData& frame) {
         if (id >= 21 || seen[id]) throw INVALID_DATA;
         seen[id] = true;
     }
-    out << "{\"stamp\":" << frame.motorstatearray.timestamp
+    out << "{\"writer_id\":\"" << writer_id << "\",\"stamp\":" << frame.motorstatearray.timestamp
         << ",\"t_ns\":" << std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count() << ",\"mode\":" << frame.workmode;
     auto array = [&](const char* name, unsigned size, auto at) {
@@ -112,6 +122,9 @@ void capture(dds_entity_t participant, std::ostream& out) {
         std::this_thread::sleep_for(5ms);
     }
     if (source.topic.empty()) throw NO_SOURCE;
+    // Publication handles are local to this reader. Only the matched endpoint
+    // GUID can identify the same writer across separate captures.
+    const auto writer_id = publication_id(source.guid);
     auto topic = checked(dds_create_topic(participant, &RobotStatus_StatusData_desc,
                                           source.topic.c_str(), nullptr, nullptr));
     auto sub = checked(dds_create_subscriber(participant, source.partitions.get(), nullptr));
@@ -132,6 +145,7 @@ void capture(dds_entity_t participant, std::ostream& out) {
         if (matched > 1) throw MULTIPLE_SOURCES;
         if (writer != DDS_HANDLE_NIL && current != writer) throw SOURCE_CHANGED;
         if (matched && writer == DDS_HANDLE_NIL) {
+            if (current == DDS_HANDLE_NIL) throw SOURCE_CHANGED;
             auto* ep = dds_get_matched_publication_data(reader, current);
             if (!ep) throw SOURCE_CHANGED;
             bool same = !std::memcmp(&ep->key, &source.guid, sizeof source.guid);
@@ -146,7 +160,7 @@ void capture(dds_entity_t participant, std::ostream& out) {
                 if (!info.valid_data || info.instance_state != DDS_ALIVE_INSTANCE_STATE ||
                     info.publication_handle != writer) throw SOURCE_CHANGED;
                 if (!frames) deadline = Clock::now() + 1s;
-                append_frame(out, *static_cast<RobotStatus_StatusData*>(batch.data[i]));
+                append_frame(out, *static_cast<RobotStatus_StatusData*>(batch.data[i]), writer_id);
                 ++frames;
             }
         }

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import time
@@ -65,7 +66,7 @@ _LEG_REFERENCE = {
 
 
 class _StandingWindow:
-    """Conservative preview filter, never an assertion of contact or balance."""
+    """Check motion and posture, never infer foot contact or balance."""
 
     def __init__(self):
         self.reason = None
@@ -80,8 +81,6 @@ class _StandingWindow:
         self.reason = self._problem(frame)
 
     def _problem(self, frame):
-        if frame["mode"] != 2:
-            return "仅接受模式 2 下的静止站姿"
         if not frame["stamp"]:
             return "电机时间戳为零"
         # Match motion_state's activity threshold and the existing IMU
@@ -112,16 +111,15 @@ class _StandingWindow:
         self.imu_changed |= imu != self.first_imu
         self.joints_changed |= q != self.first_q
 
-    def result(self, report, arrivals):
-        reason = self.reason
+    def problem(self, report, arrivals):
         if report["state"] != "sampled":
-            reason = "反馈质量不合格"
-        elif any(not 0 < b-a <= 100_000_000 for a, b in zip(arrivals, arrivals[1:])):
-            reason = "接收时间不连续"
-        elif not reason and not (self.imu_changed and self.joints_changed):
-            reason = "关节或 IMU 数据疑似冻结"
-        return {"passed": reason is None, "reason": reason or "符合静止站姿特征，仅供模拟",
-                "last_arrival_ns": arrivals[-1]}
+            return "反馈质量不合格"
+        if any(not 0 < b-a <= 100_000_000 for a, b in zip(arrivals, arrivals[1:])):
+            return "接收时间不连续"
+        if self.reason:
+            return self.reason
+        if not (self.imu_changed and self.joints_changed):
+            return "关节或 IMU 数据疑似冻结"
 
 
 def summarize(data):
@@ -129,13 +127,24 @@ def summarize(data):
     lines = data.splitlines()
     if not 1 <= len(lines) <= 1200:
         return failure(*_FAILURES[6])
-    stamps, arrivals, modes, errors = [], [], set(), {}
+    stamps, arrivals, angles, modes, errors = [], [], [], set(), {}
     imu_invalid = False
+    writer_id = None
     last_received = None
     posture = _StandingWindow()
     for line in lines:
         frame = json.loads(line)
         waist = _validate(frame)
+        # Legacy preview fixtures omit the key on every frame. Never invent
+        # a writer, or skip source checks on duplicate motor timestamps.
+        current = frame.get("writer_id")
+        if "writer_id" in frame and (not isinstance(current, str)
+                                     or not re.fullmatch(r"[0-9a-f]{32}", current)
+                                     or current == "0"*32):
+            return failure("INVALID_DATA", "DDS 发布者标识无效，本次数据已丢弃")
+        if last_received is not None and current != writer_id:
+            return failure(*_FAILURES[4])
+        writer_id = current
         stamp, received = frame["stamp"], frame["t_ns"]
         if last_received is not None and (received < last_received or stamp < stamps[-1]):
             return failure("CLOCK_REGRESSION", "电机或接收时间戳回退，无法判定先后顺序")
@@ -151,7 +160,7 @@ def summarize(data):
         posture.observe(frame)
         stamps.append(stamp)
         arrivals.append(received)
-        angle = -math.degrees(waist)
+        angles.append(-math.degrees(waist))
 
     count = len(stamps)
     intervals = [(b-a)/1e6 for a, b in zip(arrivals, arrivals[1:])]
@@ -184,10 +193,23 @@ def summarize(data):
         result.update(median_arrival_gap_ms=round(statistics.median(intervals), 3),
                       max_arrival_gap_ms=round(max(intervals), 3))
     if not reasons:
+        if writer_id and stamps[0] > 0 and min(intervals) > 0:
+            result.update(writer_id=writer_id, first_stamp=stamps[0], last_stamp=stamps[-1])
+        # Keep the unrounded extrema for tolerance checks, including transients.
+        result["waist_range_deg"] = [min(angles), max(angles)]
+        angle = angles[-1]
         result["last_waist_deg_right_positive"] = round(angle, 2)
         issue = f"腰角读数 {angle:.2f}°（右正，方向待核）"
     mode = str(next(iter(modes))) if len(modes) == 1 else "变化"
-    result["standing_screen"] = screen = posture.result(result, arrivals)
+    reason = posture.problem(result, arrivals)
+    # A stationary playback window (23) must never grant a new preview.
+    result["steady"] = reason is None and modes in ({2}, {23}) and "writer_id" in result
+    if not reasons and modes != {2}:
+        reason = "仅接受模式 2 下的静止站姿"
+    result["standing_screen"] = screen = {
+        "passed": reason is None, "reason": reason or "符合静止站姿特征",
+        "last_arrival_ns": arrivals[-1],
+    }
     message = (f"只读采集，未下发动作。模式 {mode}，21 关节，{count} 个不同时间戳。"
                f"{issue}。{screen['reason']}。未验证站立平衡或实际到位。")
     return {"message": message, **result}

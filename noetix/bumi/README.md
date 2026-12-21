@@ -1,24 +1,17 @@
-# Noetix Bumi driver
+# 松延动力 Bumi 驱动
 
-The bundle exposes Bumi sensor, locomotion, audio, camera, motion-state, and independent sound-direction cards. The direction card is implemented in `direction_card.py`; the other cards remain in `device.py`.
+本驱动提供传感器、运动、音频、相机、运动状态和声源方向等卡片。声源方向见 `direction_card.py`。
 
-The waist card is visible by default, including when a mounted configuration
-predates the card. An explicit `plugins.waist_control.enabled: false` still hides it.
-Add `waist_control` from Canvas → ACTUATOR and choose `check` for a
-read-only capture of joint and IMU feedback. No wiring is required.
-Connect DecisionCore to the card for diagnostics and capability queries.
-The card cannot turn the physical waist with both feet planted. Do not
-substitute a whole-body turn. To compare targets, explicitly enable the
-optional simulation switch on the Canvas card and refresh the dashboard.
-The card can restore this setting on start. Turn it off after testing.
-With simulation enabled, connect DecisionCore to this
-card to expose `look_left`, `look_right`, `look_around` and `look_forward`.
-These actions and `run`/`reset` require a new stationary standing check for
-each request. Wait for the asynchronous result. A completed preview compares each target with the same measured waist angle.
-The response carries `preview_only: true`. The result contains `state: previewed`,
-`sample_deg`, `sequence_deg` and `delta_from_sample_deg`. No motor command is sent.
-This card ships without a hardware command backend.
-See [waist control](WAIST_CONTROL.md) for the status codes and limitations.
+## Bumi 转腰卡上机步骤
+
+**先核对这台机器上有没有已经验证过的转腰示教。** 卡片可以通过原厂高层控制器播放指定编号的真实动作并核对腰角。能否录制和回放腰关节取决于现场固件与动作内容。没有核实过的动作时，请只执行第 1 步。卡片不提供任意腰角直控。
+
+1. 部署本次构建的 Bumi 镜像。在画布搜索 `waist_control`，拖入后无需接线。启动项目，执行 `check`，点 ⓘ 查看模式、腰角和站姿提示。若有异常，先处理提示。
+2. 确认场地、支撑和急停就绪，机器人静止居中，现场独占控制。停项目，点齿轮，模拟选 **No**，填入本机已核实的 **角度=示教编号**，右正左负。保存、刷新后启动项目。
+3. 选 `run`，填已绑定的角度，选择对应角度和编号的确认项，执行一次。等 ⓘ 显示实测腰角，现场核对方向、双脚位置与站姿。
+4. 动作结束并站稳后选 `reset`，选择“确认退出并核对回正”，执行一次。核对原厂模式 2 和腰角回零，测试后清空示教绑定并保存。
+
+**卡片停止按钮无法保证已发出的动作停止。** 动作或反馈异常时不要重复执行，按现场原厂安全流程处理。详见[真机条件、异常处理、只读检查和模拟预览](WAIST_CONTROL.md)。
 
 ## `mic` and `sound_direction`
 

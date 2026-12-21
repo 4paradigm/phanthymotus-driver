@@ -152,6 +152,7 @@ COPY common/ /work/common/
 COPY main.py   /work/main.py
 COPY device.py bumi_av_recording.py /work/
 COPY waist_control.py /work/
+COPY waist_playback.py /work/
 COPY waist_check.py /work/
 COPY --from=waist_reader_builder /work/waist_status /work/waist_status
 # Navi support modules are independent from device.py for ROS-free tests.

@@ -246,7 +246,8 @@ class BumiDeviceBundle:
                     return servo_plugin is not None and servo_plugin.is_active()
 
                 self._plugins.append(WaistControlPlugin(
-                    waist_cfg, namespace, executor, high_ctrl, chassis_busy=chassis_busy))
+                    waist_cfg, namespace, executor, high_ctrl, chassis_busy=chassis_busy,
+                    loco=loco_plugin))
                 print("[bundle] WaistControlPlugin loaded")
 
     def start_all(self) -> None:

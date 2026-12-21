@@ -97,6 +97,87 @@ def standing_frames():
     return frames
 
 
+WRITER = "0102030405060708090a0b0c00000103"
+
+
+def identified_frames(mode=2):
+    return [dict(row, writer_id=WRITER, mode=mode) for row in standing_frames()]
+
+
+@pytest.mark.parametrize("mode,steady,preview_ok", [
+    (2, True, True), (23, True, False), (3, False, False), (26, False, False),
+])
+def test_window_identity_angles_and_mode(modules, mode, steady, preview_ok):
+    check, _ = modules
+    rows = identified_frames(mode)
+    for i, row in enumerate(rows):
+        # Preserve 64-bit stamps. Check extrema within the window and the
+        # exact right-positive angle even at a display rounding boundary.
+        row["stamp"] = 2**60 + i
+        angle = {3: -0.5001, 7: 0.8751}.get(i, -0.125)
+        row["q"][row["ids"].index(20)] = -math.radians(angle)
+    report = check.summarize(encode(rows))
+    assert report["state"] == "sampled" and report["workmodes"] == [mode]
+    assert report["writer_id"] == WRITER
+    assert report["first_stamp"] == rows[0]["stamp"]
+    assert report["last_stamp"] == rows[-1]["stamp"]
+    assert report["waist_range_deg"] == pytest.approx([-0.5001, 0.8751], abs=1e-12)
+    assert report["steady"] is steady
+    assert report["standing_screen"]["passed"] is preview_ok
+    assert report["standing_screen"]["last_arrival_ns"] == rows[-1]["t_ns"]
+
+
+def test_legacy_window_identifies_no_writer(modules):
+    check, _ = modules
+    report = check.summarize(encode(standing_frames()))
+    assert report["state"] == "sampled" and report["standing_screen"]["passed"]
+    assert report["steady"] is False
+    assert {"writer_id", "first_stamp", "last_stamp"}.isdisjoint(report)
+
+
+@pytest.mark.parametrize("invalid", [
+    None, False, 34, [], "", "0"*32, "a"*31, "a"*33, WRITER.upper(), "x"*32, WRITER+"\n",
+])
+def test_invalid_writer_never_downgrades_to_legacy(modules, invalid):
+    check, _ = modules
+    rows = identified_frames()
+    for row in rows:
+        row["writer_id"] = invalid
+    result = check.summarize(encode(rows))
+    assert result["state"] == "unavailable" and result["reason"] == "INVALID_DATA"
+    assert "writer_id" not in result and "waist_range_deg" not in result
+
+
+@pytest.mark.parametrize("index", [0, 6, -1])
+@pytest.mark.parametrize("missing", [True, False])
+def test_writer_change_rejects_entire_window_even_on_duplicate(modules, index, missing):
+    check, _ = modules
+    rows = identified_frames()
+    if missing:
+        del rows[index]["writer_id"]
+    else:
+        rows[index]["writer_id"] = WRITER[:-1]+"4"
+    if index == 6:
+        rows[6]["stamp"] = rows[5]["stamp"]
+    result = check.summarize(encode(rows))
+    assert result["state"] == "unavailable" and result["reason"] == "SOURCE_CHANGED"
+    assert {"writer_id", "first_stamp", "last_stamp", "waist_range_deg"}.isdisjoint(result)
+
+
+@pytest.mark.parametrize("key", ["stamp", "t_ns"])
+@pytest.mark.parametrize("delta", [-1, 0])
+def test_non_increasing_clocks_are_not_trusted(modules, key, delta):
+    check, _ = modules
+    rows = identified_frames(23)
+    rows[6][key] = rows[5][key] + delta
+    result = check.summarize(encode(rows))
+    if delta < 0:
+        assert result["state"] == "unavailable" and result["reason"] == "CLOCK_REGRESSION"
+    else:
+        assert result["steady"] is False
+    assert {"writer_id", "first_stamp", "last_stamp"}.isdisjoint(result)
+
+
 def test_walk_policy_names_map_to_motor_ids(modules):
     check, _ = modules
     from leg_odometry import LEG_CHAINS, JOINT_INDEX
@@ -379,6 +460,18 @@ def test_bad_window_blocks_whole_sequence(modules, monkeypatch, problem):
     assert result["reason"] == ("STALE_STATUS" if problem in ("stale", "future") else "STANDING_REQUIRED")
     assert result["error"] in c.dispatch("info", {})["description"]
     c.stop()
+    # Replay and preview use the same window checks. Freshness at invocation
+    # is checked by the caller against last_arrival_ns.
+    if problem not in ("stale", "future"):
+        for mode in (2, 23):
+            identified = [dict(row, writer_id=WRITER, mode=mode) for row in rows]
+            if problem == "mode_change":
+                identified[6]["mode"] = 23 if mode == 2 else 2
+            elif problem == "protected":
+                for row in identified:
+                    row["mode"] = 26
+            report = check.summarize(encode(identified))
+            assert report["steady"] is False
 
 
 @pytest.mark.parametrize("action", ["run", "reset", "look_left", "look_right", "look_forward", "look_around"])
