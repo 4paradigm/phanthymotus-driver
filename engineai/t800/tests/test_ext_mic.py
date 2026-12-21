@@ -171,6 +171,7 @@ class ExtMicTests(unittest.TestCase):
         self.assertFalse(self.call("info")["available_devices"][0]["muted"])
         self.plugin.stop()
         self.assertEqual(["0", "1"], changes)
+        self.assertEqual(0, self.call("status")["chunks_published"])
 
     def test_auto_unmute_restores_on_first_frame_timeout(self):
         changes = self.fake_mute()
@@ -226,6 +227,9 @@ class ExtMicTests(unittest.TestCase):
         self.assertEqual("/t800/ext_mic/card_a/audio", info["topic_out"][0]["topic"])
         self.run.return_value.stdout = TWO
         self.plugin.refresh_devices()
+        self.assertEqual(1, self.run.call_count)
+        with patch.object(ext_mic.time, "monotonic", return_value=time.monotonic() + 3):
+            self.plugin.refresh_devices()
         tool = self.plugin.get_tool()
         self.assertEqual("audio/pcm-16k", tool["topic_out"][0]["format"])
         prop = tool["configSchema"]["properties"]["device_index"]
@@ -234,6 +238,29 @@ class ExtMicTests(unittest.TestCase):
         self.assertIn("Wireless Mic Rx", prop["oneOf"][0]["title"])
         self.assertEqual(2, self.run.call_count)
         self.assertEqual(["pactl", "list", "sources"], self.run.call_args.args[0])
+        self.spawn.assert_not_called()
+
+    def test_list_timeout_is_shared_with_info_and_recovers(self):
+        self.run.side_effect = subprocess.TimeoutExpired("pactl", 0.6)
+        self.plugin.refresh_devices()
+        self.assertIn("discovery_error", self.call("info"))
+        self.assertIn("discovery_error", self.call("info", instance_id="card-b"))
+        self.assertEqual(1, self.run.call_count)
+        self.assertEqual(0.6, self.run.call_args.kwargs["timeout"])
+        self.run.side_effect = None
+        with patch.object(ext_mic.time, "monotonic", return_value=time.monotonic() + 3):
+            info = self.call("info")
+        self.assertNotIn("discovery_error", info)
+        self.assertEqual([DJI], [d["index"] for d in info["available_devices"]])
+        self.assertEqual(2, self.run.call_count)
+        self.spawn.assert_not_called()
+
+    def test_capture_rechecks_removed_device_despite_recent_listing(self):
+        self.plugin.refresh_devices()
+        self.run.return_value.stdout = ""
+        self.assertIn("unavailable", self.call(device_index=DJI, auto_unmute=True)["error"])
+        self.assertEqual(2, self.run.call_count)
+        self.assertEqual(1.5, self.run.call_args.kwargs["timeout"])
         self.spawn.assert_not_called()
 
     def test_onboard_usb_array_is_never_an_external_input(self):

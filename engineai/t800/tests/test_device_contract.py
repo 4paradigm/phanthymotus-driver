@@ -384,18 +384,21 @@ class DevicePluginContractTests(unittest.TestCase):
             with (
                 self.subTest(enabled=enabled),
                 mock.patch.dict(sys.modules, {"device": self.device}),
-                mock.patch("ext_mic._discover", return_value={}),
+                mock.patch("ext_mic._discover", return_value={}) as discover,
                 mock.patch("subprocess.Popen") as spawn,
             ):
                 bundle = T800DeviceBundle(dict(CONFIG, plugins=plugins), "robot", FakeRos())
                 bundle.start_all()
                 try:
+                    bundle.health()
+                    discover.assert_not_called()
                     tools = bundle.get_all_tools()
                     self.assertEqual(["ext_mic"] if enabled else [], [t["name"] for t in tools])
                     if enabled:
                         self.assertEqual("sensor", tools[0]["type"])
                         self.assertTrue(tools[0]["multiInstance"])
                         info = bundle.dispatch("ext_mic", {"action": "info", "instance_id": "card-ab"})
+                        discover.assert_called_once_with(timeout=0.6)
                         self.assertEqual("idle", info["state"])
                         output, = info["topic_out"]
                         self.assertEqual("/robot/ext_mic/card_ab/audio", output["topic"])
