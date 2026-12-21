@@ -143,11 +143,13 @@ class T800DeviceBundle:
         "loco", "safe_motion_mode", "dance", "joint_plan", "gesture",
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
         "motion_recorder", "head", "head_servo", "speaker", "teleop_control",
+        "point2point_teach", "trajectory_teach",
     })
     _STOP_ACTIONS = frozenset({
         "stop", "stop_move",
         "stop_dance", "stop_gesture", "stop_playback", "cancel",
         "release", "stop_command", "record_stop",
+        "stop_motion", "end_drag", "stop_recording",
     })
     _SAFE_WHILE_MOTION_SETTLING = _STOP_ACTIONS | {"start", "info", "status", "list", "pause"}
 
@@ -351,6 +353,32 @@ class T800DeviceBundle:
             instances["teleop_control"] = instance
             self._plugins.append(instance)
 
+        p2p_enabled = plugins.get("point2point_teach", {}).get("enabled", False)
+        traj_enabled = plugins.get("trajectory_teach", {}).get("enabled", False)
+        if p2p_enabled or traj_enabled:
+            from arm_teach import (
+                Point2PointTeachPlugin,
+                T800ArmTeachController,
+                TrajectoryTeachPlugin,
+            )
+
+            teach_controller = T800ArmTeachController(config, ros2, state)
+            teach_controller.set_interrupt_group(motion_interrupt_group)
+            if p2p_enabled:
+                instance = Point2PointTeachPlugin(teach_controller)
+                motion_interrupt_group.register(
+                    "point2point_teach", instance.halt, instance.motion_active
+                )
+                instances["point2point_teach"] = instance
+                self._plugins.append(instance)
+            if traj_enabled:
+                instance = TrajectoryTeachPlugin(teach_controller)
+                motion_interrupt_group.register(
+                    "trajectory_teach", instance.halt, instance.motion_active
+                )
+                instances["trajectory_teach"] = instance
+                self._plugins.append(instance)
+
         controlled_spatial_config = plugins.get("controlled_spatial", {})
         if controlled_spatial_config.get("enabled", False):
             try:
@@ -377,6 +405,7 @@ class T800DeviceBundle:
                         "locomotion", "joint_override", "joint_bridge",
                         "virtual_gamepad", "gesture", "motion_recorder", "head",
                         "head_servo", "speaker", "teleop_control",
+                        "point2point_teach", "trajectory_teach",
                     )
                     if key in instances
                 ]

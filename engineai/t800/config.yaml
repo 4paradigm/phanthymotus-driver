@@ -183,3 +183,23 @@ plugins:
     # matching motion_recorder playback_stiffness[1:11] / playback_damping[1:11].
     arm_stiffness: [30.0, 30.0, 15.0, 30.0, 15.0, 40.0, 40.0, 20.0, 40.0, 20.0]
     arm_damping: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  arm_teach:
+    db_path: "/opt/phanthy-motus/data/t800_teach/teach.db"
+    gravity_scale: 0.9
+    record_hz: 50.0
+    control_rate_hz: 100.0
+    return_speed_pct: 15.0
+    max_tracking_error_deg: 25.0
+    max_drag_speed_rad_s: 3.0
+    max_tilt_rad: 0.25
+    soft_limit_margin_rad: 0.10
+    limit_margin_rad: 0.03
+    velocity_limits_deg_s: [90.0, 90.0, 120.0, 90.0, 120.0]
+    max_gravity_torque_nm: [18.0, 18.0, 8.0, 8.0, 4.0]
+    left_playback_stiffness: [30.0, 30.0, 15.0, 30.0, 15.0]
+    right_playback_stiffness: [40.0, 40.0, 20.0, 40.0, 20.0]
+    playback_damping: [1.0, 1.0, 1.0, 1.0, 1.0]
+  point2point_teach:
+    enabled: true
+  trajectory_teach:
+    enabled: true

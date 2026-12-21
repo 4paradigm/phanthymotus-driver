@@ -1,0 +1,865 @@
+"""Unit and contract tests for T800 `point2point_teach` and `trajectory_teach` cards."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+import math
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+
+DRIVER = Path(__file__).resolve().parents[1]
+REPO = DRIVER.parents[1]
+for _path in (str(REPO), str(DRIVER)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import arm_teach as AT
+import teach_dynamics as TD
+import trajectory_data as TR
+from teach_store import TeachStore, label
+
+
+@contextlib.contextmanager
+def _with_ros_stubs():
+    """Temporarily provide minimal ROS2 stub modules so `device` and `main` can import offline."""
+    saved = dict(sys.modules)
+
+    class _StubMsg:
+        def __init__(self):
+            self.header = types.SimpleNamespace(stamp=None, frame_id="")
+
+    def _pkg(name: str) -> types.ModuleType:
+        mod = types.ModuleType(name)
+        mod.__path__ = []  # type: ignore[attr-defined]
+        return mod
+
+    try:
+        rclpy = _pkg("rclpy")
+        rclpy_node = types.ModuleType("rclpy.node")
+        rclpy_node.Node = object
+        rclpy_qos = types.ModuleType("rclpy.qos")
+        rclpy_qos.QoSProfile = lambda **kwargs: types.SimpleNamespace(**kwargs)
+        rclpy_qos.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1, RELIABLE=2)
+        rclpy_qos.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
+        rclpy_qos.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
+        rclpy_cb = types.ModuleType("rclpy.callback_groups")
+        rclpy_cb.MutuallyExclusiveCallbackGroup = object
+        sys.modules.update(
+            {
+                "rclpy": rclpy,
+                "rclpy.node": rclpy_node,
+                "rclpy.qos": rclpy_qos,
+                "rclpy.callback_groups": rclpy_cb,
+                "std_msgs": _pkg("std_msgs"),
+                "std_msgs.msg": types.SimpleNamespace(Header=_StubMsg, String=_StubMsg, UInt8MultiArray=_StubMsg),  # type: ignore[dict-item]
+                "sensor_msgs": _pkg("sensor_msgs"),
+                "sensor_msgs.msg": types.SimpleNamespace(PointCloud2=_StubMsg, CompressedImage=_StubMsg, Image=_StubMsg),  # type: ignore[dict-item]
+                "nav_msgs": _pkg("nav_msgs"),
+                "nav_msgs.msg": types.SimpleNamespace(Odometry=_StubMsg),  # type: ignore[dict-item]
+                "audio_msgs": _pkg("audio_msgs"),
+                "audio_msgs.msg": types.SimpleNamespace(AudioChunk=_StubMsg),  # type: ignore[dict-item]
+            }
+        )
+        proto_msg = types.ModuleType("interface_protocol.msg")
+        for cls_name in (
+            "GamepadKeys",
+            "ImuInfo",
+            "JointCommand",
+            "JointOverrideCommand",
+            "JointState",
+            "MotionState",
+            "MotorState",
+            "BatteryInfo",
+            "ParallelParserType",
+            "Tts",
+            "JointMotionPlanRequest",
+            "JointMotionPlanState",
+        ):
+            setattr(proto_msg, cls_name, type(cls_name, (_StubMsg,), {}))
+        proto_srv = types.ModuleType("interface_protocol.srv")
+        proto_srv.EnableMotor = types.SimpleNamespace(Request=type("Request", (), {"enable": False}))
+        sys.modules.update(
+            {
+                "interface_protocol": _pkg("interface_protocol"),
+                "interface_protocol.msg": proto_msg,
+                "interface_protocol.srv": proto_srv,
+            }
+        )
+        device_mod = importlib.import_module("device")
+        main_mod = importlib.import_module("main")
+        yield device_mod, main_mod
+    finally:
+        sys.modules.clear()
+        sys.modules.update(saved)
+
+
+# ── Helpers & Test Doubles ────────────────────────────────────────────────────
+
+
+class _VirtualClock:
+    """Thread-safe deterministic clock whose sleeper advances virtual time and yields."""
+
+    def __init__(self, start: float = 100.0):
+        self._lock = threading.Lock()
+        self._now = float(start)
+
+    def __call__(self) -> float:
+        with self._lock:
+            return self._now
+
+    def advance(self, dt: float) -> float:
+        with self._lock:
+            self._now += float(dt)
+            return self._now
+
+    def sleeper(self, dt: float) -> None:
+        self.advance(dt)
+        time.sleep(0.0005)
+
+
+class _FakeState:
+    """Minimal StatePlugin double providing motion_state, battery, and motor_health."""
+
+    def __init__(
+        self,
+        *,
+        motion: str = "lower_body_balance",
+        battery_stale: bool = False,
+        battery_enabled: bool = True,
+        battery_error: int = 0,
+        motor_stale: bool = False,
+        offline_idx: int | None = None,
+        disabled_idx: int | None = None,
+        error_idx: int | None = None,
+    ):
+        self.motion = motion
+        self.battery_stale = battery_stale
+        self.battery_enabled = battery_enabled
+        self.battery_error = battery_error
+        self.motor_stale = motor_stale
+        self.offline = [0] * 25
+        self.enabled = [1] * 25
+        self.error_code = [0] * 25
+        if offline_idx is not None:
+            self.offline[offline_idx] = 1
+        if disabled_idx is not None:
+            self.enabled[disabled_idx] = 0
+        if error_idx is not None:
+            self.error_code[error_idx] = 7
+
+    def current_motion(self) -> tuple[str, list[str]]:
+        return self.motion, ["passive", "lower_body_balance", "rl_basic"]
+
+    def _snapshot(self, name: str) -> dict:
+        if name == "battery":
+            return {
+                "stale": self.battery_stale,
+                "enabled": self.battery_enabled,
+                "error_code": self.battery_error,
+            }
+        if name == "motor_health":
+            return {
+                "stale": self.motor_stale,
+                "offline": list(self.offline),
+                "enabled": list(self.enabled),
+                "error_code": list(self.error_code),
+            }
+        return {"stale": True}
+
+
+class _FakePublisher:
+    """Captures JointOverrideCommand payloads and optionally tracks position targets."""
+
+    def __init__(self, on_publish=None):
+        self.messages: list[AT._SimpleOverrideMsg] = []
+        self.fail_next = False
+        self.fail_all = False
+        self._lock = threading.Lock()
+        self._on_publish = on_publish
+
+    def publish(self, msg: AT._SimpleOverrideMsg) -> None:
+        with self._lock:
+            if self.fail_all or self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("simulated ros2 publish failure")
+            copied = AT._SimpleOverrideMsg()
+            copied.weight = msg.weight
+            copied.joint_indices = list(msg.joint_indices)
+            copied.position = list(msg.position)
+            copied.velocity = list(msg.velocity)
+            copied.feed_forward_torque = list(msg.feed_forward_torque)
+            copied.torque = list(msg.torque)
+            copied.stiffness = list(msg.stiffness)
+            copied.damping = list(msg.damping)
+            self.messages.append(copied)
+        if self._on_publish is not None:
+            self._on_publish(copied)
+
+    def snapshot(self) -> list[AT._SimpleOverrideMsg]:
+        with self._lock:
+            return list(self.messages)
+
+
+class _TeachHarness:
+    """Wires T800ArmTeachController + both plugins with virtual clock & simulated arm."""
+
+    def __init__(self, tmp_path: Path, *, config_overrides: dict | None = None):
+        self.clock = _VirtualClock()
+        self.state = _FakeState()
+        self.acp_events: list[tuple[str, str, dict, str]] = []
+        self.auto_track = True
+        self.positions_rad = [0.0] * 25
+        self.velocities_rad_s = [0.0] * 25
+        self.imu_roll = 0.0
+        self.imu_pitch = 0.0
+        self.keep_telemetry_fresh = True
+
+        teach_cfg = {
+            "db_path": str(tmp_path / "teach.db"),
+            "gravity_scale": 0.90,
+            "record_hz": 50.0,
+            "control_rate_hz": 100.0,
+            "return_speed_pct": 80.0,
+            "max_tracking_error_deg": 25.0,
+            "max_drag_speed_rad_s": 3.0,
+            "max_tilt_rad": 0.25,
+            "feedback_timeout_sec": 0.5,
+            "imu_timeout_sec": 0.5,
+        }
+        if config_overrides:
+            teach_cfg.update(config_overrides)
+        self.config = {"plugins": {"arm_teach": teach_cfg}}
+
+        self.controller = AT.T800ArmTeachController(
+            self.config,
+            None,
+            self.state,
+            acp_notify=self._record_acp,
+            clock=self.clock,
+            sleeper=self.clock.sleeper,
+        )
+        self.pub = _FakePublisher(on_publish=self._handle_pub)
+        self.controller._override_pub = self.pub
+        self.p2p = AT.Point2PointTeachPlugin(self.controller)
+        self.traj = AT.TrajectoryTeachPlugin(self.controller)
+        self.interrupt_group = None
+        self.controller.start()
+        self.push_telemetry()
+
+    def _record_acp(self, action_id: str, status: str, result: dict, plugin: str) -> bool:
+        self.acp_events.append((action_id, status, dict(result), plugin))
+        return True
+
+    def _handle_pub(self, msg: AT._SimpleOverrideMsg) -> None:
+        if self.auto_track and msg.weight > 0.0 and msg.stiffness and max(msg.stiffness) > 0.0:
+            for idx, q_rad, dq_rad_s in zip(msg.joint_indices, msg.position, msg.velocity):
+                self.positions_rad[idx] = float(q_rad)
+                self.velocities_rad_s[idx] = float(dq_rad_s)
+        if self.keep_telemetry_fresh:
+            self.push_telemetry()
+
+    def push_telemetry(self) -> None:
+        self.controller._on_joint_state(
+            types.SimpleNamespace(
+                position=list(self.positions_rad),
+                velocity=list(self.velocities_rad_s),
+            )
+        )
+        self.controller._on_imu(
+            types.SimpleNamespace(
+                rpy=types.SimpleNamespace(x=self.imu_roll, y=self.imu_pitch)
+            )
+        )
+
+    def set_arm_deg(self, side: str, angles_deg: list[float], vel_rad_s: list[float] | None = None) -> None:
+        for idx, deg in zip(TD.ARM_INDICES[side], angles_deg):
+            self.positions_rad[idx] = math.radians(deg)
+        if vel_rad_s is not None:
+            for idx, v in zip(TD.ARM_INDICES[side], vel_rad_s):
+                self.velocities_rad_s[idx] = float(v)
+        self.push_telemetry()
+
+
+def _wait_until(predicate, timeout_s: float = 4.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.005)
+    raise AssertionError("timed out waiting for condition")
+
+
+# ── A. teach_dynamics tests ───────────────────────────────────────────────────
+
+
+def _numerical_potential_energy(
+    model: TD.T800ArmGravityModel,
+    side: str,
+    q_arm_rad: list[float],
+    torso_yaw_rad: float,
+    imu_roll_rad: float,
+    imu_pitch_rad: float,
+) -> float:
+    q_map = {TD.TORSO_JOINT_NAME: torso_yaw_rad}
+    for name, val in zip(TD.ARM_JOINT_NAMES[side], q_arm_rad):
+        q_map[name] = val
+    g_base = TD._rpy_to_rot(imu_roll_rad, imu_pitch_rad, 0.0).T @ TD._WORLD_GRAVITY
+    pos = np.zeros(3, dtype=np.float64)
+    rot = np.eye(3, dtype=np.float64)
+    energy = 0.0
+    for step in model._chains[side]:
+        pos = pos + rot @ step.xyz
+        rot = rot @ step.rot_offset
+        if step.joint_type == "revolute":
+            rot = rot @ TD._axis_angle_rot(step.axis, q_map[step.joint_name])
+        com_world = pos + rot @ step.com_local
+        energy += -step.mass * float(np.dot(g_base, com_world))
+    return energy
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_gravity_torques_match_finite_difference_potential_energy(side: str) -> None:
+    model = TD.T800ArmGravityModel()
+    q = [math.radians(v) for v in (-39.1, 10.3 if side == "right" else -10.3, 12.0, -78.9, 15.0)]
+    analytic = model.gravity_torques(side, q, torso_yaw_rad=0.18, imu_roll_rad=0.04, imu_pitch_rad=-0.05)
+
+    eps = 1e-6
+    for idx in range(TD.ARM_DOF):
+        q_hi = list(q)
+        q_lo = list(q)
+        q_hi[idx] += eps
+        q_lo[idx] -= eps
+        d_u = (
+            _numerical_potential_energy(model, side, q_hi, 0.18, 0.04, -0.05)
+            - _numerical_potential_energy(model, side, q_lo, 0.18, 0.04, -0.05)
+        ) / (2.0 * eps)
+        assert abs(analytic[idx] - d_u) < 1e-6
+
+
+def test_stage0_calibrated_right_arm_pose_gravity_sign_and_magnitude() -> None:
+    model = TD.T800ArmGravityModel()
+    q_rad = [math.radians(v) for v in (-39.1, 10.3, 0.2, -78.9, 3.7)]
+    ff, soft_clipped, clamped = model.drag_feedforward("right", q_rad, scale=0.90)
+    assert soft_clipped == [False] * 5
+    assert clamped == [False] * 5
+    assert math.isclose(ff[0], -8.42, abs_tol=0.15)
+    assert math.isclose(ff[3], -2.29, abs_tol=0.15)
+
+
+def test_drag_feedforward_soft_limits_clamping_and_validation() -> None:
+    model = TD.T800ArmGravityModel()
+    lo_rad, hi_rad = model.limits_rad("right", margin_rad=0.0)
+
+    # Pose near lower limit on elbow (axis 3) where gravity torque is negative (outward).
+    q_near_lo = [0.0, 0.0, 0.0, lo_rad[3] + 0.02, 0.0]
+    raw_tau = model.gravity_torques("right", q_near_lo)
+    assert raw_tau[3] < 0.0
+    ff, soft_clipped, _clamped = model.drag_feedforward(
+        "right", q_near_lo, scale=0.90, soft_limit_margin_rad=0.10
+    )
+    assert ff[3] == 0.0
+    assert soft_clipped[3] is True
+
+    # Pose near upper limit on elbow (axis 3) where gravity torque is positive (outward).
+    q_near_hi = [0.0, 0.0, 0.0, hi_rad[3] - 0.02, 0.0]
+    raw_hi = model.gravity_torques("right", q_near_hi)
+    assert raw_hi[3] > 0.0
+    ff_hi, soft_hi, _ = model.drag_feedforward(
+        "right", q_near_hi, scale=0.90, soft_limit_margin_rad=0.10
+    )
+    assert ff_hi[3] == 0.0
+    assert soft_hi[3] is True
+
+    # Near lower shoulder limit where gravity torque is positive (inward) stays active.
+    q_inward = [lo_rad[0] + 0.02, 0.0, 0.0, -1.2, 0.0]
+    ff_in, soft_in, _ = model.drag_feedforward(
+        "right", q_inward, scale=0.90, soft_limit_margin_rad=0.10
+    )
+    assert soft_in[0] is False
+    assert ff_in[0] > 0.0
+
+    # Hard torque ceiling clamps and reports clamped flags.
+    ff_capped, _s, clamped = model.drag_feedforward(
+        "right",
+        [math.radians(-45.0), 0.0, 0.0, math.radians(-80.0), 0.0],
+        scale=1.0,
+        max_torque_nm=(2.0, 2.0, 2.0, 1.0, 1.0),
+    )
+    assert clamped[0] is True and math.isclose(abs(ff_capped[0]), 2.0)
+    assert clamped[3] is True and math.isclose(abs(ff_capped[3]), 1.0)
+
+    pb_capped = model.playback_feedforward(
+        "left",
+        [math.radians(-45.0), 0.0, 0.0, math.radians(-80.0), 0.0],
+        scale=1.0,
+        max_torque_nm=(2.0, 2.0, 2.0, 1.0, 1.0),
+    )
+    assert abs(pb_capped[0]) <= 2.0 + 1e-9
+
+    with pytest.raises(ValueError):
+        model.gravity_torques("center", [0.0] * 5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        model.limits_rad("left", margin_rad=10.0)
+
+
+# ── B. teach_store tests ──────────────────────────────────────────────────────
+
+
+def test_store_points_sequences_and_side_isolation(tmp_path: Path) -> None:
+    store = TeachStore(tmp_path / "teach.db")
+    p_left = store.record("left", "home", [0.0, 5.0, 0.0, -20.0, 0.0])
+    p_right = store.record("right", "home", [0.0, -5.0, 0.0, -20.0, 0.0])
+    assert p_left["side"] == "left"
+    assert p_right["side"] == "right"
+
+    store.record("right", "pick", [-30.0, -10.0, 5.0, -70.0, 0.0])
+    with pytest.raises(ValueError, match="同侧已有同名点"):
+        store.record("right", "pick", [0.0] * 5)
+
+    seq = store.save_sequence("right", "cycle", ["home", "pick", "home"])
+    assert seq["points"] == ["home", "pick", "home"]
+    # Overwriting sequence updates in place cleanly.
+    store.save_sequence("right", "cycle", ["pick", "home"])
+    loaded = store.get("right", "sequence", "cycle")
+    assert [item["name"] for item in loaded] == ["pick", "home"]
+
+    # Point referenced by sequence cannot be deleted until sequence is removed.
+    with pytest.raises(ValueError, match="序列引用"):
+        store.delete("right", "point", "pick")
+    store.delete("right", "sequence", "cycle")
+    deleted = store.delete("right", "point", "pick")
+    assert deleted["deleted"] == "pick"
+
+    listing = store.list("left")
+    assert listing == {"side": "left", "points": ["home"], "sequences": {}}
+
+    with pytest.raises(ValueError):
+        label("   ")
+    with pytest.raises(ValueError):
+        label("bad\x00name")
+
+
+def test_store_buffered_recording_and_interrupted_retention(tmp_path: Path) -> None:
+    store = TeachStore(tmp_path / "teach.db")
+
+    # Complete flow promotes interrupted_recordings -> trajectories cleanly.
+    raw = [(10.0 + i * 0.02, [float(i), 0.0, 0.0, -20.0, 0.0]) for i in range(6)]
+    with store.buffered_recording("left", "demo") as append:
+        for t, q in raw:
+            append(t, q)
+    store.save_trajectory("left", "demo", [(i * 0.02, q) for i, (_t, q) in enumerate(raw)], finish_recording=True)
+    assert len(store.trajectory("left", "demo")) == 6
+    assert store.partial_summary("left", "demo") is None
+
+    # Interrupted recording keeps partial frames and blocks replay.
+    with store.buffered_recording("left", "aborted") as append:
+        append(1.0, [0.0] * 5)
+        append(1.1, [5.0, 0.0, 0.0, -10.0, 0.0])
+    store.mark_interrupted("left", "aborted", "操作已中止")
+
+    partial = store.partial_summary("left", "aborted")
+    assert partial is not None and partial["complete"] is False and partial["samples"] == 2
+    assert store.has_trajectory_name("left", "aborted") is True
+    with pytest.raises(ValueError, match="不完整"):
+        store.trajectory("left", "aborted")
+
+    items = store.trajectories("left")
+    assert {item["name"]: item["complete"] for item in items} == {"aborted": False, "demo": True}
+    store.delete_trajectory("left", "aborted")
+    assert store.has_trajectory_name("left", "aborted") is False
+
+
+# ── C. trajectory_data tests ──────────────────────────────────────────────────
+
+
+def test_trim_edges_and_trajectory_operations() -> None:
+    idle = [0.0, 0.0, 0.0, -20.0, 0.0]
+    mid = [-20.0, 5.0, 0.0, -60.0, 5.0]
+    samples = [
+        (5.0, idle),
+        (5.1, idle),
+        (5.2, [-10.0, 2.0, 0.0, -40.0, 2.0]),
+        (5.25, [-15.0, 3.5, 0.0, -50.0, 3.5]),
+        (5.3, mid),
+        (5.4, mid),
+        (5.5, mid),
+    ]
+    trimmed = TR.trim_edges(samples)
+    assert trimmed[0][0] == 0.0
+    assert trimmed[0][1] == idle
+    assert trimmed[-1][1] == mid
+    assert len(trimmed) == 4  # preserves 1 stationary boundary frame on each end
+
+    with pytest.raises(ValueError, match="未检测到有效运动"):
+        TR.trim_edges([(0.0, idle), (0.1, idle), (0.2, idle)])
+
+    trace = TR.Trajectory(trimmed)
+    assert math.isclose(trace.duration, 0.2)
+    assert math.isclose(trace.at(0.1)[0], -10.0)
+    assert trace.vel_at(0.0) == [0.0] * 5
+    assert trace.vel_at(trace.duration) == [0.0] * 5
+    assert "0.25x" in trace.allowed_rates()
+    assert len(trace.path()) >= 2
+
+    with pytest.raises(ValueError, match="严格递增"):
+        TR.Trajectory([(0.0, idle), (0.0, mid)])
+    with pytest.raises(ValueError, match="时间范围无效"):
+        TR.Trajectory([(1.0, idle), (2.0, mid)])
+
+
+def test_waypoint_trajectory_quintic_and_blended_c1_continuity() -> None:
+    start = [0.0, 0.0, 0.0, -15.0, 0.0]
+    waypoints = [[-30.0, 10.0, 0.0, -60.0, 10.0], [-10.0, -5.0, 5.0, -30.0, 0.0]]
+
+    q_traj = TR.build_waypoint_trajectory(start, waypoints, speed_pct=50.0, blend_deg=0.0)
+    assert q_traj.duration > 0.2
+    assert q_traj.vel_at(0.0) == [0.0] * 5
+    assert q_traj.vel_at(q_traj.duration) == [0.0] * 5
+    assert TR.distance(q_traj.at(q_traj.duration), waypoints[-1]) < 1e-9
+
+    b_traj = TR.build_waypoint_trajectory(start, waypoints, speed_pct=50.0, blend_deg=5.0)
+    assert b_traj.duration > 0.2
+    assert TR.distance(b_traj.at(0.0), start) < 1e-9
+    assert TR.distance(b_traj.at(b_traj.duration), waypoints[-1]) < 1e-9
+    assert b_traj.vel_at(0.0) == [0.0] * 5
+    assert b_traj.vel_at(b_traj.duration) == [0.0] * 5
+
+    # Check C1 position and velocity continuity across dense time grid.
+    steps = 300
+    prev_p, prev_v = b_traj.sample(0.0)
+    dt = b_traj.duration / steps
+    for k in range(1, steps):
+        p, v = b_traj.sample(k * dt)
+        assert max(abs(a - b) for a, b in zip(p, prev_p)) < 2.0
+        # Acceleration is bounded on finite steps (no velocity discontinuity jump).
+        assert max(abs(a - b) for a, b in zip(v, prev_v)) < 25.0
+        prev_p, prev_v = p, v
+
+    noop = TR.build_waypoint_trajectory(start, [start])
+    assert noop.duration == 0.0
+
+
+# ── D. Point2Point & Trajectory Plugin End-to-End Tests ───────────────────────
+
+
+def test_p2p_tool_schema_and_confirm_gates(tmp_path: Path) -> None:
+    env = _TeachHarness(tmp_path)
+    tool = env.p2p.get_tool()
+    assert tool["name"] == "point2point_teach"
+    assert tool["type"] == "actuator"
+    schema = tool["inputSchema"]
+    assert schema["x-resource"] == "arm"
+    assert schema["x-is-dangerous"] is True
+    assert schema["properties"]["confirm"]["default"] is False
+    assert schema["x-completion"]["actions"] == ["play"]
+
+    no_confirm = env.p2p.dispatch("begin_drag", {"side": "right"})
+    assert no_confirm["state"] == "error" and no_confirm["code"] == "confirm_required"
+
+
+def test_p2p_full_lifecycle_drag_record_sequence_play_and_acp(tmp_path: Path) -> None:
+    env = _TeachHarness(tmp_path)
+    env.set_arm_deg("right", [0.0, 5.0, 0.0, -25.0, 0.0])
+
+    drag_res = env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})
+    assert drag_res["state"] == "dragging"
+    _wait_until(lambda: any(m.weight == 1.0 and m.stiffness == [0.0] * 5 for m in env.pub.snapshot()))
+
+    env.set_arm_deg("right", [-25.0, 10.0, 0.0, -65.0, 5.0])
+    r1 = env.p2p.dispatch("record_point", {"side": "right", "name": "P1"})
+    assert r1["name"] == "P1"
+
+    env.set_arm_deg("right", [-40.0, 12.0, 0.0, -80.0, 10.0])
+    r2 = env.p2p.dispatch("record_point", {"side": "right", "name": "P2"})
+    assert r2["name"] == "P2"
+
+    end_res = env.p2p.dispatch("end_drag", {})
+    assert end_res["state"] == "drag_ended"
+    assert env.p2p.motion_active() is False
+    # Verify release frames (weight=0) were sent at exit.
+    assert env.pub.snapshot()[-1].weight == 0.0
+
+    seq_res = env.p2p.dispatch("save_sequence", {"side": "right", "name": "S1", "point_names": '["P1","P2"]'})
+    assert seq_res["points"] == ["P1", "P2"]
+
+    preview = env.p2p.dispatch("preview", {"side": "right", "kind": "sequence", "name": "S1"})
+    assert preview["within_limits"] is True and len(preview["points"]) == 2
+
+    env.pub.messages.clear()
+    play_res = env.p2p.dispatch(
+        "play",
+        {"side": "right", "kind": "sequence", "name": "S1", "speed_pct": 80, "blend_deg": 2.0, "confirm": True},
+    )
+    action_id = play_res["action_id"]
+    _wait_until(lambda: len(env.acp_events) == 1)
+
+    aid, acp_status, payload, plugin = env.acp_events[0]
+    assert aid == action_id and acp_status == "completed" and plugin == "point2point_teach"
+    assert payload["points"] == 2
+    assert any(m.weight == 1.0 and max(m.stiffness) > 0.0 for m in env.pub.snapshot())
+    assert env.pub.snapshot()[-1].weight == 0.0
+    assert env.p2p.dispatch("status", {})["state"] == "idle"
+
+
+def test_trajectory_record_play_pause_set_rate_resume_and_acp(tmp_path: Path) -> None:
+    env = _TeachHarness(tmp_path)
+    env.set_arm_deg("left", [0.0, 0.0, 0.0, -20.0, 0.0])
+
+    # Build a smooth >2.5s trajectory directly or via drag+record so pause() has time to ramp.
+    # Let's exercise start_recording -> motion -> stop_recording via controller drag first!
+    rec_start = env.traj.dispatch("start_recording", {"side": "left", "name": "wave", "confirm": True})
+    assert rec_start["state"] == "recording"
+
+    _wait_until(lambda: env.traj.dispatch("status", {}).get("samples", 0) >= 2)
+    # Drive arm slowly over ~3.0 s of virtual time (120 steps * 0.025 s).
+    for i in range(1, 121):
+        frac = i / 120.0
+        pose = [-35.0 * frac, 5.0 * frac, 0.0, -20.0 - 50.0 * frac, 0.0]
+        env.set_arm_deg("left", pose)
+        time.sleep(0.002)
+    _wait_until(lambda: env.traj.dispatch("status", {}).get("elapsed_s", 0.0) >= 1.8)
+
+    stop_rec = env.traj.dispatch("stop_recording", {})
+    assert stop_rec["state"] == "saved" and stop_rec["duration_s"] >= 1.0
+    assert env.traj.motion_active() is False
+
+    preview = env.traj.dispatch("preview", {"side": "left", "name": "wave"})
+    assert preview["within_limits"] is True and "0.5x" in preview["allowed_rates"]
+
+    # Move arm slightly away from start so _approach_start runs before playback.
+    env.set_arm_deg("left", [-10.0, 0.0, 0.0, -30.0, 0.0])
+    play_res = env.traj.dispatch(
+        "play", {"side": "left", "name": "wave", "timing": "recorded", "rate": "1x", "confirm": True}
+    )
+    aid1 = play_res["action_id"]
+    _wait_until(lambda: env.traj.dispatch("status", {}).get("state") == "playing")
+
+    paused = env.traj.dispatch("pause", {})
+    assert paused["state"] == "paused"
+    _wait_until(lambda: any(e[0] == aid1 and e[1] == "cancelled" for e in env.acp_events))
+    pause_acp = next(e for e in env.acp_events if e[0] == aid1)
+    assert pause_acp[2]["reason"] == "paused"
+
+    # While paused, active gravity+position hover hold remains published (weight=1.0).
+    env.pub.messages.clear()
+    _wait_until(lambda: len(env.pub.snapshot()) >= 3)
+    assert all(m.weight == 1.0 and max(m.stiffness) > 0.0 for m in env.pub.snapshot())
+
+    # Rate adjustment succeeds while paused and requires confirm.
+    assert env.traj.dispatch("set_rate", {"rate": "0.5x"})["code"] == "confirm_required"
+    assert env.traj.dispatch("set_rate", {"rate": "0.5x", "confirm": True})["rate"] == "0.5x"
+
+    resumed = env.traj.dispatch("resume", {"confirm": True})
+    aid2 = resumed["action_id"]
+    assert aid2 != aid1 and resumed["rate"] == "0.5x"
+
+    _wait_until(lambda: any(e[0] == aid2 and e[1] == "completed" for e in env.acp_events), timeout_s=8.0)
+    assert env.pub.snapshot()[-1].weight == 0.0
+    assert env.traj.motion_active() is False
+
+
+def test_trajectory_resume_rejects_external_arm_drift(tmp_path: Path) -> None:
+    env = _TeachHarness(tmp_path)
+    samples = [(i * 0.1, [-float(i) * 2.0, 0.0, 0.0, -20.0 - float(i) * 2.0, 0.0]) for i in range(25)]
+    env.controller.store.save_trajectory("right", "hold_test", samples)
+    env.set_arm_deg("right", samples[0][1])
+
+    play_res = env.traj.dispatch("play", {"side": "right", "name": "hold_test", "confirm": True})
+    aid1 = play_res["action_id"]
+    _wait_until(lambda: env.traj.dispatch("status", {}).get("state") == "playing")
+
+    paused = env.traj.dispatch("pause", {})
+    assert paused["state"] == "paused"
+
+    # Freeze auto_track and displace shoulder by 15 degrees (exceeds tolerance <= 5 deg).
+    env.auto_track = False
+    cur_deg = [math.degrees(env.positions_rad[idx]) for idx in TD.ARM_INDICES["right"]]
+    cur_deg[0] -= 15.0
+    env.set_arm_deg("right", cur_deg)
+
+    resumed = env.traj.dispatch("resume", {"confirm": True})
+    aid2 = resumed["action_id"]
+    _wait_until(lambda: any(e[0] == aid2 for e in env.acp_events))
+    err_acp = next(e for e in env.acp_events if e[0] == aid2)
+    assert err_acp[1] == "error" and "偏离" in err_acp[2]["error"]
+    assert env.pub.snapshot()[-1].weight == 0.0
+    assert aid1 != aid2
+
+
+def test_trajectory_path_mode_and_stop_motion_keeps_partial_recording(tmp_path: Path) -> None:
+    env = _TeachHarness(tmp_path)
+    samples = [(i * 0.05, [-float(i) * 1.5, 0.0, 0.0, -20.0 - float(i), 0.0]) for i in range(16)]
+    env.controller.store.save_trajectory("left", "path_demo", samples)
+    env.set_arm_deg("left", [0.0, 0.0, 0.0, -20.0, 0.0])
+
+    play_res = env.traj.dispatch(
+        "play", {"side": "left", "name": "path_demo", "timing": "path", "speed_pct": 80, "confirm": True}
+    )
+    aid = play_res["action_id"]
+    _wait_until(lambda: len(env.acp_events) == 1)
+    assert env.acp_events[0][0] == aid and env.acp_events[0][1] == "completed"
+
+    # Start recording then interrupt via stop_motion -> partial frames kept, playback blocked.
+    env.traj.dispatch("start_recording", {"side": "left", "name": "cut_short", "confirm": True})
+    env.set_arm_deg("left", [-15.0, 0.0, 0.0, -35.0, 0.0])
+    _wait_until(lambda: env.traj.dispatch("status", {}).get("samples", 0) >= 2)
+
+    stopped = env.traj.dispatch("stop_motion", {})
+    assert stopped["state"] == "stopped"
+    assert env.traj.dispatch("status", {})["last_operation"]["state"] == "cancelled"
+    partial_preview = env.traj.dispatch("preview", {"side": "left", "name": "cut_short"})
+    assert partial_preview["complete"] is False and partial_preview["samples"] >= 1
+    assert env.traj.dispatch("play", {"side": "left", "name": "cut_short", "confirm": True})["state"] == "error"
+
+
+def test_safety_gates_fail_closed_and_release_failed_recovery(tmp_path: Path) -> None:
+    env = _TeachHarness(tmp_path)
+
+    # 1. Wrong lower-body motion state rejected.
+    env.state.motion = "rl_basic"
+    res = env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})
+    assert res["code"] == "not_ready" and "lower_body_balance" in res["error"]
+    env.state.motion = "lower_body_balance"
+
+    # 2. Motor fault rejected.
+    env.state.error_code[TD.ARM_INDICES["right"][1]] = 9
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["code"] == "not_ready"
+    env.state.error_code[TD.ARM_INDICES["right"][1]] = 0
+
+    # 3. Excessive IMU tilt aborts active drag and releases.
+    env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})
+    _wait_until(lambda: env.p2p.motion_active())
+    env.imu_pitch = 0.35
+    env.push_telemetry()
+    _wait_until(lambda: not env.p2p.motion_active())
+    assert env.p2p.dispatch("status", {})["last_operation"]["state"] == "error"
+    assert env.pub.snapshot()[-1].weight == 0.0
+    env.imu_pitch = 0.0
+    env.push_telemetry()
+
+    # 4. Excessive drag velocity aborts drag and releases.
+    env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})
+    _wait_until(lambda: env.p2p.motion_active())
+    env.set_arm_deg("right", [0.0, 0.0, 0.0, -30.0, 0.0], vel_rad_s=[0.0, 0.0, 0.0, 4.5, 0.0])
+    _wait_until(lambda: not env.p2p.motion_active())
+    assert env.p2p.dispatch("status", {})["last_operation"]["state"] == "error"
+    env.set_arm_deg("right", [0.0, 0.0, 0.0, -30.0, 0.0], vel_rad_s=[0.0] * 5)
+
+    # 5. Stale telemetry aborts drag.
+    env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})
+    _wait_until(lambda: env.p2p.motion_active())
+    env.keep_telemetry_fresh = False
+    _wait_until(lambda: not env.p2p.motion_active())
+    assert env.p2p.dispatch("status", {})["last_operation"]["state"] == "error"
+    env.keep_telemetry_fresh = True
+    env.push_telemetry()
+
+    # 6. Excessive playback tracking error aborts playback cleanly.
+    env.controller.store.record("right", "far_pt", [-50.0, 0.0, 0.0, -80.0, 0.0])
+    env.set_arm_deg("right", [0.0, 0.0, 0.0, -20.0, 0.0])
+    env.auto_track = False
+    play_res = env.p2p.dispatch(
+        "play", {"side": "right", "kind": "point", "name": "far_pt", "speed_pct": 100, "confirm": True}
+    )
+    aid = play_res["action_id"]
+    _wait_until(lambda: any(e[0] == aid for e in env.acp_events))
+    assert next(e for e in env.acp_events if e[0] == aid)[1] == "error"
+    env.auto_track = True
+
+    # 7. Release failure marks sticky _release_failed until stop_motion succeeds.
+    env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})
+    _wait_until(lambda: env.p2p.motion_active())
+    env.pub.fail_all = True
+    fail_stop = env.p2p.dispatch("end_drag", {})
+    assert fail_stop["code"] == "override_release_failed"
+    assert env.p2p.motion_active() is True
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["code"] == "override_release_failed"
+
+    env.pub.fail_all = False
+    recovered = env.p2p.dispatch("stop_motion", {})
+    assert recovered["release_failed"] is False
+    assert env.p2p.motion_active() is False
+
+
+def test_cross_card_exclusivity_and_bundle_arbitration(tmp_path: Path) -> None:
+    env = _TeachHarness(tmp_path)
+
+    class _FakeMotionCard:
+        PREFIX = "motion_recorder"
+
+        def __init__(self):
+            self.active = True
+
+        def motion_active(self) -> bool:
+            return self.active
+
+        def halt(self) -> dict:
+            self.active = False
+            return {"state": "stopped"}
+
+    with _with_ros_stubs() as (device_mod, _main_mod):
+        other = _FakeMotionCard()
+        group = device_mod.MotionInterruptGroup()
+        group.register("motion_recorder", other.halt, other.motion_active)
+        group.register("point2point_teach", env.p2p.halt, env.p2p.motion_active)
+        group.register("trajectory_teach", env.traj.halt, env.traj.motion_active)
+        env.p2p.set_interrupt_group(group)
+        env.traj.set_interrupt_group(group)
+
+        blocked = env.p2p.dispatch("begin_drag", {"side": "left", "confirm": True})
+        assert blocked["code"] == "motion_busy" and "motion_recorder" in blocked["blocking_outputs"]
+
+        other.active = False
+        assert env.p2p.dispatch("begin_drag", {"side": "left", "confirm": True})["state"] == "dragging"
+        _wait_until(lambda: env.p2p.motion_active())
+
+        # Sibling teach card is refused while p2p owns hardware, and sibling stop() must not kill owner.
+        sib = env.traj.dispatch("start_recording", {"side": "right", "name": "nope", "confirm": True})
+        assert sib["code"] == "motion_busy" and "point2point_teach" in sib["blocking_outputs"]
+        assert env.traj.dispatch("stop", {})["state"] == "idle"
+        assert env.p2p.motion_active() is True
+
+        # Self-arbitrated actions remain allowed while drag is active.
+        assert env.p2p.needs_exclusive_output("begin_drag", {}) is True
+        assert env.p2p.needs_exclusive_output("end_drag", {}) is False
+        assert env.p2p.needs_exclusive_output("record_point", {}) is False
+        assert env.traj.needs_exclusive_output("pause", {}) is False
+        assert env.traj.needs_exclusive_output("resume", {}) is True
+
+        assert env.p2p.dispatch("stop_motion", {})["state"] == "stopped"
+        assert env.p2p.dispatch("status", {})["last_operation"]["state"] == "cancelled"
+        assert env.p2p.motion_active() is False
+
+
+# ── E. Package Wiring Contracts ───────────────────────────────────────────────
+
+
+def test_t800_package_wiring_and_metadata_contracts() -> None:
+    with _with_ros_stubs() as (_device_mod, t800_main):
+        assert "point2point_teach" in t800_main.T800DeviceBundle._MOTION_OUTPUT_TOOLS
+        assert "trajectory_teach" in t800_main.T800DeviceBundle._MOTION_OUTPUT_TOOLS
+        for act in ("stop_motion", "end_drag", "stop_recording"):
+            assert act in t800_main.T800DeviceBundle._STOP_ACTIONS
+
+    cfg = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+    plugins = cfg["plugins"]
+    assert "arm_teach" in plugins
+    assert plugins["point2point_teach"]["enabled"] is True
+    assert plugins["trajectory_teach"]["enabled"] is True
+
+    driver_meta = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
+    card_names = [card["name"] for card in driver_meta["cards"]]
+    assert "point2point_teach" in card_names
+    assert "trajectory_teach" in card_names
+
+    dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
+    for mod in ("teach_dynamics.py", "teach_store.py", "trajectory_data.py", "arm_teach.py"):
+        assert mod in dockerfile
