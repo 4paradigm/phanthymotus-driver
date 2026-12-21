@@ -231,6 +231,8 @@ class PiperForceInteractPlugin:
         }
         schema = action_schema(
             {
+                "start": ([], "Prepare the card for handover without moving the gripper."),
+                "stop": ([], "Cancel handover, stop the card and revoke manual motion permission."),
                 "read_effort": ([], "Read fresh 6-axis motor effort, gripper torque, temperatures, and collision/stall flags (read-only)."),
                 "handover_give": (
                     ["workspace_clear", "threshold_nm", "timeout_s", "confirm_samples", "open_width_mm", "torque_nm"],
@@ -240,7 +242,7 @@ class PiperForceInteractPlugin:
                     ["workspace_clear", "threshold_nm", "timeout_s", "confirm_samples", "close_width_mm", "torque_nm"],
                     "Monitor a pre-positioned arm for sustained object contact and close the gripper to receive it.",
                 ),
-                "stopmotion": ([], "Cancel any active handover wait immediately; never release motor torque."),
+                "stopmotion": ([], "Interrupt this handover, keeping the card started and manual permission unchanged."),
                 "info": ([], "Read card state, latest handover result, and passive effort snapshot."),
             },
             properties,
@@ -388,16 +390,17 @@ class PiperForceInteractPlugin:
             raise RuntimeError("Gripper disabled or faulted")
         if (target <= current.width_mm if action == "handover_give" else target >= current.width_mm):
             raise ValueError("Target width conflicts with the handover direction")
-        previous = getattr(driver, "require_control_permission", None)
-        driver.require_control_permission = self.runtime.require_motion_permission
-        try:
-            self._check_motion()
-            actual = driver.move_gripper(target, params["torque_nm"])
-            self._check_motion()
-        finally:
-            driver.require_control_permission = previous
+        self._check_motion()
+        actual = driver.move_gripper(
+            target, params["torque_nm"], require_permission=self._check_motion,
+            contact_samples=params["confirm_samples"] if action == "handover_receive" else 0,
+        )
+        self._check_motion()
+        contact = action == "handover_receive" and actual.width_mm > target + .5
         return {"state": "completed", "action": action, "triggered": True,
-                "gripper_moved": True, "trigger_delta_nm": delta, "trigger_source": source,
+                "gripper_moved": abs(actual.width_mm - current.width_mm) > .5,
+                "completion_reason": "torque_contact" if contact else "target_width",
+                "trigger_delta_nm": delta, "trigger_source": source,
                 "target_width_mm": target, "gripper": asdict(actual),
                 "effort_at_trigger": snap, "motor_torque_released": False}
 

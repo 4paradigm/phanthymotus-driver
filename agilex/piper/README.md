@@ -54,6 +54,11 @@ Start the card with the arm pre-positioned. Each `handover_give` (open) or
 `handover_receive` (close) requires manual motion permission and explicit
 `workspace_clear=true`. Confirm that fingers are clear of the gripper.
 The card samples a baseline and waits for consecutive fresh effort changes.
+For receive, `torque_contact` means the measured opening remained more than
+0.5 mm above target and stable within 0.5 mm at the configured torque limit
+for `confirm_samples` distinct post-command frames. The 0.5 mm tolerance
+matches the existing gripper arrival check. `target_width` reports position
+arrival. Neither outcome verifies object retention.
 Stale feedback aborts the attempt. The shared PiPER completion path reports
 fast outcomes directly and delivers longer tasks via ACP with a 120 s timeout
 to cover up to 90 s waiting plus gripper travel and delivery.

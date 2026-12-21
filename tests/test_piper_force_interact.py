@@ -8,10 +8,11 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import Mock, patch
 
 import yaml
 
-from agilex.piper.arm import ArmState, GripperState
+from agilex.piper.arm import ArmState, GripperState, PiperDriver
 from agilex.piper.force_interact import (
     HIGH_SPD_CAN_IDS,
     PiperForceInteractPlugin,
@@ -134,7 +135,7 @@ class _FakeDriver:
     def gripper_range(self):
         return 0.0, 70.0
 
-    def move_gripper(self, width_mm, torque_nm=0.5):
+    def move_gripper(self, width_mm, torque_nm=0.5, **kwargs):
         self.gripper_moves.append((float(width_mm), float(torque_nm)))
         self.gripper_width_mm = float(width_mm)
         return self.get_gripper()
@@ -164,6 +165,9 @@ class PiperForceInteractTests(unittest.TestCase):
         self.assertEqual(t["name"], "force_interact")
         self.assertFalse(t["multiInstance"])
         schema = t["inputSchema"]
+        for action in ("start", "stop"):
+            self.assertIn(action, schema["properties"]["action"]["enum"])
+            self.assertIn(action, schema["x-action-params"])
         self.assertEqual(schema["x-resource"], "arm")
         self.assertTrue(schema["x-is-dangerous"])
         self.assertEqual(schema["x-completion"]["actions"], ["handover_give", "handover_receive"])
@@ -358,7 +362,7 @@ class PiperForceInteractTests(unittest.TestCase):
                     if ticks >= 5:
                         driver.gripper_effort_nm = 1.
 
-                def moving(width, torque):
+                def moving(width, torque, **kwargs):
                     entered.set()
                     driver.cancelled.wait(2)
                     raise RuntimeError("Interrupted")
@@ -390,6 +394,65 @@ class PiperForceInteractTests(unittest.TestCase):
         runtime.completions.wait()
         self.assertFalse(runtime.receipts)
         self.assertEqual(runtime.completions.snapshot()[-1]["delivery"], "not_required")
+
+    def test_stopmotion_leaves_other_operation_alone(self):
+        driver = _FakeDriver()
+        runtime = _FakeRuntime(driver)
+        card = PiperForceInteractPlugin(runtime)
+        with runtime.operation("arm_control", "move"):
+            result = card.dispatch("stopmotion", {"_tool_name": "force_interact"})
+            self.assertFalse(result["cancel_requested"])
+            self.assertFalse(runtime.cancel.is_set())
+            self.assertFalse(driver.cancelled.is_set())
+
+    def test_receive_measured_contact_above_target_width(self):
+        driver = _FakeDriver()
+        driver.gripper_width_mm = 65.
+        driver._send_lock = threading.RLock()
+        driver._check_cancelled = PiperDriver._check_cancelled.__get__(driver)
+        driver._gripper_command = PiperDriver._gripper_command.__get__(driver)
+        driver.move_gripper = PiperDriver.move_gripper.__get__(driver)
+        driver.arm.GripperCtrl = Mock()
+        runtime = _FakeRuntime(driver)
+        card = PiperForceInteractPlugin(runtime)
+        args = {"_tool_name": "force_interact", "workspace_clear": True}
+        card.dispatch("start", args)
+        samples = 0
+
+        def advance(dt):
+            nonlocal samples
+            samples += 1
+            driver.refresh_timestamps(samples * .001)
+            if samples >= 5:
+                driver.arm.efforts_milli[2] = 900
+
+        card._sleep = advance
+        stamps = iter([.01, .01, .02, .03])
+
+        def blocked(dt):
+            driver.gripper_width_mm = 28.
+            driver.gripper_effort_nm = .5
+            driver.now = next(stamps)
+
+        driver.refresh_timestamps(0.)
+        with patch("agilex.piper.arm.time.time", return_value=.008), patch(
+                "agilex.piper.arm.time.sleep", side_effect=blocked):
+            result = card.dispatch("handover_receive", args)
+        self.assertEqual(driver.now, .03)
+        self.assertEqual(result["completion_reason"], "torque_contact")
+        self.assertEqual(result["gripper"]["width_mm"], 28.)
+        self.assertFalse(hasattr(driver, "require_control_permission"))
+
+    def test_revocation_prevents_followup_and_sends_only_measured_hold(self):
+        driver = PiperDriver()
+        driver.arm = Mock()
+        driver.get_state = _FakeDriver().get_state
+        driver.get_gripper = Mock(return_value=GripperState(28., .1, True, 0, time.time()))
+        driver.gripper_range = lambda: (0., 70.)
+        permission = Mock(side_effect=[None, RuntimeError("revoked")])
+        with self.assertRaisesRegex(RuntimeError, "revoked"):
+            driver.move_gripper(5., require_permission=permission)
+        self.assertEqual([c.args[0] for c in driver.arm.GripperCtrl.call_args_list], [5000, 28000])
 
     def test_effort_delta_helper(self):
         sample = {"joint_effort_nm": [0.1, 0.2, -0.5, 0.0, 0.0, 0.0], "gripper_effort_nm": 0.1}
