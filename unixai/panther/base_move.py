@@ -109,6 +109,11 @@ class BaseMovePlugin:
         self.trim_speed_rad = math.radians(min(float(config.get("trim_speed_deg_s", 8.0)),
                                                float(drive["max_angular_deg_s"])))
         self.trim_lead = float(config.get("trim_lead_s", 0.35))
+        # Nav2 ends a goal at full speed and the base coasts on for about
+        # speed x lead. Ask Nav2 for the target less that coast so the base
+        # stops near the target; the fine correction trims what is left.
+        self.drive_lead = float(config.get("nav2_lead_s", 0.34))
+        self.spin_lead = float(config.get("spin_lead_s", 0.40))
         self.trim_max_m = float(config.get("trim_max_m", 0.15))
         self.trim_max_rad = math.radians(float(config.get("trim_max_deg", 45.0)))
         self.trim_passes = int(config.get("trim_passes", 2))
@@ -131,7 +136,7 @@ class BaseMovePlugin:
                 and self.trim_tol_m > 0 and self.trim_tol_rad > 0 and self.trim_speed_mps > 0
                 and self.trim_speed_rad > 0 and self.trim_lead >= 0 and self.trim_passes >= 0
                 and self.trim_max_m > self.trim_tol_m and self.trim_max_rad > self.trim_tol_rad
-                and self.trim_pass_timeout > 0
+                and self.trim_pass_timeout > 0 and self.drive_lead >= 0 and self.spin_lead >= 0
                 and self.max_time > self.allowance_margin):
             raise ValueError("base_move bounds are inconsistent")
         self.lock = threading.RLock()
@@ -398,6 +403,7 @@ class BaseMovePlugin:
         if kind == "spin":
             self._check_spin_speed()
             allowance = self._allowance(math.radians(abs(target["angle_deg"])) / self.spin_speed)
+        lead = self._lead(kind, target)
         start_pose = self._odom_pose()
         if start_pose is None:
             raise RuntimeError("fresh /odom is required; Nav2 behaviors measure motion by odometry")
@@ -405,21 +411,34 @@ class BaseMovePlugin:
             if self.device._base_servo is not None:
                 self.device._base_servo.pause_for_explicit_command()
             self.device.base_check_available("base_move")
-            return self._send(action, kind, target, allowance, start_pose, generation)
+            return self._send(action, kind, target, allowance, start_pose, generation, lead)
 
-    def _send(self, action, kind, target, allowance, start_pose, generation):
+    def _lead(self, kind, target) -> float:
+        """Coast (m or rad) to take off the Nav2 goal; 0 when it would cut the goal below half.
+
+        Only with the fine correction on, which closes the remaining gap either way.
+        """
+        if not self.trim_enabled:
+            return 0.0
+        if kind == "spin":
+            lead, size = self.spin_speed * self.spin_lead, math.radians(abs(target["angle_deg"]))
+        else:
+            lead, size = target["speed_mps"] * self.drive_lead, abs(target["distance_m"])
+        return lead if size >= 2 * lead else 0.0
+
+    def _send(self, action, kind, target, allowance, start_pose, generation, lead=0.0):
         from builtin_interfaces.msg import Duration
         from nav2_msgs.action import BackUp, DriveOnHeading, Spin
 
         if kind == "spin":
             goal = Spin.Goal()
-            goal.target_yaw = math.radians(target["angle_deg"])
+            goal.target_yaw = math.radians(target["angle_deg"]) - math.copysign(lead, target["angle_deg"])
         else:
             goal = (DriveOnHeading if kind == "drive_on_heading" else BackUp).Goal()
             # Signed like the request: BackUp gets a negative x (backward
             # displacement). Humble's BackUp also takes -|x| and -|speed|
             # itself, so the sign only states the intent.
-            goal.target.x = target["distance_m"]
+            goal.target.x = target["distance_m"] - math.copysign(lead, target["distance_m"])
             goal.speed = target["speed_mps"]
         goal.time_allowance = Duration(sec=int(allowance), nanosec=int((allowance % 1) * 1e9))
         with self.lock:
@@ -434,7 +453,7 @@ class BaseMovePlugin:
                       "kind": kind, "target": target, "state": "accepting", "handle": None,
                       "started": time.monotonic(), "deadline": time.monotonic() + allowance + CANCEL_AFTER_S,
                       "accept_deadline": time.monotonic() + self.accept_timeout,
-                      "start_pose": start_pose, "feedback": None}
+                      "start_pose": start_pose, "feedback": None, "lead": lead}
             self.goal = record
             self._responses[record["action_id"]] = threading.Event()
             try:
@@ -444,8 +463,9 @@ class BaseMovePlugin:
                 self.goal = None
                 self._responses.pop(record["action_id"], None)
                 raise
-        print(f"[base_move] {record['action_id']} {action} {target} sent to Nav2 {kind}, "
-              f"allowance {allowance:.1f} s", flush=True)
+        shown = f"{math.degrees(lead):.1f} deg" if kind == "spin" else f"{lead:.3f} m"
+        print(f"[base_move] {record['action_id']} {action} {target} sent to Nav2 {kind} "
+              f"less a {shown} coast lead, allowance {allowance:.1f} s", flush=True)
         future.add_done_callback(lambda f: self._accepted(record, f))
         return {"state": "accepted", "action_id": ActionId(record["action_id"]), "action": action,
                 "target": target, "time_allowance_s": round(allowance, 1), "vendor_action": kind}
@@ -558,10 +578,12 @@ class BaseMovePlugin:
         return record["target"]["distance_m"] - (dx * math.cos(start[2]) + dy * math.sin(start[2]))
 
     def _trim(self, record) -> dict:
-        """Creep back over the coast, closed loop on /odom, at most trim_passes times.
+        """Creep to the target, closed loop on /odom, at most trim_passes times.
 
-        Only an overshoot is corrected, so the base only re-enters ground it has
-        just covered; a target not reached is left to the caller.
+        An overshoot is corrected back over ground the base has just covered. A
+        shortfall is corrected only within the coast lead taken off the Nav2
+        goal: Nav2 checked the costmap ahead of the base while it drove toward
+        that goal. A larger shortfall is left to the caller.
         """
         spin = record["kind"] == "spin"
         tol, limit = (self.trim_tol_rad, self.trim_max_rad) if spin else (self.trim_tol_m, self.trim_max_m)
@@ -578,7 +600,7 @@ class BaseMovePlugin:
             remaining = self._remaining(record, pose)
             if abs(remaining) <= tol:
                 break
-            if remaining * sign > 0:
+            if remaining * sign > record.get("lead", 0.0) + tol:
                 reason = "short_of_target"
                 break
             if abs(remaining) > limit:
@@ -710,6 +732,10 @@ class BaseMovePlugin:
             result["settled"] = record["settled"]
         if "fine_correction" in record:
             result["fine_correction"] = record["fine_correction"]
+        if record.get("lead"):
+            spin = record["kind"] == "spin"
+            result["nav2_lead_deg" if spin else "nav2_lead_m"] = round(
+                math.degrees(record["lead"]) if spin else record["lead"], 3)
         if traveled is not None:
             key = "nav2_turned_deg" if record["kind"] == "spin" else "nav2_distance_m"
             result[key] = round(math.degrees(traveled) if record["kind"] == "spin" else traveled, 3)

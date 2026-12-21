@@ -414,9 +414,18 @@ Nav2 ends the goal, so the card holds the chassis (`active.state: settling`;
 `settle_still_s` (0.3 s), at most `settle_timeout_s` (3 s), and reports
 `settled: true` or `false`.
 
+Coast lead: Nav2 commands full speed until the goal and the base then coasts
+on for about 0.34 s straight and 0.40 s in a spin (measured 2026-12-21: 5.0–5.2
+cm at 0.15 m/s, 20.9–25.6° at 57.3°/s). With the fine correction on, the card
+asks Nav2 for the target less speed × `nav2_lead_s` / `spin_lead_s` (a 90° turn
+becomes a 67° Spin, 0.3 m at 0.15 m/s a 0.249 m drive), so the base coasts to
+about the target in one motion and the correction only trims a few degrees or
+millimetres. No lead is taken off targets under twice the lead. The result
+gives `nav2_lead_deg` / `nav2_lead_m` when a lead was used.
+
 Fine correction: after a goal Nav2 reports as reached and a settled base, if
-`/odom` shows the base past the target by more than `trim_tolerance_m` (1 cm)
-or `trim_tolerance_deg` (1.5°), the card creeps back at `trim_speed_mps`
+`/odom` shows the base off the target by more than `trim_tolerance_m` (1 cm)
+or `trim_tolerance_deg` (1.5°), the card creeps toward it at `trim_speed_mps`
 (0.03 m/s) or `trim_speed_deg_s` (8°/s), closed loop on `/odom`, and releases
 the command `trim_lead_s` (0.35 s) of measured motion early because the base
 keeps coasting that long. The creep uses the device's streamed-velocity route,
@@ -427,9 +436,11 @@ state and controller on every nonzero command. The loop needs `/odom` younger
 than 0.2 s (6 mm at the creep speed). Each pass ends with zero velocity
 (`base_drive.stop_repetitions`); the card waits to settle again and repeats at
 most `trim_passes` (2) times, each pass at most `trim_pass_timeout_s` (8 s).
-Only an overshoot is corrected, so the base only re-enters ground it has just
-covered; the creep itself is not checked against the costmap. A target not
-reached (Nav2 aborted, cancelled, or `short_of_target`) and an overshoot above
+An overshoot is corrected back over ground the base has just covered; a
+shortfall only within the coast lead, ground Nav2 checked against the costmap
+ahead of the base while driving. The creep itself is not checked against the
+costmap. A target not reached (Nav2 aborted, cancelled, or short by more than
+the lead: `short_of_target`) and an overshoot above
 `trim_max_m` / `trim_max_deg` (0.15 m / 45°) are left alone. While correcting,
 `active.state` is `trimming`; `cancel` ends the creep at the next 50 ms tick
 and the result is `cancelled`. The result's `fine_correction` gives `passes`,

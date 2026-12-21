@@ -299,7 +299,9 @@ class BaseMoveTest(unittest.TestCase):
             self.assertEqual(r["state"], "accepted", r)
             self.assertEqual(r["vendor_action"], "drive_on_heading")
             goal = self.sent("drive_on_heading")[0][0]
-            self.assertEqual((goal.target.x, goal.target.y, goal.speed), (0.5, 0.0, 0.25))
+            # Nav2 gets the target less the coast: 0.25 m/s x 0.34 s.
+            self.assertEqual((goal.target.y, goal.speed), (0.0, 0.25))
+            self.assertAlmostEqual(goal.target.x, 0.5 - 0.085)
             # 0.5 m / 0.25 m/s * 2 + 5 s
             self.assertEqual(goal.time_allowance, (9, 0))
             self.assertEqual(self.device.checked, ["base_move"])
@@ -308,7 +310,8 @@ class BaseMoveTest(unittest.TestCase):
             r = self.card.dispatch("move_by", {"distance_m": -0.3})
             self.assertEqual(r["vendor_action"], "backup")
             goal = self.sent("backup")[0][0]
-            self.assertEqual((goal.target.x, goal.speed), (-0.3, 0.15))
+            self.assertEqual(goal.speed, 0.15)
+            self.assertAlmostEqual(goal.target.x, -0.3 + 0.051)
 
     def test_out_of_bounds_and_bad_inputs_are_rejected_before_any_goal(self):
         with fake_ros():
@@ -347,7 +350,8 @@ class BaseMoveTest(unittest.TestCase):
             r = self.card.dispatch("rotate", {"angle_deg": -90})
             self.assertEqual(r["state"], "accepted", r)
             goal = self.sent("spin")[0][0]
-            self.assertAlmostEqual(goal.target_yaw, -math.pi / 2)
+            # 1.0 rad/s x 0.40 s of coast taken off: Nav2 turns 67.1 deg.
+            self.assertAlmostEqual(goal.target_yaw, -math.pi / 2 + 0.4)
             # (pi/2 / 1.0) * 2 + 5 = 8.14 s
             self.assertEqual(goal.time_allowance[0], 8)
             self.assertAlmostEqual(self.card.info()["spin_speed_deg_s"], 57.296)
@@ -472,8 +476,41 @@ class BaseMoveTest(unittest.TestCase):
         moving = [vx for vx, _wz in self.device._drive_pub.sent if vx]
         self.assertTrue(moving and all(vx == 0.03 for vx in moving))
 
-    def test_fine_correction_never_extends_a_move(self):
-        for pose, reason in ((odom(x=0.27), "short_of_target"), (odom(x=0.305), "within_tolerance"),
+    def test_coast_lead_only_for_targets_at_least_twice_the_lead(self):
+        with fake_ros(spin_speed=1.0):
+            for args, kind, expected in (({"distance_m": 0.08}, "drive_on_heading", 0.08),  # lead 0.051
+                                         ({"distance_m": 0.11}, "drive_on_heading", 0.11 - 0.051)):
+                self.card.goal = None
+                self.card.dispatch("move_by", args)
+                self.assertAlmostEqual(self.sent(kind)[-1][0].target.x, expected)
+            self.card.goal = None
+            self.card.dispatch("rotate", {"angle_deg": 40})  # lead 22.9 deg
+            self.assertAlmostEqual(self.sent("spin")[-1][0].target_yaw, math.radians(40))
+            self.card.goal = None
+            self.card.trim_enabled = False  # nothing would close the gap
+            self.card.dispatch("rotate", {"angle_deg": 90})
+            self.assertAlmostEqual(self.sent("spin")[-1][0].target_yaw, math.pi / 2)
+
+    def test_fine_correction_closes_a_shortfall_within_the_lead(self):
+        # Nav2 drove 0.249 m of a 0.3 m move and the base coasted to 0.27 m.
+        status, result = self.finish_at("drive_on_heading", odom(x=0.27), distance_m=0.3)
+        self.assertEqual(status, "completed")
+        self.assertEqual(result["fine_correction"]["reason"], "within_tolerance")
+        self.assertAlmostEqual(result["odom_distance_m"], 0.3, delta=0.01)
+        self.assertEqual(result["nav2_lead_m"], 0.051)
+        moving = [vx for vx, _wz in self.device._drive_pub.sent if vx]
+        self.assertTrue(moving and all(vx == 0.03 for vx in moving))
+
+    def test_fine_correction_turns_on_a_spin_short_of_the_target(self):
+        status, result = self.finish_at("spin", odom(yaw=math.radians(-80)), angle_deg=-90)
+        self.assertEqual(status, "completed")
+        self.assertAlmostEqual(result["odom_turn_deg"], -90, delta=1.5)
+        self.assertEqual(result["nav2_lead_deg"], 22.918)
+        turning = [wz for _vx, wz in self.device._drive_pub.sent if wz]
+        self.assertTrue(turning and all(wz == -math.radians(8.0) for wz in turning))
+
+    def test_fine_correction_never_extends_a_move_past_the_lead(self):
+        for pose, reason in ((odom(x=0.23), "short_of_target"), (odom(x=0.305), "within_tolerance"),
                              (odom(x=0.5), "overshoot_too_large")):
             self.notes.clear()
             self.card.goal = None

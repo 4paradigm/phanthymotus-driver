@@ -139,12 +139,21 @@ plugins:
     # the overshoot through servo_prepare/servo_publish (the base_servo route:
     # fresh robot state, active controller, cmd_vel_timeout <= 0.5 s), closed
     # loop on /odom, and release the command trim_lead_s early (the base coasts
-    # about speed x 0.35-0.4 s, measured 2026-12-17). Only overshoots are
-    # corrected, so the base re-enters only ground it has just covered; the
-    # creep is not checked against the costmap. Speeds are capped by
+    # about speed x 0.35-0.4 s, measured 2026-12-17). Overshoots are corrected
+    # back over ground just covered, shortfalls only within the coast lead
+    # below (Nav2 checked the costmap ahead while driving); the creep itself
+    # is not checked against the costmap. Speeds are capped by
     # base_drive. Measured 2026-12-17: 90 deg turn 114.8 -> 90.7 deg, 0.3 m
     # move 0.351 -> 0.303 m, one pass each.
     trim_enabled: true
+    # Nav2 stops commanding at full speed and the base then coasts on for
+    # about 0.34 s (straight) / 0.40 s (spin): 2026-12-21, 5.0-5.2 cm at
+    # 0.15 m/s and 20.9-25.6 deg at 57.3 deg/s. With the fine correction on,
+    # the Nav2 goal is the target less speed x lead, so the base coasts to the
+    # target and the correction trims the rest, either way within the lead.
+    # Not applied below twice the lead; 0 turns it off.
+    nav2_lead_s: 0.34
+    spin_lead_s: 0.40
     trim_tolerance_m: 0.01
     trim_tolerance_deg: 1.5
     trim_speed_mps: 0.03
