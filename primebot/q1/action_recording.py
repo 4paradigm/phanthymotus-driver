@@ -21,7 +21,7 @@ STOPPED_END = 2
 FAILED_END = 3
 NATURAL_END = 4  # Q1 task engine's MC playback-ended result
 SESSION_START_ACTIONS = ("start_recording", "play_recording", "play_replay")
-REPLAY_ACTIONS = ("capture_replay", "finish_replay_capture", "play_replay")
+REPLAY_ACTIONS = ("capture_replay", "finish_replay_capture", "play_replay", "delete_replay")
 REPLAY_BUSY_STATES = ("capturing", "playing", "unknown")
 
 
@@ -100,10 +100,15 @@ class ActionRecordingCard:
             "play_recording": (["resource_key", "confirm"],
                                "Play a recording by name. Body control stays reserved until the Q1 confirms the end."),
             "stop_playback": ([], "Ask the Q1 to stop this driver's current playback or local variable-speed replay."),
-            "capture_replay": ([], "Start capturing a new local upper-body clip for variable-speed replay (in BIPED_CUSTOM_UPPER)."),
-            "finish_replay_capture": ([], "Validate and keep the newly captured local clip in memory for variable-speed replay."),
-            "play_replay": (["confirm", "speed_scale"],
-                            "Play the newly captured local clip at 100 Hz with live motion_speed_control. Does not affect library recordings."),
+            "capture_replay": (["clip_name"],
+                               "Start capturing a new local upper-body clip for variable-speed replay (in BIPED_CUSTOM_UPPER)."),
+            "finish_replay_capture": (["clip_name"],
+                                      "Validate and save the newly captured local clip for variable-speed replay."),
+            "list_replays": ([], "List saved local variable-speed replay clips."),
+            "play_replay": (["clip_name", "confirm", "speed_scale"],
+                            "Play a saved or newly captured local clip at 100 Hz with live motion_speed_control. Does not affect library recordings."),
+            "delete_replay": (["clip_name", "confirm_delete"],
+                              "Delete one saved local variable-speed replay clip by name."),
             "stop_replay": ([], "Stop the local variable-speed capture or replay (does not act as hardware emergency stop)."),
             "rename_recording": (["target_recording", "recording_name"], "Enter the current and new recording names."),
             "delete_recording": (["target_recording", "confirm_delete"],
@@ -121,6 +126,8 @@ class ActionRecordingCard:
             "confirm": {"type": "boolean", "title": "Confirm recording or playback",
                         "description": "Confirm that the Q1 is standing steadily, its arms can move freely "
                                        "and you can reach the emergency stop."},
+            "clip_name": {"type": "string", "title": "Replay clip name", "maxLength": 32,
+                          "description": "Optional name (1 to 32 letters, digits, underscores or hyphens) to save or play a local variable-speed clip. Leave blank to use the latest clip."},
             "speed_scale": {"type": "number", "title": "Replay speed scale",
                             "minimum": ReplayTempo.MIN_SCALE, "maximum": ReplayTempo.MAX_SCALE, "default": 1.0,
                             "description": "Initial playback multiplier (0.5x to 2.0x) for play_replay only."},
@@ -142,7 +149,7 @@ class ActionRecordingCard:
                             "pending_flags": {"body_control_reserved": True}}
         for action in SESSION_START_ACTIONS:
             schema["x-action-params"][action]["required"] = ["confirm"]
-        for action in ("delete_recording", "rename_recording"):
+        for action in ("delete_recording", "rename_recording", "delete_replay"):
             schema["x-action-params"][action]["required"] = actions[action][0]
         schema["allOf"] = [
             {"if": {"properties": {"action": {"enum": list(SESSION_START_ACTIONS)}}, "required": ["action"]},
@@ -150,6 +157,9 @@ class ActionRecordingCard:
             {"if": {"properties": {"action": {"const": "delete_recording"}}},
              "then": {"required": ["target_recording", "confirm_delete"],
                       "properties": {"confirm_delete": {"const": True}, "target_recording": {"minLength": 1}}}},
+            {"if": {"properties": {"action": {"const": "delete_replay"}}},
+             "then": {"required": ["clip_name", "confirm_delete"],
+                      "properties": {"confirm_delete": {"const": True}, "clip_name": {"minLength": 1}}}},
             {"if": {"properties": {"action": {"const": "rename_recording"}}},
              "then": {"required": ["target_recording", "recording_name"],
                       "properties": {"recording_name": {"minLength": 1}, "target_recording": {"minLength": 1}}}},
@@ -596,10 +606,17 @@ class ActionRecordingCard:
                 if replay_info is not None:
                     payload["replay"] = replay_info
                 return payload
+        if action == "list_replays":
+            if self._replay is None:
+                return {"state": "error", "error": "replay_unavailable", "accepted": False,
+                        "execution_confirmed": False}
+            return self._replay.dispatch("list_clips", {})
         if action in REPLAY_ACTIONS:
             if self._replay is None:
                 return {"state": "error", "error": "replay_unavailable", "accepted": False,
                         "execution_confirmed": False}
+            if action == "delete_replay" and args.get("confirm_delete") is not True:
+                return self._reject("Set confirm_delete=true to delete this local replay clip.")
             if not self._operation.acquire(blocking=False):
                 return self._reject("The previous operation is still in progress.")
             try:
@@ -609,7 +626,8 @@ class ActionRecordingCard:
                                             "End it before using variable-speed replay.")
                 mapped = {"capture_replay": "capture",
                           "finish_replay_capture": "finish",
-                          "play_replay": "play"}[action]
+                          "play_replay": "play",
+                          "delete_replay": "delete_clip"}[action]
                 return self._replay.dispatch(mapped, args)
             finally:
                 self._operation.release()

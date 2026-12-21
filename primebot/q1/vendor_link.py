@@ -171,7 +171,7 @@ class LinkSession:
 
 
 def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False,
-             replay_enabled=False):
+             replay_enabled=False, replay_storage_dir=None):
     from common import logsafe
     logsafe.install(check_fd=False)
     motion = speech = None
@@ -219,8 +219,9 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
             transport = RobotTransport(node, cancelled, float("inf"))
             session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send))
             if motion is not None:
-                from upper_replay import attach_replay
-                session.replay = attach_replay(node, motion, replay_enabled)
+                from upper_replay import DEFAULT_REPLAY_DIR, attach_replay
+                storage = DEFAULT_REPLAY_DIR if replay_storage_dir is None else replay_storage_dir
+                session.replay = attach_replay(node, motion, replay_enabled, storage_dir=storage)
             speech = TtsSession(node, conn.send)
             inbox, closing = deque(), False
 

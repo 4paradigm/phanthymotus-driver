@@ -67,7 +67,7 @@ class PlaybackSpeedCard:
             return {'state': 'error', 'code': reason, 'error': reason}
 
 
-REPLAY_TIMEOUT_S = 75
+REPLAY_TIMEOUT_S = 95
 REPLAY_POLL_S = .1
 
 
@@ -155,7 +155,7 @@ class ReplayController:
             return self.start()
         if action == 'stop':
             return self.stop()
-        if action not in ('capture', 'finish', 'play', 'info'):
+        if action not in ('capture', 'finish', 'play', 'info', 'list_clips', 'delete_clip'):
             return {'error': 'unknown_action'}
         if action == 'play':
             with self._lock:
@@ -175,7 +175,7 @@ class ReplayController:
                     return result
                 self._active = _ReplayRun(action_id)
                 return {**result, 'action_id': UpperReplayAction(action_id)}
-        if action in ('capture', 'finish'):
+        if action in ('capture', 'finish', 'delete_clip'):
             with self._lock:
                 if self._active is not None and self._active.pending:
                     return self._pending()

@@ -1,16 +1,20 @@
 """Retiming measured arm paths on the Q1 MC interface, independent of PlayCustomMotion."""
+import json
 import math
+import os
+from pathlib import Path
 import time
 
 from joints import JOINT_NAMES, STAMP_MAX_FUTURE
-from playback_speed import ReplayTempo, validate_speed_scale
+from replay_tempo import ReplayTempo, validate_speed_scale
 
 UPPER = JOINT_NAMES[12:]
 UPPER_TOPIC = "/upper_body_joint_states"
-STAND_TOLERANCE = .05  # rad, shared by clip endpoints and live play admission
+STAND_TOLERANCE = .05  # rad, retained as SDK stand reference constant
 # SDK custom-upper example stand pose, radians. Keep the waist at its live position.
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
-VELOCITY = .5  # commissioning limit, rad/s
+VELOCITY = 1.5  # max arm joint speed during capture and retimed playback, rad/s
+DEFAULT_REPLAY_DIR = "/opt/phanthy-motus/data/q1_replays"
 NS = 1_000_000_000
 MAX_SOURCE_FUTURE_NS = int(STAMP_MAX_FUTURE * NS)
 
@@ -35,18 +39,126 @@ def distance(a, b):
     return max(abs(x - y) for x, y in zip(a, b, strict=True))
 
 
+def valid_clip_name(name):
+    return (isinstance(name, str) and 1 <= len(name) <= 32 and name == name.strip()
+            and name.isprintable() and name.casefold() != "unnamed"
+            and name not in (".", "..") and "/" not in name and "\\" not in name
+            and not name.lower().endswith((".csv", ".json"))
+            and all(c.isalnum() or c in ("-", "_") for c in name))
+
+
+def _validate_frames(frames):
+    if not isinstance(frames, list) or len(frames) < 2:
+        raise ValueError("capture_too_short")
+    normalized = []
+    prev_t = None
+    for row in frames:
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            raise ValueError("invalid_replay_clip")
+        t_ns, q = row
+        if type(t_ns) is not int or not isinstance(q, (list, tuple)) or len(q) != 8:
+            raise ValueError("invalid_replay_clip")
+        q_tuple = tuple(float(v) for v in q)
+        if not all(map(math.isfinite, q_tuple)):
+            raise ValueError("invalid_replay_clip")
+        if prev_t is not None and t_ns <= prev_t:
+            raise ValueError("invalid_replay_clip")
+        check_limits(UPPER[2:], q_tuple)
+        normalized.append((t_ns, q_tuple))
+        prev_t = t_ns
+    duration_ns = normalized[-1][0] - normalized[0][0]
+    if duration_ns < NS:
+        raise ValueError("capture_too_short")
+    if duration_ns > 30 * NS:
+        raise ValueError("capture_gap_or_timeout")
+    peak = max(distance(a, b) * NS / (tb - ta)
+               for (ta, a), (tb, b) in zip(normalized, normalized[1:]))
+    if peak > VELOCITY:
+        raise ValueError("trajectory_too_fast")
+    base_t = normalized[0][0]
+    rel_frames = [(t - base_t, q) for t, q in normalized]
+    maximum = min(2., VELOCITY / peak) if peak else 2.
+    return rel_frames, maximum
+
+
 class UpperReplay:
-    def __init__(self, check, publish, clock=time.monotonic_ns):
+    def __init__(self, check, publish, clock=time.monotonic_ns, storage_dir=None):
         self.output_enabled = True
         self.check, self.publish, self.clock = check, publish, clock
+        self.storage_dir = Path(storage_dir) if storage_dir else None
         self.sample = self.tempo = self.capture = None
         self.frames = []
+        self.maximum = 2.
+        self.clips = {}
+        self.current_clip = None
+        self.pending_clip_name = None
         self.state = "idle"
         self.failure = None
         # Owned here rather than by the ROS callback so a new capture/play can
         # start a fresh ordering epoch after a robot clock step backwards.
         self.last_source = None
         self.reset_stats()
+        self._load_persisted_clips()
+
+    def _clip_path(self, name):
+        if self.storage_dir is None or not valid_clip_name(name):
+            return None
+        root = self.storage_dir.resolve()
+        candidate = (root / f"{name}.json").resolve()
+        if candidate.parent != root:
+            return None
+        return candidate
+
+    def _load_persisted_clips(self):
+        if self.storage_dir is None or not self.storage_dir.is_dir():
+            return
+        for path in sorted(self.storage_dir.glob("*.json")):
+            name = path.stem
+            if not valid_clip_name(name):
+                continue
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                frames, maximum = _validate_frames(doc.get("frames"))
+                self.clips[name] = {
+                    "frames": frames,
+                    "duration_s": frames[-1][0] / NS,
+                    "max_speed_scale": maximum,
+                    "persisted": True,
+                }
+            except Exception:
+                continue
+
+    def _persist_clip(self, name, frames, maximum):
+        path = self._clip_path(name)
+        if path is None:
+            return False
+        try:
+            self.storage_dir.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            payload = {
+                "version": 1,
+                "clip_name": name,
+                "joints": list(UPPER[2:]),
+                "duration_s": frames[-1][0] / NS,
+                "max_speed_scale": maximum,
+                "frames": [[t, list(q)] for t, q in frames],
+            }
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+        except OSError:
+            return False
+
+    def _resolve_clip_name(self, args):
+        raw = args.get("clip_name") if isinstance(args, dict) else None
+        if raw is None or raw == "":
+            return None
+        if not isinstance(raw, str):
+            raise ValueError("invalid_clip_name")
+        name = raw.strip()
+        if not valid_clip_name(name):
+            raise ValueError("invalid_clip_name")
+        return name
 
     def reset_stats(self):
         self.gaps = [0] * 5
@@ -94,25 +206,68 @@ class UpperReplay:
 
     def abort(self, reason):
         self.tempo = self.capture = None
+        self.pending_clip_name = None
         self.state, self.failure = "error", reason
 
-    def finish(self):
+    def finish(self, clip_name=None):
         frames = self.capture
-        if not frames or frames[-1][0] - frames[0][0] < NS:
-            raise ValueError("capture_too_short")
-        for _, q in frames:
-            check_limits(UPPER[2:], q)
-        if any(distance(q, STAND[2:]) > .30 for _, q in frames):
-            raise ValueError("outside_replay_envelope")
-        if any(distance(q, STAND[2:]) > STAND_TOLERANCE for _, q in (frames[0], frames[-1])):
-            raise ValueError("start_and_finish_near_stand")
-        peak = max(distance(a, b) * NS / (tb - ta)
-                   for (ta, a), (tb, b) in zip(frames, frames[1:]))
-        if peak > VELOCITY:
-            raise ValueError("trajectory_too_fast")
-        self.maximum = min(2., VELOCITY / peak) if peak else 2.
-        self.frames = [(t - frames[0][0], q) for t, q in frames]
-        self.capture, self.state = None, "ready"
+        rel_frames, maximum = _validate_frames(frames)
+        name = clip_name or self.pending_clip_name
+        self.maximum = maximum
+        self.frames = rel_frames
+        self.current_clip = name
+        if name:
+            persisted = self._persist_clip(name, rel_frames, maximum)
+            self.clips[name] = {
+                "frames": rel_frames,
+                "duration_s": rel_frames[-1][0] / NS,
+                "max_speed_scale": maximum,
+                "persisted": persisted,
+            }
+        self.capture = None
+        self.pending_clip_name = None
+        self.state = "ready"
+
+    def list_clips(self):
+        rows = [
+            {
+                "clip_name": name,
+                "frames": len(entry["frames"]),
+                "duration_s": entry["duration_s"],
+                "max_speed_scale": entry["max_speed_scale"],
+                "persisted": entry["persisted"],
+            }
+            for name, entry in sorted(self.clips.items())
+        ]
+        return {
+            "state": "ready",
+            "clips": rows,
+            "count": len(rows),
+            "current_clip": self.current_clip,
+            "storage_dir": str(self.storage_dir) if self.storage_dir else None,
+        }
+
+    def delete_clip(self, name):
+        if name not in self.clips:
+            raise ValueError("replay_clip_not_found")
+        self.clips.pop(name, None)
+        path = self._clip_path(name)
+        if path is not None and path.exists():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        if self.current_clip == name:
+            self.current_clip = None
+            self.frames = []
+            if self.state == "ready":
+                self.state = "idle"
+        return {
+            "state": "deleted",
+            "clip_name": name,
+            "saved_clips": len(self.clips),
+            "execution_confirmed": True,
+        }
 
     def feedback(self, now):
         if not self.sample or not 0 <= now - self.sample[0] <= 100_000_000:
@@ -135,6 +290,13 @@ class UpperReplay:
                 result["captured_s"] = (self.capture[-1][0] - self.capture[0][0]) / NS
         if self.failure:
             result["error"] = self.failure
+        if self.current_clip:
+            result["clip_name"] = self.current_clip
+            if self.current_clip in self.clips:
+                result["persisted"] = self.clips[self.current_clip]["persisted"]
+        elif self.pending_clip_name:
+            result["clip_name"] = self.pending_clip_name
+        result["saved_clips"] = len(self.clips)
         if self.frames:
             result.update(duration_s=self.frames[-1][0] / NS, max_speed_scale=self.maximum)
         if self.playing:
@@ -150,6 +312,7 @@ class UpperReplay:
             if action == "stop":
                 if self.playing or self.capture is not None:
                     self.tempo = self.capture = None
+                    self.pending_clip_name = None
                     self.state = "stopped"
             elif action == "set_speed":
                 if not self.playing:
@@ -162,24 +325,45 @@ class UpperReplay:
                 return self.info()
             elif action == "speed_info":
                 return self.speed_info()
+            elif action == "list_clips":
+                return self.list_clips()
             elif action == "finish" and self.capture is not None:
+                clip_name = self._resolve_clip_name(args)
                 self.feedback(now)
-                self.finish()
+                self.finish(clip_name=clip_name)
             elif self.playing or self.capture is not None:
                 raise ValueError("replay_busy")
+            elif action == "delete_clip":
+                if not isinstance(args, dict) or args.get("confirm_delete") is not True:
+                    raise ValueError("confirm_delete_required")
+                clip_name = self._resolve_clip_name(args)
+                if not clip_name:
+                    raise ValueError("invalid_clip_name")
+                return self.delete_clip(clip_name)
             elif action == "capture":
+                clip_name = self._resolve_clip_name(args)
                 self.feedback(now)
                 self.capture, self.failure, self.state = [], None, "capturing"
+                self.pending_clip_name = clip_name
                 self.reset_stats()
                 self.last_source = None
             elif action == "play":
-                if args.get("confirm") is not True or not self.frames:
+                if not isinstance(args, dict) or args.get("confirm") is not True:
+                    raise ValueError("confirmed_recording_required")
+                clip_name = self._resolve_clip_name(args)
+                if clip_name is not None:
+                    entry = self.clips.get(clip_name)
+                    if entry is None:
+                        raise ValueError("replay_clip_not_found")
+                    rel_frames, maximum = _validate_frames(entry["frames"])
+                    self.frames = rel_frames
+                    self.maximum = maximum
+                    self.current_clip = clip_name
+                elif not self.frames:
                     raise ValueError("confirmed_recording_required")
                 scale = validate_speed_scale(args.get("speed_scale", 1.))
                 self.check()
                 pose = self.feedback(now)
-                if distance(pose, STAND) > STAND_TOLERANCE or distance(pose[2:], self.frames[0][1]) > .015:
-                    raise ValueError("start_pose_mismatch")
                 check_limits(UPPER, pose)
                 self.reset_stats()
                 self.action_id = args.get("_action_id")
@@ -240,7 +424,7 @@ class UpperReplay:
             self.abort(str(exc))
 
 
-def attach_replay(node, motion, enabled):
+def attach_replay(node, motion, enabled, storage_dir=DEFAULT_REPLAY_DIR):
     from sensor_msgs.msg import JointState
     from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 
@@ -275,7 +459,7 @@ def attach_replay(node, motion, enabled):
             joint.position = value
         publisher.publish(command)
 
-    replay = UpperReplay(check, publish)
+    replay = UpperReplay(check, publish, storage_dir=storage_dir)
     replay.output_enabled = publisher is not None
 
     def receive(msg):

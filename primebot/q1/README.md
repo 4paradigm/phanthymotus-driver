@@ -550,19 +550,22 @@ walking, or a live teleoperation stream. The `action_recording` card holds the
 transition, file import or robot-side save is performed.
 
 1. `action_recording.capture_replay` samples measured arms during a separately
-   supervised demonstration. Replay requires `/upper_body_joint_states` (ROS 2
-   `sensor_msgs/msg/JointState`) with both waist and all eight arm joints
-   identified by name, equal name/position lengths and advancing timestamps.
-   On Shanghai Q1 028 this stream delivered about 49 Hz. The dashboard
-   joints card keeps its existing `Q1_JOINT_TOPIC` source. Verify the upper
-   stream on each robot before commissioning. There is no HAL fallback.
-   `action_recording.finish_replay_capture` validates and retains one clip in
-   the vendor process until a new successful capture or restart. A rejected
-   finish can be cancelled with `stop_replay`. This is measured feedback, not
-   the original command trajectory. Check `info.replay.output_enabled` before
-   recording. With output disabled, capture and validation still work but
-   `ready` only means a valid clip. Restarting the driver to enable output
-   discards the in-memory clip.
+   supervised demonstration (optionally with `clip_name`). Replay requires
+   `/upper_body_joint_states` (ROS 2 `sensor_msgs/msg/JointState`) with both
+   waist and all eight arm joints identified by name, equal name/position
+   lengths and advancing timestamps. On Shanghai Q1 028 this stream delivered
+   about 49 Hz. The dashboard joints card keeps its existing `Q1_JOINT_TOPIC`
+   source. Verify the upper stream on each robot before commissioning. There is
+   no HAL fallback.
+   `action_recording.finish_replay_capture` validates and saves named clips
+   under `replay_storage_dir` (default `/opt/phanthy-motus/data/q1_replays`,
+   mounted in `deploy/service.yml`) so they survive restarts, and keeps an
+   unnamed clip in memory. Use `list_replays` to view saved clip names and
+   `delete_replay` to remove one. A rejected finish can be cancelled with
+   `stop_replay`. This is measured feedback, not the original command
+   trajectory. Check `info.replay.output_enabled` before recording. With output
+   disabled, capture and validation still work but `ready` only means a valid
+   clip.
 2. Hardware output defaults off (`upper_replay_enabled: false`). Commission
    the [Q1 custom upper interface](https://github.com/PrimebotTech/primebot-q1-sdk/blob/bd4899a5851ec0614db4daca36850bc8d792313e/docs/zh/接口说明.md)
    and verify clock behaviour (local feedback age 0–100 ms, capture gaps at most 100 ms),
@@ -571,16 +574,16 @@ transition, file import or robot-side save is performed.
    the robot in stable BIPED_CUSTOM_UPPER with no other controller publishing.
    The experimental bounds below are software limits, not safety ratings.
 3. `action_recording.play_replay` requires `confirm=true`, defaults to 1x and accepts
-   `speed_scale` from 0.5 to 2. The 100 Hz MC command keeps both waist
-   joints at their measured starting angles and interpolates eight arm joints.
-   Clips must last 1–30 s, remain within 0.30 rad of SDK stand, start and end
-   within 0.05 rad of stand, and stay below 0.5 rad/s. This matches the live
-   stand check and covers the 0.04210 rad left elbow offset observed on 028
-   in custom upper mode. Live-to-first-frame mismatch above
-   0.015 rad is rejected. Smaller offsets are aligned at up to 0.15 rad/s
-   before the recording clock starts. Speed changes are refused in this phase.
-   Peak recorded speed constrains the allowed multiplier. Each recorded arm
-   position and each outgoing target must also satisfy the SDK joint limits.
+   `speed_scale` from 0.5 to 2 and an optional `clip_name` to select a saved
+   clip (or omit `clip_name` to replay the latest clip). The 100 Hz MC command
+   keeps both waist joints at their measured starting angles and interpolates
+   eight arm joints. Clips must last 1–30 s, stay within the SDK joint limits,
+   and stay at or below 1.5 rad/s during capture (no fixed stand-pose envelope
+   restriction). Any live-to-first-frame arm offset is aligned smoothly at up
+   to 0.15 rad/s before the recording clock starts. Speed changes are refused
+   in this phase. Peak recorded speed constrains the allowed multiplier. Each
+   recorded arm position, loaded clip and outgoing target must satisfy the SDK
+   joint limits.
 4. While playing, use `motion_speed_control` with
    `{"action":"preset","preset":"0.5x"}` or
    `{"action":"set_speed","speed_scale":1.5}`. Use `info` or the UI-visible

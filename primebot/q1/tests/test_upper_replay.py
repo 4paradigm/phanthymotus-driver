@@ -77,8 +77,11 @@ class ReplayTest(unittest.TestCase):
         self.assertGreater(schema["x-completion"]["timeout"], 75)
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema)
-        for action in ("capture_replay", "finish_replay_capture", "info", "stop_replay"):
+        for action in ("capture_replay", "finish_replay_capture", "list_replays", "info", "stop_replay"):
             self.assertTrue(validator.is_valid({"action": action}))
+        self.assertTrue(validator.is_valid({"action": "capture_replay", "clip_name": "Wave-1"}))
+        self.assertFalse(validator.is_valid({"action": "delete_replay", "clip_name": "Wave-1"}))
+        self.assertTrue(validator.is_valid({"action": "delete_replay", "clip_name": "Wave-1", "confirm_delete": True}))
         self.assertFalse(validator.is_valid({"action": "play_replay"}))
         for value in (False, 1, "true", None):
             self.assertFalse(validator.is_valid({"action": "play_replay", "confirm": value}))
@@ -121,8 +124,8 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(len(self.commands), 2)
         self.assertEqual(self.replay.failure, "custom_upper_required")
 
-    def test_028_elbow_offset_and_stand_limit(self):
-        for offset in (.04210, .0499, .0501):
+    def test_arbitrary_start_pose_within_joint_limits_is_accepted(self):
+        for offset in (.04210, .25, .45):
             with self.subTest(offset=offset):
                 pose = list(STAND)
                 pose[5] += offset
@@ -131,12 +134,9 @@ class ReplayTest(unittest.TestCase):
                     self.now += 20_000_000
                     self.replay.observe(self.now, tuple(pose))
                 result = self.owner.dispatch("finish", {})
-                if offset > .05:
-                    self.assertEqual(result["error"], "start_and_finish_near_stand")
-                else:
-                    self.assertEqual(result["state"], "ready")
-                    self.assertEqual(self.play()["state"], "playing")
-                    self.owner.dispatch("stop", {})
+                self.assertEqual(result["state"], "ready")
+                self.assertEqual(self.play()["state"], "playing")
+                self.owner.dispatch("stop", {})
 
     def test_stale(self):
         self.play()
@@ -152,10 +152,10 @@ class ReplayTest(unittest.TestCase):
         self.assertFalse(self.commands)
         self.assertFalse(self.replay.playing)
 
-    def test_pose_mismatch(self):
+    def test_play_rejects_out_of_limit_live_pose(self):
         self.now += NS
         self.replay.observe(self.now, (1.,) + STAND[1:])
-        self.assertEqual(self.play()["error"], "start_pose_mismatch")
+        self.assertEqual(self.play()["error"], "joint_limit:waist_roll_joint")
         self.assertFalse(self.commands)
 
 
@@ -209,14 +209,44 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(self.owner.dispatch("finish", {})["error"], "joint_limit:right_shoulder_roll_joint")
         self.assertEqual(self.replay.frames[-1][0], 2 * NS)
 
-    def test_stand_window_is_still_enforced_inside_joint_limits(self):
-        self.owner.dispatch("capture", {})
-        for i in range(101):
-            self.now += 20_000_000
-            pose = list(STAND)
-            pose[2] += min(i, 100 - i) * .007
-            self.replay.observe(self.now, tuple(pose))
-        self.assertEqual(self.owner.dispatch("finish", {})["error"], "outside_replay_envelope")
+    def test_full_arm_range_inside_joint_limits_and_named_persistence(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            replay = UpperReplay(self.check, self.commands.append, lambda: self.now, storage_dir=tmp)
+            link = Mock()
+            link.request.side_effect = lambda kind, payload, timeout: replay.handle(*payload)
+            owner = ReplayController(link)
+            replay.observe(self.now, STAND)
+            self.assertEqual(owner.dispatch("capture", {"clip_name": "../bad"})["error"], "invalid_clip_name")
+            self.assertEqual(owner.dispatch("capture", {"clip_name": "Wave-Big"})["state"], "capturing")
+            for i in range(101):
+                self.now += 20_000_000
+                pose = list(STAND)
+                pose[2] += min(i, 100 - i) * .012  # +0.60 rad (> old 0.30 rad envelope, within SDK limit)
+                replay.observe(self.now, tuple(pose))
+            finished = owner.dispatch("finish", {})
+            self.assertEqual(finished["state"], "ready")
+            self.assertEqual(finished["clip_name"], "Wave-Big")
+            self.assertTrue(finished["persisted"])
+            listed = owner.dispatch("list_clips", {})
+            self.assertEqual([c["clip_name"] for c in listed["clips"]], ["Wave-Big"])
+
+            # Tampered out-of-limit clip on disk must be ignored on reload.
+            (Path(tmp) / "BadClip.json").write_text(
+                json.dumps({"frames": [[0, [9.0] * 8], [NS, [9.0] * 8]]}), encoding="utf-8")
+            reloaded = UpperReplay(self.check, self.commands.append, lambda: self.now, storage_dir=tmp)
+            reloaded.observe(self.now, STAND)
+            self.assertEqual([c["clip_name"] for c in reloaded.list_clips()["clips"]], ["Wave-Big"])
+            self.assertEqual(reloaded.handle("play", {"confirm": True, "clip_name": "Missing"})["error"],
+                             "replay_clip_not_found")
+            started = reloaded.handle("play", {"confirm": True, "clip_name": "Wave-Big", "speed_scale": 1.2})
+            self.assertEqual(started["state"], "playing")
+            self.assertEqual(started["clip_name"], "Wave-Big")
+            reloaded.handle("stop", {})
+            deleted = reloaded.handle("delete_clip", {"clip_name": "Wave-Big", "confirm_delete": True})
+            self.assertEqual(deleted["state"], "deleted")
+            self.assertEqual(reloaded.list_clips()["count"], 0)
+            self.assertFalse((Path(tmp) / "Wave-Big.json").exists())
 
     def test_diagnostics_and_gap_between_callbacks(self):
         self.play()

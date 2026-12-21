@@ -762,6 +762,12 @@ class FakeReplayLink:
         if action == "stop":
             self.state = "stopped"
             return {"state": "stopped", "execution_confirmed": False}
+        if action == "list_clips":
+            return {"state": "ready", "clips": [{"clip_name": "Wave-1", "frames": 10, "duration_s": 2.0,
+                                                 "max_speed_scale": 2.0, "persisted": True}], "count": 1}
+        if action == "delete_clip":
+            return {"state": "deleted", "clip_name": args.get("clip_name"), "saved_clips": 0,
+                    "execution_confirmed": True}
         return {"state": "error", "error": "unknown_action"}
 
 
@@ -791,7 +797,9 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
         for action, extra in (
             ("capture_replay", {}),
             ("finish_replay_capture", {}),
+            ("list_replays", {}),
             ("play_replay", {"confirm": True}),
+            ("delete_replay", {"clip_name": "Wave-1", "confirm_delete": True}),
             ("stop_replay", {}),
         ):
             with self.subTest(action=action):
@@ -918,6 +926,19 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
         self.card.stop()
         self.assertTrue(any(item[1] == "stop" for item in self.replay_link.calls))
         self.vendor.close.assert_called_once()
+
+    def test_named_replay_list_play_and_delete_forward_clip_name(self):
+        self.assertEqual(self.call("capture_replay", clip_name="Wave-1")["state"], "capturing")
+        self.assertEqual(self.call("finish_replay_capture", clip_name="Wave-1")["state"], "ready")
+        listed = self.call("list_replays")
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["clips"][0]["clip_name"], "Wave-1")
+        played = self.call("play_replay", clip_name="Wave-1", confirm=True, speed_scale=1.25)
+        self.assertEqual(played["state"], "playing")
+        play_call = [item for item in self.replay_link.calls if item[1] == "play"][-1]
+        self.assertEqual(play_call[2]["clip_name"], "Wave-1")
+        self.assertEqual(self.call("delete_replay", clip_name="Wave-1")["state"], "rejected")
+        self.assertEqual(self.call("delete_replay", clip_name="Wave-1", confirm_delete=True)["state"], "deleted")
 
 
 if __name__ == "__main__":
