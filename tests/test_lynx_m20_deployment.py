@@ -126,7 +126,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         expected = {card["name"] for card in manifest["cards"]}
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
-                ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
+                ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus", "Steer")}),
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
             "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
@@ -135,6 +135,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
+                core.errors.return_value = {}
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -146,7 +147,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
-                        for name in ("lidar", "lidar_rear", "state"):
+                        for name in ("lidar", "lidar_rear", "state", "remote_controller"):
                             self.assertEqual(1, sum(call[0] == "create_publisher" and
                                                     call.args[1] == f"/lynx_m20/lynx_m20/{name}"
                                                     for call in core.method_calls[:-1]))
@@ -155,9 +156,13 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                 for call in core.method_calls[:-1]))
                         self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
                         self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
+                        self.assertEqual("/HANDLE_STEER", nodes.streams["remote_controller"]["robot_topic"])
+                        core.create_publisher.assert_any_call(imports["std_msgs.msg"].String,
+                                                              "/lynx_m20/lynx_m20/remote_controller", 16, latest_only=False)
                         # Exercise every actually registered Card for each model,
                         # not just representative fake state-stream names.
                         bundle = DriverBundle(plugins)
+                        self.assertIn("remote_controller", bundle.dispatch("capabilities", {})["standard"])
                         with patch.object(nodes, "stop_velocity") as safe_stop:
                             for card in bundle.get_all_tools():
                                 name = card["name"]
