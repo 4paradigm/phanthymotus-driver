@@ -1707,6 +1707,10 @@ class ArmControlPlugin:
         self._tick = self._sample_time = None
         self._speed_ok = False
         self._review_limits = {i: self._REVIEW_SPEED for i in self._REVIEW_LEGS}
+        # 头部俯仰/偏航在 terminal 会话内允许更快的速度，避免正常转头触发
+        # 全身 7°/s 的 NOT_STILL 准入门限。范围已由 HEAD_JOINT_CONTROLS 限制。
+        for _joint in ("neckYaw", "neckPitch"):
+            self._review_limits[ADAM_PRO_JOINTS.index(_joint)] = math.radians(30.0)
         self._over_speed = {}
         self._motor_flags = {}
         self._feedback_error = "waiting for rt/lowstate"
@@ -1735,6 +1739,11 @@ class ArmControlPlugin:
         self._seg_start = {}
         self._seg_span = self._DEFAULT_TRANSITION_SECONDS
         self._seg_started_at = time.monotonic()
+        # 头部独立插值目标（与手臂 terminal 会话共享，不竞争 rt/lowcmd 写入）
+        self._head_start = {}
+        self._head_target = {}
+        self._head_span = 0.0
+        self._head_started_at = 0.0
 
     @staticmethod
     def _joint_index(joint_name: str) -> int:
@@ -2152,6 +2161,16 @@ class ArmControlPlugin:
                     eased = self._ease(elapsed / self._seg_span)
                     for i, start in self._seg_start.items():
                         current[i] = start + (self._target_q[i] - start) * eased
+                # 头部独立平滑插值：与手臂路径并存，不覆盖手臂目标
+                if self._head_target:
+                    head_u = min(1.0, (now - self._head_started_at) / self._head_span) \
+                        if self._head_span > 0 else 1.0
+                    head_eased = self._ease(head_u)
+                    for i, start in self._head_start.items():
+                        current[i] = start + (self._head_target[i] - start) * head_eased
+                    if head_u >= 1.0:
+                        self._head_start = {}
+                        self._head_target = {}
                 for i in self._seg_start:
                     if self._terminal and abs(current[i] - self._seg_current[i]) > self._TERMINAL_INCREMENT + 1e-10:
                         self._fault("terminal increment exceeded")
@@ -2483,6 +2502,46 @@ class ArmControlPlugin:
                 if not lo <= math.degrees(self._current_q[self._joint_index(name)]) <= hi:
                     return self._error("MEASURED_LIMIT", f"{name} outside card range")
         return None
+
+    def _set_head(self, targets, preferred_span, angles):
+        """头部俯仰/偏航：与手臂 terminal 会话共享同一控制器，不竞争 rt/lowcmd。
+
+        手臂路径完成或保持时可平滑转头；未接管时做一次头-only 接管（保持其余关节）。
+        头部目标是独立的平滑插值，不覆盖手臂目标、也不被手臂路径重置。
+        """
+        with self._changed:
+            if not self._changed.wait_for(lambda: not self._writing, timeout=0.15):
+                return self._error("RESOURCE_BUSY", "Previous DDS write pending")
+            now = time.monotonic()
+            error = self._ready_error()
+            if error:
+                return error
+            if not self._power_ok():
+                return self._error("POWER_UNCONFIRMED",
+                                   "PAC emergency-stop status unknown, stale or active")
+            if self._active and not self._terminal:
+                return self._error("RESOURCE_BUSY", "Another upper-body action owns LowCmd")
+            if not self._thread or not self._thread.is_alive():
+                return self._error("ARM_STOPPED", "Start the feedback and writer threads first")
+            if not self._active:
+                # 头-only 首次接管：持有当前全身姿态，进入 terminal 会话。
+                self._hold_q = self._current_q.copy()
+                self._seg_current = self._current_q.copy()
+                self._active = True
+                self._streaming = True
+                self._terminal = True
+                self._segment_id += 1
+                self._accepted_id = self._segment_id
+                self._last_write_at = None
+            self._head_start = {i: self._seg_current[i] for i in targets}
+            self._head_target = dict(targets)
+            self._head_span = max(float(preferred_span or self._DEFAULT_TRANSITION_SECONDS),
+                                  1.0 / self._rate_hz)
+            self._head_started_at = now
+            self._changed.notify_all()
+        return {"success": True, "state": "active", "action": "set_head",
+                "angles_deg": angles, "duration_s": self._head_span,
+                "protocol": "rt/lowcmd", "segment_id": self._segment_id}
 
     def _prepare_path(self, args):
         # Same localhost-only review/commit and same DDS publisher as manual steps.
@@ -2852,6 +2911,19 @@ class ArmControlPlugin:
                                   if fresh and goal is not None else None),
                     "limits_deg": {"minimum": lo, "maximum": hi},
                 }
+            head = {}
+            for key, (label, name, lo, hi) in HEAD_JOINT_CONTROLS.items():
+                i = self._joint_index(name)
+                measured = self._current_q[i] if fresh else None
+                head[key] = {
+                    "label": label,
+                    "measured_deg": round(math.degrees(measured), 5) if fresh else None,
+                    "commanded_deg": (round(math.degrees(self._seg_current[i]), 5)
+                                      if self._active and self._last_write_at is not None else None),
+                    "target_deg": (round(math.degrees(self._head_target[i]), 5)
+                                   if i in self._head_target else None),
+                    "limits_deg": {"minimum": lo, "maximum": hi},
+                }
             return {
                 "terminal_api": 1, "path_api": 1,
                 "dual_stop_profile": DualStopPath.PROFILE if self._air_gesture is not None else None,
@@ -2900,7 +2972,8 @@ class ArmControlPlugin:
                 "motor_flags": self._motor_flags.copy(), "last_error": self._last_error,
                 "dds_matched": self._matched(), "power_ok": self._power_ok(),
                 "worker_running": worker,
-                "joints": joints, "protocol": "rt/lowcmd", "angle_source": "rt/lowstate",
+                "joints": joints, "head": head,
+                "protocol": "rt/lowcmd", "angle_source": "rt/lowstate",
             }
 
     def _group_targets(self, action: str, args: dict) -> dict | None:
@@ -2963,6 +3036,30 @@ class ArmControlPlugin:
                     "protocol": "rt/lowcmd"}
         if action == "get_state":
             return self._joint_state()
+        if action == "head_state":
+            s = self._joint_state()
+            return {"success": True, "head": s.get("head"), "state": s.get("state"),
+                    "owner": s.get("owner"), "segment_id": s.get("segment_id"),
+                    "feedback_fresh": s.get("feedback_fresh")}
+        if action == "set_head":
+            try:
+                targets = {}
+                angles = {}
+                for control in HEAD_JOINT_CONTROLS:
+                    field = f"{control}_deg"
+                    if args.get(field) is None:
+                        continue
+                    joint, radians = _head_target_radians(control, args[field])
+                    targets[self._joint_index(joint)] = radians
+                    angles[control] = float(args[field])
+                if not targets:
+                    raise ValueError("provide at least one of yaw_deg or pitch_deg")
+            except (TypeError, ValueError) as exc:
+                return {"success": False, "code": "INVALID_ARGUMENT", "message": str(exc)}
+            span, span_error = self._preferred_span(args)
+            if span_error:
+                return span_error
+            return self._set_head(targets, span, angles)
         # Compound shoulder/elbow/wrist verbs land in the same segment as a
         # single-joint request, so they smooth together instead of racing.
         if action in self._GROUP_JOINTS:

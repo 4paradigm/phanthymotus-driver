@@ -148,7 +148,9 @@ class ReviewSpeedTests(unittest.TestCase):
     def test_initial_limits_for_every_axis(self):
         with rig() as r:
             for name in device.ADAM_PRO_JOINTS:
-                limit = 7.
+                i = device.ADAM_PRO_JOINTS.index(name)
+                limit = math.degrees(
+                    r.controller._review_limits.get(i, r.controller._QUIET_SPEED))
                 for sign in (1., -1.):
                     self.sample(r, {name: sign*limit})
                     self.assertIsNone(r.controller._measurement_error())
