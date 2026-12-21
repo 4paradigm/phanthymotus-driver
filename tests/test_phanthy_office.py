@@ -667,7 +667,8 @@ def test_worker_stays_while_the_login_window_is_open(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "DATA", tmp_path)
     monkeypatch.setattr(worker, "JOBS", tmp_path / "jobs")
     monkeypatch.setattr(worker, "IDLE_EXIT_S", 0)
-    monkeypatch.setattr(worker, "login_window_open", lambda profile: next(checks))
+    monkeypatch.setattr(worker, "login_window_open", lambda profile: next(checks, False))
+    monkeypatch.setattr(worker, "capture_login_state", lambda profile: True)
     monkeypatch.setattr(worker.time, "sleep", lambda s: None)
     clock = iter(range(0, 10**6, 3))
     monkeypatch.setattr(worker.time, "monotonic", lambda: next(clock))
@@ -687,6 +688,7 @@ def _run_worker_loop(monkeypatch, tmp_path, ticks, login_open):
     monkeypatch.setattr(worker, "DATA", tmp_path)
     monkeypatch.setattr(worker, "JOBS", tmp_path / "jobs")
     monkeypatch.setattr(worker, "login_window_open", lambda profile: login_open)
+    monkeypatch.setattr(worker, "capture_login_state", lambda profile: True)
     monkeypatch.setattr(worker.time, "sleep", lambda s: None)
     clock = iter(ticks)
     monkeypatch.setattr(worker.time, "monotonic", lambda: reads.append(1) or next(clock))
@@ -736,9 +738,16 @@ class _FakePage:
 class _FakeContext:
     def __init__(self, headless, landing):
         self.headless, self.pages, self.closed = headless, [_FakePage(landing)], False
+        self.cookies, self.scripts = [], []
 
-    def add_init_script(self, **_):
-        pass
+    def add_init_script(self, script=None, **_):
+        self.scripts.append(script)
+
+    def add_cookies(self, cookies):
+        self.cookies.extend(cookies)
+
+    def storage_state(self):
+        return {"cookies": list(self.cookies), "origins": []}
 
     def new_page(self):
         self.pages.append(_FakePage())
@@ -759,14 +768,25 @@ def edge(monkeypatch):
         launched.append(_FakeContext(headless, state["landing"]))
         return launched[-1]
 
-    pw = types.SimpleNamespace(chromium=types.SimpleNamespace(launch_persistent_context=launch),
-                               stop=lambda: None)
+    connected = []
+
+    def connect(url):
+        browser = types.SimpleNamespace(contexts=[_FakeContext(False, state["landing"])],
+                                        close=lambda: None)
+        connected.append((url, browser))
+        return browser
+
+    state["connected"] = connected
+    pw = types.SimpleNamespace(chromium=types.SimpleNamespace(
+        launch_persistent_context=launch, connect_over_cdp=connect), stop=lambda: None)
     api = types.ModuleType("playwright.sync_api")
     api.sync_playwright = lambda: types.SimpleNamespace(start=lambda: pw)
     api.TimeoutError = TimeoutError
     monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
     monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
     monkeypatch.setattr(visitor_site, "close_profile_edge", lambda _profile: None)
+    monkeypatch.setattr(visitor_site, "login_window_open", lambda _profile: False)
+    monkeypatch.setattr(visitor_site, "capture_login_state", lambda _profile: False)
     return launched, state
 
 
@@ -871,3 +891,320 @@ def test_a_late_redirect_to_login_is_noticed_without_the_search_button_wait(edge
         site.visits("2026-11-25")   # _FakePage has no get_by_role: reaching the button wait would fail differently
     assert exc.value.code == "login_required"
     assert redirect_after["n"] == 0
+
+
+# ── Keeping the visitor-system login across Edge restarts ────────────────────
+
+def _jwt(exp: int) -> str:
+    import base64
+    import json
+    body = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=")
+    return f"header.{body}.signature"
+
+
+def test_a_session_token_cookie_gets_the_jwts_expiry():
+    """The site's login is a session cookie; closing Edge used to discard it."""
+    exp = 4_000_000_000
+    state = {"cookies": [{"name": "token", "value": _jwt(exp), "expires": -1}], "origins": []}
+    visitor_site._persist_login_cookies(state, now=1_700_000_000)
+    assert state["cookies"][0]["expires"] == exp
+
+
+def test_an_opaque_session_cookie_still_outlives_the_edge_window():
+    state = {"cookies": [{"name": "JSESSIONID", "value": "opaque", "expires": -1}], "origins": []}
+    visitor_site._persist_login_cookies(state, now=1_700_000_000)
+    assert state["cookies"][0]["expires"] == 1_700_000_000 + 24 * 60 * 60
+
+
+def test_a_logged_out_window_never_overwrites_the_saved_login(tmp_path):
+    exp = 4_000_000_000
+    saved = {"cookies": [{"name": "token", "value": _jwt(exp), "expires": exp}], "origins": []}
+    assert visitor_site._write_login_state(tmp_path, saved) is True
+    assert visitor_site._write_login_state(tmp_path, {"cookies": [], "origins": []}) is False
+    assert visitor_site._logged_in(visitor_site.json.loads(
+        visitor_site._state_file(tmp_path).read_text(encoding="utf-8")))
+
+
+def test_every_automation_launch_replays_the_saved_login(edge, tmp_path):
+    launched, _ = edge
+    exp = 4_000_000_000
+    token = _jwt(exp)
+    state = {"cookies": [{"name": "token", "value": token, "domain": "visit.example", "path": "/",
+                          "expires": exp, "httpOnly": True, "secure": True, "sameSite": "Lax"}],
+             "origins": [{"origin": "https://visit.example", "localStorage": {"token": token}}]}
+    visitor_site._state_file(tmp_path).write_text(visitor_site.json.dumps(state), encoding="utf-8")
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    site._browser()
+    assert launched[0].cookies[0]["name"] == "token"
+    assert any("localStorage" in (script or "") for script in launched[0].scripts)
+
+
+def test_re_detecting_leaves_an_open_login_window_alone(monkeypatch):
+    opened = []
+    monkeypatch.setattr(worker, "login_window_open", lambda _profile: True)
+    monkeypatch.setattr(worker, "open_for_login", lambda _profile, url: opened.append(url))
+    assert worker.Worker().run({"action": "login", "page_url": CONFIG["page_url"]}) == {"ok": True}
+    assert opened == [], "re-detecting must not replace the operator's open window"
+
+
+def test_a_job_reuses_the_open_login_window_instead_of_closing_it(edge, tmp_path, monkeypatch):
+    launched, state = edge
+    (tmp_path / "DevToolsActivePort").write_text("9222\n")
+    monkeypatch.setattr(visitor_site, "login_window_open", lambda _profile: True)
+    monkeypatch.setattr(visitor_site, "close_profile_edge",
+                        lambda _profile: pytest.fail("must not close the operator's window"))
+    visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)._browser()
+    assert [url for url, _ in state["connected"]] == ["http://127.0.0.1:9222"]
+    assert launched == [], "the open window is reused, not replaced"
+    # The print-page hook must be installed on the reused window too, or
+    # __badgePrint never exists and every print waits out the submit timeout.
+    browser = state["connected"][0][1]
+    assert any("__badgePrint" in (script or "") for script in browser.contexts[0].scripts)
+
+
+def test_the_documented_login_snapshot_path_is_the_real_one(tmp_path):
+    assert visitor_site._state_file(tmp_path) == tmp_path / "auth_state.json"
+    assert "data/edge-profile/auth_state.json" in (DRIVER / "README.md").read_text(encoding="utf-8")
+
+
+def test_install_locks_down_the_plaintext_login_snapshot():
+    # The snapshot is an unencrypted JWT; only the interactive account and the
+    # built-in System/Administrators SIDs may read it, even after an upgrade.
+    script = (DRIVER / "windows" / "install.ps1").read_text(encoding="ascii")
+    assert "icacls" in script
+    assert "S-1-5-18" in script and "S-1-5-32-544" in script
+    assert "VISITOR_STATE_ACL_FAILED" in script
+
+
+def test_a_login_captured_while_the_window_is_open_is_replayed_later(edge, monkeypatch, tmp_path):
+    """The operator logs in, then the window ends with the task before any job:
+    the idle loop must have snapshotted it, or the next job is logged out."""
+    launched, _ = edge
+    profile = tmp_path / "edge-profile"
+    for name, value in (("PROFILE", profile), ("DATA", tmp_path), ("JOBS", tmp_path / "jobs"),
+                        ("IDLE_EXIT_S", 0)):
+        monkeypatch.setattr(worker, name, value)
+    monkeypatch.setattr(worker.time, "sleep", lambda s: None)
+    clock = iter(range(0, 10**6, 3))
+    monkeypatch.setattr(worker.time, "monotonic", lambda: next(clock))
+    checks = iter([True, True, False])   # window open, still open, then gone
+    monkeypatch.setattr(worker, "login_window_open", lambda p: next(checks, False))
+    exp = 4_000_000_000
+    token = _jwt(exp)
+    captured = []
+
+    def capture(target):
+        captured.append(target)
+        target.mkdir(parents=True, exist_ok=True)
+        visitor_site._state_file(target).write_text(visitor_site.json.dumps(
+            {"cookies": [{"name": "token", "value": token, "domain": "visit.example",
+                          "path": "/", "expires": exp}], "origins": []}))
+
+    monkeypatch.setattr(worker, "capture_login_state", capture)
+    stdout, stderr = sys.stdout, sys.stderr
+    try:
+        assert worker.main() == 0
+    finally:
+        sys.stdout.close()
+        sys.stdout, sys.stderr = stdout, stderr
+    assert captured, "a login window that ends with the task must be snapshotted"
+    visitor_site.VisitorSite(CONFIG["page_url"], profile)._browser()
+    assert launched[-1].cookies[0]["name"] == "token"
+
+
+def test_the_login_window_is_its_own_persistent_kiosk_print_task():
+    install = (DRIVER / "windows" / "install.ps1").read_text(encoding="ascii")
+    assert "Visitor Login Window" in install and "login_window.ps1" in install
+    window = (DRIVER / "windows" / "login_window.ps1").read_text(encoding="ascii")
+    assert "--kiosk-printing" in window and "--remote-debugging-port=0" in window
+
+
+def test_capture_login_state_saves_a_logged_in_window(monkeypatch, tmp_path):
+    """The CDP handoff the bot flagged: capture must write a usable snapshot."""
+    import types
+    (tmp_path / "DevToolsActivePort").write_text("9222\n")
+    exp = 4_000_000_000
+    token = _jwt(exp)
+    captured = {"cookies": [{"name": "token", "value": token, "domain": "visit.example",
+                             "path": "/", "expires": exp}], "origins": []}
+
+    class FakeContext:
+        def storage_state(self):
+            return captured
+
+    class FakeBrowser:
+        contexts = [FakeContext()]
+
+        def close(self):
+            pass
+
+    pw = types.SimpleNamespace(chromium=types.SimpleNamespace(connect_over_cdp=lambda url: FakeBrowser()),
+                               stop=lambda: None)
+    api = types.ModuleType("playwright.sync_api")
+    api.sync_playwright = lambda: types.SimpleNamespace(start=lambda: pw)
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
+
+    assert visitor_site.capture_login_state(tmp_path) is True
+    saved = visitor_site.json.loads(visitor_site._state_file(tmp_path).read_text(encoding="utf-8"))
+    assert visitor_site._logged_in(saved)
+
+
+def test_capture_login_state_ignores_a_missing_or_bad_devtools_port(tmp_path):
+    assert visitor_site.capture_login_state(tmp_path) is False   # no DevToolsActivePort
+    (tmp_path / "DevToolsActivePort").write_text("not-a-port\n")
+    assert visitor_site.capture_login_state(tmp_path) is False
+
+
+# ── Print result: the print page, plus the Windows printer/queue ─────────────
+
+def _ps(returncode=0, stdout="", stderr=""):
+    import types
+    return types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def test_printer_problem_only_reports_explicit_errors(monkeypatch):
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|0"))
+    assert visitor_site.printer_problem("QL") == ""          # unknown/healthy passes
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="True|0|0"))
+    assert visitor_site.printer_problem("QL") == "离线"
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|4|0"))
+    assert visitor_site.printer_problem("QL") == "缺纸"
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|2"))
+    assert visitor_site.printer_problem("QL") == ""           # PrinterStatus 2 = Unknown
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|4"))
+    assert visitor_site.printer_problem("QL") == ""           # PrinterStatus 4 = Printing
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|7"))
+    assert visitor_site.printer_problem("QL") == "离线"       # PrinterStatus 7 = Offline
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|11"))
+    assert visitor_site.printer_problem("QL") == "不可用"     # PrinterStatus 11 = Not Available
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="missing"))
+    assert visitor_site.printer_problem("QL") == "“QL”没有安装"
+
+
+def test_queued_job_problem_reports_stuck_spool_jobs(monkeypatch):
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="7|0\n"))
+    assert visitor_site.queued_job_problem("QL") == ""
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="7|64\n"))
+    assert visitor_site.queued_job_problem("QL") == "缺纸"
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="7|16\n"))   # Printing, not an error
+    assert visitor_site.queued_job_problem("QL") == ""
+
+
+def test_printer_checks_read_the_numeric_wmi_properties(monkeypatch):
+    # PrinterState is deprecated with a different numbering (11 = Printing) and
+    # JobStatus is free text; reading either silently disables the checks.
+    scripts = []
+    monkeypatch.setattr(visitor_site, "_powershell",
+                        lambda script, **k: scripts.append(script) or _ps(stdout="False|0|3"))
+    visitor_site.printer_problem("Q[L]")
+    visitor_site.queued_job_problem("Q[L]")
+    visitor_site.queued_job_ids("Q[L]")
+    joined = "\n".join(scripts)
+    assert "PrinterStatus" in joined and "PrinterState" not in joined
+    assert "StatusMask" in joined and "JobStatus" not in joined
+    assert "-like" not in joined and joined.count("StartsWith('Q[L], '") == 2
+
+
+def test_queued_job_problem_ignores_jobs_that_were_already_there(monkeypatch):
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="7|64\n8|0\n"))
+    assert visitor_site.queued_job_problem("QL", {7}) == ""   # old paper-out job ignored
+    assert visitor_site.queued_job_problem("QL", set()) == "缺纸"
+
+
+def _worker_printing(site_status, submitted, problem):
+    visit = visitor_site.Visit("V1", "张三", host="李四", status=visitor_site.NOT_ADMITTED)
+
+    class FakeSite:
+        list_url = CONFIG["page_url"]
+
+        def visits(self, day):
+            return [visit]
+
+        def print_badge(self, v, printer, day):
+            return site_status, submitted, problem
+
+        def close(self):
+            pass
+
+    w = worker.Worker()
+    w._site = FakeSite()
+    return lambda: w.run({"action": "print", "page_url": CONFIG["page_url"], "name": "张三"})
+
+
+def test_print_succeeds_on_the_print_page_before_the_visit_is_admitted():
+    result = _worker_printing(visitor_site.NOT_ADMITTED, True, "")()
+    assert result["ok"] is True and result["site_status"] == visitor_site.NOT_ADMITTED
+
+
+def test_print_falls_back_to_an_already_admitted_visit():
+    assert _worker_printing(visitor_site.ADMITTED, False, "")()["ok"] is True
+
+
+def test_a_printer_problem_fails_even_when_the_page_submitted():
+    result = _worker_printing(visitor_site.NOT_ADMITTED, True, "缺纸")()
+    assert result["ok"] is False and result["code"] == "printer_unavailable"
+    assert "缺纸" in result["error"]
+
+
+def test_no_receipt_and_no_admission_is_unconfirmed():
+    result = _worker_printing(visitor_site.NOT_ADMITTED, False, "")()
+    assert result["ok"] is False and result["code"] == "print_unconfirmed"
+
+
+def test_the_completion_timeout_matches_the_bounded_print_deadline():
+    plugin = device.VisitorBadgePlugin({})
+    schema = plugin.get_tool()["inputSchema"]
+    assert schema["x-completion"]["timeout"] == device.PRINT_DEADLINE_S == 120
+    # The job ends at PRINT_JOB_S, FrontDesk.job adds 15 s for SSH, and the
+    # ACP POST gets the rest: the whole budget must fit the barrier.
+    assert device.PRINT_JOB_S + 15 + 5 <= device.PRINT_DEADLINE_S - 10
+
+
+def test_an_expired_login_snapshot_is_removed(tmp_path):
+    state = {"cookies": [{"name": "token", "value": _jwt(1_000_000_000), "expires": 1_000_000_000}],
+             "origins": []}
+    visitor_site._state_file(tmp_path).write_text(visitor_site.json.dumps(state))
+    visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)._restore_login_state()
+    assert not visitor_site._state_file(tmp_path).exists()
+
+
+def test_an_exhausted_print_deadline_is_not_extended():
+    now = device.time.monotonic()
+    with pytest.raises(device.FrontDeskError) as exc:
+        device._remaining(now - 1, 120)
+    assert exc.value.code == "timeout"
+    assert 29 <= device._remaining(now + 30, 120) <= 30
+
+
+def test_print_badge_returns_the_post_print_printer_problem(monkeypatch, tmp_path):
+    import types
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    monkeypatch.setattr(visitor_site, "use_printer", lambda name: None)
+    problems = iter(["", "缺纸"])          # before: fine, after: paper out
+    monkeypatch.setattr(visitor_site, "printer_problem", lambda name="": next(problems))
+    monkeypatch.setattr(visitor_site, "queued_job_ids", lambda name="": set())
+    monkeypatch.setattr(visitor_site, "queued_job_problem", lambda name="", ignore=frozenset(): "")
+
+    class Row:
+        def inner_text(self, timeout=0):
+            return "未入场"
+
+        def get_by_text(self, text, exact=False):
+            class Action:
+                def count(self):
+                    return 1
+
+                def click(self, timeout=0):
+                    pass
+
+            return Action()
+
+    monkeypatch.setattr(site, "_browser", lambda headless=False: object())
+    monkeypatch.setattr(site, "_load_list", lambda page: {})
+    monkeypatch.setattr(site, "_open_guest_row", lambda page, visit: Row())
+    monkeypatch.setattr(site, "_wait_print_submitted", lambda page, before: True)
+    monkeypatch.setattr(site, "_refreshed_status", lambda page, visit, day="", seconds=0: "未入场")
+    site._context = types.SimpleNamespace(pages=[])
+    visit = visitor_site.Visit("V1", "张三", status=visitor_site.NOT_ADMITTED)
+    assert site.print_badge(visit, "QL", "2026-12-15") == ("未入场", True, "缺纸")

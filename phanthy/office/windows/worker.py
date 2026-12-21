@@ -22,7 +22,7 @@ from datetime import date
 from pathlib import Path
 
 from visitor_site import (ADMITTED, LEFT, NOT_ADMITTED, STATUSES, SiteError, Visit, VisitorSite,
-                          close_profile_edge, login_window_open, open_for_login, timings)
+                          capture_login_state, login_window_open, open_for_login, timings)
 
 
 BASE = Path(__file__).resolve().parent
@@ -30,19 +30,20 @@ DATA = BASE / "data"
 JOBS = DATA / "jobs"
 PROFILE = DATA / "edge-profile"
 IDLE_EXIT_S = 90
-# Keep a visible print window brief so it does not linger on the front-desk
-# screen, while headless reads stay warm across a guest's list -> print flow.
+# A job that used the visible window leaves the worker idle sooner. The window
+# itself no longer closes with the worker: the login task owns it.
 VISIBLE_IDLE_EXIT_S = 10
 # Only a young worker stays warm. An old one leaves after a short idle, so the
-# next job starts a fresh one and a login window it opens gets the full wait
-# below instead of being cut off by the task limit.
+# next job starts a fresh one and gets the full login wait below.
 WARM_LIFE_S = 2 * 60
-# Edge started from the scheduled task goes down with it, so the worker stays
-# while the login window is open — up to this long.
+# The login window lives in its own task and survives the worker, but the worker
+# stays while it is open to keep re-snapshotting it — up to this long.
 LOGIN_WAIT_S = 15 * 60
-# install.ps1 stops the task after 20 minutes, killing Edge and any print in
-# progress. Leave between jobs while there is still room for the longest one
-# (a print: 150 s by default).
+# While that window is open, re-snapshot it now and then: the operator may sign
+# in at any moment.
+LOGIN_CAPTURE_S = 15
+# install.ps1 stops the worker task after 20 minutes. Leave between jobs while
+# there is still room for the longest one (a print: at most 90 s, PRINT_JOB_S).
 MAX_LIFE_S = 17 * 60
 
 
@@ -94,12 +95,13 @@ class Worker:
         today = date.today().isoformat()
         if action == "login":
             if self._site is not None:
-                # Wait until the automation Edge has fully exited: a window
-                # opened while it is still shutting down is handed to it and
-                # closes with it a moment later.
+                # Release the automation connection; the operator's window is a
+                # separate browser and stays open.
                 self.close()
-                close_profile_edge(PROFILE)
-            open_for_login(PROFILE, page_url)
+            # Never restart a window that is already open: the operator may be
+            # mid-sign-in, and the fields they typed must not be thrown away.
+            if not login_window_open(PROFILE):
+                open_for_login(PROFILE, page_url)
             return {"ok": True}
         if action == "list":
             wanted = str(job.get("status") or NOT_ADMITTED).strip() or NOT_ADMITTED
@@ -115,11 +117,18 @@ class Worker:
         if action == "print":
             site = self.site(page_url)
             visit = choose(site.visits(today), str(job.get("name") or "").strip(), str(job.get("host") or "").strip())
-            status = site.print_badge(visit, str(job.get("printer") or ""), today)
-            if status not in (ADMITTED, LEFT):
-                return {"ok": False, "code": "print_unconfirmed",
-                        "error": "已点击打印，但访客状态没有变为已入场；请到前台核对打印机，不要直接重打"}
-            return {"ok": True, "name": visit.name, "host": visit.host}
+            status, submitted, problem = site.print_badge(visit, str(job.get("printer") or ""), today)
+            if problem:
+                # The badge may or may not have come out; the front desk has to
+                # check the printer before deciding whether to print again.
+                return {"ok": False, "code": "printer_unavailable",
+                        "error": f"打印机{problem}；贴可能已出也可能没出，请前台核对，不要直接重打"}
+            if submitted:
+                return {"ok": True, "name": visit.name, "host": visit.host, "site_status": status}
+            if status in (ADMITTED, LEFT):
+                return {"ok": True, "name": visit.name, "host": visit.host, "site_status": status}
+            return {"ok": False, "code": "print_unconfirmed",
+                    "error": "已点击打印，但没有收到打印页回执；请到前台核对打印机，不要直接重打"}
         raise SiteError("bad_action", f"不支持的动作：{action}")
 
 
@@ -133,6 +142,7 @@ def main() -> int:
     started_at = time.monotonic()
     idle_since = started_at
     next_login_check = 0.0
+    next_capture = 0.0
     try:
         while True:
             now = time.monotonic()
@@ -143,8 +153,17 @@ def main() -> int:
             visible_site = worker._site is not None and not worker._site._headless
             idle_limit = VISIBLE_IDLE_EXIT_S if visible_site or age >= WARM_LIFE_S else IDLE_EXIT_S
             if idle >= idle_limit and now >= next_login_check:
-                if idle >= LOGIN_WAIT_S or not login_window_open(PROFILE):
+                if idle >= LOGIN_WAIT_S:
                     break
+                if not login_window_open(PROFILE):
+                    break
+                # Keep a snapshot while we wait for the operator. The login
+                # window outlives this task, but it can still be closed or
+                # killed (an upgrade stops it), and the snapshot is what a
+                # freshly launched automation Edge restores the login from.
+                if now >= next_capture:
+                    capture_login_state(PROFILE)
+                    next_capture = now + LOGIN_CAPTURE_S
                 next_login_check = now + 5
             pending = sorted(JOBS.glob("*.request.json"), key=lambda p: p.stat().st_mtime)
             if not pending:
@@ -176,6 +195,13 @@ def main() -> int:
             idle_since = time.monotonic()
     finally:
         worker.close()
+        # Best effort: save a login made since the last snapshot, so the next
+        # automation Edge can restore it even if the login window is closed.
+        try:
+            if login_window_open(PROFILE):
+                capture_login_state(PROFILE)
+        except Exception:
+            pass
     return 0
 
 
