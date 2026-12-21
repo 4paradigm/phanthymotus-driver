@@ -31,6 +31,18 @@ M20 Pro 需要在 **GOS** 的雷达驱动配置 `/opt/robot/share/node_driver/co
 
 若 `stream_status` 报告 `publish_error`，可查询 `state.publish_errors` 定位失败的话题。单路发布成功后自动清除该路错误。Core 发布进程异常退出时驱动停止并由 Compose 的 `restart: always` 重启。
 
+## 关节参数与温度
+
+`joint_state` 复用 `joints` 已收到的 `/JOINTS_DATA`，保留原卡和原始 JSON 话题。启动监控后，端口 0 显示四腿参数及电机、驱动器两组温度（`image/jpeg`），端口 1 发布对应数值（`data/json`）。两个话题分别为 `/<namespace>/state/joint_state/preview` 和 `/<namespace>/state/joint_state`，每秒最多更新 4 次。
+
+两路输出来自同一次采样，独立发布，可能分别丢帧。`info.data_state` 表示关节数据状态，`info.publish_errors` 按话题列出发布错误，恢复后自动清除。`stop` 停止两路输出，`query` 可独立读取最近一帧。
+
+按左前、右前、左后、右后（`fl/fr/hl/hr`）排列。面板上的侧摆、髋、膝（`hipx/hipy/knee`）及 JSON 的 `*_deg` 均为控制器编码器读数，仅将 `position` 从弧度转为度。读数未经零位偏移和方向校正，不能直接与 URDF 或运动学模型的关节角比较。轮速取带符号的 `velocity`（rad/s），电机和驱动器温度分别取 `motion_temp` 和 `driver_temp`（°C）。字段示例为 `fl_hipx_deg`、`fr_wheel_rad_s`、`hl_knee_motor_c` 和 `hl_knee_driver_c`。单位见[厂商关节接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/joint-state/)。
+
+按硬件 `name` 识别关节，支持数字编号和 `FLHX` 等短名。M20 实机的 `data_id` 随采样变化，仅当名称全空且 ID 恰好覆盖 1 至 16 时才按 ID 排序。SDK 模拟器的全空格、全零 ID 帧沿用数组顺序。缺失、重复或非有限的读数显示为 `--`，数值为 `null`，真实零值保留。若标记为 `invalid`，请检查原始 `joints` 是否包含 16 条记录且能识别关节。连续 3 秒没有新数据时清空显示并标记 `stale`。
+
+[画布的 `sensor/skeleton` 协议](../../README_dev.md#skeleton-rendering-sensorskeleton--full-spec)用于三维姿态展示，未定义四腿数值表或每个关节的电机、驱动器两组温度布局。为同时展示 4 个轮速和 32 个温度，驱动使用 Pillow 和文泉驿微黑生成中文 JPEG。仅在监控开启时生成预览，读数和状态不变时复用上一张图。
+
 ## 已实现接口
 
 Compose 部署的 Standard 和 Pro 都按到 `basic_server.host` 的 IPv4 路由选取机器人侧 DDS 源地址。多网卡部署也可在 `ros.robot_dds_address` 指定宿主机上已配置的机器人侧 IPv4 地址。Agent Core 使用单独挂载的回环配置。
@@ -65,6 +77,8 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 - 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。
 
 ## 验证状态
+
+2026-12-18 在山猫 M20 Pro 的 GOS 上只读采集 3 组状态快照，在本地用 `69b3074d` 的卡片逻辑回放。每组均解析出 12 个编码器读数、4 个轮速、16 个电机温度和 16 个驱动器温度。与同一快照中的 `basic_server` 原生报告相比，编码器读数、电机温度和驱动器温度的最大绝对差分别约为 0.007°、0.08 °C 和 0.04 °C。两路采样未严格同步。轮速仅核对了 `velocity` 取值，尚未验证运动方向或部署后的画布显示。
 
 在 M20 Pro 上使用提交 `78cb6635` 的驱动，通过 Agent Core 监控 WebSocket 只读采样 10 秒，前后雷达各收到 101 帧，每帧 10,000 个有效点，状态收到 11 帧。统计可能包含连接时的缓存帧。该结果仅覆盖当时的传感器数据流，后续退出和故障恢复修改需单独验证。
 
