@@ -1731,13 +1731,15 @@ class PantherDevice:
         return measured, (effective[HEAD_JOINTS[0]], effective[HEAD_JOINTS[1]]), measured_stale
 
     def head_servo_publish(
-        self, yaw_rad: float, pitch_rad: float, *, moving: bool = True, max_age_s: float = 0.5
+        self, yaw_rad: float, pitch_rad: float, *, moving: bool = True
     ) -> bool:
         """Publish a bounded head position target on domain 0."""
         if moving:
             self._ensure_motion_ready()
             states, received = self._get("controllers")
-            if (not fresh(received, max_age_s) or not states
+            # _poll_controllers runs on a 1.0 s timer; use the same 3.0 s bound
+            # as servo_publish instead of /joint_states' tighter feedback age.
+            if (not fresh(received, 3.0) or not states
                     or states.get("head_forward_position_controller") != "active"):
                 raise RuntimeError("head controller state is stale or inactive")
         matched = self._publisher_matched(self._head_pub)

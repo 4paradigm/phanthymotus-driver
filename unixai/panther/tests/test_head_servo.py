@@ -86,7 +86,7 @@ class FakeHeadDevice:
         return self.measured, self.limits, self.fail_state
 
     def head_servo_publish(
-        self, yaw_rad: float, pitch_rad: float, *, moving: bool = True, max_age_s: float = 0.5
+        self, yaw_rad: float, pitch_rad: float, *, moving: bool = True
     ) -> bool:
         if moving and not self.matched:
             raise RuntimeError("head command subscriber disappeared")
@@ -174,6 +174,8 @@ class HeadServoSchemaTest(unittest.TestCase):
         self.assertEqual(iface["limits"]["upper"][:4], [0.0, 0.0, 0.0, 0.0])
         self.assertGreater(iface["limits"]["upper"][4], 0.0)
         self.assertGreater(iface["limits"]["upper"][5], 0.0)
+        self.assertEqual(iface["rate"]["max_obs_age_ms"], head_servo_module.HEAD_MAX_OBS_AGE_MS)
+        self.assertEqual(iface["rate"]["max_obs_age_ms"], 200)
 
     def test_descriptor_rejects_speeds_above_head_limit_and_invalid_lead(self):
         head_cfg = _real_config()["plugins"]["head"]
@@ -378,6 +380,7 @@ class HeadServoStreamTest(unittest.TestCase):
             {"stamp_ms": 0},
             {"obs_stamp_ms": 0},
             {"obs_stamp_ms": None},
+            {"obs_stamp_ms": int(self.clock.wall() * 1000) - 250},
             {"stamp_ms": int(self.clock.wall() * 1000) + 120},
             {"ttl_ms": 10000},
             {"schema": "other"},
@@ -781,19 +784,31 @@ class PantherDeviceHeadServoBridgeTest(unittest.TestCase):
         )
 
         with patch.dict(sys.modules, {"std_msgs": std_msgs, "std_msgs.msg": std_msgs_msg}):
-            self.assertTrue(dev.head_servo_publish(0.12, -0.04, moving=True, max_age_s=0.5))
+            self.assertTrue(dev.head_servo_publish(0.12, -0.04, moving=True))
             self.assertEqual(sent[-1], [0.12, -0.04])
 
-            dev._cache["controllers"] = ({"head_forward_position_controller": "active"}, time.monotonic() - 1.0)
+            # _poll_controllers runs every 1.0 s; a ~0.5 s old cache (> FEEDBACK_MAX_AGE_S)
+            # must still be accepted for publishing (3.0 s bound, matching servo_publish).
+            dev._cache["controllers"] = (
+                {"head_forward_position_controller": "active"},
+                time.monotonic() - 0.5,
+            )
+            self.assertTrue(dev.head_servo_publish(0.125, -0.04, moving=True))
+            self.assertEqual(sent[-1], [0.125, -0.04])
+
+            dev._cache["controllers"] = (
+                {"head_forward_position_controller": "active"},
+                time.monotonic() - 4.0,
+            )
             with self.assertRaisesRegex(RuntimeError, "stale or inactive"):
-                dev.head_servo_publish(0.13, -0.04, moving=True, max_age_s=0.5)
+                dev.head_servo_publish(0.13, -0.04, moving=True)
             dev._cache["controllers"] = ({"head_forward_position_controller": "active"}, time.monotonic())
 
             dev._head_pub = NS(get_subscription_count=lambda: 0, publish=lambda msg: sent.append(list(msg.data)))
             with self.assertRaisesRegex(RuntimeError, "subscriber disappeared"):
-                dev.head_servo_publish(0.15, -0.04, moving=True, max_age_s=0.5)
+                dev.head_servo_publish(0.15, -0.04, moving=True)
             # Hold publish does not raise on unmatched subscriber; it returns False so stop stays unconfirmed.
-            self.assertFalse(dev.head_servo_publish(0.1, -0.05, moving=False, max_age_s=0.5))
+            self.assertFalse(dev.head_servo_publish(0.1, -0.05, moving=False))
 
     def test_device_close_stops_head_servo(self):
         def make_device(stop_result):

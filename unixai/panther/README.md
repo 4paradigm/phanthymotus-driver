@@ -207,28 +207,30 @@ cards; external vendor/remote-control publishers remain separate authorities.
 
 `head_servo` accepts a `control/head_velocity` (`motus.control/1`, 6-DOF `twist`)
 stream over an isolated FastDDS domain-42 receiver shared with `base_servo` in
-`servo_stream.py` (default input `/actucore/navi/head_cmd`, matching ActuCore
-Navi port 2 in `4paradigm/phanthymotus#476`; using `control/head_velocity`
-prevents canvas auto-wiring from binding the chassis `control/velocity` stream;
-`start(input_topic)` selects another canvas wire). Only `wy` (pitch angular
-velocity, provisional sign polarity pending hardware verification) and `wz` (yaw
-angular velocity, provisional sign polarity pending hardware verification) are
-actuated; nonzero `vx`/`vy`/`vz`/`wx` are rejected. Accepted velocities are
-integrated into bounded `[joint_head0, joint_head1]` position targets on
-`/head_forward_position_controller/commands`, clamped directionally per axis to
-`min(max_lead_deg, |w| * LEAD_HORIZON_S)` (`LEAD_HORIZON_S = 0.20 s`,
-`max_lead_deg = 5.0°` hard cap, with zero-velocity axis latching during
-single-axis motion) around live `/joint_states` feedback (requiring samples
-within provisional `FEEDBACK_MAX_AGE_S = 0.15 s` so lag stays strictly inside
-the lead window) and to the intersection of configured head bounds and live
-`/robot_description` URDF limits.
+`servo_stream.py` (default input `/actucore/navi/head_cmd`, matching the
+ActuCore Navi port 2 producer contract in `4paradigm/phanthymotus#476`; using
+`control/head_velocity` prevents canvas auto-wiring from binding the chassis
+`control/velocity` stream; `start(input_topic)` selects another canvas wire).
+Only `wy` (pitch angular velocity, provisional sign polarity pending hardware
+verification) and `wz` (yaw angular velocity, provisional sign polarity pending
+hardware verification) are actuated; nonzero `vx`/`vy`/`vz`/`wx` are rejected.
+Accepted velocities are integrated into bounded `[joint_head0, joint_head1]`
+position targets on `/head_forward_position_controller/commands`, clamped
+directionally per axis to `min(max_lead_deg, |w| * LEAD_HORIZON_S)`
+(`LEAD_HORIZON_S = 0.20 s`, `max_lead_deg = 5.0°` hard cap, with zero-velocity
+axis latching during single-axis motion) around live `/joint_states` feedback
+(requiring samples within provisional `FEEDBACK_MAX_AGE_S = 0.15 s` so lag stays
+strictly inside the lead window, and bounding command observation age with
+provisional `HEAD_MAX_OBS_AGE_MS = 200 ms`) and to the intersection of configured
+head bounds and live `/robot_description` URDF limits.
 
 `head_servo` ships **disabled by default** (`enabled: false`) and locked to
-**dry-run validation mode** (`dry_run: true`, `LIVE_MOTION_VALIDATED = False`).
-While the producer side (`4paradigm/phanthymotus#476`) is merged, Panther
-hardware measurements (`/joint_states` publish rate, controller/feedback
-latency, effective speed/acceleration, low-speed stop distance, and axis signs)
-must still be recorded in `VALIDATION.md` before flipping
+**dry-run validation mode** (`dry_run: true`, `LIVE_MOTION_VALIDATED = False`)
+until a matching `control/head_velocity` producer
+(`4paradigm/phanthymotus#476`) is available on the target host and Panther
+hardware measurements (`/joint_states` publish rate, observation/controller/
+feedback latency, effective speed/acceleration, low-speed stop distance, and
+axis signs) are recorded in `VALIDATION.md` before flipping
 `LIVE_MOTION_VALIDATED`, setting `enabled: true`, or adding the card to
 `driver.yaml`. On explicit zero commands, command TTL/observation expiry, 300 ms
 watchdog silence, `pause`, `stop`, receiver exit, or explicit `head` handover,

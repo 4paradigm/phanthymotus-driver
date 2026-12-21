@@ -15,7 +15,6 @@ from common.control import parse_descriptor
 from servo_stream import (
     ControlStreamPlugin,
     MAX_HZ,
-    MAX_OBS_AGE_MS,
     STOP_CONFIRM_REPETITIONS,
     WATCHDOG_MS,
     ZERO,
@@ -29,10 +28,16 @@ INPUT_FORMAT = "control/head_velocity"
 # machine name, controller/feedback latency, low-speed stop distance, and axis signs):
 # - MAX_INTEGRATION_S = 0.15 s: estimated upper bound on per-step integration dt
 #   (1.5x the default 10 Hz period) to prevent large jumps on scheduler stalls.
+# - HEAD_MAX_OBS_AGE_MS = 200 ms: head-specific observation-age gate matching
+#   LEAD_HORIZON_S = 0.20 s (at max_wy/wz = 0.34 rad/s, 0.20 s limits stale
+#   observation travel to ~3.9 deg < DEFAULT_MAX_LEAD_DEG = 5.0 deg, avoiding
+#   base_servo's 500 ms ~9.7 deg ceiling). Provisional pending hardware
+#   observation-latency measurement in VALIDATION.md.
 # - FEEDBACK_MAX_AGE_S = 0.15 s: dedicated /joint_states freshness bound
-#   (independent of base_servo's MAX_OBS_AGE_MS = 500 ms). At max_wy/wz = 0.34
-#   rad/s (~19.5 deg/s), 0.15 s limits pose lag to ~2.9 deg, strictly inside
-#   DEFAULT_MAX_LEAD_DEG = 5.0 deg so lead clamping cannot invert behind the head.
+#   (independent of HEAD_MAX_OBS_AGE_MS and base_servo's MAX_OBS_AGE_MS). At
+#   max_wy/wz = 0.34 rad/s (~19.5 deg/s), 0.15 s limits pose lag to ~2.9 deg,
+#   strictly inside DEFAULT_MAX_LEAD_DEG = 5.0 deg so lead clamping cannot
+#   invert behind the head.
 # - DEFAULT_MAX_LEAD_DEG = 5.0 deg: estimated conservative position lead ceiling
 #   ahead of /joint_states feedback (and descriptor defaults max_wy/wz = 0.34 rad/s
 #   <= head.high_speed_deg_s = 20 deg/s, angular_acceleration = 1.0 rad/s^2,
@@ -41,11 +46,13 @@ INPUT_FORMAT = "control/head_velocity"
 #   commanded angular velocity (|w| * LEAD_HORIZON_S, capped at max_lead_deg) so
 #   slow commands never accumulate a fixed 5 deg error. Set to FEEDBACK_MAX_AGE_S
 #   plus one 20 Hz republish tick (0.05 s) so feedback lag up to 0.15 s cannot
-#   invert the lead behind a moving joint. /joint_states publish rate, effective
-#   speed/acceleration, controller/feedback latency, and low-speed stop distance
-#   must be recorded in VALIDATION.md before flipping LIVE_MOTION_VALIDATED.
+#   invert the lead behind a moving joint. /joint_states publish rate,
+#   observation latency, effective speed/acceleration, controller/feedback
+#   latency, and low-speed stop distance must be recorded in VALIDATION.md
+#   before flipping LIVE_MOTION_VALIDATED.
 MAX_INTEGRATION_S = 0.15
 FEEDBACK_MAX_AGE_S = 0.15
+HEAD_MAX_OBS_AGE_MS = 200
 LEAD_HORIZON_S = 0.20
 DEFAULT_MAX_LEAD_DEG = 5.0
 # Live head motion stays locked to dry_run=True until controller/feedback
@@ -93,7 +100,7 @@ def descriptor(config: dict, head_config: dict) -> dict:
             "max_hz": hz,
             "expected_hz": hz,
             "watchdog_ms": WATCHDOG_MS,
-            "max_obs_age_ms": MAX_OBS_AGE_MS,
+            "max_obs_age_ms": HEAD_MAX_OBS_AGE_MS,
         },
     }
     parse_descriptor(result)
@@ -293,11 +300,11 @@ class HeadServoPlugin(ControlStreamPlugin):
         cand_yaw, cand_pitch = cands
         if not self._dry_run:
             matched = self.device.head_servo_publish(
-                cand_yaw, cand_pitch, moving=True, max_age_s=FEEDBACK_MAX_AGE_S
+                cand_yaw, cand_pitch, moving=True
             )
             if not matched:
                 raise RuntimeError("nonzero head stream output has no matched subscriber")
-        self._target = (cand_yaw, cand_pitch)
+        self._target = None if stale else (cand_yaw, cand_pitch)
         self._last_integrate = now
         self._last_publish = now
 
@@ -317,6 +324,7 @@ class HeadServoPlugin(ControlStreamPlugin):
         else:
             self._values = ZERO
             self._target = None
+            self._axis_hold = [None, None]
             self._lease_until = 0.0
             self._last_apply = now
             self._applied += 1
@@ -357,7 +365,6 @@ class HeadServoPlugin(ControlStreamPlugin):
                             fallback_yaw,
                             fallback_pitch,
                             moving=False,
-                            max_age_s=FEEDBACK_MAX_AGE_S,
                         )
                         self._target = self._last_safe_hold
                     self._last_publish = time.monotonic()
@@ -375,7 +382,7 @@ class HeadServoPlugin(ControlStreamPlugin):
             else:
                 hold_yaw, hold_pitch = self._hold_target
                 matched = self.device.head_servo_publish(
-                    hold_yaw, hold_pitch, moving=False, max_age_s=FEEDBACK_MAX_AGE_S
+                    hold_yaw, hold_pitch, moving=False
                 )
                 if matched:
                     self._target = self._hold_target
