@@ -2,7 +2,7 @@
 import math
 import os
 import time
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
 from servo_protocol import MAX_AGE_MS, validate_frame
@@ -33,6 +33,10 @@ class MotionController:
         self.node = rclpy.create_node("primebot_q1_loco", start_parameter_services=False)
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
+        # Service futures are spun from both the loco worker and the servo
+        # WALK-handoff worker. A SingleThreadedExecutor cannot be entered
+        # concurrently, so serialize all RPC spins.
+        self.rpc_lock = Lock()
         self.sample = None
         self.feedback = RelativeMotion()
         self.set_mode = self.node.create_client(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction")
@@ -171,18 +175,22 @@ class MotionController:
 
     def call(self, client, request, *, timeout_sec=None):
         # Servo RPCs run on the link loop and must not wait for discovery.
-        ready = (client.wait_for_service(timeout_sec=1) if timeout_sec is None
-                 else client.service_is_ready())
-        if not ready:
-            raise RuntimeError(f"服务不可用：{client.srv_name}")
-        header = request.header if isinstance(request, SetMcAction.Request) else request.request.header
-        header.stamp = self.node.get_clock().now().to_msg()
-        future = client.call_async(request)
-        self.executor.spin_until_future_complete(future, timeout_sec=2 if timeout_sec is None else timeout_sec)
-        if not future.done():
-            client.remove_pending_request(future)
-            raise RuntimeError(f"服务超时：{client.srv_name}")
-        return future.result()
+        # The loco worker and asynchronous servo WALK handoff can both call
+        # this method; rclpy SingleThreadedExecutor is not re-entrant.
+        with self.rpc_lock:
+            ready = (client.wait_for_service(timeout_sec=1) if timeout_sec is None
+                     else client.service_is_ready())
+            if not ready:
+                raise RuntimeError(f"服务不可用：{client.srv_name}")
+            header = request.header if isinstance(request, SetMcAction.Request) else request.request.header
+            header.stamp = self.node.get_clock().now().to_msg()
+            future = client.call_async(request)
+            self.executor.spin_until_future_complete(
+                future, timeout_sec=2 if timeout_sec is None else timeout_sec)
+            if not future.done():
+                client.remove_pending_request(future)
+                raise RuntimeError(f"服务超时：{client.srv_name}")
+            return future.result()
 
     def read_mode(self):
         response = self.call(self.mode, GetMcAction.Request())
@@ -530,6 +538,12 @@ class MotionController:
 
     def close(self):
         self.cancel.set()
+        with self.lock:
+            if getattr(self, "servo_transitioning", False):
+                self._cancel_servo_transition_locked()
+            transition = self.servo_transition_thread
+        if transition and transition is not current_thread():
+            transition.join(timeout=3)
         if self.worker:
             self.worker.join()
         with self.lock:
