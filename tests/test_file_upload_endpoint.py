@@ -214,9 +214,11 @@ BUNDLES = sorted(p for p in ROOT.glob('*/*/main.py')
 
 
 def test_every_http_bundle_is_wired():
-    assert len(BUNDLES) == 15, f'找到 {len(BUNDLES)} 份有 do_POST 的 main.py'
+    # Keep coverage of the original 15 upload handlers and the Office sender.
+    assert ROOT / 'phanthy/office/main.py' in BUNDLES
+    assert len(BUNDLES) >= 16, f'找到 {len(BUNDLES)} 份有 do_POST 的 main.py'
     missing = [str(p.relative_to(ROOT)) for p in BUNDLES
-               if 'file_intake.serve_upload(self)' not in p.read_text(encoding='utf-8')]
+               if not re.search(r'file_intake\.serve_upload\(self\s*[,)]', p.read_text(encoding='utf-8'))]
     assert not missing, f'未接入 /file/upload：{missing}'
 
 
