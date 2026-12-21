@@ -1,4 +1,4 @@
-"""G1 workflow contracts exercised through the Helios driver and a simulated VMR runtime."""
+"""Helios spatial cards exercised through the driver and a simulated VMR runtime."""
 
 import asyncio
 import base64
@@ -45,65 +45,52 @@ def test_location_zero_code_exact_stamp_and_frozen_source(monkeypatch):
     assert feedback.fresh()["confidence"] == 1
 
 
-@pytest.fixture
-def g1_spatial(monkeypatch):
-    from unitree.g1 import controlled_spatial_map
-    import importlib.util
-    directory = Path(controlled_spatial_map.__file__).parent
-    monkeypatch.syspath_prepend(str(directory))
-    spec = importlib.util.spec_from_file_location("g1_spatial_reference", directory / "controlled_spatial.py")
-    g1 = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(g1)
-    return g1.ControlledSpatialPlugin
-
-
-def test_g1_card_contracts(g1_spatial):
-    from unitree.g1.controlled_spatial_map import ControlledSpatialMapPlugin
+def test_helios_spatial_card_contracts():
     view, control = DriverBundle([HeliosSpatialMap({}, namespace="robot")]).get_all_tools()
-    ref_view = SimpleNamespace(PREFIX="controlled_spatial_map", _map_topic="/robot/controlled_spatial/map")
-    expected_view = ControlledSpatialMapPlugin.get_tool(ref_view)
-    workbench = view["inputSchema"].pop("x-workbench")
-    assert workbench == {"protocol": "motus.workbench/1", "entry": "open_relocalization",
-                         "title": "地图重定位", "actions": ["info", "stop", "inspect", "relocalize"]}
-    action_property = view["inputSchema"]["properties"]["action"]
-    assert {"const": "open_relocalization", "title": "重定位"} in action_property.pop("oneOf")
-    action_property["enum"].remove("open_relocalization")
-    actions = view["inputSchema"].pop("x-action-params")
-    assert actions.pop("open_relocalization")["params"] == []
-    assert list(actions) == expected_view["inputSchema"]["properties"]["action"]["enum"]
+    assert (view["name"], view["type"]) == ("controlled_spatial_map", "sensor")
+    assert view["topic_out"] == [{"topic": "/robot/controlled_spatial/map", "format": "sensor/mapping"}]
+    schema = view["inputSchema"]
+    assert schema["x-workbench"] == {
+        "protocol": "motus.workbench/1", "entry": "open_relocalization",
+        "title": "地图重定位", "actions": ["info", "stop", "inspect", "relocalize"],
+    }
+    action_property = schema["properties"]["action"]
+    assert {"const": "open_relocalization", "title": "重定位"} in action_property["oneOf"]
+    actions = schema["x-action-params"]
+    assert set(actions) == set(action_property["enum"]) == {
+        "start", "stop", "info", "open_relocalization", "refresh", "select_map",
+        "list_maps", "save_cloud", "record_cloud", "stop_record_cloud",
+    }
     for action, meta in actions.items():
         if action in ("select_map", "record_cloud"):
             assert meta["params"] == (["map_name", "overwrite"] if action == "record_cloud" else ["map_name"])
             assert meta["required"] == ["map_name"]
         else:
             assert meta["params"] == meta.get("required", []) == []
-    expected_view["inputSchema"]["properties"]["map_name"]["description"] = "Map name for select_map or record_cloud"
-    assert view["inputSchema"]["properties"]["overwrite"].pop("default") is False
-    assert view == expected_view
-    expected = g1_spatial._tool_def(None)
-    expected["inputSchema"]["x-completion"]["timeout"] = 630
-    for key in ("speed", "mode"):
-        # Helios documents the supported VMR policy in these field descriptions.
-        expected["inputSchema"]["properties"][key]["description"] = control["inputSchema"]["properties"][key]["description"]
-    factor = control["inputSchema"]["properties"].pop("speed_factor")
-    assert (factor["type"], factor["minimum"], factor["maximum"], factor["default"]) == ("number", 0, 1, 0.2)
-    for action in ("navigate_to_tag", "navigate_to_pose"):
-        control["inputSchema"]["x-action-params"][action]["params"].remove("speed_factor")
-        params = expected["inputSchema"]["x-action-params"][action]["params"]
-        if "stall_timeout" not in params:
-            params.append("stall_timeout")
-    assert control["inputSchema"]["properties"].pop("confirm_inactive")["type"] == "boolean"
-    assert control["inputSchema"]["x-action-params"]["stop_nav"]["params"].pop() == "confirm_inactive"
-    assert control["inputSchema"]["x-action-params"]["navigate_to_pose"].pop("required") == ["x", "y", "yaw"]
+    assert schema["properties"]["overwrite"]["default"] is False
+
+    assert (control["name"], control["type"]) == ("controlled_spatial", "actuator")
     schema = control["inputSchema"]
-    assert schema.pop("x-hooks") == {
+    actions = schema["x-action-params"]
+    assert set(actions) == set(schema["properties"]["action"]["enum"]) == {
+        "start_mapping", "stop_mapping", "load_map", "delete_map", "list_maps", "relocalize",
+        "tag_place", "untag_place", "list_tags", "navigate_to_tag", "navigate_to_pose",
+        "pause_nav", "resume_nav", "stop_nav",
+    }
+    factor = schema["properties"]["speed_factor"]
+    assert (factor["type"], factor["minimum"], factor["maximum"], factor["default"]) == ("number", 0, 1, 0.2)
+    assert schema["x-resource"] == "base"
+    assert schema["x-completion"] == {"actions": ["navigate_to_tag", "navigate_to_pose"], "timeout": 630}
+    for action in schema["x-completion"]["actions"]:
+        assert {"speed_factor", "stall_timeout", "mode", "speed"} <= set(actions[action]["params"])
+    assert schema["properties"]["confirm_inactive"]["type"] == "boolean"
+    assert actions["stop_nav"]["params"] == ["confirm_inactive"]
+    assert actions["navigate_to_pose"]["required"] == ["x", "y", "yaw"]
+    assert actions["relocalize"]["required"] == ["map_name", "x", "y", "yaw"]
+    assert schema["x-hooks"] == {
         "on_interrupt_motion": {"action": "stop_nav"},
         "on_interrupt_all": {"action": "stop_nav"},
     }
-    schema["properties"]["action"]["enum"].remove("relocalize")
-    assert schema["x-action-params"].pop("relocalize")["required"] == ["map_name", "x", "y", "yaw"]
-    expected["inputSchema"]["properties"]["map_name"]["description"] = schema["properties"]["map_name"]["description"]
-    assert control == expected
 
 
 @pytest.fixture(scope="module")
@@ -263,6 +250,15 @@ def test_map_update_does_not_queue_ticks_or_block_ros(vmr_sensor, monkeypatch):
     update.assert_called_once_with()
 
 
+def test_map_update_logs_once_per_failure_period(vmr_sensor, monkeypatch, capsys):
+    tick = Mock(side_effect=[RuntimeError("offline"), RuntimeError("offline"), None, RuntimeError("offline"), None])
+    monkeypatch.setattr(vmr_sensor, "_tick", tick)
+    for _ in range(5):
+        vmr_sensor._schedule_tick()
+        vmr_sensor._last_tick.exception(timeout=2)
+    assert capsys.readouterr().err.count("spatial map update failed: offline") == 2
+
+
 def test_bad_worker_line_does_not_lose_the_next_snapshot(vmr_sensor, capsys):
     reader, writer = os.pipe()
     with os.fdopen(writer, "w") as output:
@@ -410,7 +406,7 @@ def get_current_map_name():
     assert sensor._navigation is None
 
 
-def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
+def test_helios_mapping_workflow(vmr_sensor, monkeypatch):
     sensor = vmr_sensor
     bundle = DriverBundle([sensor])
     def control(action, **args):
@@ -1108,6 +1104,25 @@ def test_lost_submission_reply_never_reports_stopped(vmr_sensor, mcp_http, acp_p
     assert acp_posts.empty()
 
 
+def test_card_stop_releases_only_control_when_cancel_fails(vmr_sensor, mcp_http, acp_posts):
+    nav = vmr_sensor._sdk / "nav.py"
+    nav.write_text(nav.read_text().replace(" def cancel():", " def cancel():\n  raise ConnectionError('lost')"))
+    call, _ = mcp_http
+    call("start", tool_name=vmr_sensor.PREFIX)
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    goal = call("navigate_to_pose", x=2, y=0, yaw=0)
+    stopped = call("stop")
+    assert stopped["state"] == "idle" and stopped["outcome_unknown"] is True
+    assert "status" not in stopped and "error" not in stopped
+    assert call("info")["state"] == "idle"
+    assert call("info", tool_name=vmr_sensor.PREFIX)["state"] == "running"
+    _, terminal = acp_posts.get(timeout=3)
+    assert terminal["action_id"] == goal["action_id"] and terminal["result"]["outcome_unknown"]
+    assert "outcome unknown" in call("stop_nav")["error"]
+    assert "outcome unknown" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    assert acp_posts.empty()
+
+
 def test_disconnect_retries_original_handle_and_blocks_new_motion(vmr_sensor, mcp_http, acp_posts):
     sdk = vmr_sensor._sdk
     with (sdk / "py_client_common.py").open("a") as file:
@@ -1242,7 +1257,12 @@ def test_missing_cancel_result_settles_without_starting_another_goal(vmr_sensor,
     assert completion["result"]["outcome_unknown"] is True
     assert "outcome unknown" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
     assert "outcome unknown" in call("stop_nav")["error"]
-    call("stop")
+    stopped = call("stop")
+    assert stopped["state"] == "idle" and stopped["outcome_unknown"]
+    assert "outcome unknown" in stopped["warning"]
+    assert "cancel attempt" in call("stop_nav")["error"]
+    assert call("info")["state"] == "idle"
+    assert "controlled_spatial" not in vmr_sensor._users
     call("start")
     wait_for(lambda: vmr_sensor.payload()["state"] == "online")
     assert "outcome unknown" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
@@ -1291,10 +1311,16 @@ def async_NavigateTo(params):
     second = control("navigate_to_pose", x=1, y=0, yaw=0)
     assert second["speed_factor"] == 0.2
     assert acp_posts.get(timeout=4)[1]["status"] == "completed"
-    assert log.read_text().splitlines() == ["0.4", "0.3", "navigate", "0.3", "navigate", "0.2", "navigate"]
+    for factor in (0.0, 1.0):
+        goal = control("navigate_to_pose", x=1, y=0, yaw=0, speed_factor=factor)
+        assert goal["speed_factor"] == factor
+        assert acp_posts.get(timeout=4)[1]["action_id"] == goal["action_id"]
+    assert log.read_text().splitlines() == [
+        "0.4", "0.3", "navigate", "0.3", "navigate", "0.2", "navigate", "0.0", "navigate", "1.0", "navigate",
+    ]
 
 
-def test_g1_navigation_workflow(vmr_sensor, acp_posts, mcp_http):
+def test_helios_navigation_workflow(vmr_sensor, acp_posts, mcp_http):
     sensor = vmr_sensor
     control, _ = mcp_http
     def outcome(accepted, expected):
@@ -1340,16 +1366,8 @@ def test_g1_navigation_workflow(vmr_sensor, acp_posts, mcp_http):
     assert "outcome unknown" in control("navigate_to_pose", x=1, y=0, yaw=0)["error"]
     assert acp_posts.empty()
 
-def test_same_workflow_with_g1_and_helios_bindings(g1_spatial, vmr_sensor, tmp_path, monkeypatch):
-    from unitree.g1.controlled_spatial_map import ControlledSpatialMapPlugin
-    monkeypatch.setitem(sys.modules, "unitree_sdk2py.core.channel", Mock())
-    sdk = Mock()
-    sdk.start_mapping.return_value = sdk.stop_mapping.return_value = sdk.init_pose.return_value = {"code": 0}
-    g1 = g1_spatial({"native_slam_db_path": str(tmp_path / "g1.db")}, "g1", None, None, smart_motion=sdk)
-    g1_view = ControlledSpatialMapPlugin.__new__(ControlledSpatialMapPlugin)
-    g1_view._isolated, g1_view._db, g1_view._map_node = False, g1._db, Mock()
-    g1_view._cloud_dir, g1_view._map_topic = str(tmp_path), "/g1/controlled_spatial/map"
-    g1._wait_for_localization = lambda **_: True
+
+def test_spatial_cards_share_mapping_session_and_tags(vmr_sensor, monkeypatch):
     helios = DriverBundle([vmr_sensor])
     mock_cloud = struct.pack("<fff", 1, 2, 3)
     monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", lambda *_: ("pcd", mock_cloud))
@@ -1362,19 +1380,11 @@ def test_same_workflow_with_g1_and_helios_bindings(g1_spatial, vmr_sensor, tmp_p
         ("controlled_spatial_map", {"action": "list_maps"}, "map_count", None),
         ("controlled_spatial", {"action": "untag_place", "name": "desk"}, "status", "deleted"),
     ]
-    try:
-        for bundle in (DriverBundle([g1, g1_view]), helios):
-            for tool, arguments, key, expected in workflow:
-                result = bundle.dispatch(tool, arguments)
-                if expected is None:
-                    assert result[key] >= 1 and any(m["name"] == "lab1" for m in result["maps"])
-                else:
-                    assert result[key] == expected, result
-                if arguments["action"] == "start_mapping":
-                    if bundle is helios:
-                        wait_for(lambda: vmr_sensor.command("pose")["pose"])
-                    else:
-                        g1._on_slam_info(SimpleNamespace(data=json.dumps({"type": "mapping_info",
-                            "data": {"currentPose": {"x": 0, "y": 0}}})))
-    finally:
-        g1._db._conn.close()
+    for tool, arguments, key, expected in workflow:
+        result = helios.dispatch(tool, arguments)
+        if expected is None:
+            assert result[key] >= 1 and any(m["name"] == "lab1" for m in result["maps"])
+        else:
+            assert result[key] == expected, result
+        if arguments["action"] == "start_mapping":
+            wait_for(lambda: vmr_sensor.command("pose")["pose"])

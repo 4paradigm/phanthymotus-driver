@@ -63,6 +63,7 @@ class HeliosSpatialMap:
         self._stop_count = 0
         self._maintenance = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-map")
         self._last_tick = None
+        self._tick_failed = False
         self._python = Path(os.getenv("HELIOS_SDK_PYTHON_DIR", "/opt/sdk-python")) / "bin/python3.12"
         self._sdk = Path("/opt/helios-spatial-sdk") / "lib"
         self._host = config.get("odometry_sdk_host", "192.168.0.100")
@@ -253,8 +254,10 @@ class HeliosSpatialMap:
 
     def _schedule_tick(self):
         if self._last_tick is None or self._last_tick.done():
-            if self._last_tick and self._last_tick.exception():
-                print(f"[helios] spatial map update failed: {self._last_tick.exception()}", file=sys.stderr)
+            error = self._last_tick.exception() if self._last_tick else None
+            if error and not self._tick_failed:
+                print(f"[helios] spatial map update failed: {error}", file=sys.stderr)
+            self._tick_failed = error is not None
             self._last_tick = self._maintenance.submit(self._tick)
 
     def _tick(self):
@@ -561,7 +564,8 @@ class HeliosSpatialMap:
     def _release_if_unused(self):
         if self._users or self.control.building:
             return False
-        if self._navigation and self._process is not None and self._process.poll() is None:
+        # Keep the original VMR handle available for cancellation until the operator confirms.
+        if (self._navigation or self._navigation_uncertain) and self._process is not None and self._process.poll() is None:
             return False
         if self.control.db is not None:
             self._disconnect()
@@ -606,7 +610,12 @@ class HeliosSpatialMap:
                 state = "unavailable"
             else:
                 state = "running" if key == self.PREFIX else "ready"
-            return self._info(state) if key == self.PREFIX else {"state": state}
+            if key == self.PREFIX:
+                return self._info(state)
+            if self._navigation_uncertain:
+                return {"state": state, "outcome_unknown": True,
+                        "warning": "Navigation outcome unknown. Verify the chassis has stopped and the task ended in VMR."}
+            return {"state": state}
 
     def dispatch(self, action, args):
         key = args.get("_tool_name", self.PREFIX)
@@ -620,7 +629,12 @@ class HeliosSpatialMap:
                         return self.command("stop_nav", confirm_inactive=True)
                 return self.command("stop_nav")
             if key == "controlled_spatial" and action == "stop":
-                self.command("stop_nav")
+                # Interrupt before waiting for map I/O. Card lifecycle and motion outcome are independent.
+                try:
+                    self.command("stop_nav")
+                except (ValueError, OSError, RuntimeError):
+                    if not self._navigation_uncertain:
+                        raise
             # The workbench asks for busy while another request awaits the VMR reply.
             if action == "info":
                 return self._card_info(key)
