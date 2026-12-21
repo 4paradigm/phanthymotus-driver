@@ -228,10 +228,12 @@ class LocoPlugin:
         else:
             self._max_vyaw_deg = 45.0
         self._max_move_duration_s = float(self._cfg.get("max_move_duration_s", 15.0))
+        self._move_ramp_s = max(0.0, float(self._cfg.get("move_ramp_s", 0.4)))
         self._cmd_publish_hz = max(5.0, float(self._cfg.get("cmd_publish_hz", 20.0)))
         self._status_stale_s = float(self._cfg.get("status_stale_s", 1.5))
         self._max_enter_loco_tilt_deg = float(self._cfg.get("max_enter_loco_tilt_deg", 20.0))
         self._enter_loco_timeout_s = float(self._cfg.get("enter_loco_timeout_s", 15.0))
+        self._enter_loco_settle_s = max(0.0, float(self._cfg.get("enter_loco_settle_s", 1.0)))
 
         self._loco_servo = None
 
@@ -513,7 +515,11 @@ class LocoPlugin:
         action_id: str | None,
     ) -> None:
         period = 1.0 / self._cmd_publish_hz
-        deadline = (time.monotonic() + duration) if duration > 0.0 else None
+        start_mono = time.monotonic()
+        deadline = (start_mono + duration) if duration > 0.0 else None
+        effective_ramp_s = (
+            min(self._move_ramp_s, duration * 0.5) if duration > 0.0 else self._move_ramp_s
+        )
         status = "completed"
         detail: dict[str, Any] = {"vx": vx, "vy": vy, "vyaw": vyaw, "duration": duration}
 
@@ -526,7 +532,13 @@ class LocoPlugin:
                     detail["error"] = snap["error"]
                     break
 
-                self._backend.publish_velocity(vx, vy, vyaw)
+                # Smooth soft-start ramp (official manual: "先站稳、慢推，禁止满杆起步")
+                if effective_ramp_s > 0.0:
+                    elapsed = max(0.0, time.monotonic() - start_mono)
+                    alpha = min(1.0, max(0.1, elapsed / effective_ramp_s))
+                else:
+                    alpha = 1.0
+                self._backend.publish_velocity(vx * alpha, vy * alpha, vyaw * alpha)
 
                 if deadline is not None and time.monotonic() >= deadline:
                     break
@@ -615,9 +627,31 @@ class LocoPlugin:
                     result["walk_mode"] = snap["walk_mode"]
                     return
                 if snap["walk_mode"] in LOCO_BALANCED_MODES:
+                    # Brief zero-velocity settle hold after entering LOCOMODE
+                    # (official Omni manual: "切入 Loco 后还会短暂零速保持再缓加速，请继续松杆等待")
+                    if self._enter_loco_settle_s > 0.0:
+                        settle_end = time.monotonic() + self._enter_loco_settle_s
+                        while time.monotonic() < settle_end:
+                            self._backend.publish_velocity(0.0, 0.0, 0.0)
+                            s2 = self._snapshot()
+                            if s2["estop_active"] is True:
+                                result["error"] = "E-stop became active during enter_loco settle"
+                                result["walk_mode"] = s2["walk_mode"]
+                                return
+                            if s2["is_console_control"] is True:
+                                result["error"] = "Authority reverted to MANUAL during enter_loco settle"
+                                result["walk_mode"] = s2["walk_mode"]
+                                return
+                            if s2["walk_mode"] not in LOCO_BALANCED_MODES:
+                                result["error"] = f"Left LOCOMODE during settle (now {s2['walk_mode_name']})"
+                                result["walk_mode"] = s2["walk_mode"]
+                                return
+                            time.sleep(0.1)
+                    final_ok = self._snapshot()
                     status = "completed"
-                    result["walk_mode"] = snap["walk_mode"]
-                    result["walk_mode_name"] = snap["walk_mode_name"]
+                    result["walk_mode"] = final_ok["walk_mode"]
+                    result["walk_mode_name"] = final_ok["walk_mode_name"]
+                    result["settled_s"] = self._enter_loco_settle_s
                     return
                 if snap["walk_mode"] in PASSIVE_MODES and start_mode not in PASSIVE_MODES:
                     result["error"] = f"Robot dropped to {snap['walk_mode_name']} during enter_loco"

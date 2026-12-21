@@ -1,0 +1,285 @@
+"""Idempotent one-click host systemd service bootstrap for X-humanoid Omni.
+
+When deployed via `deploy/service.yml` with `/run/dbus/system_bus_socket`
+mounted (same pattern as `agilex/bunker-mini/deploy/service.yml`), the driver
+can start Omni's pre-installed host services (`body_control.service`,
+`rl_control.service`, `livox_mid360s.service`) automatically without requiring
+an operator to SSH in and run `bash omni_run.sh`.
+
+Safety guarantees:
+  * Strictly idempotent (`StartUnit(..., "replace")`): NEVER calls `RestartUnit`
+    and NEVER calls `StopUnit` (so container restarts or `stop-project` can
+    never disturb or drop a standing robot).
+  * Checks live telemetry (`OmniTelemetryHub`) BEFORE calling systemd so a
+    manually launched tmux `omni_run.sh` session is detected and left untouched.
+  * `rl_control` boots strictly into `PASSIVE` (zero-torque protection); motors
+    remain passive until an operator presses RC button `D`.
+  * Controlled by `OMNI_AUTO_START_HOST_SERVICES` env var (default `"1"`) and
+    `config.yaml` `host_services.auto_start`.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from typing import Any, Callable
+
+
+DEFAULT_DBUS_SOCKET = "/run/dbus/system_bus_socket"
+_SYSTEMD_DEST = "org.freedesktop.systemd1"
+_SYSTEMD_PATH = "/org/freedesktop/systemd1"
+_SYSTEMD_MGR = "org.freedesktop.systemd1.Manager"
+_SYSTEMD_UNIT_IFACE = "org.freedesktop.systemd1.Unit"
+_DBUS_PROPS_IFACE = "org.freedesktop.DBus.Properties"
+
+DEFAULT_HOST_UNITS: tuple[dict[str, Any], ...] = (
+    {"unit": "body_control.service", "telemetry_key": "body", "after_start_delay_s": 1.0},
+    {"unit": "rl_control.service", "telemetry_key": "motion", "after_start_delay_s": 0.0},
+    {"unit": "livox_mid360s.service", "telemetry_key": None, "after_start_delay_s": 0.0},
+)
+
+
+def _env_enabled(cfg: dict) -> bool:
+    raw_env = os.environ.get("OMNI_AUTO_START_HOST_SERVICES")
+    if raw_env is not None and raw_env.strip() != "":
+        return raw_env.strip().lower() not in ("0", "false", "no", "off")
+    return bool(cfg.get("auto_start", True))
+
+
+def _default_run(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+class _SystemdDBusClient:
+    """Minimal host systemd client using `busctl` or `dbus-send` over system D-Bus."""
+
+    def __init__(
+        self,
+        socket_path: str = DEFAULT_DBUS_SOCKET,
+        *,
+        runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
+        which: Callable[[str], str | None] = shutil.which,
+    ):
+        self._socket_path = socket_path
+        self._addr = f"unix:path={socket_path}"
+        self._run = runner or _default_run
+        self._busctl = which("busctl")
+        self._dbus_send = which("dbus-send")
+
+    @property
+    def backend(self) -> str | None:
+        if self._busctl:
+            return "busctl"
+        if self._dbus_send:
+            return "dbus-send"
+        return None
+
+    def get_unit_active_state(self, unit: str) -> str | None:
+        """Return systemd ActiveState ('active', 'inactive', 'activating', ...) or None."""
+        if self._busctl:
+            rc, out, _ = self._run(
+                [
+                    self._busctl, f"--address={self._addr}",
+                    "call", _SYSTEMD_DEST, _SYSTEMD_PATH, _SYSTEMD_MGR,
+                    "LoadUnit", "s", unit,
+                ],
+                5.0,
+            )
+            if rc != 0:
+                return None
+            m = re.search(r'"([^"]+)"', out)
+            if not m:
+                return None
+            unit_path = m.group(1)
+            rc2, out2, _ = self._run(
+                [
+                    self._busctl, f"--address={self._addr}",
+                    "get-property", _SYSTEMD_DEST, unit_path,
+                    _SYSTEMD_UNIT_IFACE, "ActiveState",
+                ],
+                5.0,
+            )
+            if rc2 != 0:
+                return None
+            m2 = re.search(r'"([^"]+)"', out2)
+            return m2.group(1) if m2 else None
+
+        if self._dbus_send:
+            rc, out, _ = self._run(
+                [
+                    self._dbus_send, f"--address={self._addr}", "--print-reply=literal",
+                    f"--dest={_SYSTEMD_DEST}", _SYSTEMD_PATH,
+                    f"{_SYSTEMD_MGR}.LoadUnit", f"string:{unit}",
+                ],
+                5.0,
+            )
+            if rc != 0:
+                return None
+            m = re.search(r"(/org/freedesktop/systemd1/unit/\S+)", out)
+            if not m:
+                return None
+            unit_path = m.group(1)
+            rc2, out2, _ = self._run(
+                [
+                    self._dbus_send, f"--address={self._addr}", "--print-reply=literal",
+                    f"--dest={_SYSTEMD_DEST}", unit_path,
+                    f"{_DBUS_PROPS_IFACE}.Get",
+                    f"string:{_SYSTEMD_UNIT_IFACE}", "string:ActiveState",
+                ],
+                5.0,
+            )
+            if rc2 != 0:
+                return None
+            tokens = out2.strip().split()
+            return tokens[-1].strip('"') if tokens else None
+
+        return None
+
+    def start_unit(self, unit: str) -> tuple[bool, str]:
+        """Call systemd StartUnit(unit, 'replace'). Strictly idempotent."""
+        if self._busctl:
+            rc, out, err = self._run(
+                [
+                    self._busctl, f"--address={self._addr}",
+                    "call", _SYSTEMD_DEST, _SYSTEMD_PATH, _SYSTEMD_MGR,
+                    "StartUnit", "ss", unit, "replace",
+                ],
+                8.0,
+            )
+            return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+
+        if self._dbus_send:
+            rc, out, err = self._run(
+                [
+                    self._dbus_send, f"--address={self._addr}", "--print-reply",
+                    f"--dest={_SYSTEMD_DEST}", _SYSTEMD_PATH,
+                    f"{_SYSTEMD_MGR}.StartUnit", f"string:{unit}", "string:replace",
+                ],
+                8.0,
+            )
+            return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+
+        return False, "neither busctl nor dbus-send is available in container"
+
+
+def _telemetry_already_live(hub: Any, key: str | None) -> bool:
+    if hub is None or not key:
+        return False
+    try:
+        stats = hub.stats()
+    except Exception:
+        return False
+    if key == "body":
+        return int(stats.get("body_received") or 0) > 0
+    if key == "motion":
+        return int(stats.get("motion_received") or 0) > 0
+    return False
+
+
+def ensure_host_services(
+    host_cfg: dict | None,
+    *,
+    hub: Any = None,
+    socket_path: str = DEFAULT_DBUS_SOCKET,
+    runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Ensure configured Omni host systemd units are running (idempotent)."""
+    cfg = dict(host_cfg or {})
+    if not _env_enabled(cfg):
+        return {"enabled": False, "results": {}}
+
+    wait_s = max(0.0, float(cfg.get("startup_wait_s", 1.5)))
+    if wait_s > 0.0:
+        sleep_fn(wait_s)
+
+    if not os.path.exists(socket_path):
+        print(
+            f"[host_services] D-Bus socket {socket_path} not mounted; skipping host auto-start",
+            flush=True,
+        )
+        return {"enabled": True, "skipped": "dbus_socket_missing", "results": {}}
+
+    client = _SystemdDBusClient(socket_path, runner=runner, which=which)
+    if client.backend is None:
+        print("[host_services] neither busctl nor dbus-send found; skipping host auto-start", flush=True)
+        return {"enabled": True, "skipped": "dbus_cli_missing", "results": {}}
+
+    raw_units = cfg.get("units")
+    units = list(raw_units) if isinstance(raw_units, list) and raw_units else list(DEFAULT_HOST_UNITS)
+
+    results: dict[str, Any] = {}
+    for entry in units:
+        if isinstance(entry, str):
+            unit = entry
+            telemetry_key = None
+            after_delay = 0.0
+        else:
+            unit = str(entry.get("unit", "")).strip()
+            telemetry_key = entry.get("telemetry_key")
+            after_delay = max(0.0, float(entry.get("after_start_delay_s", 0.0)))
+        if not unit:
+            continue
+
+        # 1) Never conflict with a manually launched omni_run.sh session
+        if _telemetry_already_live(hub, telemetry_key):
+            results[unit] = {"action": "skipped", "reason": "telemetry_already_live"}
+            print(f"[host_services] {unit}: skipped (live telemetry already arriving)", flush=True)
+            continue
+
+        # 2) Check systemd ActiveState first
+        try:
+            active_state = client.get_unit_active_state(unit)
+        except Exception as exc:
+            active_state = None
+            print(f"[host_services] {unit}: state probe error ({exc})", flush=True)
+
+        if active_state in ("active", "activating"):
+            results[unit] = {"action": "skipped", "reason": f"already_{active_state}"}
+            print(f"[host_services] {unit}: already {active_state}", flush=True)
+            continue
+
+        # 3) Strictly idempotent StartUnit
+        try:
+            ok, detail = client.start_unit(unit)
+        except Exception as exc:
+            ok, detail = False, str(exc)
+
+        results[unit] = {
+            "action": "started" if ok else "failed",
+            "previous_state": active_state,
+            "detail": detail[:200],
+        }
+        status_word = "started" if ok else f"failed ({detail[:120]})"
+        print(f"[host_services] {unit}: {status_word}", flush=True)
+        if ok and after_delay > 0.0:
+            sleep_fn(after_delay)
+
+    return {"enabled": True, "backend": client.backend, "results": results}
+
+
+def start_host_services_async(host_cfg: dict | None, *, hub: Any = None) -> threading.Thread | None:
+    """Run `ensure_host_services` in a non-blocking background daemon thread."""
+    cfg = dict(host_cfg or {})
+    if not _env_enabled(cfg):
+        return None
+    t = threading.Thread(
+        target=ensure_host_services,
+        args=(cfg,),
+        kwargs={"hub": hub},
+        daemon=True,
+        name="omni_host_services",
+    )
+    t.start()
+    return t

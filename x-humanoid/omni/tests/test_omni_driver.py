@@ -29,6 +29,7 @@ from common.control import parse_descriptor
 from common.odom import axis as odom_axis, parse_interface
 from camera import CameraPlugin, DEPTH_TARGET_H, DEPTH_TARGET_W, encode_depth_to_zlib_640x480
 import ext_devices
+import host_services
 from joints_spec import OMNI_JOINTS, SetModeRequest, WALK_MODE_NAMES, WalkMode, walk_mode_description
 from light import LightPlugin
 from loco import LocoPlugin, SmartMotionPlugin
@@ -275,7 +276,8 @@ def test_switch_mode_enter_loco_async_acp_and_single_flight():
     backend = FakeMotionBackend(on_set_mode=_on_mode)
     notified = []
     loco = LocoPlugin(
-        {"dry_run": False, "enter_loco_timeout_s": 2.0}, "omni_test", hub, backend,
+        {"dry_run": False, "enter_loco_timeout_s": 2.0, "enter_loco_settle_s": 0.15},
+        "omni_test", hub, backend,
         acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
     )
 
@@ -293,6 +295,9 @@ def test_switch_mode_enter_loco_async_acp_and_single_flight():
     assert status == "completed"
     assert tool == "switch_mode"
     assert detail["walk_mode"] == WalkMode.STAND
+    assert detail["settled_s"] == pytest.approx(0.15)
+    # Zero velocity must be held during settle
+    assert backend.velocities[-1] == (0.0, 0.0, 0.0)
 
 
 def test_loco_defaults_dry_run_while_emergency_stop_stays_live():
@@ -376,7 +381,10 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     assert _wait_for(lambda: len(notified) == 1, timeout=2.0)
     assert notified[0][0] == res["action_id"]
     assert notified[0][1] == "completed"
-    # Active published angular velocity must be converted to rad/s (45 deg/s == pi/4 rad/s)
+    # Active published velocities must ramp softly at start and reach full clamped target (0.5, pi/4)
+    non_zero_vxs = [vx for vx, _vy, _wz in backend.velocities if vx > 0.0]
+    assert len(non_zero_vxs) >= 2
+    assert non_zero_vxs[0] < 0.5  # soft-start ramp
     assert any(
         math.isclose(vx, 0.5) and math.isclose(wz, math.radians(45.0), abs_tol=1e-4)
         for vx, _vy, wz in backend.velocities
@@ -712,6 +720,65 @@ def test_ext_mic_config_mode_detect_and_hub_warning(monkeypatch):
     fail_mic = plugin.dispatch("start", {"instance_id": "mic-bad", "device": "plughw:9,0"})
     assert fail_mic["state"] == "idle" and "no such device" in fail_mic["error"]
     assert plugin.dispatch("info", {"instance_id": "mic-bad"})["state"] == "idle"
+
+
+# ── 6d. One-Click Host Service Bootstrap (`host_services.py`) ───────────────
+
+def test_host_services_bootstrap_is_idempotent_and_respects_live_telemetry(tmp_path, monkeypatch):
+    fake_sock = tmp_path / "system_bus_socket"
+    fake_sock.write_text("")
+
+    hub = OmniTelemetryHub(ros2=None)
+    # Simulate operator already having body_control running manually (live /body/status)
+    hub.ingest_body_dict({"motors_by_id": {}, "imu": {}, "remote_control": None})
+
+    calls: list[list[str]] = []
+
+    def fake_runner(cmd: list[str], _timeout: float):
+        calls.append(cmd)
+        joined = " ".join(cmd)
+        if "LoadUnit" in joined:
+            unit = cmd[-1].replace("string:", "")
+            return 0, f"/org/freedesktop/systemd1/unit/{unit.replace('.', '_2e')}", ""
+        if "ActiveState" in joined:
+            # livox is already active; rl_control is inactive
+            if "livox" in joined:
+                return 0, "   variant       string \"active\"\n", ""
+            return 0, "   variant       string \"inactive\"\n", ""
+        if "StartUnit" in joined:
+            return 0, "/org/freedesktop/systemd1/job/42", ""
+        return 1, "", "unexpected"
+
+    monkeypatch.delenv("OMNI_AUTO_START_HOST_SERVICES", raising=False)
+    res = host_services.ensure_host_services(
+        {"auto_start": True, "startup_wait_s": 0.0},
+        hub=hub,
+        socket_path=str(fake_sock),
+        runner=fake_runner,
+        which=lambda name: "/usr/bin/dbus-send" if name == "dbus-send" else None,
+        sleep_fn=lambda _s: None,
+    )
+    assert res["backend"] == "dbus-send"
+    # body_control skipped due to live telemetry
+    assert res["results"]["body_control.service"]["reason"] == "telemetry_already_live"
+    # rl_control started via idempotent StartUnit
+    assert res["results"]["rl_control.service"]["action"] == "started"
+    # livox skipped because systemd already reports active
+    assert res["results"]["livox_mid360s.service"]["reason"] == "already_active"
+    # NEVER calls StopUnit or RestartUnit
+    assert all("StopUnit" not in " ".join(c) and "RestartUnit" not in " ".join(c) for c in calls)
+
+    # Env var OMNI_AUTO_START_HOST_SERVICES=0 disables bootstrap completely
+    monkeypatch.setenv("OMNI_AUTO_START_HOST_SERVICES", "0")
+    disabled = host_services.ensure_host_services(
+        {"auto_start": True, "startup_wait_s": 0.0},
+        hub=hub,
+        socket_path=str(fake_sock),
+        runner=fake_runner,
+        which=lambda name: "/usr/bin/dbus-send" if name == "dbus-send" else None,
+        sleep_fn=lambda _s: None,
+    )
+    assert disabled["enabled"] is False
 
 
 # ── 7. Bundle, driver.yaml <-> config.yaml Sync & MCP HTTP Server ────────────

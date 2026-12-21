@@ -9,10 +9,12 @@ x-humanoid-omni:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /dev:/dev
     - /opt/phanthy-motus/data:/opt/phanthy-motus/data
+    - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+    - OMNI_AUTO_START_HOST_SERVICES=${OMNI_AUTO_START_HOST_SERVICES:-1}
     - PYTHONUNBUFFERED=1
     - RCUTILS_COLORIZED_OUTPUT=0
   logging:

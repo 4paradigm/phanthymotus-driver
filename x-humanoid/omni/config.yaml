@@ -7,6 +7,23 @@ name: "X-humanoid Omni Bundle"
 robot_domain_id: 0
 core_domain_id: 42
 
+# One-click host service bootstrap via mounted /run/dbus/system_bus_socket.
+# Strictly idempotent (StartUnit only; never restarts/stops running services).
+# Set OMNI_AUTO_START_HOST_SERVICES=0 to disable.
+host_services:
+  auto_start: true
+  startup_wait_s: 1.5
+  units:
+    - unit: "body_control.service"
+      telemetry_key: "body"
+      after_start_delay_s: 1.0
+    - unit: "rl_control.service"
+      telemetry_key: "motion"
+      after_start_delay_s: 0.0
+    - unit: "livox_mid360s.service"
+      telemetry_key: null
+      after_start_delay_s: 0.0
+
 plugins:
   state:
     enabled: true
@@ -41,12 +58,16 @@ plugins:
     max_vyaw_deg: 45.0
     # Maximum allowed duration for timed move() calls (seconds)
     max_move_duration_s: 15.0
+    # Soft-start linear velocity ramp duration (seconds; official manual: no sudden full-stick launch)
+    move_ramp_s: 0.4
     # Publish rate while executing timed move() (Hz; rl_control timeout is 0.5s)
     cmd_publish_hz: 20.0
     # Mode switch safety thresholds
     status_stale_s: 1.5
     max_enter_loco_tilt_deg: 20.0
     enter_loco_timeout_s: 15.0
+    # Post-transition zero-velocity settle hold before reporting enter_loco completed
+    enter_loco_settle_s: 1.0
     service_call_timeout_s: 3.0
 
   loco_servo:

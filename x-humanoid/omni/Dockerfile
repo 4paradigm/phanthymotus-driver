@@ -41,11 +41,11 @@ WORKDIR /work
 # pip3, pyyaml, and numpy are already provided by ros-base.
 RUN (apt-get -o Acquire::AllowInsecureRepositories=true update && \
      apt-get install -y --no-install-recommends --allow-unauthenticated \
-         alsa-utils v4l-utils libglib2.0-0) || \
+         alsa-utils v4l-utils dbus libglib2.0-0) || \
     (sed -i 's|mirrors\.tencentyun\.com|mirrors.cloud.tencent.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true; \
      apt-get -o Acquire::AllowInsecureRepositories=true update && \
      apt-get install -y --no-install-recommends --allow-unauthenticated \
-         alsa-utils v4l-utils libglib2.0-0) && \
+         alsa-utils v4l-utils dbus libglib2.0-0) && \
     rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /work/requirements.txt
@@ -61,7 +61,7 @@ ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
 
 COPY resource/ /work/resource/
 COPY common/ /work/common/
-COPY main.py domain_bridge.py joints_spec.py omni_state.py loco.py loco_servo.py light.py audio_devices.py camera.py ext_devices.py config.yaml driver.yaml /work/
+COPY main.py domain_bridge.py host_services.py joints_spec.py omni_state.py loco.py loco_servo.py light.py audio_devices.py camera.py ext_devices.py config.yaml driver.yaml /work/
 COPY deploy/ /deploy/
 
 EXPOSE 15752

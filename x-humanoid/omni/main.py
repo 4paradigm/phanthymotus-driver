@@ -388,6 +388,9 @@ def main() -> None:
     _bundle.start_all()
     ros2.start_spin()
 
+    from host_services import start_host_services_async
+    start_host_services_async(cfg.get("host_services"), hub=_bundle._hub)
+
     _start_registration(mcp_port, cfg.get("name", "X-humanoid Omni Bundle"), "driver")
 
     server = ThreadingHTTPServer(("", mcp_port), make_handler())
