@@ -269,6 +269,19 @@ def test_safety_blocks_on_estop_motor_fault_or_stale_status(monkeypatch):
     assert len(published) == 0
     assert "emergency stop" in plugin._last_error
 
+    # Healthy power + head status -> motion permitted.
+    plugin._on_power_status(_power_msg(estop=False, power_on=True))
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 1
+
+    # Power status goes stale while /head/status stays fresh -> must block again.
+    now[0] += HS.STATUS_MAX_AGE_S + 0.5
+    plugin._on_head_status(_status_msg(error=0, yaw=0.03))
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 1
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert HS.POWER_STATUS_TOPIC in plugin._last["reason"]
+
 
 def test_config_validation_rejects_invalid_limits():
     plugin = _make_plugin()
@@ -478,7 +491,14 @@ def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeyp
     bundle._loco_servo = None
     bundle._head_command_lock = threading.RLock()
     gesture_active = [True]
-    bundle._head_gesture = types.SimpleNamespace(is_active=lambda: gesture_active[0])
+    owner_cb = [None]
+    head_plugin = types.SimpleNamespace(get_tool=lambda: {"name": "head", "type": "actuator"})
+    gesture_plugin = types.SimpleNamespace(
+        get_tool=lambda: {"name": "head_gesture", "type": "actuator"},
+        is_active=lambda: gesture_active[0],
+        set_head_owner=lambda cb: owner_cb.__setitem__(0, cb),
+    )
+    bundle._head_gesture = gesture_plugin
     servo = HS.HeadServoPlugin(
         {"dry_run": True}, "nvidia_desktop", ros2=types.SimpleNamespace(),
         conflict=bundle._head_motion_problem,
@@ -486,26 +506,35 @@ def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeyp
     monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
     monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
     bundle._head_servo = servo
+    gesture_plugin.set_head_owner(servo.reserves_head)
+    bundle._plugins = [head_plugin, gesture_plugin, servo]
 
     dispatched = []
 
     def _fake_dispatch(tool_name, args):
         if tool_name == "head_servo":
             return servo.dispatch(args.get("action", ""), args)
-        dispatched.append((tool_name, args.get("action")))
-        return {"state": "ok"}
+        if tool_name == "head_gesture" and args.get("action") == "cancel":
+            gesture_active[0] = False
+        if any(p.get_tool()["name"] == tool_name for p in bundle._plugins):
+            dispatched.append((tool_name, args.get("action")))
+            return {"state": "ok"}
+        return None
 
     bundle._dispatch = _fake_dispatch
 
-    # While gesture is active, head_servo start is rejected.
+    # While gesture is active, head_servo start is rejected and head owner is not claimed.
     res_block = bundle.dispatch("head_servo", {"action": "start", "input_topic": TEST_INPUT_TOPIC})
     assert res_block["state"] == "error"
     assert "head_gesture" in res_block["error"]
+    assert not owner_cb[0]()
 
-    # Once gesture finishes, head_servo starts and blocks head / head_gesture motions.
-    gesture_active[0] = False
+    # Cancelling gesture clears conflict -> head_servo starts and claims ownership.
+    res_cancel_pre = bundle.dispatch("head_gesture", {"action": "cancel"})
+    assert res_cancel_pre["state"] == "ok"
     res_ok = bundle.dispatch("head_servo", {"action": "start", "input_topic": TEST_INPUT_TOPIC})
     assert res_ok["state"] == "running"
+    assert owner_cb[0]() is True
 
     res_head = bundle.dispatch("head", {"action": "move_pos", "yaw": 10.0})
     assert res_head["state"] == "error" and res_head["owner"] == "head_servo"
@@ -513,10 +542,14 @@ def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeyp
     res_scan = bundle.dispatch("head_gesture", {"action": "scan"})
     assert res_scan["state"] == "error" and res_scan["owner"] == "head_servo"
 
-    # Non-motion actions (e.g. head_gesture.cancel) remain allowed.
+    # Non-motion actions (e.g. head_gesture.cancel) remain allowed without lock contention.
     res_cancel = bundle.dispatch("head_gesture", {"action": "cancel"})
     assert res_cancel["state"] == "ok"
-    assert dispatched == [("head_gesture", "cancel")]
+    assert dispatched == [("head_gesture", "cancel"), ("head_gesture", "cancel")]
+
+    # Disabled/unregistered head tool must fall through as None (Unknown tool), not owner error.
+    bundle._plugins = [gesture_plugin, servo]
+    assert bundle.dispatch("head", {"action": "move_pos", "yaw": 10.0}) is None
     servo.stop()
 
 
@@ -704,37 +737,6 @@ def test_watchdog_pause_and_stop_publish_feedback_anchored_hold(monkeypatch):
     plugin.stop()
 
 
-def test_head_servo_fails_closed_when_power_status_missing_or_stale(monkeypatch):
-    pub, published = _install_fake_bodyctrl(monkeypatch)
-    now = [200.0]
-    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
-    plugin = _make_plugin(dry_run=False)
-    plugin._cmd_pub = pub
-
-    # Fresh /head/status, but /power/board/key_status has never arrived -> must block.
-    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
-    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.3])
-    assert len(published) == 0
-    assert plugin._last["verdict"] == "BLOCKED"
-    assert HS.POWER_STATUS_TOPIC in plugin._last["reason"]
-
-    # Fresh power status arrives -> motion permitted.
-    plugin._on_power_status(_power_msg(estop=False, remote_estop=False, power_on=True))
-    now[0] += 0.1
-    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
-    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.3])
-    assert len(published) == 1
-
-    # Power status goes stale while /head/status stays fresh -> must block again.
-    now[0] += HS.STATUS_MAX_AGE_S + 0.5
-    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.03))
-    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.3])
-    assert len(published) == 1
-    assert plugin._last["verdict"] == "BLOCKED"
-    assert HS.POWER_STATUS_TOPIC in plugin._last["reason"]
-    plugin.stop()
-
-
 def test_dry_run_enforces_safety_gate_without_publishing(monkeypatch):
     pub, published = _install_fake_bodyctrl(monkeypatch)
     now = [300.0]
@@ -765,74 +767,23 @@ def test_dry_run_enforces_safety_gate_without_publishing(monkeypatch):
     plugin.stop()
 
 
-def test_gesture_to_head_servo_ownership_transition(monkeypatch):
-    import threading
-    from main import TianyiDeviceBundle
+def test_failed_open_ros_does_not_commit_start_config(monkeypatch):
+    plugin = _make_plugin(dry_run=True, max_wy=0.6)
 
-    bundle = object.__new__(TianyiDeviceBundle)
-    bundle._base_owner = ""
-    bundle._base_command_lock = threading.Lock()
-    bundle._head_command_lock = threading.RLock()
-    bundle._loco_servo = None
+    def _boom(_topic):
+        raise RuntimeError("dds init failed")
 
-    active_flag = [True]
-
-    class FakeSequence:
-        def is_active(self):
-            return active_flag[0]
-
-        def cancel(self):
-            active_flag[0] = False
-            return True
-
-    class FakeGesture:
-        def __init__(self):
-            self.sequence = FakeSequence()
-            self.owner_busy = None
-
-        def is_active(self):
-            return self.sequence.is_active()
-
-        def set_head_owner(self, busy):
-            self.owner_busy = busy
-
-    gesture = FakeGesture()
-    bundle._head_gesture = gesture
-
-    servo = _make_plugin(dry_run=True)
-    servo._conflict = bundle._head_motion_problem
-    monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
-    bundle._head_servo = servo
-    gesture.set_head_owner(servo.reserves_head)
-
-    def fake_dispatch(tool, args):
-        if tool == "head_servo":
-            return servo.dispatch(args.get("action", ""), args)
-        if tool == "head_gesture" and args.get("action") == "cancel":
-            gesture.sequence.cancel()
-            return {"state": "idle"}
-        return {"state": "ok"}
-
-    bundle._dispatch = fake_dispatch
-
-    # 1) While head_gesture is active, head_servo.start is rejected.
-    blocked = bundle.dispatch("head_servo", {"action": "start", "input_topic": TEST_INPUT_TOPIC})
-    assert blocked["state"] == "error"
-    assert "head_gesture" in blocked["error"]
-    assert not gesture.owner_busy()
-
-    # 2) Cancel gesture -> head_servo.start succeeds and claims ownership.
-    bundle.dispatch("head_gesture", {"action": "cancel"})
-    started = bundle.dispatch("head_servo", {"action": "start", "input_topic": TEST_INPUT_TOPIC})
-    assert started["state"] == "running"
-    assert gesture.owner_busy() is True
-
-    # 3) While head_servo owns the head, head_gesture.nod is rejected.
-    denied = bundle.dispatch("head_gesture", {"action": "nod"})
-    assert denied["state"] == "error"
-    assert denied["owner"] == "head_servo"
-    servo.stop()
+    monkeypatch.setattr(plugin, "_open_ros", _boom)
+    res = plugin.dispatch("start", {
+        "input_topic": TEST_INPUT_TOPIC,
+        "dry_run": False,
+        "max_wy": 1.2,
+    })
+    assert res["state"] == "error"
+    assert "ROS init failed" in res["error"]
+    assert plugin._dry_run is True
+    assert plugin._max_wy == pytest.approx(0.6)
+    assert not plugin.reserves_head()
 
 
 def test_start_seeds_zero_velocity_baseline_and_dry_run_toggle_reanchors(monkeypatch):

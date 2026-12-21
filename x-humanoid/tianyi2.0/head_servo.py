@@ -383,13 +383,6 @@ class HeadServoPlugin:
         self._descriptor = descriptor
         self._parsed_descriptor = parsed
 
-    def _apply_config(self, args: dict) -> str | None:
-        validated, err = self._validate_config(args)
-        if err:
-            return err
-        self._commit_config(validated)
-        return None
-
     def _config(self, args: dict) -> dict:
         with self._lock:
             was_dry_run = self._dry_run
@@ -445,14 +438,16 @@ class HeadServoPlugin:
             conflict = self._conflict()
             if conflict:
                 return {"state": "error", "error": conflict}
-            err = self._apply_config(args)
+            validated, err = self._validate_config(args)
             if err:
                 return {"state": "error", "error": err}
             try:
                 self._open_ros(topic)
             except Exception as exc:
-                self._close_ros()
+                cmd_sub, self._cmd_sub = self._cmd_sub, None
+                self._destroy_subscription(cmd_sub)
                 return {"state": "error", "error": f"head_servo ROS init failed: {exc}"}
+            self._commit_config(validated)
             session_stamp_ms = int(time.time() * 1000)
             self._sink_start_stamp_ms = session_stamp_ms
             self._session_stamp_ms = session_stamp_ms
@@ -681,10 +676,6 @@ class HeadServoPlugin:
         self._destroy_subscription(self._cmd_sub)
         self._cmd_sub = self._sub_node.create_subscription(
             String, topic, self._on_message, cmd_qos)
-
-    def _close_ros(self):
-        cmd_sub, self._cmd_sub = self._cmd_sub, None
-        self._destroy_subscription(cmd_sub)
 
     def _destroy_subscription(self, sub):
         if sub is None:

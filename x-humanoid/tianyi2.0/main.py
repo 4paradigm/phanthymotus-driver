@@ -620,11 +620,18 @@ class TianyiDeviceBundle:
             "head": {"move_pos", "look_at"},
             "head_gesture": {"nod", "shake", "scan", "tilt", "reset"},
         }
+        head_motion_action = action in head_motions.get(tool_name, set())
+        if head_motion_action:
+            head_motion_action = any(
+                tool["name"] == tool_name
+                for plugin in self._plugins
+                for tool in (plugin.get_tools() if hasattr(plugin, "get_tools")
+                             else [plugin.get_tool()]))
         if head_servo is not None and (
                 (tool_name == "head_servo" and action != "info")
-                or tool_name in head_motions):
+                or head_motion_action):
             with self._head_command_lock:
-                if action in head_motions.get(tool_name, set()) and head_servo.reserves_head():
+                if head_motion_action and head_servo.reserves_head():
                     return {
                         "state": "error",
                         "owner": "head_servo",

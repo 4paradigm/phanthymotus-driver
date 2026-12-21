@@ -473,7 +473,7 @@ class LocoServoPlugin:
         if not topic.startswith("/"):
             return {"state": "error", "error": "input_topic must be an absolute ROS topic"}
         if self._running:
-            if self._input_topic != topic.strip():
+            if self._input_topic != topic:
                 return {"state": "error", "error": "stop before changing input_topic"}
             if any(key in args for key in CONFIG_KEYS):
                 result = self._configure(args)
@@ -493,7 +493,7 @@ class LocoServoPlugin:
         self._generation += 1
         generation = self._generation
         self._yielded = False
-        self._input_topic = topic.strip()
+        self._input_topic = topic
         self._barrier_ms = int(time.time() * 1000)
         self._sink = ControlSink(self._parsed_descriptor, self._apply,
                                  on_watchdog=self._soft_hold, on_abort=self._soft_hold)

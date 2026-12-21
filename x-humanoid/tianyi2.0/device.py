@@ -56,6 +56,7 @@ x-humanoid/tianyi2.0/device.py — 天轶2.0 Pro 设备插件。
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re as _re
@@ -8173,7 +8174,6 @@ class LaserScanPlugin:
 
     def _pack_pointcloud(self, laser_points: list) -> bytes:
         """Pack planar scan into Motus `sensor/pointcloud` layout: <u32 step=12><u32 N><f32 x,y,z × N>."""
-        import struct
         mx = float(self._mount.get("x", 0.0) or 0.0)
         my = float(self._mount.get("y", 0.0) or 0.0)
         myaw = float(self._mount.get("yaw", 0.0) or 0.0)
@@ -8225,7 +8225,6 @@ class LaserScanPlugin:
             self.stop()
         elif action != "info":
             return None
-        import copy
         return {"state": "running" if self._running else "idle",
                 "scan_interface": copy.deepcopy(self._scan_interface),
                 "topic_out": self._topic_out()}
