@@ -15,17 +15,18 @@ class PlaybackSpeedCard:
 
     def get_tool(self):
         return {'name': self.PREFIX, 'title': 'Motion Speed Control', 'type': 'actuator', 'multiInstance': False,
-                'description': '实时调整 Q1 正在进行的双臂动作速度，在限速范围内支持 0.5 到 2 倍速。',
+                'description': '实时调整 Q1 示教卡新录制上肢回放的速度（不影响原动作库回放），在限速范围内支持 0.5 到 2 倍速。',
                 'inputSchema': {'type': 'object', 'required': ['action'],
                     # The vendor child checks for an active replay before retiming.
                     'x-resource': 'q1_replay_tempo',
-                    'properties': {'action': {'type': 'string', 'enum': ['preset', 'set_speed', 'info']},
+                    'properties': {'action': {'type': 'string', 'enum': ['preset', 'set_speed', 'info', 'status']},
                                    'preset': {'type': 'string', 'enum': list(SPEED_PRESETS), 'default': '1x'},
                                    'speed_scale': {'type': 'number', 'minimum': ReplayTempo.MIN_SCALE,
                                                    'maximum': ReplayTempo.MAX_SCALE}},
                     'x-action-params': {'preset': {'params': ['preset'], 'required': ['preset']},
                                         'set_speed': {'params': ['speed_scale'], 'required': ['speed_scale']},
-                                        'info': {'params': []}}}}
+                                        'info': {'params': []},
+                                        'status': {'params': []}}}}
 
     def start(self):
         return {'state': 'ready'}
@@ -38,7 +39,7 @@ class PlaybackSpeedCard:
             return self.start()
         if action == 'stop':
             return self.stop()
-        if action not in ('info', 'preset', 'set_speed'):
+        if action not in ('info', 'status', 'preset', 'set_speed'):
             return {'error': f'unknown action: {action}'}
         try:
             if action == 'preset':
@@ -47,7 +48,7 @@ class PlaybackSpeedCard:
                     raise ValueError('invalid_speed_preset')
                 payload = ('set_speed', {'speed_scale': SPEED_PRESETS[key]})
             else:
-                payload = ('speed_info' if action == 'info' else action, args)
+                payload = ('speed_info' if action in ('info', 'status') else action, args)
             result = self.link.request('replay', payload, 1)
             state = result.get('state')
             if state in ('busy', 'unknown', 'initializing', 'cancelled'):
@@ -56,7 +57,7 @@ class PlaybackSpeedCard:
                         'request_state': state, 'execution_confirmed': False}
             if result.get('error'):
                 raise ValueError(result['error'])
-            return {**result, 'state': 'ready' if action == 'info' else state,
+            return {**result, 'state': 'ready' if action in ('info', 'status') else state,
                     'active': state == 'playing', 'replay_state': state}
         except ValueError as exc:
             # Match G1's machine-readable error contract for this card. Errors
@@ -86,12 +87,13 @@ class _ReplayRun:
         return self.reply_sent or self.timed_out
 
 
-class UpperReplayCard:
-    PREFIX = 'upper_replay'
+class ReplayController:
+    """Internal replay controller embedded in ActionRecordingCard (no standalone card)."""
     _notify = staticmethod(acp_notify)
 
-    def __init__(self, link):
+    def __init__(self, link, *, notify_prefix='action_recording'):
         self.link = link
+        self.notify_prefix = notify_prefix
         self._lock = threading.Lock()
         self._active = None
         # Leave room for the final stop RPC and ACP before Core's deadline.
@@ -101,25 +103,13 @@ class UpperReplayCard:
         self._timeout = REPLAY_TIMEOUT_S - 13
         self._poll = REPLAY_POLL_S
 
-    def get_tool(self):
-        actions = {'capture': [], 'finish': [], 'play': ['confirm', 'speed_scale'], 'info': [], 'stop': []}
-        return {'name': self.PREFIX, 'title': 'Q1 上肢轨迹回放', 'type': 'actuator',
-                'multiInstance': False, 'description': '采集当前双臂反馈，在自定义上肢模式回放最近一段。停止仅停止发送。',
-                'inputSchema': {'type': 'object', 'required': ['action'], 'x-resource': ['arm_l', 'arm_r', 'waist'],
-                    'x-is-dangerous': True,
-                    'allOf': [{
-                        'if': {'properties': {'action': {'const': 'play'}}, 'required': ['action']},
-                        'then': {'required': ['confirm'], 'properties': {'confirm': {'const': True}}},
-                    }],
-                    'x-hooks': {'on_interrupt_motion': {'action': 'stop'}, 'on_interrupt_all': {'action': 'stop'}},
-                    'x-completion': {'actions': ['play'], 'timeout': REPLAY_TIMEOUT_S},
-                    'properties': {'action': {'type': 'string', 'enum': list(actions)},
-                                   'confirm': {'type': 'boolean',
-                                               'description': '每次回放前确认机身稳定、活动空间及急停准备，显式传入 true。'},
-                                   'speed_scale': {'type': 'number', 'minimum': .5, 'maximum': 2, 'default': 1}},
-                    'x-action-params': {
-                        k: {'params': v, 'required': ['confirm'] if k == 'play' else []}
-                        for k, v in actions.items()}}}
+    def is_pending(self):
+        with self._lock:
+            return self._active is not None and self._active.pending
+
+    def is_unconfirmed(self):
+        with self._lock:
+            return self._active is not None and self._active.timed_out
 
     def start(self):
         return {'state': 'ready'}
@@ -214,7 +204,7 @@ class UpperReplayCard:
             run.timed_out = timed_out
             if not timed_out or run.stop_reply is not None:
                 self._active = None
-        self._notify(str(run.action_id), status, result, self.PREFIX, retries=2, verify_ack=True)
+        self._notify(str(run.action_id), status, result, self.notify_prefix, retries=2, verify_ack=True)
 
     def _watch_replay(self, run):
         # Replay commands finish in the vendor child, so poll its read-only

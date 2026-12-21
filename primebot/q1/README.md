@@ -535,30 +535,34 @@ Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
 
-### Upper-body replay and Motion Speed Control (experimental)
+### Variable-speed replay on `action_recording` and `motion_speed_control` (experimental)
 
-The standard Q1 bundle provides `upper_replay` and `motion_speed_control`.
-Both drivers use the replay clock in `common/replay_tempo.py` and the same
-eight presets. The speed card declares its own `q1_replay_tempo` resource: it
-changes only the clock of the active recorded replay, does not acquire either
-arm or the waist, and cannot retime the firmware's PlayCustomMotion, gestures,
-walking, or a live teleoperation stream. The replay holds its arm and waist
-resources while it is active. No mode transition, file import or robot-side
-save is performed.
+The standard Q1 bundle extends the existing `action_recording` teaching card
+with local variable-speed capture/replay actions and pairs it with
+`motion_speed_control` (no standalone `upper_replay` card).
+Both G1 and Q1 drivers use the replay clock in `common/replay_tempo.py` and the
+same eight presets. The speed card declares its own `q1_replay_tempo` resource:
+it changes only the clock of the active newly captured local replay
+(`action_recording.play_replay`), does not acquire either arm or the waist, and
+cannot retime the firmware's PlayCustomMotion (`play_recording`), gestures,
+walking, or a live teleoperation stream. The `action_recording` card holds the
+`BODY` resource while a library session or local replay is active. No mode
+transition, file import or robot-side save is performed.
 
-1. `upper_replay.capture` samples measured arms during a separately supervised
-   demonstration. Replay requires `/upper_body_joint_states` (ROS 2
+1. `action_recording.capture_replay` samples measured arms during a separately
+   supervised demonstration. Replay requires `/upper_body_joint_states` (ROS 2
    `sensor_msgs/msg/JointState`) with both waist and all eight arm joints
    identified by name, equal name/position lengths and advancing timestamps.
    On Shanghai Q1 028 this stream delivered about 49 Hz. The dashboard
    joints card keeps its existing `Q1_JOINT_TOPIC` source. Verify the upper
    stream on each robot before commissioning. There is no HAL fallback.
-   `finish` validates and retains one clip in the vendor process
-   until a new successful capture or restart. A rejected finish can be cancelled
-   with `stop`. This is measured feedback, not the original command trajectory.
-   Check `info.output_enabled` before recording. With output disabled, capture
-   and validation still work but `ready` only means a valid clip. Restarting
-   the driver to enable output discards the in-memory clip.
+   `action_recording.finish_replay_capture` validates and retains one clip in
+   the vendor process until a new successful capture or restart. A rejected
+   finish can be cancelled with `stop_replay`. This is measured feedback, not
+   the original command trajectory. Check `info.replay.output_enabled` before
+   recording. With output disabled, capture and validation still work but
+   `ready` only means a valid clip. Restarting the driver to enable output
+   discards the in-memory clip.
 2. Hardware output defaults off (`upper_replay_enabled: false`). Commission
    the [Q1 custom upper interface](https://github.com/PrimebotTech/primebot-q1-sdk/blob/bd4899a5851ec0614db4daca36850bc8d792313e/docs/zh/接口说明.md)
    and verify clock behaviour (local feedback age 0–100 ms, capture gaps at most 100 ms),
@@ -566,7 +570,7 @@ save is performed.
    the robot-specific motion envelope before enabling. An operator must keep
    the robot in stable BIPED_CUSTOM_UPPER with no other controller publishing.
    The experimental bounds below are software limits, not safety ratings.
-3. `upper_replay.play` requires `confirm=true`, defaults to 1x and accepts
+3. `action_recording.play_replay` requires `confirm=true`, defaults to 1x and accepts
    `speed_scale` from 0.5 to 2. The 100 Hz MC command keeps both waist
    joints at their measured starting angles and interpolates eight arm joints.
    Clips must last 1–30 s, remain within 0.30 rad of SDK stand, start and end
@@ -579,17 +583,24 @@ save is performed.
    position and each outgoing target must also satisfy the SDK joint limits.
 4. While playing, use `motion_speed_control` with
    `{"action":"preset","preset":"0.5x"}` or
-   `{"action":"set_speed","speed_scale":1.5}`. The ramp changes by at most
-   2 multiplier units per second. `info` reports requested, target and
-   instantaneous clock rates, bounds and position, not measured motor speeds.
+   `{"action":"set_speed","speed_scale":1.5}`. Use `info` or the UI-visible
+   `status` alias to report requested, target and instantaneous clock rates,
+   bounds and position, not measured motor speeds.
    Speed queries return `state=ready`, `active`, `replay_state` and, while
    active, the replay's `action_id`. A transport failure returns `state=error`
    and a machine-readable `code`. Never infer a new speed from a timeout.
-5. Poll `upper_replay.info` for terminal state. `commands_sent` only means the
+5. Poll `action_recording.info` (under the `replay` key) for terminal state.
+   Use `action_recording.stop_replay` (UI-visible), `stop`, or `stop_playback`
+   to stop an active local capture or replay. `commands_sent` only means the
    last command was published. Stop, interruption, loss of valid feedback or
    mode, excessive tracking error and timer stalls stop further publication.
    This does not confirm physical standstill or switch modes. Use the hardware
    stop procedure if necessary. Never rely on software stop for emergency braking.
+
+   Library recording/playback sessions (`start_recording`, `play_recording`,
+   including unconfirmed sessions) and local variable-speed replay
+   (`capture_replay`, `finish_replay_capture`, `play_replay`, including
+   unconfirmed stops/plays) are strictly mutually exclusive on the same card.
 
    A successful lifecycle `stop` returns `idle` with the child state in
    `replay_state`. An unconfirmed stop returns `unknown`. The completion
@@ -620,7 +631,7 @@ reference motion. The 100 ms freshness and 0.10 rad tracking gates are
 engineering assumptions, not measured stopping bounds. Validate tracking,
 stop and mode loss under supervision before considering merge.
 
-For commissioning, record `upper_replay.info.diagnostics` separately after
+For commissioning, record `action_recording.info.replay.diagnostics` separately after
 capture and after play. Each operation resets these counters. The five
 `feedback_gap_bins_ms` counts are local receipt intervals ≤10, (10,20],
 (20,40], (40,100] and >100 ms. Record `max_feedback_gap_ms`, `max_tick_ms`,
@@ -629,4 +640,4 @@ action and observed physical outcome. These software observations alone do
 not verify the robot's stopping behaviour.
 
 Offline from primebot/q1/tests with tests/requirements.txt installed:
-`python -B -m unittest test_upper_replay test_replay_bridge test_integration test_vendor_link test_preset_postures`.
+`python -B -m unittest test_action_recording test_upper_replay test_replay_bridge test_integration test_vendor_link test_preset_postures`.

@@ -9,8 +9,9 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from action_recording import ActionRecordingCard
 from common.vendor_runtime import DriverBundle
-from playback_speed import PlaybackSpeedCard, UpperReplayCard
+from playback_speed import PlaybackSpeedCard, ReplayController
 from upper_replay import STAND, UPPER, attach_replay
 from vendor_link import LinkSession
 
@@ -56,7 +57,8 @@ class ReplayBridgeTest(unittest.TestCase):
             return replies.pop()[2]
 
         link = NS(request=request)
-        self.bundle = DriverBundle([UpperReplayCard(link), PlaybackSpeedCard(link)])
+        self.teaching = ActionRecordingCard(0, motion_link=link, robot=Mock(), replay=ReplayController(link))
+        self.bundle = DriverBundle([self.teaching, PlaybackSpeedCard(link)])
         self.feed(STAND)
         self.call("capture")
         for i in range(101):
@@ -69,7 +71,10 @@ class ReplayBridgeTest(unittest.TestCase):
         self.assertEqual(self.call("play", confirm=True)["state"], "playing")
 
     def call(self, action, **args):
-        return self.bundle.dispatch("upper_replay", dict(action=action, **args))
+        mapped = {"capture": "capture_replay", "finish": "finish_replay_capture",
+                  "play": "play_replay", "stop": "stop_replay"}.get(action, action)
+        result = self.bundle.dispatch("action_recording", dict(action=mapped, **args))
+        return result["replay"] if action == "info" and "replay" in result else result
 
     def feed(self, pose, source_ns=None):
         self.receive(NS(header=NS(stamp=stamp(self.now if source_ns is None else source_ns)),
@@ -107,8 +112,9 @@ class ReplayBridgeTest(unittest.TestCase):
         for m in self.sent:
             self.assertEqual([j.name for j in m.joints], UPPER)
             self.assertEqual(tuple(j.position for j in m.joints[:2]), STAND[:2])
+        self.assertEqual(self.bundle.dispatch("motion_speed_control", {"action": "status"})["state"], "ready")
         hook = self.bundle.get_all_tools()[0]["inputSchema"]["x-hooks"]["on_interrupt_all"]
-        reply = self.bundle.dispatch("upper_replay", hook)
+        reply = self.bundle.dispatch("action_recording", hook)
         self.assertEqual((reply["state"], reply["replay_state"]), ("idle", "stopped"))
         self.assertFalse(reply["execution_confirmed"])
         self.step(10)

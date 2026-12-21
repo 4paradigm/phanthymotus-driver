@@ -105,7 +105,7 @@ class RecordingCardTests(unittest.TestCase):
         self.assertNotIn("default", confirm)
         self.assertNotIn("confirm", tool["configSchema"]["properties"])
         self.assertNotIn("confirm", schema["required"])
-        starts = {"start_recording", "play_recording"}
+        starts = {"start_recording", "play_recording", "play_replay"}
         for action, spec in schema["x-action-params"].items():
             self.assertEqual("confirm" in spec["params"], action in starts)
             if action in starts:
@@ -117,7 +117,7 @@ class RecordingCardTests(unittest.TestCase):
     def test_unconfirmed_starts_never_contact_the_worker(self):
         self.card.robot = Mock(wraps=self.vendor)
         self.call("config", resource_key="demo-1", confirm=True)
-        for action in ("start_recording", "play_recording"):
+        for action in ("start_recording", "play_recording", "play_replay"):
             for args in ({}, {"confirm": False}, {"confirm": None}, {"confirm": "true"},
                          {"confirm": 1}, {"confirm": []}, {"confirm": {}}, {"confirm_delete": True}):
                 with self.subTest(action=action, args=args):
@@ -179,7 +179,7 @@ class RecordingCardTests(unittest.TestCase):
     def test_teaching_holds_body_until_owner_confirms_save(self):
         schema = self.card.get_tool()["inputSchema"]
         self.assertEqual(schema["x-resource"], BODY)
-        self.assertEqual(set(schema["x-completion"]["actions"]), {"start_recording", "play_recording"})
+        self.assertEqual(set(schema["x-completion"]["actions"]), {"start_recording", "play_recording", "play_replay"})
         self.assertGreater(schema["x-completion"]["timeout"], 300)
         start = self.call("start_recording", confirm=True)
         token = start["action_id"]
@@ -733,6 +733,191 @@ class RecordingCardTests(unittest.TestCase):
             release.set()
             caller.join()
         self.assertEqual(self.vendor.writes, ["record"])
+
+
+class FakeReplayLink:
+    def __init__(self, responses=None):
+        self.calls = []
+        self.state = "idle"
+        self.responses = dict(responses or {})
+
+    def request(self, channel, payload, timeout=1):
+        action, args = payload
+        self.calls.append((channel, action, dict(args)))
+        if action in self.responses:
+            value = self.responses[action]
+            return value(args) if callable(value) else dict(value)
+        if action == "info":
+            return {"state": self.state, "frames": 10 if self.state != "idle" else 0,
+                    "execution_confirmed": False}
+        if action == "capture":
+            self.state = "capturing"
+            return {"state": "capturing", "execution_confirmed": False}
+        if action == "finish":
+            self.state = "ready"
+            return {"state": "ready", "frames": 10, "execution_confirmed": False}
+        if action == "play":
+            self.state = "playing"
+            return {"state": "playing", "action_id": args["_action_id"], "execution_confirmed": False}
+        if action == "stop":
+            self.state = "stopped"
+            return {"state": "stopped", "execution_confirmed": False}
+        return {"state": "error", "error": "unknown_action"}
+
+
+class ActionRecordingReplayMergeTests(unittest.TestCase):
+    def setUp(self):
+        from playback_speed import ReplayController
+
+        self.vendor = Vendor()
+        self.link = Mock()
+        self.link.reserve_teaching.return_value = True
+        self.replay_link = FakeReplayLink()
+        self.replay = ReplayController(self.replay_link)
+        self.replay._poll = 0.01
+        self.card = ActionRecordingCard(0, motion_link=self.link, robot=self.vendor, replay=self.replay)
+        self.notified = Event()
+        self.card._notify = Mock(side_effect=lambda *args, **kwargs: self.notified.set())
+        self.bundle = DriverBundle([self.card])
+        self.addCleanup(self.bundle.stop_all)
+
+    def call(self, action, instance="test", **args):
+        return self.bundle.dispatch("action_recording", {"action": action, "instance_id": instance, **args})
+
+    def test_replay_unavailable_when_controller_not_attached(self):
+        card = ActionRecordingCard(0, motion_link=self.link, robot=self.vendor)
+        bundle = DriverBundle([card])
+        self.addCleanup(bundle.stop_all)
+        for action, extra in (
+            ("capture_replay", {}),
+            ("finish_replay_capture", {}),
+            ("play_replay", {"confirm": True}),
+            ("stop_replay", {}),
+        ):
+            with self.subTest(action=action):
+                result = bundle.dispatch("action_recording", {"action": action, **extra})
+                self.assertEqual(result["error"], "replay_unavailable")
+                self.assertIs(result["accepted"], False)
+                self.assertIs(result["execution_confirmed"], False)
+        self.assertNotIn("replay", bundle.dispatch("action_recording", {"action": "info"}))
+
+    def test_replay_lifecycle_and_completion_notification_use_action_recording_prefix(self):
+        self.assertEqual(self.call("capture_replay")["state"], "capturing")
+        self.assertEqual(self.call("finish_replay_capture")["state"], "ready")
+        played = self.call("play_replay", confirm=True, speed_scale=1.5)
+        self.assertEqual(played["state"], "playing")
+        play_calls = [item for item in self.replay_link.calls if item[1] == "play"]
+        self.assertEqual(play_calls[-1][2]["speed_scale"], 1.5)
+        self.bundle.action_response_sent(played["action_id"])
+        self.replay_link.state = "commands_sent"
+        self.assertTrue(self.notified.wait(1))
+        args = self.card._notify.call_args.args
+        self.assertEqual(args[0], str(played["action_id"]))
+        self.assertEqual(args[1], "completed")
+        self.assertEqual(args[3], "action_recording")
+
+    def test_replay_busy_and_unknown_block_library_writes_and_edits(self):
+        self.vendor.rename_recording = Mock(return_value={"accepted": True, "catalog_confirmed": True})
+        self.vendor.delete_recording = Mock(return_value={"accepted": True, "catalog_confirmed": True})
+        for state in ("capturing", "playing", "unknown"):
+            with self.subTest(state=state):
+                self.replay_link.state = state
+                for action, extra in (
+                    ("start_recording", {"confirm": True}),
+                    ("play_recording", {"resource_key": "demo-1", "confirm": True}),
+                    ("rename_recording", {"target_recording": "demo-1", "recording_name": "demo-2"}),
+                    ("delete_recording", {"target_recording": "demo-1", "confirm_delete": True}),
+                ):
+                    result = self.call(action, **extra)
+                    self.assertEqual(result["state"], "rejected")
+                    self.assertIs(result["accepted"], False)
+        self.assertEqual(self.vendor.writes, [])
+        self.vendor.rename_recording.assert_not_called()
+        self.vendor.delete_recording.assert_not_called()
+
+    def test_replay_error_state_does_not_lock_library_actions(self):
+        self.replay_link.state = "error"
+        info = self.call("info")
+        self.assertEqual(info["state"], "ready")
+        self.assertFalse(info["body_control_reserved"])
+        self.assertFalse(info["result_unknown"])
+        self.assertEqual(info["replay"]["state"], "error")
+        self.assertTrue(self.call("start_recording", confirm=True)["accepted"])
+        self.assertTrue(self.call("finish_and_save_recording")["save_confirmed"])
+
+    def test_active_library_session_blocks_replay_actions(self):
+        self.assertTrue(self.call("start_recording", confirm=True)["accepted"])
+        self.replay_link.calls.clear()
+        for action, extra in (
+            ("capture_replay", {}),
+            ("finish_replay_capture", {}),
+            ("play_replay", {"confirm": True}),
+        ):
+            with self.subTest(action=action):
+                result = self.call(action, **extra)
+                self.assertEqual(result["state"], "rejected")
+                self.assertIs(result["accepted"], False)
+        self.assertEqual(self.replay_link.calls, [])
+        self.assertTrue(self.call("finish_and_save_recording")["save_confirmed"])
+
+    def test_stop_actions_and_info_reflect_local_replay_state(self):
+        played = self.call("play_replay", confirm=True)
+        self.bundle.action_response_sent(played["action_id"])
+        self.replay_link.responses["info"] = {"state": "playing", "action_id": str(played["action_id"])}
+        info = self.call("info")
+        self.assertEqual(info["state"], "ready")
+        self.assertTrue(info["body_control_reserved"])
+        self.assertFalse(info["result_unknown"])
+        self.assertEqual(info["running_action_id"], str(played["action_id"]))
+        self.assertEqual(info["replay"]["state"], "playing")
+
+        self.replay_link.responses["info"] = {"state": "unknown", "error": "lost"}
+        unknown_info = self.call("info")
+        self.assertEqual(unknown_info["state"], "unknown")
+        self.assertTrue(unknown_info["result_unknown"])
+        self.assertTrue(unknown_info["body_control_reserved"])
+        self.assertIn("stop_replay", unknown_info["message"])
+
+        self.replay_link.responses["info"] = {"state": "idle"}
+        self.replay._active.timed_out = True
+        timed_out_info = self.call("info")
+        self.assertEqual(timed_out_info["state"], "unknown")
+        self.assertTrue(timed_out_info["result_unknown"])
+        self.assertTrue(timed_out_info["body_control_reserved"])
+        self.assertIn("stop_replay", timed_out_info["message"])
+
+        stopped = self.call("stop_replay")
+        self.assertEqual(stopped["scope"], "replay")
+        self.assertEqual(stopped["state"], "idle")
+
+        for stop_action in ("stop", "stop_playback"):
+            self.replay_link.responses["info"] = {"state": "playing"}
+            result = self.call(stop_action)
+            self.assertEqual(result["scope"], "replay")
+            self.assertEqual(result["state"], "idle")
+
+        hooks = self.card.get_tool()["inputSchema"]["x-hooks"]
+        for event in ("on_interrupt_motion", "on_interrupt_all"):
+            with self.subTest(event=event):
+                self.replay_link.responses["info"] = {"state": "playing"}
+                result = self.bundle.dispatch("action_recording", hooks[event])
+                self.assertEqual(result["scope"], "replay")
+                self.assertEqual(result["state"], "idle")
+
+    def test_stop_replay_is_not_blocked_by_in_flight_operation_lock(self):
+        self.assertTrue(self.card._operation.acquire(blocking=False))
+        try:
+            result = self.call("stop_replay")
+            self.assertEqual(result["scope"], "replay")
+            self.assertEqual(result["state"], "idle")
+        finally:
+            self.card._operation.release()
+
+    def test_card_stop_calls_replay_stop_and_closes_robot(self):
+        self.vendor.close = Mock()
+        self.card.stop()
+        self.assertTrue(any(item[1] == "stop" for item in self.replay_link.calls))
+        self.vendor.close.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 from functools import partial
 
 from common.vendor_runtime import run_driver
-from playback_speed import PlaybackSpeedCard, UpperReplayCard
+from playback_speed import PlaybackSpeedCard, ReplayController
 from action_recording import ActionRecordingCard
 from battery import BatteryCard
 from camera_rgb import CameraRgbCard
@@ -36,11 +36,11 @@ def build_plugins(config, namespace, ros):
         BatteryCard(namespace, ros, link),
         LedCard(link, config.get("light", {})),
         PresetPosturesCard(link),
-        ActionRecordingCard(config["ros"]["robot_domain_id"], motion_link=link),
+        ActionRecordingCard(config["ros"]["robot_domain_id"], motion_link=link,
+                            replay=ReplayController(link)),
         NativeTtsCard(link),
         mic,
         LocoCard(link),
-        UpperReplayCard(link),
         PlaybackSpeedCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),

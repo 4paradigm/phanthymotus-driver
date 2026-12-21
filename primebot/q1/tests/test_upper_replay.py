@@ -7,7 +7,9 @@ from pathlib import Path
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from playback_speed import PlaybackSpeedCard, SPEED_PRESETS, UpperReplayCard
+from action_recording import ActionRecordingCard
+from playback_speed import PlaybackSpeedCard, ReplayController, SPEED_PRESETS
+from preset_postures import BODY
 from upper_replay import NS, STAND, UpperReplay
 
 
@@ -20,7 +22,7 @@ class ReplayTest(unittest.TestCase):
         link = Mock()
         link.request.side_effect = lambda kind, payload, timeout: self.replay.handle(*payload)
         self.speed = PlaybackSpeedCard(link)
-        self.owner = UpperReplayCard(link)
+        self.owner = ReplayController(link)
         self.replay.observe(self.now, STAND)
         self.owner.dispatch("capture", {})
         for i in range(101):
@@ -46,6 +48,7 @@ class ReplayTest(unittest.TestCase):
         self.assertTrue(result["active"])
         self.assertEqual(result["action_id"], action_id)
         self.assertEqual(self.speed.dispatch("info", {})["state"], "ready")
+        self.assertEqual(self.speed.dispatch("status", {})["state"], "ready")
         self.assertEqual(result["position_s"], .5)
         self.assertEqual(result["current_speed_scale"], 1)
         self.advance(25)
@@ -64,21 +67,27 @@ class ReplayTest(unittest.TestCase):
 
     def test_motion_contract(self):
         from jsonschema import Draft202012Validator
-        schema = self.owner.get_tool()["inputSchema"]
+        card = ActionRecordingCard(0, motion_link=Mock(), robot=Mock(), replay=self.owner)
+        schema = card.get_tool()["inputSchema"]
         self.assertIs(schema["x-is-dangerous"], True)
-        self.assertCountEqual(schema["x-resource"], ["arm_l", "arm_r", "waist"])
+        self.assertCountEqual(schema["x-resource"], BODY)
         self.assertNotIn("default", schema["properties"]["confirm"])
-        self.assertEqual(schema["x-action-params"]["play"]["required"], ["confirm"])
-        self.assertEqual(schema["x-completion"], {"actions": ["play"], "timeout": 75})
+        self.assertEqual(schema["x-action-params"]["play_replay"]["required"], ["confirm"])
+        self.assertIn("play_replay", schema["x-completion"]["actions"])
+        self.assertGreater(schema["x-completion"]["timeout"], 75)
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema)
-        for action in ("capture", "finish", "info", "stop"):
+        for action in ("capture_replay", "finish_replay_capture", "info", "stop_replay"):
             self.assertTrue(validator.is_valid({"action": action}))
-        self.assertFalse(validator.is_valid({"action": "play"}))
+        self.assertFalse(validator.is_valid({"action": "play_replay"}))
         for value in (False, 1, "true", None):
-            self.assertFalse(validator.is_valid({"action": "play", "confirm": value}))
-            self.assertIn("error", self.owner.dispatch("play", {"confirm": value}))
-        self.assertTrue(validator.is_valid({"action": "play", "confirm": True}))
+            self.assertFalse(validator.is_valid({"action": "play_replay", "confirm": value}))
+            self.assertEqual(card.dispatch("play_replay", {"confirm": value})["code"], "CONFIRM_REQUIRED")
+        self.assertTrue(validator.is_valid({"action": "play_replay", "confirm": True}))
+        speed_schema = self.speed.get_tool()["inputSchema"]
+        Draft202012Validator.check_schema(speed_schema)
+        self.assertIn("status", speed_schema["properties"]["action"]["enum"])
+        self.assertIn("status", speed_schema["x-action-params"])
 
     def test_input(self):
         self.assertEqual(self.speed.dispatch("preset", {"preset": "1x"})["error"], "no_adjustable_replay")
@@ -282,14 +291,15 @@ class CompletionLink:
 
 class ReplayCompletionTest(unittest.TestCase):
     def test_completion_budget_covers_slowest_clip_and_ack_retries(self):
-        card = UpperReplayCard(Mock())
+        controller = ReplayController(Mock())
+        card = ActionRecordingCard(0, motion_link=Mock(), robot=Mock(), replay=controller)
         deadline = card.get_tool()["inputSchema"]["x-completion"]["timeout"]
-        self.assertGreater(card._timeout, 30 / .5 + .015 / .15)
-        self.assertLess(card._timeout + 1 + 1 + 3 * 3 + .5 + 1, deadline)
+        self.assertGreater(controller._timeout, 30 / .5 + .015 / .15)
+        self.assertLess(controller._timeout + 1 + 1 + 3 * 3 + .5 + 1, deadline)
 
     def make_card(self, info, timeout=1):
         link = CompletionLink(info)
-        card = UpperReplayCard(link)
+        card = ReplayController(link)
         card._timeout, card._poll = timeout, .002
         events = []
         done = threading.Event()
@@ -320,7 +330,7 @@ class ReplayCompletionTest(unittest.TestCase):
         self.assertEqual(len(events), 1)
         args, kwargs = events[0]
         self.assertEqual(args[:2], (str(action_id), "completed"))
-        self.assertEqual(args[3], "upper_replay")
+        self.assertEqual(args[3], "action_recording")
         for key, value in terminal.items():
             self.assertEqual(args[2][key], value)
         self.assertEqual(kwargs, {"retries": 2, "verify_ack": True})
@@ -404,7 +414,7 @@ class ReplayCompletionTest(unittest.TestCase):
         link = Mock()
         link.request.side_effect = [{"state": "unknown"}, RuntimeError("link closed"),
                                     {"state": "stopped"}, {"state": "capturing"}]
-        card = UpperReplayCard(link)
+        card = ReplayController(link)
         result = card.dispatch("play", {"confirm": True})
         self.assertEqual(result["error"], "play_unconfirmed")
         self.assertEqual(result["stop_state"], "unknown")
