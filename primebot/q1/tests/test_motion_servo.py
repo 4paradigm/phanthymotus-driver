@@ -60,6 +60,11 @@ class MotionServoOwnershipTest(unittest.TestCase):
         controller.servo_enabled = True
         controller.servo_last_seq = 10
         controller.servo_external_motion = True
+        controller.servo_transitioning = False
+        controller.servo_transition_cancel = threading.Event()
+        controller.servo_transition_generation = 0
+        controller.servo_transition_thread = None
+        controller.servo_transition_error = None
         controller.servo_active = False
         controller.servo_rearm_required = False
         controller.servo_velocity = (0.2, 0.0, 0.0)
@@ -190,6 +195,54 @@ class MotionServoOwnershipTest(unittest.TestCase):
                      patch("builtins.print") as log:
                     controller.servo_tick()
                 self.assertTrue(log.called)
+
+
+    def test_non_walk_velocity_starts_one_async_walk_transition(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        info = type("Info", (), {"action_desc": "BIPED_CUSTOM_UPPER"})()
+        frame = {"seq": 11, "values": [0.2, 0.0, 0.0]}
+        with patch.object(controller, "_servo_ready", side_effect=ValueError("not WALK")), \
+             patch.object(controller, "standing_mode", return_value=info), \
+             patch.object(controller, "_start_servo_transition_locked") as start, \
+             patch.object(motion_module, "validate_frame", return_value=None):
+            result = controller.set_servo_velocity(frame)
+
+        self.assertFalse(result["accepted"])
+        self.assertIn("切换到已就绪的 WALK", result["reason"])
+        start.assert_called_once_with()
+
+    def test_zero_velocity_cancels_pending_walk_transition(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        controller.servo_transitioning = True
+        controller.servo_transition_cancel = threading.Event()
+        frame = {"seq": 11, "values": [0.0, 0.0, 0.0]}
+        with patch.object(controller, "_cancel_servo_transition_locked") as cancel, \
+             patch.object(motion_module, "validate_frame", return_value=None):
+            result = controller.set_servo_velocity(frame)
+
+        self.assertTrue(result["accepted"])
+        self.assertTrue(result["stopped"])
+        cancel.assert_called_once_with()
+
+    def test_transition_worker_releases_gate_after_success(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        controller.servo_transitioning = True
+        controller.servo_transition_generation = 4
+        controller.servo_transition_thread = object()
+        cancel = threading.Event()
+        with patch.object(controller, "prepare_walking") as prepare:
+            controller._run_servo_transition(4, cancel)
+
+        prepare.assert_called_once_with(cancel_event=cancel)
+        self.assertFalse(controller.servo_transitioning)
+        self.assertIsNone(controller.servo_transition_thread)
+        self.assertIsNone(controller.servo_transition_error)
 
     def test_servo_source_lease_uses_an_int32_timeout(self):
         motion_module = load_motion_module()
