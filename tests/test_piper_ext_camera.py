@@ -1,11 +1,12 @@
 """Offline unit & contract tests for AgileX PiPER multi-instance ext_camera card."""
 from __future__ import annotations
 
+import builtins
 import os
 from pathlib import Path
+import queue
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -17,8 +18,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from agilex.piper import ext_camera as camera
-from agilex.piper.ext_camera import DEPTH_ENCODING, PiperExtCameraPlugin, encode_depth
-from franka.fr3.camera_contract import stream_semantics
+from agilex.piper.ext_camera import (
+    DEPTH_ENCODING,
+    PiperExtCameraPlugin,
+    SharedRealSenseSession,
+    _terminate_process,
+    encode_depth,
+    enumerate_realsense_devices,
+)
+from common.camera_contract import optical_frame_id, stream_semantics
 
 
 class FakeCameraSession:
@@ -34,8 +42,9 @@ class FakeCameraSession:
     def register(self, instance_id: str, channel: str) -> None:
         self.routes[instance_id] = channel
 
-    def unregister(self, instance_id: str) -> None:
+    def unregister(self, instance_id: str):
         self.routes.pop(instance_id, None)
+        return None
 
     def status_for(self, instance_id: str) -> dict:
         active = instance_id in self.routes
@@ -43,8 +52,8 @@ class FakeCameraSession:
             "state": "running" if active else "idle",
             "fresh": active,
             "frames_published": 10 if active else 0,
-            "width": 640,
-            "height": 480,
+            "width": 1280 if self.routes.get(instance_id) == "rgb" else 640,
+            "height": 720 if self.routes.get(instance_id) == "rgb" else 480,
             "fps": 15 if active else 0,
             "metadata": (
                 {"K": [600.0, 0, 320.0, 0, 600.0, 240.0, 0, 0, 1], "D": [0.0] * 5, "distortion_model": "pinhole"}
@@ -59,130 +68,71 @@ class FakeCameraSession:
         self.closed = True
 
 
-class CaptureTests(unittest.TestCase):
-    def setUp(self):
-        self.session = camera.SharedRealSenseSession("piper", "A-1", MagicMock())
-        self.worker = MagicMock()
-        self.worker.is_alive.return_value = True
-        self.session._thread = self.worker
-        self.plugin = PiperExtCameraPlugin(enumerator=lambda: [], session_factory=lambda *args: self.session)
-        self.addCleanup(self.plugin.stop)
+class EnumerationAndProcessIsolationTests(unittest.TestCase):
+    def test_enumerate_handles_missing_sdk_import_error(self):
+        with patch.dict(sys.modules, {"pyrealsense2": None}):
+            self.assertEqual(enumerate_realsense_devices(), [])
 
-    def start(self, channel):
-        return self.plugin.dispatch("start", dict(instance_id=channel, channel=channel, device_path="realsense://A-1"))
+    def test_enumerate_handles_shared_library_os_error(self):
+        real_import = builtins.__import__
 
-    def test_channel_change_requires_new_frames(self):
-        self.start("rgb")
-        self.session._routes["rgb"].frames = 12
-        self.session._routes["rgb"].last_frame = time.monotonic()
-        result = self.plugin.dispatch("config", dict(instance_id="rgb", channel="depth"))
-        self.assertEqual(result["state"], "starting")
-        self.assertFalse(result["fresh"])
-        self.assertEqual(result["frames_published"], 0)
-        self.session._routes["rgb"].requested -= camera.STARTUP_SECONDS
-        self.assertEqual(self.session.status_for("rgb")["state"], "error")
-        self.session._routes["rgb"].last_frame = time.monotonic() - camera.STALE_SECONDS
-        self.assertIn("stalled", self.session.status_for("rgb")["error"])
+        def failing_import(name, *args, **kwargs):
+            if name == "pyrealsense2":
+                raise OSError("libusb-1.0.so.0: cannot open shared object file")
+            return real_import(name, *args, **kwargs)
 
-    def test_stop_join_cannot_remove_a_new_route(self):
-        self.start("rgb")
-        joining, release = threading.Event(), threading.Event()
+        with patch.dict(sys.modules, {}, clear=False):
+            sys.modules.pop("pyrealsense2", None)
+            with patch("builtins.__import__", side_effect=failing_import):
+                self.assertEqual(enumerate_realsense_devices(), [])
 
-        def join(timeout):
-            joining.set()
-            release.wait(timeout)
+    def test_enumerate_deduplicates_and_sorts_serials(self):
+        def make_dev(serial, name):
+            dev = MagicMock()
+            dev.supports.return_value = True
+            dev.get_info.side_effect = lambda field: serial if field == "serial" else name
+            return dev
 
-        self.worker.join.side_effect = join
-        stop = threading.Thread(target=self.plugin.dispatch, args=("stop", {"instance_id": "rgb"}))
-        stop.start()
-        try:
-            self.assertTrue(joining.wait(2))
-            with self.assertRaisesRegex(RuntimeError, "still stopping"):
-                self.start("rgb")
-            self.assertFalse(self.session._routes)
-            self.worker.is_alive.return_value = False
-            with patch.object(camera.threading, "Thread") as worker:
-                self.start("rgb")
-                worker.return_value.start.assert_called_once()
-        finally:
-            release.set()
-            stop.join(3)
-        self.assertFalse(stop.is_alive())
-        self.assertEqual(self.session._routes["rgb"].channel, "rgb")
-        self.assertIs(self.plugin._sessions["A-1"], self.session)
+        fake_rs = MagicMock()
+        fake_rs.camera_info.serial_number = "serial"
+        fake_rs.camera_info.name = "name"
+        fake_rs.context.return_value.query_devices.return_value = [
+            make_dev("200", "D435 B"),
+            make_dev("100", "D435 A"),
+            make_dev("100", "D435 A dup"),
+        ]
+        with patch.dict(sys.modules, {"pyrealsense2": fake_rs}):
+            devices = enumerate_realsense_devices()
+        self.assertEqual([d["serial_number"] for d in devices], ["100", "200"])
 
-    def test_three_channels_and_missing_depth_reconnect(self):
-        sdk, cv, ros, msgs = MagicMock(), MagicMock(), MagicMock(), MagicMock()
-        device = MagicMock()
-        sdk.context.return_value.query_devices.return_value = [device]
-        device.get_info.side_effect = lambda field: "A-1" if field == sdk.camera_info.serial_number else "2.1"
-        device.first_depth_sensor.return_value.get_depth_scale.return_value = 0.001
-        pipeline = sdk.pipeline.return_value
-        node = ros.create_node.return_value
-        outputs = {}
-        node.create_publisher.side_effect = lambda _, topic, qos: outputs.setdefault(topic, MagicMock())
-        msgs.CompressedImage.side_effect = MagicMock
-        cv.imencode.return_value = True, np.array([1], dtype=np.uint8)
-        frame = MagicMock()
-        frame.get_depth_frame.return_value.get_data.return_value = np.ones((480, 640), dtype=np.uint16)
-        frame.get_color_frame.return_value.get_data.return_value = np.ones((2, 2, 3), dtype=np.uint8)
-        frame.get_infrared_frame.return_value.get_data.return_value = np.ones((2, 2), dtype=np.uint8)
-        for channel in camera.CHANNELS:
-            info = self.start(channel)
-            for key, value in stream_semantics("piper", "A-1", channel).items():
-                self.assertEqual(info[key], value)
+    def test_terminate_process_escalates_on_wedged_worker(self):
+        proc = MagicMock()
+        proc.is_alive.side_effect = [True, True]
+        _terminate_process(proc)
+        proc.join.assert_any_call(timeout=3.0)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
 
-        def frames(timeout):
-            self.assertLessEqual(pipeline.wait_for_frames.call_count, 2)
-            if self.session._routes["rgb"].frames:
-                self.session._routes["depth"].last_frame -= camera.STALE_SECONDS
-                frame.get_depth_frame.return_value = None
-            return frame
-
-        pipeline.wait_for_frames.side_effect = frames
-        modules = {"pyrealsense2": sdk, "cv2": cv, "rclpy": ros, "rclpy.qos": MagicMock(),
-                   "sensor_msgs.msg": msgs}
-        with patch.dict(sys.modules, modules), patch.object(camera, "extract_intrinsics", return_value={}):
-            with self.assertRaisesRegex(RuntimeError, "depth stream stalled"):
-                self.session._capture_once()
-            pipeline.stop.assert_called_once()
-            node.destroy_node.assert_called_once()
-            sdk.config.return_value.enable_device.assert_called_with("A-1")
-            for call in sdk.config.return_value.enable_stream.call_args_list:
-                self.assertEqual(call.args[-1], 6)
-            for channel in camera.CHANNELS:
-                publisher = outputs[f"/piper/ext_camera/{channel}/{channel}"]
-                msg = publisher.publish.call_args.args[0]
-                self.assertEqual(msg.header.frame_id, stream_semantics("piper", "A-1", channel)["frame_id"])
-                self.assertEqual(msg.format, DEPTH_ENCODING if channel == "depth" else "jpeg")
-            ros.create_node.side_effect = RuntimeError("node failed")
-            with self.assertRaisesRegex(RuntimeError, "node failed"):
-                self.session._capture_once()
-            self.assertEqual(pipeline.stop.call_count, 2)
-
-    def test_reconnect_keeps_routes_and_invalidates_previous_frames(self):
-        self.start("rgb")
-        self.start("depth")
-        self.session._routes["rgb"].last_frame = time.monotonic()
-        attempts = []
-
-        def capture():
-            attempts.append({k: v.channel for k, v in self.session._routes.items()})
-            if len(attempts) == 1:
-                raise RuntimeError("disconnected")
-            self.session._stop.set()
-
-        with patch.object(self.session, "_capture_once", side_effect=capture):
-            with patch.object(self.session._stop, "wait", return_value=False):
-                self.session._run()
-        self.assertEqual(attempts, [{"rgb": "rgb", "depth": "depth"}] * 2)
-        self.assertFalse(self.session.status_for("rgb")["fresh"])
-
-    def test_stop_during_reconnect_prevents_retry(self):
-        with patch.object(self.session, "_capture_once", side_effect=RuntimeError("offline")) as capture:
-            with patch.object(self.session._stop, "wait", return_value=True):
-                self.session._run()
-        capture.assert_called_once()
+    def test_session_ignores_stale_status_after_channel_switch(self):
+        session = SharedRealSenseSession("piper", "263122075308")
+        fake_proc = MagicMock()
+        fake_proc.is_alive.return_value = True
+        session._proc = fake_proc
+        session._routes["cam1"] = "infrared"
+        session._status_queue = queue.Queue()
+        session._status_queue.put(
+            {
+                "routes": {"cam1": {"channel": "rgb", "frames": 50, "age_s": 0.1, "timeout_error": None}},
+                "metadata": {},
+                "profiles": {"rgb": {"width": 1280, "height": 720, "fps": 15}},
+                "error": None,
+                "reported_at": time.time(),
+            }
+        )
+        st = session.status_for("cam1")
+        self.assertEqual(st["state"], "starting")
+        self.assertFalse(st["fresh"])
+        self.assertEqual(st["frames_published"], 0)
 
 
 class PiperExtCameraTests(unittest.TestCase):
@@ -221,6 +171,9 @@ class PiperExtCameraTests(unittest.TestCase):
         self.assertEqual(ir["topic_out"][0], {"topic": "/piper/ext_camera/cam_ir/infrared", "format": "image/jpeg"})
         self.assertEqual(depth["camera_info"][0]["source"], "derived-from-K")
         self.assertEqual(len(depth["camera_info"][0]["K"]), 9)
+        for key, value in stream_semantics("piper", "263122075308", "depth").items():
+            self.assertEqual(depth[key], value)
+        self.assertEqual(optical_frame_id("piper", "263122075308", "rgb"), rgb["frame_id"])
 
         # Hyphen/underscore topic collision rejected
         with self.assertRaisesRegex(ValueError, "collides"):
@@ -279,6 +232,10 @@ class PiperExtCameraTests(unittest.TestCase):
         self.assertGreater(len(blob), 0)
         with self.assertRaises(ValueError):
             encode_depth(np.zeros((10, 10), dtype=np.uint16), 0.001)
+
+    def test_unknown_tool_returns_none_without_instance_id(self):
+        plugin = PiperExtCameraPlugin(namespace="piper", enumerator=lambda: [])
+        self.assertIsNone(plugin.dispatch("info", {"_tool_name": "other_tool"}))
 
     @unittest.skipIf(sys.platform == "win32", "agilex.piper.runtime requires POSIX fcntl")
     def test_build_plugins_registers_ext_camera_by_default(self):

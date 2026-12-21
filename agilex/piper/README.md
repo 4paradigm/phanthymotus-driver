@@ -125,10 +125,11 @@ USB serial number (`realsense://<serial>`), and no privileged mode or
 before starting the driver. The standard fragment keeps `PIPER_CAMERA_ENABLED=0`
 for the legacy single-camera V4L2 cards.
 
-For camera-enabled deployments, merge `deploy/camera.compose.yml` into the site's
-Compose configuration and set `PIPER_CAMERA_DEVICE` to the explicitly bound color
-V4L2 path, matching `camera.device` in the driver configuration. For example,
-a site already configured for `/dev/piper-camera-2` can use:
+For legacy single-camera V4L2 deployments (`piper_camera_live` / `piper_photo`),
+merge `deploy/camera.compose.yml` into the site's Compose configuration and set
+`PIPER_CAMERA_DEVICE` to the explicitly bound color V4L2 path, matching
+`camera.device` in the driver configuration. For example, a site already
+configured for `/dev/piper-camera-2` can use:
 
 ```bash
 PIPER_CAMERA_DEVICE=/dev/piper-camera-2 docker compose \
@@ -137,35 +138,27 @@ PIPER_CAMERA_DEVICE=/dev/piper-camera-2 docker compose \
 ```
 
 This command only renders the configuration. Apply the reviewed configuration
-through the site's normal deployment process. The override enables camera access
-and maps exactly that selected path with read/write device permission. It does
-not expose USB buses, other cameras or host device directories. Keep the color
-serial/interface binding; generic `video-index0` may select a depth interface.
-After re-enumeration to a new device number, recreate only the PiPER service to
-refresh the device mapping. Broad hotplug access is deliberately not granted.
+through the site's normal deployment process. Keep the color serial/interface
+binding; generic `video-index0` may select a depth interface.
 
-### Optional RealSense depth
+### External RealSense (`ext_camera`) and legacy `piper_camera_depth`
 
-Depth needs camera consent as well, so add `deploy/depth.compose.yml` on top of
-`camera.compose.yml`. librealsense opens the depth interface by its current
-device number, so the override maps exactly three nodes of that camera: set
-`PIPER_DEPTH_VIDEO_DEVICE` (its Z16 capture node, found with
-`v4l2-ctl --list-devices` and `--list-formats-ext`), `PIPER_DEPTH_METADATA_DEVICE`
-(the metadata node beside it) and `PIPER_DEPTH_USB_DEVICE` (its
-`/dev/bus/usb/BBB/DDD`). As with color, recreate the service after
-re-enumeration. With more than one RealSense visible, set `camera.depth.serial`
-to the value reported by `rs.camera_info.serial_number`. The SDK serial can
-differ from the USB enumeration serial. When only one device is visible, the
-serial may be omitted. Only the depth sensor is opened, so the color
-V4L2 stream and photo capture keep working beside it.
+`ext_camera` is a multi-instance RealSense sensor card matching `franka/fr3` and
+`realman/rm75_6f_v`: select a RealSense by serial (`realsense://<serial>`) and
+one channel (`rgb`, `depth`, or `infrared`) per card. Multiple cards on the same
+serial share one spawned capture worker (`mp.get_context("spawn")`) so USB stalls
+are isolated from the CAN arm driver. Because `deploy/service.yml` already grants
+non-privileged `/dev:/dev:ro`, `c 81:* rw`, `c 189:* rw`, and `/dev/shm` tmpfs,
+`ext_camera` works out of the box with `run-pr-image.sh` and supports USB
+re-enumeration without recreating the container.
 
-Each depth interface needs one capture owner. For a camera already acquired
-by a workcell RGB-D driver, use that driver's existing canvas outputs.
-For direct PiPER capture, verify that the frame count and last valid frame
-time reported by `piper_camera_depth` `info` keep advancing.
+The legacy single-instance `piper_camera_depth` card remains available behind
+`PIPER_DEPTH_ENABLED=1` (via `deploy/depth.compose.yml`). Each RealSense camera
+needs one capture owner: do not run `piper_camera_depth` and `ext_camera`
+against the same RealSense serial simultaneously.
 
 Image-only upgrades preserve old Compose grants. When adopting this fragment,
-remove old `privileged` and `/dev:/dev` entries from the site service as well.
+remove any old `privileged` entry from the site service as well.
 Existing deployments are not rewritten by a source/PR update.
 
 On the ARM64 Jetson, an isolated container with all capabilities dropped received

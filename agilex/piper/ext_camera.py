@@ -1,21 +1,19 @@
 """Franka FR3-aligned multi-instance ext_camera card for AgileX PiPER.
 
-Mirrors franka/fr3/camera.py (ExtCameraPlugin) and realman/rm75_6f_v/realsense.py,
-while reusing agilex.piper.camera_depth's depth encoder, device selector and
-factory intrinsics extractor:
-- Multi-instance sensor card (`ext_camera`, multiInstance=True)
-- Per-card `device_path` (`realsense://<serial>`) and `channel` (`rgb`, `depth`, `infrared`)
-- One shared pyrealsense2 pipeline per USB serial fanning out to all active cards
-- Topic contract: `/{namespace}/ext_camera/{instance_id}/{channel}`
-  - rgb: image/jpeg (CompressedImage.format = "jpeg")
-  - depth: image/depth-zlib (CompressedImage.format = "16UC1; compressedDepth zlib")
-  - infrared: image/jpeg (CompressedImage.format = "jpeg", left Y8 grayscale)
-- Reconnects only the configured serial after USB unplug/re-enumeration.
+Isolates librealsense in a spawned child process per USB serial (matching
+franka/fr3, realman/rm75_6f_v, and agilex/piper/camera_worker.py) so a USB
+stall or SDK abort can never take down the PiPER CAN arm driver. Reuses
+common.camera_contract and agilex.piper.camera_depth's depth encoder and
+factory intrinsics extractor.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
+import hashlib
 import logging
+import multiprocessing as mp
+import queue
 import re
 import threading
 import time
@@ -29,8 +27,8 @@ from agilex.piper.camera_depth import (
     PiperCameraDepth,
     encode_depth,
     intrinsics as extract_intrinsics,
-    select_device,
 )
+from common.camera_contract import optical_frame_id, stream_semantics
 from common.camera_info import build as build_camera_info
 
 log = logging.getLogger(__name__)
@@ -42,7 +40,8 @@ TOPIC_FORMATS = {
     "infrared": "image/jpeg",
 }
 DEPTH_ENCODING = PiperCameraDepth.ENCODING  # "16UC1; compressedDepth zlib"
-RGB_WIDTH, RGB_HEIGHT = 640, 480
+RGB_USB3_WIDTH, RGB_USB3_HEIGHT = 1280, 720
+RGB_USB2_WIDTH, RGB_USB2_HEIGHT = 640, 480
 STARTUP_SECONDS = 10.0
 STALE_SECONDS = 3.0
 ENUM_CACHE_TTL_S = 2.0
@@ -51,33 +50,35 @@ _last_enum_error: str | None = None
 
 
 def enumerate_realsense_devices() -> list[dict[str, str]]:
-    """Return connected Intel RealSense devices sorted by serial number."""
+    """Return connected Intel RealSense devices deduplicated and sorted by serial."""
     global _last_enum_error
     try:
         import pyrealsense2 as rs
-    except ImportError:
+    except (ImportError, OSError) as exc:
+        err = str(exc)
+        if err != _last_enum_error:
+            _last_enum_error = err
+            log.warning("pyrealsense2 unavailable: %s", err)
         return []
-    devices: list[dict[str, str]] = []
+    devices: dict[str, dict[str, str]] = {}
     try:
         ctx = rs.context()
         for dev in ctx.query_devices():
             if not dev.supports(rs.camera_info.serial_number):
                 continue
             serial = str(dev.get_info(rs.camera_info.serial_number)).strip()
-            if not serial:
+            if not serial or serial in devices:
                 continue
             name = (
                 str(dev.get_info(rs.camera_info.name)).strip()
                 if dev.supports(rs.camera_info.name)
                 else "Intel RealSense"
             )
-            devices.append(
-                {
-                    "path": f"realsense://{serial}",
-                    "serial_number": serial,
-                    "name": name,
-                }
-            )
+            devices[serial] = {
+                "path": f"realsense://{serial}",
+                "serial_number": serial,
+                "name": name,
+            }
         _last_enum_error = None
     except Exception as exc:
         err = str(exc)
@@ -85,34 +86,7 @@ def enumerate_realsense_devices() -> list[dict[str, str]]:
             _last_enum_error = err
             log.warning("RealSense enumeration failed (check /dev mount and USB cgroup rules): %s", err)
         return []
-    devices.sort(key=lambda item: item["serial_number"])
-    return devices
-
-
-# Match the FR3 wire contract without requiring the Franka driver image.
-def optical_frame_id(namespace, serial, channel):
-    if channel not in ("rgb", "depth", "infrared"):
-        raise ValueError("Unsupported camera channel")
-    if not serial:
-        return None
-    # Distinct encodings prevent punctuation-normalization collisions.
-    identity = "serial_" + serial if serial.isascii() and serial.isalnum() else "hex_" + serial.encode("utf-8").hex()
-    return f"{namespace}_{identity}_{channel}_optical"
-
-
-def stream_semantics(namespace, serial, channel):
-    result = {
-        "frame_id": optical_frame_id(namespace, serial, channel),
-        "timestamp_source": "publication_clock",
-        "hardware_capture_timestamp_available": False,
-        "image_semantics": {
-            "rgb": "color", "depth": "native_depth_distance",
-            "infrared": "left_near_infrared_intensity_not_temperature",
-        }[channel],
-    }
-    if channel == "depth":
-        result.update(depth_aligned_to_rgb=False, depth_unit="mm", invalid_depth_value=0)
-    return result
+    return [devices[s] for s in sorted(devices)]
 
 
 @dataclass
@@ -131,207 +105,196 @@ class _Route:
         return None
 
 
-class SharedRealSenseSession:
-    """Owns one pyrealsense2 pipeline per serial and fans frames out to card routes."""
-
-    def __init__(self, namespace: str, serial_number: str, ros: Any = None) -> None:
-        self.namespace = namespace
-        self.serial_number = serial_number
-        self.ros = ros
-        self._lock = threading.RLock()
-        self._routes: dict[str, _Route] = {}
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._metadata: dict[str, dict[str, Any]] = {}
-        self._error: str | None = None
-        self._width = RGB_WIDTH
-        self._height = RGB_HEIGHT
-        self._fps = 15
-
-    def is_empty(self) -> bool:
-        with self._lock:
-            return not self._routes and not (self._thread and self._thread.is_alive())
-
-    def register(self, instance_id: str, channel: str) -> None:
-        with self._lock:
-            alive = self._thread is not None and self._thread.is_alive()
-            if alive and self._stop.is_set():
-                raise RuntimeError("Previous RealSense capture is still stopping")
-            current = self._routes.get(instance_id)
-            if not alive or current is None or current.channel != channel:
-                self._routes[instance_id] = _Route(channel, time.monotonic())
-            if not alive:
-                self._stop.clear()
-                self._error = None
-                self._thread = threading.Thread(
-                    target=self._run, name=f"piper-realsense-{self.serial_number}", daemon=True
-                )
-                try:
-                    self._thread.start()
-                except Exception:
-                    self.unregister(instance_id)
-                    raise
-
-    def unregister(self, instance_id: str) -> threading.Thread | None:
-        thread = None
-        with self._lock:
-            self._routes.pop(instance_id, None)
-            if not self._routes and self._thread is not None:
-                self._stop.set()
-                thread = self._thread
-        return thread
-
-    def status_for(self, instance_id: str) -> dict[str, Any]:
-        with self._lock:
-            route = self._routes.get(instance_id)
-            active = route is not None
-            channel = route.channel if route else None
-            count = route.frames if route else 0
-            last = route.last_frame if route else None
-            meta = dict(self._metadata.get(channel, {})) if channel else {}
-            now = time.monotonic()
-            err = None
-            if route:
-                err = self._error or route.timeout(now)
-                if not err and not (self._thread and self._thread.is_alive()):
-                    err = "RealSense capture thread exited"
-        age = None if last is None else round(max(0.0, now - last), 3)
-        fresh = bool(active and last is not None and not err)
-        if not active:
-            state = "idle"
-        elif err:
-            state = "error"
-        else:
-            state = "running" if fresh else "starting"
-        return {
-            "state": state,
-            "fresh": fresh,
-            "age_s": age,
-            "frames_published": count,
-            "width": self._width,
-            "height": self._height,
-            "fps": self._fps if fresh else 0,
-            "metadata": meta,
-            "error": err,
-        }
-
-    def close(self) -> None:
-        with self._lock:
-            self._routes.clear()
-            self._stop.set()
-            thread = self._thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=3.0)
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self._capture_once()
-            except Exception as exc:
-                with self._lock:
-                    self._error = str(exc)
-                    for route in self._routes.values():
-                        route.last_frame = None
-                if self._stop.wait(2.0):
-                    break
-
-    def _capture_once(self) -> None:
-        import cv2
-        import pyrealsense2 as rs
-
-        dev = select_device(rs, self.serial_number)
-        usb_type = (
-            str(dev.get_info(rs.camera_info.usb_type_descriptor)).strip()
-            if dev.supports(rs.camera_info.usb_type_descriptor)
-            else "unknown"
+def _select_realsense_by_serial(rs: Any, context: Any, serial_number: str) -> Any:
+    matches = [
+        dev
+        for dev in context.query_devices()
+        if dev.supports(rs.camera_info.serial_number)
+        and str(dev.get_info(rs.camera_info.serial_number)).strip() == serial_number
+    ]
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Selected RealSense camera ({serial_number}) is unavailable "
+            f"(found {len(matches)} matching device(s))"
         )
-        fps = 15 if usb_type.startswith("3") else 6
-        scale = float(dev.first_depth_sensor().get_depth_scale())
-        self._fps = fps
+    return matches[0]
 
-        cfg = rs.config()
-        cfg.enable_device(self.serial_number)
-        cfg.enable_stream(rs.stream.color, RGB_WIDTH, RGB_HEIGHT, rs.format.bgr8, fps)
-        cfg.enable_stream(rs.stream.depth, DEPTH_WIDTH, DEPTH_HEIGHT, rs.format.z16, fps)
-        cfg.enable_stream(rs.stream.infrared, 1, DEPTH_WIDTH, DEPTH_HEIGHT, rs.format.y8, fps)
 
-        pipeline = rs.pipeline()
-        profile = pipeline.start(cfg)
+def _push_status(status_queue: Any, payload: dict[str, Any]) -> None:
+    snap = copy.deepcopy(payload)
+    try:
+        status_queue.put_nowait(snap)
+    except queue.Full:
         try:
-            self._publish(pipeline, profile, rs, cv2, scale)
-        finally:
-            pipeline.stop()
+            status_queue.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            status_queue.put_nowait(snap)
+        except queue.Full:
+            pass
 
-    def _publish(self, pipeline, profile, rs, cv2, scale) -> None:
 
+def _capture_worker(
+    namespace: str,
+    serial_number: str,
+    initial_routes: dict[str, str],
+    commands: Any,
+    quit_event: Any,
+    status_queue: Any,
+) -> None:
+    """Spawned child-process loop owning one librealsense pipeline per serial."""
+    from common import logsafe
+
+    logsafe.install(check_fd=False)
+    routes = {k: _Route(ch, time.monotonic()) for k, ch in initial_routes.items()}
+    while not quit_event.is_set():
+        try:
+            _capture_once(namespace, serial_number, routes, commands, quit_event, status_queue)
+        except Exception as exc:
+            for r in routes.values():
+                r.last_frame = None
+            _push_status(status_queue, _build_worker_status(routes, {}, {}, str(exc)))
+            if quit_event.wait(2.0):
+                break
+
+
+def _build_worker_status(
+    routes: dict[str, _Route],
+    metadata: dict[str, dict[str, Any]],
+    profiles: dict[str, dict[str, int]],
+    error: str | None,
+) -> dict[str, Any]:
+    now = time.monotonic()
+    return {
+        "routes": {
+            k: {
+                "channel": r.channel,
+                "frames": r.frames,
+                "age_s": None if r.last_frame is None else round(max(0.0, now - r.last_frame), 3),
+                "timeout_error": r.timeout(now),
+            }
+            for k, r in routes.items()
+        },
+        "metadata": metadata,
+        "profiles": profiles,
+        "error": error,
+        "reported_at": time.time(),
+    }
+
+
+def _drain_commands(commands: Any, routes: dict[str, _Route]) -> None:
+    while True:
+        try:
+            updated = commands.get_nowait()
+        except queue.Empty:
+            break
+        now = time.monotonic()
+        for key in list(routes):
+            if key not in updated:
+                del routes[key]
+        for key, ch in updated.items():
+            cur = routes.get(key)
+            if cur is None or cur.channel != ch:
+                routes[key] = _Route(ch, now)
+
+
+def _capture_once(
+    namespace: str,
+    serial_number: str,
+    routes: dict[str, _Route],
+    commands: Any,
+    quit_event: Any,
+    status_queue: Any,
+) -> None:
+    import cv2
+    import pyrealsense2 as rs
+    import rclpy
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import CompressedImage
+
+    ctx = rs.context()
+    dev = _select_realsense_by_serial(rs, ctx, serial_number)
+    usb_type = (
+        str(dev.get_info(rs.camera_info.usb_type_descriptor)).strip()
+        if dev.supports(rs.camera_info.usb_type_descriptor)
+        else "unknown"
+    )
+    usb3 = usb_type.startswith("3")
+    fps = 15 if usb3 else 6
+    rgb_w = RGB_USB3_WIDTH if usb3 else RGB_USB2_WIDTH
+    rgb_h = RGB_USB3_HEIGHT if usb3 else RGB_USB2_HEIGHT
+    scale = float(dev.first_depth_sensor().get_depth_scale())
+    if not np.isfinite(scale) or scale <= 0:
+        raise RuntimeError("RealSense reported an invalid depth scale")
+
+    profiles = {
+        "rgb": {"width": rgb_w, "height": rgb_h, "fps": fps},
+        "depth": {"width": DEPTH_WIDTH, "height": DEPTH_HEIGHT, "fps": fps},
+        "infrared": {"width": DEPTH_WIDTH, "height": DEPTH_HEIGHT, "fps": fps},
+    }
+    cfg = rs.config()
+    cfg.enable_device(serial_number)
+    cfg.enable_stream(rs.stream.color, rgb_w, rgb_h, rs.format.bgr8, fps)
+    cfg.enable_stream(rs.stream.depth, DEPTH_WIDTH, DEPTH_HEIGHT, rs.format.z16, fps)
+    cfg.enable_stream(rs.stream.infrared, 1, DEPTH_WIDTH, DEPTH_HEIGHT, rs.format.y8, fps)
+
+    pipeline = rs.pipeline(ctx)
+    ros_node = None
+    publishers: dict[str, tuple[str, Any]] = {}
+    rclpy_started = False
+    try:
+        profile = pipeline.start(cfg)
         metadata: dict[str, dict[str, Any]] = {}
-        stream_specs = (
-            ("rgb", (rs.stream.color,)),
-            ("depth", (rs.stream.depth,)),
-            ("infrared", (rs.stream.infrared, 1)),
-        )
-        for ch, spec in stream_specs:
+        for ch, spec in (("rgb", (rs.stream.color,)), ("depth", (rs.stream.depth,)), ("infrared", (rs.stream.infrared, 1))):
             try:
-                vprof = profile.get_stream(*spec).as_video_stream_profile()
-                metadata[ch] = extract_intrinsics(vprof)
+                metadata[ch] = extract_intrinsics(profile.get_stream(*spec).as_video_stream_profile())
             except Exception:
                 metadata[ch] = {}
 
-        ros_node = CompressedImage = qos_profile_sensor_data = None
-        publishers: dict[str, tuple[str, Any]] = {}
-        if self.ros is not None:
-            import rclpy
-            from rclpy.qos import qos_profile_sensor_data as _qos
-            from sensor_msgs.msg import CompressedImage as _CompressedImage
+        rclpy.init()
+        rclpy_started = True
+        suffix = hashlib.sha256(serial_number.encode()).hexdigest()[:12]
+        ros_node = rclpy.create_node(f"{namespace}_ext_cam_{suffix}")
 
-            CompressedImage = _CompressedImage
-            qos_profile_sensor_data = _qos
-            ros_ctx = getattr(self.ros, "ctx_core", None) or getattr(self.ros, "ctx_robot", None)
-            ros_node = rclpy.create_node(
-                f"{self.namespace}_ext_cam_{self.serial_number[-6:]}", context=ros_ctx
-            )
-        try:
-            with self._lock:
-                self._error = None
-                self._metadata = metadata
-                for route in self._routes.values():
-                    route.requested = time.monotonic()
-            while not self._stop.is_set():
-                with self._lock:
-                    routes = dict(self._routes)
-                if not routes:
-                    break
-                if ros_node is not None and CompressedImage is not None:
-                    for key in list(publishers):
-                        if key not in routes or publishers[key][0] != routes[key].channel:
-                            ros_node.destroy_publisher(publishers.pop(key)[1])
-                    for key, route in routes.items():
-                        channel = route.channel
-                        if key not in publishers:
-                            topic = f"/{self.namespace}/ext_camera/{key.replace('-', '_')}/{channel}"
-                            publishers[key] = (
-                                channel,
-                                ros_node.create_publisher(CompressedImage, topic, qos_profile_sensor_data),
-                            )
+        now_mono = time.monotonic()
+        for r in routes.values():
+            r.requested = now_mono
+        last_report = 0.0
+        _push_status(status_queue, _build_worker_status(routes, metadata, profiles, None))
 
-                try:
-                    frameset = pipeline.wait_for_frames(200)
-                except RuntimeError:
-                    frameset = None
+        while not quit_event.is_set():
+            _drain_commands(commands, routes)
+            if not routes:
+                break
+            for key in list(publishers):
+                if key not in routes or publishers[key][0] != routes[key].channel:
+                    ros_node.destroy_publisher(publishers.pop(key)[1])
+            for key, route in routes.items():
+                if key not in publishers:
+                    topic = f"/{namespace}/ext_camera/{key.replace('-', '_')}/{route.channel}"
+                    publishers[key] = (
+                        route.channel,
+                        ros_node.create_publisher(CompressedImage, topic, qos_profile_sensor_data),
+                    )
 
-                with self._lock:
-                    for route in self._routes.values():
-                        error = route.timeout(time.monotonic())
-                        if error:
-                            raise RuntimeError(error)
-                if frameset is None:
-                    continue
+            try:
+                frameset = pipeline.wait_for_frames(200)
+            except RuntimeError:
+                frameset = None
 
+            now_mono = time.monotonic()
+            for route in routes.values():
+                err = route.timeout(now_mono)
+                if err:
+                    raise RuntimeError(err)
+
+            if frameset is not None:
                 now = time.time()
                 sec = int(now)
                 nsec = int((now - sec) * 1e9)
                 encoded: dict[str, tuple[str, bytes]] = {}
-                needed = {route.channel for route in routes.values()}
+                needed = {r.channel for r in routes.values()}
 
                 if "rgb" in needed:
                     cf = frameset.get_color_frame()
@@ -355,31 +318,169 @@ class SharedRealSenseSession:
                             encoded["infrared"] = ("jpeg", jpg.tobytes())
 
                 for key, route in routes.items():
-                    channel = route.channel
-                    if channel not in encoded:
+                    if route.channel not in encoded or key not in publishers:
                         continue
-                    fmt, payload = encoded[channel]
-                    with self._lock:
-                        if self._routes.get(key) is not route:
-                            continue
-                        if ros_node is not None:
-                            if key not in publishers:
-                                continue
-                            msg = CompressedImage()
-                            msg.header.stamp.sec = sec
-                            msg.header.stamp.nanosec = nsec
-                            msg.header.frame_id = optical_frame_id(self.namespace, self.serial_number, channel)
-                            msg.format = fmt
-                            msg.data = payload
-                            publishers[key][1].publish(msg)
-                        route.frames += 1
-                        route.last_frame = time.monotonic()
-        finally:
-            if ros_node is not None:
+                    fmt, payload = encoded[route.channel]
+                    msg = CompressedImage()
+                    msg.header.stamp.sec = sec
+                    msg.header.stamp.nanosec = nsec
+                    msg.header.frame_id = optical_frame_id(namespace, serial_number, route.channel)
+                    msg.format = fmt
+                    msg.data = payload
+                    publishers[key][1].publish(msg)
+                    route.frames += 1
+                    route.last_frame = time.monotonic()
+
+            if now_mono - last_report >= 0.2:
+                _push_status(status_queue, _build_worker_status(routes, metadata, profiles, None))
+                last_report = now_mono
+    finally:
+        if ros_node is not None:
+            try:
+                ros_node.destroy_node()
+            except Exception:
+                pass
+        if rclpy_started:
+            try:
+                rclpy.shutdown()
+            except Exception:
+                pass
+        try:
+            pipeline.stop()
+        except Exception:
+            pass
+
+
+def _terminate_process(proc: Any) -> None:
+    """Stop a spawned capture worker cleanly, escalating to terminate/kill on USB stall."""
+    if proc is None:
+        return
+    proc.join(timeout=3.0)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=1.0)
+    if proc.is_alive() and hasattr(proc, "kill"):
+        proc.kill()
+        proc.join(timeout=1.0)
+
+
+class SharedRealSenseSession:
+    """Parent-side handle to one spawned librealsense child process per USB serial."""
+
+    def __init__(self, namespace: str, serial_number: str, ros: Any = None) -> None:
+        self.namespace = namespace
+        self.serial_number = serial_number
+        self._ctx = mp.get_context("spawn")
+        self._lock = threading.RLock()
+        self._routes: dict[str, str] = {}
+        self._commands: Any = None
+        self._quit: Any = None
+        self._status_queue: Any = None
+        self._proc: Any = None
+        self._status: dict[str, Any] = {"routes": {}, "metadata": {}, "profiles": {}, "error": None}
+
+    def is_empty(self) -> bool:
+        with self._lock:
+            return not self._routes and not (self._proc is not None and self._proc.is_alive())
+
+    def _drain_status(self) -> None:
+        if self._status_queue is None:
+            return
+        while True:
+            try:
+                self._status = self._status_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def register(self, instance_id: str, channel: str) -> None:
+        with self._lock:
+            alive = self._proc is not None and self._proc.is_alive()
+            if alive and self._quit is not None and self._quit.is_set():
+                raise RuntimeError("Previous RealSense capture is still stopping")
+            self._routes[instance_id] = channel
+            if not alive:
+                self._commands = self._ctx.Queue()
+                self._quit = self._ctx.Event()
+                self._status_queue = self._ctx.Queue(maxsize=4)
+                self._status = {"routes": {}, "metadata": {}, "profiles": {}, "error": None}
+                self._proc = self._ctx.Process(
+                    target=_capture_worker,
+                    args=(
+                        self.namespace,
+                        self.serial_number,
+                        dict(self._routes),
+                        self._commands,
+                        self._quit,
+                        self._status_queue,
+                    ),
+                    name=f"piper-realsense-{self.serial_number}",
+                    daemon=True,
+                )
+                self._proc.start()
+            else:
+                self._commands.put(dict(self._routes))
+
+    def unregister(self, instance_id: str) -> Any:
+        with self._lock:
+            self._routes.pop(instance_id, None)
+            if self._commands is not None and self._proc is not None and self._proc.is_alive():
                 try:
-                    ros_node.destroy_node()
+                    self._commands.put(dict(self._routes))
                 except Exception:
                     pass
+            if not self._routes and self._proc is not None:
+                if self._quit is not None:
+                    self._quit.set()
+                return self._proc
+        return None
+
+    def status_for(self, instance_id: str) -> dict[str, Any]:
+        with self._lock:
+            self._drain_status()
+            channel = self._routes.get(instance_id)
+            active = channel is not None
+            rstat = (self._status.get("routes") or {}).get(instance_id)
+            # Ignore stale status from a previous channel after a hot channel switch.
+            if rstat is not None and rstat.get("channel") != channel:
+                rstat = None
+            meta = dict((self._status.get("metadata") or {}).get(channel, {})) if channel else {}
+            prof = (self._status.get("profiles") or {}).get(channel, {}) if channel else {}
+            err = None
+            if active:
+                err = self._status.get("error") or (rstat or {}).get("timeout_error")
+                if not err and not (self._proc is not None and self._proc.is_alive()):
+                    err = "RealSense capture worker exited"
+            frames = int((rstat or {}).get("frames", 0)) if active else 0
+            age = (rstat or {}).get("age_s") if active else None
+            reported_at = self._status.get("reported_at")
+            if age is not None and reported_at is not None:
+                age = round(max(0.0, age + (time.time() - reported_at)), 3)
+            fresh = bool(active and age is not None and age <= STALE_SECONDS and not err)
+        if not active:
+            state = "idle"
+        elif err:
+            state = "error"
+        else:
+            state = "running" if fresh else "starting"
+        return {
+            "state": state,
+            "fresh": fresh,
+            "age_s": age,
+            "frames_published": frames,
+            "width": prof.get("width", DEPTH_WIDTH),
+            "height": prof.get("height", DEPTH_HEIGHT),
+            "fps": prof.get("fps", 0) if fresh else 0,
+            "metadata": meta,
+            "error": err,
+        }
+
+    def close(self) -> None:
+        with self._lock:
+            self._routes.clear()
+            if self._quit is not None:
+                self._quit.set()
+            proc = self._proc
+        _terminate_process(proc)
 
 
 class PiperExtCameraPlugin:
@@ -423,12 +524,14 @@ class PiperExtCameraPlugin:
 
     def _refresh_devices(self, *, force: bool = False) -> list[dict[str, str]]:
         now = time.monotonic()
-        if not force and (now - self._last_enum_mono) < self._enum_cache_ttl_s:
-            return self._available_devices
+        with self._lock:
+            if not force and (now - self._last_enum_mono) < self._enum_cache_ttl_s:
+                return list(self._available_devices)
         devices = self._enumerator()
-        self._available_devices = devices
-        self._last_enum_mono = now
-        return devices
+        with self._lock:
+            self._available_devices = list(devices)
+            self._last_enum_mono = time.monotonic()
+            return list(self._available_devices)
 
     def get_tools(self) -> list[dict[str, Any]]:
         devices = self._refresh_devices()
@@ -522,7 +625,7 @@ class PiperExtCameraPlugin:
             "device_path": cfg.get("device_path", ""),
             "topic_in": [],
             "topic_out": topic_out,
-            "available_devices": self._available_devices,
+            "available_devices": list(self._available_devices),
             "active_instances": list(self._active),
             "camera_info": [
                 build_camera_info(
@@ -538,12 +641,9 @@ class PiperExtCameraPlugin:
             ],
         }
 
-    def _finish_detach(self, serial, session, thread) -> None:
-        # Route removal is atomic with _active. Never join under the plugin lock.
-        if thread is not None:
-            thread.join(timeout=3.0)
-            if thread.is_alive():
-                raise RuntimeError(f"RealSense capture for {serial} did not stop within 3 seconds")
+    def _finish_detach(self, serial: str, session: Any, proc: Any) -> None:
+        # Route removal is atomic with _active. Terminate/join outside the plugin lock.
+        _terminate_process(proc)
         with self._lock:
             if self._sessions.get(serial) is session and session.is_empty():
                 del self._sessions[serial]
@@ -561,8 +661,8 @@ class PiperExtCameraPlugin:
                 if serial is None:
                     return self._info(instance_id)
                 session = self._sessions[serial]
-                thread = session.unregister(instance_id)
-            self._finish_detach(serial, session, thread)
+                proc = session.unregister(instance_id)
+            self._finish_detach(serial, session, proc)
             with self._lock:
                 return self._info(instance_id)
 
