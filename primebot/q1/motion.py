@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from threading import Event, Lock, Thread
 
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
+import joints
 import waist
 
 import rclpy
@@ -28,6 +29,7 @@ ENTRY_WAIT_S = 2
 STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
                   "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"}
 ZERO = (0.0, 0.0, 0.0)
+HELD_MESSAGE = "腰部保持中，请先用 waist 的 center 回正"
 
 
 def body_fault(sample, fresh_s=.5):
@@ -69,6 +71,10 @@ class MotionController:
         self.active_tool = None
         self.cleanup_source = True
         self.state = {"state": "idle", "busy": False}
+        # A waist turn with keep: the held angles and the commands waiting for the worker.
+        self.held = None
+        # The completion writer of the accepted command the worker reports next.
+        self.pending = None
 
     def observe(self, msg):
         self.sample = (time.monotonic(), msg)
@@ -119,6 +125,13 @@ class MotionController:
                 return dict(self.state)
             if tool_name in self.disabled_tools:
                 return {"error": "卡片已停用", "state": "idle", "disabled": True}
+            if self.held is not None:
+                if tool_name != waist.TOOL:
+                    return {"error": HELD_MESSAGE, **self.state}
+                return self.held_command(action, args, completion)
+            if action == "center":
+                return {**self.state, "accepted": False,
+                        "message": "腰部没有处于保持状态，无需回正；转动中的腰部请用 stop_move 停止并回正"}
             if self.state["busy"]:
                 return {"error": "上一条指令仍在执行", **self.state}
             self.active_tool = tool_name
@@ -131,16 +144,36 @@ class MotionController:
             self.state = {"state": "preparing", "busy": True, "action": action}
             if action == "move":
                 self.state.update(requested_duration_s=args["duration"], applied_duration_s=args["publish_duration"])
-            self.worker = Thread(target=self.run, args=(action, args, completion), daemon=True)
+            self.worker = Thread(target=self.run, args=(action, args), daemon=True)
+            self.pending = completion
             try:
                 self.worker.start()
             except RuntimeError as exc:
-                self.worker = None
+                self.worker = self.pending = None
                 self.state = {"state": "failed", "busy": False, "message": str(exc)}
                 return {"error": str(exc), **self.state}
             return {**self.state, "accepted": True}
 
-    def run(self, action, args, completion):
+    def held_command(self, action, args, completion):
+        """A waist command while a turn with keep holds the waist; the caller holds the lock."""
+        held = self.held
+        if action == "center":
+            if held["center"] is not None or self.cancel.is_set():
+                return {"error": "腰部正在回正", **self.state}
+            held["center"] = completion
+            self.cancel.set()
+            self.state = {**self.state, "state": "stopping"}
+            return {**self.state, "accepted": True}
+        if action != waist.ACTION or self.state["state"] != "held" or held["next"] is not None:
+            return {"error": "上一条指令仍在执行", **self.state}
+        try:
+            target = waist.held_target(held["target"], args)
+        except ValueError as exc:
+            return {"error": str(exc), **self.state}
+        held["next"] = (target, args["duration_s"], completion)
+        return {**self.state, "accepted": True}
+
+    def run(self, action, args):
         try:
             if action == waist.ACTION:
                 result = self.turn_waist(args)
@@ -152,13 +185,35 @@ class MotionController:
         except Exception as exc:
             outcome = {"state": "failed", "busy": False, "message": str(exc)}
         with self.lock:
-            if self.cancel.is_set() and outcome["state"] != "failed":
+            # center ends a held turn with a cancel, but its own command completes.
+            if self.cancel.is_set() and outcome["state"] != "failed" and not outcome.get("centered"):
                 outcome["state"] = "stopped"
-            self.state = {**self.state, **outcome, "action": action}
+            if outcome.get("centered"):
+                outcome["action"] = "center"
+            if self.held is not None:
+                # keep_held normally clears these fields on the return path.  A
+                # frame fault raises out of it, so clear the public hold marker
+                # here as well before exposing the failed terminal state.
+                self.state = {key: value for key, value in self.state.items()
+                              if key not in ("held", "target_yaw_deg", "target_roll_deg")}
+            self.state = {**self.state, **outcome, "action": outcome.get("action", action)}
             final = {**self.state, "tool": self.active_tool}
+            # A fault can end a held turn with a relative turn queued or a center pending.
+            writers = [self.pending]
+            if self.held is not None:
+                writers += [self.held["center"], self.held["next"] and self.held["next"][-1]]
+            self.pending = self.held = None
+        for completion in writers:
+            self.report(completion, final, action)
+
+    @staticmethod
+    def report(completion, result, action):
+        """Send one terminal result to an accepted command's ACP reader."""
+        if completion is None:
+            return
         with completion:
             try:
-                completion.send(final)
+                completion.send(result)
             except (BrokenPipeError, OSError) as exc:
                 print(f"[loco] terminal {action}: {exc}", flush=True)
 
@@ -376,10 +431,10 @@ class MotionController:
         self.prepare_walking()
         if self.cancel.is_set():
             raise MotionCancelled()
-        joints = {"sample": None}
+        joint_state = {"sample": None}
         feed = self.node.create_subscription(
-            JointStateArray, "/aima/hal/joint/state",
-            lambda msg: joints.update(sample=(time.monotonic(), waist.upper_pose(msg.joints))),
+            JointStateArray, joints.JOINT_TOPIC,
+            lambda msg: joint_state.update(sample=(time.monotonic(), waist.upper_pose(msg.joints))),
             qos_profile_sensor_data)
         publisher = None
         stream = {"sequence": 0, "pose": None}
@@ -396,7 +451,7 @@ class MotionController:
                                                    QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
             # Pose and subscriber do not depend on the mode: get both while still walking, so
             # hold frames go out from the moment BIPED_CUSTOM_UPPER is requested.
-            start = self.fresh_upper_pose(joints)
+            start = self.fresh_upper_pose(joint_state)
             self.wait_for_subscriber(publisher)
             if self.cancel.is_set():
                 raise MotionCancelled()
@@ -413,27 +468,26 @@ class MotionController:
             with self.lock:
                 self.state = {**self.state, "state": "turning", "transition_s": round(span, 3)}
             completed = self.ease(publisher, stream, start, target, span, stop=self.cancel)
-            if completed:
+            angles = {key: args[key] for key in waist.WAIST}
+            centered = False
+            if completed and args.get("keep"):
+                self.hold(publisher, stream, waist.SETTLE_S, stop=self.cancel)
+                if not self.cancel.is_set():
+                    angles, centered = self.keep_held(publisher, stream, start, joint_state, angles, span)
+            elif completed:
                 with self.lock:
                     self.state = {**self.state, "state": "holding"}
                 self.hold(publisher, stream, args["hold_s"], stop=self.cancel)
             with self.lock:
                 stopped = self.cancel.is_set()
-                measured = self.measured_waist(joints)
+                measured = self.measured_waist(joint_state)
                 self.state = {**self.state, "state": "returning"}
             self.return_to(publisher, stream, start, args["duration_s"])
-            result = {"target_yaw_deg": args["yaw_deg"], "target_roll_deg": args["roll_deg"],
+            result = {"target_yaw_deg": angles["yaw_deg"], "target_roll_deg": angles["roll_deg"],
                       "transition_s": round(span, 3), "transition_completed": completed}
-            if measured is not None:
-                result.update(measured)
-                if stopped:
-                    result["measurement_note"] = "停止时的实测角度，随后已回正到起始姿态"
-            elif stopped:
-                result.update(measured_yaw_deg=None, measured_roll_deg=None,
-                              measurement_note="停止时关节状态过期或不完整，未能读到实测角度")
-            else:
-                result.update(measured_yaw_deg=None, measured_roll_deg=None,
-                              measurement_note=f"关节状态超过 {waist.JOINT_FRESH_S} s 未更新，未能读到实测角度")
+            if centered:
+                result["centered"] = True
+            result.update(self.measurement_fields(measured, stopped=stopped, centered=centered))
             return result
         except BaseException as exc:
             error = exc
@@ -464,6 +518,81 @@ class MotionController:
                 self.node.destroy_subscription(feed)
                 if publisher is not None:
                     self.node.destroy_publisher(publisher)
+
+    def keep_held(self, publisher, stream, start, joints, angles, span):
+        """Report the arrival, then hold until center or a stop; relative turns ease in between.
+
+        Every frame goes through tick(), so the stale, fall, lift and mode checks of a
+        bounded turn apply for as long as the waist is held. There is no time limit.
+        """
+        held = {"target": dict(angles), "next": None, "center": None}
+
+        def arrived(transition_s):
+            measured = self.measurement_fields(self.measured_waist(joints))
+            with self.lock:
+                self.state = {**self.state, "state": "held", "held": True, **measured,
+                              **{f"target_{key}": value for key, value in held["target"].items()}}
+                result = {**self.state, "transition_s": round(transition_s, 3), "transition_completed": True,
+                          "state": "completed", "tool": self.active_tool}
+                # Keep the arrival note local to this completion snapshot.
+                self.state.pop("measurement_note", None)
+                completion, self.pending = self.pending, None
+                self.held = held
+            self.report(completion, result, waist.ACTION)
+
+        def refresh_measurement():
+            measured = self.measured_waist(joints)
+            with self.lock:
+                if self.held is not held:
+                    return
+                self.state = {key: value for key, value in self.state.items()
+                              if key not in ("measured_yaw_deg", "measured_roll_deg")}
+                if measured is not None:
+                    self.state.update(measured)
+
+        arrived(span)
+        next_tick = time.monotonic()
+        while not self.cancel.is_set():
+            with self.lock:
+                command, held["next"] = held["next"], None
+                if command is not None:
+                    self.pending = command[-1]
+                    self.state = {**self.state, "state": "turning"}
+            if command is None:
+                next_tick = self.tick(publisher, stream, next_tick)
+                refresh_measurement()
+                continue
+            target, duration, _ = command
+            goal = {**start, **waist.waist_targets(target)}
+            span = waist.transition_time(stream["pose"], goal, duration)
+            with self.lock:
+                self.state = {**self.state, "transition_s": round(span, 3)}
+            completed = self.ease(publisher, stream, dict(stream["pose"]), goal, span, stop=self.cancel)
+            if completed:
+                self.hold(publisher, stream, waist.SETTLE_S, stop=self.cancel)
+            if self.cancel.is_set():
+                measured = self.measured_waist(joints)
+                with self.lock:
+                    completion, self.pending = self.pending, None
+                    result = {**self.state, "state": "stopped", "busy": False, "tool": self.active_tool,
+                              "target_yaw_deg": target["yaw_deg"], "target_roll_deg": target["roll_deg"],
+                              "transition_completed": completed,
+                              **self.measurement_fields(measured, stopped=True)}
+                self.report(completion, result, waist.ACTION)
+                break
+            held["target"] = target
+            arrived(span)
+            next_tick = time.monotonic()
+        with self.lock:
+            queued, held["next"] = held["next"], None
+            self.pending = held["center"]
+            self.held = None
+            self.state = {key: value for key, value in self.state.items()
+                          if key not in ("held", "target_yaw_deg", "target_roll_deg")}
+        if queued is not None:
+            self.report(queued[-1], {**self.state, "state": "stopped", "busy": False, "tool": self.active_tool,
+                                     "message": "腰部已开始回正，本次相对转动未执行"}, waist.ACTION)
+        return held["target"], held["center"] is not None
 
     def switch_mode(self, desc, value, origins, *, keep=None, timeout=15):
         """Request one SDK transition and wait until both telemetry and GetMcAction confirm it.
@@ -596,6 +725,18 @@ class MotionController:
         if not sample or not sample[1] or time.monotonic() - sample[0] > waist.JOINT_FRESH_S:
             return None
         return waist.card_angles(sample[1])
+
+    @staticmethod
+    def measurement_fields(measured, *, stopped=False, centered=False):
+        if measured is None:
+            note = ("停止时关节状态过期或不完整，未能读到实测角度" if stopped else
+                    f"关节状态超过 {waist.JOINT_FRESH_S} s 未更新，未能读到实测角度")
+            return {"measured_yaw_deg": None, "measured_roll_deg": None, "measurement_note": note}
+        if centered:
+            return {**measured, "measurement_note": "回正前的实测角度，随后已回正到起始姿态"}
+        if stopped:
+            return {**measured, "measurement_note": "停止时的实测角度，随后已回正到起始姿态"}
+        return measured
 
     def close(self, spin=None):
         """Stop the worker; *spin* keeps the node that feeds observe() running meanwhile.

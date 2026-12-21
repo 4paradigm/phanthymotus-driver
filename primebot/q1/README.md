@@ -346,7 +346,7 @@ no commands to the robot, even with `confirm=true`.
 
 As with `preset_postures` and `action_recording`, check that the waist and both arms
 have room to move and explicitly pass `confirm=true` for every `turn`. The controls
-`stop_move`, `status`, `info`, `start` and `stop` require no confirmation.
+`center`, `stop_move`, `status`, `info`, `start` and `stop` require no confirmation.
 
 | Parameter | Range | Meaning |
 |---|---|---|
@@ -375,6 +375,44 @@ if the joint state is incomplete or more than 0.3 s old, both fields are `null` 
 The SDK limits are
 ±90° yaw and ±15° roll; the card keeps a margin because exceeding them can trip the
 firmware's joint protection.
+
+### Holding a pose with `keep`
+
+| Parameter / action | Meaning |
+|---|---|
+| `keep` (boolean, default `false`) | On `turn`: stay at the target instead of returning; `hold_s` is ignored |
+| `turn` while held | Relative: `yaw_deg` and `roll_deg` are added to the held target. Needs `confirm=true` |
+| `center` | Ease back to the start pose and switch to `BIPED_WALK_RUN`. No confirmation |
+
+With `keep=true` the card eases to the target, settles 0.3 s and reports the `turn`
+`completed` to Agent Core with the measured angles, but stays in `BIPED_CUSTOM_UPPER`
+and keeps streaming the held pose at 100 Hz. `status` then shows `state` `held`,
+`held: true`, `target_yaw_deg`, `target_roll_deg` and the measured angles.
+The measured fields are refreshed from joint state while it is fresh and become
+unavailable when that state is older than 0.3 s.
+There is no time limit.
+
+While held, each `turn` is relative to the held target, for example +30° followed by
+`yaw_deg=10` holds 40°. A sum outside −60…60° yaw or −5…5° roll is refused with
+“累计…超出…” and nothing moves. A relative turn completes on arrival; another `turn`
+during its transition is refused with “上一条指令仍在执行”.
+
+`center` eases back to the start pose at the 0.6 rad/s cap and then switches to
+`BIPED_WALK_RUN`; it completes after the switch, with `centered: true` and the angles
+measured before the return. Without a held pose `center` sends nothing and says so.
+`stop_move`, `stop` (disabling the card), the interrupt hooks and a driver shutdown end
+a hold the same way. A relative turn still moving is then reported `cancelled`.
+
+The body stays reserved while the waist is held.
+
+| Command | Refusal |
+|---|---|
+| `loco` and `loco_relative_move` motion commands | `error` is “腰部保持中，请先用 waist 的 center 回正” alongside the current motion state |
+| `preset_postures` | `state: busy`, `accepted: false`, `execution_confirmed: false`, `message` is “腰部保持中，请先用 waist 的 center 回正” |
+| `action_recording` requests that need body control | `state: rejected`, `accepted: false`, `message` is “Body control is busy or its status is unknown. No command was sent.” |
+
+Falls, lifts, a stale MC state and mode takeovers end a hold exactly as they end a turn
+(below).
 
 The card shares the locomotion worker, so a turn is refused while `loco`,
 `loco_relative_move`, a preset or an `action_recording` session is running, and the reverse.

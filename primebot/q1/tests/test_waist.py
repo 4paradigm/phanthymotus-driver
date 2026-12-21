@@ -45,6 +45,24 @@ class ParameterTest(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 waist.turn_parameters(args)
 
+    def test_keep_must_be_a_boolean_and_is_only_passed_when_true(self):
+        self.assertEqual(waist.turn_parameters({"yaw_deg": 30, "keep": True}),
+                         {"yaw_deg": 30.0, "roll_deg": 0.0, "hold_s": 1.0, "duration_s": 1.5, "keep": True})
+        self.assertNotIn("keep", waist.turn_parameters({"yaw_deg": 30, "keep": False}))
+        for keep in ("true", 1, None):
+            with self.subTest(keep=keep), self.assertRaises(ValueError):
+                waist.turn_parameters({"yaw_deg": 30, "keep": keep})
+
+    def test_relative_turns_add_to_the_held_angles_within_the_limits(self):
+        held = {"yaw_deg": 30.0, "roll_deg": 0.0}
+        self.assertEqual(waist.held_target(held, {"yaw_deg": 20.0, "roll_deg": -5.0}),
+                         {"yaw_deg": 50.0, "roll_deg": -5.0})
+        self.assertEqual(waist.held_target(held, {"yaw_deg": -90.0, "roll_deg": 0.0}),
+                         {"yaw_deg": -60.0, "roll_deg": 0.0})
+        for delta in ({"yaw_deg": 31.0, "roll_deg": 0.0}, {"yaw_deg": 0.0, "roll_deg": 5.5}):
+            with self.subTest(delta=delta), self.assertRaisesRegex(ValueError, "累计"):
+                waist.held_target(held, delta)
+
     def test_targets_are_radians_on_the_sdk_joint_names(self):
         # Both card angles are positive to the left; the roll joint leans right when positive.
         self.assertEqual(waist.waist_targets({"yaw_deg": 45, "roll_deg": -4}),
@@ -103,13 +121,15 @@ class CardTest(unittest.TestCase):
         schema = self.schema()
         self.assertIs(schema["x-is-dangerous"], True)
         self.assertEqual(schema["x-resource"], ["base", "waist", "arm_l", "arm_r"])
-        self.assertEqual(schema["x-completion"]["actions"], ["turn"])
+        self.assertEqual(schema["x-completion"]["actions"], ["turn", "center"])
         self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "stop_move"})
         self.assertEqual(schema["x-hooks"]["on_interrupt_all"], {"action": "stop_move"})
         self.assertEqual(set(schema["properties"]["action"]["enum"]),
-                         {"turn", "stop_move", "status", "info", "start", "stop"})
+                         {"turn", "center", "stop_move", "status", "info", "start", "stop"})
         self.assertEqual((schema["properties"]["yaw_deg"]["minimum"], schema["properties"]["yaw_deg"]["maximum"]),
                          (-60, 60))
+        self.assertEqual((schema["properties"]["keep"]["type"], schema["properties"]["keep"]["default"]),
+                         ("boolean", False))
 
     def test_only_turn_requires_explicit_confirmation(self):
         schema = self.schema()
@@ -147,6 +167,16 @@ class CardTest(unittest.TestCase):
             card.response_sent(reply["action_id"])
             notify.assert_called_once()
         reply["action_id"].completion[0].close()
+
+    def test_center_needs_no_confirmation_and_gets_a_waist_action(self):
+        link = FakeLink({"accepted": True, "busy": True, "state": "stopping"})
+        reply = WaistCard(link).dispatch("center", {"_tool_name": "waist"})
+        kind, (action, payload), _ = link.requests[0]
+        self.assertEqual((kind, action, payload["_tool_name"]), ("locomotion", "center", "waist"))
+        self.assertIsInstance(reply["action_id"], WaistAction)
+        reply["action_id"].completion[0].close()
+        idle = FakeLink({"accepted": False, "state": "idle", "message": "腰部没有处于保持状态"})
+        self.assertNotIn("action_id", WaistCard(idle).dispatch("center", {"_tool_name": "waist"}))
 
     def test_rejected_turn_has_no_action_id(self):
         link = FakeLink({"error": "上一条指令仍在执行", "busy": True})

@@ -207,8 +207,10 @@ class WaistCard(MotionCard):
             "type": "number", "minimum": 0.5, "maximum": waist.MAX_DURATION_S,
             "default": waist.DEFAULT_DURATION_S,
             "description": "单程过渡时长（秒），只能放慢；角度大时按限速自动延长"}
+        properties["keep"] = {"type": "boolean", "default": False,
+                              "description": "到位后一直保持不回正；保持中再发 turn 按相对角度转动，用 center 回正"}
         properties["confirm"] = {"type": "boolean", "description": "确认现场条件后必须显式传 true；腰部和双臂会动"}
-        schema = action_schema({**waist.TURN, **self.CONTROLS}, properties)
+        schema = action_schema({**waist.TURN, **waist.CENTER, **self.CONTROLS}, properties)
         schema["allOf"] = [{
             "if": {"properties": {"action": {"enum": list(waist.TURN)}}, "required": ["action"]},
             "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
@@ -216,11 +218,12 @@ class WaistCard(MotionCard):
         # BIPED_CUSTOM_UPPER takes both arms as well, and the base must stand still.
         schema["x-is-dangerous"] = True
         schema["x-resource"] = ["base", "waist", "arm_l", "arm_r"]
-        schema["x-completion"] = {"actions": list(waist.TURN), "timeout": 120}
+        schema["x-completion"] = {"actions": list(waist.TURN) + list(waist.CENTER), "timeout": 120}
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
                              "on_interrupt_all": {"action": "stop_move"}}
         return [tool(waist.TOOL, "actuator",
-                     "Q1 腰部转动：切到官方二开上肢模式，手臂保持原位，腰部平滑转到目标后自动回正并恢复走跑模式。",
+                     "Q1 腰部转动：切到官方二开上肢模式，手臂保持原位，腰部平滑转到目标；keep 为 false 时"
+                     "保持后回正并恢复走跑模式，keep 为 true 时到位后一直保持，期间可按相对角度继续转动，center 回正。",
                      schema)]
 
     def dispatch(self, action, args):
@@ -228,6 +231,8 @@ class WaistCard(MotionCard):
             action = "info"
         if action in self.CONTROLS:
             return self.request(action, {"_tool_name": waist.TOOL})
+        if action in waist.CENTER:
+            return self.accept(action, {}, waist.TOOL, action)
         if action != "turn":
             return None
         if args.get("confirm") is not True:

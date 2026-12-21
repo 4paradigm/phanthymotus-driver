@@ -28,6 +28,7 @@ if RUN:
     from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from common.vendor_runtime import DriverBundle, DualDomainROS2
     from main import build_plugins
+    from motion import SHUTDOWN_BUDGET_S
 
 WALK, CUSTOM = "BIPED_WALK_RUN", "BIPED_CUSTOM_UPPER"
 STAND = dict(zip(waist.UPPER_JOINTS, (-0.0198, -0.0002, 0.0172, 0.2251, -0.0035, 1.0187,
@@ -568,6 +569,181 @@ class WaistRobotTest(WaistRobotFixture):
         time.sleep(.1)
         self.assertIn("error", self.call("turn", confirm=True, yaw_deg=10))
         self.assertEqual((self.mode_requests, self.frames()), ([], []))
+
+
+class WaistHoldTest(WaistRobotFixture):
+    """turn with keep: hold without a time limit, relative turns, center."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.call("start")["state"], "ready")
+
+    def reported(self, reply, status, timeout=15):
+        self.assertTrue(reply.get("accepted"), reply)
+        path, body = self.callbacks.get(timeout=timeout)
+        self.assertEqual(path, "/api/acp/complete")
+        self.assertEqual((body["action_id"], body["tool"], body["status"]), (reply["action_id"], "waist", status))
+        return body
+
+    def hold(self, yaw_deg=20):
+        reply = self.call("turn", confirm=True, keep=True, yaw_deg=yaw_deg, duration_s=.5)
+        self.reported(reply, "completed")
+        status = self.call("status")
+        self.assertEqual((status["state"], status["busy"], status["held"]), ("held", True, True), status)
+        self.assertEqual(status["target_yaw_deg"], yaw_deg)
+        self.assertEqual(self.mode, CUSTOM)
+        return status
+
+    def yaw(self):
+        return [frame["waist_yaw_joint"] for _, frame, _ in self.frames()]
+
+    def test_held_pose_keeps_streaming_turns_relatively_and_centers(self):
+        self.hold(20)
+        count = len(self.frames())
+        self.wait(lambda: len(self.frames()) >= count + 30, timeout=2)  # still 100 Hz while held
+        self.assertAlmostEqual(self.yaw()[-1], math.radians(20))
+
+        more = self.call("turn", confirm=True, yaw_deg=10, duration_s=.5)
+        self.reported(more, "completed")
+        status = self.call("status")
+        self.assertEqual((status["state"], status["target_yaw_deg"]), ("held", 30.0))
+        self.assertAlmostEqual(status["measured_yaw_deg"], 30, delta=.5)
+
+        back = self.call("turn", confirm=True, yaw_deg=-45, roll_deg=-3, duration_s=.5)
+        self.reported(back, "completed")
+        status = self.call("status")
+        self.assertEqual((status["target_yaw_deg"], status["target_roll_deg"]), (-15.0, -3.0))
+
+        refused = self.call("turn", confirm=True, yaw_deg=-50)
+        self.assertIn("累计", refused["error"])
+        self.assertNotIn("action_id", refused)
+        self.assertEqual(self.call("status")["state"], "held")
+        self.assertIn("center 回正", self.call("move", card="loco", vx=.25)["error"])
+
+        center = self.call("center")
+        center_body = self.reported(center, "completed")
+        self.assertEqual(center_body["result"]["action"], "center")
+        self.wait(lambda: not self.call("status")["busy"])
+        status = self.call("status")
+        self.assertEqual(status["state"], "completed", status)
+        self.assertTrue(status["centered"])
+        self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
+        self.assertEqual(self.mode, WALK)
+        yaw = self.yaw()
+        self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
+        self.assert_smooth_all(yaw)
+        roll = [frame["waist_roll_joint"] for _, frame, _ in self.frames()]
+        self.assertAlmostEqual(roll[-1], STAND["waist_roll_joint"])
+        self.assertTrue(self.callbacks.empty())
+        self.assertEqual(self.velocity, [])
+
+    def assert_smooth_all(self, angles):
+        steps = [abs(b - a) * waist.RATE_HZ for a, b in zip(angles, angles[1:])]
+        self.assertLess(max(steps), waist.MAX_SPEED_RAD_S * 1.3)
+
+    def test_center_and_relative_turns_need_a_held_pose(self):
+        reply = self.call("center")
+        self.assertFalse(reply["accepted"])
+        self.assertNotIn("action_id", reply)
+        self.assertEqual((self.mode_requests, self.frames()), ([], []))
+
+    def test_stop_move_while_held_returns_and_leaves_custom_upper(self):
+        self.hold(-25)
+        self.assertEqual(self.call("stop_move")["state"], "stopping")
+        self.wait(lambda: not self.call("status")["busy"])
+        self.assertEqual(self.call("status")["state"], "stopped")
+        self.assertEqual(self.mode, WALK)
+        self.assertAlmostEqual(self.yaw()[-1], STAND["waist_yaw_joint"])
+        self.assertTrue(self.callbacks.empty())
+
+    def test_keep_arrival_with_stale_joints_reports_no_angles(self):
+        reply = self.call("turn", confirm=True, keep=True, yaw_deg=20, duration_s=2)
+        self.wait(lambda: self.call("status")["state"] == "turning")
+        self.publish_joints = False
+        time.sleep(waist.JOINT_FRESH_S + .2)
+        result = self.reported(reply, "completed")["result"]
+        self.assertTrue(result["held"])
+        self.assertIsNone(result["measured_yaw_deg"])
+        self.assertIsNone(result["measured_roll_deg"])
+        self.assertEqual(result["measurement_note"], f"关节状态超过 {waist.JOINT_FRESH_S} s 未更新，未能读到实测角度")
+
+        self.publish_joints = True
+        more = self.call("turn", confirm=True, yaw_deg=10, duration_s=.5)
+        result = self.reported(more, "completed")["result"]
+        self.assertAlmostEqual(result["measured_yaw_deg"], 30, delta=.5)
+        self.assertNotIn("measurement_note", result)
+        self.assertNotIn("measurement_note", self.call("status"))
+        self.reported(self.call("center"), "completed")
+
+    def test_stop_during_a_relative_turn_with_stale_joints_reports_no_angles(self):
+        self.hold(10)
+        more = self.call("turn", confirm=True, yaw_deg=40, duration_s=4)
+        self.wait(lambda: self.call("status")["state"] == "turning")
+        self.publish_joints = False
+        time.sleep(waist.JOINT_FRESH_S + .2)
+        self.assertEqual(self.call("stop_move")["state"], "stopping")
+        result = self.reported(more, "cancelled")["result"]
+        self.assertFalse(result["transition_completed"])
+        self.assertIsNone(result["measured_yaw_deg"])
+        self.assertIsNone(result["measured_roll_deg"])
+        self.assertEqual(result["measurement_note"], "停止时关节状态过期或不完整，未能读到实测角度")
+        self.wait(lambda: not self.call("status")["busy"])
+        self.assertEqual(self.mode, WALK)
+
+    def test_stop_during_a_relative_turn_cancels_it_and_returns(self):
+        self.hold(10)
+        more = self.call("turn", confirm=True, yaw_deg=40, duration_s=4)
+        self.wait(lambda: self.call("status")["state"] == "turning")
+        count = len(self.frames())
+        self.wait(lambda: len(self.frames()) >= count + 20, timeout=3)
+        self.call("stop_move")
+        body = self.reported(more, "cancelled")
+        self.assertFalse(body["result"]["transition_completed"])
+        self.wait(lambda: not self.call("status")["busy"])
+        self.assertEqual(self.mode, WALK)
+        self.assertAlmostEqual(self.yaw()[-1], STAND["waist_yaw_joint"])
+
+    def test_center_during_a_relative_turn_completes_center_and_cancels_the_turn(self):
+        self.hold(10)
+        more = self.call("turn", confirm=True, yaw_deg=40, duration_s=4)
+        self.wait(lambda: self.call("status")["state"] == "turning")
+        count = len(self.frames())
+        self.wait(lambda: len(self.frames()) >= count + 20, timeout=3)
+        center = self.call("center")
+        self.reported(more, "cancelled")
+        self.reported(center, "completed")
+        self.assertEqual(self.mode, WALK)
+        self.assertAlmostEqual(self.yaw()[-1], STAND["waist_yaw_joint"])
+
+    def test_disabling_the_card_while_held_returns(self):
+        self.hold(15)
+        self.assertEqual(self.call("stop")["state"], "idle")
+        self.wait(lambda: not self.call("status")["busy"])
+        self.assertEqual(self.mode, WALK)
+        self.assertAlmostEqual(self.yaw()[-1], STAND["waist_yaw_joint"])
+
+    def test_mode_taken_away_while_held_stops_without_fighting(self):
+        self.hold(30)
+        self.mode = "DAMPING_DEFAULT"
+        self.wait(lambda: not self.call("status")["busy"])
+        status = self.call("status")
+        self.assertEqual(status["state"], "failed")
+        self.assertNotIn("held", status)
+        self.assertNotIn("target_yaw_deg", status)
+        self.assertNotIn("target_roll_deg", status)
+        self.assertIn("DAMPING_DEFAULT", status["message"])
+        count = len(self.frames())
+        time.sleep(.4)
+        self.assertEqual(len(self.frames()), count)
+        self.assertEqual(self.mode_requests, [WALK, CUSTOM])
+
+    def test_shutdown_while_held_returns_within_the_shutdown_budget(self):
+        self.hold(40)
+        began = time.monotonic()
+        self.bundle.stop_all()
+        self.assertLess(time.monotonic() - began, SHUTDOWN_BUDGET_S)
+        self.assertEqual(self.mode, WALK)
+        self.assertAlmostEqual(self.yaw()[-1], STAND["waist_yaw_joint"])
 
 
 if __name__ == "__main__":

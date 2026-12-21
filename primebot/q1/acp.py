@@ -44,4 +44,4 @@ class LocoAction(PipeAction):
 
 
 class WaistAction(PipeAction):
-    """A ``waist`` turn, reported once the controller is back in BIPED_WALK_RUN."""
+    """A ``waist`` turn or center: reported back in BIPED_WALK_RUN, or on arrival while held."""

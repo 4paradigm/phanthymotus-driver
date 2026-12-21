@@ -83,9 +83,11 @@ class LinkSession:
             return
         if self.motion is not None and self.motion.state["busy"]:
             # A preset RPC must not occupy the link while stop_move is needed.
+            held = self.motion.state.get("held")
             self.send(("reply", rid, {"state": "busy", "accepted": False,
                                      "execution_confirmed": False,
-                                     "message": "移动指令仍在执行，请先停止移动"}))
+                                     "message": "腰部保持中，请先用 waist 的 center 回正" if held
+                                     else "移动指令仍在执行，请先停止移动"}))
             return
         t = self.transport
         t.deadline = deadline

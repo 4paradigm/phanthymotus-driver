@@ -4,6 +4,8 @@ The Q1 SDK drives the two waist joints only through BIPED_CUSTOM_UPPER
 (``/aima/mc/custom/joint/command``), which also takes the eight arm joints.
 A turn therefore holds the arms where they were, eases the waist to the
 target, holds it, eases it back and returns the controller to BIPED_WALK_RUN.
+With ``keep`` the waist stays at the target until ``center`` or ``stop_move``;
+turns sent meanwhile are relative to the held target.
 This module has no ROS or runtime imports: the motion worker in the vendor link
 process (motion.py) runs the episode, and the card lives in loco.py.
 """
@@ -51,8 +53,10 @@ DEFAULT_HOLD_S, MAX_HOLD_S = 1.0, 10.0
 JOINT_FRESH_S = 0.3
 MC_FRESH_S = 0.1
 
-TURN = {"turn": (["yaw_deg", "roll_deg", "hold_s", "duration_s", "confirm"],
-                 "转腰到目标角度，保持 hold_s 秒后自动回到起始角度并恢复走跑模式")}
+TURN = {"turn": (["yaw_deg", "roll_deg", "hold_s", "duration_s", "keep", "confirm"],
+                 "转腰到目标角度；keep 为 false 时保持 hold_s 秒后回到起始角度并恢复走跑模式，"
+                 "keep 为 true 时到位后一直保持，保持中再发 turn 按相对角度转动")}
+CENTER = {"center": ([], "回正：从保持姿态回到起始角度并恢复走跑模式")}
 
 
 def smooth_step(alpha):
@@ -101,7 +105,24 @@ def turn_parameters(args):
         if type(value) not in (int, float) or not low <= value <= high:
             raise ValueError(f"{key} 应在 {low} 到 {high} 秒之间")
         values[key] = float(value)
+    keep = args.get("keep", False)
+    if type(keep) is not bool:
+        raise ValueError("keep 应为布尔值 true 或 false")
+    if keep:
+        values["keep"] = True
     return values
+
+
+def held_target(held, delta):
+    """The held angles plus a relative turn, inside the same software limits."""
+    target = {}
+    for key, (_, label, low, high, _sign) in WAIST.items():
+        value = round(held[key] + delta[key], 6)
+        if not low <= value <= high:
+            raise ValueError(f"保持中的 turn 按相对角度转动：{label.split('（')[0]}累计为 {value:g}°，"
+                             f"超出 {low} 到 {high}，未发送指令，腰部保持当前姿态")
+        target[key] = value
+    return target
 
 
 def waist_targets(values):
