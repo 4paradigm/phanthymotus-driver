@@ -362,15 +362,16 @@ class SharedRealSenseSession:
                     with self._lock:
                         if self._routes.get(key) is not route:
                             continue
-                        if key not in publishers:
-                            continue
-                        msg = CompressedImage()
-                        msg.header.stamp.sec = sec
-                        msg.header.stamp.nanosec = nsec
-                        msg.header.frame_id = optical_frame_id(self.namespace, self.serial_number, channel)
-                        msg.format = fmt
-                        msg.data = payload
-                        publishers[key][1].publish(msg)
+                        if ros_node is not None:
+                            if key not in publishers:
+                                continue
+                            msg = CompressedImage()
+                            msg.header.stamp.sec = sec
+                            msg.header.stamp.nanosec = nsec
+                            msg.header.frame_id = optical_frame_id(self.namespace, self.serial_number, channel)
+                            msg.format = fmt
+                            msg.data = payload
+                            publishers[key][1].publish(msg)
                         route.frames += 1
                         route.last_frame = time.monotonic()
         finally:
