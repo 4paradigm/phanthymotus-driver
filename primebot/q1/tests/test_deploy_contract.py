@@ -49,27 +49,18 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / 'Dockerfile').read_text()
         requirements = (HERE / 'tests' / 'requirements.txt').read_text(encoding='utf-8')
         self.assertIn('ENTRYPOINT []', dockerfile)
-        # Direct review-runner invocations must work without overwriting the
-        # base image's ROS/CUDA environment or relying on a sourced setup file.
-        # They also keep working when the runner replaces PYTHONPATH.
         self.assertIn('> "$site/q1_ros_overlays.pth"', dockerfile)
         self.assertIn('/usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-packages', dockerfile)
         self.assertIn('sitecustomize.py', dockerfile)
         self.assertIn('    "/work",', dockerfile)
-        self.assertIn(
-            'ENV LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib:$LD_LIBRARY_PATH',
-            dockerfile,
-        )
-        self.assertIn(
-            'RUN /usr/bin/python3 -c \"import rclpy; from aimdk_msgs.msg import Bms',
-            dockerfile,
-        )
+        self.assertIn('AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/ros_ws/install/audio_msgs:', dockerfile)
+        self.assertIn('LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/audio_msgs/lib:', dockerfile)
+        self.assertIn('check_for_type_support(Bms)', dockerfile)
+        self.assertIn('check_for_type_support(AudioChunk)', dockerfile)
+        self.assertIn('fastdds_profiles.xml', dockerfile)
         self.assertNotIn('ldconfig', dockerfile)
         self.assertNotIn('jsonschema>=4,<5', dockerfile)
         self.assertIn('jsonschema>=4,<5', requirements)
-        # Audio messages come from the Core ROS overlay; this smoke check must
-        # fail when that overlay is missing instead of being rescued by Q1 SDK
-        # packages that are unrelated to audio.
         self.assertIn(
             'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"',
             dockerfile,
@@ -78,6 +69,12 @@ class DeployContract(unittest.TestCase):
             'source /q1_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"',
             dockerfile,
         )
+
+    def test_direct_python_sees_the_ros_overlays_without_sourcing(self):
+        dockerfile = (HERE / 'Dockerfile').read_text()
+        self.assertIn('AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:', dockerfile)
+        self.assertIn('/ros_ws/install/audio_msgs/lib/python3.10/site-packages', dockerfile)
+        self.assertIn('/opt/ros/humble/lib/python3.10/site-packages', dockerfile)
 
 
 

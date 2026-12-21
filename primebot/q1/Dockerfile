@@ -29,19 +29,19 @@ COPY *.py primebot/q1/
 COPY config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
-# Keep the base image's loader paths while adding the Q1 and ROS overlays. The
-# review runner invokes /usr/bin/python3 directly, so these paths must be part
-# of the image environment instead of relying on a sourced setup script.
-ENV LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib:$LD_LIBRARY_PATH \
+# Keep inherited ROS/CUDA paths and expose each installed overlay even when the
+# review runner invokes Python directly with its own PYTHONPATH.
+ENV AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/ros_ws/install/audio_msgs:/ros_ws/install:/opt/ros/humble:$AMENT_PREFIX_PATH \
+    LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/audio_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib:$LD_LIBRARY_PATH \
     PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DISTRO=humble
-# Review runners invoke /usr/bin/python3 directly instead of sourcing ROS setup files.
-# Register every overlay with Python; sitecustomize also preserves any runtime
-# paths inherited from the base image.
 RUN for site in /usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-packages; do \
       mkdir -p "$site" && \
       printf '%s\n' \
+        /work \
         /q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages \
         /q1_ws/install/aimdk_msgs/lib/python3.10/site-packages \
+        /ros_ws/install/audio_msgs/local/lib/python3.10/dist-packages \
+        /ros_ws/install/audio_msgs/lib/python3.10/site-packages \
         /ros_ws/install/local/lib/python3.10/dist-packages \
         /ros_ws/install/lib/python3.10/site-packages \
         /opt/ros/humble/local/lib/python3.10/dist-packages \
@@ -56,13 +56,15 @@ _OVERLAY_PYTHON = (
     "/work",
     "/q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages",
     "/q1_ws/install/aimdk_msgs/lib/python3.10/site-packages",
+    "/ros_ws/install/audio_msgs/local/lib/python3.10/dist-packages",
+    "/ros_ws/install/audio_msgs/lib/python3.10/site-packages",
     "/ros_ws/install/local/lib/python3.10/dist-packages",
     "/ros_ws/install/lib/python3.10/site-packages",
     "/opt/ros/humble/local/lib/python3.10/dist-packages",
     "/opt/ros/humble/lib/python3.10/site-packages",
 )
-_OVERLAY_PREFIXES = ("/q1_ws/install/aimdk_msgs", "/q1_ws/install", "/ros_ws/install", "/opt/ros/humble")
-_OVERLAY_LIBS = ("/q1_ws/install/aimdk_msgs/lib", "/ros_ws/install/lib", "/opt/ros/humble/lib")
+_OVERLAY_PREFIXES = ("/q1_ws/install/aimdk_msgs", "/ros_ws/install/audio_msgs", "/q1_ws/install", "/ros_ws/install", "/opt/ros/humble")
+_OVERLAY_LIBS = ("/q1_ws/install/aimdk_msgs/lib", "/ros_ws/install/audio_msgs/lib", "/ros_ws/install/lib", "/opt/ros/humble/lib")
 
 def _prepend_env(name, values):
     current = [item for item in os.environ.get(name, "").split(os.pathsep) if item]
@@ -79,7 +81,20 @@ for _path in _OVERLAY_PYTHON:
 PY
 RUN cp /usr/local/lib/python3.10/dist-packages/sitecustomize.py \
       /usr/lib/python3/dist-packages/sitecustomize.py
-RUN /usr/bin/python3 -c "import rclpy; from aimdk_msgs.msg import Bms; print('Q1 direct ROS imports: ok')"
+RUN PYTHONPATH=/work /usr/bin/python3 - <<'PY'
+from pathlib import Path
+from ament_index_python.packages import get_package_share_directory
+from aimdk_msgs.msg import Bms
+from rclpy.type_support import check_for_type_support
+
+check_for_type_support(Bms)
+if Path("/ros_ws/install/audio_msgs").is_dir():
+    from audio_msgs.msg import AudioChunk
+    check_for_type_support(AudioChunk)
+profile = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
+if not profile.is_file():
+    raise FileNotFoundError(profile)
+PY
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN command -v parec >/dev/null && /bin/bash -ec \
     'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'

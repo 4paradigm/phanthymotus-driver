@@ -12,6 +12,7 @@ except ImportError:  # running outside the container image (dev checkout)
     import sys as _sys
     _sys.stderr.write("[bundle] logsafe unavailable; stdout unprotected\n")
 
+import errno
 import os
 import socket
 
@@ -21,6 +22,22 @@ import socket
 # and BOTH domains fell back to every interface — silently defeating the
 # declared DDS isolation.
 PROFILE_PATH = "/work/agibot/A3/dds-profile.xml"
+
+
+def _check_driver_port() -> None:
+    """在启动共享相机中继、创建 DDS 发布者和注册卡片前检查已有驱动。"""
+    from common.vendor_runtime import load_config
+
+    port = int(load_config(__file__)["mcp_port"])
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        # 与运行时的 HTTPServer 一致，允许正常切换后复用处于 TIME_WAIT 的端口。
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("", port))
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            raise RuntimeError(f"A3 驱动端口 {port} 已被占用，请先核对现有驱动，本实例退出") from error
 
 
 def _robot_subnet_ip() -> str:
@@ -121,6 +138,7 @@ def _select_profile() -> None:
 
 
 def main() -> None:
+    _check_driver_port()
     # Must run before DualDomainROS2 constructs any participant (see
     # _select_profile: the profile is read at participant creation).
     _select_profile()

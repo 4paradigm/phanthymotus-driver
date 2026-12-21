@@ -12,9 +12,10 @@ from unittest.mock import Mock, patch
 try:
     import jsonschema
 except ModuleNotFoundError:
-    # The fallback below checks only the card's basic conditional structure; it
-    # does not enforce JSON Schema types, bounds or required-field semantics.
-    # CI and image test runners should install jsonschema for full validation.
+    # The fallback checks only the card's basic conditional structure; it
+    # does not enforce JSON Schema types, bounds or required-field semantics. The
+    # review image omits test-only packages, so CI should install jsonschema for
+    # full validation while collection can still run without it.
     jsonschema = None
 import yaml
 
@@ -178,9 +179,8 @@ class CardTest(unittest.TestCase):
             self.assertTrue(validator.is_valid({"action": "steady", "r": 0, "g": 0, "b": 80}))
             self.assertFalse(validator.is_valid({"action": "blink", "r": 0, "g": 0, "b": 80}))
         else:
-            # The review image deliberately keeps test-only packages out of
-            # production. Check the conditional contract without requiring
-            # jsonschema merely to collect this module.
+            # Check the conditional contract without requiring jsonschema merely
+            # to collect this module in the review image.
             conditions = {
                 branch["if"]["properties"]["action"]["const"]: branch["then"]["required"]
                 for branch in schema["allOf"]

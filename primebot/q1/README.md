@@ -542,19 +542,9 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_control_sink.py -q
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests/test_loco_servo.py primebot/q1/tests/test_motion_servo.py primebot/q1/tests/test_vendor_link.py -q
 ```
 
-The battery, full locomotion, DDS and vendor message integration tests require
-ROS 2 Humble and the compiled overlays, so run those in the Q1 image.
-
-Run the suite in the Q1 driver image. The image registers ROS 2 and both
-installed overlays for direct `/usr/bin/python3` invocation, so the review runner
-does not depend on inheriting `PYTHONPATH` or sourcing setup files. The command
-installs the test-only requirements, including `pytest` and `jsonschema`. Container
-network access is used for that installation. The DDS tests use isolated ROS
-domains and simulated publishers.
-
-The DDS integration tests use simulated publishers and SDK services on isolated domains.
-The default suite includes the battery integration test. Set `Q1_RUN_DDS_TESTS=1`
-to run the optional `test_dds_link.py` against its fake Q1 controller.
+The battery, full locomotion, DDS and vendor-message integration tests require ROS 2 Humble
+and the compiled overlays. Run the full Q1 suite in a pre-provisioned test runner image with
+the test-only requirements (`pytest` and `jsonschema`) installed:
 
 ```bash
 docker run --rm \
@@ -562,10 +552,25 @@ docker run --rm \
   <pre-provisioned test runner image> bash -ec '/usr/bin/python3 -m pytest -q /work/primebot/q1/tests'
 ```
 
-Run the optional DDS link integration test separately with `-e Q1_RUN_DDS_TESTS=1`
-and replace the final pytest command with
-`/usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py`.
+The driver image can run the battery test directly against its isolated local publisher:
 
+```bash
+docker run --rm --network none \
+  -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
+  <driver image> /usr/bin/python3 /work/primebot/q1/tests/test_battery.py
+```
+
+The optional fake-controller DDS integration test runs separately with `Q1_RUN_DDS_TESTS=1`:
+
+```bash
+docker run --rm --network none -e Q1_RUN_DDS_TESTS=1 \
+  -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
+  <driver image> /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py
+```
+
+The image registers ROS 2 and both installed overlays through environment variables,
+`.pth` files and `sitecustomize.py`. Direct `/usr/bin/python3` calls can import `rclpy`,
+`aimdk_msgs` and `audio_msgs` even when a runner replaces `PYTHONPATH`.
 ## joints card
 
 Read-only 22-joint skeleton stream. The `model` resource serves only kinematics from an operator-installed local URDF; visual meshes are stripped. No vendor model is distributed in Git or the image.
