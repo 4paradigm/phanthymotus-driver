@@ -107,12 +107,6 @@ plugins:
     jpeg_quality: 80
     stale_timeout_s: 3.0
 
-  vision_capture:
-    enabled: true
-    output_dir: "/opt/phanthy-motus/data/vision_capture"
-    fps: 15
-    max_duration_s: 30
-
   ext_mic:
     enabled: true
 

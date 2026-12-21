@@ -27,7 +27,7 @@ for p in (str(OMNI_DIR), str(REPO_ROOT)):
 from common import camera_info as common_camera_info
 from common.control import parse_descriptor
 from common.odom import axis as odom_axis, parse_interface
-from camera import CameraPlugin, DEPTH_TARGET_H, DEPTH_TARGET_W, VisionCapturePlugin, encode_depth_to_zlib_640x480
+from camera import CameraPlugin, DEPTH_TARGET_H, DEPTH_TARGET_W, encode_depth_to_zlib_640x480
 import ext_devices
 from joints_spec import OMNI_JOINTS, SetModeRequest, WalkMode
 from light import LightPlugin
@@ -426,7 +426,7 @@ def test_light_plugin_emits_power_ctrl_and_exits_on_duration():
     assert _wait_for(lambda: emitted == [17, 18], timeout=1.0)
 
 
-# ── 6b. Built-in Camera (`camera_rgb`, `camera_depth`) & `vision_capture` ───
+# ── 6b. Built-in Camera (`camera_rgb`, `camera_depth`) ───────────────────────
 
 def test_camera_depth_zlib_resize_and_camera_info_contract():
     import zlib
@@ -484,104 +484,28 @@ def test_camera_depth_zlib_resize_and_camera_info_contract():
         cam.stop()
 
 
-def test_camera_rgb_and_vision_capture_photo_and_video(tmp_path, monkeypatch):
-    import numpy as np
-
+def test_camera_rgb_ingest_and_camera_info():
     published_rgb: list[bytes] = []
     cam = CameraPlugin({"rgb_hz": 30.0}, "omni_test", None, on_rgb_publish=published_rgb.append)
-    notified = []
-    vc = VisionCapturePlugin(
-        {"output_dir": str(tmp_path / "vision"), "fps": 10, "max_duration_s": 10},
-        "omni_test",
-        camera_plugin=cam,
-        acp_notify=lambda aid, st, res, tool="vision_capture": notified.append((aid, st, res, tool)),
-    )
 
-    # Before camera starts -> waiting_for_camera & capture fails loudly
-    assert vc.dispatch("info", {})["state"] == "waiting_for_camera"
-    fail = vc.dispatch("capture_photo", {})
-    assert fail["ok"] is False and fail["code"] == "CAPTURE_FAILED"
+    info_before = cam.dispatch("info", {"_tool_name": "camera_rgb"})
+    assert info_before["available"] is False
+    parsed_before = common_camera_info.parse(info_before["camera_info"][0])
+    assert parsed_before.source == "unknown"
+
+    k_640 = [600.0, 0.0, 320.0, 0.0, 600.0, 240.0, 0.0, 0.0, 1.0]
+    assert cam.ingest_camera_info("color", 640, 480, k_640, [0.0] * 5) is True
 
     cam.start()
     try:
-        # Ingest synthetic JPEG directly (works regardless of whether cv2 is installed on test host)
         fake_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00testjpeg\xff\xd9"
         cam.ingest_jpeg_bytes(fake_jpg, width=640, height=480)
-        assert len(published_rgb) == 1
-
-        info = vc.dispatch("info", {})
-        assert info["ok"] is True and info["state"] == "ready"
-
-        photo = vc.dispatch("capture_photo", {})
-        assert photo["ok"] is True
-        assert photo["media_type"] == "photo"
-        p = pathlib.Path(photo["file_path"])
-        assert p.is_file() and p.read_bytes() == fake_jpg
-
-        # Invalid duration refused
-        bad = vc.dispatch("record_video", {"duration_s": 999})
-        assert bad["ok"] is False and bad["code"] == "INVALID_DURATION"
-
-        # Verify record_video ACP lifecycle with a stubbed ffmpeg process
-        import camera as omni_camera
-
-        class _FakePipe:
-            def __init__(self, out_path: pathlib.Path):
-                self._out = out_path
-                self.closed = False
-                self._r, self._w = __import__("os").pipe()
-
-            def fileno(self):
-                return self._w
-
-            def close(self):
-                if not self.closed:
-                    self.closed = True
-                    __import__("os").close(self._w)
-                    __import__("os").close(self._r)
-                    self._out.write_bytes(b"ftypmp42fake")
-
-        class _FakePopen:
-            def __init__(self, cmd, **_kw):
-                self.stdin = _FakePipe(pathlib.Path(cmd[-1]))
-                self._rc = None
-
-            def poll(self):
-                return self._rc
-
-            def wait(self, timeout=None):
-                self._rc = 0
-                return 0
-
-            def terminate(self):
-                self._rc = 0
-
-            def kill(self):
-                self._rc = -9
-
-        monkeypatch.setattr(omni_camera.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
-        monkeypatch.setattr(omni_camera.subprocess, "Popen", _FakePopen)
-
-        # Feed frames briefly while recording 1s video
-        stop_feed = threading.Event()
-        def _feed():
-            while not stop_feed.is_set():
-                cam.ingest_jpeg_bytes(fake_jpg, width=640, height=480)
-                time.sleep(0.05)
-        feeder = threading.Thread(target=_feed, daemon=True)
-        feeder.start()
-        try:
-            rec = vc.dispatch("record_video", {"duration_s": 1})
-            assert rec["ok"] is True and rec["status"] == "executing"
-            assert _wait_for(lambda: len(notified) == 1, timeout=4.0)
-            aid, status, result, tool = notified[0]
-            assert aid == rec["action_id"]
-            assert status == "completed"
-            assert tool == "vision_capture"
-            assert result["ok"] is True and pathlib.Path(result["file_path"]).is_file()
-        finally:
-            stop_feed.set()
-            feeder.join(timeout=1.0)
+        assert published_rgb == [fake_jpg]
+        info_after = cam.dispatch("info", {"_tool_name": "camera_rgb"})
+        assert info_after["available"] is True
+        parsed_after = common_camera_info.parse(info_after["camera_info"][0])
+        assert parsed_after.source == "derived-from-K"
+        assert parsed_after.width == 640 and parsed_after.height == 480
     finally:
         cam.stop()
 
