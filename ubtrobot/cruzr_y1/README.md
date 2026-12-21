@@ -47,8 +47,8 @@
 
 `set_positions(left,right,confirm_motion)`、`enable(confirm_motion)`、`disable(confirm_motion)`，以及start/info/action_status/stop/cancel。运动请求必须显式传布尔值 `confirm_motion=true`。
 
-- `left`、`right` 各为7个角度，单位是**度**，依次是肩部俯仰、肩部横滚、肩部偏航、肘部横滚、肘部偏航、腕部横滚、腕部俯仰；两臂都必须填写，不希望移动的手臂填入它当前的角度。画布以文本形式提交这两个数组时同样接受。关节ID从 `joint-l-shoulder-pitch` 到 `joint-r-wrist-pitch`，顺序见 `joint_contract.ARM_JOINT_ORDER`，info返回的 `positions_rad` 为弧度。
-- **速度上限** `max_rate_deg_s`（默认30°/s，可配置到180°/s）。固件会把关节以默认速度直接转到目标角度，实测19°约0.1秒完成，峰值约2.7rad/s，卡片本身无法设置该速度，所以由驱动每50毫秒下发一个中间路点，使关节按不超过上限的速度运动。30°/s 的依据：这是首次验证采用的保守值，1秒内任何关节的位移不超过30°，留出了观察和急停的时间；真机验证后可再调整。
+- `left`、`right` 各为7个角度，单位是**度**，依次是肩部俯仰、肩部横滚、肩部偏航、肘部横滚、肘部偏航、腕部横滚、腕部俯仰；两臂都必须填写，不希望移动的手臂填入它当前的角度。画布以文本形式提交这两个数组时同样接受。关节ID从 `joint-l-shoulder-pitch` 到 `joint-r-wrist-pitch`，顺序见 `joint_contract.ARM_JOINT_ORDER`，info返回的 `positions_deg` 为度、`positions_rad` 为弧度。
+- **目标变化率** `max_rate_deg_s`（默认30°/s，可配置范围5°/s到180°/s）。固件会把关节以默认速度直接转到目标角度，实测19°约0.1秒完成，峰值约2.7rad/s，卡片无法设置这个速度。驱动因此每50毫秒下发一个中间路点，使目标角度的平均变化率不超过配置值。它限制的是目标角度变化的快慢，不是关节的瞬时速度：关节在每一步内仍按固件的默认速度运动。30°/s 是首次验证采用的保守值，1秒内目标角度的变化不超过30°，留出了观察和急停的时间；实际关节速度需要在真机上测量后再调整。
 - **单次步长** `max_step_deg`（默认20°，可配置到90°），按当前测量角度计算。依据同上，是首次验证采用的保守值，用来限制一条指令的最大位移；它不是速度限制，速度由上一条约束。超限、非有限数值或长度不是7时，在占用MotionGate之前拒绝。
 - **到位判定** `settle_tolerance_deg`（默认1°）要求反馈进入目标±1°并连续两次稳定；`timeout_s`（默认30秒）从路点发送完毕后开始计时，未到位则保持当前位置并报错。此时MotionGate保持占用，执行stop即可确认保持并释放。
 - 运动前检查14个关节的状态，任一关节处于急停或故障时拒绝执行；使能、去使能和下发目标之前检查原厂工作流空闲。enable、disable与set_positions一样占用MotionGate，与其他运动卡片互斥。
@@ -138,7 +138,7 @@ Y1地图本体由导航板原厂SLAM/MapRepository保存：stop_mapping调用Com
 | joints | 按真实关节名展开position/velocity/effort/position_unit的data/json；同次测量另输出sensor/skeleton，未知值null |
 | battery / estop | 原生电池SoC/charging及急停反馈，未知单位不猜测 |
 
-estop分别读取系统EStopControl、底盘Chassis及已发现关节的ObserveStatuses。任一来源急停触发时estop=true；没有触发但有未观测来源时estop=null、available=false，sources/unknown_sources明确列出覆盖范围，不把未知解释为解除。当前原生关节安全API仅发现升降，双臂安全反馈仍未知；ROS关节位置不能代替急停反馈。fault同样不把缺失值当false。该卡只读反馈，不等于整机安全认证或硬件急停通路。
+estop分别读取系统EStopControl、底盘Chassis及关节的ObserveStatuses。关节按归属查找提供方：container模式下只有升降关节；rosa模式下运控板另外提供14个手臂关节，汇总为left_arm和right_arm两个来源。任一来源急停触发时estop=true；没有触发但有未观测来源时estop=null、available=false，sources/unknown_sources明确列出覆盖范围，不把未知解释为解除。container模式下双臂仍列为未覆盖。手臂的急停状态只来自原生关节状态标志，ROS关节位置不能代替急停反馈。fault同样不把缺失值当false。该卡只读反馈，不等于整机安全认证或硬件急停通路。
 | model | 镜像内真实URDF，见resource/README.md，不附大体积mesh |
 
 model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点；实时 skeleton 消息中 q 为米、手臂关节 q 为弧度。需要支持 prismatic 骨段和 URDF ZYX 旋转顺序的 Core（fix_joints_present）；不再将升降冻结为 fixed 快照或插入旋转补偿关节。升级后重新打开一次关节图加载原生模型，后续位置随实时消息更新，无需反复重载。

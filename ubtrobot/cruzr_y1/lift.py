@@ -1,10 +1,10 @@
 """Measured prismatic-joint lift control, using firmware's direct SI joint API."""
 import threading
 import time
-from uuid import uuid4
 from common.vendor_runtime import tool, action_schema
 from joint_contract import lift_limits, lift_identity
 from device import _finite_number, _acp_notify, _require_confirmation, _motion_schema
+from motion_task import MotionTask
 
 
 class LiftPlugin:
@@ -22,12 +22,23 @@ class LiftPlugin:
             self.low, self.high = low, high
         except (OSError, ValueError, KeyError, SyntaxError) as exc:
             self.limit_error = str(exc)
-        self.lock = threading.RLock()
-        self.active = None
-        self.cancelled = threading.Event()
-        self.latest = None
-        self.monitoring = False
         self.home_position = config.get("home_position_m",0.)
+        self.task = MotionTask(gate, 'cruzr_lift_', 'lifting', lambda *args: _acp_notify(*args),
+                               read=lambda: self.worker.call('lift.status'),
+                               hold=lambda: self.worker.call('lift.hold'),
+                               drive=lambda target, cancelled: self.worker.call('lift.set_target', target_height=target),
+                               settled=lambda measured, goal: abs(measured['position']-goal) <= .005,
+                               steady=lambda measured, previous, goal: abs(measured['position']-previous['position']) < .001,
+                               summarize=lambda measured: measured,
+                               goal_of=lambda measured: measured['position'],
+                               timeout=45, not_confirmed='lift_target_not_confirmed',
+                               busy_error='lift_action_active', changed_error='lift_action_changed_during_stop')
+        self.lock = self.task.lock
+
+    active = property(lambda self: self.task.active, lambda self, value: setattr(self.task, 'active', value))
+    cancelled = property(lambda self: self.task.cancelled, lambda self, value: setattr(self.task, 'cancelled', value))
+    monitoring = property(lambda self: self.task.monitoring, lambda self, value: setattr(self.task, 'monitoring', value))
+    latest = property(lambda self: self.task.latest, lambda self, value: setattr(self.task, 'latest', value))
 
     def get_tool(self):
         schema=action_schema({
@@ -53,27 +64,11 @@ class LiftPlugin:
         if action == 'home':
             args={**args,'position_m':self.home_position}
             action='set_position'
-        # Cancellation must never wait behind the initial vendor RPC.
         if action in ('stop', 'cancel'):
-            with self.lock:
-                ident, cancelled, monitoring = self.active, self.cancelled, self.monitoring
-            if not ident:
-                return {'state': 'idle'}
-            cancelled.set()
-            try:
-                held = self.worker.call('lift.hold')
-            except Exception as exc:
-                return {'state': 'error', 'error': str(exc), 'action_id': ident,
-                        'physical_state': 'unknown', 'terminal_confirmed': False}
-            with self.lock:
-                if self.active != ident:
-                    return {'state': 'error', 'error': 'lift_action_changed_during_stop'}
-                if not monitoring:
-                    self.monitoring = True
-                    threading.Thread(target=self._move, args=(ident, held['position'], cancelled), daemon=True).start()
-            return {'state': 'idle' if action == 'stop' else 'cancelling',
-                    'action_id': ident, 'physical_state': 'holding_requested',
-                    'terminal_confirmed': False, 'hold_position': held}
+            result = self.task.stop(action)
+            if 'hold_feedback' in result:
+                result['hold_position'] = result.pop('hold_feedback')
+            return result
         # A vendor status RPC must not hold the lock a stop needs; the worker
         # timeout is tens of seconds, and the canvas polls info while moving.
         if action in ('start', 'info', 'action_status'):
@@ -84,68 +79,19 @@ class LiftPlugin:
             except Exception as exc:
                 return {'state': 'error', 'error': str(exc)}
             with self.lock:
-                active, latest = self.active, self.latest
+                active, latest = self.task.active, self.task.latest
             if action == 'start':
                 return {'state': 'ready', 'position': position}
             return {'state': 'running' if active else 'idle', 'active': active,
                     'limits_m': [self.low, self.high], 'limit_error': self.limit_error,
                     'joint_mapping': lift_identity(), 'position': position, 'latest': latest}
-        with self.lock:
-            try:
-                if action != 'set_position':
-                    raise ValueError('unknown_action')
-                _require_confirmation(args)
-                target = _finite_number(args.get('position_m'), 'position_m')
-                if self.low is None or self.high is None or not self.low <= target <= self.high:
-                    raise ValueError('target_outside_verified_joint_limits')
-                if self.active:
-                    raise ValueError('lift_action_active')
-                ident = 'cruzr_lift_'+uuid4().hex
-                # Conservative whole-body exclusion with native Motion workflows.
-                self.gate.claim(ident)
-                self.active, self.cancelled = ident, threading.Event()
-                self.monitoring = True
-                threading.Thread(target=self._move, args=(ident, target, self.cancelled), daemon=True).start()
-                return {'state': 'moving', 'action_id': ident}
-            except Exception as exc:
-                return {'state': 'error', 'error': str(exc)}
-
-    def _move(self, ident, target, cancelled):
-        status, result = 'error', {}
         try:
-            if not cancelled.is_set():
-                self.worker.call('lift.set_target', target_height=target)
-            deadline = time.monotonic()+45
-            hold_target = None
-            stable = 0
-            previous = None
-            while time.monotonic() < deadline:
-                if cancelled.is_set() and hold_target is None:
-                    hold_target = self.worker.call('lift.hold')['position']
-                feedback = self.worker.call('lift.status')
-                desired = hold_target if hold_target is not None else target
-                position = feedback['position']
-                stable = stable+1 if (abs(position-desired) <= .005 and previous is not None and
-                                       abs(position-previous) < .001) else 0
-                previous = position
-                if stable >= 2:
-                    status = 'cancelled' if cancelled.is_set() else 'completed'
-                    result = feedback
-                    self.gate.release(ident)
-                    break
-                time.sleep(.1)
-            else:
-                raise RuntimeError('lift_target_not_confirmed')
+            if action != 'set_position':
+                raise ValueError('unknown_action')
+            _require_confirmation(args)
+            target = _finite_number(args.get('position_m'), 'position_m')
+            if self.low is None or self.high is None or not self.low <= target <= self.high:
+                raise ValueError('target_outside_verified_joint_limits')
+            return self.task.begin(target)
         except Exception as exc:
-            result = {'error': str(exc), 'physical_outcome': 'unknown'}
-            try:
-                self.worker.call('lift.hold')
-            except Exception:
-                pass
-        finally:
-            with self.lock:
-                self.monitoring = False
-                self.latest = {'status': status, 'result': result}
-                if status != 'error':
-                    self.active = None
-            _acp_notify(ident, status, result, 'lifting')
+            return {'state': 'error', 'error': str(exc)}

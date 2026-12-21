@@ -173,42 +173,44 @@ class NativeBackend:
     def _arm_joint(self, method, params):
         service = 'rosa.hardware.grpc.JointControlService'
         board = self._arm_board()
-        try:
-            if method in ('arm_joint.states', 'arm_joint.statuses'):
-                kind = 'States' if method.endswith('states') else 'Statuses'
-                raw = self.rpc.call(board, service, 'Observe'+kind, {'joint_ids': ARM_JOINT_IDS})
-                if 'current' not in raw:
-                    raise RuntimeError('arm_'+kind.lower()+'_stale')
-                group = raw['current'].get('states' if kind == 'States' else 'statuses', [])
-                if kind == 'States':
-                    return {state['joint_id']: state['position'] for state in group if 'position' in state}
-                return {state['joint_id']: {key: state.get(key) for key in ('enabled', 'estop', 'fault', 'moving')}
-                        for state in group}
-            if method in ('arm_joint.enable', 'arm_joint.disable', 'arm_joint.set_targets'):
-                self.skills.assert_factory_idle()
-            if method in ('arm_joint.enable', 'arm_joint.disable'):
-                self.rpc.call(board, service, 'Enable' if method.endswith('enable') else 'Disable',
-                              {'joint_ids': ARM_JOINT_IDS})
-                return {'accepted': True}
-            if method == 'arm_joint.hold':
-                measured = self._arm_joint('arm_joint.states', {})
-                if len(measured) != len(ARM_JOINT_IDS) or any(not math.isfinite(value) for value in measured.values()):
-                    raise RuntimeError('arm_measured_position_invalid')
-                params = {'targets': [{'joint_id': joint, 'position': measured[joint]} for joint in ARM_JOINT_IDS]}
-            if method in ('arm_joint.set_targets', 'arm_joint.hold'):
-                targets = params.get('targets')
-                if (not isinstance(targets, list) or not targets or
-                        any(not isinstance(target, dict) or target.get('joint_id') not in ARM_JOINT_IDS or
-                            isinstance(target.get('position'), bool) or not isinstance(target.get('position'), (int, float)) or
-                            not math.isfinite(target['position']) for target in targets)):
-                    raise ValueError('arm_targets_invalid')
-                self.rpc.call(board, service, 'SetTargets', {'targets': targets})
-                return {'accepted': True}
-            raise RuntimeError('native_method_not_yet_available: '+method)
-        except Exception:
-            # The provider may have restarted on another port; resolve it again next time.
-            self._arm_joint_board = None
-            raise
+        def rpc(name, args):
+            try:
+                return self.rpc.call(board, service, name, args)
+            except Exception:
+                # Only a failed exchange means the provider may have moved;
+                # a refused or invalid request says nothing about its address.
+                self._arm_joint_board = None
+                raise
+        if method in ('arm_joint.states', 'arm_joint.statuses'):
+            kind = 'States' if method.endswith('states') else 'Statuses'
+            raw = rpc('Observe'+kind, {'joint_ids': ARM_JOINT_IDS})
+            if 'current' not in raw:
+                raise RuntimeError('arm_'+kind.lower()+'_stale')
+            group = raw['current'].get('states' if kind == 'States' else 'statuses', [])
+            if kind == 'States':
+                return {state['joint_id']: state['position'] for state in group if 'position' in state}
+            return {state['joint_id']: {key: state.get(key) for key in ('enabled', 'estop', 'fault', 'moving')}
+                    for state in group}
+        if method in ('arm_joint.enable', 'arm_joint.disable', 'arm_joint.set_targets'):
+            self.skills.assert_factory_idle()
+        if method in ('arm_joint.enable', 'arm_joint.disable'):
+            rpc('Enable' if method.endswith('enable') else 'Disable', {'joint_ids': ARM_JOINT_IDS})
+            return {'accepted': True}
+        if method == 'arm_joint.hold':
+            measured = self._arm_joint('arm_joint.states', {})
+            if len(measured) != len(ARM_JOINT_IDS) or any(not math.isfinite(value) for value in measured.values()):
+                raise RuntimeError('arm_measured_position_invalid')
+            params = {'targets': [{'joint_id': joint, 'position': measured[joint]} for joint in ARM_JOINT_IDS]}
+        if method in ('arm_joint.set_targets', 'arm_joint.hold'):
+            targets = params.get('targets')
+            if (not isinstance(targets, list) or not targets or
+                    any(not isinstance(target, dict) or target.get('joint_id') not in ARM_JOINT_IDS or
+                        isinstance(target.get('position'), bool) or not isinstance(target.get('position'), (int, float)) or
+                        not math.isfinite(target['position']) for target in targets)):
+                raise ValueError('arm_targets_invalid')
+            rpc('SetTargets', {'targets': targets})
+            return {'accepted': True}
+        raise RuntimeError('native_method_not_yet_available: '+method)
 
     def _chest_panel(self, method, params=None):
         servo = 'rosanext.hardware.grpc.Servo'
