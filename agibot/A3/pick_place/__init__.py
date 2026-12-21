@@ -47,10 +47,15 @@ class PickPlacePlugin:
         self.visual_servo = None
         self.joint_history = None
         self.servo_composed = None
+        self.live_arm_servo = None
 
     def get_tool(self):
         actions = {
             "offline": (["operation"], "Recommended checked offline flow: prepare/step/status/cancel/reset; virtual time only"),
+            "servo_live_prepare": (["confirm"], "Prepare config-gated supervised right-arm approach"),
+            "servo_live_step": (["confirm"], "Send one bounded checked arm target; physical motion"),
+            "servo_live_status": ([], "Read real arm adapter status"),
+            "servo_live_cancel": ([], "Stop the owned arm_control stream"),
             "inspect": ([], "Offline capability and startup identifier; no motion"),
             "stream_frame": (["frame"], "Store a timestamped chest RGB or depth frame; no motion"),
             "stream_observe": (["vop", "provenance", "profile", "target_label", "place_id"],
@@ -117,6 +122,7 @@ class PickPlacePlugin:
             if not self.closed:
                 return
             self.closed = False
+            self.live_arm_servo = None
             self.startup_id = uuid4().hex
             self.plan = self.task = self.worker = self.offline_session = None
             self.observation_history = None
@@ -129,6 +135,8 @@ class PickPlacePlugin:
     def stop(self):
         with self.lock:
             self.closed = True
+            if self.live_arm_servo is not None:
+                self.live_arm_servo.cancel()
             if self.servo_composed is not None:
                 self.servo_composed.cancel()
             if self.visual_servo is not None:
@@ -160,6 +168,46 @@ class PickPlacePlugin:
             if action == "stop":
                 self.stop()
                 return {"state": "idle"}
+            if (self.live_arm_servo is not None and self.live_arm_servo.state in ("ready", "tracking")
+                    and action not in ("servo_live_step", "servo_live_status", "servo_live_cancel", "cancel",
+                                       "inspect", "info", "status", "stream_frame", "stream_observe", "stream_status",
+                                       "stream_joint", "stream_joint_match")):
+                return {"ok": False, "code": "LIVE_SESSION_ACTIVE"}
+            if action in ("servo_live_prepare", "servo_live_step", "servo_live_status", "servo_live_cancel"):
+                if self.closed:
+                    return {"ok": False, "code": "PLUGIN_STOPPED"}
+                if action in ("servo_live_prepare", "servo_live_step"):
+                    if self.config.get("hardware_execution_enabled") is not True or self.config.get("visual_servo_execution_enabled") is not True:
+                        return {"ok": False, "code": "HARDWARE_EXECUTION_DISABLED"}
+                    if args.get("confirm") != "SOFT_OBJECT_SUPERVISED":
+                        return {"ok": False, "code": "SUPERVISION_CONFIRMATION_REQUIRED"}
+                    if (self.task and self.task["state"] in ("executing", "simulating")) or (self.offline_session and self.offline_session.active):
+                        return {"ok": False, "code": "BUSY"}
+                if action == "servo_live_prepare":
+                    if self.live_arm_servo is not None:
+                        return {"ok": False, "code": "LIVE_SESSION_EXISTS"}
+                    if self.offline_session is None or self.offline_session.plan is None or self.joint_history is None:
+                        return {"ok": False, "code": "PLAN_AND_JOINT_HISTORY_REQUIRED"}
+                    from .live_arm_servo import LiveArmServo
+                    session = self.offline_session
+                    measured = self.joint_history.latest(session.runner.model)
+                    if measured is None or self.clock() - measured["captured_at_s"] > .2:
+                        return {"ok": False, "code": "JOINT_FEEDBACK_STALE"}
+                    if session.runner.checker.check(measured["joint_state"]):
+                        return {"ok": False, "code": "INITIAL_COLLISION"}
+                    self.live_arm_servo = LiveArmServo(session.runner.model, session.runner.checker,
+                        measured["joint_state"], self.arm_control, self.mode_control,
+                        lambda: self.joint_history.latest(session.runner.model), self.clock, self.config)
+                if self.live_arm_servo is None:
+                    return {"ok": False, "code": "SERVO_PREPARE_REQUIRED"}
+                if action == "servo_live_cancel":
+                    return self.live_arm_servo.cancel()
+                if action == "servo_live_step":
+                    feedback = self.observation_history.status()["latest_feedback"] if self.observation_history else None
+                    if feedback and self.joint_history.match(feedback["image_stamp"], self.live_arm_servo.model) is None:
+                        feedback = None
+                    return self.live_arm_servo.step(feedback)
+                return self.live_arm_servo.status()
             if action in ("servo_composed_prepare", "servo_composed_step", "servo_composed_status", "servo_composed_cancel"):
                 if self.closed:
                     return {"ok": False, "code": "PLUGIN_STOPPED"}
@@ -286,6 +334,8 @@ class PickPlacePlugin:
             if action == "status":
                 return self._status()
             if action == "cancel":
+                if self.live_arm_servo is not None:
+                    self.live_arm_servo.cancel()
                 if self.servo_composed is not None:
                     self.servo_composed.cancel()
                 if self.visual_servo is not None:

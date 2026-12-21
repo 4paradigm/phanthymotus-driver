@@ -51,3 +51,10 @@ class JointHistory:
         return {**normalized, "image_stamp": image_stamp,
                 "max_image_skew_ms": max(abs(t - image_stamp) for t in timestamps) * 1000,
                 "group_capture_times": dict(zip(selected, timestamps))}
+
+    def latest(self, model):
+        if any(not frames for frames in self.frames.values()):
+            return None
+        groups = {name: frames[max(frames)] for name, frames in self.frames.items()}
+        return normalize_joints({"schema": "a3.joints/1", "clock_domain": "unix", "groups": groups},
+                                now=self.clock(), model=model)

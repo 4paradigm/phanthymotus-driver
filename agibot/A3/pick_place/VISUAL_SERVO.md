@@ -36,3 +36,9 @@ vision.json 须提供 topics（键 chest_front_d457_rgb、chest_front_d457_depth
 视觉验证以闭手后记录的目标表面点和末端位置为基准，抬升后要求新图像时间、目标类别一致、目标和末端位移一致且达到高度阈值；无对应移动给出 not_confirmed。该方法仍不能独立证明夹持，缺少手部身份跟踪和触觉/力反馈。模拟随手移动仅是合成反馈，请勿计为实际抓取成功。当前只验证抓取和抬升；放置/退回仍使用原离线全路径功能。
 
 旧杯子样本实测离线编排在 tick 79 到达接近点，121 闭手后转抬升，141 进入验证，142 完成（约 28.4 s 虚拟时间）。重复真实静态图像得到 not_confirmed，合成随手移动的目标点得到 simulated_visual_consistent，两者真实硬件命令均为 0。真机需补充实测实时关节与完整体姿、目标身份、闭手前后碰撞几何、硬件连续保持/急停和恢复；不应把模拟手型或相同样本直接用于真实执行。
+
+## 真实 arm_control 单步适配（默认关闭）
+
+新增 servo_live_prepare / servo_live_step / servo_live_status / servo_live_cancel。前两项要求显式 confirm=SOFT_OBJECT_SUPERVISED，且卡片配置 hardware_execution_enabled 和 visual_servo_execution_enabled 都为 true。默认缺少开关时拒绝。prepare 需要已检查的右臂 sample scene、最新五组完整关节历史。step 要求同一图像时间的关节配对和当前小于 200 ms 的完整关节反馈，重算 IK/碰撞并发送现有 arm_control.send，duration_ms=200。错误和取消对本会话曾发送的 arm stream 调用 arm_control.stop，并区分 software_stop_confirmed 与 physical_stop_confirmed。会话锁阻止本卡其他计划操作。只做右臂接近，不闭手。
+
+该适配已经用替代卡片完成离线测试，未连接机器人。当前 upstream 的 JointRepeatChannel 每次 send 会替换上次发送并重新取得锁，可能出现发送间隙和窗口后阻尼，尚不具备持续保持的实机验收。真实周期、软件停止确认、MDU 控制权和急停联锁仍需测试；不能启用自动连续抓取。PR939/944 尚未集成。测试过程中未更改机器人当前配置，也未构建新镜像；50cafb9 不含本轮新增接口。
