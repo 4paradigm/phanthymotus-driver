@@ -7,6 +7,7 @@ external RealSense cameras over USB. It registers with Agent Core as
 | Card or resource | Type | Function |
 | --- | --- | --- |
 | `joint_states` | Sensor | Actual seven-axis positions for monitoring and 3D visualization |
+| `action_states` | Sensor | Paired FR3 and Franka Hand state/action data for Recorder |
 | `model` | Resource | FR3 URDF used by the skeleton renderer |
 | `joint_control` | Actuator | Absolute joint targets, single-axis jog, and controlled stop |
 | `gripper` | Actuator | Franka Hand opening, grasp, calibration, and stop |
@@ -116,6 +117,14 @@ The renderer loads `model` automatically. The instance topic is
 `/franka/<card_id>/state/joints` with format `sensor/skeleton` and angles in
 radians. A retained pose can be stale. Use `info` to check connection and
 sample freshness.
+
+## Action States（录制）
+
+添加只读的 `action_states` 卡片。有受信 PNP 工作站时选择 `arm: left|right`，独立模式用 `robot_ip`（手动选择时填写 `manual_robot_ip`）。卡片不建立硬件会话、不下发动作。默认以 14 Hz 采样，支持 Orin 上已有的本地 FCI 会话、PNP Teach 的 Follow 遥操和运行中的轨迹回放，不采集回放的对齐、逼近或暂停阶段。
+
+用实例 `info` 确认话题，把 `state/joint` 和 `control/joint` 接入 Perception Recorder 同一个输入。**不要把录制用的 `control/joint` 接到执行器。** 两路都是单臂 8 维：前七维为关节角（rad），末维为夹爪闭合度 `closure`（0 = 全开 0.08 m，1 = 全闭 0 m）。本地 FCI 仍使用实测关节/开度与原生 `q_d`/Hand 目标；PNP 使用远端实测值与本步目标。两种来源若同时新鲜则报告冲突并停止发布；两边均无新数据时也不发布。
+
+升级后通过 `teach` 的初始化操作同步远端支持包。PNP 通过本机 Unix datagram 和受控 SSH 只读流采集；远端未升级或断连时不影响本地 FCI。原 `joint_states` 监测和 Teach 自带录制不变。本次只验证离线数据与录制契约，未做真机或真实 DDS 录制验收。
 
 ## Shared controller configuration
 

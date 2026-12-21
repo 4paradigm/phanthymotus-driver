@@ -36,13 +36,20 @@ def prepare(source):
     before, follow = source[:start], source[start:]
     if follow.count(loop) != 1:
         raise ValueError("Vendor recording loop boundary has changed")
-    follow = follow.replace("    save_path = None", """    from os import environ
+    follow = follow.replace(boundary, """    from os import environ
+    from pnp_telemetry import Emitter, emit_follow
     from vendor_recordings import start_recording, record_frame
     recording = start_recording(environ, args.data_dir)
-    save_path = None""", 1)
+    try:
+        telemetry = Emitter(environ.get("FR3_ARM_SIDE"), environ.get("FR3_ROBOT_IP"), "following")
+    except ValueError:
+        telemetry = None
+""" + boundary, 1)
     follow = follow.replace(loop, """        obs = env.step(action)
+        observed_ns = time.monotonic_ns()
+        if telemetry is not None:
+            emit_follow(telemetry, obs, action, observed_ns=observed_ns)
         if recording:
-            observed_ns = time.monotonic_ns()
             record_frame(recording, dt, obs, action.copy(), save_frame, observed_ns=observed_ns)""")
     source = before + follow
     compile(source, "right_run_env.py", "exec")
