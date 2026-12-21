@@ -167,9 +167,9 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
             ["start", "info", "nod", "shake", "scan", "reset", "stop"],
         )
         self.assertNotIn("cancel", schema["properties"]["action"]["enum"])
-        self.assertEqual(schema["properties"]["shake_amplitude_deg"]["maximum"], 19.0)
+        self.assertEqual(schema["properties"]["shake_amplitude_deg"]["maximum"], 15.0)
         self.assertEqual(schema["properties"]["shake_amplitude_deg"]["default"], 15.0)
-        self.assertEqual(schema["properties"]["scan_amplitude_deg"]["maximum"], 19.0)
+        self.assertEqual(schema["properties"]["scan_amplitude_deg"]["maximum"], 15.0)
         self.assertEqual(schema["properties"]["scan_amplitude_deg"]["default"], 15.0)
         self.assertEqual(schema["x-resource"], "head")
         self.assertEqual(
@@ -265,15 +265,15 @@ class PantherHeadGesturePlanningTest(unittest.TestCase):
         )
 
         scan_pts, scan_meta = contracts.plan_head_gesture(
-            "scan", {"cycles": 1, "scan_amplitude_deg": 18.0, "scan_hold_s": 1.0}, self.head_cfg
+            "scan", {"cycles": 1, "scan_amplitude_deg": 15.0, "scan_hold_s": 1.0}, self.head_cfg
         )
         self.assertEqual(
             scan_meta,
-            {"speed": "high", "cycles": 1, "amplitude_deg": 18.0, "hold_s": 1.0},
+            {"speed": "high", "cycles": 1, "amplitude_deg": 15.0, "hold_s": 1.0},
         )
         self.assertEqual(
             [(round(math.degrees(y), 3), round(h, 3)) for y, _p, h in scan_pts],
-            [(18.0, 1.0), (-18.0, 1.0), (0.0, 0.0)],
+            [(15.0, 1.0), (-15.0, 1.0), (0.0, 0.0)],
         )
 
         reset_pts, reset_meta = contracts.plan_head_gesture("reset", {}, self.head_cfg)
@@ -289,8 +289,8 @@ class PantherHeadGesturePlanningTest(unittest.TestCase):
             ("nod", {"cycles": 1.5}),
             ("nod", {"nod_amplitude_deg": 25.0}),
             ("nod", {"nod_amplitude_deg": float("nan")}),
-            ("shake", {"shake_amplitude_deg": 20.0}),
-            ("scan", {"scan_amplitude_deg": 20.0}),
+            ("shake", {"shake_amplitude_deg": 16.0}),
+            ("scan", {"scan_amplitude_deg": 16.0}),
             ("scan", {"scan_hold_s": 0.1}),
             ("scan", {"scan_hold_s": 1.1}),
             ("nod", {"speed": "turbo"}),
@@ -546,6 +546,24 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
 
                 self.assertEqual(completions[0][1], "error")
                 self.assertIn("controller_manager", completions[0][2]["error"])
+
+        # A single missed 1 Hz poll cycle (2.5 s cache age) must NOT abort a healthy gesture.
+        device_ok, _ = _make_device(
+            head_cfg={"low_speed_deg_s": 500.0, "high_speed_deg_s": 500.0, "publish_rate_hz": 500.0}
+        )
+        done_ok = threading.Event()
+        completions_ok = []
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=lambda *a: (completions_ok.append(a), done_ok.set())
+        ):
+            device_ok._cache["controllers"] = (
+                {"head_forward_position_controller": "active"},
+                time.monotonic() - 2.5,
+            )
+            started_ok = device_ok.head_gesture({"action": "reset"})
+            device_ok.head_gesture_response_sent(started_ok["action_id"])
+            self.assertTrue(done_ok.wait(2.0))
+        self.assertEqual(completions_ok[0][1], "completed")
 
     def test_concurrent_head_and_head_gesture_starts_never_overlap(self):
         device, _ = _make_device(
@@ -817,40 +835,41 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             device_oob_start.head_gesture({"action": "nod"})
         self.assertEqual(published2, [])
 
-    def test_stop_and_preemption_interrupt_response_gate_wait_without_5s_hang(self):
+    def test_stop_preserves_response_gate_barrier_until_mcp_reply_sent(self):
         device, _ = _make_device(
             head_cfg={"low_speed_deg_s": 500.0, "high_speed_deg_s": 500.0, "publish_rate_hz": 500.0}
         )
-        done = threading.Event()
+        notified = threading.Event()
         completions = []
+        stop_result = {}
 
         def on_complete(action_id, status, result, tool):
             completions.append((action_id, status, result, tool))
-            done.set()
+            notified.set()
 
         with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
             device_module, "_notify_completion", side_effect=on_complete
         ):
-            # Start without calling head_gesture_response_sent so the worker enters gate.wait().
-            g1 = device.head_gesture({"action": "scan", "cycles": 3, "scan_hold_s": 1.0})
-            t0 = time.monotonic()
-            h1 = device.head({"action": "look", "yaw_deg": 5.0, "pitch_deg": 0.0})
-            elapsed = time.monotonic() - t0
-            self.assertEqual(h1["state"], "queued")
-            self.assertLess(elapsed, 1.0)
-            self.assertTrue(done.wait(1.0))
+            # Start without releasing the response gate (simulating stop racing send_json).
+            started = device.head_gesture({"action": "scan", "cycles": 3, "scan_hold_s": 1.0})
+            stopper = threading.Thread(
+                target=lambda: stop_result.update(device.head_gesture({"action": "stop"})),
+                daemon=True,
+            )
+            stopper.start()
+            # Cancelled completion must stay held until response_sent releases the gate.
+            self.assertFalse(notified.wait(timeout=0.15))
+            self.assertEqual(completions, [])
+            self.assertTrue(stopper.is_alive())
 
-            # Repeat with direct stop().
-            done.clear()
-            g2 = device.head_gesture({"action": "scan", "cycles": 3, "scan_hold_s": 1.0})
-            t1 = time.monotonic()
-            stopped = device.head_gesture({"action": "stop"})
-            elapsed_stop = time.monotonic() - t1
-            self.assertEqual(stopped["state"], "idle")
-            self.assertLess(elapsed_stop, 1.0)
-            self.assertTrue(done.wait(1.0))
+            device.head_gesture_response_sent(started["action_id"])
+            self.assertTrue(notified.wait(timeout=1.0))
+            stopper.join(timeout=1.0)
 
-        self.assertNotEqual(g1["action_id"], g2["action_id"])
+        self.assertEqual(stop_result["state"], "idle")
+        self.assertEqual(completions[0][0], started["action_id"])
+        self.assertEqual(completions[0][1], "cancelled")
+        self.assertEqual(completions[0][3], "head_gesture")
 
     def test_client_supplied_action_id_is_ignored_to_avoid_gate_collision(self):
         device, _ = _make_device()

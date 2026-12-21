@@ -65,13 +65,14 @@ HEAD_GESTURE_CYCLES_DEFAULT = 2
 HEAD_GESTURE_NOD_MIN_DEG = 5.0
 HEAD_GESTURE_NOD_MAX_DEG = 20.0
 HEAD_GESTURE_NOD_DEFAULT_DEG = 12.0
-# - shake/scan [5, 19] deg (default 15 deg): symmetric around home_yaw=0 inside
-#   joint_head0's real negative URDF bound (-19.94 deg live, -20.0 deg bundled).
+# - shake/scan [5, 15] deg (default 15 deg): capped at the 15 deg amplitude
+#   verified on Panther hardware (VALIDATION.md, 2026-12-21), leaving 4.94 deg
+#   margin inside joint_head0's live negative URDF bound (-19.94 deg).
 HEAD_GESTURE_SHAKE_MIN_DEG = 5.0
-HEAD_GESTURE_SHAKE_MAX_DEG = 19.0
+HEAD_GESTURE_SHAKE_MAX_DEG = 15.0
 HEAD_GESTURE_SHAKE_DEFAULT_DEG = 15.0
 HEAD_GESTURE_SCAN_MIN_DEG = 5.0
-HEAD_GESTURE_SCAN_MAX_DEG = 19.0
+HEAD_GESTURE_SCAN_MAX_DEG = 15.0
 HEAD_GESTURE_SCAN_DEFAULT_DEG = 15.0
 # - scan_hold_s [0.2, 1.0] s (default 0.8 s): idle pause window during which no
 #   setpoints are published; capped at the 1.0 s hold verified stable on Panther

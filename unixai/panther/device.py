@@ -60,6 +60,10 @@ from spatial_inputs import odom_pose, stamp_ns
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
 HEAD_GESTURE_RESPONSE_BARRIER_S = 5.0
+# _poll_controllers runs on a 1.0 s timer and skips ticks when a prior poll
+# future is still in flight or errors; 3.5 s gives >2 full poll cycles of slack
+# at 20 Hz without blocking the motion loop while still failing closed on stall.
+HEAD_GESTURE_CONTROLLER_CACHE_MAX_AGE_S = 3.5
 
 
 class AdmittedHeadGestureAction(str):
@@ -1851,8 +1855,6 @@ class PantherDevice:
                 if not active:
                     return {"state": "idle", "stopped": False}
                 active["stop"].set()
-                if active.get("tool") == "head_gesture":
-                    self._head_gesture_gate.release(active["action_id"])
                 thread = active.get("thread")
                 action_id = active["action_id"]
             if thread is not None and thread is not threading.current_thread():
@@ -1875,9 +1877,9 @@ class PantherDevice:
                 raise RuntimeError(f"fresh joint state is missing {name}")
             start_pos.append(finite_number(current[name], f"current.{name}"))
 
-        # Reject an out-of-limit starting pose before planning/replacing any
-        # active motion so interpolated commands never leave the hard envelope
-        # and completion-time bounds remain valid.
+        # Fail closed on out-of-limit starting pose (including encoder-noise
+        # overshoot via hold_limit_tolerance_rad=0.0); `head home` remains the
+        # recovery path when the head rests slightly past a bound.
         start_pos = validate_joint_target(
             HEAD_JOINTS,
             start_pos,
@@ -1887,7 +1889,9 @@ class PantherDevice:
             hold_limit_tolerance_rad=0.0,
         )
 
-        waypoints, meta = plan_head_gesture(action, args, cfg)
+        waypoints, meta = plan_head_gesture(
+            action, args, cfg, model_limits_deg=self.schema_joint_limits_deg()
+        )
         for yaw_rad, pitch_rad, _hold_s in waypoints:
             validate_joint_target(
                 HEAD_JOINTS, [yaw_rad, pitch_rad], effective_limits, current
@@ -1942,7 +1946,7 @@ class PantherDevice:
         if joint_msg is None or not fresh(received):
             raise RuntimeError("fresh /joint_states lost during head_gesture")
         controllers, controllers_at = self._get("controllers")
-        if not fresh(controllers_at) or not controllers:
+        if not fresh(controllers_at, HEAD_GESTURE_CONTROLLER_CACHE_MAX_AGE_S) or not controllers:
             raise RuntimeError("fresh controller_manager state lost during head_gesture")
         if controllers.get("head_forward_position_controller") != "active":
             raise RuntimeError("head_forward_position_controller is no longer active")
