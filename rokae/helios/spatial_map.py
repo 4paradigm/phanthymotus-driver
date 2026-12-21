@@ -41,6 +41,7 @@ class HeliosSpatialMap:
     def __init__(self, config, namespace="rokae_helios", ros2=None, client=None):
         self._ros2 = ros2
         self._node = self._map_publisher = None
+        self._last_preview = None
         self._map_topic = f"/{namespace}/controlled_spatial/map"
         self.recording = None
         self._unsaved_cloud = None
@@ -91,7 +92,7 @@ class HeliosSpatialMap:
                        "oneOf": [{"const": action, "title": "重定位" if action == RELOCALIZATION_UI else action}
                                  for action in actions]},
             "map_name": {"type": "string", "description": "Map name for select_map or record_cloud"},
-            "overwrite": {"type": "boolean", "description": "Whether record_cloud may overwrite an existing cached cloud"},
+            "overwrite": {"type": "boolean", "default": False, "description": "Whether record_cloud may overwrite an existing cached cloud"},
         }}
         schema["x-workbench"] = {"protocol": WORKBENCH_PROTOCOL, "entry": RELOCALIZATION_UI,
                                  "title": "地图重定位", "actions": ["info", "stop", "inspect", "relocalize"]}
@@ -275,7 +276,12 @@ class HeliosSpatialMap:
                 except OSError as exc:
                     self._data = {"state": "unavailable", "message": str(exc)}
                     self._next_attempt = now + 2
-            self._publish()
+        # Skip a busy card rather than holding up worker maintenance or navigation.
+        if self._operations.acquire(blocking=False):
+            try:
+                self._publish()
+            finally:
+                self._operations.release()
 
     def payload(self):
         with self._lock:
@@ -460,16 +466,26 @@ class HeliosSpatialMap:
             saved = self._unsaved_cloud is not None and self._save()
         return {"status": "stopped", "map_name": name, "was_recording": recording, "saved": saved}
 
-    def _publish(self):
-        if self.PREFIX not in self._users or self._map_publisher is None:
+    def _publish(self, *, force=False):
+        # The caller holds _operations. Only snapshot mutable state under the command lock.
+        with self._lock:
+            if self.PREFIX not in self._users or self._map_publisher is None:
+                return
+            current = self.payload()
+            name = self.display_name()
+            active = self.control.building or self.recording or name == current["map_name"]
+            pose = current["localization"] if active else None
+            points = self._points(name)
+            tags = self.control.tags(name)
+        # The SDK updates its timestamp even when the displayed pose is unchanged.
+        position = (pose["x"], pose["y"], pose["theta"]) if pose else None
+        preview = (name, points, position, tags, self._map_publisher.get_subscription_count())
+        if not force and preview == self._last_preview:
             return
-        current = self.payload()
-        name = self.display_name()
-        pose = current["localization"] if self.control.building or self.recording or name == current["map_name"] else None
-        frame = mapping_frame(self._points(name), pose, self.control.tags(name))
         message = self._cloud_message()
-        message.data = array("B", frame)
+        message.data = array("B", mapping_frame(points, pose, tags))
         self._map_publisher.publish(message)
+        self._last_preview = preview
 
     def _info(self, state):
         with self._lock:
@@ -504,15 +520,15 @@ class HeliosSpatialMap:
                     raise ValueError(f"Map '{name}' not found")
                 with self._lock:
                     self.preview_map = name
-                    self._publish()
+                self._publish(force=True)
                 return self._info("selected")
             result = {"status": "recording", "map_name": name, "cloud_path": str(self.cloud_path(name))}
             if self.recording == name:
                 return result
             if self._unsaved_cloud:
                 raise ValueError("Retry stop_record_cloud to save the previous recording first")
-            if self.cloud_path(name).exists() and not args.get("overwrite", True):
-                raise ValueError("Cached cloud already exists")
+            if self.cloud_path(name).exists() and args.get("overwrite") is not True:
+                raise ValueError("Cached cloud already exists. Set overwrite=true to replace it.")
             self.command("record_cloud")
             with self._lock:
                 if not self.control.building:
@@ -523,11 +539,13 @@ class HeliosSpatialMap:
             return self._stop_recording()
         if action == "save_cloud":
             saved = self._save()
-            return {**self._info("saved" if saved else "ready"), "saved": saved}
+            state = "saved" if saved else "ready"
+            if not saved and not (self.recording or self.control.building) and self.cloud.loading:
+                state = "loading"
+            return {**self._info(state), "saved": saved}
         if action in (self.PREFIX, "refresh", "start"):
             self.maps(refresh=True)
-            with self._lock:
-                self._publish()
+            self._publish(force=True)
             return self._info("running" if action == "start" else "ready")
         raise ValueError(f"Unknown action: {action}")
 
@@ -617,7 +635,7 @@ class HeliosSpatialMap:
                         with self._lock:
                             self._users.discard(key)
                             if key == self.PREFIX:
-                                self.preview_map = None
+                                self.preview_map = self._last_preview = None
                             self._release_if_unused()
                     return self._card_info(key)
                 if key == self.PREFIX and self._unsaved_cloud and action in ("stop_record_cloud", "save_cloud"):

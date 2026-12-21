@@ -78,6 +78,7 @@ def test_g1_card_contracts(g1_spatial):
         else:
             assert meta["params"] == meta.get("required", []) == []
     expected_view["inputSchema"]["properties"]["map_name"]["description"] = "Map name for select_map or record_cloud"
+    assert view["inputSchema"]["properties"]["overwrite"].pop("default") is False
     assert view == expected_view
     expected = g1_spatial._tool_def(None)
     expected["inputSchema"]["x-completion"]["timeout"] = 630
@@ -826,6 +827,77 @@ def test_mcp_cloud_save_serializes_recording_finalization(vmr_sensor, mcp_http, 
         assert read_pcd(stream) == writes[-1]
 
 
+def test_record_cloud_requires_explicit_overwrite(vmr_sensor):
+    path = vmr_sensor.cloud_path("survey")
+    save_pcd(path, XYZ.pack(1, 2, 3))
+    original = path.read_bytes()
+    for args in ({}, {"overwrite": False}, {"overwrite": "true"}, {"overwrite": 1}):
+        result = vmr_sensor.dispatch("record_cloud", {"map_name": "survey", **args})
+        assert "overwrite" in result["error"]
+        assert vmr_sensor.recording is None and path.read_bytes() == original
+    result = vmr_sensor.dispatch("record_cloud", {"map_name": "survey", "overwrite": True})
+    assert result["status"] == "recording"
+    wait_for(lambda: bool(vmr_sensor.voxels))
+    assert vmr_sensor.dispatch("stop_record_cloud", {})["saved"]
+    assert path.read_bytes() != original
+
+
+def test_static_preview_only_publishes_changes_and_refreshes(vmr_sensor, monkeypatch):
+    sensor = vmr_sensor
+    sensor._users.add(sensor.PREFIX)
+    publisher = sensor._map_publisher = Mock()
+    sensor._cloud_message = SimpleNamespace
+    publisher.get_subscription_count.return_value = 1
+    sensor.preview_map = "lab"
+    pose = {"x": 1, "y": 2, "theta": 0, "timestamp_ns": "1"}
+    sensor._data = {"map_name": "lab", "localization": pose, "state": "waiting"}
+    points = Mock(return_value=XYZ.pack(0, 0, 0) * 80000)
+    monkeypatch.setattr(sensor, "_points", points)
+    tags = Mock(return_value=[])
+    monkeypatch.setattr(sensor.control, "tags", tags)
+    sensor._publish()
+    assert len(publisher.publish.call_args.args[0].data) == 192017
+    pose["timestamp_ns"] = "2"
+    sensor._publish()
+    publisher.publish.assert_called_once()
+    pose["x"] = 3
+    sensor._publish()
+    tags.return_value = [{"x": 1, "y": 2, "yaw": 0}]
+    sensor._publish()
+    points.return_value = XYZ.pack(3, 4, 5)
+    sensor._publish()
+    assert publisher.publish.call_count == 4
+    publisher.get_subscription_count.return_value = 2
+    sensor._publish()
+    sensor._publish()
+    assert publisher.publish.call_count == 5
+    monkeypatch.setattr(sensor, "maps", Mock(return_value=[]))
+    sensor._preview("refresh", {})
+    assert publisher.publish.call_count == 6
+
+
+def test_saving_selected_cloud_reports_loading(vmr_sensor, monkeypatch):
+    reading, release = threading.Event(), threading.Event()
+
+    def fetch(*args):
+        reading.set()
+        assert release.wait(5)
+        return "pcd", XYZ.pack(1, 2, 3)
+
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", fetch)
+    vmr_sensor._map_publisher, vmr_sensor._cloud_message = Mock(), SimpleNamespace
+    try:
+        vmr_sensor.dispatch("select_map", {"map_name": "lab"})
+        assert reading.wait(3)
+        result = vmr_sensor.dispatch("save_cloud", {})
+        assert result["state"] == "loading" and not result["saved"]
+        assert not vmr_sensor.cloud_path("lab").exists()
+    finally:
+        release.set()
+    wait_for(lambda: vmr_sensor._points("lab"))
+    assert vmr_sensor.dispatch("save_cloud", {})["saved"]
+
+
 def test_repeat_record_keeps_the_same_unsaved_points(vmr_sensor, monkeypatch):
     sensor = vmr_sensor
     command = Mock(wraps=sensor.command)
@@ -884,7 +956,9 @@ def test_stopping_disconnected_recording_preserves_buffer(vmr_sensor):
     assert bundle.dispatch(sensor.PREFIX, {"action": "start"})["recording"] is False
 
 
-@pytest.mark.parametrize("hook, operation", [("on_interrupt_motion", "inspect"), ("on_interrupt_all", "save_cloud")])
+@pytest.mark.parametrize("hook, operation", [
+    ("on_interrupt_motion", "inspect"), ("on_interrupt_all", "save_cloud"), ("on_interrupt_motion", "refresh"),
+])
 def test_interrupt_cancels_navigation_during_cloud_io(vmr_sensor, mcp_http, acp_posts, monkeypatch, hook, operation):
     sensor = vmr_sensor
     control, _ = mcp_http
@@ -901,6 +975,10 @@ def test_interrupt_cancels_navigation_during_cloud_io(vmr_sensor, mcp_http, acp_
         control("record_cloud", tool_name=sensor.PREFIX, map_name="survey")
         wait_for(lambda: bool(sensor.voxels))
         monkeypatch.setattr("rokae.helios.spatial_map.save_pcd", blocked)
+    elif operation == "refresh":
+        sensor._map_publisher, sensor._cloud_message = Mock(), SimpleNamespace
+        monkeypatch.setattr("rokae.helios.spatial_map.mapping_frame", blocked)
+        monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", lambda *_: ("pcd", XYZ.pack(1, 2, 3)))
     else:
         monkeypatch.setattr("rokae.helios.spatial_map.load_native_cloud", blocked)
     accepted = control("navigate_to_pose", x=2, y=0, yaw=0)

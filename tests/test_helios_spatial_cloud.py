@@ -27,8 +27,8 @@ def test_saved_native_xyz_matches_core_wire_format():
 def test_v2_tag_markers_fit_the_core_point_budget():
     points = XYZ.pack(1, 2, 3) * 80000
     frame = mapping_frame(points, None, [{"x": 4, "y": 5, "yaw": math.pi / 2}])
-    assert struct.unpack_from("<fffBI", frame) == (0, 0, 0, 3, 80000)
-    assert len(frame) == 17 + 80000 * XYZ.size
+    assert struct.unpack_from("<fffBI", frame) == (0, 0, 0, 3, 16000)
+    assert len(frame) == 17 + 16000 * XYZ.size
     assert XYZ.unpack_from(frame, 17) == (1, 2, 3)
     assert XYZ.unpack_from(frame, -XYZ.size) == pytest.approx((4, 5.36, .12))
 

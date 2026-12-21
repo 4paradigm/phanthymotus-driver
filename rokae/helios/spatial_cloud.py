@@ -14,6 +14,7 @@ import yaml
 
 XYZ = struct.Struct("<fff")
 MAX_POINTS = 80000
+MAX_SEND_POINTS = 16000
 
 
 def read_pcd(stream):
@@ -129,6 +130,10 @@ class SavedCloud:
         self.name = self.pending = None
         self.retry_at = 0
 
+    @property
+    def loading(self):
+        return self.pending is not None and not self.pending.done()
+
     def read(self, name, recorded_path, native_path):
         if self.name != name:
             self.clear()
@@ -157,7 +162,7 @@ def mapping_frame(points, pose, tags):
                 angle = math.tau * j / 12
                 markers.extend(XYZ.pack(x + .10 * math.cos(angle), y + .10 * math.sin(angle), i * .05))
             markers.extend(XYZ.pack(x + .03*i*math.cos(yaw), y + .03*i*math.sin(yaw), .12))
-    capacity = MAX_POINTS - len(markers) // XYZ.size
+    capacity = MAX_SEND_POINTS - len(markers) // XYZ.size
     count = len(points) // XYZ.size
     if count > capacity:
         points = b"".join(points[(i*count//capacity)*12:(i*count//capacity)*12+12] for i in range(capacity))
