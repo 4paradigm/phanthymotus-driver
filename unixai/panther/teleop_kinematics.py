@@ -10,6 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
+from common.control import rotation
+from common.control.rotation import quat_inverse, quat_mul, quat_rotate, rot_to_quat_xyzw
 from contracts import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS
 
 
@@ -65,72 +67,8 @@ def _rot_axis(axis: tuple[float, float, float], angle: float) -> np.ndarray:
     )
 
 
-def rot_to_quat_xyzw(rot: np.ndarray) -> list[float]:
-    """Convert 3x3 rotation matrix to unit quaternion [x, y, z, w]."""
-    tr = float(rot[0, 0] + rot[1, 1] + rot[2, 2])
-    if tr > 0.0:
-        s = math.sqrt(tr + 1.0) * 2.0
-        w = 0.25 * s
-        x = (rot[2, 1] - rot[1, 2]) / s
-        y = (rot[0, 2] - rot[2, 0]) / s
-        z = (rot[1, 0] - rot[0, 1]) / s
-    elif rot[0, 0] > rot[1, 1] and rot[0, 0] > rot[2, 2]:
-        s = math.sqrt(1.0 + rot[0, 0] - rot[1, 1] - rot[2, 2]) * 2.0
-        w = (rot[2, 1] - rot[1, 2]) / s
-        x = 0.25 * s
-        y = (rot[0, 1] + rot[1, 0]) / s
-        z = (rot[0, 2] + rot[2, 0]) / s
-    elif rot[1, 1] > rot[2, 2]:
-        s = math.sqrt(1.0 + rot[1, 1] - rot[0, 0] - rot[2, 2]) * 2.0
-        w = (rot[0, 2] - rot[2, 0]) / s
-        x = (rot[0, 1] + rot[1, 0]) / s
-        y = 0.25 * s
-        z = (rot[1, 2] + rot[2, 1]) / s
-    else:
-        s = math.sqrt(1.0 + rot[2, 2] - rot[0, 0] - rot[1, 1]) * 2.0
-        w = (rot[1, 0] - rot[0, 1]) / s
-        x = (rot[0, 2] + rot[2, 0]) / s
-        y = (rot[1, 2] + rot[2, 1]) / s
-        z = 0.25 * s
-    norm = math.sqrt(x * x + y * y + z * z + w * w)
-    if norm < 1e-12:
-        return [0.0, 0.0, 0.0, 1.0]
-    return [float(x / norm), float(y / norm), float(z / norm), float(w / norm)]
-
-
 def quat_xyzw_to_rot(q: list[float] | tuple[float, ...]) -> np.ndarray:
-    x, y, z, w = (float(v) for v in q)
-    n = math.sqrt(x * x + y * y + z * z + w * w)
-    if n < 1e-12:
-        return np.eye(3, dtype=np.float64)
-    x, y, z, w = x / n, y / n, z / n, w / n
-    return np.array(
-        [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
-        ],
-        dtype=np.float64,
-    )
-
-
-def quat_mul(a: list[float], b: list[float]) -> list[float]:
-    x, y, z, w = a
-    X, Y, Z, W = b
-    return [
-        w * X + x * W + y * Z - z * Y,
-        w * Y - x * Z + y * W + z * X,
-        w * Z + x * Y - y * X + z * W,
-        w * W - x * X - y * Y - z * Z,
-    ]
-
-
-def quat_inverse(q: list[float]) -> list[float]:
-    return [-q[0], -q[1], -q[2], q[3]]
-
-
-def quat_rotate(q: list[float], p: list[float]) -> list[float]:
-    return quat_mul(quat_mul(q, [p[0], p[1], p[2], 0.0]), quat_inverse(q))[:3]
+    return np.asarray(rotation.quat_xyzw_to_rot(q), dtype=np.float64)
 
 
 def _rot_error_vec(rot_target: np.ndarray, rot_current: np.ndarray) -> np.ndarray:

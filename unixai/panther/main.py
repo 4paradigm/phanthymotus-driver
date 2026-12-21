@@ -16,20 +16,13 @@ logsafe.install()
 
 
 def panther_handler(bundle):
-    base = make_handler(lambda: bundle, "unixai-panther", "unixai-panther-driver")
-    if not any(tool["name"] == "panther_teaching" for tool in bundle.get_all_tools()):
-        return base
+    from common.skill_workbench.package import MAX_ARCHIVE
 
-    class Handler(base):
-        def do_POST(self):
-            from common import file_intake
-            from common.skill_workbench.package import MAX_ARCHIVE
-
-            if file_intake.serve_upload(self, max_bytes=MAX_ARCHIVE):
-                return
-            super().do_POST()
-
-    return Handler
+    return make_handler(
+        lambda: bundle, "unixai-panther", "unixai-panther-driver",
+        local_only_tools=("teleop_control", "panther_teaching"),
+        upload_max_bytes=MAX_ARCHIVE,
+    )
 
 
 def main() -> None:

@@ -523,6 +523,8 @@ hardware limits. Validate tracking and stopping on the target hardware.
   settling. A continuous violation for 0.5 s (25 nominal cycles) aborts
   replay with `replay_tracking_timeout` and releases control. This checks
   position tracking and does not detect contact or measure joint torque.
+  The timeout abort and release have only been verified offline with simulated
+  feedback. They have not been exercised on physical Panther hardware.
 
 ### Teleop timing
 

@@ -10,6 +10,7 @@ development machines without ROS installed.
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 import json
 import os
 import re
@@ -253,7 +254,10 @@ class DriverBundle:
                       flush=True)
 
 
-def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, driver_id: str):
+def make_handler(
+    bundle_getter: Callable[[], DriverBundle], server_name: str, driver_id: str, *,
+    local_only_tools: tuple[str, ...] = (), upload_max_bytes: int | None = None,
+):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             msg = fmt % args
@@ -289,6 +293,11 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
             self.end_headers()
 
         def do_POST(self):
+            if upload_max_bytes is not None:
+                from common import file_intake
+
+                if file_intake.serve_upload(self, max_bytes=upload_max_bytes):
+                    return
             if self.path != "/mcp":
                 self.send_json(404, {"error": "not found"})
                 return
@@ -321,6 +330,12 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     ok({"tools": bundle.get_all_tools()})
                 elif method == "tools/call":
                     name = params.get("name", "")
+                    if name in local_only_tools and (
+                        "Origin" in self.headers
+                        or not ipaddress.ip_address(self.client_address[0]).is_loopback
+                    ):
+                        error(-32600, "teleop control requires loopback without Origin")
+                        return
                     result = bundle.dispatch(name, params.get("arguments") or {})
                     # A card may mark a string in its result to say "tell me
                     # when this reply is out" (an admitted recording holds its

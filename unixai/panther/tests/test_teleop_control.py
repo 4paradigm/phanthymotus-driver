@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
+import runpy
 import xml.etree.ElementTree as ET
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from http.client import HTTPMessage
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -245,7 +248,63 @@ def _independent_urdf_fk(side: str, q: list[float], include_tool: bool = True) -
     return t_total[:3, 3], t_total[:3, :3]
 
 
+class TestPantherHTTP(unittest.TestCase):
+    def setUp(self):
+        with mock.patch("common.logsafe.install"):
+            panther_handler = runpy.run_path(str(PANTHER_DIR / "main.py"))["panther_handler"]
+
+        self.bundle = mock.Mock()
+        self.bundle.dispatch.return_value = {"ok": True}
+        handler = panther_handler(self.bundle)
+        self.bundle.get_all_tools.assert_not_called()
+        self.request = handler.__new__(handler)
+        self.request.send_json = mock.Mock()
+
+    def call(self, name, peer, origin=None):
+        req = self.request
+        req.path = "/mcp"
+        req.client_address = (peer, 1234)
+        raw = json.dumps({"id": 1, "method": "tools/call", "params": {"name": name}}).encode()
+        req.rfile = io.BytesIO(raw)
+        req.headers = HTTPMessage()
+        req.headers["Content-Length"] = str(len(raw))
+        if origin is not None:
+            req.headers["origin"] = origin
+        req.send_json.reset_mock()
+        req.do_POST()
+        return req.send_json.call_args.args[1]
+
+    def test_control_requires_loopback_and_no_origin(self):
+        for tool in ("teleop_control", "panther_teaching"):
+            for peer, origin in (("192.0.2.1", None), ("127.0.0.1", "https://example.org"), ("::1", "")):
+                self.bundle.dispatch.reset_mock()
+                self.assertEqual(self.call(tool, peer, origin)["error"]["code"], -32600)
+                self.bundle.dispatch.assert_not_called()
+            for peer in ("127.0.0.1", "::1"):
+                self.assertIn("result", self.call(tool, peer))
+        self.assertIn("result", self.call("battery", "192.0.2.1"))
+
+    def test_upload_is_bounded_and_precedes_rpc(self):
+        from common.skill_workbench.package import MAX_ARCHIVE
+
+        self.request.path = "/file/upload"
+        with mock.patch("common.file_intake.serve_upload", return_value=True) as upload:
+            self.request.do_POST()
+            upload.assert_called_once_with(self.request, max_bytes=MAX_ARCHIVE)
+        self.bundle.dispatch.assert_not_called()
+
+
 class TestPantherTeleopKinematics(unittest.TestCase):
+    def test_rotation_round_trip_including_half_turns(self):
+        from common.control import rotation
+
+        for q in (*np.eye(4), [0.1, -0.3, 0.2, 0.7]):
+            matrix = rotation.quat_xyzw_to_rot(q)
+            unit = rotation.rot_to_quat_xyzw(matrix)
+            np.testing.assert_allclose(rotation.quat_xyzw_to_rot(unit), matrix, atol=1e-12)
+            np.testing.assert_allclose(rotation.quat_rotate(unit, [1, 0, 0]),
+                                       np.asarray(matrix)[:, 0], atol=1e-12)
+
     def test_cached_jacobian_matches_tool_tip_finite_differences(self):
         kin = PantherArmKinematics()
         for side in ("left", "right"):
@@ -1326,6 +1385,9 @@ class TestPantherTeleopControl(unittest.TestCase):
         res = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
         self.assertEqual(res["state"], "ready")
         self.assertEqual(dev.prepared_live, [False])
+        sequence = plugin.feedback()["sequence"]
+        self.assertEqual(plugin.info()["feedback"]["sequence"], sequence)
+        self.assertEqual(plugin.feedback()["sequence"], sequence + 1)
 
         # Hold X+A for 1.1s (steps of 200 ms) -> calibrate
         seq = 1

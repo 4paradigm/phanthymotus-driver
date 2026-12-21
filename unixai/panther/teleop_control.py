@@ -37,6 +37,7 @@ from common.teleop_contract import (
     STATE_TOPIC,
     binding_from_topic,
     canonical_instance,
+    host_clock_id,
     validate_input,
 )
 from teleop_kinematics import DEFAULT_URDF_PATH, PantherArmKinematics, RelativeMapping
@@ -61,13 +62,6 @@ REPLAY_START_TIMEOUT_S = 120.0
 REPLAY_TRACKING_RAD = 0.05
 REPLAY_SETTLE_RAD = 0.01
 REPLAY_TRACKING_TIMEOUT_S = 0.5
-
-
-def host_clock_id() -> str:
-    boot_id = Path("/proc/sys/kernel/random/boot_id")
-    if boot_id.exists():
-        return boot_id.read_text(encoding="utf-8").strip()
-    return "unknown-boot"
 
 
 def _put_latest(q, item) -> None:
@@ -1378,9 +1372,10 @@ class TeleopControlPlugin:
                 "last_error": self._last_error,
             }
 
-    def feedback(self) -> dict:
+    def feedback(self, *, advance=True) -> dict:
         with self._lock:
-            self._feedback_sequence += 1
+            if advance:
+                self._feedback_sequence += 1
             in_status = self.input_status()
             output_active = bool(self.live and self._state in ("active", "replay"))
             instance_id = (
@@ -1455,7 +1450,7 @@ class TeleopControlPlugin:
                 "recording": self._recorder.status() if self._recorder else None,
                 "replay_active": self._replay is not None,
                 "last_action": copy.deepcopy(self._last_action),
-                "feedback": self.feedback() if self._binding else None,
+                "feedback": self.feedback(advance=False) if self._binding else None,
                 "topic_in": tool["topic_in"],
                 "topic_out": tool["topic_out"],
             }
