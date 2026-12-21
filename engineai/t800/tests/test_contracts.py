@@ -110,6 +110,17 @@ class McpHttpContractTests(unittest.TestCase):
         content = response["result"]["content"]
         self.assertEqual({"echo": {"value": 7}}, json.loads(content[0]["text"]))
 
+    def test_ext_mic_start_error_reaches_mcp_caller(self):
+        from unittest.mock import patch
+
+        failed = {"isError": True, "state": "error", "error": "No USB microphone detected"}
+        with patch.object(self.module._bundle, "dispatch", return_value=failed):
+            response = self.rpc("tools/call", {
+                "name": "ext_mic", "arguments": {"action": "start", "instance_id": "card-test"},
+            })
+        self.assertTrue(response["result"]["isError"])
+        self.assertEqual(failed, json.loads(response["result"]["content"][0]["text"]))
+
     def test_gait_stable_key_survives_actual_mcp_tools_call_envelope(self):
         response = self.rpc("tools/call", {
             "name": "gait",
