@@ -14,6 +14,9 @@ STAND_TOLERANCE = .05  # rad, retained as SDK stand reference constant
 # SDK custom-upper example stand pose, radians. Keep the waist at its live position.
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
 CAPTURE_SECONDS = 30
+TRACKING_LIMIT = .10  # rad, hard stop for all ten joints
+SLOW_START = .035
+SLOW_FULL = .075
 VELOCITY = 1.5  # Maximum retimed arm joint speed, rad/s
 DEFAULT_REPLAY_DIR = "/opt/phanthy-motus/data/q1_replays"
 NS = 1_000_000_000
@@ -48,6 +51,16 @@ def valid_clip_name(name):
             and all(c.isalnum() or c in ("-", "_") for c in name))
 
 
+def segment_caps(frames):
+    """Local source-clock limits. Index i spans frames i-1 to i."""
+    caps = [ReplayTempo.MAX_SCALE]
+    for (ta, a), (tb, b) in zip(frames, frames[1:]):
+        span = distance(a, b)
+        caps.append(min(ReplayTempo.MAX_SCALE, VELOCITY * (tb - ta) / (NS * span))
+                    if span else ReplayTempo.MAX_SCALE)
+    return caps
+
+
 def _validate_frames(frames):
     if not isinstance(frames, list) or len(frames) < 2:
         raise ValueError("capture_too_short")
@@ -72,11 +85,9 @@ def _validate_frames(frames):
         raise ValueError("capture_too_short")
     if duration_ns > CAPTURE_SECONDS * NS:
         raise ValueError("capture_gap_or_timeout")
-    peak = max(distance(a, b) * NS / (tb - ta)
-               for (ta, a), (tb, b) in zip(normalized, normalized[1:]))
     base_t = normalized[0][0]
     rel_frames = [(t - base_t, q) for t, q in normalized]
-    maximum = min(2., VELOCITY / peak) if peak else 2.
+    maximum = min(segment_caps(rel_frames))
     return rel_frames, maximum
 
 
@@ -161,6 +172,7 @@ class UpperReplay:
         return name
 
     def reset_stats(self):
+        self.progress = {}
         self.gaps = [0] * 5
         self.max_gap_ms = self.max_tracking_rad = self.max_tick_ms = 0.
         self.rejected = self.consecutive_rejects = 0
@@ -292,6 +304,9 @@ class UpperReplay:
 
     def info(self):
         result = {"state": self.state, "frames": len(self.frames), "execution_confirmed": False}
+        if self.failure:
+            result["error"] = self.failure
+        result.update(self.progress)
         result["output_enabled"] = self.output_enabled
         if not self.output_enabled:
             result["message"] = "硬件输出未启用，仅可采集和校验轨迹。ready 表示轨迹已通过校验，无法回放。"
@@ -311,8 +326,6 @@ class UpperReplay:
         if self.auto_finished and self.state == "ready":
             result.update(auto_finished=True, remaining_s=0, captured_s=self.frames[-1][0] / NS,
                           captured_frames=len(self.frames))
-        if self.failure:
-            result["error"] = self.failure
         if self.current_clip:
             result["clip_name"] = self.current_clip
             if self.current_clip in self.clips:
@@ -321,11 +334,22 @@ class UpperReplay:
         if self.frames:
             result.update(duration_s=self.frames[-1][0] / NS, max_speed_scale=self.maximum)
         if self.playing:
-            now = self.clock()
-            result.update(self.tempo.status(now), requested_speed_scale=self.requested,
-                          phase="approach" if now < self.start_ns else "trajectory",
-                          position_s=min(self.tempo.position(now), self.frames[-1][0]) / NS)
+            virtual = self._path_time(self.clock())
+            result.update(self.tempo.status(virtual), requested_speed_scale=self.requested,
+                          phase="approach" if virtual < self.start_ns else "trajectory",
+                          position_s=self.cursor / NS, tracking_scale=self.pace)
+            cap = self.caps[self.index]
+            result["uniform_max_speed_scale"] = self.maximum
+            result["segment_max_speed_scale"] = cap
+            result["speed_scale"] = min(cap, self.requested)
+            result["current_speed_scale"] = (min(cap, result["current_speed_scale"]) * self.pace
+                                             if virtual >= self.start_ns else 0.)
         return result
+
+    def _path_time(self, now):
+        # One continuous clock for alignment, interpolation and live speed changes.
+        # Watchdogs, feedback age and command timestamps always use real time.
+        return self.path_anchor + round((now - self.last) * self.pace)
 
     def handle(self, action, args):
         try:
@@ -337,11 +361,12 @@ class UpperReplay:
                     self.state = "stopped"
             elif action == "set_speed":
                 if not self.playing:
+                    if self.failure:
+                        return {**self.info(), "accepted": False}
                     raise ValueError("no_adjustable_replay")
-                if now < self.start_ns:
-                    raise ValueError("approach_in_progress")
                 self.requested = validate_speed_scale(args.get("speed_scale"))
-                self.tempo.set_speed(self.requested, self.clock)
+                # Queue the new rate at trajectory start without retiming alignment.
+                self.tempo.set_speed(self.requested, lambda: max(self.start_ns, self._path_time(now)))
             elif action == "info":
                 return self.info()
             elif action == "speed_info":
@@ -397,9 +422,10 @@ class UpperReplay:
                 pose = self.feedback(now)
                 check_limits(UPPER, pose)
                 approach_ns = math.ceil(distance(pose[2:], frames[0][1]) * NS / .15)
-                # Below 0.5x the trajectory cap overrides even the lowest UI preset.
-                minimum = min(ReplayTempo.MIN_SCALE, maximum)
-                required_s = (approach_ns + frames[-1][0] / minimum) / NS
+                caps = segment_caps(frames)
+                required_s = approach_ns / NS + sum(
+                    (frames[i][0] - frames[i - 1][0]) / (NS * min(ReplayTempo.MIN_SCALE, caps[i]))
+                    for i in range(1, len(frames)))
                 if required_s > REPLAY_BUDGET_S:
                     return {"error": "replay_duration_exceeded", "accepted": False,
                             "required_s": required_s, "budget_s": REPLAY_BUDGET_S,
@@ -411,8 +437,12 @@ class UpperReplay:
                 self.initial, self.approach_ns = pose[2:], approach_ns
                 self.auto_finished = False
                 self.requested, self.failure, self.state = scale, None, "playing"
+                self.pace = 1.
+                self.path_anchor = self.started_ns = now
                 self.start_ns = now + self.approach_ns
-                self.tempo = ReplayTempo(self.start_ns, self.maximum, min_scale=minimum, initial_scale=scale)
+                self.cursor = self.nominal = 0.
+                self.caps = caps
+                self.tempo = ReplayTempo(self.start_ns, ReplayTempo.MAX_SCALE, initial_scale=scale)
                 self.last_source = None
             else:
                 raise ValueError("invalid_replay_action")
@@ -426,6 +456,35 @@ class UpperReplay:
             result["action_id"] = self.action_id
         return result
 
+    def _advance_path(self, previous):
+        # Consume only this tick's virtual time. Never bank unused travel for
+        # later catch-up. Split a tick at segment boundaries to respect both caps.
+        remaining = self.path_anchor - max(previous, self.start_ns)
+        if remaining <= 0:
+            return
+        nominal = self.tempo.position(self.path_anchor)
+        advance = nominal - self.nominal
+        self.nominal = nominal
+        rate = advance / remaining
+        while remaining > 0:
+            end, b = self.frames[self.index]
+            speed = min(rate, self.caps[self.index])
+            if speed <= 0:
+                break
+            cost = (end - self.cursor) / speed
+            if cost > remaining + 1e-5:  # sub-nanosecond float roundoff
+                self.cursor += remaining * speed
+                break
+            self.cursor = end
+            if self.index == len(self.frames) - 1:
+                break
+            remaining -= cost
+            a, c = self.frames[self.index - 1][1], self.frames[self.index + 1][1]
+            self.index += 1
+            # Emit the actual turning point, even when it falls between ticks.
+            if any((y - x) * (z - y) < 0 for x, y, z in zip(a, b, c)):
+                break
+
     def tick(self):
         try:
             now = self.clock()
@@ -438,24 +497,41 @@ class UpperReplay:
             self.max_tick_ms = max(self.max_tick_ms, (now - self.last) / 1_000_000)
             if not 0 < now - self.last <= 40_000_000:
                 raise ValueError("command_timing_fault")
+            if now - self.started_ns > REPLAY_BUDGET_S * NS:
+                raise ValueError("replay_duration_exceeded")
+            dt = (now - self.last) / NS
+            previous = self.path_anchor
+            self.path_anchor = self._path_time(now)
             self.last = now
-            pos = min(self.tempo.position(now), self.frames[-1][0])
-            if now < self.start_ns:
+            self._advance_path(previous)
+            pos = self.cursor
+            approaching = self.path_anchor < self.start_ns
+            if approaching:
                 a, b = self.initial, self.frames[0][1]
-                fraction = 1 - (self.start_ns - now) / self.approach_ns
+                fraction = 1 - (self.start_ns - self.path_anchor) / self.approach_ns
             else:
-                while self.frames[self.index][0] < pos:
-                    self.index += 1
                 ta, a = self.frames[self.index - 1]
                 tb, b = self.frames[self.index]
                 fraction = (pos - ta) / (tb - ta)
             target = self.waist + tuple(x + (y - x) * fraction for x, y in zip(a, b))
             check_limits(UPPER, target)
-            tracking = distance(target, pose)
-            self.max_tracking_rad = max(self.max_tracking_rad, tracking)
-            if tracking > .10:
-                raise ValueError("tracking_error")
             check_limits(UPPER, pose)
+            errors = [abs(x - y) for x, y in zip(target, pose, strict=True)]
+            worst = max(range(len(errors)), key=errors.__getitem__)
+            tracking = errors[worst]
+            self.max_tracking_rad = max(self.max_tracking_rad, tracking)
+            self.progress = dict(phase="approach" if approaching else "trajectory",
+                                 position_s=pos / NS, elapsed_s=(now - self.started_ns) / NS,
+                                 tracking_joint=UPPER[worst], tracking_rad=tracking,
+                                 target_rad=target[worst], measured_rad=pose[worst],
+                                 tracking_scale=self.pace, feedback_age_ms=(now - self.sample[0]) / 1e6)
+            if tracking > TRACKING_LIMIT:
+                raise ValueError("tracking_error")
+            # Slow the next interval under lag. Recover gradually without skipping
+            # samples or accumulating a wall-clock catch-up on the next tick.
+            lag = min(1., max(0., (tracking - SLOW_START) / (SLOW_FULL - SLOW_START)))
+            self.pace = min(1. - .75 * lag, self.pace + dt)
+            self.progress["tracking_scale"] = self.pace
             self.publish(target)
             if pos >= self.frames[-1][0]:
                 self.tempo, self.state = None, "commands_sent"

@@ -56,7 +56,7 @@ class PlaybackSpeedCard:
                 return {**result, 'state': 'error', 'code': code, 'error': code,
                         'request_state': state, 'execution_confirmed': False}
             if result.get('error'):
-                raise ValueError(result['error'])
+                return {**result, 'state': 'error', 'code': result['error'], 'active': state == 'playing'}
             return {**result, 'state': 'ready' if action in ('info', 'status') else state,
                     'active': state == 'playing', 'replay_state': state}
         except ValueError as exc:
@@ -229,10 +229,14 @@ class ReplayController:
                     'message': '回放已停止发送指令；不确认机身已停止或到位。'})
                 return
             if state == 'error':
+                message = '回放异常终止；不确认机身已停止或到位。'
+                if sample.get('error') == 'tracking_error' and sample.get('tracking_joint'):
+                    message = (f"回放未完成。{sample['tracking_joint']} 跟踪误差超过 0.10 rad，"
+                               "已停止发送指令，请现场确认机身状态。")
                 self._complete_replay(run, 'error', {
                     **sample, 'error': sample.get('error') or 'replay_failed',
                     'execution_confirmed': False,
-                    'message': '回放异常终止；不确认机身已停止或到位。'})
+                    'message': message})
                 return
             # A timeout, invalid response or cancelled *query* says nothing
             # about the publisher. Only retry reads, never the motion itself.

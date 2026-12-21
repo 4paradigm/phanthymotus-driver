@@ -93,6 +93,7 @@ class ActionRecordingCard:
             "stop": ([], "Request a playback stop (library or local replay). Finish and save an active recording separately."),
             "config": (["resource_key"], "Save a default recording name for playback."),
             "info": ([], "Check the recording, library playback, or local variable-speed replay status."),
+            "status": ([], "Read local replay progress, tracking diagnostics and last error."),
             "list_recordings": ([], "List recordings on the Q1. Use resource_key as the recording name."),
             "start_recording": (["recording_name", "confirm"],
                                 "Record an upper-body motion. This reserves body control. Finish and save on this card."),
@@ -566,6 +567,8 @@ class ActionRecordingCard:
                 else:
                     self._selected.pop(owner, None)
             return {"state": "ready", "adapter_ok": True}
+        if action == "status":
+            return self._replay_info() or {"state": "error", "error": "replay_unavailable"}
         if action in ("info", self.PREFIX):
             replay_info = self._replay_info()
             replay_pending = self._replay.is_pending() if self._replay is not None else False

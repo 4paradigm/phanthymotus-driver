@@ -583,24 +583,36 @@ transition, file import or robot-side save is performed.
    are saved (check persisted), unnamed clips stay in memory. A late finish
    returns the result and can supply a missing name. During capture, info reports
    captured_s, remaining_s and captured_frames for this take only.
-   Fast demonstrations are accepted. Playback caps every requested multiplier
-   at 1.5 rad/s divided by the peak recorded joint speed, even below 0.5x.
-   If alignment plus playback at the slowest allowed rate exceeds 300 s,
-   replay_duration_exceeded is returned before any command is sent.
-   Any live-to-first-frame arm offset is aligned smoothly at up
-   to 0.15 rad/s before the recording clock starts. Speed changes are refused
-   in this phase. Peak recorded speed constrains the allowed multiplier. Each
-   recorded arm position, loaded clip and outgoing target must satisfy the SDK
-   joint limits.
+   Playback limits each interval between samples separately to 1.5 rad/s.
+   A fast interval can play below 0.5x without slowing the whole clip.
+   The driver emits recorded direction reversals before advancing further.
+   It checks the sum of the limited intervals at the slowest preset plus
+   alignment against 300 s before starting. Actual elapsed time is also
+   limited to 300 s, including feedback slowdown. An overrun returns
+   replay_duration_exceeded. The clip stays available.
+   Alignment to the first frame is limited to 0.15 rad/s. Speed requests
+   during alignment take effect on the trajectory. Recorded, loaded and
+   commanded positions must satisfy the SDK joint limits.
+   Tracking error above 0.035 rad progressively slows the path clock to
+   25% at 0.075 rad. Recovery is gradual. Above 0.10 rad the driver still
+   aborts immediately. These are experimental settings pending commissioning.
 4. While playing, use `motion_speed_control` with
    `{"action":"preset","preset":"0.5x"}` or
    `{"action":"set_speed","speed_scale":1.5}`. Use `info` or the UI-visible
    `status` alias to report requested, target and instantaneous clock rates,
-   bounds and position, not measured motor speeds.
+   bounds and position, not measured motor speeds. During playback
+   segment_max_speed_scale is the local limit, tracking_scale is the additional
+   feedback factor, and max_speed_scale is the user request ceiling. Stored
+   clips report the fastest uniform rate that fits every interval.
    Speed queries return `state=ready`, `active`, `replay_state` and, while
    active, the replay's `action_id`. A transport failure returns `state=error`
    and a machine-readable `code`. Never infer a new speed from a timeout.
-5. Poll `action_recording.info` (under the `replay` key) for terminal state.
+5. Select `status` on `action_recording` in the canvas or read the
+   `replay` field of `action_recording.info`. On tracking_error check
+   tracking_joint, target_rad, measured_rad, feedback_age_ms, phase and
+   position_s. The failed target was withheld. The speed card also returns
+   these details after a fault. No Decision Core connection is needed for
+   a direct card query.
    Use `action_recording.stop_replay` (UI-visible), `stop`, or `stop_playback`
    to stop an active local capture or replay. `commands_sent` only means the
    last command was published. Stop, interruption, loss of valid feedback or

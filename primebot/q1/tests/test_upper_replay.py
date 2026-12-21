@@ -87,9 +87,23 @@ class ReplayTest(unittest.TestCase):
         for a, b in zip([STAND] + self.commands, self.commands):
             self.assertLessEqual(abs(b[2] - a[2]), .015000001)
 
-    def test_over_budget_keeps_clip_without_starting_motion(self):
+    def test_one_fast_swing_no_longer_rejects_a_30_second_clip(self):
         self.owner.dispatch("capture", {"clip_name": "slow"})
         self.record_samples(1501, jump=.4)
+        self.assertAlmostEqual(self.play()["speed_scale"], .075)
+        self.advance(3100)
+        self.assertEqual(self.replay.state, "commands_sent")
+        self.assertAlmostEqual(max(q[2] for q in self.commands), STAND[2] + .4)
+        self.assertLess(len(self.commands), 3100)
+        self.assertEqual(self.replay.info()["position_s"], 30.)
+
+    def test_sustained_excessive_travel_still_rejected_before_motion(self):
+        self.owner.dispatch("capture", {})
+        for i in range(1501):
+            self.now += 20_000_000
+            pose = list(STAND)
+            pose[2] += (i % 2) * .4
+            self.replay.observe(self.now, tuple(pose))
         self.assertEqual(self.play()["error"], "replay_duration_exceeded")
         self.assertEqual(self.replay.info()["state"], "ready")
         self.assertFalse(self.commands)
@@ -114,8 +128,10 @@ class ReplayTest(unittest.TestCase):
         self.assertAlmostEqual(self.speed.dispatch("info", {})["position_s"], .6875)
         self.speed.dispatch("set_speed", {"speed_scale": 1.5})
         self.advance(50)
-        self.assertAlmostEqual(self.replay.info()["position_s"], 1.1875)
-        self.assertAlmostEqual(self.commands[-1][2], STAND[2] + .1625)
+        # Emit the exact peak instead of crossing it within one command tick.
+        self.assertAlmostEqual(max(q[2] for q in self.commands), STAND[2] + .2)
+        self.assertAlmostEqual(self.replay.info()["position_s"], 1.1781)
+        self.assertAlmostEqual(self.commands[-1][2], STAND[2] + .16438)
         self.advance(60)
         self.assertEqual(self.replay.state, "commands_sent")
         self.assertFalse(self.speed.dispatch("info", {})["active"])
@@ -162,9 +178,12 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(self.speed.dispatch("preset", {"preset": preset})["speed_scale"], scale)
 
     def test_clamp(self):
-        self.replay.maximum = 1.25
+        self.owner.dispatch("capture", {})
+        self.record_samples(51, jump=.024)
+        self.owner.dispatch("finish", {})
         result = self.play(2)
-        self.assertEqual((result["requested_speed_scale"], result["speed_scale"]), (2, 1.25))
+        self.assertEqual(result["requested_speed_scale"], 2)
+        self.assertAlmostEqual(result["speed_scale"], 1.25)
 
     def test_stop(self):
         self.play()
@@ -227,9 +246,12 @@ class ReplayTest(unittest.TestCase):
         self.advance(4)
         self.assertEqual(self.replay.info()["position_s"], 0.)
         self.assertAlmostEqual(self.commands[-1][2], STAND[2] + .006)
-        self.assertEqual(self.speed.dispatch("preset", {"preset": "1x"})["error"], "approach_in_progress")
+        queued = self.speed.dispatch("preset", {"preset": "1x"})
+        self.assertEqual(queued["phase"], "approach")
+        self.assertEqual(queued["requested_speed_scale"], 1.)
+        self.assertEqual(queued["current_speed_scale"], 0.)
         self.advance(5)
-        self.assertAlmostEqual(self.replay.info()["position_s"], .02, places=7)
+        self.assertAlmostEqual(self.replay.info()["position_s"], .0199, places=7)
         self.assertLessEqual(abs(self.commands[0][2] - initial[2]), .001501)
 
     def test_fixed_durations(self):
@@ -248,6 +270,68 @@ class ReplayTest(unittest.TestCase):
         self.now += 50_000_000
         self.replay.tick()
         self.assertEqual(self.replay.failure, "command_timing_fault")
+        self.assertFalse(self.commands)
+
+    def test_two_full_swings_with_delayed_feedback_and_speed_changes(self):
+        self.owner.dispatch("capture", {})
+        for i in range(201):
+            self.now += 20_000_000
+            pose = list(STAND)
+            pose[2] += min(i % 100, 100 - i % 100) * .022
+            self.replay.observe(self.now, tuple(pose))
+        self.owner.dispatch("finish", {})
+        self.play(2.)
+        positions, scales = [], []
+        for i in range(1000):
+            self.now += 10_000_000
+            if i % 2 == 0:  # 50 Hz, eight command ticks behind
+                self.replay.observe(self.now, self.commands[-8] if len(self.commands) >= 8 else STAND)
+            if i in (80, 150):
+                reply = self.speed.dispatch("preset", {"preset": "0.5x" if i == 80 else "2x"})
+                self.assertEqual(reply["state"], "playing")
+            self.replay.tick()
+            info = self.replay.info()
+            positions.append(info["position_s"])
+            scales.append(info["tracking_scale"])
+            if not self.replay.playing:
+                break
+        self.assertEqual(self.replay.state, "commands_sent")
+        self.assertLess(min(scales), 1.)
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(positions[-1], 4.)
+        self.assertLess(self.replay.max_tracking_rad, .10)
+        arm = [q[2] - STAND[2] for q in self.commands]
+        peaks = [b for a, b, c in zip(arm, arm[1:], arm[2:]) if a < b >= c]
+        self.assertEqual(len(peaks), 2)
+        for peak in peaks:
+            self.assertAlmostEqual(peak, 1.1, delta=.01)
+        self.assertLessEqual(max(abs(a-b) for a, b in zip(arm, arm[1:])), .015000001)
+        self.assertAlmostEqual(arm[-1], 0.)
+
+    def test_stalled_arm_still_trips_and_speed_card_preserves_fault(self):
+        self.play()
+        for _ in range(200):
+            self.now += 10_000_000
+            self.replay.observe(self.now, STAND)
+            self.replay.tick()
+            if not self.replay.playing:
+                break
+        count = len(self.commands)
+        for action, args in [("status", {}), ("preset", {"preset": "2x"})]:
+            reply = self.speed.dispatch(action, args)
+            self.assertEqual(reply["code"], "tracking_error")
+            self.assertEqual(reply["tracking_joint"], "left_shoulder_pitch_joint")
+            self.assertGreater(reply["tracking_rad"], .10)
+            self.assertLess(reply["position_s"], reply["duration_s"])
+            self.assertFalse(reply["active"])
+        self.advance(10)
+        self.assertEqual(len(self.commands), count)
+
+    def test_slowdown_does_not_extend_wall_clock_deadline(self):
+        self.play()
+        self.replay.started_ns -= 300 * NS
+        self.advance(1)
+        self.assertEqual(self.replay.failure, "replay_duration_exceeded")
         self.assertFalse(self.commands)
 
     def test_tracking_loss(self):

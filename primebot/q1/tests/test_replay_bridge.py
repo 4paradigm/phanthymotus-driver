@@ -99,6 +99,19 @@ class ReplayBridgeTest(unittest.TestCase):
             self.feed([j.position for j in self.sent[-1].joints] if self.sent else STAND)
             self.tick()
 
+    def test_canvas_status_reports_failure_without_restarting_playback(self):
+        schema = self.bundle.get_all_tools()[0]["inputSchema"]
+        self.assertIn("status", schema["properties"]["action"]["enum"])
+        self.assertEqual(self.call("status")["state"], "playing")
+        self.now += 10_000_000
+        self.feed(STAND[:-1] + (0.,))
+        self.tick()
+        result = self.call("status")
+        self.assertEqual(result["error"], "tracking_error")
+        self.assertEqual(result["tracking_joint"], UPPER[-1])
+        self.assertEqual(result["phase"], "trajectory")
+        self.assertFalse(self.sent)
+
     def test_command_sequence_and_interrupt(self):
         self.assertTrue(self.call("info")["output_enabled"])
         self.step(50)
@@ -108,7 +121,7 @@ class ReplayBridgeTest(unittest.TestCase):
         self.step(50)
         self.assertEqual(len(self.sent), 125)
         self.assertEqual([m.header.sequence for m in self.sent], list(range(1, 126)))
-        self.assertAlmostEqual(self.sent[-1].joints[3].position, STAND[3] + .1625)
+        self.assertAlmostEqual(self.sent[-1].joints[3].position, STAND[3] + .16438)
         for m in self.sent:
             self.assertEqual([j.name for j in m.joints], UPPER)
             self.assertEqual(tuple(j.position for j in m.joints[:2]), STAND[:2])
