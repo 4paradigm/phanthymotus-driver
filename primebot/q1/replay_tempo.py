@@ -8,6 +8,7 @@ import math
 import threading
 
 
+REPLAY_BUDGET_S = 300  # Includes alignment. Leave margin before the 345 s card deadline.
 SPEED_PRESETS = {'0.5x': .5, '0.75x': .75, '1x': 1., '1.05x': 1.05,
                  '1.1x': 1.1, '1.25x': 1.25, '1.5x': 1.5, '2x': 2.}
 

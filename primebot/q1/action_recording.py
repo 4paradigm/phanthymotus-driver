@@ -101,7 +101,7 @@ class ActionRecordingCard:
                                "Play a recording by name. Body control stays reserved until the Q1 confirms the end."),
             "stop_playback": ([], "Ask the Q1 to stop this driver's current playback or local variable-speed replay."),
             "capture_replay": (["clip_name"],
-                               "Start capturing a new local upper-body clip for variable-speed replay (in BIPED_CUSTOM_UPPER)."),
+                               "Capture up to 30 s of upper-body feedback. Auto-finish at 30 s; supply clip_name to persist."),
             "finish_replay_capture": (["clip_name"],
                                       "Validate and save the newly captured local clip for variable-speed replay."),
             "list_replays": ([], "List saved local variable-speed replay clips."),
@@ -130,7 +130,7 @@ class ActionRecordingCard:
                           "description": "Optional name (1 to 32 letters, digits, underscores or hyphens) to save or play a local variable-speed clip. Leave blank to use the latest clip."},
             "speed_scale": {"type": "number", "title": "Replay speed scale",
                             "minimum": ReplayTempo.MIN_SCALE, "maximum": ReplayTempo.MAX_SCALE, "default": 1.0,
-                            "description": "Initial playback multiplier (0.5x to 2.0x) for play_replay only."},
+                            "description": "Request 0.5x to 2.0x for play_replay. The joint speed cap can reduce actual playback below 0.5x."},
             "target_recording": {"type": "string", "title": "Current recording name",
                                  "description": "Enter the exact resource_key from list_recordings, e.g. Wave. "
                                                 "Omit the timestamp and .csv suffix."},

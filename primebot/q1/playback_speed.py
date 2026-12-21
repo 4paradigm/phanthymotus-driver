@@ -4,7 +4,7 @@ import time
 from uuid import uuid4
 
 from common.snapshot_archive import acp_notify
-from replay_tempo import ReplayTempo, SPEED_PRESETS, validate_speed_scale
+from replay_tempo import REPLAY_BUDGET_S, ReplayTempo, SPEED_PRESETS, validate_speed_scale
 
 
 class PlaybackSpeedCard:
@@ -67,7 +67,7 @@ class PlaybackSpeedCard:
             return {'state': 'error', 'code': reason, 'error': reason}
 
 
-REPLAY_TIMEOUT_S = 95
+REPLAY_TIMEOUT_S = REPLAY_BUDGET_S + 15
 REPLAY_POLL_S = .1
 
 
@@ -97,7 +97,7 @@ class ReplayController:
         self._lock = threading.Lock()
         self._active = None
         # Leave room for the final stop RPC and ACP before Core's deadline.
-        # The longest valid clip at minimum speed takes 60 s plus alignment.
+        # Allow two seconds beyond the preflight budget for polling and final ticks.
         # Budget 1 s each for the last poll and stop, 3 x 3 s for ACP,
         # and 0.5 + 1 s retry backoff, rounded up to whole seconds.
         self._timeout = REPLAY_TIMEOUT_S - 13

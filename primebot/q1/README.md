@@ -578,8 +578,16 @@ transition, file import or robot-side save is performed.
    clip (or omit `clip_name` to replay the latest clip). The 100 Hz MC command
    keeps both waist joints at their measured starting angles and interpolates
    eight arm joints. Clips must last 1–30 s, stay within the SDK joint limits,
-   and stay at or below 1.5 rad/s during capture (no fixed stand-pose envelope
-   restriction). Any live-to-first-frame arm offset is aligned smoothly at up
+   and pass feedback validation. At 30 s of sample time, capture automatically
+   validates the last in-range frame and the preceding trajectory. Named clips
+   are saved (check persisted), unnamed clips stay in memory. A late finish
+   returns the result and can supply a missing name. During capture, info reports
+   captured_s, remaining_s and captured_frames for this take only.
+   Fast demonstrations are accepted. Playback caps every requested multiplier
+   at 1.5 rad/s divided by the peak recorded joint speed, even below 0.5x.
+   If alignment plus playback at the slowest allowed rate exceeds 300 s,
+   replay_duration_exceeded is returned before any command is sent.
+   Any live-to-first-frame arm offset is aligned smoothly at up
    to 0.15 rad/s before the recording clock starts. Speed changes are refused
    in this phase. Peak recorded speed constrains the allowed multiplier. Each
    recorded arm position, loaded clip and outgoing target must satisfy the SDK

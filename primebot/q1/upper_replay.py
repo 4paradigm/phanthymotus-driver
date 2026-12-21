@@ -6,14 +6,15 @@ from pathlib import Path
 import time
 
 from joints import JOINT_NAMES, STAMP_MAX_FUTURE
-from replay_tempo import ReplayTempo, validate_speed_scale
+from replay_tempo import REPLAY_BUDGET_S, ReplayTempo, validate_speed_scale
 
 UPPER = JOINT_NAMES[12:]
 UPPER_TOPIC = "/upper_body_joint_states"
 STAND_TOLERANCE = .05  # rad, retained as SDK stand reference constant
 # SDK custom-upper example stand pose, radians. Keep the waist at its live position.
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
-VELOCITY = 1.5  # max arm joint speed during capture and retimed playback, rad/s
+CAPTURE_SECONDS = 30
+VELOCITY = 1.5  # Maximum retimed arm joint speed, rad/s
 DEFAULT_REPLAY_DIR = "/opt/phanthy-motus/data/q1_replays"
 NS = 1_000_000_000
 MAX_SOURCE_FUTURE_NS = int(STAMP_MAX_FUTURE * NS)
@@ -69,12 +70,10 @@ def _validate_frames(frames):
     duration_ns = normalized[-1][0] - normalized[0][0]
     if duration_ns < NS:
         raise ValueError("capture_too_short")
-    if duration_ns > 30 * NS:
+    if duration_ns > CAPTURE_SECONDS * NS:
         raise ValueError("capture_gap_or_timeout")
     peak = max(distance(a, b) * NS / (tb - ta)
                for (ta, a), (tb, b) in zip(normalized, normalized[1:]))
-    if peak > VELOCITY:
-        raise ValueError("trajectory_too_fast")
     base_t = normalized[0][0]
     rel_frames = [(t - base_t, q) for t, q in normalized]
     maximum = min(2., VELOCITY / peak) if peak else 2.
@@ -92,6 +91,7 @@ class UpperReplay:
         self.clips = {}
         self.current_clip = None
         self.pending_clip_name = None
+        self.auto_finished = False
         self.state = "idle"
         self.failure = None
         # Owned here rather than by the ROS callback so a new capture/play can
@@ -199,8 +199,18 @@ class UpperReplay:
             gap = stamp - self.capture[-1][0]
             if gap < 20_000_000:
                 return
-            if gap > 100_000_000 or stamp - self.capture[0][0] > 30 * NS:
+            if gap > 100_000_000:
                 self.abort("capture_gap_or_timeout")
+                return
+            elapsed = stamp - self.capture[0][0]
+            if elapsed >= CAPTURE_SECONDS * NS:
+                if elapsed == CAPTURE_SECONDS * NS:
+                    self.capture.append((stamp, pose[2:]))
+                try:
+                    self.finish()
+                    self.auto_finished = True
+                except ValueError as exc:
+                    self.abort(str(exc))
                 return
         self.capture.append((stamp, pose[2:]))
 
@@ -215,18 +225,24 @@ class UpperReplay:
         name = clip_name or self.pending_clip_name
         self.maximum = maximum
         self.frames = rel_frames
-        self.current_clip = name
         if name:
-            persisted = self._persist_clip(name, rel_frames, maximum)
-            self.clips[name] = {
-                "frames": rel_frames,
-                "duration_s": rel_frames[-1][0] / NS,
-                "max_speed_scale": maximum,
-                "persisted": persisted,
-            }
+            self._save_named(name)
+        else:
+            self.current_clip = None
         self.capture = None
         self.pending_clip_name = None
         self.state = "ready"
+
+    def _save_named(self, name):
+        self.current_clip = name
+        rel_frames, maximum = self.frames, self.maximum
+        persisted = self._persist_clip(name, rel_frames, maximum)
+        self.clips[name] = {
+            "frames": rel_frames,
+            "duration_s": rel_frames[-1][0] / NS,
+            "max_speed_scale": maximum,
+            "persisted": persisted,
+        }
 
     def list_clips(self):
         rows = [
@@ -285,17 +301,22 @@ class UpperReplay:
             "rejected_capture_samples": self.rejected,
         }
         if self.capture is not None:
-            result["captured_frames"] = len(self.capture)
-            if self.capture:
-                result["captured_s"] = (self.capture[-1][0] - self.capture[0][0]) / NS
+            elapsed = (self.capture[-1][0] - self.capture[0][0]) / NS if self.capture else 0.
+            result.update(frames=len(self.capture), captured_frames=len(self.capture),
+                          captured_s=elapsed, remaining_s=CAPTURE_SECONDS - elapsed)
+            if self.pending_clip_name:
+                result["clip_name"] = self.pending_clip_name
+            result["saved_clips"] = len(self.clips)
+            return result
+        if self.auto_finished and self.state == "ready":
+            result.update(auto_finished=True, remaining_s=0, captured_s=self.frames[-1][0] / NS,
+                          captured_frames=len(self.frames))
         if self.failure:
             result["error"] = self.failure
         if self.current_clip:
             result["clip_name"] = self.current_clip
             if self.current_clip in self.clips:
                 result["persisted"] = self.clips[self.current_clip]["persisted"]
-        elif self.pending_clip_name:
-            result["clip_name"] = self.pending_clip_name
         result["saved_clips"] = len(self.clips)
         if self.frames:
             result.update(duration_s=self.frames[-1][0] / NS, max_speed_scale=self.maximum)
@@ -327,10 +348,20 @@ class UpperReplay:
                 return self.speed_info()
             elif action == "list_clips":
                 return self.list_clips()
-            elif action == "finish" and self.capture is not None:
+            elif action == "finish":
                 clip_name = self._resolve_clip_name(args)
-                self.feedback(now)
-                self.finish(clip_name=clip_name)
+                if self.capture is not None:
+                    self.feedback(now)
+                    self.finish(clip_name=clip_name)
+                elif self.auto_finished and self.state == "ready":
+                    if clip_name and not self.current_clip:
+                        self._save_named(clip_name)
+                    elif clip_name and clip_name != self.current_clip:
+                        raise ValueError("capture_already_saved")
+                elif self.playing:
+                    raise ValueError("replay_busy")
+                else:
+                    raise ValueError(self.failure or "no_active_capture")
             elif self.playing or self.capture is not None:
                 raise ValueError("replay_busy")
             elif action == "delete_clip":
@@ -344,6 +375,7 @@ class UpperReplay:
                 clip_name = self._resolve_clip_name(args)
                 self.feedback(now)
                 self.capture, self.failure, self.state = [], None, "capturing"
+                self.auto_finished = False
                 self.pending_clip_name = clip_name
                 self.reset_stats()
                 self.last_source = None
@@ -355,25 +387,32 @@ class UpperReplay:
                     entry = self.clips.get(clip_name)
                     if entry is None:
                         raise ValueError("replay_clip_not_found")
-                    rel_frames, maximum = _validate_frames(entry["frames"])
-                    self.frames = rel_frames
-                    self.maximum = maximum
-                    self.current_clip = clip_name
-                elif not self.frames:
+                    frames, maximum = _validate_frames(entry["frames"])
+                else:
+                    frames, maximum, clip_name = self.frames, self.maximum, self.current_clip
+                if not frames:
                     raise ValueError("confirmed_recording_required")
                 scale = validate_speed_scale(args.get("speed_scale", 1.))
                 self.check()
                 pose = self.feedback(now)
                 check_limits(UPPER, pose)
+                approach_ns = math.ceil(distance(pose[2:], frames[0][1]) * NS / .15)
+                # Below 0.5x the trajectory cap overrides even the lowest UI preset.
+                minimum = min(ReplayTempo.MIN_SCALE, maximum)
+                required_s = (approach_ns + frames[-1][0] / minimum) / NS
+                if required_s > REPLAY_BUDGET_S:
+                    return {"error": "replay_duration_exceeded", "accepted": False,
+                            "required_s": required_s, "budget_s": REPLAY_BUDGET_S,
+                            "max_speed_scale": maximum}
+                self.frames, self.maximum, self.current_clip = frames, maximum, clip_name
                 self.reset_stats()
                 self.action_id = args.get("_action_id")
                 self.waist, self.last, self.index = pose[:2], now, 1
+                self.initial, self.approach_ns = pose[2:], approach_ns
+                self.auto_finished = False
                 self.requested, self.failure, self.state = scale, None, "playing"
-                # Align before the recording clock starts. This phase is never retimed.
-                self.initial = pose[2:]
-                self.approach_ns = math.ceil(distance(self.initial, self.frames[0][1]) * NS / .15)
                 self.start_ns = now + self.approach_ns
-                self.tempo = ReplayTempo(self.start_ns, self.maximum, initial_scale=scale)
+                self.tempo = ReplayTempo(self.start_ns, self.maximum, min_scale=minimum, initial_scale=scale)
                 self.last_source = None
             else:
                 raise ValueError("invalid_replay_action")

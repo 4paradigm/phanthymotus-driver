@@ -41,6 +41,65 @@ class ReplayTest(unittest.TestCase):
             self.replay.observe(self.now, self.commands[-1] if self.commands else STAND)
             self.replay.tick()
 
+    def record_samples(self, count, step=20_000_000, jump=0.):
+        for i in range(count):
+            self.now += step
+            pose = list(STAND)
+            if i == 1:
+                pose[2] += jump
+            self.replay.observe(self.now, tuple(pose))
+
+    def test_auto_finish_and_late_finish_at_34_seconds(self):
+        self.replay._persist_clip = Mock(return_value=True)
+        start = self.owner.dispatch("capture", {"clip_name": "wave"})
+        self.assertEqual((start["frames"], start["remaining_s"]), (0, 30))
+        self.assertNotIn("persisted", start)
+        self.record_samples(501)
+        self.assertEqual(self.replay.info()["remaining_s"], 20)
+        self.record_samples(1000)
+        self.assertEqual(self.replay.info()["state"], "ready")
+        self.now += 4 * NS
+        reply = self.owner.dispatch("finish", {})
+        self.assertTrue(reply["auto_finished"] and reply["persisted"])
+        self.assertEqual((reply["duration_s"], reply["clip_name"]), (30, "wave"))
+        self.replay._persist_clip.assert_called_once()
+        self.assertFalse(self.commands)
+
+    def test_crossing_limit_keeps_last_valid_frame_and_accepts_late_name(self):
+        self.owner.dispatch("capture", {})
+        self.record_samples(1306, step=23_000_000)
+        reply = self.owner.dispatch("finish", {"clip_name": "late"})
+        self.assertEqual(reply["clip_name"], "late")
+        self.assertTrue(29.97 < reply["duration_s"] <= 30)
+        self.assertTrue(reply["auto_finished"])
+
+    def test_fast_clip_retimed_below_ui_minimum_even_after_speed_change(self):
+        self.owner.dispatch("capture", {"clip_name": "quick"})
+        self.record_samples(51, jump=.1)
+        saved = self.owner.dispatch("finish", {})
+        self.assertAlmostEqual(saved["max_speed_scale"], .3)
+        started = self.owner.dispatch("play", {"confirm": True, "clip_name": "quick"})
+        self.assertAlmostEqual(started["speed_scale"], .3)
+        self.advance(2)
+        self.assertAlmostEqual(self.speed.dispatch("preset", {"preset": "2x"})["speed_scale"], .3)
+        self.advance(340)
+        self.assertEqual(self.replay.state, "commands_sent")
+        for a, b in zip([STAND] + self.commands, self.commands):
+            self.assertLessEqual(abs(b[2] - a[2]), .015000001)
+
+    def test_over_budget_keeps_clip_without_starting_motion(self):
+        self.owner.dispatch("capture", {"clip_name": "slow"})
+        self.record_samples(1501, jump=.4)
+        self.assertEqual(self.play()["error"], "replay_duration_exceeded")
+        self.assertEqual(self.replay.info()["state"], "ready")
+        self.assertFalse(self.commands)
+
+    def test_finish_preserves_capture_fault(self):
+        self.owner.dispatch("capture", {})
+        self.now += NS
+        self.replay.tick()
+        self.assertEqual(self.owner.dispatch("finish", {})["error"], "stale_joint_feedback")
+
     def test_retime(self):
         action_id = self.play()["action_id"]
         self.advance(50)
