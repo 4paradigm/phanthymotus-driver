@@ -165,8 +165,12 @@ newest pose, so every reading is averaged rather than sampled.
   robot's heading rather than a fixed axis. The node's own pose change is not
   taken as evidence, as README_dev.md ("Verifying `frame`") rules out. The
   readings are in `info()` under `odom_measured`.
-- **Not yet measured**: the scale of the twist and of the pose against ground
-  truth, which takes a tape-measured walk and a full turn in place.
+- The scale was checked against ground truth on 2026-12-21: a walk
+  tape-measured at a little over 3 m read 3.02 m in the pose and 2.99 m
+  integrated, and a turn in place back to its start heading read -353°
+  integrated and -354° in the pose while shifting 0.10 m. Both are within about
+  2% of the tape and of the full circle, inside the 20% margin navi's stuck
+  detector works with.
 - `pose` is dead reckoning from wherever the node started (`pose_drift`:
   `unbounded`), in the node's own frame (`vendor.frame_id`). It is not a map
   pose; `controlled_spatial` is the card for that.

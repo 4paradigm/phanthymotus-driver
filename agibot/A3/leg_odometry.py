@@ -22,8 +22,8 @@ this body frame has x forward and y left was checked on the robot the same
 day by a strafe and by a walk after a turn, in which the integrated twist
 followed the robot's heading; the readings are in ``LegOdometryStream.MEASURED``.
 The node's own pose change is not taken as evidence (README_dev.md, "Verifying
-``frame``"). The scale of the twist and of the pose against ground truth is not
-measured yet.
+``frame``"). The scale was checked against a tape and a full turn on 2026-12-21
+and read within about 2%.
 """
 
 from __future__ import annotations
@@ -65,8 +65,9 @@ class LegOdometryStream:
 
     # What the robot test of 2026-12-18 settled, surfaced by the card's info().
     MEASURED = ("frame=body 已于 2026-12-18 在 A3 真机确认（左横移 1.03 m 读作左移 1.01 m；"
-                "右转约 80° 后直行，读数始终为前进）。速度和位姿相对真实距离、wz 相对真实角度的"
-                "比例尚未用卷尺和原地整圈验证。")
+                "右转约 80° 后直行，读数始终为前进）。2026-12-21 对照外部基准复核：卷尺量得略多于"
+                " 3 m 的直走，位姿读 3.02 m、速度积分 2.99 m；原地转回原朝向的一整圈，转向积分"
+                " -353°，与 360° 相差约 2%。")
 
     def __init__(self, config=None):
         config = config or {}
