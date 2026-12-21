@@ -358,16 +358,6 @@ class MyPlugin:
         return None
 ```
 
-### Optional stream preview in `info`
-
-For a card with several outputs, the `info` result may include a
-`preview_topic` string. It must exactly match a resolved `topic` in the
-same instance's `topic_out` array. The canvas opens that output in its
-declared format for “查看数据流”. If the hint is missing or does not match,
-the canvas uses the first resolved output. Older canvases ignore the hint.
-Omit it when the preferred publisher is unavailable. Keep the order of
-`topic_out` stable because saved connections identify ports by index.
-
 ### dispatch() Return Value Format (CRITICAL)
 
 **`dispatch()` must return a plain Python dict (or `None`).** The MCP HTTP handler automatically wraps it:

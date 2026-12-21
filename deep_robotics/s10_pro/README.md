@@ -190,12 +190,15 @@ back to receipt time. Each sample carries its own provenance.
 
 Output 1 at `/{namespace}/state/odometry` follows the Tianyi loco_state JSON
 layout. The driver waits for the first MotionInfo before publishing snapshots.
-The `read` action returns a copy of the latest snapshot, with unavailable
-fields while waiting. The `info` action includes both ports in wire order,
-sample age, observed rates and errors. These actions do not enable LIO.
-When the second publisher is available, `preview_topic` selects output 1
-in [compatible canvases](https://github.com/4paradigm/phanthymotus/pull/543).
-Older canvases still preview output 0.
+The existing “查看数据流” button opens output 0. In “监控”, select the
+`state/odometry` stream and use “最新” or “日志” for the second output.
+Both streams belong to the same card. There is no extra action or control.
+
+The `info` action reports outputs in wire order, sample age, observed rates
+and errors. If the second publisher cannot start, only output 0 is listed.
+Snapshot and publication failures set `errors.output` with the failing stage
+and exception type. A new successful motion publication clears the error.
+Repeated failures are logged at most once per stage per minute.
 
 - `available` requires fresh position, attitude and measured velocity.
   Position and RPY come from two consecutive valid odometry samples.

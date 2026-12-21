@@ -701,7 +701,7 @@ def test_camera_ros_topics_are_not_subscribed(monkeypatch):
     sensor_msg.PointCloud2 = type("PointCloud2", (), {})
     monkeypatch.setitem(__import__("sys").modules, "sensor_msgs.msg", sensor_msg)
     nodes = device.S10Nodes.__new__(device.S10Nodes)
-    nodes._display_pose = device.DisplayOdometry()
+    nodes.publishers = {}
     subscriptions = []
     nodes.robot = SimpleNamespace(
         get_topic_names_and_types=lambda: [

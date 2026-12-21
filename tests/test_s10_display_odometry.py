@@ -493,29 +493,27 @@ def test_preview_distinguishes_pose_loss_from_chassis_attitude(rig):
     assert q["imu"]["euler_angle"][2] == pytest.approx(math.pi/2)
 
 
-def action(rig, name):
-    return rig.bundle.dispatch("odom", {"action": name})
+OUTPUTS = [{"topic": "/test/state/odom", "format": "state/odom"},
+           {"topic": "/test/state/odometry", "format": "data/json"}]
 
 
-def test_snapshot_lifecycle_and_read_only_health(rig, monkeypatch):
-    initial = action(rig, "read")
-    assert not initial["available"] and initial["sample_timestamps_ms"] == {}
-    assert initial["timestamp_ms"] is None and initial["length"] is None
-    assert action(rig, "info")["samples"] == 0
-    assert action(rig, "info")["last_sample_ago_ms"] is None
+def odom_info(rig):
+    return rig.bundle.dispatch("odom", {"action": "info"})
+
+
+def test_snapshot_lifecycle_and_health(rig, monkeypatch):
+    initial = odom_info(rig)
+    assert initial["state"] == "waiting" and initial["samples"] == 0
+    assert not initial["available"] and initial["last_sample_ago_ms"] is None
     for _ in range(3):
-        rig.nodes._odom_timeout()
+        rig.nodes._publish_odom_state()
     assert not rig.nodes.publishers["odom_state"].messages
     assert not rig.nodes.publishers["odom"].messages
     for i in range(5):
         ms = i * 50
         expected = rig.send(ms, pose(ms, (.05*i, 0., 0.)), inertial=True)
-    changed = action(rig, "read")
-    changed["position"][0] = 1000
-    changed["errors"]["bogus"] = "bad"
-    assert action(rig, "read") == expected
-    info = action(rig, "info")
-    assert info["preview_topic"] == "/test/state/odometry"
+    info = odom_info(rig)
+    assert info["topic_out"] == OUTPUTS
     assert info["available"] and info["samples"] == 5 and info["state"] == "running"
     assert info["last_sample_ago_ms"] == 0
     assert info["odom_interface"]["provides"] == ["vx", "vy", "wz"]
@@ -525,11 +523,12 @@ def test_snapshot_lifecycle_and_read_only_health(rig, monkeypatch):
     assert info["sampling"]["transport"] == "ros2"
     assert len(rig.nodes.publishers["odom_state"].messages) == 5
     monkeypatch.setattr(time, "monotonic", lambda: 100.47)
-    view = action(rig, "read")
-    assert view["available"] and not view["imu"]["available"]
+    view = odom_info(rig)
+    assert view["available"]
     assert view["errors"]["imu"] == "stale_chassis_imu"
     monkeypatch.setattr(time, "monotonic", lambda: 100.86)
-    stale = action(rig, "read")
+    rig.nodes._publish_odom_state()
+    stale = last(rig.nodes, "odom_state")
     assert not stale["available"] and stale["velocity"] == [None]*3
     assert stale["displacement"] is stale["rpy"] is stale["position"] is None
     assert stale["motion_status"] == "unknown" and stale["v"] is stale["w"] is None
@@ -537,10 +536,9 @@ def test_snapshot_lifecycle_and_read_only_health(rig, monkeypatch):
     assert stale["sample_timestamps_ms"] == expected["sample_timestamps_ms"]
     assert stale["timestamp_ms"] == expected["timestamp_ms"]
     assert set(stale["errors"]) == {"speed", "pose", "length", "imu"}
-    rig.nodes._odom_timeout()
-    assert last(rig.nodes, "odom_state") == stale
+    assert len(rig.nodes.publishers["odom_state"].messages) == 6
     assert len(rig.nodes.publishers["odom"].messages) == 5
-    info = action(rig, "info")
+    info = odom_info(rig)
     assert info["samples"] == 5 and info["last_sample_ago_ms"] == 660
     assert info["sampling"]["pose_speed_hz"] == 0.
     assert not info["available"] and info["errors"] == stale["errors"]
@@ -600,19 +598,17 @@ def test_native_resume_with_live_motion_clock(rig):
     assert b["length"] == pytest.approx(.2) and b["child_frame_id"] == ""
 
 
-def test_odom_tool_declares_only_supported_actions(pro_rpc):
+def test_odom_retains_original_card_layout(pro_rpc):
     tools = pro_rpc("tools/list", {})["result"]["tools"]
-    schema = next(t for t in tools if t["name"] == "odom")["inputSchema"]
-    actions = {"start", "stop", "info", "read"}
-    assert schema["required"] == ["action"]
-    assert set(schema["properties"]["action"]["enum"]) == actions
-    assert set(schema["x-action-params"]) == actions
-    assert all(not item["params"] for item in schema["x-action-params"].values())
+    card, = (t for t in tools if t["name"] == "odom")
+    assert card["type"] == "sensor" and not card["multiInstance"]
+    assert card["inputSchema"] == {"type": "object", "properties": {}}
+    assert card["topic_out"] == OUTPUTS
 
 
 def test_odom_interface_tracks_the_original_velocity_clock(rig):
     from common.odom import parse_interface
-    initial = parse_interface(action(rig, "info")["odom_interface"])
+    initial = parse_interface(odom_info(rig)["odom_interface"])
     assert initial.timing == {"stamp_source": "received"}
     assert initial.rate_hz == 20 and initial.provides == ("vx", "vy", "wz")
     for ms, msg, source in [(0, stamped_speed(0), "robot"),
@@ -621,7 +617,7 @@ def test_odom_interface_tracks_the_original_velocity_clock(rig):
                             (150, stamped_speed(150), "robot")]:
         rig.send(ms, motion=msg)
         port = last(rig.nodes, "odom")
-        interface = parse_interface(action(rig, "info")["odom_interface"])
+        interface = parse_interface(odom_info(rig)["odom_interface"])
         assert interface.timing == {"stamp_source": source}
         assert port["vendor"]["stamp_source"] == source
         assert port["pose"] is None
@@ -638,36 +634,102 @@ def test_reader_warning_limit_survives_retries(rig, capsys, monkeypatch):
     assert logs.count("LIO mileage unavailable") == 1
 
 
-def test_preview_isolation_and_http(pro_rpc, pro_bundle, monkeypatch):
+@pytest.mark.parametrize("stage", ["snapshot", "publish"])
+def test_secondary_output_failure_is_reported_and_recovers(stage, pro_bundle, pro_rpc,
+                                                           monkeypatch, capsys):
     nodes = pro_bundle.nodes
-    def call(action):
-        reply = pro_rpc("tools/call", {"name":"odom", "arguments":{"action":action}})
-        return json.loads(reply["result"]["content"][0]["text"])
+
     def fail(*args):
-        raise RuntimeError("secondary bridge")
-    monkeypatch.setattr(nodes.publishers["odom_state"], "publish", fail)
+        raise RuntimeError("private payload")
+
+    def info():
+        reply = pro_rpc("tools/call", {"name": "odom", "arguments": {"action": "info"}})
+        return json.loads(reply["result"]["content"][0]["text"])
+
     nodes.robot.subscriptions["/IMU"](imu())
-    nodes.robot.subscriptions["/MOTION_INFO"](speed())
+    with monkeypatch.context() as mp:
+        if stage == "snapshot":
+            mp.setattr(nodes._odom_telemetry, "motion", fail)
+        else:
+            mp.setattr(nodes.publishers["odom_state"], "publish", fail)
+        for sec in (0, 1, 59, 60):
+            mp.setattr(time, "monotonic", lambda: float(sec))
+            nodes.robot.subscriptions["/MOTION_INFO"](speed())
+
+    error = f"odom_{stage}_failed: RuntimeError"
+    logs = capsys.readouterr().out
+    assert logs.count(error) == 2 and "private payload" not in logs
+    status = info()
+    assert status["state"] == "error" and not status["available"]
+    assert status["errors"]["output"] == error
+    assert status["topic_out"] == OUTPUTS
+    assert nodes.stream_status()["odom_state"]["dropped"] == 4
     assert last(nodes, "imu")["angular_velocity_z"] == -.03
     assert last(nodes, "loco_state") == speed()["data"]
+    assert len(nodes.publishers["odom"].messages) == 4
     assert last(nodes, "odom")["twist"] == [-.2, .07, None, None, None, -.03]
-    assert nodes.stream_status()["odom_state"]["dropped"] == 1
-    s = call("read")
-    assert len(s) == 22 and s["v"] == -.2 and s["length"] is None
-    info = call("info")
-    assert info["topic_out"] == [{"topic":"/test/state/odom", "format":"state/odom"},
-                                 {"topic":"/test/state/odometry", "format":"data/json"}]
-    assert info["samples"] == 1 and info["preview_topic"] == "/test/state/odometry"
-    assert "length" in info["errors"]
+    nodes.robot.subscriptions["/MOTION_INFO"](speed())
+    assert "output" not in info()["errors"]
+    sample = last(nodes, "odom_state")
+    assert len(sample) == 22 and sample["v"] == -.2 and sample["length"] is None
 
 
-def test_missing_preview_publisher_keeps_original_odom_readable(pro_bundle, monkeypatch):
+def test_timer_does_not_clear_output_error(rig, monkeypatch):
+    rig.send(0, pose(0))
+    monkeypatch.setattr(time, "monotonic", lambda: 101.)
+
+    def fail():
+        raise ValueError()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(rig.nodes._odom_telemetry, "timeout_snapshot", fail)
+        rig.nodes._publish_odom_state()
+    rig.nodes._publish_odom_state()
+    assert not last(rig.nodes, "odom_state")["available"]
+    assert odom_info(rig)["errors"]["output"] == "odom_snapshot_failed: ValueError"
+    rig.send(1100)
+    assert "output" not in odom_info(rig)["errors"]
+
+
+def test_publisher_init_failure_only_advertises_original_port(s10_ros, monkeypatch, capsys):
+    device, ros2 = s10_ros
+    create = device.CoreBridge.create_publisher
+
+    def create_publisher(self, lane, *args, **kwargs):
+        if lane == "odom_state":
+            raise OSError("private payload")
+        return create(self, lane, *args, **kwargs)
+
+    monkeypatch.setattr(device.CoreBridge, "create_publisher", create_publisher)
+    cameras = {k: "rtsp://example/" + k for k in device.CAMERA_LANES}
+    nodes = device.S10Nodes({"camera_rtsp": cameras, "media_workers": True}, "test", ros2)
+    try:
+        sensor = device.S10StatePlugin(NS(start=lambda: None), nodes)
+        assert "odom_state" not in nodes.topics and "odom_state" not in nodes.publishers
+        card = next(t for t in sensor.get_tools() if t["name"] == "odom")
+        assert card["topic_out"] == OUTPUTS[:1]
+        for action in ("start", "stop", "info"):
+            result = sensor.dispatch(action, {"_tool_name": "odom"})
+            assert result["topic_out"] == OUTPUTS[:1]
+        assert result["state"] == "error" and not result["available"]
+        assert result["errors"]["output"] == "odom_publisher_init_failed: OSError"
+        logs = capsys.readouterr().out
+        assert logs.count(result["errors"]["output"]) == 1 and "private payload" not in logs
+        nodes.robot.subscriptions["/IMU"](imu())
+        nodes.robot.subscriptions["/MOTION_INFO"](speed())
+        assert last(nodes, "imu")["angular_velocity_z"] == -.03
+        assert last(nodes, "odom")["twist"] == [-.2, .07, None, None, None, -.03]
+        assert last(nodes, "loco_state") == speed()["data"]
+    finally:
+        nodes.close()
+
+
+def test_missing_publisher_keeps_original_odom_available(pro_bundle, monkeypatch):
     nodes = pro_bundle.nodes
     monkeypatch.delitem(nodes.publishers, "odom_state")
     nodes.robot.subscriptions["/MOTION_INFO"](speed())
-    info = pro_bundle.bundle.dispatch("odom", {"action": "info"})
-    assert info["topic_out"][0] == {"topic": "/test/state/odom", "format": "state/odom"}
-    assert "preview_topic" not in info
-    assert info["errors"]["output"] == "odom_preview_publisher_unavailable"
+    info = odom_info(pro_bundle)
+    assert info["topic_out"] == OUTPUTS[:1]
+    assert info["errors"]["output"] == "odom_publisher_unavailable"
     assert last(nodes, "odom")["twist"] == [-.2, .07, None, None, None, -.03]
     assert last(nodes, "loco_state") == speed()["data"]

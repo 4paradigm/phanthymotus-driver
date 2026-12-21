@@ -184,10 +184,10 @@ class OdomTelemetry:
             errors["imu"] = "stale_chassis_imu"
         return sample
 
-    def read(self, *, timeout_only=False):
+    def timeout_snapshot(self):
         with self._lock:
             now = time.monotonic()
-            if timeout_only and (self._last is None or now - self._last <= MAX_AGE_S):
+            if self._last is None or now - self._last <= MAX_AGE_S:
                 return None
             return self._view(now)
 
