@@ -129,8 +129,12 @@ Agent Core starts connected cards with their input topic and does not forward
 additional start switches. In dry-run mode `info` reports simulated output and
 command status. Accepted live frames pass through the Q1 Driver's
 existing vendor process pipe. The shared sink owns frame freshness and speed policy;
-the vendor controller checks the motion state, fresh upright biped WALK telemetry,
-and chassis ownership before sending a command. `loco`, `loco_relative_move`, and `preset_postures` share this chassis
+the vendor controller checks the motion state, fresh upright biped telemetry, and
+chassis ownership before sending a command. If Q1 is safely standing in a switch-ready
+biped mode such as `BIPED_CUSTOM_UPPER`, the first nonzero servo frame starts one
+asynchronous transition to `BIPED_WALK_RUN`; no velocity is sent until both native
+and RPC state confirm WALK. The link remains responsive during this handoff, and a
+fresh zero frame cancels it. `loco`, `loco_relative_move`, and `preset_postures` share this chassis
 with `loco_servo`. All three base motion tools expose the same interrupt path;
 a motion interrupt calls `stop_move` on the timed and relative cards and pauses
 the velocity stream, while full interrupt uses the same stop actions. A platform
