@@ -443,15 +443,15 @@ put the degree range first so narrow cards show the safety limit. The old
 
 Before publishing a lift command (`set_position` or `home`), the `lifting`
 card checks clearance along the lift path from the measured height to the
-target height, in steps of at most 5 mm, using measured arm and gripper
+target height, in steps of at most 5 cm, using measured arm and gripper
 feedback. Gripper linkage
 poses use the bundled URDF's mimic joints; missing or stale gripper feedback
 rejects the command. Out-of-range samples such as the observed `-32.767`
 are discarded without refreshing the last valid sample or contributing to
 gripper settling. The collision primitives are
 convex boxes, and the `lifting` card translates the moving assembly vertically
-with the arms held fixed. An initial
-envelope overlap does not by itself prevent recovery.
+with the arms held fixed. A violation at any sampled height, including the
+initial height, rejects the command.
 Both lift actions are mutually exclusive with arm and gripper commands. Each commanded
 gripper blocks lift reservation until fresh post-command feedback is stable
 for 0.5 s at the target or after observed motion (including contact with an
@@ -512,12 +512,10 @@ requires active controllers and returns `waiting_for_data` with
 `feedback_unavailable_sides` when feedback is unavailable, without treating
 either side as settled.
 
-The card and driver keep the 0.40–0.65 m range narrowed in `ca4511a3`. The
-UniX AI Panther Pro controller itself accepts 0.10 m, but 0.10–0.40 m has no
-hardware observation yet and stays disabled. The gate samples the segment
-between the measured height and the target at most 5 mm apart, so an
-intermediate collision (for example the wider base above z≈0.064 m) is caught
-even when the target itself is clear.
+The card and driver match the Panther Pro controller limits of 0.10–0.65 m.
+A full-range move checks 12 heights including both endpoints. The 5 cm
+sampling interval is distinct from the 5 mm pair clearance. A narrow overlap
+between samples can go undetected.
 
 Recorded observations (2026-12-16, UTC+8): Canvas accepted a 0.64 m target
 at 16:00:25. At 16:01:00 the lift was rejected while the right gripper was

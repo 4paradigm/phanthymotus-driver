@@ -107,11 +107,12 @@ class PantherDriverTest(unittest.TestCase):
             raise RuntimeError("target collision")
 
         with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
-            for invalid in (0.05, 0.099, 0.35, 0.651, 0.72):
+            for invalid in (0.05, 0.099, 0.651, 0.72):
                 with self.assertRaisesRegex(ValueError, "position_m must be in"):
                     device.lifting({"position_m": invalid})
-            with self.assertRaisesRegex(RuntimeError, "arm motion is active"):
-                device.lifting(lift_request)
+            for allowed in (0.1, 0.35, 0.65):
+                with self.assertRaisesRegex(RuntimeError, "arm motion is active"):
+                    device.lifting({"position_m": allowed})
             device._arm_active = None
             device._check_lifting_motion = reject_lift
             with self.assertRaisesRegex(RuntimeError, "target collision"):
@@ -1464,7 +1465,7 @@ class PantherDriverTest(unittest.TestCase):
         config = (DRIVER / "config.yaml").read_text()
         main = (DRIVER / "main.py").read_text()
         self.assertIn('cmd_topics: ["/cmd_vel", "/cmd_vel_teleop"]', config)
-        self.assertIn("min_position_m: 0.4", config)
+        self.assertIn("min_position_m: 0.1", config)
         self.assertIn("max_position_m: 0.65", config)
         self.assertIn("yaw_min_deg: -90.0", config)
         self.assertIn("pitch_min_deg: -86.0", config)
@@ -1509,4 +1510,3 @@ class PantherDriverTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

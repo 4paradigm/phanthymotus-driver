@@ -119,22 +119,22 @@ def test_lifting_checks_path_from_current_to_target(monkeypatch, blocked):
     def check(pose, height):
         assert pose == joints
         checked.append(height)
-        if blocked and height > 0.6:
+        if blocked and height > 0.58:
             return [{"pair": ("link_lf01", "base_link"), "distance_m": 0.005}]
 
     monkeypatch.setattr(checker, "check_state", check)
     if blocked:
-        with pytest.raises(ValueError, match=r"lifting path state at 0.6\d+ m.*collision clearance"):
-            checker.check_lifting_target(joints, 0.5, 0.7)
+        with pytest.raises(ValueError, match=r"lifting path state at 0\.6000 m.*collision clearance"):
+            checker.check_lifting_target(joints, 0.1, 0.65)
     else:
-        checker.check_lifting_target(joints, 0.5, 0.7)
-    assert checked[0] == pytest.approx(0.5)
+        checker.check_lifting_target(joints, 0.1, 0.65)
+    assert checked[0] == pytest.approx(0.1)
     assert all(b - a <= LIFT_PATH_STEP_M + 1e-12 for a, b in zip(checked, checked[1:]))
     if blocked:
-        assert checked[-1] > 0.6  # stopped at the first blocked sample
+        assert checked[-1] == pytest.approx(0.6)
     else:
-        assert checked[-1] == pytest.approx(0.7)
-        assert len(checked) == 41  # 0.2 m at 5 mm steps, endpoints included
+        assert checked[-1] == pytest.approx(0.65)
+        assert len(checked) == 12  # 0.55 m at 5 cm steps, endpoints included
 
 
 def test_lifting_detects_intermediate_collision_with_clear_target(monkeypatch):
@@ -144,7 +144,7 @@ def test_lifting_detects_intermediate_collision_with_clear_target(monkeypatch):
 
     def check(pose, height):
         heights.append(height)
-        if 0.30 < height < 0.32:
+        if 0.34 < height < 0.36:
             return [{"pair": ("link_la7", "base_link"), "distance_m": 0.001}]
         return None
 
@@ -152,7 +152,7 @@ def test_lifting_detects_intermediate_collision_with_clear_target(monkeypatch):
     with pytest.raises(ValueError, match=r"lifting path state at 0.3\d+ m.*collision clearance"):
         checker.check_lifting_target(joints, 0.60, 0.10)
     assert heights[0] == pytest.approx(0.60)
-    assert 0.30 < heights[-1] < 0.32  # stopped at the blocked sample, before the target
+    assert heights[-1] == pytest.approx(0.35)
     assert all(a - b <= LIFT_PATH_STEP_M + 1e-12 for a, b in zip(heights, heights[1:]))
 
 

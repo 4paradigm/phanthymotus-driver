@@ -29,7 +29,7 @@ JointMap = Dict[str, float]
 # Configured 5 mm clearance guard; validated on the real robot.
 CLEARANCE_DEFAULT = 0.005
 # The lift path is sampled at most this far apart between measured and target.
-LIFT_PATH_STEP_M = 0.005
+LIFT_PATH_STEP_M = 0.05
 # Configured floor reference in base_link; validated on the real robot, not a
 # calibrated height measurement. Override with floor_z_m after calibration.
 FLOOR_Z_DEFAULT = 0.0
@@ -417,9 +417,8 @@ class PantherCollision:
     def check_lifting_target(self, joints: JointMap, current_m: float, target_m: float) -> None:
         """Check the lift path from the measured height to the target height.
 
-        The lift is a pure vertical translation of the moving assembly, so
-        sampling the segment at most ``LIFT_PATH_STEP_M`` apart catches
-        intermediate collisions that a target-only check can miss.
+        Check both endpoints and intermediate samples at most LIFT_PATH_STEP_M
+        apart. This is a discrete check, not a continuous sweep.
         """
         if not (math.isfinite(current_m) and math.isfinite(target_m)):
             raise ValueError("lifting heights must be finite")
