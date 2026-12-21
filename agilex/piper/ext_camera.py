@@ -28,7 +28,6 @@ from agilex.piper.camera_depth import (
     encode_depth,
     intrinsics as extract_intrinsics,
 )
-from common.camera_contract import optical_frame_id, stream_semantics
 from common.camera_info import build as build_camera_info
 
 log = logging.getLogger(__name__)
@@ -47,6 +46,30 @@ STALE_SECONDS = 3.0
 ENUM_CACHE_TTL_S = 2.0
 
 _last_enum_error: str | None = None
+
+
+def _frame_id(namespace: str, serial: str, channel: str) -> str | None:
+    if not serial:
+        return None
+    identity = f"serial_{serial}" if serial.isascii() and serial.isalnum() else f"hex_{serial.encode('utf-8').hex()}"
+    return f"{namespace}_{identity}_{channel}_optical"
+
+
+def _channel_metadata(namespace: str, serial: str, channel: str) -> dict[str, Any]:
+    semantics = {
+        "rgb": "color",
+        "depth": "native_depth_distance",
+        "infrared": "left_near_infrared_intensity_not_temperature",
+    }[channel]
+    info: dict[str, Any] = {
+        "frame_id": _frame_id(namespace, serial, channel),
+        "timestamp_source": "publication_clock",
+        "hardware_capture_timestamp_available": False,
+        "image_semantics": semantics,
+    }
+    if channel == "depth":
+        info.update(depth_aligned_to_rgb=False, depth_unit="mm", invalid_depth_value=0)
+    return info
 
 
 def _enumerate_in_child(result_queue: Any) -> None:
@@ -368,7 +391,7 @@ def _capture_once(
                     msg = CompressedImage()
                     msg.header.stamp.sec = sec
                     msg.header.stamp.nanosec = nsec
-                    msg.header.frame_id = optical_frame_id(namespace, serial_number, route.channel)
+                    msg.header.frame_id = _frame_id(namespace, serial_number, route.channel)
                     msg.format = fmt
                     msg.data = payload
                     publishers[key][1].publish(msg)
@@ -666,7 +689,7 @@ class PiperExtCameraPlugin:
         out = topic_out[0]
         return {
             **status,
-            **stream_semantics(self._namespace, cfg.get("device_path", "").removeprefix("realsense://"), channel),
+            **_channel_metadata(self._namespace, cfg.get("device_path", "").removeprefix("realsense://"), channel),
             "channel": channel,
             "device_path": cfg.get("device_path", ""),
             "topic_in": [],

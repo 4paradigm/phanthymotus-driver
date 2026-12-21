@@ -23,12 +23,13 @@ from agilex.piper.ext_camera import (
     PiperExtCameraPlugin,
     SharedRealSenseSession,
     _Route,
+    _channel_metadata,
     _drain_commands,
     _enumerate_in_child,
+    _frame_id,
     _terminate_process,
     encode_depth,
 )
-from common.camera_contract import optical_frame_id, stream_semantics
 
 
 class FakeCameraSession:
@@ -235,9 +236,9 @@ class PiperExtCameraTests(unittest.TestCase):
         self.assertEqual(ir["topic_out"][0], {"topic": "/piper/ext_camera/cam_ir/infrared", "format": "image/jpeg"})
         self.assertEqual(depth["camera_info"][0]["source"], "derived-from-K")
         self.assertEqual(len(depth["camera_info"][0]["K"]), 9)
-        for key, value in stream_semantics("piper", "263122075308", "depth").items():
+        for key, value in _channel_metadata("piper", "263122075308", "depth").items():
             self.assertEqual(depth[key], value)
-        self.assertEqual(optical_frame_id("piper", "263122075308", "rgb"), rgb["frame_id"])
+        self.assertEqual(_frame_id("piper", "263122075308", "rgb"), rgb["frame_id"])
 
         # Hyphen/underscore topic collision rejected
         with self.assertRaisesRegex(ValueError, "collides"):
