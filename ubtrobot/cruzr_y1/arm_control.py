@@ -705,9 +705,6 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 raise ValueError(self.home_preset_error)
             if not self.home_preset:
                 raise ValueError('arm_control_home_not_configured')
-            side = args.get('side', 'both')
-            if side != 'both':
-                raise ValueError('home_preset_requires_side_both')
             self._read_current_joints(ALL_ARM_JOINTS)
             instruction = {
                 'actionId': 'avatar/' + self.home_preset,

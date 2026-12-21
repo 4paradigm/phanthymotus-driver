@@ -530,12 +530,10 @@ class ArmControlTests(unittest.TestCase):
         self.assertEqual('error', res_blocked['state'])
         self.assertIn('home_preset_blocked', res_blocked['error'])
 
+        # Canvas forwards schema default side='left' even when home hides side; preset home ignores side.
         card_preset, worker_preset, gate_preset, events_p, done_p = self._make_card(cfg={'home_preset': 'avatar_downward'})
-        res_single = card_preset.dispatch('home', {'side': 'left', 'confirm_motion': True})
-        self.assertEqual('error', res_single['state'])
-        self.assertIn('home_preset_requires_side_both', res_single['error'])
-
-        res_preset = card_preset.dispatch('home', {'confirm_motion': True})
+        res_preset = card_preset.dispatch('home', {'side': 'left', 'confirm_motion': True})
+        self.assertEqual('both', res_preset['side'])
         self.assertEqual('running', res_preset['state'])
         self.assertEqual('avatar_downward', res_preset['preset_id'])
         self.assertIsNone(res_preset['target_deg'])
