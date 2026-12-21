@@ -430,6 +430,40 @@ class BaseMoveTest(unittest.TestCase):
         self.assertEqual(status, "completed")
         self.assertFalse(result["settled"])
 
+    def test_cancel_while_settling_reports_cancelled_without_a_correction(self):
+        for disable_trim, still in ((True, True), (False, False)):
+            self.notes.clear()
+            self.card.goal = None
+            self.card.trim_enabled = not disable_trim
+            answers = []
+            if still:
+                self.coast = [lambda: answers.append(self.card.dispatch("cancel", {}))]
+            else:
+                # The base never settles within settle_timeout_s; cancel comes meanwhile.
+                self.card._wait_still = lambda: (answers.append(self.card.dispatch("cancel", {})), False)[1]
+            with fake_ros():
+                r = self.card.dispatch("move_by", {"distance_m": 0.5})
+                handle = Handle()
+                self.sent("drive_on_heading")[-1][2].set(handle)
+                handle.result_future.set(SimpleNamespace(status=4))
+            self.assertEqual([a["state"] for a in answers], ["settling"])
+            self.assertEqual(self.notes[0][1], "cancelled", (disable_trim, still))
+            self.assertEqual(self.notes[0][2]["message"], "cancelled while settling")
+            self.assertEqual(handle.cancels, 0)
+            self.assertNotIn("fine_correction", self.notes[0][2])
+            self.assertEqual(self.device._drive_pub.sent, [])
+            self.assertEqual(self.notes[0][0], r["action_id"])
+
+    def test_second_move_fails_before_pausing_base_servo(self):
+        paused = []
+        self.device._base_servo = SimpleNamespace(pause_for_explicit_command=lambda: paused.append(1))
+        with fake_ros():
+            self.card.dispatch("move_by", {"distance_m": 0.5})
+            self.assertEqual(paused, [1])
+            r = self.card.dispatch("move_by", {"distance_m": 0.5})
+        self.assertIn("already active", r["error"])
+        self.assertEqual(paused, [1])
+
     def test_cancel_while_settling_leaves_nav2_alone(self):
         answers = []
         self.coast = [lambda: answers.append(self.card.dispatch("cancel", {}))]
@@ -465,6 +499,7 @@ class BaseMoveTest(unittest.TestCase):
         status, result = self.finish_at("drive_on_heading", odom(x=0.341), distance_m=0.3)
         self.assertEqual(status, "completed")
         self.assertEqual(result["fine_correction"]["reason"], "within_tolerance")
+        self.assertIs(result["fine_correction"]["stop_confirmed"], True)
         self.assertAlmostEqual(result["odom_distance_m"], 0.3, delta=0.01)
         moving = [vx for vx, _wz in self.device._drive_pub.sent if vx]
         self.assertTrue(moving and all(vx == -0.03 for vx in moving))
@@ -799,8 +834,12 @@ class BaseMoveTest(unittest.TestCase):
             _goal, _fb, future = self.sent("drive_on_heading")[0]
             handle = Handle()
             future.set(handle)
-            threading.Timer(0.1, lambda: handle.result_future.set(SimpleNamespace(status=5))).start()
+            timer = threading.Timer(0.1, lambda: handle.result_future.set(SimpleNamespace(status=5)))
+            timer.start()
             self.assertEqual(self.card.dispatch("stop", {}), {"state": "idle"})
+            # stop returns once the goal is over; the completion is posted on
+            # Nav2's result thread right after.
+            timer.join(5)
         self.assertIsNone(self.card.node)
         self.assertEqual(self.notes[0][1], "cancelled")
 

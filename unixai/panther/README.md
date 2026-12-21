@@ -447,7 +447,13 @@ and the result is `cancelled`. The result's `fine_correction` gives `passes`,
 `reason` (`within_tolerance`, `short_of_target`, `overshoot_too_large`,
 `passes_exhausted`, `not_settled`, `cancelled`, `odom_unavailable`, `timeout`,
 `base_not_ready`, `base_command_refused`, `failed`), a `detail` for the last
-three, and the final `error_m` / `error_deg` (+ past the target). Any failure
+three, `stop_confirmed` (a trailing zero of the last pass reached the base
+controller; its `cmd_vel_timeout` stops the base regardless) and the final
+`error_m` / `error_deg` (+ past the target). The creep is the card's own
+short velocity loop on the device route; it does not go through
+`common/control` `ControlSink` arbitration, and the chassis gate keeps other
+base cards out meanwhile. A `cancel` accepted while settling ends the action
+as `cancelled` (`cancelled while settling`) even when no correction runs. Any failure
 in settling or correcting still ends the action (as `error`) and frees the
 chassis. Accuracy is that of the wheel odometry. Set `trim_enabled: false` to
 report the coasted pose only.
@@ -467,7 +473,7 @@ other base motion is refused while a move is active, and `base_drive`
 `NavigateToPose` goal sent directly to Nav2, is not seen by the gate; both
 would command `/cmd_vel`.
 
-### Measured on a Panther (2026-12-08, 2026-12-15, 2026-12-17)
+### Measured on a Panther (2026-12-08, 2026-12-15, 2026-12-17, 2026-12-21)
 
 - Straight moves: Nav2 reports the target within about 1 cm; at 0.15 m/s the
   base then coasts another 4–6 cm.
@@ -480,6 +486,19 @@ would command `/cmd_vel`.
   3.1° heading drift from `DriveOnHeading` (6.1 s in all). Card results matched
   an independent `/odom` recording. A turn Nav2 aborted (below) got no
   correction and reported the odometry where it stopped.
+- Coast lead (2026-12-21, image `release.261221.c15da26`, lift 0.62 m):
+  90° right turn peaked at 91.6° and ended at 90.25° after one 1.6° pass;
+  90° left turn peaked at 89.7° and ended at 89.6° after one forward pass;
+  0.3 m forward 0.306 m and 0.3 m back (`BackUp`) 0.308 m with no correction,
+  2.9 s each (6.6 s / 6.0 s without the lead). Card results matched an
+  independent `/odom` recording.
+- Without the lead (2026-12-21, image `release.261221.65e3521`): turns
+  overshot 20.9–25.6° and were corrected to -91.2° / +90.85°; 0.3 m forward
+  coasted 5.2 cm past and was backed out to 0.302 m; 0.3 m back (`BackUp`)
+  coasted 5.0 cm past and crept forward to 0.304 m (one pass each), ending
+  within 3 mm of the start. A cancel during the correction creep stopped the
+  base within 0.3 s, with zero velocity on `/cmd_vel` and the result
+  `cancelled`.
 - With the lift at 0.59 m the front lidar sees the grippers about 0.2 m to its
   sides; on the right the return lies 1–2 cm outside the Nav2 footprint, so a
   turn was aborted after 32° (`Collision Ahead`). At 0.62 m the returns are

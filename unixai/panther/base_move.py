@@ -394,6 +394,7 @@ class BaseMovePlugin:
 
     def _move(self, action, args):
         kind, target, expected = self._validate(action, args)
+        self._check_idle()  # before pausing base_servo below
         generation = self.generation
         allowance = None if expected is None else self._allowance(expected)
         self._ensure_node()
@@ -412,6 +413,14 @@ class BaseMovePlugin:
                 self.device._base_servo.pause_for_explicit_command()
             self.device.base_check_available("base_move")
             return self._send(action, kind, target, allowance, start_pose, generation, lead)
+
+    def _check_idle(self):
+        with self.lock:
+            if self.goal is not None:
+                raise RuntimeError("a base_move is already active; cancel it first")
+            if self.held is not None:
+                raise RuntimeError("Nav2 has not confirmed that an earlier base_move ended; "
+                                   "the chassis stays reserved (see info)")
 
     def _lead(self, kind, target) -> float:
         """Coast (m or rad) to take off the Nav2 goal; 0 when it would cut the goal below half.
@@ -442,11 +451,7 @@ class BaseMovePlugin:
             goal.speed = target["speed_mps"]
         goal.time_allowance = Duration(sec=int(allowance), nanosec=int((allowance % 1) * 1e9))
         with self.lock:
-            if self.goal is not None:
-                raise RuntimeError("a base_move is already active; cancel it first")
-            if self.held is not None:
-                raise RuntimeError("Nav2 has not confirmed that an earlier base_move ended; "
-                                   "the chassis stays reserved (see info)")
+            self._check_idle()
             if generation != self.generation:
                 raise RuntimeError("cancelled before the goal was sent")
             record = {"action_id": f"panther_base_move_{uuid.uuid4().hex[:12]}", "action": action,
@@ -535,6 +540,10 @@ class BaseMovePlugin:
                 record["fine_correction"] = trim
                 if trim["reason"] == "cancelled":
                     status, message = "cancelled", "cancelled during fine correction"
+            if status == "completed" and record.get("stop_requested"):
+                # Cancel accepted while settling (no correction ran, or it
+                # never started): report what the caller asked for.
+                status, message = "cancelled", "cancelled while settling"
             record["settled"] = settled
         except Exception as exc:
             print(f"[base_move] {record['action_id']} settle/fine correction failed: {exc}", flush=True)
@@ -630,6 +639,10 @@ class BaseMovePlugin:
         result = {"passes": passes, "reason": reason, "settled": settled}
         if "trim_detail" in record:
             result["detail"] = record.pop("trim_detail")
+        if "stop_confirmed" in record:
+            # Whether the last pass's zero velocity reached the base controller;
+            # cmd_vel_timeout (<= 0.5 s, checked by servo_prepare) stops it anyway.
+            result["stop_confirmed"] = record.pop("stop_confirmed")
         if pose is not None:
             error = -self._remaining(record, pose)  # + means past the target
             result["error_deg" if spin else "error_m"] = round(math.degrees(error), 2) if spin else round(error, 3)
@@ -683,16 +696,19 @@ class BaseMovePlugin:
                     break
                 self._sleep(SETTLE_TICK_S)
         finally:
-            self._zero_burst()
+            record["stop_confirmed"] = self._zero_burst()
         return outcome
 
-    def _zero_burst(self):
+    def _zero_burst(self) -> bool:
+        """Send trim_stop_repeats zeros; True if at least one reached a subscriber."""
+        matched = False
         for _ in range(self.trim_stop_repeats):
             try:
-                self.device.servo_publish(ZERO)
+                matched = bool(self.device.servo_publish(ZERO)) or matched
             except Exception as exc:
                 print(f"[base_move] zero velocity not sent: {exc}", flush=True)
             self._sleep(SETTLE_TICK_S)
+        return matched
 
     def _measured(self, record):
         end = self._odom_pose()
