@@ -47,7 +47,7 @@ class S10ControlledSpatialPlugin:
         "cancel": "stop_nav",
     }
     ACTIONS = {
-        "start_mapping": (["map_name"],
+        "start_mapping": (["map_name", "no_activate"],
                           "Start mapping while stationary in normal mode and basic gait. Check LiDAR/IMU and plan a loop."),
         "stop_mapping": ([], "Stop mapping and verify the saved map."),
         "tag_place": (["name", "description"], "Tag the current localized pose. Existing names are not replaced."),
@@ -139,10 +139,11 @@ class S10ControlledSpatialPlugin:
 
     def get_tool(self):
         result = tool(self.PREFIX, "actuator",
-                      "山猫 S10 本体建图、地图管理、定位、打点和导航。请在定位正常后打点或导航。建图建议限于 50m×50m；开始前需确认机器人静止站立并处于常规模式-敏捷-基础步态、雷达无遮挡、IMU/雷达在线、环境静态且路线规划为闭环。激活/切换地图会重启定位；启动/停止建图也会切换 mapping/localization 服务，均需显式 confirm=true。",
+                      "山猫 S10 本体建图、地图管理、定位、打点和导航。请在定位正常后打点或导航。建图建议限于 50m×50m；开始前需确认机器人静止站立并处于常规模式-敏捷-基础步态、雷达无遮挡、IMU/雷达在线、环境静态且路线规划为闭环。激活/切换地图会重启定位；start_mapping 可设置 no_activate=true 保留当前活动地图。",
                       action_schema(self.ACTIONS, {
-                          "confirm": {"type": "boolean", "description": "Required true for map activation/application and navigation including stop_nav. Mapping start/stop are explicit operator actions without this field. For mapping start, confirms the documented robot posture/mode, sensor, environment, area-size, and loop-route preconditions."},
-                          "map_name": {"type": "string", "description": "Optional map name; drmap appends a timestamp."},
+                           "confirm": {"type": "boolean", "description": "Required true for map activation/application and navigation including stop_nav."},
+                           "map_name": {"type": "string", "description": "Optional map name; drmap appends a timestamp."},
+                           "no_activate": {"type": "boolean", "description": "Create the map without replacing the currently active map."},
                           "x": {"type": "number"}, "y": {"type": "number"},
                           "z": {"type": "number", "default": 0},
                           "yaw": {"type": "number", "description": "Target yaw in radians for navigate_to_pose."},
@@ -487,19 +488,23 @@ class S10ControlledSpatialPlugin:
                                          len(map_name) > 64 or not map_name.isprintable()):
                 return {"ok": False, "code": "INVALID_ARGUMENT",
                         "error": "map_name must be 1-64 printable characters"}
+            map_name = map_name.strip() if map_name is not None else None
+            before = self._map_inventory()
+            if before is None:
+                return {"ok": False, "code": "MAP_UNAVAILABLE", "error": "cannot read maps before mapping"}
+            if map_name and any(isinstance(item, dict) and item.get("name") == map_name
+                                for item in before["maps"]):
+                return {"ok": False, "code": "MAP_EXISTS", "error": "map_name already exists"}
             command = ["mapping", "start"]
             if map_name:
-                command.append(map_name.strip())
+                command.append(map_name)
             if args.get("no_activate") is True:
                 command.append("--no-activate")
             if args.get("no_rviz") is True:
                 command.append("--no-rviz")
-            before = self._map_inventory()
-            if before is None:
-                return {"ok": False, "code": "MAP_UNAVAILABLE", "error": "cannot read maps before mapping"}
             result = self._run_drmap(command)
             if result.get("ok"):
-                result.update(status="mapping", map_name=map_name.strip() if map_name else None)
+                result.update(status="mapping", map_name=map_name or None)
                 self._mapping_before = (self._valid_maps(before), self._active_map(before),
                                         args.get("no_activate") is True)
             return result
@@ -571,12 +576,25 @@ class S10ControlledSpatialPlugin:
                 return {"ok": True, "state": "untagged", "status": "deleted", "name": name, "map": active}
             return {"ok": True, "state": "tagged", "status": "tagged", "name": name,
                     "pose": self._public_pose(pose), "map": active, "tag": {"name": name, **updated[name]}}
-        return self._send_navigation(action, args, epoch, tags.get(name))
+        return self._send_navigation(action, args, epoch, tags.get(name), active)
 
-    def _send_navigation(self, action, args, epoch, tag):
+    def _send_navigation(self, action, args, epoch, tag, active):
         public_goal = action in {"navigate_to_tag", "navigate_to_pose"}
         if public_goal:
-            unsupported = set(args) - set(self.ACTIONS[action][0]) - {"_tool_name", "point_type"}
+            canvas_map = args.get("map_name")
+            if canvas_map is not None and (not isinstance(canvas_map, str) or
+                                           (canvas_map.strip() and canvas_map.strip() != active)):
+                return {"ok": False, "code": "INVALID_ARGUMENT",
+                        "error": "navigation map_name must be empty or match the verified active map"}
+            canvas_name = args.get("name")
+            if canvas_name is not None and (not isinstance(canvas_name, str) or
+                                            (canvas_name.strip() and
+                                             (action != "navigate_to_tag" or
+                                              canvas_name.strip() != args["tag_name"].strip()))):
+                return {"ok": False, "code": "INVALID_ARGUMENT",
+                        "error": "navigation name must be empty or match tag_name"}
+            unsupported = set(args) - set(self.ACTIONS[action][0]) - {
+                "_tool_name", "point_type", "map_name", "name"}
             if args.get("gait") == "navigation_flat":
                 unsupported.discard("gait")
             if unsupported:

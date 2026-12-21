@@ -1854,10 +1854,11 @@ def test_controlled_spatial_tianyi_menu_and_legacy_aliases(spatial_card):
     params = {p for item in schema["x-action-params"].values() for p in item["params"]}
     assert params == set(schema["properties"]) - {"action"}
     action_params = schema["x-action-params"]
-    assert action_params["start_mapping"]["params"] == ["map_name"]
+    assert action_params["start_mapping"]["params"] == ["map_name", "no_activate"]
     assert action_params["stop_mapping"]["params"] == []
     assert action_params["tag_place"]["params"] == ["name", "description"]
-    assert not {"no_activate", "no_rviz", "overwrite"}.intersection(schema["properties"])
+    assert "no_activate" in schema["properties"]
+    assert not {"no_rviz", "overwrite"}.intersection(schema["properties"])
     assert "confirm" not in action_params["start_mapping"]["params"]
     assert "confirm" not in action_params["stop_mapping"]["params"]
     for legacy, canonical in card.LEGACY_ACTIONS.items():
@@ -1978,6 +1979,49 @@ def test_spatial_navigation_isolates_native_point_type(spatial_card, point_type)
         assert result["args"] == expected
         assert expected["speed"] == 1 and expected["avoid_obstacles"] is True
         assert not {"gait", "point_type"}.intersection(expected)
+
+
+@pytest.mark.parametrize("legacy", [
+    {}, {"map_name": ""}, {"map_name": "office"}, {"name": ""}, {"name": "A"},
+    {"map_name": "office", "name": "A"},
+])
+def test_spatial_navigation_accepts_only_matching_canvas_context(spatial_card, legacy):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "A"})["ok"]
+    result = card.dispatch("navigate_to_tag", {
+        "tag_name": "A", "speed": 0.3, "mode": 0, "confirm": True, **legacy,
+    })
+    assert result["status"] == "navigating"
+    assert result["target"] == "A"
+    assert card.navigation.goals[0]["x"] == 1
+
+
+@pytest.mark.parametrize("legacy", [{"map_name": "other"}, {"name": "B"}])
+def test_spatial_navigation_rejects_conflicting_canvas_context(spatial_card, legacy):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "A"})["ok"]
+    result = card.dispatch("navigate_to_tag", {
+        "tag_name": "A", "speed": 0.3, "mode": 0, "confirm": True, **legacy,
+    })
+    assert result["code"] == "INVALID_ARGUMENT"
+    assert card.navigation.goals == []
+
+
+def test_spatial_mapping_rejects_existing_map_name(spatial_card, monkeypatch):
+    card = spatial_card()
+    calls = []
+    inventory = {"active_map": "office", "maps": [
+        {"name": "office", "is_valid": True, "is_active": True},
+    ]}
+
+    def run(args):
+        calls.append(args)
+        return {"ok": True, "data": inventory}
+
+    monkeypatch.setattr(card, "_run_drmap", run)
+    result = card.dispatch("start_mapping", {"map_name": "office", "no_activate": True})
+    assert result["code"] == "MAP_EXISTS"
+    assert calls == [["--format", "json", "map", "list"]]
 
 
 @pytest.mark.parametrize("mode", [0, 0.0, "0", "0.0"])

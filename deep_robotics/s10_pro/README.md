@@ -537,8 +537,9 @@ mode, basic gait before mapping starts. `controlled_spatial` exposes `map_disk`,
 `load_map`, `start_mapping`, and `stop_mapping`. The guide documents
 `drmap map activate MAP_NAME` after mapping and `drmap map apply MAP_NAME`
 followed by a localization restart when switching an existing map; the card
-preserves those two workflows separately. The canvas exposes only an optional
-map name for `start_mapping`; execution is the operator's acknowledgement of
+preserves those two workflows separately. The canvas exposes an optional map
+name and the safety-preserving `no_activate` option for `start_mapping`;
+execution is the operator's acknowledgement of
 the documented stationary posture, sensor, and route preconditions. Mapping
 starts with the normal activation and RViz defaults. `stop_mapping` has no
 extra confirmation field; execute it only when intentionally ending the
@@ -588,7 +589,8 @@ and the raw `pose` query. Use the following names for new workflows.
   After a successful stop command, `map_name`, `saved` and `activated` report
   the verified result; null means unknown, not a confirmed failure.
 - `start_mapping` snapshots valid maps. `stop_mapping` returns `new_maps` and
-  `active_map`. The canvas does not expose `no_activate` or `no_rviz` options.
+  `active_map`. `no_activate=true` preserves the previously active map;
+  `no_rviz` is not exposed by the canvas.
   If activation or the newly saved map cannot be verified, check `list_maps` and
   `mapping_status` before retrying. A command may already have taken effect.
 - Use `load_map` for an existing map. `delete_map` removes a map's tags only
