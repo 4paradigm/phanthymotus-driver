@@ -16,7 +16,8 @@ host_services:
   units:
     - unit: "body_control.service"
       telemetry_key: "body"
-      after_start_delay_s: 1.0
+      # omni_run.sh waits for body_control_node + 2s before starting rl_control
+      after_start_delay_s: 3.0
     - unit: "rl_control.service"
       telemetry_key: "motion"
       after_start_delay_s: 0.0
