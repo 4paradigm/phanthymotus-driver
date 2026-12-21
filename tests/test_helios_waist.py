@@ -345,7 +345,7 @@ def test_close_cancels_heartbeat_before_release():
             heartbeat_started.set()
             await asyncio.sleep(10)
 
-        async def rpc(method, params, *, lease=True):
+        async def rpc(method, params, *, lease=True, reply_timeout=3):
             assert method == "session/release"
             assert session.keepalive is None
             release_order.append(method)

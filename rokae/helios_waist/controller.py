@@ -200,7 +200,16 @@ class InexWaistSession:
             if self.owned and self.socket is not None:
                 async def release_lease():
                     async with self.lock:
-                        reply = await self.rpc("session/release", {}, lease=False)
+                        # The vendor iNex server can take several seconds to
+                        # answer session/release while it tears down the native
+                        # channel. Use a generous reply deadline here; the
+                        # default 3s RPC deadline was the actual source of the
+                        # on-robot "cleanup failed: TimeoutError" (it fired long
+                        # before the outer wait_for below).
+                        reply = await self.rpc(
+                            "session/release", {}, lease=False,
+                            reply_timeout=max(0.001, LEASE_RELEASE_TIMEOUT_S / 2),
+                        )
                         if reply.get("ok") is False or reply.get("held") is True:
                             raise RuntimeError("iNex did not confirm lease release")
 
@@ -308,7 +317,7 @@ class InexWaistSession:
         if not self.owned:
             raise RuntimeError(self.lease_error or "iNex control lease is not held")
 
-    async def rpc(self, method, params, *, lease=True):
+    async def rpc(self, method, params, *, lease=True, reply_timeout=3):
         if lease:
             self.require_lease()
         self.serial += 1
@@ -319,7 +328,7 @@ class InexWaistSession:
             ),
             1,
         )
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + reply_timeout
         while True:
             msg = await self.receive(deadline)
             if type(msg.get("id")) is not int or msg["id"] != request_id:
