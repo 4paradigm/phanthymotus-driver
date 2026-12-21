@@ -190,6 +190,49 @@ def test_posture_classification_angles():
     assert classify_posture(None)["posture"] == "unknown"
 
 
+def test_all_data_json_sensor_payloads_are_strictly_flat_scalars():
+    """Every data/json sensor card must emit 1 scalar per cell (no nested dicts/lists)."""
+    hub = OmniTelemetryHub(ros2=None)
+    state = StatePlugin({}, "omni_test", None, hub)
+    loco_state = LocoStatePlugin({"hz": 10.0}, "omni_test", None, hub)
+    published_loco: list[dict] = []
+    loco_state._publish_string = lambda _pub, payload: published_loco.append(payload)
+    loco_state._state_pub = object()
+    loco_state._odom_pub = object()
+    loco_state.start()
+    _seed_hub(hub, walk_mode=WalkMode.WALK, is_console=False, vx=0.25, vy=-0.05, wz=0.35)
+    # Also seed power board rails/MOS/branch currents to verify full power_board flattening
+    power, _ = hub.get_power()
+    assert power is not None
+    power["bus"].update({"volt_24v_a": 24.1, "volt_24v_b": 24.0, "volt_12v": 12.1, "volt_5v": 5.0})
+    power["mos_temperatures_c"] = {"waist": 31.0, "arm_a": 32.5, "arm_b": 33.0, "leg_a": 35.2, "leg_b": 34.8}
+    power["branch_currents_a"] = {"waist": 0.4, "arm_a": 0.5, "arm_b": 0.5, "leg_a": 1.1, "leg_b": 1.0, "head": 0.1}
+    power["software_version"] = 104
+    power["hardware_version"] = 2
+
+    payloads = {
+        "imu": state.build_imu_payload(),
+        "posture": hub.get_posture(),
+        "battery": state.build_battery_payload(),
+        "motors": state.build_motors_payload(),
+        "power_board": state.build_power_board_payload(),
+        "remote_event": state.build_remote_payload(),
+        "loco_state": published_loco[0],
+    }
+    scalar_types = (int, float, str, bool, type(None))
+    for card_name, payload in payloads.items():
+        assert isinstance(payload, dict) and payload, f"{card_name} payload empty"
+        for k, v in payload.items():
+            assert isinstance(v, scalar_types), (
+                f"{card_name}.{k} is {type(v).__name__} ({v!r}); expected flat scalar"
+            )
+    assert payloads["motors"]["count"] == 21
+    assert payloads["motors"]["temp_hip_pitch_l_c"] == 30.0
+    assert payloads["power_board"]["mos_temp_max_c"] == 35.2
+    assert payloads["remote_event"]["key_event_new_name"] == "NONE"
+    assert payloads["loco_state"]["vyaw_degs"] == pytest.approx(math.degrees(0.35), abs=0.05)
+
+
 # ── 2. motus.odom/1 Contract (LocoStatePlugin) ───────────────────────────────
 
 def test_loco_state_odom_interface_and_null_unmeasured_axes():

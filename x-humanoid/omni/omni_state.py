@@ -85,6 +85,23 @@ def compute_tilt_deg(quat_wxyz: tuple[float, float, float, float]) -> float | No
     return math.degrees(math.acos(cos_tilt))
 
 
+_RC_KEY_NAMES: dict[int, str] = {
+    0: "NONE",
+    1: "A_UP", 2: "A_DOWN",
+    3: "B_UP", 4: "B_DOWN",
+    5: "C_UP", 6: "C_DOWN",
+    7: "D_UP", 8: "D_DOWN",
+    9: "E_UP", 10: "E_MID", 11: "E_DOWN",
+    12: "F_UP", 13: "F_MID", 14: "F_DOWN",
+    15: "G_LEFT", 16: "G_MID", 17: "G_RIGHT",
+    18: "H_LEFT", 19: "H_MID", 20: "H_RIGHT",
+}
+
+
+def _short_joint_key(joint_name: str) -> str:
+    return joint_name[:-6] if joint_name.endswith("_joint") else joint_name
+
+
 def classify_posture(
     quat_wxyz: tuple[float, float, float, float] | None,
     tilt_warn_deg: float = 20.0,
@@ -96,6 +113,8 @@ def classify_posture(
             "posture": "unknown",
             "tilt_deg": None,
             "upright": False,
+            "tilt_warn_deg": tilt_warn_deg,
+            "fallen_deg": fallen_deg,
             "reason": "no_imu_data",
         }
     tilt = compute_tilt_deg(quat_wxyz)
@@ -104,6 +123,8 @@ def classify_posture(
             "posture": "unknown",
             "tilt_deg": None,
             "upright": False,
+            "tilt_warn_deg": tilt_warn_deg,
+            "fallen_deg": fallen_deg,
             "reason": "invalid_imu_quaternion",
         }
     if tilt >= fallen_deg:
@@ -116,7 +137,8 @@ def classify_posture(
         "posture": label,
         "tilt_deg": round(tilt, 2),
         "upright": label == "upright",
-        "thresholds_deg": {"tilt_warn": tilt_warn_deg, "fallen": fallen_deg},
+        "tilt_warn_deg": tilt_warn_deg,
+        "fallen_deg": fallen_deg,
     }
 
 
@@ -692,17 +714,83 @@ class StatePlugin:
         msg.data = json.dumps(payload, ensure_ascii=False)
         pub.publish(msg)
 
+    def _flatten_remote(self, rc: dict, age: float | None = None) -> dict:
+        btns = rc.get("buttons") or {}
+        sticks = rc.get("sticks") or {}
+        key_new = int(rc.get("key_event_new", 0))
+        key_old = int(rc.get("key_event_old", 0))
+        return {
+            "source": str(rc.get("source") or "/body/status"),
+            "key_event_new": key_new,
+            "key_event_new_name": _RC_KEY_NAMES.get(key_new, f"KEY_{key_new}"),
+            "key_event_old": key_old,
+            "btn_a": int(btns.get("a", 0)),
+            "btn_b": int(btns.get("b", 0)),
+            "btn_c": int(btns.get("c", 0)),
+            "btn_d": int(btns.get("d", 0)),
+            "btn_e": int(btns.get("e", 0)),
+            "btn_f": int(btns.get("f", 0)),
+            "btn_g": int(btns.get("g", 0)),
+            "btn_h": int(btns.get("h", 0)),
+            "stick_x1": round(float(sticks.get("x1", 0.0)), 4),
+            "stick_y1": round(float(sticks.get("y1", 0.0)), 4),
+            "stick_x2": round(float(sticks.get("x2", 0.0)), 4),
+            "stick_y2": round(float(sticks.get("y2", 0.0)), 4),
+            "age_s": round(age, 3) if age is not None else 0.0,
+        }
+
     def _on_remote_update(self, rc: dict) -> None:
         btns = rc.get("buttons") or {}
+        sticks = rc.get("sticks") or {}
         sig = (
             rc.get("key_event_new"),
             btns.get("a"), btns.get("b"), btns.get("c"), btns.get("d"),
             btns.get("e"), btns.get("f"), btns.get("g"), btns.get("h"),
+            round(float(sticks.get("x1", 0.0)), 2),
+            round(float(sticks.get("y1", 0.0)), 2),
+            round(float(sticks.get("x2", 0.0)), 2),
+            round(float(sticks.get("y2", 0.0)), 2),
         )
         if sig == self._last_remote_sig:
             return
         self._last_remote_sig = sig
-        self._publish_json("remote_event", rc)
+        self._publish_json("remote_event", self._flatten_remote(rc, age=0.0))
+
+    def build_remote_payload(self) -> dict | None:
+        sbus, sbus_age = self._hub.get_sbus()
+        body, body_age = self._hub.get_body()
+        if sbus is not None and (body is None or (sbus_age is not None and body_age is not None and sbus_age <= body_age)):
+            return self._flatten_remote(sbus, age=sbus_age)
+        if body is not None and body.get("remote_control"):
+            return self._flatten_remote(body["remote_control"], age=body_age)
+        return None
+
+    def build_imu_payload(self) -> dict | None:
+        body, age = self._hub.get_body()
+        if body is None or not body.get("imu"):
+            return None
+        imu = body["imu"]
+        quat = imu.get("quaternion") or [1.0, 0.0, 0.0, 0.0]
+        euler = imu.get("euler") or {}
+        gyro = imu.get("angular_velocity") or [0.0, 0.0, 0.0]
+        acc = imu.get("linear_acceleration") or [0.0, 0.0, 0.0]
+        return {
+            "roll": round(float(euler.get("roll", 0.0)), 4),
+            "pitch": round(float(euler.get("pitch", 0.0)), 4),
+            "yaw": round(float(euler.get("yaw", 0.0)), 4),
+            "quat_w": round(float(quat[0]), 5),
+            "quat_x": round(float(quat[1]), 5),
+            "quat_y": round(float(quat[2]), 5),
+            "quat_z": round(float(quat[3]), 5),
+            "gyro_x": round(float(gyro[0]), 4),
+            "gyro_y": round(float(gyro[1]), 4),
+            "gyro_z": round(float(gyro[2]), 4),
+            "acc_x": round(float(acc[0]), 4),
+            "acc_y": round(float(acc[1]), 4),
+            "acc_z": round(float(acc[2]), 4),
+            "error": int(imu.get("error", 0)),
+            "age_s": round(age, 3) if age is not None else None,
+        }
 
     def build_joints_payload(self) -> dict | None:
         body, age = self._hub.get_body()
@@ -734,38 +822,78 @@ class StatePlugin:
         if body is None:
             return None
         motors_by_id = body.get("motors_by_id") or {}
-        items = []
-        max_temp = None
-        fault_motors = []
+        count = 0
+        max_temp: float | None = None
+        max_temp_joint = "none"
+        min_temp: float | None = None
+        max_curr: float | None = None
+        max_curr_joint = "none"
+        min_volt: float | None = None
+        max_volt: float | None = None
+        fault_parts: list[str] = []
+        group_max_temp: dict[str, float] = {}
+        group_max_curr: dict[str, float] = {}
+        per_motor_temps: dict[str, float] = {}
+        per_motor_errs: dict[str, int] = {}
+
         for spec in OMNI_JOINTS:
             m = motors_by_id.get(spec.motor_id)
             if m is None:
                 continue
+            count += 1
             temp = float(m["temperature"])
-            max_temp = temp if max_temp is None else max(max_temp, temp)
+            curr = float(m["current"])
+            volt = float(m["voltage"])
             err = int(m["error"])
+            short = _short_joint_key(spec.name)
+
+            if max_temp is None or temp > max_temp:
+                max_temp = temp
+                max_temp_joint = short
+            if min_temp is None or temp < min_temp:
+                min_temp = temp
+            if max_curr is None or abs(curr) > abs(max_curr):
+                max_curr = curr
+                max_curr_joint = short
+            if min_volt is None or volt < min_volt:
+                min_volt = volt
+            if max_volt is None or volt > max_volt:
+                max_volt = volt
+
+            prev_gt = group_max_temp.get(spec.group)
+            if prev_gt is None or temp > prev_gt:
+                group_max_temp[spec.group] = temp
+            prev_gc = group_max_curr.get(spec.group)
+            if prev_gc is None or abs(curr) > abs(prev_gc):
+                group_max_curr[spec.group] = curr
+
+            per_motor_temps[f"temp_{short}_c"] = round(temp, 1)
             if err != 0:
-                fault_motors.append({"motor_id": spec.motor_id, "name": spec.name, "error": err})
-            items.append({
-                "idx": spec.idx,
-                "motor_id": spec.motor_id,
-                "name": spec.name,
-                "group": spec.group,
-                "temperature_c": round(temp, 1),
-                "current_a": round(float(m["current"]), 3),
-                "voltage_v": round(float(m["voltage"]), 2),
-                "torque_nm": round(float(m["tau"]), 3),
-                "error": err,
-            })
-        return {
-            "count": len(items),
+                fault_parts.append(f"{short}(err={err})")
+                per_motor_errs[f"err_{short}"] = err
+
+        out: dict[str, Any] = {
+            "count": count,
             "expected_count": len(OMNI_JOINTS),
-            "max_temperature_c": round(max_temp, 1) if max_temp is not None else None,
-            "fault_count": len(fault_motors),
-            "faults": fault_motors,
-            "motors": items,
+            "max_temp_c": round(max_temp, 1) if max_temp is not None else None,
+            "max_temp_joint": max_temp_joint,
+            "min_temp_c": round(min_temp, 1) if min_temp is not None else None,
+            "max_current_a": round(max_curr, 3) if max_curr is not None else None,
+            "max_current_joint": max_curr_joint,
+            "min_voltage_v": round(min_volt, 2) if min_volt is not None else None,
+            "max_voltage_v": round(max_volt, 2) if max_volt is not None else None,
+            "fault_count": len(fault_parts),
+            "fault_summary": ", ".join(fault_parts) if fault_parts else "none",
             "age_s": round(age, 3) if age is not None else None,
         }
+        for grp in ("left_leg", "right_leg", "waist", "left_arm", "right_arm"):
+            if grp in group_max_temp:
+                out[f"{grp}_max_temp_c"] = round(group_max_temp[grp], 1)
+            if grp in group_max_curr:
+                out[f"{grp}_max_curr_a"] = round(group_max_curr[grp], 3)
+        out.update(per_motor_temps)
+        out.update(per_motor_errs)
+        return out
 
     def build_battery_payload(self) -> dict | None:
         power, age = self._hub.get_power()
@@ -781,23 +909,66 @@ class StatePlugin:
             "current_a": master.get("current"),
             "soc_pct": master.get("soc_pct"),
             "soh": master.get("soh"),
+            "sop": master.get("sop"),
             "temperature1_c": master.get("temperature1"),
             "temperature2_c": master.get("temperature2"),
             "warn": master.get("warn"),
-            "little_battery": little,
+            "little_voltage_v": little.get("voltage"),
+            "little_current_a": little.get("current"),
+            "little_soc_pct": little.get("soc_pct"),
             "estop_active": bool(estop.get("active", False)),
             "is_power_on": bool(power.get("is_power_on", False)),
             "age_s": round(age, 3) if age is not None else None,
         }
 
+    def build_power_board_payload(self) -> dict | None:
+        power, age = self._hub.get_power()
+        if power is None:
+            return None
+        estop = power.get("estop") or {}
+        bus = power.get("bus") or {}
+        mos = power.get("mos_temperatures_c") or {}
+        curr = power.get("branch_currents_a") or {}
+        mos_vals = [float(v) for v in mos.values() if v is not None]
+        return {
+            "is_power_on": bool(power.get("is_power_on", False)),
+            "estop_active": bool(estop.get("active", False)),
+            "is_estop": bool(estop.get("is_estop", False)),
+            "is_remote_estop": bool(estop.get("is_remote_estop", False)),
+            "estop_sta": int(estop.get("estop_sta", 0)),
+            "bus_voltage_v": bus.get("voltage"),
+            "bus_current_a": bus.get("current"),
+            "volt_24v_a": bus.get("volt_24v_a"),
+            "volt_24v_b": bus.get("volt_24v_b"),
+            "volt_12v": bus.get("volt_12v"),
+            "volt_5v": bus.get("volt_5v"),
+            "mos_temp_max_c": round(max(mos_vals), 2) if mos_vals else None,
+            "mos_temp_waist_c": mos.get("waist"),
+            "mos_temp_arm_a_c": mos.get("arm_a"),
+            "mos_temp_arm_b_c": mos.get("arm_b"),
+            "mos_temp_leg_a_c": mos.get("leg_a"),
+            "mos_temp_leg_b_c": mos.get("leg_b"),
+            "curr_waist_a": curr.get("waist"),
+            "curr_arm_a_a": curr.get("arm_a"),
+            "curr_arm_b_a": curr.get("arm_b"),
+            "curr_leg_a_a": curr.get("leg_a"),
+            "curr_leg_b_a": curr.get("leg_b"),
+            "curr_head_a": curr.get("head"),
+            "work_time_s": power.get("work_time_s"),
+            "software_version": power.get("software_version"),
+            "hardware_version": power.get("hardware_version"),
+            "age_s": round(age, 3) if age is not None else None,
+        }
+
     def _publish_loop(self) -> None:
         intervals = {
-            "joints":      1.0 / max(1.0, float(self._cfg.get("joints_hz", 10.0))),
-            "imu":         1.0 / max(1.0, float(self._cfg.get("imu_hz", 10.0))),
-            "posture":     1.0 / max(0.5, float(self._cfg.get("posture_hz", 5.0))),
-            "battery":     1.0 / max(0.2, float(self._cfg.get("battery_hz", 2.0))),
-            "motors":      1.0 / max(0.2, float(self._cfg.get("motors_hz", 2.0))),
-            "power_board": 1.0 / max(0.2, float(self._cfg.get("power_board_hz", 2.0))),
+            "joints":       1.0 / max(1.0, float(self._cfg.get("joints_hz", 10.0))),
+            "imu":          1.0 / max(1.0, float(self._cfg.get("imu_hz", 10.0))),
+            "posture":      1.0 / max(0.5, float(self._cfg.get("posture_hz", 5.0))),
+            "battery":      1.0 / max(0.2, float(self._cfg.get("battery_hz", 2.0))),
+            "motors":       1.0 / max(0.2, float(self._cfg.get("motors_hz", 2.0))),
+            "power_board":  1.0 / max(0.2, float(self._cfg.get("power_board_hz", 2.0))),
+            "remote_event": 1.0 / max(0.2, float(self._cfg.get("remote_hz", 2.0))),
         }
         last_sent = {k: 0.0 for k in intervals}
 
@@ -810,9 +981,9 @@ class StatePlugin:
                     last_sent["joints"] = now
 
             if now - last_sent["imu"] >= intervals["imu"]:
-                body, age = self._hub.get_body()
-                if body is not None and body.get("imu"):
-                    self._publish_json("imu", {**body["imu"], "age_s": round(age, 3) if age is not None else None})
+                imu_payload = self.build_imu_payload()
+                if imu_payload is not None:
+                    self._publish_json("imu", imu_payload)
                     last_sent["imu"] = now
 
             if now - last_sent["posture"] >= intervals["posture"]:
@@ -834,10 +1005,16 @@ class StatePlugin:
                     last_sent["motors"] = now
 
             if now - last_sent["power_board"] >= intervals["power_board"]:
-                power, age = self._hub.get_power()
-                if power is not None:
-                    self._publish_json("power_board", {**power, "age_s": round(age, 3) if age is not None else None})
+                pb = self.build_power_board_payload()
+                if pb is not None:
+                    self._publish_json("power_board", pb)
                     last_sent["power_board"] = now
+
+            if now - last_sent["remote_event"] >= intervals["remote_event"]:
+                rc_payload = self.build_remote_payload()
+                if rc_payload is not None:
+                    self._publish_json("remote_event", rc_payload)
+                    last_sent["remote_event"] = now
 
             self._stop_event.wait(0.02)
 
@@ -866,6 +1043,8 @@ class StatePlugin:
             }
             if tool_name == "posture":
                 out["latest"] = self._hub.get_posture()
+            elif tool_name == "imu":
+                out["latest"] = self.build_imu_payload()
             elif tool_name == "battery":
                 out["latest"] = self.build_battery_payload()
             elif tool_name == "motors":
@@ -873,17 +1052,15 @@ class StatePlugin:
                 if mot is not None:
                     out["latest"] = {
                         "count": mot["count"],
-                        "max_temperature_c": mot["max_temperature_c"],
+                        "max_temp_c": mot["max_temp_c"],
+                        "max_temp_joint": mot["max_temp_joint"],
                         "fault_count": mot["fault_count"],
+                        "fault_summary": mot["fault_summary"],
                     }
             elif tool_name == "power_board":
-                power, _ = self._hub.get_power()
-                if power is not None:
-                    out["latest"] = {
-                        "estop": power.get("estop"),
-                        "is_power_on": power.get("is_power_on"),
-                        "bus": power.get("bus"),
-                    }
+                out["latest"] = self.build_power_board_payload()
+            elif tool_name == "remote_event":
+                out["latest"] = self.build_remote_payload()
             return out
         return None
 
@@ -1007,6 +1184,7 @@ class LocoStatePlugin:
                 "error_code": int(sample.get("error_code", 0)),
             },
         )
+        wz_val = avg_twist[5]
         state_msg = {
             "stamp_ms": stamp_ms,
             "walk_mode": walk_mode,
@@ -1016,10 +1194,10 @@ class LocoStatePlugin:
             "authority": "MANUAL" if is_console else "AUTO",
             "balanced": walk_mode in LOCO_BALANCED_MODES,
             "error_code": int(sample.get("error_code", 0)),
-            "velocity": [avg_twist[0], avg_twist[1], avg_twist[5]],
-            "vx": avg_twist[0],
-            "vy": avg_twist[1],
-            "yaw_speed": avg_twist[5],
+            "vx_ms": round(float(avg_twist[0]), 4) if avg_twist[0] is not None else None,
+            "vy_ms": round(float(avg_twist[1]), 4) if avg_twist[1] is not None else None,
+            "vyaw_degs": round(math.degrees(float(wz_val)), 2) if wz_val is not None else None,
+            "vyaw_rads": round(float(wz_val), 4) if wz_val is not None else None,
         }
 
         with self._lock:

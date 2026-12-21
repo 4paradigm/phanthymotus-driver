@@ -34,6 +34,7 @@ plugins:
     battery_hz: 2.0
     motors_hz: 2.0
     power_board_hz: 2.0
+    remote_hz: 2.0
     # Posture classification thresholds (degrees from vertical)
     tilt_warn_deg: 20.0
     fallen_deg: 45.0
