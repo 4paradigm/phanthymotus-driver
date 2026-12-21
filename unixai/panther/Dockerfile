@@ -58,8 +58,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && \
     test -s /tmp/panther-encoder.mp4 && rm /tmp/panther-encoder.mp4 && \
     rm -rf /var/lib/apt/lists/*
 
-# Runtime dependencies deliberately come from Ubuntu/ROS apt packages. This
-# avoids duplicate pip NumPy/OpenCV wheels and keeps their ABI aligned with ROS.
+# The IK subprocess uses its own NumPy ABI, leaving ROS/OpenCV on system packages.
+COPY requirements.pick.txt /tmp/requirements.pick.txt
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv && \
+    rm -rf /var/lib/apt/lists/* && \
+    python3 -m venv /opt/panther-pink && \
+    /opt/panther-pink/bin/pip install --no-cache-dir --quiet \
+        --index-url https://mirrors.tencentyun.com/pypi/simple/ \
+        -r /tmp/requirements.pick.txt
+
 # nav-msgs is required for the /odom Odometry subscription; removing the
 # navigation card did not remove that message dependency. util-linux supplies
 # nsenter; systemd supplies the systemctl/systemd-run clients used to manage the
@@ -68,7 +75,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && \
 COPY --from=interface-builder /panther_ws/install /panther_ws/install
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py plugins.py contracts.py core_bridge.py camera.py stereo_camera.py audio.py controlled_spatial.py spatial_map.py spatial_inputs.py base_servo.py joint_display.py panther_media.py config.yaml driver.yaml /work/
+COPY main.py device.py plugins.py contracts.py core_bridge.py camera.py stereo_camera.py audio.py controlled_spatial.py spatial_map.py spatial_inputs.py base_servo.py joint_display.py panther_media.py vision_pick_and_drop.py pick_ik.py config.yaml driver.yaml /work/
 COPY resource/panther.urdf /work/resource/panther.urdf
 COPY resource/cyclonedds-muzzle.xml /work/resource/cyclonedds-muzzle.xml
 COPY entrypoint.sh /work/entrypoint.sh
@@ -80,4 +87,3 @@ ENV PYTHONUNBUFFERED=1
 ENV RCUTILS_COLORIZED_OUTPUT=0
 EXPOSE 15792
 CMD ["/work/entrypoint.sh"]
-
