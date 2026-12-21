@@ -316,10 +316,25 @@ Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环�
 
 ### 前置条件与拖动原理
 
-- 机器人必须处于 `lower_body_balance` 状态，电源健康（有新鲜遥测时校验）、所选部位全部电机在线无故障、关节与 IMU 反馈新鲜、机身横滚/俯仰倾角 `< 0.25 rad`；选择 `upper_body` 时还会通过 `joint_plan` 头部锁及 `head_servo` 冲突检查与头部控制卡互斥。
+- 机器人必须处于 `lower_body_balance` 状态，电源健康（有新鲜遥测时校验）、所选部位全部电机在线无故障、关节与 IMU 反馈新鲜、机身横滚/俯仰倾角 `< 0.25 rad`；选择 `upper_body` 时还会通过 `joint_plan` 头部锁与 `head` / `gesture` / `joint_plan` 互斥，且两卡活动期间 `head_servo` 统一按 `motion_active()` 拒绝抢占。
 - 进入拖动时，驱动以 100 Hz 向 `/motion/joint_override_command` 下发 `kp=0`、阻尼（双臂/头 `kd=3.0`、腰 `kd=5.0`）与基于实测位姿和 IMU 倾角实时计算的前馈重力矩 `feed_forward_torque = scale * tau_g(q)`（默认 `scale=0.90`，距硬限位 `0.10 rad` 内外向力矩清零，逐轴上限：腰 `6 N·m`、双臂 `[18, 18, 8, 8, 4] N·m`、头 `[4, 2] N·m`）。
-- 回放时对齐官方 `motion_recorder` 上半身增益（腰 `kp=200, kd=3`；左臂 `[30, 30, 15, 30, 15], kd=1`；右臂 `[40, 40, 20, 40, 20], kd=1`；头 `[100, 100], kd=3`）并叠加重力前馈。
-- 拖动速度超过 `3.0 rad/s` 或离开 `lower_body_balance` 时立即触发 `weight=0.0` 释放。
+- 回放时对齐官方 `motion_recorder` 上半身增益（腰 `kp=200, kd=3`；左臂 `[30, 30, 15, 30, 15], kd=1`；右臂 `[40, 40, 20, 40, 20], kd=1`；头 `[100, 100], kd=3`）并叠加重力前馈；正常回放结束默认执行 `1.2 s` 余弦平滑权重淡出交权（`release_ramp_sec`），紧急 `stop_motion` 或故障保护立即发 `weight=0.0` 释放。
+- 关键安全参数与来源（`config.yaml` 中 `plugins.arm_teach` 可覆盖）：
+
+| 参数 | 默认值 | 来源 | 说明 |
+| --- | --- | --- | --- |
+| `gravity_scale` | `0.9` | 实测标定 | 上海 008 号 T800 `lower_body_balance` 实测（举臂 8 s 悬停漂移 `0.0°`） |
+| `control_rate_hz` | `100.0` | 官方基线 | 对齐 `motion_recorder.playback_rate_hz` 与 `control.override_rate_hz` |
+| `record_hz` | `50.0` | 工程估计 | 20 ms 采样周期，满足 C1 PCHIP 平滑插值 |
+| `return_speed_pct` | `15.0` | 工程估计 | 自动回起点的低速比例 |
+| `release_ramp_sec` | `1.2` | 实测标定 | 正常回放结束余弦权重淡出时长，消除交权回弹 |
+| `max_tracking_error_deg` | `25.0` | 工程估计 | 卡死保护阈值（约实测终点误差 `4.4–4.8°` 的 5 倍，留足加减速动态滞后裕量） |
+| `max_drag_speed_rad_s` | `3.0` | 工程估计 | 手掰拖动超速保护（约 `172°/s`，远低于 URDF `23–35 rad/s` 电机上限） |
+| `max_tilt_rad` | `0.25` | 工程估计 | 示教站立倾角保护（约 `14.3°`，严于整机告警 `tilt_warning_rad=0.45`） |
+| `soft_limit_margin_rad` / `limit_margin_rad` | `0.10` / `0.03` | 工程估计 | 拖动近限外向力矩清零余量（`5.7°`）/ 回放软限位校验余量（`1.7°`） |
+| `feedback_timeout_sec` | `0.50` | 实测标定 | 500 Hz 关节状态看门狗超时，容忍瞬时调度抖动且 `<0.5 s` 失败关闭 |
+| `imu_timeout_sec` | `1.0` | 实测标定 | 对齐 `ros.source_timeout_sec`，支持 `StatePlugin` 公开 `imu` 兜底 |
+| `torso_drag_damping` / `head_drag_damping` | `5.0` / `[3.0, 3.0]` | 实测 / 基线 | 19 kg 腰部偏高粘滞防晃；头部对齐 `head_servo` 阻尼 `3.0` |
 
 ### 点位示教 `point2point_teach`
 

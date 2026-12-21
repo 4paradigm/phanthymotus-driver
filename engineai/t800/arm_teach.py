@@ -424,6 +424,7 @@ class T800ArmTeachController:
         self._override_pub = None
         self._override_msg_type = None
         self._started = False
+        self._started_owners: set[str] = set()
 
         self._latest_joints: _TelemetryFrame | None = None
         self._latest_imu: tuple[float, float, float] | None = None  # (stamp, roll, pitch)
@@ -435,6 +436,7 @@ class T800ArmTeachController:
         self._graceful_stop = False
         self._save_recording = False
         self._release_failed = False
+        self._acp_already_sent = False
         self._active_side: str | None = None
         self._last_release_side: str = "right"
 
@@ -476,17 +478,27 @@ class T800ArmTeachController:
             if callable(release):
                 release(head_owner)
 
-    def controls_head_active(self, owner: str) -> bool:
+    def _teardown_ros_node(self) -> None:
         with self._lock:
-            if self._head_owned_by == owner:
-                return True
-            if self._owner != owner:
-                return False
-            active = (self._worker is not None and self._worker.is_alive()) or self._paused
-            return bool(active and self._active_side is not None and group_includes_head(self._active_side))
+            node = self._node
+            self._node = None
+            if self._ros2 is not None:
+                self._override_pub = None
+            self._started = False
+        if node is not None and self._ros2 is not None:
+            try:
+                self._ros2.executor_robot.remove_node(node)
+            except (RuntimeError, ValueError, AttributeError) as exc:
+                _LOGGER.debug("remove_node warning during arm_teach stop: %s", exc)
+            try:
+                node.destroy_node()
+            except (RuntimeError, ValueError, AttributeError) as exc:
+                _LOGGER.debug("destroy_node warning during arm_teach stop: %s", exc)
 
-    def start(self) -> None:
+    def start(self, owner: str | None = None) -> None:
         with self._lock:
+            if owner is not None:
+                self._started_owners.add(owner)
             if self._started:
                 return
             if self._ros2 is not None and self._node is None:
@@ -524,22 +536,30 @@ class T800ArmTeachController:
                 self._ros2.executor_robot.add_node(self._node)
             self._started = True
 
-    def stop(self) -> None:
-        self.halt()
+    def stop(self, owner: str | None = None) -> dict:
+        if owner is None:
+            res = self.halt()
+            with self._lock:
+                self._started_owners.clear()
+            self._teardown_ros_node()
+            return {"state": "idle", "release_failed": True} if res.get("release_failed") else {"state": "idle"}
+
         with self._lock:
-            node = self._node
-            self._node = None
-            self._override_pub = None
-            self._started = False
-        if node is not None and self._ros2 is not None:
-            try:
-                self._ros2.executor_robot.remove_node(node)
-            except (RuntimeError, ValueError, AttributeError) as exc:
-                _LOGGER.debug("remove_node warning during arm_teach stop: %s", exc)
-            try:
-                node.destroy_node()
-            except (RuntimeError, ValueError, AttributeError) as exc:
-                _LOGGER.debug("destroy_node warning during arm_teach stop: %s", exc)
+            should_halt = self._owner == owner
+        halt_res: dict = {}
+        if should_halt:
+            halt_res = self.halt()
+        with self._lock:
+            self._started_owners.discard(owner)
+            other_running = self._owner not in (None, owner) and (
+                (self._worker is not None and self._worker.is_alive()) or self._paused
+            )
+            should_teardown = not self._started_owners and not other_running
+        if should_teardown:
+            self._teardown_ros_node()
+        if halt_res.get("release_failed"):
+            return {"state": "idle", "release_failed": True}
+        return {"state": "idle"}
 
     def halt(self) -> dict:
         """Immediately cancel any active drag, playback, or paused hold and release override."""
@@ -658,8 +678,8 @@ class T800ArmTeachController:
         pitch: float | None = None
         if imu is not None and now - imu[0] <= self._imu_timeout_sec:
             roll, pitch = imu[1], imu[2]
-        elif self._state is not None and hasattr(self._state, "_snapshot"):
-            imu_snap = self._state._snapshot("imu")
+        elif self._state is not None and hasattr(self._state, "dispatch"):
+            imu_snap = self._state.dispatch("imu", {})
             rpy = imu_snap.get("rpy_rad") if isinstance(imu_snap, dict) else None
             if (
                 isinstance(imu_snap, dict)
@@ -687,16 +707,16 @@ class T800ArmTeachController:
             motion, _available = self._state.current_motion()
             if motion != "lower_body_balance":
                 raise RuntimeError(f"需要处于 lower_body_balance 模式（当前: {motion or 'unknown'}）")
-            if hasattr(self._state, "_snapshot"):
-                motion_snap = self._state._snapshot("motion_state")
+            if hasattr(self._state, "dispatch"):
+                motion_snap = self._state.dispatch("motion_state", {})
                 if motion_snap.get("stale", True):
                     raise RuntimeError("运动状态反馈不可用或已过期")
-                battery = self._state._snapshot("battery")
+                battery = self._state.dispatch("battery", {})
                 if not battery.get("stale", True) and (
                     not battery.get("enabled") or int(battery.get("error_code", 0) or 0) != 0
                 ):
                     raise RuntimeError(f"电源未使能或存在错误码 {battery.get('error_code')}")
-                motor = self._state._snapshot("motor_health")
+                motor = self._state.dispatch("motor_health", {})
                 if motor.get("stale", True):
                     raise RuntimeError("电机健康反馈不可用或已过期")
                 offline = motor.get("offline", [])
@@ -794,7 +814,7 @@ class T800ArmTeachController:
         async_action: bool,
         meta: dict | None = None,
     ) -> dict:
-        blockers = self.check_interrupt_blockers()
+        blockers = self.check_interrupt_blockers(exclude=(owner,))
         if blockers:
             return _error_reply(
                 "motion_busy",
@@ -828,6 +848,7 @@ class T800ArmTeachController:
             self._cancel = threading.Event()
             self._graceful_stop = False
             self._save_recording = False
+            self._acp_already_sent = False
             self._pause_requested = False
             self._paused = False
             self._pause_event = threading.Event()
@@ -860,7 +881,6 @@ class T800ArmTeachController:
                         "code": "execution_error",
                         "error": str(exc) or type(exc).__name__,
                     }
-                acp_already_sent = bool(final.pop("_acp_already_sent", False))
                 with self._lock:
                     if (
                         self._release_failed
@@ -869,9 +889,8 @@ class T800ArmTeachController:
                     ):
                         final["code"] = "override_release_failed"
                     self._status_by_owner[owner].update(final)
-                    acp_already_sent = bool(
-                        self._status_by_owner[owner].pop("_acp_already_sent", acp_already_sent)
-                    )
+                    acp_already_sent = self._acp_already_sent
+                    self._acp_already_sent = False
                     final_snapshot = dict(self._status_by_owner[owner])
                     self._last_op_by_owner[owner] = final_snapshot
                     self._worker = None
@@ -1141,6 +1160,7 @@ class T800ArmTeachController:
         next_tick = t0
         last_report = t0
         report(phase, progress=0.0, **(extra_meta or {}))
+        result: dict | None = None
         try:
             while not self._cancel.is_set():
                 q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
@@ -1158,11 +1178,13 @@ class T800ArmTeachController:
                 sleep_for = next_tick - self._clock()
                 if sleep_for > 0.0:
                     if self._wait_step(sleep_for):
-                        return {"state": "cancelled"}
+                        result = {"state": "cancelled"}
+                        return result
                 elif self._clock() - next_tick > 0.05:
                     next_tick = self._clock()
             if self._cancel.is_set():
-                return {"state": "cancelled"}
+                result = {"state": "cancelled"}
+                return result
 
             # Short final settle hold, then check endpoint arrival.
             settle_end = self._clock() + self._END_SETTLE_SEC
@@ -1170,17 +1192,23 @@ class T800ArmTeachController:
                 q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
                 self._publish_position_hold(side, traj.end_deg, [0.0] * dof, q_arm, torso_yaw, roll, pitch, weight=1.0)
                 if self._wait_step(min(period, max(0.0, settle_end - self._clock()))):
-                    return {"state": "cancelled"}
+                    result = {"state": "cancelled"}
+                    return result
             if self._cancel.is_set():
-                return {"state": "cancelled"}
+                result = {"state": "cancelled"}
+                return result
             q_arm, _dq, _torso, _roll, _pitch = self._check_ready(side)
             err_deg = distance([math.degrees(v) for v in q_arm], traj.end_deg)
             if release_on_end and not self._smooth_release_hold(side, traj.end_deg):
-                return {"state": "cancelled"}
-            return {"state": "completed", "max_error_deg": round(err_deg, 3)}
+                result = {"state": "cancelled"}
+                return result
+            result = {"state": "completed", "max_error_deg": round(err_deg, 3)}
+            return result
         finally:
-            if release_on_end and not self._publish_release(side):
-                raise RuntimeError("回放结束释放覆盖失败")
+            if release_on_end:
+                release_ok = self._publish_release(side)
+                if not release_ok and result is not None:
+                    raise RuntimeError("回放结束释放覆盖失败")
 
     def _run_point2point_play(self, side: str, points: list[dict], speed_pct: float, blend_deg: float, report, action_id: str | None) -> dict:
         snapshot = self._snapshot_arm(side)
@@ -1249,6 +1277,7 @@ class T800ArmTeachController:
             raise ValueError("轨迹超出所选部位当前软限位，请预览并重新示教")
 
         if timing == "path":
+            entered_exec = False
             try:
                 if not self._approach_start(side, trace, report, name):
                     self._publish_release(side)
@@ -1264,13 +1293,15 @@ class T800ArmTeachController:
                     v_limits,
                     speed_pct=speed_pct,
                 )
+                entered_exec = True
                 res = self._execute_waypoint_trajectory(
                     side, path_traj, report, phase="playing", extra_meta={"name": name}, release_on_end=True
                 )
                 res["name"] = name
                 return res
             except Exception:
-                self._publish_release(side)
+                if not entered_exec:
+                    self._publish_release(side)
                 raise
 
         allowed = trace.allowed_rates(v_limits)
@@ -1347,7 +1378,7 @@ class T800ArmTeachController:
                             "trajectory_teach",
                         )
                         with self._lock:
-                            self._status_by_owner["trajectory_teach"]["_acp_already_sent"] = True
+                            self._acp_already_sent = True
 
                     # Hover hold loop until resume or cancel/halt.
                     hold_next = self._clock()
@@ -1365,15 +1396,15 @@ class T800ArmTeachController:
                             hold_next = self._clock()
 
                     if self._cancel.is_set():
-                        return {"state": "cancelled", "name": name, "_acp_already_sent": True}
+                        return {"state": "cancelled", "name": name}
 
                     with self._lock:
                         resume_data = dict(self._resume_payload or {})
                         self._paused = False
                         self._pause_requested = False
                         self._pause_checkpoint = None
+                        self._acp_already_sent = False
                         active_action_id = resume_data.get("action_id")
-                        self._status_by_owner["trajectory_teach"].pop("_acp_already_sent", None)
                         if active_action_id is not None:
                             self._status_by_owner["trajectory_teach"]["action_id"] = active_action_id
                     # Verify arm has not drifted away from paused pose before resuming.
@@ -1440,7 +1471,7 @@ class T800ArmTeachController:
 
     def p2p_dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "point2point_teach"):
-            self.start()
+            self.start("point2point_teach")
             return {"state": "ready"}
         if action == "info":
             return {
@@ -1451,13 +1482,7 @@ class T800ArmTeachController:
                 **self.status("point2point_teach"),
             }
         if action == "stop":
-            with self._lock:
-                should_halt = self._owner == "point2point_teach"
-            if should_halt:
-                res = self.halt()
-                if res.get("release_failed"):
-                    return {"state": "idle", "release_failed": True}
-            return {"state": "idle"}
+            return self.stop("point2point_teach")
         if action == "status":
             return self.status("point2point_teach")
         if action == "end_drag":
@@ -1568,7 +1593,7 @@ class T800ArmTeachController:
 
     def traj_dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "trajectory_teach"):
-            self.start()
+            self.start("trajectory_teach")
             return {"state": "ready"}
         if action == "info":
             return {
@@ -1581,13 +1606,7 @@ class T800ArmTeachController:
                 **self.status("trajectory_teach"),
             }
         if action == "stop":
-            with self._lock:
-                should_halt = self._owner == "trajectory_teach"
-            if should_halt:
-                res = self.halt()
-                if res.get("release_failed"):
-                    return {"state": "idle", "release_failed": True}
-            return {"state": "idle"}
+            return self.stop("trajectory_teach")
         if action == "status":
             return self.status("trajectory_teach")
         if action == "stop_recording":
@@ -1783,14 +1802,11 @@ class Point2PointTeachPlugin:
     def motion_active(self) -> bool:
         return self._controller.motion_active(self.PREFIX)
 
-    def controls_head_active(self) -> bool:
-        return self._controller.controls_head_active(self.PREFIX)
-
     def start(self) -> None:
-        self._controller.start()
+        self._controller.start(self.PREFIX)
 
     def stop(self) -> None:
-        self._controller.p2p_dispatch("stop", {})
+        self._controller.stop(self.PREFIX)
 
     def halt(self) -> dict:
         with self._controller._lock:
@@ -1882,14 +1898,11 @@ class TrajectoryTeachPlugin:
     def motion_active(self) -> bool:
         return self._controller.motion_active(self.PREFIX)
 
-    def controls_head_active(self) -> bool:
-        return self._controller.controls_head_active(self.PREFIX)
-
     def start(self) -> None:
-        self._controller.start()
+        self._controller.start(self.PREFIX)
 
     def stop(self) -> None:
-        self._controller.traj_dispatch("stop", {})
+        self._controller.stop(self.PREFIX)
 
     def halt(self) -> dict:
         with self._controller._lock:

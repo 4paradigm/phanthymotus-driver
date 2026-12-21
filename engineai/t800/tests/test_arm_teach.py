@@ -164,7 +164,7 @@ class _FakeState:
     def current_motion(self) -> tuple[str, list[str]]:
         return self.motion, ["passive", "lower_body_balance", "rl_basic"]
 
-    def _snapshot(self, name: str) -> dict:
+    def dispatch(self, name: str, _args: dict | None = None) -> dict:
         if name == "motion_state":
             return {"current_motion_task": self.motion, "stale": self.motion_stale}
         if name == "imu":
@@ -262,7 +262,8 @@ class _TeachHarness:
         self.p2p = AT.Point2PointTeachPlugin(self.controller)
         self.traj = AT.TrajectoryTeachPlugin(self.controller)
         self.interrupt_group = None
-        self.controller.start()
+        self.p2p.start()
+        self.traj.start()
         self.push_telemetry()
 
     def _record_acp(self, action_id: str, status: str, result: dict, plugin: str) -> bool:
@@ -755,16 +756,19 @@ def test_trajectory_record_play_pause_set_rate_resume_and_acp(tmp_path: Path) ->
     assert rec_start["state"] == "recording"
 
     _wait_until(lambda: env.traj.dispatch("status", {}).get("samples", 0) >= 2)
-    # Drive arm slowly over ~3.0 s of virtual time (120 steps * 0.025 s).
-    for i in range(1, 121):
-        frac = i / 120.0
+    # Pace the simulated arm directly off the virtual clock over 1.8 s so CPU speed
+    # never skews recorded duration or trim_edges().
+    start_vt = env.clock()
+    steps = 60
+    for i in range(1, steps + 1):
+        frac = i / steps
         pose = [-35.0 * frac, 5.0 * frac, 0.0, -20.0 - 50.0 * frac, 0.0]
         env.set_arm_deg("left", pose)
-        time.sleep(0.002)
-    _wait_until(lambda: env.traj.dispatch("status", {}).get("elapsed_s", 0.0) >= 1.8)
+        target_vt = start_vt + i * 0.03
+        _wait_until(lambda tv=target_vt: env.clock() >= tv)
 
     stop_rec = env.traj.dispatch("stop_recording", {})
-    assert stop_rec["state"] == "saved" and stop_rec["duration_s"] >= 1.0
+    assert stop_rec["state"] == "saved" and stop_rec["duration_s"] >= 1.5
     assert env.traj.motion_active() is False
 
     preview = env.traj.dispatch("preview", {"side": "left", "name": "wave"})
@@ -783,6 +787,8 @@ def test_trajectory_record_play_pause_set_rate_resume_and_acp(tmp_path: Path) ->
     _wait_until(lambda: any(e[0] == aid1 and e[1] == "cancelled" for e in env.acp_events))
     pause_acp = next(e for e in env.acp_events if e[0] == aid1)
     assert pause_acp[2]["reason"] == "paused"
+    paused_status = env.traj.dispatch("status", {})
+    assert not any(key.startswith("_") for key in paused_status)
 
     # While paused, active gravity+position hover hold remains published (weight=1.0).
     env.pub.messages.clear()
@@ -996,6 +1002,10 @@ def test_cross_card_exclusivity_and_bundle_arbitration(tmp_path: Path) -> None:
         assert env.p2p.dispatch("begin_drag", {"side": "left", "confirm": True})["state"] == "dragging"
         _wait_until(lambda: env.p2p.motion_active())
 
+        # Duplicate call on the same card reports busy (not self-blocked motion_busy).
+        dup = env.p2p.dispatch("begin_drag", {"side": "left", "confirm": True})
+        assert dup["code"] == "busy"
+
         # Sibling teach card is refused while p2p owns hardware, and sibling stop() must not kill owner.
         sib = env.traj.dispatch("start_recording", {"side": "right", "name": "nope", "confirm": True})
         assert sib["code"] == "motion_busy" and "point2point_teach" in sib["blocking_outputs"]
@@ -1046,9 +1056,10 @@ def test_upper_body_and_arms_p2p_trajectory_and_head_arbitration(tmp_path: Path)
 
     left_drag = env.p2p.dispatch("begin_drag", {"side": "left", "confirm": True})
     assert left_drag["state"] == "dragging"
-    assert env.p2p.controls_head_active() is False
-    assert HS.head_conflict({"point2point_teach": env.p2p}) == ""
+    assert joint_plan.head_status()["owner"] == "head"
+    assert "point2point_teach" in HS.head_conflict({"point2point_teach": env.p2p})
     assert env.p2p.dispatch("end_drag", {})["state"] == "drag_ended"
+    assert HS.head_conflict({"point2point_teach": env.p2p}) == ""
     joint_plan.owner = None
 
     # 2. Motor fault on J12 torso or J23 head rejects upper_body but does not block left arm.
@@ -1066,7 +1077,6 @@ def test_upper_body_and_arms_p2p_trajectory_and_head_arbitration(tmp_path: Path)
     assert env.p2p.dispatch("begin_drag", {"side": "upper_body", "confirm": True})["state"] == "dragging"
     _wait_until(lambda: any(m.weight == 1.0 and len(m.joint_indices) == 13 for m in env.pub.snapshot()))
     assert joint_plan.head_status()["owner"] == "point2point_teach"
-    assert env.p2p.controls_head_active() is True
     assert "point2point_teach" in HS.head_conflict({"point2point_teach": env.p2p, "joint_plan": joint_plan})
 
     drag_msg = next(m for m in env.pub.snapshot() if m.weight == 1.0 and len(m.joint_indices) == 13)
@@ -1126,6 +1136,74 @@ def test_upper_body_and_arms_p2p_trajectory_and_head_arbitration(tmp_path: Path)
     _wait_until(lambda: any(e[0] == aid_arms and e[1] == "completed" for e in env.acp_events), timeout_s=6.0)
     assert env.pub.snapshot()[-1].joint_indices == list(range(13, 23))
     assert env.pub.snapshot()[-1].weight == 0.0
+
+
+def test_shared_controller_lifecycle_tears_down_ros_node_on_last_stop(tmp_path: Path) -> None:
+    events: list[str] = []
+
+    class _FakeNode:
+        def __init__(self, name: str, *, context=None):
+            self.name = name
+            events.append(f"create:{name}")
+
+        def create_publisher(self, *_args, **_kwargs):
+            return _FakePublisher()
+
+        def create_subscription(self, *_args, **_kwargs):
+            return object()
+
+        def destroy_node(self) -> None:
+            events.append(f"destroy:{self.name}")
+
+    class _FakeExecutor:
+        def add_node(self, node) -> None:
+            events.append(f"add:{node.name}")
+
+        def remove_node(self, node) -> None:
+            events.append(f"remove:{node.name}")
+
+    fake_ros2 = types.SimpleNamespace(ctx_robot=object(), executor_robot=_FakeExecutor())
+    cfg = {
+        "topics": {
+            "joint_override": "/motion/joint_override_command",
+            "joint_state": "/hardware/joint_state",
+            "imu": "/hardware/imu_info",
+        },
+        "plugins": {"arm_teach": {"db_path": str(tmp_path / "life.db")}},
+    }
+
+    with _with_ros_stubs():
+        sys.modules["rclpy.node"].Node = _FakeNode  # type: ignore[attr-defined]
+        ctrl = AT.T800ArmTeachController(cfg, fake_ros2, _FakeState())
+        p2p = AT.Point2PointTeachPlugin(ctrl)
+        traj = AT.TrajectoryTeachPlugin(ctrl)
+
+        p2p.start()
+        traj.start()
+        assert events == ["create:t800_arm_teach", "add:t800_arm_teach"]
+        assert ctrl._started is True
+
+        # Stopping only one sibling keeps shared ROS node alive for the other card.
+        traj.stop()
+        assert ctrl._started is True
+        assert events == ["create:t800_arm_teach", "add:t800_arm_teach"]
+
+        # Stopping the last active card tears down and removes the ROS node cleanly.
+        p2p.stop()
+        assert ctrl._started is False
+        assert ctrl._node is None
+        assert events == [
+            "create:t800_arm_teach",
+            "add:t800_arm_teach",
+            "remove:t800_arm_teach",
+            "destroy:t800_arm_teach",
+        ]
+
+        # Starting again cleanly re-attaches a fresh ROS node.
+        p2p.start()
+        assert ctrl._started is True
+        assert events[-2:] == ["create:t800_arm_teach", "add:t800_arm_teach"]
+        p2p.stop()
 
 
 # ── E. Package Wiring Contracts ───────────────────────────────────────────────

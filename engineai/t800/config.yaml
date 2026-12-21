@@ -185,22 +185,25 @@ plugins:
     arm_damping: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
   arm_teach:
     db_path: "/opt/phanthy-motus/data/t800_teach/teach.db"
-    gravity_scale: 0.9
-    record_hz: 50.0
-    control_rate_hz: 100.0
-    return_speed_pct: 15.0
-    release_ramp_sec: 1.2
-    max_tracking_error_deg: 25.0
-    max_drag_speed_rad_s: 3.0
-    max_tilt_rad: 0.25
-    soft_limit_margin_rad: 0.10
-    limit_margin_rad: 0.03
-    velocity_limits_deg_s: [90.0, 90.0, 120.0, 90.0, 120.0]
-    torso_velocity_limit_deg_s: 60.0
-    head_velocity_limits_deg_s: [60.0, 90.0]
-    max_gravity_torque_nm: [18.0, 18.0, 8.0, 8.0, 4.0]
-    torso_max_gravity_torque_nm: 6.0
-    head_max_gravity_torque_nm: [4.0, 2.0]
+    gravity_scale: 0.9             # [measured] calibrated on Shanghai 008 T800 in lower_body_balance (0.0 deg hover drift over 8 s)
+    record_hz: 50.0                # [estimated] 20 ms trajectory sampling period for C1 PCHIP interpolation
+    control_rate_hz: 100.0         # [vendor_baseline] matches motion_recorder playback_rate_hz and control.override_rate_hz
+    return_speed_pct: 15.0         # [estimated] low-speed fraction of teach velocity limits when approaching trajectory start
+    release_ramp_sec: 1.2          # [measured] cosine weight fade-out (1->0) tuned on Shanghai 008 T800 13-DOF US1 handback (eliminates snap-back)
+    max_tracking_error_deg: 25.0   # [estimated] stall-abort guard allowing dynamic acceleration lag (~5x 4.4-4.8 deg end error measured on T800)
+    max_drag_speed_rad_s: 3.0      # [estimated] hand-drag overspeed cutoff (~172 deg/s, well below 23-35 rad/s URDF motor limits)
+    max_tilt_rad: 0.25             # [estimated] stricter standing-balance cutoff (~14.3 deg) than driver tilt_warning_rad (0.45 rad) under compliant drag
+    soft_limit_margin_rad: 0.10    # [estimated] zero outward gravity torque within 5.7 deg of URDF hard stops during drag
+    limit_margin_rad: 0.03         # [estimated] 1.7 deg soft margin inside URDF hard stops for playback validation
+    feedback_timeout_sec: 0.50     # [measured] 500 Hz joint_state watchdog (absorbs scheduling jitter while failing closed <0.5 s on Shanghai 008 T800)
+    imu_timeout_sec: 1.0           # [measured] IMU watchdog aligned with ros.source_timeout_sec (1.0 s) with StatePlugin imu fallback
+    velocity_limits_deg_s: [90.0, 90.0, 120.0, 90.0, 120.0]  # [estimated] human-safe arm teach speed caps (far below URDF 33.5-35.2 rad/s)
+    torso_velocity_limit_deg_s: 60.0                         # [estimated] conservative waist yaw teach speed cap (URDF max 23.19 rad/s)
+    head_velocity_limits_deg_s: [60.0, 90.0]                 # [estimated] conservative head pitch/yaw teach speed caps (URDF max 35.2 rad/s)
+    max_gravity_torque_nm: [18.0, 18.0, 8.0, 8.0, 4.0]       # [estimated] arm gravity ff caps (above measured 10.1 Nm shoulder load, below 52-160 Nm URDF effort)
+    torso_max_gravity_torque_nm: 6.0                         # [estimated] waist yaw gravity ff cap under slight tilt (0 Nm upright, URDF effort 222 Nm)
+    head_max_gravity_torque_nm: [4.0, 2.0]                   # [estimated] head gravity ff caps (above measured 0.7 Nm pitch load, below 52 Nm URDF effort)
+    # [vendor_baseline] Official T800 upper-body playback gains matching motion_recorder.playback_stiffness/damping.
     left_playback_stiffness: [30.0, 30.0, 15.0, 30.0, 15.0]
     right_playback_stiffness: [40.0, 40.0, 20.0, 40.0, 20.0]
     torso_playback_stiffness: 200.0
@@ -208,8 +211,10 @@ plugins:
     playback_damping: [1.0, 1.0, 1.0, 1.0, 1.0]
     torso_playback_damping: 3.0
     head_playback_damping: [3.0, 3.0]
-    torso_drag_damping: 5.0
-    head_drag_damping: [3.0, 3.0]
+    torso_drag_damping: 5.0        # [measured] elevated viscous drag damping on 19 kg torso yaw, verified stable on Shanghai 008 T800
+    head_drag_damping: [3.0, 3.0]  # [vendor_baseline] matches head_servo damping (3.0) and firmware arm drag damping
+  # On-demand interactive teaching cards (like motion_recorder): start() moves zero joints,
+  # and every physical action is gated by x-is-dangerous + confirm=true + lower_body_balance.
   point2point_teach:
     enabled: true
   trajectory_teach:
