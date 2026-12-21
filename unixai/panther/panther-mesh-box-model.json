@@ -1,0 +1,1266 @@
+{
+  "model": "Panther Pro mesh-derived box collision envelopes",
+  "units": "mm",
+  "urdf_sha256": "abcd54d188f93c62247816b93c9998e112b1be36cd2bae582910d393c4f4902d",
+  "base_slab_mm": 100,
+  "method": "link-local axis-aligned mesh bounds; base_link divided into horizontal slabs",
+  "mesh_source": {
+    "package": "mh3_description",
+    "version": "0.0.1",
+    "robot_path": "/opt/ros/humble/share/mh3_description/meshes",
+    "saved_copy": "vendor-meshes/mh3_description/meshes",
+    "platform": "Panther Pro robot-installed ROS 2 Humble description"
+  },
+  "geometry_notes": [
+    "Boxes bound triangles in each original URDF collision mesh/link frame; they are conservative envelopes, not exact mesh surfaces.",
+    "base_link.STL includes the fixed rear column and is sliced into 100 mm high box envelopes.",
+    "MH3 front/rear radar meshes replace the two separately named PMM lidar references.",
+    "The merged MH3 both-eyes mesh is placed at the midpoint of the two original PMM eye-joint origins; this cross-model mount alignment is estimated.",
+    "Body, head, arms and grippers inherit the original URDF body_joint prismatic lift; base and rear-column mesh remain fixed."
+  ],
+  "mesh_count": 48,
+  "urdf_collision_reference_count": 49,
+  "boxes": [
+    {
+      "name": "base_link_box_0",
+      "link": "base_link",
+      "center_mm": [
+        -2.250000834465027,
+        0.0,
+        14.090321213006977
+      ],
+      "size_mm": [
+        454.4999897480011,
+        150.00000596046448,
+        100.0
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_1",
+      "link": "base_link",
+      "center_mm": [
+        0.0,
+        0.0,
+        114.09032121300699
+      ],
+      "size_mm": [
+        453.50000262260437,
+        453.50000262260437,
+        100.0
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_2",
+      "link": "base_link",
+      "center_mm": [
+        0.0,
+        0.0,
+        214.090321213007
+      ],
+      "size_mm": [
+        453.50000262260437,
+        453.50000262260437,
+        100.00000000000003
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_3",
+      "link": "base_link",
+      "center_mm": [
+        -0.037637245128702146,
+        0.0,
+        314.09032121300703
+      ],
+      "size_mm": [
+        452.99095162796374,
+        453.0662261182211,
+        99.99999999999997
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_4",
+      "link": "base_link",
+      "center_mm": [
+        -77.49999687075615,
+        0.0,
+        414.090321213007
+      ],
+      "size_mm": [
+        241.99999123811722,
+        151.99999511241913,
+        99.99999999999997
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_5",
+      "link": "base_link",
+      "center_mm": [
+        -77.49999687075615,
+        0.0,
+        514.090321213007
+      ],
+      "size_mm": [
+        241.99999123811722,
+        151.99999511241913,
+        100.00000000000009
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_6",
+      "link": "base_link",
+      "center_mm": [
+        -77.49999687075615,
+        0.0,
+        614.0903212130071
+      ],
+      "size_mm": [
+        241.99999123811722,
+        151.99999511241913,
+        99.99999999999997
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_7",
+      "link": "base_link",
+      "center_mm": [
+        -77.49999687075615,
+        0.0,
+        714.090321213007
+      ],
+      "size_mm": [
+        241.99999123811722,
+        151.99999511241913,
+        99.99999999999997
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_8",
+      "link": "base_link",
+      "center_mm": [
+        -77.49999687075615,
+        0.0,
+        814.0903212130071
+      ],
+      "size_mm": [
+        241.99999123811722,
+        151.99999511241913,
+        99.99999999999997
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_9",
+      "link": "base_link",
+      "center_mm": [
+        -77.49999687075615,
+        0.0,
+        914.090321213007
+      ],
+      "size_mm": [
+        241.99999123811722,
+        151.99999511241913,
+        99.99999999999997
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_10",
+      "link": "base_link",
+      "center_mm": [
+        -83.00000056624413,
+        0.0,
+        1014.090321213007
+      ],
+      "size_mm": [
+        252.99999862909317,
+        151.99999511241913,
+        100.00000000000009
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_11",
+      "link": "base_link",
+      "center_mm": [
+        -77.50000432133675,
+        6.17797006538523e-05,
+        1114.0903212130072
+      ],
+      "size_mm": [
+        242.0000061392784,
+        212.52412749007416,
+        100.00000000000009
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_12",
+      "link": "base_link",
+      "center_mm": [
+        -77.49999687075615,
+        0.0,
+        1214.090321213007
+      ],
+      "size_mm": [
+        241.99999123811722,
+        244.01015043258667,
+        99.99999999999987
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_13",
+      "link": "base_link",
+      "center_mm": [
+        -77.49999687075615,
+        0.0,
+        1314.090321213007
+      ],
+      "size_mm": [
+        241.99999123811722,
+        244.00255550040055,
+        100.00000000000009
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "base_link_box_14",
+      "link": "base_link",
+      "center_mm": [
+        -77.50535383820534,
+        0.00021979212760925293,
+        1404.0057051926854
+      ],
+      "size_mm": [
+        242.0107051730156,
+        244.00391429662704,
+        79.83076795935618
+      ],
+      "mesh_path": "mh3_movebase_pro/base_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/base_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "f4f5bcb14ac3466675fce199983f33b5a3239ad49d41cfdf023b38da9a0c1ecd"
+    },
+    {
+      "name": "link_fl_rev_box_0",
+      "link": "link_fl_rev",
+      "center_mm": [
+        0.009024515748023987,
+        -8.750000968575478,
+        -56.49781785905361
+      ],
+      "size_mm": [
+        80.00854775309563,
+        97.50000014901161,
+        165.02459719777107
+      ],
+      "mesh_path": "mh3_movebase_pro/link_fl_rev.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_fl_rev.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "ac0cab55b62cd105f3c391406da31932642e473baf89dbb7c5b766ab5a3dd98a"
+    },
+    {
+      "name": "link_fl_con_box_0",
+      "link": "link_fl_con",
+      "center_mm": [
+        0.0,
+        14.437694102525711,
+        0.0
+      ],
+      "size_mm": [
+        150.00000596046448,
+        135.12461632490158,
+        150.00000596046448
+      ],
+      "mesh_path": "mh3_movebase_pro/link_fl_con.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_fl_con.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "0fc26a231481ae289e8cafa258cc71a729e99faca0b32d526f003d487eb507d4"
+    },
+    {
+      "name": "link_bl_rev_box_0",
+      "link": "link_bl_rev",
+      "center_mm": [
+        0.004513189196586609,
+        -8.750000968575478,
+        -50.49781873822212
+      ],
+      "size_mm": [
+        80.00854775309563,
+        97.50000014901161,
+        165.02460092306137
+      ],
+      "mesh_path": "mh3_movebase_pro/link_bl_rev.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_bl_rev.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "43496b075486c6b5dbc96c01edf7bace6d5b1a738dd87be03acaa6df951aafc8"
+    },
+    {
+      "name": "link_bl_con_box_0",
+      "link": "link_bl_con",
+      "center_mm": [
+        0.0,
+        14.437694102525711,
+        0.0
+      ],
+      "size_mm": [
+        149.9999612569809,
+        135.12461632490158,
+        149.9999612569809
+      ],
+      "mesh_path": "mh3_movebase_pro/link_bl_con.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_bl_con.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "d61bdabf3aaf4dbea41ece64e5801124a87bccac64939c7545b40f859f9c941f"
+    },
+    {
+      "name": "link_fr_rev_box_0",
+      "link": "link_fr_rev",
+      "center_mm": [
+        -0.004513189196586609,
+        8.750000968575478,
+        -50.49781873822212
+      ],
+      "size_mm": [
+        80.00854775309563,
+        97.50000014901161,
+        165.02460092306137
+      ],
+      "mesh_path": "mh3_movebase_pro/link_fr_rev.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_fr_rev.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "205ebe49ae482b8b6a368734c9625c7b03f5dc3b68d63a5ae381149a546f7a2f"
+    },
+    {
+      "name": "link_fr_con_box_0",
+      "link": "link_fr_con",
+      "center_mm": [
+        0.0,
+        -14.437694102525711,
+        0.0
+      ],
+      "size_mm": [
+        149.9999612569809,
+        135.12461632490158,
+        149.9999612569809
+      ],
+      "mesh_path": "mh3_movebase_pro/link_fr_con.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_fr_con.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "5680000d34ad4b263cc2a32fd6627b61cb8f8463c59015d6d335dbc2c62a96ae"
+    },
+    {
+      "name": "link_br_rev_box_0",
+      "link": "link_br_rev",
+      "center_mm": [
+        -0.0037606805562973022,
+        8.750000968575478,
+        -49.49781857430935
+      ],
+      "size_mm": [
+        80.00854775309563,
+        97.50000014901161,
+        165.02459719777107
+      ],
+      "mesh_path": "mh3_movebase_pro/link_br_rev.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_br_rev.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "b421283951c4b2d1f0402026b33ab501d37e56d6ad94b9fb14317a6f521fcf8f"
+    },
+    {
+      "name": "link_br_con_box_0",
+      "link": "link_br_con",
+      "center_mm": [
+        0.0,
+        -14.437694102525711,
+        0.0
+      ],
+      "size_mm": [
+        149.9999612569809,
+        135.12461632490158,
+        149.9999612569809
+      ],
+      "mesh_path": "mh3_movebase_pro/link_br_con.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_br_con.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "dfe4e527ee7cb992c0a7f727bcda7ea5193357f04de61811f7198775eb9ae287"
+    },
+    {
+      "name": "link_front_lidar_box_0",
+      "link": "link_front_lidar",
+      "center_mm": [
+        1.862645149230957e-06,
+        0.0,
+        17.424539888452273
+      ],
+      "size_mm": [
+        42.61426627635956,
+        42.61426627635956,
+        35.049078534939326
+      ],
+      "mesh_path": "mh3_movebase/link_front_radar.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_front_lidar.STL"
+      ],
+      "mapping": "corresponding_radar_on_pmm_mount",
+      "mesh_sha256": "93c4fc077e9cce11a51fea9ad08a7274f5233f5a4f68f5558776821ff23f7ef2"
+    },
+    {
+      "name": "link_behind_lidar_box_0",
+      "link": "link_behind_lidar",
+      "center_mm": [
+        -1.862645149230957e-06,
+        0.0,
+        17.424539888452273
+      ],
+      "size_mm": [
+        42.61426627635956,
+        42.61426627635956,
+        35.049078534939326
+      ],
+      "mesh_path": "mh3_movebase/link_back_radar.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_behind_lidar.STL"
+      ],
+      "mapping": "corresponding_radar_on_pmm_mount",
+      "mesh_sha256": "85f4d9fba2e5d2f51682cccd79593f3cba3724e3d19f51003c78909f55188056"
+    },
+    {
+      "name": "body_link_box_0",
+      "link": "body_link",
+      "center_mm": [
+        -11.242769658565521,
+        7.450580596923828e-06,
+        -14.180399477481842
+      ],
+      "size_mm": [
+        246.51531875133514,
+        385.81080734729767,
+        318.3528035879135
+      ],
+      "mesh_path": "mh3_movebase_pro/body_link.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/body_link.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "dceaee9205b31874345b27e4115fd15b90a67876a31a7a6105bf9cbff09054aa"
+    },
+    {
+      "name": "link_head0_box_0",
+      "link": "link_head0",
+      "center_mm": [
+        0.003345310688018799,
+        -0.06081908941268921,
+        15.814298763871193
+      ],
+      "size_mm": [
+        72.70902395248413,
+        75.03719627857208,
+        104.34448346495628
+      ],
+      "mesh_path": "mh3_head/link_head0.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_head0.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "315c70cabaec4f49bc5bea96346da3696daa497842f3372ad2a24c0d5446aa8c"
+    },
+    {
+      "name": "link_head1_box_0",
+      "link": "link_head1",
+      "center_mm": [
+        4.537887871265411,
+        -0.009000301361083984,
+        58.75880145758605
+      ],
+      "size_mm": [
+        147.90096879005432,
+        180.27591705322266,
+        117.51760793268251
+      ],
+      "mesh_path": "mh3_head/link_head1.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_head1.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "c9e541b25eba32379f8891b0cdabf2bd75d663ebd83724eee3b75ce5844b9c65"
+    },
+    {
+      "name": "link_rgbd_box_0",
+      "link": "link_rgbd",
+      "center_mm": [
+        -14.525001141009852,
+        0.0022761523723602295,
+        -7.031485438346863e-05
+      ],
+      "size_mm": [
+        30.65000247443095,
+        89.45976197719574,
+        25.02469625324011
+      ],
+      "mesh_path": "mh3_head/link_rgbd.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_rgbd.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "4216d1b07931f51b0a5162b1d2d80636e141b060706e9879d33a1db7d5e836b2"
+    },
+    {
+      "name": "link_la0_box_0",
+      "link": "link_la0",
+      "center_mm": [
+        0.0,
+        41.75000265240669,
+        2.499999478459358
+      ],
+      "size_mm": [
+        77.00000703334808,
+        160.49999743700027,
+        89.99999985098839
+      ],
+      "mesh_path": "mh3_left_arm/link_la0.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_la0.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "6328eb76f26f6867e7ecbb7d092e9932a3215e70731b358749edd3b1e3996c74"
+    },
+    {
+      "name": "link_la1_box_0",
+      "link": "link_la1",
+      "center_mm": [
+        -1.7499476671218872,
+        64.74997560144402,
+        -9.872019290924072e-05
+      ],
+      "size_mm": [
+        80.50010353326797,
+        128.50003520725295,
+        77.00025662779808
+      ],
+      "mesh_path": "mh3_left_arm/link_la1.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_la1.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "4d5397210e37d9d6dcabd92347f8965d8bd98fe41192afaa43f6c2b146eb19ad"
+    },
+    {
+      "name": "link_la2_box_0",
+      "link": "link_la2",
+      "center_mm": [
+        6.664810702204704,
+        -11.22843287885189,
+        -50.71241408586502
+      ],
+      "size_mm": [
+        117.5135113298893,
+        126.34346261620522,
+        180.51470816135406
+      ],
+      "mesh_path": "mh3_left_arm/link_la2.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_la2.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "05bb7a5ac9782355948921601dbcfb98240b71069b2a06039db820b9945a8115"
+    },
+    {
+      "name": "link_la3_box_0",
+      "link": "link_la3",
+      "center_mm": [
+        -0.01601502299308777,
+        0.0027120113372802734,
+        -87.88676627619196
+      ],
+      "size_mm": [
+        96.29648923873901,
+        96.25494480133057,
+        175.77397687945506
+      ],
+      "mesh_path": "mh3_left_arm/link_la3.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_la3.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "b62bff075522ef79c359fc03a4f5f31d5f5acd4819cabfa21fd6622775ae3780"
+    },
+    {
+      "name": "link_la4_box_0",
+      "link": "link_la4",
+      "center_mm": [
+        0.07115490734577179,
+        -3.2253824174404144,
+        -51.16808041930199
+      ],
+      "size_mm": [
+        78.5921923816204,
+        80.29747009277344,
+        180.1648810505867
+      ],
+      "mesh_path": "mh3_left_arm/link_la4.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_la4.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "9e994b70fa15c695b4280120e9d2f4181713b32ad44d94d4468345595160f5f1"
+    },
+    {
+      "name": "link_la5_box_0",
+      "link": "link_la5",
+      "center_mm": [
+        1.76234170794487,
+        0.0096149742603302,
+        -74.37187410611301
+      ],
+      "size_mm": [
+        76.72268152236938,
+        73.20547103881836,
+        148.74413654767693
+      ],
+      "mesh_path": "mh3_left_arm/link_la5.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_la5.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "7c99cdaee64be6e8f3d4050178d7c91e8c7ff6c107db5b010ed0a6d930540a02"
+    },
+    {
+      "name": "link_la6_box_0",
+      "link": "link_la6",
+      "center_mm": [
+        1.2500006705522537,
+        4.050002433359623,
+        -1.2499932199716568
+      ],
+      "size_mm": [
+        66.30000099539757,
+        59.50002186000347,
+        57.50002712011337
+      ],
+      "mesh_path": "mh3_left_arm/link_la6.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_la6.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "225553eca165fe7167f658de69a6c23038fb35415d1976646cbfe32d0fcd7993"
+    },
+    {
+      "name": "link_la7_box_0",
+      "link": "link_la7",
+      "center_mm": [
+        3.725290298461914e-06,
+        5.300018936395645,
+        -11.25000324100256
+      ],
+      "size_mm": [
+        59.947166591882706,
+        68.00000369548798,
+        77.5000099092722
+      ],
+      "mesh_path": "mh3_left_arm/link_la7.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_la7.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "138b6b4bf201485444ed5d76f73526af26090adba895e2c8e207120dec903311"
+    },
+    {
+      "name": "left_connector_box_0",
+      "link": "left_connector",
+      "center_mm": [
+        -1.7986474558711052,
+        0.0,
+        -37.94403118081391
+      ],
+      "size_mm": [
+        53.38054336607456,
+        92.00000017881393,
+        89.6886638365686
+      ],
+      "mesh_path": "mh3_left_gripper2/left_connector.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/left_connector.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "bead0e752017c83867d18c7883eab1a091f963cfdff824cd010e0d638352c26b"
+    },
+    {
+      "name": "link_lf_box_0",
+      "link": "link_lf",
+      "center_mm": [
+        0.0,
+        0.0,
+        -20.749999908730388
+      ],
+      "size_mm": [
+        34.93767976760864,
+        34.99075025320053,
+        54.00000000372529
+      ],
+      "mesh_path": "mh3_left_gripper2/link_lf.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_lf.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "25aeedb3f990204d79ae48efd9408d365af1abdf7c629713c7fb005e31e4f386"
+    },
+    {
+      "name": "link_lf01_box_0",
+      "link": "link_lf01",
+      "center_mm": [
+        -9.499999810941517,
+        6.301820278167725,
+        -13.829074800014496
+      ],
+      "size_mm": [
+        25.000000139698386,
+        21.415065973997116,
+        62.81260401010513
+      ],
+      "mesh_path": "mh3_left_gripper2/link_lf01.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_lf01.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "70196e932a6e2e5dd6f5ef37489f667ac75b342716b3b251bb1ac9c94016e2e8"
+    },
+    {
+      "name": "link_lf02_box_0",
+      "link": "link_lf02",
+      "center_mm": [
+        -12.500000093132249,
+        10.007610777392983,
+        -18.50475580431521
+      ],
+      "size_mm": [
+        25.000000558793563,
+        27.984778862446547,
+        45.00951198861003
+      ],
+      "mesh_path": "mh3_left_gripper2/link_lf02.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_lf02.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "aa445b11bd8dede06021209dc67144d56e8f963960746112740ac07da06b2fdd"
+    },
+    {
+      "name": "link_lf03_box_0",
+      "link": "link_lf03",
+      "center_mm": [
+        0.5000000819563866,
+        -3.279218450188637,
+        -33.76827901229262
+      ],
+      "size_mm": [
+        27.000000700354576,
+        17.344996333122253,
+        75.45660901814699
+      ],
+      "mesh_path": "mh3_left_gripper2/link_lf03.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_lf03.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "5ddaad9c41940af5ecb082c7459e7d9bd99e0aa043ba4f5131d965949075c2f8"
+    },
+    {
+      "name": "link_lf11_box_0",
+      "link": "link_lf11",
+      "center_mm": [
+        -9.499999810941517,
+        -6.301820278167725,
+        -13.829074800014496
+      ],
+      "size_mm": [
+        25.000000139698386,
+        21.415065973997116,
+        62.81260401010513
+      ],
+      "mesh_path": "mh3_left_gripper2/link_lf11.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_lf11.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "1ff3a5c2d79f0280905455da870e8c622169e31f5ac76d96f69f681713660a87"
+    },
+    {
+      "name": "link_lf12_box_0",
+      "link": "link_lf12",
+      "center_mm": [
+        -12.499999999999886,
+        -10.007611010223627,
+        -18.504768842831254
+      ],
+      "size_mm": [
+        25.000000745058287,
+        27.98477839678526,
+        45.00953806564212
+      ],
+      "mesh_path": "mh3_left_gripper2/link_lf12.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_lf12.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "17b08e79d0dc2f0c6c7efe6a1bf6197a216a1d2475417b295d0519e1961078f2"
+    },
+    {
+      "name": "link_lf13_box_0",
+      "link": "link_lf13",
+      "center_mm": [
+        0.5000000819563866,
+        3.2793208956718445,
+        -33.768279710784554
+      ],
+      "size_mm": [
+        27.000000700354576,
+        17.34493114054203,
+        75.45660762116313
+      ],
+      "mesh_path": "mh3_left_gripper2/link_lf13.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_lf13.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "75169bf507cba76955f8b5ac13ae9c3962fce4af52484ad44487369041032106"
+    },
+    {
+      "name": "link_ra0_box_0",
+      "link": "link_ra0",
+      "center_mm": [
+        0.0,
+        -41.75000265240669,
+        2.499999478459358
+      ],
+      "size_mm": [
+        77.00000703334808,
+        160.49999743700027,
+        89.99999985098839
+      ],
+      "mesh_path": "mh3_right_arm/link_ra0.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_ra0.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "1b90f694363a0e7e7501d73f1071676a2e7a7e2da94ff897c6749e8977767eef"
+    },
+    {
+      "name": "link_ra1_box_0",
+      "link": "link_ra1",
+      "center_mm": [
+        -1.7499420791864395,
+        -64.74998721387237,
+        -0.00011362135410308838
+      ],
+      "size_mm": [
+        80.50011470913887,
+        128.50004178471863,
+        77.00022682547569
+      ],
+      "mesh_path": "mh3_right_arm/link_ra1.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_ra1.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "36844cb511f60e51d4884afc1548838138c03132d11d3d1edbc043375c1218d1"
+    },
+    {
+      "name": "link_ra2_box_0",
+      "link": "link_ra2",
+      "center_mm": [
+        6.6648367792367935,
+        11.228282004594803,
+        -50.71612633764744
+      ],
+      "size_mm": [
+        117.5135038793087,
+        126.34348124265671,
+        180.5085353553295
+      ],
+      "mesh_path": "mh3_right_arm/link_ra2.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_ra2.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "bd410e53decd5714fd3cad79798f16f29959c9aad4c4bc888f76c725a90b381e"
+    },
+    {
+      "name": "link_ra3_box_0",
+      "link": "link_ra3",
+      "center_mm": [
+        0.00041909515857696533,
+        -0.002602115273475647,
+        -87.88621532113439
+      ],
+      "size_mm": [
+        96.34297713637352,
+        96.25501558184624,
+        175.7751085918926
+      ],
+      "mesh_path": "mh3_right_arm/link_ra3.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_ra3.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "caa121cc74770b40b51959e7928cc144edb53da1e28f6bc0594e1229156de7b6"
+    },
+    {
+      "name": "link_ra4_box_0",
+      "link": "link_ra4",
+      "center_mm": [
+        0.07589533925056458,
+        3.2257139682769775,
+        -51.16792768239975
+      ],
+      "size_mm": [
+        78.6018967628479,
+        80.2968293428421,
+        180.16459047794342
+      ],
+      "mesh_path": "mh3_right_arm/link_ra4.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_ra4.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "5c350ca129f0083b0815ecec9388399ebc606f264b97548ae96f321647a938f2"
+    },
+    {
+      "name": "link_ra5_box_0",
+      "link": "link_ra5",
+      "center_mm": [
+        1.7619766294956207,
+        0.0096149742603302,
+        -74.37203898570877
+      ],
+      "size_mm": [
+        76.72196626663208,
+        73.20547103881836,
+        148.7441048117093
+      ],
+      "mesh_path": "mh3_right_arm/link_ra5.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_ra5.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "8001ec36b9963f1689f0ebebeebdaf21cfb40d934bea5c3a6b50c797d541607a"
+    },
+    {
+      "name": "link_ra6_box_0",
+      "link": "link_ra6",
+      "center_mm": [
+        1.2499969452619553,
+        -4.049999639391899,
+        -1.249978318810463
+      ],
+      "size_mm": [
+        66.30000844597816,
+        59.50002744793892,
+        57.50000476837158
+      ],
+      "mesh_path": "mh3_right_arm/link_ra6.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_ra6.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "4c016089f93ac30133b730fe9bb23f25b4da50a35f71e7b8cdbc58075184144b"
+    },
+    {
+      "name": "link_ra7_box_0",
+      "link": "link_ra7",
+      "center_mm": [
+        0.0001778826117515564,
+        -5.2999937906861305,
+        -11.250142008066177
+      ],
+      "size_mm": [
+        59.947168454527855,
+        68.00003163516521,
+        77.49998569488525
+      ],
+      "mesh_path": "mh3_right_arm/link_ra7.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_ra7.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "d6e91c01b81d8d3554150d7d623d06cc3fda534bc03fda0efd65368011dba671"
+    },
+    {
+      "name": "right_connector_box_0",
+      "link": "right_connector",
+      "center_mm": [
+        1.3962313532829285,
+        0.0,
+        -38.41661894693971
+      ],
+      "size_mm": [
+        52.20753699541092,
+        92.00000017881393,
+        88.83323799818754
+      ],
+      "mesh_path": "mh3_right_gripper2/right_connector.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/right_connector.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "797be9222f3ecf92fe57f77e96c1d00d8a9e94ac4ffd2535d390cec99777b9e7"
+    },
+    {
+      "name": "link_rf_box_0",
+      "link": "link_rf",
+      "center_mm": [
+        0.0,
+        0.0,
+        -20.749999908730388
+      ],
+      "size_mm": [
+        34.93767976760864,
+        34.99075025320053,
+        54.00000000372529
+      ],
+      "mesh_path": "mh3_right_gripper2/link_rf.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_rf.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "efcfa0eaa1e97db2b84e7884b35d95a150ec107b7c4001e524d59f337fa586eb"
+    },
+    {
+      "name": "link_rf01_box_0",
+      "link": "link_rf01",
+      "center_mm": [
+        9.499999810941517,
+        -6.301820278167725,
+        -13.829074800014496
+      ],
+      "size_mm": [
+        25.000000139698386,
+        21.415065973997116,
+        62.81260401010513
+      ],
+      "mesh_path": "mh3_right_gripper2/link_rf01.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_rf01.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "e8f3cfaebe1c19935346842513558205e798de93b87e4e84341d9d334205e285"
+    },
+    {
+      "name": "link_rf02_box_0",
+      "link": "link_rf02",
+      "center_mm": [
+        12.347115756710991,
+        -10.002666153013706,
+        -18.204051535576582
+      ],
+      "size_mm": [
+        25.00000112922862,
+        27.9864352196455,
+        45.147486962378025
+      ],
+      "mesh_path": "mh3_right_gripper2/link_rf02.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_rf02.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "c95e163e3c4743a124d3af813fb3b4b2f10830dd32f0949071802b35c5ed8422"
+    },
+    {
+      "name": "link_rf03_box_0",
+      "link": "link_rf03",
+      "center_mm": [
+        12.345946161076427,
+        3.279218450188637,
+        -33.76827901229262
+      ],
+      "size_mm": [
+        27.000001166015863,
+        17.344996333122253,
+        75.45660901814699
+      ],
+      "mesh_path": "mh3_right_gripper2/link_rf03.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_rf03.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "0a668dbf9d3bd81d60d09dafbaba9d61cf4cbae04cab1691b93af42f558058ac"
+    },
+    {
+      "name": "link_rf11_box_0",
+      "link": "link_rf11",
+      "center_mm": [
+        9.499999810941517,
+        6.417741533368826,
+        -14.038731344044209
+      ],
+      "size_mm": [
+        25.000000139698386,
+        21.58334944397211,
+        62.8106202930212
+      ],
+      "mesh_path": "mh3_right_gripper2/link_rf11.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_rf11.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "a361883b5d1ab4b39c9cfcc613d4da048b49f9ddfbfdcc2a2fa68d78daaaa818"
+    },
+    {
+      "name": "link_rf12_box_0",
+      "link": "link_rf12",
+      "center_mm": [
+        12.345946073764935,
+        10.007610777392983,
+        -18.50475580431521
+      ],
+      "size_mm": [
+        25.0000010128133,
+        27.984778862446547,
+        45.00951198861003
+      ],
+      "mesh_path": "mh3_right_gripper2/link_rf12.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_rf12.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "da8f696c51d9b07209e7039d4aa12677e3df62c6f0406a0bbf0238d1449fe222"
+    },
+    {
+      "name": "link_rf13_box_0",
+      "link": "link_rf13",
+      "center_mm": [
+        12.345946161076427,
+        -3.279218450188637,
+        -33.76827901229262
+      ],
+      "size_mm": [
+        27.000001166015863,
+        17.344996333122253,
+        75.45660901814699
+      ],
+      "mesh_path": "mh3_right_gripper2/link_rf13.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_rf13.STL"
+      ],
+      "mapping": "same_named_mh3_component",
+      "mesh_sha256": "906678a8a6dc78956866d30dbc02c55343c32e2eb170efd3bbdda11234f60419"
+    },
+    {
+      "name": "paired_eyes_box_0",
+      "link": "link_head1",
+      "center_mm": [
+        78.20602338196724,
+        0.019315630197525024,
+        29.474593356251717
+      ],
+      "size_mm": [
+        9.701831750192014,
+        133.761964738369,
+        55.58592081069946
+      ],
+      "mesh_path": "mh3_head/link_both_eyes.STL",
+      "original_uris": [
+        "package://pmm_urdf/meshes/link_right_eye.STL",
+        "package://pmm_urdf/meshes/link_left_eye.STL"
+      ],
+      "mapping": "merged_eye_mesh_at_estimated_pmm_midpoint",
+      "mesh_sha256": "f6e7bb0b3b4f530e3954f6db6c7bd6a73b8ca201072951870e2ee7a1c30c0703"
+    }
+  ]
+}
