@@ -1,13 +1,10 @@
 # Phanthy 办公室场景（phanthy/office）
 
-办公室场景的通用 MCP 驱动，提供 `visitor_badge` 和 `fanshi_message_send` 两张 actuator 卡片。
-两张卡共用端口 15750，不依赖某一机型的控制 SDK。
+Office 卡片共用 MCP 端口 15750，可与不同机型的硬件驱动一起部署。
 
 Office 在分发任何 MCP `tools/call` 之前统一鉴权，包括各卡的首次配置。
 本机 Agent Core 从回环地址发起且不带 `Origin` 的调用可直接使用。远程调用或带 `Origin` 的调用
 要求 Office 已配置 `ACCESS_TOKEN`，且请求头 `X-Access-Token` 与其匹配。
-
-群消息卡片的配置、调用和部署方法见下方「范式+群消息」。前台电脑设置只用于访客贴。
 
 机器人查询当天的访客（默认未入场，也可按状态查已入场/已离场/全部），并在前台打印机上打印访客贴。
 
@@ -24,7 +21,7 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 
 ## 卡片
 
-`visitor_badge` 卡片（actuator），与群发卡共用 Office 驱动端口 15750。
+`visitor_badge` 卡片（actuator）使用 Office 驱动端口 15750。
 
 | 动作 | 用途 |
 |---|---|
@@ -75,7 +72,7 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 | 文件 | 运行在 | 作用 |
 |---|---|---|
 | `device.py` | 机器人 | MCP 卡片、异步打印和 ACP 回报 |
-| `fanshi_message_send.py` | 机器人 | 通用范式+群消息、图片校验、发送结果和 ACP 回报 |
+| `fanshi_message_send.py` | 机器人 | 文字和图片发送、结果查询及 ACP 回报 |
 | `frontdesk.py` | 机器人 | SSH/SCP（密码走 `SSH_ASKPASS`，主机指纹固定在数据卷里） |
 | `windows/install.ps1` | 前台电脑 | 校验依赖、装 Python/Playwright、注册桌面会话里的计划任务、写入版本号 |
 | `windows/run_job.ps1` | 前台电脑 | SSH 调用入口：把任务交给桌面会话里的 worker 并取回结果 |
@@ -85,7 +82,7 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 
 前台电脑上的日志在 `C:\ProgramData\VisitorBadge\app\data\worker.log`。
 
-## 范式+群消息
+## 范式+群消息发送
 
 Office 的 `fanshi_message_send` 卡片通过 HTTPS Webhook 向指定群发送文字、PNG/JPEG 图片，
 也可以在群内 @ 一位成员。群内显示的发言者是 Webhook 所属的群机器人。

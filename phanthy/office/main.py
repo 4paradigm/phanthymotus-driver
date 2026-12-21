@@ -6,6 +6,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from ipaddress import ip_address
 
+from fanshi_message_send import MAX_IMAGE_BYTES, validate_image_upload
 from common import logsafe
 from common.vendor_runtime import DriverBundle, load_config, make_handler, start_registration
 from device import build_plugins
@@ -14,14 +15,15 @@ DRIVER_ID = "phanthy-office-driver"
 
 
 def make_office_handler(bundle_getter):
-    class OfficeHandler(make_handler(bundle_getter, "phanthy-office", DRIVER_ID)):
+    base_handler = make_handler(bundle_getter, "phanthy-office", DRIVER_ID)
+
+    class OfficeHandler(base_handler):
         cors_allow_headers = "Content-Type, Accept, X-Access-Token"
 
         def do_POST(self):
             # Read multipart uploads before the MCP handler consumes the body
             # or rejects /file/upload. Keep this addition local to Office.
             from common import file_intake
-            from fanshi_message_send import MAX_IMAGE_BYTES, validate_image_upload
 
             # max_bytes bounds the file itself; file_intake separately allows
             # 64 KiB of multipart overhead and rejects larger bodies pre-read.

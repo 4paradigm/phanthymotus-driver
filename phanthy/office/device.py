@@ -39,9 +39,10 @@ _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序�
 
 def build_plugins(config: dict) -> list:
     plugins = config.get("plugins", {})
-    send_config = plugins.get("fanshi_message_send", {})
-    return [VisitorBadgePlugin(plugins.get("visitor_badge", {})),
-            FanshiMessageSendPlugin(send_config)]
+    return [
+        VisitorBadgePlugin(plugins.get("visitor_badge", {})),
+        FanshiMessageSendPlugin(plugins.get("fanshi_message_send", {})),
+    ]
 
 
 class VisitorBadgePlugin:
