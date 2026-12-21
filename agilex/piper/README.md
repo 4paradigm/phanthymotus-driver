@@ -7,6 +7,12 @@ keep monitoring when the control card stops. No Parameters or
 `state/parameters` stream is published; **Get status** returns feedback, limits,
 motor state, faults, capabilities and actual task outcomes.
 
+**PiPER 六向步进** (`piper_direction_step`) uses a direction dropdown and the
+canvas Execute button. Each execution translates the end effector 10 mm in the
+base frame with its orientation held. Forward/backward are +X/−X, left/right
+are +Y/−Y, and up/down are +Z/−Z. It uses the same SDK linear-motion path and
+feedback checks as Arm control.
+
 | Action | Input and meaning |
 | --- | --- |
 | Move relative | `translation_mm=[dx,dy,dz]`, along the initial measured SDK end axes; pure translation while TCP is uncalibrated |

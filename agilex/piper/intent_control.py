@@ -55,6 +55,7 @@ def english_values(value):
 
 class IntentControlPlugin(PiperPlugin):
     task_actions = TASK_ACTIONS
+    motion_cards = {CONTROL}
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.interface_language = 'en'
@@ -221,7 +222,7 @@ class IntentControlPlugin(PiperPlugin):
         nested = (getattr(self.worker_context, 'reserved', None) == (name, action)
                   or getattr(self.worker_context, 'owned', None) == (name, action))
         with super().operation(name, action):
-            if not nested and name == CONTROL and action in self.task_actions:
+            if not nested and name in self.motion_cards and action in self.task_actions:
                 # Publish preparation at reservation time, before an async
                 # worker starts; Stop cannot mistake the previous task for it.
                 self._phase('preparing', action=action, started_at=time.time(), result=None, error=None,
@@ -269,7 +270,7 @@ class IntentControlPlugin(PiperPlugin):
         try:
             return self._execute_task(action, args)
         except BaseException:
-            if self.cancel.is_set() and getattr(self.worker_context, 'reserved', None) == (CONTROL, action):
+            if self.cancel.is_set() and getattr(self.worker_context, 'reserved', None) == (name, action):
                 self._phase('cancelled', error='The action was cancelled.')
             raise
 
@@ -280,10 +281,10 @@ class IntentControlPlugin(PiperPlugin):
         without changing readiness/cancellation or the operation gate. The next
         action remains responsible for rejecting a new task or stopping it.
         """
-        if name != CONTROL:
+        if name not in self.motion_cards:
             return super().start(name)
         with self.lifecycle:
-            if self.gate.locked() and self.active_card == CONTROL:
+            if self.gate.locked() and self.active_card == name:
                 stopping = self.closed or name in self.stopped_cards or self.cancel.is_set()
                 return {'state': 'stopping' if stopping else 'busy', 'executed': False,
                         'operation_stopping': stopping,
@@ -373,7 +374,7 @@ class IntentControlPlugin(PiperPlugin):
         with self.lifecycle:
             with self.task_lock:
                 terminal = self.task['state'] in {'completed', 'cancelled', 'failed'}
-            affected = self.gate.locked() and self.active_card == CONTROL and not terminal
+            affected = self.gate.locked() and self.active_card in self.motion_cards and not terminal
             if affected:
                 self.cancel.set()
                 if self.driver is not None:
