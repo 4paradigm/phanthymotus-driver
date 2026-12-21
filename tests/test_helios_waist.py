@@ -366,7 +366,7 @@ def test_waist_requires_ca_before_binding(monkeypatch):
 
 
 def test_bad_registration_config_does_not_raise(monkeypatch):
-    from common import vendor_runtime as registration
+    from rokae.helios_waist import registration
     thread = MagicMock()
     monkeypatch.setattr(registration.threading, "Thread", thread)
     # Registration must never block the MCP endpoint: a bad URL / missing CA
@@ -382,14 +382,14 @@ def test_bad_registration_config_does_not_raise(monkeypatch):
 
 def test_registration_preserves_ca_verification(monkeypatch):
     import ssl
-    from common import vendor_runtime
+    from rokae.helios_waist import registration
     monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
     context = ssl.create_default_context()
     factory = MagicMock(return_value=context)
     monkeypatch.setattr(ssl, "create_default_context", factory)
     thread = MagicMock()
-    monkeypatch.setattr(vendor_runtime.threading, "Thread", thread)
-    vendor_runtime.start_registration(15752, {}, "waist", ca_cert="/test/ca.pem")
+    monkeypatch.setattr(registration.threading, "Thread", thread)
+    registration.start_registration(15752, {}, "waist", ca_cert="/test/ca.pem")
     factory.assert_called_once_with(cafile="/test/ca.pem")
     assert context.verify_mode == ssl.CERT_REQUIRED
     thread.return_value.start.assert_called_once()

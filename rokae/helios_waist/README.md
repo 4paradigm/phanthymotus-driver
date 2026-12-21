@@ -69,7 +69,7 @@ even when both endpoints are within the observed soft limits.
 
 Set `AGENT_CORE_CA_CERT` to a readable CA bundle and use HTTPS for
 `AGENT_CORE_URL`, including local runs. Startup validates both before binding
-the server. Registration uses `common.vendor_runtime.start_registration`.
+the server. Registration and native iNex communication are local to the waist driver.
 The default completion budget is 230 s including feedback, limits, cancellation,
 cleanup and callback retries. Compose allows 240 s for shutdown. If extending
 motion timeouts, keep the shutdown grace above the advertised completion timeout.
