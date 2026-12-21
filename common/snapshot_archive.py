@@ -12,12 +12,12 @@ Contract for every card built on this module:
 * Writes are atomic (hidden temp file, fsync, rename); a failed write leaves no file.
 * Every synchronous result is ``{"ok": True, "state": ...}`` or
   ``{"ok": False, "state": "error", "code": ..., "message": ...}``.
-* ``channel_reply_path`` uses an explicit ``channel_root`` when supplied.
-  Otherwise it re-reads ``PHANTHY_CHANNEL_OUTPUT_DIR`` on every call.
+* ``channel_reply_path`` re-reads ``PHANTHY_CHANNEL_OUTPUT_DIR`` on every call.
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Used by agibot/A3, primebot/q1 and lejurobot/kuavo5-w.
+Users today: agibot/A3 only. With a single adapter the seam is still hypothetical;
+it becomes real when a second driver's card adopts it.
 """
 
 from __future__ import annotations
@@ -84,10 +84,9 @@ def validate_filename(name):
     return None, NAME_RULE
 
 
-def build_channel_path(path, output_dir, *, channel_root=None):
-    """Map an archive path to its channel mount, reading the env when omitted."""
-    root = Path(channel_root if channel_root is not None else
-                os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", DEFAULT_CHANNEL_ROOT))
+def build_channel_path(path, output_dir):
+    """Where the channel layer sees *path*. Re-reads the env var on every call."""
+    root = Path(os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", DEFAULT_CHANNEL_ROOT))
     try:
         return str(root / Path(path).relative_to(output_dir))
     except ValueError:
@@ -96,13 +95,11 @@ def build_channel_path(path, output_dir, *, channel_root=None):
 
 # -- photos ---------------------------------------------------------------------
 
-def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG",
-               channel_root=None):
+def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG"):
     """Archive one frame from *source* as ``<output_dir>/photos/<name>.jpg``.
 
     Checks run cheapest-first so a rejected request never touches the camera or
     the disk: name, then name collision, then the frame, then the JPEG bytes.
-    channel_root optionally names output_dir's mount in the channel container.
     """
     name, problem = _requested_name(image_name, photo_name)
     if problem:
@@ -132,7 +129,7 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     except OSError as exc:
         return error("SAVE_FAILED", str(exc))
     result = ok("captured", media_type="photo", file_path=str(path), filename=path.name,
-                channel_reply_path=build_channel_path(path, output_dir, channel_root=channel_root),
+                channel_reply_path=build_channel_path(path, output_dir),
                 mime="image/jpeg", size=len(data),
                 captured_at=datetime.now().astimezone().isoformat(timespec="seconds"))
     if frame.age_s is not None:
@@ -140,7 +137,7 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     return result
 
 
-def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg", *, channel_root=None):
+def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg"):
     """Published files in ``<output_dir>/<directory>``, newest first.
 
     *directory* defaults to ``"photos"``, so the default call only returns
@@ -162,16 +159,16 @@ def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg",
                 continue  # 并发删除已移除该文件
             entries.append((stat.st_mtime, {
                 "filename": path.name, "path": str(path),
-                "channel_reply_path": build_channel_path(path, output_dir, channel_root=channel_root),
+                "channel_reply_path": build_channel_path(path, output_dir),
                 "size": stat.st_size, "mime": mime}))
     entries.sort(key=lambda entry: entry[0], reverse=True)
     return ok("listed", files=[entry for _, entry in entries])
 
 
-def list_all(output_dir, *, channel_root=None):
-    """List both media kinds, optionally using an explicit channel mount."""
-    photos = list_files(output_dir, "photos", ".jpg", "image/jpeg", channel_root=channel_root)
-    videos = list_files(output_dir, "videos", ".mp4", "video/mp4", channel_root=channel_root)
+def list_all(output_dir):
+    """List photos and videos in a single call (convenience for the card)."""
+    photos = list_files(output_dir, "photos", ".jpg", "image/jpeg")
+    videos = list_files(output_dir, "videos", ".mp4", "video/mp4")
     all_files = list(photos.get("files", [])) + list(videos.get("files", []))
     # Sort across both directories by mtime: filename prefixes differ
     # (photos vs videos, custom vs generated names), so name order is wrong.

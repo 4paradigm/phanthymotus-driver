@@ -143,11 +143,15 @@ class RecordingTests(unittest.TestCase):
             with self.subTest(size=size, frames=frames), self.simulated_frames(), \
                     patch.object(vision, 'MAX_VIDEO_BYTES', 8), patch.object(vision, 'FPS', 1), \
                     patch.object(vision.socket, 'socketpair', return_value=(MagicMock(), MagicMock())), \
-                    patch.object(vision.subprocess, 'Popen', launch):
+                    patch.object(vision.subprocess, 'Popen', launch), patch('builtins.print') as logged:
                 aid = self.admit()
                 self.bundle.action_response_sent(aid)
                 result = self.event(aid, outcome)
                 self.assertEqual(self.call('cancel')['state'], 'idle')
+                logged.assert_called_once_with(
+                    f'[vision_capture] action_id={aid} status={outcome} '
+                    f'state={result.get("state", outcome)}', flush=True)
+                self.assertEqual(vision.archive.acp_notify.call_args.kwargs['retries'], 2)
                 self.events.clear()
                 if outcome == 'completed':
                     self.assertEqual(result['size'], size)
@@ -169,7 +173,10 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(self.call('info')['active_recording']['action_id'], aid)
         self.assertEqual(self.call('record_video')['code'], 'RECORD_IN_PROGRESS')
         self.assertEqual([f['filename'] for f in self.call('list')['files']], [older.name])
-        self.assertEqual(self.call('cancel')['state'], 'idle')
+        with patch('builtins.print') as logged:
+            self.assertEqual(self.call('cancel')['state'], 'idle')
+        logged.assert_called_once_with(
+            f'[vision_capture] action_id={aid} status=cancelled state=cancelled', flush=True)
         self.assertEqual(self.event(aid, 'cancelled')['code'], 'RECORD_CANCELLED')
         self.assertEqual(list(self.videos.iterdir()), [older])
         self.assertEqual(older.read_bytes(), b'old')
@@ -242,6 +249,7 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(result['size'], path.stat().st_size)
         self.assertEqual(self.call('info')['last_recording']['result'], result)
         self.assertEqual(self.call('list')['files'][0]['path'], str(path))
+        self.assertEqual(self.call('list')['files'][0]['channel_reply_path'], result['channel_reply_path'])
         decoded = subprocess.check_output([
             'ffmpeg', '-nostdin', '-loglevel', 'error', '-xerror', '-i', str(path),
             '-f', 'framemd5', 'pipe:1'], timeout=5)

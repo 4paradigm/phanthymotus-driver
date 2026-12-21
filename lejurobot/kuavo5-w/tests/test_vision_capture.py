@@ -122,6 +122,14 @@ class VisionCaptureTests(unittest.TestCase):
         self.bundle.close()
         self.make_bundle()
         self.assertEqual([f['filename'] for f in self.call('list', **fields)['files']], ['abc.jpg'])
+        self.assertEqual(self.call('list')['files'][0]['channel_reply_path'], result['channel_reply_path'])
+        with patch.dict(os.environ, PHANTHY_CHANNEL_OUTPUT_DIR='/other-channel'):
+            self.assertEqual(self.call('list')['files'][0]['channel_reply_path'],
+                             '/other-channel/kuavo5w/photos/abc.jpg')
+        with patch.dict(os.environ) as env:
+            env.pop('PHANTHY_CHANNEL_OUTPUT_DIR')
+            self.assertEqual(self.call('list')['files'][0]['channel_reply_path'],
+                             '/work/resource/vision_capture/kuavo5w/photos/abc.jpg')
         self.assertEqual(self.call('delete', **fields)['state'], 'error')
         for name in ('../photos/abc.jpg', str(photo), 'abc'):
             self.assertEqual(self.call('delete', name=name)['state'], 'error')
@@ -146,7 +154,7 @@ class VisionCaptureTests(unittest.TestCase):
             self.assertEqual(self.call('info')['state'], 'ready')
             self.assertEqual(self.call('capture_photo')['state'], 'error')
             self.call('stop')
-            self.assertEqual(photo.result(timeout=1)['state'], 'error')
+            self.assertEqual(photo.result(timeout=1)['code'], 'STOPPED')
         self.assertEqual(self.call('capture_photo')['state'], 'error')
         head({'data': base64.b64encode(jpeg()).decode()})
         self.assertTrue(self.bundle.dispatch('camera_head', {'action': 'info'})['feedback']['valid'])
@@ -167,7 +175,7 @@ class VisionCaptureTests(unittest.TestCase):
             photo = pool.submit(self.call, 'capture_photo')
             self.assertTrue(reading.wait(1))
             self.assertEqual(self.call('stop'), {'state': 'idle'})
-            self.assertEqual(photo.result(timeout=1)['code'], 'CAMERA_UNAVAILABLE')
+            self.assertEqual(photo.result(timeout=1)['code'], 'STOPPED')
         self.assertEqual(list(self.photos.iterdir()), [])
 
     def test_stopped_card_can_manage_existing_files_but_cannot_capture(self):

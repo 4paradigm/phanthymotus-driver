@@ -283,11 +283,14 @@ ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完
 `photos/` 和 `videos/`。拍摄结果的 `file_path` 是机器人路径，`channel_reply_path`
 是 Agent Core 可读取的路径，例如 `/work/resource/vision_capture/kuavo5w/photos/desk_01.jpg`。
 在同一台 Agent Core 上使用 `channel_reply` 发送媒体时选后者。
-共用存档新增可选的 `channel_root` 参数，把此机型子目录映射到渠道挂载点；拍照和列表在生成结果时直接使用该映射。
-现有调用未传参数时，仍按 `PHANTHY_CHANNEL_OUTPUT_DIR` 或原有默认路径生成结果。
-这是对 `common/snapshot_archive.py` 的共用接口扩展，用于避免驱动覆盖共用模块生成的路径。
-保留此兼容接口，可在不改变既有部署及自定义渠道前缀语义的情况下映射机型子目录。
-存档子目录由 `ARCHIVE_SUBDIR` 统一定义，磁盘路径和渠道路径使用同一名称。
+保留 `kuavo5w` 子目录是为了继续读取此前部署已经保存的照片和录像，避免升级后旧文件从列表中消失。
+库瓦索适配器使用共用模块原有的 `build_channel_path(path, output_dir)`，
+以 `vision_capture/` 为挂载根映射文件，相对路径中保留 `kuavo5w/`。
+路径随 `PHANTHY_CHANNEL_OUTPUT_DIR` 设置更新。`common/snapshot_archive.py` 沿用主干版本，
+不为此机型新增共享接口参数。
+
+拍照、列表和删除的状态变化会写入 MCP 日志，重复查询仍按 5 秒窗口汇总。
+异步录像完成通过 ACP 回调返回，同时单独记录包含 `action_id`、`status` 和 `state` 的终态日志。
 
 `dc6d178` 和 `c0ea613` 的真机记录涵盖三路拍照、20–30 秒录像及文件列表。
 5 分钟录像、后台执行、取消钩子和渠道挂载映射的验证使用模拟相机，仍需在目标部署验收。

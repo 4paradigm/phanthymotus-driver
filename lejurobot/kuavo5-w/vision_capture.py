@@ -97,7 +97,7 @@ class VisionCapturePlugin:
         self._cameras = tuple(cameras)
         self._root = Path(os.environ.get('KUAVO_DATA_DIR', '/opt/phanthy-motus/data')) / self.PREFIX
         self._output = self._root / ARCHIVE_SUBDIR
-        self._recorder = archive.RecordingSlot(self.PREFIX)
+        self._recorder = archive.RecordingSlot(self.PREFIX, notify=self._notify_recording)
         self._lifecycle = threading.Lock()
         self._stopped = threading.Event()
         self._photo = threading.Lock()
@@ -157,6 +157,13 @@ class VisionCapturePlugin:
     def response_sent(self, action_id):
         self._recorder.response_sent(action_id)
 
+    def _notify_recording(self, action_id, status, result):
+        # The worker's terminal result is delivered through ACP, outside the
+        # HTTP request sampler. Log it once before the bounded delivery retries.
+        print(f'[{self.PREFIX}] action_id={action_id} status={status} '
+              f'state={result.get("state", status)}', flush=True)
+        archive.acp_notify(action_id, status, result, self.PREFIX, retries=2)
+
     def _sources(self):
         return [_Frames(self._peripherals, camera, self._stopped).frame_info()
                 for camera in self._cameras]
@@ -212,15 +219,14 @@ class VisionCapturePlugin:
                                         self._output / 'photos', self._output / 'videos')):
             raise OSError('Media directories must not be symbolic links')
 
-    def _channel_root(self):
-        return Path(os.environ.get('PHANTHY_CHANNEL_OUTPUT_DIR', archive.DEFAULT_CHANNEL_ROOT)) / ARCHIVE_SUBDIR
-
     def _archive(self, action, name):
         self._check_dirs()
         if action == 'delete':
             return archive.delete_by_ext(self._output, name)
-        files = archive.list_all(self._output, channel_root=self._channel_root())['files']
+        files = archive.list_all(self._output)['files']
         files = [item for item in files if not Path(item['path']).is_symlink()]
+        for item in files:
+            item['channel_reply_path'] = archive.build_channel_path(item['path'], self._root)
         return archive.ok('listed', files=files)
 
     def _capture(self, camera, args):
@@ -239,10 +245,15 @@ class VisionCapturePlugin:
                 return archive.error('INSUFFICIENT_STORAGE', f'拍照至少需要 {required // 1024**2} MiB 可用空间')
             source = _Frames(self._peripherals, camera, self._stopped)
             result = archive.save_photo(source, self._output, args.get('image_name'),
-                                        auto_prefix=camera, channel_root=self._channel_root())
+                                        auto_prefix=camera)
             if result['ok']:
                 result['camera'] = camera
                 result['image_width'], result['image_height'] = source.dimensions
+                # Keep existing archives under kuavo5w, relative to the shared
+                # vision_capture mount. No shared API or environment mutation.
+                result['channel_reply_path'] = archive.build_channel_path(result['file_path'], self._root)
+            elif self._stopped.is_set():
+                result = archive.error('STOPPED', '拍摄已停止，请先启动 vision_capture')
             # Publish the snapshot without making info wait for a new frame.
             with self._recorder.lock:
                 self._last_capture = result.copy()
@@ -301,7 +312,7 @@ class VisionCapturePlugin:
             session.set_final_output(path)
             return archive.ok('recorded', media_type='video', camera=camera, filename=path.name,
                               file_path=str(path), channel_reply_path=archive.build_channel_path(
-                                  path, self._output, channel_root=self._channel_root()),
+                                  path, self._root),
                               mime='video/mp4', size=size, recorded_duration_s=session.duration_s,
                               frames=session.duration_s * FPS, fps=FPS, include_audio=False)
 
