@@ -177,6 +177,7 @@ class T800ArmTeachController:
     """Shared hardware owner for T800 single-arm gravity-compensated drag and playback."""
 
     _RAMP_SEC = 0.5
+    _RELEASE_RAMP_SEC = 1.2
     _END_SETTLE_SEC = 0.2
     _RELEASE_FRAMES = 5
     _RATE_SLEW_PER_SEC = 2.0
@@ -228,6 +229,12 @@ class T800ArmTeachController:
             "arm_teach.return_speed_pct",
             minimum=1.0,
             maximum=100.0,
+        )
+        self._release_ramp_sec = _finite_number(
+            teach_cfg.get("release_ramp_sec", self._RELEASE_RAMP_SEC),
+            "arm_teach.release_ramp_sec",
+            minimum=0.0,
+            maximum=3.0,
         )
         self._max_tracking_error_deg = _finite_number(
             teach_cfg.get("max_tracking_error_deg", 25.0),
@@ -1081,6 +1088,52 @@ class T800ArmTeachController:
             feed_forward_torque=ff,
         )
 
+    def _smooth_release_hold(self, side: str, end_pose_deg: Sequence[float]) -> bool:
+        """Cosine-fade override weight 1.0 -> 0.0 on normal completion to avoid snap-back."""
+        ramp_sec = self._release_ramp_sec
+        if ramp_sec <= 0.0:
+            return not self._cancel.is_set()
+        dof = group_dof(side)
+        period = 1.0 / self._control_rate_hz
+        q_hold_rad = [math.radians(v) for v in end_pose_deg]
+        zeros = [0.0] * dof
+        t0 = self._clock()
+        next_tick = t0
+        while not self._cancel.is_set():
+            dt = self._clock() - t0
+            if dt >= ramp_sec:
+                return True
+            q_meas, _dq, torso_yaw, roll, pitch = self._check_ready(side)
+            u = min(1.0, max(0.0, dt / ramp_sec))
+            w = 0.5 * (1.0 + math.cos(math.pi * u))
+            ff = self._model.playback_feedforward(
+                side,
+                q_meas,
+                torso_yaw,
+                roll,
+                pitch,
+                scale=1.0,
+                max_torque_nm=self._max_gravity_torque_by_group[side],
+            )
+            self._publish_override(
+                side,
+                weight=w,
+                position_rad=q_hold_rad,
+                velocity_rad_s=zeros,
+                stiffness=self._playback_stiffness[side],
+                damping=self._playback_damping_by_group[side],
+                feed_forward_torque=ff,
+            )
+            next_tick += period
+            sleep_for = next_tick - self._clock()
+            if sleep_for > 0.0:
+                rem = max(0.0, ramp_sec - (self._clock() - t0))
+                if self._wait_step(min(sleep_for, rem)):
+                    return False
+            elif self._clock() - next_tick > 0.05:
+                next_tick = self._clock()
+        return False
+
     def _execute_waypoint_trajectory(self, side: str, traj, report, *, phase: str, extra_meta: dict | None = None, release_on_end: bool = True) -> dict:
         dof = group_dof(side)
         period = 1.0 / self._control_rate_hz
@@ -1122,6 +1175,8 @@ class T800ArmTeachController:
                 return {"state": "cancelled"}
             q_arm, _dq, _torso, _roll, _pitch = self._check_ready(side)
             err_deg = distance([math.degrees(v) for v in q_arm], traj.end_deg)
+            if release_on_end and not self._smooth_release_hold(side, traj.end_deg):
+                return {"state": "cancelled"}
             return {"state": "completed", "max_error_deg": round(err_deg, 3)}
         finally:
             if release_on_end and not self._publish_release(side):
@@ -1366,6 +1421,8 @@ class T800ArmTeachController:
 
             q_arm, _dq, _t, _r, _p = self._check_ready(side)
             final_err = distance([math.degrees(v) for v in q_arm], trace.angles[-1])
+            if not self._smooth_release_hold(side, trace.angles[-1]):
+                return {"state": "cancelled", "name": name}
             return {
                 "state": "completed",
                 "name": name,

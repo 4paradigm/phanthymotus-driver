@@ -189,6 +189,7 @@ plugins:
     record_hz: 50.0
     control_rate_hz: 100.0
     return_speed_pct: 15.0
+    release_ramp_sec: 1.2
     max_tracking_error_deg: 25.0
     max_drag_speed_rad_s: 3.0
     max_tilt_rad: 0.25

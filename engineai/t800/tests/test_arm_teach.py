@@ -736,8 +736,12 @@ def test_p2p_full_lifecycle_drag_record_sequence_play_and_acp(tmp_path: Path) ->
     aid, acp_status, payload, plugin = env.acp_events[0]
     assert aid == action_id and acp_status == "completed" and plugin == "point2point_teach"
     assert payload["points"] == 2
-    assert any(m.weight == 1.0 and max(m.stiffness) > 0.0 for m in env.pub.snapshot())
-    assert env.pub.snapshot()[-1].weight == 0.0
+    msgs = env.pub.snapshot()
+    assert any(m.weight == 1.0 and max(m.stiffness) > 0.0 for m in msgs)
+    fade_weights = [m.weight for m in msgs if 0.0 < m.weight < 1.0]
+    assert len(fade_weights) >= 10
+    assert fade_weights == sorted(fade_weights, reverse=True)
+    assert msgs[-1].weight == 0.0
     assert env.p2p.dispatch("status", {})["state"] == "idle"
 
 
@@ -794,7 +798,10 @@ def test_trajectory_record_play_pause_set_rate_resume_and_acp(tmp_path: Path) ->
     assert aid2 != aid1 and resumed["rate"] == "0.5x"
 
     _wait_until(lambda: any(e[0] == aid2 and e[1] == "completed" for e in env.acp_events), timeout_s=8.0)
-    assert env.pub.snapshot()[-1].weight == 0.0
+    rec_msgs = env.pub.snapshot()
+    rec_fades = [m.weight for m in rec_msgs if 0.0 < m.weight < 1.0]
+    assert len(rec_fades) >= 10 and rec_fades == sorted(rec_fades, reverse=True)
+    assert rec_msgs[-1].weight == 0.0
     assert env.traj.motion_active() is False
 
 
