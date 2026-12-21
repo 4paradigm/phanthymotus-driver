@@ -630,6 +630,10 @@ class InexWaistController:
         except Exception:
             self.release()
             raise
+        # A fresh session was acquired successfully, so any cleanup fault from
+        # the previous session is now resolved. Clear it so status reports the
+        # current, healthy state instead of a stale error.
+        self.cleanup_error = None
 
     def _wait(self, coroutine, timeout):
         finished = threading.Event()

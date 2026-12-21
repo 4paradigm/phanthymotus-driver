@@ -525,8 +525,13 @@ def test_async_completion_waits_for_response_hook(monkeypatch):
     monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
     plugin = card.WaistCard({"state_url": "ws://localhost/ws", "async_actions": True})
     delivered = []
+    active_at_deliver = []
     finished = threading.Event()
-    plugin._deliver = lambda aid, status, result: (delivered.append((aid, status, result)), finished.set())
+    def deliver(aid, status, result):
+        active_at_deliver.append(plugin._active)
+        delivered.append((aid, status, result))
+        finished.set()
+    plugin._deliver = deliver
     try:
         plugin.start()
         reply = plugin.dispatch("move_waist_relative", {"j4": 3, "confirm_move": True})
@@ -535,6 +540,9 @@ def test_async_completion_waits_for_response_hook(monkeypatch):
         plugin.response_sent(str(reply["action_id"]))
         assert finished.wait(3)
         assert delivered[0][1] == "completed"
+        # The card must stay busy until the completion is delivered, otherwise
+        # a status poll can start the next action during this one's teardown.
+        assert active_at_deliver[0] is True
     finally:
         plugin.stop()
 

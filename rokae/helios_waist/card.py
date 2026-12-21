@@ -474,11 +474,15 @@ class WaistCard:
         # action id has been sent. Tests inject notify and bypass this wait.
         if self.notify is None:
             job["response_sent"].wait(10)
+        # Keep the card busy until the completion is delivered. Clearing _active
+        # before _deliver leaves a window where a client that polls status sees
+        # the card idle and starts the next action while this one's iNex session
+        # is still tearing down -> overlapping sessions and cleanup failures.
+        self._deliver(job["action_id"], status, result)
         with self._lock:
             if self._job is job:
                 self._job = None
             self._active = False
-        self._deliver(job["action_id"], status, result)
 
     def _request_stop(self):
         with self._lock:

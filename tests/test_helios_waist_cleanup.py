@@ -156,6 +156,27 @@ def test_incomplete_cleanup_keeps_session_reachable_for_retry():
             backend.release()
 
 
+def test_successful_acquire_clears_stale_cleanup_error(monkeypatch):
+    backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
+    backend.cleanup_error = "iNex session release/cleanup failed: TimeoutError"
+
+    # acquire() starts a loop then runs open_session() on it via _wait. Stub
+    # both so no real event loop / iNex session is needed; open_session just
+    # marks the session as established.
+    monkeypatch.setattr(backend, "_start_loop", lambda: None)
+    def run_wait(coro, timeout):
+        asyncio.run(coro)  # execute open_session(), which sets _session
+    monkeypatch.setattr(backend, "_wait", run_wait)
+    async def fake_open(*args, **kwargs):
+        backend._session = object()
+    monkeypatch.setattr(controller, "InexWaistSession",
+                        lambda: SimpleNamespace(open=AsyncMock(side_effect=fake_open)))
+
+    backend.acquire()
+    assert backend._session is not None
+    assert backend.cleanup_error is None
+
+
 def test_acquire_failure_closes_partial_session(monkeypatch):
     closed = threading.Event()
 
