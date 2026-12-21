@@ -281,10 +281,14 @@ class Q5CameraImuTests(unittest.TestCase):
 
         self.assertEqual(tool["name"], "imu")
         self.assertEqual(tool["type"], "sensor")
-        self.assertEqual(tool["inputSchema"]["properties"]["action"]["enum"], ["info", "start", "stop"])
+        self.assertEqual(tool["inputSchema"]["properties"]["action"]["enum"], ["info", "start", "stop", "config"])
         self.assertEqual(tool["topic_out"], [{"topic": "/q5_host/q5/imu", "format": "data/json"}])
         self.assertEqual(q5_bus_bridge.select_sensor_tools([tool]), {"imu": ["/q5_host/q5/imu"]})
-        self.assertEqual(imu.HZ, q5_bus_bridge.DEFAULT_POLL_HZ)
+        self.assertEqual(
+            imu.HZ,
+            q5_bus_bridge.DEFAULT_POLL_HZ,
+            "imu.HZ must match q5_bus_bridge.DEFAULT_POLL_HZ",
+        )
 
         # Always-on sensor: start/stop are lifecycle no-ops and keep info live for q5_bus_bridge.
         self.assertEqual(plugin.dispatch("start", {}), {"state": "running"})
@@ -294,6 +298,281 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertTrue(info["data"]["fresh"])
         self.assertEqual(info["data"]["linear_acceleration_m_s2"], [0.0, -9.8, 0.0])
         self.assertIsNone(plugin.dispatch("unknown", {}))
+
+    def test_hybrid_merge_prefers_ros_and_fills_missing_or_stale_vector_from_iio(self):
+        client = q5_sdk_client.Q5SdkClient()
+        reader = imu._RemoteIioReader(
+            {"ssh_host": "192.168.8.100", "ssh_port": 2222, "ssh_user": "developer", "ssh_pass": "developer"},
+            10.0,
+        )
+        now = [200.0]
+        wall = [1700000100.0]
+        with mock.patch("q5_sdk_client.time.monotonic", side_effect=lambda: now[0]), \
+                mock.patch("q5_sdk_client.time.time", side_effect=lambda: wall[0]), \
+                mock.patch("imu.time.monotonic", side_effect=lambda: now[0]), \
+                mock.patch("imu.time.time", side_effect=lambda: wall[0]):
+            # Fresh ROS accel + live IIO gyro
+            client._on_imu_accel(_make_imu_msg(
+                frame_id="camera_accel_optical_frame",
+                accel=(0.1, -9.8, 0.2),
+            ))
+            self.assertTrue(reader.ingest_line(json.dumps({
+                "ts_ms": 1700000100000,
+                "accel": [1.0, 2.0, 3.0],
+                "gyro": [0.01, -0.02, 0.03],
+            })))
+
+            data = imu.build(imu.merge_snapshots(client.sensor_snapshot("imu"), reader.snapshot()))
+            self.assertTrue(data["available"])
+            self.assertTrue(data["fresh"])
+            self.assertFalse(data["stale"])
+            self.assertIsNone(data["frame_id"])
+            self.assertEqual(data["accel_frame_id"], "camera_accel_optical_frame")
+            self.assertIsNone(data["gyro_frame_id"])
+            self.assertEqual(data["linear_acceleration_m_s2"], [0.1, -9.8, 0.2])
+            self.assertEqual(data["angular_velocity_rad_s"], [0.01, -0.02, 0.03])
+            self.assertEqual(data["source_topics"], [
+                "/camera/camera/accel/sample",
+                "ssh-iio://gyro_3d",
+            ])
+
+            # Advance past stale threshold for ROS accel while ROS gyro and IIO accel are fresh.
+            now[0] = 200.0 + (q5_sdk_client.IMU_STALE_THRESHOLD_MS / 1000.0) + 0.5
+            wall[0] = 1700000100.0 + (q5_sdk_client.IMU_STALE_THRESHOLD_MS / 1000.0) + 0.5
+            client._on_imu_gyro(_make_imu_msg(
+                frame_id="camera_gyro_optical_frame",
+                gyro=(0.04, 0.05, 0.06),
+            ))
+            self.assertTrue(reader.ingest_line(json.dumps({
+                "ts_ms": 1700000101500,
+                "accel": [-0.1, -9.3, 2.2],
+                "gyro": [9.0, 9.0, 9.0],
+            })))
+
+            data2 = imu.build(imu.merge_snapshots(client.sensor_snapshot("imu"), reader.snapshot()))
+            self.assertTrue(data2["fresh"])
+            self.assertFalse(data2["stale"])
+            self.assertIsNone(data2["frame_id"])
+            self.assertEqual(data2["linear_acceleration_m_s2"], [-0.1, -9.3, 2.2])
+            self.assertEqual(data2["angular_velocity_rad_s"], [0.04, 0.05, 0.06])
+            self.assertEqual(data2["source_topics"], [
+                "ssh-iio://accel_3d",
+                "/camera/camera/gyro/sample",
+            ])
+            json.dumps(data2, allow_nan=False)
+
+    def test_pure_iio_snapshot_and_staleness(self):
+        client = q5_sdk_client.Q5SdkClient()
+        reader = imu._RemoteIioReader(
+            {"ssh_host": "192.168.8.100", "ssh_port": 2222, "ssh_user": "developer", "ssh_pass": "developer"},
+            10.0,
+        )
+        now = [50.0]
+        wall = [1700000200.0]
+        with mock.patch("imu.time.monotonic", side_effect=lambda: now[0]), \
+                mock.patch("imu.time.time", side_effect=lambda: wall[0]):
+            self.assertTrue(reader.ingest_line(json.dumps({
+                "ts_ms": 1700000200000,
+                "accel": [-0.11, -9.35, 2.29],
+                "gyro": [0.0017, 0.0, 0.0035],
+            })))
+            live = imu.build(imu.merge_snapshots(client.sensor_snapshot("imu"), reader.snapshot()))
+            self.assertTrue(live["available"])
+            self.assertTrue(live["fresh"])
+            self.assertFalse(live["stale"])
+            self.assertIsNone(live["frame_id"])
+            self.assertIsNone(live["orientation_xyzw"])
+            self.assertIsNone(live["euler_rpy_rad"])
+            self.assertEqual(live["source_topics"], ["ssh-iio://accel_3d", "ssh-iio://gyro_3d"])
+            self.assertEqual(live["linear_acceleration_m_s2"], [-0.11, -9.35, 2.29])
+            self.assertEqual(live["angular_velocity_rad_s"], [0.0017, 0.0, 0.0035])
+
+            now[0] = 50.0 + (q5_sdk_client.IMU_STALE_THRESHOLD_MS / 1000.0) + 0.5
+            wall[0] = 1700000200.0 + (q5_sdk_client.IMU_STALE_THRESHOLD_MS / 1000.0) + 0.5
+            stale = imu.build(imu.merge_snapshots(client.sensor_snapshot("imu"), reader.snapshot()))
+            self.assertTrue(stale["available"])
+            self.assertFalse(stale["fresh"])
+            self.assertTrue(stale["stale"])
+            self.assertIsNone(stale["linear_acceleration_m_s2"])
+            self.assertIsNone(stale["angular_velocity_rad_s"])
+
+            # Non-finite update immediately invalidates previously cached vector.
+            self.assertTrue(reader.ingest_line(json.dumps({
+                "ts_ms": 1700000201500,
+                "accel": [0.0, -9.8, 0.0],
+                "gyro": [0.0, 0.0, 0.0],
+            })))
+            self.assertTrue(reader.snapshot()["fresh"])
+            reader.ingest_line('{"ts_ms": 1700000201600, "accel": [NaN, 0, 0], "gyro": [0.0, 0.0, 0.0]}')
+            self.assertFalse(reader.snapshot()["fresh"])
+            self.assertIsNone(reader.snapshot()["streams"]["linear_acceleration"]["value"])
+
+    def test_parse_iio_line_rejects_malformed_and_out_of_range_payloads(self):
+        self.assertIsNone(imu._parse_iio_line(""))
+        self.assertIsNone(imu._parse_iio_line("not json"))
+        self.assertIsNone(imu._parse_iio_line("[]"))
+        self.assertIsNone(imu._parse_iio_line('"hello"'))
+        self.assertIsNone(imu._parse_iio_line("123"))
+
+        parsed_bad = imu._parse_iio_line(json.dumps({
+            "ts_ms": True,
+            "accel": [float("nan"), 0.0, 0.0],
+            "gyro": [1e9, 0.0, 0.0],
+        }))
+        self.assertIsNone(parsed_bad["linear_acceleration"])
+        self.assertIsNone(parsed_bad["angular_velocity"])
+        self.assertIsNone(parsed_bad["message_timestamp_ms"])
+
+        parsed_shape = imu._parse_iio_line(json.dumps({
+            "accel": [True, 0.0, 0.0],
+            "gyro": [1.0, 2.0],
+        }))
+        self.assertIsNone(parsed_shape["linear_acceleration"])
+        self.assertIsNone(parsed_shape["angular_velocity"])
+
+        parsed_ok = imu._parse_iio_line(json.dumps({
+            "ts_ms": 1700000000000,
+            "accel": [0.1, -9.8, 0.2],
+            "gyro": [0.0, 0.01, -0.01],
+        }))
+        self.assertEqual(parsed_ok["linear_acceleration"], {"x": 0.1, "y": -9.8, "z": 0.2})
+        self.assertEqual(parsed_ok["angular_velocity"], {"x": 0.0, "y": 0.01, "z": -0.01})
+        self.assertEqual(parsed_ok["message_timestamp_ms"], 1700000000000)
+
+    def test_ssh_command_validation_and_redaction(self):
+        cfg = {
+            "ssh_host": "192.168.8.100",
+            "ssh_port": 2222,
+            "ssh_user": "developer",
+            "ssh_pass": "s3cret-pw",
+        }
+        cmd, env = imu._build_ssh_command(cfg, 10.0, "/tmp/test-known-hosts")
+        self.assertEqual(cmd[:2], ["sshpass", "-e"])
+        self.assertNotIn("s3cret-pw", cmd)
+        self.assertEqual(env["SSHPASS"], "s3cret-pw")
+        self.assertIn("--", cmd)
+        self.assertIn("StrictHostKeyChecking=accept-new", cmd)
+        self.assertIn("UserKnownHostsFile=/tmp/test-known-hosts", cmd)
+        self.assertEqual(cmd[-3:], ["python3", "-", "10.000"])
+        self.assertNotIn("s3cret-pw", imu._redact_secret("auth failed for s3cret-pw", "s3cret-pw"))
+        self.assertIn("***", imu._redact_secret("auth failed for s3cret-pw", "s3cret-pw"))
+
+        for bad in (
+            {**cfg, "ssh_host": "-oProxyCommand=id"},
+            {**cfg, "ssh_host": "192.168.8.100 bad"},
+            {**cfg, "ssh_user": "dev;id"},
+            {**cfg, "ssh_port": 0},
+            {**cfg, "ssh_port": 70000},
+            {**cfg, "ssh_port": True},
+            {**cfg, "ssh_port": "bad"},
+            {**cfg, "ssh_pass": ""},
+            {**cfg, "ssh_pass": "bad\npass"},
+        ):
+            with self.assertRaises(ValueError):
+                imu._validate_ssh_config(bad["ssh_host"], bad["ssh_port"], bad["ssh_user"], bad["ssh_pass"])
+
+    def test_config_schema_env_override_and_lifecycle(self):
+        client = q5_sdk_client.Q5SdkClient()
+        with mock.patch.dict("os.environ", {
+            "Q5_IMU_SSH_HOST": "10.0.0.2",
+            "Q5_IMU_SSH_PORT": "2200",
+            "Q5_IMU_SSH_USER": "envuser",
+            "Q5_IMU_SSH_PASS": "envpass",
+        }):
+            plugin = imu.make_plugin({"ssh_host": "192.168.8.100"}, "q5_host", None, client)
+
+        self.assertEqual(plugin._ssh_cfg, {
+            "ssh_host": "10.0.0.2",
+            "ssh_port": 2200,
+            "ssh_user": "envuser",
+            "ssh_pass": "envpass",
+        })
+        tool = plugin.get_tool()
+        props = tool["configSchema"]["properties"]
+        self.assertEqual(set(props.keys()), {"ssh_host", "ssh_port", "ssh_user", "ssh_pass"})
+        for key in ("ssh_host", "ssh_port", "ssh_user", "ssh_pass"):
+            self.assertEqual(props[key]["scope"], "shared")
+            self.assertIn(key, tool["inputSchema"]["properties"])
+            self.assertNotIn("default", tool["inputSchema"]["properties"][key])
+        self.assertEqual(props["ssh_pass"]["format"], "password")
+        self.assertIs(props["ssh_pass"]["x-sensitive"], False)
+
+        started = []
+        stopped = []
+
+        class _FakeReader:
+            def __init__(self, cfg, hz):
+                self.cfg = cfg
+                self.hz = hz
+                self.alive = False
+
+            def start(self):
+                self.alive = True
+                started.append(self.cfg["ssh_host"])
+
+            def stop(self):
+                self.alive = False
+                stopped.append(self.cfg["ssh_host"])
+
+            def snapshot(self):
+                return None
+
+        with mock.patch.object(imu, "_RemoteIioReader", _FakeReader):
+            plugin = imu.make_plugin({
+                "ssh_host": "192.168.8.100",
+                "ssh_port": 2222,
+                "ssh_user": "developer",
+                "ssh_pass": "developer",
+            }, "q5_host", None, client)
+            first_reader = plugin._iio_reader
+            self.assertFalse(first_reader.alive)  # __init__ must not spawn SSH
+
+            self.assertEqual(plugin.start(), {"state": "running"})
+            self.assertTrue(first_reader.alive)
+
+            # dispatch("stop") is a no-op for always-on sensor.
+            self.assertEqual(plugin.dispatch("stop", {}), {"state": "idle"})
+            self.assertTrue(first_reader.alive)
+
+            # Invalid config must fail without disturbing the running reader.
+            with self.assertRaises(ValueError):
+                plugin.dispatch("config", {"ssh_port": 99999})
+            self.assertIs(plugin._iio_reader, first_reader)
+            self.assertTrue(first_reader.alive)
+
+            # Valid config replaces and starts a new reader without echoing ssh_pass.
+            res = plugin.dispatch("config", {
+                "ssh_host": "192.168.8.101",
+                "ssh_port": 2223,
+                "ssh_user": "dev2",
+                "ssh_pass": "secret2",
+            })
+            self.assertEqual(res, {
+                "configured": True,
+                "ssh_host": "192.168.8.101",
+                "ssh_port": 2223,
+                "ssh_user": "dev2",
+                "fallback_enabled": True,
+            })
+            self.assertNotIn("ssh_pass", res)
+            self.assertFalse(first_reader.alive)
+            second_reader = plugin._iio_reader
+            self.assertTrue(second_reader.alive)
+
+            # Empty ssh_host disables fallback cleanly.
+            res_off = plugin.dispatch("config", {"ssh_host": ""})
+            self.assertEqual(res_off["fallback_enabled"], False)
+            self.assertFalse(second_reader.alive)
+            self.assertIsNone(plugin._iio_reader)
+
+            # Plugin.stop() shuts down active reader.
+            plugin.dispatch("config", {"ssh_host": "192.168.8.102"})
+            third_reader = plugin._iio_reader
+            self.assertTrue(third_reader.alive)
+            self.assertEqual(plugin.stop(), {"state": "idle"})
+            self.assertFalse(third_reader.alive)
+            self.assertEqual(started, ["192.168.8.100", "192.168.8.101", "192.168.8.102"])
+            self.assertEqual(stopped, ["192.168.8.100", "192.168.8.101", "192.168.8.102"])
 
 
 if __name__ == "__main__":

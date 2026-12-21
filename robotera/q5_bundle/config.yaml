@@ -145,6 +145,14 @@ plugins:
   imu:
     enabled: true
     publish_rate_hz: 10.0
+    # Primary source is ROS 2 (/camera/camera/accel|gyro/sample). On Q5 units
+    # where RealSense ROS IMU is blocked by a read-only /sys mount, falls back
+    # to read-only HID-IIO sysfs over SSH (configurable via Canvas shared config
+    # or Q5_IMU_SSH_* env vars; set ssh_host: "" to disable fallback).
+    ssh_host: "192.168.8.100"
+    ssh_port: 2222
+    ssh_user: "developer"
+    ssh_pass: "developer"
   teleop_state:
     enabled: true
   robot_status:

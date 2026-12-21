@@ -16,7 +16,7 @@ import time
 
 # 消息新鲜度阈值（ms）
 STALE_THRESHOLD_MS = 5000
-# Estimated staleness threshold for the 10 Hz camera IMU card (~10 missed publish periods).
+# One-second staleness threshold, chosen to sit near the 10 Hz card display cadence.
 IMU_STALE_THRESHOLD_MS = 1000
 
 _SENSOR_TOPICS = {
