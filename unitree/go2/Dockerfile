@@ -79,6 +79,8 @@ COPY global_registration.py /work/global_registration.py
 COPY ext_devices.py /work/ext_devices.py
 COPY vision_capture.py /work/vision_capture.py
 COPY realsense.py /work/realsense.py
+COPY body_mount.py /work/body_mount.py
+COPY camera_specs.py /work/camera_specs.py
 COPY lidar.py /work/lidar.py
 COPY pointcloud_utils.py /work/pointcloud_utils.py
 COPY config.yaml /work/config.yaml

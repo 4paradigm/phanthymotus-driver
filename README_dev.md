@@ -2486,3 +2486,59 @@ Checklist before you call it done:
 - [ ] the spec module is listed in the bundle's Dockerfile `COPY` lines
       (`tests/test_dockerfile_copies.py` checks this)
 - [ ] a unit test calls `parse()` on every declaration the driver can emit
+
+## Camera mounts (`motus.camera_mount/1`)
+
+The depth port's `camera_info` describes the lens. Its optional
+`vendor.body_mount` describes a topic carrying the transform from the
+camera optical frame to a ground-projected body frame. Omit the mount
+when the installation is unknown. Once a dynamic mount is declared,
+`navi` can wait for a usable pair or stop if it cannot obtain one.
+
+### Declaration on the depth port
+
+The reader is [navi's mount_topic and capture_mount](https://github.com/4paradigm/phanthymotus/blob/b17abd6a46c30943505675982cc3479631b6ce9f/actucore/plugins/navi/camera.py#L220-L292).
+It checks the following fields on the depth entry.
+
+| Under `vendor` | Meaning |
+|---|---|
+| `frame_id`, `clock_id` | Nonempty optical frame and measurement clock identifiers. |
+| `clock_reference` | Nonempty `domain_id` identifying the clock domain, with both `clock_id` and `timestamp_basis` set to `host_realtime`. |
+| `timestamp_semantics` | `source_capture_mapped`. The frame carries the capture time mapped to the host clock. |
+| `body_mount` | Nonempty `topic` and the identity fields below. |
+
+Each sample repeats these eight fields from `vendor.body_mount` exactly:
+
+- `schema` = `motus.camera_mount/1`, `mode` = `dynamic` or `static`,
+  `length_unit` = `m`, `transform_direction` = `body_from_camera`.
+- `parent_frame` = `base_footprint`, or `base_link` / `body` with
+  `origin: ground_projected` in the declaration. The resulting z coordinate
+  must be height above the ground. `child_frame` equals `vendor.frame_id`.
+- `epoch` and `version` are nonempty strings. Samples from a different
+  declaration must not be paired with current frames.
+
+### Measurements and failure handling
+
+Publish JSON in `std_msgs/String` on the declared topic. An `available`
+sample carries a finite 4×4 rigid `matrix` mapping camera points into the
+declared parent frame. Its rotation is orthonormal with determinant +1 and
+the last row is `[0, 0, 0, 1]`. The reader treats accuracy as validated
+only if both declaration and measurement set `accuracy_validated: true`.
+
+- **Dynamic.** Publish the sample before its depth frame. Use the same
+  positive integer `stamp_ns` as the frame's capture stamp, set
+  `stamp_source` to `measurement` and copy `vendor.clock_id` into `clock_id`.
+  Processing time cannot substitute for a missing capture stamp.
+- **Unavailable.** Report `status: unavailable` and the reason. A zero
+  stamp cannot form a dynamic pair. For a valid stamped frame the reader
+  can accept a nested `previous_measurement` with a rigid matrix and its
+  original positive `stamp_ns` no later than the frame stamp. Any repeated
+  identity, clock, stamp source or source fields must agree with the outer
+  sample. Never re-date an older transform. Go2 omits this optional fallback.
+- **Static.** A fixed transform can omit `stamp_ns` or use a nonnegative
+  integer. If present, `clock_id` must match the declaration. An unavailable
+  static sample supplies no transform.
+
+Before enabling height filtering, check the projected floor at level and
+tilted body poses on the target robot. The schema cannot verify physical
+mount alignment, IMU signs or the meaning of a vendor's height reading.
