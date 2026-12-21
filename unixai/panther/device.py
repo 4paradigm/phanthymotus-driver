@@ -1724,6 +1724,16 @@ class PantherDevice:
         return current, cfg, effective_limits
 
     @staticmethod
+    def _head_publish_rate_hz(cfg: dict) -> float:
+        publish_rate_hz = finite_number(
+            cfg.get("publish_rate_hz", 20.0),
+            "publish_rate_hz",
+        )
+        if publish_rate_hz <= 0:
+            raise ValueError("publish_rate_hz must be positive")
+        return publish_rate_hz
+
+    @staticmethod
     def _head_motion_timing(cfg: dict, speed_name: str) -> tuple[float, float]:
         if speed_name not in ("low", "high"):
             raise ValueError("speed must be low or high")
@@ -1733,26 +1743,14 @@ class PantherDevice:
         )
         if speed_deg_s <= 0:
             raise ValueError(f"{speed_name}_speed_deg_s must be positive")
-        publish_rate_hz = finite_number(
-            cfg.get("publish_rate_hz", 20.0),
-            "publish_rate_hz",
-        )
-        if publish_rate_hz <= 0:
-            raise ValueError("publish_rate_hz must be positive")
-        return speed_deg_s, publish_rate_hz
+        return speed_deg_s, PantherDevice._head_publish_rate_hz(cfg)
 
     @staticmethod
     def _head_gesture_motion_timing(cfg: dict, speed_name: str) -> tuple[float, float]:
         speeds = head_gesture_speeds_deg_s(cfg)
         if speed_name not in speeds:
             raise ValueError("speed must be low, medium, or high")
-        publish_rate_hz = finite_number(
-            cfg.get("publish_rate_hz", 20.0),
-            "publish_rate_hz",
-        )
-        if publish_rate_hz <= 0:
-            raise ValueError("publish_rate_hz must be positive")
-        return speeds[speed_name], publish_rate_hz
+        return speeds[speed_name], PantherDevice._head_publish_rate_hz(cfg)
 
     def head(self, args: dict) -> dict:
         action = args.get("action", "look")

@@ -451,7 +451,12 @@ total; only the 5 s HTTP response barrier is on the critical path;
 `_notify_completion` retries run in a detached thread), and ACP completion
 waits behind `CompletionGate` until the MCP HTTP response carrying the
 driver-minted `action_id` is written. Calling `cancel` / `stop` (or starting a
-new `head` / `head_gesture` motion) cancels any in-flight gesture cleanly.
+new `head` / `head_gesture` motion) cancels any in-flight gesture cleanly; a
+runtime freshness or controller abort ends the gesture with `status="error"`
+and leaves `head_forward_position_controller` holding its last commanded
+setpoint rather than returning home. The `head` card's schema bounds likewise
+reflect `config ∩ bundled URDF` (rounded inward to `0.1°`, so `yaw_deg`
+advertises `[-19.9, 84.9]°` instead of `[-90, 90]°`).
 Offline unit tests cover bundled URDF validation, limit intersection, planning,
 arbitration, runtime aborts, response ordering, hold timing, and cancellation.
 

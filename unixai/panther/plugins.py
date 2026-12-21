@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from common.camera_info import build as build_camera_info
 from contracts import (
     ARM_JOINT_FIELDS,
@@ -24,6 +26,7 @@ from contracts import (
     HEAD_GESTURE_SHAKE_MIN_DEG,
     HEAD_GESTURE_SPEED_DEFAULT,
     HEAD_GESTURE_SPEED_RATIOS,
+    effective_head_cfg_bounds_deg,
     head_gesture_amplitude_bounds_deg,
     head_gesture_completion_timeout_s,
     head_gesture_speeds_deg_s,
@@ -505,14 +508,29 @@ def build_plugins(config, namespace, device):
              "info": {"params": [], "description": "Read controller and feedback readiness"}}, "waist")
         plugins.append(ActuatorPlugin(device, "lifting", "Panther lifting position control", schema, device.lifting))
     if on("head"):
+        head_limits = device.schema_joint_limits_deg() or {}
+        try:
+            raw_yaw_min, raw_yaw_max, raw_pitch_min, raw_pitch_max = effective_head_cfg_bounds_deg(
+                enabled["head"], head_limits
+            )
+        except (ValueError, TypeError, RuntimeError):
+            raw_yaw_min = float(enabled["head"].get("yaw_min_deg", -90.0))
+            raw_yaw_max = float(enabled["head"].get("yaw_max_deg", 90.0))
+            raw_pitch_min = float(enabled["head"].get("pitch_min_deg", -86.0))
+            raw_pitch_max = float(enabled["head"].get("pitch_max_deg", 20.0))
+        # Round inward to 0.1 deg so every advertised slider value stays inside the bundled URDF.
+        yaw_min = math.ceil(raw_yaw_min * 10.0) / 10.0
+        yaw_max = math.floor(raw_yaw_max * 10.0) / 10.0
+        pitch_min = math.ceil(raw_pitch_min * 10.0) / 10.0
+        pitch_max = math.floor(raw_pitch_max * 10.0) / 10.0
         schema = _action_schema(
             ["start", "info", "look", "home", "stop"],
-            {"yaw_deg": {"type": "number", "minimum": enabled["head"].get("yaw_min_deg", -90.0),
-                         "maximum": enabled["head"].get("yaw_max_deg", 90.0),
-                         "description": f"[{enabled['head'].get('yaw_min_deg', -90.0):g}, {enabled['head'].get('yaw_max_deg', 90.0):g}] deg; +left, -right"},
-             "pitch_deg": {"type": "number", "minimum": enabled["head"].get("pitch_min_deg", -86.0),
-                           "maximum": enabled["head"].get("pitch_max_deg", 20.0),
-                           "description": f"[{enabled['head'].get('pitch_min_deg', -86.0):g}, {enabled['head'].get('pitch_max_deg', 20.0):g}] deg; +down, -up"},
+            {"yaw_deg": {"type": "number", "minimum": yaw_min,
+                         "maximum": yaw_max,
+                         "description": f"[{yaw_min:g}, {yaw_max:g}] deg; +left, -right"},
+             "pitch_deg": {"type": "number", "minimum": pitch_min,
+                           "maximum": pitch_max,
+                           "description": f"[{pitch_min:g}, {pitch_max:g}] deg; +down, -up"},
              "speed": {"type": "string", "enum": ["low", "high"], "default": "high",
                        "description": f"low={enabled['head'].get('low_speed_deg_s', 10.0):g} deg/s; high={enabled['head'].get('high_speed_deg_s', 20.0):g} deg/s"}},
             {"look": {"params": ["yaw_deg", "pitch_deg", "speed"], "description": "Move smoothly to a pan/tilt target"},
@@ -539,7 +557,7 @@ def build_plugins(config, namespace, device):
                 "shake": (HEAD_GESTURE_SHAKE_MIN_DEG, HEAD_GESTURE_SHAKE_MAX_DEG, HEAD_GESTURE_SHAKE_DEFAULT_DEG),
                 "scan": (HEAD_GESTURE_SCAN_MIN_DEG, HEAD_GESTURE_SCAN_MAX_DEG, HEAD_GESTURE_SCAN_DEFAULT_DEG),
             }
-            speeds = {tier: round(20.0 * ratio, 6) for tier, ratio in HEAD_GESTURE_SPEED_RATIOS.items()}
+            speeds = head_gesture_speeds_deg_s({})
             timeout_s = 120
         nod_min, nod_max, nod_default = bounds["nod"]
         shake_min, shake_max, shake_default = bounds["shake"]

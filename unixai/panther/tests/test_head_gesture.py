@@ -153,6 +153,9 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
         bundle = DriverBundle(built)
         tools = {tool["name"]: tool for tool in bundle.get_all_tools()}
         self.assertIn("head_gesture", tools)
+        head_yaw_prop = tools["head"]["inputSchema"]["properties"]["yaw_deg"]
+        self.assertGreaterEqual(head_yaw_prop["minimum"], -20.0)
+        self.assertLessEqual(head_yaw_prop["maximum"], 84.9)
 
         tool = tools["head_gesture"]
         encoded = json.dumps(tool, allow_nan=False)
