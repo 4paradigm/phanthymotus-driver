@@ -14,5 +14,6 @@ cards:
   - { name: joints, type: sensor }
   - { name: piper_camera_live, type: sensor }
   - { name: piper_camera_depth, type: sensor }
+  - { name: piper_three_view, type: sensor }
   - { name: piper_photo, type: actuator }
   - { name: model, type: resource }

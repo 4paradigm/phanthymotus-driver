@@ -6,6 +6,28 @@
 2026-11-16 真机上位机的双机 ROS 拓扑、控制接口状态及 DDS 配置检查见 [ROBOT_INSPECTION.md](ROBOT_INSPECTION.md)。
 SDK 底层同样是 `roslibpy → rosbridge → ROS1`。本驱动保留同协议的薄适配层，不要求在 ROS2 容器里安装完整机器人 SDK。
 
+## PICO 双臂遥操与示教
+
+`teleop_control` 接收 `teleop_device` 的标准输入，只控制双臂各 7 个关节，不控制头部。
+首次部署默认为 `mode: preview`，画布启动不会准备 BaseArm 或发布手臂指令。显式改为 `mode: live` 后才允许运动；默认须松握并长按 X+A 一秒建立实测基准，松开按钮后再双握跟随，松开任一握把暂停下发。
+已有 `/config/config.yaml` 保持原样。旧配置若没有 `plugins.teleop_control`，升级后不会自动启用遥操；需要现场确认后显式加入：
+
+```yaml
+plugins:
+  teleop_control:
+    enabled: true
+    mode: live
+    live: {require_chord: true}
+  kuavo5w_teaching: {enabled: true}
+```
+
+只写 `enabled: true` 而不写 `mode: live` 时保持 `preview`，不发布运动指令，也不能回放。
+未配置 `require_chord` 时也要求 X+A 确认；只有持久配置显式设置布尔值 `false` 才保留旧版直接双握的操作方式，升级不会自行关闭确认。
+实时控制前需确认机器人稳定站立、双臂反馈和运行时模型有效、官方 VR 控制已退出、移动空间畅通；停止仅确认驱动停止发送命令，不等于机器人已物理静止。
+遥操故障会锁定下发，故障恢复后仍需松开双手握把再重新双握；持续双握不会自动恢复中断动作，PICO 会显示恢复提示。
+录制回放 `teleop_control.play` 会接管双臂并先移向录制起点，每次须确认移动路径、回放空间和双臂接管，并显式传 `confirm: true`。卡面默认不勾选确认。
+无机器人时可使用独立预览入口；配对、录制及验收步骤见 [遥操与示教说明](kuavo_teleop/README.md)。
+
 ## 接入架构
 
 机器人侧已确认只有 `/opt/ros/noetic`。本驱动采用两个独立运行环境：
@@ -22,6 +44,7 @@ Agent Core（同一主机，https://localhost:15678）
 
 ROS1 没有 DDS domain。本驱动负责 ROS1 → ROS2 消息转换，Agent Core 侧固定为 domain **42**。
 `deploy/service.yml` 使用 host 网络，并挂载、选择 `/opt/phanthy-motus/dds-local.xml`，与本机 Agent Core 的隔离传输保持一致。
+独立预览入口同样读取舰队配置 `/opt/phanthy-motus/dds-local.xml`，也可用 `FASTRTPS_DEFAULT_PROFILES_FILE` 或 `--dds-profile` 指定外部文件；缺失时在导入 ROS 前拒绝启动。镜像不再携带第二份 DDS profile。
 驱动数据面通过 WebSocket/DDS 访问机器人；安装面通过SSH分发镜像自带程序。容器不申请 `privileged`，
 不挂载Docker socket或宿主机根目录；仅挂只读DDS profile和独立可写配置目录，用于配置、SSH信任及私有凭据。
 启动前检查该 profile 是文件；缺失、误挂成目录或 RMW 配置冲突时拒绝创建 ROS2 participant。
@@ -742,6 +765,7 @@ Dockerfile 已按此布局配置，并将部署片段放入镜像 `/deploy/servi
 并条件补充openssh-client/sshpass，分别用于DDS participant、遥测/图像及跨机自动部署。不安装本地 ROS2 `geometry_msgs`：
 厂商 ROS1 `Twist` 是 rosbridge JSON 消息，由机器人侧解析。
 Python 依赖仅为配置解析用 PyYAML 和连接 rosbridge 用 websocket-client，不安装完整厂商 SDK。
+遥操包和共用示教工作台属于新增运行源码；共用包位于 `common/skill_workbench`，随两款驱动已有的 `COPY common/` 入镜像。库瓦索不引用 G1 目录，也不重复复制工作台或 DDS profile。源码文件体积与压缩镜像层大小不同，最终镜像增量须构建后测量。
 这些是运行所需的依赖；实际基础镜像是否已提供及最终镜像增量仍需容器构建核实，不能用离线测试替代。
 本地仅构建、不推送的示例（从仓库根目录运行）：
 

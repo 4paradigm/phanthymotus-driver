@@ -14,6 +14,7 @@ motor state, faults, capabilities and actual task outcomes.
 | Set joints | Six `joints_deg`, with absolute or relative degree mode |
 | Reset | Configured `intent_control.reset_joints_deg`; otherwise the official six-zero target; joint trajectory, gripper unchanged |
 | Set gripper | `set_gripper_opening`, `width_mm`, effective SDK/deployment bounds, normally 0–70 mm, default 20 mm adjusted to bounds |
+| Read feedback | `read_feedback`, no inputs. Returns measured opening (mm), signed torque (N·m), enable state, fault code, timestamp and sample age (ms). Missing, stale or future-dated feedback returns `unavailable`. |
 | Stop | Cancel current preparation/movement and attempt a measured hold; retain motor torque |
 | Get status | Passive actual feedback and per-action task/completion-delivery records |
 
@@ -40,6 +41,23 @@ submission for actual stable arrival. Low-speed large moves can still exceed thi
 limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
+
+## Three-view live video on ALOHA
+
+Set `enabled` to `true` under `three_view` in the PiPER driver configuration
+to expose **Three-View Live** (`piper_three_view`). The card relays three
+existing `sensor_msgs/CompressedImage` JPEG streams; `three_view.sources` names
+them per view (`front`, `left`, `right`), and the defaults are the ALOHA camera
+bridge's `/aloha_lab/camera/{front,left,right}/jpeg`. Keep JPEG forwarding
+enabled on all three source cameras.
+
+The monitor shows `front_live`, `left_wrist_live`, and `right_wrist_live`
+as soon as the driver receives frames. The three feeds use the standard
+`image/jpeg` format for continuous ROS compressed images and stay live when
+the canvas project is stopped. Frames older than 2 s, stamped more than 0.1 s
+in the future, or not a complete JPEG are dropped; `info` reports per view how
+many frames were relayed and dropped by reason, so a source on a different
+clock shows up there instead of as a silently empty feed.
 
 ## Monitoring and ACP
 

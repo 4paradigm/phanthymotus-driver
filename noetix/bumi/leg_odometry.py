@@ -188,8 +188,14 @@ class LegOdometry:
     and rejected samples leave the previous accepted endpoint intact.
     """
 
-    def __init__(self, slip_scale=None, *, max_step_velocity_m_s=None, contact_confidence=False):
+    def __init__(self, slip_scale=None, lifted_swing=False, *,
+                 max_step_velocity_m_s=None, contact_confidence=False):
         self.slip_scale = DISTANCE_SLIP_SCALE if slip_scale is None else float(slip_scale)
+        # Whole-body walking lifts the swing foot clearly and samples less
+        # evenly than 50 Hz: take the lower foot as stance and bound the step
+        # at the same 1 m/s over the real interval. Lower-body walking keeps
+        # the selection its slip factor was calibrated with.
+        self.lifted_swing = lifted_swing
         if not math.isfinite(self.slip_scale) or self.slip_scale <= 0:
             raise ValueError('leg slip scale must be positive and finite')
         self._contact_confidence = contact_confidence
@@ -258,7 +264,7 @@ class LegOdometry:
                 foot_position(values[split:], LEG_CHAINS['right'])]
         self.observe_feet(feet, rotation, now)
 
-    def _legacy_delta(self, deltas, lengths, plausible):
+    def _legacy_delta(self, deltas, lengths, plausible, world_feet=None):
         both_zero = lengths[0] <= 1e-9 and lengths[1] <= 1e-9
         cos_directions = None
         if lengths[0] > 1e-9 and lengths[1] > 1e-9:
@@ -271,7 +277,10 @@ class LegOdometry:
                                and directions_agree)
         if not plausible:
             return None
-        if self.double_support:
+        if (self.lifted_swing and len(plausible) == 2 and world_feet is not None
+                and abs(world_feet[0][2] - world_feet[1][2]) > 0.01):
+            delta = deltas[min(plausible, key=lambda index: world_feet[index][2])]
+        elif self.double_support:
             delta = [(deltas[0][i]+deltas[1][i])/2 for i in range(3)]
         elif (len(plausible) == 2 and not directions_agree
               and self._last_step is not None):
@@ -349,16 +358,19 @@ class LegOdometry:
                 start = _apply(self._rotation, previous)
                 deltas.append([start[i]-end[i] for i in range(3)])
             lengths = [math.hypot(*delta) for delta in deltas]
-            max_step = MAX_STEP_M
             if self._max_step_velocity_m_s is not None:
                 max_step = self._max_step_velocity_m_s * dt
+            elif self.lifted_swing:
+                max_step = MAX_STEP_M / 0.02 * dt
+            else:
+                max_step = MAX_STEP_M
             limit = max_step / max(1.0, self.slip_scale)
             plausible = [index for index in (0, 1) if lengths[index] <= limit]
             self.foot_gap = feet[0][0]-feet[1][0]
             if self._contact_confidence:
                 delta = self._contact_delta(deltas, lengths, plausible, world_feet, dt)
             else:
-                delta = self._legacy_delta(deltas, lengths, plausible)
+                delta = self._legacy_delta(deltas, lengths, plausible, world_feet)
             if delta is not None:
                 delta = [value*self.slip_scale for value in delta]
                 self.position = [self.position[i]+delta[i] for i in range(3)]

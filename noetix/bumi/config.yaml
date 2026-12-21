@@ -50,8 +50,9 @@ plugins:
     #   systemctl disable --now noetix-video-capture.service
     # Set false only when official App video transfer must retain the camera.
     disable_vendor_capture_service: true
-    # Measured camera-to-body transform (10 deg downward pitch, 0.9 m height),
-    # translation in metres and rotation in xyzw. Optical +Z maps to [cos(10 deg), 0, -sin(10 deg)].
+    # Measured camera-to-body transform (10 deg downward pitch, 0.9 m height
+    # above the ground-projected base_link origin), translation in metres and
+    # rotation in xyzw. Optical +Z maps to [cos(10 deg), 0, -sin(10 deg)].
     calibration:
       camera_to_body:
         translation: [0.0, 0.0, 0.9]
