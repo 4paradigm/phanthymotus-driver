@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from agilex.piper.ext_camera import PiperExtCameraPlugin, encode_depth_zlib
+from agilex.piper.ext_camera import DEPTH_ENCODING, PiperExtCameraPlugin, encode_depth
 
 
 class FakeCameraSession:
@@ -23,6 +23,9 @@ class FakeCameraSession:
         self.serial_number = serial_number
         self.routes: dict[str, str] = {}
         self.closed = False
+
+    def is_empty(self) -> bool:
+        return not self.routes
 
     def register(self, instance_id: str, channel: str) -> None:
         self.routes[instance_id] = channel
@@ -39,6 +42,11 @@ class FakeCameraSession:
             "width": 640,
             "height": 480,
             "fps": 15 if active else 0,
+            "metadata": (
+                {"K": [600.0, 0, 320.0, 0, 600.0, 240.0, 0, 0, 1], "D": [0.0] * 5, "distortion_model": "pinhole"}
+                if active
+                else {}
+            ),
             "error": None,
         }
 
@@ -57,7 +65,9 @@ class PiperExtCameraTests(unittest.TestCase):
             sessions.append(sess)
             return sess
 
-        plugin = PiperExtCameraPlugin(namespace="piper", enumerator=lambda: list(devices), session_factory=factory)
+        plugin = PiperExtCameraPlugin(
+            namespace="piper", enumerator=lambda: list(devices), session_factory=factory, enum_cache_ttl_s=0.0
+        )
         card = plugin.get_tools()[0]
         self.assertEqual(card["name"], "ext_camera")
         self.assertEqual(card["type"], "sensor")
@@ -79,6 +89,8 @@ class PiperExtCameraTests(unittest.TestCase):
         self.assertEqual(rgb["topic_out"][0], {"topic": "/piper/ext_camera/cam_rgb/rgb", "format": "image/jpeg"})
         self.assertEqual(depth["topic_out"][0], {"topic": "/piper/ext_camera/cam_depth/depth", "format": "image/depth-zlib"})
         self.assertEqual(ir["topic_out"][0], {"topic": "/piper/ext_camera/cam_ir/infrared", "format": "image/jpeg"})
+        self.assertEqual(depth["camera_info"][0]["source"], "derived-from-K")
+        self.assertEqual(len(depth["camera_info"][0]["K"]), 9)
 
         # Hyphen/underscore topic collision rejected
         with self.assertRaisesRegex(ValueError, "collides"):
@@ -95,13 +107,48 @@ class PiperExtCameraTests(unittest.TestCase):
         plugin.stop()
         self.assertTrue(sessions[0].closed)
 
-    def test_depth_zlib_encoding_contract(self):
+    def test_active_config_switch_channel_and_device(self):
+        sessions: dict[str, FakeCameraSession] = {}
+
+        def factory(ns, serial, ros):
+            sess = FakeCameraSession(ns, serial, ros)
+            sessions[serial] = sess
+            return sess
+
+        plugin = PiperExtCameraPlugin(namespace="piper", enumerator=lambda: [], session_factory=factory)
+        plugin.dispatch(
+            "start",
+            {"_tool_name": "ext_camera", "instance_id": "cam1", "device_path": "realsense://AAA", "channel": "rgb"},
+        )
+        self.assertEqual(sessions["AAA"].routes, {"cam1": "rgb"})
+
+        # Channel-only change keeps the same shared session
+        res = plugin.dispatch(
+            "config",
+            {"_tool_name": "ext_camera", "instance_id": "cam1", "channel": "infrared"},
+        )
+        self.assertEqual(list(sessions), ["AAA"])
+        self.assertEqual(sessions["AAA"].routes, {"cam1": "infrared"})
+        self.assertEqual(res["topic_out"][0]["topic"], "/piper/ext_camera/cam1/infrared")
+
+        # Device change detaches from AAA and attaches to BBB
+        res2 = plugin.dispatch(
+            "config",
+            {"_tool_name": "ext_camera", "instance_id": "cam1", "device_path": "realsense://BBB", "channel": "depth"},
+        )
+        self.assertEqual(sessions["AAA"].routes, {})
+        self.assertEqual(sessions["BBB"].routes, {"cam1": "depth"})
+        self.assertEqual(res2["device_path"], "realsense://BBB")
+        plugin.stop()
+
+    def test_depth_wire_format_and_encoding_contract(self):
+        self.assertEqual(DEPTH_ENCODING, "16UC1; compressedDepth zlib")
         raw = np.full((480, 640), 600, dtype=np.uint16)
-        blob = encode_depth_zlib(raw, 0.001)
+        blob = encode_depth(raw, 0.001)
         self.assertIsInstance(blob, bytes)
         self.assertGreater(len(blob), 0)
         with self.assertRaises(ValueError):
-            encode_depth_zlib(np.zeros((10, 10), dtype=np.uint16), 0.001)
+            encode_depth(np.zeros((10, 10), dtype=np.uint16), 0.001)
 
     @unittest.skipIf(sys.platform == "win32", "agilex.piper.runtime requires POSIX fcntl")
     def test_build_plugins_registers_ext_camera_by_default(self):

@@ -114,10 +114,16 @@ credential or site configuration is committed.
 ## Device access and optional camera
 
 `deploy/service.yml` uses host networking for host SocketCAN and loopback DDS,
-with all Linux capabilities dropped and `no-new-privileges`. It grants no host
-`/dev` mount, privileged mode, device wildcard or NET_ADMIN. Configure and bring up
-the CAN interface on the host before starting the driver. The standard fragment
-keeps camera permission at 0 and needs no camera node to exist.
+with all Linux capabilities dropped and `no-new-privileges`. To support the
+multi-instance RealSense `ext_camera` card out of the box (matching
+`realman/rm75_6f_v`), it mounts `/dev:/dev:ro` with non-privileged cgroup rules
+for V4L2 (`c 81:* rw`) and USB (`c 189:* rw`), plus a container-private
+`/dev/shm` tmpfs so POSIX semaphores and DDS shared memory remain writable
+under the read-only `/dev` mount. RealSense selection stays bound strictly by
+USB serial number (`realsense://<serial>`), and no privileged mode or
+`NET_ADMIN` is granted. Configure and bring up the CAN interface on the host
+before starting the driver. The standard fragment keeps `PIPER_CAMERA_ENABLED=0`
+for the legacy single-camera V4L2 cards.
 
 For camera-enabled deployments, merge `deploy/camera.compose.yml` into the site's
 Compose configuration and set `PIPER_CAMERA_DEVICE` to the explicitly bound color

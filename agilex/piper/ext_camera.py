@@ -1,26 +1,38 @@
 """Franka FR3-aligned multi-instance ext_camera card for AgileX PiPER.
 
-Mirrors franka/fr3/camera.py (ExtCameraPlugin) and realman/rm75_6f_v/realsense.py:
+Mirrors franka/fr3/camera.py (ExtCameraPlugin) and realman/rm75_6f_v/realsense.py,
+while reusing agilex.piper.camera_depth's depth encoder, device selector and
+factory intrinsics extractor:
 - Multi-instance sensor card (`ext_camera`, multiInstance=True)
 - Per-card `device_path` (`realsense://<serial>`) and `channel` (`rgb`, `depth`, `infrared`)
 - One shared pyrealsense2 pipeline per USB serial fanning out to all active cards
 - Topic contract: `/{namespace}/ext_camera/{instance_id}/{channel}`
-  - rgb: image/jpeg
-  - depth: image/depth-zlib (640x480 little-endian uint16 mm, 0=invalid)
-  - infrared: image/jpeg (left Y8 grayscale)
+  - rgb: image/jpeg (CompressedImage.format = "jpeg")
+  - depth: image/depth-zlib (CompressedImage.format = "16UC1; compressedDepth zlib")
+  - infrared: image/jpeg (CompressedImage.format = "jpeg", left Y8 grayscale)
 - Reconnects only the configured serial after USB unplug/re-enumeration.
 """
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
-import zlib
 from typing import Any, Callable
 
 import numpy as np
 
+from agilex.piper.camera_depth import (
+    HEIGHT as DEPTH_HEIGHT,
+    WIDTH as DEPTH_WIDTH,
+    PiperCameraDepth,
+    encode_depth,
+    intrinsics as extract_intrinsics,
+    select_device,
+)
 from common.camera_info import build as build_camera_info
+
+log = logging.getLogger(__name__)
 
 CHANNELS = ("rgb", "depth", "infrared")
 TOPIC_FORMATS = {
@@ -28,28 +40,21 @@ TOPIC_FORMATS = {
     "depth": "image/depth-zlib",
     "infrared": "image/jpeg",
 }
-DEPTH_WIDTH, DEPTH_HEIGHT = 640, 480
+DEPTH_ENCODING = PiperCameraDepth.ENCODING  # "16UC1; compressedDepth zlib"
 RGB_WIDTH, RGB_HEIGHT = 640, 480
 STARTUP_SECONDS = 10.0
 STALE_SECONDS = 3.0
+ENUM_CACHE_TTL_S = 2.0
 
-
-def encode_depth_zlib(raw: np.ndarray, scale: float) -> bytes:
-    """Renderer contract: zlib of 640x480 little-endian uint16 millimetres."""
-    if raw.shape != (DEPTH_HEIGHT, DEPTH_WIDTH) or raw.dtype != np.uint16:
-        raise ValueError("Expected a 640x480 Z16 depth frame")
-    if not np.isfinite(scale) or scale <= 0:
-        raise ValueError("Invalid RealSense depth scale")
-    mm = np.rint(raw.astype(np.float64) * scale * 1000.0)
-    mm[(mm < 1) | (mm > 65535)] = 0
-    return zlib.compress(mm.astype("<u2").tobytes(), 1)
+_last_enum_error: str | None = None
 
 
 def enumerate_realsense_devices() -> list[dict[str, str]]:
     """Return connected Intel RealSense devices sorted by serial number."""
+    global _last_enum_error
     try:
         import pyrealsense2 as rs
-    except Exception:
+    except ImportError:
         return []
     devices: list[dict[str, str]] = []
     try:
@@ -72,7 +77,12 @@ def enumerate_realsense_devices() -> list[dict[str, str]]:
                     "name": name,
                 }
             )
-    except Exception:
+        _last_enum_error = None
+    except Exception as exc:
+        err = str(exc)
+        if err != _last_enum_error:
+            _last_enum_error = err
+            log.warning("RealSense enumeration failed (check /dev mount and USB cgroup rules): %s", err)
         return []
     devices.sort(key=lambda item: item["serial_number"])
     return devices
@@ -91,10 +101,15 @@ class SharedRealSenseSession:
         self._thread: threading.Thread | None = None
         self._frames: dict[str, int] = {}
         self._last_frame: dict[str, float] = {}
+        self._metadata: dict[str, dict[str, Any]] = {}
         self._error: str | None = None
         self._width = RGB_WIDTH
         self._height = RGB_HEIGHT
         self._fps = 15
+
+    def is_empty(self) -> bool:
+        with self._lock:
+            return not self._routes
 
     def register(self, instance_id: str, channel: str) -> None:
         with self._lock:
@@ -123,8 +138,10 @@ class SharedRealSenseSession:
     def status_for(self, instance_id: str) -> dict[str, Any]:
         with self._lock:
             active = instance_id in self._routes
+            channel = self._routes.get(instance_id)
             count = self._frames.get(instance_id, 0)
             last = self._last_frame.get(instance_id)
+            meta = dict(self._metadata.get(channel, {})) if channel else {}
             err = self._error
         age = None if last is None else round(max(0.0, time.time() - last), 3)
         fresh = bool(active and age is not None and age <= STALE_SECONDS)
@@ -144,6 +161,7 @@ class SharedRealSenseSession:
             "width": self._width,
             "height": self._height,
             "fps": self._fps if fresh else 0,
+            "metadata": meta,
             "error": err,
         }
 
@@ -170,16 +188,7 @@ class SharedRealSenseSession:
         import cv2
         import pyrealsense2 as rs
 
-        ctx = rs.context()
-        matches = [
-            dev
-            for dev in ctx.query_devices()
-            if dev.supports(rs.camera_info.serial_number)
-            and str(dev.get_info(rs.camera_info.serial_number)).strip() == self.serial_number
-        ]
-        if len(matches) != 1:
-            raise RuntimeError(f"Selected RealSense camera ({self.serial_number}) is unavailable")
-        dev = matches[0]
+        dev = select_device(rs, self.serial_number)
         usb_type = (
             str(dev.get_info(rs.camera_info.usb_type_descriptor)).strip()
             if dev.supports(rs.camera_info.usb_type_descriptor)
@@ -195,8 +204,22 @@ class SharedRealSenseSession:
         cfg.enable_stream(rs.stream.depth, DEPTH_WIDTH, DEPTH_HEIGHT, rs.format.z16, fps)
         cfg.enable_stream(rs.stream.infrared, 1, DEPTH_WIDTH, DEPTH_HEIGHT, rs.format.y8, fps)
 
-        pipeline = rs.pipeline(ctx)
-        pipeline.start(cfg)
+        pipeline = rs.pipeline()
+        profile = pipeline.start(cfg)
+
+        metadata: dict[str, dict[str, Any]] = {}
+        stream_specs = (
+            ("rgb", (rs.stream.color,)),
+            ("depth", (rs.stream.depth,)),
+            ("infrared", (rs.stream.infrared, 1)),
+        )
+        for ch, spec in stream_specs:
+            try:
+                vprof = profile.get_stream(*spec).as_video_stream_profile()
+                metadata[ch] = extract_intrinsics(vprof)
+            except Exception:
+                metadata[ch] = {}
+
         ros_node = CompressedImage = qos_profile_sensor_data = None
         publishers: dict[str, tuple[str, Any]] = {}
         if self.ros is not None:
@@ -213,6 +236,7 @@ class SharedRealSenseSession:
         try:
             with self._lock:
                 self._error = None
+                self._metadata = metadata
             started_at = time.monotonic()
             last_frame_mono: float | None = None
             while not self._stop.is_set():
@@ -263,7 +287,7 @@ class SharedRealSenseSession:
                 if "depth" in needed:
                     df = frameset.get_depth_frame()
                     if df:
-                        encoded["depth"] = ("depth-zlib", encode_depth_zlib(np.asanyarray(df.get_data()), scale))
+                        encoded["depth"] = (DEPTH_ENCODING, encode_depth(np.asanyarray(df.get_data()), scale))
                 if "infrared" in needed:
                     irf = frameset.get_infrared_frame(1)
                     if irf:
@@ -312,16 +336,19 @@ class PiperExtCameraPlugin:
         *,
         enumerator: Callable[[], list[dict[str, str]]] = enumerate_realsense_devices,
         session_factory: Callable[[str, str, Any], Any] = SharedRealSenseSession,
+        enum_cache_ttl_s: float = ENUM_CACHE_TTL_S,
     ) -> None:
         self._namespace = namespace.strip("/") or "piper"
         self._ros = ros
         self._enumerator = enumerator
         self._session_factory = session_factory
+        self._enum_cache_ttl_s = max(0.0, float(enum_cache_ttl_s))
         self._lock = threading.RLock()
         self._instance_configs: dict[str, dict[str, str]] = {}
         self._active: dict[str, str] = {}
         self._sessions: dict[str, Any] = {}
         self._available_devices = self._enumerator()
+        self._last_enum_mono = time.monotonic()
         self._closed = False
 
     def start(self) -> None:
@@ -336,10 +363,19 @@ class PiperExtCameraPlugin:
         for session in sessions:
             session.close()
 
+    def _refresh_devices(self, *, force: bool = False) -> list[dict[str, str]]:
+        now = time.monotonic()
+        if not force and (now - self._last_enum_mono) < self._enum_cache_ttl_s:
+            return self._available_devices
+        devices = self._enumerator()
+        self._available_devices = devices
+        self._last_enum_mono = now
+        return devices
+
     def get_tools(self) -> list[dict[str, Any]]:
-        self._available_devices = self._enumerator()
+        devices = self._refresh_devices()
         options = {
-            dev["path"]: f"{dev['name']} ({dev['serial_number']})" for dev in self._available_devices
+            dev["path"]: f"{dev['name']} ({dev['serial_number']})" for dev in devices
         }
         with self._lock:
             for cfg in self._instance_configs.values():
@@ -418,6 +454,7 @@ class PiperExtCameraPlugin:
             if serial and serial in self._sessions
             else {"state": "idle", "fresh": False, "frames_published": 0}
         )
+        metadata = dict(status.pop("metadata", None) or {})
         topic_out = self._topic(instance_id, channel)
         out = topic_out[0]
         return {
@@ -435,11 +472,18 @@ class PiperExtCameraPlugin:
                     format=out["format"],
                     width=status.get("width") if status.get("fps") else None,
                     height=status.get("height") if status.get("fps") else None,
-                    source="unknown",
+                    source="derived-from-K" if metadata.get("K") else "unknown",
                     pipeline=("agilex/piper/ext_camera",),
+                    **metadata,
                 )
             ],
         }
+
+    def _prune_session(self, serial: str, session: Any) -> None:
+        if hasattr(session, "is_empty") and session.is_empty():
+            with self._lock:
+                if self._sessions.get(serial) is session and session.is_empty():
+                    self._sessions.pop(serial, None)
 
     def dispatch(self, action: str, args: dict[str, Any]) -> dict[str, Any] | None:
         if args.get("_tool_name", self.PREFIX) != self.PREFIX:
@@ -447,13 +491,25 @@ class PiperExtCameraPlugin:
         if action not in ("config", "start", "stop", "info"):
             return None
         instance_id = self._instance_id(args)
+
+        if action == "stop":
+            session_to_stop = None
+            old_serial = None
+            with self._lock:
+                old_serial = self._active.pop(instance_id, None)
+                if old_serial and old_serial in self._sessions:
+                    session_to_stop = self._sessions[old_serial]
+            # Unregister / join capture thread outside self._lock so sibling cards are not blocked.
+            if session_to_stop is not None:
+                session_to_stop.unregister(instance_id)
+                self._prune_session(old_serial, session_to_stop)
+            with self._lock:
+                return self._info(instance_id)
+
+        old_session_to_detach = None
+        old_serial_to_detach = None
         with self._lock:
             if action == "info":
-                return self._info(instance_id)
-            if action == "stop":
-                serial = self._active.pop(instance_id, None)
-                if serial and serial in self._sessions:
-                    self._sessions[serial].unregister(instance_id)
                 return self._info(instance_id)
             if self._closed:
                 raise RuntimeError("Driver is shutting down")
@@ -469,7 +525,8 @@ class PiperExtCameraPlugin:
             self._instance_configs[instance_id] = cfg
 
             if restart and old_serial != serial and old_serial in self._sessions:
-                self._sessions[old_serial].unregister(instance_id)
+                old_session_to_detach = self._sessions[old_serial]
+                old_serial_to_detach = old_serial
                 self._active.pop(instance_id, None)
 
             if action == "start" or restart:
@@ -482,4 +539,9 @@ class PiperExtCameraPlugin:
             if action == "start" and result["state"] in ("starting", "running"):
                 result["readiness"] = result["state"]
                 result["state"] = "running"
-            return result
+
+        if old_session_to_detach is not None:
+            old_session_to_detach.unregister(instance_id)
+            self._prune_session(old_serial_to_detach, old_session_to_detach)
+
+        return result

@@ -4,9 +4,13 @@ agilex-piper:
   # Use host SocketCAN/loopback DDS. Non-privileged RealSense V4L2/USB access
   # matches realman/rm75_6f_v so ext_camera works out of the box with run-pr-image.sh.
   network_mode: host
+  # Non-privileged V4L2 (major 81) and USB (major 189) device access matching
+  # realman/rm75_6f_v so ext_camera discovers and streams RealSense out of the box.
   device_cgroup_rules:
     - "c 81:* rw"
     - "c 189:* rw"
+  # Override the read-only /dev parent mount at /dev/shm so POSIX semaphores and
+  # DDS shared memory stay writable in a container-private tmpfs.
   tmpfs:
     - /dev/shm:rw,nosuid,nodev,noexec,size=128m,mode=1777
   cap_drop:
