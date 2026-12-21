@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 from pathlib import Path
+import re
 import threading
 import time
 import unittest
@@ -143,7 +145,7 @@ class ArmControlTests(unittest.TestCase):
         )
         return card, worker, gate, events, done
 
-    def test_schema_contract_and_config_disabled_by_default(self):
+    def test_schema_contract_english_only_and_symmetric_ranges(self):
         config = yaml.safe_load((self.root / 'config.yaml').read_text(encoding='utf-8'))
         manifest = yaml.safe_load((self.root / 'driver.yaml').read_text(encoding='utf-8'))
         self.assertIn('arm_control', config['plugins'])
@@ -160,6 +162,7 @@ class ArmControlTests(unittest.TestCase):
 
         card, _, _, _, _ = self._make_card()
         defn = card.get_tool()
+        self.assertIsNone(re.search(r'[\u4e00-\u9fff]', json.dumps(defn, ensure_ascii=False)))
         self.assertEqual('arm_control', defn['name'])
         self.assertEqual('actuator', defn['type'])
         schema = defn['inputSchema']
@@ -168,13 +171,22 @@ class ArmControlTests(unittest.TestCase):
         self.assertEqual(['move', 'move_separate', 'home'], schema['x-completion']['actions'])
         self.assertEqual(['left', 'right', 'both'], schema['properties']['side']['enum'])
 
-        self.assertEqual('左·肩前后摆 (°)', schema['properties']['l_shoulder_pitch']['title'])
-        self.assertEqual('右·肩前后摆 (°)', schema['properties']['r_shoulder_pitch']['title'])
-        self.assertTrue(schema['properties']['l_shoulder_pitch']['description'].startswith('范围 ['))
-        self.assertAlmostEqual(-165.0, schema['properties']['l_shoulder_pitch']['minimum'], places=1)
-        self.assertAlmostEqual(165.0, schema['properties']['l_shoulder_pitch']['maximum'], places=1)
-        self.assertIn('左/双臂', schema['properties']['shoulder_yaw']['description'])
-        self.assertIn('右', schema['properties']['shoulder_yaw']['description'])
+        # Descriptions state meaning + unit first, then range (canvas hides title).
+        self.assertEqual(
+            'Wrist up/down, deg. Range [-84.0, 84.0]. Empty keeps the current angle.',
+            schema['properties']['wrist_pitch']['description'],
+        )
+        self.assertEqual(
+            'Right wrist up/down, deg. Range [-84.0, 84.0]. Empty keeps the current angle.',
+            schema['properties']['r_wrist_pitch']['description'],
+        )
+        # R_shoulder_yaw raw [-172, 142] * (-1) => symmetric [-142, 172], matching left.
+        self.assertEqual(
+            'Upper-arm twist, deg. Range [-142.0, 172.0]. Empty keeps the current angle.',
+            schema['properties']['shoulder_yaw']['description'],
+        )
+        self.assertAlmostEqual(-142.0, schema['properties']['r_shoulder_yaw']['minimum'], places=1)
+        self.assertAlmostEqual(172.0, schema['properties']['r_shoulder_yaw']['maximum'], places=1)
 
         confirm_prop = schema['properties']['confirm_motion']
         self.assertEqual('boolean', confirm_prop['type'])
@@ -203,21 +215,43 @@ class ArmControlTests(unittest.TestCase):
         self.assertAlmostEqual(left_eef[1], -right_eef[1], places=4)
         self.assertAlmostEqual(left_eef[2], right_eef[2], places=4)
 
-    def test_asymmetric_urdf_disables_both_mirror_only(self):
+    def test_asymmetric_urdf_rejects_right_both_and_r_fields_but_allows_left(self):
         root = ET.fromstring(self.urdf_text)
         for joint in root.findall('joint'):
             if joint.attrib.get('name') == 'R_shoulder_pitch_joint':
                 joint.find('axis').attrib['xyz'] = '1 1 0'
         broken_sym = ET.tostring(root, encoding='unicode')
-        card, worker, gate, _, _ = self._make_card(urdf=broken_sym)
+        card, worker, gate, events, done = self._make_card(urdf=broken_sym)
         self.assertIsNone(card.mirror_signs)
-        self.assertEqual(['left', 'right'], card.get_tool()['inputSchema']['properties']['side']['enum'])
+        schema = card.get_tool()['inputSchema']
+        self.assertEqual(['left'], schema['properties']['side']['enum'])
+        self.assertNotIn('minimum', schema['properties']['r_shoulder_pitch'])
 
-        res = card.dispatch('move', {'side': 'both', 'shoulder_pitch': 10.0, 'confirm_motion': True})
-        self.assertEqual('error', res['state'])
-        self.assertIn('arm_mirror_unavailable', res['error'])
+        for action, payload in (
+            ('move', {'side': 'right', 'shoulder_pitch': 10.0, 'confirm_motion': True}),
+            ('move', {'side': 'both', 'shoulder_pitch': 10.0, 'confirm_motion': True}),
+            ('move_separate', {'r_shoulder_pitch': 10.0, 'confirm_motion': True}),
+        ):
+            res = card.dispatch(action, payload)
+            self.assertEqual('error', res['state'])
+            self.assertIn('arm_mirror_unavailable', res['error'])
         self.assertEqual([], worker.calls)
         self.assertIsNone(gate.owner)
+
+        # Left arm still works normally.
+        res_left = card.dispatch('move', {'side': 'left', 'shoulder_pitch': 15.0, 'confirm_motion': True})
+        self.assertEqual('running', res_left['state'])
+        self.assertEqual(15.0, res_left['target_deg']['l_shoulder_pitch'])
+        self.assertTrue(done.wait(3.0))
+        self.assertEqual('completed', events[-1][1])
+        self.assertIsNone(gate.owner)
+
+        # Left-only move_separate also works without touching right arm.
+        done.clear()
+        res_sep = card.dispatch('move_separate', {'l_elbow_roll': -15.0, 'confirm_motion': True})
+        self.assertEqual('running', res_sep['state'])
+        self.assertEqual('left', res_sep['side'])
+        self.assertTrue(done.wait(3.0))
 
     def test_missing_or_invalid_urdf_fails_closed(self):
         for bad_urdf in (None, '', '<robot/>', '<not-xml', '<robot><joint name="L_shoulder_pitch_joint" type="fixed"/></robot>'):
@@ -240,28 +274,40 @@ class ArmControlTests(unittest.TestCase):
                 self.assertEqual([], worker.calls)
                 self.assertIsNone(gate.owner)
 
-    def test_limit_rejection_rejects_out_of_urdf_bounds(self):
-        card, worker, gate, _, _ = self._make_card()
-        # L_shoulder_roll_joint upper limit is 0.0698 rad (~4.0 deg); 10 deg must be rejected.
+    def test_limit_rejection_uses_customer_field_names_and_symmetric_angles(self):
+        card, worker, gate, _, _ = self._make_card(cfg={'max_step_deg': 200.0})
+        # L_shoulder_roll_joint upper limit is ~4.0 deg; 10 deg rejected with l_shoulder_roll.
         res = card.dispatch('move', {'side': 'left', 'shoulder_roll': 10.0, 'confirm_motion': True})
         self.assertEqual('error', res['state'])
-        self.assertIn('L_shoulder_roll_joint', res['error'])
+        self.assertIn('l_shoulder_roll', res['error'])
         self.assertIn('outside URDF limit', res['error'])
 
-        # L_shoulder_yaw_joint lower is -142 deg; -150 deg fails on left.
+        # Left shoulder_yaw lower is -142 deg; -150 deg fails.
         res2 = card.dispatch('move', {'side': 'left', 'shoulder_yaw': -150.0, 'confirm_motion': True})
         self.assertEqual('error', res2['state'])
-        self.assertIn('L_shoulder_yaw_joint', res2['error'])
+        self.assertIn('l_shoulder_yaw', res2['error'])
 
-        # R_shoulder_yaw_joint upper is +142 deg; +150 deg fails on right.
-        res3 = card.dispatch('move_separate', {'r_shoulder_yaw': 150.0, 'confirm_motion': True})
+        # Right shoulder_yaw in symmetric coords is ALSO [-142, 172]; -150 deg fails (raw +150 > +142).
+        res3 = card.dispatch('move_separate', {'r_shoulder_yaw': -150.0, 'confirm_motion': True})
         self.assertEqual('error', res3['state'])
-        self.assertIn('R_shoulder_yaw_joint', res3['error'])
+        self.assertIn('r_shoulder_yaw', res3['error'])
+        self.assertIn('-150.00', res3['error'])
+
+        # Right shoulder_yaw +150 deg in symmetric coords IS valid (raw -150 within [-172, 142]).
+        worker_ok = FakeArmWorker({'R_shoulder_yaw_joint': math.radians(-140.0)})
+        card_ok, worker_ok, _, _, done_ok = self._make_card(cfg={'max_step_deg': 30.0}, worker=worker_ok)
+        res_ok = card_ok.dispatch('move', {'side': 'right', 'shoulder_yaw': 150.0, 'confirm_motion': True})
+        self.assertEqual('running', res_ok['state'])
+        self.assertEqual(150.0, res_ok['target_deg']['r_shoulder_yaw'])
+        self.assertTrue(done_ok.wait(3.0))
+        inst = [p['instruction'] for m, p in worker_ok.calls if m == 'skills.start'][-1]
+        self.assertAlmostEqual(math.radians(-150.0), inst['args']['goals'][0][2], places=6)
 
         self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
         self.assertIsNone(gate.owner)
 
-    def test_unfilled_joints_preserve_current_angles_and_both_mirrors(self):
+    def test_symmetric_coords_on_right_both_separate_and_info_current_deg(self):
+        # Raw URDF angles: right arm mirrored to match left arm symmetric pose.
         initial = {
             'L_shoulder_pitch_joint': math.radians(15.0),
             'L_shoulder_roll_joint': math.radians(-20.0),
@@ -270,43 +316,51 @@ class ArmControlTests(unittest.TestCase):
             'L_elbow_yaw_joint': math.radians(5.0),
             'L_wrist_roll_joint': math.radians(-10.0),
             'L_wrist_pitch_joint': math.radians(12.0),
-            'R_shoulder_pitch_joint': math.radians(-15.0),
-            'R_shoulder_roll_joint': math.radians(-25.0),
-            'R_shoulder_yaw_joint': math.radians(-10.0),
-            'R_elbow_roll_joint': math.radians(-35.0),
-            'R_elbow_yaw_joint': math.radians(-5.0),
-            'R_wrist_roll_joint': math.radians(-8.0),
-            'R_wrist_pitch_joint': math.radians(-12.0),
+            'R_shoulder_pitch_joint': math.radians(-15.0),  # symmetric +15
+            'R_shoulder_roll_joint': math.radians(-25.0),   # symmetric -25
+            'R_shoulder_yaw_joint': math.radians(-10.0),    # symmetric +10
+            'R_elbow_roll_joint': math.radians(-35.0),      # symmetric -35
+            'R_elbow_yaw_joint': math.radians(-5.0),        # symmetric +5
+            'R_wrist_roll_joint': math.radians(-8.0),       # symmetric -8
+            'R_wrist_pitch_joint': math.radians(-12.0),     # symmetric +12
         }
         worker = FakeArmWorker(initial)
         card, worker, gate, events, done = self._make_card(worker=worker)
 
-        # Single-arm partial update: only shoulder_pitch and elbow_roll specified.
-        res = card.dispatch('move', {
-            'side': 'left',
-            'shoulder_pitch': 45.0,
-            'elbow_roll': -60.0,
+        # info.current_deg reports all 14 canvas keys in symmetric coordinates.
+        info = card.dispatch('info', {})
+        self.assertEqual('ready', info['state'])
+        self.assertEqual(14, len(info['current_deg']))
+        self.assertEqual(15.0, info['current_deg']['l_shoulder_pitch'])
+        self.assertEqual(15.0, info['current_deg']['r_shoulder_pitch'])
+        self.assertEqual(-25.0, info['current_deg']['r_shoulder_roll'])
+        self.assertEqual(10.0, info['current_deg']['r_shoulder_yaw'])
+        self.assertEqual(12.0, info['current_deg']['r_wrist_pitch'])
+
+        # side=right with symmetric +30 pitch, -40 roll, +25 yaw sends raw (-30, -40, -25).
+        res_r = card.dispatch('move', {
+            'side': 'right',
+            'shoulder_pitch': 30.0,
+            'shoulder_roll': -40.0,
+            'shoulder_yaw': 25.0,
             'confirm_motion': True,
         })
-        self.assertEqual('running', res['state'])
+        self.assertEqual('running', res_r['state'])
+        self.assertEqual(30.0, res_r['target_deg']['r_shoulder_pitch'])
+        self.assertEqual(-40.0, res_r['target_deg']['r_shoulder_roll'])
+        self.assertEqual(25.0, res_r['target_deg']['r_shoulder_yaw'])
+        self.assertEqual(12.0, res_r['target_deg']['r_wrist_pitch'])
         self.assertTrue(done.wait(3.0))
-        self.assertEqual('completed', events[-1][1])
-        starts = [p['instruction'] for m, p in worker.calls if m == 'skills.start']
-        self.assertEqual('move_components_json', starts[0]['actionId'])
-        self.assertEqual(['left_arm'], starts[0]['args']['component_names'])
-        self.assertEqual(1, starts[0]['args']['mode'])
-        goal = starts[0]['args']['goals'][0]
-        self.assertEqual(7, len(goal))
-        self.assertAlmostEqual(math.radians(45.0), goal[0], places=6)
-        self.assertAlmostEqual(initial['L_shoulder_roll_joint'], goal[1], places=6)
-        self.assertAlmostEqual(initial['L_shoulder_yaw_joint'], goal[2], places=6)
-        self.assertAlmostEqual(math.radians(-60.0), goal[3], places=6)
-        self.assertAlmostEqual(initial['L_elbow_yaw_joint'], goal[4], places=6)
-        self.assertAlmostEqual(initial['L_wrist_roll_joint'], goal[5], places=6)
-        self.assertAlmostEqual(initial['L_wrist_pitch_joint'], goal[6], places=6)
+        r_inst = [p['instruction'] for m, p in worker.calls if m == 'skills.start'][-1]
+        self.assertEqual(['right_arm'], r_inst['args']['component_names'])
+        g7 = r_inst['args']['goals'][0]
+        self.assertAlmostEqual(math.radians(-30.0), g7[0], places=6)
+        self.assertAlmostEqual(math.radians(-40.0), g7[1], places=6)
+        self.assertAlmostEqual(math.radians(-25.0), g7[2], places=6)
+        self.assertAlmostEqual(initial['R_elbow_roll_joint'], g7[3], places=6)
         self.assertIsNone(gate.owner)
 
-        # Dual-arm symmetric mirror: pitch(-1), roll(+1), yaw(-1).
+        # side=both with same numbers produces identical mirrored raw goals on left and right.
         done.clear()
         res_both = card.dispatch('move', {
             'side': 'both',
@@ -316,20 +370,32 @@ class ArmControlTests(unittest.TestCase):
             'confirm_motion': True,
         })
         self.assertEqual('running', res_both['state'])
+        self.assertEqual(30.0, res_both['target_deg']['l_shoulder_pitch'])
+        self.assertEqual(30.0, res_both['target_deg']['r_shoulder_pitch'])
         self.assertTrue(done.wait(3.0))
         both_inst = [p['instruction'] for m, p in worker.calls if m == 'skills.start'][-1]
-        self.assertEqual(['left_arm', 'right_arm'], both_inst['args']['component_names'])
         g14 = both_inst['args']['goals'][0]
-        self.assertEqual(14, len(g14))
         self.assertAlmostEqual(math.radians(30.0), g14[0], places=6)
         self.assertAlmostEqual(math.radians(-40.0), g14[1], places=6)
         self.assertAlmostEqual(math.radians(25.0), g14[2], places=6)
         self.assertAlmostEqual(math.radians(-30.0), g14[7], places=6)
         self.assertAlmostEqual(math.radians(-40.0), g14[8], places=6)
         self.assertAlmostEqual(math.radians(-25.0), g14[9], places=6)
-        # Unspecified elbow/wrist joints remain at current angles.
-        self.assertAlmostEqual(initial['L_elbow_roll_joint'], g14[3], places=6)
-        self.assertAlmostEqual(initial['R_elbow_roll_joint'], g14[10], places=6)
+
+        # move_separate uses symmetric coordinates on r_* as well.
+        done.clear()
+        res_sep = card.dispatch('move_separate', {
+            'l_wrist_pitch': 20.0,
+            'r_wrist_pitch': 20.0,
+            'confirm_motion': True,
+        })
+        self.assertEqual('running', res_sep['state'])
+        self.assertEqual(20.0, res_sep['target_deg']['l_wrist_pitch'])
+        self.assertEqual(20.0, res_sep['target_deg']['r_wrist_pitch'])
+        self.assertTrue(done.wait(3.0))
+        sep_g14 = [p['instruction'] for m, p in worker.calls if m == 'skills.start'][-1]['args']['goals'][0]
+        self.assertAlmostEqual(math.radians(20.0), sep_g14[6], places=6)
+        self.assertAlmostEqual(math.radians(-20.0), sep_g14[13], places=6)
 
     def test_speed_limit_stretches_duration_and_rejects_above_max_duration(self):
         worker = FakeArmWorker()
@@ -337,7 +403,6 @@ class ArmControlTests(unittest.TestCase):
             cfg={'speed_deg_s': 20.0, 'max_speed_deg_s': 30.0, 'min_duration_s': 1.0, 'max_duration_s': 5.0, 'max_step_deg': 180.0},
             worker=worker,
         )
-        # 90 deg in 1.5 s => 60 deg/s > 30 deg/s cap => stretched to 3.0 s.
         res = card.dispatch('move', {
             'side': 'left',
             'shoulder_pitch': 90.0,
@@ -352,7 +417,6 @@ class ArmControlTests(unittest.TestCase):
         inst = [p['instruction'] for m, p in worker.calls if m == 'skills.start'][-1]
         self.assertAlmostEqual(3.0, inst['args']['durations'][0], places=4)
 
-        # 160 deg at <= 30 deg/s needs 5.33 s > max_duration_s=5.0 => rejected.
         worker.calls.clear()
         res_too_far = card.dispatch('move', {
             'side': 'left',
@@ -389,7 +453,7 @@ class ArmControlTests(unittest.TestCase):
                     thread_cls.assert_not_called()
                     self.assertIsNone(gate.owner)
 
-    def test_stale_or_missing_joint_feedback_rejected(self):
+    def test_stale_or_missing_joint_feedback_rejected_and_info_current_deg_is_none(self):
         cases = (
             ('stale_receive_age', {'states': [{'joint_id': n, 'position': 0.0} for n in ALL_ARM_JOINTS],
                                    'transport': {'receive_age_s': 2.5}}),
@@ -410,6 +474,11 @@ class ArmControlTests(unittest.TestCase):
                 self.assertEqual('ready', started['state'])
                 self.assertIs(False, started['joints_ready'])
                 self.assertTrue(started.get('joints_error'))
+
+                info = card.dispatch('info', {})
+                self.assertIsNone(info['current_deg'])
+                self.assertTrue(info.get('joints_error'))
+
                 res = card.dispatch('move', {'side': 'left', 'shoulder_pitch': 10.0, 'confirm_motion': True})
                 self.assertEqual('error', res['state'])
                 self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
@@ -433,7 +502,6 @@ class ArmControlTests(unittest.TestCase):
                 res = card.dispatch('move', {'side': 'left', 'shoulder_pitch': 20.0, 'confirm_motion': True})
                 self.assertEqual('running', res['state'])
                 self.assertTrue(worker.started_event.wait(2.0))
-                # Wait briefly until BuiltinSkillPlugin marks started=True.
                 deadline = time.monotonic() + 2.0
                 while not card.started and time.monotonic() < deadline:
                     time.sleep(0.01)
@@ -445,13 +513,11 @@ class ArmControlTests(unittest.TestCase):
                 self.assertIn('skills.stop', [m for m, _ in worker.calls])
                 self.assertIsNone(gate.owner)
 
-        # Idle stop/cancel returns idle cleanly.
         card, worker, _, _, _ = self._make_card()
         self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
         self.assertEqual({'state': 'idle'}, card.dispatch('cancel', {}))
 
     def test_home_unconfigured_rejected_and_configured_preset_or_pose_works(self):
-        # Unconfigured home -> fail closed.
         card_none, worker_none, gate_none, _, _ = self._make_card(cfg={})
         res_none = card_none.dispatch('home', {'confirm_motion': True})
         self.assertEqual('error', res_none['state'])
@@ -459,13 +525,11 @@ class ArmControlTests(unittest.TestCase):
         self.assertEqual([], worker_none.calls)
         self.assertIsNone(gate_none.owner)
 
-        # Blocked preset -> fail closed.
         card_blocked, _, _, _, _ = self._make_card(cfg={'home_preset': 'servo_disable'})
         res_blocked = card_blocked.dispatch('home', {'confirm_motion': True})
         self.assertEqual('error', res_blocked['state'])
         self.assertIn('home_preset_blocked', res_blocked['error'])
 
-        # Valid factory preset avatar_downward -> rejects single side, executes both.
         card_preset, worker_preset, gate_preset, events_p, done_p = self._make_card(cfg={'home_preset': 'avatar_downward'})
         res_single = card_preset.dispatch('home', {'side': 'left', 'confirm_motion': True})
         self.assertEqual('error', res_single['state'])
@@ -474,24 +538,26 @@ class ArmControlTests(unittest.TestCase):
         res_preset = card_preset.dispatch('home', {'confirm_motion': True})
         self.assertEqual('running', res_preset['state'])
         self.assertEqual('avatar_downward', res_preset['preset_id'])
+        self.assertIsNone(res_preset['target_deg'])
         self.assertTrue(done_p.wait(3.0))
         self.assertEqual('completed', events_p[-1][1])
         inst = [p['instruction'] for m, p in worker_preset.calls if m == 'skills.start'][-1]
         self.assertEqual('avatar/avatar_downward', inst['actionId'])
         self.assertIsNone(gate_preset.owner)
 
-        # Configured home_pose_deg -> dispatches move_components_json mode=1.
+        # home_pose_deg uses raw URDF angles; returned target_deg is in symmetric coords.
         pose = {name: 0.0 for name in ALL_ARM_JOINTS}
-        pose['L_elbow_roll_joint'] = -25.0
+        pose['R_shoulder_pitch_joint'] = -20.0
         card_pose, worker_pose, gate_pose, events_pose, done_pose = self._make_card(cfg={'home_pose_deg': pose})
-        res_pose = card_pose.dispatch('home', {'side': 'left', 'confirm_motion': True})
+        res_pose = card_pose.dispatch('home', {'side': 'right', 'confirm_motion': True})
         self.assertEqual('running', res_pose['state'])
+        self.assertEqual(20.0, res_pose['target_deg']['r_shoulder_pitch'])
         self.assertTrue(done_pose.wait(3.0))
         self.assertEqual('completed', events_pose[-1][1])
         pose_inst = [p['instruction'] for m, p in worker_pose.calls if m == 'skills.start'][-1]
         self.assertEqual('move_components_json', pose_inst['actionId'])
-        self.assertEqual(['left_arm'], pose_inst['args']['component_names'])
-        self.assertAlmostEqual(math.radians(-25.0), pose_inst['args']['goals'][0][3], places=6)
+        self.assertEqual(['right_arm'], pose_inst['args']['component_names'])
+        self.assertAlmostEqual(math.radians(-20.0), pose_inst['args']['goals'][0][0], places=6)
         self.assertIsNone(gate_pose.owner)
 
     def test_internal_execute_action_rejected(self):
@@ -500,9 +566,7 @@ class ArmControlTests(unittest.TestCase):
         self.assertEqual('error', res['state'])
         self.assertEqual([], worker.calls)
 
-
     def test_move_separate_and_default_duration_and_hold_tolerance(self):
-        # Held joint 0.3 deg outside URDF upper limit (within 0.5 deg tolerance) clamps to limit.
         l_roll_hi = math.degrees(parse_arm_urdf(self.urdf_text)[0]['L_shoulder_roll_joint'][1])
         initial = {
             'L_shoulder_roll_joint': math.radians(l_roll_hi + 0.3),
@@ -517,7 +581,6 @@ class ArmControlTests(unittest.TestCase):
         self.assertTrue(info['limits_loaded'])
         self.assertTrue(info['joints_fresh'])
 
-        # Move L_shoulder_pitch by 30 deg with duration_s omitted => 30 / 20 = 1.5 s.
         res = card.dispatch('move_separate', {
             'l_shoulder_pitch': 30.0,
             'r_elbow_roll': -35.0,
@@ -525,16 +588,16 @@ class ArmControlTests(unittest.TestCase):
         })
         self.assertEqual('running', res['state'])
         self.assertAlmostEqual(1.5, res['duration_s'], places=4)
+        self.assertEqual(30.0, res['target_deg']['l_shoulder_pitch'])
+        self.assertEqual(-35.0, res['target_deg']['r_elbow_roll'])
         self.assertTrue(done.wait(3.0))
         inst = [p['instruction'] for m, p in worker.calls if m == 'skills.start'][-1]
         g14 = inst['args']['goals'][0]
         self.assertAlmostEqual(math.radians(30.0), g14[0], places=6)
-        # Held L_shoulder_roll_joint was clamped back to URDF upper limit.
         self.assertAlmostEqual(math.radians(l_roll_hi), g14[1], places=6)
         self.assertAlmostEqual(math.radians(-35.0), g14[10], places=6)
         self.assertIsNone(gate.owner)
 
-        # Held joint far beyond tolerance (2.0 deg > 0.5 deg) must fail closed.
         worker_bad = FakeArmWorker({'L_shoulder_roll_joint': math.radians(l_roll_hi + 2.0)})
         card_bad, worker_bad, gate_bad, _, _ = self._make_card(worker=worker_bad)
         res_bad = card_bad.dispatch('move', {'side': 'left', 'shoulder_pitch': 10.0, 'confirm_motion': True})
@@ -543,7 +606,6 @@ class ArmControlTests(unittest.TestCase):
         self.assertFalse(any(m == 'skills.start' for m, _ in worker_bad.calls))
         self.assertIsNone(gate_bad.owner)
 
-        # Explicit commanded joint even 0.1 deg beyond URDF limit has zero tolerance and must fail.
         res_explicit = card.dispatch('move', {'side': 'left', 'shoulder_roll': l_roll_hi + 0.1, 'confirm_motion': True})
         self.assertEqual('error', res_explicit['state'])
         self.assertIn('outside URDF limit', res_explicit['error'])
@@ -566,7 +628,6 @@ class ArmControlTests(unittest.TestCase):
             worker = BackendWorker()
             card, _, _, _, _ = self._make_card(worker=worker)
 
-            # Start arm_control alone before first frame arrives -> ready with joints_ready=False, move rejected.
             res_loading = card.dispatch('start', {})
             self.assertEqual('ready', res_loading['state'])
             self.assertIs(False, res_loading['joints_ready'])
@@ -576,7 +637,6 @@ class ArmControlTests(unittest.TestCase):
             self.assertEqual('error', res_early_move['state'])
             self.assertIn('factory_source_loading', res_early_move['error'])
 
-            # Populate fresh joint frame; also simulate joints sensor card starting (default owner).
             reader = factory.readers[('joints', '')]
             reader.latest = {
                 'states': [{'joint_id': n, 'position': 0.0} for n in ALL_ARM_JOINTS],
@@ -590,57 +650,45 @@ class ArmControlTests(unittest.TestCase):
             self.assertIs(True, started_ok['joints_ready'])
             self.assertNotIn('joints_error', started_ok)
 
-            # Stopping joints sensor card must NOT close the subscription while arm_control still owns it.
             stop_joints = backend.call('joints.stop', {})
             self.assertTrue(stop_joints.get('deferred'))
             self.assertEqual({'arm_control'}, factory.joint_owners)
             self.assertEqual([], closed)
             self.assertEqual('ready', card.dispatch('info', {})['state'])
 
-            # Stopping arm_control releases the last owner and closes the subscription.
             self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
             self.assertEqual(set(), factory.joint_owners)
             self.assertEqual(1, len(closed))
             with self.assertRaisesRegex(RuntimeError, 'factory_subscription_not_started'):
                 backend.call('joints.latest', {})
 
-    def test_max_step_deg_enforced_and_home_preset_exempt(self):
-        # Default max_step_deg=30.0 rejects any commanded joint moving > 30 deg.
+    def test_max_step_deg_enforced_with_symmetric_error_and_home_preset_exempt(self):
+        # Simulate real incident: right arm at raw +75.6 deg (sym -75.6 deg), customer commands +70.6 deg => 146.2 deg step.
+        worker_inc = FakeArmWorker({'R_shoulder_pitch_joint': math.radians(75.6)})
+        card_inc, worker_inc, gate_inc, _, _ = self._make_card(cfg={'home_preset': 'avatar_downward'}, worker=worker_inc)
+        res_inc = card_inc.dispatch('move', {'side': 'right', 'shoulder_pitch': 70.6, 'confirm_motion': True})
+        self.assertEqual('error', res_inc['state'])
+        self.assertIn('r_shoulder_pitch: target 70.6 deg needs a 146.2 deg step, above max_step_deg 30', res_inc['error'])
+        self.assertFalse(any(m == 'skills.start' for m, _ in worker_inc.calls))
+        self.assertIsNone(gate_inc.owner)
+
+        # move_separate also enforces max_step_deg with customer field name.
         card, worker, gate, _, _ = self._make_card(cfg={'home_preset': 'avatar_downward'})
-        res = card.dispatch('move', {'side': 'left', 'shoulder_pitch': 35.0, 'confirm_motion': True})
-        self.assertEqual('error', res['state'])
-        self.assertIn('L_shoulder_pitch_joint', res['error'])
-        self.assertIn('35.00', res['error'])
-        self.assertIn('30', res['error'])
-        self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
-        self.assertIsNone(gate.owner)
-
-        # Dual-arm mirror: right arm is at +5 deg, mirrored target -30 deg => 35 deg step rejected.
-        worker_r = FakeArmWorker({'R_shoulder_pitch_joint': math.radians(5.0)})
-        card_r, worker_r, gate_r, _, _ = self._make_card(cfg={}, worker=worker_r)
-        res_r = card_r.dispatch('move', {'side': 'both', 'shoulder_pitch': 30.0, 'confirm_motion': True})
-        self.assertEqual('error', res_r['state'])
-        self.assertIn('R_shoulder_pitch_joint', res_r['error'])
-        self.assertIn('35.00', res_r['error'])
-        self.assertIsNone(gate_r.owner)
-
-        # move_separate also enforces max_step_deg.
         res_sep = card.dispatch('move_separate', {'r_elbow_roll': -31.0, 'confirm_motion': True})
         self.assertEqual('error', res_sep['state'])
-        self.assertIn('R_elbow_roll_joint', res_sep['error'])
-        self.assertIn('31.00', res_sep['error'])
+        self.assertIn('r_elbow_roll: target -31.0 deg needs a 31.0 deg step, above max_step_deg 30', res_sep['error'])
 
-        # home_pose_deg exceeding max_step_deg is rejected.
+        # home_pose_deg exceeding max_step_deg is rejected with URDF joint name.
         pose = {name: 0.0 for name in ALL_ARM_JOINTS}
         pose['L_elbow_roll_joint'] = -45.0
         card_hp, _, gate_hp, _, _ = self._make_card(cfg={'home_pose_deg': pose})
         res_hp = card_hp.dispatch('home', {'side': 'left', 'confirm_motion': True})
         self.assertEqual('error', res_hp['state'])
         self.assertIn('L_elbow_roll_joint', res_hp['error'])
-        self.assertIn('45.00', res_hp['error'])
+        self.assertIn('45.0', res_hp['error'])
         self.assertIsNone(gate_hp.owner)
 
-        # home_preset is exempt from max_step_deg even when joints are far (90 deg) from zero.
+        # home_preset is exempt from max_step_deg.
         worker_far = FakeArmWorker({'L_shoulder_pitch_joint': math.radians(90.0)})
         card_pre, worker_pre, gate_pre, events_pre, done_pre = self._make_card(
             cfg={'home_preset': 'avatar_downward', 'max_step_deg': 30.0},
@@ -653,12 +701,13 @@ class ArmControlTests(unittest.TestCase):
         self.assertIsNone(gate_pre.owner)
 
         # Customer can widen max_step_deg in config.
-        card_wide, worker_wide, gate_wide, events_w, done_w = self._make_card(cfg={'max_step_deg': 60.0})
+        card_wide, _, gate_wide, events_w, done_w = self._make_card(cfg={'max_step_deg': 60.0})
         res_w = card_wide.dispatch('move', {'side': 'left', 'shoulder_pitch': 50.0, 'confirm_motion': True})
         self.assertEqual('running', res_w['state'])
         self.assertTrue(done_w.wait(3.0))
         self.assertEqual('completed', events_w[-1][1])
         self.assertIsNone(gate_wide.owner)
+
 
 if __name__ == '__main__':
     unittest.main()

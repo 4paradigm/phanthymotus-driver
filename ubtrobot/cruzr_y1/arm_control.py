@@ -3,6 +3,11 @@
 Reuses Y1's BuiltinSkillPlugin / native_skills.py Motion workflow runner,
 MotionGate, and confirm_motion contract. All joint limits and sagittal mirror
 signs are derived from the live URDF XML (fail closed when unavailable).
+
+Customer inputs, info.current_deg, and returned target_deg use symmetric
+coordinates in degrees: left arm matches raw URDF angles; right arm equals
+raw URDF angle * mirror_signs[i] so identical numbers produce mirrored motion.
+Config home_pose_deg uses raw URDF angles keyed by URDF joint names.
 """
 from __future__ import annotations
 
@@ -45,14 +50,14 @@ ARM_JOINT_FIELDS = (
     'wrist_roll',
     'wrist_pitch',
 )
-ARM_JOINT_TITLES = (
-    '肩前后摆',
-    '肩侧展',
-    '大臂旋转',
-    '肘弯曲',
-    '前臂旋转',
-    '腕左右摆',
-    '腕上下摆',
+ARM_JOINT_DESCRIPTIONS = (
+    'Shoulder swing forward/back',
+    'Raise arm out to the side',
+    'Upper-arm twist',
+    'Elbow bend',
+    'Forearm twist',
+    'Wrist side-to-side',
+    'Wrist up/down',
 )
 
 DEFAULT_SPEED_DEG_S = 20.0
@@ -231,8 +236,10 @@ class ArmControlPlugin(BuiltinSkillPlugin):
 
     NAME = 'arm_control'
     DESCRIPTION = (
-        'Y1 双臂关节角度控制（单位：度）；支持单臂、双臂对称与 14 关节独立目标，'
-        '按实时 URDF 限位、单步转角上限与关节限速校验。'
+        'Y1 dual-arm joint angle control in degrees using symmetric coordinates '
+        '(same value produces mirrored left/right motion). Supports single-arm, '
+        'symmetric dual-arm, and 14-joint independent targets within live URDF '
+        'limits, per-move step cap, and joint speed cap.'
     )
     MOTION_ACTIONS = ('move', 'move_separate', 'home')
     PRESETS = FactoryMotionPlugin.PRESETS
@@ -308,73 +315,125 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             raise ValueError('arm_control_instruction_missing')
         return instruction
 
+    def _arm_sign(self, arm_side: str, index: int) -> float:
+        if arm_side == 'left':
+            return 1.0
+        if self.mirror_signs is None:
+            raise ValueError('arm_mirror_unavailable:' + (self.mirror_error or 'unknown'))
+        return self.mirror_signs[index]
+
+    def _symmetric_limits_deg(self, arm_side: str, index: int) -> tuple[float | None, float | None]:
+        names = LEFT_ARM_JOINTS if arm_side == 'left' else RIGHT_ARM_JOINTS
+        bounds = self.limits_rad.get(names[index])
+        if bounds is None:
+            return (None, None)
+        if arm_side == 'right' and self.mirror_signs is None:
+            return (None, None)
+        sign = 1.0 if arm_side == 'left' else self.mirror_signs[index]
+        a = math.degrees(bounds[0]) * sign
+        b = math.degrees(bounds[1]) * sign
+        return (min(a, b), max(a, b))
+
     def schema_joint_limits_deg(self) -> dict[str, tuple[float, float]]:
-        return {
-            name: (math.degrees(low), math.degrees(high))
-            for name, (low, high) in self.limits_rad.items()
-        }
+        out: dict[str, tuple[float, float]] = {}
+        for idx, field in enumerate(ARM_JOINT_FIELDS):
+            l_lo, l_hi = self._symmetric_limits_deg('left', idx)
+            if l_lo is not None and l_hi is not None:
+                out[f'l_{field}'] = (l_lo, l_hi)
+            r_lo, r_hi = self._symmetric_limits_deg('right', idx)
+            if r_lo is not None and r_hi is not None:
+                out[f'r_{field}'] = (r_lo, r_hi)
+        return out
+
+    def _to_symmetric_deg_map(
+        self,
+        raw_by_joint: dict[str, float],
+        sides: tuple[str, ...] = ('left', 'right'),
+    ) -> dict[str, float]:
+        out: dict[str, float] = {}
+        if 'left' in sides:
+            for name, field in zip(LEFT_ARM_JOINTS, ARM_JOINT_FIELDS):
+                if name in raw_by_joint:
+                    out[f'l_{field}'] = round(math.degrees(raw_by_joint[name]), 2)
+        if 'right' in sides and self.mirror_signs is not None:
+            for idx, (name, field) in enumerate(zip(RIGHT_ARM_JOINTS, ARM_JOINT_FIELDS)):
+                if name in raw_by_joint:
+                    out[f'r_{field}'] = round(math.degrees(raw_by_joint[name]) * self.mirror_signs[idx], 2)
+        return out
 
     def get_tool(self):
-        limits_deg = self.schema_joint_limits_deg()
-
         def fmt_range(bounds: tuple[float | None, float | None]) -> str:
             low, high = bounds
             if low is None or high is None:
-                return '不可用（未加载有效 URDF）'
-            return f'[{low:.1f}, {high:.1f}]°'
+                return 'unavailable'
+            return f'[{low:.1f}, {high:.1f}]'
 
-        def joint_prop(joint_name: str, title: str) -> dict:
-            low, high = limits_deg.get(joint_name, (None, None))
-            prop = {
+        def separate_prop(arm_side: str, index: int) -> dict:
+            low, high = self._symmetric_limits_deg(arm_side, index)
+            meaning = ARM_JOINT_DESCRIPTIONS[index]
+            side_word = 'Left' if arm_side == 'left' else 'Right'
+            if low is None or high is None:
+                reason = 'mirror unverified' if (arm_side == 'right' and self.limits_rad and self.mirror_signs is None) else 'URDF not loaded'
+                return {
+                    'type': 'number',
+                    'title': f'{side_word} {meaning.lower()} (deg)',
+                    'description': f'{side_word} {meaning.lower()}, deg. Unavailable ({reason}).',
+                }
+            return {
                 'type': 'number',
-                'title': f'{title} (°)',
-                'description': f'范围 {fmt_range((low, high))}；未填保持当前角。',
+                'title': f'{side_word} {meaning.lower()} (deg)',
+                'description': f'{side_word} {meaning.lower()}, deg. Range {fmt_range((low, high))}. Empty keeps the current angle.',
+                'minimum': math.ceil(low * 1000.0) / 1000.0,
+                'maximum': math.floor(high * 1000.0) / 1000.0,
             }
-            if low is not None and high is not None:
-                prop['minimum'] = math.ceil(low * 1000.0) / 1000.0
-                prop['maximum'] = math.floor(high * 1000.0) / 1000.0
-            return prop
 
         def shared_prop(index: int) -> dict:
-            left = limits_deg.get(LEFT_ARM_JOINTS[index], (None, None))
-            right = limits_deg.get(RIGHT_ARM_JOINTS[index], (None, None))
-            if left[0] is not None and right[0] is not None:
-                if abs(left[0] - right[0]) < 0.05 and abs(left[1] - right[1]) < 0.05:
-                    range_desc = f'范围 {fmt_range(left)}'
-                else:
-                    range_desc = f'左/双臂 {fmt_range(left)}，右 {fmt_range(right)}'
-                bounds = (*left, *right)
+            meaning = ARM_JOINT_DESCRIPTIONS[index]
+            left = self._symmetric_limits_deg('left', index)
+            right = self._symmetric_limits_deg('right', index)
+            if left[0] is None:
+                return {
+                    'type': 'number',
+                    'title': f'{meaning} (deg)',
+                    'description': f'{meaning}, deg. Range unavailable (URDF not loaded).',
+                }
+            if right[0] is None:
+                return {
+                    'type': 'number',
+                    'title': f'{meaning} (deg)',
+                    'description': f'{meaning}, deg. Range {fmt_range(left)} (left only; right/both unavailable). Empty keeps the current angle.',
+                    'minimum': math.ceil(left[0] * 1000.0) / 1000.0,
+                    'maximum': math.floor(left[1] * 1000.0) / 1000.0,
+                }
+            if abs(left[0] - right[0]) < 0.05 and abs(left[1] - right[1]) < 0.05:
+                range_desc = f'Range {fmt_range(left)}'
             else:
-                range_desc = '范围 不可用（未加载有效 URDF）'
-                bounds = ()
-            prop = {
+                range_desc = f'Range L {fmt_range(left)}, R {fmt_range(right)}'
+            bounds = (*left, *right)
+            return {
                 'type': 'number',
-                'title': f'{ARM_JOINT_TITLES[index]} (°)',
-                'description': f'{range_desc}；未填保持当前角。',
+                'title': f'{meaning} (deg)',
+                'description': f'{meaning}, deg. {range_desc}. Empty keeps the current angle.',
+                'minimum': math.ceil(min(bounds) * 1000.0) / 1000.0,
+                'maximum': math.floor(max(bounds) * 1000.0) / 1000.0,
             }
-            if len(bounds) == 4:
-                prop['minimum'] = math.ceil(min(bounds) * 1000.0) / 1000.0
-                prop['maximum'] = math.floor(max(bounds) * 1000.0) / 1000.0
-            return prop
 
         shared_fields = {field: shared_prop(i) for i, field in enumerate(ARM_JOINT_FIELDS)}
         separate_fields = {
-            **{f'l_{field}': joint_prop(LEFT_ARM_JOINTS[i], f'左·{ARM_JOINT_TITLES[i]}')
-               for i, field in enumerate(ARM_JOINT_FIELDS)},
-            **{f'r_{field}': joint_prop(RIGHT_ARM_JOINTS[i], f'右·{ARM_JOINT_TITLES[i]}')
-               for i, field in enumerate(ARM_JOINT_FIELDS)},
+            **{f'l_{field}': separate_prop('left', i) for i, field in enumerate(ARM_JOINT_FIELDS)},
+            **{f'r_{field}': separate_prop('right', i) for i, field in enumerate(ARM_JOINT_FIELDS)},
         }
 
-        side_enum = ['left', 'right', 'both'] if self.mirror_signs is not None else ['left', 'right']
+        side_enum = ['left', 'right', 'both'] if self.mirror_signs is not None else ['left']
         side_desc = (
-            '控制侧：left（左臂）、right（右臂）或 both（双臂对称镜像）。'
+            'Arm selection: left, right, or mirrored both (symmetric coordinates).'
             if self.mirror_signs is not None
-            else '控制侧：left（左臂）或 right（右臂）；当前 URDF 无法推导双臂对称镜像。'
+            else 'Arm selection: left only (right and both unavailable because URDF mirror symmetry could not be derived).'
         )
         properties = {
             'side': {
                 'type': 'string',
-                'title': '控制侧',
+                'title': 'Arm side',
                 'enum': side_enum,
                 'default': 'left',
                 'description': side_desc,
@@ -383,27 +442,27 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             **separate_fields,
             'duration_s': {
                 'type': 'number',
-                'title': '运动时长 (s)',
+                'title': 'Duration (s)',
                 'minimum': self.min_duration_s,
                 'maximum': self.max_duration_s,
                 'description': (
-                    f'范围 [{self.min_duration_s:g}, {self.max_duration_s:g}] s；'
-                    f'省略时按 {self.speed_deg_s:g}°/s 估算，单关节限速 {self.max_speed_deg_s:g}°/s，'
-                    f'时长不足自动加长。'
+                    f'Motion duration, s. Range [{self.min_duration_s:g}, {self.max_duration_s:g}]. '
+                    f'Defaults to {self.speed_deg_s:g} deg/s; lengthened to stay at or below {self.max_speed_deg_s:g} deg/s.'
                 ),
             },
         }
         actions = {
-            'start': ([], '检查 URDF 限位与实时关节反馈是否就绪。'),
-            'info': ([], '读取当前限位、配置与最近执行状态。'),
+            'start': ([], 'Subscribe to joint feedback and check URDF limit readiness.'),
+            'info': ([], 'Read current joint angles (symmetric deg), limits, configuration, and latest workflow status.'),
             'move': (['side', *shared_fields, 'duration_s'],
-                     '控制单臂或双臂对称运动到目标关节角（单位：度）；未填关节保持当前角度。'),
+                     'Move left, right, or mirrored both arms using symmetric target angles (deg); empty joints hold current angle.'),
             'move_separate': ([*separate_fields, 'duration_s'],
-                              '独立控制左右臂 14 个关节目标角（单位：度）；未填关节保持当前角度。'),
-            'home': (['side'] if self.home_pose_deg is not None else [], '回到配置的收臂/准备姿势；未配置时拒绝执行。'),
-            'stop': ([], '停止当前手臂运动工作流。'),
-            'cancel': ([], '取消当前手臂运动工作流。'),
-            'action_status': ([], '查询当前手臂动作执行状态。'),
+                              'Move left and right arms independently using symmetric target angles (deg); empty joints hold current angle.'),
+            'home': (['side'] if self.home_pose_deg is not None else [],
+                     'Move to the configured home posture; rejected if home is not configured.'),
+            'stop': ([], 'Stop the active arm workflow and release joint subscription.'),
+            'cancel': ([], 'Cancel the active arm workflow.'),
+            'action_status': ([], 'Query the active or latest arm workflow status.'),
         }
         schema = action_schema(actions, properties)
         _motion_schema(schema, self.MOTION_ACTIONS)
@@ -459,45 +518,71 @@ class ArmControlPlugin(BuiltinSkillPlugin):
 
     def _validate_arm_target(
         self,
+        arm_side: str,
         names: tuple[str, ...],
         values: list[float],
         commanded: set[str],
+        *,
+        use_symmetric_labels: bool = True,
     ) -> list[float]:
         hold_tol = math.radians(self.hold_limit_tolerance_deg)
+        prefix = 'l' if arm_side == 'left' else 'r'
         out: list[float] = []
-        for name, value in zip(names, values):
+        for idx, (name, value) in enumerate(zip(names, values)):
             low, high = self.limits_rad[name]
+            if use_symmetric_labels:
+                label = f'{prefix}_{ARM_JOINT_FIELDS[idx]}'
+                sign = 1.0 if arm_side == 'left' else self._arm_sign('right', idx)
+                disp_lo, disp_hi = sorted((math.degrees(low) * sign, math.degrees(high) * sign))
+                disp_val = math.degrees(value) * sign
+            else:
+                label = name
+                disp_lo, disp_hi = math.degrees(low), math.degrees(high)
+                disp_val = math.degrees(value)
+
             if name not in commanded and not low <= value <= high:
                 distance = low - value if value < low else value - high
                 if distance <= hold_tol:
                     value = min(max(value, low), high)
                 else:
                     raise ValueError(
-                        f'{name} current position {math.degrees(value):.2f} deg is outside URDF limit '
-                        f'[{math.degrees(low):.2f}, {math.degrees(high):.2f}] deg'
+                        f'{label}: current position {disp_val:.2f} deg is outside URDF limit '
+                        f'[{disp_lo:.2f}, {disp_hi:.2f}] deg'
                     )
             if not low <= value <= high:
                 raise ValueError(
-                    f'{name} target {math.degrees(value):.2f} deg is outside URDF limit '
-                    f'[{math.degrees(low):.2f}, {math.degrees(high):.2f}] deg'
+                    f'{label}: target {disp_val:.2f} deg is outside URDF limit '
+                    f'[{disp_lo:.2f}, {disp_hi:.2f}] deg'
                 )
             out.append(value)
         return out
 
     def _check_max_step(
         self,
+        arm_side: str,
         names: tuple[str, ...],
         values: list[float],
         current: dict[str, float],
         commanded: set[str],
+        *,
+        use_symmetric_labels: bool = True,
     ) -> None:
-        for name, value in zip(names, values):
+        prefix = 'l' if arm_side == 'left' else 'r'
+        for idx, (name, value) in enumerate(zip(names, values)):
             if name not in commanded:
                 continue
             step_deg = abs(math.degrees(value - current[name]))
             if step_deg > self.max_step_deg + 1e-9:
+                if use_symmetric_labels:
+                    label = f'{prefix}_{ARM_JOINT_FIELDS[idx]}'
+                    sign = 1.0 if arm_side == 'left' else self._arm_sign('right', idx)
+                    target_deg = math.degrees(value) * sign
+                else:
+                    label = name
+                    target_deg = math.degrees(value)
                 raise ValueError(
-                    f'{name} step {step_deg:.2f} deg exceeds max_step_deg {self.max_step_deg:g} deg'
+                    f'{label}: target {target_deg:.1f} deg needs a {step_deg:.1f} deg step, '
+                    f'above max_step_deg {self.max_step_deg:g}'
                 )
 
     def _compute_duration(self, selected: list[tuple[tuple[str, ...], list[float]]], current: dict[str, float], requested_raw):
@@ -545,6 +630,19 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             'completionTimeoutMs': int(math.ceil((duration_s + 15.0) * 1000)),
         }
 
+    def _target_deg_from_targets(self, targets: dict[str, list[float]]) -> dict[str, float]:
+        raw: dict[str, float] = {}
+        sides: list[str] = []
+        if 'left' in targets:
+            sides.append('left')
+            for name, val in zip(LEFT_ARM_JOINTS, targets['left']):
+                raw[name] = val
+        if 'right' in targets:
+            sides.append('right')
+            for name, val in zip(RIGHT_ARM_JOINTS, targets['right']):
+                raw[name] = val
+        return self._to_symmetric_deg_map(raw, tuple(sides))
+
     def _plan_motion(self, action: str, args: dict) -> tuple[dict, dict]:
         if self.urdf_error or not self.limits_rad:
             raise RuntimeError('arm_urdf_limits_unavailable:' + (self.urdf_error or 'missing'))
@@ -562,6 +660,8 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 side = args.get('side', 'both')
                 if side not in ('left', 'right', 'both'):
                     raise ValueError('side must be left, right, or both')
+                if side in ('right', 'both') and self.mirror_signs is None:
+                    raise ValueError('arm_mirror_unavailable:' + (self.mirror_error or 'unknown'))
                 required = (
                     LEFT_ARM_JOINTS if side == 'left'
                     else RIGHT_ARM_JOINTS if side == 'right'
@@ -580,13 +680,22 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                         math.radians(self.home_pose_deg[n]) if n in commanded else current[n]
                         for n in names
                     ]
-                    validated = self._validate_arm_target(names, raw_values, commanded)
-                    self._check_max_step(names, validated, current, commanded)
+                    validated = self._validate_arm_target(
+                        arm_side, names, raw_values, commanded, use_symmetric_labels=False
+                    )
+                    self._check_max_step(
+                        arm_side, names, validated, current, commanded, use_symmetric_labels=False
+                    )
                     targets[arm_side] = validated
                     selected.append((names, validated))
                 duration, requested = self._compute_duration(selected, current, args.get('duration_s'))
                 instruction = self._build_joint_instruction(side, targets, duration)
-                meta = {'action': 'home', 'side': side, 'duration_s': duration}
+                meta = {
+                    'action': 'home',
+                    'side': side,
+                    'duration_s': duration,
+                    'target_deg': self._target_deg_from_targets(targets),
+                }
                 if requested is not None and duration > requested:
                     meta['requested_duration_s'] = requested
                     meta['note'] = f'duration lengthened to keep every joint <= {self.max_speed_deg_s:g} deg/s'
@@ -605,13 +714,18 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 'args': {},
                 'completionTimeoutMs': HOME_PRESET_TIMEOUT_MS,
             }
-            return instruction, {'action': 'home', 'side': 'both', 'preset_id': self.home_preset}
+            return instruction, {
+                'action': 'home',
+                'side': 'both',
+                'preset_id': self.home_preset,
+                'target_deg': None,
+            }
 
         if action == 'move':
             side = args.get('side', 'left')
             if side not in ('left', 'right', 'both'):
                 raise ValueError('side must be left, right, or both')
-            if side == 'both' and self.mirror_signs is None:
+            if side in ('right', 'both') and self.mirror_signs is None:
                 raise ValueError('arm_mirror_unavailable:' + (self.mirror_error or 'unknown'))
             shared_updates: dict[int, float] = {}
             for idx, field in enumerate(ARM_JOINT_FIELDS):
@@ -631,20 +745,25 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             for arm_side, names in (('left', LEFT_ARM_JOINTS), ('right', RIGHT_ARM_JOINTS)):
                 if side not in (arm_side, 'both'):
                     continue
-                updates = {}
-                for idx, deg_val in shared_updates.items():
-                    sign = self.mirror_signs[idx] if (side == 'both' and arm_side == 'right') else 1.0
-                    updates[names[idx]] = math.radians(deg_val * sign)
+                updates = {
+                    names[idx]: math.radians(deg_val * self._arm_sign(arm_side, idx))
+                    for idx, deg_val in shared_updates.items()
+                }
                 raw_values = [updates.get(n, current[n]) for n in names]
                 commanded = set(updates)
-                validated = self._validate_arm_target(names, raw_values, commanded)
-                self._check_max_step(names, validated, current, commanded)
+                validated = self._validate_arm_target(arm_side, names, raw_values, commanded)
+                self._check_max_step(arm_side, names, validated, current, commanded)
                 targets[arm_side] = validated
                 selected.append((names, validated))
 
             duration, requested = self._compute_duration(selected, current, args.get('duration_s'))
             instruction = self._build_joint_instruction(side, targets, duration)
-            meta = {'action': 'move', 'side': side, 'duration_s': duration}
+            meta = {
+                'action': 'move',
+                'side': side,
+                'duration_s': duration,
+                'target_deg': self._target_deg_from_targets(targets),
+            }
             if requested is not None and duration > requested:
                 meta['requested_duration_s'] = requested
                 meta['note'] = f'duration lengthened to keep every joint <= {self.max_speed_deg_s:g} deg/s'
@@ -658,22 +777,46 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             if args.get(l_key) is not None:
                 left_updates[LEFT_ARM_JOINTS[idx]] = math.radians(_finite_number(args[l_key], l_key))
             if args.get(r_key) is not None:
-                right_updates[RIGHT_ARM_JOINTS[idx]] = math.radians(_finite_number(args[r_key], r_key))
+                if self.mirror_signs is None:
+                    raise ValueError('arm_mirror_unavailable:' + (self.mirror_error or 'unknown'))
+                right_updates[RIGHT_ARM_JOINTS[idx]] = math.radians(
+                    _finite_number(args[r_key], r_key) * self.mirror_signs[idx]
+                )
         if not left_updates and not right_updates:
             raise ValueError('at_least_one_arm_joint_required')
 
-        current = self._read_current_joints(ALL_ARM_JOINTS)
-        left_raw = [left_updates.get(n, current[n]) for n in LEFT_ARM_JOINTS]
-        right_raw = [right_updates.get(n, current[n]) for n in RIGHT_ARM_JOINTS]
-        left_val = self._validate_arm_target(LEFT_ARM_JOINTS, left_raw, set(left_updates))
-        right_val = self._validate_arm_target(RIGHT_ARM_JOINTS, right_raw, set(right_updates))
-        self._check_max_step(LEFT_ARM_JOINTS, left_val, current, set(left_updates))
-        self._check_max_step(RIGHT_ARM_JOINTS, right_val, current, set(right_updates))
-        targets = {'left': left_val, 'right': right_val}
-        selected = [(LEFT_ARM_JOINTS, left_val), (RIGHT_ARM_JOINTS, right_val)]
-        duration, requested = self._compute_duration(selected, current, args.get('duration_s'))
-        instruction = self._build_joint_instruction('both', targets, duration)
-        meta = {'action': 'move_separate', 'side': 'both', 'duration_s': duration}
+        if self.mirror_signs is None:
+            current = self._read_current_joints(LEFT_ARM_JOINTS)
+            left_raw = [left_updates.get(n, current[n]) for n in LEFT_ARM_JOINTS]
+            left_cmd = set(left_updates)
+            left_val = self._validate_arm_target('left', LEFT_ARM_JOINTS, left_raw, left_cmd)
+            self._check_max_step('left', LEFT_ARM_JOINTS, left_val, current, left_cmd)
+            targets = {'left': left_val}
+            selected = [(LEFT_ARM_JOINTS, left_val)]
+            duration, requested = self._compute_duration(selected, current, args.get('duration_s'))
+            instruction = self._build_joint_instruction('left', targets, duration)
+            side_out = 'left'
+        else:
+            current = self._read_current_joints(ALL_ARM_JOINTS)
+            left_raw = [left_updates.get(n, current[n]) for n in LEFT_ARM_JOINTS]
+            right_raw = [right_updates.get(n, current[n]) for n in RIGHT_ARM_JOINTS]
+            left_cmd, right_cmd = set(left_updates), set(right_updates)
+            left_val = self._validate_arm_target('left', LEFT_ARM_JOINTS, left_raw, left_cmd)
+            right_val = self._validate_arm_target('right', RIGHT_ARM_JOINTS, right_raw, right_cmd)
+            self._check_max_step('left', LEFT_ARM_JOINTS, left_val, current, left_cmd)
+            self._check_max_step('right', RIGHT_ARM_JOINTS, right_val, current, right_cmd)
+            targets = {'left': left_val, 'right': right_val}
+            selected = [(LEFT_ARM_JOINTS, left_val), (RIGHT_ARM_JOINTS, right_val)]
+            duration, requested = self._compute_duration(selected, current, args.get('duration_s'))
+            instruction = self._build_joint_instruction('both', targets, duration)
+            side_out = 'both'
+
+        meta = {
+            'action': 'move_separate',
+            'side': side_out,
+            'duration_s': duration,
+            'target_deg': self._target_deg_from_targets(targets),
+        }
         if requested is not None and duration > requested:
             meta['requested_duration_s'] = requested
             meta['note'] = f'duration lengthened to keep every joint <= {self.max_speed_deg_s:g} deg/s'
@@ -731,9 +874,12 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 active, latest = self.active, self.latest
             joints_fresh = False
             joints_error = ''
+            current_deg = None
             try:
-                self._read_current_joints(ALL_ARM_JOINTS)
+                current = self._read_current_joints(ALL_ARM_JOINTS)
                 joints_fresh = True
+                sides = ('left', 'right') if self.mirror_signs is not None else ('left',)
+                current_deg = self._to_symmetric_deg_map(current, sides)
             except (ValueError, RuntimeError, WorkerError) as exc:
                 joints_error = str(exc)
             out = {
@@ -745,6 +891,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 'mirror_supported': self.mirror_signs is not None,
                 'mirror_signs': list(self.mirror_signs) if self.mirror_signs is not None else None,
                 'joints_fresh': joints_fresh,
+                'current_deg': current_deg,
                 'speed_deg_s': self.speed_deg_s,
                 'max_speed_deg_s': self.max_speed_deg_s,
                 'max_step_deg': self.max_step_deg,

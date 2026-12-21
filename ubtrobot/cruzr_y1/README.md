@@ -43,6 +43,14 @@
 
 [完整预设用途目录](PRESET_CATALOG.md)。原industrial_action仍合并在本卡，长短边准备目标确实不同。home显示为“双臂平举”，底层avatar_home双臂零角目标不变，非标定。新增resource/motion_presets.json为约20KB文本，Docker仅复制该运行目录，无新增依赖；切勿只更新cards.py而漏掉该文件。
 
+### arm_control — 双臂关节角度控制（默认关闭）
+
+在 container 模式下复用 `BuiltinSkillPlugin` / `native_skills.py` 工作流执行器，经原厂 `Motion` 技能 `move_components_json`（`mode=1`，`goals` 弧度、`durations` 秒）控制左右各 7 关节，共用 `MotionGate` 与 `confirm_motion=true`；`start`/`stop` 通过 `FactorySensors` 按 owner 引用计数订阅和释放关节反馈。
+
+- **对称坐标**：画布输入（`move` / `move_separate`）、`info.current_deg` 与返回 `target_deg` 均为度且采用对称坐标——左臂等于 URDF 原始角度，右臂等于原始角度乘实时 URDF 推导的矢状面镜像符号 `(-1, 1, -1, 1, -1, 1, -1)`，同一数值在左右臂产生对称动作；`config.yaml` 中的 `home_pose_deg` 属工程配置，按 URDF 关节名使用原始角度。URDF 缺失时 fail-closed 拒绝；镜像推导失败时拒绝 `right`/`both`/`r_*`，仅保留左臂。
+- **安全限制与默认状态**：按实时 URDF 限位、单步转角上限 `max_step_deg`（默认 30°）、单关节限速 `max_speed_deg_s`（默认 30°/s；未填时长按 20°/s 估算，超出 `max_duration_s` 拒绝）及关节反馈新鲜度校验。`config.yaml` 默认 `enabled: false` 且未加入 `driver.yaml`。
+- **实机状态（2026-12-21）**：已实机验证 `move_components_json mode=1`、7 关节命名与物理方向、`side=both` 对称镜像及 `max_step_deg` 越步拦截；未验证：`home` 预设 `avatar_downward` 尚未实机执行，长时间/大角度运动未测。
+
 ### lifting — 与 Panther 参数一致
 
 `set_position(position_m,confirm_motion)`、`home(confirm_motion)`、start/info/stop；运动请求必须显式传布尔值 `confirm_motion=true`。position_m为原厂关节绝对坐标（米），不是离地高度。home使用配置 `home_position_m`（默认0），不是硬件归零标定。
