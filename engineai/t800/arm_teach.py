@@ -545,6 +545,20 @@ class T800ArmTeachController:
                 self._ros2.executor_robot.add_node(self._node)
             self._started = True
 
+    def stop_session(self, owner: str) -> dict:
+        """Halt any active session for `owner` without tearing down the shared ROS node.
+
+        Runtime MCP ``stop`` actions (such as Agent Core stop-project teardown) must keep
+        the shared node attached so ``MultiThreadedExecutor`` never races against
+        ``destroy_node()`` and telemetry remains live for subsequent canvas actions.
+        """
+        with self._lock:
+            should_halt = self._owner == owner or self._release_failed
+        halt_res = self.halt() if should_halt else {}
+        if halt_res.get("release_failed"):
+            return {"state": "idle", "release_failed": True}
+        return {"state": "idle"}
+
     def stop(self, owner: str | None = None) -> dict:
         if owner is None:
             res = self.halt()
@@ -1542,7 +1556,7 @@ class T800ArmTeachController:
                 **self.status("point2point_teach"),
             }
         if action == "stop":
-            return self.stop("point2point_teach")
+            return self.stop_session("point2point_teach")
         if action == "status":
             return self.status("point2point_teach")
         if action == "end_drag":
@@ -1668,7 +1682,7 @@ class T800ArmTeachController:
                 **self.status("trajectory_teach"),
             }
         if action == "stop":
-            return self.stop("trajectory_teach")
+            return self.stop_session("trajectory_teach")
         if action == "status":
             return self.status("trajectory_teach")
         if action == "stop_recording":

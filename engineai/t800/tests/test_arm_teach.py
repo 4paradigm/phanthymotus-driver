@@ -1196,7 +1196,15 @@ def test_shared_controller_lifecycle_tears_down_ros_node_on_last_stop(tmp_path: 
         assert events == ["create:t800_arm_teach", "add:t800_arm_teach"]
         assert ctrl._started is True
 
-        # Stopping only one sibling keeps shared ROS node alive for the other card.
+        # Runtime MCP "stop" (e.g. canvas stop-project teardown) must keep the shared
+        # ROS node alive so MultiThreadedExecutor never races against destroy_node().
+        assert p2p.dispatch("stop", {}) == {"state": "idle"}
+        assert traj.dispatch("stop", {}) == {"state": "idle"}
+        assert ctrl._started is True
+        assert ctrl._node is not None
+        assert events == ["create:t800_arm_teach", "add:t800_arm_teach"]
+
+        # Stopping only one sibling during bundle shutdown keeps shared ROS node alive.
         traj.stop()
         assert ctrl._started is True
         assert events == ["create:t800_arm_teach", "add:t800_arm_teach"]
