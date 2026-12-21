@@ -72,7 +72,7 @@ RUN echo "[t800] checking ROS interface build dependencies" && \
     python3 -c "from interface_protocol.msg import BodyVelCmd, Heartbeat, LinkInfo, MotionStateRequest; from nav_msgs.msg import Odometry; from sensor_msgs.msg import CompressedImage, Image, PointCloud2; print('T800 ROS imports ok')"
 
 COPY common/ /work/common/
-COPY main.py device.py control.py native_sdk.py virtual_gamepad.py config.yaml driver.yaml controlled_spatial_map.py /work/
+COPY main.py device.py control.py head_servo.py native_sdk.py virtual_gamepad.py teleop_kinematics.py teleop_control.py config.yaml driver.yaml controlled_spatial_map.py /work/
 # 与 unitree/g1 一致：开机音作为小型规范资源随 driver 构建上下文打包，
 # 不依赖运行时或镜像构建时的外部网络。
 COPY resource/ /work/resource/
@@ -82,12 +82,14 @@ RUN echo "e634d402feeead175e7a669a77fa8d6aa5770e162fbd3c867503d4897dc2f166  /wor
 # 且避免 ALSA dmix 默认 ~341ms 大缓冲带来的流式播放延迟）
 COPY resource/asound.conf /etc/asound.conf
 COPY deploy/ /deploy/
+# Pinned ros-base provides FastDDS for the PICO child and we install CycloneDDS for the body.
 RUN . /opt/ros/humble/setup.sh && \
     . /ros_ws/install/setup.sh && \
     . /t800_ws/install/setup.sh && \
     command -v pactl >/dev/null && \
     command -v parec >/dev/null && \
     ros2 pkg prefix rmw_cyclonedds_cpp >/dev/null && \
+    ros2 pkg prefix rmw_fastrtps_cpp >/dev/null && \
     python3 -c "import main; from audio_msgs.msg import AudioChunk; import lcm, numpy, yaml; print('T800 runtime imports ok')"
 
 ENV T800_PREFERRED_RMW=rmw_cyclonedds_cpp
