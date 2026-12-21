@@ -50,32 +50,32 @@ HEAD_PITCH_JOINT = "joint_head1"
 HEAD_JOINTS = (HEAD_YAW_JOINT, HEAD_PITCH_JOINT)
 
 HEAD_GESTURE_ACTIONS = ("nod", "shake", "scan", "reset")
-# Provisional gesture bounds (not yet measured on Panther hardware; head_gesture
-# ships disabled in config.yaml until on-robot verification is recorded in
-# VALIDATION.md). Every planned waypoint is still intersected with live URDF and
-# configured head limits before motion starts.
+# Gesture bounds derived from Panther's real head envelope: bundled
+# resource/panther.urdf limits joint_head0 to [-0.349, 1.482] rad
+# ([-20.0, +84.9] deg; live robot /robot_description measured [-19.94, 85.94] deg
+# on 2026-12-21, recorded in VALIDATION.md). Every planned waypoint is also
+# intersected with config, bundled URDF, and live URDF limits before motion.
 # - cycles [1, 3] (default 2): keeps gestures short and easily interruptible.
 HEAD_GESTURE_CYCLES_MIN = 1
 HEAD_GESTURE_CYCLES_MAX = 3
 HEAD_GESTURE_CYCLES_DEFAULT = 2
 # - nod [5, 20] deg (default 12 deg): upper bound matches configured downward
 #   pitch_max_deg=20 deg from home_pitch=0 deg; non-zero home poses remain gated
-#   by validate_joint_target against the live URDF ∩ configured limit box.
+#   by validate_joint_target against config ∩ bundled URDF ∩ live URDF limits.
 HEAD_GESTURE_NOD_MIN_DEG = 5.0
 HEAD_GESTURE_NOD_MAX_DEG = 20.0
 HEAD_GESTURE_NOD_DEFAULT_DEG = 12.0
-# - shake [5, 35] deg (default 20 deg) and scan [5, 45] deg (default 30 deg):
-#   provisional conservative sub-envelopes of Panther's +/-90 deg yaw range
-#   (<=39% and <=50% of full travel), pending hardware ergonomics verification.
+# - shake/scan [5, 19] deg (default 15 deg): symmetric around home_yaw=0 inside
+#   joint_head0's real negative URDF bound (-19.94 deg live, -20.0 deg bundled).
 HEAD_GESTURE_SHAKE_MIN_DEG = 5.0
-HEAD_GESTURE_SHAKE_MAX_DEG = 35.0
-HEAD_GESTURE_SHAKE_DEFAULT_DEG = 20.0
+HEAD_GESTURE_SHAKE_MAX_DEG = 19.0
+HEAD_GESTURE_SHAKE_DEFAULT_DEG = 15.0
 HEAD_GESTURE_SCAN_MIN_DEG = 5.0
-HEAD_GESTURE_SCAN_MAX_DEG = 45.0
-HEAD_GESTURE_SCAN_DEFAULT_DEG = 30.0
-# - scan_hold_s [0.2, 2.0] s (default 0.8 s): provisional idle pause window
-#   during which no setpoints are published; requires hardware confirmation that
-#   head_forward_position_controller holds its last setpoint without drift.
+HEAD_GESTURE_SCAN_MAX_DEG = 19.0
+HEAD_GESTURE_SCAN_DEFAULT_DEG = 15.0
+# - scan_hold_s [0.2, 2.0] s (default 0.8 s): idle pause window during which no
+#   setpoints are published; verified stable at 1.0 s on Panther hardware
+#   (VALIDATION.md, 2026-12-21).
 HEAD_GESTURE_SCAN_HOLD_MIN_S = 0.2
 HEAD_GESTURE_SCAN_HOLD_MAX_S = 2.0
 HEAD_GESTURE_SCAN_HOLD_DEFAULT_S = 0.8
@@ -176,8 +176,56 @@ def _float_in_range(value, field: str, minimum: float, maximum: float) -> float:
     return number
 
 
+def _effective_head_cfg_bounds_deg(
+    head_cfg: dict, model_limits_deg: dict[str, tuple[float, float]] | None = None
+) -> tuple[float, float, float, float]:
+    """Return ``(yaw_lo, yaw_hi, pitch_lo, pitch_hi)`` deg intersected with bundled URDF."""
+    cfg = dict(head_cfg or {})
+    yaw_lo = finite_number(cfg.get("yaw_min_deg", -90.0), "yaw_min_deg")
+    yaw_hi = finite_number(cfg.get("yaw_max_deg", 90.0), "yaw_max_deg")
+    pitch_lo = finite_number(cfg.get("pitch_min_deg", -86.0), "pitch_min_deg")
+    pitch_hi = finite_number(cfg.get("pitch_max_deg", 20.0), "pitch_max_deg")
+    if model_limits_deg:
+        if HEAD_YAW_JOINT in model_limits_deg:
+            m_lo, m_hi = model_limits_deg[HEAD_YAW_JOINT]
+            yaw_lo = max(yaw_lo, float(m_lo))
+            yaw_hi = min(yaw_hi, float(m_hi))
+        if HEAD_PITCH_JOINT in model_limits_deg:
+            m_lo, m_hi = model_limits_deg[HEAD_PITCH_JOINT]
+            pitch_lo = max(pitch_lo, float(m_lo))
+            pitch_hi = min(pitch_hi, float(m_hi))
+    if yaw_lo > yaw_hi or pitch_lo > pitch_hi:
+        raise ValueError("configured and bundled URDF head limits do not overlap")
+    return yaw_lo, yaw_hi, pitch_lo, pitch_hi
+
+
+def head_gesture_amplitude_bounds_deg(
+    head_cfg: dict, model_limits_deg: dict[str, tuple[float, float]] | None = None
+) -> dict[str, tuple[float, float, float]]:
+    """Derive ``(min_deg, max_deg, default_deg)`` bounds inside the reachable head envelope."""
+    home_yaw_deg, home_pitch_deg = head_home_pose_deg(head_cfg)
+    yaw_lo, yaw_hi, _pitch_lo, pitch_hi = _effective_head_cfg_bounds_deg(head_cfg, model_limits_deg)
+    nod_cap = math.floor(max(0.0, pitch_hi - home_pitch_deg) * 10.0) / 10.0
+    yaw_cap = float(math.floor(max(0.0, min(home_yaw_deg - yaw_lo, yaw_hi - home_yaw_deg))))
+
+    def _bound(const_min: float, const_max: float, const_default: float, cap: float) -> tuple[float, float, float]:
+        max_val = min(const_max, cap)
+        min_val = min(const_min, max_val)
+        default_val = min(const_default, max_val)
+        return (min_val, max_val, default_val)
+
+    return {
+        "nod": _bound(HEAD_GESTURE_NOD_MIN_DEG, HEAD_GESTURE_NOD_MAX_DEG, HEAD_GESTURE_NOD_DEFAULT_DEG, nod_cap),
+        "shake": _bound(HEAD_GESTURE_SHAKE_MIN_DEG, HEAD_GESTURE_SHAKE_MAX_DEG, HEAD_GESTURE_SHAKE_DEFAULT_DEG, yaw_cap),
+        "scan": _bound(HEAD_GESTURE_SCAN_MIN_DEG, HEAD_GESTURE_SCAN_MAX_DEG, HEAD_GESTURE_SCAN_DEFAULT_DEG, yaw_cap),
+    }
+
+
 def plan_head_gesture(
-    action: str, args: dict, head_cfg: dict
+    action: str,
+    args: dict,
+    head_cfg: dict,
+    model_limits_deg: dict[str, tuple[float, float]] | None = None,
 ) -> tuple[list[tuple[float, float, float]], dict]:
     """Plan ``(yaw_rad, pitch_rad, hold_s)`` waypoints for a semantic head gesture."""
     if action not in HEAD_GESTURE_ACTIONS:
@@ -202,6 +250,7 @@ def plan_head_gesture(
         waypoints.append((home_yaw, home_pitch, 0.0))
         return waypoints, meta
 
+    bounds = head_gesture_amplitude_bounds_deg(head_cfg, model_limits_deg)
     raw_cycles = args.get("cycles")
     cycles = _int_in_range(
         HEAD_GESTURE_CYCLES_DEFAULT if raw_cycles is None else raw_cycles,
@@ -212,12 +261,13 @@ def plan_head_gesture(
     meta["cycles"] = cycles
 
     if action == "nod":
+        nod_min, nod_max, nod_default = bounds["nod"]
         raw_amp = args.get("nod_amplitude_deg")
         amp_deg = _float_in_range(
-            HEAD_GESTURE_NOD_DEFAULT_DEG if raw_amp is None else raw_amp,
+            nod_default if raw_amp is None else raw_amp,
             "nod_amplitude_deg",
-            HEAD_GESTURE_NOD_MIN_DEG,
-            HEAD_GESTURE_NOD_MAX_DEG,
+            nod_min,
+            nod_max,
         )
         amp_rad = math.radians(amp_deg)
         meta["amplitude_deg"] = amp_deg
@@ -226,12 +276,13 @@ def plan_head_gesture(
             waypoints.append((home_yaw, home_pitch + amp_rad, 0.0))
             waypoints.append((home_yaw, home_pitch, 0.0))
     elif action == "shake":
+        shake_min, shake_max, shake_default = bounds["shake"]
         raw_amp = args.get("shake_amplitude_deg")
         amp_deg = _float_in_range(
-            HEAD_GESTURE_SHAKE_DEFAULT_DEG if raw_amp is None else raw_amp,
+            shake_default if raw_amp is None else raw_amp,
             "shake_amplitude_deg",
-            HEAD_GESTURE_SHAKE_MIN_DEG,
-            HEAD_GESTURE_SHAKE_MAX_DEG,
+            shake_min,
+            shake_max,
         )
         amp_rad = math.radians(amp_deg)
         meta["amplitude_deg"] = amp_deg
@@ -240,12 +291,13 @@ def plan_head_gesture(
             waypoints.append((home_yaw - amp_rad, home_pitch, 0.0))
         waypoints.append((home_yaw, home_pitch, 0.0))
     elif action == "scan":
+        scan_min, scan_max, scan_default = bounds["scan"]
         raw_amp = args.get("scan_amplitude_deg")
         amp_deg = _float_in_range(
-            HEAD_GESTURE_SCAN_DEFAULT_DEG if raw_amp is None else raw_amp,
+            scan_default if raw_amp is None else raw_amp,
             "scan_amplitude_deg",
-            HEAD_GESTURE_SCAN_MIN_DEG,
-            HEAD_GESTURE_SCAN_MAX_DEG,
+            scan_min,
+            scan_max,
         )
         raw_hold = args.get("scan_hold_s")
         hold_s = _float_in_range(
@@ -297,14 +349,14 @@ def head_gesture_duration_s(
     return total
 
 
-def head_gesture_worst_case_duration_s(head_cfg: dict) -> float:
-    """Compute the longest valid gesture duration from any configured head corner."""
+def head_gesture_worst_case_duration_s(
+    head_cfg: dict, model_limits_deg: dict[str, tuple[float, float]] | None = None
+) -> float:
+    """Compute the longest valid gesture duration from any reachable head corner."""
     cfg = dict(head_cfg or {})
     head_home_pose_deg(cfg)
-    yaw_min = finite_number(cfg.get("yaw_min_deg", -90.0), "yaw_min_deg")
-    yaw_max = finite_number(cfg.get("yaw_max_deg", 90.0), "yaw_max_deg")
-    pitch_min = finite_number(cfg.get("pitch_min_deg", -86.0), "pitch_min_deg")
-    pitch_max = finite_number(cfg.get("pitch_max_deg", 20.0), "pitch_max_deg")
+    yaw_min, yaw_max, pitch_min, pitch_max = _effective_head_cfg_bounds_deg(cfg, model_limits_deg)
+    bounds = head_gesture_amplitude_bounds_deg(cfg, model_limits_deg)
     low_speed = finite_number(cfg.get("low_speed_deg_s", 10.0), "low_speed_deg_s")
     high_speed = finite_number(cfg.get("high_speed_deg_s", 20.0), "high_speed_deg_s")
     rate = finite_number(cfg.get("publish_rate_hz", 20.0), "publish_rate_hz")
@@ -318,25 +370,31 @@ def head_gesture_worst_case_duration_s(head_cfg: dict) -> float:
     ]
     worst_cases = (
         ("nod", {"cycles": HEAD_GESTURE_CYCLES_MAX,
-                 "nod_amplitude_deg": HEAD_GESTURE_NOD_MAX_DEG, "speed": "low"}),
+                 "nod_amplitude_deg": bounds["nod"][1], "speed": "low"}),
         ("shake", {"cycles": HEAD_GESTURE_CYCLES_MAX,
-                   "shake_amplitude_deg": HEAD_GESTURE_SHAKE_MAX_DEG, "speed": "low"}),
+                   "shake_amplitude_deg": bounds["shake"][1], "speed": "low"}),
         ("scan", {"cycles": HEAD_GESTURE_CYCLES_MAX,
-                  "scan_amplitude_deg": HEAD_GESTURE_SCAN_MAX_DEG,
+                  "scan_amplitude_deg": bounds["scan"][1],
                   "scan_hold_s": HEAD_GESTURE_SCAN_HOLD_MAX_S, "speed": "low"}),
         ("reset", {"speed": "low"}),
     )
     worst = 0.0
     for action, args in worst_cases:
-        waypoints, _ = plan_head_gesture(action, args, cfg)
+        waypoints, _ = plan_head_gesture(action, args, cfg, model_limits_deg=model_limits_deg)
         for corner in corners:
             worst = max(worst, head_gesture_duration_s(corner, waypoints, speed_rad_s, rate))
     return worst
 
 
-def head_gesture_completion_timeout_s(head_cfg: dict) -> int:
+def head_gesture_completion_timeout_s(
+    head_cfg: dict, model_limits_deg: dict[str, tuple[float, float]] | None = None
+) -> int:
     """Return an ``x-completion.timeout`` guaranteed to cover every valid gesture."""
-    return max(30, math.ceil(head_gesture_worst_case_duration_s(head_cfg)) + HEAD_GESTURE_COMPLETION_BUFFER_S)
+    return max(
+        30,
+        math.ceil(head_gesture_worst_case_duration_s(head_cfg, model_limits_deg))
+        + HEAD_GESTURE_COMPLETION_BUFFER_S,
+    )
 
 
 def parse_joint_limits(urdf: str) -> dict[str, tuple[float, float]]:

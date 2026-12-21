@@ -1704,6 +1704,7 @@ class PantherDevice:
         current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
         with self._lock:
             live_limits = dict(self._joint_limits)
+        urdf_limits = intersect_joint_limits(HEAD_JOINTS, self._model_joint_limits, live_limits)
         plugins_cfg = self._cfg.get("plugins", {})
         cfg = dict(plugins_cfg.get("head", {}))
         if plugin_name != "head":
@@ -1718,7 +1719,7 @@ class PantherDevice:
                 math.radians(float(cfg.get("pitch_max_deg", 20.0))),
             ),
         }
-        effective_limits = intersect_joint_limits(HEAD_JOINTS, configured_limits, live_limits)
+        effective_limits = intersect_joint_limits(HEAD_JOINTS, configured_limits, urdf_limits)
         return current, cfg, effective_limits
 
     @staticmethod
@@ -1850,6 +1851,8 @@ class PantherDevice:
                 if not active:
                     return {"state": "idle", "stopped": False}
                 active["stop"].set()
+                if active.get("tool") == "head_gesture":
+                    self._head_gesture_gate.release(active["action_id"])
                 thread = active.get("thread")
                 action_id = active["action_id"]
             if thread is not None and thread is not threading.current_thread():
@@ -1884,7 +1887,9 @@ class PantherDevice:
             hold_limit_tolerance_rad=0.0,
         )
 
-        waypoints, meta = plan_head_gesture(action, args, cfg)
+        waypoints, meta = plan_head_gesture(
+            action, args, cfg, model_limits_deg=self.schema_joint_limits_deg()
+        )
         for yaw_rad, pitch_rad, _hold_s in waypoints:
             validate_joint_target(
                 HEAD_JOINTS, [yaw_rad, pitch_rad], effective_limits, current
@@ -1896,7 +1901,9 @@ class PantherDevice:
         estimated_s = head_gesture_duration_s(
             start_pos, waypoints, math.radians(speed_deg_s), publish_rate_hz
         )
-        action_id = str(args.get("action_id") or f"panther_head_gesture_{uuid4().hex[:12]}")
+        # Always mint a fresh action_id so a client-supplied duplicate cannot
+        # overwrite an open CompletionGate entry owned by an earlier worker.
+        action_id = f"panther_head_gesture_{uuid4().hex[:12]}"
         active = {
             "action_id": action_id,
             "tool": "head_gesture",
@@ -2003,7 +2010,9 @@ class PantherDevice:
             with self._head_lock:
                 if self._head_active is active:
                     self._head_active = None
-            if not self._head_gesture_gate.wait(
+            if active["stop"].is_set():
+                self._head_gesture_gate.close(active["action_id"])
+            elif not self._head_gesture_gate.wait(
                 active["action_id"], HEAD_GESTURE_RESPONSE_BARRIER_S
             ):
                 print(

@@ -10,18 +10,10 @@ from contracts import (
     HEAD_GESTURE_CYCLES_DEFAULT,
     HEAD_GESTURE_CYCLES_MAX,
     HEAD_GESTURE_CYCLES_MIN,
-    HEAD_GESTURE_NOD_DEFAULT_DEG,
-    HEAD_GESTURE_NOD_MAX_DEG,
-    HEAD_GESTURE_NOD_MIN_DEG,
-    HEAD_GESTURE_SCAN_DEFAULT_DEG,
     HEAD_GESTURE_SCAN_HOLD_DEFAULT_S,
     HEAD_GESTURE_SCAN_HOLD_MAX_S,
     HEAD_GESTURE_SCAN_HOLD_MIN_S,
-    HEAD_GESTURE_SCAN_MAX_DEG,
-    HEAD_GESTURE_SCAN_MIN_DEG,
-    HEAD_GESTURE_SHAKE_DEFAULT_DEG,
-    HEAD_GESTURE_SHAKE_MAX_DEG,
-    HEAD_GESTURE_SHAKE_MIN_DEG,
+    head_gesture_amplitude_bounds_deg,
     head_gesture_completion_timeout_s,
     odom_interface,
 )
@@ -521,9 +513,14 @@ def build_plugins(config, namespace, device):
         plugins.append(ActuatorPlugin(device, "head", "Panther head pan/tilt control using live URDF limits", schema, device.head))
     if on("head_gesture"):
         head_cfg = {**enabled.get("head", {}), **enabled.get("head_gesture", {})}
+        head_limits = device.schema_joint_limits_deg() or {}
+        bounds = head_gesture_amplitude_bounds_deg(head_cfg, head_limits)
+        nod_min, nod_max, nod_default = bounds["nod"]
+        shake_min, shake_max, shake_default = bounds["shake"]
+        scan_min, scan_max, scan_default = bounds["scan"]
         low_speed = head_cfg.get("low_speed_deg_s", 10.0)
         high_speed = head_cfg.get("high_speed_deg_s", 20.0)
-        timeout_s = head_gesture_completion_timeout_s(head_cfg)
+        timeout_s = head_gesture_completion_timeout_s(head_cfg, head_limits)
         schema = _action_schema(
             ["start", "info", "nod", "shake", "scan", "reset", "stop"],
             {
@@ -536,24 +533,24 @@ def build_plugins(config, namespace, device):
                 },
                 "nod_amplitude_deg": {
                     "type": "number",
-                    "minimum": HEAD_GESTURE_NOD_MIN_DEG,
-                    "maximum": HEAD_GESTURE_NOD_MAX_DEG,
-                    "default": HEAD_GESTURE_NOD_DEFAULT_DEG,
-                    "description": f"[{HEAD_GESTURE_NOD_MIN_DEG:g}, {HEAD_GESTURE_NOD_MAX_DEG:g}] deg; downward nod pitch amplitude",
+                    "minimum": nod_min,
+                    "maximum": nod_max,
+                    "default": nod_default,
+                    "description": f"[{nod_min:g}, {nod_max:g}] deg; downward nod pitch amplitude",
                 },
                 "shake_amplitude_deg": {
                     "type": "number",
-                    "minimum": HEAD_GESTURE_SHAKE_MIN_DEG,
-                    "maximum": HEAD_GESTURE_SHAKE_MAX_DEG,
-                    "default": HEAD_GESTURE_SHAKE_DEFAULT_DEG,
-                    "description": f"[{HEAD_GESTURE_SHAKE_MIN_DEG:g}, {HEAD_GESTURE_SHAKE_MAX_DEG:g}] deg; left/right shake yaw amplitude",
+                    "minimum": shake_min,
+                    "maximum": shake_max,
+                    "default": shake_default,
+                    "description": f"[{shake_min:g}, {shake_max:g}] deg; left/right shake yaw amplitude",
                 },
                 "scan_amplitude_deg": {
                     "type": "number",
-                    "minimum": HEAD_GESTURE_SCAN_MIN_DEG,
-                    "maximum": HEAD_GESTURE_SCAN_MAX_DEG,
-                    "default": HEAD_GESTURE_SCAN_DEFAULT_DEG,
-                    "description": f"[{HEAD_GESTURE_SCAN_MIN_DEG:g}, {HEAD_GESTURE_SCAN_MAX_DEG:g}] deg; left/right scan yaw amplitude",
+                    "minimum": scan_min,
+                    "maximum": scan_max,
+                    "default": scan_default,
+                    "description": f"[{scan_min:g}, {scan_max:g}] deg; left/right scan yaw amplitude",
                 },
                 "scan_hold_s": {
                     "type": "number",

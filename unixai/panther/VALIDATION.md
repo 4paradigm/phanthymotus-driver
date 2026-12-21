@@ -212,3 +212,21 @@ This follow-up adds no Docker packages, mounts or card declarations.
 - Python sources parse, YAML parses, `git diff --check` passes.
 - Production image has not been rebuilt or deployed; Dockerfile includes the
   added message services and Nav2/TF runtime dependencies for the next build.
+
+## Head gestures and shared head arbitration — 2026-12-21
+
+- **Machine**: Beijing 3F UniX AI Panther Pro (`10.100.129.74`).
+- **Tested image**: `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unixai/panther:release.261218.49b9173` (commit `ef0c68f`), with `/work/config.yaml` temporarily set to `head_gesture.enabled: true` in the container. Demo video attached in PR #914: https://github.com/user-attachments/assets/0b9f5b27-c1fa-4171-b7e9-09e5b85bb35a
+- **Controller & URDF findings**:
+  - `ros2 param get /head_forward_position_controller joints` returned `['joint_head0', 'joint_head1']`.
+  - Physical `head look` verification confirmed `+yaw_deg` (`joint_head0`) turns left and `+pitch_deg` (`joint_head1`) nods downward, matching the driver's channel mapping.
+  - Live `/robot_description` reported `joint_head0` limits `[-19.94, 85.94] deg` (matching bundled `resource/panther.urdf` `[-0.349, 1.482] rad` = `[-20.0, 84.9] deg`), so symmetric yaw amplitudes `>= 20 deg` were correctly rejected by the URDF safety check (`joint_head0 target -20.00 deg is outside URDF limit [-19.94, 85.94] deg`).
+- **Observed on canvas**:
+  - `nod` (default `12 deg`): smooth nod without jitter; completion callback delivered.
+  - `shake` (`15 deg`): smooth left/right shake within limits; completed cleanly.
+  - `scan` (`15 deg`, `scan_hold_s=1.0 s`): `head_forward_position_controller` held its last setpoint steadily across each `1.0 s` pause with no drop/drift/rebound; returned to home and completed.
+  - `reset`: completed from both deflected poses and when already at `(0, 0) deg`.
+  - Mid-`scan` interruption via `head` `stop` (shared `_stop_head` path) stopped motion cleanly.
+  - Mid-`scan` preemption via `head look` cancelled the gesture and smoothly transitioned without competing publishers.
+  - Existing `head` card regression (`look`, `home`, `stop`) completed normally (`queued` -> completion) with no spurious `"previous head motion is still stopping"` errors.
+- **Follow-up**: tightened `shake`/`scan` schema bounds to `[5, 19] deg` (default `15 deg`) derived via `schema_joint_limits_deg()`, added bundled vendor URDF intersection in `_head_preflight`, made `CompletionGate` wait interruptible on stop/preemption, ignored client-supplied `action_id` collisions, and enabled `plugins.head_gesture.enabled: true`.

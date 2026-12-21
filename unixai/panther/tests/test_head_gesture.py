@@ -47,11 +47,23 @@ def _fake_ros_modules():
     return {"std_msgs": std_msgs, "std_msgs.msg": std_msgs_msg}
 
 
+def _bundled_limits_rad() -> dict[str, tuple[float, float]]:
+    return contracts.parse_joint_limits((DRIVER / "resource" / "panther.urdf").read_text(encoding="utf-8"))
+
+
+def _bundled_limits_deg() -> dict[str, tuple[float, float]]:
+    return {
+        name: (math.degrees(lo), math.degrees(hi))
+        for name, (lo, hi) in _bundled_limits_rad().items()
+    }
+
+
 def _make_device(
     *,
     head_cfg: dict | None = None,
     gesture_cfg: dict | None = None,
     current_deg: tuple[float, float] = (0.0, 0.0),
+    model_limits_deg: dict[str, tuple[float, float]] | None = None,
     live_limits_deg: dict[str, tuple[float, float]] | None = None,
     controller_state: str = "active",
     ready_for_motion: bool = True,
@@ -80,9 +92,15 @@ def _make_device(
     device._head_arb_lock = threading.RLock()
     device._head_gesture_gate = CompletionGate()
     device._head_active = None
+    if model_limits_deg is None:
+        device._model_joint_limits = _bundled_limits_rad()
+    else:
+        device._model_joint_limits = {
+            name: (math.radians(lo), math.radians(hi)) for name, (lo, hi) in model_limits_deg.items()
+        }
     limits = live_limits_deg or {
-        "joint_head0": (-90.0, 90.0),
-        "joint_head1": (-86.0, 20.0),
+        "joint_head0": (-19.94, 85.94),
+        "joint_head1": (-89.95, 89.95),
     }
     device._joint_limits = {
         name: (math.radians(lo), math.radians(hi)) for name, (lo, hi) in limits.items()
@@ -107,18 +125,22 @@ def _make_device(
 class PantherHeadGestureSchemaTest(unittest.TestCase):
     def test_schema_manifest_and_mcp_discovery(self):
         cfg = _real_config()
-        # Ships disabled by default until real-machine validation is recorded in VALIDATION.md.
-        self.assertFalse(cfg["plugins"]["head_gesture"]["enabled"])
+        self.assertTrue(cfg["plugins"]["head_gesture"]["enabled"])
         driver_yaml = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn({"name": "head_gesture", "type": "actuator"}, driver_yaml["cards"])
+
+        bundled_deg = _bundled_limits_deg()
 
         class FakeDevice:
             topics = {}
 
+            def schema_joint_limits_deg(self):
+                return dict(bundled_deg)
+
             def __getattr__(self, _name):
                 return lambda *_args, **_kwargs: None
 
-        default_built = plugins.build_plugins(
+        built = plugins.build_plugins(
             {
                 "plugins": {
                     "head": cfg["plugins"]["head"],
@@ -128,15 +150,6 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
             "test",
             FakeDevice(),
         )
-        self.assertNotIn("head_gesture", {p.name for p in default_built})
-
-        minimal_cfg = {
-            "plugins": {
-                "head": cfg["plugins"]["head"],
-                "head_gesture": {**cfg["plugins"]["head_gesture"], "enabled": True},
-            }
-        }
-        built = plugins.build_plugins(minimal_cfg, "test", FakeDevice())
         bundle = DriverBundle(built)
         tools = {tool["name"]: tool for tool in bundle.get_all_tools()}
         self.assertIn("head_gesture", tools)
@@ -154,6 +167,10 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
             ["start", "info", "nod", "shake", "scan", "reset", "stop"],
         )
         self.assertNotIn("cancel", schema["properties"]["action"]["enum"])
+        self.assertEqual(schema["properties"]["shake_amplitude_deg"]["maximum"], 19.0)
+        self.assertEqual(schema["properties"]["shake_amplitude_deg"]["default"], 15.0)
+        self.assertEqual(schema["properties"]["scan_amplitude_deg"]["maximum"], 19.0)
+        self.assertEqual(schema["properties"]["scan_amplitude_deg"]["default"], 15.0)
         self.assertEqual(schema["x-resource"], "head")
         self.assertEqual(
             schema["x-hooks"],
@@ -174,17 +191,52 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
     def test_worst_case_duration_fits_declared_completion_timeout(self):
         cfg = _real_config()
         head_cfg = {**cfg["plugins"]["head"], **cfg["plugins"]["head_gesture"]}
-        declared_timeout = contracts.head_gesture_completion_timeout_s(head_cfg)
-        worst = contracts.head_gesture_worst_case_duration_s(head_cfg)
+        bundled_deg = _bundled_limits_deg()
+        declared_timeout = contracts.head_gesture_completion_timeout_s(head_cfg, bundled_deg)
+        worst = contracts.head_gesture_worst_case_duration_s(head_cfg, bundled_deg)
         self.assertGreater(worst, 0.0)
         self.assertLess(worst, declared_timeout)
 
         # Slower configured low speed must automatically stretch completion timeout.
         slower_cfg = {**head_cfg, "low_speed_deg_s": 5.0}
-        slower_worst = contracts.head_gesture_worst_case_duration_s(slower_cfg)
-        slower_timeout = contracts.head_gesture_completion_timeout_s(slower_cfg)
+        slower_worst = contracts.head_gesture_worst_case_duration_s(slower_cfg, bundled_deg)
+        slower_timeout = contracts.head_gesture_completion_timeout_s(slower_cfg, bundled_deg)
         self.assertLess(slower_worst, slower_timeout)
         self.assertGreater(slower_timeout, declared_timeout)
+
+    def test_default_gestures_validate_against_bundled_panther_urdf(self):
+        cfg = _real_config()["plugins"]["head"]
+        bundled_rad = _bundled_limits_rad()
+        bundled_deg = _bundled_limits_deg()
+        configured = {
+            contracts.HEAD_YAW_JOINT: (
+                math.radians(cfg["yaw_min_deg"]),
+                math.radians(cfg["yaw_max_deg"]),
+            ),
+            contracts.HEAD_PITCH_JOINT: (
+                math.radians(cfg["pitch_min_deg"]),
+                math.radians(cfg["pitch_max_deg"]),
+            ),
+        }
+        live_rad = {
+            contracts.HEAD_YAW_JOINT: (math.radians(-19.94), math.radians(85.94)),
+            contracts.HEAD_PITCH_JOINT: (math.radians(-89.95), math.radians(89.95)),
+        }
+        effective = contracts.intersect_joint_limits(
+            contracts.HEAD_JOINTS,
+            configured,
+            contracts.intersect_joint_limits(contracts.HEAD_JOINTS, bundled_rad, live_rad),
+        )
+        current = {contracts.HEAD_YAW_JOINT: 0.0, contracts.HEAD_PITCH_JOINT: 0.0}
+        for action in contracts.HEAD_GESTURE_ACTIONS:
+            with self.subTest(action=action):
+                waypoints, _meta = contracts.plan_head_gesture(
+                    action, {}, cfg, model_limits_deg=bundled_deg
+                )
+                for yaw_rad, pitch_rad, _hold_s in waypoints:
+                    contracts.validate_joint_target(
+                        contracts.HEAD_JOINTS, [yaw_rad, pitch_rad], effective, current
+                    )
 
 
 class PantherHeadGesturePlanningTest(unittest.TestCase):
@@ -204,24 +256,24 @@ class PantherHeadGesturePlanningTest(unittest.TestCase):
         self.assertAlmostEqual(math.degrees(nod_pts[3][1]), 0.0)
 
         shake_pts, shake_meta = contracts.plan_head_gesture(
-            "shake", {"cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}, self.head_cfg
+            "shake", {"cycles": 2, "shake_amplitude_deg": 15.0, "speed": "low"}, self.head_cfg
         )
-        self.assertEqual(shake_meta, {"speed": "low", "cycles": 2, "amplitude_deg": 25.0})
+        self.assertEqual(shake_meta, {"speed": "low", "cycles": 2, "amplitude_deg": 15.0})
         self.assertEqual(
             [round(math.degrees(yaw), 3) for yaw, _pitch, _hold in shake_pts],
-            [25.0, -25.0, 25.0, -25.0, 0.0],
+            [15.0, -15.0, 15.0, -15.0, 0.0],
         )
 
         scan_pts, scan_meta = contracts.plan_head_gesture(
-            "scan", {"cycles": 1, "scan_amplitude_deg": 30.0, "scan_hold_s": 1.2}, self.head_cfg
+            "scan", {"cycles": 1, "scan_amplitude_deg": 18.0, "scan_hold_s": 1.2}, self.head_cfg
         )
         self.assertEqual(
             scan_meta,
-            {"speed": "high", "cycles": 1, "amplitude_deg": 30.0, "hold_s": 1.2},
+            {"speed": "high", "cycles": 1, "amplitude_deg": 18.0, "hold_s": 1.2},
         )
         self.assertEqual(
             [(round(math.degrees(y), 3), round(h, 3)) for y, _p, h in scan_pts],
-            [(30.0, 1.2), (-30.0, 1.2), (0.0, 0.0)],
+            [(18.0, 1.2), (-18.0, 1.2), (0.0, 0.0)],
         )
 
         reset_pts, reset_meta = contracts.plan_head_gesture("reset", {}, self.head_cfg)
@@ -237,8 +289,8 @@ class PantherHeadGesturePlanningTest(unittest.TestCase):
             ("nod", {"cycles": 1.5}),
             ("nod", {"nod_amplitude_deg": 25.0}),
             ("nod", {"nod_amplitude_deg": float("nan")}),
-            ("shake", {"shake_amplitude_deg": 40.0}),
-            ("scan", {"scan_amplitude_deg": 50.0}),
+            ("shake", {"shake_amplitude_deg": 20.0}),
+            ("scan", {"scan_amplitude_deg": 20.0}),
             ("scan", {"scan_hold_s": 0.1}),
             ("scan", {"scan_hold_s": 2.5}),
             ("nod", {"speed": "turbo"}),
@@ -396,7 +448,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             device_module, "_notify_completion", side_effect=on_complete
         ):
             g1 = device.head_gesture(
-                {"action": "shake", "cycles": 3, "shake_amplitude_deg": 30.0, "speed": "low"}
+                {"action": "shake", "cycles": 3, "shake_amplitude_deg": 15.0, "speed": "low"}
             )
             device.head_gesture_response_sent(g1["action_id"])
             time.sleep(0.05)
@@ -423,7 +475,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             device_module, "_notify_completion", side_effect=on_complete
         ):
             started = device.head_gesture(
-                {"action": "shake", "cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}
+                {"action": "shake", "cycles": 2, "shake_amplitude_deg": 15.0, "speed": "low"}
             )
             device.head_gesture_response_sent(started["action_id"])
             time.sleep(0.04)
@@ -449,7 +501,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             device_module, "_notify_completion", side_effect=on_complete
         ):
             started = device.head_gesture(
-                {"action": "shake", "cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}
+                {"action": "shake", "cycles": 2, "shake_amplitude_deg": 15.0, "speed": "low"}
             )
             device.head_gesture_response_sent(started["action_id"])
             time.sleep(0.04)
@@ -482,7 +534,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
                     device_module, "_notify_completion", side_effect=on_complete
                 ):
                     started = device.head_gesture(
-                        {"action": "shake", "cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}
+                        {"action": "shake", "cycles": 2, "shake_amplitude_deg": 15.0, "speed": "low"}
                     )
                     device.head_gesture_response_sent(started["action_id"])
                     time.sleep(0.04)
@@ -746,6 +798,78 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
         self.assertEqual(completions[0][0], payload["action_id"])
         self.assertEqual(completions[0][1], "completed")
         self.assertEqual(completions[0][3], "head_gesture")
+
+    def test_preflight_rejects_waypoint_beyond_bundled_urdf_when_live_is_wider(self):
+        # Even if live /robot_description reports wider +-90 deg yaw bounds,
+        # the bundled vendor URDF (joint_head0: [-20.0, 84.9] deg) must remain binding.
+        device, published = _make_device(
+            live_limits_deg={"joint_head0": (-90.0, 90.0), "joint_head1": (-86.0, 20.0)}
+        )
+        with self.assertRaisesRegex(ValueError, "outside URDF limit"):
+            device.head({"action": "look", "yaw_deg": -25.0, "pitch_deg": 0.0})
+        self.assertEqual(published, [])
+
+        device_oob_start, published2 = _make_device(
+            current_deg=(-25.0, 0.0),
+            live_limits_deg={"joint_head0": (-90.0, 90.0), "joint_head1": (-86.0, 20.0)},
+        )
+        with self.assertRaisesRegex(ValueError, "outside URDF limit"):
+            device_oob_start.head_gesture({"action": "nod"})
+        self.assertEqual(published2, [])
+
+    def test_stop_and_preemption_interrupt_response_gate_wait_without_5s_hang(self):
+        device, _ = _make_device(
+            head_cfg={"low_speed_deg_s": 500.0, "high_speed_deg_s": 500.0, "publish_rate_hz": 500.0}
+        )
+        done = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            done.set()
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            # Start without calling head_gesture_response_sent so the worker enters gate.wait().
+            g1 = device.head_gesture({"action": "scan", "cycles": 3, "scan_hold_s": 1.0})
+            t0 = time.monotonic()
+            h1 = device.head({"action": "look", "yaw_deg": 5.0, "pitch_deg": 0.0})
+            elapsed = time.monotonic() - t0
+            self.assertEqual(h1["state"], "queued")
+            self.assertLess(elapsed, 1.0)
+            self.assertTrue(done.wait(1.0))
+
+            # Repeat with direct stop().
+            done.clear()
+            g2 = device.head_gesture({"action": "scan", "cycles": 3, "scan_hold_s": 1.0})
+            t1 = time.monotonic()
+            stopped = device.head_gesture({"action": "stop"})
+            elapsed_stop = time.monotonic() - t1
+            self.assertEqual(stopped["state"], "idle")
+            self.assertLess(elapsed_stop, 1.0)
+            self.assertTrue(done.wait(1.0))
+
+        self.assertNotEqual(g1["action_id"], g2["action_id"])
+
+    def test_client_supplied_action_id_is_ignored_to_avoid_gate_collision(self):
+        device, _ = _make_device()
+        done = threading.Event()
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=lambda *a: done.set()
+        ):
+            r1 = device.head_gesture({"action": "reset", "action_id": "dup"})
+            device.head_gesture_response_sent(r1["action_id"])
+            self.assertTrue(done.wait(2.0))
+            done.clear()
+            r2 = device.head_gesture({"action": "reset", "action_id": "dup"})
+            device.head_gesture_response_sent(r2["action_id"])
+            self.assertTrue(done.wait(2.0))
+
+        self.assertNotEqual(r1["action_id"], "dup")
+        self.assertNotEqual(r2["action_id"], "dup")
+        self.assertNotEqual(r1["action_id"], r2["action_id"])
 
 
 if __name__ == "__main__":
