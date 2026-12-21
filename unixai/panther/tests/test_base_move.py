@@ -17,6 +17,7 @@ sys.path.insert(0, str(DRIVER))
 sys.path.insert(0, str(DRIVER.parents[1]))
 
 import base_move  # noqa: E402
+from common import vendor_runtime  # noqa: E402
 
 
 class Future:
@@ -214,13 +215,14 @@ class BaseMoveTest(unittest.TestCase):
                                              notify=lambda *a: self.notes.append(a))
         # Settle in the calling thread; each tick delivers a fresh /odom sample.
         self.card._spawn = lambda fn: fn()
-        # The MCP runtime calls response_sent once the reply with action_id went out.
+        # The MCP runtime calls response_sent for each marked string once the
+        # reply went out (test_the_mcp_handler_releases_the_completion runs the real handler).
         dispatch = self.card.dispatch
 
         def dispatched(action, args):
             reply = dispatch(action, args)
-            if "action_id" in reply:
-                self.card.response_sent(reply["action_id"])
+            for value in vendor_runtime.marked_strings(reply):
+                self.card.response_sent(value)
             return reply
         self.card.dispatch = dispatched
         self.coast = []
@@ -581,6 +583,36 @@ class BaseMoveTest(unittest.TestCase):
         self.assertEqual([(n[0], n[1]) for n in self.notes], [(reply["action_id"], "error")])
         self.assertEqual(self.card._responses, {})
 
+    def test_the_mcp_handler_releases_the_completion(self):
+        import io
+
+        del self.card.dispatch  # the real runtime path, not the setUp shortcut
+        held = []
+        self.card._background = held.append
+        bundle = vendor_runtime.DriverBundle([self.card])
+        handler_type = vendor_runtime.make_handler(lambda: bundle, "test", "test-driver")
+        handler = handler_type.__new__(handler_type)
+        handler.path = "/mcp"
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": self.card.get_tool()["name"],
+            "arguments": {"action": "move_by", "distance_m": 0.5}}}).encode()
+        handler.headers = {"Content-Length": str(len(body))}
+        handler.rfile, handler.wfile = io.BytesIO(body), io.BytesIO()
+        handler.send_response = handler.send_header = lambda *a, **k: None
+        handler.end_headers = lambda: None
+        with fake_ros():
+            handler.do_POST()
+            raw = handler.wfile.getvalue().decode()
+            reply = json.loads(json.loads(raw)["result"]["content"][0]["text"])
+            self.assertEqual(reply["state"], "accepted")
+            self.assertNotIn("response_mark", raw)
+            handle = Handle()
+            handle.accepted = False
+            self.sent("drive_on_heading")[0][2].set(handle)
+        # The handler marked the reply as sent, so the completion went out at once.
+        self.assertEqual(held, [])
+        self.assertEqual([(n[0], n[1]) for n in self.notes], [(reply["action_id"], "error")])
+
     def test_cancel_before_acceptance_cancels_once_accepted(self):
         with fake_ros():
             self.card.dispatch("move_by", {"distance_m": 0.5})
@@ -606,7 +638,7 @@ class BaseMoveTest(unittest.TestCase):
         self.assertEqual(self.notes[0][1], "error")
         self.assertIn("timeout", self.notes[0][2]["message"])
 
-    def test_goal_never_accepted_ends_and_frees_the_chassis(self):
+    def test_goal_never_accepted_ends_but_keeps_the_chassis(self):
         with fake_ros():
             self.card.dispatch("move_by", {"distance_m": 0.5})
             _goal, _fb, future = self.sent("drive_on_heading")[0]
@@ -619,11 +651,34 @@ class BaseMoveTest(unittest.TestCase):
             self.assertEqual(self.notes[0][1], "error")
             self.assertIn("did not accept", self.notes[0][2]["message"])
             self.assertIs(self.notes[0][2]["base_stop_confirmed"], False)
-            # A late acceptance is cancelled at once and reported no second time.
+            self.assertIs(self.notes[0][2]["chassis_reserved"], True)
+            # The action is over but the goal may still reach Nav2: keep the chassis.
+            self.assertTrue(self.card.busy)
+            self.assertEqual(self.card.info()["state"], "held")
+            refused = self.card.dispatch("move_by", {"distance_m": 0.2})
+            self.assertEqual(refused["state"], "error")
+            self.assertIn("reserved", refused["error"])
+            # A late acceptance is cancelled at once; its terminal result frees
+            # the chassis and is reported no second time.
             handle = Handle()
             future.set(handle)
             self.assertEqual(handle.cancels, 1)
+            self.assertTrue(self.card.busy)
             handle.result_future.set(SimpleNamespace(status=5))
+        self.assertFalse(self.card.busy)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_a_late_rejection_frees_the_held_chassis(self):
+        with fake_ros():
+            self.card.dispatch("move_by", {"distance_m": 0.5})
+            _goal, _fb, future = self.sent("drive_on_heading")[0]
+            self.card.goal["accept_deadline"] = time.monotonic() - 1
+            self.card._watchdog()
+            self.assertTrue(self.card.busy)
+            handle = Handle()
+            handle.accepted = False
+            future.set(handle)
+        self.assertFalse(self.card.busy)
         self.assertEqual(len(self.notes), 1)
 
     def test_cancel_before_acceptance_still_ends_if_nav2_never_answers(self):
@@ -633,6 +688,7 @@ class BaseMoveTest(unittest.TestCase):
             self.card.goal["accept_deadline"] = time.monotonic() - 1
             self.card._watchdog()
         self.assertIsNone(self.card.goal)
+        self.assertTrue(self.card.busy)
         self.assertEqual(self.notes[0][1], "error")
 
     def test_no_result_after_timeout_cancel_ends_the_action(self):
@@ -647,9 +703,21 @@ class BaseMoveTest(unittest.TestCase):
             self.assertIsNotNone(self.card.goal)  # waiting for Nav2's result
             self.card.goal["deadline"] = time.monotonic() - self.card.result_grace - 1
             self.card._watchdog()
-        self.assertIsNone(self.card.goal)
-        self.assertIn("no terminal result", self.notes[0][2]["message"])
-        self.assertIs(self.notes[0][2]["base_stop_confirmed"], False)
+            self.assertIsNone(self.card.goal)
+            self.assertIn("no terminal result", self.notes[0][2]["message"])
+            self.assertIs(self.notes[0][2]["base_stop_confirmed"], False)
+            # Nav2 may still be driving: the chassis stays reserved, and cancel
+            # asks Nav2 again instead of freeing it.
+            self.assertTrue(self.card.busy)
+            again = self.card.dispatch("cancel", {})
+            self.assertEqual(again["state"], "held")
+            self.assertEqual(handle.cancels, 2)
+            self.assertEqual(self.card.dispatch("stop", {})["state"], "held")
+            self.assertIsNotNone(self.card.node)  # the late result still needs the node
+            handle.result_future.set(SimpleNamespace(status=5))
+        self.assertFalse(self.card.busy)
+        self.assertEqual(self.card.info()["state"], "ready")
+        self.assertEqual(len(self.notes), 1)
 
     def test_completion_timeout_covers_the_slowest_terminal_path(self):
         schema_timeout = self.card.get_tool()["inputSchema"]["x-completion"]["timeout"]
@@ -713,7 +781,7 @@ class ChassisSharingTest(unittest.TestCase):
         device._base_servo = device._controlled_spatial = None
         device._drive_stop_request = device._drive_action_id = None
         device._base_gate = threading.RLock()
-        device._base_move = SimpleNamespace(goal={"action_id": "m"},
+        device._base_move = SimpleNamespace(busy=True,
                                             cancel=lambda: {"state": "canceling", "action_id": "m"})
         self.device = device
 
@@ -722,6 +790,9 @@ class ChassisSharingTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "base_move owns the chassis"):
                 self.device.base_check_available(owner)
         self.device.base_check_available("base_move")
+        # A goal held for an unconfirmed stop blocks the chassis the same way.
+        self.device._base_move.busy = False
+        self.device.base_check_available("base_drive")
 
     def test_base_drive_stop_cancels_the_move(self):
         self.assertEqual(self.device.drive({"action": "stop"}),

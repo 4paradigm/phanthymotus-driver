@@ -395,8 +395,12 @@ allowance (expected time × 2 + 5 s, at most 60 s) runs out; the driver
 also cancels 10 s after that. If Nav2 does not accept a goal within
 `accept_timeout_s` (10 s), or gives no terminal result `result_grace_s` (10 s)
 after the driver's cancel, the action ends as `error` with
-`base_stop_confirmed: false` and the chassis is released; a goal accepted
-after that is cancelled at once. The `x-completion` timeout given to Agent Core
+`base_stop_confirmed: false, chassis_reserved: true`. The chassis is **not**
+released then: `info` reports `state: held`, and `base_move`, `base_drive`,
+`base_servo` and navigation are refused until Nav2 reports a terminal status
+for that goal or rejects it (a goal accepted late is cancelled at once).
+`cancel` or `stop` while held asks Nav2 to cancel again; if Nav2 never answers,
+check the base and the vendor `behavior_server`, then restart the driver. The `x-completion` timeout given to Agent Core
 covers this slowest path (60 + 10 + 10 s, 3 s settling, two correction
 passes of at most 8 + 3 + 0.5 s, 5 s margin = 111 s). Nav2's terminal status is the completion sent to
 Agent Core: succeeded → `completed`, cancelled → `cancelled`, aborted →
@@ -437,9 +441,11 @@ in settling or correcting still ends the action (as `error`) and frees the
 chassis. Accuracy is that of the wheel odometry. Set `trim_enabled: false` to
 report the coasted pose only.
 
-Completions wait for the MCP response that carries their `action_id`
-(`response_sent` hook), at most 2 s, because Agent Core drops completions for
-action ids it has not seen yet; a Nav2 rejection can otherwise beat the reply.
+Completions wait for the MCP response that carries their `action_id`, at most
+2 s, because Agent Core drops completions for action ids it has not seen yet; a
+Nav2 rejection can otherwise beat the reply. The accepted reply's `action_id`
+carries the runtime's `response_mark`, so `common/vendor_runtime.py` calls the
+card's `response_sent` hook right after writing the reply.
 The card logs one line per state change (goal sent, Nav2 result, correction
 pass, cancel, final status).
 

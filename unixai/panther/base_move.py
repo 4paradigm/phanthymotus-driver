@@ -41,6 +41,16 @@ RESPONSE_WAIT_S = 2.0       # longest a completion waits for its MCP response
 ZERO = (0.0,) * 6
 
 
+class ActionId(str):
+    """An action_id the MCP runtime hands back to response_sent() once the reply is written.
+
+    It serializes as the plain string; the class attribute is the opt-in mark
+    common.vendor_runtime.marked_strings looks for."""
+
+    __slots__ = ()
+    response_mark = "base_move_action"
+
+
 def _yaw(q) -> float:
     return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
@@ -128,6 +138,10 @@ class BaseMovePlugin:
         self.node = None
         self.clients = {}
         self.goal = None
+        # A goal the watchdog gave up on before Nav2 confirmed it ended. Its
+        # action is over, but the chassis stays reserved until Nav2 reports a
+        # terminal status (or rejects the late goal).
+        self.held = None
         self.last_result = None
         self.spin_speed = None
         self.generation = 0
@@ -216,8 +230,16 @@ class BaseMovePlugin:
                 raise
             self.node = node
 
+    @property
+    def busy(self) -> bool:
+        """Whether this card holds the chassis (an active goal or an unconfirmed one)."""
+        return self.goal is not None or self.held is not None
+
     def stop(self):
         result = self.cancel()
+        if result["state"] == "held":
+            # Keep the node: the late Nav2 result arrives through it.
+            return result
         if result["state"] not in ("idle",):
             # A cancel ends a correction creep at the next tick; it still waits to stop.
             deadline = time.monotonic() + 4.0 + 2 * self.settle_timeout
@@ -275,11 +297,13 @@ class BaseMovePlugin:
 
     def info(self) -> dict:
         with self.lock:
-            goal = self.goal
+            goal, held = self.goal, self.held
             return {
-                "state": "moving" if goal else ("ready" if self.node else "idle"),
+                "state": "moving" if goal else "held" if held else ("ready" if self.node else "idle"),
                 "active": None if goal is None else {
                     k: goal[k] for k in ("action_id", "action", "target", "state")},
+                "held": None if held is None else {
+                    "action_id": held["action_id"], "reason": "Nav2 has not confirmed the goal ended"},
                 "last_result": self.last_result,
                 "limits": {"max_distance_m": self.max_distance, "max_speed_mps": self.max_speed,
                            "max_angle_deg": self.max_angle,
@@ -401,6 +425,9 @@ class BaseMovePlugin:
         with self.lock:
             if self.goal is not None:
                 raise RuntimeError("a base_move is already active; cancel it first")
+            if self.held is not None:
+                raise RuntimeError("Nav2 has not confirmed that an earlier base_move ended; "
+                                   "the chassis stays reserved (see info)")
             if generation != self.generation:
                 raise RuntimeError("cancelled before the goal was sent")
             record = {"action_id": f"panther_base_move_{uuid.uuid4().hex[:12]}", "action": action,
@@ -420,7 +447,7 @@ class BaseMovePlugin:
         print(f"[base_move] {record['action_id']} {action} {target} sent to Nav2 {kind}, "
               f"allowance {allowance:.1f} s", flush=True)
         future.add_done_callback(lambda f: self._accepted(record, f))
-        return {"state": "accepted", "action_id": record["action_id"], "action": action,
+        return {"state": "accepted", "action_id": ActionId(record["action_id"]), "action": action,
                 "target": target, "time_allowance_s": round(allowance, 1), "vendor_action": kind}
 
     def _feedback(self, record, msg):
@@ -439,6 +466,7 @@ class BaseMovePlugin:
                 if handle.accepted and not cancelled:
                     record["state"] = "moving"
             if not handle.accepted:
+                self._release(record, "Nav2 rejected the late goal")
                 self._finish(record, "error", "Nav2 rejected the goal")
                 return
             handle.get_result_async().add_done_callback(lambda r: self._result(record, r))
@@ -455,8 +483,10 @@ class BaseMovePlugin:
                        6: "Nav2 aborted: obstacle ahead, time allowance exceeded or lost odometry/TF"
                        }.get(status, f"Nav2 terminal status {status}")
         except Exception as exc:
-            outcome, message = "error", f"{exc}"
+            status, outcome, message = None, "error", f"{exc}"
         print(f"[base_move] {record['action_id']} Nav2 ended: {outcome} ({message})", flush=True)
+        if status in STATUS:
+            self._release(record, f"Nav2 reported the goal {outcome}")
         self._settle_then_finish(record, outcome, message)
 
     def _settle_then_finish(self, record, status, message):
@@ -655,13 +685,23 @@ class BaseMovePlugin:
         return {"odom_available": True, "odom_distance_m": round(along, 3),
                 "odom_lateral_m": round(-dx * math.sin(start[2]) + dy * math.cos(start[2]), 3)}
 
-    def _finish(self, record, status, message, extra=None):
+    def _release(self, record, why):
+        with self.lock:
+            if self.held is not record:
+                return
+            self.held = None
+        print(f"[base_move] {record['action_id']} {why}; chassis released", flush=True)
+
+    def _finish(self, record, status, message, extra=None, hold=False):
         with self.lock:
             if self.goal is not record:
                 return
             if record.get("timeout") and extra is None:
                 status, message = "error", "driver timeout; cancellation requested"
             self.goal = None
+            if hold:
+                record["state"] = "held"
+                self.held = record
         traveled = record["feedback"]
         result = {"action": record["action"], "target": record["target"], "message": message,
                   "elapsed_s": round(time.monotonic() - record["started"], 2),
@@ -713,6 +753,14 @@ class BaseMovePlugin:
         with self.lock:
             self.generation += 1
             record = self.goal
+            if record is None and self.held is not None:
+                record = self.held
+                handle = record.get("handle")
+                if handle is not None and handle.accepted:
+                    handle.cancel_goal_async()  # ask again; the result releases the chassis
+                return {"state": "held", "action_id": record["action_id"],
+                        "error": "Nav2 has not confirmed that this goal ended, so the chassis stays "
+                                 "reserved; check the base and the vendor behavior_server, or restart the driver"}
             if record is None:
                 return {"state": "idle"}
             if record["state"] in ("settling", "trimming"):
@@ -739,20 +787,22 @@ class BaseMovePlugin:
                 return
             handle = record.get("handle")
             if handle is None and now > record["accept_deadline"]:
-                # Nav2 never answered the goal request. Free the chassis and end
-                # the action; _accepted cancels the goal if it is accepted later.
+                # Nav2 never answered the goal request. End the action but keep
+                # the chassis: the request may still arrive. _accepted then
+                # cancels it, and its terminal result releases the chassis.
                 give_up = ("error", f"Nav2 did not accept the goal within {self.accept_timeout:g} s; "
-                           "the request may still arrive and will then be cancelled; check the base")
+                           "the chassis stays reserved until Nav2 answers; check the base")
             elif record.get("timeout") and now > record["deadline"] + self.result_grace:
                 give_up = ("error", "Nav2 gave no terminal result after the driver cancelled the goal; "
-                           "check the base")
+                           "the chassis stays reserved until it does; check the base")
             elif record.get("timeout") or now <= record["deadline"]:
                 return
             else:
                 give_up = None
                 record.update(timeout=True, state="canceling")
         if give_up is not None:
-            self._finish(record, *give_up, extra={"base_stop_confirmed": False})
+            self._finish(record, *give_up, extra={"base_stop_confirmed": False, "chassis_reserved": True},
+                         hold=True)
             return
         if handle is not None and handle.accepted:
             handle.cancel_goal_async()

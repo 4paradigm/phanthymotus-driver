@@ -1134,7 +1134,7 @@ class PantherDevice:
         if owner != "controlled_spatial" and self._controlled_spatial is not None and self._controlled_spatial.nav:
             raise RuntimeError("Nav2 owns the chassis; stop navigation and await its terminal result")
         mover = self._base_move
-        if owner != "base_move" and mover is not None and mover.goal is not None:
+        if owner != "base_move" and mover is not None and mover.busy:
             raise RuntimeError("base_move owns the chassis; cancel it and await its terminal result")
         if self._drive_stop_request is not None or (owner != "base_drive" and self._drive_action_id is not None):
             raise RuntimeError("base_drive motion or its zero-output stop is still active")
@@ -1188,7 +1188,7 @@ class PantherDevice:
                 if action in ("stop", "cancel") and self._controlled_spatial is not None and self._controlled_spatial.nav:
                     return self._controlled_spatial.stop_nav()
                 mover = self._base_move
-                if action in ("stop", "cancel") and mover is not None and mover.goal is not None:
+                if action in ("stop", "cancel") and mover is not None and mover.busy:
                     return mover.cancel()
                 if action == "move":
                     self.base_check_available("base_drive")
