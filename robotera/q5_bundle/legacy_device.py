@@ -108,11 +108,7 @@ def _stop_active_mic_plugin() -> None:
     plugin = _Q5_MIC_PLUGIN
     if plugin is not None:
         try:
-            pause = getattr(plugin, "pause_for_audio", None)
-            if callable(pause):
-                pause()
-            else:
-                plugin.stop(preserve_release=True)
+            plugin.pause_for_audio()
             return
         except Exception as exc:
             print(f"[Q5AudioRoute] mic cleanup failed: {exc}", flush=True)
@@ -124,11 +120,7 @@ def _start_active_mic_plugin() -> None:
     plugin = _Q5_MIC_PLUGIN
     if plugin is not None:
         try:
-            resume = getattr(plugin, "resume_after_audio", None)
-            if callable(resume):
-                resume()
-            else:
-                plugin.start()
+            plugin.resume_after_audio()
         except Exception as exc:
             print(f"[Q5AudioRoute] mic restore failed: {exc}", flush=True)
 
@@ -226,22 +218,31 @@ def _q5_root_command(command: str) -> str:
     )
 
 
+def _q5_mic_reap_pidfile_shell(*, remove_pidfile: bool = False, settle_s: float = 0.0) -> str:
+    """Return shell lines that terminate a stale tagged q5_mic_capture PID."""
+    settle = f"\n    sleep {settle_s}" if settle_s > 0 else ""
+    cleanup = '\n  rm -f "$pidfile"' if remove_pidfile else ""
+    return f"""pidfile={shlex.quote(_Q5_MIC_PIDFILE)}
+if test -r "$pidfile"; then
+  pid=$(cat "$pidfile" 2>/dev/null || true)
+  if test -n "$pid" && test "$pid" != "$$" && test -r "/proc/$pid/cmdline" && grep -aq '^q5_mic_capture' "/proc/$pid/cmdline"; then
+    kill "$pid" 2>/dev/null || true{settle}
+  fi{cleanup}
+fi"""
+
+
 def _stop_remote_mic_capture(timeout: float = 1.5) -> None:
     """Stop only the tagged microphone process left by this driver."""
-    command = f"""pidfile={shlex.quote(_Q5_MIC_PIDFILE)}
-if test -r \"$pidfile\"; then
-  pid=$(cat \"$pidfile\" 2>/dev/null || true)
-  if test -n \"$pid\" && test \"$pid\" != \"$$\" && test -r \"/proc/$pid/cmdline\" && grep -aq '^q5_mic_capture' \"/proc/$pid/cmdline\"; then
-    kill \"$pid\" 2>/dev/null || true
-  fi
-  rm -f \"$pidfile\"
-fi
+    command = (
+        _q5_mic_reap_pidfile_shell(remove_pidfile=True)
+        + """
 for p in /proc/[0-9]*; do
-  pid=${{p##*/}}
-  if test \"$pid\" != \"$$\" && test -r \"$p/cmdline\" && grep -aq '^q5_mic_capture' \"$p/cmdline\"; then
-    kill \"$pid\" 2>/dev/null || true
+  pid=${p##*/}
+  if test "$pid" != "$$" && test -r "$p/cmdline" && grep -aq '^q5_mic_capture' "$p/cmdline"; then
+    kill "$pid" 2>/dev/null || true
   fi
 done"""
+    )
     try:
         _q5_remote_command(command, timeout=timeout)
     except Exception:
@@ -250,16 +251,10 @@ done"""
 
 def _q5_mic_capture_shell(command: str) -> str:
     """Tag the remote PCM process and reap any stale capture before exec."""
-    return f"""pidfile={shlex.quote(_Q5_MIC_PIDFILE)}
-if test -r \"$pidfile\"; then
-  pid=$(cat \"$pidfile\" 2>/dev/null || true)
-  if test -n \"$pid\" && test \"$pid\" != \"$$\" && test -r \"/proc/$pid/cmdline\" && grep -aq '^q5_mic_capture' \"/proc/$pid/cmdline\"; then
-    kill \"$pid\" 2>/dev/null || true
-    sleep 0.05
-  fi
-fi
-echo $$ > \"$pidfile\"
-exec -a q5_mic_capture python3 -u -c {shlex.quote(command)}"""
+    return (
+        _q5_mic_reap_pidfile_shell(settle_s=0.05)
+        + f'\necho $$ > "$pidfile"\nexec -a q5_mic_capture python3 -u -c {shlex.quote(command)}'
+    )
 
 
 def _stop_remote_speaker_playback() -> None:
@@ -484,6 +479,13 @@ finally:
 class MicPlugin:
     """Q5 developer-container microphone as a 16 kHz PCM stream."""
 
+    # Worst-case start budget (2s lock + 2s query + 2s quit + 5s poll + 6s probe)
+    # stays well below agent-core's 30s sensor MCP timeout.
+    _CHAT_LOCK_TIMEOUT_S = 2.0
+    _CHAT_REQUEST_TIMEOUT_S = 2.0
+    _CHAT_POLL_TIMEOUT_S = 5.0
+    _DEVICE_PROBE_TIMEOUT_S = 6.0
+
     def __init__(self, plugin_config, namespace, executor, client):
         global _Q5_MIC_PLUGIN
         del executor
@@ -500,12 +502,6 @@ class MicPlugin:
         self._channels = int(plugin_config.get("channels", 1))
         self._xos_http_base = str(plugin_config.get(
             "xos_http_base", "http://192.168.8.100:1888")).rstrip("/")
-        # Worst-case start budget (2s lock + 2s query + 2s quit + 5s poll + 6s probe)
-        # stays well below agent-core's 30s sensor MCP timeout.
-        self._chat_lock_timeout = max(0.1, float(plugin_config.get("chat_lock_timeout_s", 2.0)))
-        self._chat_request_timeout = max(0.5, float(plugin_config.get("chat_request_timeout_s", 2.0)))
-        self._chat_poll_timeout = max(1.0, float(plugin_config.get("chat_poll_timeout_s", 5.0)))
-        self._device_probe_timeout = max(1.0, float(plugin_config.get("device_probe_timeout_s", 6.0)))
         self._resolved_device = None
         self._active_device = None
         self._process = None
@@ -562,6 +558,10 @@ class MicPlugin:
                 except OSError:
                     pass
 
+    def _is_active_attempt(self, start_gen: int) -> bool:
+        """Caller must hold self._lock."""
+        return self._generation == start_gen and self._wanted and not self._running
+
     def _release_xos_chat_route(self):
         """Release XOS chat's audio route before taking ownership with live ALSA."""
         if self._cancel_event.is_set():
@@ -569,16 +569,16 @@ class MicPlugin:
         ok, error = _q5_xos_chat_set(
             self._xos_http_base,
             "/robot/chat/quit_chat?lang=zh",
-            timeout=self._chat_request_timeout,
+            timeout=self._CHAT_REQUEST_TIMEOUT_S,
         )
         if not ok:
             return False, error
         return _q5_xos_chat_wait(
             self._xos_http_base,
             False,
-            self._chat_poll_timeout,
+            self._CHAT_POLL_TIMEOUT_S,
             cancel_event=self._cancel_event,
-            request_timeout=self._chat_request_timeout,
+            request_timeout=self._CHAT_REQUEST_TIMEOUT_S,
         )
 
     def _log_status_once(self, key, message: str) -> None:
@@ -596,7 +596,7 @@ class MicPlugin:
             if _Q5_XOS_CHAT_LOCK.acquire(timeout=slice_timeout):
                 return True
             with self._lock:
-                if self._generation != start_gen or not self._wanted or self._running:
+                if not self._is_active_attempt(start_gen):
                     return False
             if remaining <= 0.0:
                 return False
@@ -612,7 +612,7 @@ class MicPlugin:
             preserve_release = self._release_xos_chat or self._wanted
             if preserve_release:
                 self._release_xos_chat = True
-        self.stop(preserve_release=preserve_release, _for_audio=True)
+        self._stop_internal(preserve_release=preserve_release, for_audio=True)
 
     def resume_after_audio(self) -> None:
         with self._lock:
@@ -659,10 +659,10 @@ class MicPlugin:
             self._abort_spawned_proc(stale_proc, stop_remote=True)
 
         try:
-            if not self._acquire_xos_chat_lock(start_gen, self._chat_lock_timeout):
+            if not self._acquire_xos_chat_lock(start_gen, self._CHAT_LOCK_TIMEOUT_S):
                 should_defer = False
                 with self._lock:
-                    if self._generation == start_gen and self._wanted and not self._running:
+                    if self._is_active_attempt(start_gen):
                         self._last_error = None
                         self._pending_message = "XOS audio route busy; waiting to start Q5 microphone"
                         self._schedule_retry()
@@ -673,18 +673,18 @@ class MicPlugin:
 
             try:
                 with self._lock:
-                    if self._generation != start_gen or not self._wanted or self._running:
+                    if not self._is_active_attempt(start_gen):
                         return
                     should_release = self._release_xos_chat
 
                 chat_on, chat_error = _q5_xos_chat_is_on(
                     self._xos_http_base,
-                    timeout=self._chat_request_timeout,
+                    timeout=self._CHAT_REQUEST_TIMEOUT_S,
                 )
                 if chat_on:
                     if not should_release:
                         with self._lock:
-                            if self._generation == start_gen and self._wanted and not self._running:
+                            if self._is_active_attempt(start_gen):
                                 self._last_error = None
                                 self._pending_message = "waiting for Q5 microphone (XOS chat active)"
                                 self._schedule_retry()
@@ -698,7 +698,7 @@ class MicPlugin:
                     ok, release_error = self._release_xos_chat_route()
                     if not ok:
                         with self._lock:
-                            if self._generation != start_gen or not self._wanted or self._running:
+                            if not self._is_active_attempt(start_gen):
                                 return
                             self._last_error = f"XOS chat did not release audio route: {release_error}"
                             self._pending_message = None
@@ -717,7 +717,7 @@ class MicPlugin:
                 _Q5_XOS_CHAT_LOCK.release()
 
             with self._lock:
-                if self._generation != start_gen or not self._wanted or self._running:
+                if not self._is_active_attempt(start_gen):
                     return
                 configured_device = self._device if self._device is not None else self._resolved_device
 
@@ -725,13 +725,13 @@ class MicPlugin:
                 if configured_device is not None:
                     device = configured_device
                 else:
-                    device = _find_remote_mic_device(timeout=self._device_probe_timeout)
+                    device = _find_remote_mic_device(timeout=self._DEVICE_PROBE_TIMEOUT_S)
                     with self._lock:
                         if self._generation == start_gen and self._device is None:
                             self._resolved_device = device
             except Exception as exc:
                 with self._lock:
-                    superseded = self._generation != start_gen or not self._wanted or self._running
+                    superseded = not self._is_active_attempt(start_gen)
                     if not superseded:
                         self._last_error = str(exc)
                         self._pending_message = None
@@ -743,7 +743,7 @@ class MicPlugin:
             command = _q5_alsa_mic_command(device, self._rate, self._channels)
             with self._spawn_lock:
                 with self._lock:
-                    if self._generation != start_gen or not self._wanted or self._running:
+                    if not self._is_active_attempt(start_gen):
                         return
                 proc = None
                 try:
@@ -753,7 +753,7 @@ class MicPlugin:
                     abort_not_wanted = False
                     aborted = False
                     with self._lock:
-                        if self._generation != start_gen or not self._wanted or self._running:
+                        if not self._is_active_attempt(start_gen):
                             abort_not_wanted = not self._wanted
                             aborted = True
                         else:
@@ -765,7 +765,7 @@ class MicPlugin:
                     superseded_not_wanted = False
                     aborted_after_check = False
                     with self._lock:
-                        if self._generation != start_gen or not self._wanted or self._running:
+                        if not self._is_active_attempt(start_gen):
                             superseded_not_wanted = not self._wanted
                             if self._process is proc:
                                 self._process = None
@@ -801,7 +801,7 @@ class MicPlugin:
                         return
                     self._log_status_once(("capture_unavailable", str(exc)), f"[MicPlugin] capture unavailable: {exc}")
                     with self._lock:
-                        if self._generation == start_gen and self._wanted and not self._running:
+                        if self._is_active_attempt(start_gen):
                             self._last_error = str(exc)
                             self._pending_message = None
                             self._schedule_retry()
@@ -922,13 +922,16 @@ class MicPlugin:
                         self._schedule_retry()
             self._terminate_process(detached)
 
-    def stop(self, *, preserve_release: bool = False, _for_audio: bool = False):
+    def stop(self):
+        self._stop_internal(preserve_release=False, for_audio=False)
+
+    def _stop_internal(self, *, preserve_release: bool = False, for_audio: bool = False):
         with self._lock:
             self._generation += 1
             self._wanted = False
             if not preserve_release:
                 self._release_xos_chat = False
-            if not _for_audio:
+            if not for_audio:
                 self._paused_for_audio = False
             self._running = False
             self._active_device = None
