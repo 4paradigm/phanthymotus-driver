@@ -24,6 +24,7 @@ from rokae.helios import spatial_map_worker as worker
 from rokae.helios.controlled_spatial import NavigationCompletion
 from rokae.helios.spatial_map import HeliosSpatialMap
 from rokae.helios.spatial_cloud import XYZ, read_pcd, save_pcd
+from rokae.helios.spatial_state import ChassisMapState, UiDatagram
 from test_helios_joints import wait_for
 
 
@@ -593,8 +594,8 @@ def test_loaded_map_tags_and_exported_preview(vmr_sensor, monkeypatch):
     assert control("list_tags")["tags"] == []
     sensor.chassis.snapshot.return_value["chassis"]["located"] = True
     sensor.chassis.snapshot.return_value["chassis"]["mapping"] = None
-    assert "localization" in control("tag_place", name="desk")["error"]
-    assert "localization" in control("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    assert "mapping state" in control("tag_place", name="desk")["error"]
+    assert "mapping state" in control("navigate_to_pose", x=1, y=0, yaw=0)["error"]
     sensor.chassis.snapshot.return_value["chassis"]["mapping"] = False
     assert control("tag_place", name="desk")["status"] == "tagged"
 
@@ -721,6 +722,108 @@ def init_client(config):
     out, err = capfd.readouterr()
     assert r"map service is offline\n" in out and "tail" not in out
     assert "vendor telemetry stdout" in out and "vendor telemetry stderr" in err
+
+
+def test_navigation_with_sparse_chassis_mapping_flag(vmr_sensor, mcp_http, acp_posts):
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    parse = ChassisMapState()
+    base = UiDatagram()
+    location = base.robot_base.locate
+    location.locate = 1
+    location.current_state.x = 0
+
+    def feedback(pool):
+        location.update_time += 1
+        base.robot_base.data_pool = json.dumps(pool)
+        state = parse(base.SerializeToString())
+        vmr_sensor.chassis.snapshot.return_value = {"available": True, "chassis": state}
+
+    feedback({"map_scan_plane": "0"})
+    assert call("tag_place", name="desk")["status"] == "tagged"
+    goal = call("navigate_to_tag", tag_name="desk")
+    assert call("pause_nav")["status"] == "paused"
+    for flag in ("1", 1):
+        feedback({"mapping": flag})
+        assert "mapping" in call("resume_nav")["error"]
+    for pool in ({}, {"mapping": "unknown"}, {"mapping": None}):
+        feedback(pool)
+        assert "mapping state" in call("resume_nav")["error"]
+    feedback({"map_scan_plane": "0"})
+    vmr_sensor.chassis.snapshot.return_value["available"] = False
+    assert "localization" in call("resume_nav")["error"]
+    location.locate = 3
+    feedback({"map_scan_plane": "0"})
+    assert "localization" in call("resume_nav")["error"]
+    location.locate = 1
+    feedback({"map_scan_plane": "0"})
+    assert call("resume_nav")["status"] == "resumed"
+    assert call("stop_nav")["status"] == "stopped"
+    assert acp_posts.get(timeout=4)[1]["action_id"] == goal["action_id"]
+    assert call("start_mapping", map_name="survey")["status"] == "mapping"
+    assert "mapping" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+
+
+@pytest.mark.parametrize("message", [None, ""])
+def test_vmr_error_without_text_is_terminal(vmr_sensor, mcp_http, acp_posts, message):
+    sdk = vmr_sensor._sdk / "nav.py"
+    sdk.write_text(sdk.read_text().replace("err_message='no route'", f"err_message={message!r}"))
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    failed = call("navigate_to_pose", x=3, y=0, yaw=0)
+    _, reply = acp_posts.get(timeout=4)
+    assert (reply["action_id"], reply["status"]) == (failed["action_id"], "error")
+    assert reply["result"]["error"] == "VMR navigation failed (code 8)"
+    assert not reply["result"].get("outcome_unknown")
+    next_goal = call("navigate_to_pose", x=1, y=0, yaw=0)
+    _, reply = acp_posts.get(timeout=4)
+    assert (reply["action_id"], reply["status"]) == (next_goal["action_id"], "completed")
+
+
+def test_mcp_cloud_save_serializes_recording_finalization(vmr_sensor, mcp_http, monkeypatch):
+    control, _ = mcp_http
+    def view(action, **args):
+        return control(action, tool_name=vmr_sensor.PREFIX, **args)
+
+    view("record_cloud", map_name="survey")
+    wait_for(lambda: bool(vmr_sensor.voxels))
+    writing, release, queued = threading.Event(), threading.Event(), threading.Event()
+    writes = []
+    operations = vmr_sensor._operations
+
+    def save(path, points):
+        writes.append(points)
+        if len(writes) == 1:
+            writing.set()
+            assert release.wait(5)
+        save_pcd(path, points)
+
+    def enter():
+        if writing.is_set():
+            queued.set()
+        return operations.__enter__()
+
+    gate = MagicMock(wraps=operations)
+    gate.__enter__.side_effect = enter
+    gate.__exit__.side_effect = operations.__exit__
+    monkeypatch.setattr(vmr_sensor, "_operations", gate)
+    monkeypatch.setattr("rokae.helios.spatial_map.save_pcd", save)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        saving = pool.submit(view, "save_cloud")
+        try:
+            assert writing.wait(3)
+            stopping = pool.submit(view, "stop_record_cloud")
+            assert queued.wait(3)
+            assert len(writes) == 1 and vmr_sensor.recording == "survey"
+        finally:
+            release.set()
+        assert saving.result(timeout=3)["saved"]
+        assert stopping.result(timeout=3)["saved"]
+    assert len(writes) == 2
+    with vmr_sensor.cloud_path("survey").open("rb") as stream:
+        assert read_pcd(stream) == writes[-1]
 
 
 def test_repeat_record_keeps_the_same_unsaved_points(vmr_sensor, monkeypatch):

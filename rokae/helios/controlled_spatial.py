@@ -181,10 +181,10 @@ class ControlledSpatial:
                     angle = math.atan2(dy, dx) - pose["yaw"]
                     tag.update(distance=round(math.hypot(dx, dy), 2), bearing=bearings[math.floor(angle / (math.pi/4) + .5) % 8])
             return {"tags": tags, "map": name}
-        if not pose:
-            raise ValueError("No fresh map pose")
         if action != "tag_place" or not self.building:
             self.require_localization(sensor)
+        if not pose:
+            raise ValueError("No fresh map pose")
         if action == "tag_place":
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO tags VALUES (?,?,?,?,?,?)",
@@ -216,6 +216,9 @@ class ControlledSpatial:
 
     def require_localization(self, sensor):
         chassis = sensor.chassis.snapshot()
-        if (self.building or not chassis["available"] or not chassis["chassis"].get("located")
-                or chassis["chassis"].get("mapping") is not False):
+        if self.building or (chassis["available"] and chassis["chassis"].get("mapping")):
+            raise ValueError("Finish mapping before using the active map")
+        if not chassis["available"] or not chassis["chassis"].get("located"):
             raise ValueError("Load a map and wait for chassis localization")
+        if chassis["chassis"].get("mapping") is not False:
+            raise ValueError("Chassis mapping state unavailable")

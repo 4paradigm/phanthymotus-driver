@@ -29,7 +29,9 @@ class ChassisMapState:
         pool = json.loads(base.data_pool or "{}")
         if not isinstance(pool, dict):
             raise ValueError("invalid chassis data pool")
-        mapping = {"0": False, "1": True}.get(str(pool.get("mapping")))
+        # The VMR industrial monitor uses Number(dataPool.mapping) === 1.
+        # A populated pool omits this flag outside mapping. An empty pool gives no state.
+        mapping = {"0": False, "1": True}.get(str(pool.get("mapping", 0))) if pool else None
         pose = loc.current_state
         located = (loc.locate == 1 and loc.HasField("current_state")
                    and all(math.isfinite(v) for v in (pose.x, pose.y, pose.theta)))

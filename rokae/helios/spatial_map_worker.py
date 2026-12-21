@@ -116,8 +116,10 @@ class Navigation:
             return
         try:
             result = future.result()
-            error = result.err_message if result.err_code else None
-            cancelled = result.err_code and any(word in error.casefold() for word in ("cancel", "取消"))
+            error = None
+            if result.err_code:
+                error = result.err_message or f"VMR navigation failed (code {result.err_code})"
+            cancelled = error is not None and any(word in error.casefold() for word in ("cancel", "取消"))
         except asyncio.CancelledError:
             cancelled, error = True, "cancelled"
         except Exception as exc:
