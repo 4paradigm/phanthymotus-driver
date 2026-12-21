@@ -112,7 +112,13 @@ def main():
 
             serve(Client(), robot_wire, requests, reply)
         except Exception as exc:
-            reply({"error": str(exc) or type(exc).__name__})
+            # The parent may have closed the socketpair while we were working
+            # (e.g. a cancelled action). A dead peer must not produce an
+            # uncaught traceback into the container log.
+            try:
+                reply({"error": str(exc) or type(exc).__name__})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return 1
     return 0
 

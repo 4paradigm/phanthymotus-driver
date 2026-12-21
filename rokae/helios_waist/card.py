@@ -323,7 +323,11 @@ class WaistCard:
                 self._cancel.set()
             pool, self._pool = self._pool, None
         if pool is not None:
-            pool.shutdown(wait=True, cancel_futures=True)
+            # Do not block the MCP reply on the in-flight action's teardown
+            # (safe_stop + lease release + ACP delivery can exceed the HTTP
+            # timeout). The cancel was signalled above; the job's own completion
+            # reports the teardown. Non-waiting shutdown lets stop() return now.
+            pool.shutdown(wait=False, cancel_futures=True)
         with self._lock:
             active = self._active
         if not active:

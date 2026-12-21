@@ -84,9 +84,28 @@ standard error remain available for logs without descriptor replacement.
 
 ## Validation
 
-Only read-only status was verified on the robot before this PR: body soft limits
-return four axes and the card registers in Core. Waist motion, body power and
-the body collision boundary were not exercised while the robot was in use.
+### On-robot
+
+Verified on a ROKAE Helios-2.1 (ms-1826) with image `release.261221.2a3da6f` and
+Core `release.261125.a391872`, area cleared and a physical e-stop present. Actions
+were issued from the canvas; each `action_complete` was `completed`, and angles
+were read from `status.angles_deg` before and after:
+
+| Action | Observed (before → after) |
+|---|---|
+| `power_on` | `powered false→true`, `system_state 0→1` |
+| `set_leg_height` | `[-32.5, 65, -32.5] → [-6.5, 13, -6.5]` |
+| `rotate_waist_relative` | `j4 0 → 90` |
+| `home_waist_yaw` | `j4 90 → 0` |
+| `home_leg_lift` | `[-6.5, 13, -6.5] → [-65, 130, -65]` |
+| `power_off` | `powered true→false` |
+
+Every `status` during the run reported `not_ready=null`. The 100% speed / 180°
+preset envelope was exercised in this run (90° yaw sweep, full leg-lift cycle).
+Body collision detection and the body safety monitor remain vendor configuration;
+this driver does not enable them.
+
+### Hardware-free regression
 
 Hardware-free regression coverage includes action validation, unsupported-action
 dispatch, soft limits, active-action exclusion, cancellation and lifecycle
