@@ -179,9 +179,16 @@ class InexWaistSession:
             raise RuntimeError(message["error"])
         return message
 
-    async def _native_command(self, action, args=()):
+    async def _native_command(self, action, args=(), *, require_lease=True):
         if self.native is None:
             raise RuntimeError("native iNex worker is not open")
+        # Attacker/other-HMI control changes arrive on the WebSocket and are
+        # only noticed by receive(). Re-confirm the lease immediately before
+        # any mutating native command so we never drive load/start/power after
+        # control was lost. safe_stop's halt/cancel pass require_lease=False:
+        # an emergency stop must work even if the lease is gone.
+        if require_lease:
+            await self.renew_lease()
         payload = json.dumps([action, args], allow_nan=False).encode() + b"\n"
         self.native_writer.write(payload)
         await asyncio.wait_for(self.native_writer.drain(), 1)
@@ -490,8 +497,8 @@ class InexWaistSession:
             raise
         if cancel.is_set():
             try:
-                await self._native_command("cancel")
-                plan = await self._native_command("query")
+                await self._native_command("cancel", require_lease=False)
+                plan = await self._native_command("query", require_lease=False)
                 if plan.get("waypoint_total") != 0 or plan.get("global_active"):
                     raise RuntimeError("waist queue clear was not confirmed")
             except Exception as exc:
@@ -554,7 +561,7 @@ class InexWaistSession:
             return
         errors = []
         try:
-            await self._native_command("halt")
+            await self._native_command("halt", require_lease=False)
         except Exception as exc:
             errors.append(f"halt failed ({type(exc).__name__}: {exc})")
         deadline = time.monotonic() + SAFE_STOP_TIMEOUT_S
@@ -573,12 +580,12 @@ class InexWaistSession:
         if not standstill:
             errors.append("waist did not reach standstill within the stop timeout")
         try:
-            await self._native_command("cancel")
+            await self._native_command("cancel", require_lease=False)
         except Exception as exc:
             errors.append(f"cancel failed ({type(exc).__name__}: {exc})")
         plan = None
         try:
-            plan = await self._native_command("query")
+            plan = await self._native_command("query", require_lease=False)
         except Exception as exc:
             errors.append(f"queue query failed ({type(exc).__name__}: {exc})")
         if plan is not None and (plan.get("global_active") or plan.get("waypoint_total")):

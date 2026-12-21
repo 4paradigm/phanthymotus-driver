@@ -331,6 +331,24 @@ def test_malformed_or_rejected_native_reply_fails(raw):
         native_rpc(raw=raw).start_waypoints()
 
 
+def test_mutating_native_command_renews_lease_but_stop_does_not():
+    async def run():
+        session = controller.InexWaistSession()
+        session.native = object()
+        writer = SimpleNamespace(write=lambda payload: None, drain=AsyncMock())
+        session.native_writer = writer
+        session.renew_lease = AsyncMock()
+        session._native_reply = AsyncMock(return_value={"result": {"mode": 1}})
+
+        await session._native_command("start")
+        session.renew_lease.assert_awaited_once()
+        session.renew_lease.reset_mock()
+        await session._native_command("halt", require_lease=False)
+        session.renew_lease.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_metadata_ports_match_and_lifecycle_schema(waist):
     root = Path(__file__).resolve().parents[1] / "rokae/helios_waist"
     config = yaml.safe_load((root / "config.yaml").read_text())
@@ -340,15 +358,15 @@ def test_metadata_ports_match_and_lifecycle_schema(waist):
     assert waist[0].get_tool()["inputSchema"]["x-resource"] == "waist"
 
 
-def test_registration_rejects_http_when_ca_pinned(monkeypatch):
-    from common import vendor_runtime
+def test_bad_registration_config_does_not_raise(monkeypatch):
+    from rokae.helios_waist import registration
+    # Registration must never block the MCP endpoint: a bad URL / missing CA
+    # is reported and skipped, not raised into main() before serve_forever().
     monkeypatch.setenv("AGENT_CORE_URL", "http://localhost:15678")
-    with pytest.raises(RuntimeError, match="https"):
-        vendor_runtime.start_registration(15752, {}, "rokae-helios-waist",
-                                          ca_cert="/fake/ca.pem")
-    # Legacy callers without ca_cert keep the old unauthenticated behaviour.
+    assert registration.start_registration(15752, {}, "rokae-helios-waist",
+                                           ca_cert="/fake/ca.pem") is None
     monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
-    vendor_runtime.start_registration(15752, {}, "legacy-driver")
+    assert registration.start_registration(15752, {}, "rokae-helios-waist") is None
 
 
 def test_close_cancels_heartbeat_before_release():
@@ -406,8 +424,10 @@ def test_worker_socket_ipc_is_independent_of_sdk_stdout(tmp_path, monkeypatch, c
         try:
             await session.open_worker("ws://localhost:8888/ws", str(sdk), str(machine_id))
             # The SDK writes to stdout unconditionally; the socketpair channel
-            # must still deliver the native reply intact.
-            assert await session._native_command("start") == {"mode": 1, "motion_active": 1}
+            # must still deliver the native reply intact. No lease here (this
+            # test only opens the worker), so skip the lease check.
+            assert await session._native_command("start", require_lease=False) == {
+                "mode": 1, "motion_active": 1}
         finally:
             await session.close()
 
@@ -473,7 +493,7 @@ def test_cancel_after_load_clears_queue_without_start():
         cancel = threading.Event()
         calls = []
 
-        async def native(action, args=()):
+        async def native(action, args=(), require_lease=True):
             calls.append(action)
             if action == "load":
                 cancel.set()
@@ -504,7 +524,7 @@ def test_safe_stop_rejects_nonempty_queue():
             "query": {"global_active": 0, "planner_state": 0, "waypoint_total": 1},
         }
 
-        async def native(action, args=()):
+        async def native(action, args=(), require_lease=True):
             return replies[action]
 
         session._native_command = native
@@ -873,7 +893,7 @@ def test_move_cleans_up_when_start_rpc_fails():
             speeds_deg_s=(0, 0, 0, 0), angles_deg=(0, 0, 0, 0)))
         session.rpc = AsyncMock(return_value={})
 
-        async def native(action, args=()):
+        async def native(action, args=(), require_lease=True):
             calls.append(action)
             if action == "start":
                 raise TimeoutError("start reply lost")
@@ -899,7 +919,7 @@ def test_safe_stop_cancels_even_when_halt_fails():
         session.sample = AsyncMock(return_value=SimpleNamespace(
             planner_state=0, global_active=0, speeds_deg_s=(0, 0, 0, 0)))
 
-        async def native(action, args=()):
+        async def native(action, args=(), require_lease=True):
             calls.append(action)
             if action == "halt":
                 raise TimeoutError("halt reply lost")
@@ -925,7 +945,7 @@ def test_safe_stop_rejects_no_standstill(monkeypatch):
         session.sample = AsyncMock(return_value=SimpleNamespace(
             planner_state=1, global_active=1, speeds_deg_s=(1, 1, 1, 1)))
 
-        async def native(action, args=()):
+        async def native(action, args=(), require_lease=True):
             calls.append(action)
             if action == "query":
                 return {"global_active": 0, "waypoint_total": 0}

@@ -18,7 +18,7 @@ rokae-helios-waist:
       bind:
         create_host_path: false
     - type: bind
-      source: ${HELIOS_CORE_CA_HOST_PATH:-/opt/phanthy-motus/data/certs/cert.pem}
+      source: ${HELIOS_CORE_CA_FILE:-/opt/phanthy-motus/data/certs/cert.pem}
       target: /run/helios-core-ca/cert.pem
       read_only: true
       bind:
@@ -31,7 +31,7 @@ rokae-helios-waist:
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
     - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
-    - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://127.0.0.1:8888/ws}
+    - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
     - HELIOS_INEX_SDK_ROOT=/opt/helios-inex-sdk
     - HELIOS_MACHINE_ID_FILE=/opt/helios-machine-id
     - AGENT_CORE_CA_CERT=/run/helios-core-ca/cert.pem

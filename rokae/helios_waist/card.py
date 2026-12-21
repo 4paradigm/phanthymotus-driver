@@ -483,11 +483,15 @@ class WaistCard:
         # before _deliver leaves a window where a client that polls status sees
         # the card idle and starts the next action while this one's iNex session
         # is still tearing down -> overlapping sessions and cleanup failures.
-        self._deliver(job["action_id"], status, result)
-        with self._lock:
-            if self._job is job:
-                self._job = None
-            self._active = False
+        try:
+            self._deliver(job["action_id"], status, result)
+        finally:
+            # Always release the busy flag even if completion reporting fails
+            # (e.g. missing CA), so a misconfiguration cannot wedge the card.
+            with self._lock:
+                if self._job is job:
+                    self._job = None
+                self._active = False
 
     def _request_stop(self):
         with self._lock:
@@ -637,12 +641,12 @@ class WaistCard:
             return
         ca = os.environ.get("AGENT_CORE_CA_CERT")
         if not ca:
-            print(f"[waist] AGENT_CORE_CA_CERT missing; {action_id} not reported", flush=True)
-            return
+            # Fail loudly instead of silently dropping the completion: otherwise
+            # the agent waits out the whole x-completion timeout with no error.
+            raise RuntimeError("AGENT_CORE_CA_CERT is required to report completion")
         url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
         if urllib.parse.urlsplit(url).scheme != "https":
-            print(f"[waist] AGENT_CORE_URL must use https; {action_id} not reported", flush=True)
-            return
+            raise RuntimeError("AGENT_CORE_URL must use https to report completion")
         context = ssl.create_default_context(cafile=ca)
         context.check_hostname = False
         payload = {"action_id": action_id, "status": status, "result": result,

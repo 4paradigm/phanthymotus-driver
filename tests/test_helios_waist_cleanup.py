@@ -305,7 +305,7 @@ def test_deployment_guards_ca_and_power_cleanup_deadline():
     assert ca["read_only"] is True
     assert ca["bind"]["create_host_path"] is False
     assert ca["source"] == (
-        "${HELIOS_CORE_CA_HOST_PATH:-/opt/phanthy-motus/data/certs/cert.pem}"
+        "${HELIOS_CORE_CA_FILE:-/opt/phanthy-motus/data/certs/cert.pem}"
     )
     machine_mounts = [
         volume for volume in volumes

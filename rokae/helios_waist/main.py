@@ -9,9 +9,10 @@ import signal
 import threading
 from http.server import ThreadingHTTPServer
 
-from common.vendor_runtime import DriverBundle, load_config, make_handler, start_registration
+from common.vendor_runtime import DriverBundle, load_config, make_handler
 
 from .card import WaistCard
+from .registration import start_registration
 
 
 def main():
