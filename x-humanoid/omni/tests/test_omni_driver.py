@@ -47,7 +47,7 @@ from light import LightPlugin
 from loco import LocoPlugin, SmartMotionPlugin
 from loco_servo import OmniLocoServoPlugin, build_descriptor
 import main as omni_main
-from omni_state import LocoStatePlugin, OmniTelemetryHub, StatePlugin, classify_posture
+from omni_state import LocoStatePlugin, OmniTelemetryHub, StatePlugin, classify_posture, estimate_13s_soc_pct
 
 
 # ── Helpers & Fakes ──────────────────────────────────────────────────────────
@@ -255,6 +255,42 @@ def test_all_data_json_sensor_payloads_are_strictly_flat_scalars():
     assert payloads["loco_state"]["vyaw_degs"] == pytest.approx(math.degrees(0.35), abs=0.05)
     assert payloads["loco_state"]["authority"] == "AUTO"
     assert payloads["loco_state"]["fsm_state"] == FSM_LOCO_MODE
+    # BMS active (soc_pct=80.0) -> soc_source == "bms"
+    assert payloads["battery"]["soc_pct"] == 80.0
+    assert payloads["battery"]["soc_source"] == "bms"
+    assert payloads["battery"]["soc_est_pct"] == pytest.approx(54.2, abs=0.5)
+
+
+def test_battery_13s_voltage_soc_fallback_for_racing_pack():
+    """When racing battery pack lacks BMS telemetry (soc=0, ver=0), fall back to calibrated 13S SOC."""
+    assert estimate_13s_soc_pct(54.6) == 100.0
+    assert estimate_13s_soc_pct(53.9) == 99.0
+    assert estimate_13s_soc_pct(49.4) == 55.0
+    assert estimate_13s_soc_pct(48.8) == pytest.approx(51.1, abs=0.5)
+    assert estimate_13s_soc_pct(45.8) == 30.0
+    assert estimate_13s_soc_pct(41.6) == 0.0
+    assert estimate_13s_soc_pct(0.0) is None
+
+    hub = OmniTelemetryHub(ros2=None)
+    state = StatePlugin({}, "omni_test", None, hub)
+    # Reproduce live omni-87 racing pack GS-07 V1.4: master_battery_voltage=48.8V, soc=0, soh=0, ver=0
+    hub.ingest_power_dict({
+        "battery_installed": 2,
+        "battery_working": 1,
+        "master_battery": {
+            "voltage": 48.8, "current": 0.0, "soc_pct": 0.0,
+            "soh": 0, "sop": 0, "temperature1": 0, "temperature2": 0, "warn": 0, "version": 0,
+        },
+        "little_battery": {"voltage": 0.0, "current": 0.0, "soc_pct": 0.0},
+        "estop": {"active": False, "is_estop": False, "is_remote_estop": False, "estop_sta": 0},
+        "is_power_on": True,
+        "bus": {"voltage": 48.8, "current": 0.0},
+    })
+    bat = state.build_battery_payload()
+    assert bat["soc_source"] == "voltage_est_13s"
+    assert bat["soc_bms_raw_pct"] == 0.0
+    assert bat["soc_pct"] == pytest.approx(51.1, abs=0.5)
+    assert bat["soc_est_pct"] == bat["soc_pct"]
 
 
 # ── 2. motus.odom/1 Contract (LocoStatePlugin) ───────────────────────────────
@@ -752,9 +788,15 @@ def test_fsm_state_resolution_when_walk_mode_stuck_at_zero():
     for mid, m in body["motors_by_id"].items():
         m["q"] = 0.42
 
-    # 1) PASSIVE: /body/cmd_ctrl commands kp=0.0 (even if pos happens to be near default!) -> FSM_PASSIVE
+    # 1a) PASSIVE (live omni-87 signature): /body/cmd_ctrl mirrors actual q with real.kp=200 (spring torque=0)
     kp_zero = {mid: 0.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
     kp_active = {mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+    passive_q = {mid: 0.42 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+    hub.ingest_cmd_ctrl_dict(passive_q, kp_by_id=kp_active)
+    fsm_live_p, src_live_p = hub.resolve_fsm_state()
+    assert fsm_live_p == FSM_PASSIVE and src_live_p == "cmd_ctrl_passive"
+
+    # 1b) PASSIVE (kp=0 variant): even if pos happens to match default angles, kp=0 -> FSM_PASSIVE
     hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_zero)
     fsm, src = hub.resolve_fsm_state()
     assert fsm == FSM_PASSIVE and src == "cmd_ctrl_kp_zero"

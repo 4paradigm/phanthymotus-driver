@@ -81,9 +81,10 @@ plugins:
     dry_run: true
     rotate_only: false
     expected_hz: 10.0
-    # Estimated defaults (verify on real hardware):
-    # watchdog_ms=300 (3 ticks @ 10Hz, < rl_control's 500ms cmd_vel timeout)
-    # max_obs_age_ms=500 (5 ticks @ 10Hz, aligned with motus.control/1 convention)
+    # Vendor config basis verified on omni-87 (ros2ws/install/omni_rl_sdk/python):
+    # - watchdog_ms=300: matches LocoMode.yaml deployment_safety.watchdog_persist_time=0.30s
+    #   and stays below FSM/config/ros_service.yaml cmd_vel_timeout=0.5s (500ms)
+    # - max_obs_age_ms=500: matches ros_service.yaml cmd_vel_timeout=0.5s (500ms)
     watchdog_ms: 300
     max_obs_age_ms: 500
     max_vx_forward: 0.6
@@ -93,7 +94,8 @@ plugins:
     vx_accel: 0.8
     vy_accel: 0.5
     wz_accel: 1.5
-    # Standstill deadband floor (LocoMode.yaml cmd_deadzone=0.05; verify on real hardware)
+    # Standstill deadband floor: verified in active LocoMode.yaml (cmd_deadzone: 0.05,
+    # gait.stand_cmd_threshold: 0.05); confirm physical launch threshold during walk trial.
     min_vx: 0.05
     min_vy: 0.05
     min_wz: 0.05

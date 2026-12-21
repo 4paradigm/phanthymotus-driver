@@ -109,6 +109,46 @@ _RC_KEY_NAMES: dict[int, str] = {
 }
 
 
+# Empirical 13S (48V nominal, 54.6V full) voltage-to-SOC table calibrated directly
+# from 34 historical rosbags recorded on omni-87 (46 BMS SOC levels 30%..99% at
+# resting discharge -1.9..-2.8 A; max observed 54.40V @ 97-99% SOC; charger TA300
+# Robot 13S-16S). Lower knee <30% follows standard 13S LiPo/NCM cutoff (3.20 V/cell).
+_OMNI_13S_OCV_TABLE: tuple[tuple[float, float], ...] = (
+    (41.60, 0.0),    # 3.20 V/cell cutoff
+    (42.90, 5.0),    # 3.30 V/cell
+    (43.80, 10.0),   # 3.37 V/cell
+    (44.85, 20.0),   # 3.45 V/cell
+    (45.80, 30.0),   # omni-87 BMS median @ -2.1A
+    (47.40, 42.0),   # 3.65 V/cell
+    (49.40, 55.0),   # omni-87 BMS median @ -2.7A
+    (50.30, 63.0),   # omni-87 BMS median @ -2.3A
+    (51.80, 75.0),   # omni-87 BMS median @ -1.9A
+    (52.60, 80.0),   # omni-87 BMS median @ -2.3A
+    (52.90, 90.0),   # omni-87 BMS median @ -2.7A
+    (53.20, 95.0),   # omni-87 BMS median @ -2.3A
+    (53.90, 99.0),   # omni-87 BMS median @ -1.9A
+    (54.60, 100.0),  # 4.20 V/cell full charge
+)
+
+
+def estimate_13s_soc_pct(voltage_v: float | None) -> float | None:
+    """Piecewise-linear 13S battery SOC estimate (%) from pack/bus voltage."""
+    if voltage_v is None:
+        return None
+    v = float(voltage_v)
+    if not math.isfinite(v) or v < 20.0:
+        return None
+    if v <= _OMNI_13S_OCV_TABLE[0][0]:
+        return 0.0
+    if v >= _OMNI_13S_OCV_TABLE[-1][0]:
+        return 100.0
+    for (v0, s0), (v1, s1) in zip(_OMNI_13S_OCV_TABLE, _OMNI_13S_OCV_TABLE[1:]):
+        if v0 <= v <= v1:
+            t = (v - v0) / (v1 - v0)
+            return round(s0 + t * (s1 - s0), 1)
+    return None
+
+
 def _short_joint_key(joint_name: str) -> str:
     return joint_name[:-6] if joint_name.endswith("_joint") else joint_name
 
@@ -523,6 +563,7 @@ class OmniTelemetryHub:
                 "temperature1": int(msg.master_battery_temperature1),
                 "temperature2": int(msg.master_battery_temperature2),
                 "warn": int(msg.master_battery_warn),
+                "version": int(getattr(msg, "master_battery_version", 0)),
             },
             "little_battery": {
                 "voltage": round(float(msg.little_battery_voltage), 3),
@@ -689,33 +730,31 @@ class OmniTelemetryHub:
                     if cmd_prev else 0.0
                 )
                 kp_vals = [cmd_kp[mid] for mid in present if cmd_kp and mid in cmd_kp]
-                if kp_vals:
-                    # Definitive hardware signature from PassiveMode.py vs FixedPose.py/LocoMode.py:
-                    # PassiveMode commands kp=0.0 on all joints; FixedPose/LocoMode command kp>0.
-                    if max(kp_vals) <= 1e-3:
-                        return FSM_PASSIVE, "cmd_ctrl_kp_zero"
-                    if tracked in (FSM_LOCO_MODE, FSM_RUN_MODE) and (err_default > 0.03 or cmd_delta > 0.005):
-                        return tracked, "tracked+cmd_ctrl"
-                    if err_default <= 0.03 and cmd_delta <= 0.005:
-                        return FSM_FIXED_POSE, "cmd_ctrl_fixed_pose"
-                    if tracked in (FSM_FIXED_POSE, FSM_LOCO_MODE, FSM_RUN_MODE):
-                        return tracked, "tracked+cmd_ctrl"
-                    return FSM_TRANSITIONAL, "cmd_ctrl_active_kp"
-
                 motors_by_id = (body or {}).get("motors_by_id") or {}
                 present_actual = [mid for mid in present if mid in motors_by_id]
                 err_actual = (
                     max(abs(cmd_ctrl[mid] - float(motors_by_id[mid]["q"])) for mid in present_actual)
                     if present_actual else None
                 )
+                # 1) Zero stiffness (kp == 0) is always definitively PASSIVE.
+                if kp_vals and max(kp_vals) <= 1e-3:
+                    return FSM_PASSIVE, "cmd_ctrl_kp_zero"
+                # 2) Tracked LOCO_MODE / RUN_MODE once policy output diverges from static FixedPose.
                 if tracked in (FSM_LOCO_MODE, FSM_RUN_MODE) and (err_default > 0.03 or cmd_delta > 0.005):
                     return tracked, "tracked+cmd_ctrl"
+                # 3) Constant command matching all 6 key FixedPose targets -> FIXEDPOSE
+                #    (works even after actual q has converged to FIXED_POSE_TARGET_BY_MOTOR_ID).
                 if err_default <= 0.03 and cmd_delta <= 0.005:
                     return FSM_FIXED_POSE, "cmd_ctrl_fixed_pose"
+                # 4) Verified live on omni-87: active omni_rl_sdk PassiveMode keeps real.kp
+                #    (200/150/20/50) while mirroring actual joint q (|pos - q| < 0.001 rad) so
+                #    spring torque kp*(pos-q) == 0.
                 if err_actual is not None and err_actual <= 0.02 and tracked in (None, FSM_PASSIVE):
                     return FSM_PASSIVE, "cmd_ctrl_passive"
                 if tracked is not None:
                     return tracked, "tracked+cmd_ctrl"
+                if kp_vals:
+                    return FSM_TRANSITIONAL, "cmd_ctrl_active_unknown"
 
         if tracked is not None:
             return tracked, "tracked_event"
@@ -839,7 +878,10 @@ class StatePlugin:
                 "name": "battery",
                 "type": "sensor",
                 "multiInstance": False,
-                "description": f"Omni main/backup battery voltage, current, SOC, temperature, warnings and estop flag on {self._topics['battery']}",
+                "description": (
+                    f"Omni main/backup battery voltage, current, BMS SOC (or calibrated 13S voltage SOC fallback "
+                    f"for racing packs without BMS), temperature, warnings and estop flag on {self._topics['battery']}"
+                ),
                 "inputSchema": {"type": "object", "properties": {}},
                 "topic_out": [{"topic": self._topics["battery"], "format": "data/json"}],
             },
@@ -1107,12 +1149,36 @@ class StatePlugin:
         master = power.get("master_battery") or {}
         little = power.get("little_battery") or {}
         estop = power.get("estop") or {}
+        bus = power.get("bus") or {}
+
+        voltage_v = master.get("voltage")
+        if (voltage_v is None or float(voltage_v) <= 0.0) and bus.get("voltage"):
+            voltage_v = bus.get("voltage")
+        bms_soc = float(master.get("soc_pct") or 0.0)
+        bms_ver = int(master.get("version") or 0)
+        soh = int(master.get("soh") or 0)
+        bms_active = (bms_soc > 0.0) or (bms_ver > 0) or (soh > 0)
+
+        soc_est = estimate_13s_soc_pct(voltage_v)
+        if bms_active:
+            soc_pct = round(bms_soc, 1)
+            soc_source = "bms"
+        elif soc_est is not None:
+            soc_pct = soc_est
+            soc_source = "voltage_est_13s"
+        else:
+            soc_pct = 0.0
+            soc_source = "unavailable"
+
         return {
             "battery_installed": power.get("battery_installed"),
             "battery_working": power.get("battery_working"),
-            "voltage_v": master.get("voltage"),
+            "voltage_v": voltage_v,
             "current_a": master.get("current"),
-            "soc_pct": master.get("soc_pct"),
+            "soc_pct": soc_pct,
+            "soc_source": soc_source,
+            "soc_bms_raw_pct": round(bms_soc, 1),
+            "soc_est_pct": soc_est,
             "soh": master.get("soh"),
             "sop": master.get("sop"),
             "temperature1_c": master.get("temperature1"),
