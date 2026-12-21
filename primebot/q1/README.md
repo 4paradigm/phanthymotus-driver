@@ -540,8 +540,8 @@ The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base
 The standard Q1 bundle extends the existing `action_recording` teaching card
 with local variable-speed capture/replay actions and pairs it with
 `motion_speed_control` (no standalone `upper_replay` card).
-Both G1 and Q1 drivers use the replay clock in `common/replay_tempo.py` and the
-same eight presets. The speed card declares its own `q1_replay_tempo` resource:
+The Q1 driver uses the replay clock in `primebot/q1/replay_tempo.py` with the
+same eight presets as G1. The speed card declares its own `q1_replay_tempo` resource:
 it changes only the clock of the active newly captured local replay
 (`action_recording.play_replay`), does not acquire either arm or the waist, and
 cannot retime the firmware's PlayCustomMotion (`play_recording`), gestures,

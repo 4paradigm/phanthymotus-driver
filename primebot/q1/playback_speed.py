@@ -4,7 +4,7 @@ import time
 from uuid import uuid4
 
 from common.snapshot_archive import acp_notify
-from common.replay_tempo import ReplayTempo, SPEED_PRESETS, validate_speed_scale
+from replay_tempo import ReplayTempo, SPEED_PRESETS, validate_speed_scale
 
 
 class PlaybackSpeedCard:

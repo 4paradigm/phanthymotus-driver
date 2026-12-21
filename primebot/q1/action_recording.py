@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from threading import Event, Lock, Thread
 from uuid import uuid4
 
-from common.replay_tempo import ReplayTempo
+from replay_tempo import ReplayTempo
 from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, tool
 from playback_speed import UpperReplayAction

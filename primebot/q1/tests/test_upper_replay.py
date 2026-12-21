@@ -250,7 +250,7 @@ class ReplayTest(unittest.TestCase):
 
     def test_g1_clock_parity(self):
         import playback_speed
-        from common.replay_tempo import ReplayTempo
+        from replay_tempo import ReplayTempo
         self.assertIs(playback_speed.ReplayTempo, ReplayTempo)
         self.assertEqual(ReplayTempo.MIN_SCALE, .5)
         self.assertEqual(ReplayTempo.MAX_SCALE, 2.)
