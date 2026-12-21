@@ -450,17 +450,29 @@ def build_plugins(config, namespace, device):
         plugins.append(ActuatorPlugin(device, "arm_control", "Safe P2P arm control with verified controller switching", schema, device.arm))
     if on("gripper"):
         schema = _action_schema(
-            ["start", "info", "set", "open", "close", "stop"],
+            ["start", "info", "set", "open", "close", "grasp", "stop"],
             {"side": {"type": "string", "enum": ["left", "right", "both"], "default": "both",
-                      "description": "left, right, or both grippers"},
+                      "description": "left, right, or both grippers; grasp needs left or right"},
              "position": {"type": "number", "minimum": 0.0, "maximum": 1.0,
-                          "description": "[0, 1]; 0=open, 1=closed"}},
-            {"set": {"params": ["side", "position"], "description": "Set normalized gripper position"},
+                          "description": "[0, 1]; 0=open, 1=closed"},
+             "width_mm": {"type": "number", "minimum": 0.0, "maximum": 100.0,
+                          "description": "Opening between the fingers in mm (set), or the object width (grasp); "
+                                         "needs a calibrated side"},
+             "squeeze_mm": {"type": "number", "minimum": 0.0, "maximum": 15.0,
+                            "default": enabled["gripper"].get("grasp_squeeze_mm", 5.0),
+                            "description": "grasp: close this many mm narrower than the object; "
+                                           "the gripper has no force control"}},
+            {"set": {"params": ["side", "position", "width_mm"],
+                     "description": "Set normalized position, or opening width in mm (one of the two)"},
              "open": {"params": ["side"], "description": "Open selected grippers"},
-             "close": {"params": ["side"], "description": "Close selected grippers"},
+             "close": {"params": ["side"], "description": "Close selected grippers at the vendor force limit"},
+             "grasp": {"params": ["side", "width_mm", "squeeze_mm"],
+                       "description": "Close slightly narrower than an object of width_mm, wait for the fingers "
+                                      "to stop, and report holding"},
              "stop": {"params": [], "description": "End the card lifecycle"},
              "start": {"params": [], "description": "Check controller and feedback readiness"},
-             "info": {"params": [], "description": "Read controller and feedback readiness"}}, ["hand_l", "hand_r"])
+             "info": {"params": [], "description": "Read controllers and feedback: position, width_mm, holding"}},
+            ["hand_l", "hand_r"])
         plugins.append(ActuatorPlugin(device, "gripper", "Left/right Panther gripper position control", schema, device.gripper))
     if on("lifting"):
         schema = _action_schema(

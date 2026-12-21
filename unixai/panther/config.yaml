@@ -135,6 +135,20 @@ plugins:
     enabled: true
     open_position: 0.0
     closed_position: 1.0
+    # Read negative gripper feedback (often -32.7xx) as zero: per the vendor
+    # it is overshoot past the fully open stop (see gripper_model.py).
+    clamp_negative_feedback: true
+    # Opening width in mm = offset + amplitude * cos(phase + rate * position).
+    # Right gripper measured on the development robot 2026-12-04 (open 97 mm).
+    # The left gripper is not measured: width_mm and grasp are refused there.
+    width_calibration:
+      right: {offset_mm: 44.5, amplitude_mm: 53.8, phase_rad: 0.22, rate_rad: 2.51, closed_position: 0.927}
+    grasp_squeeze_mm: 5.0
+    grasp_settle_timeout_s: 2.0
+    # Fingers stopping this far (position units, ~1.5 mm near 27 mm) short of
+    # the command count as holding; judged holding_settle_s after a command.
+    holding_threshold: 0.012
+    holding_settle_s: 1.0
   lifting:
     enabled: true
     min_position_m: 0.4
