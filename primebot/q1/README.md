@@ -594,7 +594,10 @@ transition, file import or robot-side save is performed.
    during alignment take effect on the trajectory. Recorded, loaded and
    commanded positions must satisfy the SDK joint limits.
    Tracking error above 0.035 rad progressively slows the path clock to
-   25% at 0.075 rad. At 0.080 rad the driver freezes path time and repeats
+   25% at 0.075 rad. Before advancing, the driver compares feedback with
+   the last published target. Each arm segment is clipped in time at the
+   first joint reaching its tracking window. It preserves the path and
+   discards unused time. At 0.080 rad the driver freezes path time and repeats
    the validated target. It resumes gradually after two distinct feedback
    samples at or below 0.055 rad on every joint. Speed requests during the
    hold affect subsequent playback only. A hold reaching 500 ms aborts with

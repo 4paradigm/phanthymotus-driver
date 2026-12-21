@@ -388,6 +388,62 @@ class ReplayTest(unittest.TestCase):
         self.advance(10)
         self.assertEqual(len(self.commands), count)
 
+    def test_fast_step_cannot_create_tracking_fault_from_recoverable_lag(self):
+        self.owner.dispatch("capture", {})
+        for i in range(51):
+            self.now += 20_000_000
+            roll = STAND[3] + min(i, 20) * .03
+            self.replay.observe(self.now, STAND[:3] + (roll,) + STAND[4:])
+        self.owner.dispatch("finish", {})
+        self.now += 20_000_000
+        self.replay.observe(self.now, STAND)
+        self.play()
+        self.advance(5)
+        last = self.commands[-1]
+        self.now += 30_000_000
+        # A full 30 ms step formerly added .045 rad, tripping at .100328.
+        measured = last[:3] + (last[3] - .055328,) + last[4:]
+        self.replay.observe(self.now, measured)
+        self.replay.tick()
+        info = self.replay.info()
+        self.assertEqual(info["state"], "playing")
+        self.assertTrue(info["tracking_hold"])
+        self.assertAlmostEqual(info["tracking_rad"], .08)
+        self.assertAlmostEqual(info["prior_error_rad"], .055328)
+        self.assertAlmostEqual(info["previous_target_rad"], last[3])
+        self.assertAlmostEqual(self.commands[-1][3] - measured[3], .08)
+        self.advance(220)
+        self.assertEqual(self.replay.state, "commands_sent")
+        self.assertAlmostEqual(self.commands[-1][3], STAND[3] + .6)
+
+    def test_feedback_outside_limit_cannot_be_masked_by_next_target(self):
+        self.play()
+        self.advance(3)
+        last = self.commands[-1]
+        self.now += 10_000_000
+        self.replay.observe(self.now, last[:2] + (last[2] + .101,) + last[3:])
+        self.replay.tick()
+        self.assertEqual(self.replay.failure, "tracking_error")
+        self.assertEqual(len(self.commands), 3)
+
+    def test_stationary_roll_lag_does_not_clip_pitch_travel(self):
+        self.play()
+        self.now += 10_000_000
+        self.replay.observe(self.now, STAND[:3] + (STAND[3] - .0799,) + STAND[4:])
+        self.replay.tick()
+        self.assertAlmostEqual(self.commands[-1][2], STAND[2] + .002)
+        self.assertFalse(self.replay.info()["tracking_hold"])
+
+    def test_negative_travel_limited_at_hold_boundary(self):
+        self.play()
+        self.advance(110)
+        last = self.commands[-1]
+        self.now += 10_000_000
+        self.replay.observe(self.now, last[:2] + (last[2] + .079,) + last[3:])
+        self.replay.tick()
+        self.assertAlmostEqual(self.commands[-1][2], last[2] - .001)
+        self.assertTrue(self.replay.info()["tracking_hold"])
+
     def enter_hold(self):
         self.play()
         self.now += 10_000_000

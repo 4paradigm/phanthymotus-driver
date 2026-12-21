@@ -455,6 +455,7 @@ class UpperReplay:
                 self.action_id = args.get("_action_id")
                 self.waist, self.last, self.index = pose[:2], now, 1
                 self.initial, self.approach_ns = pose[2:], approach_ns
+                self.last_target = pose
                 self.auto_finished = False
                 self.requested, self.failure, self.state = scale, None, "playing"
                 self.pace = 1.
@@ -476,7 +477,7 @@ class UpperReplay:
             result["action_id"] = self.action_id
         return result
 
-    def _advance_path(self, previous):
+    def _advance_path(self, previous, pose):
         # Consume only this tick's virtual time. Never bank unused travel for
         # later catch-up. Split a tick at segment boundaries to respect both caps.
         remaining = self.path_anchor - max(previous, self.start_ns)
@@ -486,10 +487,26 @@ class UpperReplay:
         advance = nominal - self.nominal
         self.nominal = nominal
         rate = advance / remaining
+        origin = self.waist + self.frames[0][1] if previous < self.start_ns else self.last_target
+        if distance(origin, pose) >= HOLD_ENTER:
+            return
         while remaining > 0:
             end, b = self.frames[self.index]
             speed = min(rate, self.caps[self.index])
             if speed <= 0:
+                break
+            start, a = self.frames[self.index - 1]
+            # Intersect the segment with each arm joint's tracking window.
+            # A lagging stationary joint must not consume another joint's travel.
+            fraction = 1.
+            for x, y, measured in zip(a, b, pose[2:], strict=True):
+                if y > measured + HOLD_ENTER and y > x:
+                    fraction = min(fraction, (measured + HOLD_ENTER - x) / (y - x))
+                elif y < measured - HOLD_ENTER and y < x:
+                    fraction = min(fraction, (measured - HOLD_ENTER - x) / (y - x))
+            if fraction < 1.:
+                bound = max(self.cursor, start + fraction * (end - start))
+                self.cursor = min(self.cursor + remaining * speed, bound)
                 break
             cost = (end - self.cursor) / speed
             if cost > remaining + 1e-5:  # sub-nanosecond float roundoff
@@ -499,7 +516,7 @@ class UpperReplay:
             if self.index == len(self.frames) - 1:
                 break
             remaining -= cost
-            a, c = self.frames[self.index - 1][1], self.frames[self.index + 1][1]
+            c = self.frames[self.index + 1][1]
             self.index += 1
             # Emit the actual turning point, even when it falls between ticks.
             if any((y - x) * (z - y) < 0 for x, y, z in zip(a, b, c)):
@@ -508,7 +525,7 @@ class UpperReplay:
     def _track(self, now, dt, tracking):
         if tracking > TRACKING_LIMIT:
             raise ValueError("tracking_error")
-        if self.hold_since is None and tracking >= HOLD_ENTER:
+        if self.hold_since is None and tracking >= HOLD_ENTER - 1e-9:
             self.hold_since = now
             self.hold_count += 1
             self.recovery_stamp = None
@@ -545,9 +562,17 @@ class UpperReplay:
                 raise ValueError("replay_duration_exceeded")
             dt = (now - self.last) / NS
             previous = self.path_anchor
+            check_limits(UPPER, pose)
+            prior_error = distance(self.last_target, pose)
             self.path_anchor = self._path_time(now)
+            if previous < self.start_ns:
+                # Limit the alignment portion too. Do not advance into the
+                # recorded path when the current alignment target is behind.
+                room = max(0., HOLD_ENTER - prior_error)
+                if (self.start_ns - previous) * .15 / NS > room:
+                    self.path_anchor = min(self.path_anchor, previous + int(room * NS / .15))
             self.last = now
-            self._advance_path(previous)
+            self._advance_path(previous, pose)
             pos = self.cursor
             approaching = self.path_anchor < self.start_ns
             if approaching:
@@ -559,7 +584,6 @@ class UpperReplay:
                 fraction = (pos - ta) / (tb - ta)
             target = self.waist + tuple(x + (y - x) * fraction for x, y in zip(a, b))
             check_limits(UPPER, target)
-            check_limits(UPPER, pose)
             errors = [abs(x - y) for x, y in zip(target, pose, strict=True)]
             worst = max(range(len(errors)), key=errors.__getitem__)
             tracking = errors[worst]
@@ -568,6 +592,7 @@ class UpperReplay:
                                  position_s=pos / NS, elapsed_s=(now - self.started_ns) / NS,
                                  tracking_joint=UPPER[worst], tracking_rad=tracking,
                                  target_rad=target[worst], measured_rad=pose[worst],
+                                 previous_target_rad=self.last_target[worst], prior_error_rad=prior_error,
                                  feedback_age_ms=(now - self.sample[0]) / 1e6)
             self.history.append((now, target, pose))
             try:
@@ -577,6 +602,7 @@ class UpperReplay:
                                      hold_ms=0 if self.hold_since is None else (now - self.hold_since) / 1e6)
             # Keep sending the same validated target while path time is frozen.
             self.publish(target)
+            self.last_target = target
             if pos >= self.frames[-1][0] and self.hold_since is None:
                 self.tempo, self.state = None, "commands_sent"
         except Exception as exc:
