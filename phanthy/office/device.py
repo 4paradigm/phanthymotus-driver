@@ -21,6 +21,7 @@ from pathlib import Path
 
 from common.vendor_runtime import action_schema, tool
 from frontdesk import FrontDesk, FrontDeskError
+from fanshi_message_send import FanshiMessageSendPlugin
 
 
 WINDOWS_PACKAGE = Path(__file__).resolve().parent / "windows"
@@ -37,7 +38,11 @@ _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序�
 
 
 def build_plugins(config: dict) -> list:
-    return [VisitorBadgePlugin(config.get("plugins", {}).get("visitor_badge", {}))]
+    plugins = config.get("plugins", {})
+    return [
+        VisitorBadgePlugin(plugins.get("visitor_badge", {})),
+        FanshiMessageSendPlugin(plugins.get("fanshi_message_send", {})),
+    ]
 
 
 class VisitorBadgePlugin:
