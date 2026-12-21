@@ -1,9 +1,20 @@
-﻿# Franka FR3 Read-Only `health_check` & Arm Diagnostics Card (WIP / Draft)
+# FR3 health_check
 
-> **Status**: Draft placeholder to reserve scope and align with the Franka FR3 Master before implementation. Will be replaced by full implementation, offline unit tests, and real-machine verification before marking Ready for Review.
+Use `summary` or `info` to inspect sessions already opened by joint_states,
+joint_control or gripper. The card opens no FCI or Hand connections and
+does not change session ownership. With PNP, only the current controller's
+bound arms are reported. Without PNP, results are grouped by active robot IP.
 
-## Scope
-Add a read-only `health_check` sensor/diagnostic card for `franka/fr3` (aligned with `x-humanoid/tianyi2.0` `health_check` and `realman/rm75_6f_v` `arm_all_state` / `controller_state`):
-- Reuses existing `RobotSession` / `GripperSession` and `ControllerConfiguration` (never opens extra FCI connections or commands motion).
-- Reports `robot_mode`, `control_ready`, `control_error`, `current_errors`, `O_T_EE` / `tau_J`, `data_age_ms`, realtime loop stats, and Franka Hand readiness (`connected`, `homed`, `max_width`, `is_grasped`, `temperature`).
-- Fails closed on stale or disconnected state (never fabricates zero readings).
+- `robots[].arm` includes mode, control status, joint torques, end-effector
+  transform, feedback age, realtime flags and sample timing when available.
+  `current_errors` is libfranka's boolean fault indicator. Older readers
+  and limited PNP streams may omit fields, shown as null.
+- `robots[].ready` requires a connected, idle, control-ready arm with an
+  explicit clear fault indicator. Top-level readiness covers all listed arms
+  and is false for an empty list. It never authorizes motion.
+- `robots[].hand.ready` is independent. Homing follows the existing Hand
+  rule of a positive measured maximum width. Missing or stale sessions
+  provide no physical readings.
+
+Physical verification pending. Compare arm and Hand reports against the
+controller and confirm that stopping the diagnostic leaves active readers intact.

@@ -10,6 +10,7 @@ description: "Franka FR3 joint states, bounded joint control, Franka Hand grippe
 build_context_extras:
   - ../../common
 cards:
+  - { name: health_check, type: actuator }
   - { name: joint_states, type: sensor }
   - { name: model, type: resource }
   - { name: joint_control, type: actuator }
