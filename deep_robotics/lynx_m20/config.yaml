@@ -33,3 +33,4 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+  grid_map: "/GRID_MAP"
