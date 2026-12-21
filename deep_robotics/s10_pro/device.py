@@ -18,6 +18,7 @@ from pathlib import Path
 
 from basic_server import BasicServerClient, _protocol_int
 from common.vendor_runtime import action_schema, tool
+from camera_imu import CameraImu
 from domain_bridge import CoreBridge
 from media_workers import MediaWorkers, encode_pointcloud
 from undistortion import CameraUndistortion
@@ -165,6 +166,11 @@ class S10Nodes:
         base = prefix
         self.topics = {
             "imu": {"topic": base + "imu", "format": "data/json"},
+            "imu_state": {"topic": base + "state/imu", "format": "data/json"},
+            # The camera_ prefix is reserved for internal video lanes.
+            "imu_camera": {"name": "camera_imu", "topic": base + "camera/rgbd/imu",
+                           "format": "sensor/imu",
+                           "description": "相机 IMU（里程计输入）"},
             "joints": {"topic": base + "joints", "format": "sensor/skeleton"},
             "joint_state": {"topic": base + "joint_state", "format": "data/json"},
             "loco_state": {"topic": base + "loco_state", "format": "data/json"},
@@ -181,8 +187,15 @@ class S10Nodes:
         self.publishers = {
             key: self.bridge.create_publisher(key, spec["topic"], String)
             for key, spec in self.topics.items() if key not in LIDAR_LANES
-            and not key.startswith("camera_")
+            and not key.startswith("camera_") and key != "imu_camera"
         }
+        try:
+            # A 40-slot FIFO covers 200 ms at 200 Hz with nonblocking writes.
+            self.publishers["imu_camera"] = self.bridge.create_publisher(
+                "imu_camera", self.topics["imu_camera"]["topic"], String,
+                queue_depth=40, latest_only=False)
+        except Exception as error:
+            print(f"[ros2] camera IMU publisher unavailable: {type(error).__name__}", flush=True)
         from std_msgs.msg import UInt8MultiArray
         self.lidar_publishers = {
             lane: self.bridge.create_publisher(lane, self.topics[lane]["topic"], UInt8MultiArray)
@@ -229,9 +242,12 @@ class S10Nodes:
         self.gait_state = None
         self.body_height_m = None
         self.body_height_received_at = None
+        self._imu_state_last = -math.inf
         self._imu_samples = deque(maxlen=250)
         self._source_topics = {
             "imu": topics.get("imu", "/IMU"),
+            "imu_state": topics.get("imu", "/IMU"),
+            "imu_camera": topics.get("imu", "/IMU"),
             "joints": topics.get("joints", "/JOINTS_DATA_10HZ"),
             "joint_state": topics.get("joints", "/JOINTS_DATA_10HZ"),
             "battery": topics.get("battery", "/BATTERY_DATA"),
@@ -241,6 +257,9 @@ class S10Nodes:
             "lidar_map": topics.get("lidar_map", "/ACCUMULATED_POINTS_MAP"),
         }
         self._source_topics.update(self._rtsp_sources)
+        self.camera_imu = CameraImu(self._source_topics["imu_camera"], CAMERA_MOUNTS["camera_front"])
+        if "imu_camera" not in self.publishers:
+            self.camera_imu.publication_failed()
         self.robot.create_subscription(Imu, topics.get("imu", "/IMU"), self._forward_imu, stream_qos)
         self.robot.create_subscription(JointsData, topics.get("joints", "/JOINTS_DATA_10HZ"), self._forward_joints, stream_qos)
         self.robot.create_subscription(BatteryData, topics.get("battery", "/BATTERY_DATA"), self._forward_battery, stream_qos)
@@ -275,6 +294,7 @@ class S10Nodes:
         print(f"[ros2] media subscriptions ready: lidar_topics={len(self._media_topic_subscriptions)} "
               "camera_transport=rtsp", flush=True)
         if hasattr(self.robot, "create_timer"):
+            self._imu_status_timer = self.robot.create_timer(0.5, self._imu_unavailable)
             self._media_discovery_timer = self.robot.create_timer(2.0, self._scan_media_topics)
         if self.media_workers is None:
             raise ValueError("media_workers must be enabled for RTSP camera streams")
@@ -454,7 +474,11 @@ class S10Nodes:
         from std_msgs.msg import String
         message = String()
         message.data = self.json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
-        self.publishers[key].publish(message)
+        accepted = self.publishers[key].publish(message)
+        if key == "imu_camera" and accepted is False:
+            self.camera_imu.publication_failed()
+            self._record_stream(key, "dropped")
+            return
         self._record_stream(key, "published")
 
     def _forward_imu(self, msg):
@@ -486,6 +510,58 @@ class S10Nodes:
             with self._motion_lock:
                 self._imu_samples.append((source_stamp_ns, time.monotonic(), attitude[0], attitude[1]))
         self._publish_json("imu", payload)
+        # Branch before the 30 Hz preview limiter, sharing the original subscription.
+        if "imu_camera" in self.publishers:
+            try:
+                self._record_stream("imu_camera", "received")
+                packet = self.camera_imu.sample(values, source_stamp_ns, time.monotonic_ns())
+                if packet is not None:
+                    self._publish_json("imu_camera", packet)
+                else:
+                    self._record_stream("imu_camera", "dropped")
+            except Exception:
+                self.camera_imu.publication_failed()
+                self._record_stream("imu_camera", "dropped")
+
+        # Preserve the full-rate flat output. The second port shares this
+        # subscription but has its own bounded, latest-only bridge queue.
+        now = time.monotonic()
+        if now - self._imu_state_last < 1.0 / 30.0:
+            return
+        self._imu_state_last = now
+        state = {
+            "available": False,
+            "timestamp_ms": (source_stamp_ns // 1_000_000
+                             if source_stamp_ns is not None and source_stamp_ns > 0
+                             else int(time.time() * 1000)),
+        }
+        for key in ("linear_acceleration", "angular_velocity"):
+            covariance = payload.get(key + "_covariance")
+            if isinstance(covariance, (tuple, list)) and covariance and covariance[0] == -1:
+                continue
+            vector = {axis: payload.get(key + "_" + axis) for axis in "xyz"}
+            if all(type(v) in (float, int) and math.isfinite(v) for v in vector.values()):
+                state[key] = vector
+        state["available"] = "linear_acceleration" in state or "angular_velocity" in state
+        if not state["available"]:
+            state.update(source=None, reason="invalid_upstream_imu")
+        self._record_stream("imu_state", "received")
+        self._publish_imu_preview(state)
+
+    def _imu_unavailable(self):
+        # Never repeat an old measurement with a new timestamp.
+        if time.monotonic() - self._imu_state_last >= 0.5:
+            self._publish_imu_preview({
+                "available": False, "timestamp_ms": int(time.time() * 1000),
+                "source": None, "reason": "waiting_for_upstream_imu",
+            })
+
+    def _publish_imu_preview(self, state):
+        try:
+            self._publish_json("imu_state", state)
+        except Exception:
+            # A broken secondary output must not stop other ROS callbacks.
+            self._record_stream("imu_state", "dropped")
 
     def body_pose_sample(self, source_stamp_ns=None, max_age_s=1.0):
         """Return latest ground-relative body height and IMU roll/pitch, or None if stale."""
@@ -939,6 +1015,11 @@ class S10StatePlugin:
         if self.camera_undistortion is None:
             self.camera_undistortion = CameraUndistortion(CAMERA_LANES)
 
+    def _imu_outputs(self):
+        # Preserve the indices used by existing canvas connections.
+        topics = self.nodes.topics if self.nodes else {}
+        return [topics[key] for key in ("imu", "imu_state", "imu_camera") if key in topics]
+
     def _camera_info(self, name):
         optics = self.camera_undistortion.declaration(name)
         details = optics.pop("undistortion", {})
@@ -958,7 +1039,7 @@ class S10StatePlugin:
                                      "source_codec": "h264"}}}, **optics)
     def get_tools(self):
         cards = {
-            "imu": "山猫 S10 IMU 加速度和角速度（由原生运控状态报告提供，10Hz）",
+            "imu": "山猫 S10 本体 IMU · 原始数据与三轴线加速度、角速度（兼容天轶 2.0）",
             "joints": "山猫 S10 16 个轮足关节角度（原生协议 10Hz）",
             "joint_state": "山猫 S10 轮足关节位置、速度、力矩和温度（原生协议 10Hz）",
             "loco_state": "山猫 S10 运动状态、步态、模式和速度（原生协议 10Hz）",
@@ -974,6 +1055,10 @@ class S10StatePlugin:
         for name, description in cards.items():
             outputs = [topics[name]] if name in topics else None
             definition = tool(name, "sensor", description, topic_out=outputs)
+            if name == "imu" and outputs:
+                definition["topic_out"] = self._imu_outputs()
+                if hasattr(self.nodes, "camera_imu"):
+                    definition["imu_status"] = self.nodes.camera_imu.status()
             if name in CAMERA_MOUNTS and outputs:
                 definition["camera_info"] = [self._camera_info(name)]
                 definition["inputSchema"] = action_schema({
@@ -991,6 +1076,15 @@ class S10StatePlugin:
         return definitions
 
     def _topic_result(self, name, state):
+        if name == "imu" and self.nodes and name in self.nodes.topics:
+            outputs = self._imu_outputs()
+            result = {"state": state, "topic_out": outputs}
+            if state == "ready":
+                if "imu_state" in self.nodes.topics:
+                    result["preview_topic"] = self.nodes.topics["imu_state"]["topic"]
+                if hasattr(self.nodes, "camera_imu"):
+                    result["imu_status"] = self.nodes.camera_imu.status()
+            return result
         result = {"state": state}
         if self.nodes and name in self.nodes.topics:
             result["topic_out"] = [self.nodes.topics[name]]

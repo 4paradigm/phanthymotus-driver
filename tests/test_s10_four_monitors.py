@@ -22,7 +22,13 @@ def test_pro_catalog_preserves_the_four_monitor_tools_and_ports(pro_bundle):
     tools = {tool["name"]: tool for tool in pro_bundle.bundle.get_all_tools()}
     for name, format_ in MONITORS.items():
         assert tools[name]["type"] == "sensor"
-        assert tools[name]["topic_out"] == [{"topic": f"/test/{name}", "format": format_}]
+        expected = [{"topic": f"/test/{name}", "format": format_}]
+        if name == "imu":
+            expected.append({"topic": "/test/state/imu", "format": "data/json"})
+            assert tools[name]["topic_out"][2]["format"] == "sensor/imu"
+            assert tools[name]["topic_out"][2]["topic"] == "/test/camera/rgbd/imu"
+            expected.append(tools[name]["topic_out"][2])
+        assert tools[name]["topic_out"] == expected
     assert tools["model"]["type"] == "resource"
     assert tools["joint_state"]["topic_out"] == [{"topic": "/test/joint_state", "format": "data/json"}]
 

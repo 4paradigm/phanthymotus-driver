@@ -53,6 +53,7 @@ COPY --from=model-builder /work/deep_robotics/s10_pro/resource/models/ /work/dee
 COPY common/ /work/common/
 COPY main.py device.py basic_server.py chassis_settings.py domain_bridge.py ros_runtime.py loco_servo.py spatial.py media_workers.py undistortion.py cloud_relay.py front_depth.py depth_projection.py depth_fusion.py monocular_depth.py cpu_kernels.py audio.py config.yaml driver.yaml /work/deep_robotics/s10_pro/
 COPY --from=drdds-builder /tmp/_depth_kernels.so /work/deep_robotics/s10_pro/_depth_kernels.so
+COPY camera_imu.py /work/deep_robotics/s10_pro/
 RUN python3 -c 'from deep_robotics.s10_pro.cpu_kernels import AVAILABLE; assert AVAILABLE, "native depth kernels failed to load"'
 COPY resource/S10_kinematic.urdf /work/deep_robotics/s10_pro/resource/S10_kinematic.urdf
 COPY resource/ssh_known_hosts /work/deep_robotics/s10_pro/resource/ssh_known_hosts

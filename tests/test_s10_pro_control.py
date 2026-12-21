@@ -352,8 +352,9 @@ def s10_ros(monkeypatch):
     class FakeBridge:
         def __init__(self, *_args):
             self.publishers = {}
-        def create_publisher(self, lane, topic, _msg_type):
+        def create_publisher(self, lane, topic, _msg_type, **kwargs):
             publisher = FakePublisher()
+            publisher.queue_settings = kwargs
             self.publishers[lane] = publisher
             return publisher
         def stats(self, _lane):

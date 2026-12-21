@@ -12,7 +12,7 @@ charging and navigation.
 | Cameras | AOS RTSP streams on `10.21.33.103:8554` | Four JPEG streams on the existing `camera_front`, `camera_rear`, `camera_left`, and `camera_right` topics |
 | `camera_front_depth` | Front RGB, `/LIDAR/POINTS` and automatically loaded robot-specific calibration | One completed front-view depth stream on `/{namespace}/camera_front/depth`, `image/depth-zlib`, 640x480 uint16 millimetres |
 | LiDAR | 22 historical/live PointCloud2 candidates; `/ACCUMULATED_POINTS_MAP` remains the map source | Split `lidar_cloud` and `lidar_map` `sensor/pointcloud` streams with bounded latest-frame workers; only one fresh cloud source is active at a time |
-| IMU | `/IMU` (`sensor_msgs/msg/Imu`) | source `header.stamp`, quaternion (w,x,y,z), angular velocity, linear acceleration, Euler angles (radians), temperature |
+| IMU | `/IMU` (`sensor_msgs/msg/Imu`) | Original flat IMU, Tianyi-compatible JSON preview and `sensor/imu` six-axis stream |
 | `loco_servo` | `control/velocity` (`motus.control/1`, twist) | bounded continuous velocity commands to the native S10 TCP controller; dry-run by default |
 | Odom | `/MOTION_INFO` (`drdds/msg/MotionInfo`) | `state/odom` with measured body `vx`, `vy`, and `wz`; no fabricated pose |
 | `mic` | AOS ALSA capture device, local or SSH-forwarded | `/{namespace}/mic/audio`, `audio/pcm-16k` (`audio_msgs/msg/AudioChunk`), for the Perception ASR card |
@@ -224,6 +224,56 @@ A one-frame low-latency pipeline reconnects after stream interruption. The
 previous ROS image-topic receive path has been removed because the vendor camera service
 does not publish camera images over DDS. The final image includes the `ffmpeg`
 runtime for RTSP demuxing.
+
+## IMU outputs
+
+The `imu` card has three outputs. All carry JSON in `std_msgs/msg/String`.
+
+| Index | Topic | Format | Purpose |
+| --- | --- | --- | --- |
+| 0 | `/{namespace}/imu` | `data/json` | Original flat sample, latest-only queue |
+| 1 | `/{namespace}/state/imu` | `data/json` | Tianyi 2.0 preview, up to 30 Hz |
+| 2 | `/{namespace}/camera/rgbd/imu` | `sensor/imu` | Named `camera_imu` output, one packet per valid sample |
+
+The info response selects index 1 via `preview_topic`. Older canvases may
+show the first output. The order of existing connections stays unchanged.
+
+The IMU card uses the body IMU. Its new output at index 1
+carries `available`, `timestamp_ms` and any valid `linear_acceleration` (m/s²)
+and `angular_velocity` (rad/s) vectors with x/y/z members. It uses the
+sensor timestamp when available, otherwise receipt time. Sensor and board
+clocks can differ. It emits at most 30 Hz and reports unavailability on a
+half-second timer when input stops. The original full-rate output retains
+the original timestamp, orientation and covariance fields when supplied.
+
+### Camera IMU output
+
+The IMU card appends `camera_imu` at index 2, type `sensor/imu`, topic
+`/{namespace}/camera/rgbd/imu`. It shares the body IMU subscription and
+sends one `motus.imu/1` JSON string per valid six-axis measurement. A
+separate 40-entry nonblocking FIFO preserves order during short stalls.
+The preview still uses index 1. Opening IMU does not acquire a video stream.
+
+Both vectors use the same original ROS timestamp in nanoseconds.
+`clock_id=s10_pro_imu_ros_header` identifies the sensor time domain.
+Keep it separate from RGB publication times and LiDAR-derived depth time.
+The driver compares source and arrival intervals, rejects duplicate,
+reordered or invalid samples and starts a new epoch after a gap over 500 ms.
+The delay baseline can rise by at most 1 ms per second to track gradual
+clock drift. This guard never modifies the source time. The info response
+reports the current `imu_status.epoch`, input rejections (`rejected_samples`),
+valid packet attempts (`publication_attempts`) and local bridge failures
+(`bridge_failures`). For this FIFO, `published` counts successful enqueues.
+A downstream subscriber must check actual reception independently.
+Inspect `imu_status.fusion` on the info response before using motion with images.
+
+The default front mount uses the [S10 manual](https://developer.deeprobotics.cn/docs/s10/guide/hardware/mechanics/)
+for positions in the body frame. For an empty source frame ID the model
+assumes forward/left/up axes at the IMU origin. The stock front optical
+frame is right/down/forward. The rotation maps source vectors to optical
+coordinates. The translation in metres is the rotated difference between
+IMU and optical centre positions. Vectors retain their source components.
+The fields `rotation_source` and `translation_source` identify these choices.
 
 ## Front-camera completed depth
 
