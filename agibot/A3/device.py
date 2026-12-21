@@ -901,7 +901,7 @@ class A3Nodes:
         # confirmation and the odom card's stream; create it when either is on.
         from leg_odometry import SOURCE_TOPIC, LegOdometryStream
         self.leg_odom = LegOdometryStream(config.get("plugins", {}).get("odom"))
-        # Why the leg-odometry subscription is missing; None once it exists.
+        # Why no sample will ever be published, or None once the stream can flow.
         self.leg_odom_error = None
         if (config.get("plugins", {}).get("loco", {}).get("enabled")
                 or self.leg_odom.enabled):
@@ -911,7 +911,7 @@ class A3Nodes:
                                                self._on_loco_odometry, sensor_qos)
             except ImportError as exc:
                 print(f"[loco] leg odometry unavailable: {exc}", flush=True)
-                self.leg_odom_error = str(exc)
+                self.leg_odom_error = f"腿部里程计订阅未创建（{exc}）；请重新构建并部署镜像后重启驱动"
         # The A3 audio publisher is RELIABLE. BEST_EFFORT does not match it in
         # DDS, so the old subscription could be discovered but receive zero
         # samples. Keep camera/lidar on sensor QoS, audio on a reliable profile.
@@ -949,7 +949,7 @@ class A3Nodes:
             else:
                 # Without a timer nothing drains the buffer, so no sample
                 # would ever be published.
-                self.leg_odom_error = "运行环境不支持定时器，无法按固定频率发布"
+                self.leg_odom_error = "运行环境不支持定时器，无法按固定频率发布里程计数据"
         self._media_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="a3_media")
         # rclpy's default callback group is mutually exclusive.  A high-rate
         # JointState callback can otherwise occupy the only group while image
@@ -3454,12 +3454,11 @@ class OdomPlugin:
         pass
 
     def unavailable(self):
-        """Why no sample will ever arrive, or None once the subscription exists."""
-        error = self.nodes.leg_odom_error
-        if not error:
+        """Why no sample will ever arrive, or None once the stream can flow."""
+        reason = self.nodes.leg_odom_error
+        if not reason:
             return None
-        return {"state": "unavailable", "topic_out": self.stream,
-                "reason": f"腿部里程计订阅未创建（{error}）；请重新构建并部署镜像后重启驱动"}
+        return {"state": "unavailable", "topic_out": self.stream, "reason": reason}
 
     def dispatch(self, action, args):
         if action == "stop":

@@ -161,7 +161,10 @@ which no reading arrives publishes nothing: silence rather than a sample with
   forward motion (2026-12-18). The card rotates each reading's twist by that
   reading's own yaw into the body frame, so `frame: body` describes what it
   publishes; the node's own values are in `vendor.twist_odom`, with the yaw
-  used in `pose.yaw`.
+  used in `pose.yaw`. If a firmware update makes the node state its twist in
+  `child_frame_id` as nav_msgs/Odometry prescribes, the rotation would be
+  wrong; `vendor.twist_odom` and `pose.yaw` are published so that this can be
+  diagnosed.
 - `frame: body` was checked on `a3-016` (2026-12-18) by a strafe left and by
   a walk after a right turn: in both, the integrated twist followed the
   robot's heading rather than a fixed axis. The node's own pose change is not

@@ -35,7 +35,7 @@ import time
 from common import odom as odom_format
 
 SOURCE_TOPIC = "/legged_odometry_node/legged_odometry"
-AXES = ("vx", "vy", "wz")
+DECLARED_AXES = ("vx", "vy", "wz")
 DEFAULT_RATE_HZ = 10.0
 # Above this the publish timer would only replay the vendor stream's own rate.
 MAX_RATE_HZ = 50.0
@@ -84,7 +84,7 @@ class LegOdometryStream:
         # reading by resolve_stamp_ms, so one fixed stamp_source would be wrong
         # for some of them.
         self.interface = odom_format.build_interface(
-            provides=list(AXES), rate_hz=self.rate_hz,
+            provides=list(DECLARED_AXES), rate_hz=self.rate_hz,
             # Legged dead reckoning: good for "how far since a moment ago",
             # useless as an absolute position.
             pose_drift="unbounded")
