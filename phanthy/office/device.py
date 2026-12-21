@@ -19,7 +19,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from common.vendor_runtime import action_schema, tool
+from common.vendor_runtime import action_schema, resolve_namespace, tool
+from fanshi_message_receive import FanshiMessageReceivePlugin
 from frontdesk import FrontDesk, FrontDeskError
 
 
@@ -36,8 +37,12 @@ _NOT_DETECTED = "还没检测：填好前台电脑 IP、用户名和密码后，
 _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序（约 2–3 分钟），装好后再执行一次检测"}
 
 
-def build_plugins(config: dict) -> list:
-    return [VisitorBadgePlugin(config.get("plugins", {}).get("visitor_badge", {}))]
+def build_plugins(config: dict, node=None) -> list:
+    plugins = config.get("plugins", {})
+    return [
+        FanshiMessageReceivePlugin(plugins.get("fanshi_message_receive", {}), resolve_namespace(config), node),
+        VisitorBadgePlugin(plugins.get("visitor_badge", {})),
+    ]
 
 
 class VisitorBadgePlugin:

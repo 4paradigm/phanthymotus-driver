@@ -14,3 +14,9 @@ plugins:
     list_timeout_s: 45      # under Agent Core's 60 s limit for an actuator call
     print_timeout_s: 150
     known_hosts: /opt/phanthy-motus/data/visitor_badge/known_hosts
+  fanshi_message_receive:
+    # Inbound binding, unique to this robot's group bot.
+    group_id: ""
+    robot_account: ""
+    callback_key: ""
+    encoding_aes_key: ""

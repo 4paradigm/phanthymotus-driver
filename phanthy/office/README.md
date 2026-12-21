@@ -1,6 +1,10 @@
 # Phanthy 办公室场景（phanthy/office）
 
-办公室场景的设备驱动。目前包含前台访客贴打印。
+Office 卡片共用 MCP 端口 15750，可与不同机型的硬件驱动一起部署。
+
+Office 在分发任何 MCP `tools/call` 之前统一鉴权，包括各卡的首次配置。
+本机 Agent Core 从回环地址发起且不带 `Origin` 的调用可直接使用。远程调用或带 `Origin` 的调用
+要求 Office 已配置 `ACCESS_TOKEN`，且请求头 `X-Access-Token` 与其匹配。
 
 机器人查询当天的访客（默认未入场，也可按状态查已入场/已离场/全部），并在前台打印机上打印访客贴。
 
@@ -17,7 +21,7 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 
 ## 卡片
 
-一张 `visitor_badge` 卡片（actuator），端口 15750。
+`visitor_badge` 卡片（actuator）使用 Office 驱动端口 15750。
 
 | 动作 | 用途 |
 |---|---|
@@ -63,10 +67,107 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 `windows/visitor_site.py` 是针对一套具体访客系统写的：它通过 `/smart-admin-api/visitInfo/page/query`
 读访客，靠「查看」和「打印访客贴」这些页面文字定位按钮。换一套访客系统，只需要改这一个文件。
 
+## 范式+群消息接收
+
+`fanshi_message_receive` 位于画布的 sensor 模块，使用平台的 EncodingAESKey 解密群成员 @ 本机群机器人
+或使用其斜杠命令时产生的回调。
+账号密码用于在范式+客户端登录并管理这个群机器人，画布只保存部署所需的群机器人凭据。
+
+### 一台实体机器人绑定一个范式+群机器人
+
+五台设备可以加入同一个群。每台各有一个 Office 实例、一个范式+账号和一个由该账号管理的群机器人。
+
+1. 用分配给这台设备的账号登录范式+客户端，打开目标群的「群机器人」，创建或选择一个由该账号管理的专属机器人。
+   建议用能识别实体设备的群机器人名称，便于群成员准确 @。记录该群的数字 ID，以及「接收消息」里的 EncodingAESKey。
+2. 打开**这台设备**的 Agent Core，部署包含本功能的 Phanthy Office 镜像。在画布的 sensor 模块添加
+   `fanshi_message_receive`，填写下表四项并保存。
+   每台设备可用 `openssl rand -hex 24` 独立生成一个回调路径密钥。
+3. 给范式+服务器准备一个可达的 HTTPS 地址，例如
+   `https://<公司回调域名>/fanshi/callback/<本机账号>/<本机回调路径密钥>`。
+   如果五台共用一个网关，按 `/fanshi/callback/<本机账号>/` 分别转发到对应机器人 Office 的
+   `http://<机器人内网IP>:15750`，保留完整路径、查询参数和请求正文。网关只转发回调路径，并关闭该路径的访问日志以保护路径密钥。
+   MCP 保留在内网。Office 自身端口提供 HTTP，HTTPS 由网关终止。
+4. 回到对应的范式+群机器人设置，打开「接收消息」，粘贴上述完整地址并保存。卡片配置生效后即可原样回显平台的 `echostr`；
+   接收卡启动后接收消息。平台配置页上的 Token 与本卡自设的回调路径密钥是独立设置。
+5. 在群内 @ 这个群机器人，发一段专属测试文字。智能控制运行时，Activity 中应出现来源为
+   `mcp:fanshi_message_receive` 的 trigger。可在接收卡查看 ROS 2 输出或执行 `receive` 核对消息。
+
+| 画布字段 | 每台设备填什么 |
+|---|---|
+| `robot_account` | 分配给本机的账号名，与回调 URL 中的账号一致 |
+| `group_id` | 该设备服务的群 ID；同群设备此项相同 |
+| `callback_key` | 本机专属随机路径密钥，32–128 位，仅用字母、数字、下划线或连字符 |
+| `encoding_aes_key` | 此群机器人「接收消息」页面对应的 EncodingAESKey |
+
+群成员直接 @ 普通成员账号和 @ 自定义群机器人是两个不同的收件目标。这里接入的是范式+文档提供的群机器人回调。
+普通成员账号直接登录 IM、作为成员发言或订阅群内所有聊天，需要租户提供对应的账号接口。
+
+### 调用
+
+| 卡片 | 动作 | 参数 | 含义 |
+|---|---|---|---|
+| 接收卡 | `receive` | 可选 `after_id`、`limit`（1–32，默认 10） | 按到达顺序补读收件箱，返回 `messages` 和 `next_after_id` |
+| 接收卡 | `config` | 四项配置字段 | 校验接收设置 |
+| 接收卡 | `start` / `stop` / `info` | 无 | 启用、停用或查询本卡状态 |
+
+在接收卡调用 `{"action":"receive"}` 时，省略 `after_id` 会从自动游标继续。
+要从某条指定消息之后重新核对
+（例如怀疑漏读），显式传 `after_id` 即可临时覆盖一次，不影响下次省略 `after_id` 时的自动续读位置。
+重复读取同一页不会删除消息，空列表表示当前没有新消息。每条返回发送者、群、消息 ID、文字及元素类型。
+图片和链接返回类型，文字最多保留 8192 字符。收到的消息可交由智能体处理。
+收件箱按消息 ID 去重并保留最近 128 条，更换绑定或重启进程会清空，自动游标随之重置。
+若得到 `cursor_expired`（游标指向的消息已被滚出收件箱），显式传 `after_id=""` 即可从现存最早一条重新开始。
+
+#### ROS 2 输出和智能体唤醒
+
+接收卡每收到一条通过群校验的新消息，就将 JSON 编码为 `std_msgs/msg/String`，
+发布到 `/<ROS_NAMESPACE>/office/fanshi_message_receive`。画布可按 `data/json` 格式订阅。
+`ROS_NAMESPACE` 默认取主机名，数字开头时加 `robot_` 前缀。部署使用 Office 现有的 ROS 2 Domain 42。
+`info` 返回 `topic_out` 和 `ros_publishing`。本机开发环境缺少 ROS 2 时，仍可测试回调和补读。
+
+每条带文字的新消息入收件箱后，Office 会立刻向本机 Agent Core 的 `POST /api/event` 推送一条事件，
+`source` 为 `mcp:fanshi_message_receive`。事件的 `text` 是 JSON 字符串，包含消息字段和驱动设置的整数 `priority: 1`。
+Agent Core 优先读取这个优先级，将消息交给主智能体。群成员的原文保存在内层 `text` 字段，处理和回复规则由技能决定。
+`payload` 与 `receive` 返回的单条消息相同，另加 `type: fanshi_group_message` 和 `robot_account`。
+
+- 推送在后台线程按到达顺序进行，不拖慢对平台回调的应答；同一消息 ID 的重复回调只推送一次。
+- 只有 `@` 没有文字的消息仍会发布到 ROS 2 并可补读。带文字的消息才会唤醒 Agent Core。
+  接收卡停止或更换绑定时，尚在队列中的 Agent Core 通知会被丢弃。
+- Agent Core 配置了 `ACCESS_TOKEN` 时，`/api/event` 需要 `Authorization: Bearer <ACCESS_TOKEN>`。
+  Office 的 Compose 服务通过 `env_file` 载入宿主机的 `/opt/phanthy-motus/.env`，从环境读取同一令牌并随请求发送。
+  更新令牌后需重新创建 Office 容器。
+- 推送失败时日志打印 `agent_notify_failed`，消息仍留在收件箱。`info` 的 `agent_notify` 给出 `sent`、`failed`、`dropped` 计数。
+- 群内任何能 @ 这个群机器人的成员都能发起请求。只把机器人放进可信的群。
+
+### 跨机型使用
+
+在画布上保存接收卡的四项配置；手动运行时，将同样的字段填入
+`config.yaml` 的 `plugins.fanshi_message_receive`。
+
+各机器人保留原有硬件驱动，同时部署同一份 Office 驱动即可调用该卡。
+代码不绑定天轶、A3 或 Q5，但镜像仍需匹配主机架构；仓库当前 Docker 构建目标为 ARM64。
+### 开发验证
+
+本地开发时，在 Python 虚拟环境中从仓库根目录安装 Office 依赖。
+`cryptography` 用于范式+回调的 AES 解密。Office 镜像构建时先检查 ROS 基础镜像能否导入所需模块，
+仅在缺少时通过 apt 安装 `python3-cryptography`。本地安装和测试命令如下。
+
+```bash
+python3 -m pip install -r phanthy/office/requirements.txt pytest
+python3 -m unittest discover -s tests -p 'test_office_fanshi_message_receive.py' -v
+python3 -m pytest tests/test_office_fanshi_message_receive.py tests/test_phanthy_office.py -q
+python3 -m pytest tests/test_dockerfile_copies.py -k office -q
+```
+
+测试使用本机模拟回调和 Agent Core HTTP 服务。实际群回调和不同机器人部署仍需联调验证。
+群机器人协议参考：[范式+群机器人设置文档](https://www.qingzhouim.com/st0/robotSetDoc/index.html)。
+
 ## 结构
 
 | 文件 | 运行在 | 作用 |
 |---|---|---|
+| `fanshi_message_receive.py` | 机器人 | 范式+回调收件箱、ROS 2 发布和 Agent Core 通知 |
+| `fanshi_callback.py` | 机器人 | 回调校验、解密和群消息解析 |
 | `device.py` | 机器人 | MCP 卡片、异步打印和 ACP 回报 |
 | `frontdesk.py` | 机器人 | SSH/SCP（密码走 `SSH_ASKPASS`，主机指纹固定在数据卷里） |
 | `windows/install.ps1` | 前台电脑 | 校验依赖、装 Python/Playwright、注册桌面会话里的计划任务、写入版本号 |
