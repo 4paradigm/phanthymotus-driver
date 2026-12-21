@@ -215,19 +215,22 @@ velocity, provisional sign polarity pending hardware verification) and `wz` (yaw
 angular velocity, provisional sign polarity pending hardware verification) are
 actuated; nonzero `vx`/`vy`/`vz`/`wx` are rejected. Accepted velocities are
 integrated into bounded `[joint_head0, joint_head1]` position targets on
-`/head_forward_position_controller/commands`, clamped both to `max_lead_deg`
-(default `5.0°`) around live `/joint_states` feedback (requiring samples within
-provisional `FEEDBACK_MAX_AGE_S = 0.15 s` so lag stays strictly inside the lead
-window) and to the intersection of configured
-head bounds and live `/robot_description` URDF limits.
+`/head_forward_position_controller/commands`, clamped directionally per axis to
+`min(max_lead_deg, |w| * LEAD_HORIZON_S)` (`LEAD_HORIZON_S = 0.20 s`,
+`max_lead_deg = 5.0°` hard cap, with zero-velocity axis latching during
+single-axis motion) around live `/joint_states` feedback (requiring samples
+within provisional `FEEDBACK_MAX_AGE_S = 0.15 s` so lag stays strictly inside
+the lead window) and to the intersection of configured head bounds and live
+`/robot_description` URDF limits.
 
 `head_servo` ships **disabled by default** (`enabled: false`) and locked to
-**dry-run validation mode** (`dry_run: true`, `LIVE_MOTION_VALIDATED = False`)
-until `4paradigm/phanthymotus#476` lands and controller/feedback latency,
-low-speed stop distance, and axis signs are measured on physical Panther
-hardware (recording machine name and observed values in `VALIDATION.md`) to
-validate the provisional TTL, observation-age, watchdog, speed, and lead-angle
-ceilings. On explicit zero commands, command TTL/observation expiry, 300 ms
+**dry-run validation mode** (`dry_run: true`, `LIVE_MOTION_VALIDATED = False`).
+While the producer side (`4paradigm/phanthymotus#476`) is merged, Panther
+hardware measurements (`/joint_states` publish rate, controller/feedback
+latency, effective speed/acceleration, low-speed stop distance, and axis signs)
+must still be recorded in `VALIDATION.md` before flipping
+`LIVE_MOTION_VALIDATED`, setting `enabled: true`, or adding the card to
+`driver.yaml`. On explicit zero commands, command TTL/observation expiry, 300 ms
 watchdog silence, `pause`, `stop`, receiver exit, or explicit `head` handover,
 the hold path latches the measured pose **once** on entry (clamped to effective
 limits) and re-publishes that fixed setpoint so `head_forward_position_controller`
@@ -240,12 +243,14 @@ while surfacing `stop_unconfirmed` and the feedback error). `head` and
 refuses handover if hold confirmation fails, while explicit `head` `stop`/
 `cancel` always stops active `head` motion and reports `head_servo` hold state
 without failing on an unconfirmed servo hold. Offline unit tests cover
-descriptor validation, integration/lead clamping, 10 Hz/20 Hz admission ramps,
-fixed latched hold publication (including stale-feedback fallback and thread
-exit), receiver exit, dry-run lock enforcement, and arbitration; physical
-hardware measurement (machine name, controller/feedback latency, low-speed stop
-distance, and axis signs) is pending and must be recorded in `VALIDATION.md`
-before flipping `LIVE_MOTION_VALIDATED` or `enabled`.
+descriptor validation, integration and velocity-proportional lead clamping,
+single-axis latching, 10 Hz/20 Hz admission ramps, fixed latched hold
+publication (including stale-feedback fallback, dry-run handover recovery, and
+thread exit), receiver exit, `device.close()` unconfirmed-stop logging, dry-run
+lock enforcement, and arbitration; physical hardware measurement (`/joint_states`
+publish rate, controller/feedback latency, effective speed/acceleration,
+low-speed stop distance, and axis signs) is pending and must be recorded in
+`VALIDATION.md` before flipping `LIVE_MOTION_VALIDATED` or `enabled`.
 
 ## Controlled mapping and navigation
 

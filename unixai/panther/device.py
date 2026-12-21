@@ -372,7 +372,14 @@ class PantherDevice:
         if self._base_servo is not None:
             self._base_servo.stop()
         if self._head_servo is not None:
-            self._head_servo.stop()
+            head_stop = self._head_servo.stop()
+            if isinstance(head_stop, dict) and not head_stop.get("stop_confirmed"):
+                detail = head_stop.get("error") or "hold command could not be confirmed"
+                print(
+                    f"[head_servo] shutdown hold stop is unconfirmed ({detail}); "
+                    "last delivered head target may remain active",
+                    flush=True,
+                )
         base_cfg = self._cfg.get("plugins", {}).get("base_drive", {})
         stop_wait = (float(base_cfg.get("stop_match_timeout_s", 3.0))
                      + float(base_cfg.get("stop_publish_duration_s", 1.0)))

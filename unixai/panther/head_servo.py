@@ -16,6 +16,7 @@ from servo_stream import (
     ControlStreamPlugin,
     MAX_HZ,
     MAX_OBS_AGE_MS,
+    STOP_CONFIRM_REPETITIONS,
     WATCHDOG_MS,
     ZERO,
     positive_finite,
@@ -32,12 +33,20 @@ INPUT_FORMAT = "control/head_velocity"
 #   (independent of base_servo's MAX_OBS_AGE_MS = 500 ms). At max_wy/wz = 0.34
 #   rad/s (~19.5 deg/s), 0.15 s limits pose lag to ~2.9 deg, strictly inside
 #   DEFAULT_MAX_LEAD_DEG = 5.0 deg so lead clamping cannot invert behind the head.
-# - DEFAULT_MAX_LEAD_DEG = 5.0 deg: estimated conservative position lead ahead
-#   of /joint_states feedback (and descriptor defaults max_wy/wz = 0.34 rad/s
+# - DEFAULT_MAX_LEAD_DEG = 5.0 deg: estimated conservative position lead ceiling
+#   ahead of /joint_states feedback (and descriptor defaults max_wy/wz = 0.34 rad/s
 #   <= head.high_speed_deg_s = 20 deg/s, angular_acceleration = 1.0 rad/s^2,
 #   WATCHDOG_MS are provisional pending hardware measurement).
+# - LEAD_HORIZON_S = 0.20 s: scales allowed forward lead proportionally to the
+#   commanded angular velocity (|w| * LEAD_HORIZON_S, capped at max_lead_deg) so
+#   slow commands never accumulate a fixed 5 deg error. Set to FEEDBACK_MAX_AGE_S
+#   plus one 20 Hz republish tick (0.05 s) so feedback lag up to 0.15 s cannot
+#   invert the lead behind a moving joint. /joint_states publish rate, effective
+#   speed/acceleration, controller/feedback latency, and low-speed stop distance
+#   must be recorded in VALIDATION.md before flipping LIVE_MOTION_VALIDATED.
 MAX_INTEGRATION_S = 0.15
 FEEDBACK_MAX_AGE_S = 0.15
+LEAD_HORIZON_S = 0.20
 DEFAULT_MAX_LEAD_DEG = 5.0
 # Live head motion stays locked to dry_run=True until controller/feedback
 # latency, low-speed stop distance, and axis signs are measured on physical
@@ -132,6 +141,7 @@ class HeadServoPlugin(ControlStreamPlugin):
             )
         self._target = None
         self._hold_target = None
+        self._axis_hold = [None, None]
         self._last_safe_hold = None
         self._measured_stale = False
         self._last_integrate = 0.0
@@ -197,13 +207,17 @@ class HeadServoPlugin(ControlStreamPlugin):
         result = super().pause_for_explicit_command(
             require_confirmed=require_confirmed and not self._dry_run
         )
-        if self._dry_run and self._reserved:
-            # Dry-run never published to hardware, so stale feedback during hold
-            # must release ownership for explicit head commands while preserving
-            # stop_confirmed=False and error on head_servo diagnostics.
-            self._reserved = False
-            self._stopped.set()
-            result["reserved"] = False
+        with self._lock:
+            if self._dry_run and self._reserved:
+                # Dry-run never published to hardware, so release ownership and
+                # clear the unconfirmed-stop latch so resume/pause/stop recover
+                # without stop+start while preserving measured_stale and error.
+                self._reserved = False
+                self._stop_confirmed = True
+                self._confirm_count = STOP_CONFIRM_REPETITIONS
+                self._stopped.set()
+                result["reserved"] = False
+                result["stop_confirmed"] = True
         return result
 
     def _apply_config(self, args: dict):
@@ -226,12 +240,14 @@ class HeadServoPlugin(ControlStreamPlugin):
     def _on_arm(self):
         self._target = None
         self._hold_target = None
+        self._axis_hold = [None, None]
         self._last_safe_hold = None
         self._measured_stale = False
         self._last_integrate = 0.0
 
     def _on_hold(self):
         self._target = None
+        self._axis_hold = [None, None]
 
     def _integrate_and_publish(self, values, now: float) -> None:
         (meas_yaw, meas_pitch), (yaw_lim, pitch_lim), stale = self.device.head_servo_state(
@@ -247,21 +263,34 @@ class HeadServoPlugin(ControlStreamPlugin):
             )
         if self._target is None:
             base_yaw, base_pitch = meas_yaw, meas_pitch
-            dt = 1.0 / self._expected_hz
+            dt = min(MAX_INTEGRATION_S, 1.0 / self._expected_hz)
         else:
             base_yaw, base_pitch = self._target
             dt = min(MAX_INTEGRATION_S, max(0.0, now - self._last_integrate))
-        # Provisional axis mapping inherited from the head card channel order
-        # (wz -> joint_head0, wy -> joint_head1); sign polarity and URDF limit
-        # agreement must be verified on hardware before flipping LIVE_MOTION_VALIDATED.
-        cand_yaw = base_yaw + values[5] * dt
-        cand_pitch = base_pitch + values[4] * dt
-        cand_yaw = _clamp(cand_yaw, meas_yaw - self._max_lead_rad, meas_yaw + self._max_lead_rad)
-        cand_pitch = _clamp(
-            cand_pitch, meas_pitch - self._max_lead_rad, meas_pitch + self._max_lead_rad
-        )
-        cand_yaw = _clamp(cand_yaw, yaw_lim[0], yaw_lim[1])
-        cand_pitch = _clamp(cand_pitch, pitch_lim[0], pitch_lim[1])
+        # Axis mapping (wz -> joint_head0, wy -> joint_head1); velocity-proportional
+        # directional lead prevents small commands from saturating a fixed 5 deg error.
+        # Full hardware metrics must still be recorded in VALIDATION.md before flipping
+        # LIVE_MOTION_VALIDATED.
+        cands = []
+        for idx, base, meas, w, lim in (
+            (0, base_yaw, meas_yaw, values[5], yaw_lim),
+            (1, base_pitch, meas_pitch, values[4], pitch_lim),
+        ):
+            if w == 0.0:
+                if self._axis_hold[idx] is None and not stale:
+                    self._axis_hold[idx] = _clamp(meas, lim[0], lim[1])
+                cand = self._axis_hold[idx] if self._axis_hold[idx] is not None else meas
+                cand = _clamp(cand, meas - self._max_lead_rad, meas + self._max_lead_rad)
+            else:
+                self._axis_hold[idx] = None
+                axis_lead = min(self._max_lead_rad, abs(w) * LEAD_HORIZON_S)
+                cand = base + w * dt
+                if w > 0.0:
+                    cand = _clamp(cand, meas, meas + axis_lead)
+                else:
+                    cand = _clamp(cand, meas - axis_lead, meas)
+            cands.append(_clamp(cand, lim[0], lim[1]))
+        cand_yaw, cand_pitch = cands
         if not self._dry_run:
             matched = self.device.head_servo_publish(
                 cand_yaw, cand_pitch, moving=True, max_age_s=FEEDBACK_MAX_AGE_S
@@ -295,75 +324,55 @@ class HeadServoPlugin(ControlStreamPlugin):
 
     def _emit_stop(self):
         try:
-            if self._dry_run:
-                if self._hold_target is None:
-                    try:
-                        (meas_yaw, meas_pitch), (yaw_lim, pitch_lim), stale = (
-                            self.device.head_servo_state(
-                                dry_run=True, max_age_s=FEEDBACK_MAX_AGE_S
-                            )
+            # Latch the hold pose once on entry so the position controller
+            # maintains restoring torque instead of drifting with measured motion.
+            if self._hold_target is None:
+                err = None
+                try:
+                    (meas_yaw, meas_pitch), (yaw_lim, pitch_lim), stale = (
+                        self.device.head_servo_state(
+                            dry_run=self._dry_run, max_age_s=FEEDBACK_MAX_AGE_S
                         )
-                    except Exception as state_exc:
-                        self._measured_stale = True
-                        self._confirm_count = 0
-                        self._stop_confirmed = False
-                        self._error = str(state_exc)
-                        self._last_publish = time.monotonic()
-                        return
-                    self._measured_stale = stale
+                    )
+                except Exception as state_exc:
+                    err = state_exc
+                else:
                     if stale:
-                        self._confirm_count = 0
-                        self._stop_confirmed = False
-                        self._error = (
+                        err = RuntimeError(
                             f"fresh /joint_states (<= {FEEDBACK_MAX_AGE_S:g}s) "
                             "is unavailable during dry-run hold"
                         )
-                        self._last_publish = time.monotonic()
-                        return
-                    hold_pose = (
-                        _clamp(meas_yaw, yaw_lim[0], yaw_lim[1]),
-                        _clamp(meas_pitch, pitch_lim[0], pitch_lim[1]),
-                    )
-                    self._hold_target = hold_pose
-                    self._last_safe_hold = hold_pose
+                if err is not None:
+                    # Feedback is stale or unavailable: in live mode still pull the
+                    # head controller off any prior forward lead target using the
+                    # last verified safe pose, while keeping stop_confirmed=False
+                    # and surfacing the feedback error visibly.
+                    self._measured_stale = True
+                    self._confirm_count = 0
+                    self._stop_confirmed = False
+                    self._error = str(err)
+                    if not self._dry_run and self._last_safe_hold is not None:
+                        fallback_yaw, fallback_pitch = self._last_safe_hold
+                        self.device.head_servo_publish(
+                            fallback_yaw,
+                            fallback_pitch,
+                            moving=False,
+                            max_age_s=FEEDBACK_MAX_AGE_S,
+                        )
+                        self._target = self._last_safe_hold
+                    self._last_publish = time.monotonic()
+                    return
+                self._measured_stale = False
+                hold_pose = (
+                    _clamp(meas_yaw, yaw_lim[0], yaw_lim[1]),
+                    _clamp(meas_pitch, pitch_lim[0], pitch_lim[1]),
+                )
+                self._hold_target = hold_pose
+                self._last_safe_hold = hold_pose
+            if self._dry_run:
                 self._target = self._hold_target
                 matched = True
             else:
-                # Latch the hold pose once on entry so the position controller
-                # maintains restoring torque instead of drifting with measured motion.
-                if self._hold_target is None:
-                    try:
-                        (meas_yaw, meas_pitch), (yaw_lim, pitch_lim), _stale = (
-                            self.device.head_servo_state(
-                                dry_run=False, max_age_s=FEEDBACK_MAX_AGE_S
-                            )
-                        )
-                        self._measured_stale = False
-                    except Exception as state_exc:
-                        # Feedback is stale or unavailable: still pull the head controller
-                        # off any prior forward lead target by publishing the last verified
-                        # measured safe pose, while keeping stop_confirmed=False and surfacing
-                        # the feedback error visibly.
-                        self._measured_stale = True
-                        self._confirm_count = 0
-                        self._stop_confirmed = False
-                        self._error = str(state_exc)
-                        if self._last_safe_hold is not None:
-                            fallback_yaw, fallback_pitch = self._last_safe_hold
-                            self.device.head_servo_publish(
-                                fallback_yaw,
-                                fallback_pitch,
-                                moving=False,
-                                max_age_s=FEEDBACK_MAX_AGE_S,
-                            )
-                            self._target = self._last_safe_hold
-                        self._last_publish = time.monotonic()
-                        return
-                    self._hold_target = (
-                        _clamp(meas_yaw, yaw_lim[0], yaw_lim[1]),
-                        _clamp(meas_pitch, pitch_lim[0], pitch_lim[1]),
-                    )
-                    self._last_safe_hold = self._hold_target
                 hold_yaw, hold_pitch = self._hold_target
                 matched = self.device.head_servo_publish(
                     hold_yaw, hold_pitch, moving=False, max_age_s=FEEDBACK_MAX_AGE_S

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import queue
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -237,14 +239,16 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertAlmostEqual(yaw1, 0.01, places=5)
         self.assertAlmostEqual(pitch1, 0.01, places=5)
 
-        # Repeatedly drive yaw while measured feedback stays at 0 -> lead clamp caps at 5 deg.
+        # Repeatedly drive yaw while measured feedback stays at 0 -> velocity-proportional
+        # directional lead caps at 0.34 * LEAD_HORIZON_S (strictly <= max_lead_rad).
         max_lead = math.radians(5.0)
+        expected_lead = min(max_lead, 0.34 * head_servo_module.LEAD_HORIZON_S)
         for seq in range(2, 25):
             self.clock.advance(0.1)
             self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.34]))
         last_yaw, _, _ = self.device.published[-1]
         self.assertLessEqual(last_yaw, max_lead + 1e-6)
-        self.assertGreater(last_yaw, max_lead - 0.01)
+        self.assertAlmostEqual(last_yaw, expected_lead, places=6)
 
         # Near upper pitch limit (20 deg), target must not exceed configured/live limit.
         self.device.measured = (0.0, math.radians(19.0))
@@ -256,6 +260,79 @@ class HeadServoStreamTest(unittest.TestCase):
             self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.34, 0.0]))
         _, last_pitch, _ = self.device.published[-1]
         self.assertLessEqual(last_pitch, math.radians(20.0) + 1e-9)
+
+    def test_lead_clamp_scales_with_commanded_velocity_and_respects_max_lead_cap(self):
+        # Low-speed command must keep lead proportional to |w| * LEAD_HORIZON_S,
+        # never inflating to the 5 deg hard cap while the joint lags behind.
+        low_w = 0.05
+        expected_low_lead = low_w * head_servo_module.LEAD_HORIZON_S
+        for seq in range(1, 16):
+            if seq > 1:
+                self.clock.advance(0.1)
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, low_w]))
+        low_yaw, _, moving = self.device.published[-1]
+        self.assertTrue(moving)
+        self.assertAlmostEqual(low_yaw, expected_low_lead, places=6)
+        self.assertLess(low_yaw, math.radians(1.0))
+
+        # Tighter configured max_lead_deg still caps high-speed velocity-proportional lead.
+        tight_cfg = {**self.device._cfg["plugins"]["head_servo"], "max_lead_deg": 3.5}
+        tight_servo = HeadServoPlugin(self.device, tight_cfg)
+        tight_servo._running = True
+        tight_servo._arm()
+        tight_servo._inbox = queue.Queue()
+        self.assertGreater(0.34 * head_servo_module.LEAD_HORIZON_S, math.radians(3.5))
+        for seq in range(1, 15):
+            self.clock.advance(0.1)
+            tight_servo._inbox.put(
+                (make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.34]), self.clock.mono())
+            )
+            tight_servo._step()
+        tight_yaw, _, _ = self.device.published[-1]
+        self.assertAlmostEqual(tight_yaw, math.radians(3.5), places=6)
+
+        # Reversing velocity must drop positive lead immediately instead of holding ahead.
+        for seq in range(20, 35):
+            self.clock.advance(0.1)
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.34]))
+        self.assertGreater(self.device.published[-1][0], 0.0)
+        for seq in range(35, 50):
+            self.clock.advance(0.1)
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, -0.34]))
+        rev_yaw, _, _ = self.device.published[-1]
+        self.assertLess(self.servo._values[5], 0.0)
+        self.assertLessEqual(rev_yaw, 0.0)
+        self.assertAlmostEqual(
+            rev_yaw,
+            max(-math.radians(5.0), self.servo._values[5] * head_servo_module.LEAD_HORIZON_S),
+            places=6,
+        )
+
+    def test_single_axis_motion_latches_stationary_axis_without_drift(self):
+        # Pure yaw command latches pitch at measured 0.0 and ignores subsequent drift.
+        self.device.measured = (0.0, 0.0)
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.0, 0.34]))
+        self.assertAlmostEqual(self.device.published[-1][1], 0.0, places=6)
+        for seq, pitch_drift in ((2, 0.01), (3, 0.03), (4, 0.05)):
+            self.device.measured = (0.0, pitch_drift)
+            self.clock.advance(0.1)
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.34]))
+            self.assertAlmostEqual(self.device.published[-1][1], 0.0, places=6)
+
+        # Dual-axis -> pure yaw transition drops pitch forward lead and latches at current pose.
+        self.device.measured = (0.0, 0.0)
+        self.servo._on_hold()
+        self.clock.advance(0.1)
+        self.send(make_cmd(self.clock, seq=5, values=[0, 0, 0, 0, 0.2, 0.2]))
+        self.assertGreater(self.device.published[-1][1], 0.0)
+        self.device.measured = (0.01, 0.005)
+        self.clock.advance(0.1)
+        self.send(make_cmd(self.clock, seq=6, values=[0, 0, 0, 0, 0.0, 0.2]))
+        self.assertAlmostEqual(self.device.published[-1][1], 0.005, places=6)
+        self.device.measured = (0.02, 0.02)
+        self.clock.advance(0.1)
+        self.send(make_cmd(self.clock, seq=7, values=[0, 0, 0, 0, 0.0, 0.2]))
+        self.assertAlmostEqual(self.device.published[-1][1], 0.005, places=6)
 
     def test_expected_hz_ramp_and_high_rate_admission_cap(self):
         # At expected_hz (10 Hz, every 100 ms), velocity ramps at exact 1.0 rad/s^2 (0.1 rad/s/step).
@@ -629,9 +706,18 @@ class HeadServoStreamTest(unittest.TestCase):
         self.assertEqual(res["state"], "queued")
         self.assertFalse(dry_servo.reserved)
         info = dry_servo.info()
-        self.assertFalse(info["stop_confirmed"])
+        self.assertEqual(info["state"], "paused")
+        self.assertTrue(info["stop_confirmed"])
         self.assertTrue(info["measured_stale"])
         self.assertIn("/joint_states", info["error"])
+
+        # After feedback recovers, resume must succeed without a full stop+start cycle.
+        self.device.fail_state = False
+        dry_servo._process = NS(is_alive=lambda: True)
+        resumed = dry_servo.dispatch("resume", {})
+        self.assertEqual(resumed["state"], "ready")
+        self.assertTrue(resumed["reserved"])
+        self.assertEqual(resumed["error"], "")
 
 
 class PantherDeviceHeadServoBridgeTest(unittest.TestCase):
@@ -710,23 +796,41 @@ class PantherDeviceHeadServoBridgeTest(unittest.TestCase):
             self.assertFalse(dev.head_servo_publish(0.1, -0.05, moving=False, max_age_s=0.5))
 
     def test_device_close_stops_head_servo(self):
-        dev = object.__new__(device_module.PantherDevice)
-        dev._closed = False
-        dev._cfg = {"plugins": {"base_drive": {}}}
-        dev._base_servo = None
-        dev._head_servo = Mock()
-        dev._stereo_camera = None
-        dev._vision = Mock()
-        dev._camera = Mock()
-        dev._bridge = Mock()
-        dev._executor = Mock()
-        dev._node = Mock()
-        dev.cancel_drive = Mock()
-        dev._stop_arm = Mock()
-        dev._stop_head = Mock()
-        dev._wait_for_pending_drive_stop = Mock(return_value=None)
-        dev.close()
-        dev._head_servo.stop.assert_called_once_with()
+        def make_device(stop_result):
+            dev = object.__new__(device_module.PantherDevice)
+            dev._closed = False
+            dev._cfg = {"plugins": {"base_drive": {}}}
+            dev._base_servo = None
+            dev._head_servo = Mock()
+            dev._head_servo.stop.return_value = stop_result
+            dev._stereo_camera = None
+            dev._vision = Mock()
+            dev._camera = Mock()
+            dev._bridge = Mock()
+            dev._executor = Mock()
+            dev._node = Mock()
+            dev.cancel_drive = Mock()
+            dev._stop_arm = Mock()
+            dev._stop_head = Mock()
+            dev._wait_for_pending_drive_stop = Mock(return_value=None)
+            return dev
+
+        unconfirmed_dev = make_device(
+            {"state": "stop_unconfirmed", "stop_confirmed": False, "error": "stale /joint_states"}
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            unconfirmed_dev.close()
+        unconfirmed_dev._head_servo.stop.assert_called_once_with()
+        self.assertIn("[head_servo] shutdown hold stop is unconfirmed", buf.getvalue())
+        self.assertIn("stale /joint_states", buf.getvalue())
+
+        confirmed_dev = make_device({"state": "idle", "stop_confirmed": True})
+        buf_ok = io.StringIO()
+        with redirect_stdout(buf_ok):
+            confirmed_dev.close()
+        confirmed_dev._head_servo.stop.assert_called_once_with()
+        self.assertEqual(buf_ok.getvalue(), "")
 
 
 if __name__ == "__main__":
