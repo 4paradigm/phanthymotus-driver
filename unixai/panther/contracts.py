@@ -80,6 +80,23 @@ HEAD_GESTURE_SCAN_DEFAULT_DEG = 15.0
 HEAD_GESTURE_SCAN_HOLD_MIN_S = 0.2
 HEAD_GESTURE_SCAN_HOLD_MAX_S = 1.0
 HEAD_GESTURE_SCAN_HOLD_DEFAULT_S = 0.8
+# Three gesture speed tiers scaled against configured high_speed_deg_s (20 deg/s):
+# low=0.3x (6 deg/s), medium=0.6x (12 deg/s), high=1.0x (20 deg/s).
+# Every tier stays at or below the hardware-verified 20 deg/s ceiling.
+HEAD_GESTURE_SPEED_RATIOS = {
+    "low": 0.3,
+    "medium": 0.6,
+    "high": 1.0,
+}
+HEAD_GESTURE_SPEED_DEFAULT = "high"
+
+
+def head_gesture_speeds_deg_s(head_cfg: dict) -> dict[str, float]:
+    """Return ``{low, medium, high}`` gesture peak speeds in deg/s (0.3/0.6/1.0x)."""
+    max_speed = finite_number((head_cfg or {}).get("high_speed_deg_s", 20.0), "high_speed_deg_s")
+    if max_speed <= 0:
+        raise ValueError("high_speed_deg_s must be positive")
+    return {tier: round(max_speed * ratio, 6) for tier, ratio in HEAD_GESTURE_SPEED_RATIOS.items()}
 # Delivery budget above worst-case motion duration. Only the 5 s HTTP response
 # barrier (HEAD_GESTURE_RESPONSE_BARRIER_S) sits on the critical path;
 # _notify_completion POSTs and retries in a detached daemon thread. 15 s is a
@@ -238,9 +255,9 @@ def plan_head_gesture(
         # schema's top-level default) and always execute reset at low speed.
         speed_name = "low"
     else:
-        speed_name = "high" if raw_speed is None else str(raw_speed)
-        if speed_name not in ("low", "high"):
-            raise ValueError("speed must be low or high")
+        speed_name = HEAD_GESTURE_SPEED_DEFAULT if raw_speed is None else str(raw_speed)
+        if speed_name not in HEAD_GESTURE_SPEED_RATIOS:
+            raise ValueError("speed must be low, medium, or high")
 
     home_yaw = math.radians(home_yaw_deg)
     home_pitch = math.radians(home_pitch_deg)
@@ -358,12 +375,11 @@ def head_gesture_worst_case_duration_s(
     head_home_pose_deg(cfg)
     yaw_min, yaw_max, pitch_min, pitch_max = effective_head_cfg_bounds_deg(cfg, model_limits_deg)
     bounds = head_gesture_amplitude_bounds_deg(cfg, model_limits_deg)
-    low_speed = finite_number(cfg.get("low_speed_deg_s", 10.0), "low_speed_deg_s")
-    high_speed = finite_number(cfg.get("high_speed_deg_s", 20.0), "high_speed_deg_s")
+    speeds = head_gesture_speeds_deg_s(cfg)
     rate = finite_number(cfg.get("publish_rate_hz", 20.0), "publish_rate_hz")
-    if low_speed <= 0 or high_speed <= 0 or rate <= 0:
-        raise ValueError("head_gesture speeds and publish_rate_hz must be positive")
-    speed_rad_s = math.radians(min(low_speed, high_speed))
+    if rate <= 0:
+        raise ValueError("head_gesture publish_rate_hz must be positive")
+    speed_rad_s = math.radians(min(speeds.values()))
     corners = [
         (math.radians(yaw), math.radians(pitch))
         for yaw in (yaw_min, yaw_max)

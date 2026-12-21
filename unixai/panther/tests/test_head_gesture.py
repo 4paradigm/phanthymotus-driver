@@ -164,13 +164,27 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
         schema = tool["inputSchema"]
         self.assertEqual(
             schema["properties"]["action"]["enum"],
-            ["start", "info", "nod", "shake", "scan", "reset", "stop"],
+            ["start", "info", "nod", "shake", "scan", "reset", "cancel", "stop"],
         )
-        self.assertNotIn("cancel", schema["properties"]["action"]["enum"])
+        self.assertIn("cancel", schema["x-action-params"])
         self.assertEqual(schema["properties"]["shake_amplitude_deg"]["maximum"], 15.0)
         self.assertEqual(schema["properties"]["shake_amplitude_deg"]["default"], 15.0)
         self.assertEqual(schema["properties"]["scan_amplitude_deg"]["maximum"], 15.0)
         self.assertEqual(schema["properties"]["scan_amplitude_deg"]["default"], 15.0)
+        speed_prop = schema["properties"]["speed"]
+        self.assertEqual(speed_prop["enum"], ["low", "medium", "high"])
+        self.assertEqual(speed_prop["default"], "high")
+        for token in ("0.3", "0.6", "1.0", "default"):
+            self.assertIn(token, speed_prop["title"])
+        for prop_name in (
+            "cycles",
+            "nod_amplitude_deg",
+            "shake_amplitude_deg",
+            "scan_amplitude_deg",
+            "scan_hold_s",
+            "speed",
+        ):
+            self.assertIn("default", schema["properties"][prop_name]["description"])
         self.assertEqual(schema["x-resource"], "head")
         self.assertEqual(
             schema["x-hooks"],
@@ -181,7 +195,7 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
         )
         self.assertEqual(
             set(schema["x-action-params"]),
-            {"start", "info", "nod", "shake", "scan", "reset", "stop"},
+            {"start", "info", "nod", "shake", "scan", "reset", "cancel", "stop"},
         )
         self.assertEqual(
             schema["x-completion"]["actions"],
@@ -197,8 +211,8 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
         self.assertGreater(worst, 0.0)
         self.assertLess(worst, declared_timeout)
 
-        # Slower configured low speed must automatically stretch completion timeout.
-        slower_cfg = {**head_cfg, "low_speed_deg_s": 5.0}
+        # Slower configured high_speed_deg_s must automatically stretch completion timeout.
+        slower_cfg = {**head_cfg, "high_speed_deg_s": 10.0}
         slower_worst = contracts.head_gesture_worst_case_duration_s(slower_cfg, bundled_deg)
         slower_timeout = contracts.head_gesture_completion_timeout_s(slower_cfg, bundled_deg)
         self.assertLess(slower_worst, slower_timeout)
@@ -675,6 +689,42 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
         self.assertEqual(completions[0][1], "completed")
         self.assertEqual(completions[0][2]["speed"], "low")
 
+    def test_three_speed_tiers_and_cancel_action(self):
+        cfg = _real_config()["plugins"]["head"]
+        self.assertEqual(
+            contracts.head_gesture_speeds_deg_s(cfg),
+            {"low": 6.0, "medium": 12.0, "high": 20.0},
+        )
+        device, _ = _make_device(
+            head_cfg={"high_speed_deg_s": 200.0, "publish_rate_hz": 200.0}
+        )
+        done = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            done.set()
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            med = device.head_gesture({"action": "nod", "cycles": 1, "speed": "medium"})
+            device.head_gesture_response_sent(med["action_id"])
+            self.assertEqual(med["speed"], "medium")
+            self.assertAlmostEqual(med["speed_deg_s"], 120.0)
+            self.assertTrue(done.wait(3.0))
+            self.assertEqual(completions[-1][1], "completed")
+
+            done.clear()
+            scan = device.head_gesture({"action": "scan", "cycles": 3, "scan_hold_s": 1.0, "speed": "low"})
+            device.head_gesture_response_sent(scan["action_id"])
+            self.assertAlmostEqual(scan["speed_deg_s"], 60.0)
+            time.sleep(0.05)
+            cancelled = device.head_gesture({"action": "cancel"})
+            self.assertEqual(cancelled["state"], "idle")
+            self.assertTrue(done.wait(2.0))
+            self.assertEqual(completions[-1][1], "cancelled")
+
     def test_scan_hold_elapses_before_advancing_and_completing(self):
         device, published = _make_device(
             head_cfg={"high_speed_deg_s": 2000.0, "publish_rate_hz": 500.0}
@@ -913,7 +963,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
         bad_cases = (
             ("missing_home_pose", {"enabled": True, "low_speed_deg_s": 10.0, "high_speed_deg_s": 20.0}),
             ("non_positive_speed", {
-                "enabled": True, "low_speed_deg_s": 0.0, "high_speed_deg_s": 20.0,
+                "enabled": True, "low_speed_deg_s": 10.0, "high_speed_deg_s": 0.0,
                 "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0},
             }),
             ("non_overlapping_limits", {
@@ -932,7 +982,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
                 self.assertEqual(names, {"head", "head_gesture"})
                 gesture = next(p for p in built if p.name == "head_gesture")
                 tool = gesture.get_tool()
-                self.assertEqual(tool["inputSchema"]["x-completion"]["timeout"], 90)
+                self.assertEqual(tool["inputSchema"]["x-completion"]["timeout"], 120)
                 self.assertEqual(tool["inputSchema"]["properties"]["shake_amplitude_deg"]["default"], 15.0)
 
 

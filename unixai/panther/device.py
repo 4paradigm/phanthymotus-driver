@@ -38,6 +38,7 @@ from contracts import (
     fresh,
     head_gesture_duration_s,
     head_gesture_segment_steps,
+    head_gesture_speeds_deg_s,
     head_home_pose_deg,
     head_target_from_degrees,
     intersect_joint_limits,
@@ -1740,6 +1741,19 @@ class PantherDevice:
             raise ValueError("publish_rate_hz must be positive")
         return speed_deg_s, publish_rate_hz
 
+    @staticmethod
+    def _head_gesture_motion_timing(cfg: dict, speed_name: str) -> tuple[float, float]:
+        speeds = head_gesture_speeds_deg_s(cfg)
+        if speed_name not in speeds:
+            raise ValueError("speed must be low, medium, or high")
+        publish_rate_hz = finite_number(
+            cfg.get("publish_rate_hz", 20.0),
+            "publish_rate_hz",
+        )
+        if publish_rate_hz <= 0:
+            raise ValueError("publish_rate_hz must be positive")
+        return speeds[speed_name], publish_rate_hz
+
     def head(self, args: dict) -> dict:
         action = args.get("action", "look")
         if action in ("start", "info"):
@@ -1859,7 +1873,7 @@ class PantherDevice:
         action = args.get("action", "nod")
         if action in ("start", "info"):
             return self._head_info("head_gesture")
-        if action == "stop":
+        if action in ("stop", "cancel"):
             return self._stop_head("cancelled_by_request", wait_s=5.0)
         if action not in HEAD_GESTURE_ACTIONS:
             raise ValueError(f"unsupported head_gesture action: {action}")
@@ -1891,7 +1905,7 @@ class PantherDevice:
             )
 
         speed_name = meta["speed"]
-        speed_deg_s, publish_rate_hz = self._head_motion_timing(cfg, speed_name)
+        speed_deg_s, publish_rate_hz = self._head_gesture_motion_timing(cfg, speed_name)
 
         estimated_s = head_gesture_duration_s(
             start_pos, waypoints, math.radians(speed_deg_s), publish_rate_hz

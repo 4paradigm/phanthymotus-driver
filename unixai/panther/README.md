@@ -430,8 +430,10 @@ verification on Beijing 3F UniX AI Panther Pro (`10.100.129.74`, recorded in
 `VALIDATION.md`, 2026-12-21). Both `head` and `head_gesture` intersect
 configured head bounds, the bundled vendor URDF (`resource/panther.urdf`), and
 live `/robot_description` limits before motion begins; segments use cosine
-easing scaled so peak velocity stays at or below the configured
-`low_speed_deg_s` / `high_speed_deg_s`, and `/joint_states` freshness plus
+easing scaled so peak velocity stays at or below the selected speed tier
+(`low=0.3x`, `medium=0.6x`, `high=1.0x` of configured `high_speed_deg_s`, i.e.
+`6 / 12 / 20 deg/s` on shipped config, with `reset` always running at `low`),
+and `/joint_states` freshness plus
 controller active state are re-checked during execution (controller cache
 freshness allows `3.5 s` — >2 cycles of the `1.0 s` poll timer — and fails
 closed on stale/missing/inactive state). Schema amplitude bounds and defaults
@@ -439,15 +441,17 @@ are derived via `device.schema_joint_limits_deg()` inside the verified Panther
 envelope (`joint_head0` `[-0.349, 1.482] rad` / `[-20.0, 84.9] deg`, live
 `[-19.94, 85.94] deg`): `nod` `[5, 20]°` (default `12°`), `shake` and `scan`
 `[5, 15]°` (default `15°`), and `scan_hold_s` `[0.2, 1.0] s` (default `0.8 s`).
+Every field description and the `speed` title show the active defaults directly
+on the card, and `cancel` exposes a visible stop action in the canvas dropdown.
 Only `head_gesture` rejects an out-of-limit starting pose (`head home` remains
 the recovery path). `x-completion.timeout` is derived from the configured
-worst-case duration (with the shipped config and bundled URDF, `45.70 s` for
-`cycles: 3` at `low` speed) plus a conservative 15 s delivery buffer (`61 s`
+worst-case duration (with the shipped config and bundled URDF, `72.0 s` for
+`cycles: 3` at `low` speed) plus a conservative 15 s delivery buffer (`87 s`
 total; only the 5 s HTTP response barrier is on the critical path;
 `_notify_completion` retries run in a detached thread), and ACP completion
 waits behind `CompletionGate` until the MCP HTTP response carrying the
-driver-minted `action_id` is written. Calling `stop` (or starting a new
-`head` / `head_gesture` motion) cancels any in-flight gesture cleanly.
+driver-minted `action_id` is written. Calling `cancel` / `stop` (or starting a
+new `head` / `head_gesture` motion) cancels any in-flight gesture cleanly.
 Offline unit tests cover bundled URDF validation, limit intersection, planning,
 arbitration, runtime aborts, response ordering, hold timing, and cancellation.
 

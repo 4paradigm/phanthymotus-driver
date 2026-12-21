@@ -22,8 +22,11 @@ from contracts import (
     HEAD_GESTURE_SHAKE_DEFAULT_DEG,
     HEAD_GESTURE_SHAKE_MAX_DEG,
     HEAD_GESTURE_SHAKE_MIN_DEG,
+    HEAD_GESTURE_SPEED_DEFAULT,
+    HEAD_GESTURE_SPEED_RATIOS,
     head_gesture_amplitude_bounds_deg,
     head_gesture_completion_timeout_s,
+    head_gesture_speeds_deg_s,
     odom_interface,
 )
 from panther_media import ENCODE_TIMEOUT_S, MAX_DURATION_S
@@ -525,6 +528,7 @@ def build_plugins(config, namespace, device):
         head_limits = device.schema_joint_limits_deg() or {}
         try:
             bounds = head_gesture_amplitude_bounds_deg(head_cfg, head_limits)
+            speeds = head_gesture_speeds_deg_s(head_cfg)
             timeout_s = head_gesture_completion_timeout_s(head_cfg, head_limits)
         except (ValueError, TypeError, RuntimeError):
             # Fall back to safe static hints so a misconfigured head block never
@@ -535,68 +539,72 @@ def build_plugins(config, namespace, device):
                 "shake": (HEAD_GESTURE_SHAKE_MIN_DEG, HEAD_GESTURE_SHAKE_MAX_DEG, HEAD_GESTURE_SHAKE_DEFAULT_DEG),
                 "scan": (HEAD_GESTURE_SCAN_MIN_DEG, HEAD_GESTURE_SCAN_MAX_DEG, HEAD_GESTURE_SCAN_DEFAULT_DEG),
             }
-            timeout_s = 90
+            speeds = {tier: round(20.0 * ratio, 6) for tier, ratio in HEAD_GESTURE_SPEED_RATIOS.items()}
+            timeout_s = 120
         nod_min, nod_max, nod_default = bounds["nod"]
         shake_min, shake_max, shake_default = bounds["shake"]
         scan_min, scan_max, scan_default = bounds["scan"]
-        raw_low = head_cfg.get("low_speed_deg_s", 10.0)
-        raw_high = head_cfg.get("high_speed_deg_s", 20.0)
-        low_speed = float(raw_low) if isinstance(raw_low, (int, float)) and not isinstance(raw_low, bool) and raw_low > 0 else 10.0
-        high_speed = float(raw_high) if isinstance(raw_high, (int, float)) and not isinstance(raw_high, bool) and raw_high > 0 else 20.0
+        speed_label = (
+            f"low=0.3x ({speeds['low']:g} deg/s), "
+            f"medium=0.6x ({speeds['medium']:g} deg/s), "
+            f"high=1.0x ({speeds['high']:g} deg/s)"
+        )
         schema = _action_schema(
-            ["start", "info", "nod", "shake", "scan", "reset", "stop"],
+            ["start", "info", "nod", "shake", "scan", "reset", "cancel", "stop"],
             {
                 "cycles": {
                     "type": "integer",
                     "minimum": HEAD_GESTURE_CYCLES_MIN,
                     "maximum": HEAD_GESTURE_CYCLES_MAX,
                     "default": HEAD_GESTURE_CYCLES_DEFAULT,
-                    "description": f"[{HEAD_GESTURE_CYCLES_MIN}, {HEAD_GESTURE_CYCLES_MAX}] gesture repetitions",
+                    "description": f"[{HEAD_GESTURE_CYCLES_MIN}, {HEAD_GESTURE_CYCLES_MAX}] gesture repetitions (default {HEAD_GESTURE_CYCLES_DEFAULT})",
                 },
                 "nod_amplitude_deg": {
                     "type": "number",
                     "minimum": nod_min,
                     "maximum": nod_max,
                     "default": nod_default,
-                    "description": f"[{nod_min:g}, {nod_max:g}] deg; downward nod pitch amplitude",
+                    "description": f"[{nod_min:g}, {nod_max:g}] deg; downward nod pitch amplitude (default {nod_default:g} deg)",
                 },
                 "shake_amplitude_deg": {
                     "type": "number",
                     "minimum": shake_min,
                     "maximum": shake_max,
                     "default": shake_default,
-                    "description": f"[{shake_min:g}, {shake_max:g}] deg; left/right shake yaw amplitude",
+                    "description": f"[{shake_min:g}, {shake_max:g}] deg; left/right shake yaw amplitude (default {shake_default:g} deg)",
                 },
                 "scan_amplitude_deg": {
                     "type": "number",
                     "minimum": scan_min,
                     "maximum": scan_max,
                     "default": scan_default,
-                    "description": f"[{scan_min:g}, {scan_max:g}] deg; left/right scan yaw amplitude",
+                    "description": f"[{scan_min:g}, {scan_max:g}] deg; left/right scan yaw amplitude (default {scan_default:g} deg)",
                 },
                 "scan_hold_s": {
                     "type": "number",
                     "minimum": HEAD_GESTURE_SCAN_HOLD_MIN_S,
                     "maximum": HEAD_GESTURE_SCAN_HOLD_MAX_S,
                     "default": HEAD_GESTURE_SCAN_HOLD_DEFAULT_S,
-                    "description": f"[{HEAD_GESTURE_SCAN_HOLD_MIN_S:g}, {HEAD_GESTURE_SCAN_HOLD_MAX_S:g}] s; pause on each side during scan",
+                    "description": f"[{HEAD_GESTURE_SCAN_HOLD_MIN_S:g}, {HEAD_GESTURE_SCAN_HOLD_MAX_S:g}] s; pause on each side during scan (default {HEAD_GESTURE_SCAN_HOLD_DEFAULT_S:g} s)",
                 },
                 "speed": {
                     "type": "string",
-                    "enum": ["low", "high"],
-                    "default": "high",
-                    "description": f"low={low_speed:g} deg/s; high={high_speed:g} deg/s",
+                    "title": f"Speed (low=0.3/{speeds['low']:g}, medium=0.6/{speeds['medium']:g}, high=1.0/{speeds['high']:g} deg/s; default {HEAD_GESTURE_SPEED_DEFAULT})",
+                    "enum": list(HEAD_GESTURE_SPEED_RATIOS),
+                    "default": HEAD_GESTURE_SPEED_DEFAULT,
+                    "description": f"{speed_label}; default {HEAD_GESTURE_SPEED_DEFAULT}",
                 },
             },
             {
                 "nod": {"params": ["cycles", "nod_amplitude_deg", "speed"],
-                        "description": "Nod the head down and back smoothly"},
+                        "description": f"Nod the head down and back smoothly (defaults: cycles={HEAD_GESTURE_CYCLES_DEFAULT}, amplitude={nod_default:g} deg, speed={HEAD_GESTURE_SPEED_DEFAULT})"},
                 "shake": {"params": ["cycles", "shake_amplitude_deg", "speed"],
-                          "description": "Shake the head left and right, then return home"},
+                          "description": f"Shake the head left and right, then return home (defaults: cycles={HEAD_GESTURE_CYCLES_DEFAULT}, amplitude={shake_default:g} deg, speed={HEAD_GESTURE_SPEED_DEFAULT})"},
                 "scan": {"params": ["cycles", "scan_amplitude_deg", "scan_hold_s", "speed"],
-                         "description": "Look left and right with pauses, then return home"},
+                         "description": f"Look left and right with pauses, then return home (defaults: cycles={HEAD_GESTURE_CYCLES_DEFAULT}, amplitude={scan_default:g} deg, hold={HEAD_GESTURE_SCAN_HOLD_DEFAULT_S:g} s, speed={HEAD_GESTURE_SPEED_DEFAULT})"},
                 "reset": {"params": [],
-                          "description": "Return the head to its home pose at low speed"},
+                          "description": f"Return the head to its home pose at low speed (0.3x = {speeds['low']:g} deg/s)"},
+                "cancel": {"params": [], "description": "Stop and cancel the active head gesture immediately"},
                 "stop": {"params": [], "description": "Cancel the active head gesture"},
                 "start": {"params": [], "description": "Check controller and feedback readiness"},
                 "info": {"params": [], "description": "Read controller and feedback readiness"},
