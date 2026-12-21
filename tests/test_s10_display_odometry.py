@@ -501,16 +501,15 @@ def test_snapshot_lifecycle_and_read_only_health(rig, monkeypatch):
     initial = action(rig, "read")
     assert not initial["available"] and initial["sample_timestamps_ms"] == {}
     assert initial["timestamp_ms"] is None and initial["length"] is None
-    assert action(rig, "get") == initial
     assert action(rig, "info")["samples"] == 0
     assert action(rig, "info")["last_sample_ago_ms"] is None
-    rig.nodes._odom_timeout()
-    assert last(rig.nodes, "odom_state") == initial
+    for _ in range(3):
+        rig.nodes._odom_timeout()
+    assert not rig.nodes.publishers["odom_state"].messages
     assert not rig.nodes.publishers["odom"].messages
     for i in range(5):
         ms = i * 50
         expected = rig.send(ms, pose(ms, (.05*i, 0., 0.)), inertial=True)
-    assert action(rig, "get") == expected
     changed = action(rig, "read")
     changed["position"][0] = 1000
     changed["errors"]["bogus"] = "bad"
@@ -524,13 +523,13 @@ def test_snapshot_lifecycle_and_read_only_health(rig, monkeypatch):
     assert info["sampling"]["imu_hz"] == pytest.approx(20.)
     assert info["sampling"]["length_hz"] == pytest.approx(20.)
     assert info["sampling"]["transport"] == "ros2"
-    assert len(rig.nodes.publishers["odom_state"].messages) == 6
+    assert len(rig.nodes.publishers["odom_state"].messages) == 5
     monkeypatch.setattr(time, "monotonic", lambda: 100.47)
     view = action(rig, "read")
     assert view["available"] and not view["imu"]["available"]
     assert view["errors"]["imu"] == "stale_chassis_imu"
     monkeypatch.setattr(time, "monotonic", lambda: 100.86)
-    stale = action(rig, "get")
+    stale = action(rig, "read")
     assert not stale["available"] and stale["velocity"] == [None]*3
     assert stale["displacement"] is stale["rpy"] is stale["position"] is None
     assert stale["motion_status"] == "unknown" and stale["v"] is stale["w"] is None
@@ -601,6 +600,44 @@ def test_native_resume_with_live_motion_clock(rig):
     assert b["length"] == pytest.approx(.2) and b["child_frame_id"] == ""
 
 
+def test_odom_tool_declares_only_supported_actions(pro_rpc):
+    tools = pro_rpc("tools/list", {})["result"]["tools"]
+    schema = next(t for t in tools if t["name"] == "odom")["inputSchema"]
+    actions = {"start", "stop", "info", "read"}
+    assert schema["required"] == ["action"]
+    assert set(schema["properties"]["action"]["enum"]) == actions
+    assert set(schema["x-action-params"]) == actions
+    assert all(not item["params"] for item in schema["x-action-params"].values())
+
+
+def test_odom_interface_tracks_the_original_velocity_clock(rig):
+    from common.odom import parse_interface
+    initial = parse_interface(action(rig, "info")["odom_interface"])
+    assert initial.timing == {"stamp_source": "received"}
+    assert initial.rate_hz == 20 and initial.provides == ("vx", "vy", "wz")
+    for ms, msg, source in [(0, stamped_speed(0), "robot"),
+                            (50, stamped_speed(149050), "received"),
+                            (100, speed(), "received"),
+                            (150, stamped_speed(150), "robot")]:
+        rig.send(ms, motion=msg)
+        port = last(rig.nodes, "odom")
+        interface = parse_interface(action(rig, "info")["odom_interface"])
+        assert interface.timing == {"stamp_source": source}
+        assert port["vendor"]["stamp_source"] == source
+        assert port["pose"] is None
+
+
+def test_reader_warning_limit_survives_retries(rig, capsys, monkeypatch):
+    meter = rig.nodes._display_pose
+    for sec in (0, 2, 4, 58, 60, 62):
+        monkeypatch.setattr(time, "monotonic", lambda: float(sec))
+        meter._warn_unavailable("display odometry", RuntimeError())
+    meter._warn_unavailable("LIO mileage", OSError())
+    logs = capsys.readouterr().out
+    assert logs.count("display odometry unavailable") == 2
+    assert logs.count("LIO mileage unavailable") == 1
+
+
 def test_preview_isolation_and_http(pro_rpc, pro_bundle, monkeypatch):
     nodes = pro_bundle.nodes
     def call(action):
@@ -617,7 +654,6 @@ def test_preview_isolation_and_http(pro_rpc, pro_bundle, monkeypatch):
     assert nodes.stream_status()["odom_state"]["dropped"] == 1
     s = call("read")
     assert len(s) == 22 and s["v"] == -.2 and s["length"] is None
-    assert call("get")["velocity"] == s["velocity"]
     info = call("info")
     assert info["topic_out"] == [{"topic":"/test/state/odom", "format":"state/odom"},
                                  {"topic":"/test/state/odometry", "format":"data/json"}]

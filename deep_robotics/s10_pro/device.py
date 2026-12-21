@@ -241,6 +241,7 @@ class S10Nodes:
         self._imu_samples = deque(maxlen=250)
         self._display_pose = DisplayOdometry()
         self._odom_telemetry = OdomTelemetry()
+        self.odom_stamp_source = "received"
         self._source_topics = {
             "imu": topics.get("imu", "/IMU"),
             "joints": topics.get("joints", "/JOINTS_DATA_10HZ"),
@@ -351,8 +352,7 @@ class S10Nodes:
                 # Probe every PointCloud2 source, but keep the configured map
                 # lane separate and publish only the selected cloud candidate.
                 self._subscribe_lidar_candidate(topic, PointCloud2, discovered=True)
-        if getattr(self, "_display_pose", None) is not None:
-            self._display_pose.observe(self.robot, discovered, self._sensor_qos)
+        self._display_pose.observe(self.robot, discovered, self._sensor_qos)
 
     def _subscribe_lidar_candidate(self, topic, message_type, discovered=False):
         from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
@@ -646,6 +646,7 @@ class S10Nodes:
             stamp_ms=stamp_ms, twist=twist,
             vendor={"motion_state": motion, "gait_state": gait, **stamp_provenance}))
 
+        self.odom_stamp_source = stamp_provenance["stamp_source"]
         try:
             snapshot = self._odom_telemetry.motion(twist, vendor_ms, self._display_pose)
             self._record_stream("odom_state", "received")
@@ -766,8 +767,7 @@ class S10Nodes:
                                  MAX_LIDAR_RENDER_POINTS)
 
     def close(self):
-        if getattr(self, "_display_pose", None) is not None:
-            self._display_pose.close()
+        self._display_pose.close()
         if self.media_workers is not None:
             self.media_workers.close()
         self.robot.destroy_node()
@@ -1013,6 +1013,13 @@ class S10StatePlugin:
         for name, description in cards.items():
             outputs = self._outputs(name) or None
             definition = tool(name, "sensor", description, topic_out=outputs)
+            if name == "odom":
+                definition["inputSchema"] = action_schema({
+                    "start": ([], "开始接收里程计数据流"),
+                    "stop": ([], "停止卡片"),
+                    "info": ([], "查看输出口、时间来源和采样状态"),
+                    "read": ([], "读取最新运动快照及各来源的有效性"),
+                }, {})
             if name in CAMERA_MOUNTS and outputs:
                 definition["camera_info"] = [self._camera_info(name)]
                 definition["inputSchema"] = action_schema({
@@ -1048,7 +1055,7 @@ class S10StatePlugin:
         self.native.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name", "")
-        if name == "odom" and action in ("read", "get"):
+        if name == "odom" and action == "read":
             telemetry = getattr(self.nodes, "_odom_telemetry", None)
             return telemetry.read() if telemetry else empty_snapshot()
         if name in CAMERA_MOUNTS and action == "config":
@@ -1089,8 +1096,12 @@ class S10StatePlugin:
                     result["state"] = "error"
                 elif len(result.get("topic_out", [])) >= 2:
                     result["preview_topic"] = result["topic_out"][1]["topic"]
+                # Only port 0 carries motus.odom/1. Its clock follows resolve_stamp_ms,
+                # independently of the LIO pose and receipt times on port 1.
                 result["odom_interface"] = build_interface(
-                    provides=["vx", "vy", "wz"], frame="body", rate_hz=20, pose_drift="none")
+                    provides=["vx", "vy", "wz"], frame="body", rate_hz=20,
+                    pose_drift="none",
+                    timing={"stamp_source": self.nodes.odom_stamp_source if self.nodes else "received"})
             if name == "loco_state":
                 result["odom_interface"] = build_interface(
                     provides=["vx", "vy", "wz"], frame="body", rate_hz=10,

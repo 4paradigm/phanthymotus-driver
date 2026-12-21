@@ -179,12 +179,23 @@ before taking the base, and the servo refuses to start while a navigation task o
 Output 0 stays at `/{namespace}/state/odom`. It publishes the measured body
 `vx`, `vy` and `wz` from each MotionInfo message, with the original timestamp
 policy, vendor fields and null pose. Existing consumers can keep their wiring.
+The `odom_interface` declaration describes this velocity-only port. Its
+`pose_drift: none` makes no accuracy guarantee for the LIO pose on output 1.
+The nominal MotionInfo stream is 20 Hz (50 ms median interval on the S10
+test unit). The 10 Hz acceleration settings apply to command generation.
+`timing.stamp_source` reports the last published sample's
+`vendor.stamp_source`. It defaults to `received` and becomes `robot` when
+`resolve_stamp_ms` accepts the robot clock. Missing or skewed stamps fall
+back to receipt time. Each sample carries its own provenance.
 
 Output 1 at `/{namespace}/state/odometry` follows the Tianyi loco_state JSON
-layout. The driver publishes one snapshot per MotionInfo message. The `read`
-and `get` actions return a copy of the latest snapshot. The `info` action
-includes both ports in wire order, `preview_topic` pointing to output 1,
+layout. The driver waits for the first MotionInfo before publishing snapshots.
+The `read` action returns a copy of the latest snapshot, with unavailable
+fields while waiting. The `info` action includes both ports in wire order,
 sample age, observed rates and errors. These actions do not enable LIO.
+When the second publisher is available, `preview_topic` selects output 1
+in [compatible canvases](https://github.com/4paradigm/phanthymotus/pull/543).
+Older canvases still preview output 0.
 
 - `available` requires fresh position, attitude and measured velocity.
   Position and RPY come from two consecutive valid odometry samples.

@@ -162,6 +162,7 @@ class DisplayOdometry:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
+        self._last_warning = {}
         self._handles = {}
         self._publishers = {}
         self._latest = {}
@@ -202,6 +203,13 @@ class DisplayOdometry:
         if thread:
             thread.join(timeout=1.)
 
+    def _warn_unavailable(self, component, exc):
+        # This reader object survives worker restarts on graph scans.
+        now = time.monotonic()
+        if now - self._last_warning.get(component, -math.inf) >= 60.:
+            self._last_warning[component] = now
+            print(f"[s10] {component} unavailable ({type(exc).__name__})", flush=True)
+
     def _checkpoint(self, store, *, load=False):
         # Only the private reader writes the total. No filesystem operations
         # while holding the snapshot lock or on the shared sensor executor.
@@ -216,7 +224,7 @@ class DisplayOdometry:
         except Exception as exc:
             with self._lock:
                 self._storage_error = "lio_mileage_storage_unavailable"
-            print(f"[s10] LIO mileage unavailable ({type(exc).__name__})", flush=True)
+            self._warn_unavailable("LIO mileage", exc)
 
     def _run(self, context, qos):
         node = executor = store = None
@@ -247,7 +255,7 @@ class DisplayOdometry:
                 self._stop.wait(.024)
         except Exception as exc:
             if not self._stop.is_set():
-                print(f"[s10] display odometry unavailable ({type(exc).__name__})", flush=True)
+                self._warn_unavailable("display odometry", exc)
         finally:
             if store:
                 if not self._storage_error:

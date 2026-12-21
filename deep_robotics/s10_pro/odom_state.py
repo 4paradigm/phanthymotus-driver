@@ -187,7 +187,7 @@ class OdomTelemetry:
     def read(self, *, timeout_only=False):
         with self._lock:
             now = time.monotonic()
-            if timeout_only and self._last is not None and now - self._last <= MAX_AGE_S:
+            if timeout_only and (self._last is None or now - self._last <= MAX_AGE_S):
                 return None
             return self._view(now)
 
