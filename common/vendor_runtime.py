@@ -348,12 +348,18 @@ def start_registration(
     config: dict,
     driver_id: str,
     advertise_host: str = "localhost",
+    ca_cert: str | None = None,
 ) -> None:
     import ssl
     import time
+    import urllib.parse
     import urllib.request
 
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
+    if ca_cert is not None:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "https":
+            raise RuntimeError("AGENT_CORE_URL must use https for CA-pinned registration")
     payload = json.dumps({
         "id": driver_id,
         "name": config.get("name", driver_id),
@@ -361,9 +367,15 @@ def start_registration(
         "transport": "http",
         "category": "driver",
     }).encode()
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    if ca_cert is not None:
+        # Self-signed Core certificates have no SAN; pin the CA but skip the
+        # hostname check. Legacy callers (no ca_cert) keep the old behaviour.
+        context = ssl.create_default_context(cafile=ca_cert)
+        context.check_hostname = False
+    else:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
 
     def loop():
         announced = False

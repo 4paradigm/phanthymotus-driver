@@ -44,16 +44,16 @@ and response-sent budget; `request_stop` is an asynchronous stop request, not a
 stationary confirmation. Motion validates every target against
 `robot/get_soft_limits(part=BODY)` at call time. The leg-lift
 interpolation endpoints are configurable through `leg_height_zero_deg` and
-`leg_height_max_deg`; `waist_yaw_index` selects the axis zeroed by
-`home_waist_yaw`. These preset leg/zero actions still validate soft limits and
+`leg_height_max_deg`. The four-axis body group has fixed wiring: j1..j3 are the
+leg-lift motors and j4 is the waist yaw, so `home_waist_yaw` always zeroes j4.
+These preset leg/zero actions still validate soft limits and
 `confirm_move`; they use `preset_max_delta_deg` (default 180) instead of the
 smaller `max_delta_deg` (default 20) used by absolute/relative waist moves. The example robot
 reported four axes around `J1 -70..5`, `J2 -90..140`, `J3 -90..90`,
 `J4 -180..90` degrees; those are observations, not constants. `move_waist_absolute` / `move_waist_relative` use `5..10%` speed and `max_delta_deg=20`;
 `set_leg_height`, `rotate_waist_absolute`, `rotate_waist_relative`, `home_waist_yaw`, and
-`home_leg_lift` allow `5..100%` speed. Preset/rotation actions use
-`preset_max_delta_deg` / `rotation_max_delta_deg` (default `180`). Only one
-waist action runs at a time.
+`home_leg_lift` allow `5..100%` speed and use `preset_max_delta_deg` (default
+`180`). Only one waist action runs at a time.
 
 ## Deployment
 
@@ -63,9 +63,10 @@ The image installs `aiohttp` and `PyYAML` explicitly because the base runtime
 does not guarantee those Python packages for this standalone module.
 MCP listens on loopback port `15752`. The deployment includes the standard
 domain-42 loopback DDS profile wiring for the repository deployment contract.
-The driver uses the `state_url` in `config.yaml` as its fallback and can be
-overridden with the `HELIOS_STATE_URL` environment variable. The deployment
-fragment no longer hardcodes the robot IP.
+The iNex state endpoint is supplied by `HELIOS_STATE_URL` in `deploy/service.yml`
+(default `ws://127.0.0.1:8888/ws`); `config.yaml` only carries that loopback
+fallback. No robot IP is baked into the image — set `HELIOS_STATE_URL` to the
+target controller before deploying to another machine.
 
 The card acquires the iNex HMI control lease for each motion and releases it
 afterwards. It refuses to move while another HMI client owns control. Long

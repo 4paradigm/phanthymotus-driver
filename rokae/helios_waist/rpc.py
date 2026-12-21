@@ -101,7 +101,11 @@ class InexBodyRpc:
     def query(self, timeout_ms=5000):
         return decode_body_plan(self._exchange("plan/query_status", self._part.pack(_BODY_PART), timeout_ms))
 
+    _MOTION_SERVICES = ("robot/start_joint_waypoint_path", "robot/halt")
+
     def motion(self, service, request, timeout_ms):
+        if service not in self._MOTION_SERVICES:
+            raise InexRpcError(f"motion service not allowed: {service}")
         mode, active, status, reject, mask = self._call(service, request, self._motion_reply, timeout_ms)
         if status != 0 or reject != 0:
             raise InexRpcError(

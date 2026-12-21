@@ -93,10 +93,9 @@ class WaistCard:
             "leg_height_max_deg", (0.0, 0.0, 0.0)))
         if len(self.leg_zero_deg) != 3 or len(self.leg_max_deg) != 3:
             raise ValueError("leg_height_zero_deg and leg_height_max_deg must have 3 values")
-        self.waist_yaw_index = int(config.get("waist_yaw_index", 3))
-        if self.waist_yaw_index not in range(len(ANGLES)):
-            raise ValueError("waist_yaw_index must be 0..3")
-        self.rotation_max_delta = float(config.get("rotation_max_delta_deg", 180.0))
+        # The four-axis body group has a fixed wiring: j1..j3 are the leg-lift
+        # motors and j4 is the waist yaw. These are hardware facts, not config.
+        self.waist_yaw_index = 3
 
     def _refresh_display(self):
         """Fill schema annotations from a read-only status probe, once.
@@ -243,24 +242,35 @@ class WaistCard:
             "move_waist_absolute": {
                 "params": [*ANGLES, "speed", "confirm_move"],
                 "description": (
-                    f"Absolute angle motion. {self._current_note()}"
+                    f"Absolute angle motion; speed {self.min_speed}-{self.max_speed}% only. "
+                    f"{self._current_note()}"
                 ),
             },
             "move_waist_relative": {
                 "params": [*ANGLES, "speed", "confirm_move"],
-                "description": "Relative angle motion within soft limits",
+                "description": (
+                    f"Relative angle motion within soft limits; speed "
+                    f"{self.min_speed}-{self.max_speed}% only"
+                ),
             },
             "set_leg_height": {
                 "params": ["height", "speed", "confirm_move"],
-                "description": "Three-motor leg lift, height 0-100",
+                "description": (
+                    f"Three-motor leg lift, height 0-100; speed "
+                    f"{self.min_speed}-{self.preset_max_speed}%"
+                ),
             },
             "rotate_waist_absolute": {
                 "params": ["angle", "speed", "confirm_move"],
-                "description": "Absolute yaw rotation, speed up to 100%",
+                "description": (
+                    f"Absolute yaw rotation; speed {self.min_speed}-{self.preset_max_speed}%"
+                ),
             },
             "rotate_waist_relative": {
                 "params": ["angle", "speed", "confirm_move"],
-                "description": "Relative yaw rotation, speed up to 100%",
+                "description": (
+                    f"Relative yaw rotation; speed {self.min_speed}-{self.preset_max_speed}%"
+                ),
             },
             "home_waist_yaw": {
                 "params": ["speed", "confirm_move"],
@@ -568,10 +578,7 @@ class WaistCard:
                         f"{field} target {goal:.3f} deg is outside soft limits "
                         f"[{low:.3f}, {high:.3f}]")
             delta = max(abs(goal - current) for goal, current in zip(target, sample.angles_deg))
-            if action in ROTATION_ACTIONS:
-                move_limit = self.rotation_max_delta
-            else:
-                move_limit = self.max_delta if action in MOVES else self.preset_max_delta
+            move_limit = self.max_delta if action in MOVES else self.preset_max_delta
             if delta > move_limit + 1e-6:
                 raise ValueError(
                     f"requested move {delta:.2f} deg exceeds the {move_limit:.0f} deg "

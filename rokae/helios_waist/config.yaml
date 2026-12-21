@@ -1,6 +1,6 @@
 mcp_port: 15752
 name: ROKAE Helios-2.1 Waist
-state_url: ws://192.168.0.161:8888/ws
+state_url: ws://127.0.0.1:8888/ws
 motion_timeout_s: 60
 start_timeout_s: 4
 target_tolerance_deg: 1.0
@@ -13,6 +13,4 @@ auto_power_on: false
 async_actions: true
 leg_height_zero_deg: [-65.0, 130.0, -65.0]
 leg_height_max_deg: [0.0, 0.0, 0.0]
-waist_yaw_index: 3
-rotation_max_delta_deg: 180.0
 completion_timeout_s: 150

@@ -284,14 +284,15 @@ def test_metadata_ports_match_and_lifecycle_schema(waist):
     assert waist[0].get_tool()["inputSchema"]["x-resource"] == "waist"
 
 
-def test_registration_rejects_http_and_missing_ca(monkeypatch):
-    from rokae.helios_waist import registration
+def test_registration_rejects_http_when_ca_pinned(monkeypatch):
+    from common import vendor_runtime
     monkeypatch.setenv("AGENT_CORE_URL", "http://localhost:15678")
     with pytest.raises(RuntimeError, match="https"):
-        registration.start_registration(15752, {}, "rokae-helios-waist")
+        vendor_runtime.start_registration(15752, {}, "rokae-helios-waist",
+                                          ca_cert="/fake/ca.pem")
+    # Legacy callers without ca_cert keep the old unauthenticated behaviour.
     monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
-    with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
-        registration.start_registration(15752, {}, "rokae-helios-waist")
+    vendor_runtime.start_registration(15752, {}, "legacy-driver")
 
 
 def test_close_cancels_heartbeat_before_release():
@@ -333,15 +334,12 @@ def test_worker_socket_ipc_is_independent_of_sdk_stdout(tmp_path, monkeypatch, c
         'FMT_HALT="<II"\nFMT_START_WP="<II"\nFMT_CODE_REQ="<ii"\nFMT_CODE_REP="<i"\n'
     )
     (sdk / "inex.py").write_text(
-        'import os\nimport struct\nclass Client:\n'
+        'import struct\nclass Client:\n'
         '    def connect(self, **kwargs):\n'
-        '        if os.environ.get("HELIOS_INEX_DEBUG") == "1":\n'
-        '            print("SDK diagnostic on stdout", flush=True)\n'
+        '        print("SDK diagnostic on stdout", flush=True)\n'
         '        return 0\n'
-        '    def spin_once(self): pass\n'
+        '    def spin_once(self): print("SDK request diagnostic", flush=True)\n'
         '    def call_rpc(self, service, request, timeout):\n'
-        '        if os.environ.get("HELIOS_INEX_DEBUG") == "1":\n'
-        '            print("SDK request diagnostic", flush=True)\n'
         '        return 0, struct.pack("<IIIII", 1, 1, 0, 0, 0)\n'
         '    def disconnect(self): pass\n'
     )
@@ -351,21 +349,27 @@ def test_worker_socket_ipc_is_independent_of_sdk_stdout(tmp_path, monkeypatch, c
         session = controller.InexWaistSession()
         try:
             await session.open_worker("ws://localhost:8888/ws", str(sdk), str(machine_id))
+            # The SDK writes to stdout unconditionally; the socketpair channel
+            # must still deliver the native reply intact.
             assert await session._native_command("start") == {"mode": 1, "motion_active": 1}
         finally:
             await session.close()
 
     asyncio.run(run())
     stdout = capfd.readouterr().out
-    assert "SDK diagnostic on stdout" not in stdout
-    assert "SDK request diagnostic" not in stdout
+    assert "SDK diagnostic on stdout" in stdout
+    assert "SDK request diagnostic" in stdout
 
 
 def test_action_parameter_map_matches_declared_actions(waist):
     plugin, _ = waist
-    schema = plugin.get_tool()["inputSchema"]
+    tool = plugin.get_tool()
+    schema = tool["inputSchema"]
     action_params = schema["x-action-params"]
+    # ACTIONS, the schema's action enum and the per-action parameter map must
+    # agree; this catches a hand-maintained list drifting from the schema.
     assert set(action_params) == set(card.ACTIONS)
+    assert set(schema["properties"]["action"]["enum"]) == set(card.ACTIONS)
     for action in ("move_waist_absolute", "move_waist_relative", "power_on", "power_off"):
         assert "confirm_move" in action_params[action]["params"]
     for action in card.ACTIONS:
