@@ -1,0 +1,13 @@
+id: primebot-q1-navi
+name: PrimeBot Q1 Navigation
+category: driver
+hardware_provider: primebot
+hardware_model: q1
+image_name: primebot-q1-navi
+port: 15787
+mcp_url: "http://localhost:15787/mcp"
+description: Q1 visual navigation velocity planner for a separately guarded loco_servo actuator
+build_context_extras:
+  - ../../common
+cards:
+  - { name: navi, type: processor }

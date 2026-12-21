@@ -351,11 +351,27 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
     return Handler
 
 
+def agent_core_ssl_context():
+    """Build the shared verified-by-default TLS context for Agent Core calls."""
+    import ssl
+
+    ca_bundle = os.environ.get("AGENT_CORE_CA_BUNDLE")
+    context = (ssl.create_default_context(cafile=ca_bundle) if ca_bundle
+               else ssl.create_default_context())
+    if os.environ.get("AGENT_CORE_INSECURE_TLS") == "1":
+        # Explicit opt-in for local commissioning with a self-signed Core cert.
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return context
+
+
 def start_registration(
     port: int,
     config: dict,
     driver_id: str,
     advertise_host: str = "localhost",
+    *,
+    ssl_context=None,
 ) -> None:
     import ssl
     import time
@@ -369,9 +385,12 @@ def start_registration(
         "transport": "http",
         "category": "driver",
     }).encode()
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    if ssl_context is None:
+        # Existing drivers rely on self-signed Core certificates. Keep their
+        # registration behavior until deployments distribute a trusted CA.
+        ssl_context = ssl.create_default_context()
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = ssl.CERT_NONE
 
     def loop():
         announced = False
@@ -379,7 +398,7 @@ def start_registration(
         while True:
             try:
                 request = urllib.request.Request(f"{url}/api/mcp", data=payload, headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(request, timeout=3, context=context):
+                with urllib.request.urlopen(request, timeout=3, context=ssl_context):
                     pass
                 if not announced:
                     print(
