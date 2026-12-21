@@ -36,6 +36,7 @@ if __package__:
         MAX_RECORD_S,
         RATES,
         Trajectory,
+        build_smooth_path_trajectory,
         build_waypoint_trajectory,
         distance,
         preview_points,
@@ -65,6 +66,7 @@ else:
         MAX_RECORD_S,
         RATES,
         Trajectory,
+        build_smooth_path_trajectory,
         build_waypoint_trajectory,
         distance,
         preview_points,
@@ -1024,12 +1026,11 @@ class T800ArmTeachController:
                     self._publish_release(side)
                     return {"state": "completed", "name": name, "max_error_deg": 0.0}
                 start_now = self._snapshot_arm(side)["joints_deg"]
-                path_traj = build_waypoint_trajectory(
+                path_traj = build_smooth_path_trajectory(
                     start_now,
                     simplified,
                     self._velocity_limits_deg_s,
                     speed_pct=speed_pct,
-                    blend_deg=0.0,
                 )
                 res = self._execute_waypoint_trajectory(
                     side, path_traj, report, phase="playing", extra_meta={"name": name}, release_on_end=True

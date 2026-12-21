@@ -14,7 +14,7 @@ else:
 
 
 EDGE_DEG = 0.1
-PATH_ERROR_DEG = 0.25
+PATH_ERROR_DEG = 0.5
 MAX_RECORD_S = 300.0
 RATES = {
     "0.25x": 0.25,
@@ -80,6 +80,73 @@ def trim_edges(samples: Sequence[tuple[float, Sequence[float]]]) -> list[tuple[f
     return [(float(t) - t0, [float(v) for v in q]) for t, q in samples[start : stop + 1]]
 
 
+def _pchip_slopes(
+    ts: Sequence[float],
+    qs: Sequence[Sequence[float]],
+    *,
+    zero_endpoints: bool = True,
+) -> list[list[float]]:
+    """Compute monotone C1 Fritsch-Carlson cubic Hermite slopes (deg/unit)."""
+    n = len(ts)
+    if n < 2:
+        return [[0.0] * ARM_DOF for _ in range(n)]
+    hs = [ts[k + 1] - ts[k] for k in range(n - 1)]
+    secants = [
+        [(qs[k + 1][j] - qs[k][j]) / hs[k] for j in range(ARM_DOF)]
+        for k in range(n - 1)
+    ]
+    slopes = [[0.0] * ARM_DOF for _ in range(n)]
+    for k in range(1, n - 1):
+        w1 = 2.0 * hs[k] + hs[k - 1]
+        w2 = hs[k] + 2.0 * hs[k - 1]
+        for j in range(ARM_DOF):
+            d0 = secants[k - 1][j]
+            d1 = secants[k][j]
+            if d0 == 0.0 or d1 == 0.0 or (d0 > 0.0) != (d1 > 0.0):
+                slopes[k][j] = 0.0
+            else:
+                slopes[k][j] = (w1 + w2) / (w1 / d0 + w2 / d1)
+    if not zero_endpoints:
+        slopes[0] = list(secants[0])
+        slopes[-1] = list(secants[-1])
+    return slopes
+
+
+def _eval_pchip(
+    ts: Sequence[float],
+    qs: Sequence[Sequence[float]],
+    slopes: Sequence[Sequence[float]],
+    t: float,
+) -> tuple[list[float], list[float]]:
+    """Evaluate C1 monotone cubic Hermite spline (position, derivative)."""
+    if t <= ts[0]:
+        return list(qs[0]), [0.0] * ARM_DOF
+    if t >= ts[-1]:
+        return list(qs[-1]), [0.0] * ARM_DOF
+    k = bisect_right(ts, t) - 1
+    k = max(0, min(k, len(ts) - 2))
+    dt = ts[k + 1] - ts[k]
+    u = (t - ts[k]) / dt
+    u2 = u * u
+    h00 = 2.0 * u2 * u - 3.0 * u2 + 1.0
+    h10 = u2 * u - 2.0 * u2 + u
+    h01 = -2.0 * u2 * u + 3.0 * u2
+    h11 = u2 * u - u2
+    dh00 = 6.0 * (u2 - u)
+    dh10 = 3.0 * u2 - 4.0 * u + 1.0
+    dh01 = 6.0 * (u - u2)
+    dh11 = 3.0 * u2 - 2.0 * u
+    pos = [
+        h00 * qs[k][j] + h10 * (slopes[k][j] * dt) + h01 * qs[k + 1][j] + h11 * (slopes[k + 1][j] * dt)
+        for j in range(ARM_DOF)
+    ]
+    vel = [
+        (dh00 * qs[k][j] + dh10 * (slopes[k][j] * dt) + dh01 * qs[k + 1][j] + dh11 * (slopes[k + 1][j] * dt)) / dt
+        for j in range(ARM_DOF)
+    ]
+    return pos, vel
+
+
 class Trajectory:
     """Validated 5-DOF time-stamped joint trajectory (degrees, seconds)."""
 
@@ -101,30 +168,19 @@ class Trajectory:
             self.angles.append([float(v) for v in raw_q])
         if self.times[0] != 0.0 or self.times[-1] > MAX_RECORD_S:
             raise ValueError("轨迹时间范围无效")
+        self._slopes = _pchip_slopes(self.times, self.angles, zero_endpoints=True)
 
     @property
     def duration(self) -> float:
         return self.times[-1]
 
     def at(self, t: float) -> list[float]:
-        if t <= 0.0:
-            return list(self.angles[0])
-        if t >= self.duration:
-            return list(self.angles[-1])
-        idx = bisect_right(self.times, t)
-        dt = self.times[idx] - self.times[idx - 1]
-        fraction = (t - self.times[idx - 1]) / dt
-        return [
-            a + fraction * (b - a)
-            for a, b in zip(self.angles[idx - 1], self.angles[idx])
-        ]
+        pos, _vel = _eval_pchip(self.times, self.angles, self._slopes, t)
+        return pos
 
     def vel_at(self, t: float) -> list[float]:
-        if t <= 0.0 or t >= self.duration:
-            return [0.0] * ARM_DOF
-        idx = bisect_right(self.times, t)
-        dt = self.times[idx] - self.times[idx - 1]
-        return [(b - a) / dt for a, b in zip(self.angles[idx - 1], self.angles[idx])]
+        _pos, vel = _eval_pchip(self.times, self.angles, self._slopes, t)
+        return vel
 
     def tolerance(self, *, max_tol_deg: float = 5.0) -> float:
         excursion = max(distance(self.angles[0], q) for q in self.angles)
@@ -402,3 +458,106 @@ def build_waypoint_trajectory(
     if float(blend_deg) <= 0.0 or len(deduped) < 3:
         return _quintic_trajectory(deduped, v_max)
     return _blended_trajectory(deduped, v_max, float(blend_deg))
+
+
+def build_smooth_path_trajectory(
+    start_deg: Sequence[float],
+    waypoints_deg: Sequence[Sequence[float]],
+    velocity_limits_deg_s: Sequence[float] = DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S,
+    speed_pct: float = 10.0,
+) -> WaypointTrajectory:
+    """Build a C1 continuous multi-waypoint trajectory without intermediate stops."""
+    if len(start_deg) != ARM_DOF or not all(math.isfinite(float(v)) for v in start_deg):
+        raise ValueError("起始关节角无效")
+    if len(velocity_limits_deg_s) != ARM_DOF or any(
+        not math.isfinite(float(v)) or float(v) <= 0.0 for v in velocity_limits_deg_s
+    ):
+        raise ValueError("速度上限配置无效")
+    if not math.isfinite(float(speed_pct)) or not (1.0 <= float(speed_pct) <= 100.0):
+        raise ValueError("speed_pct 必须在 [1, 100] 范围内")
+
+    deduped = [[float(v) for v in start_deg]]
+    for wp in waypoints_deg:
+        if len(wp) != ARM_DOF or not all(math.isfinite(float(v)) for v in wp):
+            raise ValueError("目标路点关节角无效")
+        pt = [float(v) for v in wp]
+        if distance(deduped[-1], pt) > 1e-6:
+            deduped.append(pt)
+
+    if len(deduped) == 1:
+        pose = list(deduped[0])
+        return WaypointTrajectory(
+            duration_s=0.0,
+            evaluator=lambda _t: (list(pose), [0.0] * ARM_DOF),
+            end_pose_deg=pose,
+        )
+
+    scale = float(speed_pct) / 100.0
+    v_max = [float(limit) * scale for limit in velocity_limits_deg_s]
+    s_knots = [0.0]
+    for p0, p1 in itertools.pairwise(deduped):
+        ds = max(1e-6, *(abs(b - a) / vm for a, b, vm in zip(p0, p1, v_max)))
+        s_knots.append(s_knots[-1] + ds)
+    total_s = s_knots[-1]
+
+    slopes = _pchip_slopes(s_knots, deduped, zero_endpoints=True)
+    peak_ratio = 1.0
+    for k in range(len(s_knots) - 1):
+        span = s_knots[k + 1] - s_knots[k]
+        for j in range(ARM_DOF):
+            dq = deduped[k + 1][j] - deduped[k][j]
+            m0 = slopes[k][j] * span
+            m1 = slopes[k + 1][j] * span
+            peak_ds = max(abs(slopes[k][j]), abs(slopes[k + 1][j]))
+            denom = 3.0 * (m0 + m1 - 2.0 * dq)
+            if abs(denom) > 1e-12:
+                u_crit = (2.0 * m0 + m1 - 3.0 * dq) / denom
+                if 0.0 < u_crit < 1.0:
+                    _, d_crit = _eval_pchip(s_knots, deduped, slopes, s_knots[k] + u_crit * span)
+                    peak_ds = max(peak_ds, abs(d_crit[j]))
+            peak_ratio = max(peak_ratio, peak_ds / v_max[j])
+    v_s = 1.0 / peak_ratio
+
+    end_pose = list(deduped[-1])
+    if total_s / v_s <= 1.0:
+        total_dur = max(0.2, 1.875 * total_s / v_s)
+
+        def eval_short(t: float) -> tuple[list[float], list[float]]:
+            if t <= 0.0:
+                return list(deduped[0]), [0.0] * ARM_DOF
+            if t >= total_dur:
+                return list(end_pose), [0.0] * ARM_DOF
+            u = t / total_dur
+            u2 = u * u
+            s = total_s * u2 * u * (10.0 - 15.0 * u + 6.0 * u2)
+            ds_dt = total_s * (30.0 * u2 * (1.0 - 2.0 * u + u2)) / total_dur
+            pos, dq_ds = _eval_pchip(s_knots, deduped, slopes, s)
+            return pos, [val * ds_dt for val in dq_ds]
+
+        return WaypointTrajectory(duration_s=total_dur, evaluator=eval_short, end_pose_deg=end_pose)
+
+    t_acc = 0.5
+    t_flat_end = total_s / v_s
+    total_dur = t_flat_end + t_acc
+    s_acc = 0.5 * v_s * t_acc
+
+    def eval_smooth(t: float) -> tuple[list[float], list[float]]:
+        if t <= 0.0:
+            return list(deduped[0]), [0.0] * ARM_DOF
+        if t >= total_dur:
+            return list(end_pose), [0.0] * ARM_DOF
+        if t < t_acc:
+            u = t / t_acc
+            s = s_acc * (u - math.sin(math.pi * u) / math.pi)
+            ds_dt = 0.5 * v_s * (1.0 - math.cos(math.pi * u))
+        elif t <= t_flat_end:
+            s = s_acc + v_s * (t - t_acc)
+            ds_dt = v_s
+        else:
+            u = (t - t_flat_end) / t_acc
+            s = (total_s - s_acc) + s_acc * (u + math.sin(math.pi * u) / math.pi)
+            ds_dt = 0.5 * v_s * (1.0 + math.cos(math.pi * u))
+        pos, dq_ds = _eval_pchip(s_knots, deduped, slopes, s)
+        return pos, [val * ds_dt for val in dq_ds]
+
+    return WaypointTrajectory(duration_s=total_dur, evaluator=eval_smooth, end_pose_deg=end_pose)

@@ -559,6 +559,52 @@ def test_waypoint_trajectory_quintic_and_blended_c1_continuity() -> None:
     assert noop.duration == 0.0
 
 
+def test_pchip_trajectory_and_smooth_path_no_intermediate_stops() -> None:
+    # Monotone + plateau recorded samples verify zero overshoot and C1 velocity across knots.
+    recorded = [
+        (0.0, [0.0, 0.0, 0.0, -20.0, 0.0]),
+        (0.2, [-12.0, 2.0, 0.0, -35.0, 0.0]),
+        (0.4, [-30.0, 5.0, 0.0, -55.0, 0.0]),
+        (0.6, [-45.0, 5.0, 0.0, -65.0, 0.0]),
+        (0.8, [-45.0, 5.0, 0.0, -65.0, 0.0]),
+    ]
+    trace = TR.Trajectory(recorded)
+    for step in range(41):
+        t = step * (trace.duration / 40.0)
+        q = trace.at(t)
+        assert -45.0 <= q[0] <= 0.0
+        assert -65.0 <= q[3] <= -20.0
+        assert 0.0 <= q[1] <= 5.0
+    assert math.isclose(trace.at(0.2)[0], -12.0, abs_tol=1e-9)
+    # Continuous velocity across interior knot t=0.2 (no C0 velocity jump).
+    assert max(abs(a - b) for a, b in zip(trace.vel_at(0.1999), trace.vel_at(0.2001))) < 0.5
+
+    # Multi-waypoint smooth path keeps moving through interior vertices without stopping.
+    waypoints = [[-6.0 * k, 1.0 * k, 0.0, -20.0 - 3.0 * k, 0.0] for k in range(1, 16)]
+    smooth = TR.build_smooth_path_trajectory([0.0, 0.0, 0.0, -20.0, 0.0], waypoints, speed_pct=25.0)
+    assert smooth.vel_at(0.0) == [0.0] * 5
+    assert smooth.vel_at(smooth.duration) == [0.0] * 5
+    assert TR.distance(smooth.at(smooth.duration), waypoints[-1]) < 1e-6
+
+    v_max = [lim * 0.25 for lim in TD.DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S]
+    interior_speeds = []
+    prev_p, prev_v = smooth.sample(0.0)
+    steps = 200
+    dt = smooth.duration / steps
+    for k in range(1, steps):
+        t = k * dt
+        p, v = smooth.sample(t)
+        assert max(abs(a - b) for a, b in zip(p, prev_p)) < 2.0
+        for axis in range(TD.ARM_DOF):
+            assert abs(v[axis]) <= v_max[axis] + 1e-6
+        assert max(abs(a - b) for a, b in zip(v, prev_v)) < 12.0
+        if 0.25 * smooth.duration <= t <= 0.75 * smooth.duration:
+            interior_speeds.append(-v[0])
+        prev_p, prev_v = p, v
+    # Shoulder moves strictly forward cleanly throughout the entire middle cruise (no zero-vel stops).
+    assert min(interior_speeds) > 5.0
+
+
 # ── D. Point2Point & Trajectory Plugin End-to-End Tests ───────────────────────
 
 
