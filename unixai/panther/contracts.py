@@ -177,7 +177,7 @@ def _float_in_range(value, field: str, minimum: float, maximum: float) -> float:
     return number
 
 
-def _effective_head_cfg_bounds_deg(
+def effective_head_cfg_bounds_deg(
     head_cfg: dict, model_limits_deg: dict[str, tuple[float, float]] | None = None
 ) -> tuple[float, float, float, float]:
     """Return ``(yaw_lo, yaw_hi, pitch_lo, pitch_hi)`` deg intersected with bundled URDF."""
@@ -205,7 +205,7 @@ def head_gesture_amplitude_bounds_deg(
 ) -> dict[str, tuple[float, float, float]]:
     """Derive ``(min_deg, max_deg, default_deg)`` bounds inside the reachable head envelope."""
     home_yaw_deg, home_pitch_deg = head_home_pose_deg(head_cfg)
-    yaw_lo, yaw_hi, _pitch_lo, pitch_hi = _effective_head_cfg_bounds_deg(head_cfg, model_limits_deg)
+    yaw_lo, yaw_hi, _pitch_lo, pitch_hi = effective_head_cfg_bounds_deg(head_cfg, model_limits_deg)
     nod_cap = math.floor(max(0.0, pitch_hi - home_pitch_deg) * 10.0) / 10.0
     yaw_cap = float(math.floor(max(0.0, min(home_yaw_deg - yaw_lo, yaw_hi - home_yaw_deg))))
 
@@ -234,8 +234,8 @@ def plan_head_gesture(
     home_yaw_deg, home_pitch_deg = head_home_pose_deg(head_cfg)
     raw_speed = args.get("speed")
     if action == "reset":
-        if raw_speed is not None and str(raw_speed) != "low":
-            raise ValueError("reset runs at low speed only")
+        # Match `head home`: ignore any caller-supplied speed (including the
+        # schema's top-level default) and always execute reset at low speed.
         speed_name = "low"
     else:
         speed_name = "high" if raw_speed is None else str(raw_speed)
@@ -356,7 +356,7 @@ def head_gesture_worst_case_duration_s(
     """Compute the longest valid gesture duration from any reachable head corner."""
     cfg = dict(head_cfg or {})
     head_home_pose_deg(cfg)
-    yaw_min, yaw_max, pitch_min, pitch_max = _effective_head_cfg_bounds_deg(cfg, model_limits_deg)
+    yaw_min, yaw_max, pitch_min, pitch_max = effective_head_cfg_bounds_deg(cfg, model_limits_deg)
     bounds = head_gesture_amplitude_bounds_deg(cfg, model_limits_deg)
     low_speed = finite_number(cfg.get("low_speed_deg_s", 10.0), "low_speed_deg_s")
     high_speed = finite_number(cfg.get("high_speed_deg_s", 20.0), "high_speed_deg_s")

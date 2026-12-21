@@ -33,6 +33,7 @@ from contracts import (
     age_ms,
     byte_value,
     degrees_vector_to_radians,
+    effective_head_cfg_bounds_deg,
     finite_number,
     fresh,
     head_gesture_duration_s,
@@ -1713,15 +1714,10 @@ class PantherDevice:
         cfg = dict(plugins_cfg.get("head", {}))
         if plugin_name != "head":
             cfg.update(plugins_cfg.get(plugin_name, {}))
+        yaw_min, yaw_max, pitch_min, pitch_max = effective_head_cfg_bounds_deg(cfg)
         configured_limits = {
-            HEAD_JOINTS[0]: (
-                math.radians(float(cfg.get("yaw_min_deg", -90.0))),
-                math.radians(float(cfg.get("yaw_max_deg", 90.0))),
-            ),
-            HEAD_JOINTS[1]: (
-                math.radians(float(cfg.get("pitch_min_deg", -86.0))),
-                math.radians(float(cfg.get("pitch_max_deg", 20.0))),
-            ),
+            HEAD_JOINTS[0]: (math.radians(yaw_min), math.radians(yaw_max)),
+            HEAD_JOINTS[1]: (math.radians(pitch_min), math.radians(pitch_max)),
         }
         effective_limits = intersect_joint_limits(HEAD_JOINTS, configured_limits, urdf_limits)
         return current, cfg, effective_limits
@@ -1758,10 +1754,7 @@ class PantherDevice:
             target = [math.radians(home_yaw_deg), math.radians(home_pitch_deg)]
         else:
             target = head_target_from_degrees(args, current)
-        yaw_min = float(cfg.get("yaw_min_deg", -90.0))
-        yaw_max = float(cfg.get("yaw_max_deg", 90.0))
-        pitch_min = float(cfg.get("pitch_min_deg", -86.0))
-        pitch_max = float(cfg.get("pitch_max_deg", 20.0))
+        yaw_min, yaw_max, pitch_min, pitch_max = effective_head_cfg_bounds_deg(cfg)
         target_deg = [math.degrees(value) if value is not None else None for value in target]
         if target_deg[0] is not None and not yaw_min <= target_deg[0] <= yaw_max:
             raise ValueError(f"yaw_deg must be in [{yaw_min}, {yaw_max}]")

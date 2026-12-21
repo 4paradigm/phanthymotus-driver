@@ -294,8 +294,6 @@ class PantherHeadGesturePlanningTest(unittest.TestCase):
             ("scan", {"scan_hold_s": 0.1}),
             ("scan", {"scan_hold_s": 1.1}),
             ("nod", {"speed": "turbo"}),
-            ("reset", {"speed": "high"}),
-            ("reset", {"speed": "turbo"}),
         ]
         for action, args in bad_calls:
             with self.subTest(action=action, args=args), self.assertRaises(ValueError):
@@ -658,12 +656,24 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
                 device.head({"action": "look", "yaw_deg": 10.0, "pitch_deg": 0.0})
         self.assertEqual(device._head_active["action_id"], "stuck")
 
-    def test_reset_rejects_high_speed_at_runtime(self):
-        device, published = _make_device()
-        with self.assertRaisesRegex(ValueError, "low speed only"):
-            device.head_gesture({"action": "reset", "speed": "high"})
-        self.assertEqual(published, [])
-        self.assertIsNone(device._head_active)
+    def test_reset_always_runs_at_low_speed_even_when_speed_arg_is_high(self):
+        cfg = _real_config()["plugins"]["head"]
+        pts, meta = contracts.plan_head_gesture("reset", {"speed": "high"}, cfg)
+        self.assertEqual(meta, {"speed": "low"})
+        self.assertEqual(pts, [(0.0, 0.0, 0.0)])
+
+        device, _ = _make_device()
+        done = threading.Event()
+        completions = []
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=lambda *a: (completions.append(a), done.set())
+        ):
+            started = device.head_gesture({"action": "reset", "speed": "high"})
+            device.head_gesture_response_sent(started["action_id"])
+            self.assertEqual(started["speed"], "low")
+            self.assertTrue(done.wait(2.0))
+        self.assertEqual(completions[0][1], "completed")
+        self.assertEqual(completions[0][2]["speed"], "low")
 
     def test_scan_hold_elapses_before_advancing_and_completing(self):
         device, published = _make_device(
