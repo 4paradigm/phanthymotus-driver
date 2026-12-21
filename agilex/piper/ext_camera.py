@@ -3,7 +3,7 @@
 Isolates librealsense in a spawned child process per USB serial (matching
 franka/fr3, realman/rm75_6f_v, and agilex/piper/camera_worker.py) so a USB
 stall or SDK abort can never take down the PiPER CAN arm driver. Reuses
-common.camera_contract and agilex.piper.camera_depth's depth encoder and
+agilex.piper.camera_contract and agilex.piper.camera_depth's depth encoder and
 factory intrinsics extractor.
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ from agilex.piper.camera_depth import (
     encode_depth,
     intrinsics as extract_intrinsics,
 )
-from common.camera_contract import optical_frame_id, stream_semantics
+from agilex.piper.camera_contract import optical_frame_id, stream_semantics
 from common.camera_info import build as build_camera_info
 
 log = logging.getLogger(__name__)
@@ -86,15 +86,17 @@ def enumerate_realsense_devices(timeout_s: float = 3.0) -> list[dict[str, str]]:
     ctx = mp.get_context("spawn")
     q = ctx.Queue(maxsize=1)
     proc = ctx.Process(target=_enumerate_in_child, args=(q,), name="piper-realsense-enum", daemon=True)
+    grace_s = 0.2
     try:
         proc.start()
         try:
             payload = q.get(timeout=timeout_s)
         except queue.Empty:
+            grace_s = 0.0
             payload = {"error": (f"USB scan timed out after {timeout_s:g}s" if proc.is_alive()
                                  else f"USB scan exited with code {proc.exitcode}")}
     finally:
-        _close_ipc(proc if proc.pid is not None else None, q)
+        _close_ipc(proc if proc.pid is not None else None, q, grace_s=grace_s)
     err = payload.get("error")
     if err:
         err = " ".join(str(err).splitlines())[:300]
@@ -429,11 +431,11 @@ def _capture_once(
             pass
 
 
-def _terminate_process(proc: Any) -> None:
+def _terminate_process(proc: Any, *, grace_s: float = 3.0) -> Any:
     """Stop a spawned capture worker cleanly, escalating to terminate/kill on USB stall."""
     if proc is None:
         return
-    proc.join(timeout=3.0)
+    proc.join(timeout=grace_s)
     if proc.is_alive():
         proc.terminate()
         proc.join(timeout=1.0)
@@ -441,10 +443,10 @@ def _terminate_process(proc: Any) -> None:
         proc.kill()
         proc.join(timeout=1.0)
     if proc.is_alive():
-        # A kernel USB wait can outlive SIGKILL. Only the per-camera daemon
-        # waits here. Keep ownership until exit; callers use a bounded join.
-        log.error("RealSense worker still alive after kill; waiting for USB release")
-        proc.join()
+        # SIGKILL may be pending in a kernel USB wait. Retain the handle
+        # without blocking shutdown or reopening the device prematurely.
+        log.error("RealSense process %s still alive after kill", proc.pid)
+        return proc
     if hasattr(proc, "close"):
         try:
             proc.close()
@@ -452,9 +454,9 @@ def _terminate_process(proc: Any) -> None:
             pass
 
 
-def _close_ipc(proc: Any, *queues: Any) -> None:
+def _close_ipc(proc: Any, *queues: Any, grace_s: float = 3.0) -> Any:
     """Reap a worker process and close all associated multiprocessing queues without leaking."""
-    _terminate_process(proc)
+    pending = _terminate_process(proc, grace_s=grace_s)
     for pipe_queue in queues:
         if pipe_queue is not None:
             try:
@@ -465,6 +467,7 @@ def _close_ipc(proc: Any, *queues: Any) -> None:
                 pipe_queue.close()
             except Exception:
                 pass
+    return pending
 
 
 class SharedRealSenseSession:
@@ -484,13 +487,26 @@ class SharedRealSenseSession:
         self._monitor: threading.Thread | None = None
         self._status: dict[str, Any] = {}
         self._error: str | None = None
+        self._pending = None
+
+    def _usb_busy(self) -> bool:
+        # Called with the session lock held, including on a later start.
+        if self._pending is None:
+            return False
+        if self._pending.is_alive():
+            return True
+        self._pending.close()
+        self._pending = None
+        return False
 
     def is_empty(self) -> bool:
         with self._lock:
-            return not self._routes and not (self._monitor and self._monitor.is_alive())
+            return not self._routes and not (self._monitor and self._monitor.is_alive()) and not self._usb_busy()
 
     def register(self, instance_id: str, channel: str) -> None:
         with self._lock:
+            if self._usb_busy():
+                raise RuntimeError(f"RealSense {self.serial_number} worker {self._pending.pid} still holds USB after kill")
             if self._stop.is_set():
                 raise RuntimeError("Previous RealSense capture is still stopping")
             current = self._routes.get(instance_id)
@@ -551,7 +567,10 @@ class SharedRealSenseSession:
         # and no replacement until the previous USB owner has been reaped.
         while not self._stop.is_set():
             try:
-                self._run_worker()
+                with self._lock:
+                    busy = self._usb_busy()
+                if not busy:
+                    self._run_worker()
             except Exception as exc:
                 with self._lock:
                     self._error = str(exc)
@@ -603,7 +622,11 @@ class SharedRealSenseSession:
             raise
         finally:
             quit_event.set()
-            _close_ipc(proc if proc.pid is not None else None, commands, statuses)
+            pending = _close_ipc(proc if proc.pid is not None else None, commands, statuses)
+            if pending is not None:
+                with self._lock:
+                    self._pending = pending
+                raise RuntimeError(f"RealSense {self.serial_number} worker {pending.pid} still holds USB after kill")
 
     def status_for(self, instance_id: str) -> dict[str, Any]:
         with self._lock:
@@ -623,11 +646,13 @@ class SharedRealSenseSession:
                 state = "error"
             else:
                 state = "running" if fresh else "starting"
+            age = None if last is None else round(max(0.0, now - last), 3)
             prof = self._status.get("profiles", {}).get(channel, {})
             return {
                 "state": state,
                 "fresh": fresh,
-                "age_s": None if last is None else round(max(0.0, now - last), 3),
+                "age_s": age,
+                "last_frame_age_s": age,
                 "frames_published": route.frames if route else 0,
                 "width": prof.get("width", DEPTH_WIDTH),
                 "height": prof.get("height", DEPTH_HEIGHT),
@@ -812,6 +837,7 @@ class PiperExtCameraPlugin:
         out = topic_out[0]
         return {
             **status,
+            "last_frame_age_s": status.get("last_frame_age_s"),
             **stream_semantics(self._namespace, cfg.get("device_path", "").removeprefix("realsense://"), channel),
             "channel": channel,
             "device_path": cfg.get("device_path", ""),
@@ -840,8 +866,11 @@ class PiperExtCameraPlugin:
             if monitor.is_alive():
                 raise RuntimeError("RealSense supervisor did not stop")
         with self._lock:
-            if self._sessions.get(serial) is session and session.is_empty():
-                del self._sessions[serial]
+            if self._sessions.get(serial) is session:
+                if session.is_empty():
+                    del self._sessions[serial]
+                elif monitor is not None:
+                    raise RuntimeError(f"RealSense {serial} worker still holds USB after kill; retry after release")
 
     def dispatch(self, action: str, args: dict[str, Any]) -> dict[str, Any] | None:
         if args.get("_tool_name", self.PREFIX) != self.PREFIX:

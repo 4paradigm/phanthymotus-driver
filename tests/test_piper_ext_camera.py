@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from common.camera_contract import optical_frame_id, stream_semantics
+from agilex.piper.camera_contract import optical_frame_id, stream_semantics
 from agilex.piper import ext_camera as camera
 from agilex.piper.ext_camera import (
     DEPTH_ENCODING,
@@ -156,7 +156,9 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
         child["cam"].frames = 7
         report = camera._build_worker_status(child, {}, {"rgb": {"fps": 15}}, None)
         session._observe(report)
-        self.assertTrue(session.status_for("cam")["fresh"])
+        status = session.status_for("cam")
+        self.assertTrue(status["fresh"])
+        self.assertEqual(status["last_frame_age_s"], status["age_s"])
         route.last_frame -= camera.STALE_SECONDS
         self.assertIn("stalled", session.status_for("cam")["error"])
         self.assertIn("stalled", session._watchdog(time.monotonic(), route.requested))
@@ -201,27 +203,32 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
         session.RESTART_BACKOFF_S = 0
         ctx = session._ctx = MagicMock()
         proc = ctx.Process.return_value
-        waiting, release = threading.Event(), threading.Event()
-
-        def join(timeout=None):
-            if timeout is None:
-                waiting.set()
-                release.wait(3)
-
+        session._routes["cam"] = _Route("rgb", time.monotonic())
         proc.is_alive.side_effect = [False, True, True, True]
-        proc.join.side_effect = join
-        session.register("cam", "rgb")
-        try:
-            self.assertTrue(waiting.wait(2))
-            self.assertEqual(session.status_for("cam")["state"], "error")
-            session.unregister("cam")
-            with self.assertRaisesRegex(RuntimeError, "still stopping"):
-                session.register("cam", "depth")
-        finally:
-            release.set()
-            session.close()
+        with self.assertRaisesRegex(RuntimeError, "still holds USB"):
+            session._run_worker()
+        self.assertTrue(all(call.kwargs["timeout"] >= 0 for call in proc.join.call_args_list))
+        proc.is_alive.side_effect = None
+        proc.is_alive.return_value = True
+        session.unregister("cam")
+        self.assertFalse(session.is_empty())
+        with self.assertRaisesRegex(RuntimeError, "still holds USB"):
+            session.register("cam", "depth")
         ctx.Process.assert_called_once()
+        proc.is_alive.return_value = False
+        self.assertTrue(session.is_empty())
         proc.close.assert_called_once()
+
+    def test_enumeration_timeout_skips_extra_grace_period(self):
+        ctx = MagicMock()
+        ctx.Queue.return_value.get.side_effect = queue.Empty
+        proc = ctx.Process.return_value
+        proc.is_alive.side_effect = [True, True, False, False]
+        with patch.object(camera.mp, "get_context", return_value=ctx):
+            self.assertEqual(camera.enumerate_realsense_devices(), [])
+        self.assertEqual(proc.join.call_args_list[0].kwargs["timeout"], 0)
+        proc.terminate.assert_called_once()
+        ctx.Queue.return_value.close.assert_called_once()
 
     def test_exact_serial_rejects_missing_and_duplicate_devices(self):
         sdk, context = MagicMock(), MagicMock()
@@ -292,8 +299,9 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
             attempts.append(serial)
             if len(attempts) == 1:
                 raise RuntimeError("USB disconnected")
-            sq.put({"routes": {"cam1": {"channel": "rgb", "frames": 5, "age_s": 0.05, "timeout_error": None}},
-                    "metadata": {}, "profiles": {}, "error": None, "reported_at": time.time()})
+            routes["cam1"].frames = 5
+            routes["cam1"].last_frame = time.monotonic()
+            sq.put(camera._build_worker_status(routes, {}, {}, None))
 
         with patch.object(camera, "_capture_once", side_effect=fake_once):
             _capture_worker("piper", "263122075308", {"cam1": _Route("rgb", time.monotonic())}, cmds, quit_ev, status_q, domain_id=42)
@@ -304,6 +312,8 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
             statuses.append(status_q.get_nowait())
         self.assertEqual(statuses[0]["error"], "USB disconnected")
         self.assertIsNone(statuses[-1]["error"])
+        self.assertEqual(statuses[-1]["routes"]["cam1"]["frames"], 5)
+        self.assertIsNotNone(statuses[-1]["routes"]["cam1"]["last_frame"])
 
     def test_get_tools_does_not_block_or_spawn_synchronously_before_start(self):
         called = []
@@ -394,6 +404,10 @@ class PiperExtCameraTests(unittest.TestCase):
         self.assertEqual(rgb["topic_out"][0], {"topic": "/piper/ext_camera/cam_rgb/rgb", "format": "image/jpeg"})
         self.assertEqual(depth["topic_out"][0], {"topic": "/piper/ext_camera/cam_depth/depth", "format": "image/depth-zlib"})
         self.assertEqual(ir["topic_out"][0], {"topic": "/piper/ext_camera/cam_ir/infrared", "format": "image/jpeg"})
+        for result, expected in ((rgb, ("bgr8", "color", 0)), (depth, ("16UC1", "mm", 0)),
+                                 (ir, ("mono8", "intensity", 1))):
+            self.assertEqual((result["encoding"], result["unit"], result["stream_index"]), expected)
+            self.assertIn("last_frame_age_s", result)
         self.assertEqual(depth["camera_info"][0]["source"], "derived-from-K")
         self.assertEqual(len(depth["camera_info"][0]["K"]), 9)
         for key, value in stream_semantics("piper", "263122075308", "depth").items():
@@ -468,14 +482,19 @@ class PiperExtCameraTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"PIPER_MOTION_ENABLED": "0"}):
-                plugins = build_plugins({"data_dir": tmp, "async_actions": False}, "piper", None)
-                try:
-                    names = {t["name"] for p in plugins for t in p.get_tools()}
-                    self.assertIn("ext_camera", names)
-                    self.assertEqual(next(p for p in plugins if isinstance(p, PiperExtCameraPlugin))._domain_id, 42)
-                finally:
-                    for p in plugins:
-                        p.stop()
+                for ros, expected in (({}, 42), ({"robot_domain_id": 0, "core_domain_id": None}, None),
+                                      ({"core_domain_id": "71"}, 71)):
+                    self.check_camera_domain(build_plugins(
+                        {"data_dir": tmp, "async_actions": False, "ros": ros}, "piper", None), expected)
+
+    def check_camera_domain(self, plugins, expected):
+        try:
+            names = {t["name"] for p in plugins for t in p.get_tools()}
+            self.assertIn("ext_camera", names)
+            self.assertEqual(next(p for p in plugins if isinstance(p, PiperExtCameraPlugin))._domain_id, expected)
+        finally:
+            for p in plugins:
+                p.stop()
 
 
 if __name__ == "__main__":

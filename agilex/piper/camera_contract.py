@@ -1,5 +1,10 @@
 """Camera identity and data semantics; no ROS, image or device SDK imports."""
 
+ENCODINGS = {"rgb": "bgr8", "depth": "16UC1", "infrared": "mono8"}
+UNITS = {"rgb": "color", "depth": "mm", "infrared": "intensity"}
+STREAM_INDEX = {"rgb": 0, "depth": 0, "infrared": 1}
+
+
 def optical_frame_id(namespace, serial, channel):
     if channel not in ("rgb", "depth", "infrared"):
         raise ValueError("Unsupported camera channel")
@@ -13,6 +18,9 @@ def optical_frame_id(namespace, serial, channel):
 def stream_semantics(namespace, serial, channel):
     result = {
         "frame_id": optical_frame_id(namespace, serial, channel),
+        "encoding": ENCODINGS[channel],
+        "unit": UNITS[channel],
+        "stream_index": STREAM_INDEX[channel],
         "timestamp_source": "publication_clock",
         "hardware_capture_timestamp_available": False,
         "image_semantics": {

@@ -133,13 +133,16 @@ a CAN frame without sending one. A second isolated container with only the exact
 camera node opened it and completed V4L2 QUERYCAP without starting capture. CAN TX
 was unchanged. These passive probes establish minimum access.
 
-The [PR #980 Jetson Orin NX record](https://github.com/4paradigm/phanthymotus-driver/pull/980#issuecomment-7900720065)
-covers image `01eabdb`, a D435 on USB 3, privileged mode off, all capabilities
-dropped, and the two rules above. The operator selected one serial and observed
-RGB, depth and infrared streams together, then stopped the instances. That
-record does not cover physical replug or the current worker implementation.
-For a new image verify enumeration, three advancing frame counts, disconnect
-errors, recovery on the original serial only, and release after the final stop.
+The [Jetson Orin NX run on 40689a27](https://github.com/4paradigm/phanthymotus-driver/pull/980#issuecomment-7905353665)
+used image `release.261221.40689a2`, a D435 on USB 3.2, privileged mode off,
+all capabilities dropped and the two rules above. All three streams advanced
+and Core reported 3/3 stopped. Physical unplug and reconnect to the original
+serial remain unverified. Repeat those checks for each candidate image.
+
+A worker still alive after SIGKILL retains its serial. The supervisor reports
+an error and checks for exit before restarting. After an explicit stop, retry
+start once the OS releases the worker. If it remains stuck, check the USB
+device and kernel logs before scheduling a service restart.
 
 ### Legacy camera overrides
 

@@ -788,13 +788,8 @@ class UnifiedTests(unittest.TestCase):
         cached = original()
         self.sdk.GetArmEndPoseMsgs = lambda: cached
         self.sdk.follow_pose = False
-        # FastClock advances the motion deadline independently of wall time.
-        # Keep the cached pose fresh but strictly older than submission, even on slow CI.
-        from itertools import count
-        stamps = count(cached.time_stamp + .01, .000001)
-        with patch.object(time, 'time', side_effect=lambda: next(stamps)):
-            with self.assertRaisesRegex(RuntimeError, 'timed out'):
-                self.call('pose', pose_mm_deg=[200,0,250,180,0,90])
+        with self.assertRaisesRegex(RuntimeError, 'timed out'):
+            self.call('pose', pose_mm_deg=[200,0,250,180,0,90])
 
     def test_tip_arrival_uses_rotational_offset_not_only_sdk_reference(self):
         self.config['intent_control']['tcp_offset_mm_deg'] = [0,0,100,0,0,0]
