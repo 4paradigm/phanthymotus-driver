@@ -367,7 +367,7 @@ def test_metadata_ports_match_and_lifecycle_schema(waist):
     metadata = yaml.safe_load((root / "driver.yaml").read_text())
     assert config["mcp_port"] == metadata["port"] == 15752
     assert metadata["mcp_url"] == "http://localhost:15752/mcp"
-    assert waist[0].get_tool()["inputSchema"]["x-resource"] == "arm"
+    assert waist[0].get_tool()["inputSchema"]["x-resource"] == ["arm", "waist", "leg"]
 
 
 def test_waist_requires_ca_before_binding(monkeypatch):
@@ -811,6 +811,26 @@ def test_joint_parameters_show_soft_limits(waist):
         desc = props[field]["description"]
         assert "Soft limits" in desc
         assert f"{low:g}..{high:g} deg" in desc
+
+
+def test_limit_note_states_source_honestly(waist):
+    plugin, backend = waist
+    # Robot offline at startup: probe fails, labels must not claim live values.
+    backend.status.side_effect = RuntimeError("robot offline")
+    offline = plugin.get_tool()["inputSchema"]["properties"]["j1"]["description"]
+    assert "configured reference limits" in offline
+    assert "controller values, not constants" not in offline
+    # Robot online: a successful status probe makes the live claim truthful.
+    backend.status.side_effect = None
+    backend.status.return_value = {
+        "limits_deg": [(-80, 10), (-95, 145), (-95, 95), (-185, 95)],
+        "angles_deg": [1.0, 2.0, 3.0, 4.0],
+    }
+    plugin._display_tried = False
+    plugin.dispatch("status", {})
+    online = plugin.get_tool()["inputSchema"]["properties"]["j1"]["description"]
+    assert "controller values, not constants" in online
+    assert "configured reference limits" not in online
 
 
 def test_absolute_motion_shows_current_angles(waist):

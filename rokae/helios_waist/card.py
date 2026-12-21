@@ -95,6 +95,7 @@ class WaistCard:
                                 config.get("joint_limits_deg", self.DEFAULT_LIMITS)]
         self._display_angles = None
         self._display_tried = False
+        self._limits_from_controller = False
         self.leg_zero_deg = tuple(float(v) for v in config.get(
             "leg_height_zero_deg", (-65.0, 130.0, -65.0)))
         self.leg_max_deg = tuple(float(v) for v in config.get(
@@ -121,6 +122,7 @@ class WaistCard:
             angles = sample.get("angles_deg")
             if limits and len(limits) == len(ANGLES):
                 self._display_limits = [tuple(pair) for pair in limits]
+                self._limits_from_controller = True
             if angles and len(angles) == len(ANGLES):
                 self._display_angles = list(angles)
         except Exception as exc:
@@ -129,8 +131,9 @@ class WaistCard:
 
     def _limit_note(self, index):
         low, high = self._display_limits[index]
-        return (f"Soft limits {low:g}..{high:g} deg "
-                f"(controller values, not constants)")
+        source = ("controller values, not constants" if self._limits_from_controller
+                  else "configured reference limits; call status on the robot to read live limits")
+        return f"Soft limits {low:g}..{high:g} deg ({source})"
 
     def _current_note(self):
         if self._display_angles is None:
@@ -237,8 +240,12 @@ class WaistCard:
             },
             properties,
         )
-        # The arm and body share a single iNex HMI control lease.
-        schema["x-resource"] = "arm"
+        # The body group moves the leg lift (j1..j3) and waist yaw (j4), and
+        # shares one iNex HMI lease with the arm driver. Claim all three
+        # channels so ACP serialises this card against arm moves, leg actions
+        # and any other waist action. A single "arm" label left leg/waist
+        # channels free for conflicting actions to run concurrently.
+        schema["x-resource"] = ["arm", "waist", "leg"]
         schema["x-is-dangerous"] = True
         schema["x-completion"] = {
             "actions": list(LONG_ACTIONS),
@@ -348,6 +355,7 @@ class WaistCard:
         angles = result.get("angles_deg")
         if limits and len(limits) == len(ANGLES):
             self._display_limits = [tuple(pair) for pair in limits]
+            self._limits_from_controller = True
         if angles and len(angles) == len(ANGLES):
             self._display_angles = list(angles)
         self._display_tried = True
