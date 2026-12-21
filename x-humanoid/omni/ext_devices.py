@@ -277,12 +277,15 @@ class ExtMicPlugin:
                 pass
 
     def _capture_loop(self, inst: dict[str, Any]) -> None:
-        from audio_msgs.msg import AudioChunk
-
         device = inst["device"]
         stop_ev: threading.Event = inst["stop"]
+        ready_ev: threading.Event = inst["ready"]
         pub = inst["pub"]
         buf = bytearray()
+        audio_chunk_cls = None
+        if pub is not None:
+            from audio_msgs.msg import AudioChunk
+            audio_chunk_cls = AudioChunk
 
         try:
             proc = subprocess.Popen(
@@ -291,26 +294,44 @@ class ExtMicPlugin:
                     "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw",
                 ],
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
             inst["proc"] = proc
             assert proc.stdout is not None
+            first = proc.stdout.read(TARGET_PCM_BYTES)
+            if not first:
+                err_msg = ""
+                try:
+                    proc.wait(timeout=0.5)
+                    if proc.stderr is not None:
+                        err_msg = proc.stderr.read().decode("utf-8", "replace").strip()
+                except Exception:
+                    pass
+                inst["error"] = err_msg or f"Failed to capture audio from {device} (arecord exited)"
+                ready_ev.set()
+                return
+
+            inst["opened"] = True
+            ready_ev.set()
+            buf += first
+
             while not stop_ev.is_set():
-                data = proc.stdout.read(TARGET_PCM_BYTES)
-                if not data:
-                    break
-                buf += data
                 while len(buf) >= TARGET_PCM_BYTES:
                     chunk = bytes(buf[:TARGET_PCM_BYTES])
                     del buf[:TARGET_PCM_BYTES]
-                    if pub is not None:
-                        msg = AudioChunk()
+                    if pub is not None and audio_chunk_cls is not None:
+                        msg = audio_chunk_cls()
                         msg.format = "audio/pcm-16k"
                         msg.data = _array.array("B", chunk)
                         pub.publish(msg)
                         inst["chunks"] += 1
+                data = proc.stdout.read(TARGET_PCM_BYTES)
+                if not data:
+                    break
+                buf += data
         except Exception as exc:
             inst["error"] = str(exc)
+            ready_ev.set()
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         raw_iid = args.get("instance_id")
@@ -421,6 +442,8 @@ class ExtMicPlugin:
                 "node": node,
                 "pub": pub,
                 "stop": threading.Event(),
+                "ready": threading.Event(),
+                "opened": False,
                 "proc": None,
                 "chunks": 0,
                 "error": None,
@@ -430,6 +453,12 @@ class ExtMicPlugin:
             with self._lock:
                 self._instances[instance_id] = inst
             t.start()
+            open_timeout = float(self._cfg.get("open_timeout_s", 2.5))
+            ready = inst["ready"].wait(timeout=open_timeout)
+            if not ready or not inst["opened"] or inst["error"]:
+                err = inst["error"] or f"Timed out opening audio input device {device}"
+                self._stop_instance(instance_id)
+                return {"state": "idle", "device": device, "error": err}
             return {
                 "state": "running",
                 "device": device,
@@ -620,48 +649,73 @@ class ExtCameraPlugin:
         return None
 
     def _capture_loop(self, inst: dict[str, Any]) -> None:
-        import cv2
-        from sensor_msgs.msg import CompressedImage
-
-        cap = cv2.VideoCapture(inst["device_path"], cv2.CAP_V4L2)
-        if not cap.isOpened():
-            inst["error"] = f"Failed to open {inst['device_path']}"
-            return
-
-        fourcc = self._select_fourcc(inst["pixel_format"], inst.get("available_formats") or [])
-        if fourcc:
-            try:
-                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
-            except Exception:
-                pass
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(inst["width"]))
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(inst["height"]))
-        cap.set(cv2.CAP_PROP_FPS, float(inst["fps"]))
-
-        interval = 1.0 / max(1.0, min(30.0, float(inst["fps"])))
+        ready_ev: threading.Event = inst["ready"]
         stop_ev: threading.Event = inst["stop"]
         pub = inst["pub"]
+        compressed_cls = None
+        if pub is not None:
+            from sensor_msgs.msg import CompressedImage
+            compressed_cls = CompressedImage
+
+        cap = None
         try:
+            import cv2
+            cap = cv2.VideoCapture(inst["device_path"], cv2.CAP_V4L2)
+            if not cap.isOpened():
+                inst["error"] = f"Failed to open {inst['device_path']}"
+                ready_ev.set()
+                return
+
+            fourcc = self._select_fourcc(inst["pixel_format"], inst.get("available_formats") or [])
+            if fourcc:
+                try:
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+                except Exception:
+                    pass
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(inst["width"]))
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(inst["height"]))
+            cap.set(cv2.CAP_PROP_FPS, float(inst["fps"]))
+
+            # Verify the device can deliver an initial frame before declaring running
+            ok, first_frame = cap.read()
+            if not ok or first_frame is None:
+                inst["error"] = f"Opened {inst['device_path']} but failed to read initial frame"
+                ready_ev.set()
+                return
+
+            inst["opened"] = True
+            ready_ev.set()
+
+            interval = 1.0 / max(1.0, min(30.0, float(inst["fps"])))
+            frame = first_frame
             while not stop_ev.is_set():
                 t0 = time.monotonic()
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    time.sleep(0.05)
-                    continue
-                enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), self._jpeg_quality])
-                if enc_ok and pub is not None:
-                    msg = CompressedImage()
-                    msg.format = "jpeg"
-                    msg.data = _array.array("B", np.asarray(buf, dtype=np.uint8).tobytes())
-                    pub.publish(msg)
-                    inst["frames"] += 1
+                if frame is not None:
+                    enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), self._jpeg_quality])
+                    if enc_ok and pub is not None and compressed_cls is not None:
+                        msg = compressed_cls()
+                        msg.format = "jpeg"
+                        msg.data = _array.array("B", np.asarray(buf, dtype=np.uint8).tobytes())
+                        pub.publish(msg)
+                        inst["frames"] += 1
                 elapsed = time.monotonic() - t0
                 if elapsed < interval:
                     stop_ev.wait(interval - elapsed)
+                if stop_ev.is_set():
+                    break
+                ok, next_frame = cap.read()
+                frame = next_frame if ok and next_frame is not None else None
+                if frame is None:
+                    stop_ev.wait(0.05)
         except Exception as exc:
             inst["error"] = str(exc)
+            ready_ev.set()
         finally:
-            cap.release()
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         raw_iid = args.get("instance_id")
@@ -799,6 +853,8 @@ class ExtCameraPlugin:
                 "node": node,
                 "pub": pub,
                 "stop": threading.Event(),
+                "ready": threading.Event(),
+                "opened": False,
                 "frames": 0,
                 "error": None,
             }
@@ -807,6 +863,12 @@ class ExtCameraPlugin:
             with self._lock:
                 self._instances[instance_id] = inst
             t.start()
+            open_timeout = float(self._cfg.get("open_timeout_s", 3.0))
+            ready = inst["ready"].wait(timeout=open_timeout)
+            if not ready or not inst["opened"] or inst["error"]:
+                err = inst["error"] or f"Timed out opening camera device {device_path}"
+                self._stop_instance(instance_id)
+                return {"state": "idle", "device_path": device_path, "error": err}
             return {
                 "state": "running",
                 "device_path": device_path,

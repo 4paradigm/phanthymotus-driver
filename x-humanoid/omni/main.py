@@ -172,7 +172,6 @@ class OmniDeviceBundle:
         if plugins_cfg.get("smart_motion", {}).get("enabled", True):
             from loco import SmartMotionPlugin
             self._plugins.append(SmartMotionPlugin(
-                plugins_cfg.get("smart_motion", {}),
                 namespace,
                 loco_plugin=loco_plugin,
                 loco_servo_plugin=loco_servo_plugin,
@@ -190,11 +189,9 @@ class OmniDeviceBundle:
         print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
 
     def stop_all(self) -> None:
-        # Stop motion actuators first before tearing down telemetry hub
-        motion_names = {"loco_servo", "loco", "smart_motion"}
-        first = [p for p in self._plugins if getattr(p, "PREFIX", "") in motion_names]
-        rest = [p for p in self._plugins if p not in first]
-        for plugin in first + rest:
+        # Stop motion actuators (STOP_PRIORITY=0) first before tearing down telemetry hub
+        ordered = sorted(self._plugins, key=lambda p: getattr(p, "STOP_PRIORITY", 10))
+        for plugin in ordered:
             try:
                 plugin.stop()
             except Exception as exc:

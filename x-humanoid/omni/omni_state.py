@@ -725,6 +725,7 @@ class StatePlugin:
         return {
             "joints": joints,
             "imu_quat": imu.get("quaternion", [1.0, 0.0, 0.0, 0.0]),
+            "timestamp_ms": body.get("stamp_ms") or body.get("received_ms"),
             "age_s": round(age, 3) if age is not None else None,
         }
 

@@ -1,34 +1,26 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 ARG PYPI_MIRROR=https://pypi.org/simple/
-FROM ${ROS_BASE_IMAGE}
-ARG PYPI_MIRROR
+
+# ── Stage 1: Build X-humanoid Omni ROS 2 interface packages ──────────────────
+# Keeps build-essential, cmake, colcon and msg sources out of the runtime image.
+FROM ${ROS_BASE_IMAGE} AS builder
 ARG DEBIAN_FRONTEND=noninteractive
 
-WORKDIR /work
-
-# ros-base configures mirrors.tencentyun.com (internal Tencent Cloud VPC).
-# Fall back to the public Tencent Cloud mirror when building outside VPC.
 RUN (apt-get -o Acquire::AllowInsecureRepositories=true update && \
      apt-get install -y --no-install-recommends --allow-unauthenticated \
-         python3-pip python3-colcon-common-extensions cmake build-essential \
-         alsa-utils v4l-utils libglib2.0-0) || \
+         python3-colcon-common-extensions cmake build-essential) || \
     (sed -i 's|mirrors\.tencentyun\.com|mirrors.cloud.tencent.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true; \
      apt-get -o Acquire::AllowInsecureRepositories=true update && \
      apt-get install -y --no-install-recommends --allow-unauthenticated \
-         python3-pip python3-colcon-common-extensions cmake build-essential \
-         alsa-utils v4l-utils libglib2.0-0) && \
+         python3-colcon-common-extensions cmake build-essential) && \
     rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt /work/requirements.txt
-RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /work/requirements.txt
-
-# Build X-humanoid Omni ROS2 interface packages (xhumanoid_msgs, hric_msgs, bodyctrl_msgs)
 COPY msgs/ /omni_ws/src/
 RUN cd /omni_ws && \
     . /opt/ros/humble/setup.sh && \
     colcon build --packages-select xhumanoid_msgs hric_msgs bodyctrl_msgs \
         --cmake-args -DBUILD_TESTING=OFF && \
-    rm -rf /omni_ws/build /omni_ws/log
+    rm -rf /omni_ws/build /omni_ws/log /omni_ws/src
 
 # Build-time type-support verification
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /omni_ws/install/setup.bash && \
@@ -38,13 +30,34 @@ RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /omni_ws/install/
     from rclpy.type_support import check_for_type_support; \
     [check_for_type_support(t) for t in (BodyStatus, PowerStatus, PowerCtrl, MotionStatus, SetMotionMode, SbusData, NodeState)]"'
 
+# ── Stage 2: Minimal runtime image ───────────────────────────────────────────
+FROM ${ROS_BASE_IMAGE}
+ARG PYPI_MIRROR
+ARG DEBIAN_FRONTEND=noninteractive
+
+WORKDIR /work
+
+# Runtime-only OS utilities (aplay/arecord, v4l2-ctl, OpenCV glib dep).
+# pip3, pyyaml, and numpy are already provided by ros-base.
+RUN (apt-get -o Acquire::AllowInsecureRepositories=true update && \
+     apt-get install -y --no-install-recommends --allow-unauthenticated \
+         alsa-utils v4l-utils libglib2.0-0) || \
+    (sed -i 's|mirrors\.tencentyun\.com|mirrors.cloud.tencent.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true; \
+     apt-get -o Acquire::AllowInsecureRepositories=true update && \
+     apt-get install -y --no-install-recommends --allow-unauthenticated \
+         alsa-utils v4l-utils libglib2.0-0) && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /work/requirements.txt
+RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /work/requirements.txt
+
+COPY --from=builder /omni_ws/install /omni_ws/install
+
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
     PYTHONUNBUFFERED=1 \
     RCUTILS_COLORIZED_OUTPUT=0 \
     ROS_DISTRO=humble \
-    PYTHONPATH=/work:/omni_ws/install/xhumanoid_msgs/local/lib/python3.10/dist-packages:/omni_ws/install/hric_msgs/local/lib/python3.10/dist-packages:/omni_ws/install/bodyctrl_msgs/local/lib/python3.10/dist-packages:/ros_ws/install/audio_msgs/local/lib/python3.10/dist-packages:/opt/ros/humble/local/lib/python3.10/dist-packages \
-    AMENT_PREFIX_PATH=/omni_ws/install/xhumanoid_msgs:/omni_ws/install/hric_msgs:/omni_ws/install/bodyctrl_msgs:/ros_ws/install/audio_msgs:/ros_ws/install:/opt/ros/humble \
-    LD_LIBRARY_PATH=/omni_ws/install/xhumanoid_msgs/lib:/omni_ws/install/hric_msgs/lib:/omni_ws/install/bodyctrl_msgs/lib:/ros_ws/install/audio_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib
+    PYTHONPATH=/work
 
 COPY resource/ /work/resource/
 COPY common/ /work/common/
@@ -53,4 +66,4 @@ COPY deploy/ /deploy/
 
 EXPOSE 15752
 
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /omni_ws/install/setup.bash && python3 /work/main.py"]
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && [ -f /ros_ws/install/setup.bash ] && source /ros_ws/install/setup.bash || true; source /omni_ws/install/setup.bash && python3 /work/main.py"]

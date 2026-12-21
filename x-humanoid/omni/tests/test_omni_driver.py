@@ -29,7 +29,7 @@ from common.control import parse_descriptor
 from common.odom import axis as odom_axis, parse_interface
 from camera import CameraPlugin, DEPTH_TARGET_H, DEPTH_TARGET_W, encode_depth_to_zlib_640x480
 import ext_devices
-from joints_spec import OMNI_JOINTS, SetModeRequest, WalkMode
+from joints_spec import OMNI_JOINTS, SetModeRequest, WALK_MODE_NAMES, WalkMode, walk_mode_description
 from light import LightPlugin
 from loco import LocoPlugin, SmartMotionPlugin
 from loco_servo import OmniLocoServoPlugin, build_descriptor
@@ -169,6 +169,13 @@ def test_urdf_matches_21_omni_joints_exactly():
     joints_payload = state.build_joints_payload()
     assert joints_payload is not None
     assert [j["name"] for j in joints_payload["joints"]] == urdf_revolute
+    assert joints_payload["timestamp_ms"] is not None
+
+    # WalkMode 0..11 all have names and descriptions; SetModeRequest.LOCO aliases STAND (3)
+    assert set(WALK_MODE_NAMES.keys()) == set(range(12))
+    for code in range(12):
+        assert not walk_mode_description(code).startswith("unrecognized")
+    assert SetModeRequest.STAND == 3 and SetModeRequest.LOCO == SetModeRequest.STAND
 
 
 def test_posture_classification_angles():
@@ -268,7 +275,7 @@ def test_switch_mode_enter_loco_async_acp_and_single_flight():
     backend = FakeMotionBackend(on_set_mode=_on_mode)
     notified = []
     loco = LocoPlugin(
-        {"enter_loco_timeout_s": 2.0}, "omni_test", hub, backend,
+        {"dry_run": False, "enter_loco_timeout_s": 2.0}, "omni_test", hub, backend,
         acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
     )
 
@@ -288,11 +295,34 @@ def test_switch_mode_enter_loco_async_acp_and_single_flight():
     assert detail["walk_mode"] == WalkMode.STAND
 
 
+def test_loco_defaults_dry_run_while_emergency_stop_stays_live():
+    hub = OmniTelemetryHub(ros2=None)
+    backend = FakeMotionBackend()
+    loco = LocoPlugin({}, "omni_test", hub, backend)
+
+    # Default dry_run=True blocks hardware writes for both move and enter_loco
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
+    move_r = loco.dispatch("move", {"vx": 0.3, "vyaw": 30.0, "duration": 1.0})
+    assert move_r["state"] == "dry_run" and move_r["dry_run"] is True
+    assert "action_id" not in move_r
+    assert backend.velocities == []
+
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False)
+    enter_r = loco.dispatch("enter_loco", {})
+    assert enter_r["state"] == "dry_run" and enter_r["dry_run"] is True
+    assert backend.mode_calls == []
+
+    # emergency_stop MUST remain live & unconditional even when dry_run=True
+    estop_r = loco.dispatch("emergency_stop", {})
+    assert backend.mode_calls == [(SetModeRequest.STOP, False)]
+    assert "warning" in estop_r
+
+
 def test_emergency_stop_is_unconditional_and_sync_while_stop_move_never_calls_stop_mode():
     hub = OmniTelemetryHub(ros2=None)
     # Even with NO telemetry and MANUAL mode, emergency_stop MUST execute immediately
     backend = FakeMotionBackend()
-    loco = LocoPlugin({}, "omni_test", hub, backend)
+    loco = LocoPlugin({"dry_run": False}, "omni_test", hub, backend)
 
     # Normal stop_move sends zero velocity and NEVER invokes SetMotionMode(STOP)
     stop_res = loco.dispatch("stop_move", {})
@@ -315,7 +345,7 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     backend = FakeMotionBackend()
     notified = []
     loco = LocoPlugin(
-        {"max_vx_forward": 0.5, "max_move_duration_s": 5.0, "cmd_publish_hz": 50.0},
+        {"dry_run": False, "max_vx_forward": 0.5, "max_move_duration_s": 5.0, "cmd_publish_hz": 50.0},
         "omni_test", hub, backend,
         acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
     )
@@ -361,10 +391,10 @@ def test_smart_motion_interrupt_stops_safely_without_emergency_latch():
     hub = OmniTelemetryHub(ros2=None)
     _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
     backend = FakeMotionBackend()
-    loco = LocoPlugin({}, "omni_test", hub, backend)
+    loco = LocoPlugin({"dry_run": False}, "omni_test", hub, backend)
     servo = OmniLocoServoPlugin({"dry_run": True}, "omni_test", None, hub, backend)
     loco.set_loco_servo(servo)
-    sm = SmartMotionPlugin({}, "omni_test", loco_plugin=loco, loco_servo_plugin=servo)
+    sm = SmartMotionPlugin("omni_test", loco_plugin=loco, loco_servo_plugin=servo)
 
     servo.dispatch("start", {"input_topic": "/test/cmd"})
     out = sm.dispatch("interrupt_motion", {})
@@ -376,11 +406,13 @@ def test_smart_motion_interrupt_stops_safely_without_emergency_latch():
 # ── 5. loco_servo ControlSink & Descriptor ───────────────────────────────────
 
 def test_loco_servo_descriptor_dry_run_and_live_gates():
-    desc = build_descriptor(10.0)
+    desc = build_descriptor(10.0, watchdog_ms=250, max_obs_age_ms=400)
     parsed = parse_descriptor(desc)
     assert parsed.mode == "twist"
     assert parsed.dof == 6
     assert parsed.force_torque is None
+    assert desc["rate"]["watchdog_ms"] == 250
+    assert desc["rate"]["max_obs_age_ms"] == 400
 
     now_ms_box = [1_750_000_000_000]
     hub = OmniTelemetryHub(ros2=None)
@@ -435,10 +467,28 @@ def test_loco_servo_descriptor_dry_run_and_live_gates():
 def test_light_plugin_emits_power_ctrl_and_exits_on_duration():
     emitted: list[int] = []
     light = LightPlugin({"default_duration_s": 0.05}, "omni_test", None, publisher=emitted.append)
+
+    # 1) Timed warning expires and emits matching exit command (17 -> 18)
     res = light.dispatch("warning", {"duration": 0.05})
     assert res["cmd"] == 17
     assert emitted == [17]
     assert _wait_for(lambda: emitted == [17, 18], timeout=1.0)
+
+    # 2) duration=-1 latches without emitting exit command
+    emitted.clear()
+    light.dispatch("running", {"duration": -1})
+    assert emitted == [14]
+    time.sleep(0.08)
+    assert emitted == [14]
+
+    # 3) Switching from running -> error emits previous exit code (15) before error (9)
+    light.dispatch("error", {"duration": 0.5})
+    assert emitted == [14, 15, 9]
+
+    # 4) stop cancels pending timer so exit code (10) is NOT emitted
+    light.dispatch("stop", {})
+    time.sleep(0.1)
+    assert emitted == [14, 15, 9]
 
 
 # ── 6b. Built-in Camera (`camera_rgb`, `camera_depth`) ───────────────────────
@@ -517,10 +567,18 @@ def test_camera_rgb_ingest_and_camera_info():
         cam.ingest_jpeg_bytes(fake_jpg, width=640, height=480)
         assert published_rgb == [fake_jpg]
         info_after = cam.dispatch("info", {"_tool_name": "camera_rgb"})
+        assert info_after["state"] == "running"
         assert info_after["available"] is True
         parsed_after = common_camera_info.parse(info_after["camera_info"][0])
         assert parsed_after.source == "derived-from-K"
         assert parsed_after.width == 640 and parsed_after.height == 480
+
+        # Stopping camera_rgb transitions its info to idle; stopping both stops workers
+        assert cam.dispatch("stop", {"_tool_name": "camera_rgb"})["state"] == "idle"
+        assert cam.dispatch("info", {"_tool_name": "camera_rgb"})["state"] == "idle"
+        assert cam.dispatch("info", {"_tool_name": "camera_depth"})["state"] == "running"
+        assert cam.dispatch("stop", {"_tool_name": "camera_depth"})["state"] == "idle"
+        assert cam.is_running() is False
     finally:
         cam.stop()
 
@@ -562,9 +620,13 @@ def test_ext_camera_config_mode_detect_and_start_merge(monkeypatch):
     assert {"const": "MJPG", "title": "MJPG"} in det["options"]["pixel_format"]
     assert "device_path" in det["help"]
 
-    # Save instance config -> start merges it cleanly (stub _capture_loop so no real V4L2 open)
+    # Save instance config -> start merges it cleanly (stub _capture_loop to simulate successful open)
     started_inst: list[dict] = []
-    monkeypatch.setattr(plugin, "_capture_loop", lambda inst: started_inst.append(dict(inst)))
+    def _ok_cam_loop(inst):
+        inst["opened"] = True
+        inst["ready"].set()
+        started_inst.append(dict(inst))
+    monkeypatch.setattr(plugin, "_capture_loop", _ok_cam_loop)
     cfg_r = plugin.dispatch("config", {
         "instance_id": "cam-1",
         "device_path": "/dev/video8",
@@ -583,6 +645,15 @@ def test_ext_camera_config_mode_detect_and_start_merge(monkeypatch):
     assert _wait_for(lambda: len(started_inst) == 1, timeout=1.0)
     assert started_inst[0]["width"] == 1920 and started_inst[0]["height"] == 1080
     plugin.dispatch("stop", {"instance_id": "cam-1"})
+
+    # Failed device open MUST return idle + error and leave no ghost running instance
+    def _fail_cam_loop(inst):
+        inst["error"] = "Failed to open /dev/video8"
+        inst["ready"].set()
+    monkeypatch.setattr(plugin, "_capture_loop", _fail_cam_loop)
+    fail_r = plugin.dispatch("start", {"instance_id": "cam-bad", "device_path": "/dev/video8"})
+    assert fail_r["state"] == "idle" and "Failed to open" in fail_r["error"]
+    assert plugin.dispatch("info", {"instance_id": "cam-bad"})["state"] == "idle"
 
     # Enabling include_gmsl in config exposes GMSL nodes during detect
     plugin.dispatch("config", {"instance_id": "cam-1", "include_gmsl": True})
@@ -616,7 +687,11 @@ def test_ext_mic_config_mode_detect_and_hub_warning(monkeypatch):
     assert len(det_real["options"]["device"]) == 2
 
     captured: list[dict] = []
-    monkeypatch.setattr(plugin, "_capture_loop", lambda inst: captured.append(dict(inst)))
+    def _ok_mic_loop(inst):
+        inst["opened"] = True
+        inst["ready"].set()
+        captured.append(dict(inst))
+    monkeypatch.setattr(plugin, "_capture_loop", _ok_mic_loop)
     start_auto = plugin.dispatch("start", {"instance_id": "mic-auto"})
     assert start_auto["state"] == "running"
     assert start_auto["device"] == "plughw:1,0"
@@ -628,6 +703,15 @@ def test_ext_mic_config_mode_detect_and_hub_warning(monkeypatch):
     assert start_cfg["device"] == "plughw:0,0"
     assert start_cfg["device_name"] == "HubAudio"
     plugin.dispatch("stop", {"instance_id": "mic-1"})
+
+    # Failed audio open MUST return idle + error and leave no ghost running instance
+    def _fail_mic_loop(inst):
+        inst["error"] = "arecord: no such device"
+        inst["ready"].set()
+    monkeypatch.setattr(plugin, "_capture_loop", _fail_mic_loop)
+    fail_mic = plugin.dispatch("start", {"instance_id": "mic-bad", "device": "plughw:9,0"})
+    assert fail_mic["state"] == "idle" and "no such device" in fail_mic["error"]
+    assert plugin.dispatch("info", {"instance_id": "mic-bad"})["state"] == "idle"
 
 
 # ── 7. Bundle, driver.yaml <-> config.yaml Sync & MCP HTTP Server ────────────

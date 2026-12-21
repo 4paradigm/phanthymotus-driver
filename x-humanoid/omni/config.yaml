@@ -29,6 +29,9 @@ plugins:
 
   loco:
     enabled: true
+    # Fail closed by default until loco.move & switch_mode(enter_loco) are verified on hardware
+    # (emergency_stop remains unconditional and live even when dry_run=true).
+    dry_run: true
     cmd_vel_topic: "/hric/robot/cmd_vel"
     set_mode_service: "/hric/motion/set_motion_mode"
     # Conservative Agent operating limits (vendor LocoMode.yaml max is [-0.5, 1.0], ±0.5, ±1.0 rad/s)
@@ -54,6 +57,11 @@ plugins:
     require_loco_mode: true
     require_auto_mode: true
     expected_hz: 10.0
+    # Estimated defaults (verify on real hardware):
+    # watchdog_ms=300 (3 ticks @ 10Hz, < rl_control's 500ms cmd_vel timeout)
+    # max_obs_age_ms=500 (5 ticks @ 10Hz, aligned with motus.control/1 convention)
+    watchdog_ms: 300
+    max_obs_age_ms: 500
     max_vx_forward: 0.6
     max_vx_backward: 0.4
     max_vy: 0.3

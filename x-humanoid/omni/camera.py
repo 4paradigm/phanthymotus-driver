@@ -284,6 +284,7 @@ class CameraPlugin:
 
         # Runtime state
         self._running = False
+        self._active_streams: set[str] = set()
         self._lock = threading.RLock()
 
         # Latest-only ingress buffers & workers
@@ -358,8 +359,9 @@ class CameraPlugin:
                 and (time.monotonic() - self._depth_last_mono) <= self._stale_timeout_s
             )
 
-    def start(self) -> None:
+    def start(self, *, streams: tuple[str, ...] = ("camera_rgb", "camera_depth")) -> None:
         with self._lock:
+            self._active_streams.update(streams)
             if self._running:
                 return
             self._running = True
@@ -403,6 +405,7 @@ class CameraPlugin:
     def stop(self) -> None:
         with self._lock:
             self._running = False
+            self._active_streams.clear()
         with self._rgb_cond:
             self._pending_rgb = None
             self._rgb_cond.notify_all()
@@ -628,6 +631,9 @@ class CameraPlugin:
                 self._pending_rgb = None
             if item is None:
                 continue
+            with self._lock:
+                if "camera_rgb" not in self._active_streams:
+                    continue
             now = time.monotonic()
             if now - item["received_mono"] > 0.5:
                 continue
@@ -653,6 +659,9 @@ class CameraPlugin:
                 self._pending_depth = None
             if item is None:
                 continue
+            with self._lock:
+                if "camera_depth" not in self._active_streams:
+                    continue
             now = time.monotonic()
             if now - item["received_mono"] > 0.5:
                 continue
@@ -717,7 +726,7 @@ class CameraPlugin:
         tool_name = str(args.get("_tool_name") or "camera_rgb")
 
         if action == "start":
-            self.start()
+            self.start(streams=(tool_name,))
             return {
                 "state": "running",
                 "available": self._is_depth_available() if tool_name == "camera_depth" else self._is_rgb_available(),
@@ -725,16 +734,23 @@ class CameraPlugin:
             }
 
         if action == "stop":
+            should_stop_all = False
+            with self._lock:
+                self._active_streams.discard(tool_name)
+                should_stop_all = not self._active_streams
+            if should_stop_all:
+                self.stop()
             return {"state": "idle"}
 
         if action == "info":
             now = time.monotonic()
             with self._lock:
+                stream_active = self._running and (tool_name in self._active_streams)
                 if tool_name == "camera_depth":
                     age = round(now - self._depth_last_mono, 3) if self._depth_last_mono is not None else None
-                    avail = age is not None and age <= self._stale_timeout_s
+                    avail = stream_active and age is not None and age <= self._stale_timeout_s
                     return {
-                        "state": "running" if self._running else "idle",
+                        "state": "running" if stream_active else "idle",
                         "available": avail,
                         "topic_out": [{"topic": self._depth_out_topic, "format": "image/depth-zlib"}],
                         "source_topic": self._depth_in_topic,
@@ -746,9 +762,9 @@ class CameraPlugin:
                     }
 
                 age = round(now - self._rgb_last_mono, 3) if self._rgb_last_mono is not None else None
-                avail = age is not None and age <= self._stale_timeout_s
+                avail = stream_active and age is not None and age <= self._stale_timeout_s
                 return {
-                    "state": "running" if self._running else "idle",
+                    "state": "running" if stream_active else "idle",
                     "available": avail,
                     "topic_out": [{"topic": self._rgb_out_topic, "format": "image/jpeg"}],
                     "source_topic": self._rgb_in_topic,

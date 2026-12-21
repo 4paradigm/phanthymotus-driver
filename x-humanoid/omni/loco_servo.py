@@ -25,8 +25,12 @@ from joints_spec import LOCO_BALANCED_MODES, walk_mode_name
 AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
-WATCHDOG_MS = 300
-MAX_OBS_AGE_MS = 500
+# Estimated defaults (verify on real hardware, overridable via config.yaml):
+# - DEFAULT_WATCHDOG_MS=300: 3 ticks at 10 Hz and strictly below Omni rl_control's
+#   500 ms cmd_vel timeout, so a stalled upstream zeroes before rl_control drops.
+# - DEFAULT_MAX_OBS_AGE_MS=500: 5 ticks at 10 Hz (aligned with unitree/g1 & r1).
+DEFAULT_WATCHDOG_MS = 300
+DEFAULT_MAX_OBS_AGE_MS = 500
 PINNED_ACCEL = 1e-6
 
 
@@ -37,6 +41,8 @@ def _step_limit(accel_per_s2: float, expected_hz: float, floor: float) -> float:
 def build_descriptor(
     expected_hz: float = DEFAULT_EXPECTED_HZ,
     *,
+    watchdog_ms: int = DEFAULT_WATCHDOG_MS,
+    max_obs_age_ms: int = DEFAULT_MAX_OBS_AGE_MS,
     max_vx_forward: float = 0.6,
     max_vx_backward: float = 0.4,
     max_vy: float = 0.3,
@@ -56,6 +62,10 @@ def build_descriptor(
     """Authoritative motus.control/1 twist descriptor for X-humanoid Omni."""
     if not math.isfinite(expected_hz) or expected_hz <= 0.0:
         raise ValueError(f"expected_hz must be positive, got {expected_hz}")
+    if int(watchdog_ms) <= 0:
+        raise ValueError(f"watchdog_ms must be positive, got {watchdog_ms}")
+    if int(max_obs_age_ms) <= 0:
+        raise ValueError(f"max_obs_age_ms must be positive, got {max_obs_age_ms}")
     return {
         "control_interface": "motus.control/1",
         "mode": "twist",
@@ -93,8 +103,8 @@ def build_descriptor(
         "rate": {
             "max_hz": MAX_HZ,
             "expected_hz": float(expected_hz),
-            "watchdog_ms": WATCHDOG_MS,
-            "max_obs_age_ms": MAX_OBS_AGE_MS,
+            "watchdog_ms": int(watchdog_ms),
+            "max_obs_age_ms": int(max_obs_age_ms),
         },
         "force_torque": None,
         "urdf_ref": "mcp__omni-driver__model",
@@ -103,6 +113,7 @@ def build_descriptor(
 
 class OmniLocoServoPlugin:
     PREFIX = "loco_servo"
+    STOP_PRIORITY = 0
 
     def __init__(
         self,
@@ -137,6 +148,8 @@ class OmniLocoServoPlugin:
 
         self._descriptor_raw = build_descriptor(
             self._expected_hz,
+            watchdog_ms=int(cfg.get("watchdog_ms", DEFAULT_WATCHDOG_MS)),
+            max_obs_age_ms=int(cfg.get("max_obs_age_ms", DEFAULT_MAX_OBS_AGE_MS)),
             max_vx_forward=float(cfg.get("max_vx_forward", 0.6)),
             max_vx_backward=float(cfg.get("max_vx_backward", 0.4)),
             max_vy=float(cfg.get("max_vy", 0.3)),

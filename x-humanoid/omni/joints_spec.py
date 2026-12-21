@@ -59,7 +59,8 @@ NUM_JOINTS = len(OMNI_JOINTS)
 
 
 # ── hric_msgs/MotionStatus.walk_mode values ──────────────────────────────────
-# Matches common/ros_motion_service.py WalkMode and hric_msgs/msg/MotionStatus.msg.
+# Verified from vendor /home/nvidia/omni_run/omni_rl_sdk/common/ros_motion_service.py:42-54
+# and bundled msgs/hric_msgs/msg/MotionStatus.msg:7 (values 0..11).
 class WalkMode:
     STOP = 0          # PASSIVE (damping protection, NO balance)
     ZERO = 1          # FIXEDPOSE (PD default stance, NO dynamic balance)
@@ -69,13 +70,10 @@ class WalkMode:
     WALK = 5          # Balanced walking (LocoMode walking)
     START = 6         # Startup / init
     RUN = 7           # RunMode (high-speed running, NOT exposed to Agent)
-    STC = 8
-    CTS = 9
-    KCRAWL = 10
-    MCRAWL = 11
-    LOCO_PERCEPT = 12
-    GETUP_MODE = 13
-    CLIMB_BOX = 14
+    STC = 8           # Stand-to-crouch / sit transition (vendor reserved)
+    CTS = 9           # Crouch-to-stand transition (vendor reserved)
+    KCRAWL = 10       # Knee crawl (vendor reserved)
+    MCRAWL = 11       # Motion crawl (vendor reserved)
 
 
 WALK_MODE_NAMES: dict[int, str] = {
@@ -91,9 +89,6 @@ WALK_MODE_NAMES: dict[int, str] = {
     WalkMode.CTS: "cts",
     WalkMode.KCRAWL: "kcrawl",
     WalkMode.MCRAWL: "mcrawl",
-    WalkMode.LOCO_PERCEPT: "loco_percept",
-    WalkMode.GETUP_MODE: "getup_mode",
-    WalkMode.CLIMB_BOX: "climb_box",
 }
 
 # Modes in which velocity commands on /hric/robot/cmd_vel are safe and balanced
@@ -110,11 +105,16 @@ PASSIVE_MODES: frozenset[int] = frozenset({WalkMode.STOP, WalkMode.START})
 
 
 # ── hric_msgs/SetMotionMode.srv walk_mode_request values ─────────────────────
-# Verified from deploy_omni_sim_real/main.py NAV_MODE_TO_COMMAND and FSM/config/ros_service.yaml.
+# The bundled msgs/hric_msgs/srv/SetMotionMode.srv:2-5 names value 3 `uint8 STAND=3`,
+# while Omni's installed rl_control runtime
+# (`/home/nvidia/omni_run/omni_rl_sdk/deploy_omni_sim_real/main.py:32-36`,
+# `NAV_MODE_TO_COMMAND = {0: None, 1: FSMCommand.STOP, 3: FSMCommand.LOCO}`)
+# dispatches walk_mode_request=3 (STAND) directly to `FSMCommand.LOCO` (entering LocoMode).
 class SetModeRequest:
-    START = 0  # no-op
-    STOP = 1   # ONE-WAY irreversible emergency damping latch (requires rl_control restart)
-    LOCO = 3   # Enter LocoMode (only honored in AUTO mode from FIXEDPOSE/RUN_MODE)
+    START = 0          # SetMotionMode.START: no-op
+    STOP = 1           # SetMotionMode.STOP: ONE-WAY irreversible emergency damping latch (requires rl_control restart)
+    STAND = 3          # SetMotionMode.STAND: mapped by rl_control NAV_MODE_TO_COMMAND[3] -> FSMCommand.LOCO
+    LOCO = STAND       # Semantic alias for SetMotionMode.STAND (3 -> FSMCommand.LOCO)
 
 
 def walk_mode_name(mode_id: int | None) -> str:
@@ -135,5 +135,9 @@ def walk_mode_description(mode_id: int | None) -> str:
         WalkMode.WALK: "LOCOMODE balanced walking",
         WalkMode.START: "initializing",
         WalkMode.RUN: "RUN_MODE high-speed running (reserved; use enter_loco to settle back to LocoMode)",
+        WalkMode.STC: "STC transition (vendor reserved; not exposed to Agent)",
+        WalkMode.CTS: "CTS transition (vendor reserved; not exposed to Agent)",
+        WalkMode.KCRAWL: "KCRAWL mode (vendor reserved; not exposed to Agent)",
+        WalkMode.MCRAWL: "MCRAWL mode (vendor reserved; not exposed to Agent)",
     }
     return descs.get(int(mode_id), f"unrecognized walk_mode={mode_id}")

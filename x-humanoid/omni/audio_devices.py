@@ -252,6 +252,11 @@ class SpeakerPlugin:
         with self._lock:
             self._state = "idle"
 
+    def clear_playback(self) -> dict:
+        """Explicit interface for clearing playback buffer (used by SmartMotionPlugin)."""
+        self._clear_queue_and_proc()
+        return {"cleared": True, "state": self._state}
+
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
             if "alsa_device" in args and args["alsa_device"] is not None:
@@ -262,8 +267,7 @@ class SpeakerPlugin:
             self._stop_session()
             return {"state": "idle"}
         if action == "clear":
-            self._clear_queue_and_proc()
-            return {"cleared": True, "state": self._state}
+            return self.clear_playback()
         if action == "info":
             with self._lock:
                 return {

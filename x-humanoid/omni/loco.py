@@ -193,6 +193,7 @@ class OmniMotionBackend:
 
 class LocoPlugin:
     PREFIX = "loco"
+    STOP_PRIORITY = 0
 
     _FORBIDDEN_RAW_MODES = {
         "damp", "zero_torque", "passive", "passive_stop",
@@ -215,6 +216,8 @@ class LocoPlugin:
         self._backend = backend
         self._acp_notify = acp_notify or _acp_notify
 
+        # Fail closed by default until verified on real hardware (emergency_stop is ALWAYS live)
+        self._dry_run = bool(self._cfg.get("dry_run", True))
         self._max_vx_fwd = float(self._cfg.get("max_vx_forward", 0.6))
         self._max_vx_bwd = float(self._cfg.get("max_vx_backward", 0.4))
         self._max_vy = float(self._cfg.get("max_vy", 0.3))
@@ -283,16 +286,31 @@ class LocoPlugin:
             "multiInstance": False,
             "description": (
                 f"Omni 双足行走控制 — move / stop_move / get_motion_state。{limits_text}。"
+                "默认 dry_run=true（仅做准入与限幅校验，不下发真实运动指令），实机联调通过后在设置中关闭 dry_run。"
                 "要求 rl_control 处于 LOCOMODE (STAND/WALK)、遥控器已切 AUTO (E+F+A) 且无急停。"
                 "stop_move 仅发送零速保持平衡站立（不会触发阻尼急停）。"
             ),
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": self._dry_run,
+                        "description": "空跑保护模式（默认 true）：move 与 enter_loco 仅校验不下发真实运动指令；emergency_stop 始终生效",
+                    },
+                },
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["move", "stop_move", "get_motion_state"],
+                        "enum": ["move", "stop_move", "get_motion_state", "config"],
                         "description": "Action to perform",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Toggle dry-run safety mode (only used by action=config)",
                     },
                     "vx": {
                         "type": "number",
@@ -339,6 +357,10 @@ class LocoPlugin:
                     "get_motion_state": {
                         "params": [],
                         "description": "Query current walk_mode, AUTO/MANUAL authority, estop, and posture",
+                    },
+                    "config": {
+                        "params": ["dry_run"],
+                        "description": "Toggle dry_run safety mode (default true until hardware verification)",
                     },
                 },
             },
@@ -619,34 +641,52 @@ class LocoPlugin:
 
     # ── MCP dispatch ─────────────────────────────────────────────────────────
 
+    def get_info_snapshot(self) -> dict:
+        """Explicit state accessor (also used by SmartMotionPlugin)."""
+        snap = self._snapshot()
+        with self._move_lock:
+            snap["moving"] = self._move_active
+            snap["cmd_vel"] = list(self._move_vel)
+        snap["dry_run"] = self._dry_run
+        return {"state": "ready", **snap}
+
+    def stop_walking(self) -> dict:
+        """Safe balanced stop (zero velocity, never triggers damping latch)."""
+        preempted = self._pause_loco_servo("loco.stop_move")
+        had_move = self._cancel_active_move(send_zero=not self._dry_run, notify_cancelled=False)
+        out: dict[str, Any] = {
+            "state": "idle",
+            "stopped": True,
+            "had_active_move": had_move,
+            "dry_run": self._dry_run,
+            "mode_note": "Zero velocity sent; robot remains balanced in LOCOMODE"
+            if not self._dry_run
+            else "dry_run=true: cleared active move state without publishing cmd_vel",
+        }
+        if preempted:
+            out["preempted_loco_servo"] = True
+        return out
+
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
-            return {"state": "ready"}
+            return {"state": "ready", "dry_run": self._dry_run}
         if action == "stop":
-            self._cancel_active_move(send_zero=True, notify_cancelled=False)
+            self._cancel_active_move(send_zero=not self._dry_run, notify_cancelled=False)
             return {"state": "idle"}
         if action == "info":
-            snap = self._snapshot()
-            with self._move_lock:
-                snap["moving"] = self._move_active
-                snap["cmd_vel"] = list(self._move_vel)
-            return {"state": "ready", **snap}
+            return self.get_info_snapshot()
+        if action == "config":
+            if "dry_run" in args and args["dry_run"] is not None:
+                self._dry_run = bool(args["dry_run"])
+            return {"ok": True, "dry_run": self._dry_run}
 
         if action == "get_motion_state":
-            return self._snapshot()
+            snap = self._snapshot()
+            snap["dry_run"] = self._dry_run
+            return snap
 
         if action == "stop_move":
-            preempted = self._pause_loco_servo("loco.stop_move")
-            had_move = self._cancel_active_move(send_zero=True, notify_cancelled=False)
-            out: dict[str, Any] = {
-                "state": "idle",
-                "stopped": True,
-                "had_active_move": had_move,
-                "mode_note": "Zero velocity sent; robot remains balanced in LOCOMODE",
-            }
-            if preempted:
-                out["preempted_loco_servo"] = True
-            return out
+            return self.stop_walking()
 
         if action == "move":
             try:
@@ -672,6 +712,19 @@ class LocoPlugin:
             vy = max(-self._max_vy, min(self._max_vy, vy))
             vyaw_deg = max(-self._max_vyaw_deg, min(self._max_vyaw_deg, vyaw_deg))
             vyaw_rad = math.radians(vyaw_deg)
+
+            if self._dry_run:
+                return {
+                    "state": "dry_run",
+                    "dry_run": True,
+                    "vx": vx,
+                    "vy": vy,
+                    "vyaw": vyaw_deg,
+                    "vyaw_unit": "deg/s",
+                    "vyaw_rad_s": round(vyaw_rad, 4),
+                    "duration": duration,
+                    "note": "dry_run=true: admission & clamping verified; no velocity published to /hric/robot/cmd_vel",
+                }
 
             # Explicit call-shaped command always preempts streaming loco_servo first
             preempted = self._pause_loco_servo(f"loco.move({vx}, {vy}, {vyaw_deg}deg/s)")
@@ -805,6 +858,16 @@ class LocoPlugin:
                 ),
             }
 
+        if self._dry_run:
+            return {
+                "state": "dry_run",
+                "dry_run": True,
+                "mode": "enter_loco",
+                "from_walk_mode": cur_mode,
+                "from_walk_mode_name": walk_mode_name(cur_mode),
+                "note": "dry_run=true: safety gates verified; SetMotionMode(3) not called",
+            }
+
         self._pause_loco_servo("switch_mode.enter_loco")
         self._cancel_active_move(send_zero=True, notify_cancelled=True)
         return self._launch_enter_loco(cur_mode)
@@ -820,16 +883,17 @@ class SmartMotionPlugin:
     """
 
     PREFIX = "smart_motion"
+    STOP_PRIORITY = 0
 
     def __init__(
         self,
-        plugin_config: dict,
         namespace: str,
         *,
         loco_plugin: LocoPlugin | None = None,
         loco_servo_plugin: Any = None,
         speaker_plugin: Any = None,
     ):
+        self._namespace = namespace
         self._loco = loco_plugin
         self._loco_servo = loco_servo_plugin
         self._speaker = speaker_plugin
@@ -878,7 +942,8 @@ class SmartMotionPlugin:
         if action == "info" or action == "status":
             return {
                 "state": "ready",
-                "motion": self._loco.dispatch("info", {}) if self._loco else None,
+                "namespace": self._namespace,
+                "motion": self._loco.get_info_snapshot() if self._loco else None,
             }
         if action == "interrupt_motion":
             return self._interrupt_motion()
@@ -899,10 +964,10 @@ class SmartMotionPlugin:
             except Exception as exc:
                 out["loco_servo_error"] = str(exc)
         if self._loco is not None:
-            out["loco"] = self._loco.dispatch("stop_move", {})
+            out["loco"] = self._loco.stop_walking()
         return out
 
     def _interrupt_speak(self) -> dict:
         if self._speaker is not None:
-            return self._speaker.dispatch("clear", {}) or {"cleared": True}
+            return self._speaker.clear_playback()
         return {"cleared": False, "reason": "no speaker plugin"}
