@@ -15,7 +15,8 @@ All cards are defined in [driver.yaml](driver.yaml) and controlled via [config.y
 | Motion & Mode | `loco`, `switch_mode`, `loco_servo`, `smart_motion` | Agent-ready bipedal velocity control, safe mode switch, `motus.control/1` twist servo (`dry_run: true` default), unified safe interrupt |
 | Light & Audio | `light`, `speaker` | Power-board semantic LED (`/power/ctrl` + `x-hooks`), ALSA `audio/pcm-16k` playback |
 | Robot State | `model`, `joints`, `imu`, `posture`, `battery`, `motors`, `power_board`, `remote_event`, `loco_state` | 21-DOF URDF + `sensor/skeleton`, IMU/posture, battery/estop/power board, motor temperatures/faults, RC events, `motus.odom/1` (`state/odom`) |
-| LiDAR & External Peripherals | `lidar_cloud`, `ext_mic`, `ext_camera` | Livox Mid-360s point cloud passthrough, plug-and-play multiInstance USB mic (16kHz ≥1024B) & UVC camera |
+| Built-in Camera & Capture | `camera_rgb`, `camera_depth`, `vision_capture` | Bridges host `realsense_camera.service` (`/camera/camera/*`) to `image/jpeg`, 640×480 `image/depth-zlib`, `motus.camera/1` `camera_info`, and JPG/MP4 capture (`/opt/phanthy-motus/data/vision_capture`); degrades gracefully (`available: false`) when no RealSense is attached |
+| LiDAR & External Peripherals | `lidar_cloud`, `ext_mic`, `ext_camera` | Livox Mid-360s point cloud passthrough; multiInstance `ext_mic` & `ext_camera` with selectable device interface, resolution/pixel_format/fps settings, per-instance `config` caching, and `x-options-action: detect` hot-plug refresh |
 
 ## Mode Switching & Safety Boundaries
 

@@ -24,8 +24,11 @@ for p in (str(OMNI_DIR), str(REPO_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from common import camera_info as common_camera_info
 from common.control import parse_descriptor
 from common.odom import axis as odom_axis, parse_interface
+from camera import CameraPlugin, DEPTH_TARGET_H, DEPTH_TARGET_W, VisionCapturePlugin, encode_depth_to_zlib_640x480
+import ext_devices
 from joints_spec import OMNI_JOINTS, SetModeRequest, WalkMode
 from light import LightPlugin
 from loco import LocoPlugin, SmartMotionPlugin
@@ -421,6 +424,271 @@ def test_light_plugin_emits_power_ctrl_and_exits_on_duration():
     assert res["cmd"] == 17
     assert emitted == [17]
     assert _wait_for(lambda: emitted == [17, 18], timeout=1.0)
+
+
+# ── 6b. Built-in Camera (`camera_rgb`, `camera_depth`) & `vision_capture` ───
+
+def test_camera_depth_zlib_resize_and_camera_info_contract():
+    import zlib
+    import numpy as np
+
+    # 848x480 16UC1 (Omni RealSense D455 default) -> 640x480 uint16-LE zlib
+    src = np.full((480, 848), 1500, dtype="<u2")
+    src[0, 0] = 2345
+    res = encode_depth_to_zlib_640x480(src.tobytes(), 848, 480, "16UC1")
+    assert res is not None
+    payload, resized = res
+    assert resized is True
+    raw = zlib.decompress(payload)
+    assert len(raw) == DEPTH_TARGET_W * DEPTH_TARGET_H * 2
+    out = np.frombuffer(raw, dtype="<u2").reshape(DEPTH_TARGET_H, DEPTH_TARGET_W)
+    assert int(out[0, 0]) == 2345
+    assert int(out[240, 320]) == 1500
+
+    # 32FC1 meters -> uint16 mm
+    f32 = np.full((480, 640), 1.25, dtype="<f4")
+    res_f = encode_depth_to_zlib_640x480(f32.tobytes(), 640, 480, "32FC1")
+    assert res_f is not None
+    out_f = np.frombuffer(zlib.decompress(res_f[0]), dtype="<u2").reshape(480, 640)
+    assert int(out_f[100, 100]) == 1250
+
+    # CameraPlugin camera_info starts honest/unknown, then rescales K from 848x480 -> 640x480
+    published_depth: list[bytes] = []
+    cam = CameraPlugin({"depth_hz": 30.0}, "omni_test", None, on_depth_publish=published_depth.append)
+    info_before = cam.dispatch("info", {"_tool_name": "camera_depth"})
+    assert info_before["available"] is False
+    parsed_before = common_camera_info.parse(info_before["camera_info"][0])
+    assert parsed_before.source == "unknown"
+    assert parsed_before.K is None
+    assert parsed_before.half_fov_rad is None
+
+    # Ingest 848x480 RealSense CameraInfo
+    k_848 = [424.0, 0.0, 424.0, 0.0, 424.0, 240.0, 0.0, 0.0, 1.0]
+    assert cam.ingest_camera_info("depth", 848, 480, k_848, [0.0] * 5) is True
+    info_after = cam.dispatch("info", {"_tool_name": "camera_depth"})
+    parsed_after = common_camera_info.parse(info_after["camera_info"][0])
+    assert parsed_after.source == "derived-from-K"
+    assert parsed_after.width == 640 and parsed_after.height == 480
+    # fx scaled by 640/848
+    assert parsed_after.K[0] == pytest.approx(424.0 * 640.0 / 848.0)
+    assert parsed_after.K[4] == pytest.approx(424.0)
+    assert parsed_after.half_fov_rad == pytest.approx(math.atan(1.0))
+
+    # End-to-end worker delivery
+    cam.start()
+    try:
+        cam.ingest_depth_frame(src.tobytes(), 848, 480, "16UC1")
+        assert _wait_for(lambda: len(published_depth) == 1, timeout=2.0)
+        assert cam.dispatch("info", {"_tool_name": "camera_depth"})["available"] is True
+    finally:
+        cam.stop()
+
+
+def test_camera_rgb_and_vision_capture_photo_and_video(tmp_path, monkeypatch):
+    import numpy as np
+
+    published_rgb: list[bytes] = []
+    cam = CameraPlugin({"rgb_hz": 30.0}, "omni_test", None, on_rgb_publish=published_rgb.append)
+    notified = []
+    vc = VisionCapturePlugin(
+        {"output_dir": str(tmp_path / "vision"), "fps": 10, "max_duration_s": 10},
+        "omni_test",
+        camera_plugin=cam,
+        acp_notify=lambda aid, st, res, tool="vision_capture": notified.append((aid, st, res, tool)),
+    )
+
+    # Before camera starts -> waiting_for_camera & capture fails loudly
+    assert vc.dispatch("info", {})["state"] == "waiting_for_camera"
+    fail = vc.dispatch("capture_photo", {})
+    assert fail["ok"] is False and fail["code"] == "CAPTURE_FAILED"
+
+    cam.start()
+    try:
+        # Ingest synthetic JPEG directly (works regardless of whether cv2 is installed on test host)
+        fake_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00testjpeg\xff\xd9"
+        cam.ingest_jpeg_bytes(fake_jpg, width=640, height=480)
+        assert len(published_rgb) == 1
+
+        info = vc.dispatch("info", {})
+        assert info["ok"] is True and info["state"] == "ready"
+
+        photo = vc.dispatch("capture_photo", {})
+        assert photo["ok"] is True
+        assert photo["media_type"] == "photo"
+        p = pathlib.Path(photo["file_path"])
+        assert p.is_file() and p.read_bytes() == fake_jpg
+
+        # Invalid duration refused
+        bad = vc.dispatch("record_video", {"duration_s": 999})
+        assert bad["ok"] is False and bad["code"] == "INVALID_DURATION"
+
+        # Verify record_video ACP lifecycle with a stubbed ffmpeg process
+        import camera as omni_camera
+
+        class _FakePipe:
+            def __init__(self, out_path: pathlib.Path):
+                self._out = out_path
+                self.closed = False
+                self._r, self._w = __import__("os").pipe()
+
+            def fileno(self):
+                return self._w
+
+            def close(self):
+                if not self.closed:
+                    self.closed = True
+                    __import__("os").close(self._w)
+                    __import__("os").close(self._r)
+                    self._out.write_bytes(b"ftypmp42fake")
+
+        class _FakePopen:
+            def __init__(self, cmd, **_kw):
+                self.stdin = _FakePipe(pathlib.Path(cmd[-1]))
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def wait(self, timeout=None):
+                self._rc = 0
+                return 0
+
+            def terminate(self):
+                self._rc = 0
+
+            def kill(self):
+                self._rc = -9
+
+        monkeypatch.setattr(omni_camera.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+        monkeypatch.setattr(omni_camera.subprocess, "Popen", _FakePopen)
+
+        # Feed frames briefly while recording 1s video
+        stop_feed = threading.Event()
+        def _feed():
+            while not stop_feed.is_set():
+                cam.ingest_jpeg_bytes(fake_jpg, width=640, height=480)
+                time.sleep(0.05)
+        feeder = threading.Thread(target=_feed, daemon=True)
+        feeder.start()
+        try:
+            rec = vc.dispatch("record_video", {"duration_s": 1})
+            assert rec["ok"] is True and rec["status"] == "executing"
+            assert _wait_for(lambda: len(notified) == 1, timeout=4.0)
+            aid, status, result, tool = notified[0]
+            assert aid == rec["action_id"]
+            assert status == "completed"
+            assert tool == "vision_capture"
+            assert result["ok"] is True and pathlib.Path(result["file_path"]).is_file()
+        finally:
+            stop_feed.set()
+            feeder.join(timeout=1.0)
+    finally:
+        cam.stop()
+
+
+# ── 6c. External Peripherals (`ext_camera` & `ext_mic` Config + Detect) ──────
+
+def test_ext_camera_config_mode_detect_and_start_merge(monkeypatch):
+    fake_cams_initial = []
+    fake_cams_hotplug = [
+        {
+            "path": "/dev/video8",
+            "name": "Logitech Brio",
+            "formats": ["MJPG", "YUYV"],
+            "resolutions": ["640x480", "1280x720", "1920x1080"],
+            "is_gmsl": False,
+        }
+    ]
+    state = {"cams": fake_cams_initial}
+    monkeypatch.setattr(
+        ext_devices,
+        "enumerate_ext_cameras",
+        lambda include_gmsl=False: list(state["cams"]) + (
+            [{"path": "/dev/video0", "name": "vi-output [GMSL/VI]", "formats": [], "resolutions": [], "is_gmsl": True}]
+            if include_gmsl else []
+        ),
+    )
+
+    plugin = ext_devices.ExtCameraPlugin({}, "omni_test", ros2=None)
+    tool = plugin.get_tool()
+    props = tool["configSchema"]["properties"]
+    assert props["device_path"]["x-options-action"] == "detect"
+    assert {"device_path", "device_name", "resolution", "pixel_format", "fps", "include_gmsl"} <= set(props)
+
+    # Hot-plug USB camera and click detect
+    state["cams"] = fake_cams_hotplug
+    det = plugin.dispatch("detect", {"instance_id": "cam-1"})
+    assert det["options"]["device_path"] == [{"const": "/dev/video8", "title": "Logitech Brio (/dev/video8)"}]
+    assert {"const": "1920x1080", "title": "1920x1080"} in det["options"]["resolution"]
+    assert {"const": "MJPG", "title": "MJPG"} in det["options"]["pixel_format"]
+    assert "device_path" in det["help"]
+
+    # Save instance config -> start merges it cleanly (stub _capture_loop so no real V4L2 open)
+    started_inst: list[dict] = []
+    monkeypatch.setattr(plugin, "_capture_loop", lambda inst: started_inst.append(dict(inst)))
+    cfg_r = plugin.dispatch("config", {
+        "instance_id": "cam-1",
+        "device_path": "/dev/video8",
+        "resolution": "1920x1080",
+        "pixel_format": "MJPG",
+        "fps": 20,
+    })
+    assert cfg_r["ok"] is True and cfg_r["adapter_ok"] is True
+
+    start_r = plugin.dispatch("start", {"instance_id": "cam-1"})
+    assert start_r["state"] == "running"
+    assert start_r["device_path"] == "/dev/video8"
+    assert start_r["resolution"] == "1920x1080"
+    assert start_r["pixel_format"] == "MJPG"
+    assert start_r["fps"] == 20.0
+    assert _wait_for(lambda: len(started_inst) == 1, timeout=1.0)
+    assert started_inst[0]["width"] == 1920 and started_inst[0]["height"] == 1080
+    plugin.dispatch("stop", {"instance_id": "cam-1"})
+
+    # Enabling include_gmsl in config exposes GMSL nodes during detect
+    plugin.dispatch("config", {"instance_id": "cam-1", "include_gmsl": True})
+    det_gmsl = plugin.dispatch("detect", {"instance_id": "cam-1"})
+    assert any(opt["const"] == "/dev/video0" for opt in det_gmsl["options"]["device_path"])
+
+
+def test_ext_mic_config_mode_detect_and_hub_warning(monkeypatch):
+    hub_only = [{
+        "index": 0, "device_num": 0, "alsa_id": "plughw:0,0",
+        "name": "USB2 Controller Hub", "warning": "hub_digital_interface",
+    }]
+    with_real_mic = hub_only + [{
+        "index": 1, "device_num": 0, "alsa_id": "plughw:1,0",
+        "name": "AIUI-USB-MC",
+    }]
+    state = {"mics": hub_only}
+    monkeypatch.setattr(ext_devices, "enumerate_ext_mics", lambda: list(state["mics"]))
+
+    plugin = ext_devices.ExtMicPlugin({}, "omni_test", ros2=None)
+    tool = plugin.get_tool()
+    assert tool["configSchema"]["properties"]["device"]["x-options-action"] == "detect"
+
+    det_hub = plugin.dispatch("detect", {"instance_id": "mic-1"})
+    assert "Hub" in det_hub["help"]["device"]
+    assert "静音" in det_hub["options"]["device"][0]["title"]
+
+    # Plug in real USB mic -> detect refreshes and auto-select prefers non-warning mic
+    state["mics"] = with_real_mic
+    det_real = plugin.dispatch("detect", {"instance_id": "mic-1"})
+    assert len(det_real["options"]["device"]) == 2
+
+    captured: list[dict] = []
+    monkeypatch.setattr(plugin, "_capture_loop", lambda inst: captured.append(dict(inst)))
+    start_auto = plugin.dispatch("start", {"instance_id": "mic-auto"})
+    assert start_auto["state"] == "running"
+    assert start_auto["device"] == "plughw:1,0"
+    plugin.dispatch("stop", {"instance_id": "mic-auto"})
+
+    # Explicit config selection overrides auto-pick
+    plugin.dispatch("config", {"instance_id": "mic-1", "device": "plughw:0,0", "device_name": "HubAudio"})
+    start_cfg = plugin.dispatch("start", {"instance_id": "mic-1"})
+    assert start_cfg["device"] == "plughw:0,0"
+    assert start_cfg["device_name"] == "HubAudio"
+    plugin.dispatch("stop", {"instance_id": "mic-1"})
 
 
 # ── 7. Bundle, driver.yaml <-> config.yaml Sync & MCP HTTP Server ────────────

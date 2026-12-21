@@ -1,12 +1,16 @@
 """External USB microphone and USB/UVC camera plugins (multiInstance) for Omni.
 
-Follows the unitree/g1 and unitree/r1 ext_devices contract:
-  * `ext_mic` (multiInstance=True): captures from USB ALSA mic, resamples to
-    16 kHz mono S16_LE, accumulates chunks to >= 1024 bytes (512 samples) before
-    publishing `audio_msgs/AudioChunk` (`format="audio/pcm-16k"`) for ASR VAD.
-  * `ext_camera` (multiInstance=True): enumerates V4L2 UVC capture devices,
-    explicitly excluding Tegra `cam_gmsl` placeholder VI nodes and RealSense
-    metadata nodes, publishing `sensor_msgs/CompressedImage` (`image/jpeg`).
+Follows the unitree/g1, unitree/r1, and README_dev.md `x-options-action` contracts:
+  * `ext_mic` (multiInstance=True): selectable ALSA input device (`device` oneOf +
+    `x-options-action: "detect"`), per-instance `config` caching merged in `start`,
+    captures 16 kHz mono S16_LE PCM, accumulates chunks to >= 1024 bytes (512 samples)
+    before publishing `audio_msgs/AudioChunk` (`format="audio/pcm-16k"`) for ASR VAD.
+  * `ext_camera` (multiInstance=True): selectable V4L2 UVC device (`device_path`
+    oneOf + `x-options-action: "detect"`), `resolution`, `pixel_format` (FourCC),
+    `fps`, and optional `include_gmsl` toggle (default False, excluding inactive Tegra
+    `cam_gmsl` VI nodes and Intel RealSense nodes owned by built-in `camera_rgb`/
+    `camera_depth`), per-instance `config` caching merged in `start`, publishing
+    `sensor_msgs/CompressedImage` (`image/jpeg`).
   * Canvas `instance_id` hyphens are sanitized (`-` -> `_`) before embedding in
     ROS 2 topic names.
 """
@@ -25,6 +29,8 @@ import numpy as np
 
 
 TARGET_PCM_BYTES = 1024  # 512 int16 samples @ 16 kHz mono (ASR VAD minimum)
+_FOURCC_PRIORITY = ("MJPG", "H264", "YUYV")
+_DEFAULT_RESOLUTIONS = ("640x480", "1280x720", "1920x1080")
 
 
 def _sanitize_instance_id(instance_id: str) -> str:
@@ -32,9 +38,14 @@ def _sanitize_instance_id(instance_id: str) -> str:
     return cleaned or "default"
 
 
-def enumerate_ext_mics() -> list[dict]:
+def _is_hub_digital_audio(desc: str) -> bool:
+    low = (desc or "").lower()
+    return "controller hub" in low or ("usb2" in low and "hub" in low)
+
+
+def enumerate_ext_mics() -> list[dict[str, Any]]:
     """Enumerate external USB capture devices via `arecord -l`."""
-    devices: list[dict] = []
+    devices: list[dict[str, Any]] = []
     try:
         output = subprocess.check_output(
             ["arecord", "-l"], text=True, timeout=4, stderr=subprocess.DEVNULL
@@ -54,18 +65,34 @@ def enumerate_ext_mics() -> list[dict]:
             desc = line.split("[")[1].split("]")[0] if "[" in line else f"card{card_num}"
         except (IndexError, ValueError):
             continue
-        devices.append({
+        entry: dict[str, Any] = {
             "index": card_num,
             "device_num": dev_num,
             "alsa_id": f"plughw:{card_num},{dev_num}",
             "name": desc,
-        })
+        }
+        if _is_hub_digital_audio(desc):
+            entry["warning"] = "hub_digital_interface"
+        devices.append(entry)
     return devices
 
 
-def enumerate_ext_cameras() -> list[dict]:
-    """Enumerate external USB/UVC V4L2 capture cameras (excluding Tegra GMSL placeholders)."""
-    devices: list[dict] = []
+def _resolution_sort_key(res: str) -> tuple[int, int]:
+    try:
+        w, h = res.lower().split("x", 1)
+        return (int(w), int(h))
+    except Exception:
+        return (0, 0)
+
+
+def enumerate_ext_cameras(*, include_gmsl: bool = False) -> list[dict[str, Any]]:
+    """Enumerate external USB/UVC V4L2 capture cameras.
+
+    Always excludes Intel RealSense nodes (owned by built-in `camera_rgb`/
+    `camera_depth`) and non-capture metadata nodes. Excludes Tegra `cam_gmsl`
+    static VI nodes unless `include_gmsl=True`.
+    """
+    devices: list[dict[str, Any]] = []
     for path in sorted(glob.glob("/dev/video*")):
         try:
             info = subprocess.check_output(
@@ -78,19 +105,58 @@ def enumerate_ext_cameras() -> list[dict]:
         except Exception:
             continue
         low = info.lower()
-        # Exclude Tegra GMSL static VI nodes (verified inactive on omni-87) and RealSense
-        if any(skip in low for skip in ("tegra-video", "cam_gmsl", "realsense")):
+        if "realsense" in low or "intel(r) realsense" in low:
+            continue
+        is_gmsl = "tegra-video" in low or "cam_gmsl" in low
+        if is_gmsl and not include_gmsl:
             continue
         if "video capture" not in low:
             continue
+
         name = path
         for line in info.splitlines():
             if "Card type" in line:
                 name = line.split(":", 1)[-1].strip()
                 break
-        devices.append({"path": path, "name": name})
+
+        formats: list[str] = []
+        resolutions: list[str] = []
+        fmt_probe_ok = False
+        try:
+            fmt_out = subprocess.check_output(
+                ["v4l2-ctl", "-d", path, "--list-formats-ext"],
+                text=True,
+                timeout=2,
+                stderr=subprocess.DEVNULL,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            fmt_probe_ok = True
+            for fcc in re.findall(r"'\s*([A-Z0-9]{4})\s*'", fmt_out):
+                if fcc not in formats:
+                    formats.append(fcc)
+            for line in fmt_out.splitlines():
+                m = re.search(r"Size:\s*Discrete\s+(\d+x\d+)", line)
+                if m and m.group(1) not in resolutions:
+                    resolutions.append(m.group(1))
+        except Exception:
+            pass
+
+        # Secondary metadata interfaces return 0 formats when probed — skip them
+        if fmt_probe_ok and not formats and not is_gmsl:
+            continue
+
+        resolutions.sort(key=_resolution_sort_key)
+        devices.append({
+            "path": path,
+            "name": f"{name} [GMSL/VI]" if is_gmsl else name,
+            "formats": formats,
+            "resolutions": resolutions,
+            "is_gmsl": is_gmsl,
+        })
     return devices
 
+
+# ── External USB Microphone ──────────────────────────────────────────────────
 
 class ExtMicPlugin:
     PREFIX = "ext_mic"
@@ -101,32 +167,74 @@ class ExtMicPlugin:
         self._ros2 = ros2
         self._lock = threading.RLock()
         self._instances: dict[str, dict[str, Any]] = {}
+        self._instance_configs: dict[str, dict[str, Any]] = {}
+        self._available_devices: list[dict[str, Any]] = enumerate_ext_mics()
 
     def _topic_for(self, instance_id: str) -> str:
         safe = _sanitize_instance_id(instance_id)
         return f"/{self._namespace}/ext_mic/{safe}/audio"
 
+    @staticmethod
+    def _build_mic_options(mics: list[dict[str, Any]]) -> tuple[list[dict[str, str]], str]:
+        if not mics:
+            return (
+                [{"const": "", "title": "无可用外接麦克风"}],
+                "未检测到外接 USB 麦克风；请插入 USB 麦克风后点击「检测」刷新。",
+            )
+        choices: list[dict[str, str]] = []
+        only_hub = True
+        for m in mics:
+            title = f"{m['name']} ({m['alsa_id']})"
+            if m.get("warning") == "hub_digital_interface":
+                title += " [Hub 数字音频口，未接物理麦时仅静音]"
+            else:
+                only_hub = False
+            choices.append({"const": m["alsa_id"], "title": title})
+
+        if only_hub:
+            help_text = (
+                f"仅检测到 {len(mics)} 个 USB Hub 数字音频口（无内置麦，直接录音可能全零静音）；"
+                "请插入外接 USB 麦克风后点击「检测」刷新。"
+            )
+        else:
+            help_text = f"检测到 {len(mics)} 个音频输入设备；插拔 USB 麦克风后可点击「检测」刷新。"
+        return choices, help_text
+
     def get_tool(self) -> dict:
-        mics = enumerate_ext_mics()
-        choices = [{"const": m["alsa_id"], "title": f"{m['name']} ({m['alsa_id']})"} for m in mics]
-        device_prop: dict[str, Any] = {
-            "type": "string",
-            "format": "audio-input-device",
-            "scope": "instance",
-            "description": "外接 USB 麦克风 ALSA 设备（如 plughw:0,0）",
-        }
-        if choices:
-            device_prop["oneOf"] = choices
+        choices, help_text = self._build_mic_options(self._available_devices)
         return {
             "name": "ext_mic",
             "type": "sensor",
             "multiInstance": True,
-            "description": "外接 USB 麦克风音频流（16kHz mono PCM，每包 ≥1024B，兼容 Perception ASR）",
-            "inputSchema": {"type": "object", "properties": {}},
+            "description": "外接 USB 麦克风音频流（支持可选接口与热插拔检测，16kHz mono PCM，每包 ≥1024B，兼容 Perception ASR）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "stop", "info", "detect"],
+                        "description": "start / stop / info / detect（刷新外接音频设备列表）",
+                    },
+                },
+            },
             "configSchema": {
                 "type": "object",
                 "properties": {
-                    "device": device_prop,
+                    "device": {
+                        "type": "string",
+                        "title": "音频输入设备",
+                        "format": "audio-input-device",
+                        "scope": "instance",
+                        "oneOf": choices,
+                        "x-options-action": "detect",
+                        "description": help_text,
+                    },
+                    "device_name": {
+                        "type": "string",
+                        "title": "设备备注名称",
+                        "scope": "instance",
+                        "description": "可选：自定义该外接麦克风实例的显示名称",
+                    },
                 },
             },
             "topic_out": [{"topic": self._topic_for("default"), "format": "audio/pcm-16k"}],
@@ -205,32 +313,87 @@ class ExtMicPlugin:
             inst["error"] = str(exc)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
-        instance_id = str(args.get("instance_id") or "default")
+        raw_iid = args.get("instance_id")
+        instance_id = str(raw_iid or "default")
         topic = self._topic_for(instance_id)
+
+        if action == "config":
+            cfg = {
+                k: v for k, v in args.items()
+                if k not in ("action", "instance_id", "_tool_name")
+            }
+            if "device_index" in cfg and not cfg.get("device"):
+                cfg["device"] = cfg["device_index"]
+            with self._lock:
+                self._instance_configs[instance_id] = cfg
+            return {
+                "ok": True,
+                "configured": True,
+                "adapter_ok": True,
+                "instance_id": instance_id,
+                "config": cfg,
+            }
+
+        if action == "detect":
+            mics = enumerate_ext_mics()
+            with self._lock:
+                self._available_devices = mics
+            choices, help_text = self._build_mic_options(mics)
+            return {
+                "options": {"device": choices},
+                "help": {"device": help_text},
+                "available_devices": mics,
+            }
 
         if action == "info":
             with self._lock:
                 inst = self._instances.get(instance_id)
+                saved = dict(self._instance_configs.get(instance_id) or {})
+                avail = list(self._available_devices)
             return {
                 "state": "running" if inst is not None else "idle",
                 "topic_out": [{"topic": topic, "format": "audio/pcm-16k"}],
-                "available_devices": enumerate_ext_mics(),
-                "device": inst["device"] if inst else None,
+                "available_devices": avail,
+                "active_instances": list(self._instances.keys()),
+                "configured": saved,
+                "device": inst["device"] if inst else saved.get("device"),
+                "device_name": inst.get("device_name") if inst else saved.get("device_name", ""),
                 "chunks": inst["chunks"] if inst else 0,
                 "error": inst.get("error") if inst else None,
             }
 
         if action == "stop":
-            self._stop_instance(instance_id)
+            if raw_iid:
+                self._stop_instance(instance_id)
+            else:
+                self.stop()
             return {"state": "idle"}
 
         if action == "start":
-            device = str(args.get("device") or "").strip()
+            with self._lock:
+                cached = dict(self._instance_configs.get(instance_id) or {})
+            merged = {
+                **cached,
+                **{k: v for k, v in args.items() if k not in ("action", "instance_id", "_tool_name") and v not in (None, "")},
+            }
+            device = str(merged.get("device") or merged.get("device_index") or "").strip()
+            device_name = str(merged.get("device_name") or "").strip()
+            mics = enumerate_ext_mics()
+            with self._lock:
+                self._available_devices = mics
+
             if not device:
-                mics = enumerate_ext_mics()
                 if not mics:
                     return {"error": "No external USB microphone detected", "state": "idle"}
-                device = mics[0]["alsa_id"]
+                # Prefer a real USB mic over a hub digital audio interface when auto-selecting
+                preferred = next((m for m in mics if not m.get("warning")), mics[0])
+                device = preferred["alsa_id"]
+                device_name = device_name or preferred["name"]
+            elif not device_name:
+                for m in mics:
+                    if m["alsa_id"] == device or str(m["index"]) == device:
+                        device_name = m["name"]
+                        break
 
             self._stop_instance(instance_id)
             pub = None
@@ -253,6 +416,7 @@ class ExtMicPlugin:
 
             inst = {
                 "device": device,
+                "device_name": device_name,
                 "topic": topic,
                 "node": node,
                 "pub": pub,
@@ -266,10 +430,17 @@ class ExtMicPlugin:
             with self._lock:
                 self._instances[instance_id] = inst
             t.start()
-            return {"state": "running", "device": device, "topic_out": [{"topic": topic, "format": "audio/pcm-16k"}]}
+            return {
+                "state": "running",
+                "device": device,
+                "device_name": device_name,
+                "topic_out": [{"topic": topic, "format": "audio/pcm-16k"}],
+            }
 
         return None
 
+
+# ── External USB / UVC Camera ────────────────────────────────────────────────
 
 class ExtCameraPlugin:
     PREFIX = "ext_camera"
@@ -281,32 +452,121 @@ class ExtCameraPlugin:
         self._jpeg_quality = int(self._cfg.get("jpeg_quality", 80))
         self._lock = threading.RLock()
         self._instances: dict[str, dict[str, Any]] = {}
+        self._instance_configs: dict[str, dict[str, Any]] = {}
+        self._available_devices: list[dict[str, Any]] = enumerate_ext_cameras(include_gmsl=False)
 
     def _topic_for(self, instance_id: str) -> str:
         safe = _sanitize_instance_id(instance_id)
         return f"/{self._namespace}/ext_camera/{safe}/rgb"
 
+    @staticmethod
+    def _build_camera_options(
+        cams: list[dict[str, Any]], *, include_gmsl: bool = False
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]], str]:
+        if cams:
+            dev_options = [
+                {"const": c["path"], "title": f"{c['name']} ({c['path']})"}
+                for c in cams
+            ]
+            help_text = (
+                f"检测到 {len(cams)} 个可用摄像头接口；插拔 USB 摄像头后可点击「检测」刷新。"
+            )
+        else:
+            dev_options = [{"const": "", "title": "无可用外接摄像头"}]
+            help_text = (
+                "未检测到外接 USB/UVC 摄像头（已默认过滤未接入的 Tegra GMSL 占位节点与 RealSense）；"
+                "请插入 USB 摄像头后点击「检测」刷新。"
+                if not include_gmsl
+                else "未检测到任何 V4L2 视频采集设备。"
+            )
+
+        res_seen: list[str] = []
+        fmt_seen: list[str] = []
+        for c in cams:
+            for r in c.get("resolutions", ()):
+                if r not in res_seen:
+                    res_seen.append(r)
+            for f in c.get("formats", ()):
+                if f not in fmt_seen:
+                    fmt_seen.append(f)
+
+        res_list = res_seen if res_seen else list(_DEFAULT_RESOLUTIONS)
+        res_options = [{"const": r, "title": r} for r in res_list]
+
+        fmt_list = fmt_seen if fmt_seen else ["MJPG", "YUYV"]
+        fmt_options = [{"const": "auto", "title": "自动"}] + [
+            {"const": f, "title": f} for f in fmt_list
+        ]
+        return dev_options, res_options, fmt_options, help_text
+
     def get_tool(self) -> dict:
-        cams = enumerate_ext_cameras()
-        choices = [{"const": c["path"], "title": f"{c['name']} ({c['path']})"} for c in cams]
-        dev_prop: dict[str, Any] = {
-            "type": "string",
-            "scope": "instance",
-            "description": "外接 USB/UVC 摄像头路径（如 /dev/video8）",
-        }
-        if choices:
-            dev_prop["oneOf"] = choices
+        dev_options, res_options, fmt_options, help_text = self._build_camera_options(
+            self._available_devices
+        )
         return {
             "name": "ext_camera",
             "type": "sensor",
             "multiInstance": True,
-            "description": "外接 USB/UVC 摄像头多实例图像流（image/jpeg）",
-            "inputSchema": {"type": "object", "properties": {}},
+            "description": "外接 USB/UVC 摄像头多实例图像流（支持接口/分辨率/像素格式/帧率设置与热插拔检测，输出 image/jpeg）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "stop", "info", "detect"],
+                        "description": "start / stop / info / detect（刷新外接摄像头列表）",
+                    },
+                },
+            },
             "configSchema": {
                 "type": "object",
                 "properties": {
-                    "device": dev_prop,
-                    "fps": {"type": "number", "default": 15, "scope": "instance", "description": "采集帧率"},
+                    "device_path": {
+                        "type": "string",
+                        "title": "摄像头设备接口",
+                        "scope": "instance",
+                        "oneOf": dev_options,
+                        "x-options-action": "detect",
+                        "description": help_text,
+                    },
+                    "device_name": {
+                        "type": "string",
+                        "title": "设备备注名称",
+                        "scope": "instance",
+                        "description": "可选：自定义该外接摄像头实例的显示名称",
+                    },
+                    "resolution": {
+                        "type": "string",
+                        "title": "分辨率",
+                        "default": "1280x720",
+                        "scope": "instance",
+                        "oneOf": res_options,
+                        "description": "采集分辨率（如 640x480、1280x720、1920x1080）",
+                    },
+                    "pixel_format": {
+                        "type": "string",
+                        "title": "像素格式",
+                        "default": "auto",
+                        "scope": "instance",
+                        "oneOf": fmt_options,
+                        "description": "V4L2 FourCC 像素格式（auto 优先选择 MJPG）",
+                    },
+                    "fps": {
+                        "type": "integer",
+                        "title": "采集帧率",
+                        "default": 15,
+                        "minimum": 1,
+                        "maximum": 30,
+                        "scope": "instance",
+                        "description": "输出帧率 (1–30 fps)",
+                    },
+                    "include_gmsl": {
+                        "type": "boolean",
+                        "title": "包含 Tegra GMSL/VI 节点",
+                        "default": False,
+                        "scope": "instance",
+                        "description": "默认过滤机身未接入的 /dev/video0..7 GMSL 占位节点；若物理接入 GMSL 相机可开启后点击「检测」",
+                    },
                 },
             },
             "topic_out": [{"topic": self._topic_for("default"), "format": "image/jpeg"}],
@@ -338,14 +598,46 @@ class ExtCameraPlugin:
             except Exception:
                 pass
 
+    @staticmethod
+    def _parse_resolution(resolution: str) -> tuple[int, int]:
+        try:
+            w, h = str(resolution).lower().split("x", 1)
+            wi, hi = int(w), int(h)
+            if wi > 0 and hi > 0:
+                return wi, hi
+        except Exception:
+            pass
+        return 1280, 720
+
+    @staticmethod
+    def _select_fourcc(pixel_format: str, available_formats: list[str]) -> str | None:
+        pf = str(pixel_format or "auto").strip().upper()
+        if pf and pf != "AUTO" and len(pf) == 4:
+            return pf
+        for cand in _FOURCC_PRIORITY:
+            if cand in available_formats:
+                return cand
+        return None
+
     def _capture_loop(self, inst: dict[str, Any]) -> None:
         import cv2
         from sensor_msgs.msg import CompressedImage
 
-        cap = cv2.VideoCapture(inst["device"], cv2.CAP_V4L2)
+        cap = cv2.VideoCapture(inst["device_path"], cv2.CAP_V4L2)
         if not cap.isOpened():
-            inst["error"] = f"Failed to open {inst['device']}"
+            inst["error"] = f"Failed to open {inst['device_path']}"
             return
+
+        fourcc = self._select_fourcc(inst["pixel_format"], inst.get("available_formats") or [])
+        if fourcc:
+            try:
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+            except Exception:
+                pass
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(inst["width"]))
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(inst["height"]))
+        cap.set(cv2.CAP_PROP_FPS, float(inst["fps"]))
+
         interval = 1.0 / max(1.0, min(30.0, float(inst["fps"])))
         stop_ev: threading.Event = inst["stop"]
         pub = inst["pub"]
@@ -372,33 +664,109 @@ class ExtCameraPlugin:
             cap.release()
 
     def dispatch(self, action: str, args: dict) -> dict | None:
-        instance_id = str(args.get("instance_id") or "default")
+        raw_iid = args.get("instance_id")
+        instance_id = str(raw_iid or "default")
         topic = self._topic_for(instance_id)
+
+        if action == "config":
+            cfg = {
+                k: v for k, v in args.items()
+                if k not in ("action", "instance_id", "_tool_name")
+            }
+            # Backward-compatible alias: `device` -> `device_path`
+            if "device" in cfg and not cfg.get("device_path"):
+                cfg["device_path"] = cfg["device"]
+            with self._lock:
+                self._instance_configs[instance_id] = cfg
+            return {
+                "ok": True,
+                "configured": True,
+                "adapter_ok": True,
+                "instance_id": instance_id,
+                "config": cfg,
+            }
+
+        if action == "detect":
+            with self._lock:
+                cached = dict(self._instance_configs.get(instance_id) or {})
+            include_gmsl = bool(args.get("include_gmsl", cached.get("include_gmsl", False)))
+            cams = enumerate_ext_cameras(include_gmsl=include_gmsl)
+            with self._lock:
+                self._available_devices = cams
+            dev_options, res_options, fmt_options, help_text = self._build_camera_options(
+                cams, include_gmsl=include_gmsl
+            )
+            return {
+                "options": {
+                    "device_path": dev_options,
+                    "resolution": res_options,
+                    "pixel_format": fmt_options,
+                },
+                "help": {
+                    "device_path": help_text,
+                },
+                "available_devices": cams,
+            }
 
         if action == "info":
             with self._lock:
                 inst = self._instances.get(instance_id)
+                saved = dict(self._instance_configs.get(instance_id) or {})
+                avail = list(self._available_devices)
             return {
                 "state": "running" if inst is not None else "idle",
                 "topic_out": [{"topic": topic, "format": "image/jpeg"}],
-                "available_devices": enumerate_ext_cameras(),
-                "device": inst["device"] if inst else None,
+                "available_devices": avail,
+                "active_instances": list(self._instances.keys()),
+                "configured": saved,
+                "device_path": inst["device_path"] if inst else saved.get("device_path"),
+                "device_name": inst.get("device_name") if inst else saved.get("device_name", ""),
+                "resolution": f"{inst['width']}x{inst['height']}" if inst else saved.get("resolution", "1280x720"),
+                "pixel_format": inst["pixel_format"] if inst else saved.get("pixel_format", "auto"),
+                "fps": inst["fps"] if inst else saved.get("fps", 15),
                 "frames": inst["frames"] if inst else 0,
                 "error": inst.get("error") if inst else None,
             }
 
         if action == "stop":
-            self._stop_instance(instance_id)
+            if raw_iid:
+                self._stop_instance(instance_id)
+            else:
+                self.stop()
             return {"state": "idle"}
 
         if action == "start":
-            device = str(args.get("device") or "").strip()
-            if not device:
-                cams = enumerate_ext_cameras()
+            with self._lock:
+                cached = dict(self._instance_configs.get(instance_id) or {})
+            merged = {
+                **cached,
+                **{k: v for k, v in args.items() if k not in ("action", "instance_id", "_tool_name") and v not in (None, "")},
+            }
+            include_gmsl = bool(merged.get("include_gmsl", False))
+            device_path = str(merged.get("device_path") or merged.get("device") or "").strip()
+            device_name = str(merged.get("device_name") or "").strip()
+            cams = enumerate_ext_cameras(include_gmsl=include_gmsl)
+            with self._lock:
+                self._available_devices = cams
+
+            if not device_path:
                 if not cams:
                     return {"error": "No external USB/UVC camera detected", "state": "idle"}
-                device = cams[0]["path"]
-            fps = float(args.get("fps") or 15.0)
+                device_path = cams[0]["path"]
+                device_name = device_name or cams[0]["name"]
+
+            available_formats: list[str] = []
+            for c in cams:
+                if c["path"] == device_path:
+                    available_formats = list(c.get("formats", ()))
+                    device_name = device_name or c["name"]
+                    break
+
+            resolution = str(merged.get("resolution") or "1280x720")
+            width, height = self._parse_resolution(resolution)
+            fps = max(1.0, min(30.0, float(merged.get("fps") or 15.0)))
+            pixel_format = str(merged.get("pixel_format") or "auto")
+
             self._stop_instance(instance_id)
 
             pub = None
@@ -420,8 +788,13 @@ class ExtCameraPlugin:
                 pub = node.create_publisher(CompressedImage, topic, qos)
 
             inst = {
-                "device": device,
+                "device_path": device_path,
+                "device_name": device_name,
+                "width": width,
+                "height": height,
                 "fps": fps,
+                "pixel_format": pixel_format,
+                "available_formats": available_formats,
                 "topic": topic,
                 "node": node,
                 "pub": pub,
@@ -434,6 +807,14 @@ class ExtCameraPlugin:
             with self._lock:
                 self._instances[instance_id] = inst
             t.start()
-            return {"state": "running", "device": device, "topic_out": [{"topic": topic, "format": "image/jpeg"}]}
+            return {
+                "state": "running",
+                "device_path": device_path,
+                "device_name": device_name,
+                "resolution": f"{width}x{height}",
+                "pixel_format": pixel_format,
+                "fps": fps,
+                "topic_out": [{"topic": topic, "format": "image/jpeg"}],
+            }
 
         return None
