@@ -26,6 +26,7 @@ class IntegratedEntryContract(unittest.TestCase):
         scope['ImuCard'] = Mock(
             return_value=type('ImuCard', (), {'samples': object()})())
         scope['partial'] = partial
+        scope['replay_output_enabled'] = Mock(return_value=False)
         scope['run_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
         ros = object()
@@ -35,6 +36,8 @@ class IntegratedEntryContract(unittest.TestCase):
     def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
         result, constructors = self.build(Q1 / "main.py", "build_plugins")
         vendor_target = constructors["VendorLink"].call_args.kwargs["target"]
+        constructors["replay_output_enabled"].assert_called_once_with({"ros": {"robot_domain_id": 17}})
+        self.assertIs(vendor_target.keywords["replay_enabled"], False)
         imu = result.pop(1)
         self.assertIs(imu, constructors["ImuCard"].return_value)
         self.assertIs(vendor_target.keywords["imu_output"], imu.samples)

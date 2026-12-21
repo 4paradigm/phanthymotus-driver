@@ -573,6 +573,25 @@ transition, file import or robot-side save is performed.
    the robot-specific motion envelope before enabling. An operator must keep
    the robot in stable BIPED_CUSTOM_UPPER with no other controller publishing.
    The experimental bounds below are software limits, not safety ratings.
+   **Persistent output setting on the Orin.** The standard service mounts
+   `/opt/phanthy-motus/data/q1_settings` read-only at `/etc/phanthy-motus/q1`.
+   On driver startup, a regular file named `upper_replay_enabled` there
+   overrides the YAML flag. If absent, the YAML flag applies (default off).
+   Invalid or unreadable files disable output. Existing edits made only
+   inside an old container are not migrated. A host setting survives image
+   replacement on this Orin, so recheck commissioning before each upgrade.
+
+   After commissioning, with no motion active, set the flag on the host.
+   Use `false` instead of `true` to disable. Restart the driver to apply.
+
+   ```sh
+   sudo mkdir -p /opt/phanthy-motus/data/q1_settings
+   printf '%s\n' true | sudo tee /opt/phanthy-motus/data/q1_settings/upper_replay_enabled
+   sudo docker restart embodied-primebot-q1
+   ```
+
+   Verify `output_enabled` with `action_recording.status`. This flag does
+   not change the MC mode, start a replay or bypass per-play confirmation.
 3. `action_recording.play_replay` requires `confirm=true`, defaults to 1x and accepts
    `speed_scale` from 0.5 to 2 and an optional `clip_name` to select a saved
    clip (or omit `clip_name` to replay the latest clip). The 100 Hz MC command
