@@ -192,7 +192,7 @@ class Trajectory:
         _pos, vel = _eval_pchip(self.times, self.angles, self._slopes, t)
         return vel
 
-    def tolerance(self, *, max_tol_deg: float = 5.0) -> float:
+    def tolerance(self, *, max_tol_deg: float = 8.0) -> float:
         excursion = max(distance(self.angles[0], q) for q in self.angles)
         return max(0.2, min(float(max_tol_deg), excursion / 4.0))
 

@@ -38,6 +38,7 @@ if __package__:
         DEFAULT_TORSO_VELOCITY_LIMIT_DEG_S,
         TEACH_GROUPS,
         TEACH_INDICES,
+        TEACH_JOINT_NAMES,
         TORSO_JOINT_INDEX,
         T800ArmGravityModel,
         compose_group_vector,
@@ -82,6 +83,7 @@ else:
         DEFAULT_TORSO_VELOCITY_LIMIT_DEG_S,
         TEACH_GROUPS,
         TEACH_INDICES,
+        TEACH_JOINT_NAMES,
         TORSO_JOINT_INDEX,
         T800ArmGravityModel,
         compose_group_vector,
@@ -179,6 +181,13 @@ class T800ArmTeachController:
     _RAMP_SEC = 0.5
     _RELEASE_RAMP_SEC = 1.2
     _END_SETTLE_SEC = 0.2
+    # [measured] Extended settle before checking approach arrival so low-stiffness (kp=15)
+    # T800 shoulder/elbow yaw joints finish settling against planetary-gear stiction.
+    _APPROACH_SETTLE_SEC = 0.4
+    # [measured] Shanghai 008 T800 straight-down mechanical elbow stops sit at +15.87 deg
+    # (2.57 deg above URDF soft limit +13.29 deg); clamp tiny mechanical-stop overshoots
+    # during live capture back inside URDF soft limits while rejecting larger violations.
+    _MEASURED_CLAMP_TOL_DEG = 3.5
     _RELEASE_FRAMES = 5
     _RATE_SLEW_PER_SEC = 2.0
 
@@ -657,6 +666,34 @@ class T800ArmTeachController:
             "max_deg": highs_deg,
         }
 
+    def _clamp_measured_to_soft_limits(self, side: str, angles_deg: Sequence[float]) -> list[float]:
+        lows_deg, highs_deg = self._model.limits_deg(side, margin_rad=self._limit_margin_rad)
+        tol = self._MEASURED_CLAMP_TOL_DEG
+        out: list[float] = []
+        for val, lo, hi in zip(angles_deg, lows_deg, highs_deg):
+            q = float(val)
+            if lo - tol <= q < lo:
+                q = lo
+            elif hi < q <= hi + tol:
+                q = hi
+            out.append(q)
+        return out
+
+    @staticmethod
+    def _format_limit_violations(side: str, margins_deg: Sequence[float]) -> str:
+        names = TEACH_JOINT_NAMES[side]
+        bad = [
+            f"{name} 超限 {abs(margin):.2f}°"
+            for name, margin in zip(names, margins_deg)
+            if margin < 0.0
+        ]
+        if not bad:
+            return ""
+        shown = "、".join(bad[:3])
+        if len(bad) > 3:
+            shown += f" 等 {len(bad)} 个关节"
+        return f"（{shown}）"
+
     def _read_control_feedback(self, side: str) -> tuple[list[float], list[float], float, float, float]:
         with self._telemetry_lock:
             frame = self._latest_joints
@@ -1044,7 +1081,10 @@ class T800ArmTeachController:
                 return {"state": "drag_ended" if self._graceful_stop else "cancelled"}
             if not self._save_recording:
                 return {"state": "cancelled", "name": name, "complete": False, "samples": len(samples)}
-            kept = trim_edges(samples)
+            kept = [
+                (t, self._clamp_measured_to_soft_limits(side, q))
+                for t, q in trim_edges(samples)
+            ]
             trace = Trajectory(kept, expected_dof=dof)
             return {"_kept": kept, "_trace": trace}
 
@@ -1153,7 +1193,17 @@ class T800ArmTeachController:
                 next_tick = self._clock()
         return False
 
-    def _execute_waypoint_trajectory(self, side: str, traj, report, *, phase: str, extra_meta: dict | None = None, release_on_end: bool = True) -> dict:
+    def _execute_waypoint_trajectory(
+        self,
+        side: str,
+        traj,
+        report,
+        *,
+        phase: str,
+        extra_meta: dict | None = None,
+        release_on_end: bool = True,
+        settle_sec: float | None = None,
+    ) -> dict:
         dof = group_dof(side)
         period = 1.0 / self._control_rate_hz
         t0 = self._clock()
@@ -1187,7 +1237,8 @@ class T800ArmTeachController:
                 return result
 
             # Short final settle hold, then check endpoint arrival.
-            settle_end = self._clock() + self._END_SETTLE_SEC
+            hold_sec = self._END_SETTLE_SEC if settle_sec is None else float(settle_sec)
+            settle_end = self._clock() + hold_sec
             while not self._cancel.is_set() and self._clock() < settle_end:
                 q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
                 self._publish_position_hold(side, traj.end_deg, [0.0] * dof, q_arm, torso_yaw, roll, pitch, weight=1.0)
@@ -1214,7 +1265,9 @@ class T800ArmTeachController:
         snapshot = self._snapshot_arm(side)
         checked = preview_points(snapshot, points)
         if not checked["within_limits"]:
-            raise ValueError("目标超出当前软限位，请预览并重新示教")
+            worst = [min(row["limit_margin_deg"][i] for row in checked["points"]) for i in range(group_dof(side))]
+            detail = self._format_limit_violations(side, worst)
+            raise ValueError(f"目标超出当前软限位{detail}，请预览并重新示教")
         waypoints = [item["joints_deg"] for item in points]
         traj = build_waypoint_trajectory(
             snapshot["joints_deg"],
@@ -1250,12 +1303,18 @@ class T800ArmTeachController:
             phase="returning_to_start",
             extra_meta={"name": name},
             release_on_end=False,
+            settle_sec=self._APPROACH_SETTLE_SEC,
         )
         if res["state"] != "completed":
             return False
         q_now = self._snapshot_arm(side)["joints_deg"]
-        if distance(q_now, trace.angles[0]) > tol:
-            raise RuntimeError("实测关节尚未到达示教起点")
+        errs = [abs(a - b) for a, b in zip(q_now, trace.angles[0])]
+        worst_idx = max(range(len(errs)), key=lambda i: errs[i])
+        if errs[worst_idx] > tol:
+            joint_name = TEACH_JOINT_NAMES[side][worst_idx]
+            raise RuntimeError(
+                f"实测关节尚未到达示教起点 ({joint_name} 偏差 {errs[worst_idx]:.2f}° > {tol:.2f}°)"
+            )
         return not self._cancel.is_set()
 
     def _run_trajectory_play(
@@ -1274,7 +1333,8 @@ class T800ArmTeachController:
         snapshot = self._snapshot_arm(side)
         preview = trace.preview(snapshot, v_limits)
         if not preview["within_limits"]:
-            raise ValueError("轨迹超出所选部位当前软限位，请预览并重新示教")
+            detail = self._format_limit_violations(side, preview["limit_margin_deg"])
+            raise ValueError(f"轨迹超出所选部位当前软限位{detail}，请预览并重新示教")
 
         if timing == "path":
             entered_exec = False
@@ -1534,7 +1594,7 @@ class T800ArmTeachController:
                         return _error_reply("busy", "只能在观察或所选部位拖动期间记录点位")
                 session_marker = self._worker
             try:
-                angles_deg = self._snapshot_arm(side)["joints_deg"]
+                angles_deg = self._clamp_measured_to_soft_limits(side, self._snapshot_arm(side)["joints_deg"])
                 with self._lock:
                     if session_marker is not self._worker or (self._worker is not None and self._cancel.is_set()):
                         return _error_reply("busy", "取样期间示教会话发生变化，请重新记录")
@@ -1578,7 +1638,9 @@ class T800ArmTeachController:
             snapshot = self._snapshot_arm(side)
             checked = preview_points(snapshot, points)
             if not checked["within_limits"]:
-                raise ValueError("目标超出当前软限位，请预览并重新示教")
+                worst = [min(row["limit_margin_deg"][i] for row in checked["points"]) for i in range(group_dof(side))]
+                detail = self._format_limit_violations(side, worst)
+                raise ValueError(f"目标超出当前软限位{detail}，请预览并重新示教")
         except (TypeError, ValueError, RuntimeError) as exc:
             return _error_reply("limit_exceeded" if "软限位" in str(exc) else "invalid_argument", str(exc))
 
@@ -1744,7 +1806,8 @@ class T800ArmTeachController:
             trace = Trajectory(self.store.trajectory(side, name), expected_dof=group_dof(side))
             preview = trace.preview(self._snapshot_arm(side), v_limits)
             if not preview["within_limits"]:
-                raise ValueError("轨迹超出所选部位当前软限位，请预览并重新示教")
+                detail = self._format_limit_violations(side, preview["limit_margin_deg"])
+                raise ValueError(f"轨迹超出所选部位当前软限位{detail}，请预览并重新示教")
             if timing == "recorded" and rate not in preview["allowed_rates"]:
                 raise ValueError(
                     f"按 {rate} 倍速回放超出关节示教速度上限 {list(v_limits)}°/s"

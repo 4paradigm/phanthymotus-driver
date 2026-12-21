@@ -1137,6 +1137,19 @@ def test_upper_body_and_arms_p2p_trajectory_and_head_arbitration(tmp_path: Path)
     assert env.pub.snapshot()[-1].joint_indices == list(range(13, 23))
     assert env.pub.snapshot()[-1].weight == 0.0
 
+    # 5. Live mechanical-stop overshoot (<=3.5 deg, e.g. T800 elbow +15.87 deg vs +13.29 deg soft limit)
+    #    is clamped inside soft limits on record_point, while larger stored violations name the offending joint.
+    _lows_deg, highs_deg = env.controller._model.limits_deg("left", margin_rad=env.controller._limit_margin_rad)
+    near_stop_pose = [0.0, 0.0, 0.0, highs_deg[3] + 2.57, 0.0]
+    env.set_arm_deg("left", near_stop_pose)
+    clamped_pt = env.p2p.dispatch("record_point", {"side": "left", "name": "elbow_straight"})
+    assert math.isclose(clamped_pt["joints_deg"][3], highs_deg[3], abs_tol=1e-6)
+    assert env.p2p.dispatch("preview", {"side": "left", "kind": "point", "name": "elbow_straight"})["within_limits"] is True
+
+    env.controller.store.record("left", "way_out", [0.0, 0.0, 0.0, highs_deg[3] + 10.0, 0.0])
+    bad_play = env.p2p.dispatch("play", {"side": "left", "kind": "point", "name": "way_out", "confirm": True})
+    assert bad_play["code"] == "limit_exceeded" and "J16_ELBOW_PITCH_L" in bad_play["error"]
+
 
 def test_shared_controller_lifecycle_tears_down_ros_node_on_last_stop(tmp_path: Path) -> None:
     events: list[str] = []
