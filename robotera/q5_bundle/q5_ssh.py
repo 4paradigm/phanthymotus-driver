@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import ipaddress
 import os
 import re
 import shutil
@@ -12,7 +13,6 @@ import threading
 DEFAULT_SSH_PORT = 2222
 SSH_KNOWN_HOSTS_ENV = "Q5_SSH_KNOWN_HOSTS"
 
-_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 _SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 
 _known_hosts_lock = threading.Lock()
@@ -36,8 +36,13 @@ def validate_ssh_config(ssh_host, ssh_port, ssh_user, ssh_pass) -> dict:
     if not isinstance(ssh_host, str):
         raise ValueError("ssh_host must be a string")
     host = ssh_host.strip()
-    if host and not _SSH_HOST_RE.fullmatch(host):
-        raise ValueError("invalid ssh_host")
+    if host:
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError("ssh_host must be a private, loopback, or link-local IP address") from exc
+        if not (addr.is_private or addr.is_loopback or addr.is_link_local):
+            raise ValueError("ssh_host must be a private, loopback, or link-local IP address")
 
     if isinstance(ssh_port, bool):
         raise ValueError("ssh_port must be an integer between 1 and 65535")
@@ -84,7 +89,14 @@ def escape_log_text(text: str, secret: str = "", limit: int = 300) -> str:
 
 
 def resolve_known_hosts(known_hosts_path: str | None = None) -> tuple[str, bool]:
-    """Return (UserKnownHostsFile, strict_host_key) using pinned env/arg or a private 0o700 dir."""
+    """Return (UserKnownHostsFile, strict_host_key).
+
+    Default mode creates a per-process ephemeral 0o700 temp directory with
+    StrictHostKeyChecking=accept-new (trusts the first key seen for the process
+    lifetime; not persistent across container restarts). Setting
+    Q5_SSH_KNOWN_HOSTS (or passing known_hosts_path) is the only mode that
+    enforces persistent strict host-key pinning (StrictHostKeyChecking=yes).
+    """
     explicit = (
         known_hosts_path
         if known_hosts_path is not None

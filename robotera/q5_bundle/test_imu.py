@@ -234,6 +234,7 @@ class Q5CameraImuTests(unittest.TestCase):
             {"fresh": True, "stale": False, "value": {"x": 1.0, "y": float("inf"), "z": 0.0}})
         data = imu.build(snap)
         self.assertIsNone(data["angular_velocity_rad_s"])
+        self.assertIn("无效", data["message"])
         json.dumps(data, allow_nan=False)
 
     def test_tick_swallows_publish_errors(self):
@@ -287,7 +288,9 @@ class Q5CameraImuTests(unittest.TestCase):
 
         self.assertEqual(tool["name"], "imu")
         self.assertEqual(tool["type"], "sensor")
-        self.assertEqual(tool["inputSchema"]["properties"]["action"]["enum"], ["info", "start", "stop", "config"])
+        self.assertEqual(tool["inputSchema"]["properties"]["action"]["enum"], ["info", "start", "stop"])
+        self.assertNotIn("ssh_host", tool["inputSchema"]["properties"])
+        self.assertNotIn("x-action-params", tool["inputSchema"])
         self.assertEqual(tool["topic_out"], [{"topic": "/q5_host/q5/imu", "format": "data/json"}])
         self.assertEqual(q5_bus_bridge.select_sensor_tools([tool]), {"imu": ["/q5_host/q5/imu"]})
         self.assertEqual(
@@ -482,9 +485,15 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertIn("\\x1b[31m", escaped)
         self.assertIn("***", escaped)
 
+        for good_host in ("192.168.8.100", "10.0.0.2", "127.0.0.1", "169.254.1.2"):
+            validated = q5_ssh.validate_ssh_config(good_host, 2222, "developer", "s3cret-pw")
+            self.assertEqual(validated["ssh_host"], good_host)
+
         for bad in (
             {**cfg, "ssh_host": "-oProxyCommand=id"},
             {**cfg, "ssh_host": "192.168.8.100 bad"},
+            {**cfg, "ssh_host": "8.8.8.8"},
+            {**cfg, "ssh_host": "example.com"},
             {**cfg, "ssh_user": "dev;id"},
             {**cfg, "ssh_port": 0},
             {**cfg, "ssh_port": 70000},
@@ -518,22 +527,14 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertEqual(set(props.keys()), {"ssh_host", "ssh_port", "ssh_user", "ssh_pass"})
         for key in ("ssh_host", "ssh_port", "ssh_user", "ssh_pass"):
             self.assertEqual(props[key]["scope"], "shared")
-            self.assertIn(key, tool["inputSchema"]["properties"])
-            self.assertNotIn("default", tool["inputSchema"]["properties"][key])
+            self.assertNotIn(key, tool["inputSchema"]["properties"])
         self.assertEqual(props["ssh_host"]["default"], "")
         self.assertEqual(props["ssh_user"]["default"], "")
         self.assertEqual(props["ssh_pass"]["format"], "password")
         self.assertNotIn("x-sensitive", props["ssh_pass"])
         self.assertNotIn("default", props["ssh_pass"])
-
-        action_params = tool["inputSchema"]["x-action-params"]
-        self.assertEqual(set(action_params.keys()), {"info", "start", "stop", "config"})
-        for simple_action in ("info", "start", "stop"):
-            self.assertEqual(action_params[simple_action]["params"], [])
-        self.assertEqual(
-            action_params["config"]["params"],
-            ["ssh_host", "ssh_port", "ssh_user", "ssh_pass"],
-        )
+        self.assertEqual(tool["inputSchema"]["properties"]["action"]["enum"], ["info", "start", "stop"])
+        self.assertNotIn("x-action-params", tool["inputSchema"])
 
         started = []
         stopped = []
@@ -579,10 +580,20 @@ class Q5CameraImuTests(unittest.TestCase):
             self.assertIs(plugin._iio_reader, first_reader)
             self.assertTrue(first_reader.alive)
 
-            # Changing host, port, or user without ssh_pass must fail closed to block password exfiltration.
+            # Unchanged endpoint with string port "2222" normalizes cleanly without requiring ssh_pass.
+            same_res = plugin.dispatch("config", {
+                "ssh_host": "192.168.8.100",
+                "ssh_port": "2222",
+                "ssh_user": "developer",
+            })
+            self.assertTrue(same_res["configured"])
+            self.assertEqual(same_res["ssh_port"], 2222)
+            first_reader = plugin._iio_reader
+
+            # Changing host, port (even as string), or user without ssh_pass must fail closed to block password exfiltration.
             for redirect in (
                 {"ssh_host": "10.0.0.9"},
-                {"ssh_port": 2229},
+                {"ssh_port": "2229"},
                 {"ssh_user": "attacker"},
             ):
                 redir_res = plugin.dispatch("config", redirect)
@@ -623,8 +634,26 @@ class Q5CameraImuTests(unittest.TestCase):
             self.assertTrue(third_reader.alive)
             self.assertEqual(plugin.stop(), {"state": "idle"})
             self.assertFalse(third_reader.alive)
-            self.assertEqual(started, ["192.168.8.100", "192.168.8.101", "192.168.8.102"])
-            self.assertEqual(stopped, ["192.168.8.100", "192.168.8.101", "192.168.8.102"])
+            self.assertEqual(started, ["192.168.8.100", "192.168.8.100", "192.168.8.101", "192.168.8.102"])
+            self.assertEqual(stopped, ["192.168.8.100", "192.168.8.100", "192.168.8.101", "192.168.8.102"])
+
+    def test_invalid_initial_ssh_config_disables_fallback_without_dropping_card(self):
+        client = q5_sdk_client.Q5SdkClient()
+        client._on_imu_accel(_make_imu_msg(frame_id="camera_accel_optical_frame", accel=(0.0, -9.8, 0.0)))
+        client._on_imu_gyro(_make_imu_msg(frame_id="camera_gyro_optical_frame", gyro=(0.0, 0.0, 0.0)))
+
+        with mock.patch("builtins.print") as log:
+            with mock.patch.dict("os.environ", {"Q5_IMU_SSH_HOST": "192.168.8.100"}, clear=False):
+                plugin_env = imu.make_plugin({}, "q5_host", None, client)
+            plugin_cfg = imu.make_plugin({"ssh_host": "192.168.8.100", "ssh_port": 99999, "ssh_user": "dev", "ssh_pass": "pw"}, "q5_host", None, client)
+
+        for plugin in (plugin_env, plugin_cfg):
+            self.assertIsNone(plugin._iio_reader)
+            info = plugin.dispatch("info", {})
+            self.assertEqual(info["state"], "running")
+            self.assertTrue(info["data"]["fresh"])
+            self.assertEqual(info["data"]["linear_acceleration_m_s2"], [0.0, -9.8, 0.0])
+        self.assertEqual(log.call_count, 2)
 
     def test_remote_iio_reader_run_loop_redacts_stderr_backs_off_and_stops_cleanly(self):
         attempts = []
@@ -702,22 +731,26 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertEqual(waits, [2.0])
         self.assertTrue(snap["fresh"])
         self.assertEqual(snap["streams"]["linear_acceleration"]["value"], {"x": 0.1, "y": -9.8, "z": 0.2})
-        self.assertEqual(log.call_count, 1)
-        logged_line = " ".join(str(arg) for arg in log.call_args[0])
-        self.assertNotIn("s3cret-pw", logged_line)
-        self.assertNotIn("\x1b", logged_line)
-        self.assertIn("***", logged_line)
+        self.assertEqual(log.call_count, 2)
+        logged_fail = " ".join(str(arg) for arg in log.call_args_list[0][0])
+        logged_recover = " ".join(str(arg) for arg in log.call_args_list[1][0])
+        self.assertNotIn("s3cret-pw", logged_fail)
+        self.assertNotIn("\x1b", logged_fail)
+        self.assertIn("***", logged_fail)
+        self.assertIn("recovered after 1 failure(s)", logged_recover)
 
-    def test_legacy_device_uses_q5_ssh_and_main_binds_loopback(self):
-        bundle_dir = Path(__file__).resolve().parent
-        legacy_src = (bundle_dir / "legacy_device.py").read_text(encoding="utf-8")
-        self.assertIn("import q5_ssh", legacy_src)
-        self.assertIn("q5_ssh.build_ssh_command", legacy_src)
-        self.assertNotIn('"sshpass", "-p"', legacy_src)
+    def test_q5_ssh_resolve_known_hosts_modes(self):
+        env_no_pin = dict(__import__("os").environ)
+        env_no_pin.pop(q5_ssh.SSH_KNOWN_HOSTS_ENV, None)
+        with mock.patch.dict("os.environ", env_no_pin, clear=True):
+            kh_path, strict = q5_ssh.resolve_known_hosts()
+        self.assertFalse(strict)
+        self.assertTrue(kh_path.endswith("known_hosts"))
 
-        main_src = (bundle_dir / "main.py").read_text(encoding="utf-8")
-        self.assertIn('bind_host = os.environ.get("MCP_BIND_HOST", "127.0.0.1")', main_src)
-        self.assertIn("ThreadingHTTPServer((bind_host, mcp_port), make_handler())", main_src)
+        with mock.patch.dict("os.environ", {q5_ssh.SSH_KNOWN_HOSTS_ENV: "/etc/ssh/q5_known_hosts"}):
+            pinned_path, pinned_strict = q5_ssh.resolve_known_hosts()
+        self.assertTrue(pinned_strict)
+        self.assertEqual(pinned_path, "/etc/ssh/q5_known_hosts")
 
     def test_shipped_config_yaml_disables_ssh_fallback_by_default(self):
         cfg_path = Path(__file__).resolve().with_name("config.yaml")

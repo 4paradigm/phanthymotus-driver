@@ -18,9 +18,11 @@ container, `/sys` is mounted read-only (blocking `realsense2_camera_node` from
 enabling HID scan elements), and RobotEra confirmed neither `/livox/imu`
 (no navigation license) nor D455 ROS IMU is currently available on the unit.
 
-Set `Q5_SSH_KNOWN_HOSTS` to a pinned known_hosts file to enforce
-`StrictHostKeyChecking=yes` instead of a private process-local `accept-new`
-known_hosts directory.
+Default host-key mode uses a per-process ephemeral `0o700` temp directory with
+`StrictHostKeyChecking=accept-new` (trusts the first key seen for the process
+lifetime; not persistent across container restarts). Set `Q5_SSH_KNOWN_HOSTS`
+to a pinned known_hosts file for persistent strict pinning
+(`StrictHostKeyChecking=yes`).
 
 RealSense D455 exposes a 6-axis IMU without orientation, so
 `orientation_xyzw` and `euler_rpy_rad` are always `None`.
@@ -28,7 +30,6 @@ RealSense D455 exposes a 6-axis IMU without orientation, so
 
 from __future__ import annotations
 
-import copy
 import json
 import math
 import os
@@ -351,7 +352,9 @@ class _RemoteIioReader:
                             break
                         if self.ingest_line(line):
                             got_sample = True
-                            self._failures = 0
+                            if self._failures > 0:
+                                print(f"[{CARD}] ssh-iio fallback recovered after {self._failures} failure(s)", flush=True)
+                                self._failures = 0
                             backoff_idx = 0
                 rc = proc.wait(timeout=1.0)
                 if not self._stop_event.is_set() and (rc != 0 or not got_sample):
@@ -495,6 +498,8 @@ def build(snap: dict | None) -> dict:
         data["message"] = f"相机 IMU 部分数据已过期: {', '.join(expired)}"
     elif stale:
         data["message"] = "相机 IMU 消息已过期"
+    elif accel_vec is None and gyro_vec is None:
+        data["message"] = "相机 IMU 数据无效"
     elif accel_vec is None:
         data["message"] = "仅收到陀螺仪数据，等待加速度计消息"
     elif gyro_vec is None:
@@ -537,15 +542,9 @@ def _build_config_schema() -> dict:
 
 
 def _build_tool(topic: str) -> dict:
-    config_schema = _build_config_schema()
-    action_settings = copy.deepcopy(config_schema["properties"])
-    for field in action_settings.values():
-        field.pop("default", None)
-        field.pop("scope", None)
-    properties = {
-        "action": {"type": "string", "enum": ["info", "start", "stop", "config"]},
-    }
-    properties.update(action_settings)
+    # Keep `config` out of inputSchema/x-action-params so Agent Core does not
+    # expose SSH credential settings to the LLM as a sensor action. Canvas uses
+    # configSchema (matching Tianyi's ext_mic) and dispatches action="config".
     return {
         "name": CARD,
         "type": TYPE,
@@ -553,29 +552,13 @@ def _build_tool(topic: str) -> dict:
         "description": DESC,
         "inputSchema": {
             "type": "object",
-            "properties": properties,
+            "properties": {
+                "action": {"type": "string", "enum": ["info", "start", "stop"]},
+            },
             "required": ["action"],
             "additionalProperties": False,
-            "x-action-params": {
-                "info": {
-                    "params": [],
-                    "description": "Read current Q5 IMU snapshot",
-                },
-                "start": {
-                    "params": [],
-                    "description": "Ensure IMU sensor card is running",
-                },
-                "stop": {
-                    "params": [],
-                    "description": "Acknowledge canvas stop without interrupting always-on publishing",
-                },
-                "config": {
-                    "params": ["ssh_host", "ssh_port", "ssh_user", "ssh_pass"],
-                    "description": "Configure optional read-only SSH HID-IIO fallback credentials (empty ssh_host disables fallback)",
-                },
-            },
         },
-        "configSchema": config_schema,
+        "configSchema": _build_config_schema(),
         "topic_out": topic_out(topic, FMT),
     }
 
@@ -587,7 +570,16 @@ class Plugin:
         self._tool = _build_tool(self._topic)
         rate = (plugin_config or {}).get("publish_rate_hz", HZ)
         self._hz = float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0 else HZ
-        self._ssh_cfg = _resolve_initial_ssh_config(plugin_config)
+        try:
+            self._ssh_cfg = _resolve_initial_ssh_config(plugin_config)
+        except ValueError as exc:
+            print(f"[{CARD}] invalid initial SSH fallback config ({exc}); fallback disabled", flush=True)
+            self._ssh_cfg = {
+                "ssh_host": "",
+                "ssh_port": q5_ssh.DEFAULT_SSH_PORT,
+                "ssh_user": "",
+                "ssh_pass": "",
+            }
         self._cfg_lock = threading.Lock()
         self._iio_reader = _RemoteIioReader(self._ssh_cfg, self._hz) if self._ssh_cfg["ssh_host"] else None
         self._node = None
@@ -655,23 +647,21 @@ class Plugin:
                 if key in updates:
                     merged[key] = updates[key]
             try:
-                # Never carry a saved password over to a different host, port, or user.
-                target_host = merged["ssh_host"].strip() if isinstance(merged["ssh_host"], str) else merged["ssh_host"]
-                target_user = merged["ssh_user"].strip() if isinstance(merged["ssh_user"], str) else merged["ssh_user"]
-                endpoint_changed = (
-                    target_host != current["ssh_host"]
-                    or merged["ssh_port"] != current["ssh_port"]
-                    or target_user != current["ssh_user"]
-                )
-                if target_host and endpoint_changed and "ssh_pass" not in updates:
-                    raise ValueError("ssh_pass must be provided when changing ssh_host, ssh_port, or ssh_user")
-
                 validated = q5_ssh.validate_ssh_config(
                     merged["ssh_host"],
                     merged["ssh_port"],
                     merged["ssh_user"],
                     merged["ssh_pass"],
                 )
+                # Compare normalized values so e.g. port "2222" matches stored 2222,
+                # while still blocking credential reuse on any real endpoint change.
+                endpoint_changed = (
+                    validated["ssh_host"] != current["ssh_host"]
+                    or validated["ssh_port"] != current["ssh_port"]
+                    or validated["ssh_user"] != current["ssh_user"]
+                )
+                if validated["ssh_host"] and endpoint_changed and "ssh_pass" not in updates:
+                    raise ValueError("ssh_pass must be provided when changing ssh_host, ssh_port, or ssh_user")
             except ValueError as exc:
                 return {"configured": False, "error": str(exc)}
 
