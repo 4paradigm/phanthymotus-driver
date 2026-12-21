@@ -1,0 +1,676 @@
+"""Continuous Q5 neck velocity control over the Agent Core DDS bus."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+import threading
+import time
+
+from body_command import get_router
+from common.control import ControlSink, Verdict, parse_descriptor
+from joint_limits import JOINT_LIMITS, limits_for
+from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH
+
+
+CARD = "head_servo"
+# Navi port 2 is separate from the chassis velocity stream on port 0.
+INPUT_FORMAT = "control/head_velocity"
+# Estimated motion limits. A step of 0.05 rad/s takes at least four
+# commands to reach full pitch speed from rest, five for yaw.
+MAX_SPEED_STEP = 0.05  # rad/s per command
+# The descriptor requires positive steps even for axes pinned to zero.
+PINNED_STEP = 1e-6
+JOINTS = ("neck_pitch_joint", "neck_yaw_joint")
+TICK_S = 0.05
+MAX_INTEGRATION_S = 0.15
+# Provisional timing budgets pending end-to-end measurements. Allow ten
+# 20 Hz ticks without a valid command, or less if the command expires.
+WATCHDOG_MS = 500
+# The observation age budget includes two extra ticks for perception.
+MAX_OBS_AGE_MS = 600
+# At 20 Hz these caps advance pitch/yaw by 0.010/0.0125 rad per tick.
+MAX_SPEED = (0.20, 0.25)
+# Bound accumulated target lead to four nominal full-speed yaw ticks.
+MAX_LEAD_RAD = 0.05
+# Keep targets ~1.72 degrees inside each URDF limit. This is an estimated
+# clearance, not a measured stopping distance.
+SOFT_MARGIN_RAD = 0.03
+CONFIG_LIMITS = {"max_wy": MAX_SPEED[0], "max_wz": MAX_SPEED[1], "max_lead_deg": math.degrees(MAX_LEAD_RAD)}
+CONFIG_DESCRIPTIONS = {
+    "max_wy": "俯仰角速度上限（rad/s）",
+    "max_wz": "偏航角速度上限（rad/s）",
+    "max_lead_deg": "目标位置相对实际位置的最大领先角度（度）",
+}
+# Independent estimates for local feedback freshness. Joint positions
+# drive each integration step, while the slower state checks gate motion.
+FEEDBACK_AGE_MS = 500
+FSM_AGE_MS = 2500
+LIFECYCLE_MAX_AGE_S = 2.5
+SUBSCRIPTION_TIMEOUT_S = 1.0
+MPC_POLL_S = 0.15
+MPC_MAX_AGE_S = 0.4
+# vendor/xbot_common_interfaces/msg/FaultStatus.msg defines FATAL=0,
+# CRITICAL=1 and ERROR=2 as byte constants, but level is uint8.
+FAULT_LEVEL_CRITICAL = 1
+FAULT_LEVEL_ERROR = 2
+TOPIC_PATTERN = re.compile(r"(?:/[a-zA-Z_][a-zA-Z0-9_]*)+")
+
+
+def _clamp(value, lower, upper):
+    return max(lower, min(value, upper))
+
+
+class _RobotInterlocks:
+    """Read Q5 faults and confirm that the vendor MPC is idle."""
+
+    def __init__(self, executor):
+        from rclpy.node import Node
+        from xbot_common_interfaces.msg import FaultArray
+        from xbot_common_interfaces.srv import StringMessage
+
+        self.executor = executor
+        self.node = Node("q5_head_servo")
+        self.blocking_fault = None
+        try:
+            self.node.create_subscription(FaultArray, "/fault_array_agg", self._on_faults, 10)
+            self.client = self.node.create_client(StringMessage, "/teleoperation/service")
+            self.request = StringMessage.Request()
+            self.request.data = json.dumps({"type": "mpc", "message": '{"command":"query"}'})
+            executor.add_node(self.node)
+        except Exception:
+            self.node.destroy_node()
+            raise
+        self.pending = None
+        self.sent_at = self.idle_at = float("-inf")
+
+    def reset(self):
+        if self.pending is not None:
+            self.client.remove_pending_request(self.pending)
+            self.pending = None
+        self.sent_at = self.idle_at = float("-inf")
+
+    def prime(self):
+        # ROS spins on a separate thread. Require fresh evidence on each start.
+        self.reset()
+        self.poll(time.monotonic())
+        if self.pending is not None:
+            ready = threading.Event()
+            self.pending.add_done_callback(lambda _: ready.set())
+            if not ready.wait(MPC_MAX_AGE_S):
+                self.reset()
+                raise RuntimeError("Q5 MPC query timed out")
+            self.poll(time.monotonic())
+
+    def close(self):
+        try:
+            self.reset()
+        finally:
+            try:
+                self.executor.remove_node(self.node)
+            finally:
+                self.node.destroy_node()
+
+    def poll(self, now):
+        if self.pending is not None and self.pending.done():
+            try:
+                response = self.pending.result()
+                status = json.loads(response.message)["status"]
+                idle = response.result and type(status) is int and status == 0
+            except Exception:
+                idle = False
+            self.idle_at = self.sent_at if idle else float("-inf")
+            self.pending = None
+        elif self.pending is not None and now - self.sent_at >= MPC_MAX_AGE_S:
+            self.client.remove_pending_request(self.pending)
+            self.pending = None
+            self.idle_at = float("-inf")
+        if self.pending is None and now - self.sent_at >= MPC_POLL_S:
+            if self.client.service_is_ready():
+                self.pending = self.client.call_async(self.request)
+                self.sent_at = now
+            else:
+                self.idle_at = float("-inf")
+
+    def idle(self, now):
+        return now - self.idle_at <= MPC_MAX_AGE_S
+
+    def _on_faults(self, message):
+        self.blocking_fault = next(
+            (f"{fault.joint_name or 'Q5'} fault {fault.fault_code}"
+             for fault in message.faults if fault.is_active
+             and (fault.level <= FAULT_LEVEL_CRITICAL or
+                  (fault.joint_name in JOINTS and fault.level <= FAULT_LEVEL_ERROR))),
+            None,
+        )
+
+
+class Plugin:
+    def __init__(self, config, namespace, executor, client):
+        self._client = client
+        self._executor = executor
+        self._router = get_router(client, executor)
+        self._bridge = getattr(client, "head_servo_bridge", None)
+        self._dry_run = config.get("dry_run", True)
+        self._signs = (config.get("pitch_sign", 1), config.get("yaw_sign", 1))
+        if type(self._dry_run) is not bool or any(type(v) is not int or v not in (-1, 1) for v in self._signs):
+            raise ValueError("dry_run must be boolean and pitch_sign/yaw_sign must be +1 or -1")
+        self._soft_limits = {}
+        for name in JOINTS:
+            bounds = JOINT_LIMITS.get(name)
+            if not bounds or not all(map(math.isfinite, bounds)) or bounds[1] - bounds[0] <= 2 * SOFT_MARGIN_RAD:
+                raise ValueError(f"missing or invalid Q5 URDF limits for {name}")
+            self._soft_limits[name] = (bounds[0] + SOFT_MARGIN_RAD, bounds[1] - SOFT_MARGIN_RAD)
+        self._descriptor = {
+            "control_interface": "motus.control/1",
+            "mode": "twist",
+            "dof": 6,
+            "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"],
+            "frame": "neck_pitch_link",
+            "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
+            "limits": {
+                "lower": [0.0] * 4 + [-v for v in MAX_SPEED],
+                "upper": [0.0] * 4 + list(MAX_SPEED),
+                "min_magnitude": [0.0] * 6,
+                "max_delta_per_step": [PINNED_STEP] * 4 + [MAX_SPEED_STEP] * 2,
+                "zero_immediate": True,
+            },
+            "rate": {"expected_hz": 1 / TICK_S, "max_hz": 1 / TICK_S,
+                     "watchdog_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS},
+            "groups": [{"name": "head", "offset": 0, "count": 6, "unit": "rad/s", "resource": "head"}],
+            "force_torque": None,
+        }
+        self._settings, self._descriptor, _ = self._candidate(config, CONFIG_LIMITS)
+        self._interlocks = _RobotInterlocks(executor) if not self._dry_run and executor is not None else None
+        self._events = []
+        self._awaiting_motion = False
+        self._fault = ""
+        self._last_twist = (0.0,) * 6
+        self._lock = threading.Lock()
+        self._shutdown = threading.Event()
+        self._worker = None
+        self._state = "idle"
+        self._ready_event = None
+        self._topic = None
+        self._session = None
+        self._session_number = 0
+        self._subscription = "inactive"
+        self._unsubscribe_error = ""
+        self._subscription_deadline = 0.0
+        self._sink = None
+        self._target = None
+        self._last_apply = None
+        self._moving_axes = (False, False)
+        self._needs_hold = False
+        self._hold_status = "not_needed"
+        self._counts = dict(received=0, published=0, dry_run=0, holds=0, malformed=0)
+        self._reason = ""
+        self._last_verdict = None
+        # Both plugins share this client, independent of registration order.
+        self._client.q5_head_servo = self
+
+    def handover_to_head_control(self):
+        # README_dev.md: explicit actions pause the stream first. Serialize
+        # the transfer with start/resume so no stream can restart in the gap.
+        with self._lock:
+            if self._shutdown.is_set():
+                return False
+            if self._state in ("loading", "running"):
+                self._deactivate("paused")
+            if self._hold_status == "blocked" or self._unsubscribe_error:
+                return False
+            return self._router.acquire("head_control")
+
+    def _announce(self, event, reason=""):
+        entry = {"event": event, "state": self._state, "reason": reason, "ts_ms": int(time.time() * 1000)}
+        self._events.append(entry)
+        del self._events[:-32]
+        try:
+            print(f"[head_servo] {event} {reason}", flush=True)
+        except OSError:
+            pass  # A closed log pipe must not interrupt a hold or lease release.
+        notify = getattr(self._client, "on_activity", None)
+        if callable(notify):
+            try:
+                notify(dict(entry))
+            except Exception as exc:
+                entry["notification_error"] = str(exc)
+
+    def _candidate(self, args, defaults=None):
+        settings = (self._settings if defaults is None else defaults).copy()
+        for key, ceiling in CONFIG_LIMITS.items():
+            value = args.get(key, settings[key])
+            if type(value) not in (int, float) or not 0 < value <= ceiling:
+                raise ValueError(f"{key} must be a number in (0, {ceiling}]")
+            settings[key] = float(value)
+        descriptor = copy.deepcopy(self._descriptor)
+        speeds = [settings["max_wy"], settings["max_wz"]]
+        descriptor["limits"]["lower"][4:] = [-v for v in speeds]
+        descriptor["limits"]["upper"][4:] = speeds
+        return settings, descriptor, parse_descriptor(descriptor)
+
+    def _configure(self, args):
+        if self._shutdown.is_set():
+            raise RuntimeError("head_servo is shutting down")
+        if self._unsubscribe_error:
+            raise RuntimeError("retry stop to clear the previous subscription before configuring")
+        unknown = args.keys() - CONFIG_LIMITS.keys() - {"instance_id", "dry_run"}
+        if unknown:
+            raise ValueError(f"unsupported head_servo settings: {sorted(unknown)}")
+        dry_run = args.get("dry_run", self._dry_run)
+        if type(dry_run) is not bool:
+            raise ValueError("dry_run must be boolean")
+        switching = dry_run != self._dry_run
+        if switching and self._state not in ("idle", "error"):
+            raise ValueError("stop head_servo before changing dry_run")
+        settings, descriptor, parsed = self._candidate(args)
+        if switching:
+            if not dry_run and self._interlocks is None:
+                if self._executor is None:
+                    raise RuntimeError("Q5 interlocks unavailable")
+                self._interlocks = _RobotInterlocks(self._executor)
+            self._dry_run = dry_run
+        if self._sink is not None:
+            self._sink.reconfigure(parsed)
+            # Keep the slew baseline inside tighter bounds without resetting sequence or TTL.
+            upper = descriptor["limits"]["upper"]
+            self._last_twist = tuple(_clamp(v, -cap, cap) for v, cap in zip(self._last_twist, upper))
+            self._sink.rebase(self._last_twist)
+        self._settings, self._descriptor = settings, descriptor
+        if switching:
+            self._announce("dry_run_changed", f"dry_run={dry_run}")
+
+    def get_tool(self):
+        fields = {
+            key: {"type": "number", "exclusiveMinimum": 0, "maximum": ceiling,
+                  "description": CONFIG_DESCRIPTIONS[key]}
+            for key, ceiling in CONFIG_LIMITS.items()
+        }
+        fields["dry_run"] = {
+            "type": "boolean",
+            "description": "空跑模式（停止后或启动失败并完成清理后可切换）。开启时不下发关节指令，关闭后启动可驱动实机。",
+        }
+        defaults = {**self._settings, "dry_run": self._dry_run}
+        return {
+            "name": CARD, "type": "actuator", "multiInstance": False,
+            "description": "Q5 连续头部角速度控制，接收 wy（俯仰，下为正）和 wz（偏航，左为正）。",
+            "topic_in": [{"format": INPUT_FORMAT,
+                          "desc": "motus.control/1 六轴 twist，须携带 Unix 毫秒观测时间戳 obs_stamp_ms"}],
+            "configSchema": {"type": "object", "properties": {
+                key: {**field, "default": defaults[key]} for key, field in fields.items()
+            }},
+            "inputSchema": {
+                "type": "object", "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["start", "pause", "resume", "stop", "info", "config"]},
+                    **fields,
+                    "input_topic": {"type": "string", "description": "画布连接的头部角速度话题"},
+                    "input_topics": {"type": "array", "items": {"type": "string"},
+                                     "minItems": 1, "maxItems": 1},
+                },
+                "x-resource": ["head"],
+                "x-is-dangerous": True,
+                "x-hooks": {"on_interrupt_motion": {"action": "pause"},
+                            "on_interrupt_all": {"action": "pause"}},
+                # The canvas supplies the wired topic on start. Keep start/stop
+                # in the MCP enum but omit them from the LLM action list.
+                "x-action-params": {
+                    "config": {"params": list(fields), "description": "调整速度和领先角度上限，停止后或启动失败并完成清理后可切换空跑模式"},
+                    "pause": {"params": [], "description": "暂停并保持当前位置"},
+                    "resume": {"params": [], "description": "重新获取控制权并恢复订阅"},
+                    "info": {"params": [], "description": "查看协议、限位及执行状态"},
+                },
+            },
+        }
+
+    def start(self):
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._run, name="q5_head_servo", daemon=True)
+            self._worker.start()
+
+    def stop(self):
+        self._shutdown.set()
+        with self._lock:
+            self._deactivate("idle")
+        if self._worker is not None:
+            self._worker.join()
+        with self._lock:
+            if self._interlocks is not None:
+                self._interlocks.close()
+                self._interlocks = None
+
+    def dispatch(self, action, args):
+        with self._lock:
+            try:
+                if action == "start":
+                    if self._state not in ("idle", "error"):
+                        raise ValueError("head_servo already started")
+                    unknown = args.keys() - CONFIG_LIMITS.keys() - {"instance_id", "input_topic", "input_topics"}
+                    if unknown:
+                        raise ValueError(f"unsupported start settings: {sorted(unknown)}")
+                    topics = args.get("input_topics", [])
+                    if not isinstance(topics, list) or len(topics) > 1:
+                        raise ValueError("head_servo accepts exactly one input topic")
+                    topic = args.get("input_topic") or (topics[0] if topics else None)
+                    if not isinstance(topic, str) or TOPIC_PATTERN.fullmatch(topic) is None:
+                        raise ValueError("connect head_servo to an absolute input_topic before starting")
+                    if topics and topic != topics[0]:
+                        raise ValueError("input_topic and input_topics disagree")
+                    self._activate(topic, args)
+                elif action == "config":
+                    self._configure(args)
+                elif action == "resume":
+                    retry = self._state == "error" and self._ready_event == "resumed"
+                    if self._state != "paused" and not retry:
+                        raise ValueError("resume requires a paused head_servo")
+                    self._activate(self._topic, {}, resume=True)
+                elif action == "pause":
+                    if self._state in ("loading", "running"):
+                        self._deactivate("paused")
+                elif action == "stop":
+                    self._deactivate("idle")
+                elif action != "info":
+                    return None
+            except (ValueError, RuntimeError, OSError) as exc:
+                # Core checks the JSON-RPC error before starting with saved settings.
+                if action == "config":
+                    raise
+                # Agent Core uses state, not ok, to detect a failed project start.
+                return {"ok": False, "state": "error", "servo_state": self._state,
+                        "error": str(exc), "message": str(exc)}
+            # Core reads state, so keep the action result distinct from local lifecycle.
+            failed = action in ("pause", "stop", "info") and (
+                self._hold_status == "blocked" or bool(self._unsubscribe_error)
+            )
+            state = "error" if failed and action in ("pause", "stop") else self._state
+            if action == "config" and self._state == "error":
+                # A successful config does not clear the fault or restart the servo.
+                state = "configured"
+            reason = "; ".join(filter(None, (self._reason, self._unsubscribe_error)))
+            port = {"format": INPUT_FORMAT}
+            if self._topic:
+                port["topic"] = self._topic
+            return {
+                "ok": state != "error" and not failed,
+                "error": reason if state == "error" or failed else "",
+                "fault_reason": self._fault, "events": copy.deepcopy(self._events),
+                "holding_state": "watchdog" if self._sink and self._sink.holding else self._state,
+                "state": state, "servo_state": self._state, "dry_run": self._dry_run,
+                "config": {**self._settings, "dry_run": self._dry_run},
+                "input_topic": self._topic,
+                "topic_in": [port],
+                "message": "等待头部控制话题订阅就绪" if self._state == "loading" else reason,
+                "activity": dict(self._events[-1]) if self._events else None,
+                "control_interface": copy.deepcopy(self._descriptor),
+                "subscription": self._subscription, "hold_status": self._hold_status,
+                "joint_limits_rad": limits_for(JOINTS),
+                "soft_limits_rad": dict(self._soft_limits),
+                "actual_rad": self._feedback(),
+                "target_rad": dict(self._target) if self._target is not None else None,
+                "last_verdict": self._last_verdict, "reason": reason,
+                "counts": dict(self._counts),
+                "sink": self._sink.stats() if self._sink is not None else None,
+            }
+
+    def _activate(self, topic, args, *, resume=False):
+        if self._unsubscribe_error:
+            raise RuntimeError("retry stop to clear the previous subscription before starting")
+        settings, descriptor, parsed = self._candidate(args)
+        if self._shutdown.is_set() or self._bridge is None:
+            raise RuntimeError("Q5 Domain-42 bridge is unavailable")
+        self._session_number += 1
+        session = self._session_number
+        # Cap sender TTL at the watchdog budget and tolerate up to two
+        # ticks of clock skew (estimated) for timestamps ahead of Q5.
+        sink = ControlSink(
+            parsed, self._apply, on_watchdog=self._watchdog, on_abort=self._watchdog,
+            max_ttl_ms=WATCHDOG_MS, future_tolerance_ms=100, min_stamp_ms=int(time.time() * 1000),
+            require_observation=True, require_live_lease=True, hold_on_command_expiry=True,
+        )
+        sink.rebase([0.0] * 6)
+        if not self._dry_run:
+            if self._interlocks is None:
+                raise RuntimeError("Q5 interlocks unavailable")
+            self._interlocks.prime()
+            self._check_hardware(time.monotonic())
+            if not self._router.acquire(CARD):
+                raise RuntimeError("another Q5 card owns the head")
+        try:
+            if not self._bridge.configure_head_servo(topic, session):
+                raise RuntimeError("Q5 Domain-42 bridge is unavailable")
+        except Exception as exc:
+            if not self._dry_run:
+                self._router.release(CARD)
+            raise RuntimeError(f"head_servo subscription failed: {exc}") from exc
+        self._settings, self._descriptor = settings, descriptor
+        self._last_twist = (0.0,) * 6
+        self._topic, self._session, self._sink = topic, session, sink
+        self._subscription = "pending"
+        self._subscription_deadline = time.monotonic() + SUBSCRIPTION_TIMEOUT_S
+        self._target = self._last_apply = self._last_verdict = None
+        self._hold_status = "not_needed"
+        self._ready_event = "resumed" if resume else "started"
+        self._fault = self._reason = ""
+        self._state = "loading"
+        self._announce("loading", topic)
+
+    def _deactivate(self, state):
+        previous = self._state
+        if previous in ("running", "loading"):
+            try:
+                self._hold()
+            except Exception as exc:
+                self._hold_status = "blocked"
+                self._reason = "; ".join(filter(None, (self._fault, f"hold blocked: {exc}")))
+            finally:
+                if not self._dry_run:
+                    self._router.release(CARD)
+        # Retrying cleanup must never publish again after the lease was released.
+        retry = bool(self._unsubscribe_error)
+        if previous in ("running", "loading") or retry:
+            try:
+                if not self._bridge.configure_head_servo(None, None):
+                    raise RuntimeError("bridge unavailable")
+                self._unsubscribe_error = ""
+                if retry:
+                    self._subscription = "inactive"
+            except Exception as exc:
+                self._subscription = "unsubscribe_failed"
+                self._unsubscribe_error = f"bridge unsubscribe failed: {exc}"
+        self._state, self._session, self._sink = state, None, None
+        self._awaiting_motion = False
+        if state != "error" and (previous != state or retry):
+            event = "stopped" if state == "idle" else state
+            if self._hold_status == "blocked" or self._unsubscribe_error:
+                event = "stop_failed" if state == "idle" else "pause_failed"
+            self._announce(event, "; ".join(filter(None, (self._reason, self._unsubscribe_error))))
+        if state == "idle":
+            self._topic = None
+        if self._subscription in ("pending", "ready"):
+            self._subscription = "inactive"
+        self._target = self._last_apply = None
+        self._moving_axes = (False, False)
+        self._needs_hold = False
+
+    def _feedback(self, *, required=False):
+        snap = self._client.snapshot()
+        age = snap.get("age_ms")
+        positions = snap.get("joints") or {}
+        problem = None
+        if not snap.get("fresh") or type(age) not in (int, float) or not 0 <= age <= FEEDBACK_AGE_MS:
+            problem = f"stale Q5 neck feedback (age_ms={age})"
+        else:
+            for name in JOINTS:
+                value = positions.get(name)
+                lo, hi = JOINT_LIMITS[name]
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    problem = f"missing or invalid feedback for {name}"
+                    break
+                if not lo <= value <= hi:
+                    problem = f"{name} feedback {value} rad outside [{lo}, {hi}]"
+                    break
+        if problem:
+            if required:
+                raise RuntimeError(problem)
+            return None
+        return {name: positions[name] for name in JOINTS}
+
+    def _check_hardware(self, now):
+        if self._interlocks is None or not self._interlocks.idle(now):
+            raise RuntimeError("Q5 MPC idle state has not been confirmed")
+        if self._interlocks.blocking_fault is not None:
+            raise RuntimeError(self._interlocks.blocking_fault)
+        state = self._client.sensor_snapshot("robot_status")
+        age = state.get("age_ms")
+        if (state.get("state") != 4 or not state.get("fresh") or age is None
+                or not 0 <= age <= FSM_AGE_MS
+                or self._client.get_lifecycle_state(max_age_s=LIFECYCLE_MAX_AGE_S) != "active"):
+            raise RuntimeError("Q5 must report fresh ACTIVE with an active motion manager")
+        graph = self._router.status()
+        if not (graph["ros_publisher_available"] and graph["endpoint_query_available"]
+                and graph["same_name_publisher_count"] == 1):
+            raise RuntimeError("Q5 body publisher could not be verified")
+        if any(p["node_name"] != "mpc_policy_node" for p in graph["other_publishers"]):
+            raise RuntimeError("another publisher is present on the Q5 body command topic")
+        if self._state in ("loading", "running") and graph["head_owner"] != CARD:
+            raise RuntimeError("Q5 head command ownership was lost")
+        return self._feedback(required=True)
+
+    def _publish(self, positions):
+        if not self._router.publish(positions, head_owner=CARD):
+            raise RuntimeError("Q5 body publisher could not send the neck command")
+        self._counts["published"] += 1
+
+    def _apply(self, values, _gripper):
+        now = time.monotonic()
+        if self._dry_run:
+            actual = self._feedback() or self._target or dict.fromkeys(JOINTS, 0.0)
+        else:
+            actual = self._check_hardware(now)
+        self._last_twist = tuple(values)
+        if values[4] == values[5] == 0.0:
+            self._hold(actual)
+            if self._dry_run:
+                self._counts["dry_run"] += 1
+            return
+        dt = TICK_S if self._last_apply is None else _clamp(now - self._last_apply, 0.0, MAX_INTEGRATION_S)
+        previous = actual if self._last_apply is None else self._target
+        lead = math.radians(self._settings["max_lead_deg"])
+        target = {}
+        for name, speed, sign, was_moving in zip(JOINTS, values[4:], self._signs, self._moving_axes):
+            position = actual[name]
+            lo, hi = self._soft_limits[name]
+            # Inside the margin, allow holding or moving inward at the commanded
+            # rate without forcing a jump to the soft boundary.
+            lo = max(min(lo, position), position - lead)
+            hi = min(max(hi, position), position + lead)
+            if speed:
+                target[name] = _clamp(previous[name] + sign * speed * dt, lo, hi)
+            else:
+                target[name] = position if was_moving else _clamp(previous[name], lo, hi)
+        if self._dry_run:
+            self._counts["dry_run"] += 1
+        else:
+            self._needs_hold = True
+            self._hold_status = "pending"
+            self._publish(target)
+        self._target, self._last_apply = target, now
+        self._moving_axes = (values[4] != 0.0, values[5] != 0.0)
+
+    def _hold(self, actual=None):
+        if self._needs_hold:
+            if actual is None:
+                actual = self._check_hardware(time.monotonic())
+            self._publish(actual)
+            self._counts["holds"] += 1
+            self._needs_hold = False
+            self._hold_status = "sent"
+        self._target, self._last_apply = actual, None
+        self._moving_axes = (False, False)
+
+    def _watchdog(self):
+        self._hold()
+        self._last_twist = (0.0,) * 6
+        self._sink.rebase(self._last_twist)
+        self._last_verdict, self._reason = "hold", "command stream timed out"
+        self._awaiting_motion = True
+
+    def _poll(self):
+        if self._state not in ("loading", "running"):
+            return
+        now = time.monotonic()
+        if not self._dry_run:
+            self._interlocks.poll(now)
+        self._subscription = self._bridge.head_servo_subscription(self._session)
+        if self._subscription == "pending" and now >= self._subscription_deadline:
+            self._subscription = "timeout"
+        if self._subscription == "pending":
+            return
+        if self._subscription != "ready":
+            raise RuntimeError(f"head_servo input subscription {self._subscription}")
+        was_holding = self._sink.holding
+        outcome = self._sink.tick()
+        if not was_holding and self._sink.holding:
+            self._announce("watchdog_hold", self._reason)
+        if outcome is not None and outcome.verdict == Verdict.ABORTED:
+            self._announce("watchdog_stood_down", outcome.reason)
+        # _apply checks hardware before publishing. Also check quiet ticks
+        # and rejected packets without querying the graph twice per command.
+        if not self._drain() and not self._dry_run:
+            self._check_hardware(time.monotonic())
+        if self._state == "loading":
+            self._state = "running"
+            self._announce(self._ready_event, self._topic)
+
+    def _drain(self):
+        # Drain queued stops, but never restart motion in the same tick as a hold.
+        stopped = False
+        for _ in range(HEAD_ZERO_QUEUE_DEPTH + 1):
+            command = self._bridge.pop_head_command(self._session, stops_only=stopped)
+            if command is None:
+                break
+            data, is_stop = command
+            applied = self._submit_command(data)
+            if not is_stop:
+                return applied
+            stopped |= applied
+        return stopped
+
+    def _submit_command(self, data):
+        self._counts["received"] += 1
+        try:
+            payload = json.loads(data)
+        except (ValueError, TypeError, RecursionError):
+            self._counts["malformed"] += 1
+            self._last_verdict, self._reason = "rejected", "invalid command JSON"
+            return False
+        if isinstance(payload, dict) and payload.get("gripper") is not None:
+            self._counts["malformed"] += 1
+            self._last_verdict, self._reason = "rejected", "head_servo has no gripper input"
+            return False
+        was_holding = self._sink.holding
+        outcome = self._sink.submit(payload)
+        if outcome.applied and self._awaiting_motion and any(outcome.values):
+            self._awaiting_motion = False
+            self._announce("watchdog_recovered")
+        elif outcome.applied and was_holding:
+            self._announce("stream_restored", "valid zero velocity")
+        self._last_verdict = outcome.verdict.value
+        self._reason = outcome.reason or ""
+        return outcome.applied
+
+    def _run(self):
+        while not self._shutdown.wait(TICK_S):
+            with self._lock:
+                try:
+                    self._poll()
+                except Exception as exc:
+                    self._fault = self._reason = str(exc)
+                    self._announce("fault", self._fault)
+                    self._deactivate("error" if self._state == "loading" else "paused")
+
+
+def make_plugin(config, namespace, executor, client):
+    return Plugin(config, namespace, executor, client)

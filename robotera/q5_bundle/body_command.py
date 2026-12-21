@@ -22,16 +22,19 @@ BODY_VELOCITY_RADPS = 0.0
 BODY_FEEDFORWARD_NM = 0.0
 BODY_KP = 85.0
 BODY_KD = 20.0
+HEAD_CARDS = frozenset(("head_servo", "head_control"))
+NECK_JOINTS = frozenset(("neck_pitch_joint", "neck_yaw_joint"))
 
 
 class BodyCommandRouter:
-    """One Q5 body publisher plus an in-process lease for arm/head cards."""
+    """One publisher with separate leases for the neck and the remaining body."""
 
     def __init__(self, executor):
         self._node = None
         self._pub = None
         self._lock = threading.Lock()
         self._owner = None
+        self._head_owner = None
         if _HAS_ROS2 and executor is not None:
             try:
                 self._node = Node(NODE)
@@ -57,14 +60,21 @@ class BodyCommandRouter:
                 endpoint_query_available = False
         with self._lock:
             owner = self._owner
+            head_owner = self._head_owner
         return {"ros_publisher_available": self._pub is not None,
                 "endpoint_query_available": endpoint_query_available,
                 "other_publishers": competitors, "active_owner": owner,
+                "head_owner": head_owner,
                 "same_name_publisher_count": same_name_count,
                 "topic": TOPIC, "publisher_node": NODE}
 
     def acquire(self, owner: str) -> bool:
         with self._lock:
+            if owner in HEAD_CARDS:
+                if self._head_owner is not None:
+                    return False
+                self._head_owner = owner
+                return True
             if self._owner not in (None, owner):
                 return False
             self._owner = owner
@@ -72,10 +82,25 @@ class BodyCommandRouter:
 
     def release(self, owner: str):
         with self._lock:
+            if self._head_owner == owner:
+                self._head_owner = None
             if self._owner == owner:
                 self._owner = None
 
-    def publish(self, positions: dict) -> bool:
+    def publish(self, positions: dict, *, head_owner=None) -> bool:
+        # Serialize the lease check and send. Never cache another card's targets
+        # or replay them after a hold, fault or release.
+        with self._lock:
+            if head_owner is not None:
+                if head_owner != self._head_owner:
+                    return False
+                if not NECK_JOINTS.issuperset(positions):
+                    return False
+            elif not NECK_JOINTS.isdisjoint(positions):
+                return False
+            return self._publish(positions)
+
+    def _publish(self, positions: dict) -> bool:
         if self._node is None or self._pub is None or not positions:
             return False
         msg = HybridJointCommand()
