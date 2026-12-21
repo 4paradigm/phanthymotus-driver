@@ -6,13 +6,12 @@ signs are derived from the live URDF XML (fail closed when unavailable).
 """
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
 import time
 import xml.etree.ElementTree as ET
 
-from cards import BuiltinSkillPlugin
+from cards import BuiltinSkillPlugin, FactoryMotionPlugin
 from common.vendor_runtime import action_schema, tool
 from device import _finite_number, _motion_schema, _require_confirmation, WorkerError
 from joint_contract import model_path
@@ -58,6 +57,7 @@ ARM_JOINT_TITLES = (
 
 DEFAULT_SPEED_DEG_S = 20.0
 DEFAULT_MAX_SPEED_DEG_S = 30.0
+DEFAULT_MAX_STEP_DEG = 30.0
 DEFAULT_MIN_DURATION_S = 1.0
 DEFAULT_MAX_DURATION_S = 20.0
 DEFAULT_MAX_JOINT_AGE_S = 1.0
@@ -226,28 +226,23 @@ def parse_arm_urdf(urdf_source: str | None) -> tuple[dict[str, tuple[float, floa
     return limits_rad, mirror_signs, mirror_error
 
 
-def _load_motion_presets() -> dict[str, dict]:
-    path = Path(__file__).parent / 'resource' / 'motion_presets.json'
-    categories = json.loads(path.read_text(encoding='utf-8'))
-    return {preset['id']: preset for cat in categories for preset in cat['presets']}
-
-
 class ArmControlPlugin(BuiltinSkillPlugin):
     """Customer-facing Y1 arm joint control card backed by native Motion skills."""
 
     NAME = 'arm_control'
     DESCRIPTION = (
         'Y1 双臂关节角度控制（单位：度）；支持单臂、双臂对称与 14 关节独立目标，'
-        '按实时 URDF 限位与关节限速校验。'
+        '按实时 URDF 限位、单步转角上限与关节限速校验。'
     )
     MOTION_ACTIONS = ('move', 'move_separate', 'home')
-    PRESETS = _load_motion_presets()
+    PRESETS = FactoryMotionPlugin.PRESETS
 
     def __init__(self, config, worker, gate, urdf=_USE_DEFAULT_URDF, notify=None):
         cfg = dict(config or {})
         super().__init__(cfg, worker, self.NAME, 'Motion', gate=gate, notify=notify)
         self.speed_deg_s = _finite_number(cfg.get('speed_deg_s', DEFAULT_SPEED_DEG_S), 'speed_deg_s')
         self.max_speed_deg_s = _finite_number(cfg.get('max_speed_deg_s', DEFAULT_MAX_SPEED_DEG_S), 'max_speed_deg_s')
+        self.max_step_deg = _finite_number(cfg.get('max_step_deg', DEFAULT_MAX_STEP_DEG), 'max_step_deg')
         self.min_duration_s = _finite_number(cfg.get('min_duration_s', DEFAULT_MIN_DURATION_S), 'min_duration_s')
         self.max_duration_s = _finite_number(cfg.get('max_duration_s', DEFAULT_MAX_DURATION_S), 'max_duration_s')
         self.max_joint_age_s = _finite_number(cfg.get('max_joint_age_s', DEFAULT_MAX_JOINT_AGE_S), 'max_joint_age_s')
@@ -255,8 +250,8 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             cfg.get('hold_limit_tolerance_deg', DEFAULT_HOLD_LIMIT_TOLERANCE_DEG),
             'hold_limit_tolerance_deg',
         )
-        if self.speed_deg_s <= 0 or self.max_speed_deg_s <= 0:
-            raise ValueError('arm_control speed_deg_s and max_speed_deg_s must be positive')
+        if self.speed_deg_s <= 0 or self.max_speed_deg_s <= 0 or self.max_step_deg <= 0:
+            raise ValueError('arm_control speed_deg_s, max_speed_deg_s and max_step_deg must be positive')
         if self.min_duration_s <= 0 or self.max_duration_s < self.min_duration_s:
             raise ValueError('arm_control duration bounds invalid')
         if self.max_joint_age_s <= 0:
@@ -264,6 +259,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         if self.hold_limit_tolerance_deg < 0:
             raise ValueError('arm_control hold_limit_tolerance_deg must not be negative')
 
+        self._joints_subscribed = False
         self.home_pose_deg = self._parse_home_pose(cfg.get('home_pose_deg'))
         self.home_preset, self.home_preset_error = self._parse_home_preset(cfg.get('home_preset'))
 
@@ -465,7 +461,6 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         self,
         names: tuple[str, ...],
         values: list[float],
-        current: dict[str, float],
         commanded: set[str],
     ) -> list[float]:
         hold_tol = math.radians(self.hold_limit_tolerance_deg)
@@ -488,6 +483,22 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 )
             out.append(value)
         return out
+
+    def _check_max_step(
+        self,
+        names: tuple[str, ...],
+        values: list[float],
+        current: dict[str, float],
+        commanded: set[str],
+    ) -> None:
+        for name, value in zip(names, values):
+            if name not in commanded:
+                continue
+            step_deg = abs(math.degrees(value - current[name]))
+            if step_deg > self.max_step_deg + 1e-9:
+                raise ValueError(
+                    f'{name} step {step_deg:.2f} deg exceeds max_step_deg {self.max_step_deg:g} deg'
+                )
 
     def _compute_duration(self, selected: list[tuple[tuple[str, ...], list[float]]], current: dict[str, float], requested_raw):
         distance_rad = max(
@@ -569,7 +580,8 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                         math.radians(self.home_pose_deg[n]) if n in commanded else current[n]
                         for n in names
                     ]
-                    validated = self._validate_arm_target(names, raw_values, current, commanded)
+                    validated = self._validate_arm_target(names, raw_values, commanded)
+                    self._check_max_step(names, validated, current, commanded)
                     targets[arm_side] = validated
                     selected.append((names, validated))
                 duration, requested = self._compute_duration(selected, current, args.get('duration_s'))
@@ -624,7 +636,9 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                     sign = self.mirror_signs[idx] if (side == 'both' and arm_side == 'right') else 1.0
                     updates[names[idx]] = math.radians(deg_val * sign)
                 raw_values = [updates.get(n, current[n]) for n in names]
-                validated = self._validate_arm_target(names, raw_values, current, set(updates))
+                commanded = set(updates)
+                validated = self._validate_arm_target(names, raw_values, commanded)
+                self._check_max_step(names, validated, current, commanded)
                 targets[arm_side] = validated
                 selected.append((names, validated))
 
@@ -651,8 +665,10 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         current = self._read_current_joints(ALL_ARM_JOINTS)
         left_raw = [left_updates.get(n, current[n]) for n in LEFT_ARM_JOINTS]
         right_raw = [right_updates.get(n, current[n]) for n in RIGHT_ARM_JOINTS]
-        left_val = self._validate_arm_target(LEFT_ARM_JOINTS, left_raw, current, set(left_updates))
-        right_val = self._validate_arm_target(RIGHT_ARM_JOINTS, right_raw, current, set(right_updates))
+        left_val = self._validate_arm_target(LEFT_ARM_JOINTS, left_raw, set(left_updates))
+        right_val = self._validate_arm_target(RIGHT_ARM_JOINTS, right_raw, set(right_updates))
+        self._check_max_step(LEFT_ARM_JOINTS, left_val, current, set(left_updates))
+        self._check_max_step(RIGHT_ARM_JOINTS, right_val, current, set(right_updates))
         targets = {'left': left_val, 'right': right_val}
         selected = [(LEFT_ARM_JOINTS, left_val), (RIGHT_ARM_JOINTS, right_val)]
         duration, requested = self._compute_duration(selected, current, args.get('duration_s'))
@@ -665,13 +681,31 @@ class ArmControlPlugin(BuiltinSkillPlugin):
 
     def dispatch(self, action, args):
         args = args or {}
-        if action in ('stop', 'cancel', 'action_status'):
+        if action in ('cancel', 'action_status'):
             return super().dispatch(action, args)
+
+        if action == 'stop':
+            result = super().dispatch('stop', args)
+            with self.lock:
+                subscribed = self._joints_subscribed
+            if subscribed:
+                try:
+                    self.worker.call('joints.stop', owner=self.NAME)
+                except (ValueError, RuntimeError, WorkerError) as exc:
+                    if isinstance(result, dict) and result.get('state') == 'error':
+                        return result
+                    return {'state': 'error', 'error': str(exc), 'physical_state': 'subscription_stop_unconfirmed'}
+                with self.lock:
+                    self._joints_subscribed = False
+            return result
 
         if action == 'start':
             if self.urdf_error or not self.limits_rad:
                 return {'state': 'error', 'error': 'arm_urdf_limits_unavailable:' + (self.urdf_error or 'missing')}
             try:
+                self.worker.call('joints.start', owner=self.NAME)
+                with self.lock:
+                    self._joints_subscribed = True
                 self._read_current_joints(ALL_ARM_JOINTS)
             except (ValueError, RuntimeError, WorkerError) as exc:
                 return {'state': 'error', 'error': str(exc)}
@@ -703,6 +737,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 'joints_fresh': joints_fresh,
                 'speed_deg_s': self.speed_deg_s,
                 'max_speed_deg_s': self.max_speed_deg_s,
+                'max_step_deg': self.max_step_deg,
                 'max_duration_s': self.max_duration_s,
                 'home_mode': ('pose' if self.home_pose_deg else 'preset' if self.home_preset else 'unconfigured'),
                 'home_preset': self.home_preset,

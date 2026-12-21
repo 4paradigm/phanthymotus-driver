@@ -24,7 +24,7 @@ from arm_control import (
     _rpy_matrix,
 )
 from canvas_lifecycle import CanvasCard
-from cards import MotionGate
+from cards import FactoryMotionPlugin, MotionGate
 from common.vendor_runtime import DriverBundle
 from device import WorkerError, build_plugins
 
@@ -75,11 +75,18 @@ class FakeArmWorker:
         self.release_event = threading.Event()
         self.calls: list[tuple[str, dict]] = []
         self.states: dict[str, str] = {}
+        self.joint_owners: set[str] = set()
         self.lock = threading.Lock()
 
     def call(self, method: str, **params):
         with self.lock:
             self.calls.append((method, copy.deepcopy(params)))
+        if method == 'joints.start':
+            self.joint_owners.add(params.get('owner') or 'default')
+            return {'streams': ['color'], 'read_only': True}
+        if method == 'joints.stop':
+            self.joint_owners.discard(params.get('owner') or 'default')
+            return {'state': 'running' if self.joint_owners else 'idle', 'read_only': True}
         if method == 'joints.latest':
             if isinstance(self.joint_reply_override, Exception):
                 raise self.joint_reply_override
@@ -141,6 +148,8 @@ class ArmControlTests(unittest.TestCase):
         manifest = yaml.safe_load((self.root / 'driver.yaml').read_text(encoding='utf-8'))
         self.assertIn('arm_control', config['plugins'])
         self.assertIs(False, config['plugins']['arm_control']['enabled'])
+        self.assertEqual(30.0, config['plugins']['arm_control']['max_step_deg'])
+        self.assertIs(ArmControlPlugin.PRESETS, FactoryMotionPlugin.PRESETS)
         self.assertNotIn('arm_control', [c['name'] for c in manifest['cards']])
         self.assertNotIn('arm_control', [p.get_tool()['name'] for p in build_plugins(config, 'test', None)])
 
@@ -325,7 +334,7 @@ class ArmControlTests(unittest.TestCase):
     def test_speed_limit_stretches_duration_and_rejects_above_max_duration(self):
         worker = FakeArmWorker()
         card, worker, gate, events, done = self._make_card(
-            cfg={'speed_deg_s': 20.0, 'max_speed_deg_s': 30.0, 'min_duration_s': 1.0, 'max_duration_s': 5.0},
+            cfg={'speed_deg_s': 20.0, 'max_speed_deg_s': 30.0, 'min_duration_s': 1.0, 'max_duration_s': 5.0, 'max_step_deg': 180.0},
             worker=worker,
         )
         # 90 deg in 1.5 s => 60 deg/s > 30 deg/s cap => stretched to 3.0 s.
@@ -470,7 +479,7 @@ class ArmControlTests(unittest.TestCase):
 
         # Configured home_pose_deg -> dispatches move_components_json mode=1.
         pose = {name: 0.0 for name in ALL_ARM_JOINTS}
-        pose['L_elbow_roll_joint'] = -45.0
+        pose['L_elbow_roll_joint'] = -25.0
         card_pose, worker_pose, gate_pose, events_pose, done_pose = self._make_card(cfg={'home_pose_deg': pose})
         res_pose = card_pose.dispatch('home', {'side': 'left', 'confirm_motion': True})
         self.assertEqual('running', res_pose['state'])
@@ -479,7 +488,7 @@ class ArmControlTests(unittest.TestCase):
         pose_inst = [p['instruction'] for m, p in worker_pose.calls if m == 'skills.start'][-1]
         self.assertEqual('move_components_json', pose_inst['actionId'])
         self.assertEqual(['left_arm'], pose_inst['args']['component_names'])
-        self.assertAlmostEqual(math.radians(-45.0), pose_inst['args']['goals'][0][3], places=6)
+        self.assertAlmostEqual(math.radians(-25.0), pose_inst['args']['goals'][0][3], places=6)
         self.assertIsNone(gate_pose.owner)
 
     def test_internal_execute_action_rejected(self):
@@ -505,21 +514,21 @@ class ArmControlTests(unittest.TestCase):
         self.assertTrue(info['limits_loaded'])
         self.assertTrue(info['joints_fresh'])
 
-        # Move L_shoulder_pitch by 60 deg with duration_s omitted => 60 / 20 = 3.0 s.
+        # Move L_shoulder_pitch by 30 deg with duration_s omitted => 30 / 20 = 1.5 s.
         res = card.dispatch('move_separate', {
-            'l_shoulder_pitch': 60.0,
-            'r_elbow_roll': -40.0,
+            'l_shoulder_pitch': 30.0,
+            'r_elbow_roll': -35.0,
             'confirm_motion': True,
         })
         self.assertEqual('running', res['state'])
-        self.assertAlmostEqual(3.0, res['duration_s'], places=4)
+        self.assertAlmostEqual(1.5, res['duration_s'], places=4)
         self.assertTrue(done.wait(3.0))
         inst = [p['instruction'] for m, p in worker.calls if m == 'skills.start'][-1]
         g14 = inst['args']['goals'][0]
-        self.assertAlmostEqual(math.radians(60.0), g14[0], places=6)
+        self.assertAlmostEqual(math.radians(30.0), g14[0], places=6)
         # Held L_shoulder_roll_joint was clamped back to URDF upper limit.
         self.assertAlmostEqual(math.radians(l_roll_hi), g14[1], places=6)
-        self.assertAlmostEqual(math.radians(-40.0), g14[10], places=6)
+        self.assertAlmostEqual(math.radians(-35.0), g14[10], places=6)
         self.assertIsNone(gate.owner)
 
         # Held joint far beyond tolerance (2.0 deg > 0.5 deg) must fail closed.
@@ -535,6 +544,111 @@ class ArmControlTests(unittest.TestCase):
         res_explicit = card.dispatch('move', {'side': 'left', 'shoulder_roll': l_roll_hi + 0.1, 'confirm_motion': True})
         self.assertEqual('error', res_explicit['state'])
         self.assertIn('outside URDF limit', res_explicit['error'])
+
+    def test_joints_subscription_owner_refcounting_and_arm_control_lifecycle(self):
+        from factory_ros import FactorySensors
+        from native_backend import NativeBackend
+
+        closed = []
+        with patch('factory_ros.Subscription.start', lambda s: s), patch(
+            'factory_ros.Subscription.close', lambda s: closed.append(s)
+        ):
+            factory = FactorySensors()
+            backend = NativeBackend(Mock(), rpc=Mock(), factory=factory)
+
+            class BackendWorker:
+                def call(self, method, **params):
+                    return backend.call(method, params)
+
+            worker = BackendWorker()
+            card, _, _, _, _ = self._make_card(worker=worker)
+
+            # Start arm_control alone before first frame arrives -> explicit loading error (no sleep).
+            res_loading = card.dispatch('start', {})
+            self.assertEqual('error', res_loading['state'])
+            self.assertIn('factory_source_loading', res_loading['error'])
+            self.assertEqual({'arm_control'}, factory.joint_owners)
+
+            # Populate fresh joint frame; also simulate joints sensor card starting (default owner).
+            reader = factory.readers[('joints', '')]
+            reader.latest = {
+                'states': [{'joint_id': n, 'position': 0.0} for n in ALL_ARM_JOINTS],
+                'timing': {'receipt_stamp_ns': time.time_ns()},
+            }
+            reader.received = time.monotonic()
+            backend.call('joints.start', {})
+            self.assertEqual({'default', 'arm_control'}, factory.joint_owners)
+            self.assertEqual('ready', card.dispatch('start', {})['state'])
+
+            # Stopping joints sensor card must NOT close the subscription while arm_control still owns it.
+            stop_joints = backend.call('joints.stop', {})
+            self.assertTrue(stop_joints.get('deferred'))
+            self.assertEqual({'arm_control'}, factory.joint_owners)
+            self.assertEqual([], closed)
+            self.assertEqual('ready', card.dispatch('info', {})['state'])
+
+            # Stopping arm_control releases the last owner and closes the subscription.
+            self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
+            self.assertEqual(set(), factory.joint_owners)
+            self.assertEqual(1, len(closed))
+            with self.assertRaisesRegex(RuntimeError, 'factory_subscription_not_started'):
+                backend.call('joints.latest', {})
+
+    def test_max_step_deg_enforced_and_home_preset_exempt(self):
+        # Default max_step_deg=30.0 rejects any commanded joint moving > 30 deg.
+        card, worker, gate, _, _ = self._make_card(cfg={'home_preset': 'avatar_downward'})
+        res = card.dispatch('move', {'side': 'left', 'shoulder_pitch': 35.0, 'confirm_motion': True})
+        self.assertEqual('error', res['state'])
+        self.assertIn('L_shoulder_pitch_joint', res['error'])
+        self.assertIn('35.00', res['error'])
+        self.assertIn('30', res['error'])
+        self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
+        self.assertIsNone(gate.owner)
+
+        # Dual-arm mirror: right arm is at +5 deg, mirrored target -30 deg => 35 deg step rejected.
+        worker_r = FakeArmWorker({'R_shoulder_pitch_joint': math.radians(5.0)})
+        card_r, worker_r, gate_r, _, _ = self._make_card(cfg={}, worker=worker_r)
+        res_r = card_r.dispatch('move', {'side': 'both', 'shoulder_pitch': 30.0, 'confirm_motion': True})
+        self.assertEqual('error', res_r['state'])
+        self.assertIn('R_shoulder_pitch_joint', res_r['error'])
+        self.assertIn('35.00', res_r['error'])
+        self.assertIsNone(gate_r.owner)
+
+        # move_separate also enforces max_step_deg.
+        res_sep = card.dispatch('move_separate', {'r_elbow_roll': -31.0, 'confirm_motion': True})
+        self.assertEqual('error', res_sep['state'])
+        self.assertIn('R_elbow_roll_joint', res_sep['error'])
+        self.assertIn('31.00', res_sep['error'])
+
+        # home_pose_deg exceeding max_step_deg is rejected.
+        pose = {name: 0.0 for name in ALL_ARM_JOINTS}
+        pose['L_elbow_roll_joint'] = -45.0
+        card_hp, _, gate_hp, _, _ = self._make_card(cfg={'home_pose_deg': pose})
+        res_hp = card_hp.dispatch('home', {'side': 'left', 'confirm_motion': True})
+        self.assertEqual('error', res_hp['state'])
+        self.assertIn('L_elbow_roll_joint', res_hp['error'])
+        self.assertIn('45.00', res_hp['error'])
+        self.assertIsNone(gate_hp.owner)
+
+        # home_preset is exempt from max_step_deg even when joints are far (90 deg) from zero.
+        worker_far = FakeArmWorker({'L_shoulder_pitch_joint': math.radians(90.0)})
+        card_pre, worker_pre, gate_pre, events_pre, done_pre = self._make_card(
+            cfg={'home_preset': 'avatar_downward', 'max_step_deg': 30.0},
+            worker=worker_far,
+        )
+        res_pre = card_pre.dispatch('home', {'confirm_motion': True})
+        self.assertEqual('running', res_pre['state'])
+        self.assertTrue(done_pre.wait(3.0))
+        self.assertEqual('completed', events_pre[-1][1])
+        self.assertIsNone(gate_pre.owner)
+
+        # Customer can widen max_step_deg in config.
+        card_wide, worker_wide, gate_wide, events_w, done_w = self._make_card(cfg={'max_step_deg': 60.0})
+        res_w = card_wide.dispatch('move', {'side': 'left', 'shoulder_pitch': 50.0, 'confirm_motion': True})
+        self.assertEqual('running', res_w['state'])
+        self.assertTrue(done_w.wait(3.0))
+        self.assertEqual('completed', events_w[-1][1])
+        self.assertIsNone(gate_wide.owner)
 
 if __name__ == '__main__':
     unittest.main()

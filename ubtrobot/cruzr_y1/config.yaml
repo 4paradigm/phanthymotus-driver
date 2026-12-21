@@ -29,6 +29,7 @@ plugins:
     enabled: false
     speed_deg_s: 20.0
     max_speed_deg_s: 30.0
+    max_step_deg: 30.0
     min_duration_s: 1.0
     max_duration_s: 20.0
     max_joint_age_s: 1.0
