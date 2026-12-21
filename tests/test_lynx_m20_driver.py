@@ -495,7 +495,13 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
         self.assertIn("M20_MODEL_VARIANT", service["environment"])
-        self.assertEqual(["/opt/phanthy-motus/.env"], service["env_file"])
+        self.assertIn("/opt/phanthy-motus/.env", service["env_file"])
+        targets = {volume.get("target") for volume in service["volumes"] if isinstance(volume, dict)}
+        self.assertTrue({
+            "/run/secrets/m20_hikvision.json",
+            "/run/secrets/m20_hikvision_device_cert.pem",
+            "/run/secrets/m20_hikvision_driver.yaml",
+        } <= targets)
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual("standard", m20.resolve_model_variant(config))
             os.environ["M20_MODEL_VARIANT_DEFAULT"] = "pro"

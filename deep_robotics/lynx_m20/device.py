@@ -827,6 +827,10 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if nodes.is_pro and config.get("ptz", {}).get("enabled") is True:
+            from ptz import build
+            card = build(nodes, namespace, config["ptz"])
+            plugins.append(card)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
