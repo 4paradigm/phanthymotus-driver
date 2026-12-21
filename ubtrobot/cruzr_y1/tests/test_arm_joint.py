@@ -1,13 +1,14 @@
 """Arm joint control contracts against fake firmware; never move real hardware."""
 import math
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
-from arm_joint import ArmJointPlugin
+from arm_joint import ArmJointPlugin, PERIOD
 from cards import MotionGate
 from firmware_rpc import FirmwareRpc
-from joint_contract import ARM_JOINT_IDS
+from joint_contract import ARM_JOINT_IDS, arm_joint_ids
 from native_backend import NativeBackend
 
 SERVICE = 'rosa.hardware.grpc.JointControlService'
@@ -28,7 +29,7 @@ def owned_board(owners, service, joint_id=None):
     return keys[0]
 
 
-def firmware(owners=None):
+def firmware(owners=None, estop=()):
     owners = OWNERS if owners is None else owners
     positions = {**{joint: 0. for joint in ARM_JOINT_IDS}, 'joint-torso-lift': .38}
     rpc, calls = Mock(), []
@@ -41,7 +42,7 @@ def firmware(owners=None):
         if method == 'ObserveStates':
             return {'current': {'states': [{'joint_id': joint, 'position': positions[joint]} for joint in args['joint_ids']]}}
         if method == 'ObserveStatuses':
-            return {'current': {'statuses': [{'joint_id': joint, **IDLE} for joint in args['joint_ids']]}}
+            return {'current': {'statuses': [{'joint_id': joint, **IDLE, 'estop': joint in estop} for joint in args['joint_ids']]}}
         if method == 'SetTargets':
             for target in args['targets']:
                 positions[target['joint_id']] = target['position']
@@ -51,15 +52,18 @@ def firmware(owners=None):
     return rpc
 
 
-def fake_worker(reach_target=True):
+def fake_worker(reach_target=True, estop=(), fault=(), slow=None):
     worker, positions, log = Mock(), {joint: 0. for joint in ARM_JOINT_IDS}, []
 
     def call(method, **params):
         log.append((method, params))
+        if method == 'arm_joint.states' and slow is not None and slow['block']:
+            slow['entered'].set()
+            slow['release'].wait(5)
         if method == 'arm_joint.states':
             return dict(positions)
         if method == 'arm_joint.statuses':
-            return {joint: dict(IDLE) for joint in ARM_JOINT_IDS}
+            return {joint: {**IDLE, 'estop': joint in estop, 'fault': joint in fault} for joint in ARM_JOINT_IDS}
         if method == 'arm_joint.set_targets' and reach_target:
             for target in params['targets']:
                 positions[target['joint_id']] = target['position']
@@ -69,9 +73,13 @@ def fake_worker(reach_target=True):
     return worker
 
 
+def sent(worker):
+    return [params['targets'] for method, params in worker.log if method == 'arm_joint.set_targets']
+
+
 class ProviderSelectionTests(unittest.TestCase):
-    def backend(self, owners=None):
-        backend = NativeBackend(Mock(), firmware(owners), Mock())
+    def backend(self, owners=None, **kwargs):
+        backend = NativeBackend(Mock(), firmware(owners, **kwargs), Mock())
         backend.skills.assert_factory_idle = Mock()
         return backend, backend.rpc
 
@@ -87,7 +95,18 @@ class ProviderSelectionTests(unittest.TestCase):
         self.assertEqual([(LIFT_BOARD, 'ObserveStates'), (ARM_BOARD, 'ObserveStates'), (ARM_BOARD, 'ObserveStatuses'),
                           (LIFT_BOARD, 'SetTargets'), (ARM_BOARD, 'Enable'), (ARM_BOARD, 'SetTargets'),
                           (ARM_BOARD, 'ObserveStates'), (ARM_BOARD, 'SetTargets')],
-                         [call for call in rpc.calls if call[1] != 'GetJointIds'])
+                         [call for call in rpc.calls if call[1] != 'GetJointIds'][:8])
+        self.assertEqual(1, [board for board, method in rpc.calls if method == 'GetJointIds'].count(ARM_BOARD))
+
+    def test_arm_motion_checks_factory_idle_but_hold_does_not(self):
+        backend, _ = self.backend()
+        backend.skills.assert_factory_idle.reset_mock()
+        backend.call('arm_joint.hold', {})
+        backend.skills.assert_factory_idle.assert_not_called()
+        for method, params in (('arm_joint.enable', {}), ('arm_joint.disable', {}),
+                               ('arm_joint.set_targets', {'targets': [{'joint_id': ARM_JOINT_IDS[0], 'position': .1}]})):
+            backend.call(method, params)
+        self.assertEqual(3, backend.skills.assert_factory_idle.call_count)
 
     def test_container_mode_keeps_lift_and_reports_arms_as_unavailable(self):
         backend, rpc = self.backend({LIFT_BOARD: ['joint-torso-lift']})
@@ -106,6 +125,44 @@ class ProviderSelectionTests(unittest.TestCase):
                 backend.call('arm_joint.set_targets', {'targets': targets})
         self.assertFalse([call for call in rpc.calls if call[1] == 'SetTargets'])
 
+    def test_provider_is_resolved_once_and_resolved_again_after_an_error(self):
+        backend, rpc = self.backend()
+        backend.call('arm_joint.states', {})
+        backend.call('arm_joint.states', {})
+        self.assertEqual(1, rpc.discover.call_count)
+        original = rpc.call.side_effect
+        rpc.call.side_effect = lambda *args, **kwargs: (_ for _ in ()).throw(TimeoutError('unavailable'))
+        with self.assertRaises(TimeoutError):
+            backend.call('arm_joint.states', {})
+        rpc.call.side_effect = original
+        self.assertEqual(ARM_JOINT_IDS, list(backend.call('arm_joint.states', {})))
+        self.assertEqual(2, rpc.discover.call_count)
+
+    def test_estop_summary_covers_arm_joints_in_rosa_mode(self):
+        backend, _ = self.backend()
+        result = backend.call('estop.latest', {})
+        for joint in ARM_JOINT_IDS:
+            self.assertTrue(result['sources']['joint:' + joint]['available'])
+            self.assertIs(False, result['sources']['joint:' + joint]['estop'])
+        for side in ('left_arm', 'right_arm'):
+            self.assertTrue(result['sources'][side]['available'])
+            self.assertIs(False, result['sources'][side]['estop'])
+        self.assertNotIn('left_arm', result['unknown_sources'])
+        self.assertNotIn('right_arm', result['unknown_sources'])
+        tripped = NativeBackend(Mock(), firmware(estop=('joint-r-wrist-pitch',)), Mock()).call('estop.latest', {})
+        self.assertIs(True, tripped['estop'])
+        self.assertIs(True, tripped['sources']['right_arm']['estop'])
+        self.assertIs(False, tripped['sources']['left_arm']['estop'])
+
+    def test_container_mode_estop_summary_still_reports_arms_as_uncovered(self):
+        backend, _ = self.backend({LIFT_BOARD: ['joint-torso-lift']})
+        result = backend.call('estop.latest', {})
+        self.assertTrue(result['sources']['joint:joint-torso-lift']['available'])
+        for side in ('left_arm', 'right_arm'):
+            self.assertFalse(result['sources'][side]['available'])
+            self.assertIn(side, result['unknown_sources'])
+        self.assertFalse(any(name.startswith('joint:joint-l-') for name in result['sources']))
+
     def test_discover_selects_by_owned_joint_and_keeps_single_provider_behaviour(self):
         rpc = FirmwareRpc.__new__(FirmwareRpc)
         rpc.lock, rpc.channels, rpc.closed, rpc.grpc = threading.RLock(), {}, False, Mock()
@@ -122,6 +179,21 @@ class ProviderSelectionTests(unittest.TestCase):
             registry(single) if board == 'registry' else {'ok': {'value': single[board]}})
         self.assertEqual(LIFT_BOARD, rpc.discover(SERVICE))
         self.assertEqual({LIFT_BOARD}, set(rpc.channels))
+
+    def test_unreachable_provider_does_not_hide_the_other_one(self):
+        rpc = FirmwareRpc.__new__(FirmwareRpc)
+        rpc.lock, rpc.channels, rpc.closed, rpc.grpc = threading.RLock(), {}, False, Mock()
+
+        def call(board, service, method, args=None, timeout=3):
+            if board == 'registry':
+                return registry(OWNERS)
+            if board == ARM_BOARD:
+                raise TimeoutError('motion board restarting')
+            return {'ok': {'value': OWNERS[board]}}
+        rpc.call = call
+        self.assertEqual(LIFT_BOARD, rpc.discover(SERVICE, 'joint-torso-lift'))
+        with self.assertRaisesRegex(RuntimeError, 'missing_or_ambiguous'):
+            rpc.discover(SERVICE, ARM_JOINT_IDS[0])
 
     def test_provider_outside_the_robot_subnet_is_refused(self):
         rpc = FirmwareRpc.__new__(FirmwareRpc)
@@ -164,7 +236,7 @@ class ArmJointCardTests(unittest.TestCase):
                 result = card.dispatch('set_positions', self.request(**{side: values}))
                 self.assertIn(message, result['error'])
                 thread.assert_not_called()
-        self.assertEqual([], [entry for entry in worker.log if entry[0] != 'arm_joint.states'])
+        self.assertEqual([], [entry for entry in worker.log if entry[0] not in ('arm_joint.states', 'arm_joint.statuses')])
         self.assertIsNone(gate.owner)
 
     def test_angles_accept_canvas_text_and_split_forms(self):
@@ -182,18 +254,20 @@ class ArmJointCardTests(unittest.TestCase):
             with self.subTest(form=form), self.assertRaisesRegex(ValueError, '_must_have_7_angles'):
                 card._targets({'left': form, 'right': [0] * 7}, states)
 
-    def test_configured_step_limit_is_enforced_in_degrees(self):
+    def test_configured_limits_are_enforced(self):
         card = ArmJointPlugin({'max_step_deg': 5}, fake_worker(), MotionGate())
         with patch('arm_joint.threading.Thread') as thread:
             self.assertIn('joint_step_exceeds_max_step_deg', card.dispatch('set_positions', self.request(left=[6] + [0] * 6))['error'])
             thread.assert_not_called()
             self.assertEqual('moving', card.dispatch('set_positions', self.request(left=[5] + [0] * 6))['state'])
-        for config in ({'max_step_deg': 0}, {'max_step_deg': 91}, {'settle_tolerance_deg': 0}, {'timeout_s': 0}, {'max_step_deg': 'x'}):
+        for config in ({'max_step_deg': 0}, {'max_step_deg': 91}, {'settle_tolerance_deg': 0}, {'timeout_s': 0},
+                       {'max_step_deg': 'x'}, {'max_rate_deg_s': 0}, {'max_rate_deg_s': 181}):
             with self.subTest(config=config), self.assertRaises(ValueError):
                 ArmJointPlugin(config, fake_worker(), MotionGate())
 
     @patch('arm_joint._acp_notify')
-    def test_degrees_map_to_radians_in_the_documented_joint_order(self, notify):
+    @patch('arm_joint.time.sleep')
+    def test_degrees_map_to_radians_in_the_documented_joint_order(self, sleep, notify):
         worker, gate = fake_worker(), MotionGate()
         card = ArmJointPlugin({}, worker, gate)
         request = self.request(left=[10, 0, 0, 0, 0, 0, 0], right=[0, -10, 0, 0, 0, 0, 0])
@@ -204,42 +278,108 @@ class ArmJointCardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'busy'):
             gate.claim('other')
         card._move(result['action_id'], card._targets(request, worker.call('arm_joint.states')), threading.Event())
-        sent = [entry for entry in worker.log if entry[0] == 'arm_joint.set_targets'][0][1]['targets']
+        final = {target['joint_id']: target['position'] for target in sent(worker)[-1]}
         self.assertEqual({**{joint: 0. for joint in ARM_JOINT_IDS}, 'joint-l-shoulder-pitch': math.radians(10),
-                          'joint-r-shoulder-roll': math.radians(-10)},
-                         {target['joint_id']: target['position'] for target in sent})
+                          'joint-r-shoulder-roll': math.radians(-10)}, final)
         self.assertEqual(['arm_joint.enable', 'arm_joint.set_targets'],
-                         [entry[0] for entry in worker.log if entry[0] != 'arm_joint.states'][:2])
+                         [entry[0] for entry in worker.log if entry[0] not in ('arm_joint.states', 'arm_joint.statuses')][:2])
         self.assertEqual('completed', card.latest['status'])
         self.assertIsNone(card.active)
         self.assertIsNone(gate.owner)
         self.assertEqual('completed', notify.call_args.args[1])
 
     @patch('arm_joint._acp_notify')
-    def test_unreached_target_holds_and_keeps_ownership(self, notify):
+    @patch('arm_joint.time.sleep')
+    def test_motion_is_streamed_as_small_waypoints_to_limit_speed(self, sleep, notify):
+        worker = fake_worker()
+        card = ArmJointPlugin({}, worker, MotionGate())
+        limit = math.radians(30) * PERIOD * 1.01
+        card._move('cruzr_arm_joint_test', card._targets(self.request(left=[0] * 6 + [20]), worker.call('arm_joint.states')),
+                   threading.Event())
+        waypoints = [targets[6]['position'] for targets in sent(worker)]
+        self.assertEqual(math.ceil(math.radians(20) / math.radians(30) / PERIOD), len(waypoints))
+        self.assertAlmostEqual(math.radians(20), waypoints[-1])
+        self.assertEqual(waypoints, sorted(waypoints))
+        previous = 0.
+        for position in waypoints:
+            self.assertLessEqual(position - previous, limit)
+            previous = position
+        self.assertEqual('completed', card.latest['status'])
+
+    @patch('arm_joint._acp_notify')
+    @patch('arm_joint.time.sleep')
+    def test_unreached_target_holds_until_stop_releases_ownership(self, sleep, notify):
         worker = fake_worker(reach_target=False)
-        card = ArmJointPlugin({'timeout_s': 1}, worker, MotionGate())
-        ident = 'cruzr_arm_joint_test'
-        card.gate.claim(ident)
-        card.active = ident
-        with patch('arm_joint.time.sleep'):
-            card._move(ident, [{'joint_id': ARM_JOINT_IDS[0], 'position': .1}], threading.Event())
+        gate = MotionGate()
+        card = ArmJointPlugin({'timeout_s': 1}, worker, gate)
+        with patch('arm_joint.threading.Thread'):
+            ident = card.dispatch('set_positions', self.request(left=[0] * 6 + [10]))['action_id']
+        card._move(ident, card._targets(self.request(left=[0] * 6 + [10]), worker.call('arm_joint.states')), threading.Event())
         self.assertEqual('error', card.latest['status'])
         self.assertEqual('unknown', card.latest['result']['physical_outcome'])
-        self.assertEqual(ident, card.gate.owner)
+        self.assertEqual(ident, gate.owner)
         self.assertEqual(ident, card.active)
-        self.assertEqual('arm_joint.hold', worker.log[-1][0])
-        self.assertEqual('error', notify.call_args.args[1])
+        self.assertIn('arm_joint_action_active', card.dispatch('set_positions', self.request())['error'])
+        self.assertNotEqual('error', card.dispatch('stop', {})['state'])
+        deadline = time.monotonic() + 3
+        while card.active is not None and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertIsNone(card.active)
+        self.assertIsNone(gate.owner)
+        self.assertEqual('cancelled', card.latest['status'])
+
+    def test_estop_or_fault_on_any_joint_blocks_motion(self):
+        for flags in ({'estop': ('joint-r-elbow-yaw',)}, {'fault': ('joint-l-wrist-roll', 'joint-l-wrist-pitch')}):
+            worker, gate = fake_worker(**flags), MotionGate()
+            card = ArmJointPlugin({}, worker, gate)
+            with self.subTest(flags=flags), patch('arm_joint.threading.Thread') as thread:
+                result = card.dispatch('set_positions', self.request(left=[0] * 6 + [10]))
+                self.assertIn('arm_joint_estop_or_fault', result['error'])
+                thread.assert_not_called()
+            self.assertEqual([], sent(worker))
+            self.assertNotIn('arm_joint.enable', [entry[0] for entry in worker.log])
+            self.assertIsNone(gate.owner)
+
+    def test_enable_and_disable_hold_the_motion_gate_only_while_calling(self):
+        worker, gate, seen = fake_worker(), MotionGate(), []
+        original = worker.call.side_effect
+        worker.call.side_effect = lambda method, **params: (seen.append(gate.owner), original(method, **params))[1]
+        card = ArmJointPlugin({}, worker, gate)
+        self.assertEqual('enable', card.dispatch('enable', {'confirm_motion': True})['action'])
+        self.assertEqual('disable', card.dispatch('disable', {'confirm_motion': True})['action'])
+        self.assertEqual(2, len(seen))
+        self.assertTrue(all(owner and owner.startswith('cruzr_arm_joint_') for owner in seen))
+        self.assertIsNone(gate.owner)
+        gate.claim('base_drive')
+        self.assertIn('busy', card.dispatch('enable', {'confirm_motion': True})['error'])
+        self.assertEqual(['arm_joint.enable', 'arm_joint.disable'], [entry[0] for entry in worker.log])
+        gate.release('base_drive')
+
+    @patch('arm_joint._acp_notify')
+    def test_stop_is_not_queued_behind_a_slow_firmware_call(self, notify):
+        slow = {'block': True, 'entered': threading.Event(), 'release': threading.Event()}
+        worker, gate = fake_worker(slow=slow), MotionGate()
+        card = ArmJointPlugin({}, worker, gate)
+        thread = threading.Thread(target=card.dispatch, args=('set_positions', self.request()))
+        thread.start()
+        self.assertTrue(slow['entered'].wait(2))
+        began = time.monotonic()
+        self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
+        self.assertLess(time.monotonic() - began, 1.)
+        slow['release'].set()
+        thread.join(2)
 
     def test_stop_holds_the_current_position_without_confirmation(self):
         worker = fake_worker()
         card = ArmJointPlugin({}, worker, MotionGate())
         self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
         worker.call.assert_not_called()
-        card.active = 'cruzr_arm_joint_test'
-        self.assertEqual('idle', card.dispatch('stop', {})['state'])
+        card.active, card.monitoring = 'cruzr_arm_joint_test', True
+        with patch('arm_joint.threading.Thread') as thread:
+            self.assertEqual('idle', card.dispatch('stop', {})['state'])
+            thread.assert_not_called()
         self.assertTrue(card.cancelled.is_set())
-        self.assertEqual([('arm_joint.hold', {})], worker.log)
+        self.assertEqual([('arm_joint.states', {}), ('arm_joint.hold', {})], worker.log)
 
     def test_enable_and_disable_call_the_matching_backend(self):
         worker = fake_worker()

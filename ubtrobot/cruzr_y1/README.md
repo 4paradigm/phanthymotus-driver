@@ -47,12 +47,14 @@
 
 `set_positions(left,right,confirm_motion)`、`enable(confirm_motion)`、`disable(confirm_motion)`，以及start/info/action_status/stop/cancel。运动请求必须显式传布尔值 `confirm_motion=true`。
 
-- `left`、`right` 各为7个角度，单位是**度**，依次是肩部俯仰、肩部横滚、肩部偏航、肘部横滚、肘部偏航、腕部横滚、腕部俯仰；两臂都必须填写，不希望移动的手臂填入它当前的角度。关节ID从 `joint-l-shoulder-pitch` 到 `joint-r-wrist-pitch`，顺序见 `joint_contract.ARM_JOINT_ORDER`，info返回的 `positions_rad` 为弧度。
-- 每个关节单次变化不超过 `max_step_deg`（默认20°，上限90°），变化量按当前测量角度计算；超限、非有限数值或长度不是7时，在占用MotionGate之前拒绝。
-- 运动前先Enable双臂14个关节再SetTargets。反馈进入 `settle_tolerance_deg`（默认1°）并连续两次稳定后完成；`timeout_s`（默认30秒）内未到位则保持当前位置并报错，保留MotionGate直到显式stop。stop/cancel读取当前位置并作为目标下发，使双臂保持。
+- `left`、`right` 各为7个角度，单位是**度**，依次是肩部俯仰、肩部横滚、肩部偏航、肘部横滚、肘部偏航、腕部横滚、腕部俯仰；两臂都必须填写，不希望移动的手臂填入它当前的角度。画布以文本形式提交这两个数组时同样接受。关节ID从 `joint-l-shoulder-pitch` 到 `joint-r-wrist-pitch`，顺序见 `joint_contract.ARM_JOINT_ORDER`，info返回的 `positions_rad` 为弧度。
+- **速度上限** `max_rate_deg_s`（默认30°/s，可配置到180°/s）。固件会把关节以默认速度直接转到目标角度，实测19°约0.1秒完成，峰值约2.7rad/s，卡片本身无法设置该速度，所以由驱动每50毫秒下发一个中间路点，使关节按不超过上限的速度运动。30°/s 的依据：这是首次验证采用的保守值，1秒内任何关节的位移不超过30°，留出了观察和急停的时间；真机验证后可再调整。
+- **单次步长** `max_step_deg`（默认20°，可配置到90°），按当前测量角度计算。依据同上，是首次验证采用的保守值，用来限制一条指令的最大位移；它不是速度限制，速度由上一条约束。超限、非有限数值或长度不是7时，在占用MotionGate之前拒绝。
+- **到位判定** `settle_tolerance_deg`（默认1°）要求反馈进入目标±1°并连续两次稳定；`timeout_s`（默认30秒）从路点发送完毕后开始计时，未到位则保持当前位置并报错。此时MotionGate保持占用，执行stop即可确认保持并释放。
+- 运动前检查14个关节的状态，任一关节处于急停或故障时拒绝执行；使能、去使能和下发目标之前检查原厂工作流空闲。enable、disable与set_positions一样占用MotionGate，与其他运动卡片互斥。
 - 关节限位由运控板固件检查：超出限位的SetTargets被固件整体拒绝（`SET_JOINT_TARGET_ERROR_TARGET_OUT_OF_LIMIT`）。驱动不依据URDF复制限位，因为avatar URDF与关节服务的正负方向并不一致。
-- 可用性取决于运控板 `/etc/robot/hardware/config.toml` 的 `[hardware_interface].mode`。`rosa` 模式下运控板注册含手臂关节的JointControlService，本卡可用；默认的 `container` 模式下该服务不注册，本卡的start/info/set_positions返回 `arm_joint_unavailable`，其他卡片不受影响。预设动作 `arm_gesture` 依赖原厂运动容器，仅在 `container` 模式下可用。
-- 与底盘、升降、预设动作共用MotionGate。本轮仅离线测试，尚未执行实机手臂运动验收。
+- 可用性取决于运控板 `/etc/robot/hardware/config.toml` 的 `[hardware_interface].mode`。`rosa` 模式下运控板注册含手臂关节的JointControlService，本卡可用，estop卡片同时汇总14个手臂关节的急停和故障状态；默认的 `container` 模式下该服务不注册，本卡的start/info/set_positions返回 `arm_joint_unavailable`，estop卡片按原样把手臂列为未覆盖，其他卡片不受影响。预设动作 `arm_gesture` 依赖原厂运动容器，仅在 `container` 模式下可用。
+- 与底盘、升降、预设动作共用MotionGate。2026-12-21 在rosa模式下做过真机验证：左臂腕部俯仰0°→5°→24°→10°、肘部偏航0°→15°均到达目标。当时的镜像还不含速度限制；加入速度限制后的版本还需要再次做真机验证。
 
 ### lifting — 与 Panther 参数一致
 

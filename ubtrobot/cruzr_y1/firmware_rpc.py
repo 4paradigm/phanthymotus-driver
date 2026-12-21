@@ -72,8 +72,16 @@ class FirmwareRpc:
         keys = self.providers(service)
         if joint_id is not None:
             # rosa mode registers one joint provider per board; select by the joint it owns.
-            keys = [key for key in keys
-                    if joint_id in self.call(key, service, 'GetJointIds').get('ok', {}).get('value', [])]
+            # A provider that cannot be asked is treated as not owning the joint.
+            owners = []
+            for key in keys:
+                try:
+                    ids = self.call(key, service, 'GetJointIds').get('ok', {}).get('value', [])
+                except Exception:
+                    continue
+                if joint_id in ids:
+                    owners.append(key)
+            keys = owners
         if len(keys) != 1:
             raise RuntimeError('native_service_missing_or_ambiguous: '+service)
         return keys[0]

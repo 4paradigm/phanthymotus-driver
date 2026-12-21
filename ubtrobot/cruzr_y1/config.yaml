@@ -28,6 +28,7 @@ plugins:
   arm_joint:
     enabled: true
     max_step_deg: 20
+    max_rate_deg_s: 30
     settle_tolerance_deg: 1
     timeout_s: 30
   joints:
