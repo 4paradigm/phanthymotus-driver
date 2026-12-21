@@ -896,6 +896,11 @@ def test_host_services_bootstrap_is_idempotent_and_respects_live_telemetry(tmp_p
     assert res["results"]["livox_mid360s.service"]["reason"] == "already_active"
     # NEVER calls StopUnit or RestartUnit
     assert all("StopUnit" not in " ".join(c) and "RestartUnit" not in " ".join(c) for c in calls)
+    # dbus-send MUST use --bus= (message bus with Hello()), NEVER --address= (peer-to-peer NoReply)
+    dbus_calls = [c for c in calls if c and c[0].endswith("dbus-send")]
+    assert dbus_calls
+    assert all(any(arg.startswith("--bus=unix:path=") for arg in c) for c in dbus_calls)
+    assert all(not any(arg.startswith("--address=") for arg in c) for c in dbus_calls)
 
     # Env var OMNI_AUTO_START_HOST_SERVICES=0 disables bootstrap completely
     monkeypatch.setenv("OMNI_AUTO_START_HOST_SERVICES", "0")
@@ -908,6 +913,30 @@ def test_host_services_bootstrap_is_idempotent_and_respects_live_telemetry(tmp_p
         sleep_fn=lambda _s: None,
     )
     assert disabled["enabled"] is False
+
+
+def test_lidar_pack_pointcloud_xyz_compacts_26b_and_filters_zero_nan():
+    import struct
+    from omni_state import _pack_pointcloud_xyz
+
+    # Build 4 Livox Mid-360s 26-byte points: valid, (0,0,0) padding, NaN, valid
+    p_valid1 = struct.pack("<fff", 1.25, -0.5, 0.75) + b"\x00" * 14
+    p_zero = struct.pack("<fff", 0.0, 0.0, 0.0) + b"\xaa" * 14
+    p_nan = struct.pack("<fff", float("nan"), 1.0, 2.0) + b"\xbb" * 14
+    p_valid2 = struct.pack("<fff", -2.0, 3.5, 0.1) + b"\xcc" * 14
+    raw = p_valid1 + p_zero + p_nan + p_valid2
+
+    step, count, payload = _pack_pointcloud_xyz(26, 4, raw)
+    assert step == 12
+    assert count == 2
+    assert len(payload) == 24
+    x1, y1, z1, x2, y2, z2 = struct.unpack("<ffffff", payload)
+    assert math.isclose(x1, 1.25, abs_tol=1e-6)
+    assert math.isclose(y1, -0.5, abs_tol=1e-6)
+    assert math.isclose(z1, 0.75, abs_tol=1e-6)
+    assert math.isclose(x2, -2.0, abs_tol=1e-6)
+    assert math.isclose(y2, 3.5, abs_tol=1e-6)
+    assert math.isclose(z2, 0.1, abs_tol=1e-6)
 
 
 # ── 7. Bundle, driver.yaml <-> config.yaml Sync & MCP HTTP Server ────────────

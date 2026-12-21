@@ -109,9 +109,12 @@ class _SystemdDBusClient:
             return m2.group(1) if m2 else None
 
         if self._dbus_send:
+            # IMPORTANT: `dbus-send` requires `--bus=` (not `--address=`) to connect
+            # to a message bus and send `org.freedesktop.DBus.Hello`. Using `--address=`
+            # enters peer-to-peer mode and hangs until `DBus.Error.NoReply`.
             rc, out, _ = self._run(
                 [
-                    self._dbus_send, f"--address={self._addr}", "--print-reply=literal",
+                    self._dbus_send, f"--bus={self._addr}", "--print-reply=literal",
                     f"--dest={_SYSTEMD_DEST}", _SYSTEMD_PATH,
                     f"{_SYSTEMD_MGR}.LoadUnit", f"string:{unit}",
                 ],
@@ -125,7 +128,7 @@ class _SystemdDBusClient:
             unit_path = m.group(1)
             rc2, out2, _ = self._run(
                 [
-                    self._dbus_send, f"--address={self._addr}", "--print-reply=literal",
+                    self._dbus_send, f"--bus={self._addr}", "--print-reply=literal",
                     f"--dest={_SYSTEMD_DEST}", unit_path,
                     f"{_DBUS_PROPS_IFACE}.Get",
                     f"string:{_SYSTEMD_UNIT_IFACE}", "string:ActiveState",
@@ -155,11 +158,11 @@ class _SystemdDBusClient:
         if self._dbus_send:
             rc, out, err = self._run(
                 [
-                    self._dbus_send, f"--address={self._addr}", "--print-reply",
+                    self._dbus_send, f"--bus={self._addr}", "--print-reply",
                     f"--dest={_SYSTEMD_DEST}", _SYSTEMD_PATH,
                     f"{_SYSTEMD_MGR}.StartUnit", f"string:{unit}", "string:replace",
                 ],
-                8.0,
+                10.0,
             )
             return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
 
@@ -221,10 +224,12 @@ def ensure_host_services(
             unit = entry
             telemetry_key = None
             after_delay = 0.0
+            wait_telemetry_s = 0.0
         else:
             unit = str(entry.get("unit", "")).strip()
             telemetry_key = entry.get("telemetry_key")
             after_delay = max(0.0, float(entry.get("after_start_delay_s", 0.0)))
+            wait_telemetry_s = max(0.0, float(entry.get("wait_for_telemetry_s", 0.0)))
         if not unit:
             continue
 
@@ -259,6 +264,13 @@ def ensure_host_services(
         }
         status_word = "started" if ok else f"failed ({detail[:120]})"
         print(f"[host_services] {unit}: {status_word}", flush=True)
+        if ok and wait_telemetry_s > 0.0 and hub is not None and telemetry_key:
+            waited = 0.0
+            poll_step = 0.25
+            while waited < wait_telemetry_s and not _telemetry_already_live(hub, telemetry_key):
+                step = min(poll_step, wait_telemetry_s - waited)
+                sleep_fn(step)
+                waited += step
         if ok and after_delay > 0.0:
             sleep_fn(after_delay)
 

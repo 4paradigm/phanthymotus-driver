@@ -1246,7 +1246,39 @@ class LocoStatePlugin:
         return None
 
 
-# ── LidarPlugin (Livox Mid-360s PointCloud2 passthrough) ─────────────────────
+# ── LidarPlugin (Livox Mid-360s PointCloud2 compact xyz bridge) ──────────────
+
+def _pack_pointcloud_xyz(
+    point_step: int, total_points: int, raw: bytes, max_points: int = 40000
+) -> tuple[int, int, bytes]:
+    """Repack PointCloud2 (little-endian float32 x,y,z at offsets 0,4,8) into
+    compact 12-byte xyz records, dropping (0,0,0) padding and non-finite points.
+
+    Livox Mid-360s emits ~20k points x 26B = ~519 KB/frame (~64% zero padding),
+    which exceeds the 128 KB loopback UDP rmem_default under dds-local.xml and
+    causes heavy BEST_EFFORT frame drops. Compact 12B xyz shrinks frames ~6x to
+    ~85 KB while remaining natively compatible with PointCloudRenderer.
+    """
+    if point_step < 12 or total_points <= 0 or len(raw) < 12:
+        return 12, 0, b""
+    n = min(total_points, len(raw) // point_step)
+    if n <= 0:
+        return 12, 0, b""
+    try:
+        import numpy as np
+        arr = np.frombuffer(raw, dtype=np.uint8, count=n * point_step).reshape(n, point_step)
+        xyz = np.ascontiguousarray(arr[:, :12]).view("<f4").reshape(n, 3)
+        mask = (
+            np.isfinite(xyz).all(axis=1)
+            & ((xyz[:, 0] != 0.0) | (xyz[:, 1] != 0.0) | (xyz[:, 2] != 0.0))
+        )
+        valid = xyz[mask]
+        if valid.shape[0] > max_points:
+            valid = valid[:max_points]
+        return 12, int(valid.shape[0]), valid.tobytes()
+    except Exception:
+        return point_step, n, raw[: n * point_step]
+
 
 class LidarPlugin:
     PREFIX = "lidar"
@@ -1280,8 +1312,9 @@ class LidarPlugin:
             "type": "sensor",
             "multiInstance": False,
             "description": (
-                "Livox Mid-360s 3D point cloud passthrough at 10Hz "
-                f"(binary [uint32 point_step][uint32 total_points][PointCloud2 bytes]) on {self._cloud_topic}"
+                "Livox Mid-360s 3D point cloud at 10Hz "
+                "(compact binary [uint32 point_step=12][uint32 total_points][float32 x,y,z x N]) "
+                f"on {self._cloud_topic}"
             ),
             "inputSchema": {"type": "object", "properties": {}},
             "topic_out": [{"topic": self._cloud_topic, "format": "sensor/pointcloud"}],
@@ -1365,10 +1398,11 @@ class LidarPlugin:
             if item is None:
                 break
             point_step, total_points, raw = item
-            header = struct.pack("<II", point_step, total_points)
-            buf = bytearray(8 + len(raw))
+            out_step, out_points, payload = _pack_pointcloud_xyz(point_step, total_points, raw)
+            header = struct.pack("<II", out_step, out_points)
+            buf = bytearray(8 + len(payload))
             buf[:8] = header
-            buf[8:] = raw
+            buf[8:] = payload
             ros_msg = UInt8MultiArray()
             ros_msg.data = _array.array("B", buf)
             if self._pub is not None:
