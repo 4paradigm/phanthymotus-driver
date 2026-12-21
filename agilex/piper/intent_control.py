@@ -31,6 +31,7 @@ def public_error(error):
             ('未更新', 'Device feedback is stale; check the CAN connection.'),
             ('正在执行', 'The arm or camera is busy; wait or use Stop.'),
             ('已停止', 'Arm control is stopped; start the card before retrying.'),
+            ('连接正在变更', 'Connection changing; retry later.'),
             ('连接', 'The CAN connection is unavailable.'),
             ('故障', 'The device reports a fault; check the robot.'),
             ('只有部分使能', 'Only some of the six motors are enabled. Check all axes.'),

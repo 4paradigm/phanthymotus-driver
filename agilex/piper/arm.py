@@ -98,10 +98,10 @@ class PiperDriver:
             raise
         return self
 
-    def _read_feedback(self, *, allow_future):
+    def _read_feedback(self, *, diagnostics=False):
         # Preserve the existing controller clock tolerance. Diagnostics require
         # non-negative ages for every observed frame.
-        min_age = -.5 if allow_future else 0.
+        min_age = 0. if diagnostics else -.5
         if self.arm is None:
             raise RuntimeError("请先 connect()")
         joints = self.arm.GetArmJointMsgs()
@@ -109,10 +109,14 @@ class PiperDriver:
         motors = self.arm.GetArmLowSpdInfoMsgs()
         now = time.time()
         required = (0x2A1, 0x2A5, 0x2A6, 0x2A7, *range(0x261, 0x267))
+        if diagnostics:
+            required += (0x2A2, 0x2A3, 0x2A4)
         frame_times = None
         if hasattr(self.arm, "frame_times"):
             with self.arm.frame_lock:
                 frame_times = [self.arm.frame_times.get(i, 0.) for i in required]
+                if diagnostics:
+                    now = time.time()  # Sample after copying stamps to avoid a receive race.
             if any(not min_age <= now - stamp <= .5 for stamp in frame_times):
                 raise RuntimeError("某个关节或电机 CAN 帧超过 0.5 秒未更新")
         if any(not min_age <= now - stamp <= .5 for stamp in (joints.time_stamp, status.time_stamp, motors.time_stamp)):
@@ -135,12 +139,12 @@ class PiperDriver:
         return raw, state, int(msg._arm_status), motors, zip(required, frame_times or ()), now
 
     def _raw_state(self):
-        raw, state, status, *_ = self._read_feedback(allow_future=True)
+        raw, state, status, *_ = self._read_feedback()
         return raw, state, status
 
     def health_feedback(self):
         """Use the same low-speed messages as the fault flags."""
-        _, state, _, motors, frames, now = self._read_feedback(allow_future=False)
+        _, state, _, motors, frames, now = self._read_feedback(diagnostics=True)
         ages = {hex(can_id): round((now - stamp) * 1000, 1) for can_id, stamp in frames}
         if not ages:
             raise RuntimeError("Per-frame CAN timestamps unavailable")

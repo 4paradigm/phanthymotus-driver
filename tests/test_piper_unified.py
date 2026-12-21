@@ -782,8 +782,13 @@ class UnifiedTests(unittest.TestCase):
         cached = original()
         self.sdk.GetArmEndPoseMsgs = lambda: cached
         self.sdk.follow_pose = False
-        with self.assertRaisesRegex(RuntimeError, 'timed out'):
-            self.call('pose', pose_mm_deg=[200,0,250,180,0,90])
+        # Keep the cached pose fresh but strictly older than submission. The
+        # simulated motion deadline advances independently of host CPU speed.
+        from itertools import count
+        ticks = count(1)
+        with patch('time.time', new=lambda: cached.time_stamp + next(ticks) * 1e-6):
+            with self.assertRaisesRegex(RuntimeError, 'timed out'):
+                self.call('pose', pose_mm_deg=[200,0,250,180,0,90])
 
     def test_tip_arrival_uses_rotational_offset_not_only_sdk_reference(self):
         self.config['intent_control']['tcp_offset_mm_deg'] = [0,0,100,0,0,0]

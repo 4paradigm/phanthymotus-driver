@@ -18,7 +18,7 @@ def setup_card():
     driver = PiperDriver()
     runtime.driver = driver
     now = time.time()
-    times = {i: now for i in (0x2A1, 0x2A5, 0x2A6, 0x2A7, *range(0x261, 0x267))}
+    times = {i: now for i in (*range(0x2A1, 0x2A8), *range(0x261, 0x267))}
     class Normal(int):
         def __str__(self):
             return "NORMAL"
@@ -47,14 +47,17 @@ def test_health_check_read_only():
     def call(action, **kwargs):
         return bundle.dispatch("health_check", {"action": action, **kwargs})
 
-    assert call("info") == {"state": "idle"}
+    assert call("info", input_topic="") == {"state": "ready"}
+    with pytest.raises(ValueError):
+        call("info", input_topic="/unexpected")
+    assert call("stop") == {"state": "idle"}
     assert call("start") == call("info") == {"state": "ready"}
     with pytest.raises(ValueError):
         call("summary", unexpected=True)
     result = call("summary")
     assert result["ready"] and result["fresh"]
     assert result["motors"][5]["bus_voltage_v"] == 24.2
-    assert len(result["frame_age_ms"]) == 10
+    assert len(result["frame_age_ms"]) == 13
     assert result["firmware"] is None
     assert call("stop") == call("stop") == call("info") == {"state": "idle"}
     bundle.stop_all()
@@ -100,3 +103,30 @@ def test_faults_and_permission_are_independent():
     assert not result["ready"] and result["motor_faults"] == ["J3:stall_status"]
     runtime.driver.get_gripper = lambda: GripperState(10, 0, True, 0, 0)
     assert card.summary()["gripper"] is None
+
+
+@pytest.mark.parametrize("frame", [0x2A2, 0x2A3, 0x2A4])
+def test_stale_pose_blocks_diagnostics_without_changing_joint_reads(frame):
+    runtime, card = setup_card()
+    runtime.driver.arm.frame_times[frame] -= 1
+    assert runtime.driver.get_state().joints_deg == (0,) * 6
+    result = card.summary()
+    assert not result["fresh"] and not result["ready"]
+
+
+def test_disabled_gripper_is_informational_but_fault_blocks():
+    runtime, card = setup_card()
+    runtime.driver.get_gripper = lambda: GripperState(10, 0, False, 0, time.time())
+    result = card.summary()
+    assert result["ready"] and not result["gripper"]["enabled"]
+    runtime.driver.get_gripper = lambda: GripperState(10, 0, False, 1, time.time())
+    assert not card.summary()["ready"]
+
+
+def test_sdk_low_speed_units():
+    sdk = pytest.importorskip("piper_sdk.piper_msgs.msg_v2.feedback.arm_feedback_low_spd")
+    runtime, card = setup_card()
+    runtime.driver.arm.GetArmLowSpdInfoMsgs().motor_1 = sdk.ArmMsgFeedbackLowSpd(
+        can_id=0x261, vol=247, foc_temp=34, motor_temp=29)
+    row = card.summary()["motors"][0]
+    assert (row["bus_voltage_v"], row["driver_temp_c"], row["motor_temp_c"]) == (24.7, 34, 29)

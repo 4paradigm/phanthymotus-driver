@@ -61,11 +61,15 @@ clock shows up there instead of as a silently empty feed.
 
 ## Read-only health_check
 
-Use `summary` on an existing connection. It checks the ten required CAN frames
-(500 ms maximum age), six drives, gripper, current permission and driver activity.
+Use `summary` on an existing connection. It checks 13 CAN frames
+(0x2A1–0x2A7 and 0x261–0x266, 500 ms maximum age), six drives, gripper, current permission and driver activity.
 `fresh` describes arm feedback. Inspect `blockers` for missing prerequisites.
 `ready` is advisory only and grants no motion permission. Firmware is null
-when unavailable from cache. `info` reports card lifecycle only.
+when unavailable from cache. A disabled gripper is reported separately and
+does not block arm readiness. Missing gripper feedback or a fault does.
+The [pinned SDK low-speed message](https://github.com/agilexrobotics/piper_sdk/blob/8d4dc29bd6e753066dedee235c008e90ecb2ab4a/piper_sdk/piper_msgs/msg_v2/feedback/arm_feedback_low_spd.py)
+stores bus voltage in tenths of a volt and motor and driver temperatures in °C.
+`info` reports card lifecycle only.
 
 ## Monitoring and ACP
 
