@@ -16,9 +16,12 @@ class VisualServo:
         self.state = "ready"
         self.trace = []
         self.consecutive = 0
+        self.fault_code = None
+        self.started_at = clock()
+        self.last_goal = None
 
     def status(self):
-        return {"ok": True, "state": self.state, "joint_state": dict(self.q),
+        return {"ok": self.state != "fault", "code": self.fault_code, "state": self.state, "joint_state": dict(self.q),
                 "steps": len(self.trace), "last_step": deepcopy(self.trace[-1]) if self.trace else None,
                 "hardware_commands_sent": 0, "motion_ready": False,
                 "verification_level": "offline_kinematic_loopback"}
@@ -31,6 +34,9 @@ class VisualServo:
         if self.state in ("cancelled", "converged", "fault"):
             return self.status()
         now = self.clock()
+        if now - self.started_at > 90:
+            self.state, self.fault_code = "fault", "SERVO_TIMEOUT"
+            return self.status()
         if not feedback or not feedback.get("ok"):
             self.state = "waiting_for_target"
             self.consecutive = 0
@@ -46,17 +52,21 @@ class VisualServo:
             return self.status()
         label = feedback["target_label"]
         if self.target_label is not None and label != self.target_label:
-            self.state = "fault"
-            return {**self.status(), "ok": False, "code": "TARGET_CHANGED"}
+            self.state, self.fault_code = "fault", "TARGET_CHANGED"
+            return self.status()
         self.target_label = label
         if len(self.trace) >= 300:
-            self.state = "fault"
-            return {**self.status(), "ok": False, "code": "SERVO_STEP_LIMIT"}
+            self.state, self.fault_code = "fault", "SERVO_STEP_LIMIT"
+            return self.status()
         self.last_stamp, self.last_update = stamp, now
         current = self.model.forward(self.q)[0][self.model.tip]
         goal = np.asarray(feedback["preview"]["waypoints_m"]["approach"], dtype=float)
         if goal.shape != (3,) or not np.isfinite(goal).all():
             raise ValueError("invalid approach point")
+        if self.last_goal is not None and np.linalg.norm(goal - self.last_goal) > .10:
+            self.state, self.fault_code = "fault", "TARGET_JUMP"
+            return self.status()
+        self.last_goal = goal.copy()
         error = goal - current[:3, 3]
         distance = float(np.linalg.norm(error))
         record = {"image_stamp": stamp, "error_m": distance, "target_m": goal.tolist(),
@@ -71,8 +81,8 @@ class VisualServo:
             target[:3, 3] += error * min(.5, .005 / distance)
             ik = self.model.solve(target, self.q)
             if not ik["converged"]:
-                self.state = "fault"
-                return {**self.status(), "ok": False, "code": "IK_FAILED"}
+                self.state, self.fault_code = "fault", "IK_FAILED"
+                return self.status()
             candidate = ik["joint_state"]
             # Bound virtual joint increments as well as Cartesian increments.
             delta = max(abs(candidate[n] - self.q[n]) for n in self.q)
@@ -80,8 +90,8 @@ class VisualServo:
             candidate = {n: self.q[n] + fraction * (candidate[n] - self.q[n]) for n in self.q}
             check = self.checker.path(self.q, candidate)
             if not check["clear"]:
-                self.state = "fault"
-                return {**self.status(), "ok": False, "code": "COLLISION", "collision": check}
+                self.state, self.fault_code = "fault", "COLLISION"
+                return {**self.status(), "collision": check}
             self.q = candidate
             self.state = "tracking"
         self.trace.append(record)

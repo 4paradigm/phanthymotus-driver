@@ -77,6 +77,22 @@ class StreamTests(unittest.TestCase):
         self.card.dispatch("start", {})
         self.assertEqual(self.card.dispatch("stream_status", {})["depth_frames"], 0)
 
+    def test_card_joint_association(self):
+        from agibot.A3.pick_place.samples import synthetic_files, decode
+        self.now = 100.2
+        self.pair(100., 1000)
+        self.assertTrue(self.observe(100.)["ok"])
+        groups = decode(synthetic_files()["joints.json"])["groups"]
+        for name, group in groups.items():
+            result = self.card.dispatch("stream_joint", {"joint_group": {"name": name, "group": group}})
+            self.assertTrue(result["ok"], result)
+        result = self.card.dispatch("stream_joint_match", {})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["max_image_skew_ms"], 0.)
+        self.assertEqual(result["hardware_commands_sent"], 0)
+        self.card.dispatch("stream_reset", {})
+        self.assertEqual(self.card.dispatch("stream_joint_match", {})["code"], "VISUAL_FEEDBACK_MISSING")
+
     def test_history_capacity_and_conflicting_stamp(self):
         history = ObservationHistory(lambda: self.now, capacity=2)
         for stamp in (100., 100.1, 100.2):

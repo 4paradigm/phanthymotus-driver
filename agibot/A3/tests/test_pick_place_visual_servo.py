@@ -49,6 +49,31 @@ class ServoTests(unittest.TestCase):
         self.servo.cancel()
         self.assertEqual(self.servo.step(self.feedback())['steps'], 0)
 
+    def test_moving_target_then_loss_and_resume(self):
+        self.assertTrue(self.servo.step(self.feedback())["ok"])
+        self.now += .2
+        self.goal += np.array([.006, 0., 0.])
+        result = self.servo.step(self.feedback())
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["last_step"]["target_m"], self.goal.tolist())
+        self.now += .2
+        before = dict(self.servo.q)
+        self.assertEqual(self.servo.step(None)["state"], "waiting_for_target")
+        self.assertEqual(before, self.servo.q)
+        for _ in range(40):
+            self.now += .2
+            result = self.servo.step(self.feedback())
+            if result["state"] == "converged":
+                break
+        self.assertEqual(result["state"], "converged", result)
+
+    def test_timeout_and_target_jump(self):
+        self.servo.step(self.feedback())
+        self.now += .2
+        self.goal += np.array([.2, 0., 0.])
+        self.assertEqual(self.servo.step(self.feedback())["code"], "TARGET_JUMP")
+        self.assertEqual(self.servo.status()["code"], "TARGET_JUMP")
+
     def test_collision_blocks_joint_update(self):
         before = dict(self.servo.q)
         self.servo.checker.path = lambda *args: {'clear': False, 'hits': ['test obstacle']}

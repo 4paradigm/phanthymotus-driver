@@ -45,6 +45,7 @@ class PickPlacePlugin:
         self.offline_session = None
         self.observation_history = None
         self.visual_servo = None
+        self.joint_history = None
 
     def get_tool(self):
         actions = {
@@ -55,6 +56,8 @@ class PickPlacePlugin:
                                "Match VOP image_stamp to buffered RGB-D and return visual feedback"),
             "stream_status": ([], "Read current visual feedback and buffer sizes"),
             "stream_reset": ([], "Clear visual feedback and historical frames"),
+            "stream_joint": (["joint_group"], "Store raw timestamped joint group for observation association"),
+            "stream_joint_match": ([], "Associate joint states to latest visual feedback; no motion"),
             "servo_prepare": ([], "Initialize offline servo from checked replay scene"),
             "servo_step": ([], "Consume fresh visual feedback at up to 5 Hz; virtual approach only"),
             "servo_status": ([], "Read virtual servo state"),
@@ -80,6 +83,7 @@ class PickPlacePlugin:
                                  "description": "现场监护、软轻物体、急停可用的显式确认"}
         properties.update(operation={"type": "string", "enum": ["prepare", "step", "status", "cancel", "reset"]}, sample_id={"type": "string"}, ticks={"type": "integer", "minimum": 1, "maximum": 100, "default": 1})
         properties.update(observation={"type": "object"}, profile={"type": "object"})
+        properties["joint_group"] = {"type": "object", "description": "name and group (raw JointState with explicit units)"}
         properties["frame"] = {"type": "object", "description": "stream, captured_at_s (Unix seconds), data_base64"}
         properties.update(vop={"type": "object"}, provenance={"type": "object"},
                           joint_snapshot={"type": "object"},
@@ -112,6 +116,7 @@ class PickPlacePlugin:
             self.plan = self.task = self.worker = self.offline_session = None
             self.observation_history = None
             self.visual_servo = None
+            self.joint_history = None
             self.requests.clear()
             self.cancel_event = threading.Event()
 
@@ -123,6 +128,8 @@ class PickPlacePlugin:
             self.cancel_event.set()
             if self.observation_history is not None:
                 self.observation_history.clear()
+            if self.joint_history is not None:
+                self.joint_history.clear()
             if self.task and self.task["state"] in ("simulating", "executing"):
                 self.task["control_state"] = "stopping"
             if self.offline_session:
@@ -145,6 +152,25 @@ class PickPlacePlugin:
             if action == "stop":
                 self.stop()
                 return {"state": "idle"}
+            if action in ("stream_joint", "stream_joint_match"):
+                if self.closed:
+                    return {"ok": False, "code": "PLUGIN_STOPPED"}
+                if self.joint_history is None:
+                    from .joint_history import JointHistory
+                    self.joint_history = JointHistory(self.clock)
+                if action == "stream_joint":
+                    packet = args["joint_group"]
+                    self.joint_history.push(packet["name"], packet["group"])
+                    return {"ok": True, "hardware_commands_sent": 0}
+                feedback = self.observation_history.status()["latest_feedback"] if self.observation_history else None
+                if not feedback:
+                    return {"ok": False, "code": "VISUAL_FEEDBACK_MISSING", "hardware_commands_sent": 0}
+                from .model import A3Model
+                model = self.visual_servo.model if self.visual_servo else A3Model()
+                match = self.joint_history.match(feedback["image_stamp"], model)
+                if match is None:
+                    return {"ok": False, "code": "JOINT_FRAME_NOT_FOUND", "hardware_commands_sent": 0}
+                return {"ok": True, **match, "hardware_commands_sent": 0}
             if action in ("servo_prepare", "servo_step", "servo_status", "servo_cancel"):
                 if self.closed:
                     return {"ok": False, "code": "PLUGIN_STOPPED"}
@@ -165,7 +191,20 @@ class PickPlacePlugin:
                     if (self.task and self.task["state"] in ("executing", "simulating")) or (self.offline_session and self.offline_session.active):
                         return {"ok": False, "code": "BUSY"}
                     feedback = self.observation_history.status()["latest_feedback"] if self.observation_history else None
-                    return self.visual_servo.step(feedback)
+                    # When measured data is supplied, require association before advancing.
+                    # It is diagnostic only: the virtual plant owns its simulated joints.
+                    matched = None
+                    if feedback and self.joint_history is not None:
+                        matched = self.joint_history.match(feedback["image_stamp"], self.visual_servo.model)
+                        if matched is None:
+                            result = self.visual_servo.step(None)
+                            return {**result, "joint_association": "missing", "code": "JOINT_FRAME_NOT_FOUND"}
+                    result = self.visual_servo.step(feedback)
+                    if matched:
+                        result["joint_association"] = {"image_stamp": matched["image_stamp"],
+                                                       "max_image_skew_ms": matched["max_image_skew_ms"],
+                                                       "group_capture_times": matched["group_capture_times"]}
+                    return result
                 return self.visual_servo.status()
             if action in ("stream_frame", "stream_observe", "stream_status", "stream_reset"):
                 if self.closed:
@@ -181,6 +220,8 @@ class PickPlacePlugin:
                                            args["target_label"], args["place_id"], args.get("target_id"))
                 if action == "stream_reset":
                     history.clear()
+                    if self.joint_history is not None:
+                        self.joint_history.clear()
                 return history.status()
             if action == "offline":
                 operation = args.get("operation")
