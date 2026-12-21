@@ -33,6 +33,42 @@ import time
 from fastdds_transport import configure_bundled_fastdds_transport
 
 
+class _VopInbox:
+    """One shared latest frame. A new binding invalidates all earlier callbacks."""
+
+    def __init__(self, ctx):
+        self._lock = ctx.Lock()
+        self._data = ctx.RawArray("c", 256 * 1024)
+        self._received = ctx.RawValue("d", 0)
+        self._session = ctx.RawValue("q", 0)
+
+    def reset(self, session):
+        with self._lock:
+            self._session.value = session
+            self._received.value = 0
+
+    def write(self, session, message):
+        received = time.monotonic()
+        data = message.data.encode("utf-8")
+        with self._lock:
+            if self._session.value != session:
+                return
+            # Invalidate the previous result even for oversized or malformed frames.
+            self._received.value = 0
+            if len(data) < len(self._data) and b"\0" not in data:
+                self._data.value = data
+                self._received.value = received
+
+    def read(self, session):
+        if not self._lock.acquire(timeout=0.1):
+            return None
+        try:
+            if self._session.value == session and self._received.value:
+                return self._received.value, self._data.value
+        finally:
+            self._lock.release()
+
+
 class BridgeWorker:
     """Subprocess bridge that publishes Q5 sensor snapshots to Domain 42 (FastDDS)."""
 
@@ -49,6 +85,9 @@ class BridgeWorker:
             "pointcloud": self._ctx.Queue(maxsize=2),
         }
         self._media_lock = threading.Lock()
+        self._vop = _VopInbox(self._ctx)
+        self._vop_ack = self._ctx.Queue()
+        self._vop_session = 0
         self._audio_q = self._ctx.Queue(maxsize=100)
         self._speaker_q = self._ctx.Queue(maxsize=64)
         self._proc = None
@@ -59,6 +98,7 @@ class BridgeWorker:
         """Spawn the bridge subprocess."""
         self._proc = self._ctx.Process(
             target=_run_bridge_subprocess,
+            kwargs={"vop": self._vop, "vop_ack": self._vop_ack},
             args=(self._cmd_q, self._sensor_q, self._media_qs, self._audio_q, self._speaker_q,
                   self._debug, self._namespace),
             name="q5_bridge_worker", daemon=True,
@@ -104,6 +144,30 @@ class BridgeWorker:
         except Exception:
             pass
 
+    def configure_vop(self, topic):
+        # Serialized by arm_pose. Only report a binding once ROS has accepted it.
+        self._vop_session += 1
+        session = self._vop_session
+        if self._proc is None or not self._proc.is_alive():
+            return False
+        self._cmd_q.put_nowait({"kind": "vop_config", "topic": topic, "session": session})
+        if not topic:
+            return True
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                acknowledged, ok = self._vop_ack.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if acknowledged == session:
+                return ok
+        self.configure_vop(None)
+        return False
+
+    def latest_vop(self):
+        if self._proc is not None and self._proc.is_alive():
+            return self._vop.read(self._vop_session)
+
     def configure_speaker(self, topic: str):
         try:
             self._cmd_q.put_nowait({"kind": "speaker_config", "topic": topic})
@@ -130,7 +194,7 @@ class BridgeWorker:
 
 
 def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[str, mp.Queue],
-                           audio_q: mp.Queue, speaker_q: mp.Queue, debug: bool, namespace: str):
+                           audio_q: mp.Queue, speaker_q: mp.Queue, debug: bool, namespace: str, *, vop, vop_ack):
     """Subprocess entry point — runs in separate process with own DDS domain."""
     try:
         from common import logsafe
@@ -209,6 +273,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     # drivers so Agent Core/FastDDS subscribers can request BEST_EFFORT without
     # a reliability negotiation mismatch or unnecessary retransmission delay.
     pub_mic = node.create_publisher(AudioChunk, f"{prefix}/mic/audio", QOS_AUDIO)
+    vop_sub = None
     speaker_sub = None
     mic_frames_published = 0
     speaker_frames_received = 0
@@ -392,6 +457,22 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
                     AudioChunk, str(cmd["topic"]), _on_speaker, QOS_AUDIO)
                 node.get_logger().info(
                     f"speaker subscribed to {cmd['topic']} (BEST_EFFORT)")
+            elif isinstance(cmd, dict) and cmd.get("kind") == "vop_config":
+                session = cmd["session"]
+                vop.reset(session)
+                try:
+                    if vop_sub is not None:
+                        node.destroy_subscription(vop_sub)
+                        vop_sub = None
+                    if cmd["topic"]:
+                        vop_sub = node.create_subscription(
+                            String, cmd["topic"],
+                            lambda msg, session=session: vop.write(session, msg), QOS_SENSOR)
+                        vop_ack.put_nowait((session, True))
+                except Exception as exc:
+                    if cmd["topic"]:
+                        vop_ack.put_nowait((session, False))
+                    node.get_logger().error(f"VOP subscription update failed: {exc}")
             elif debug:
                 node.get_logger().debug(f"bridge cmd: {cmd}")
         except Exception:
