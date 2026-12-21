@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import ssl
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from common import snapshot_archive as archive
+from franka.fr3 import capture_encoder, core_acp
 from franka.fr3 import vision_capture as media
 
 
@@ -75,7 +76,7 @@ def install_frames(card, data, monkeypatch, *, stall=False, entered=None):
 def wait_terminal(card, notify, result):
     card.response_sent(result["action_id"])
     end = time.monotonic() + 8
-    while not notify.called and time.monotonic() < end:
+    while card.dispatch("info", {})["active_recording"] and time.monotonic() < end:
         time.sleep(0.01)
     notify.assert_called_once()
     term_id, status, payload = notify.call_args.args
@@ -162,6 +163,15 @@ def test_bad_jpeg_and_rebinding_leave_no_photo(capture, jpeg, monkeypatch, tmp_p
     assert not list(tmp_path.rglob("*.jpg"))
 
 
+def test_stop_during_photo_write_cleans_hidden_file(capture, jpeg, monkeypatch, tmp_path):
+    card, _, _ = capture
+    install_frames(card, jpeg, monkeypatch)
+    monkeypatch.setattr(media.os, "fsync", lambda fd: card.stop())
+    result = card.dispatch("capture_photo", {})
+    assert result["code"] == "CAPTURE_FAILED"
+    assert not list((tmp_path / "photos").iterdir())
+
+
 def test_frame_mailbox_rejects_old_wrong_and_invalid_frames():
     current = [10_000_000_000]
     node = SimpleNamespace(get_clock=lambda: SimpleNamespace(
@@ -188,12 +198,14 @@ def test_frame_mailbox_rejects_old_wrong_and_invalid_frames():
 
 def test_cancel_wins_before_publish_and_releases_gate(capture, monkeypatch, tmp_path):
     card, _, notify = capture
+    sessions = []
     started = threading.Event()
     allow_encode_finish = threading.Event()
 
     def fake_encode(session, source, temporary):
         temporary.parent.mkdir()
         temporary.write_bytes(b"encoded")
+        sessions.append(session)
         started.set()
         assert allow_encode_finish.wait(2)
         return {"captured_at": "test", "duration_s": session.duration_s, "frames": 1}
@@ -204,8 +216,7 @@ def test_cancel_wins_before_publish_and_releases_gate(capture, monkeypatch, tmp_
     result = card.dispatch("record_video", {"duration_s": 1})
     assert result["state"] == "recording" and started.wait(1)
     assert card.dispatch("record_video", {})["code"] == "RECORD_IN_PROGRESS"
-    with card._lock:
-        session = card._recorder.active
+    session, = sessions
     cancelled = []
     worker = threading.Thread(target=lambda: cancelled.append(card.dispatch("cancel", {})))
     worker.start()
@@ -339,8 +350,8 @@ def test_tls_keeps_ca_verification_and_checks_ack(monkeypatch):
     monkeypatch.setenv("AGENT_CORE_CA_CERT", "/cert.pem")
     monkeypatch.setattr(ssl, "create_default_context", tls)
     opener = Mock(return_value=SimpleNamespace(open=send))
-    monkeypatch.setattr(archive.urllib.request, "build_opener", opener)
-    monkeypatch.setattr(archive.time, "sleep", Mock())
+    monkeypatch.setattr(core_acp.urllib.request, "build_opener", opener)
+    monkeypatch.setattr(core_acp.time, "sleep", Mock())
     assert media.VisionCapturePlugin._notify_core("take1", "cancelled", {})
     tls.assert_called_once_with(cafile="/cert.pem")
     assert context.verify_mode == ssl.CERT_REQUIRED
@@ -369,11 +380,11 @@ def test_legacy_acp_uses_default_transport_without_ca(monkeypatch, url):
         monkeypatch.setenv("AGENT_CORE_URL", url)
     send = Mock(return_value=BytesIO(b'{"ok": true, "action_id": "legacy"}'))
     opener = Mock(return_value=SimpleNamespace(open=send))
-    monkeypatch.setattr(archive.urllib.request, "build_opener", opener)
+    monkeypatch.setattr(core_acp.urllib.request, "build_opener", opener)
 
     assert media.VisionCapturePlugin._notify_core("legacy", "completed", {})
     request = send.call_args.args[0]
-    assert request.full_url == (url or "https://localhost:15678") + "/api/acp/complete"
+    assert request.full_url == (url or "https://127.0.0.1:15678") + "/api/acp/complete"
     context = opener.call_args.args[1]._context
     assert context.verify_mode == (ssl.CERT_NONE if url is None else ssl.CERT_REQUIRED)
 
@@ -398,8 +409,8 @@ def test_stop_reports_stopping_until_the_recording_worker_exits(capture, monkeyp
 
     monkeypatch.setattr(card, "_encode", blocked_encoder)
     monkeypatch.setattr(card, "_encoder_available", lambda: True)
-    monkeypatch.setattr(card._recorder, "_join_timeout_s", 0.01)
     take = card.dispatch("record_video", {"duration_s": 1})
+    monkeypatch.setattr(card._recording.slot, "_join_timeout_s", 0.01)
     try:
         assert entered.wait(2)
         assert card.stop() == {"ok": True, "state": "stopping", "action_id": take["action_id"]}
@@ -436,3 +447,86 @@ def test_media_path_resolves_to_the_core_data_mount(monkeypatch, root):
         result = media.VisionCapturePlugin._media(path, source, kind, "test")
         assert result["file_path"] == str(path)
         assert result["channel_reply_path"] == f"{expected_root}/vision_capture/franka/fr3/{folder}/{name}"
+
+
+@pytest.mark.parametrize("invalid", [
+    {"codec_name": "mjpeg"}, {"height": 0}, {"duration": "4.934"}, {"nb_frames": "74"},
+])
+def test_mp4_probe_rejects_an_invalid_stream(monkeypatch, invalid):
+    stream = {"codec_name": "h264", "codec_type": "video", "width": 1280, "height": 720,
+              "duration": "5.000", "nb_frames": "75", **invalid}
+    metadata = {"streams": [stream], "format": {"duration": "5.000"}}
+    monkeypatch.setattr(capture_encoder.subprocess, "check_output", lambda *a, **kw: json.dumps(metadata))
+    with pytest.raises(RuntimeError, match="invalid"):
+        capture_encoder._probe_silent_h264("clip.mp4", 5, 15)
+
+
+def test_encoder_reports_stderr_when_closing_broken_pipe():
+    from io import BytesIO
+
+    process = Mock(returncode=1)
+    process.stdin.close.side_effect = BrokenPipeError()
+    with pytest.raises(RuntimeError, match="invalid JPEG marker"):
+        capture_encoder._finish_encoder(process, BytesIO(b"invalid JPEG marker"), threading.Event())
+
+
+def test_early_encoder_exit_preserves_reason_and_cleans_output(capture, jpeg, monkeypatch, tmp_path):
+    card, _, notify = capture
+    install_frames(card, jpeg, monkeypatch)
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+
+    def failing_encoder(path, duration, fps):
+        script = ("import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b'partial'); "
+                  "sys.exit('bad MJPEG stream')")
+        return [sys.executable, "-c", script, str(path)]
+
+    monkeypatch.setattr(capture_encoder, "_mjpeg_h264_command", failing_encoder)
+    take = card.dispatch("record_video", {"duration_s": 2})
+    status, result = wait_terminal(card, notify, take)
+    assert status == "error" and result["code"] == "RECORD_FAILED"
+    assert "bad MJPEG stream" in result["message"]
+    assert not list((tmp_path / "videos").iterdir())
+
+
+def test_delayed_cancel_cannot_stop_next_take(capture, monkeypatch):
+    card, _, notify = capture
+    stop_entered, release_stop = threading.Event(), threading.Event()
+    finish_first, finish_second = threading.Event(), threading.Event()
+    waits = iter([finish_first, finish_second])
+
+    def encode(session, source, temporary):
+        assert next(waits).wait(4)
+        raise RuntimeError("end of test stream")
+
+    monkeypatch.setattr(card, "_encode", encode)
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+    first = card.dispatch("record_video", {})
+    slot = card._recording.slot
+    original_stop = slot.stop
+
+    def delayed_stop():
+        stop_entered.set()
+        assert release_stop.wait(4)
+        return original_stop()
+
+    monkeypatch.setattr(slot, "stop", delayed_stop)
+    worker = threading.Thread(target=card.dispatch, args=("cancel", {}))
+    worker.start()
+    try:
+        assert stop_entered.wait(2)
+        finish_first.set()
+        assert wait_terminal(card, notify, first)[0] == "error"
+        notify.reset_mock()
+        second = card.dispatch("record_video", {})
+        release_stop.set()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        active = card.dispatch("info", {})["active_recording"]
+        assert active["action_id"] == second["action_id"] and active["state"] == "recording"
+        finish_second.set()
+        assert wait_terminal(card, notify, second)[0] == "error"
+    finally:
+        finish_first.set()
+        finish_second.set()
+        release_stop.set()
+        worker.join(timeout=2)

@@ -1,6 +1,6 @@
 """common/snapshot_archive: the camera-independent half of vision_capture cards.
 
-Tests cover the MP4 publication checks and the archive interface: save_photo / list_files /
+Tests go through the module's interface only: save_photo / list_files /
 delete_file / build_channel_path / validate_filename, acp_notify, RecordingSlot.
 Cameras are in-memory FrameSources; Agent Core is either a recorder function or a
 real localhost HTTP server.
@@ -69,20 +69,6 @@ def test_save_writes_the_frame_and_reports_it(tmp_path):
     assert Path(result["file_path"]) == tmp_path / "photos" / "hall.jpg"
     assert (tmp_path / "photos" / "hall.jpg").read_bytes() == JPEG
     assert photos(tmp_path) == ["hall.jpg"]  # 没有残留的临时文件
-
-
-def test_photo_resolves_channel_path_once_at_the_supplied_mount(tmp_path):
-    seen = []
-
-    def resolve(path):
-        seen.append(path)
-        return "/core/" + path.name
-
-    photo = sa.save_photo(Source(), tmp_path, "mapped", channel_path=resolve)
-    assert seen == [tmp_path / "photos/mapped.jpg"]
-    assert photo["channel_reply_path"] == "/core/mapped.jpg"
-    local = sa.save_photo(Source(), tmp_path, "local", channel_path=lambda path: None)
-    assert local["ok"] and "channel_reply_path" not in local
 
 
 def test_auto_name_uses_prefix_and_never_collides(tmp_path):
@@ -283,14 +269,6 @@ def test_channel_path_rereads_the_env_on_every_call(tmp_path, monkeypatch):
     assert sa.build_channel_path(path, tmp_path) == "/chan/photos/x.jpg"
     monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/moved")
     assert sa.build_channel_path(path, tmp_path) == "/moved/photos/x.jpg"
-
-
-def test_channel_path_uses_the_adapter_root_as_a_fallback(tmp_path, monkeypatch):
-    path = tmp_path / "photos" / "x.jpg"
-    monkeypatch.delenv("PHANTHY_CHANNEL_OUTPUT_DIR", raising=False)
-    assert sa.build_channel_path(path, tmp_path, channel_root="/adapter") == "/adapter/photos/x.jpg"
-    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/deployment")
-    assert sa.build_channel_path(path, tmp_path, channel_root="/adapter") == "/deployment/photos/x.jpg"
 
 
 def test_channel_path_outside_the_archive_is_returned_unchanged(tmp_path):
@@ -689,26 +667,6 @@ def test_stop_cancels_terminates_the_encoder_and_reports_cancelled():
     assert recorder.stop() == {"ok": True, "state": "idle"}
 
 
-def test_stop_for_an_old_action_does_not_cancel_the_current_recording():
-    events, entered = Events(), threading.Event()
-    recorder = slot(events)
-
-    def run(session):
-        entered.set()
-        assert session.cancel_event.wait(3)
-        return {"ok": False, "code": "RECORD_CANCELLED"}
-
-    admitted = recorder.start(run)
-    assert entered.wait(3)
-    try:
-        assert recorder.slot.stop(action_id="previous-take") == {"ok": True, "state": "idle"}
-        assert recorder.slot.active.action_id == admitted["action_id"]
-        assert not recorder.slot.active.cancel_event.is_set()
-    finally:
-        recorder.slot.stop(action_id=admitted["action_id"])
-    assert events.wait()[1] == "cancelled"
-
-
 def test_cancellation_wins_over_a_finished_encode_and_removes_its_file(tmp_path):
     """A take that finishes after the stop loses its file, wherever it is named."""
     events, entered, release = Events(), threading.Event(), threading.Event()
@@ -848,15 +806,3 @@ def test_remove_partial(tmp_path):
     clip.write_bytes(b"x")
     assert sa.remove_partial(clip) is None and not clip.exists()
     assert sa.remove_partial(clip) is None  # 已不存在也不算错
-
-
-@pytest.mark.parametrize("invalid", [
-    {"codec_name": "mjpeg"}, {"height": 0}, {"duration": "4.934"}, {"nb_frames": "74"},
-])
-def test_mp4_probe_rejects_an_invalid_stream(monkeypatch, invalid):
-    stream = {"codec_name": "h264", "codec_type": "video", "width": 1280, "height": 720,
-              "duration": "5.000", "nb_frames": "75", **invalid}
-    metadata = {"streams": [stream], "format": {"duration": "5.000"}}
-    monkeypatch.setattr(sa.subprocess, "check_output", lambda *a, **kw: json.dumps(metadata))
-    with pytest.raises(RuntimeError, match="invalid"):
-        sa._probe_silent_h264("clip.mp4", 5, 15)

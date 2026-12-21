@@ -2,9 +2,8 @@
 
 The camera-independent half of a vision_capture card: how a captured JPEG becomes
 a durable file, how saved media is listed and deleted, and how one asynchronous
-recording runs from admission to its single ACP terminal event. Drivers own camera
-selection and frame timing. They can stream JPEGs to ``encode_mjpeg_h264`` or use
-their own encoder. Only the MJPEG adapter requires FFmpeg and ffprobe.
+recording runs from admission to its single ACP terminal event. A driver keeps an
+adapter that knows its camera (a ``FrameSource``) and, for video, its encoder.
 
 Contract for every card built on this module:
 
@@ -16,23 +15,21 @@ Contract for every card built on this module:
 * ``channel_reply_path`` re-reads ``PHANTHY_CHANNEL_OUTPUT_DIR`` on every call.
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
+
+Users today: agibot/A3 only. With a single adapter the seam is still hypothetical;
+it becomes real when a second driver's card adopts it.
 """
 
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
-import select
 import ssl
-import subprocess
-import tempfile
 import threading
 import time
 import urllib.request
 from collections import namedtuple
-from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -87,10 +84,9 @@ def validate_filename(name):
     return None, NAME_RULE
 
 
-def build_channel_path(path, output_dir, *, channel_root=None):
-    """Where the channel layer sees *path*, using the deployment override or the adapter default."""
-    root = Path(os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR") or
-                (DEFAULT_CHANNEL_ROOT if channel_root is None else channel_root))
+def build_channel_path(path, output_dir):
+    """Where the channel layer sees *path*. Re-reads the env var on every call."""
+    root = Path(os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", DEFAULT_CHANNEL_ROOT))
     try:
         return str(root / Path(path).relative_to(output_dir))
     except ValueError:
@@ -99,15 +95,11 @@ def build_channel_path(path, output_dir, *, channel_root=None):
 
 # -- photos ---------------------------------------------------------------------
 
-def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG",
-               publish_guard=nullcontext, channel_path=None):
+def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG"):
     """Archive one frame from *source* as ``<output_dir>/photos/<name>.jpg``.
 
     Checks run cheapest-first so a rejected request never touches the camera or
     the disk: name, then name collision, then the frame, then the JPEG bytes.
-    The optional publish guard can reject a cancelled or replaced camera source.
-    A channel_path callable maps the destination to the Core mount, returning
-    None for files outside it. By default the output directory is the mount.
     """
     name, problem = _requested_name(image_name, photo_name)
     if problem:
@@ -131,17 +123,15 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
         return error("CAMERA_UNAVAILABLE", "frame is not a complete JPEG")
     try:
-        reply_path = build_channel_path(path, output_dir) if channel_path is None else channel_path(path)
-        _publish(path, data, publish_guard=publish_guard)
+        _publish(path, data)
     except FileExistsError:
         return error("FILE_EXISTS", f"file already exists: {path.name}")
     except OSError as exc:
         return error("SAVE_FAILED", str(exc))
     result = ok("captured", media_type="photo", file_path=str(path), filename=path.name,
+                channel_reply_path=build_channel_path(path, output_dir),
                 mime="image/jpeg", size=len(data),
                 captured_at=datetime.now().astimezone().isoformat(timespec="seconds"))
-    if reply_path is not None:
-        result["channel_reply_path"] = reply_path
     if frame.age_s is not None:
         result["frame_age_s"] = round(max(frame.age_s, 0.0), 2)
     return result
@@ -240,14 +230,13 @@ def publish_file(temporary, destination):
     os.link(str(temporary), str(destination))
 
 
-def _publish(path, data, *, publish_guard=nullcontext):
+def _publish(path, data):
     """Write *data* to a unique hidden temp file, fsync, then publish exclusively.
 
     Each writer gets a unique temp file via ``uuid4``, so two captures of the
     same ``image_name`` never share a temp inode — the race the previous
     version had.  The destination is published via ``os.link(temp, dest)``
     which is atomic and exclusive on POSIX: only one link wins.
-    The optional guard holds caller state stable just while publishing.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     unique = uuid4().hex
@@ -257,8 +246,7 @@ def _publish(path, data, *, publish_guard=nullcontext):
             tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
-        with publish_guard():
-            publish_file(temporary, path)
+        publish_file(temporary, path)
         temporary.unlink(missing_ok=True)
     except FileExistsError:
         temporary.unlink(missing_ok=True)
@@ -271,39 +259,21 @@ def _publish(path, data, *, publish_guard=nullcontext):
 # -- ACP terminal event ---------------------------------------------------------
 
 def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
-               hostname_whitelist=("localhost", "127.0.0.1"), url=None, context=None,
-               direct=False, strict_json=False):
+               hostname_whitelist=("localhost", "127.0.0.1")):
     """POST one terminal event to Agent Core's ``/api/acp/complete``.
 
     Never raises: a lost callback is logged and reported as False. TLS checks are
     skipped only for https URLs whose host is exactly in *hostname_whitelist*
-    (the local self-signed Core), never by substring. An adapter-supplied
-    *context* is used as-is for the entire delivery, including retries.
-    Set *direct* to bypass proxies for a driver-local Core endpoint.
-    With *strict_json*, reject non-finite numbers and non-JSON objects before sending.
+    (the local self-signed Core), never by substring.
     """
-    url = (url or os.environ.get("AGENT_CORE_URL", "https://localhost:15678")).rstrip("/")
-    body = {"action_id": action_id, "status": status, "result": result,
-            "tool": tool, "ts": time.time()}
-    try:
-        payload = json.dumps(body, allow_nan=not strict_json, default=None if strict_json else str).encode()
-    except (ValueError, TypeError):
-        print(f"[{tool}] ACP callback failed for action {action_id}: invalid JSON payload", flush=True)
-        return False
-    if context is None:
-        context = ssl.create_default_context()
-        parts = urlsplit(url)
-        if parts.scheme == "https" and parts.hostname in hostname_whitelist:
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
-    if direct:
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
-        open_request = opener.open
-    else:
-        def open_request(request, timeout):
-            return urllib.request.urlopen(request, timeout=timeout, context=context)
-
+    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    payload = json.dumps({"action_id": action_id, "status": status, "result": result,
+                          "tool": tool, "ts": time.time()}, default=str).encode()
+    context = ssl.create_default_context()
+    parts = urlsplit(url)
+    if parts.scheme == "https" and parts.hostname in set(hostname_whitelist):
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
     failure = None
     for attempt in range(retries + 1):
         if attempt:
@@ -312,7 +282,7 @@ def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
                                          headers={"Content-Type": "application/json"},
                                          method="POST")
         try:
-            with open_request(request, timeout=3) as response:
+            with urllib.request.urlopen(request, timeout=3, context=context) as response:
                 if verify_ack:
                     ack = json.loads(response.read())
                     if (not isinstance(ack, dict) or ack.get("ok") is not True
@@ -357,109 +327,6 @@ def terminate_process(process):
                 process.wait(timeout=2)
         except Exception:
             pass
-
-
-# -- MJPEG pipe to silent H.264 ---------------------------------------------------
-
-def _mjpeg_h264_command(path, duration, fps):
-    """Encode timestamped JPEG input into a silent constant-rate H.264 MP4."""
-    # As on RM75, the fps filter sets the cadence. Pad and cap the frame
-    # count so ending between ticks cannot shorten the file by one frame.
-    # Avoid -vsync (removed in FFmpeg 9) and -fps_mode (absent in Jammy).
-    filters = ("scale=out_range=tv,pad=ceil(iw/2)*2:ceil(ih/2)*2,"
-               f"setpts=PTS-STARTPTS,fps={fps},tpad=stop_mode=clone:stop=-1")
-    return ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error", "-xerror",
-            "-use_wallclock_as_timestamps", "1", "-f", "mjpeg", "-probesize", "32",
-            "-analyzeduration", "0", "-framerate", str(fps), "-i", "pipe:0",
-            "-an", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
-            "-vf", filters, "-frames:v", str(fps * duration),
-            "-pix_fmt", "yuv420p", "-color_range", "tv",
-            "-movflags", "+faststart", str(path)]
-
-
-def _write_encoder_frame(process, data, cancel):
-    """Write one frame to a nonblocking encoder pipe with a bounded wait."""
-    pending = memoryview(data)
-    deadline = time.monotonic() + 3
-    while pending:
-        if cancel.is_set():
-            raise RuntimeError("Video recording was cancelled")
-        if process.poll() is not None or time.monotonic() >= deadline:
-            raise RuntimeError("ffmpeg stopped accepting RGB frames")
-        if select.select([], [process.stdin], [], 0.1)[1]:
-            try:
-                pending = pending[os.write(process.stdin.fileno(), pending):]
-            except BlockingIOError:
-                continue
-
-
-def _probe_silent_h264(file, requested, fps):
-    """Verify the single video stream and return the muxed duration."""
-    metadata = json.loads(subprocess.check_output(
-        ["ffprobe", "-v", "error", "-show_entries",
-         "format=duration:stream=codec_name,codec_type,width,height,duration,nb_frames",
-         "-of", "json", str(file)], stderr=subprocess.PIPE, timeout=5))
-    streams = metadata.get("streams", [])
-    if len(streams) != 1 or streams[0].get("codec_type") != "video":
-        raise RuntimeError("Expected a single video stream without audio")
-    stream = streams[0]
-    duration = float(metadata["format"]["duration"])
-    stream_duration = float(stream["duration"])
-    if (stream["codec_name"] != "h264" or min(stream["width"], stream["height"]) <= 0
-            or not math.isfinite(duration) or not math.isfinite(stream_duration)
-            or abs(duration - requested) > 0.001
-            or abs(stream_duration - requested) > 0.001
-            or int(stream["nb_frames"]) != fps * requested):
-        raise RuntimeError("Encoded MP4 has invalid codec, dimensions, duration or frame count")
-    return duration
-
-
-def _finish_encoder(process, errors, cancel):
-    """Close encoder input and wait for a bounded, cancellable finalization."""
-    process.stdin.close()
-    end = time.monotonic() + 10
-    while process.poll() is None:
-        if cancel.wait(0.1):
-            raise RuntimeError("Video recording was cancelled")
-        if time.monotonic() >= end:
-            raise RuntimeError("ffmpeg finalization timed out")
-    if process.returncode:
-        errors.seek(0)
-        detail = errors.read(1024).decode("utf-8", "replace").strip()
-        raise RuntimeError(detail or "ffmpeg failed to create MP4")
-
-
-def encode_mjpeg_h264(session, path, fps, frames):
-    """Write a verified, silent MP4 to a session-owned temporary path.
-
-    The caller supplies a paced iterable of fresh JPEG bytes and publishes
-    only after this returns (duration in seconds, input frame count).
-    """
-    if fps <= 0 or session.duration_s <= 0:
-        raise ValueError("fps and duration must be positive")
-    command = _mjpeg_h264_command(path, session.duration_s, fps)
-    with tempfile.TemporaryFile() as errors:
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                   stderr=errors, bufsize=0)
-        session.set_process(process)
-        try:
-            os.set_blocking(process.stdin.fileno(), False)
-            count = 0
-            for data in frames:
-                _write_encoder_frame(process, data, session.cancel_event)
-                count += 1
-            if not count or (count == 1 and fps * session.duration_s > 1):
-                raise RuntimeError("Not enough fresh RGB frames to record video")
-            # Give the MJPEG demuxer a boundary to flush the last packet.
-            _write_encoder_frame(process, data, session.cancel_event)
-            _finish_encoder(process, errors, session.cancel_event)
-        finally:
-            terminate_process(process)
-            session.set_process(None)
-    duration = _probe_silent_h264(path, session.duration_s, fps)
-    with path.open("rb+") as stream:
-        os.fsync(stream.fileno())
-    return duration, count
 
 
 class CompletionGate:
@@ -637,12 +504,6 @@ class RecordingSlot:
         self._join_timeout_s = join_timeout_s
         self._active = None
 
-    @property
-    def active(self):
-        """Current session, or None. Hold the slot lock to read a consistent snapshot."""
-        with self.lock:
-            return self._active
-
     def start(self, run, **fields):
         """Admit one recording; the adapter's ``run`` receives a session."""
         duration_s = fields.pop("duration_s", None)
@@ -680,11 +541,11 @@ class RecordingSlot:
         if isinstance(action_id, AdmittedAction):
             self._gate.release(str(action_id))
 
-    def stop(self, *, action_id=None):
+    def stop(self):
         """Cancel the running recording, terminate its encoder, wait briefly."""
         with self.lock:
             session = self._active
-            if session is None or (action_id is not None and session.action_id != action_id):
+            if session is None:
                 return ok("idle")
             if not session.finished:
                 session.set_state("stopping")

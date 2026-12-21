@@ -4,16 +4,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import logging
+import os
 from pathlib import Path
 import shutil
 import threading
 import time
 from uuid import uuid4
 
-from common.snapshot_archive import (
-    Frame, RecordingSlot, build_channel_path, encode_mjpeg_h264, error, publish_file, save_photo,
-)
+from common.snapshot_archive import RecordingSlot, error, publish_file
 from common.vendor_runtime import action_schema, tool
+from franka.fr3.capture_encoder import encode_mjpeg_h264
 from franka.fr3.core_acp import post_completion
 
 LOG = logging.getLogger(__name__)
@@ -25,7 +25,8 @@ MAX_FRAME_AGE_S = 3.0
 
 def _channel_path(path):
     if path.is_relative_to(DATA_ROOT):
-        return build_channel_path(path, DATA_ROOT, channel_root="/work/resource")
+        root = Path(os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR") or "/work/resource")
+        return str(root / path.relative_to(DATA_ROOT))
     return None
 
 
@@ -98,27 +99,22 @@ class JpegFrames:
 
 
 @dataclass
-class FreshPhoto:
-    """Adapt the FR3 request's fresh-frame stream to the archive interface."""
+class Recording:
+    """Keep cancellation bound to the slot that admitted this take."""
 
-    frames: JpegFrames
-    captured_at: str = ""
+    slot: RecordingSlot
+    source: Source
+    action_id: str
+    duration_s: int
+    started_at: str
+    stopping: bool = False
 
-    def frame_info(self) -> dict:
-        return {"frame_available": bool(self.captured_at), "captured_at": self.captured_at}
-
-    def take_frame(self) -> Frame:
-        import cv2
-        import numpy as np
-
-        frame = self.frames.next(0, time.monotonic() + FIRST_FRAME_S)
-        if frame is None:
-            raise RuntimeError("No fresh RGB JPEG received after the request")
-        _, received, data = frame
-        if cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
-            raise RuntimeError("Invalid JPEG from selected RGB camera")
-        self.captured_at = timestamp()
-        return Frame(data, time.monotonic() - received)
+    def info(self):
+        state = "stopping" if self.stopping else "recording"
+        if self.slot.last:
+            state = self.slot.last["status"]
+        return {"action_id": self.action_id, "state": state, "source": self.source.public(),
+                "duration_s": self.duration_s, "started_at": self.started_at}
 
 
 class VisionCapturePlugin:
@@ -132,12 +128,11 @@ class VisionCapturePlugin:
         self._max_duration = max(1, min(30, int(config.get("max_duration_s", 30))))
         self._default_duration = min(5, self._max_duration)
         self._lock = threading.RLock()
-        self._recorder = RecordingSlot(self.PREFIX, lock=self._lock,
-                                       notify=notify or self._deliver_terminal,
-                                       response_timeout_s=5, join_timeout_s=5)
+        self._notify = notify or self._notify_core
+        self._recording = None
+        self._last_recording = None
         self._enabled = False
         self._photo = None
-        self._recording_source = None
 
     def get_tools(self):
         actions = {
@@ -168,7 +163,7 @@ class VisionCapturePlugin:
 
     def start(self):
         with self._lock:
-            if not self._enabled and (self._photo is not None or self._recorder.active is not None):
+            if not self._enabled and (self._photo is not None or self._recording is not None):
                 return error("CAPTURE_STOPPING", "Wait for the previous capture to finish stopping")
             self._enabled = True
         return {"ok": True, "state": "ready"}
@@ -245,30 +240,53 @@ class VisionCapturePlugin:
                 source = self._select(args)
             except ValueError as exc:
                 return error("CAPTURE_FAILED", str(exc))
-            if self._recorder.active is not None and source.binding is not self._recording_source.binding:
+            if self._recording is not None and source.binding is not self._recording.source.binding:
                 return error("RECORD_IN_PROGRESS", "Select the active recording's RGB source")
             cancel = self._photo = threading.Event()
 
         try:
             with self._subscribe(source, cancel) as frames:
-                @contextmanager
-                def publish_guard():
-                    with self._lock:
-                        frames.check()
-                        yield
-
-                photo = FreshPhoto(frames)
-                result = save_photo(photo, self._output, publish_guard=publish_guard,
-                                    channel_path=_channel_path)
-
-            if result["ok"]:
-                result.update(source=source.public(), captured_at=photo.captured_at)
-            return result
+                return self._save_photo(frames, source)
         except Exception as exc:
             return error("CAPTURE_FAILED", str(exc))
         finally:
             with self._lock:
                 self._photo = None
+
+    def _save_photo(self, frames, source):
+        import cv2
+        import numpy as np
+
+        frame = frames.next(0, time.monotonic() + FIRST_FRAME_S)
+        if frame is None:
+            return error("CAPTURE_FAILED", "No fresh RGB JPEG received after the request")
+        _, received, data = frame
+        captured_at = timestamp()
+        if cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
+            return error("CAPTURE_FAILED", "Invalid JPEG from selected RGB camera")
+        age = round(max(0.0, time.monotonic() - received), 2)
+        path = self._destination("photos", "IMG", ".jpg")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self._temporary(path)
+            with temporary.open("xb") as out:
+                try:
+                    out.write(data)
+                    out.flush()
+                    os.fsync(out.fileno())
+                    # A stop or rebind while writing must prevent publication.
+                    with self._lock:
+                        frames.check()
+                        publish_file(temporary, path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        except FileExistsError:
+            return error("FILE_EXISTS", f"file already exists: {path.name}")
+        except OSError as exc:
+            return error("SAVE_FAILED", str(exc))
+        result = self._media(path, source, "photo", captured_at)
+        return dict(result, state="captured", filename=path.name, mime="image/jpeg",
+                    size=len(data), frame_age_s=age)
 
     def _admit(self, args):
         duration = args.get("duration_s", self._default_duration)
@@ -279,7 +297,7 @@ class VisionCapturePlugin:
         with self._lock:
             if not self._enabled:
                 return error("RECORD_FAILED", "vision_capture is stopped")
-            if self._recorder.active is not None:
+            if self._recording is not None:
                 return error("RECORD_IN_PROGRESS", "A video recording is already in progress")
             try:
                 source = self._select(args)
@@ -288,19 +306,25 @@ class VisionCapturePlugin:
             if self._photo is not None:
                 return error("RECORD_FAILED", "Wait for the current photo request to complete")
             destination = self._destination("videos", "video", ".mp4")
-            admitted = self._recorder.start(
+            # RecordingSlot.stop() targets its current action. A fresh slot per
+            # take lets a delayed cancel finish without stopping a later take.
+            slot = RecordingSlot(self.PREFIX, lock=self._lock, notify=self._deliver_terminal,
+                                 response_timeout_s=5, join_timeout_s=5)
+            admitted = slot.start(
                 lambda session: self._record(session, source, destination), duration_s=duration)
             if not admitted["ok"]:
                 return admitted
-            self._recording_source = source
-            queued_at = self._recorder.active.started_at
+            queued_at = timestamp()
+            self._recording = Recording(slot, source, str(admitted["action_id"]), duration, queued_at)
         return {**admitted, "state": "recording", "media_type": "video",
                 "requested_duration_s": duration, "source": source.public(),
                 "queued_at": queued_at, "file_path": str(destination),
                 "message": "Recording accepted. The requested file is available after completion."}
 
     def response_sent(self, action_id):
-        self._recorder.response_sent(action_id)
+        with self._lock:
+            if self._recording and self._recording.action_id == action_id:
+                self._recording.slot.response_sent(action_id)
 
     def _record(self, session, source, destination):
         temporary = self._temporary(destination)
@@ -368,9 +392,13 @@ class VisionCapturePlugin:
 
     def _deliver_terminal(self, action_id, status, result):
         try:
-            self._notify_core(action_id, status, result)
+            self._notify(action_id, status, result)
         except Exception:
             LOG.exception("ACP terminal delivery failed for %s", action_id)
+        finally:
+            with self._lock:
+                self._last_recording = self._recording.slot.last
+                self._recording = None
 
     def _interrupt(self, stop):
         with self._lock:
@@ -378,10 +406,11 @@ class VisionCapturePlugin:
                 self._enabled = False
                 if self._photo is not None:
                     self._photo.set()
-            session = self._recorder.active
+            session = self._recording
             if session is None:
                 return {"ok": True, "state": "idle"}
-        return self._recorder.stop(action_id=session.action_id)
+            session.stopping = True
+        return session.slot.stop()
 
     def stop(self):
         return self._interrupt(stop=True)
@@ -396,10 +425,9 @@ class VisionCapturePlugin:
                 problem = ""
             except ValueError as exc:
                 source, camera_status, problem = None, None, str(exc)
-            session = self._recorder.active
-            active = ({"action_id": session.action_id, "state": session.state,
-                       "source": self._recording_source.public(), "duration_s": session.duration_s,
-                       "started_at": session.started_at} if session else None)
+            session = self._recording
+            active = session.info() if session else None
+            last = session.slot.last if session and session.slot.last else self._last_recording
             if not self._enabled:
                 state = "stopping" if session else "idle"
             else:
@@ -411,7 +439,7 @@ class VisionCapturePlugin:
                     "output_dir": str(self._output), "photos_dir": str(self._output / "photos"),
                     "videos_dir": str(self._output / "videos"), "fps": self._fps,
                     "max_duration_s": self._max_duration, "encoder_available": self._encoder_available(),
-                    "active_recording": active, "last_recording": self._recorder.last}
+                    "active_recording": active, "last_recording": last}
 
     def dispatch(self, action, args):
         if action == "start":

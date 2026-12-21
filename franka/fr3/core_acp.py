@@ -1,11 +1,16 @@
 """Agent Core completion transport shared by FR3 cards."""
 
+import json
+import logging
 import os
 import ssl
+import time
+import urllib.request
+from http.client import HTTPException
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
-from common.snapshot_archive import acp_notify
+LOG = logging.getLogger(__name__)
 
 
 def _core_tls_context(url):
@@ -38,6 +43,33 @@ def _core_tls_context(url):
 
 
 def post_completion(action_id, status, result, tool, *, retries=0):
-    url = os.environ.get("AGENT_CORE_URL") or "https://localhost:15678"
-    return acp_notify(action_id, status, result, tool, retries=retries, verify_ack=True,
-                      url=url, context=_core_tls_context(url), direct=True, strict_json=True)
+    """Deliver a strict JSON terminal event directly to the configured FR3 Core."""
+    url = (os.environ.get("AGENT_CORE_URL") or "https://127.0.0.1:15678").rstrip("/")
+    body = {"action_id": action_id, "status": status, "result": result,
+            "tool": tool, "ts": time.time()}
+    try:
+        payload = json.dumps(body, allow_nan=False).encode()
+    except (TypeError, ValueError):
+        LOG.error("ACP callback failed for %s: invalid JSON payload", action_id)
+        return False
+
+    context = _core_tls_context(url)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
+    failure = "no delivery attempts"
+    for attempt in range(retries + 1):
+        if attempt:
+            time.sleep(0.5 * 2 ** (attempt - 1))
+        request = urllib.request.Request(url + "/api/acp/complete", data=payload,
+                                         headers={"Content-Type": "application/json"})
+        try:
+            with opener.open(request, timeout=3) as response:
+                ack = json.load(response)
+            if (isinstance(ack, dict) and ack.get("ok") is True
+                    and ack.get("action_id") == action_id):
+                return True
+            failure = "unexpected action acknowledgement"
+        except (HTTPException, OSError, ValueError) as exc:
+            failure = str(exc)
+    LOG.error("ACP callback failed for %s: %s", action_id, failure)
+    return False
