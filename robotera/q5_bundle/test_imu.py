@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import shlex
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -470,6 +472,7 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertNotIn("s3cret-pw", cmd)
         self.assertEqual(env["SSHPASS"], "s3cret-pw")
         self.assertIn("--", cmd)
+        self.assertNotIn("BatchMode=no", cmd)
         self.assertIn("StrictHostKeyChecking=accept-new", cmd)
         self.assertEqual(cmd[-3:], ["python3", "-", "10.000"])
 
@@ -562,12 +565,14 @@ class Q5CameraImuTests(unittest.TestCase):
 
         with mock.patch.object(imu, "_RemoteIioReader", _FakeReader):
             plugin = imu.make_plugin({
+                "publish_rate_hz": 25.0,
                 "ssh_host": "192.168.8.100",
                 "ssh_port": 2222,
                 "ssh_user": "developer",
                 "ssh_pass": "developer",
             }, "q5_host", None, client)
             first_reader = plugin._iio_reader
+            self.assertEqual(first_reader.hz, imu.IIO_SAMPLE_HZ)
             self.assertFalse(first_reader.alive)  # __init__ must not spawn SSH
 
             self.assertEqual(plugin.start(), {"state": "running"})
@@ -585,7 +590,7 @@ class Q5CameraImuTests(unittest.TestCase):
                 self.assertIs(plugin._iio_reader, first_reader)
                 self.assertTrue(first_reader.alive)
 
-                # Unchanged endpoint with string port "2222" normalizes cleanly without requiring ssh_pass.
+                # Unchanged endpoint with string port "2222" normalizes cleanly and reuses existing reader.
                 same_res = plugin.dispatch("config", {
                     "ssh_host": "192.168.8.100",
                     "ssh_port": "2222",
@@ -593,7 +598,9 @@ class Q5CameraImuTests(unittest.TestCase):
                 })
                 self.assertTrue(same_res["configured"])
                 self.assertEqual(same_res["ssh_port"], 2222)
-                first_reader = plugin._iio_reader
+                self.assertIs(plugin._iio_reader, first_reader)
+                self.assertTrue(first_reader.alive)
+                self.assertEqual(stopped, [])
 
                 # Changing host, port (even as string), or user without ssh_pass must fail closed to block password exfiltration.
                 for redirect in (
@@ -645,8 +652,9 @@ class Q5CameraImuTests(unittest.TestCase):
             self.assertTrue(third_reader.alive)
             self.assertEqual(plugin.stop(), {"state": "idle"})
             self.assertFalse(third_reader.alive)
+            # First reader stayed alive across unchanged config replay (2 starts because early-out calls idempotent start()).
             self.assertEqual(started, ["192.168.8.100", "192.168.8.100", "192.168.8.101", "192.168.8.102"])
-            self.assertEqual(stopped, ["192.168.8.100", "192.168.8.100", "192.168.8.101", "192.168.8.102"])
+            self.assertEqual(stopped, ["192.168.8.100", "192.168.8.101", "192.168.8.102"])
 
     def test_invalid_initial_ssh_config_disables_fallback_without_dropping_card(self):
         client = q5_sdk_client.Q5SdkClient()
@@ -751,12 +759,19 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertIn("recovered after 1 failure(s)", logged_recover)
 
     def test_q5_ssh_resolve_known_hosts_modes(self):
-        env_no_pin = dict(__import__("os").environ)
+        env_no_pin = dict(os.environ)
         env_no_pin.pop(q5_ssh.SSH_KNOWN_HOSTS_ENV, None)
         with mock.patch.dict("os.environ", env_no_pin, clear=True):
-            kh_path, strict = q5_ssh.resolve_known_hosts()
-        self.assertFalse(strict)
-        self.assertTrue(kh_path.endswith("known_hosts"))
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with mock.patch.object(q5_ssh, "PERSISTENT_DATA_DIR", tmpdir):
+                    persisted_path, persisted_strict = q5_ssh.resolve_known_hosts()
+                self.assertFalse(persisted_strict)
+                self.assertEqual(persisted_path, os.path.join(tmpdir, q5_ssh.PERSISTENT_KNOWN_HOSTS_NAME))
+
+            with mock.patch.object(q5_ssh, "PERSISTENT_DATA_DIR", "/nonexistent-q5-data-dir"):
+                kh_path, strict = q5_ssh.resolve_known_hosts()
+            self.assertFalse(strict)
+            self.assertTrue(kh_path.endswith("known_hosts"))
 
         with mock.patch.dict("os.environ", {q5_ssh.SSH_KNOWN_HOSTS_ENV: "/etc/ssh/q5_known_hosts"}):
             pinned_path, pinned_strict = q5_ssh.resolve_known_hosts()

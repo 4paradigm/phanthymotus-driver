@@ -12,6 +12,8 @@ import threading
 
 DEFAULT_SSH_PORT = 2222
 SSH_KNOWN_HOSTS_ENV = "Q5_SSH_KNOWN_HOSTS"
+PERSISTENT_DATA_DIR = "/opt/phanthy-motus/data"
+PERSISTENT_KNOWN_HOSTS_NAME = "q5_ssh_known_hosts"
 
 _SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 
@@ -91,15 +93,20 @@ def escape_log_text(text: str, secret: str = "", limit: int = 300) -> str:
 def resolve_known_hosts() -> tuple[str, bool]:
     """Return (UserKnownHostsFile, strict_host_key).
 
-    Default mode creates a per-process ephemeral 0o700 temp directory with
-    StrictHostKeyChecking=accept-new (trusts the first key seen for the process
-    lifetime; not persistent across container restarts). Setting
-    Q5_SSH_KNOWN_HOSTS is the only mode that enforces persistent strict
-    host-key pinning (StrictHostKeyChecking=yes).
+    1. When Q5_SSH_KNOWN_HOSTS is set, enforces strict pre-seeded pinning
+       (StrictHostKeyChecking=yes on first connect and across restarts).
+    2. Otherwise, when /opt/phanthy-motus/data is mounted writable, persists
+       known_hosts there with StrictHostKeyChecking=accept-new so the host key
+       is verified across container restarts after initial trust.
+    3. Otherwise (e.g. offline tests without the data mount), falls back to a
+       per-process ephemeral 0o700 temp directory cleaned up on exit.
     """
     explicit = os.environ.get(SSH_KNOWN_HOSTS_ENV, "").strip()
     if explicit:
         return explicit, True
+
+    if os.path.isdir(PERSISTENT_DATA_DIR) and os.access(PERSISTENT_DATA_DIR, os.W_OK):
+        return os.path.join(PERSISTENT_DATA_DIR, PERSISTENT_KNOWN_HOSTS_NAME), False
 
     global _process_known_hosts_dir
     with _known_hosts_lock:
@@ -130,7 +137,6 @@ def build_ssh_command(
     cmd = [
         "sshpass", "-e", "ssh", "-T",
         "-p", str(validated["ssh_port"]),
-        "-o", "BatchMode=no",
         "-o", "PreferredAuthentications=password",
         "-o", "PubkeyAuthentication=no",
         "-o", "ConnectTimeout=5",

@@ -65,6 +65,7 @@ plugins:
     jpeg_quality: 60
     remote_start:
       enabled: true
+      # Must be a private, loopback, or link-local IP literal (enforced by q5_ssh; hostnames are rejected).
       host: "192.168.8.100"
       user: "developer"
       password: "developer"
@@ -151,6 +152,7 @@ plugins:
     # opt-in HID-IIO SSH fallback via the gear UI or Q5_IMU_SSH_* env vars.
     # Out of the box it publishes available: false until RobotEra enables the
     # RealSense ROS 2 IMU topics or an operator supplies NUC SSH settings.
+    # imu.ssh_* targets the same Q5 NUC developer container as camera_rgb.remote_start above.
     ssh_host: ""
     ssh_port: 2222
     ssh_user: ""

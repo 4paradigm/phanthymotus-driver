@@ -26,11 +26,11 @@ The ROS 2 path is the intended long-term source once RobotEra fixes the NUC
 container's `/sys` mount; the opt-in SSH HID-IIO reader is only the interim
 workaround until then.
 
-Default host-key mode uses a per-process ephemeral `0o700` temp directory with
-`StrictHostKeyChecking=accept-new` (trusts the first key seen for the process
-lifetime; not persistent across container restarts). Set `Q5_SSH_KNOWN_HOSTS`
-to a pinned known_hosts file for persistent strict pinning
-(`StrictHostKeyChecking=yes`).
+Default host-key mode persists `known_hosts` under `/opt/phanthy-motus/data/q5_ssh_known_hosts`
+with `StrictHostKeyChecking=accept-new` (verified across container restarts
+after initial trust; falls back to an ephemeral `0o700` temp directory only
+when that mount is absent, e.g. in offline tests). Set `Q5_SSH_KNOWN_HOSTS`
+to a pre-seeded file to enforce `StrictHostKeyChecking=yes` from first connect.
 
 RealSense D455 exposes a 6-axis IMU without orientation, so
 `orientation_xyzw` and `euler_rpy_rad` are always `None`.
@@ -72,6 +72,7 @@ TYPE = "sensor"
 TOPIC = "/{ns}/q5/imu"
 FMT = "data/json"
 HZ = 10.0
+IIO_SAMPLE_HZ = 10.0
 NODE = "q5_imu"
 DESC = "Q5 相机 IMU：RealSense 线加速度与角速度实时数据（10 Hz，只读，无姿态输出；可选共享 SSH 配置回退读取 HID-IIO，默认关闭；常驻采集）"
 
@@ -586,7 +587,7 @@ class Plugin:
                 "ssh_pass": "",
             }
         self._cfg_lock = threading.Lock()
-        self._iio_reader = _RemoteIioReader(self._ssh_cfg, self._hz) if self._ssh_cfg["ssh_host"] else None
+        self._iio_reader = _RemoteIioReader(self._ssh_cfg, IIO_SAMPLE_HZ) if self._ssh_cfg["ssh_host"] else None
         self._node = None
         self._pub = None
         self._publish_errors = 0
@@ -673,15 +674,25 @@ class Plugin:
                 print(f"[{CARD}] rejected SSH fallback config: {safe}", flush=True)
                 return {"configured": False, "error": str(exc)}
 
-            old_reader = self._iio_reader
-            self._ssh_cfg = validated
-            new_reader = _RemoteIioReader(validated, self._hz) if validated["ssh_host"] else None
-            self._iio_reader = new_reader
+            if validated == current and (self._iio_reader is not None) == bool(validated["ssh_host"]):
+                existing = self._iio_reader
+                reused = True
+            else:
+                old_reader = self._iio_reader
+                self._ssh_cfg = validated
+                new_reader = _RemoteIioReader(validated, IIO_SAMPLE_HZ) if validated["ssh_host"] else None
+                self._iio_reader = new_reader
+                reused = False
 
-        if old_reader is not None:
-            old_reader.stop()
-        if new_reader is not None:
-            new_reader.start()
+        if reused:
+            # No-op reconnect on unchanged config (Agent Core replays config before start).
+            if existing is not None:
+                existing.start()
+        else:
+            if old_reader is not None:
+                old_reader.stop()
+            if new_reader is not None:
+                new_reader.start()
         return {
             "configured": True,
             "ssh_host": validated["ssh_host"],
