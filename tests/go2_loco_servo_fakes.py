@@ -55,6 +55,7 @@ class FakeProxy:
     def __init__(self, move_ret=0, stop_ret=0):
         self.moves = []
         self.stops = 0
+        self.stop_timeouts = []
         self.move_ret = move_ret
         self.stop_ret = stop_ret
 
@@ -64,8 +65,9 @@ class FakeProxy:
             raise self.move_ret
         return self.move_ret
 
-    def StopMove(self):
+    def StopMove(self, timeout=15.0):
         self.stops += 1
+        self.stop_timeouts.append(timeout)
         return self.stop_ret
 
 

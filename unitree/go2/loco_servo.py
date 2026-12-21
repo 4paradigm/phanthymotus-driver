@@ -36,7 +36,9 @@ DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
 # Measured on Go2 on 2026-12-21 across six real navi runs
 # (`/actucore/navi/cmd` beside `rt/sportmodestate`): navi publishes at 10 Hz,
-# tick gaps have a 100 ms median, p99 at most 121 ms, and a 489 ms maximum.
+# tick gaps have a 100 ms median and p99 at most 121 ms. The only 489 ms gap
+# preceded navi's first non-zero command 0.9 s into a run (0 to 0.47 m/s).
+# Mid-stream gaps across all six runs were at most 129 ms.
 # 500 ms covers the longest observed gap while halving blind travel at the
 # 1.0 m/s fast ceiling (0.5 m instead of 1 m).
 # After a zero command, forward speed fell below 0.05 m/s within 160-180 ms,
@@ -49,6 +51,7 @@ MAX_OBS_AGE_MS = 500
 FOOTPRINT_HALF_WIDTH = 0.310 / 2.0 + 0.05
 FOOTPRINT_HALF_LENGTH = 0.700 / 2.0
 TICK_S = 0.05
+STOP_TIMEOUT_S = 0.5
 IGNORED_ARGS = {"config", "instance_id", "_tool_name", "input_topic", "input_topics"}
 
 
@@ -384,8 +387,8 @@ class LocoServoPlugin:
         node = Node(f"go2_loco_servo_{abs(hash(topic)) % 100000}")
         try:
             node.create_subscription(String, topic, self._on_message, 1)
-            # The watchdog and the StopMove retry run from tick, so it needs
-            # its own clock: the point is to notice that messages stopped.
+            # The watchdog needs its own clock when messages stop. Retry an
+            # unconfirmed StopMove once per tick, each attempt bounded by 0.5 s.
             ticker = node.create_timer(TICK_S, self._tick)
             self._executor.add_node(node)
         except Exception:
@@ -496,7 +499,7 @@ class LocoServoPlugin:
             return True
         if not self._dry_run or self._stop_pending:
             try:
-                ret = self._proxy.StopMove()
+                ret = self._proxy.StopMove(timeout=STOP_TIMEOUT_S)
             except Exception as exc:                          # noqa: BLE001
                 ret, err = None, f"StopMove RPC failed: {exc}"
             else:

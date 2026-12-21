@@ -194,16 +194,21 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
         if mount:
             from std_msgs.msg import String
             from body_mount import sample as mount_sample
+            mount_errors = []
             try:
                 if sensor.supports(rs.option.global_time_enabled):
                     sensor.set_option(rs.option.global_time_enabled, 1)
-            except RuntimeError as exc:
-                # Each frame's actual time domain decides usability.
-                logging.warning("RealSense global time unavailable: %s", exc)
+                else:
+                    mount_errors.append("RealSense global time not supported")
+            except Exception as exc:
+                mount_errors.append(f"RealSense global time unavailable: {exc}")
+            if mount_errors:
+                logging.warning("%s", mount_errors[0])
             try:
                 poses, state_subscriber = _start_pose_feed(network_iface)
             except Exception as exc:  # Mounts go out as unavailable; depth keeps streaming.
-                status["body_mount"]["error"] = f"body pose feed unavailable: {exc}"
+                mount_errors.append(f"body pose feed unavailable: {exc}")
+            status["body_mount"]["error"] = "; ".join(mount_errors) or None
         profiles = []
         for kind, fmt, index in ((rs.stream.depth, rs.format.z16, 0),
                                  (rs.stream.infrared, rs.format.y8, 1)):
@@ -288,10 +293,11 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
             msg.header.frame_id = f"{namespace}_{stream}_optical"
             if mount and stream == "depth" and mount_publishers:
                 counts = status["body_mount"]
-                pose, reason = None, counts["error"]
-                if reason is None:
-                    pose, reason = (poses.at(stamp_ns) if stamp_ns else
-                                    (None, "depth frame has no host-mapped capture timestamp"))
+                # Each frame's actual time domain decides usability.
+                if poses is not None and stamp_ns:
+                    pose, reason = poses.at(stamp_ns)
+                else:
+                    pose, reason = None, counts["error"] or "depth frame has no host-mapped capture timestamp"
                 payload = mount_sample(frame_id=msg.header.frame_id, epoch=mount["epoch"],
                                        stamp_ns=stamp_ns, body_from_camera=mount["matrix"],
                                        pose=pose, reason=reason)

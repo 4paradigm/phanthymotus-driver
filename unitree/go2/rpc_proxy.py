@@ -89,6 +89,7 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
         if cmd is None:
             break
 
+        request_id = cmd["id"]
         client_name = cmd.get("client")
         method = cmd.get("method")
         args = cmd.get("args", [])
@@ -115,21 +116,20 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
                             "total_block_number": total,
                         })
                         time.sleep(0.01)
-                    result_queue.put({"result": 0})
                 else:
                     _audiohub_send(api_id, param)
-                    result_queue.put({"result": 0})
+                result_queue.put({"id": request_id, "result": 0})
                 continue
 
             client = clients.get(client_name)
             if client is None:
-                result_queue.put({"error": f"unknown client: {client_name}"})
+                result_queue.put({"id": request_id, "error": f"unknown client: {client_name}"})
                 continue
             fn = getattr(client, method)
             result = fn(*args, **kwargs)
-            result_queue.put({"result": result})
+            result_queue.put({"id": request_id, "result": result})
         except Exception as e:
-            result_queue.put({"error": str(e)})
+            result_queue.put({"id": request_id, "error": str(e)})
 
 
 class RpcProxy:
@@ -146,18 +146,38 @@ class RpcProxy:
         )
         self._proc.start()
         self._lock = threading.Lock()
+        self._request_id = 0
 
     def _call(self, client: str, method: str, *args, timeout: float = 15.0, **kwargs):
-        with self._lock:
-            self._cmd_q.put({"client": client, "method": method, "args": args, "kwargs": kwargs})
-            try:
-                r = self._result_q.get(timeout=timeout)
-            except Exception:
+        # A servo stop must also be bounded while another RPC owns the queue.
+        if method == "StopMove":
+            deadline = time.monotonic() + timeout
+            if not self._lock.acquire(timeout=timeout):
                 return None
+        else:
+            self._lock.acquire()
+            deadline = time.monotonic() + timeout
+        try:
+            self._request_id += 1
+            self._cmd_q.put({"id": self._request_id, "client": client, "method": method,
+                             "args": args, "kwargs": kwargs})
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                try:
+                    r = self._result_q.get(timeout=remaining)
+                except Exception:
+                    return None
+                # A timed-out call can still finish in the worker.
+                if r["id"] == self._request_id:
+                    break
             if "error" in r:
                 print(f"[RpcProxy] {client}.{method} error: {r['error']}", flush=True)
                 return None
             return r["result"]
+        finally:
+            self._lock.release()
 
     def _call_code(self, client: str, method: str, *args, **kwargs) -> int:
         """For methods that return a single int code."""
@@ -193,8 +213,8 @@ class RpcProxy:
     def BalanceStand(self):
         return self._call_code("sport", "BalanceStand")
 
-    def StopMove(self):
-        return self._call_code("sport", "StopMove")
+    def StopMove(self, timeout: float = 15.0):
+        return self._call_code("sport", "StopMove", timeout=timeout)
 
     def StandUp(self):
         return self._call_code("sport", "StandUp")

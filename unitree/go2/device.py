@@ -579,7 +579,7 @@ class LocoPlugin:
     """Go2 locomotion control via SportClient RPC — exposes 4 tools."""
     PREFIX = "loco"
 
-    # Actions that only read or set a preference.
+    # Preference actions for the completeness test. Dispatch checks only _MOTION_ACTIONS.
     _NON_MOTION = {"speed_level", "switch_joystick", "auto_recovery_set",
                    "auto_recovery_get"}
     # Actions below actually command the chassis and pause loco_servo first.
@@ -602,6 +602,7 @@ class LocoPlugin:
         self._continuous_move_stop: threading.Event | None = None
         self._servo = None
         self._timed_moving = False
+        self._latched_moving = False
         # Motion commands in flight; loco_servo will not start or resume meanwhile.
         self._claims_lock = threading.Lock()
         self._claims = 0
@@ -615,7 +616,7 @@ class LocoPlugin:
             continuous = self._continuous_move_stop is not None
         with self._claims_lock:
             claimed = self._claims > 0
-        return continuous or self._timed_moving or claimed
+        return continuous or self._timed_moving or self._latched_moving or claimed
 
     def get_tools(self) -> list:
         return [self._loco_tool(), self._switch_gait_tool(), self._gesture_tool(), self._acrobatics_tool()]
@@ -765,8 +766,14 @@ class LocoPlugin:
         pass
 
     def stop(self) -> None:
+        self._stop_move()
+
+    def _stop_move(self) -> int:
         self._stop_continuous_move()
-        self._proxy.StopMove()
+        ret = self._proxy.StopMove()
+        if ret == 0:
+            self._latched_moving = False
+        return ret
 
     def _stop_continuous_move(self) -> bool:
         with self._continuous_move_lock:
@@ -783,6 +790,7 @@ class LocoPlugin:
         stop_event = threading.Event()
         with self._continuous_move_lock:
             self._continuous_move_stop = stop_event
+            self._latched_moving = False
 
         def run() -> None:
             failed = False
@@ -836,12 +844,13 @@ class LocoPlugin:
                 if self._stop_continuous_move():
                     self._proxy.StopMove()
                 ret = self._proxy.Move(vx, vy, vyaw_rps)
+                if ret == 0:
+                    self._latched_moving = any((vx, vy, vyaw_rps))
                 return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps}
 
             duration = float(duration)
             if duration == 0:
-                self._stop_continuous_move()
-                ret = self._proxy.StopMove()
+                ret = self._stop_move()
                 return {"ret": ret, "status": "stopped", "duration": 0}
             if duration < -1:
                 return {"ret": -1, "message": "duration must be -1, 0, or a positive number"}
@@ -855,6 +864,7 @@ class LocoPlugin:
                 return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
 
             self._timed_moving = True
+            self._latched_moving = False
             try:
                 deadline = time.monotonic() + duration
                 while time.monotonic() < deadline:
@@ -868,8 +878,7 @@ class LocoPlugin:
                 self._proxy.StopMove()
             return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
         elif action == "stop_move":
-            self._stop_continuous_move()
-            ret = self._proxy.StopMove()
+            ret = self._stop_move()
             return {"ret": ret}
         elif action == "balance_stand":
             ret = self._proxy.BalanceStand()
@@ -879,12 +888,16 @@ class LocoPlugin:
             return {"ret": ret}
         elif action == "stand_down":
             ret = self._proxy.StandDown()
+            if ret == 0:
+                self._latched_moving = False
             return {"ret": ret}
         elif action == "recovery_stand":
             ret = self._proxy.RecoveryStand()
             return {"ret": ret}
         elif action == "damp":
             ret = self._proxy.Damp()
+            if ret == 0:
+                self._latched_moving = False
             return {"ret": ret}
         elif action == "euler":
             roll = max(-math.degrees(0.75), min(math.degrees(0.75), float(args.get("roll", 0))))

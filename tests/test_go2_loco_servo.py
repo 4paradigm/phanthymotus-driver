@@ -194,6 +194,17 @@ def test_a_command_ttl_above_500_ms_is_rejected():
     assert c.dispatch("info", {})["last_command"]["verdict"] == "REJECTED"
 
 
+def test_each_stop_attempt_has_a_short_timeout_and_retries_on_the_next_tick():
+    proxy = FakeProxy(stop_ret=3104)
+    c = started(proxy=proxy)
+    assert c.dispatch("pause", {})["state"] == "error"
+    assert proxy.stop_timeouts == [loco_servo.STOP_TIMEOUT_S]
+    proxy.stop_ret = 0
+    c._tick()
+    assert proxy.stop_timeouts == [0.5, 0.5]
+    assert not c.dispatch("info", {})["stop_pending"]
+
+
 def test_an_unconfirmed_stop_is_retried_until_confirmed(capsys):
     proxy = FakeProxy(stop_ret=3104)
     c = started(proxy=proxy)
@@ -415,6 +426,51 @@ def test_loco_reports_a_continuous_move_as_moving():
     assert plugin.is_moving() is True
     plugin.dispatch("stop_move", {})
     assert plugin.is_moving() is False
+
+
+@pytest.mark.parametrize("axis", ["vx", "vy", "vyaw"])
+def test_loco_reports_a_raw_move_until_stopped_or_zeroed(axis):
+    plugin = _device_loco()({}, "go2", None, FakeProxy())
+    plugin.dispatch("move", {axis: 0.1})
+    assert plugin.is_moving() is True
+    plugin.dispatch("stop_move", {})
+    assert plugin.is_moving() is False
+    plugin.dispatch("move", {axis: 0.1})
+    plugin.dispatch("move", {axis: 0})
+    assert plugin.is_moving() is False
+
+
+def test_a_failed_raw_move_does_not_claim_the_chassis():
+    plugin = _device_loco()({}, "go2", None, FakeProxy(move_ret=3104))
+    plugin.dispatch("move", {"vx": 0.1})
+    assert plugin.is_moving() is False
+
+
+@pytest.mark.parametrize("action,args", [
+    ("damp", {}), ("stand_down", {}), ("move", {"duration": 0}),
+    ("move", {"vx": 0.2, "duration": 0.01}),
+])
+def test_other_loco_stops_and_timed_moves_release_a_raw_move(action, args):
+    proxy = FakeProxy()
+    proxy.Damp = proxy.StandDown = lambda: 0
+    plugin = _device_loco()({}, "go2", None, proxy)
+    plugin.dispatch("move", {"vx": 0.1})
+    plugin.dispatch(action, args)
+    assert plugin.is_moving() is False
+
+
+def test_a_raw_loco_move_blocks_servo_start_and_resume():
+    proxy = FakeProxy()
+    plugin = _device_loco()({}, "go2", None, proxy)
+    c = card(proxy=proxy, loco=plugin)
+    plugin.dispatch("move", {"vx": 0.1})
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "error"
+    plugin.dispatch("stop_move", {})
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "ready"
+    plugin.dispatch("move", {"vy": 0.1})
+    assert c.dispatch("resume", {})["state"] == "error"
+    plugin.dispatch("move", {"vy": 0})
+    assert c.dispatch("resume", {})["state"] == "running"
 
 
 def test_loco_counts_as_moving_while_a_motion_command_runs():

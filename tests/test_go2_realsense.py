@@ -182,7 +182,8 @@ class StereoCaptureTests(unittest.TestCase):
     """Exercise the real worker loop with timed SDK frames and no ROS hardware."""
 
     def capture(self, samples, usb_path='/sys/devices/usb1/1-1', physical_port=None,
-                clock_error=None, mounted=False, domain='global', pose_error=None, channel=None):
+                clock_error=None, mounted=False, domain='global', pose_error=None, channel=None,
+                clock_supported=True):
         if mounted and channel is None:
             channel = 'depth'
         clock = [100.0]
@@ -222,6 +223,7 @@ class StereoCaptureTests(unittest.TestCase):
 
         sensor = mock.Mock()
         sensor.get_depth_scale.return_value = .001
+        sensor.supports.return_value = clock_supported
         sensor.set_option.side_effect = clock_error
         sensor.get_stream_profiles.return_value = profiles
         device = types.SimpleNamespace(
@@ -272,10 +274,11 @@ class StereoCaptureTests(unittest.TestCase):
             routes = {'card-a': channel} if channel else {}
             rs._capture('robot_a', usb_path, routes, commands, quit_event, statuses, mount)
         logsafe.install.assert_called_once_with(check_fd=False)
-        if mounted:
+        if mounted and clock_supported:
             sensor.set_option.assert_called_once_with(sdk.option.global_time_enabled, 1)
         else:
-            sensor.supports.assert_not_called()
+            if not mounted:
+                sensor.supports.assert_not_called()
             sensor.set_option.assert_not_called()
         sensor.stop.assert_called_once()
         sensor.close.assert_called_once()
@@ -346,6 +349,16 @@ class StereoCaptureTests(unittest.TestCase):
             errors, _ = self.capture([(.1, 'depth'), (.2, 'infrared')], mounted=True,
                                      clock_error=RuntimeError('clock unavailable'))
         self.assertEqual(errors, [])
+        self.assertEqual(self.info['body_mount']['error'], 'RealSense global time unavailable: clock unavailable')
+        self.assertEqual(self.info['frames_published'], 1)
+
+    def test_unsupported_global_time_and_pose_failure_are_both_reported(self):
+        with self.assertLogs(level='WARNING'):
+            self.capture([(.1, 'depth')], mounted=True, clock_supported=False,
+                         domain='hardware', pose_error=RuntimeError('DDS failed'))
+        self.assertEqual(self.info['body_mount']['error'],
+                         'RealSense global time not supported; body pose feed unavailable: DDS failed')
+        self.assertEqual(self.info['frames_published'], 1)
 
     def test_slow_usb_first_frames_get_the_startup_window(self):
         errors, _ = self.capture([(4, None), (4.5, 'depth'), (5, 'infrared')])
