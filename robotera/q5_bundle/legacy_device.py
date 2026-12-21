@@ -1007,16 +1007,21 @@ class CameraRgbPlugin(_Q5MediaPlugin):
         user = str(self._remote_start.get("user", "developer"))
         password = str(self._remote_start.get("password", ""))
         try:
-            port = int(self._remote_start.get("port", 2222))
-        except (TypeError, ValueError):
-            raise ValueError("camera_rgb.remote_start.port must be an integer")
+            ssh_cfg = q5_ssh.validate_ssh_config(
+                host,
+                self._remote_start.get("port", q5_ssh.DEFAULT_SSH_PORT),
+                user,
+                password,
+            )
+            if not ssh_cfg["ssh_host"]:
+                raise ValueError("ssh_host is required")
+        except ValueError as exc:
+            raise ValueError(f"invalid camera_rgb.remote_start configuration: {exc}") from exc
         profiles = (
             str(self._remote_start.get("depth_profile", "848x480x30")),
             str(self._remote_start.get("color_profile", "848x480x30")),
         )
-        if (not password or not re.fullmatch(r"[A-Za-z0-9.-]+", host) or
-                not re.fullmatch(r"[A-Za-z0-9_-]+", user) or
-                any(not re.fullmatch(r"[0-9]+x[0-9]+x[0-9]+", value) for value in profiles)):
+        if any(not re.fullmatch(r"[0-9]+x[0-9]+x[0-9]+", value) for value in profiles):
             raise ValueError("invalid camera_rgb.remote_start configuration")
         # `nohup ... &` alone is not evidence that the remote launch survived
         # the SSH session. Keep a PID/log file and synchronously verify the
@@ -1051,15 +1056,12 @@ fi
 echo 'RealSense process is running'
 cat /tmp/q5-realsense.pid 2>/dev/null || true
 '''
-        command, ssh_env = q5_ssh.build_ssh_command(
-            {"ssh_host": host, "ssh_port": port, "ssh_user": user, "ssh_pass": password},
-            ["bash", "-s"],
-        )
+        command, ssh_env = q5_ssh.build_ssh_command(ssh_cfg, ["bash", "-s"])
         result = subprocess.run(command, input=remote, capture_output=True, text=True, timeout=20, env=ssh_env)
         if result.returncode:
             detail = (result.stderr or result.stdout).strip()
             raise RuntimeError(f"remote RealSense launch failed: {detail}")
-        print(f"[CameraRgbPlugin] remote D455 verified on {user}@{host}:{port}: "
+        print(f"[CameraRgbPlugin] remote D455 verified on {ssh_cfg['ssh_user']}@{ssh_cfg['ssh_host']}:{ssh_cfg['ssh_port']}: "
               f"{result.stdout.strip()}", flush=True)
 
     def _on_image(self, msg):

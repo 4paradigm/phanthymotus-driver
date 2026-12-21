@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import shlex
 import threading
 import unittest
 from unittest import mock
@@ -471,6 +472,9 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertIn("--", cmd)
         self.assertIn("StrictHostKeyChecking=accept-new", cmd)
         self.assertEqual(cmd[-3:], ["python3", "-", "10.000"])
+
+        shell_cmd, _ = q5_ssh.build_ssh_command(cfg, [f"bash -lc {shlex.quote('echo hi')}"])
+        self.assertEqual(shell_cmd[-1], "bash -lc 'echo hi'")
 
         with mock.patch.dict("os.environ", {q5_ssh.SSH_KNOWN_HOSTS_ENV: "/etc/ssh/q5_known_hosts"}):
             strict_cmd, _ = q5_ssh.build_ssh_command(cfg, ["python3", "-", "10.000"])

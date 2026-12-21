@@ -16,7 +16,7 @@ import time
 
 # 消息新鲜度阈值（ms）
 STALE_THRESHOLD_MS = 5000
-# Estimated 1 s display staleness ceiling (~10 card periods at 10 Hz; live Q5 readings arrive in ~45-50 ms).
+# Estimated 1 s display staleness ceiling (~10 card periods at 10 Hz; live Q5 readings arrive in ~45-50 ms; read-only display card only, not a motion-safety bound).
 IMU_STALE_THRESHOLD_MS = 1000
 
 _SENSOR_TOPICS = {

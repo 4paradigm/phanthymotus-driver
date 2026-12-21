@@ -146,9 +146,11 @@ plugins:
     enabled: true
     publish_rate_hz: 10.0
     # Primary source is ROS 2 (/camera/camera/accel|gyro/sample).
-    # Fail-closed by default: leave ssh_host empty so no SSH connection is
-    # opened unless an operator explicitly configures the opt-in HID-IIO
-    # fallback via Canvas shared config or Q5_IMU_SSH_* env vars.
+    # Intentionally enabled: true with fail-closed ssh_host: "" so the card
+    # stays registered in the Canvas sidebar and operators can configure the
+    # opt-in HID-IIO SSH fallback via the gear UI or Q5_IMU_SSH_* env vars.
+    # Out of the box it publishes available: false until RobotEra enables the
+    # RealSense ROS 2 IMU topics or an operator supplies NUC SSH settings.
     ssh_host: ""
     ssh_port: 2222
     ssh_user: ""
