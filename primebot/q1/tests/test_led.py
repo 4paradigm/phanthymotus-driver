@@ -163,7 +163,7 @@ class CardTest(unittest.TestCase):
             ctx = Mock()
             ctx.Pipe.side_effect = lambda *a, **k: (Mock(), Mock())
             with patch("battery.Node"), patch("multiprocessing.get_context", return_value=ctx), \
-                    patch.object(entry, "VendorLink", return_value=self.link):
+                    patch.object(entry, "TeleopVendorLink", return_value=self.link):
                 bundle = DriverBundle(entry.build_plugins({"ros": {"robot_domain_id": 93}}, "test", Mock()))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         tools = {tool["name"]: tool for tool in bundle.get_all_tools()}
