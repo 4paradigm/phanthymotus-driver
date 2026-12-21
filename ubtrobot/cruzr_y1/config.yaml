@@ -25,6 +25,15 @@ plugins:
     hz: 1
   arm_gesture:
     enabled: true
+  arm_control:
+    enabled: false
+    speed_deg_s: 20.0
+    max_speed_deg_s: 30.0
+    min_duration_s: 1.0
+    max_duration_s: 20.0
+    max_joint_age_s: 1.0
+    hold_limit_tolerance_deg: 0.5
+    home_preset: avatar_downward
   joints:
     enabled: true
     hz: 30
