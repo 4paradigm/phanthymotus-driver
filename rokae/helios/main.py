@@ -23,6 +23,7 @@ from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
 from .audio import HeliosMic, HeliosSpeaker
+from .motor_state import HeliosMotorState
 
 
 def main():
@@ -44,6 +45,7 @@ def main():
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
+               HeliosMotorState(config, namespace, ros2),
                HeliosCamera(config, namespace, ros2),
                depth_card,
                HeliosImu(config, namespace, ros2),

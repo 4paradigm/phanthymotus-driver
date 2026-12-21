@@ -1,10 +1,11 @@
 # ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节、电机诊断及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
+| `motor_state` | sensor | 按需以 5 Hz 发布 20 轴的在线、使能、故障标志和故障码，以及控制器和 EtherCAT 诊断 |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
 | `camera_depth` | sensor，支持多实例 | 每个实例选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
@@ -68,6 +69,12 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 旧版 Compose 可使用一份生成的基础配置副本。将 `rokae-helios` 服务中的 `HELIOS_JOINT_MOVE_ENABLED` 写成字面量 `0`，并从 `volumes` 删除目标为 `/run/helios-core-ca/cert.pem`、`/opt/helios-inex-sdk` 和 `/opt/helios-inex-config` 的三条长格式挂载。用 `docker compose -f <配置副本> config` 检查这三个目标已移除，然后沿用原 Compose 项目名更新该服务。
 
 ## 数据与单位
+
+### 电机诊断
+
+画布启动 `motor_state` 后，`/rokae_helios/state/motors` 显示电机诊断，`health` 给出整体结论（ok / fault / unknown，口径同 T800 fault_summary）。在「监控 → 最新」查看 `offline_joints`（掉线轴编号）、`disabled_joints`（未使能轴编号）和 `motor_errors`（故障轴的名称、编号及厂家码）。空列表表示该项无异常，`null` 表示伺服数据不可用。
+
+`online`、`enabled`、`error`、`error_code` 四个数组按左臂 7 轴、右臂 7 轴、躯干 4 轴和头部 2 轴排列。MCP `read` 按部位和关节名返回同一组诊断。角度、速度、电机反馈力矩和模型重力矩统一由 `joints` 提供。iNex 未提供电机温度、电流、电压。轴映射、控制器及总线字段见 [电机诊断接口](MOTOR_STATE_INTERFACE.md)。
 
 ### 里程计
 
