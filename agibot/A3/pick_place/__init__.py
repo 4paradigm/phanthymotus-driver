@@ -43,11 +43,22 @@ class PickPlacePlugin:
         self.worker = None
         self.closed = False
         self.offline_session = None
+        self.observation_history = None
+        self.visual_servo = None
 
     def get_tool(self):
         actions = {
             "offline": (["operation"], "Recommended checked offline flow: prepare/step/status/cancel/reset; virtual time only"),
             "inspect": ([], "Offline capability and startup identifier; no motion"),
+            "stream_frame": (["frame"], "Store a timestamped chest RGB or depth frame; no motion"),
+            "stream_observe": (["vop", "provenance", "profile", "target_label", "place_id"],
+                               "Match VOP image_stamp to buffered RGB-D and return visual feedback"),
+            "stream_status": ([], "Read current visual feedback and buffer sizes"),
+            "stream_reset": ([], "Clear visual feedback and historical frames"),
+            "servo_prepare": ([], "Initialize offline servo from checked replay scene"),
+            "servo_step": ([], "Consume fresh visual feedback at up to 5 Hz; virtual approach only"),
+            "servo_status": ([], "Read virtual servo state"),
+            "servo_cancel": ([], "Cancel virtual servo"),
             "preview": (["observation", "profile", "place_id"],
                         "Replay registered RGB-D geometry; no IK or collision guarantee"),
             "preview_cached": (["vop", "provenance", "profile", "place_id"],
@@ -69,6 +80,7 @@ class PickPlacePlugin:
                                  "description": "现场监护、软轻物体、急停可用的显式确认"}
         properties.update(operation={"type": "string", "enum": ["prepare", "step", "status", "cancel", "reset"]}, sample_id={"type": "string"}, ticks={"type": "integer", "minimum": 1, "maximum": 100, "default": 1})
         properties.update(observation={"type": "object"}, profile={"type": "object"})
+        properties["frame"] = {"type": "object", "description": "stream, captured_at_s (Unix seconds), data_base64"}
         properties.update(vop={"type": "object"}, provenance={"type": "object"},
                           joint_snapshot={"type": "object"},
                           joint_state={"type": "object"}, scene={"type": "object"},
@@ -77,6 +89,7 @@ class PickPlacePlugin:
                           root_frame={"type": "string"}, tip_link={"type": "string"},
                           backend={"type": "string", "enum": ["numpy_reference", "common"], "default": "numpy_reference"})
         schema = action_schema(actions, properties)
+        schema["x-action-params"]["stream_observe"]["params"].append("target_id")
         for preview_action in ("preview", "preview_cached"):
             schema["x-action-params"][preview_action]["params"] += ["target_id", "target_label"]
         schema["x-action-params"]["offline"].update(
@@ -97,13 +110,19 @@ class PickPlacePlugin:
             self.closed = False
             self.startup_id = uuid4().hex
             self.plan = self.task = self.worker = self.offline_session = None
+            self.observation_history = None
+            self.visual_servo = None
             self.requests.clear()
             self.cancel_event = threading.Event()
 
     def stop(self):
         with self.lock:
             self.closed = True
+            if self.visual_servo is not None:
+                self.visual_servo.cancel()
             self.cancel_event.set()
+            if self.observation_history is not None:
+                self.observation_history.clear()
             if self.task and self.task["state"] in ("simulating", "executing"):
                 self.task["control_state"] = "stopping"
             if self.offline_session:
@@ -126,8 +145,47 @@ class PickPlacePlugin:
             if action == "stop":
                 self.stop()
                 return {"state": "idle"}
+            if action in ("servo_prepare", "servo_step", "servo_status", "servo_cancel"):
+                if self.closed:
+                    return {"ok": False, "code": "PLUGIN_STOPPED"}
+                if action == "servo_prepare":
+                    if (self.task and self.task["state"] in ("executing", "simulating")) or (self.offline_session and self.offline_session.active):
+                        return {"ok": False, "code": "BUSY"}
+                    if self.offline_session is None or self.offline_session.plan is None:
+                        return {"ok": False, "code": "OFFLINE_PREPARE_REQUIRED"}
+                    from .visual_servo import VisualServo
+                    session = self.offline_session
+                    self.visual_servo = VisualServo(session.runner.model, session.runner.checker,
+                                                     session.plan["start"], self.clock)
+                if self.visual_servo is None:
+                    return {"ok": False, "code": "SERVO_PREPARE_REQUIRED"}
+                if action == "servo_cancel":
+                    return self.visual_servo.cancel()
+                if action == "servo_step":
+                    if (self.task and self.task["state"] in ("executing", "simulating")) or (self.offline_session and self.offline_session.active):
+                        return {"ok": False, "code": "BUSY"}
+                    feedback = self.observation_history.status()["latest_feedback"] if self.observation_history else None
+                    return self.visual_servo.step(feedback)
+                return self.visual_servo.status()
+            if action in ("stream_frame", "stream_observe", "stream_status", "stream_reset"):
+                if self.closed:
+                    return {"ok": False, "code": "PLUGIN_STOPPED"}
+                if self.observation_history is None:
+                    from .streaming import ObservationHistory
+                    self.observation_history = ObservationHistory(self.clock)
+                history = self.observation_history
+                if action == "stream_frame":
+                    return history.push_encoded(args["frame"])
+                if action == "stream_observe":
+                    return history.observe(args["vop"], args["provenance"], args["profile"],
+                                           args["target_label"], args["place_id"], args.get("target_id"))
+                if action == "stream_reset":
+                    history.clear()
+                return history.status()
             if action == "offline":
                 operation = args.get("operation")
+                if operation == "prepare":
+                    self.visual_servo = None
                 if operation in ("prepare", "step"):
                     if self.closed:
                         return {"ok": False, "code": "PLUGIN_STOPPED"}
