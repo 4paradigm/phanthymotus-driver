@@ -276,11 +276,10 @@ class ArmControlPlugin(PiperPlugin):
             active = self.active_card
             affected = self.gate.locked() and (
                 active == CONTROL and (target == "all" or self.active_object == target)
+                or active == "motion_planner" and target in {"arm", "all"}
                 or active == "piper_photo" and target == "all")
             if affected:
-                self.cancel.set()
-                if self.driver is not None and active != "piper_photo":
-                    self.driver.cancel_motion()
+                self._cancel_active()
         return {"state": "stopping" if affected else "idle", "operation_stopping": affected,
                 "active_card": active, "active_object": self.active_object,
                 "motor_torque_released": False,
