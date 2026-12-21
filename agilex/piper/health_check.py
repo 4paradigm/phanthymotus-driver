@@ -10,26 +10,37 @@ DESCRIPTION = "Check PiPER CAN freshness, six motors, gripper and motion prerequ
 class HealthCheck:
     def __init__(self, runtime):
         self.runtime = runtime
+        self._state = "idle"
 
     def get_tools(self):
         schema = action_schema({
             "summary": ([], "Read current diagnostics without opening a connection."),
-            "info": ([], "Read the same cached diagnostics."),
+            "info": ([], "Read the diagnostic card lifecycle state."),
             "start": ([], "Activate read-only diagnostics."),
             "stop": ([], "Leave the shared driver running."),
         }, {})
+        schema["additionalProperties"] = False
+        action = schema["properties"]["action"]
+        action.update(default="summary", oneOf=[{"const": a, "title": a.capitalize()}
+                                                for a in action["enum"]])
         return [tool("health_check", "actuator", DESCRIPTION, schema)]
 
     def start(self):
         pass
 
     def stop(self):
-        pass
+        self._state = "idle"
 
     def dispatch(self, action, args):
-        if action in ("start", "stop"):
-            return {"state": "started" if action == "start" else "stopped"}
-        if action not in ("summary", "info"):
+        if set(args) - {"_tool_name", "instance_id", "action"}:
+            raise ValueError("health_check does not accept action parameters")
+        if action == "start":
+            self._state = "ready"
+        elif action == "stop":
+            self.stop()
+        if action in ("info", "start", "stop"):
+            return {"state": self._state}
+        if action != "summary":
             raise ValueError("Unknown health_check action")
         return self.summary()
 
@@ -37,6 +48,7 @@ class HealthCheck:
         runtime = self.runtime
         blockers = []
         result = dict(ready=False, connected=False, fresh=False, can_interface=runtime.config.get("can_interface", "can0"),
+                      motion_enabled=None, busy=None,
                       firmware=None, control_mode=None, teach_status=None, arm_status=None,
                       error_code=None, motor_faults=None, motors=None, gripper=None,
                       frame_age_ms={}, blockers=blockers)
@@ -68,10 +80,7 @@ class HealthCheck:
                               control_mode=state.control_mode, teach_status=state.teach_status,
                               arm_status=state.arm_status, error_code=state.error_code,
                               motor_faults=list(state.motor_faults))
-                try:
-                    ready_to_move(state)
-                except RuntimeError:
-                    blockers.append("Check CAN control mode, teaching status, six enables and motor faults")
+                ready_to_move(state)
             except Exception as exc:
                 blockers.append("Arm: " + public_error(exc))
             result.update(motion_enabled=runtime.motion_enabled, busy=runtime.gate.locked())

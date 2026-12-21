@@ -1,6 +1,7 @@
 """No CAN device or controller commands needed."""
 from concurrent.futures import ThreadPoolExecutor
 import threading
+import pytest
 import time
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -43,11 +44,19 @@ def test_health_check_read_only():
     runtime, card = setup_card()
     bundle = DriverBundle([card])
     bundle.start_all()
-    result = bundle.dispatch("health_check", {"action": "summary"})
+    def call(action, **kwargs):
+        return bundle.dispatch("health_check", {"action": action, **kwargs})
+
+    assert call("info") == {"state": "idle"}
+    assert call("start") == call("info") == {"state": "ready"}
+    with pytest.raises(ValueError):
+        call("summary", unexpected=True)
+    result = call("summary")
     assert result["ready"] and result["fresh"]
     assert result["motors"][5]["bus_voltage_v"] == 24.2
     assert len(result["frame_age_ms"]) == 10
     assert result["firmware"] is None
+    assert call("stop") == call("stop") == call("info") == {"state": "idle"}
     bundle.stop_all()
     assert runtime.motion_enabled and not runtime.closed
     runtime.factory.assert_not_called()
@@ -55,16 +64,30 @@ def test_health_check_read_only():
 
 def test_busy_stale_and_disconnected():
     runtime, card = setup_card()
+    keys = card.summary().keys()
     with ThreadPoolExecutor(max_workers=1) as pool:
         with runtime.connection_lock:
             result = pool.submit(card.summary).result(timeout=1)
+            assert result.keys() == keys
             assert not result["ready"] and "Connection changing" in result["blockers"][0]
     runtime.driver.arm.frame_times[0x262] -= 1
     result = card.summary()
     assert not result["ready"] and not result["fresh"] and result["motors"] is None
     runtime.driver = None
     assert not card.summary()["connected"]
+    assert card.summary().keys() == keys
     runtime.factory.assert_not_called()
+
+
+def test_future_frame_and_teaching_block_readiness():
+    runtime, card = setup_card()
+    sdk = runtime.driver.arm
+    sdk.GetArmStatus().arm_status._teach_status = "RECORDING"
+    assert "Teaching recording" in card.summary()["blockers"][0]
+    sdk.frame_times[0x261] += .3
+    assert not card.summary()["fresh"]
+    # Existing control reads retain their clock-skew tolerance.
+    assert runtime.driver.get_state().teach_status == "RECORDING"
 
 
 def test_faults_and_permission_are_independent():

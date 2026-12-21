@@ -59,6 +59,14 @@ in the future, or not a complete JPEG are dropped; `info` reports per view how
 many frames were relayed and dropped by reason, so a source on a different
 clock shows up there instead of as a silently empty feed.
 
+## Read-only health_check
+
+Use `summary` on an existing connection. It checks the ten required CAN frames
+(500 ms maximum age), six drives, gripper, current permission and driver activity.
+`fresh` describes arm feedback. Inspect `blockers` for missing prerequisites.
+`ready` is advisory only and grants no motion permission. Firmware is null
+when unavailable from cache. `info` reports card lifecycle only.
+
 ## Monitoring and ACP
 
 Joints publishes the official PiPER chain at 10 Hz, with measured radians and
