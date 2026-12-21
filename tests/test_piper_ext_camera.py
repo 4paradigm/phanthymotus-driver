@@ -60,6 +60,7 @@ class FakeCameraSession:
             "width": 1280 if self.routes.get(instance_id) == "rgb" else 640,
             "height": 720 if self.routes.get(instance_id) == "rgb" else 480,
             "fps": 15 if active else 0,
+            "last_frame_age_s": 0.05 if active else None,
             "metadata": (
                 {"K": [600.0, 0, 320.0, 0, 600.0, 240.0, 0, 0, 1], "D": [0.0] * 5, "distortion_model": "pinhole"}
                 if active
@@ -154,11 +155,12 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
         child = session._snapshot()
         child["cam"].last_frame = time.monotonic()
         child["cam"].frames = 7
-        report = camera._build_worker_status(child, {}, {"rgb": {"fps": 15}}, None)
+        report = camera._build_worker_status(child, {"profiles": {"rgb": {"fps": 15}}}, None)
         session._observe(report)
         status = session.status_for("cam")
         self.assertTrue(status["fresh"])
-        self.assertEqual(status["last_frame_age_s"], status["age_s"])
+        self.assertIsNotNone(status["last_frame_age_s"])
+        self.assertNotIn("age_s", status)
         route.last_frame -= camera.STALE_SECONDS
         self.assertIn("stalled", session.status_for("cam")["error"])
         self.assertIn("stalled", session._watchdog(time.monotonic(), route.requested))
@@ -301,7 +303,7 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
                 raise RuntimeError("USB disconnected")
             routes["cam1"].frames = 5
             routes["cam1"].last_frame = time.monotonic()
-            sq.put(camera._build_worker_status(routes, {}, {}, None))
+            sq.put(camera._build_worker_status(routes, {}, None))
 
         with patch.object(camera, "_capture_once", side_effect=fake_once):
             _capture_worker("piper", "263122075308", {"cam1": _Route("rgb", time.monotonic())}, cmds, quit_ev, status_q, domain_id=42)
@@ -471,6 +473,24 @@ class PiperExtCameraTests(unittest.TestCase):
         self.assertGreater(len(blob), 0)
         with self.assertRaises(ValueError):
             encode_depth(np.zeros((10, 10), dtype=np.uint16), 0.001)
+
+    def test_supervise_throttles_repeated_worker_error_logs(self):
+        session = SharedRealSenseSession("piper", "263122075308")
+        session._routes["cam1"] = _Route("depth", requested=0.0)
+        attempts = [0]
+
+        def fail_worker():
+            attempts[0] += 1
+            if attempts[0] >= 13:
+                session._stop.set()
+            raise RuntimeError("depth startup timed out")
+
+        with patch.object(session, "_run_worker", side_effect=fail_worker), \
+             patch.object(session._stop, "wait", return_value=False), \
+             patch.object(camera.log, "warning") as warn:
+            session._supervise()
+        # Logged on 1st failure and 12th repeat only (not 13 times).
+        self.assertEqual(warn.call_count, 2)
 
     def test_unknown_tool_returns_none_without_instance_id(self):
         plugin = PiperExtCameraPlugin(namespace="piper", enumerator=lambda: [])

@@ -189,51 +189,28 @@ def _capture_worker(
         except Exception as exc:
             for r in routes.values():
                 r.last_frame = None
-            _push_status(
-                status_queue,
-                _build_worker_status(
-                    routes,
-                    last_state["metadata"],
-                    last_state["profiles"],
-                    str(exc),
-                    device_name=last_state["device_name"],
-                    usb_type=last_state["usb_type"],
-                    depth_scale_m=last_state["depth_scale_m"],
-                ),
-            )
+            _push_status(status_queue, _build_worker_status(routes, last_state, str(exc)))
             if quit_event.wait(2.0):
                 break
 
 
 def _build_worker_status(
     routes: dict[str, _Route],
-    metadata: dict[str, dict[str, Any]],
-    profiles: dict[str, dict[str, int]],
+    state: dict[str, Any],
     error: str | None,
-    *,
-    device_name: str | None = None,
-    usb_type: str | None = None,
-    depth_scale_m: float | None = None,
 ) -> dict[str, Any]:
-    now = time.monotonic()
     return {
         "routes": {
-            k: {
-                "channel": r.channel,
-                "frames": r.frames,
-                "generation": r.generation,
-                "last_frame": r.last_frame,
-                "timeout_error": r.timeout(now),
-            }
+            k: {"channel": r.channel, "frames": r.frames, "generation": r.generation, "last_frame": r.last_frame}
             for k, r in routes.items()
         },
-        "metadata": metadata,
-        "profiles": profiles,
-        "device_name": device_name,
-        "usb_type": usb_type,
-        "depth_scale_m": depth_scale_m,
+        "metadata": state.get("metadata", {}),
+        "profiles": state.get("profiles", {}),
+        "device_name": state.get("device_name"),
+        "usb_type": state.get("usb_type"),
+        "depth_scale_m": state.get("depth_scale_m"),
         "error": error,
-        "reported_at": now,
+        "reported_at": time.monotonic(),
     }
 
 
@@ -313,12 +290,8 @@ def _capture_once(
             except Exception:
                 metadata[ch] = {}
 
-        if last_state is not None:
-            last_state["metadata"] = metadata
-            last_state["profiles"] = profiles
-            last_state["device_name"] = device_name
-            last_state["usb_type"] = usb_type
-            last_state["depth_scale_m"] = scale
+        state = last_state if last_state is not None else {}
+        state.update(metadata=metadata, profiles=profiles, device_name=device_name, usb_type=usb_type, depth_scale_m=scale)
 
         rclpy.init(domain_id=domain_id)
         rclpy_started = True
@@ -329,13 +302,7 @@ def _capture_once(
         for r in routes.values():
             r.requested = now_mono
         last_report = 0.0
-        _push_status(
-            status_queue,
-            _build_worker_status(
-                routes, metadata, profiles, None,
-                device_name=device_name, usb_type=usb_type, depth_scale_m=scale,
-            ),
-        )
+        _push_status(status_queue, _build_worker_status(routes, state, None))
 
         while not quit_event.is_set():
             _drain_commands(commands, routes)
@@ -406,13 +373,7 @@ def _capture_once(
                     route.last_frame = time.monotonic()
 
             if now_mono - last_report >= 0.2:
-                _push_status(
-                    status_queue,
-                    _build_worker_status(
-                        routes, metadata, profiles, None,
-                        device_name=device_name, usb_type=usb_type, depth_scale_m=scale,
-                    ),
-                )
+                _push_status(status_queue, _build_worker_status(routes, state, None))
                 last_report = now_mono
     finally:
         if ros_node is not None:
@@ -565,17 +526,29 @@ class SharedRealSenseSession:
     def _supervise(self) -> None:
         # Only this thread owns the process and queues. No joins in dispatch,
         # and no replacement until the previous USB owner has been reaped.
+        last_logged: str | None = None
+        repeat_count = 0
         while not self._stop.is_set():
             try:
                 with self._lock:
                     busy = self._usb_busy()
                 if not busy:
                     self._run_worker()
+                    last_logged = None
+                    repeat_count = 0
             except Exception as exc:
+                msg = " ".join(str(exc).splitlines())[:300]
                 with self._lock:
                     self._error = str(exc)
                 if not self._stop.is_set():
-                    log.warning("RealSense worker: %s", " ".join(str(exc).splitlines())[:300])
+                    if msg != last_logged:
+                        last_logged = msg
+                        repeat_count = 1
+                        log.warning("RealSense worker: %s", msg)
+                    else:
+                        repeat_count += 1
+                        if repeat_count % 12 == 0:
+                            log.warning("RealSense worker (repeated %dx): %s", repeat_count, msg)
             if self._stop.wait(self.RESTART_BACKOFF_S):
                 return
 
@@ -648,14 +621,15 @@ class SharedRealSenseSession:
                 state = "running" if fresh else "starting"
             age = None if last is None else round(max(0.0, now - last), 3)
             prof = self._status.get("profiles", {}).get(channel, {})
+            default_w = RGB_USB3_WIDTH if channel == "rgb" else DEPTH_WIDTH
+            default_h = RGB_USB3_HEIGHT if channel == "rgb" else DEPTH_HEIGHT
             return {
                 "state": state,
                 "fresh": fresh,
-                "age_s": age,
                 "last_frame_age_s": age,
                 "frames_published": route.frames if route else 0,
-                "width": prof.get("width", DEPTH_WIDTH),
-                "height": prof.get("height", DEPTH_HEIGHT),
+                "width": prof.get("width", default_w),
+                "height": prof.get("height", default_h),
                 "fps": prof.get("fps", 0) if fresh else 0,
                 "device_name": self._status.get("device_name"),
                 "serial_number": self.serial_number,
@@ -830,14 +804,13 @@ class PiperExtCameraPlugin:
         status = (
             self._sessions[serial].status_for(instance_id)
             if serial and serial in self._sessions
-            else {"state": "idle", "fresh": False, "frames_published": 0}
+            else {"state": "idle", "fresh": False, "last_frame_age_s": None, "frames_published": 0}
         )
         metadata = dict(status.pop("metadata", None) or {})
         topic_out = self._topic(instance_id, channel)
         out = topic_out[0]
         return {
             **status,
-            "last_frame_age_s": status.get("last_frame_age_s"),
             **stream_semantics(self._namespace, cfg.get("device_path", "").removeprefix("realsense://"), channel),
             "channel": channel,
             "device_path": cfg.get("device_path", ""),

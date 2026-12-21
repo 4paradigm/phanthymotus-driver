@@ -1,7 +1,8 @@
 # PiPER arm control and monitoring
 
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
-**On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).
+**On camera** (`piper_camera_live`), **Depth camera** (`piper_camera_depth`),
+and **External RealSense** (`ext_camera`).
 The three sensors are read-only. They share the existing driver lifecycle and
 keep monitoring when the control card stops. No Parameters or
 `state/parameters` stream is published; **Get status** returns feedback, limits,
@@ -173,10 +174,11 @@ binding; generic `video-index0` may select a depth interface.
 `realman/rm75_6f_v`: select a RealSense by serial (`realsense://<serial>`) and
 one channel (`rgb`, `depth`, or `infrared`) per card. Multiple cards on the same
 serial share one spawned capture worker (`mp.get_context("spawn")`) so USB stalls
-are isolated from the CAN arm driver. Because `deploy/service.yml` already grants
-non-privileged `/dev:/dev:ro`, `c 81:* rw`, `c 189:* rw`, and `/dev/shm` tmpfs,
-`ext_camera` works out of the box with `run-pr-image.sh` and supports USB
-re-enumeration without recreating the container.
+are isolated from the CAN arm driver. Because `deploy/service.yml` grants non-privileged `/dev:/dev:ro`, `c 81:* rw`,
+`c 189:* rw`, and `/dev/shm` tmpfs, `ext_camera` starts idle and opens a
+RealSense only after the operator selects a serial (`realsense://<serial>`) and
+starts the card; the capture worker retries the same serial in code on
+disconnect (physical USB replug remains an on-site verification item).
 
 The legacy single-instance `piper_camera_depth` card remains available behind
 both `PIPER_CAMERA_ENABLED=1` and `PIPER_DEPTH_ENABLED=1` (via `deploy/depth.compose.yml`, which still requires
