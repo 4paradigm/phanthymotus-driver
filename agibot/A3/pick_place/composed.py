@@ -66,7 +66,7 @@ class ExistingCardExecutor:
             "right": [target[name] for name in RIGHT_ARM],
             "duration_ms": burst_ms,
         })
-        if not isinstance(result, dict) or result.get("state") == "rejected":
+        if not isinstance(result, dict) or result.get("state") != "published" or result.get("ok") is False:
             reason = result.get("reason", result.get("code", "arm_control rejected")) if isinstance(result, dict) else "invalid arm_control result"
             raise RuntimeError(reason)
         status["arm_calls"] += 1
@@ -126,7 +126,7 @@ class ExistingCardExecutor:
             result = self.hand.dispatch("send", {
                 "right": profile, "hand_type": "O10Hand", "duration_ms": hand_ms,
             })
-            if not isinstance(result, dict) or result.get("state") == "rejected":
+            if not isinstance(result, dict) or result.get("state") != "published" or result.get("ok") is False:
                 reason = result.get("reason", result.get("code", "hand_control rejected")) if isinstance(result, dict) else "invalid hand_control result"
                 raise RuntimeError(reason)
             status["hand_calls"] += 1

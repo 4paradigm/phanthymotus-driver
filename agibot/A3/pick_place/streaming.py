@@ -111,7 +111,7 @@ class ObservationHistory:
         # A temporary cache contains only the matched pair. Existing geometry
         # validation still requires explicit registration/calibration evidence.
         cache = LatestFrameCache(clock=lambda: 0.)
-        capture_time = max(stamp, depth_stamp) / 1e9
+        capture_time = max(stamp / 1e9, depth_stamp / 1e9, vop["image_stamp"])
         adapter = CachedInputs(SimpleNamespace(latest_frames=cache), clock=lambda: capture_time)
         cache.put("camera_" + RGB, rgb)
         cache.put("camera_" + DEPTH, depth)

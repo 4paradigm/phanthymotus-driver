@@ -28,3 +28,11 @@ ADU 实测（单画布 VOP）：RGB HAL 约 30 Hz，压缩 RGB 在 domain 232/42
 vision.json 须提供 topics（键 chest_front_d457_rgb、chest_front_d457_depth、vop）、profile、provenance、target_label、place_id。provenance 和 profile 必须是当前相机真实配准与标定；脚本不会将未配准深度冒充已配准。joints.json 须提供 groups，arm/hand/neck/waist/leg 每项含 topic、unit，以及实际需要的 aliases、layout、trailing_positions。参考已有录制样本的字段，勿将样本的实测标定或单位未经确认直接套用到另一机器。输入桥每个来源只保留最新待发送消息，过载丢弃计数显示为 replaced；关联缺帧时等待，不复用不匹配的深度。
 
 动态目标测试覆盖模拟位置变化、目标丢失后恢复、异常位置跳变、观测过期、停止和代理碰撞。目标超过 10 cm 单次跳变或会话超过 90 秒会终止虚拟伺服。该阈值仅为初版离线配置，需真实场地验收前复核。真实视觉伺服执行器仍待开发与受监督验证。
+
+## 第三轮：抓取执行编排离线集成
+
+新增 `servo_composed_prepare` / `servo_composed_step` / `servo_composed_status` / `servo_composed_cancel`。先 `offline/prepare`，再 prepare 编排，随后按 5 Hz 持续提供带源时间的观测并 step。编排复用 ExistingCardExecutor 的 arm_control/hand_control/mc_mode 调用契约；公开入口仅构造模拟卡片，不能调用真实硬件。依次张手、接近、抓取、闭手、抬升 25 mm、验证，输出模拟调用计数。每次发送前后检查右臂跟踪误差，超过 0.03 rad 终止；缺失视觉时经过碰撞检查后保持反馈姿态，持续 1 s 超时终止；取消阻止后续发送。发送间隔 200 ms 为离线检查目标，实际 arm_control 的 100 Hz 连续 DDS 指令由原卡片负责，真机存在发送窗口间隙和转入阻尼的问题，需先验证控制权与连续保持策略。
+
+视觉验证以闭手后记录的目标表面点和末端位置为基准，抬升后要求新图像时间、目标类别一致、目标和末端位移一致且达到高度阈值；无对应移动给出 not_confirmed。该方法仍不能独立证明夹持，缺少手部身份跟踪和触觉/力反馈。模拟随手移动仅是合成反馈，请勿计为实际抓取成功。当前只验证抓取和抬升；放置/退回仍使用原离线全路径功能。
+
+旧杯子样本实测离线编排在 tick 79 到达接近点，121 闭手后转抬升，141 进入验证，142 完成（约 28.4 s 虚拟时间）。重复真实静态图像得到 not_confirmed，合成随手移动的目标点得到 simulated_visual_consistent，两者真实硬件命令均为 0。真机需补充实测实时关节与完整体姿、目标身份、闭手前后碰撞几何、硬件连续保持/急停和恢复；不应把模拟手型或相同样本直接用于真实执行。

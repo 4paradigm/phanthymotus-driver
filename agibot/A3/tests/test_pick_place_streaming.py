@@ -93,6 +93,12 @@ class StreamTests(unittest.TestCase):
         self.card.dispatch("stream_reset", {})
         self.assertEqual(self.card.dispatch("stream_joint_match", {})["code"], "VISUAL_FEEDBACK_MISSING")
 
+    def test_subnanosecond_rounding_does_not_look_future(self):
+        self.now = 1024.12
+        stamp = 1024.0000000001
+        self.pair(stamp, 1000, skew=0.)
+        self.assertTrue(self.observe(stamp)["ok"])
+
     def test_history_capacity_and_conflicting_stamp(self):
         history = ObservationHistory(lambda: self.now, capacity=2)
         for stamp in (100., 100.1, 100.2):

@@ -46,6 +46,7 @@ class PickPlacePlugin:
         self.observation_history = None
         self.visual_servo = None
         self.joint_history = None
+        self.servo_composed = None
 
     def get_tool(self):
         actions = {
@@ -58,6 +59,10 @@ class PickPlacePlugin:
             "stream_reset": ([], "Clear visual feedback and historical frames"),
             "stream_joint": (["joint_group"], "Store raw timestamped joint group for observation association"),
             "stream_joint_match": ([], "Associate joint states to latest visual feedback; no motion"),
+            "servo_composed_prepare": ([], "Prepare offline card integration using simulated controls"),
+            "servo_composed_step": ([], "Advance offline approach, grasp, lift and verification"),
+            "servo_composed_status": ([], "Read offline composed execution state"),
+            "servo_composed_cancel": ([], "Cancel offline composed execution"),
             "servo_prepare": ([], "Initialize offline servo from checked replay scene"),
             "servo_step": ([], "Consume fresh visual feedback at up to 5 Hz; virtual approach only"),
             "servo_status": ([], "Read virtual servo state"),
@@ -117,12 +122,15 @@ class PickPlacePlugin:
             self.observation_history = None
             self.visual_servo = None
             self.joint_history = None
+            self.servo_composed = None
             self.requests.clear()
             self.cancel_event = threading.Event()
 
     def stop(self):
         with self.lock:
             self.closed = True
+            if self.servo_composed is not None:
+                self.servo_composed.cancel()
             if self.visual_servo is not None:
                 self.visual_servo.cancel()
             self.cancel_event.set()
@@ -152,6 +160,27 @@ class PickPlacePlugin:
             if action == "stop":
                 self.stop()
                 return {"state": "idle"}
+            if action in ("servo_composed_prepare", "servo_composed_step", "servo_composed_status", "servo_composed_cancel"):
+                if self.closed:
+                    return {"ok": False, "code": "PLUGIN_STOPPED"}
+                if action == "servo_composed_prepare":
+                    if self.offline_session is None or self.offline_session.plan is None:
+                        return {"ok": False, "code": "OFFLINE_PREPARE_REQUIRED"}
+                    from .servo_composed import ServoCardSession
+                    session = self.offline_session
+                    self.servo_composed = ServoCardSession.offline(session.runner.model, session.runner.checker,
+                                                                  session.plan["start"], self.clock)
+                if self.servo_composed is None:
+                    return {"ok": False, "code": "SERVO_PREPARE_REQUIRED"}
+                if action == "servo_composed_cancel":
+                    return self.servo_composed.cancel()
+                if action == "servo_composed_step":
+                    feedback = self.observation_history.status()["latest_feedback"] if self.observation_history else None
+                    if feedback and self.joint_history is not None and self.joint_history.match(
+                            feedback["image_stamp"], self.servo_composed.model) is None:
+                        feedback = None
+                    return self.servo_composed.step(feedback)
+                return self.servo_composed.snapshot()
             if action in ("stream_joint", "stream_joint_match"):
                 if self.closed:
                     return {"ok": False, "code": "PLUGIN_STOPPED"}
@@ -227,6 +256,7 @@ class PickPlacePlugin:
                 operation = args.get("operation")
                 if operation == "prepare":
                     self.visual_servo = None
+                    self.servo_composed = None
                 if operation in ("prepare", "step"):
                     if self.closed:
                         return {"ok": False, "code": "PLUGIN_STOPPED"}
@@ -256,6 +286,10 @@ class PickPlacePlugin:
             if action == "status":
                 return self._status()
             if action == "cancel":
+                if self.servo_composed is not None:
+                    self.servo_composed.cancel()
+                if self.visual_servo is not None:
+                    self.visual_servo.cancel()
                 self.cancel_event.set()
                 if self.task and self.task["state"] in ("simulating", "executing"):
                     self.task["control_state"] = "stopping"
