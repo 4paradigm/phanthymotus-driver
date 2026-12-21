@@ -1,6 +1,20 @@
-ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
-FROM ${ROS_BASE_IMAGE}
+ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
+# Pin the shared base for the ARM64 ROS / CPython ABI. On a ros-base update,
+# test its digest via --build-arg ROS_BASE_IMAGE, recheck wheels, media and
+# --image on ARM64, then update the digest here with the test results.
+FROM ${ROS_BASE_IMAGE} AS ros-base
 ARG PYPI_MIRROR=https://pypi.org/simple/
+
+# Install the locked wheels outside the system prefix. Export only the
+# runtime files and their matching RECORDs, keeping pip's input tree intact.
+FROM ros-base AS numerical
+COPY requirements-teleop.txt /tmp/requirements-teleop.txt
+RUN python3 -m pip install --root=/wheels --ignore-installed --no-cache-dir --no-compile \
+        --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} -r /tmp/requirements-teleop.txt
+COPY image/numerical_runtime.py /tmp/numerical_runtime.py
+RUN python3 -B /tmp/numerical_runtime.py
+
+FROM ros-base AS driver
 ARG A3_AIMDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/agibot/a3_aimdk-3.2.0-py3-none-any.whl
 ARG A3_AIMDK_SHA256=2ce4ede82a5e82f4724414c0cb82f9966538b7232eef6cf70c96c1b6dd55edb4
 
@@ -14,13 +28,16 @@ ARG A3_AIMDK_SHA256=2ce4ede82a5e82f4724414c0cb82f9966538b7232eef6cf70c96c1b6dd55
 # binary artifact to Git. ros2_plugin_proto remains built from this source tree.
 # Camera conversion is performed by the host Jazzy relay in the deployed
 # service. The driver uses Pillow only for the map PNGs from the A3 RPCs.
-# A manually selected non-relay development run must provide numpy/OpenCV in
+# A manually selected non-relay development run must provide OpenCV in
 # that interpreter before using the local re-encoding fallback.
 COPY requirements.txt /tmp/agibot-a3-requirements.txt
 RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_URL}', '/tmp/a3_aimdk-3.2.0-py3-none-any.whl')" && \
     echo "${A3_AIMDK_SHA256}  /tmp/a3_aimdk-3.2.0-py3-none-any.whl" | sha256sum -c - && \
     pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl && \
     rm -f /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl
+# All A3 cards and the teleop children use the same NumPy 2 interpreter.
+COPY --from=numerical /runtime/ /
+RUN python3 -m pip check
 COPY audio_msgs/ /tmp/a3_ws/src/audio_msgs/
 COPY ros2_plugin_proto/ /tmp/a3_ws/src/ros2_plugin_proto/
 RUN cd /tmp/a3_ws && \
@@ -29,8 +46,23 @@ RUN cd /tmp/a3_ws && \
     rm -rf src build log
 
 WORKDIR /work
+# vision_capture muxes H.264/AAC with ffmpeg.  The shared ros-base image only
+# has unsigned apt sources, so ffmpeg comes from the imageio-ffmpeg wheel pinned
+# by hash in requirements.media.lock (see that file).  pip fetches it from the
+# same ${PYPI_MIRROR} as the other wheels and --require-hashes refuses any file
+# whose sha256 differs.  av_recording.py locates the binary through
+# imageio_ffmpeg.get_ffmpeg_exe(); the build fails if it lacks either encoder.
+COPY requirements.media.lock /tmp/agibot-a3-requirements.media.lock
+RUN pip3 install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
+        --progress-bar off -i ${PYPI_MIRROR} -r /tmp/agibot-a3-requirements.media.lock && \
+    rm -f /tmp/agibot-a3-requirements.media.lock && \
+    python3 -c "import imageio_ffmpeg, subprocess; out = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-hide_banner', '-encoders'], check=True, capture_output=True, text=True).stdout; missing = [name for name in (' libx264 ', ' aac ') if name not in out]; assert not missing, f'ffmpeg lacks encoders {missing}'"
 COPY common/ /work/common/
-COPY main.py device.py spatial_cloud.py domain_bridge.py config.yaml driver.yaml /work/agibot/A3/
+COPY main.py device.py cameras.py face_play.py spatial_cloud.py vision_capture.py av_recording.py media_collect.py latest_frames.py domain_bridge.py skill_state.py config.yaml driver.yaml /work/agibot/A3/
+# The repository's sibling-import check requires explicit source names.
+# A3 image tests compare this list with all runtime teleop_*.py files.
+COPY teleop_bridge.py teleop_card.py teleop_executor.py teleop_kinematics.py teleop_local_ik.py teleop_mapping.py teleop_output.py teleop_pipeline.py teleop_process.py teleop_selfcheck.py teleop_session.py teleop_trace.py teleop_worker.py /work/agibot/A3/
+COPY teleop_motion_player.py teleop_replay.py teleop_trajectory.py teaching.py prepare_joint_msgs.sh start.sh /work/agibot/A3/
 COPY zenoh_bridge.sh jazzy_relay.py jazzy_relay.sh /work/agibot/A3/
 RUN chmod 0755 /work/agibot/A3/zenoh_bridge.sh /work/agibot/A3/jazzy_relay.sh
 COPY resource/ /work/agibot/A3/resource/
@@ -46,5 +78,6 @@ COPY deploy/ /deploy/
 # logsafe scrubs them anyway, but the fleet contract (README_dev, 11 drivers)
 # is to keep raw rclpy output plain so every consumer sees identical records.
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 PYTHONPATH=/work
+RUN PYTHONDONTWRITEBYTECODE=1 /bin/bash -c 'set -e; source /opt/ros/humble/setup.bash; source /tmp/a3_ws/install/setup.bash; python3 -m agibot.A3.teleop_selfcheck --image'
 EXPOSE 15719
-CMD ["/bin/bash", "-c", "set -e; source /opt/ros/humble/setup.bash; source /tmp/a3_ws/install/setup.bash; if [ \"${A3_JAZZY_RELAY:-0}\" = 1 ]; then python3 -c 'import sys; sys.path.insert(0, \"/work/agibot/A3\"); import main; main._select_profile()'; if ! /work/agibot/A3/jazzy_relay.sh start; then echo '[fatal] host Jazzy relay is required for A3 cameras; provision host Jazzy Python with numpy and cv2 before deployment' >&2; exit 1; fi; trap '/work/agibot/A3/jazzy_relay.sh stop || true' EXIT; fi; python3 -c 'from audio_msgs.msg import AudioCapture, AudioPlayback; print(\"[audio] audio_msgs AudioCapture/AudioPlayback available\", flush=True)' || { echo '[warn] A3 audio_msgs unavailable — mic/speaker degraded'; }; python3 -c 'from ros2_plugin_proto.msg import RosMsgWrapper; print(\"[ros2_plugin_proto] RosMsgWrapper available\", flush=True)' || { echo '[warn] ros2_plugin_proto unavailable — wrapper command cards degraded'; }; python3 -c 'from aimdk.protocol.hal.bms.hal_bms_channel_pb2 import BmsStateChannel; from aimdk.protocol.hal.state.hal_state_channel_pb2 import EmergencyStateChannel; print(\"[a3_aimdk] 3.2.0 protobuf available\", flush=True)' || { echo '[warn] a3_aimdk protobuf import failed — battery/estop degraded'; }; python3 /work/agibot/A3/main.py"]
+CMD ["/bin/bash", "/work/agibot/A3/start.sh"]
