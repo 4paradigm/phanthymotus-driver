@@ -117,7 +117,7 @@ class InexWaistSession:
         if acquire:
             reply = await self.rpc(
                 "session/acquire",
-                {"name": "Motus Helios Waist (dev)", "force": False},
+                {"name": "Motus Helios Waist", "force": False},
                 lease=False,
             )
             if reply.get("mine") is not True:
@@ -506,6 +506,8 @@ class InexWaistSession:
             raise WaistMotionCancelled("motion cancelled before start")
         try:
             await self._native_command("start")
+            if not cancel.is_set():
+                await self.renew_lease()
         except (Exception, asyncio.CancelledError):
             await self.safe_stop()
             raise
@@ -599,7 +601,7 @@ class InexWaistController:
         self.url = _validate_url(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
         self.sdk_root = os.environ.get("HELIOS_INEX_SDK_ROOT", "/opt/helios-inex-sdk")
         self.machine_id_file = os.environ.get(
-            "HELIOS_MACHINE_ID_FILE", "/opt/helios-machine-id"
+            "HELIOS_MACHINE_ID_FILE", "/opt/helios-inex-config/machine_id"
         )
         self.timeout = float(config.get("motion_timeout_s", 60))
         self.start_timeout = float(config.get("start_timeout_s", 4))

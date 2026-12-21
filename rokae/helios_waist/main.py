@@ -9,10 +9,9 @@ import signal
 import threading
 from http.server import ThreadingHTTPServer
 
-from common.vendor_runtime import DriverBundle, load_config, make_handler
+from common.vendor_runtime import DriverBundle, load_config, make_handler, start_registration
 
 from .card import WaistCard
-from .registration import start_registration
 
 
 def main():
@@ -32,7 +31,7 @@ def main():
     try:
         bundle.start_all()
         start_registration(port, config, "rokae-helios-waist-driver",
-                           ca_cert=os.environ.get("AGENT_CORE_CA_CERT"))
+                           ca_cert=os.environ.get("AGENT_CORE_CA_CERT", ""))
         print(f"[waist] MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:

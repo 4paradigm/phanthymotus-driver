@@ -356,6 +356,8 @@ def start_registration(
     config: dict,
     driver_id: str,
     advertise_host: str = "localhost",
+    *,
+    ca_cert: str | None = None,
 ) -> None:
     import ssl
     import time
@@ -369,9 +371,20 @@ def start_registration(
         "transport": "http",
         "category": "driver",
     }).encode()
-    context = ssl.create_default_context()
+    if ca_cert is not None:
+        if not ca_cert or not url.lower().startswith("https://"):
+            print("[register] HTTPS and a CA file are required; skipping registration", flush=True)
+            return
+        try:
+            context = ssl.create_default_context(cafile=ca_cert)
+        except (OSError, ValueError):
+            print("[register] cannot load CA file; skipping registration", flush=True)
+            return
+    else:
+        context = ssl.create_default_context()
     context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    if ca_cert is None:
+        context.verify_mode = ssl.CERT_NONE
 
     def loop():
         announced = False

@@ -104,7 +104,7 @@ def main():
 
         try:
             os.environ["INEX_CONNECT"] = f"tcp/{host}:7447"
-            machine_id = os.environ.get("HELIOS_MACHINE_ID_FILE", "/opt/helios-machine-id")
+            machine_id = os.environ["HELIOS_MACHINE_ID_FILE"]
             os.environ["INEX_MACHINE_ID"] = Path(machine_id).read_text().strip()
             _configure_sdk_logging()
             from inex import Client

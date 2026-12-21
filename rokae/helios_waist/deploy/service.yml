@@ -11,9 +11,11 @@ rokae-helios-waist:
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /opt/phanthy-motus/vendor/inex-sdk:/opt/helios-inex-sdk:ro
+    # This actuator requires a provisioned ID. Fail before registration rather
+    # than let Compose create a directory at the vendor's machine_id file path.
     - type: bind
       source: /opt/inex/config/machine_id
-      target: /opt/helios-machine-id
+      target: /opt/helios-inex-config/machine_id
       read_only: true
       bind:
         create_host_path: false
@@ -33,7 +35,7 @@ rokae-helios-waist:
     - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
     - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
     - HELIOS_INEX_SDK_ROOT=/opt/helios-inex-sdk
-    - HELIOS_MACHINE_ID_FILE=/opt/helios-machine-id
+    - HELIOS_MACHINE_ID_FILE=/opt/helios-inex-config/machine_id
     - AGENT_CORE_CA_CERT=/run/helios-core-ca/cert.pem
   logging:
     driver: local

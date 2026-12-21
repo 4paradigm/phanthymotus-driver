@@ -159,13 +159,16 @@ class WaistCard:
                 "speed": {
                     "type": "integer",
                     "minimum": self.min_speed,
+                    "maximum": self.max_speed,
+                    "default": self.default_speed,
+                    "description": "Speed percent for absolute and relative joint moves",
+                },
+                "preset_speed": {
+                    "type": "integer",
+                    "minimum": self.min_speed,
                     "maximum": self.preset_max_speed,
                     "default": self.default_speed,
-                    "description": (
-                        f"Speed percent {self.min_speed}-{self.max_speed} for "
-                        f"move_waist_absolute/move_waist_relative; {self.min_speed}-{self.preset_max_speed} "
-                        f"for set_leg_height/zero/rotation actions (default {self.default_speed}%)"
-                    ),
+                    "description": "Speed percent for leg lift, homing and yaw rotation",
                 },
                 "angle": {
                     "type": "number",
@@ -202,19 +205,19 @@ class WaistCard:
                     "within the soft limits",
                 ),
                 "set_leg_height": (
-                    ["height", "speed", "confirm_move"],
+                    ["height", "preset_speed", "confirm_move"],
                     f"Three-motor leg lift: {self._leg_note()}",
                 ),
                 "rotate_waist_absolute": (
-                    ["angle", "speed", "confirm_move"],
-                    "Absolute waist yaw angle in degrees; speed up to 100%",
+                    ["angle", "preset_speed", "confirm_move"],
+                    "Absolute waist yaw angle in degrees",
                 ),
                 "rotate_waist_relative": (
-                    ["angle", "speed", "confirm_move"],
-                    "Relative waist yaw offset in degrees; speed up to 100%",
+                    ["angle", "preset_speed", "confirm_move"],
+                    "Relative waist yaw offset in degrees",
                 ),
-                "home_waist_yaw": (["speed", "confirm_move"], "Move the waist yaw axis to 0 degrees"),
-                "home_leg_lift": (["speed", "confirm_move"], "Move the leg lift to height 0"),
+                "home_waist_yaw": (["preset_speed", "confirm_move"], "Move the waist yaw axis to 0 degrees"),
+                "home_leg_lift": (["preset_speed", "confirm_move"], "Move the leg lift to height 0"),
                 "request_stop": (
                     [],
                     "Request cancellation of the current waist motion; the original "
@@ -254,30 +257,30 @@ class WaistCard:
                 ),
             },
             "set_leg_height": {
-                "params": ["height", "speed", "confirm_move"],
+                "params": ["height", "preset_speed", "confirm_move"],
                 "description": (
                     f"Three-motor leg lift, height 0-100; speed "
                     f"{self.min_speed}-{self.preset_max_speed}%"
                 ),
             },
             "rotate_waist_absolute": {
-                "params": ["angle", "speed", "confirm_move"],
+                "params": ["angle", "preset_speed", "confirm_move"],
                 "description": (
                     f"Absolute yaw rotation; speed {self.min_speed}-{self.preset_max_speed}%"
                 ),
             },
             "rotate_waist_relative": {
-                "params": ["angle", "speed", "confirm_move"],
+                "params": ["angle", "preset_speed", "confirm_move"],
                 "description": (
                     f"Relative yaw rotation; speed {self.min_speed}-{self.preset_max_speed}%"
                 ),
             },
             "home_waist_yaw": {
-                "params": ["speed", "confirm_move"],
+                "params": ["preset_speed", "confirm_move"],
                 "description": "Move waist yaw axis to zero",
             },
             "home_leg_lift": {
-                "params": ["speed", "confirm_move"],
+                "params": ["preset_speed", "confirm_move"],
                 "description": "Move leg lift to height zero",
             },
             "request_stop": {
@@ -294,10 +297,10 @@ class WaistCard:
             "actuator",
             "ROKAE Helios four-axis waist: absolute/relative joint motion, leg "
             "lift presets, yaw rotation, zeroing, stop, power control and read-only status; "
-            "targets are constrained by iNex soft limits, waist moves at most "
-            f"{self.max_delta:.0f} deg per request, leg/zero presets at most "
-            f"{self.preset_max_delta:.0f} deg; waist moves are capped at "
-            f"{self.max_speed}% speed, leg/zero presets at {self.preset_max_speed}%.",
+            "all targets must satisfy live iNex soft limits. Per request: "
+            f"move_waist_* up to {self.max_delta:g} deg at {self.max_speed}% max; "
+            f"leg lift, homing and yaw rotation up to {self.preset_max_delta:g} deg "
+            f"at {self.preset_max_speed}% max. Default speed {self.default_speed}%.",
             schema,
         )
 
@@ -317,7 +320,9 @@ class WaistCard:
         with self._lock:
             self._accepting = False
             job = self._job
-            if job is not None and job["action"] not in POWER_ACTIONS:
+            if job is not None:
+                # A queued power command must not start after shutdown. Power
+                # already in progress still runs to completion.
                 job["cancel"].set()
             elif self._active and job is None:
                 self._cancel.set()
@@ -326,8 +331,13 @@ class WaistCard:
             # Do not block the MCP reply on the in-flight action's teardown
             # (safe_stop + lease release + ACP delivery can exceed the HTTP
             # timeout). The cancel was signalled above; the job's own completion
-            # reports the teardown. Non-waiting shutdown lets stop() return now.
-            pool.shutdown(wait=False, cancel_futures=True)
+            # reports the teardown.
+            # Never cancel_futures=True: _start_job sets _active=True and submits
+            # under the lock, and only _run_job's finally clears _active. With
+            # max_workers=1 there is at most one job, so cancelling a not-yet-
+            # started future would leave _active/_job stuck forever ("another
+            # waist action is active" until restart) with no completion ever.
+            pool.shutdown(wait=False)
         with self._lock:
             active = self._active
         if not active:
@@ -345,6 +355,12 @@ class WaistCard:
             return self.stop()
         if action == "request_stop":
             return self._request_stop()
+        # Older canvases send speed for presets. Normalize before validation.
+        if "preset_speed" in args:
+            if action not in (*LEG_ACTIONS, *ROTATION_ACTIONS) or "speed" in args:
+                raise ValueError("preset_speed is only valid for presets without speed")
+            args = dict(args)
+            args["speed"] = args.pop("preset_speed")
         if action in (*MOVES, "set_leg_height"):
             self._validate_move_args(action, args)
             if self.async_actions:
@@ -471,6 +487,8 @@ class WaistCard:
         action, args, cancel = job["action"], job["args"], job["cancel"]
         status, result = "error", {}
         try:
+            if cancel.is_set():
+                raise WaistMotionCancelled("action cancelled before start")
             if action in MOVES or action in LEG_ACTIONS or action in ROTATION_ACTIONS:
                 result = self._execute_move(action, args, cancel)
             else:

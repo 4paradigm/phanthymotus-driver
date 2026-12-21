@@ -195,6 +195,23 @@ def test_acquire_failure_closes_partial_session(monkeypatch):
     assert backend._session is None and backend._loop is None
 
 
+def test_lease_loss_after_start_halts_motion():
+    async def run():
+        session = controller.InexWaistSession()
+        session.sample = AsyncMock(return_value=SimpleNamespace(not_ready=None))
+        session.rpc = AsyncMock(return_value={})
+        session._native_command = AsyncMock(return_value={})
+        session.renew_lease = AsyncMock(side_effect=RuntimeError("lease lost"))
+        session.safe_stop = AsyncMock()
+        with pytest.raises(RuntimeError, match="lease lost"):
+            await session.move([0, 0, 0, 3], 5, threading.Event(), timeout=10,
+                               start_timeout=2, tolerance=1)
+        assert session._native_command.await_args.args == ("start",)
+        session.safe_stop.assert_awaited_once()
+
+    asyncio.run(run())
+
+
 def test_cancelled_motion_coroutine_runs_safe_stop():
     async def run():
         session = controller.InexWaistSession()
@@ -211,6 +228,7 @@ def test_cancelled_motion_coroutine_runs_safe_stop():
 
         session.sample = sample
         session.rpc = AsyncMock(return_value={})
+        session.renew_lease = AsyncMock()
         session._native_command = AsyncMock(return_value={})
         session.safe_stop = AsyncMock()
         task = asyncio.create_task(session.move(
@@ -310,10 +328,11 @@ def test_deployment_guards_ca_and_power_cleanup_deadline():
     machine_mounts = [
         volume for volume in volumes
         if isinstance(volume, dict)
-        and volume.get("target") == "/opt/helios-machine-id"
+        and volume.get("target") == "/opt/helios-inex-config/machine_id"
     ]
     assert len(machine_mounts) == 1
     machine = machine_mounts[0]
+    assert f"HELIOS_MACHINE_ID_FILE={machine['target']}" in service["environment"]
     assert machine["type"] == "bind"
     assert machine["read_only"] is True
     assert machine["bind"]["create_host_path"] is False

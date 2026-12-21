@@ -359,14 +359,33 @@ def test_metadata_ports_match_and_lifecycle_schema(waist):
 
 
 def test_bad_registration_config_does_not_raise(monkeypatch):
-    from rokae.helios_waist import registration
+    from common import vendor_runtime as registration
+    thread = MagicMock()
+    monkeypatch.setattr(registration.threading, "Thread", thread)
     # Registration must never block the MCP endpoint: a bad URL / missing CA
     # is reported and skipped, not raised into main() before serve_forever().
     monkeypatch.setenv("AGENT_CORE_URL", "http://localhost:15678")
     assert registration.start_registration(15752, {}, "rokae-helios-waist",
                                            ca_cert="/fake/ca.pem") is None
     monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
-    assert registration.start_registration(15752, {}, "rokae-helios-waist") is None
+    registration.start_registration(15752, {}, "rokae-helios-waist", ca_cert="")
+    registration.start_registration(15752, {}, "rokae-helios-waist", ca_cert="/missing/ca.pem")
+    thread.assert_not_called()
+
+
+def test_registration_preserves_ca_verification(monkeypatch):
+    import ssl
+    from common import vendor_runtime
+    monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
+    context = ssl.create_default_context()
+    factory = MagicMock(return_value=context)
+    monkeypatch.setattr(ssl, "create_default_context", factory)
+    thread = MagicMock()
+    monkeypatch.setattr(vendor_runtime.threading, "Thread", thread)
+    vendor_runtime.start_registration(15752, {}, "waist", ca_cert="/test/ca.pem")
+    factory.assert_called_once_with(cafile="/test/ca.pem")
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    thread.return_value.start.assert_called_once()
 
 
 def test_close_cancels_heartbeat_before_release():
@@ -576,6 +595,66 @@ def test_async_long_action_returns_id_and_reports_completion(monkeypatch):
         plugin.stop()
 
 
+@pytest.mark.parametrize("action,args", [("move_waist_relative", {"j4": 3}), ("power_on", {})])
+def test_stop_before_worker_pickup_allows_restart(waist, action, args):
+    plugin, backend = waist
+    plugin.async_actions = True
+    plugin._display_tried = True
+    reports = []
+    plugin.notify = lambda aid, status, result: reports.append((aid, status))
+    plugin.start()
+    pool = plugin._pool
+    gate = threading.Event()
+    # Occupy the only worker so stop deterministically sees a queued action.
+    pool.submit(gate.wait, 5)
+    try:
+        first = plugin.dispatch(action, dict(args, confirm_move=True))
+        plugin.stop()
+    finally:
+        gate.set()
+        pool.shutdown(wait=True)
+    assert reports == [(first["action_id"], "cancelled")]
+    backend.acquire.assert_not_called()
+    backend.power.assert_not_called()
+    assert not plugin._active and plugin._job is None
+    plugin.start()
+    try:
+        second = plugin.dispatch("move_waist_relative", {"j4": 3, "confirm_move": True})
+        plugin._pool.shutdown(wait=True)
+        assert reports[-1] == (second["action_id"], "completed")
+        backend.move.assert_called_once()
+    finally:
+        plugin.stop()
+
+
+def test_interrupt_hook_cancels_running_motion_and_releases_control(waist):
+    plugin, backend = waist
+    moving = threading.Event()
+    reports = []
+
+    def move(target, speed, cancel):
+        moving.set()
+        assert cancel.wait(3)
+        raise controller.WaistMotionCancelled("motion cancelled")
+
+    backend.move.side_effect = move
+    plugin.async_actions = True
+    plugin.notify = lambda aid, status, result: reports.append((aid, status))
+    plugin._display_tried = True
+    plugin.start()
+    try:
+        reply = plugin.dispatch("move_waist_relative", {"j4": 3, "confirm_move": True})
+        assert moving.wait(2)
+        hook = plugin.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_motion"]
+        assert plugin.dispatch(hook["action"], hook["params"]) == {"state": "stopping"}
+        plugin._pool.shutdown(wait=True)
+        assert reports == [(reply["action_id"], "cancelled")]
+        backend.release.assert_called_once()
+        assert not plugin._active
+    finally:
+        plugin.stop()
+
+
 def test_async_completion_waits_for_response_hook(monkeypatch):
     backend = MagicMock()
     backend.feedback.return_value = SimpleNamespace(powered=True, angles_deg=(1.0, 2.0, 3.0, 4.0))
@@ -780,6 +859,33 @@ def test_leg_schema_exposes_new_actions_and_height(waist):
     assert set(schema["x-completion"]["actions"]) >= {
         "set_leg_height", "rotate_waist_absolute", "rotate_waist_relative", "home_waist_yaw", "home_leg_lift",
     }
+
+
+def test_speed_schema_matches_action_validation(waist):
+    plugin, backend = waist
+    schema = plugin.get_tool()["inputSchema"]
+    for action in (*card.MOVES, *card.LEG_ACTIONS, *card.ROTATION_ACTIONS):
+        key = "speed" if action in card.MOVES else "preset_speed"
+        params = schema["x-action-params"][action]["params"]
+        assert set(params) & {"speed", "preset_speed"} == {key}
+        assert schema["properties"][key]["maximum"] == (10 if action in card.MOVES else 100)
+    args = {"confirm_move": True, "preset_speed": 100}
+    for action, extra in [("move_waist_relative", {"j4": 3}),
+                          ("home_leg_lift", {"speed": 5}),
+                          ("home_leg_lift", {"preset_speed": 101})]:
+        with pytest.raises(ValueError, match="speed"):
+            plugin.dispatch(action, {**args, **extra})
+    backend.acquire.assert_not_called()
+    plugin.dispatch("rotate_waist_relative", dict(args, angle=5))
+    assert backend.move.call_args.args[1] == 100
+
+
+def test_yaw_delta_limit_applies_inside_soft_limits(waist):
+    plugin, backend = waist
+    backend.feedback.return_value = SimpleNamespace(powered=True, angles_deg=(0, 0, 0, -150))
+    with pytest.raises(ValueError, match="single-request limit"):
+        plugin.dispatch("rotate_waist_absolute", {"angle": 60, "confirm_move": True})
+    backend.move.assert_not_called()
 
 
 def test_leg_preset_uses_explicit_larger_delta_cap(waist):
