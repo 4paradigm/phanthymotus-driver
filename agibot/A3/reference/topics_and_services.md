@@ -132,7 +132,8 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 |---|---|---|---|
 | `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. All three velocity fields carry signed fractions of the firmware limit for that direction. |
 | `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` with nonzero `vyaw` | Tracks signed yaw across ±180° during both translating and yaw-only moves. |
-| `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
+| `/motion/control/move_waist/pb_3Aaimdk_2Eprotocol_2EMotionControlMoveWaistChannel` | RosMsgWrapper (pb `MotionControlMoveWaistChannel`) | `waist_control` (`set_position`, `reset`, legacy `send`) | SAFE header, absolute pitch/yaw in rad and height offset in m |
+| `/motion/control/waist_joint_state` | sensor_msgs/JointState | `joints` (`waist`) | Yaw, roll and pitch feedback. Height is unavailable. |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |
 | `/motion/control/hand_joint_command` | sensor_msgs/JointState | `hand_control` | 0..2000 per finger; frame_id = AgiHand/O10Hand |
 | `/motion/control/neck_joint_command` | sensor_msgs/JointState | `head_control` | head_yaw/head_pitch |
@@ -144,6 +145,14 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | `/ros2/body_drive/pelvis_imu/data` | sensor_msgs/Imu | `imu` | pelvis IMU |
 | `/ros2/body_drive/torso_imu/data` | sensor_msgs/Imu | `imu` | torso IMU (merged into one card) |
 | 10× camera streams (see `cameras.py` `STREAMS`) | sensor_msgs/Image | `ext_camera` | head left/right/rear fisheye, head stereo left/right, right armpit fisheye, chest D457 rgb+depth, waist D415 rgb+depth. Wrist D405×2 advertised but emit no frames, not wired. `plugins.camera.streams` picks the mirrored streams; each `ext_camera` instance selects one and declares its `camera_info`. RGB re-encoded to `image/jpeg` (relay default: long side ≤ 384 px, q30, ~6 FPS, configurable), depth stretched to 640×480 and compressed to `image/depth-zlib` |
+
+### Waist targets
+
+Use MOTION mode with a matched DDS subscriber. [AimDK v3.2 §7.1.6](https://open.agibot.com/docs/aimdk/a3-ultra/v3_2/dev_guide/07-01-motion_control) requires stopping the vendor `motion_player` separately.
+
+- `set_position` and `send` require at least one target. **Omitted targets default to zero.** `reset` zeros all three.
+- Pitch uses the [URDF](../resource/a3_ultra.urdf) bounds of −28° to +24° pending hardware verification. Supply pitch and yaw (±1.6) in radians and height offset (−0.3 to 0) in metres.
+- `published` confirms local publication only. Read angles through `joints` with `group=waist`.
 
 ### Protobuf-carrier streams (need `a3_aimdk` wheel to decode)
 

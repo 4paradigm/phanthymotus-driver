@@ -247,11 +247,11 @@ def _check_joint_limits(joints: dict, limits: dict):
 ARM_COMMAND_RATE_HZ = 100.0          # docs: 100 Hz, gap <= 30 ms
 ARM_MAX_VELOCITY = 4.0               # docs: joint velocity must be <= 4 rad/s
 
-# Waist (docs §7.1.7): pitch/yaw in rad, height in m.
-WAIST_LIMITS = {
-    "waist_pitch": (-1.6, 1.6),
-    "waist_yaw": (-1.6, 1.6),
-    "waist_height": (-0.3, 0.0),
+# AimDK v3.2 §7.1.6. Bound pitch by waist_pitch_joint in a3_ultra.urdf.
+WAIST_FIELDS = {
+    "pitch": (math.radians(-28), math.radians(24), "俯仰（rad），正为前倾"),
+    "yaw": (-1.6, 1.6, "偏航（rad），正为左转"),
+    "height": (-0.3, 0.0, "高度偏移（m），0 为站立基准"),
 }
 
 # Neck (docs §7.1.6): yaw/pitch in rad.
@@ -4621,30 +4621,20 @@ class HeadControlPlugin:
 
 
 class WaistControlPlugin:
-    """waist_control 卡片：腰部三自由度控制（命名对齐 tianyi2.0/q5_bundle）。
-
-    对应 /motion/control/move_waist 话题（RosMsgWrapper + MoveWaist 消息）：
-    pitch（前倾后仰）、yaw（左右旋转）、height（升降，0 为最低位）。
-    """
-
     def __init__(self, nodes):
         self.nodes = nodes
+        self._lock = threading.Lock()
+        self._seq = 0
 
     def get_tool(self):
+        position = (list(WAIST_FIELDS), "设置绝对目标，至少填一项，未填项按 0 下发")
         schema = action_schema(
-            {"set_position": (["pitch", "yaw", "height"], "设置腰部俯仰/旋转/升降目标"),
-             "send": (["pitch", "yaw", "height"], "兼容旧接口：设置腰部目标位置")},
-            {
-                "pitch": {"type": "number", "description": "腰部俯仰 rad，正为前倾"},
-                "yaw": {"type": "number", "description": "腰部偏航 rad，正为左转"},
-                "height": {"type": "number", "description": "腰部高度偏移 m（-0.3~0，0 为站立基准）"},
-            },
+            {"set_position": position, "send": position, "reset": ([], "俯仰、偏航和高度偏移归零")},
+            {key: {"type": "number", "minimum": low, "maximum": high, "description": desc}
+             for key, (low, high, desc) in WAIST_FIELDS.items()},
         )
-        # 腰部三自由度 —— 没有别的工具碰这三个自由度。
         schema["x-resource"] = "waist"
-        return tool("waist_control", "actuator", "下发腰部控制指令（话题 /motion/control/move_waist："
-                                                  "pitch/yaw ∈ [-1.6,1.6] rad，height ∈ [-0.3,0] m）",
-                    schema)
+        return tool("waist_control", "actuator", "MOTION 模式下控制腰部，published 仅表示已发布。", schema)
 
     def start(self):
         pass
@@ -4653,26 +4643,36 @@ class WaistControlPlugin:
         pass
 
     def dispatch(self, action, args):
-        if action == "start":
-            return {"state": "ready"}
-        if action == "stop":
-            return {"state": "idle"}
-        if action == "info":
-            return {"state": "ready"}
-        if action not in ("set_position", "send"):
+        if action in ("start", "info", "stop"):
+            return {"state": "idle" if action == "stop" else "ready"}
+        if action == "reset":
+            args = {}  # Ignore saved canvas values.
+        elif action in ("set_position", "send"):
+            _require(any(args.get(k) is not None for k in WAIST_FIELDS), "至少提供 pitch/yaw/height 之一")
+        else:
             raise ValueError(f"waist_control: unknown action {action!r}")
+
         payload = {}
-        for field in ("pitch", "yaw", "height"):
-            value = args.get(field)
-            if value is None:
-                continue
-            low, high = WAIST_LIMITS[f"waist_{field}"]
-            payload[f"waist_{field}"] = _clamp(float(value), low, high, field)
-        _require(payload, "至少提供 pitch/yaw/height 之一")
-        rejected = _motion_gate(self.nodes.rpc, "waist_control")
-        if rejected:
-            return rejected
-        self.nodes.publish_wrapper("waist_pub", payload)
+        for key, (low, high, _) in WAIST_FIELDS.items():
+            value = args.get(key)
+            _require(value is None or type(value) in (int, float, str), f"{key} 必须是数值")
+            value = 0.0 if value is None else float(value)
+            _require(low <= value <= high, f"{key} 必须在 [{low}, {high}] 内")
+            payload[f"waist_{key}"] = value
+
+        with self._lock:
+            rejected = _motion_gate(self.nodes.rpc, "waist_control")
+            if rejected:
+                return rejected
+            pub = self.nodes.waist_pub
+            if pub is None or not pub.get_subscription_count():
+                return _rejected("NOT_READY", "腰控话题不可用或没有匹配的 DDS 订阅者")
+            # A zero target alone serializes to an empty proto3 message.
+            self._seq += 1
+            stamp = create_header()
+            header = {"seq": self._seq, "frame_id": "phanthymotus_a3",
+                      "timestamp": stamp["timestamp"], "control_source": stamp["control_source"]}
+            self.nodes.publish_wrapper("waist_pub", {"header": header, **payload})
         return {**payload, "state": "published"}
 
 
