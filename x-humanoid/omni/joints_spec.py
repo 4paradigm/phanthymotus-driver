@@ -58,6 +58,43 @@ JOINT_NAME_TO_SPEC: dict[str, JointSpec] = {j.name: j for j in OMNI_JOINTS}
 NUM_JOINTS = len(OMNI_JOINTS)
 
 
+# Authoritative FixedPose default joint targets by motor_id (from FixedPose.yaml / env-omni-ultra.yaml)
+FIXED_POSE_TARGET_BY_MOTOR_ID: dict[int, float] = {j.motor_id: j.zero_pos for j in OMNI_JOINTS}
+
+# bodyctrl_msgs/msg/SbusData key_event constants (verified via ros2 interface show on omni-87)
+class SbusKeyEvent:
+    KEY_NONE = 0
+    KEY_A_UP = 1
+    KEY_A_DOWN = 2
+    KEY_B_UP = 3
+    KEY_B_DOWN = 4
+    KEY_C_UP = 5
+    KEY_C_DOWN = 6
+    KEY_D_UP = 7
+    KEY_D_DOWN = 8
+    KEY_E_UP = 9
+    KEY_E_MID = 10
+    KEY_E_DOWN = 11
+    KEY_F_UP = 12
+    KEY_F_MID = 13
+    KEY_F_DOWN = 14
+    KEY_G_LEFT = 15
+    KEY_G_MID = 16
+    KEY_G_RIGHT = 17
+    KEY_H_LEFT = 18
+    KEY_H_MID = 19
+    KEY_H_RIGHT = 20
+
+
+# Logical FSM state names matching rl_control's 4 policies
+FSM_PASSIVE = "passive"
+FSM_FIXED_POSE = "fixed_pose"
+FSM_LOCO_MODE = "loco_mode"
+FSM_RUN_MODE = "run_mode"
+FSM_TRANSITIONAL = "transitional"
+FSM_UNKNOWN = "unknown"
+
+
 # ── hric_msgs/MotionStatus.walk_mode values ──────────────────────────────────
 # Verified from vendor /home/nvidia/omni_run/omni_rl_sdk/common/ros_motion_service.py:42-54
 # and bundled msgs/hric_msgs/msg/MotionStatus.msg:7 (values 0..11).
@@ -127,8 +164,8 @@ def walk_mode_description(mode_id: int | None) -> str:
     if mode_id is None:
         return "unknown — no fresh /hric/motion/status received (is rl_control running?)"
     descs = {
-        WalkMode.STOP: "PASSIVE damping protection (no balance control; operator must use RC D key to enter FIXEDPOSE)",
-        WalkMode.ZERO: "FIXEDPOSE default joint hold (no dynamic balance; ready to enter_loco when AUTO is enabled)",
+        WalkMode.STOP: "PASSIVE damping protection (no balance control; enter FIXEDPOSE in MANUAL mode when robot is supported)",
+        WalkMode.ZERO: "FIXEDPOSE default joint hold (no dynamic balance; switch to AUTO then enter_loco)",
         WalkMode.Z2S: "transitioning from FIXEDPOSE to LOCOMODE",
         WalkMode.STAND: "LOCOMODE balanced standing (ready for velocity commands when AUTO is enabled)",
         WalkMode.S2W: "transitioning from stand to walk",

@@ -33,9 +33,20 @@ from typing import Any
 
 from common.odom import build_interface, build_sample, mean_twist, resolve_stamp_ms
 from joints_spec import (
+    FIXED_POSE_TARGET_BY_MOTOR_ID,
+    FSM_FIXED_POSE,
+    FSM_LOCO_MODE,
+    FSM_PASSIVE,
+    FSM_RUN_MODE,
+    FSM_TRANSITIONAL,
+    FSM_UNKNOWN,
     LOCO_BALANCED_MODES,
     MOTOR_ID_TO_SPEC,
     OMNI_JOINTS,
+    PASSIVE_MODES,
+    SbusKeyEvent,
+    TRANSITIONAL_MODES,
+    WalkMode,
     walk_mode_description,
     walk_mode_name,
 )
@@ -182,6 +193,18 @@ class OmniTelemetryHub:
         self._motion_mono: float = 0.0
         self._motion_count: int = 0
 
+        # /body/cmd_ctrl snapshot + tracked FSM state (needed because omni-87's
+        # vendor libcommunication.so leaves MotionStatus.walk_mode=0 for all 4
+        # policies since "fixed_pose"/"loco_mode" miss kStateToWalkMode).
+        self._cmd_ctrl: dict[int, float] | None = None
+        self._cmd_ctrl_prev: dict[int, float] | None = None
+        self._cmd_ctrl_kp: dict[int, float] | None = None
+        self._cmd_ctrl_mono: float = 0.0
+        self._cmd_ctrl_count: int = 0
+        self._cmd_ctrl_last_sample: float = 0.0
+        self._tracked_fsm_state: str | None = None
+        self._env_stopped_latched: bool = False
+
         # Listeners for event-driven consumers (e.g. LocoStatePlugin 10Hz mean_twist window)
         self._motion_listeners: list[Any] = []
         self._remote_listeners: list[Any] = []
@@ -208,7 +231,7 @@ class OmniTelemetryHub:
         self._ros2.executor_robot.add_node(self._node)
 
         try:
-            from xhumanoid_msgs.msg import BodyStatus, PowerStatus
+            from xhumanoid_msgs.msg import BodyCtrl, BodyStatus, PowerStatus
             self._subs.append(
                 self._node.create_subscription(
                     BodyStatus, "/body/status", self._on_body_status, _qos_reliable(5), callback_group=cb_group
@@ -219,7 +242,12 @@ class OmniTelemetryHub:
                     PowerStatus, "/power/status", self._on_power_status, _qos_reliable(5), callback_group=cb_group
                 )
             )
-            print("[telemetry] subscribed /body/status, /power/status (domain 0)", flush=True)
+            self._subs.append(
+                self._node.create_subscription(
+                    BodyCtrl, "/body/cmd_ctrl", self._on_body_cmd_ctrl, _qos_reliable(5), callback_group=cb_group
+                )
+            )
+            print("[telemetry] subscribed /body/status, /power/status, /body/cmd_ctrl (domain 0)", flush=True)
         except Exception as exc:
             print(f"[telemetry] WARNING: xhumanoid_msgs unavailable: {exc}", flush=True)
 
@@ -308,12 +336,89 @@ class OmniTelemetryHub:
             self._sbus = data
             self._sbus_mono = ts
             self._sbus_count += 1
+            self._update_tracked_fsm_from_sbus_locked(data)
             listeners = list(self._remote_listeners)
         for cb in listeners:
             try:
                 cb(data)
             except Exception:
                 pass
+
+    def ingest_cmd_ctrl_dict(
+        self,
+        targets_by_id: dict[int, float],
+        kp_by_id: dict[int, float] | None = None,
+        now_mono: float | None = None,
+    ) -> None:
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            self._cmd_ctrl_prev = self._cmd_ctrl
+            self._cmd_ctrl = dict(targets_by_id)
+            self._cmd_ctrl_kp = dict(kp_by_id) if kp_by_id is not None else None
+            self._cmd_ctrl_mono = ts
+            self._cmd_ctrl_count += 1
+
+    def set_tracked_fsm_state(self, state: str | None) -> None:
+        with self._lock:
+            self._tracked_fsm_state = state
+
+    def set_env_stopped_latched(self, latched: bool) -> None:
+        with self._lock:
+            self._env_stopped_latched = bool(latched)
+
+    def is_env_stopped_latched(self) -> bool:
+        with self._lock:
+            return self._env_stopped_latched
+
+    def _update_tracked_fsm_from_sbus_locked(self, data: dict) -> None:
+        """Observe RC/SBUS transition edges to maintain state when walk_mode==0."""
+        btns = data.get("buttons") or {}
+        ev = int(data.get("key_event_new", 0))
+        a = int(btns.get("a", -1))
+        c = int(btns.get("c", -1))
+        d = int(btns.get("d", -1))
+        e = int(btns.get("e", 0))
+        f = int(btns.get("f", 0))
+        g = int(btns.get("g", 0))
+        h = int(btns.get("h", 0))
+        # C key ALWAYS returns to PASSIVE (highest priority in rl_control SwitchFSM)
+        if c == 1 or ev == SbusKeyEvent.KEY_C_DOWN:
+            self._tracked_fsm_state = FSM_PASSIVE
+            return
+        # E+F+A is CTRL_TOGGLE (authority flip only, not FSM policy change)
+        if e == 1 and f == 1:
+            return
+        # In rl_control main.py:332, non-C RC transitions only apply in MANUAL mode
+        is_auto = bool((self._motion or {}).get("is_console_control", False))
+        if is_auto:
+            return
+        if e == 0 and f == 0 and g == 0 and h == 0:
+            if d == 1 or ev == SbusKeyEvent.KEY_D_DOWN:
+                if self._tracked_fsm_state in (None, FSM_PASSIVE):
+                    self._tracked_fsm_state = FSM_FIXED_POSE
+            elif a == 1 or ev == SbusKeyEvent.KEY_A_DOWN:
+                if self._tracked_fsm_state in (FSM_FIXED_POSE, FSM_RUN_MODE):
+                    self._tracked_fsm_state = FSM_LOCO_MODE
+        elif e == 1 and f == 0 and g == 0 and h == 0:
+            if a == 1 or ev == SbusKeyEvent.KEY_A_DOWN:
+                if self._tracked_fsm_state in (FSM_FIXED_POSE, FSM_LOCO_MODE):
+                    self._tracked_fsm_state = FSM_RUN_MODE
+
+    def _on_body_cmd_ctrl(self, msg: Any) -> None:
+        now = time.monotonic()
+        # Sample at ~10Hz (400Hz publisher -> keep CPU minimal)
+        if now - self._cmd_ctrl_last_sample < 0.08:
+            return
+        self._cmd_ctrl_last_sample = now
+        targets: dict[int, float] = {}
+        kp_by_id: dict[int, float] = {}
+        for mc in getattr(msg, "motor_cmds", ()):
+            mid = int(mc.name)
+            if mid != 0:
+                targets[mid] = float(mc.pos)
+                kp_by_id[mid] = float(mc.kp)
+        if targets:
+            self.ingest_cmd_ctrl_dict(targets, kp_by_id=kp_by_id, now_mono=now)
 
     # ── ROS 2 callbacks ──────────────────────────────────────────────────────
 
@@ -484,13 +589,17 @@ class OmniTelemetryHub:
 
     def _on_motion_status(self, msg: Any) -> None:
         vel = msg.velocity
+        # Verified in vendor libcommunication.so (CommunicationNav::publishMotionStatus @ 0x13a520):
+        #   msg.is_console_control = (device_type == CtrlDeviceType::NAV_CTRL (5))
+        # i.e. True = AUTO (host/console navigation control), False = MANUAL (handheld RC).
+        is_console = bool(msg.is_console_control)
         self.ingest_motion_dict({
             "vendor_stamp_ms": _ros_stamp_ms(msg.header),
             "received_ms": int(time.time() * 1000),
             "walk_mode": int(msg.walk_mode),
             "walk_mode_name": walk_mode_name(int(msg.walk_mode)),
-            "is_console_control": bool(msg.is_console_control),
-            "auto_mode": not bool(msg.is_console_control),
+            "is_console_control": is_console,
+            "auto_mode": is_console,
             "is_swing_arm": bool(msg.is_swing_arm),
             "error_code": int(msg.error_code),
             "vx": float(vel.linear.x),
@@ -526,6 +635,91 @@ class OmniTelemetryHub:
             if self._sbus is None:
                 return None, None
             return self._sbus, max(0.0, time.monotonic() - self._sbus_mono)
+
+    def get_cmd_ctrl(self) -> tuple[dict[int, float] | None, float | None]:
+        with self._lock:
+            if self._cmd_ctrl is None:
+                return None, None
+            return dict(self._cmd_ctrl), max(0.0, time.monotonic() - self._cmd_ctrl_mono)
+
+    def resolve_fsm_state(self, max_age_s: float = 2.0) -> tuple[str, str]:
+        """Resolve logical FSM state (`passive`/`fixed_pose`/`loco_mode`/`run_mode`/`transitional`/`unknown`).
+
+        Uses MotionStatus.walk_mode directly whenever it is non-zero. When vendor
+        libcommunication.so leaves walk_mode==0 (omni-87 kStateToWalkMode mismatch),
+        combines /body/cmd_ctrl target signature with tracked SBUS/service transitions.
+        """
+        now = time.monotonic()
+        with self._lock:
+            motion = self._motion
+            motion_age = (now - self._motion_mono) if motion is not None else None
+            cmd_ctrl = self._cmd_ctrl
+            cmd_prev = self._cmd_ctrl_prev
+            cmd_kp = self._cmd_ctrl_kp
+            cmd_age = (now - self._cmd_ctrl_mono) if cmd_ctrl is not None else None
+            body = self._body
+            tracked = self._tracked_fsm_state
+
+        if motion is None or motion_age is None or motion_age > max_age_s:
+            return FSM_UNKNOWN, "no_motion_status"
+
+        wm = int(motion["walk_mode"])
+        if wm == WalkMode.ZERO:
+            return FSM_FIXED_POSE, "motion_status"
+        if wm in LOCO_BALANCED_MODES:
+            return FSM_LOCO_MODE, "motion_status"
+        if wm == WalkMode.RUN:
+            return FSM_RUN_MODE, "motion_status"
+        if wm in TRANSITIONAL_MODES or wm in (WalkMode.STC, WalkMode.CTS):
+            return FSM_TRANSITIONAL, "motion_status"
+        if wm == WalkMode.START:
+            return FSM_PASSIVE, "motion_status"
+        if wm not in PASSIVE_MODES:
+            return f"vendor_mode_{wm}", "motion_status"
+
+        # wm == WalkMode.STOP (0): on omni-87, libcommunication.so reports 0 for all 4 policies.
+        # Classify from live /body/cmd_ctrl (kp + target pos) when available, else tracked state / passive.
+        if cmd_ctrl is not None and cmd_age is not None and cmd_age <= max_age_s:
+            key_ids = (51, 54, 61, 64, 14, 24)
+            present = [mid for mid in key_ids if mid in cmd_ctrl and mid in FIXED_POSE_TARGET_BY_MOTOR_ID]
+            if present:
+                err_default = max(abs(cmd_ctrl[mid] - FIXED_POSE_TARGET_BY_MOTOR_ID[mid]) for mid in present)
+                cmd_delta = (
+                    max(abs(cmd_ctrl[mid] - cmd_prev[mid]) for mid in present if cmd_prev and mid in cmd_prev)
+                    if cmd_prev else 0.0
+                )
+                kp_vals = [cmd_kp[mid] for mid in present if cmd_kp and mid in cmd_kp]
+                if kp_vals:
+                    # Definitive hardware signature from PassiveMode.py vs FixedPose.py/LocoMode.py:
+                    # PassiveMode commands kp=0.0 on all joints; FixedPose/LocoMode command kp>0.
+                    if max(kp_vals) <= 1e-3:
+                        return FSM_PASSIVE, "cmd_ctrl_kp_zero"
+                    if tracked in (FSM_LOCO_MODE, FSM_RUN_MODE) and (err_default > 0.03 or cmd_delta > 0.005):
+                        return tracked, "tracked+cmd_ctrl"
+                    if err_default <= 0.03 and cmd_delta <= 0.005:
+                        return FSM_FIXED_POSE, "cmd_ctrl_fixed_pose"
+                    if tracked in (FSM_FIXED_POSE, FSM_LOCO_MODE, FSM_RUN_MODE):
+                        return tracked, "tracked+cmd_ctrl"
+                    return FSM_TRANSITIONAL, "cmd_ctrl_active_kp"
+
+                motors_by_id = (body or {}).get("motors_by_id") or {}
+                present_actual = [mid for mid in present if mid in motors_by_id]
+                err_actual = (
+                    max(abs(cmd_ctrl[mid] - float(motors_by_id[mid]["q"])) for mid in present_actual)
+                    if present_actual else None
+                )
+                if tracked in (FSM_LOCO_MODE, FSM_RUN_MODE) and (err_default > 0.03 or cmd_delta > 0.005):
+                    return tracked, "tracked+cmd_ctrl"
+                if err_default <= 0.03 and cmd_delta <= 0.005:
+                    return FSM_FIXED_POSE, "cmd_ctrl_fixed_pose"
+                if err_actual is not None and err_actual <= 0.02 and tracked in (None, FSM_PASSIVE):
+                    return FSM_PASSIVE, "cmd_ctrl_passive"
+                if tracked is not None:
+                    return tracked, "tracked+cmd_ctrl"
+
+        if tracked is not None:
+            return tracked, "tracked_event"
+        return FSM_PASSIVE, "motion_status"
 
     def get_posture(self, max_age_s: float = 2.0) -> dict:
         body, age = self.get_body()
@@ -1180,7 +1374,10 @@ class LocoStatePlugin:
             received_ms=int(sample.get("received_ms") or time.time() * 1000),
         )
         walk_mode = int(sample["walk_mode"])
+        # Verified in libcommunication.so: is_console_control == (device_type == NAV_CTRL)
         is_console = bool(sample["is_console_control"])
+        fsm_state, fsm_source = self._hub.resolve_fsm_state(max_age_s=self._stale_timeout_s)
+        balanced = (fsm_state == FSM_LOCO_MODE) or (walk_mode in LOCO_BALANCED_MODES)
 
         odom_msg = build_sample(
             stamp_ms=stamp_ms,
@@ -1193,9 +1390,11 @@ class LocoStatePlugin:
                 "samples": len(burst),
                 "walk_mode": walk_mode,
                 "walk_mode_name": walk_mode_name(walk_mode),
+                "fsm_state": fsm_state,
+                "fsm_state_source": fsm_source,
                 "is_console_control": is_console,
-                "auto_mode": not is_console,
-                "balanced": walk_mode in LOCO_BALANCED_MODES,
+                "auto_mode": is_console,
+                "balanced": balanced,
                 "error_code": int(sample.get("error_code", 0)),
             },
         )
@@ -1204,10 +1403,12 @@ class LocoStatePlugin:
             "stamp_ms": stamp_ms,
             "walk_mode": walk_mode,
             "walk_mode_name": walk_mode_name(walk_mode),
+            "fsm_state": fsm_state,
+            "fsm_state_source": fsm_source,
             "description": walk_mode_description(walk_mode),
             "is_console_control": is_console,
-            "authority": "MANUAL" if is_console else "AUTO",
-            "balanced": walk_mode in LOCO_BALANCED_MODES,
+            "authority": "AUTO" if is_console else "MANUAL",
+            "balanced": balanced,
             "error_code": int(sample.get("error_code", 0)),
             "vx_ms": round(float(avg_twist[0]), 4) if avg_twist[0] is not None else None,
             "vy_ms": round(float(avg_twist[1]), 4) if avg_twist[1] is not None else None,

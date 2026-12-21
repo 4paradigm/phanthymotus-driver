@@ -20,20 +20,21 @@ All cards are defined in [driver.yaml](driver.yaml) and controlled via [config.y
 
 ## Mode Switching & Safety Boundaries
 
-Verified against Omni's onboard `rl_control` (`deploy_omni_sim_real/main.py`):
+Verified against Omni's onboard `rl_control` (`deploy_omni_sim_real/main.py` + `libcommunication.so` on `omni-87`):
 
-1. **AUTO / MANUAL Authority**:
-   - External `/hric/robot/cmd_vel` and `SetMotionMode(3)` are ONLY accepted when `rl_control` is in **AUTO** mode (`is_console_control == false`, toggled on the physical RC transmitter with **`E+F+A`**).
-   - Pressing RC **`C`** immediately returns authority to **MANUAL** and enters `PASSIVE`.
-   - `loco`, `loco_servo`, and `switch_mode(enter_loco)` explicitly check `AUTO`, `/hric/motion/status` freshness, and estop state; they fail loudly when prerequisites are not met.
-2. **Safe Stopping vs. Irreversible Emergency Stop**:
-   - **`loco.stop_move`** and **`smart_motion.interrupt_motion`** send zero velocity `Twist(0, 0, 0)` so the robot stops walking while staying balanced in `LOCOMODE`.
-   - **`switch_mode(mode="emergency_stop")`** calls `SetMotionMode(1)` (`STOP`), which sets a **one-way damping latch** (`env_stopped=True`) in `rl_control`: balance is disabled immediately (robot may fall) and `rl_control` must be restarted to recover. It is accepted unconditionally in any state, and is NEVER called by routine stop or interrupt hooks.
-3. **Allowed Mode Transitions**:
-   - `PASSIVE → FIXEDPOSE` requires physical operator confirmation via RC **`D`** (all toggles E/F/G/H centered; support the robot for ~2 s; never press `D` directly from `LOCOMODE`/`RUN_MODE` — press `C` first).
-   - `switch_mode(mode="enter_loco")` only permits transitioning from `FIXEDPOSE` (or `RUN_MODE`) into `LOCOMODE` when in `AUTO`, upright (within `max_enter_loco_tilt_deg`), and not estopped. It runs asynchronously with single-flight locking (`_fsm_busy`), holds zero velocity for `enter_loco_settle_s` (default `1.0 s`) after entering `LOCOMODE`, and notifies via ACP callback.
-   - `loco.move` applies a soft-start linear velocity ramp (`move_ramp_s`, default `0.4 s`) to avoid sudden full-stick impulses; `stop_move` still zeroes immediately.
-   - `RUN_MODE` (high-speed running, 8–10.5 m/s) and raw `PASSIVE`/`damp`/`zero_torque` are intentionally not exposed to the Agent.
+1. **AUTO / MANUAL Authority (`is_console_control`)**:
+   - Verified in `libcommunication.so` (`CommunicationNav::publishMotionStatus @ 0x13a520`): `is_console_control == True` is **AUTO** (`NAV_CTRL`, host console control) and `is_console_control == False` is **MANUAL** (`REMOTE_CTRL`, handheld RC).
+   - External `/hric/robot/cmd_vel` (`geometry_msgs/TwistStamped`) and `SetMotionMode(3)` are ONLY accepted in **AUTO**; virtual/physical RC `D` (`enter_fixed_pose`) is ONLY accepted in **MANUAL**.
+2. **Password-Protected Virtual RC Mode Switches (`switch_mode`)**:
+   - Following `x-humanoid/tianyi2.0/controlled_spatial.py`, sensitive transitions (`enter_fixed_pose`, `enable_auto`, `disable_auto`, `return_passive`) require an operator password configured in `switch_mode` `configSchema` (never leaked in LLM tool descriptions) so the Agent must confirm physical safety with an on-site human first.
+   - Standard flow: `PASSIVE (MANUAL)` —[`enter_fixed_pose`, password]→ `FIXEDPOSE (MANUAL)` —[`enable_auto`, password]→ `FIXEDPOSE (AUTO)` —[`enter_loco`]→ `LOCOMODE (AUTO)` → `loco.move`.
+   - Every invalid transition is refused fail-closed with an explicit `error` and `next_action` guiding the caller to the exact prerequisite step.
+   - Because `omni-87`'s `libcommunication.so` leaves `MotionStatus.walk_mode == 0` for all four policies, `OmniTelemetryHub.resolve_fsm_state()` combines live `/body/cmd_ctrl` target signatures with observed SBUS/service state transitions whenever `walk_mode == 0`.
+3. **Safe Stopping vs. Recoverable `return_passive` vs. Irreversible `emergency_stop`**:
+   - **`loco.stop_move`** / **`smart_motion.interrupt_motion`**: zero `TwistStamped(0, 0, 0)`, stays balanced in `LOCOMODE`.
+   - **`switch_mode(mode="return_passive", password=...)`** (RC `C`): recoverable return to `PASSIVE` damping protection and `MANUAL` authority (drops balance — requires human/gantry support; does NOT latch `env_stopped=True`).
+   - **`switch_mode(mode="emergency_stop")`** (`SetMotionMode(1)`): **password-free, unconditional** one-way damping latch (`env_stopped=True`); drops balance immediately and requires restarting `rl_control.service` to recover. NEVER called by routine stop/interrupt hooks.
+   - `RUN_MODE` (8–10.5 m/s) is intentionally not exposed to the Agent.
 
 ## One-Click Host Service Bootstrap & RC Cheat Sheet
 

@@ -100,6 +100,7 @@ class OmniDeviceBundle:
             ros2,
             cmd_vel_topic=str(loco_cfg.get("cmd_vel_topic", "/hric/robot/cmd_vel")),
             set_mode_service=str(loco_cfg.get("set_mode_service", "/hric/motion/set_motion_mode")),
+            sbus_topic=str(loco_cfg.get("sbus_topic", "/sbus_data/event")),
             service_timeout_s=float(loco_cfg.get("service_call_timeout_s", 3.0)),
         )
 

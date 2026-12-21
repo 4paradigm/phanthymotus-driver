@@ -51,6 +51,10 @@ plugins:
     enabled: true
     cmd_vel_topic: "/hric/robot/cmd_vel"
     set_mode_service: "/hric/motion/set_motion_mode"
+    sbus_topic: "/sbus_data/event"
+    # Operator confirmation password for protected switch_mode actions
+    # (enable_auto, disable_auto, enter_fixed_pose, return_passive; same pattern as tianyi2.0/controlled_spatial)
+    mode_switch_password: "123456"
     # Conservative Agent operating limits (vendor LocoMode.yaml max is [-0.5, 1.0], ±0.5, ±1.0 rad/s)
     max_vx_forward: 0.6
     max_vx_backward: 0.4

@@ -30,7 +30,19 @@ from common.odom import axis as odom_axis, parse_interface
 from camera import CameraPlugin, DEPTH_TARGET_H, DEPTH_TARGET_W, encode_depth_to_zlib_640x480
 import ext_devices
 import host_services
-from joints_spec import OMNI_JOINTS, SetModeRequest, WALK_MODE_NAMES, WalkMode, walk_mode_description
+from joints_spec import (
+    FIXED_POSE_TARGET_BY_MOTOR_ID,
+    FSM_FIXED_POSE,
+    FSM_LOCO_MODE,
+    FSM_PASSIVE,
+    FSM_RUN_MODE,
+    OMNI_JOINTS,
+    SbusKeyEvent,
+    SetModeRequest,
+    WALK_MODE_NAMES,
+    WalkMode,
+    walk_mode_description,
+)
 from light import LightPlugin
 from loco import LocoPlugin, SmartMotionPlugin
 from loco_servo import OmniLocoServoPlugin, build_descriptor
@@ -41,13 +53,15 @@ from omni_state import LocoStatePlugin, OmniTelemetryHub, StatePlugin, classify_
 # ── Helpers & Fakes ──────────────────────────────────────────────────────────
 
 class FakeMotionBackend:
-    def __init__(self, *, mode_result=None, on_set_mode=None):
+    def __init__(self, *, mode_result=None, on_set_mode=None, on_sbus=None):
         self.started = False
         self.stopped = False
         self.velocities: list[tuple[float, float, float]] = []
         self.mode_calls: list[tuple[int, bool]] = []
+        self.sbus_cmds: list[dict] = []
         self.mode_result = mode_result if mode_result is not None else {"success": True, "error_code": 0}
         self.on_set_mode = on_set_mode
+        self.on_sbus = on_sbus
 
     def start(self):
         self.started = True
@@ -57,6 +71,14 @@ class FakeMotionBackend:
 
     def publish_velocity(self, vx: float, vy: float, wz: float) -> bool:
         self.velocities.append((vx, vy, wz))
+        return True
+
+    def publish_sbus_command(self, **kwargs) -> bool:
+        self.sbus_cmds.append(dict(kwargs))
+        if self.on_sbus is not None:
+            res = self.on_sbus(dict(kwargs))
+            if res is not None:
+                return bool(res)
         return True
 
     def call_set_motion_mode(self, walk_mode_request: int, swing_arm: bool = False) -> dict:
@@ -70,7 +92,7 @@ def _seed_hub(
     hub: OmniTelemetryHub,
     *,
     walk_mode: int = WalkMode.STAND,
-    is_console: bool = False,
+    is_console: bool = True,
     estop: bool = False,
     quat=(1.0, 0.0, 0.0, 0.0),
     vx: float = 0.0,
@@ -200,7 +222,7 @@ def test_all_data_json_sensor_payloads_are_strictly_flat_scalars():
     loco_state._state_pub = object()
     loco_state._odom_pub = object()
     loco_state.start()
-    _seed_hub(hub, walk_mode=WalkMode.WALK, is_console=False, vx=0.25, vy=-0.05, wz=0.35)
+    _seed_hub(hub, walk_mode=WalkMode.WALK, is_console=True, vx=0.25, vy=-0.05, wz=0.35)
     # Also seed power board rails/MOS/branch currents to verify full power_board flattening
     power, _ = hub.get_power()
     assert power is not None
@@ -231,6 +253,8 @@ def test_all_data_json_sensor_payloads_are_strictly_flat_scalars():
     assert payloads["power_board"]["mos_temp_max_c"] == 35.2
     assert payloads["remote_event"]["key_event_new_name"] == "NONE"
     assert payloads["loco_state"]["vyaw_degs"] == pytest.approx(math.degrees(0.35), abs=0.05)
+    assert payloads["loco_state"]["authority"] == "AUTO"
+    assert payloads["loco_state"]["fsm_state"] == FSM_LOCO_MODE
 
 
 # ── 2. motus.odom/1 Contract (LocoStatePlugin) ───────────────────────────────
@@ -249,7 +273,7 @@ def test_loco_state_odom_interface_and_null_unmeasured_axes():
     assert list(parsed.provides) == ["vx", "vy", "wz"]
     assert parsed.frame == "body"
 
-    _seed_hub(hub, walk_mode=WalkMode.WALK, is_console=False, vx=0.35, vy=-0.1, wz=0.25)
+    _seed_hub(hub, walk_mode=WalkMode.WALK, is_console=True, vx=0.35, vy=-0.1, wz=0.25)
     assert len(published) == 2
     odom = published[1]
     assert odom["schema"] == "motus.odom/1"
@@ -275,26 +299,26 @@ def test_switch_mode_refuses_passive_manual_estop_tilted_stale_and_forbidden():
     res = loco.dispatch("enter_loco", {})
     assert "error" in res and not backend.mode_calls
 
-    # 2) PASSIVE -> refused (must use RC D to enter FIXEDPOSE first)
-    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=False)
+    # 2) PASSIVE -> refused (must enter FIXEDPOSE first)
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=True)
     res = loco.dispatch("enter_loco", {})
-    assert "error" in res and "PASSIVE" in res["error"] and not backend.mode_calls
+    assert "error" in res and "PASSIVE" in res["error"] and "next_action" in res and not backend.mode_calls
 
-    # 3) FIXEDPOSE but MANUAL -> refused
-    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=True)
+    # 3) FIXEDPOSE but MANUAL (is_console_control=False) -> refused
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False)
     res = loco.dispatch("enter_loco", {})
-    assert "error" in res and "MANUAL" in res["error"] and not backend.mode_calls
+    assert "error" in res and "MANUAL" in res["error"] and "enable_auto" in res["next_action"] and not backend.mode_calls
 
     # 4) FIXEDPOSE + AUTO but estop active -> refused
-    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False, estop=True)
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=True, estop=True)
     res = loco.dispatch("enter_loco", {})
-    assert "error" in res and "estop" in res["error"].lower() and not backend.mode_calls
+    assert "error" in res and "急停" in res["error"] and not backend.mode_calls
 
     # 5) FIXEDPOSE + AUTO but tilted 30 deg -> refused
     q30 = (math.cos(math.radians(15)), math.sin(math.radians(15)), 0.0, 0.0)
-    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False, quat=q30)
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=True, quat=q30)
     res = loco.dispatch("enter_loco", {})
-    assert "error" in res and "tilt" in res["error"].lower() and not backend.mode_calls
+    assert "error" in res and "倾角" in res["error"] and not backend.mode_calls
 
     # 6) Forbidden raw / non-existent modes -> refused
     for bad in ("damp", "zero_torque", "passive", "run", "run_mode", "lie2standup", "standup2lie"):
@@ -302,19 +326,19 @@ def test_switch_mode_refuses_passive_manual_estop_tilted_stale_and_forbidden():
         assert "error" in r and not backend.mode_calls
 
     # 7) Already in LOCOMODE -> idempotent no-op, no service call, no action_id
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
     res = loco.dispatch("enter_loco", {})
     assert "info" in res and "action_id" not in res and not backend.mode_calls
 
 
 def test_switch_mode_enter_loco_async_acp_and_single_flight():
     hub = OmniTelemetryHub(ros2=None)
-    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False)
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=True)
 
     def _on_mode(req_mode, _swing):
         assert req_mode == SetModeRequest.LOCO
         # Simulate transition completing shortly after service returns
-        threading.Timer(0.08, lambda: _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)).start()
+        threading.Timer(0.08, lambda: _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)).start()
         return {"success": True, "error_code": 0}
 
     backend = FakeMotionBackend(on_set_mode=_on_mode)
@@ -348,10 +372,10 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
     """Both loco and loco_servo MUST refuse motion when /power/status is missing or stale."""
     now_ms = 1_750_000_000_000
     hub = OmniTelemetryHub(ros2=None)
-    # Seed ONLY /hric/motion/status (AUTO + STAND), with NO /power/status at all
+    # Seed ONLY /hric/motion/status (AUTO: is_console_control=True + STAND), with NO /power/status at all
     hub.ingest_motion_dict({
         "vendor_stamp_ms": now_ms, "received_ms": now_ms,
-        "walk_mode": WalkMode.STAND, "is_console_control": False,
+        "walk_mode": WalkMode.STAND, "is_console_control": True,
         "is_swing_arm": False, "error_code": 0,
         "vx": 0.0, "vy": 0.0, "vz": 0.0, "wx": 0.0, "wy": 0.0, "wz": 0.0,
     })
@@ -377,7 +401,7 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
 
     hub.ingest_motion_dict({
         "vendor_stamp_ms": now_ms, "received_ms": now_ms,
-        "walk_mode": WalkMode.ZERO, "is_console_control": False,
+        "walk_mode": WalkMode.ZERO, "is_console_control": True,
         "is_swing_arm": False, "error_code": 0,
         "vx": 0.0, "vy": 0.0, "vz": 0.0, "wx": 0.0, "wy": 0.0, "wz": 0.0,
     })
@@ -388,7 +412,7 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
     # Back to STAND + AUTO, test loco_servo with missing power status
     hub.ingest_motion_dict({
         "vendor_stamp_ms": now_ms, "received_ms": now_ms,
-        "walk_mode": WalkMode.STAND, "is_console_control": False,
+        "walk_mode": WalkMode.STAND, "is_console_control": True,
         "is_swing_arm": False, "error_code": 0,
         "vx": 0.0, "vy": 0.0, "vz": 0.0, "wx": 0.0, "wy": 0.0, "wz": 0.0,
     })
@@ -409,7 +433,7 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
         now_mono=time.monotonic() - 10.0,
     )
     r_move_stale = loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
-    assert "error" in r_move_stale and "stale" in r_move_stale["error"].lower()
+    assert "error" in r_move_stale and ("过期" in r_move_stale["error"] or "stale" in r_move_stale["error"].lower())
     r_servo_stale = servo.submit_command(dict(cmd, seq=2))
     assert r_servo_stale["verdict"] == "BLOCKED"
     assert r_servo_stale["reason"] == "estop_status_stale"
@@ -427,8 +451,8 @@ def test_loco_has_no_dry_run_and_executes_when_safe():
     assert "config" not in loco_tool["inputSchema"]["properties"]["action"]["enum"]
     assert "dry_run" not in loco_tool["inputSchema"]["properties"]
 
-    # With safe state (AUTO + STAND + fresh non-estop), move immediately publishes live velocity
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
+    # With safe state (AUTO: is_console=True + STAND + fresh non-estop), move immediately publishes live velocity
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
     move_r = loco.dispatch("move", {"vx": 0.3, "vyaw": 30.0, "duration": 0.08})
     assert move_r["state"] == "moving"
     assert "action_id" in move_r
@@ -536,18 +560,260 @@ def test_emergency_stop_is_unconditional_and_sync_while_stop_move_never_calls_st
     assert backend.mode_calls == []
     assert backend.velocities[-1] == (0.0, 0.0, 0.0)
 
-    # emergency_stop unconditionally invokes SetMotionMode(1) synchronously with NO action_id
+    # emergency_stop unconditionally invokes SetMotionMode(1) synchronously with NO action_id and NO password
     estop_res = loco.dispatch("emergency_stop", {})
     assert "action_id" not in estop_res
     assert backend.mode_calls == [(SetModeRequest.STOP, False)]
     assert "warning" in estop_res
 
 
+def test_switch_mode_password_protection_and_config_update():
+    """Sensitive virtual-RC transitions require operator password (never leaked to LLM)."""
+    hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=False)
+    backend = FakeMotionBackend()
+    loco = LocoPlugin({}, "omni_test", hub, backend)
+
+    switch_tool = loco.get_tools()[1]
+    assert switch_tool["name"] == "switch_mode"
+    # Password default is configured in configSchema (tianyi2.0 pattern) and NOT leaked in LLM text
+    pwd_cfg = switch_tool["configSchema"]["properties"]["password"]
+    assert pwd_cfg["format"] == "password"
+    assert pwd_cfg["x-sensitive"] is False
+    assert pwd_cfg["scope"] == "shared"
+    assert pwd_cfg["default"] == "123456"
+    assert "123456" not in switch_tool["description"]
+    assert "123456" not in json.dumps(switch_tool["inputSchema"], ensure_ascii=False)
+
+    # All 4 protected modes refuse missing or wrong password without emitting any SBUS frame
+    for mode in ("enter_fixed_pose", "enable_auto", "disable_auto", "return_passive"):
+        r_missing = loco.dispatch("switch_mode", {"mode": mode})
+        assert "error" in r_missing and r_missing.get("requires_password") is True
+        r_wrong = loco.dispatch("switch_mode", {"mode": mode, "password": "wrong"})
+        assert "error" in r_wrong and r_wrong.get("requires_password") is True
+    assert backend.sbus_cmds == []
+
+    # config action updates password dynamically
+    assert loco.dispatch("config", {"password": "ops-2026"}) == {"status": "configured"}
+    r_old = loco.dispatch("switch_mode", {"mode": "enter_fixed_pose", "password": "123456"})
+    assert "error" in r_old and r_old.get("requires_password") is True
+
+    # Correct new password passes password gate (and executes return_passive when in FIXEDPOSE)
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False)
+    r_ok = loco.dispatch("switch_mode", {"mode": "return_passive", "password": "ops-2026"})
+    assert r_ok.get("status") == "completed"
+    assert r_ok.get("recoverable") is True
+    assert any(cmd.get("key_event_new") == SbusKeyEvent.KEY_C_DOWN for cmd in backend.sbus_cmds)
+
+    # emergency_stop NEVER requires password
+    r_estop = loco.dispatch("switch_mode", {"mode": "emergency_stop"})
+    assert "error" not in r_estop and backend.mode_calls == [(SetModeRequest.STOP, False)]
+
+
+def test_switch_mode_complete_state_machine_guards_and_guidance():
+    """Every illegal transition is refused with actionable next_action; full legal flow works end-to-end."""
+    hub = OmniTelemetryHub(ros2=None)
+    state_box = {"walk_mode": WalkMode.STOP, "is_console": False}
+
+    def _apply_state():
+        _seed_hub(hub, walk_mode=state_box["walk_mode"], is_console=state_box["is_console"])
+
+    def _on_sbus(cmd: dict):
+        ev = cmd.get("key_event_new")
+        if ev == SbusKeyEvent.KEY_D_DOWN and state_box["walk_mode"] == WalkMode.STOP and not state_box["is_console"]:
+            state_box["walk_mode"] = WalkMode.ZERO
+            _apply_state()
+        elif ev == SbusKeyEvent.KEY_A_DOWN and cmd.get("e") == 1 and cmd.get("f") == 1:
+            state_box["is_console"] = not state_box["is_console"]
+            _apply_state()
+        elif ev == SbusKeyEvent.KEY_C_DOWN:
+            state_box["walk_mode"] = WalkMode.STOP
+            state_box["is_console"] = False
+            _apply_state()
+        return True
+
+    def _on_mode(req_mode: int, _swing: bool):
+        if req_mode == SetModeRequest.LOCO and state_box["is_console"] and state_box["walk_mode"] in (WalkMode.ZERO, WalkMode.RUN):
+            state_box["walk_mode"] = WalkMode.STAND
+            _apply_state()
+            return {"success": True, "error_code": 0}
+        if req_mode == SetModeRequest.STOP:
+            state_box["walk_mode"] = WalkMode.STOP
+            _apply_state()
+            return {"success": True, "error_code": 0}
+        return {"success": False, "error_code": -1}
+
+    backend = FakeMotionBackend(on_set_mode=_on_mode, on_sbus=_on_sbus)
+    notified = []
+    loco = LocoPlugin(
+        {"fixed_pose_ramp_s": 0.05, "enter_loco_settle_s": 0.05, "enter_loco_timeout_s": 2.0},
+        "omni_test", hub, backend,
+        acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
+    )
+    servo = OmniLocoServoPlugin({"dry_run": False, "expected_hz": 10.0}, "omni_test", None, hub, backend)
+    _apply_state()
+
+    # ── Illegal transitions & exact next_action guidance ──
+    # A) PASSIVE + MANUAL: enable_auto / enter_loco / loco.move ALL refused (must enter_fixed_pose first)
+    r_auto_in_passive = loco.dispatch("enable_auto", {"password": "123456"})
+    assert "error" in r_auto_in_passive and "enter_fixed_pose" in r_auto_in_passive["next_action"]
+    r_loco_in_passive = loco.dispatch("enter_loco", {})
+    assert "error" in r_loco_in_passive and "enter_fixed_pose" in r_loco_in_passive["next_action"]
+    r_move_in_passive = loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
+    assert "error" in r_move_in_passive and r_move_in_passive["next_action"].startswith("enter_fixed_pose")
+    assert backend.sbus_cmds == [] and backend.mode_calls == []
+
+    # B) PASSIVE + AUTO: enter_fixed_pose refused (D is ignored in AUTO -> must disable_auto first!)
+    state_box.update({"walk_mode": WalkMode.STOP, "is_console": True})
+    _apply_state()
+    r_fp_in_auto = loco.dispatch("enter_fixed_pose", {"password": "123456"})
+    assert "error" in r_fp_in_auto and "disable_auto" in r_fp_in_auto["next_action"]
+    r_move_pa = loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
+    assert "error" in r_move_pa and r_move_pa["next_action"].startswith("disable_auto")
+    # disable_auto cleanly recovers PASSIVE + AUTO -> PASSIVE + MANUAL
+    r_dis = loco.dispatch("disable_auto", {"password": "123456"})
+    assert r_dis["status"] == "completed" and r_dis["authority"] == "MANUAL"
+
+    # C) RUN_MODE + MANUAL: enable_auto, enter_fixed_pose, and loco.move ALL refused
+    state_box.update({"walk_mode": WalkMode.RUN, "is_console": False})
+    _apply_state()
+    assert "error" in loco.dispatch("enable_auto", {"password": "123456"})
+    assert "error" in loco.dispatch("enter_fixed_pose", {"password": "123456"})
+    assert "error" in loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
+
+    # D) LOCOMODE + AUTO: enter_fixed_pose FORBIDDEN (never press D while walking!)
+    state_box.update({"walk_mode": WalkMode.STAND, "is_console": True})
+    _apply_state()
+    r_d_in_loco = loco.dispatch("enter_fixed_pose", {"password": "123456"})
+    assert "error" in r_d_in_loco and "return_passive" in r_d_in_loco["next_action"]
+
+    # E) LOCOMODE + MANUAL: loco.move refused with enable_auto guidance
+    state_box.update({"walk_mode": WalkMode.STAND, "is_console": False})
+    _apply_state()
+    r_m_man = loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
+    assert "error" in r_m_man and "enable_auto" in r_m_man["next_action"]
+
+    # ── Full Legal Lifecycle: PASSIVE(MANUAL) -> FIXEDPOSE -> AUTO -> LOCOMODE -> return_passive -> recover -> estop ──
+    state_box.update({"walk_mode": WalkMode.STOP, "is_console": False})
+    _apply_state()
+    notified.clear()
+
+    # Step 1: enter_fixed_pose (D key, async ACP)
+    r1 = loco.dispatch("enter_fixed_pose", {"password": "123456"})
+    assert r1["status"] == "executing" and r1["action_id"].startswith("omni_fsm_")
+    assert _wait_for(lambda: len(notified) == 1, timeout=2.0)
+    assert notified[0][1] == "completed" and notified[0][2]["fsm_state"] == FSM_FIXED_POSE
+
+    # Step 2: enable_auto (E+F+A closed-loop)
+    r2 = loco.dispatch("enable_auto", {"password": "123456"})
+    assert r2["status"] == "completed" and r2["authority"] == "AUTO" and r2["attempts"] == 1
+
+    # Step 3: enter_loco (SetMotionMode(3), async ACP)
+    r3 = loco.dispatch("enter_loco", {})
+    assert r3["status"] == "executing"
+    assert _wait_for(lambda: len(notified) == 2, timeout=2.0)
+    assert notified[1][1] == "completed" and notified[1][2]["fsm_state"] == FSM_LOCO_MODE
+
+    # Step 4: return_passive (C key, recoverable -> PASSIVE + MANUAL, NOT latched!)
+    r4 = loco.dispatch("return_passive", {"password": "123456"})
+    assert r4["status"] == "completed" and r4["fsm_state"] == FSM_PASSIVE and r4["authority"] == "MANUAL"
+    assert hub.is_env_stopped_latched() is False
+
+    # Step 5: Recoverable! Can enter_fixed_pose again after return_passive
+    r5 = loco.dispatch("enter_fixed_pose", {"password": "123456"})
+    assert r5["status"] == "executing"
+    assert _wait_for(lambda: len(notified) == 3, timeout=2.0)
+    assert notified[2][1] == "completed"
+
+    # Step 6: emergency_stop (no password) -> permanent env_stopped_latched refuses ALL subsequent switches & motion
+    r6 = loco.dispatch("emergency_stop", {})
+    assert "warning" in r6 and hub.is_env_stopped_latched() is True
+    for blocked_call in (
+        ("enter_fixed_pose", {"password": "123456"}),
+        ("enable_auto", {"password": "123456"}),
+        ("disable_auto", {"password": "123456"}),
+        ("return_passive", {"password": "123456"}),
+        ("enter_loco", {}),
+        ("move", {"vx": 0.2, "duration": 1.0}),
+    ):
+        res_b = loco.dispatch(blocked_call[0], blocked_call[1])
+        assert "error" in res_b and "rl_control" in res_b["error"]
+    assert "emergency_stop_latched" in servo.dispatch("start", {"input_topic": "/test/cmd"})["error"]
+
+
+def test_fsm_state_resolution_when_walk_mode_stuck_at_zero():
+    """Reproduces omni-87 vendor bug where MotionStatus.walk_mode stays 0 across all 4 policies."""
+    now_ms = 1_750_000_000_000
+    hub = OmniTelemetryHub(ros2=None)
+    # Seed joints at arbitrary resting angles (away from FIXED_POSE_TARGET_BY_MOTOR_ID)
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=False)
+    body, _ = hub.get_body()
+    assert body is not None
+    for mid, m in body["motors_by_id"].items():
+        m["q"] = 0.42
+
+    # 1) PASSIVE: /body/cmd_ctrl commands kp=0.0 (even if pos happens to be near default!) -> FSM_PASSIVE
+    kp_zero = {mid: 0.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+    kp_active = {mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_zero)
+    fsm, src = hub.resolve_fsm_state()
+    assert fsm == FSM_PASSIVE and src == "cmd_ctrl_kp_zero"
+
+    # 2) FIXEDPOSE: /body/cmd_ctrl holds FIXED_POSE_TARGET_BY_MOTOR_ID with kp=200 (even after q reaches target!)
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active)
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active)
+    fsm2, src2 = hub.resolve_fsm_state()
+    assert fsm2 == FSM_FIXED_POSE and src2 == "cmd_ctrl_fixed_pose"
+
+    # 3) Switch to AUTO (walk_mode STILL 0, actual q ALREADY at FIXED_POSE target!) -> enter_loco accepted,
+    #    and once /body/cmd_ctrl diverges from static FixedPose angles, enter_loco confirms LOCOMODE!
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=True)
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active)
+
+    def _on_mode(req_mode, _swing):
+        assert req_mode == SetModeRequest.LOCO
+        # Simulate LocoMode RL policy outputs departing from static FixedPose default angles
+        loco_cmd = {mid: val + 0.12 for mid, val in FIXED_POSE_TARGET_BY_MOTOR_ID.items()}
+        threading.Timer(0.06, lambda: hub.ingest_cmd_ctrl_dict(loco_cmd, kp_by_id=kp_active)).start()
+        return {"success": True, "error_code": 0}
+
+    backend = FakeMotionBackend(on_set_mode=_on_mode)
+    notified = []
+    loco = LocoPlugin(
+        {"enter_loco_settle_s": 0.05, "enter_loco_timeout_s": 2.0, "move_ramp_s": 0.0, "cmd_publish_hz": 50.0},
+        "omni_test", hub, backend,
+        acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
+    )
+    res = loco.dispatch("enter_loco", {})
+    assert res["status"] == "executing"
+    assert _wait_for(lambda: len(notified) == 1, timeout=2.0)
+    assert notified[0][1] == "completed"
+    assert notified[0][2]["fsm_state"] == FSM_LOCO_MODE
+    assert hub.resolve_fsm_state()[0] == FSM_LOCO_MODE
+
+    # Both loco.move and live loco_servo must now admit motion despite walk_mode==0!
+    mv = loco.dispatch("move", {"vx": 0.25, "duration": 0.06})
+    assert mv["state"] == "moving"
+    loco.dispatch("stop_move", {})
+
+    servo = OmniLocoServoPlugin(
+        {"dry_run": False, "expected_hz": 10.0}, "omni_test", None, hub, backend,
+        clock=lambda: now_ms, wall_clock=lambda: now_ms,
+    )
+    assert servo.dispatch("start", {"input_topic": "/test/cmd"})["state"] == "running"
+    cmd = {
+        "schema": "motus.control/1", "seq": 1, "stamp_ms": now_ms, "obs_stamp_ms": now_ms,
+        "ttl_ms": 200, "source": "navi", "priority": 50,
+        "mode": "twist", "dof": 6, "values": [0.05, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+    assert servo.submit_command(cmd)["verdict"] in ("applied", "clamped")
+
+
 # ── 4. loco Timed Move, Arbitration & SmartMotion ────────────────────────────
 
 def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     hub = OmniTelemetryHub(ros2=None)
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
     backend = FakeMotionBackend()
     notified = []
     loco = LocoPlugin(
@@ -598,7 +864,7 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
 
 def test_smart_motion_interrupt_stops_safely_without_emergency_latch():
     hub = OmniTelemetryHub(ros2=None)
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
     backend = FakeMotionBackend()
     loco = LocoPlugin({}, "omni_test", hub, backend)
     servo = OmniLocoServoPlugin({"dry_run": True}, "omni_test", None, hub, backend)
@@ -625,7 +891,7 @@ def test_loco_servo_descriptor_dry_run_and_live_gates():
 
     now_ms_box = [1_750_000_000_000]
     hub = OmniTelemetryHub(ros2=None)
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
     backend = FakeMotionBackend()
     servo = OmniLocoServoPlugin(
         {"dry_run": True, "expected_hz": 10.0},
@@ -653,8 +919,8 @@ def test_loco_servo_descriptor_dry_run_and_live_gates():
     assert res["dry_run"] is True
     assert backend.velocities == []  # dry_run never writes to backend
 
-    # Switch to live mode in MANUAL -> must block and refuse live motion
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
+    # Switch to live mode in MANUAL (is_console=False) -> must block and refuse live motion
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
     servo.dispatch("config", {"dry_run": False})
     now_ms_box[0] += 100
     cmd2 = dict(cmd, seq=2, stamp_ms=now_ms_box[0], obs_stamp_ms=now_ms_box[0])
@@ -662,8 +928,8 @@ def test_loco_servo_descriptor_dry_run_and_live_gates():
     assert res2["verdict"] == "BLOCKED"
     assert res2["reason"] == "manual_mode_only"
 
-    # Switch to AUTO + STAND -> live velocity reaches backend, and ControlSink clamps step to max_delta_per_step (0.08)
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
+    # Switch to AUTO (is_console=True) + STAND -> live velocity reaches backend, and ControlSink clamps step to max_delta_per_step (0.08)
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
     # Attempting to disable AUTO/LOCOMODE via config must NOT be exposed or honored
     servo_tool = servo.get_tool()
     assert "require_auto_mode" not in servo_tool["configSchema"]["properties"]

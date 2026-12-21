@@ -20,7 +20,7 @@ import time
 from typing import Any
 
 from common.control import ControlSink, parse_descriptor
-from joints_spec import LOCO_BALANCED_MODES, walk_mode_name
+from joints_spec import FSM_LOCO_MODE, LOCO_BALANCED_MODES, walk_mode_name
 
 AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 DEFAULT_EXPECTED_HZ = 10.0
@@ -289,10 +289,19 @@ class OmniLocoServoPlugin:
         motion, age = self._hub.get_motion()
         if motion is None or age is None or age > self._status_stale_s:
             return "motion_status_stale"
-        if motion.get("is_console_control") is True:
+        if hasattr(self._hub, "is_env_stopped_latched") and self._hub.is_env_stopped_latched():
+            return "emergency_stop_latched"
+        # Verified in vendor libcommunication.so: is_console_control == (device_type == NAV_CTRL)
+        # True = AUTO (host/console control), False = MANUAL (handheld RC).
+        if motion.get("is_console_control") is not True:
             return "manual_mode_only"
-        if motion.get("walk_mode") not in LOCO_BALANCED_MODES:
-            return f"not_in_loco_mode({walk_mode_name(motion.get('walk_mode'))})"
+        fsm_state, _ = (
+            self._hub.resolve_fsm_state(max_age_s=self._status_stale_s)
+            if hasattr(self._hub, "resolve_fsm_state")
+            else (FSM_LOCO_MODE if motion.get("walk_mode") in LOCO_BALANCED_MODES else walk_mode_name(motion.get("walk_mode")), "motion_status")
+        )
+        if fsm_state != FSM_LOCO_MODE and motion.get("walk_mode") not in LOCO_BALANCED_MODES:
+            return f"not_in_loco_mode({fsm_state})"
         return None
 
     def _apply(self, values: list[float], _gripper: Any = None) -> None:
