@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT.parents[1])]
 
 from contracts import RIGHT_ARM_JOINTS, parse_joint_limits  # noqa: E402
+from common import vendor_runtime  # noqa: E402
 from pick_place import PickPlacePlugin  # noqa: E402
 from pick_place.gripper import CLOSED_POSITION, GripperCurve, feedback_position  # noqa: E402
 from pick_place.inputs import ObservationInputs, ObservationTimeout, _forward, resolve_topics  # noqa: E402
@@ -689,7 +690,7 @@ class PluginTests(unittest.TestCase):
             self.completions.append((action_id, status, result, tool))
             self.done.set()
 
-        self.plugin = PickPlacePlugin(self.device, {"side": "right"}, notify, inputs=FakeInputs(photo))
+        self.plugin = as_runtime(PickPlacePlugin(self.device, {"side": "right"}, notify, inputs=FakeInputs(photo)))
         ready_text = ",".join(f"{math.degrees(v):.3f}" for v in ready())
         # This scene is a low box in reach from above; SidePluginTests covers the default side grasp.
         self.assertTrue(self.plugin.dispatch("config", {"ready_joints_deg": ready_text,
@@ -718,6 +719,16 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(schema["x-is-dangerous"])
         self.assertEqual(len(definition["topic_in"]), 3)
         self.assertIn("ready_joints_deg", definition["configSchema"]["properties"])
+
+    def test_completion_waits_for_the_reply_that_carries_the_action_id(self):
+        # Bypass as_runtime: nothing has told the card that the reply went out yet.
+        reply = PickPlacePlugin.dispatch(self.plugin, "observe", {"confirm_motion": True})
+        self.assertEqual(vendor_runtime.marked_strings(reply), [reply["action_id"]])
+        self.assertFalse(self.done.wait(0.5), "completion posted before the reply was sent")
+        self.plugin.response_sent(reply["action_id"])
+        action_id, status, _, _ = self.wait()
+        self.assertEqual((action_id, status), (reply["action_id"], "completed"))
+        self.assertEqual(self.plugin._responses, {})
 
     def test_motion_requires_confirmation_observation_and_ready_pose(self):
         self.assertEqual(self.plugin.dispatch("observe", {})["code"], "CONFIRMATION_REQUIRED")
@@ -1116,7 +1127,7 @@ class SidePluginTests(unittest.TestCase):
             completions.append((status, result))
             done.set()
 
-        plugin = PickPlacePlugin(device, {"side": "right"}, notify, inputs=FakeInputs(photo))
+        plugin = as_runtime(PickPlacePlugin(device, {"side": "right"}, notify, inputs=FakeInputs(photo)))
         ready_text = ",".join(f"{math.degrees(v):.3f}" for v in side_ready())
         self.assertTrue(plugin.dispatch("config", {"ready_joints_deg": ready_text})["ok"])
         for action, args in (("observe", {}), ("grab_to", {"start_point_x": pick[0], "start_point_y": pick[1],
@@ -1130,6 +1141,19 @@ class SidePluginTests(unittest.TestCase):
         self.assertEqual(result["grasp_mode"], "side")
         self.assertTrue(result["grasp"]["detected"] and result["release_completed"])
         self.assertAlmostEqual(result["object_height_mm"], 150, delta=5)
+
+
+def as_runtime(plugin):
+    """Call response_sent after each reply, as common.vendor_runtime.make_handler does."""
+    dispatch = plugin.dispatch
+
+    def dispatched(action, args):
+        reply = dispatch(action, args)
+        for value in vendor_runtime.marked_strings(reply):
+            plugin.response_sent(value)
+        return reply
+    plugin.dispatch = dispatched
+    return plugin
 
 
 class InputTests(unittest.TestCase):

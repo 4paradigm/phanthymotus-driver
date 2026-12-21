@@ -262,3 +262,5 @@ docker restart embodied-unixai-panther
 
 `cancel` 中止当前动作：正在执行的轨迹被取消、控制器恢复、不自动松爪。`stop` 中止并停止输入子进程，最多等当前动作 15 s 收尾，超时返回 `stopping`。
 重新观察、配置变化、输入重新绑定或输入来源变化都会使当前照片失效。
+
+ACP 完成在带 `action_id` 的 MCP 回复写出之后才上报：返回的 `action_id` 带 `response_mark`，公共 MCP 处理器（`common/vendor_runtime.py`）写完回复后调用卡片的 `response_sent`。Agent Core 只从这条回复登记待完成动作，提前到达的完成会被丢弃；没收到回调（旧运行时）时最多等 2 s 后照常上报。

@@ -25,6 +25,7 @@ from .transfer import (GraspMissed, Transfer, TransferRejected, check_unchanged,
 
 
 STOP_WAIT_S = 15.0
+RESPONSE_WAIT_S = 2.0  # longest a completion waits for the MCP reply that carries its action_id
 MOTION_ACTIONS = ("observe", "grab_to", "grab_by")
 # How long observe waits for the head TF to reach the photograph's capture time.
 CAPTURE_TF_WAIT_S = 1.0
@@ -91,6 +92,16 @@ CONFIG_PROPERTIES = {
 }
 
 
+class ActionId(str):
+    """An action_id the MCP runtime hands back to response_sent() once the reply is written.
+
+    It serializes as the plain string; the class attribute is the opt-in mark
+    common.vendor_runtime.marked_strings looks for."""
+
+    __slots__ = ()
+    response_mark = "vision_pick_and_drop_action"
+
+
 class PickPlacePlugin:
     PREFIX = "vision_pick_and_drop"
 
@@ -126,6 +137,7 @@ class PickPlacePlugin:
         self._starting = None
         self._stopping = False
         self._last_result = None
+        self._responses = {}  # action_id -> set once the MCP reply carrying it was written
         self._observation = None
         self._chain_cache = (None, None)
 
@@ -326,14 +338,23 @@ class PickPlacePlugin:
                         active["positions"] = positions(args)
                     active["observation"] = self._observation
                 self._active = active
+                self._responses[active["action_id"]] = threading.Event()
                 threading.Thread(target=self._run_action, args=(active,),
                                  name=active["action_id"], daemon=True).start()
                 if action == "observe":
                     self._observation = None
             except Exception as exc:
                 self._active = None
+                self._responses.pop(active["action_id"], None)
                 return {"state": "error", "message": str(exc)}
-        return {"state": "running", "action_id": active["action_id"]}
+        return {"state": "running", "action_id": ActionId(active["action_id"])}
+
+    def response_sent(self, action_id):
+        """MCP response hook: the caller now knows action_id, so its completion may be posted."""
+        with self._config_lock:
+            event = self._responses.get(action_id)
+        if event is not None:
+            event.set()
 
     def _run_action(self, active):
         try:
@@ -341,6 +362,15 @@ class PickPlacePlugin:
                         else self._run_transfer(active))
         except Exception as exc:
             terminal = self._finish(active, *self._failure(active, exc))
+        # Agent Core drops completions for action ids it has not registered yet, and
+        # a quick failure can beat the reply; an older runtime never calls response_sent.
+        with self._config_lock:
+            response = self._responses.get(active["action_id"])
+        if response is not None and not response.wait(RESPONSE_WAIT_S):
+            print(f"[vision_pick_and_drop] {active['action_id']} response_sent not seen after "
+                  f"{RESPONSE_WAIT_S:g} s; posting completion anyway", flush=True)
+        with self._config_lock:
+            self._responses.pop(active["action_id"], None)
         try:
             self._notify(active["action_id"], terminal["state"],
                          {**terminal["result"], "observation_required": terminal["observation_required"]},
