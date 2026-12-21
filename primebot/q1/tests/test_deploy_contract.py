@@ -51,8 +51,6 @@ class DeployContract(unittest.TestCase):
         self.assertIn('ENTRYPOINT []', dockerfile)
         self.assertIn('> "$site/q1_ros_overlays.pth"', dockerfile)
         self.assertIn('/usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-packages', dockerfile)
-        self.assertIn('sitecustomize.py', dockerfile)
-        self.assertIn('    "/work",', dockerfile)
         self.assertIn('AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/ros_ws/install/audio_msgs:', dockerfile)
         self.assertIn('LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/audio_msgs/lib:', dockerfile)
         self.assertIn('check_for_type_support(Bms)', dockerfile)

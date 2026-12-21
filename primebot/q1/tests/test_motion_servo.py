@@ -116,6 +116,24 @@ class MotionServoOwnershipTest(unittest.TestCase):
         stop_servo_mock.assert_called_once()
         worker.assert_not_called()
 
+    def test_loco_handoff_stop_failure_returns_normal_motion_error(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.disabled_tools = set()
+        controller.cancel = Mock()
+        controller.servo_external_motion = False
+        controller.servo_active = True
+
+        with patch.object(controller, "_stop_servo_locked", side_effect=RuntimeError("publisher gone")) as stop, \
+             patch.object(controller, "standing_mode", side_effect=ValueError("not standing")), \
+             patch.object(motion_module, "Thread") as worker:
+            result = controller.handle("move", {"_tool_name": "loco", "duration": 1.0, "publish_duration": 1.0})
+
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["error"], "not standing")
+        stop.assert_called_once()
+        worker.assert_not_called()
+
     def test_accepted_loco_action_requires_servo_rearm(self):
         motion_module = load_motion_module()
         controller = self.controller(motion_module)

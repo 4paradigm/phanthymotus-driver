@@ -122,8 +122,9 @@ The descriptor leaves `min_magnitude` at zero because Q1 deadband has not been
 measured; gait deadband handling remains with the controller. The `0.20` step
 value is an estimated `MAX_ACCEL_STEP`, not a measured deadband.
 
-`start` defaults to dry-run while `Q1_ENABLE_LIVE_SERVO=0` (the deployment
-default). Setting `Q1_ENABLE_LIVE_SERVO=1` is the sole live-mode authorization;
+`start` defaults to live vendor output. Set `Q1_ENABLE_LIVE_SERVO=0` for dry-run.
+Only use live mode during attended commissioning with a clear movement area and
+an operator at the emergency stop.
 Agent Core starts connected cards with their input topic and does not forward
 additional start switches. In dry-run mode `info` reports simulated output and
 command status. Accepted live frames pass through the Q1 Driver's
@@ -150,11 +151,14 @@ on a Q1 or confirmed against a Q1 vendor safety specification.
 | Observation age | `300 ms` | Capped at the command lease; not Q1-validated |
 
 At the linear cap, 300 ms permits 9 cm of constant-speed travel before braking.
-Keep `Q1_ENABLE_LIVE_SERVO=0` until attended testing on an identified Q1 records
-live start and motion, stream-loss/watchdog stop, explicit stop, handoff to `loco`
-and preset motion, command/observation timing, and measured stopping distance.
+The software envelope and deadband remain unvalidated on Q1. `info` reports
+`envelope_validated_on_q1=false` and `deadband_validated_on_q1=false` until an
+attended commissioning run records live start and motion, stream-loss/watchdog
+stop, explicit stop, handoff to `loco` and preset motion, command/observation
+timing, and measured stopping distance. Only use live mode with an operator at
+the emergency stop and a clear movement area.
 `info.output` reports the velocity accepted by the sink; gait deadband remains
-controller-owned. A newly started stream reports `idle` until its first command.
+controller-owned and unvalidated on Q1. A newly started stream reports `idle` until its first command.
 While the watchdog holds or stands down, `info.state` reports
 `holding` or `stood_down` instead of `running`.
 
@@ -569,8 +573,8 @@ docker run --rm --network none -e Q1_RUN_DDS_TESTS=1 \
 ```
 
 The image registers ROS 2 and both installed overlays through environment variables,
-`.pth` files and `sitecustomize.py`. Direct `/usr/bin/python3` calls can import `rclpy`,
-`aimdk_msgs` and `audio_msgs` even when a runner replaces `PYTHONPATH`.
+`.pth` files. Direct `/usr/bin/python3` calls can import `rclpy`, `aimdk_msgs` and
+`audio_msgs` even when a runner replaces `PYTHONPATH`.
 ## joints card
 
 Read-only 22-joint skeleton stream. The `model` resource serves only kinematics from an operator-installed local URDF; visual meshes are stripped. No vendor model is distributed in Git or the image.

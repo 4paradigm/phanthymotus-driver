@@ -273,6 +273,9 @@ class ControlSink:
         if self._latched:
             return self._count(Outcome(Verdict.ABORTED, "sink is aborted; call reset()"))
 
+        # Lease timestamps are captured before validation and apply; committing
+        # this conservative time only after apply succeeds prevents rejected
+        # commands from transferring or refreshing shared chassis ownership.
         now = self._clock()
 
         outcome = self._check_contract(message)

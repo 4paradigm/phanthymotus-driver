@@ -50,7 +50,7 @@ class MotionController:
         self.servo_last_publish = 0.0
         self.servo_last_seq = -1
         self.servo_rearm_required = False
-        self.servo_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
+        self.servo_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "1").strip() == "1"
         self.servo_external_motion = False
         self.state = {"state": "idle", "busy": False}
 
@@ -112,7 +112,7 @@ class MotionController:
             if self.servo_external_motion:
                 return {"error": "Q1 姿态动作正在执行，底盘暂不可用于移动", "state": "busy"}
             if self.servo_active:
-                self._stop_servo_locked()
+                self._safe_stop_servo_locked("loco handoff stop failed")
             try:
                 self.standing_mode()
             except ValueError as exc:

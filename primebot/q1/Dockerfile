@@ -48,39 +48,6 @@ RUN for site in /usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-pa
         /opt/ros/humble/lib/python3.10/site-packages \
         > "$site/q1_ros_overlays.pth"; \
     done
-RUN cat > /usr/local/lib/python3.10/dist-packages/sitecustomize.py <<'PY'
-import os
-import sys
-
-_OVERLAY_PYTHON = (
-    "/work",
-    "/q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages",
-    "/q1_ws/install/aimdk_msgs/lib/python3.10/site-packages",
-    "/ros_ws/install/audio_msgs/local/lib/python3.10/dist-packages",
-    "/ros_ws/install/audio_msgs/lib/python3.10/site-packages",
-    "/ros_ws/install/local/lib/python3.10/dist-packages",
-    "/ros_ws/install/lib/python3.10/site-packages",
-    "/opt/ros/humble/local/lib/python3.10/dist-packages",
-    "/opt/ros/humble/lib/python3.10/site-packages",
-)
-_OVERLAY_PREFIXES = ("/q1_ws/install/aimdk_msgs", "/ros_ws/install/audio_msgs", "/q1_ws/install", "/ros_ws/install", "/opt/ros/humble")
-_OVERLAY_LIBS = ("/q1_ws/install/aimdk_msgs/lib", "/ros_ws/install/audio_msgs/lib", "/ros_ws/install/lib", "/opt/ros/humble/lib")
-
-def _prepend_env(name, values):
-    current = [item for item in os.environ.get(name, "").split(os.pathsep) if item]
-    merged = list(values)
-    merged.extend(item for item in current if item not in merged)
-    os.environ[name] = os.pathsep.join(merged)
-
-_prepend_env("AMENT_PREFIX_PATH", _OVERLAY_PREFIXES)
-_prepend_env("PYTHONPATH", _OVERLAY_PYTHON)
-_prepend_env("LD_LIBRARY_PATH", _OVERLAY_LIBS)
-for _path in _OVERLAY_PYTHON:
-    if _path not in sys.path:
-        sys.path.insert(0, _path)
-PY
-RUN cp /usr/local/lib/python3.10/dist-packages/sitecustomize.py \
-      /usr/lib/python3/dist-packages/sitecustomize.py
 RUN PYTHONPATH=/work /usr/bin/python3 - <<'PY'
 from pathlib import Path
 from ament_index_python.packages import get_package_share_directory

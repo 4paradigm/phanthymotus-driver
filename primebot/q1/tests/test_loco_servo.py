@@ -1,6 +1,7 @@
 """Velocity admission and dry-run card lifecycle without ROS or hardware."""
 import json
 import math
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -24,7 +25,7 @@ def command(seq=1, stamp=20_000, **overrides):
 class AdmissionTest(unittest.TestCase):
     def setUp(self):
         self.now = 10.
-        self.stream = VelocityStream(clock=lambda: self.now, wall_clock=lambda: self.now + 10)
+        self.stream = VelocityStream(clock=lambda: self.now, wall_clock=lambda: self.now + 10, dry_run=True)
 
     def test_limits_and_preserves_controller_owned_deadband(self):
         self.stream.submit(command(values=[.20, 0, 0, 0, 0, 0]))
@@ -146,8 +147,9 @@ class AdmissionTest(unittest.TestCase):
         card.executor.remove_node.assert_called_once_with(node)
         node.destroy_node.assert_called_once_with()
 
-    def test_new_stream_is_idle_until_the_first_command(self):
+    def test_new_stream_is_live_by_default_and_idle_until_the_first_command(self):
         stream = VelocityStream()
+        self.assertFalse(stream.dry_run)
         self.assertEqual(stream.info()["state"], "idle")
 
     def test_link_rejection_does_not_record_a_submitted_sequence(self):
@@ -178,16 +180,19 @@ class AdmissionTest(unittest.TestCase):
 
 class CardTest(unittest.TestCase):
     def test_schema_and_live_start_require_hardware_enablement(self):
-        card = LocoServoCard(Mock(), Mock())
+        with patch.dict(os.environ, {"Q1_ENABLE_LIVE_SERVO": "1"}):
+            card = LocoServoCard(Mock(), Mock())
         definition = card.get_tools()[0]
         schema = definition["inputSchema"]
         self.assertEqual(LocoServoCard.PREFIX, "loco_servo")
         self.assertEqual(definition["name"], LocoServoCard.PREFIX)
         self.assertEqual(definition["topic_in"][0]["format"], "control/velocity")
         self.assertIn("Q1 base velocity servo", definition["description"])
-        self.assertIn("Q1_ENABLE_LIVE_SERVO=1", definition["description"])
+        self.assertIn("Q1_ENABLE_LIVE_SERVO=0", definition["description"])
+        self.assertTrue(card.hardware_enabled)
         self.assertIn("motus.control/1 twist [vx, vy, vz, wx, wy, wz]", definition["topic_in"][0]["desc"])
         self.assertNotIn("dry_run", schema["properties"])
+        self.assertNotIn("input_topic", schema["properties"])
         self.assertNotIn("confirm_hardware", schema["properties"])
         self.assertEqual(schema["x-resource"], ["base"])
         self.assertEqual(DESCRIPTOR["groups"],
@@ -201,7 +206,9 @@ class CardTest(unittest.TestCase):
         self.assertNotIn("start", schema["x-action-params"])
         self.assertNotIn("stop", schema["x-action-params"])
         status = card.dispatch("info", {})
-        self.assertTrue(status["dry_run"])
+        self.assertFalse(status["dry_run"])
+        self.assertFalse(status["envelope_validated_on_q1"])
+        self.assertFalse(status["deadband_validated_on_q1"])
         self.assertEqual(status["control_interface"], DESCRIPTOR)
         card.stream = VelocityStream(dry_run=False)
         card.topic = "/servo"
@@ -256,7 +263,7 @@ class CardTest(unittest.TestCase):
         node = ros.rclpy.create_node.return_value
         card = LocoServoCard(ros, Mock())
         now = 10.
-        stream = VelocityStream(clock=lambda: now, wall_clock=lambda: now + 10)
+        stream = VelocityStream(clock=lambda: now, wall_clock=lambda: now + 10, dry_run=True)
         fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
         with patch.dict(sys.modules, fake_modules), patch("loco_servo.VelocityStream", return_value=stream):
             self.assertEqual(card.dispatch("start", {"input_topic": "/test"})["state"], "running")
@@ -287,7 +294,7 @@ class CardTest(unittest.TestCase):
 
     def test_watchdog_resume_emits_one_bounded_log_event(self):
         now = 10.0
-        stream = VelocityStream(clock=lambda: now, wall_clock=lambda: now + 10)
+        stream = VelocityStream(clock=lambda: now, wall_clock=lambda: now + 10, dry_run=True)
         card = LocoServoCard(Mock(), Mock())
         card.stream = stream
 
@@ -312,7 +319,7 @@ class CardTest(unittest.TestCase):
     def test_interrupt_pauses_and_resume_keeps_the_subscription(self):
         ros, node = Mock(), Mock()
         card = LocoServoCard(ros, Mock())
-        stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20.)
+        stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20., dry_run=True)
         with patch.object(card, "_subscription_node", return_value=node), \
              patch("loco_servo.VelocityStream", return_value=stream):
             self.assertEqual(card.dispatch("start", {"input_topic": "/test"})["state"], "running")
@@ -332,8 +339,9 @@ class CardTest(unittest.TestCase):
     def test_start_while_paused_with_new_topic_replaces_subscription(self):
         ros, node, next_node = Mock(), Mock(), Mock()
         card = LocoServoCard(ros, Mock())
-        stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20.)
-        next_stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20.)
+        card.hardware_enabled = False
+        stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20., dry_run=True)
+        next_stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20., dry_run=True)
         with patch("loco_servo.VelocityStream", side_effect=[stream, next_stream]), \
              patch.object(card, "_subscription_node", side_effect=[node, next_node]):
             self.assertEqual(card.dispatch("start", {"input_topic": "/first"})["state"], "running")
@@ -351,8 +359,9 @@ class CardTest(unittest.TestCase):
     def test_subscription_lifecycle_and_no_messages_from_previous_start(self):
         ros, node, next_node = Mock(), Mock(), Mock()
         card = LocoServoCard(ros, Mock())
-        stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20.)
-        next_stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20.)
+        card.hardware_enabled = False
+        stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20., dry_run=True)
+        next_stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20., dry_run=True)
         with patch("loco_servo.VelocityStream", side_effect=[stream, next_stream]), \
              patch.object(card, "_subscription_node", side_effect=[node, next_node]):
             self.assertTrue(card.dispatch("start", {"input_topic": "/test"})["dry_run"])
@@ -424,7 +433,7 @@ class VendorLinkIntegrationTest(unittest.TestCase):
 
     def test_dry_run_never_sends_a_command_or_brake_to_vendor_link(self):
         output = Mock()
-        stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20., output=output)
+        stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20., output=output, dry_run=True)
         self.assertEqual(stream.submit(command())["verdict"], "applied")
         stream.watchdog()
         output.assert_not_called()

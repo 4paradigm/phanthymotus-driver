@@ -37,9 +37,9 @@ DESCRIPTOR = {
 
 
 class VelocityStream:
-    """One subscription's simulated output and command admission state."""
+    """One subscription's vendor output and command admission state."""
 
-    def __init__(self, *, clock=None, wall_clock=None, output=None, dry_run=True):
+    def __init__(self, *, clock=None, wall_clock=None, output=None, dry_run=False):
         self.clock = clock or time.monotonic
         self.wall_clock = wall_clock or time.time
         self.velocity = ZERO
@@ -97,13 +97,10 @@ class VelocityStream:
     def tick(self):
         return self.sink.tick()
 
-    def _apply_velocity(self, values, frame=None):
+    def apply_frame(self, values, _gripper, frame):
         vx, vy, _, _, _, wz = values
         self.velocity = (vx, vy, wz)
         self._emit(self.velocity, frame)
-
-    def apply_frame(self, values, _gripper, frame):
-        self._apply_velocity(values, frame)
 
     def submit(self, message):
         outcome = self.sink.submit(message)
@@ -120,7 +117,9 @@ class VelocityStream:
             state = "holding"
         else:
             state = "running"
-        return {"state": state, "dry_run": self.dry_run, "output": list(self.velocity),
+        return {"state": state, "dry_run": self.dry_run,
+                "envelope_validated_on_q1": False, "deadband_validated_on_q1": False,
+                "output": list(self.velocity),
                 "last_command": self.last, "holder": stats["holder"],
                 "holding": stats["holding"], "stood_down": stats["stood_down"],
                 "watchdog_strikes": stats["watchdog_strikes"], "counters": stats["counters"]}
@@ -137,7 +136,7 @@ class LocoServoCard:
         self.context = ros.ctx_core
         self.stream = self.topic = self.node = None
         self.paused = False
-        self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
+        self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "1").strip() == "1"
         self._dropped_frames = 0
         self._dropped_frame_reasons = {}
 
@@ -145,19 +144,13 @@ class LocoServoCard:
         return deepcopy(DESCRIPTOR)
 
     def get_tools(self):
-        properties = {
-            "input_topic": {
-                "type": "string",
-                "description": "motus.control/1 twist input from a control/velocity producer. The canvas supplies the connected topic automatically.",
-            },
-        }
         schema = action_schema({
-            "start": (list(properties), "Subscribe to the connected velocity stream. The deployment setting selects dry-run or live mode."),
+            "start": ([], "Subscribe to the connected velocity stream. Live vendor output is enabled by default; set Q1_ENABLE_LIVE_SERVO=0 for dry-run."),
             "stop": ([], "Stop the stream and command zero velocity."),
             "info": ([], "Read stream state, active source, last command and output."),
             "pause": ([], "Pause the stream and send a live zero velocity while keeping the subscription."),
             "resume": ([], "Resume the paused velocity stream."),
-        }, properties)
+        }, {})
         # Keep lifecycle operations in the canvas so a model cannot choose a
         # topic, stop a live stream, or re-arm hardware control unexpectedly.
         for lifecycle_action in ("start", "stop", "pause", "resume"):
@@ -168,7 +161,7 @@ class LocoServoCard:
         definition = tool(
             self.PREFIX,
             "actuator",
-            "Q1 base velocity servo for continuous control. The input is a motus.control/1 twist stream; live motion is enabled only when Q1_ENABLE_LIVE_SERVO=1 is set in the deployment.",
+            "Q1 base velocity servo for continuous control. The input is a motus.control/1 twist stream; live motion is enabled by default. Set Q1_ENABLE_LIVE_SERVO=0 for dry-run.",
             schema,
             topic_in=[{
                 "format": "control/velocity",
@@ -290,7 +283,10 @@ class LocoServoCard:
     def dispatch(self, action, args):
         with self.lock:
             if action in (self.PREFIX, "info"):
-                status = self.stream.info() if self.stream else {"state": "idle", "dry_run": True}
+                status = self.stream.info() if self.stream else {
+                    "state": "idle", "dry_run": not self.hardware_enabled,
+                    "envelope_validated_on_q1": False, "deadband_validated_on_q1": False,
+                }
                 if self.paused:
                     status["state"] = "paused"
                 status["paused"] = self.paused
