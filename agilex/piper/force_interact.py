@@ -242,7 +242,7 @@ class PiperForceInteractPlugin:
                     ["workspace_clear", "threshold_nm", "timeout_s", "confirm_samples", "close_width_mm", "torque_nm"],
                     "Monitor a pre-positioned arm for sustained object contact and close the gripper to receive it.",
                 ),
-                "stopmotion": ([], "Interrupt this handover, keeping the card started and manual permission unchanged."),
+                "stopmotion": ([], "Interrupt this handover and revoke manual motion permission; keep the card started without releasing motor torque."),
                 "info": ([], "Read card state, latest handover result, and passive effort snapshot."),
             },
             properties,
@@ -305,6 +305,10 @@ class PiperForceInteractPlugin:
                 self._started = False
             result = self.runtime.request_stop(PREFIX, interrupt_only=not stop_card)
             return {**self._info(), "cancel_requested": result["operation_stopping"]}
+
+    def start(self):
+        """Lifecycle hook for DriverBundle.start_all(); card arms only on dispatch('start')."""
+        return None
 
     def stop(self):
         return self._cancel_active(stop_card=True)

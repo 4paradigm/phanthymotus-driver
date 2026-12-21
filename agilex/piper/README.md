@@ -56,8 +56,11 @@ Start the card with the arm pre-positioned. Each `handover_give` (open) or
 The card samples a baseline and waits for consecutive fresh effort changes.
 For receive, `torque_contact` means the measured opening remained more than
 0.5 mm above target and stable within 0.5 mm at the configured torque limit
-for `confirm_samples` distinct post-command frames. The 0.5 mm tolerance
-matches the existing gripper arrival check. `target_width` reports position
+for `confirm_samples` distinct post-command frames. Both whether the installed
+firmware reports measured contact torque (vs echoed torque limit) on
+`grippers_effort` and whether the closing speed exceeds 0.5 mm per frame at
+`torque_nm` are unverified assumptions until measured on the physical Hand.
+The 0.5 mm tolerance matches the existing gripper arrival check. `target_width` reports position
 arrival. Neither outcome verifies object retention.
 Stale feedback aborts the attempt. The shared PiPER completion path reports
 fast outcomes directly and delivers longer tasks via ACP with a 120 s timeout

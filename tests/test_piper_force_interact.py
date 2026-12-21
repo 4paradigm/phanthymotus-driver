@@ -460,6 +460,53 @@ class PiperForceInteractTests(unittest.TestCase):
         self.assertAlmostEqual(delta, 0.5, places=6)
         self.assertEqual(src, "J3")
 
+    def test_bundle_start_all_and_stopmotion_revokes_manual_permission(self):
+        from common.vendor_runtime import DriverBundle
+        from agilex.piper.unified_control import UnifiedControlPlugin
+
+        driver = _FakeDriver()
+        runtime = UnifiedControlPlugin({"async_actions": False, "can_interface": "can0"}, "piper", None)
+        runtime.driver = driver
+        runtime.motion_enabled = True
+        runtime.manual_motion_permission = True
+        card = PiperForceInteractPlugin(runtime)
+
+        bundle = DriverBundle([card])
+        bundle.start_all()  # Must not raise AttributeError for missing start().
+        self.addCleanup(bundle.stop_all)
+
+        card.dispatch("start", {"_tool_name": "force_interact"})
+        card.dispatch("stopmotion", {"_tool_name": "force_interact"})
+        self.assertFalse(runtime.motion_enabled)
+        self.assertFalse(runtime.manual_motion_permission)
+
+    def test_read_effort_with_real_piper_sdk_feedback_messages(self):
+        try:
+            from piper_sdk.piper_msgs.msg_v2.feedback.arm_feedback_high_spd import ArmMsgFeedbackHighSpd
+            from piper_sdk.piper_msgs.msg_v2.feedback.arm_feedback_low_spd import ArmMsgFeedbackLowSpd
+        except ImportError:
+            self.skipTest("piper_sdk not installed in local test environment")
+
+        driver = _FakeDriver()
+        now = time.time()
+        hi_msgs = [ArmMsgFeedbackHighSpd(can_id=0x251 + i, motor_speed=100, current=250, pos=0, effort=350) for i in range(6)]
+        lo_msgs = [ArmMsgFeedbackLowSpd(can_id=0x261 + i, vol=242, foc_temp=36, motor_temp=31, foc_status_code=0, bus_current=50) for i in range(6)]
+        hi_ns = types.SimpleNamespace(time_stamp=now, **{f"motor_{i + 1}": hi_msgs[i] for i in range(6)})
+        lo_ns = types.SimpleNamespace(time_stamp=now, **{f"motor_{i + 1}": lo_msgs[i] for i in range(6)})
+        driver.arm.GetArmHighSpdInfoMsgs = lambda: hi_ns
+        driver.arm.GetArmLowSpdInfoMsgs = lambda: lo_ns
+        driver.refresh_timestamps(now)
+
+        snap = read_effort_snapshot(driver, now=now)
+        self.assertEqual(snap["joint_effort_nm"], [0.35] * 6)
+        self.assertEqual(snap["motor_current_a"], [0.25] * 6)
+        self.assertEqual(snap["motor_speed_rad_s"], [0.1] * 6)
+        self.assertEqual(snap["bus_voltage_v"], [24.2] * 6)
+        self.assertEqual(snap["motor_temp_c"], [31.0] * 6)
+        self.assertEqual(snap["foc_temp_c"], [36.0] * 6)
+        self.assertEqual(snap["collision_joints"], [])
+        self.assertEqual(snap["stall_joints"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
