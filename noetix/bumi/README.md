@@ -213,6 +213,22 @@ sudo systemctl start noetix-video-capture.service
 
 镜头换了必须重来一遍：`phanthymotus/actucore/tools/measure_fov.py`。
 
+`camera` / `depth` 的 `camera_info.vendor.body_mount` 同时声明静态机身外参
+（`motus.camera_mount/1`，`mode: "static"`，`parent_frame: "base_link"`，
+`origin: "ground_projected"`，`accuracy_validated: false`），默认读取
+`config.yaml` 中 `plugins.camera.calibration.camera_to_body` 的实测位姿
+（离地 0.9 m、下倾 10°）供 Navi 3D 机身投影与地面滤除使用；可通过环境变量
+`CAMERA_BODY_FRAME` 覆盖 `parent_frame`（非 `base_link` 时不自动声明 `origin`）。
+
+`camera` / `depth` 的头部时间戳由 RealSense 采集时刻映射到 `host_realtime`
+（`camera_specs.CaptureClock`，复用 `visual_odometry_contract.ClockMap`）。映射不
+成立的帧**整帧丢掉**，不会退回到达时间冒充采集时间；连续丢 10 帧且故障属于「域变了
+／时钟重置／漂移超出传输窗口」这类使映射本身失效的，就重建 `ClockMap` 重新对齐
+（和 `visual_inputs.py` 的做法一致），否则一次抖动帧就会把它的传输延迟烙进之后所有
+时间戳。深度流沿用彩色流的 offset，这样同一帧组里两条流的真实时差不会被抹成常量偏置。
+丢帧在 `docker logs` 里按首次/每 100 次限流打印，300 帧一次的状态行也会带
+`clock drops color=<丢帧>/<重对齐> depth=…`。
+
 ## `vision_capture` card
 
 Persistent RGB photo/video capture, with the card/action names and file layout
@@ -367,7 +383,8 @@ m/s 与 rad/s）驱动底盘。给 actucore 的 `navi` 这类策略用 —— �
 反过来，`loco` 有动作在飞时这张卡片拒绝启动。人和 LLM 的显式指令优先于正在跑的
 策略，这个方向不能反。
 
-姿态门槛是 `workmode == 2`（walking），**按每条指令检查**而不是在 `start` 时：
+姿态门槛是 `workmode == 2`（walking），**按每条指令检查**而不是在 `start` 时
+（速度标定只在仅腿部行走上做过，全身行走 `workmode 3` 下同样拒绝）：
 启动是接线事件，机器人那一刻常常是趴着的，拒绝启动会连累整张画布。
 
 `dry_run` / `rotate_only` / `require_standing` 三个开关在卡片上就能改（`configSchema`），
@@ -447,8 +464,25 @@ playback, use `action_recording.stop_playback`; it is accepted only from
 play-teach mode and confirms the return to walking.
 
 `finish_and_save_recording` maps to the supported `SAVETEACH` command. The
-vendor-deprecated `ENDTEACH` command and unavailable `RUN` command remain
-unexposed.
+vendor-deprecated `ENDTEACH` command remains unexposed.
+
+### Walking mode: `loco.walking_mode`
+
+`walking_model=lower_body` sends the SDK `WALK` edge (workmode 2) and
+`whole_body` sends `RUN` (workmode 3) — the same two commands the vendor App
+sends. It switches only between the two walking modes, stops any running move
+first, waits for every joint to stay below 0.5 rad/s for 0.3 s (refusing without
+sending anything if the legs have not settled within 3 s), and reports the
+workmode observed within 3 s. A preset or teaching
+action started from whole-body walking returns to workmode 2 first.
+
+`loco.move`, `loco_relative_move` and the rotation accept either walking mode.
+Velocity frames carry `RUN` in workmode 3 and `DEFAULT` in workmode 2, and a
+move or rotation ends with an error if the mode changes under it. Whole-body
+walking needs forward input `vx >= 0.9` to start stepping. Target moves use
+the per-gait calibration in `imu_distance_control.TARGET_GAITS`; the
+whole-body row was measured on one robot and brakes 0.33 m early, so its
+targets must be longer than that. `loco_servo` stays lower-body only.
 
 ## `speaker`
 

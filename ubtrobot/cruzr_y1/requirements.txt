@@ -1,0 +1,6 @@
+PyYAML
+Pillow>=10,<13
+
+grpcio==1.76.0
+protobuf==6.33.6
+websocket-client==1.9.0
