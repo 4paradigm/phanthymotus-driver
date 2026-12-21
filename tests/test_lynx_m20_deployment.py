@@ -123,7 +123,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
-        expected = {card["name"] for card in manifest["cards"]}
+        expected = {card["name"] for card in manifest["cards"]
+                    if config.get(card["name"], {}).get("enabled", True) is not False}
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
@@ -162,7 +163,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                             for card in bundle.get_all_tools():
                                 name = card["name"]
                                 with self.subTest(card=name):
-                                    self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
+                                    self.assertEqual("ready",
+                                                     bundle.dispatch(name, {"action": "info"})["state"])
                                     start = "running" if card.get("topic_out") else "ready"
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
                                     self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
