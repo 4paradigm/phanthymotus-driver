@@ -62,8 +62,12 @@ class VisionCaptureTests(unittest.TestCase):
         props = schema['properties']
         self.assertEqual(set(props['action']['enum']), {'start', 'stop', 'info',
                          'capture_photo', 'record_video', 'cancel', 'list', 'delete'})
-        self.assertEqual(schema['x-completion']['actions'], ['record_video'])
-        self.assertEqual(schema['x-hooks'], {'on_interrupt_recording': {'action': 'cancel'}})
+        completion = schema['x-completion']
+        self.assertEqual(completion['actions'], ['record_video'])
+        self.assertIs(completion['background'], True)
+        self.assertFalse(completion.get('silent_completion'))
+        self.assertEqual(completion['timeout'], props['duration_s']['maximum'] + completion['grace'])
+        self.assertEqual(schema['x-hooks'], {'on_interrupt_vision_capture': {'action': 'cancel'}})
         self.assertEqual(schema['x-resource'], 'vision_capture')
         self.assertIn('camera', schema['x-action-params']['capture_photo']['params'])
         self.assertEqual(set(props['camera']['enum']), {'camera_head', 'camera_left', 'camera_right'})
@@ -149,6 +153,33 @@ class VisionCaptureTests(unittest.TestCase):
         self.call('start')
         self.assertEqual(self.capture(head, jpeg())['state'], 'captured')
         self.assertFalse(self.ros.published)
+
+    def test_stop_during_cache_read_discards_the_late_photo(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'vision_capture')
+        reading = threading.Event()
+
+        def delayed_frame(camera):
+            reading.set()
+            self.assertTrue(plugin._stopped.wait(2))
+            return True, (time.monotonic(), jpeg())
+
+        with patch.object(self.bundle.peripherals, 'rgb_frame', delayed_frame), ThreadPoolExecutor(1) as pool:
+            photo = pool.submit(self.call, 'capture_photo')
+            self.assertTrue(reading.wait(1))
+            self.assertEqual(self.call('stop'), {'state': 'idle'})
+            self.assertEqual(photo.result(timeout=1)['code'], 'CAMERA_UNAVAILABLE')
+        self.assertEqual(list(self.photos.iterdir()), [])
+
+    def test_stopped_card_can_manage_existing_files_but_cannot_capture(self):
+        result = self.capture(self.source('camera_head'), jpeg(), image_name='saved')
+        self.assertEqual(self.call('stop'), {'state': 'idle'})
+        self.assertEqual(self.call('info')['last_capture'], result)
+        self.assertEqual(self.call('capture_photo')['code'], 'STOPPED')
+        self.assertEqual(self.call('record_video')['code'], 'STOPPED')
+        self.assertEqual([item['filename'] for item in self.call('list')['files']], ['saved.jpg'])
+        self.assertEqual(self.call('delete', name='saved.jpg')['state'], 'deleted')
+        self.assertEqual(self.call('list')['files'], [])
+        self.assertEqual(self.call('info')['state'], 'idle')
 
     def test_symlinked_photo_directory_cannot_redirect_archive_operations(self):
         self.photos.parent.mkdir(parents=True)

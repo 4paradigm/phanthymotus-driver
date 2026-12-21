@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from test_driver import FakeNode, FakeRos1, driver, wait_until
 from common.vendor_runtime import marked_strings
@@ -49,6 +49,11 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual((aid, outcome, tool), (action_id, status, 'vision_capture'))
         return result
 
+    def simulated_frames(self, width=640):
+        image = b'\xff\xd8\xff\xc0' + struct.pack('>HBHHB', 8, 8, 480, width, 0) + b'\xff\xd9'
+        return patch.object(self.bundle.peripherals, 'rgb_frame',
+                            side_effect=lambda card: (True, (time.monotonic(), image)))
+
     def test_reject_bad_arguments_camera_and_missing_encoder_before_admission(self):
         for value in (True, 0, 301, 2.5, '1'):
             self.assertEqual(self.call('record_video', duration_s=value)['code'], 'INVALID_DURATION')
@@ -61,10 +66,7 @@ class RecordingTests(unittest.TestCase):
 
     @patch('shutil.which', return_value='/fake/ffmpeg')
     def test_odd_resolution_is_reported_without_starting_encoder(self, _):
-        image = b'\xff\xd8\xff\xc0' + struct.pack('>HBHHB', 8, 8, 480, 641, 0) + b'\xff\xd9'
-        with patch.object(self.bundle.peripherals, 'rgb_frame',
-                          side_effect=lambda card: (True, (time.monotonic(), image))), \
-                patch.object(vision.subprocess, 'Popen') as spawn:
+        with self.simulated_frames(width=641), patch.object(vision.subprocess, 'Popen') as spawn:
             aid = self.admit()
             self.bundle.action_response_sent(aid)
             result = self.event(aid, 'error')
@@ -88,14 +90,84 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual(self.event(aid, 'error')['code'], 'INSUFFICIENT_STORAGE')
 
     @patch('shutil.which', return_value='/fake/ffmpeg')
+    def test_five_minute_disk_budget_matches_ffmpeg_limit(self, _):
+        limit = vision._video_limit(300)
+        self.assertEqual(limit, vision.MAX_VIDEO_BYTES)
+        self.assertEqual(limit, 128 * 1024**2)
+        required = vision.MIN_FREE_BYTES + limit
+        with patch('shutil.disk_usage') as usage, self.simulated_frames(), \
+                patch.object(vision.subprocess, 'Popen', side_effect=OSError('test launch failure')) as spawn:
+            usage.return_value.free = required - 1
+            aid = self.admit(300)
+            self.bundle.action_response_sent(aid)
+            self.assertEqual(self.event(aid, 'error')['code'], 'INSUFFICIENT_STORAGE')
+            spawn.assert_not_called()
+            self.assertEqual(self.call('cancel')['state'], 'idle')
+            self.events.clear()
+            usage.return_value.free = required
+            aid = self.admit(300)
+            self.bundle.action_response_sent(aid)
+            self.assertEqual(self.event(aid, 'error')['message'], 'test launch failure')
+            command = spawn.call_args.args[0]
+            self.assertEqual(command[command.index('-fs') + 1], str(limit))
+        self.assertFalse(list(self.videos.iterdir()))
+
+    @patch('shutil.which', return_value='/fake/ffmpeg')
+    def test_encoder_backpressure_reports_camera_and_cleans_up(self, _):
+        reader, writer = MagicMock(), MagicMock()
+        writer.sendall.side_effect = vision.socket.timeout('timed out')
+        with self.simulated_frames(), \
+                patch.object(vision.socket, 'socketpair', return_value=(reader, writer)), \
+                patch.object(vision.subprocess, 'Popen') as spawn:
+            spawn.return_value.poll.return_value = None
+            aid = self.admit()
+            self.bundle.action_response_sent(aid)
+            result = self.event(aid, 'error')
+            self.assertEqual(result['code'], 'RECORD_FAILED')
+            self.assertIn('camera_head', result['message'])
+            self.assertIn('写入 FFmpeg 超时', result['message'])
+            spawn.return_value.terminate.assert_called_once()
+        self.assertFalse(list(self.videos.iterdir()))
+
+    @patch('shutil.which', return_value='/fake/ffmpeg')
+    def test_exact_size_limit_requires_all_requested_frames(self, _):
+        # FFmpeg can exit successfully even if -fs cut off the recording.
+        def launch(command, **kwargs):
+            Path(command[-1]).write_bytes(b'x' * size)
+            process = MagicMock(returncode=0)
+            process.communicate.return_value = (f'frame={frames}\nprogress=end\n'.encode(), None)
+            return process
+
+        cases = [(0, 1, 'error'), (9, 1, 'error'), (8, 0, 'error'), (8, 1, 'completed')]
+        for size, frames, outcome in cases:
+            with self.subTest(size=size, frames=frames), self.simulated_frames(), \
+                    patch.object(vision, 'MAX_VIDEO_BYTES', 8), patch.object(vision, 'FPS', 1), \
+                    patch.object(vision.socket, 'socketpair', return_value=(MagicMock(), MagicMock())), \
+                    patch.object(vision.subprocess, 'Popen', launch):
+                aid = self.admit()
+                self.bundle.action_response_sent(aid)
+                result = self.event(aid, outcome)
+                self.assertEqual(self.call('cancel')['state'], 'idle')
+                self.events.clear()
+                if outcome == 'completed':
+                    self.assertEqual(result['size'], size)
+                    self.assertEqual(Path(result['file_path']).stat().st_size, size)
+                else:
+                    self.assertEqual(result['code'], 'RECORD_FAILED')
+                    self.assertFalse(list(self.videos.iterdir()))
+
+    @patch('shutil.which', return_value='/fake/ffmpeg')
     def test_cancel_interrupts_first_frame_wait_and_removes_only_its_own_file(self, _):
         self.videos.mkdir(parents=True)
         older = self.videos / 'older.mp4'
         older.write_bytes(b'old')
-        aid = self.admit(300)
-        self.bundle.action_response_sent(aid)
-        self.assertTrue(wait_until(lambda: len(list(self.videos.iterdir())) == 2))
+        with patch('shutil.disk_usage') as usage:
+            usage.return_value.free = vision.MIN_FREE_BYTES + vision.MAX_VIDEO_BYTES
+            aid = self.admit(300)
+            self.bundle.action_response_sent(aid)
+            self.assertTrue(wait_until(lambda: len(list(self.videos.iterdir())) == 2))
         self.assertEqual(self.call('info')['active_recording']['action_id'], aid)
+        self.assertEqual(self.call('record_video')['code'], 'RECORD_IN_PROGRESS')
         self.assertEqual([f['filename'] for f in self.call('list')['files']], [older.name])
         self.assertEqual(self.call('cancel')['state'], 'idle')
         self.assertEqual(self.event(aid, 'cancelled')['code'], 'RECORD_CANCELLED')
@@ -107,7 +179,7 @@ class RecordingTests(unittest.TestCase):
     def test_shutdown_drains_recording_even_if_encoder_writes_after_stop(self, _):
         writing = threading.Event()
 
-        def encode(session, source, output):
+        def encode(session, source, output, limit):
             writing.set()
             session.cancel_event.wait(2)
             Path(output).write_bytes(b'partial')
@@ -127,7 +199,7 @@ class RecordingTests(unittest.TestCase):
             with self.subTest(action=action):
                 entered, release = threading.Event(), threading.Event()
 
-                def encode(session, source, output):
+                def encode(session, source, output, limit):
                     entered.set()
                     release.wait(3)
                     Path(output).write_bytes(b'late output')

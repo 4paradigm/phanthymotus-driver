@@ -1,5 +1,6 @@
 """Kuavo 5-W photos and silent MP4 recordings from the existing RGB streams."""
 
+import math
 import os
 import shutil
 import socket
@@ -38,11 +39,12 @@ def _video_limit(duration_s):
 
 ACTIONS = {
     'capture_photo': (['camera', 'image_name'], '从所选 RGB 相机拍摄一张新照片，保存为 JPEG。'),
-    'record_video': (['camera', 'duration_s'], '录制无声 H.264 MP4，完成后返回文件路径。'),
+    'record_video': (['camera', 'duration_s'], '后台录制无声 H.264 MP4。queued 表示已受理，'
+                     '收到 completed 后核对 info.last_recording.action_id 取路径，或查看 list。'),
     'info': ([], '查看相机、存档目录、当前录像及最近一次拍摄结果。'),
     'list': ([], '按时间倒序列出本卡的照片和录像。'),
     'delete': (['name'], '用 list 返回的完整文件名删除单个存档。'),
-    'cancel': ([], '取消当前录像并清理未完成的文件。'),
+    'cancel': ([], '取消当前后台录像并清理未完成的文件。普通语音打断不会停止录像。'),
     'start': ([], '启用拍摄卡，沿用已有相机流。'),
     'stop': ([], '停止拍摄，保留原相机流。'),
 }
@@ -74,6 +76,9 @@ class _Frames:
         deadline = self.requested + FIRST_FRAME_S
         while not self.cancel.is_set() and time.monotonic() < deadline:
             frame = self.latest()
+            # The RGB cache lock may have delayed this read past stop or timeout.
+            if self.cancel.is_set() or time.monotonic() >= deadline:
+                break
             if frame and frame[0] > self.requested:
                 seen, data = frame
                 self.dimensions = jpeg_dimensions(data)
@@ -110,11 +115,11 @@ class VisionCapturePlugin:
             'name': {'type': 'string', 'description': '存档文件名，含 .jpg 或 .mp4 后缀。'},
         })
         schema['x-action-params']['delete']['required'] = ['name']
-        # Capture reads a shared frame cache. This resource owns recording and
-        # archive operations, without claiming the camera producer exclusively.
+        # RecordingSlot enforces one take even when Core skips the background
+        # action's barrier. Keep video cancellation separate from joint recorders.
         schema.update({'additionalProperties': False, 'x-resource': self.PREFIX,
-                       'x-hooks': {'on_interrupt_recording': {'action': 'cancel'}},
-                       'x-completion': {'actions': ['record_video'],
+                       'x-hooks': {'on_interrupt_vision_capture': {'action': 'cancel'}},
+                       'x-completion': {'actions': ['record_video'], 'background': True,
                                         'timeout': MAX_DURATION_S + COMPLETION_GRACE_S,
                                         'grace': COMPLETION_GRACE_S}})
         return tool(self.PREFIX, 'actuator', '库瓦索 5-W RGB 拍照、无声录像和存档管理。', schema)
@@ -158,6 +163,7 @@ class VisionCapturePlugin:
 
     def _info(self):
         with self._recorder.lock:
+            capture = self._last_capture
             last, active = self._recorder.last, self._recording
             if last and active and last['action_id'] == active['action_id']:
                 active = None
@@ -165,7 +171,7 @@ class VisionCapturePlugin:
                           camera=self._cameras[0], cameras=self._sources(),
                           output_dir=str(self._output), encoder_available=bool(shutil.which('ffmpeg')),
                           fps=FPS, max_duration_s=MAX_DURATION_S, active_recording=active,
-                          last_capture=self._last_capture, last_recording=last)
+                          last_capture=capture, last_recording=last)
         stop_error = self._stop_error
         if stop_error is not None:
             result.update(stop_error)
@@ -237,7 +243,9 @@ class VisionCapturePlugin:
             if result['ok']:
                 result['camera'] = camera
                 result['image_width'], result['image_height'] = source.dimensions
-            self._last_capture = result
+            # Publish the snapshot without making info wait for a new frame.
+            with self._recorder.lock:
+                self._last_capture = result.copy()
             return result
         finally:
             self._photo.release()
@@ -268,14 +276,15 @@ class VisionCapturePlugin:
         limit = _video_limit(session.duration_s)
         required = MIN_FREE_BYTES + limit
         if shutil.disk_usage(folder).free < required:
-            return archive.error('INSUFFICIENT_STORAGE', f'录像至少需要 {required // 1024**2} MiB 可用空间')
+            required_mib = math.ceil(required / 1024**2)
+            return archive.error('INSUFFICIENT_STORAGE', f'录像至少需要 {required_mib} MiB 可用空间')
         stamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ')
         path = folder / f'{camera}_{stamp}_{session.action_id[-8:]}.mp4'
         source = _Frames(self._peripherals, camera, session.cancel_event)
         with tempfile.NamedTemporaryFile(dir=folder, prefix='.recording-', suffix='.mp4') as tmp:
             session.set_temp_output(tmp.name)
             try:
-                _encode(session, source, tmp.name)
+                _encode(session, source, tmp.name, limit)
             except UnsupportedResolution as exc:
                 return archive.error('UNSUPPORTED_RESOLUTION', str(exc))
             except archive.FrameUnavailable as exc:
@@ -283,8 +292,10 @@ class VisionCapturePlugin:
             if session.cancelled:
                 return {}
             size = os.fstat(tmp.fileno()).st_size
-            if not 0 < size < limit:
-                return archive.error('RECORD_FAILED', 'MP4 is empty or exceeded the size limit')
+            if size == 0:
+                return archive.error('RECORD_FAILED', 'FFmpeg 生成的 MP4 为空')
+            if size > limit:
+                return archive.error('RECORD_FAILED', f'MP4 大小 {size} 字节超过上限 {limit} 字节')
             os.fsync(tmp.fileno())
             archive.publish_file(tmp.name, path)
             session.set_final_output(path)
@@ -295,7 +306,7 @@ class VisionCapturePlugin:
                               frames=session.duration_s * FPS, fps=FPS, include_audio=False)
 
 
-def _encode(session, source, output):
+def _encode(session, source, output, limit):
     """Pace JPEG sampling by wall time, with bounded backpressure and no frame queue."""
     first = source.take_frame()
     width, height = source.dimensions
@@ -306,7 +317,7 @@ def _encode(session, source, output):
         'ffmpeg', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
         '-f', 'mjpeg', '-framerate', str(FPS), '-i', 'pipe:0', '-an',
         '-c:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
-        '-maxrate', '3M', '-bufsize', '3M', '-fs', str(_video_limit(session.duration_s)),
+        '-maxrate', '3M', '-bufsize', '3M', '-fs', str(limit),
         '-movflags', '+faststart', '-progress', 'pipe:1', '-stats_period', '60', '-f', 'mp4', output,
     ]
     # A private socket lets stop() kill ffmpeg without closing a buffered
@@ -333,7 +344,12 @@ def _encode(session, source, output):
                     data = frame[1]
                     if jpeg_dimensions(data) != source.dimensions:
                         raise archive.FrameUnavailable('RGB resolution changed during recording')
-                writer.sendall(data)
+                try:
+                    writer.sendall(data)
+                except socket.timeout as exc:
+                    raise RuntimeError(
+                        f'{source.camera} 写入 FFmpeg 超时，编码器未及时接收视频帧，请检查设备负载'
+                    ) from exc
             writer.close()
             progress, _ = process.communicate(timeout=8)
             # A size-limited or prematurely closed stream can still exit zero.
