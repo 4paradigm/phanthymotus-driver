@@ -601,6 +601,10 @@ class InexWaistController:
         self._loop = None
         self._thread = None
         self.cleanup_error = None
+        # True when all local resources were released cleanly but the vendor
+        # iNex server did not answer session/release (bare TimeoutError). The
+        # lease is dropped by the connection close; this is not a real leak.
+        self.cleanup_benign = False
 
     def _start_loop(self):
         if self._loop is not None:
@@ -736,6 +740,11 @@ class InexWaistController:
         self._loop.close()
         self._session = self._loop = self._thread = None
         self.cleanup_error = str(failure) if failure is not None else None
+        # Every local resource is closed and the loop stopped. If the only
+        # complaint is a bare TimeoutError from the server not answering
+        # session/release, the lease is released by the connection close and
+        # this is a benign teardown, not a failed action.
+        self.cleanup_benign = failure is not None and isinstance(failure, TimeoutError)
         if failure is not None:
             raise RuntimeError(self.cleanup_error) from failure
 

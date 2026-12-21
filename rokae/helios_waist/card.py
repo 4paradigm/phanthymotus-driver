@@ -381,8 +381,13 @@ class WaistCard:
         result["accepting"] = accepting
         result["active_job"] = active
         if result.get("cleanup_error"):
-            result["state"] = "error"
-            result["not_ready"] = result["cleanup_error"]
+            if getattr(self.control, "cleanup_benign", False):
+                # All resources were released; the server merely skipped the
+                # session/release ack. Report it as a warning, not a fault.
+                result["warnings"] = [result["cleanup_error"]]
+            else:
+                result["state"] = "error"
+                result["not_ready"] = result["cleanup_error"]
         if not accepting:
             result["state"] = "stopped"
         return result
@@ -510,17 +515,39 @@ class WaistCard:
             with self._lock:
                 self._active = False
 
+    def _release_after(self, result):
+        """Release the lease, without letting a benign cleanup timeout fail a
+        successful action.
+
+        On the real robot the vendor iNex server sometimes does not acknowledge
+        session/release. All local resources are still closed and the lease is
+        dropped by the connection close, so the action (whose motion already
+        succeeded) must not be turned into an error. Such a benign timeout is
+        attached to the result as a warning; a genuine cleanup failure still
+        propagates.
+        """
+        try:
+            self.control.release()
+        except Exception as exc:
+            if getattr(self.control, "cleanup_benign", False):
+                warnings = list(result.get("warnings", []))
+                warnings.append(str(exc) or type(exc).__name__)
+                result["warnings"] = warnings
+            else:
+                raise
+
     def _execute_power(self, on):
+        result = {"state": "completed"}
         try:
             self.control.acquire()
             sample = self.control.power(on)
-            return {
-                "state": "completed",
+            result.update({
                 "powered": sample.powered,
                 "angles_deg": [round(v, 4) for v in sample.angles_deg],
-            }
+            })
         finally:
-            self.control.release()
+            self._release_after(result)
+        return result
 
     def _move(self, action, args):
         with self._lock:
@@ -539,6 +566,7 @@ class WaistCard:
 
     def _execute_move(self, action, args, cancel):
         speed = args.get("speed", self.default_speed)
+        result = {}
         try:
             self.control.acquire()
             sample = self.control.feedback()
@@ -588,19 +616,20 @@ class WaistCard:
                     f"requested move {delta:.2f} deg exceeds the {move_limit:.0f} deg "
                     "single-request limit")
             if delta <= float(self.config.get("target_tolerance_deg", 1.0)):
-                return {
+                result = {
                     "state": "completed",
                     "reason": "already_at_target",
                     "angles_deg": [round(v, 4) for v in sample.angles_deg],
                 }
-            result = self.control.move(target, speed, cancel)
-            result.update({
-                "target_deg": [round(v, 4) for v in target],
-                "speed_percent": speed,
-            })
-            return result
+            else:
+                result = self.control.move(target, speed, cancel)
+                result.update({
+                    "target_deg": [round(v, 4) for v in target],
+                    "speed_percent": speed,
+                })
         finally:
-            self.control.release()
+            self._release_after(result)
+        return result
 
     def _deliver(self, action_id, status, result):
         if self.notify is not None:

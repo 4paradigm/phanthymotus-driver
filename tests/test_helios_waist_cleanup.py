@@ -228,6 +228,7 @@ def test_cancelled_motion_coroutine_runs_safe_stop():
 
 def test_card_status_exposes_cleanup_fault(monkeypatch):
     backend = MagicMock()
+    backend.cleanup_benign = False
     backend.status.return_value = {
         "state": "ready", "cleanup_error": "iNex resources remain open",
     }
@@ -236,6 +237,21 @@ def test_card_status_exposes_cleanup_fault(monkeypatch):
     status = plugin.dispatch("status", {})
     assert status["state"] == "error"
     assert status["not_ready"] == "iNex resources remain open"
+
+
+def test_card_status_downgrades_benign_cleanup_to_warning(monkeypatch):
+    backend = MagicMock()
+    backend.cleanup_benign = True
+    backend.status.return_value = {
+        "state": "ready",
+        "cleanup_error": "iNex session release/cleanup failed: TimeoutError",
+    }
+    monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
+    plugin = card.WaistCard({"state_url": "ws://localhost/ws"})
+    status = plugin.dispatch("status", {})
+    assert status["state"] == "ready"
+    assert "not_ready" not in status
+    assert any("TimeoutError" in w for w in status.get("warnings", []))
 
 
 @pytest.mark.parametrize("failure,expected", [

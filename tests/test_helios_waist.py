@@ -159,6 +159,24 @@ def test_power_reply_is_plain_dict_and_session_released(waist, action, on):
     backend.release.assert_called_once()
 
 
+def test_benign_cleanup_timeout_does_not_fail_a_successful_action(waist):
+    plugin, backend = waist
+    backend.release.side_effect = RuntimeError(
+        "iNex session release/cleanup failed: TimeoutError")
+    backend.cleanup_benign = True
+    result = plugin.dispatch("power_on", {"confirm_move": True})
+    assert result["state"] == "completed"
+    assert any("TimeoutError" in w for w in result.get("warnings", []))
+
+
+def test_genuine_cleanup_failure_still_raises(waist):
+    plugin, backend = waist
+    backend.release.side_effect = RuntimeError("iNex resources remain open")
+    backend.cleanup_benign = False
+    with pytest.raises(RuntimeError, match="resources remain open"):
+        plugin.dispatch("power_on", {"confirm_move": True})
+
+
 def test_controller_passes_monitor_options_to_session(monkeypatch):
     backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
     backend._call = MagicMock(return_value={"state": "completed"})
