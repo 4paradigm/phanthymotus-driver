@@ -269,8 +269,12 @@ class OmniTelemetryHub:
             self._body = data
             self._body_mono = ts
             self._body_count += 1
-            listeners = list(self._remote_listeners)
-        rc = data.get("remote_control")
+            # On real Omni, /sbus_data/event carries live RC buttons (-1/1) while
+            # BodyStatus.remote_control is an unpopulated all-zero placeholder.
+            # Never emit dummy /body/status RC updates once /sbus_data/event is live.
+            emit_rc = self._sbus is None
+            listeners = list(self._remote_listeners) if emit_rc else []
+        rc = data.get("remote_control") if emit_rc else None
         if rc is not None:
             for cb in listeners:
                 try:
@@ -716,6 +720,11 @@ class StatePlugin:
         msg.data = json.dumps(payload, ensure_ascii=False)
         pub.publish(msg)
 
+    @staticmethod
+    def _clean_stick(val: Any) -> float:
+        f = round(float(val or 0.0), 4)
+        return 0.0 if abs(f) < 1e-4 else f
+
     def _flatten_remote(self, rc: dict, age: float | None = None) -> dict:
         btns = rc.get("buttons") or {}
         sticks = rc.get("sticks") or {}
@@ -734,10 +743,10 @@ class StatePlugin:
             "btn_f": int(btns.get("f", 0)),
             "btn_g": int(btns.get("g", 0)),
             "btn_h": int(btns.get("h", 0)),
-            "stick_x1": round(float(sticks.get("x1", 0.0)), 4),
-            "stick_y1": round(float(sticks.get("y1", 0.0)), 4),
-            "stick_x2": round(float(sticks.get("x2", 0.0)), 4),
-            "stick_y2": round(float(sticks.get("y2", 0.0)), 4),
+            "stick_x1": self._clean_stick(sticks.get("x1", 0.0)),
+            "stick_y1": self._clean_stick(sticks.get("y1", 0.0)),
+            "stick_x2": self._clean_stick(sticks.get("x2", 0.0)),
+            "stick_y2": self._clean_stick(sticks.get("y2", 0.0)),
             "age_s": round(age, 3) if age is not None else 0.0,
         }
 
@@ -748,10 +757,10 @@ class StatePlugin:
             rc.get("key_event_new"),
             btns.get("a"), btns.get("b"), btns.get("c"), btns.get("d"),
             btns.get("e"), btns.get("f"), btns.get("g"), btns.get("h"),
-            round(float(sticks.get("x1", 0.0)), 2),
-            round(float(sticks.get("y1", 0.0)), 2),
-            round(float(sticks.get("x2", 0.0)), 2),
-            round(float(sticks.get("y2", 0.0)), 2),
+            round(self._clean_stick(sticks.get("x1", 0.0)), 2),
+            round(self._clean_stick(sticks.get("y1", 0.0)), 2),
+            round(self._clean_stick(sticks.get("x2", 0.0)), 2),
+            round(self._clean_stick(sticks.get("y2", 0.0)), 2),
         )
         if sig == self._last_remote_sig:
             return
@@ -760,9 +769,9 @@ class StatePlugin:
 
     def build_remote_payload(self) -> dict | None:
         sbus, sbus_age = self._hub.get_sbus()
-        body, body_age = self._hub.get_body()
-        if sbus is not None and (body is None or (sbus_age is not None and body_age is not None and sbus_age <= body_age)):
+        if sbus is not None and (sbus_age is None or sbus_age < 5.0):
             return self._flatten_remote(sbus, age=sbus_age)
+        body, body_age = self._hub.get_body()
         if body is not None and body.get("remote_control"):
             return self._flatten_remote(body["remote_control"], age=body_age)
         return None

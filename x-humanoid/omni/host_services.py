@@ -19,6 +19,7 @@ Safety guarantees:
 """
 from __future__ import annotations
 
+import glob
 import os
 import re
 import shutil
@@ -183,11 +184,35 @@ def _telemetry_already_live(hub: Any, key: str | None) -> bool:
     return False
 
 
+def _relax_fastdds_shm_permissions(shm_dir: str = "/dev/shm") -> int:
+    """Make root-owned FastDDS SHM files readable/writable by User=nvidia.
+
+    On Omni, `body_control.service` runs as `User=root` and creates `0644`
+    `/dev/shm/fastrtps_*` segments, while `rl_control.service` runs as
+    `User=nvidia` and stalls with `No valid robot data` unless those SHM files
+    are writable (which is why vendor `omni_run.sh` runs `chmod -R 777 /dev/shm`).
+    Scoped strictly to `fastrtps_*` entries; requires `ipc: host`.
+    """
+    changed = 0
+    for path in glob.glob(os.path.join(shm_dir, "fastrtps_*")):
+        try:
+            st = os.stat(path)
+            if (st.st_mode & 0o666) != 0o666:
+                os.chmod(path, 0o666)
+                changed += 1
+        except OSError:
+            pass
+    if changed:
+        print(f"[host_services] relaxed permissions on {changed} FastDDS SHM file(s) in {shm_dir}", flush=True)
+    return changed
+
+
 def ensure_host_services(
     host_cfg: dict | None,
     *,
     hub: Any = None,
     socket_path: str = DEFAULT_DBUS_SOCKET,
+    shm_dir: str = "/dev/shm",
     runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
     which: Callable[[str], str | None] = shutil.which,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -235,6 +260,8 @@ def ensure_host_services(
 
         # 1) Never conflict with a manually launched omni_run.sh session
         if _telemetry_already_live(hub, telemetry_key):
+            if unit == "body_control.service":
+                _relax_fastdds_shm_permissions(shm_dir)
             results[unit] = {"action": "skipped", "reason": "telemetry_already_live"}
             print(f"[host_services] {unit}: skipped (live telemetry already arriving)", flush=True)
             continue
@@ -247,11 +274,15 @@ def ensure_host_services(
             print(f"[host_services] {unit}: state probe error ({exc})", flush=True)
 
         if active_state in ("active", "activating"):
+            if unit == "body_control.service":
+                _relax_fastdds_shm_permissions(shm_dir)
             results[unit] = {"action": "skipped", "reason": f"already_{active_state}"}
             print(f"[host_services] {unit}: already {active_state}", flush=True)
             continue
 
         # 3) Strictly idempotent StartUnit
+        if unit == "rl_control.service":
+            _relax_fastdds_shm_permissions(shm_dir)
         try:
             ok, detail = client.start_unit(unit)
         except Exception as exc:
@@ -273,6 +304,8 @@ def ensure_host_services(
                 waited += step
         if ok and after_delay > 0.0:
             sleep_fn(after_delay)
+        if ok and unit == "body_control.service":
+            _relax_fastdds_shm_permissions(shm_dir)
 
     return {"enabled": True, "backend": client.backend, "results": results}
 

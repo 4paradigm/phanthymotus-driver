@@ -1000,6 +1000,62 @@ def test_host_services_bootstrap_is_idempotent_and_respects_live_telemetry(tmp_p
     assert disabled["enabled"] is False
 
 
+def test_remote_event_prefers_sbus_and_does_not_flicker_against_body_status(tmp_path):
+    """Once /sbus_data/event is live, dummy zero BodyStatus.remote_control must never flicker remote_event."""
+    hub = OmniTelemetryHub(ros2=None)
+    state = StatePlugin({}, "omni_test", None, hub)
+    published = []
+    state._publish_json = lambda key, payload: published.append((key, payload))
+    hub.add_remote_listener(state._on_remote_update)
+
+    sbus_rc = {
+        "source": "/sbus_data/event",
+        "key_event_new": 0, "key_event_old": 0,
+        "buttons": {"a": -1, "b": -1, "c": -1, "d": -1, "e": 0, "f": 0, "g": 0, "h": 0},
+        "sticks": {"x1": -0.0, "y1": -0.0, "x2": 0.0, "y2": 0.0},
+    }
+    body_dummy = {
+        "motors_by_id": {}, "imu": {},
+        "remote_control": {
+            "source": "/body/status",
+            "key_event_new": 0, "key_event_old": 0,
+            "buttons": {"a": 0, "b": 0, "c": 0, "d": 0, "e": 0, "f": 0, "g": 0, "h": 0},
+            "sticks": {"x1": 0.0, "y1": 0.0, "x2": 0.0, "y2": 0.0},
+        },
+    }
+
+    now = time.monotonic()
+    hub.ingest_sbus_dict(sbus_rc, now_mono=now)
+    # Interleave 500 Hz dummy /body/status + 75 Hz unchanged /sbus_data/event
+    for i in range(5):
+        hub.ingest_body_dict(body_dummy, now_mono=now + 0.002 * (i + 1))
+        hub.ingest_sbus_dict(sbus_rc, now_mono=now + 0.01 * (i + 1))
+
+    # Only the initial SBUS frame should have triggered an immediate publish (zero flicker!)
+    assert len(published) == 1
+    assert published[0][1]["source"] == "/sbus_data/event"
+    assert published[0][1]["btn_a"] == -1
+    assert str(published[0][1]["stick_x1"]) == "0.0"
+
+    # Heartbeat payload must also stick to /sbus_data/event even when /body/status is newer
+    hb = state.build_remote_payload()
+    assert hb["source"] == "/sbus_data/event"
+    assert hb["btn_a"] == -1
+
+    # Also verify _relax_fastdds_shm_permissions relaxes 0644 fastrtps_* files only
+    import os
+    import host_services
+    shm_f = tmp_path / "fastrtps_test123"
+    other_f = tmp_path / "other_file"
+    shm_f.write_bytes(b"x")
+    other_f.write_bytes(b"y")
+    os.chmod(shm_f, 0o644)
+    os.chmod(other_f, 0o644)
+    assert host_services._relax_fastdds_shm_permissions(str(tmp_path)) == 1
+    assert (os.stat(shm_f).st_mode & 0o777) == 0o666
+    assert (os.stat(other_f).st_mode & 0o777) == 0o644
+
+
 def test_lidar_pack_pointcloud_xyz_compacts_26b_and_filters_zero_nan():
     import struct
     from omni_state import _pack_pointcloud_xyz
