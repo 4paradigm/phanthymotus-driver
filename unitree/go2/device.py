@@ -449,6 +449,12 @@ class VuiPlugin:
 
 # ── LocoStatePlugin (sensor) ─────────────────────────────────────────────────
 
+# The FSM is cached at full rt/sportmodestate DDS rate. Across six navi runs on
+# 2026-12-21 the 10 Hz /ubuntu/loco/state relay had 102 ms median, 124 ms max gaps.
+# The servo watchdog covers about four worst-case relay periods.
+POSTURE_MAX_AGE_S = 0.5
+
+
 class _LocoStateNode(Node):
     """Subscribes to DDS rt/sportmodestate and republishes at 10Hz to ROS2."""
 
@@ -531,7 +537,7 @@ class LocoStatePlugin:
             return None, float("inf")
         return node.last_fsm, time.monotonic() - node.last_fsm_at
 
-    def standing_problem(self, max_age_s=1.0):
+    def standing_problem(self, max_age_s=POSTURE_MAX_AGE_S):
         """Return why the dog is not known to be freshly standing, or None."""
         code, age = self.latest_fsm()
         if code is None:

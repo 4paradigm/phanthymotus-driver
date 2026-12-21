@@ -795,8 +795,7 @@ class ExtCameraPlugin:
         usb_path = cfg.get('realsense_usb_path')
         realsense = bool(usb_path)
         if channel == 'rgb':
-            size = cfg.get('resolution')
-            width, height = map(int, size.split('x')) if size else (None, None)
+            width, height = cfg.get('width'), cfg.get('height')
         else:
             from realsense import WIDTH as width, HEIGHT as height
         factory = None
@@ -904,6 +903,7 @@ class ExtCameraPlugin:
                 raise ValueError('RGB resolution must be WIDTHxHEIGHT')
             if device.get('resolutions') and resolution not in device['resolutions']:
                 raise ValueError('RGB resolution is not advertised by the selected camera')
+            cfg['width'], cfg['height'] = map(int, resolution.split('x'))
             fmt = cfg.setdefault('pixel_format', 'auto')
             if fmt != 'auto' and fmt not in device.get('formats', []):
                 raise ValueError('RGB pixel_format is not advertised by the selected camera')
@@ -916,9 +916,8 @@ class ExtCameraPlugin:
                 other_cfg = self._instance_configs[other]
                 if other != instance_id and other_cfg['channel'] == 'rgb' and other_cfg['device_path'] == cfg['device_path']:
                     raise ValueError('RGB device is already in use by another instance')
-            width, height = map(int, cfg['resolution'].split('x'))
             return _ExtCameraNode(device['path'], device['name'], self._namespace, instance_id,
-                                  fps=cfg['fps'], width=width, height=height,
+                                  fps=cfg['fps'], width=cfg['width'], height=cfg['height'],
                                   pixel_format=cfg['pixel_format'], available_formats=device['formats'])
         from realsense import RealSenseSession
         usb_path = device['usb_path']

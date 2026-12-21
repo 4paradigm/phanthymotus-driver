@@ -356,6 +356,12 @@ class CameraInfoTests(unittest.TestCase):
         self.assertEqual((decl['width'], decl['height']), (1280, 720))
         self.probe.assert_not_called()
 
+    def test_info_uses_validated_dimensions_even_if_stored_resolution_is_malformed(self):
+        self.plugin.dispatch('config', {'instance_id': 'card-a', 'resolution': '640x480'})
+        self.plugin._instance_configs['card-a']['resolution'] = 'malformed'
+        decl, _ = self.declaration()
+        self.assertEqual((decl['width'], decl['height']), (640, 480))
+
     def test_color_size_without_factory_entry_is_unknown(self):
         self.plugin.dispatch('start', {'instance_id': 'card-a', 'resolution': '640x480'})
         decl, _ = self.declaration()

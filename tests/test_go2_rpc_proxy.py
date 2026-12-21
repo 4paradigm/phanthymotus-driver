@@ -33,9 +33,17 @@ def test_skipping_a_stale_reply_does_not_restart_the_stop_timeout(proxy):
     assert proxy._result_q.get.call_args_list == [mock.call(timeout=0.5), mock.call(timeout=0.125)]
 
 
-def test_stop_timeout_includes_waiting_for_another_rpc(proxy):
+@pytest.mark.parametrize("method,args", [("StopMove", ()), ("Move", (0.1, 0, 0))])
+def test_servo_timeout_includes_waiting_for_another_rpc(proxy, method, args):
     proxy._lock = mock.Mock()
     proxy._lock.acquire.return_value = False
-    assert proxy.StopMove(timeout=0.5) == 3104
+    assert getattr(proxy, method)(*args, timeout=0.5) == 3104
     proxy._lock.acquire.assert_called_once_with(timeout=0.5)
     assert proxy._cmd_q.empty()
+
+
+def test_default_move_timeout_starts_after_acquiring_the_lock(proxy):
+    proxy._lock = mock.Mock()
+    proxy._result_q.get.return_value = {"id": 1, "result": 0}
+    assert proxy.Move(0.1, 0, 0) == 0
+    proxy._lock.acquire.assert_called_once_with()

@@ -149,8 +149,8 @@ class RpcProxy:
         self._request_id = 0
 
     def _call(self, client: str, method: str, *args, timeout: float = 15.0, **kwargs):
-        # A servo stop must also be bounded while another RPC owns the queue.
-        if method == "StopMove":
+        # Servo moves and stops must also be bounded while another RPC owns the queue.
+        if method == "StopMove" or (method == "Move" and timeout < 15.0):
             deadline = time.monotonic() + timeout
             if not self._lock.acquire(timeout=timeout):
                 return None
@@ -228,8 +228,8 @@ class RpcProxy:
     def Euler(self, roll: float, pitch: float, yaw: float):
         return self._call_code("sport", "Euler", roll, pitch, yaw)
 
-    def Move(self, vx: float, vy: float, vyaw: float):
-        return self._call_code("sport", "Move", vx, vy, vyaw)
+    def Move(self, vx: float, vy: float, vyaw: float, timeout: float = 15.0):
+        return self._call_code("sport", "Move", vx, vy, vyaw, timeout=timeout)
 
     def Sit(self):
         return self._call_code("sport", "Sit")

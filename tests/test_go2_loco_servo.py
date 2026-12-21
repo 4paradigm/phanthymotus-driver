@@ -15,7 +15,7 @@ import time
 
 import pytest
 
-from go2_loco_servo_fakes import (DAMPING, FakeLoco, FakeProxy, FakeState, card,
+from go2_loco_servo_fakes import (DAMPING, FakeLoco, FakeProxy, FakeState, Msg, card, command,
                                   device_classes, loco_servo, send, started)
 from common.control import parse_descriptor
 
@@ -74,6 +74,8 @@ def test_a_command_reaches_move_as_vx_vy_vyaw():
     c = started(proxy=proxy)
     send(c, [0.02, 0, 0, 0, 0, 0.1])
     assert proxy.moves == [(0.02, 0.0, 0.1)]
+    assert proxy.move_timeouts == [loco_servo.MOVE_TIMEOUT_S]
+    assert loco_servo.MOVE_TIMEOUT_S == loco_servo.WATCHDOG_MS / 1000.0
     assert c.dispatch("info", {})["applied"] == 1
 
 
@@ -134,14 +136,14 @@ def test_dry_run_reaches_neither_move_nor_stop():
 
 # ── holding and stopping ─────────────────────────────────────────────────────
 
-def test_an_sdk_rejection_stops_the_chassis_and_disarms_the_stream():
+def test_a_move_timeout_stops_the_chassis_and_disarms_the_stream():
     proxy = FakeProxy(move_ret=3104)
     c = started(proxy=proxy)
     send(c, [0.02, 0, 0, 0, 0, 0])
     send(c, [0.02, 0, 0, 0, 0, 0], seq=2)
     info = c.dispatch("info", {})
     assert info["sdk_errors"] == 1 and info["last_ret"] == 3104
-    assert info["state"] == "paused" and proxy.stops >= 1
+    assert info["state"] == "paused" and proxy.stops == 1
     assert len(proxy.moves) == 1
 
 
@@ -186,12 +188,24 @@ def test_an_expired_command_stops_the_chassis():
     assert proxy.stops == stops + 1
 
 
-def test_a_command_ttl_above_500_ms_is_rejected():
+def test_a_long_command_ttl_is_clamped_to_500_ms():
     proxy = FakeProxy()
     c = started(proxy=proxy)
-    send(c, [0.02, 0, 0, 0, 0, 0], ttl_ms=501)
-    assert proxy.moves == []
-    assert c.dispatch("info", {})["last_command"]["verdict"] == "REJECTED"
+    stamp = c._barrier_ms + 1
+    now = stamp + 20
+    c._sink._clock = c._sink._wall_clock = lambda: now
+    payload = command([0.02, 0, 0, 0, 0, 0], ttl_ms=1000, stamp_ms=stamp)
+    payload["obs_stamp_ms"] = now
+    c._on_message(Msg(payload))
+    last = c.dispatch("info", {})["last_command"]
+    assert (last["verdict"], last["reason"]) == ("APPLIED", "")
+    assert proxy.moves == [(0.02, 0.0, 0.0)]
+    now = stamp + 499
+    c._tick()
+    assert proxy.stops == 0
+    now = stamp + 500
+    c._tick()
+    assert proxy.stops == 1
 
 
 def test_each_stop_attempt_has_a_short_timeout_and_retries_on_the_next_tick():
@@ -264,8 +278,9 @@ def test_cross_step_upright_and_unknown_codes_are_refused(code):
     assert FakeState(code=code).standing_problem()
 
 
-def test_a_stale_state_reading_refuses_the_command():
-    assert "过期" in FakeState(age=5.0).standing_problem()
+def test_posture_must_be_fresh_within_the_servo_watchdog():
+    assert FakeState(age=0.4).standing_problem() is None
+    assert "过期" in FakeState(age=0.6).standing_problem()
 
 
 def test_no_state_source_refuses_rather_than_assuming_standing():
@@ -446,17 +461,19 @@ def test_a_failed_raw_move_does_not_claim_the_chassis():
     assert plugin.is_moving() is False
 
 
-@pytest.mark.parametrize("action,args", [
-    ("damp", {}), ("stand_down", {}), ("move", {"duration": 0}),
-    ("move", {"vx": 0.2, "duration": 0.01}),
+@pytest.mark.parametrize("action,args,moving", [
+    ("damp", {}, False), ("stand_down", {}, False), ("euler", {"roll": 1}, True),
+    ("move", {"duration": 0}, False), ("move", {"vx": 0.2, "duration": 0.01}, False),
 ])
-def test_other_loco_stops_and_timed_moves_release_a_raw_move(action, args):
+def test_only_stops_and_timed_moves_release_a_raw_move(action, args, moving):
     proxy = FakeProxy()
     proxy.Damp = proxy.StandDown = lambda: 0
+    proxy.Euler = lambda roll, pitch, yaw: 0
     plugin = _device_loco()({}, "go2", None, proxy)
     plugin.dispatch("move", {"vx": 0.1})
+    assert plugin.is_moving() is True
     plugin.dispatch(action, args)
-    assert plugin.is_moving() is False
+    assert plugin.is_moving() is moving
 
 
 def test_a_raw_loco_move_blocks_servo_start_and_resume():

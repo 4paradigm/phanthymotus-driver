@@ -51,6 +51,7 @@ MAX_OBS_AGE_MS = 500
 FOOTPRINT_HALF_WIDTH = 0.310 / 2.0 + 0.05
 FOOTPRINT_HALF_LENGTH = 0.700 / 2.0
 TICK_S = 0.05
+MOVE_TIMEOUT_S = 0.5
 STOP_TIMEOUT_S = 0.5
 IGNORED_ARGS = {"config", "instance_id", "_tool_name", "input_topic", "input_topics"}
 
@@ -285,9 +286,9 @@ class LocoServoPlugin:
         return None
 
     def _new_sink(self):
+        # ControlSink clamps longer TTLs to the descriptor's max_command_ttl_ms.
         self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold,
-                                 on_abort=self._hold, hold_on_command_expiry=True,
-                                 max_ttl_ms=MAX_COMMAND_TTL_MS)
+                                 on_abort=self._hold, hold_on_command_expiry=True)
         self._last_output = [0.] * 6
         self._sink.rebase(self._last_output)
 
@@ -468,7 +469,8 @@ class LocoServoPlugin:
             self._dry_run_commands += 1
             return
         try:
-            ret = self._proxy.Move(float(values[0]), float(values[1]), float(values[5]))
+            ret = self._proxy.Move(float(values[0]), float(values[1]), float(values[5]),
+                                   timeout=MOVE_TIMEOUT_S)
         except Exception as exc:                              # noqa: BLE001
             ret, reason = None, f"Move RPC failed: {exc}"
         else:

@@ -42,7 +42,7 @@ def device_classes(*names):
     body = [n for n in tree.body
             if (isinstance(n, ast.ClassDef) and n.name in names)
             or (isinstance(n, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id in ("_GO2_STATE_CODES", "_GO2_MOVABLE_FSM")
+                isinstance(t, ast.Name) and t.id in ("_GO2_STATE_CODES", "_GO2_MOVABLE_FSM", "POSTURE_MAX_AGE_S")
                 for t in n.targets))]
     ns = {"threading": threading, "math": math, "time": time}
     exec(compile(ast.Module(body=body, type_ignores=[]), "device.py", "exec"), ns)
@@ -54,13 +54,15 @@ class FakeProxy:
 
     def __init__(self, move_ret=0, stop_ret=0):
         self.moves = []
+        self.move_timeouts = []
         self.stops = 0
         self.stop_timeouts = []
         self.move_ret = move_ret
         self.stop_ret = stop_ret
 
-    def Move(self, vx, vy, vyaw):
+    def Move(self, vx, vy, vyaw, timeout=15.0):
         self.moves.append((vx, vy, vyaw))
+        self.move_timeouts.append(timeout)
         if isinstance(self.move_ret, Exception):
             raise self.move_ret
         return self.move_ret
