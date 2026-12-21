@@ -22,9 +22,11 @@ from agilex.piper.ext_camera import (
     DEPTH_ENCODING,
     PiperExtCameraPlugin,
     SharedRealSenseSession,
+    _Route,
+    _drain_commands,
+    _enumerate_in_child,
     _terminate_process,
     encode_depth,
-    enumerate_realsense_devices,
 )
 from common.camera_contract import optical_frame_id, stream_semantics
 
@@ -70,8 +72,12 @@ class FakeCameraSession:
 
 class EnumerationAndProcessIsolationTests(unittest.TestCase):
     def test_enumerate_handles_missing_sdk_import_error(self):
+        q = queue.Queue()
         with patch.dict(sys.modules, {"pyrealsense2": None}):
-            self.assertEqual(enumerate_realsense_devices(), [])
+            _enumerate_in_child(q)
+        payload = q.get_nowait()
+        self.assertEqual(payload["devices"], [])
+        self.assertIn("unavailable", payload["error"])
 
     def test_enumerate_handles_shared_library_os_error(self):
         real_import = builtins.__import__
@@ -81,10 +87,14 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
                 raise OSError("libusb-1.0.so.0: cannot open shared object file")
             return real_import(name, *args, **kwargs)
 
+        q = queue.Queue()
         with patch.dict(sys.modules, {}, clear=False):
             sys.modules.pop("pyrealsense2", None)
             with patch("builtins.__import__", side_effect=failing_import):
-                self.assertEqual(enumerate_realsense_devices(), [])
+                _enumerate_in_child(q)
+        payload = q.get_nowait()
+        self.assertEqual(payload["devices"], [])
+        self.assertIn("libusb", payload["error"])
 
     def test_enumerate_deduplicates_and_sorts_serials(self):
         def make_dev(serial, name):
@@ -101,9 +111,63 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
             make_dev("100", "D435 A"),
             make_dev("100", "D435 A dup"),
         ]
+        q = queue.Queue()
         with patch.dict(sys.modules, {"pyrealsense2": fake_rs}):
-            devices = enumerate_realsense_devices()
-        self.assertEqual([d["serial_number"] for d in devices], ["100", "200"])
+            _enumerate_in_child(q)
+        payload = q.get_nowait()
+        self.assertIsNone(payload["error"])
+        self.assertEqual([d["serial_number"] for d in payload["devices"]], ["100", "200"])
+
+    def test_route_timeout_startup_and_stall(self):
+        r = _Route("rgb", requested=10.0)
+        self.assertIsNone(r.timeout(19.9))
+        self.assertIn("startup timed out", r.timeout(20.0))
+        r.last_frame = 20.0
+        self.assertIsNone(r.timeout(22.9))
+        self.assertIn("stalled", r.timeout(23.0))
+
+    def test_drain_commands_adds_switches_and_removes_routes(self):
+        routes = {"a": _Route("rgb", requested=1.0, frames=5, last_frame=2.0)}
+        cmds = queue.Queue()
+        cmds.put({"a": "infrared", "b": "depth"})
+        _drain_commands(cmds, routes)
+        self.assertEqual(set(routes), {"a", "b"})
+        self.assertEqual(routes["a"].channel, "infrared")
+        self.assertEqual(routes["a"].frames, 0)
+        self.assertIsNone(routes["a"].last_frame)
+        self.assertEqual(routes["b"].channel, "depth")
+        cmds.put({})
+        _drain_commands(cmds, routes)
+        self.assertEqual(routes, {})
+
+    def test_status_reports_exited_worker_and_clears_error_on_recovery(self):
+        session = SharedRealSenseSession("piper", "263122075308", domain_id=42)
+        dead_proc = MagicMock()
+        dead_proc.is_alive.return_value = False
+        session._proc = dead_proc
+        session._routes["cam1"] = "rgb"
+        session._status_queue = queue.Queue()
+        st = session.status_for("cam1")
+        self.assertEqual(st["state"], "error")
+        self.assertIn("exited", st["error"])
+
+        # Recovery: live worker reports fresh status with error=None
+        live_proc = MagicMock()
+        live_proc.is_alive.return_value = True
+        session._proc = live_proc
+        session._status_queue.put(
+            {
+                "routes": {"cam1": {"channel": "rgb", "frames": 3, "age_s": 0.05, "timeout_error": None}},
+                "metadata": {},
+                "profiles": {"rgb": {"width": 1280, "height": 720, "fps": 15}},
+                "error": None,
+                "reported_at": time.time(),
+            }
+        )
+        st2 = session.status_for("cam1")
+        self.assertEqual(st2["state"], "running")
+        self.assertTrue(st2["fresh"])
+        self.assertIsNone(st2["error"])
 
     def test_terminate_process_escalates_on_wedged_worker(self):
         proc = MagicMock()

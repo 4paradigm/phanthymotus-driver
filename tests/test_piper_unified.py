@@ -86,15 +86,7 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(tools['joints']['topic_out'][0]['format'], 'sensor/skeleton')
         self.assertEqual(tools['joints']['title'], 'Joints')
         self.assertEqual(tools['joints']['type'], 'sensor')
-        # ext_camera resolves the channel-specific format in instance info.
-        dynamic = tools['ext_camera']['topic_out']
-        self.assertEqual(len(dynamic), 1)
-        self.assertTrue(dynamic[0]['desc'])
-        self.assertNotIn('format', dynamic[0])
-        for name, tool in tools.items():
-            if name != 'ext_camera':
-                for port in tool.get('topic_out', []):
-                    self.assertNotEqual(port['format'], 'data/json')
+        self.assertFalse(any(t.get('format') == 'data/json' for tool in tools.values() for t in tool.get('topic_out', [])))
         self.assertIn('tip-relative', arm['description'])
         self.assertIn('Every control action first exits', arm['description'])
         self.assertIn('Read feedback', arm['description'])

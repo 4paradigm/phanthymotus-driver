@@ -243,5 +243,6 @@ def build_plugins(config, namespace, ros2):
         plugins.append(ThreeViewLive(namespace, ros2, three_view))
     from agilex.piper.ext_camera import PiperExtCameraPlugin
 
-    plugins.append(PiperExtCameraPlugin(namespace=namespace, ros=ros2))
+    core_domain = (config.get('ros') or {}).get('core_domain_id')
+    plugins.append(PiperExtCameraPlugin(namespace=namespace, domain_id=core_domain))
     return plugins

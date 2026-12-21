@@ -49,17 +49,13 @@ ENUM_CACHE_TTL_S = 2.0
 _last_enum_error: str | None = None
 
 
-def enumerate_realsense_devices() -> list[dict[str, str]]:
-    """Return connected Intel RealSense devices deduplicated and sorted by serial."""
-    global _last_enum_error
+def _enumerate_in_child(result_queue: Any) -> None:
+    """Run pyrealsense2 USB enumeration inside a spawned child process."""
     try:
         import pyrealsense2 as rs
     except (ImportError, OSError) as exc:
-        err = str(exc)
-        if err != _last_enum_error:
-            _last_enum_error = err
-            log.warning("pyrealsense2 unavailable: %s", err)
-        return []
+        result_queue.put({"devices": [], "error": f"pyrealsense2 unavailable: {exc}"})
+        return
     devices: dict[str, dict[str, str]] = {}
     try:
         ctx = rs.context()
@@ -79,14 +75,42 @@ def enumerate_realsense_devices() -> list[dict[str, str]]:
                 "serial_number": serial,
                 "name": name,
             }
-        _last_enum_error = None
+        result_queue.put({"devices": [devices[s] for s in sorted(devices)], "error": None})
     except Exception as exc:
-        err = str(exc)
+        result_queue.put({"devices": [], "error": str(exc)})
+
+
+def enumerate_realsense_devices(timeout_s: float = 3.0) -> list[dict[str, str]]:
+    """Return connected Intel RealSense devices via a spawned child so libusb never runs in the CAN process."""
+    global _last_enum_error
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue(maxsize=1)
+    proc = ctx.Process(target=_enumerate_in_child, args=(q,), name="piper-realsense-enum", daemon=True)
+    proc.start()
+    proc.join(timeout=timeout_s)
+    if proc.is_alive():
+        _terminate_process(proc)
+        err = f"RealSense USB enumeration timed out after {timeout_s:g}s"
+        if err != _last_enum_error:
+            _last_enum_error = err
+            log.warning("%s", err)
+        return []
+    try:
+        payload = q.get_nowait()
+    except queue.Empty:
+        err = f"RealSense enumeration child exited with code {proc.exitcode}"
+        if err != _last_enum_error:
+            _last_enum_error = err
+            log.warning("%s", err)
+        return []
+    err = payload.get("error")
+    if err:
         if err != _last_enum_error:
             _last_enum_error = err
             log.warning("RealSense enumeration failed (check /dev mount and USB cgroup rules): %s", err)
         return []
-    return [devices[s] for s in sorted(devices)]
+    _last_enum_error = None
+    return list(payload.get("devices") or [])
 
 
 @dataclass
@@ -142,19 +166,32 @@ def _capture_worker(
     commands: Any,
     quit_event: Any,
     status_queue: Any,
+    domain_id: int | None = None,
 ) -> None:
     """Spawned child-process loop owning one librealsense pipeline per serial."""
     from common import logsafe
 
     logsafe.install(check_fd=False)
     routes = {k: _Route(ch, time.monotonic()) for k, ch in initial_routes.items()}
+    last_state: dict[str, Any] = {"metadata": {}, "profiles": {}}
     while not quit_event.is_set():
+        _drain_commands(commands, routes)
+        if not routes:
+            break
         try:
-            _capture_once(namespace, serial_number, routes, commands, quit_event, status_queue)
+            _capture_once(
+                namespace, serial_number, routes, commands, quit_event, status_queue,
+                domain_id=domain_id, last_state=last_state,
+            )
+            if not routes:
+                break
         except Exception as exc:
             for r in routes.values():
                 r.last_frame = None
-            _push_status(status_queue, _build_worker_status(routes, {}, {}, str(exc)))
+            _push_status(
+                status_queue,
+                _build_worker_status(routes, last_state["metadata"], last_state["profiles"], str(exc)),
+            )
             if quit_event.wait(2.0):
                 break
 
@@ -206,6 +243,9 @@ def _capture_once(
     commands: Any,
     quit_event: Any,
     status_queue: Any,
+    *,
+    domain_id: int | None = None,
+    last_state: dict[str, Any] | None = None,
 ) -> None:
     import cv2
     import pyrealsense2 as rs
@@ -252,7 +292,11 @@ def _capture_once(
             except Exception:
                 metadata[ch] = {}
 
-        rclpy.init()
+        if last_state is not None:
+            last_state["metadata"] = metadata
+            last_state["profiles"] = profiles
+
+        rclpy.init(domain_id=domain_id)
         rclpy_started = True
         suffix = hashlib.sha256(serial_number.encode()).hexdigest()[:12]
         ros_node = rclpy.create_node(f"{namespace}_ext_cam_{suffix}")
@@ -299,11 +343,11 @@ def _capture_once(
                 if "rgb" in needed:
                     cf = frameset.get_color_frame()
                     if cf:
-                        ok, jpg = cv2.imencode(
-                            ".jpg", np.asanyarray(cf.get_data()), [int(cv2.IMWRITE_JPEG_QUALITY), 82]
-                        )
-                        if ok:
-                            encoded["rgb"] = ("jpeg", jpg.tobytes())
+                        arr = np.asanyarray(cf.get_data())
+                        if arr.ndim == 3 and arr.shape == (rgb_h, rgb_w, 3) and arr.dtype == np.uint8:
+                            ok, jpg = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                            if ok:
+                                encoded["rgb"] = ("jpeg", jpg.tobytes())
                 if "depth" in needed:
                     df = frameset.get_depth_frame()
                     if df:
@@ -311,11 +355,11 @@ def _capture_once(
                 if "infrared" in needed:
                     irf = frameset.get_infrared_frame(1)
                     if irf:
-                        ok, jpg = cv2.imencode(
-                            ".jpg", np.asanyarray(irf.get_data()), [int(cv2.IMWRITE_JPEG_QUALITY), 82]
-                        )
-                        if ok:
-                            encoded["infrared"] = ("jpeg", jpg.tobytes())
+                        arr = np.asanyarray(irf.get_data())
+                        if arr.ndim == 2 and arr.shape == (DEPTH_HEIGHT, DEPTH_WIDTH) and arr.dtype == np.uint8:
+                            ok, jpg = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                            if ok:
+                                encoded["infrared"] = ("jpeg", jpg.tobytes())
 
                 for key, route in routes.items():
                     if route.channel not in encoded or key not in publishers:
@@ -367,9 +411,10 @@ def _terminate_process(proc: Any) -> None:
 class SharedRealSenseSession:
     """Parent-side handle to one spawned librealsense child process per USB serial."""
 
-    def __init__(self, namespace: str, serial_number: str, ros: Any = None) -> None:
+    def __init__(self, namespace: str, serial_number: str, domain_id: int | None = None) -> None:
         self.namespace = namespace
         self.serial_number = serial_number
+        self.domain_id = domain_id
         self._ctx = mp.get_context("spawn")
         self._lock = threading.RLock()
         self._routes: dict[str, str] = {}
@@ -412,6 +457,7 @@ class SharedRealSenseSession:
                         self._commands,
                         self._quit,
                         self._status_queue,
+                        self.domain_id,
                     ),
                     name=f"piper-realsense-{self.serial_number}",
                     daemon=True,
@@ -491,14 +537,14 @@ class PiperExtCameraPlugin:
     def __init__(
         self,
         namespace: str = "piper",
-        ros: Any = None,
+        domain_id: int | None = None,
         *,
         enumerator: Callable[[], list[dict[str, str]]] = enumerate_realsense_devices,
-        session_factory: Callable[[str, str, Any], Any] = SharedRealSenseSession,
+        session_factory: Callable[[str, str, int | None], Any] = SharedRealSenseSession,
         enum_cache_ttl_s: float = ENUM_CACHE_TTL_S,
     ) -> None:
         self._namespace = namespace.strip("/") or "piper"
-        self._ros = ros
+        self._domain_id = domain_id
         self._enumerator = enumerator
         self._session_factory = session_factory
         self._enum_cache_ttl_s = max(0.0, float(enum_cache_ttl_s))
@@ -506,8 +552,8 @@ class PiperExtCameraPlugin:
         self._instance_configs: dict[str, dict[str, str]] = {}
         self._active: dict[str, str] = {}
         self._sessions: dict[str, Any] = {}
-        self._available_devices = self._enumerator()
-        self._last_enum_mono = time.monotonic()
+        self._available_devices: list[dict[str, str]] = []
+        self._last_enum_mono = -self._enum_cache_ttl_s - 1.0
         self._closed = False
 
     def start(self) -> None:
@@ -683,7 +729,7 @@ class PiperExtCameraPlugin:
             restart = old_serial is not None and cfg != self._instance_configs.get(instance_id)
             if action == "start" or restart:
                 if serial not in self._sessions:
-                    self._sessions[serial] = self._session_factory(self._namespace, serial, self._ros)
+                    self._sessions[serial] = self._session_factory(self._namespace, serial, self._domain_id)
                 self._sessions[serial].register(instance_id, cfg["channel"])
                 if old_serial and old_serial != serial:
                     old = self._sessions[old_serial]
