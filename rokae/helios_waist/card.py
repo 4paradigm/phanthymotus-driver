@@ -15,7 +15,12 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 
-from .controller import InexWaistController, WaistMotionCancelled
+from .controller import CANCEL_SETTLE_TIMEOUT_S, InexWaistController, WaistMotionCancelled
+
+ACP_ATTEMPTS = 3
+ACP_TIMEOUT = 5
+ACP_BACKOFF = 0.3
+RESPONSE_WAIT = 10
 
 
 ANGLES = ("j1", "j2", "j3", "j4")
@@ -71,11 +76,14 @@ class WaistCard:
         self.auto_power_on = bool(config.get("auto_power_on", False))
         self.async_actions = bool(config.get("async_actions", True))
         self.motion_timeout = float(config.get("motion_timeout_s", 60))
-        # Acquire (20s) + bounded motion (timeout + 20s) + release/cleanup
-        # (20s) + response-sent wait (10s), with the configured 150s floor.
+        # Acquire, feedback, optional power, limits, move, close, drain and join.
+        # A timeout can also settle cancellation in the operation, close and drain.
+        operation = 20 + 4 + (16 if self.auto_power_on else 0) + 8 + self.motion_timeout + 20
+        cleanup = 20 + 3 + 3 + 3 * CANCEL_SETTLE_TIMEOUT_S
+        delivery = RESPONSE_WAIT + ACP_ATTEMPTS * ACP_TIMEOUT + (ACP_ATTEMPTS - 1) * ACP_BACKOFF
         self.completion_timeout = max(
-            float(config.get("completion_timeout_s", 150)),
-            20 + (self.motion_timeout + 20) + 20 + 10,
+            float(config.get("completion_timeout_s", 230)),
+            math.ceil(operation + cleanup + delivery),
         )
         self._lock = threading.Lock()
         self._accepting = True
@@ -230,7 +238,8 @@ class WaistCard:
             },
             properties,
         )
-        schema["x-resource"] = "waist"
+        # The arm and body share a single iNex HMI control lease.
+        schema["x-resource"] = "arm"
         schema["x-is-dangerous"] = True
         schema["x-completion"] = {
             "actions": list(LONG_ACTIONS),
@@ -500,13 +509,17 @@ class WaistCard:
         # Do not report an ACP completion before the MCP response carrying the
         # action id has been sent. Tests inject notify and bypass this wait.
         if self.notify is None:
-            job["response_sent"].wait(10)
+            job["response_sent"].wait(RESPONSE_WAIT)
         # Keep the card busy until the completion is delivered. Clearing _active
         # before _deliver leaves a window where a client that polls status sees
         # the card idle and starts the next action while this one's iNex session
         # is still tearing down -> overlapping sessions and cleanup failures.
         try:
             self._deliver(job["action_id"], status, result)
+        except Exception as exc:
+            # The executor's Future is not awaited. Do not log URLs or payloads.
+            reason = str(exc) if isinstance(exc, CompletionConfigError) else type(exc).__name__
+            print(f"[waist ACP] {job['action_id']}: delivery failed ({reason})", flush=True)
         finally:
             # Always release the busy flag even if completion reporting fails
             # (e.g. missing CA), so a misconfiguration cannot wedge the card.
@@ -665,25 +678,29 @@ class WaistCard:
         if not ca:
             # Fail loudly instead of silently dropping the completion: otherwise
             # the agent waits out the whole x-completion timeout with no error.
-            raise RuntimeError("AGENT_CORE_CA_CERT is required to report completion")
+            raise CompletionConfigError("AGENT_CORE_CA_CERT is required to report completion")
         url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
         if urllib.parse.urlsplit(url).scheme != "https":
-            raise RuntimeError("AGENT_CORE_URL must use https to report completion")
+            raise CompletionConfigError("AGENT_CORE_URL must use https to report completion")
         context = ssl.create_default_context(cafile=ca)
         context.check_hostname = False
         payload = {"action_id": action_id, "status": status, "result": result,
                    "tool": self.PREFIX, "ts": time.time()}
         request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
                           headers={"Content-Type": "application/json"}, method="POST")
-        for attempt in range(3):
+        for attempt in range(ACP_ATTEMPTS):
             try:
-                with urlopen(request, timeout=5, context=context) as response:
+                with urlopen(request, timeout=ACP_TIMEOUT, context=context) as response:
                     acknowledgement = json.load(response)
                 if (acknowledgement.get("ok") is not True
                         or acknowledgement.get("action_id") != action_id):
                     raise RuntimeError("Agent Core did not acknowledge this action_id")
                 return
             except Exception:
-                if attempt == 2:
-                    print(f"[{self.PREFIX}] ACP report failed for {action_id}", flush=True)
-                time.sleep(0.3)
+                if attempt + 1 == ACP_ATTEMPTS:
+                    raise
+                time.sleep(ACP_BACKOFF)
+
+
+class CompletionConfigError(RuntimeError):
+    """A locally generated diagnostic safe to include in the ACP log."""

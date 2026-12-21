@@ -355,7 +355,14 @@ def test_metadata_ports_match_and_lifecycle_schema(waist):
     metadata = yaml.safe_load((root / "driver.yaml").read_text())
     assert config["mcp_port"] == metadata["port"] == 15752
     assert metadata["mcp_url"] == "http://localhost:15752/mcp"
-    assert waist[0].get_tool()["inputSchema"]["x-resource"] == "waist"
+    assert waist[0].get_tool()["inputSchema"]["x-resource"] == "arm"
+
+
+def test_waist_requires_ca_before_binding(monkeypatch):
+    from rokae.helios_waist import main
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
+        main.main()
 
 
 def test_bad_registration_config_does_not_raise(monkeypatch):
@@ -733,6 +740,19 @@ def _make_acp_plugin(monkeypatch, replies):
     return plugin, calls
 
 
+def test_missing_ca_logs_action_id_and_releases_busy_flag(waist, monkeypatch, capsys):
+    plugin, _ = waist
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    plugin.async_actions = True
+    reply = plugin.dispatch("move_waist_relative", {"j4": 3, "confirm_move": True})
+    plugin.response_sent(reply["action_id"])
+    plugin._pool.shutdown(wait=True)
+    output = capsys.readouterr().out
+    assert reply["action_id"] in output and "AGENT_CORE_CA_CERT" in output
+    assert not plugin._active and plugin._job is None
+    plugin.stop()
+
+
 def test_acp_delivery_accepts_matching_acknowledgement(monkeypatch):
     plugin, calls = _make_acp_plugin(monkeypatch, [{"ok": True, "action_id": "aid-1"}])
     plugin._deliver("aid-1", "completed", {"state": "completed"})
@@ -746,7 +766,8 @@ def test_acp_delivery_retries_application_rejection_in_2xx(monkeypatch):
         {"ok": False, "error": "unknown_pending"},
         {"ok": False, "error": "unknown_pending"},
     ])
-    plugin._deliver("aid-2", "completed", {})
+    with pytest.raises(RuntimeError, match="acknowledge"):
+        plugin._deliver("aid-2", "completed", {})
     assert len(calls) == 3  # no early return on a 2xx application-level rejection
 
 
@@ -981,9 +1002,9 @@ def test_rotation_requires_confirmation(waist):
 def test_completion_timeout_covers_bounded_waist_budget(waist):
     plugin, _ = waist
     schema = plugin.get_tool()["inputSchema"]
-    required = 20 + (plugin.motion_timeout + 20) + 15 + 10
+    required = 20 + 4 + 8 + (plugin.motion_timeout + 20) + 26 + 45 + 10 + 15.6
     assert schema["x-completion"]["timeout"] >= required
-    assert schema["x-completion"]["timeout"] >= 150
+    assert schema["x-completion"]["timeout"] >= 230
 
 
 def test_request_stop_is_documented_as_async_request(waist):

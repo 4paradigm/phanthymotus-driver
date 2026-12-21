@@ -2,7 +2,8 @@
 
 Standalone MCP actuator driver for the four-axis Helios body group. It uses the
 vendor iNex SDK body path. The `rokae/helios` arm controller and this driver
-share one iNex HMI lease. `arm` and `waist` are resource labels, not locks.
+share one iNex HMI lease. Both declare `x-resource: arm` so ACP serializes
+conflicting actions in its queue. For independent clients the lease still applies.
 The first client granted control keeps it; a competing request fails without
 preemption or automatic queuing. Wait for release before retrying.
 
@@ -65,6 +66,13 @@ not the endpoint: a yaw move from −150° to +60° is rejected (210° travel)
 even when both endpoints are within the observed soft limits.
 
 ## Deployment
+
+Set `AGENT_CORE_CA_CERT` to a readable CA bundle and use HTTPS for
+`AGENT_CORE_URL`, including local runs. Startup validates both before binding
+the server. Registration uses `common.vendor_runtime.start_registration`.
+The default completion budget is 230 s including feedback, limits, cancellation,
+cleanup and callback retries. Compose allows 240 s for shutdown. If extending
+motion timeouts, keep the shutdown grace above the advertised completion timeout.
 
 The image expects the iNex client SDK at `/opt/helios-inex-sdk` and the machine
 ID at `/opt/helios-inex-config/machine_id`. The read-only file mount requires
