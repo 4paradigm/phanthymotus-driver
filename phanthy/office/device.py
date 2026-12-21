@@ -37,7 +37,10 @@ _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序�
 
 
 def build_plugins(config: dict) -> list:
-    return [VisitorBadgePlugin(config.get("plugins", {}).get("visitor_badge", {}))]
+    plugins = config.get("plugins", {})
+    return [
+        VisitorBadgePlugin(plugins.get("visitor_badge", {})),
+    ]
 
 
 class VisitorBadgePlugin:

@@ -1,6 +1,10 @@
 # Phanthy 办公室场景（phanthy/office）
 
-办公室场景的设备驱动。目前包含前台访客贴打印。
+Office 卡片共用 MCP 端口 15750，可与不同机型的硬件驱动一起部署。
+
+Office 在分发任何 MCP `tools/call` 之前统一鉴权，包括各卡的首次配置。
+本机 Agent Core 从回环地址发起且不带 `Origin` 的调用可直接使用。远程调用或带 `Origin` 的调用
+要求 Office 已配置 `ACCESS_TOKEN`，且请求头 `X-Access-Token` 与其匹配。
 
 机器人查询当天的访客（默认未入场，也可按状态查已入场/已离场/全部），并在前台打印机上打印访客贴。
 
@@ -17,7 +21,7 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 
 ## 卡片
 
-一张 `visitor_badge` 卡片（actuator），端口 15750。
+`visitor_badge` 卡片（actuator）使用 Office 驱动端口 15750。
 
 | 动作 | 用途 |
 |---|---|

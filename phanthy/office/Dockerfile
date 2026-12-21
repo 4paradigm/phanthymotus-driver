@@ -5,7 +5,8 @@ ARG UBUNTU_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports
 
 RUN grep -RIl 'mirrors.tencentyun.com/ubuntu-ports' /etc/apt 2>/dev/null | \
     xargs -r sed -i "s#http://mirrors.tencentyun.com/ubuntu-ports#${UBUNTU_MIRROR}#g" && \
-    apt-get update && apt-get install -y --no-install-recommends openssh-client curl && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends openssh-client curl && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /work
@@ -23,6 +24,7 @@ RUN mkdir -p /work/windows/deps && cd /work/windows/deps && \
 COPY common/       /work/common/
 COPY windows/      /work/windows/
 COPY main.py device.py frontdesk.py config.yaml /work/
+COPY fanshi_http.py /work/
 COPY deploy/       /deploy/
 
 ENV PYTHONUNBUFFERED=1
