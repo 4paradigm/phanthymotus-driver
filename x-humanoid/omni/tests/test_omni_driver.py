@@ -441,6 +441,55 @@ def test_loco_has_no_dry_run_and_executes_when_safe():
     assert "warning" in estop_r
 
 
+def test_motion_backend_publishes_twist_stamped_matching_libcommunication():
+    import types
+    from loco import OmniMotionBackend
+
+    published = []
+
+    class _FakeClock:
+        def now(self):
+            return types.SimpleNamespace(to_msg=lambda: types.SimpleNamespace(sec=123, nanosec=456))
+
+    class _FakeTwistStamped:
+        def __init__(self):
+            self.header = types.SimpleNamespace(stamp=None, frame_id="")
+            self.twist = types.SimpleNamespace(
+                linear=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                angular=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+            )
+
+    fake_geom = types.ModuleType("geometry_msgs")
+    fake_geom_msg = types.ModuleType("geometry_msgs.msg")
+    fake_geom_msg.TwistStamped = _FakeTwistStamped
+    orig_geom = sys.modules.get("geometry_msgs")
+    orig_geom_msg = sys.modules.get("geometry_msgs.msg")
+    sys.modules["geometry_msgs"] = fake_geom
+    sys.modules["geometry_msgs.msg"] = fake_geom_msg
+    try:
+        be = OmniMotionBackend(ros2=None)
+        be._node = types.SimpleNamespace(get_clock=lambda: _FakeClock())
+        be._cmd_pub = types.SimpleNamespace(publish=lambda m: published.append(m))
+        assert be.publish_velocity(0.3, -0.1, 0.5) is True
+        assert len(published) == 1
+        msg = published[0]
+        assert isinstance(msg, _FakeTwistStamped)
+        assert msg.header.frame_id == "base_link"
+        assert msg.header.stamp.sec == 123
+        assert msg.twist.linear.x == pytest.approx(0.3)
+        assert msg.twist.linear.y == pytest.approx(-0.1)
+        assert msg.twist.angular.z == pytest.approx(0.5)
+    finally:
+        if orig_geom is None:
+            sys.modules.pop("geometry_msgs", None)
+        else:
+            sys.modules["geometry_msgs"] = orig_geom
+        if orig_geom_msg is None:
+            sys.modules.pop("geometry_msgs.msg", None)
+        else:
+            sys.modules["geometry_msgs.msg"] = orig_geom_msg
+
+
 def test_speaker_auto_discovers_usb_speaker_skipping_hub_and_has_no_config_schema():
     from audio_devices import SpeakerPlugin, _select_playback_device_from_output
 

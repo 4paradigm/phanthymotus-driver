@@ -3,7 +3,7 @@
 Safety & capability boundaries verified against Omni's real rl_control runtime
 (deploy_omni_sim_real/main.py + PassiveMode.py + FixedPose.py + LocoMode.py):
 
-1. /hric/robot/cmd_vel (geometry_msgs/Twist) is ONLY honored when rl_control is in
+1. /hric/robot/cmd_vel (geometry_msgs/TwistStamped, verified in libcommunication.so) is ONLY honored when rl_control is in
    AUTO mode (is_console_control == False, toggled by physical RC E+F+A) and in a
    balanced locomotion mode (STAND=3 / WALK=5).
 2. /hric/motion/set_motion_mode (hric_msgs/SetMotionMode) maps:
@@ -99,7 +99,7 @@ class OmniMotionBackend:
                 return
             self._started = True
 
-        from geometry_msgs.msg import Twist
+        from geometry_msgs.msg import TwistStamped
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
@@ -111,7 +111,7 @@ class OmniMotionBackend:
         )
         self._node = Node("omni_motion_client", context=self._ros2.ctx_robot)
         self._ros2.executor_robot.add_node(self._node)
-        self._cmd_pub = self._node.create_publisher(Twist, self._cmd_vel_topic, qos)
+        self._cmd_pub = self._node.create_publisher(TwistStamped, self._cmd_vel_topic, qos)
 
         try:
             from hric_msgs.srv import SetMotionMode
@@ -142,14 +142,17 @@ class OmniMotionBackend:
         pub = self._cmd_pub
         if pub is None:
             return False
-        from geometry_msgs.msg import Twist
-        msg = Twist()
-        msg.linear.x = float(vx)
-        msg.linear.y = float(vy)
-        msg.linear.z = 0.0
-        msg.angular.x = 0.0
-        msg.angular.y = 0.0
-        msg.angular.z = float(wz)
+        from geometry_msgs.msg import TwistStamped
+        msg = TwistStamped()
+        if self._node is not None:
+            msg.header.stamp = self._node.get_clock().now().to_msg()
+        msg.header.frame_id = "base_link"
+        msg.twist.linear.x = float(vx)
+        msg.twist.linear.y = float(vy)
+        msg.twist.linear.z = 0.0
+        msg.twist.angular.x = 0.0
+        msg.twist.angular.y = 0.0
+        msg.twist.angular.z = float(wz)
         pub.publish(msg)
         return True
 
