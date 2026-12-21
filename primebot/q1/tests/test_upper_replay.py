@@ -112,6 +112,23 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(len(self.commands), 2)
         self.assertEqual(self.replay.failure, "custom_upper_required")
 
+    def test_028_elbow_offset_and_stand_limit(self):
+        for offset in (.04210, .0499, .0501):
+            with self.subTest(offset=offset):
+                pose = list(STAND)
+                pose[5] += offset
+                self.owner.dispatch("capture", {})
+                for _ in range(51):
+                    self.now += 20_000_000
+                    self.replay.observe(self.now, tuple(pose))
+                result = self.owner.dispatch("finish", {})
+                if offset > .05:
+                    self.assertEqual(result["error"], "start_and_finish_near_stand")
+                else:
+                    self.assertEqual(result["state"], "ready")
+                    self.assertEqual(self.play()["state"], "playing")
+                    self.owner.dispatch("stop", {})
+
     def test_stale(self):
         self.play()
         self.now += NS

@@ -547,7 +547,13 @@ resources while it is active. No mode transition, file import or robot-side
 save is performed.
 
 1. `upper_replay.capture` samples measured arms during a separately supervised
-   demonstration. `finish` validates and retains one clip in the vendor process
+   demonstration. Replay requires `/upper_body_joint_states` (ROS 2
+   `sensor_msgs/msg/JointState`) with both waist and all eight arm joints
+   identified by name, equal name/position lengths and advancing timestamps.
+   On Shanghai Q1 028 this stream delivered about 49 Hz. The dashboard
+   joints card keeps its existing `Q1_JOINT_TOPIC` source. Verify the upper
+   stream on each robot before commissioning. There is no HAL fallback.
+   `finish` validates and retains one clip in the vendor process
    until a new successful capture or restart. A rejected finish can be cancelled
    with `stop`. This is measured feedback, not the original command trajectory.
    Check `info.output_enabled` before recording. With output disabled, capture
@@ -564,7 +570,9 @@ save is performed.
    `speed_scale` from 0.5 to 2. The 100 Hz MC command keeps both waist
    joints at their measured starting angles and interpolates eight arm joints.
    Clips must last 1–30 s, remain within 0.30 rad of SDK stand, start and end
-   within 0.04 rad of stand, and stay below 0.5 rad/s. Start mismatch above
+   within 0.05 rad of stand, and stay below 0.5 rad/s. This matches the live
+   stand check and covers the 0.04210 rad left elbow offset observed on 028
+   in custom upper mode. Live-to-first-frame mismatch above
    0.015 rad is rejected. Smaller offsets are aligned at up to 0.15 rad/s
    before the recording clock starts. Speed changes are refused in this phase.
    Peak recorded speed constrains the allowed multiplier. Each recorded arm

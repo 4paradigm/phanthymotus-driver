@@ -2,10 +2,12 @@
 import math
 import time
 
-from joints import JOINT_NAMES, JOINT_TOPIC, STAMP_MAX_FUTURE
+from joints import JOINT_NAMES, STAMP_MAX_FUTURE
 from playback_speed import ReplayTempo, validate_speed_scale
 
 UPPER = JOINT_NAMES[12:]
+UPPER_TOPIC = "/upper_body_joint_states"
+STAND_TOLERANCE = .05  # rad, shared by clip endpoints and live play admission
 # SDK custom-upper example stand pose, radians. Keep the waist at its live position.
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
 VELOCITY = .5  # commissioning limit, rad/s
@@ -102,7 +104,7 @@ class UpperReplay:
             check_limits(UPPER[2:], q)
         if any(distance(q, STAND[2:]) > .30 for _, q in frames):
             raise ValueError("outside_replay_envelope")
-        if any(distance(q, STAND[2:]) > .04 for _, q in (frames[0], frames[-1])):
+        if any(distance(q, STAND[2:]) > STAND_TOLERANCE for _, q in (frames[0], frames[-1])):
             raise ValueError("start_and_finish_near_stand")
         peak = max(distance(a, b) * NS / (tb - ta)
                    for (ta, a), (tb, b) in zip(frames, frames[1:]))
@@ -176,7 +178,7 @@ class UpperReplay:
                 scale = validate_speed_scale(args.get("speed_scale", 1.))
                 self.check()
                 pose = self.feedback(now)
-                if distance(pose, STAND) > .05 or distance(pose[2:], self.frames[0][1]) > .015:
+                if distance(pose, STAND) > STAND_TOLERANCE or distance(pose[2:], self.frames[0][1]) > .015:
                     raise ValueError("start_pose_mismatch")
                 check_limits(UPPER, pose)
                 self.reset_stats()
@@ -239,7 +241,7 @@ class UpperReplay:
 
 
 def attach_replay(node, motion, enabled):
-    from aimdk_msgs.msg import JointStateArray
+    from sensor_msgs.msg import JointState
     from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 
     publisher = None
@@ -279,8 +281,11 @@ def attach_replay(node, motion, enabled):
     def receive(msg):
         stamp = msg.header.stamp
         source = stamp.sec * NS + stamp.nanosec
-        values = {j.name: j.position for j in msg.joints}
-        if len(values) != len(msg.joints):
+        if len(msg.name) != len(msg.position):
+            replay.observe(time.monotonic_ns(), ())
+            return
+        values = dict(zip(msg.name, msg.position, strict=True))
+        if len(values) != len(msg.name):
             replay.observe(time.monotonic_ns(), ())
             return
         # A corrupt/stepped-forward header must not move the high-water mark
@@ -296,6 +301,6 @@ def attach_replay(node, motion, enabled):
         # samples and time the path; freshness is measured on local receipt.
         replay.observe(time.monotonic_ns(), pose, source_ns=source)
 
-    node.create_subscription(JointStateArray, JOINT_TOPIC, receive, qos_profile_sensor_data)
+    node.create_subscription(JointState, UPPER_TOPIC, receive, qos_profile_sensor_data)
     node.create_timer(.01, replay.tick)
     return replay

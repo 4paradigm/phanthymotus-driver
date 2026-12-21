@@ -32,11 +32,13 @@ class ReplayBridgeTest(unittest.TestCase):
         self.pub.publish.side_effect = lambda msg: self.sent.append(deepcopy(msg))
         self.motion = Mock(state={"busy": False})
         self.motion.standing_mode.return_value = NS(action_desc="BIPED_CUSTOM_UPPER")
-        msgs = NS(JointStateArray=object, JointCommand=NS,
+        msgs = NS(JointCommand=NS,
                   McCustomJointCommand=lambda: NS(header=NS(sequence=0, stamp=stamp(0))))
         qos = NS(QoSProfile=NS, ReliabilityPolicy=NS(BEST_EFFORT=1), qos_profile_sensor_data=object())
-        with patch.dict(sys.modules, {"aimdk_msgs.msg": msgs, "rclpy.qos": qos}):
+        with patch.dict(sys.modules, {"aimdk_msgs.msg": msgs, "rclpy.qos": qos,
+                                      "sensor_msgs.msg": NS(JointState=NS)}):
             replay = attach_replay(self.node, self.motion, True)
+        self.assertEqual(self.node.create_subscription.call_args.args[:2], (NS, "/upper_body_joint_states"))
         replay.clock = lambda: self.now
         timer = patch("upper_replay.time", NS(monotonic_ns=replay.clock))
         timer.start()
@@ -70,9 +72,21 @@ class ReplayBridgeTest(unittest.TestCase):
         return self.bundle.dispatch("upper_replay", dict(action=action, **args))
 
     def feed(self, pose, source_ns=None):
-        joints = [NS(name=name, position=value) for name, value in zip(UPPER, pose)]
         self.receive(NS(header=NS(stamp=stamp(self.now if source_ns is None else source_ns)),
-                        joints=joints[::-1]))
+                        name=UPPER[::-1], position=pose[::-1]))
+
+    def test_invalid_upper_arrays_abort_before_output(self):
+        for names, positions in ((UPPER, STAND[:-1]), (UPPER[:-1], STAND[:-1]),
+                                 (UPPER + [UPPER[0]], STAND + (0.,))):
+            with self.subTest(names=names, size=len(positions)):
+                self.now += 20_000_000
+                self.receive(NS(header=NS(stamp=stamp(self.now)), name=names, position=positions))
+                self.tick()
+                self.assertEqual(self.call("info")["error"], "invalid_joint_feedback")
+                self.assertFalse(self.sent)
+                self.now += 20_000_000
+                self.feed(STAND)
+                self.assertEqual(self.call("play", confirm=True)["state"], "playing")
 
     def step(self, count):
         for _ in range(count):
@@ -102,7 +116,7 @@ class ReplayBridgeTest(unittest.TestCase):
 
     def test_disabled_output_allows_validation_but_never_promises_playback(self):
         node = Mock()
-        with patch.dict(sys.modules, {"aimdk_msgs.msg": NS(JointStateArray=object),
+        with patch.dict(sys.modules, {"sensor_msgs.msg": NS(JointState=NS),
                                       "rclpy.qos": NS(QoSProfile=object, ReliabilityPolicy=object,
                                                       qos_profile_sensor_data=object())}):
             replay = attach_replay(node, self.motion, False)

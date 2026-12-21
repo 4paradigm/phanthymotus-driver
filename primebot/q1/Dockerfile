@@ -32,8 +32,9 @@ RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/se
 # Validate replay types even when hardware output is disabled at runtime.
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && \
     python3 -B -c "from aimdk_msgs.msg import JointCommand, McCustomJointCommand, JointStateArray; \
+    from sensor_msgs.msg import JointState; \
     from rclpy.type_support import check_for_type_support; \
-    [check_for_type_support(t) for t in (JointCommand, McCustomJointCommand, JointStateArray)]"'
+    [check_for_type_support(t) for t in (JointCommand, McCustomJointCommand, JointStateArray, JointState)]"'
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
