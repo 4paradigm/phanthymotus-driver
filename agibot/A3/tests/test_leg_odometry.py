@@ -70,6 +70,7 @@ class TestDeclaration:
 
     @pytest.mark.parametrize("config, expected", [
         ({}, 10.0), ({"rate_hz": 0}, 10.0), ({"rate_hz": -5}, 10.0),
+        ({"rate_hz": True}, 10.0),
         ({"rate_hz": 500}, 10.0), ({"rate_hz": float("inf")}, 10.0),
         ({"rate_hz": float("nan")}, 10.0), ({"rate_hz": "fast"}, 10.0),
         ({"rate_hz": 20}, 20.0), ({"rate_hz": 50}, 50.0)])
@@ -107,6 +108,12 @@ class TestSample:
         del msg.child_frame_id
         assert stream.collect(msg) is False
         assert stream.sample() is None
+
+    def test_pose_names_its_own_frame(self, stream):
+        # The pose is in the node's odometry frame, not the twist's body frame.
+        stream.collect(make_msg(frame_id="leg_odom", child_frame_id="pelvis"))
+        pose = stream.sample()["pose"]
+        assert (pose["frame_id"], pose["child_frame_id"]) == ("leg_odom", "pelvis")
 
     def test_unverified_axes_are_null_not_zero(self, stream):
         # The robot's node fills vz/wx/wy too; they are not declared until

@@ -74,7 +74,8 @@ class LegOdometryStream:
         config = config or {}
         self.enabled = bool(config.get("enabled"))
         try:
-            rate_hz = float(config.get("rate_hz"))
+            raw_rate = config.get("rate_hz")
+            rate_hz = 0.0 if isinstance(raw_rate, bool) else float(raw_rate)
         except (TypeError, ValueError):
             rate_hz = 0.0
         self.rate_hz = (rate_hz if math.isfinite(rate_hz) and 0 < rate_hz <= MAX_RATE_HZ
@@ -160,7 +161,10 @@ class LegOdometryStream:
             stamp_ms=latest["stamp_ms"],
             twist=odom_format.mean_twist(burst),
             frame=odom_format.BODY_FRAME,
-            pose={"x": x, "y": y, "z": z, "yaw": yaw},
+            # The pose is in the node's odometry frame, not in the twist's body
+            # frame; name it so a reader need not look in `vendor`.
+            pose={"x": x, "y": y, "z": z, "yaw": yaw,
+                  "frame_id": latest["frame_id"], "child_frame_id": latest["child_frame_id"]},
             vendor={"source": SOURCE_TOPIC,
                     "frame_id": latest["frame_id"],
                     "child_frame_id": latest["child_frame_id"],

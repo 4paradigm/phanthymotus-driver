@@ -149,7 +149,9 @@ This bounds queue growth and keeps the latest frame available to the dashboard.
 card (stuck detection and self-motion compensation). `rate_hz` (default 10) is
 the publish interval; values outside (0, 50] fall back to the default. Each
 sample carries the window's mean twist and the
-newest pose, so every reading is averaged rather than sampled.
+newest pose, so every reading is averaged rather than sampled. An interval in
+which no reading arrives publishes nothing: silence rather than a sample with
+`null` axes, so a consumer sees a stopped stream as stopped.
 
 - Only `vx`/`vy`/`wz` are declared. The node also fills `vz`/`wx`/`wy`; they are
   published as `null` until they have been measured against a known trajectory
