@@ -16,7 +16,7 @@ class IntegratedEntryContract(unittest.TestCase):
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
                  "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
-                 "CameraRgbCard", "VisionCaptureCard", "NativeTtsCard", "SoundDirectionCard")
+                 "CameraRgbCard", "VisionCaptureCard", "NativeTtsCard", "SoundDirectionCard", "SpeakerTurnCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         # Cards whose attributes are read need named objects instead of strings.
         scope['MicCard'].from_ros = Mock(
@@ -42,7 +42,7 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
                           "NativeTtsCard", "MicCard", "SoundDirectionCard", "LocoCard", "JointsCard", "ExpressionCard",
-                          "CameraRgbCard", "VisionCaptureCard"])
+                          "CameraRgbCard", "SpeakerTurnCard", "VisionCaptureCard"])
         constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):

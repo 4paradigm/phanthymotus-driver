@@ -248,6 +248,22 @@ after one second if the stream fails. Set `camera_rgb.max_width` to limit output
 Onboard deployments can override `camera_rgb.isp_fps` and `camera_rgb.isp_jpeg_quality` via
 `Q1_CAMERA_ISP_FPS` and `Q1_CAMERA_ISP_JPEG_QUALITY`. DDS uses `BEST_EFFORT` with publisher depth one.
 
+## Camera and sound speaker turning
+
+`speaker_turn` combines the live head-camera stream with the `sound_direction` microphone
+observation. It uses OpenCV Haar face detection, chooses a visible face on the calibrated
+acoustic side, and turns the base in 5-degree steps until the face is near the image center.
+If a fresh voice is detected but its face is outside the frame, it searches in 10-degree steps,
+up to the configured `speaker_turn.max_search_deg` limit. Visual centering is also bounded by
+`speaker_turn.max_face_turn_deg`. It never moves forward or sideways. Use `start`, `info`, and
+`stop` on the `speaker_turn` card. `stop` cancels an active base turn.
+
+The feature refuses to start until `sound_direction.positive_lag_side` is set to `left` or
+`right` after checking the physical microphone mapping with speech from both sides. It also
+requires the camera to be available. The two-channel array only gives coarse left/right
+information; the camera resolves the visible face position. Multiple ambiguous faces do not
+trigger a visual turn. A face detector and sound event must both be recent.
+
 ## Onboard microphone
 
 Set `Q1_MIC_PULSE_SERVER=tcp:<Q1 address>:4713` in the driver deployment environment,

@@ -10,6 +10,7 @@ from joints import JointsCard
 from led import LedCard
 from mic import MicCard
 from sound_direction import SoundDirectionCard
+from speaker_turn import SpeakerTurnCard
 from preset_postures import PresetPosturesCard
 from loco import LocoCard
 from loco_state import LocoStateCard
@@ -28,6 +29,10 @@ def build_plugins(config, namespace, ros):
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
     sound_direction = SoundDirectionCard.from_ros(
         namespace, ros, config.get("mic", {}), config.get("sound_direction", {}))
+    camera = CameraRgbCard(namespace, ros, config.get("camera_rgb", {}))
+    loco = LocoCard(link)
+    speaker_turn = SpeakerTurnCard(namespace, ros, camera, sound_direction, loco,
+                                   config.get("speaker_turn", {}))
     # Reverse shutdown closes BatteryCard's vendor link before the telemetry queues.
     return [
         state,
@@ -38,10 +43,11 @@ def build_plugins(config, namespace, ros):
         NativeTtsCard(link),
         mic,
         sound_direction,
-        LocoCard(link),
+        loco,
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),
-        CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),
+        camera,
+        speaker_turn,
         VisionCaptureCard(config.get("vision_capture", {}),
                           pulse_server=mic.pulse_server, pulse_source=mic.source),
     ]

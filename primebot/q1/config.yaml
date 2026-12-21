@@ -21,6 +21,10 @@ sound_direction:
   min_confidence: 0.12
   center_lag_samples: 1
   stale_after_s: 1.0
+speaker_turn:
+  # Audio-guided search and visual centering are bounded to avoid open-ended motion.
+  max_search_deg: 90
+  max_face_turn_deg: 90
 vision_capture:
   rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
 camera_rgb:

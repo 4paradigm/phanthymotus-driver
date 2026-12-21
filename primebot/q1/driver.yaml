@@ -6,7 +6,7 @@ hardware_model: q1
 image_name: primebot-q1
 port: 15748
 mcp_url: "http://localhost:15748/mcp"
-description: PrimeBot Q1 Explorer Bundle — battery, body IMU, chest light, presets, microphone, sound direction, locomotion, live 22-joint skeleton, screen expressions, live head-camera RGB stream, head-camera photo/video capture, and native TTS
+description: PrimeBot Q1 Explorer Bundle — battery, body IMU, chest light, presets, microphone, sound direction, camera-guided speaker turning, locomotion, live 22-joint skeleton, screen expressions, live head-camera RGB stream, head-camera photo/video capture, and native TTS
 build_context_extras:
   - ../../common
 cards:
@@ -16,6 +16,7 @@ cards:
   - { name: preset_postures, type: actuator }
   - { name: mic, type: sensor }
   - { name: sound_direction, type: sensor }
+  - { name: speaker_turn, type: actuator }
   - { name: tts, type: actuator }
   - { name: joints, type: sensor }
   - { name: model, type: resource }
