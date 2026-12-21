@@ -215,11 +215,11 @@ def test_power_on_can_acquire_from_unpowered_idle(monkeypatch):
 
 
 @pytest.mark.parametrize("unsafe", [
-    {"estop": 1}, {"system_state": 0}, {"system_state": 2},
-    {"system_state": 3}, {"robot_mode": 2},
+    {"estop": 1}, {"system_state": 2}, {"system_state": 3},
+    {"robot_mode": 2},
     {"planner_state": 1}, {"global_active": 1}, {"speeds_deg_s": (0, 0, 1, 0)},
 ])
-def test_power_changes_reject_busy_or_faulted_feedback(unsafe):
+def test_power_on_rejects_busy_or_faulted_feedback(unsafe):
     async def run():
         session = controller.InexWaistSession()
         values = dict(estop=0, system_state=0, robot_mode=3, planner_state=0,
@@ -228,6 +228,44 @@ def test_power_changes_reject_busy_or_faulted_feedback(unsafe):
         session._native_command = AsyncMock()
         with pytest.raises(controller.WaistNotReady):
             await session.power(True)
+        session._native_command.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_power_on_allowed_from_unpowered_state_zero():
+    async def run():
+        session = controller.InexWaistSession()
+        # Before the native command the controller reports state 0/unpowered;
+        # after it, READY/powered. Power-on must be allowed to start from 0.
+        counts = {"n": 0}
+
+        def sample():
+            counts["n"] += 1
+            powered = counts["n"] > 1
+            return SimpleNamespace(
+                estop=0, system_state=1 if powered else 0, robot_mode=3,
+                planner_state=0, global_active=0, speeds_deg_s=(0, 0, 0, 0),
+                powered=powered)
+
+        session.sample = AsyncMock(side_effect=sample)
+        session._native_command = AsyncMock()
+        session.renew_lease = AsyncMock()
+        await session.power(True)
+        session._native_command.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_power_off_requires_ready_state_one():
+    async def run():
+        session = controller.InexWaistSession()
+        session.sample = AsyncMock(return_value=SimpleNamespace(
+            estop=0, system_state=0, robot_mode=3, planner_state=0,
+            global_active=0, speeds_deg_s=(0, 0, 0, 0), powered=True))
+        session._native_command = AsyncMock()
+        with pytest.raises(controller.WaistNotReady):
+            await session.power(False)
         session._native_command.assert_not_awaited()
 
     asyncio.run(run())

@@ -429,13 +429,19 @@ class InexWaistSession:
 
     async def power(self, on, *, timeout=12):
         sample = await self.sample()
+        # Power-on is the very act that moves the controller from state 0
+        # (unpowered) to state 1 (READY), so it must not require READY already —
+        # that would deadlock: the robot cannot be powered on from the driver.
+        # Allow state 0 or 1, but never a fault (3) or an unknown state.
+        state_ok = sample.system_state in ((0, 1) if on else (1,))
         if (sample.estop
-                or sample.system_state != 1
+                or not state_ok
                 or sample.robot_mode not in ALLOWED_ROBOT_MODES
                 or sample.planner_state not in (0, 3) or sample.global_active
                 or max(map(abs, sample.speeds_deg_s)) > STATIONARY_DEG_S):
             raise WaistNotReady(
-                "body power changes require iNex READY, idle, stationary, fault-free feedback")
+                "body power changes require a fault-free, idle, stationary controller; "
+                "power_off additionally requires iNex READY (state=1)")
         await self._native_command("power", (1 if on else 0, POWER_GROUP))
         deadline = time.monotonic() + timeout
         while True:
