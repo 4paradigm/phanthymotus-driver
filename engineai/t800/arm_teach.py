@@ -230,13 +230,13 @@ class T800ArmTeachController:
             maximum=0.5,
         )
         self._feedback_timeout_sec = _finite_number(
-            teach_cfg.get("feedback_timeout_sec", 0.20),
+            teach_cfg.get("feedback_timeout_sec", 0.50),
             "arm_teach.feedback_timeout_sec",
             minimum=0.05,
             maximum=2.0,
         )
         self._imu_timeout_sec = _finite_number(
-            teach_cfg.get("imu_timeout_sec", 0.30),
+            teach_cfg.get("imu_timeout_sec", 1.0),
             "arm_teach.imu_timeout_sec",
             minimum=0.05,
             maximum=2.0,
@@ -269,6 +269,7 @@ class T800ArmTeachController:
 
         self._admission_lock = threading.Lock()
         self._lock = threading.RLock()
+        self._telemetry_lock = threading.Lock()
         self._interrupt_group = None
 
         self._node = None
@@ -325,29 +326,33 @@ class T800ArmTeachController:
                     JointOverrideCommand,
                     JointState,
                 )
+                from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
                 from rclpy.node import Node
 
                 topics = self._config["topics"]
                 self._node = Node("t800_arm_teach", context=self._ros2.ctx_robot)
-                self._ros2.executor_robot.add_node(self._node)
                 self._override_msg_type = JointOverrideCommand
                 self._override_pub = self._node.create_publisher(
                     JointOverrideCommand,
                     topics["joint_override"],
                     _qos_reliable(),
+                    callback_group=MutuallyExclusiveCallbackGroup(),
                 )
                 self._node.create_subscription(
                     JointState,
                     topics["joint_state"],
                     self._on_joint_state,
                     _qos_best_effort(),
+                    callback_group=MutuallyExclusiveCallbackGroup(),
                 )
                 self._node.create_subscription(
                     ImuInfo,
                     topics["imu"],
                     self._on_imu,
                     _qos_best_effort(),
+                    callback_group=MutuallyExclusiveCallbackGroup(),
                 )
+                self._ros2.executor_robot.add_node(self._node)
             self._started = True
 
     def stop(self) -> None:
@@ -421,12 +426,12 @@ class T800ArmTeachController:
             positions_rad=[float(v) for v in msg.position],
             velocities_rad_s=[float(v) for v in msg.velocity],
         )
-        with self._lock:
+        with self._telemetry_lock:
             self._latest_joints = frame
 
     def _on_imu(self, msg) -> None:
         imu = (self._clock(), float(msg.rpy.x), float(msg.rpy.y))
-        with self._lock:
+        with self._telemetry_lock:
             self._latest_imu = imu
 
     def _wait_step(self, delay: float) -> bool:
@@ -441,7 +446,7 @@ class T800ArmTeachController:
 
     def _snapshot_arm(self, side: str) -> dict:
         side = validate_side(side)
-        with self._lock:
+        with self._telemetry_lock:
             frame = self._latest_joints
         if frame is None:
             raise RuntimeError("尚未收到关节状态反馈")
@@ -463,7 +468,7 @@ class T800ArmTeachController:
         }
 
     def _read_control_feedback(self, side: str) -> tuple[list[float], list[float], float, float, float]:
-        with self._lock:
+        with self._telemetry_lock:
             frame = self._latest_joints
             imu = self._latest_imu
         now = self._clock()
@@ -479,11 +484,22 @@ class T800ArmTeachController:
         torso_yaw = frame.positions_rad[TORSO_JOINT_INDEX]
         if not all(math.isfinite(v) for v in (*q_arm, *dq_arm, torso_yaw)):
             raise RuntimeError("关节反馈包含非有限值")
-        if imu is None:
-            raise RuntimeError("尚未收到机身 IMU 反馈")
-        imu_stamp, roll, pitch = imu
-        if now - imu_stamp > self._imu_timeout_sec:
-            raise RuntimeError("机身 IMU 反馈更新中断")
+        roll: float | None = None
+        pitch: float | None = None
+        if imu is not None and now - imu[0] <= self._imu_timeout_sec:
+            roll, pitch = imu[1], imu[2]
+        elif self._state is not None and hasattr(self._state, "_snapshot"):
+            imu_snap = self._state._snapshot("imu")
+            rpy = imu_snap.get("rpy_rad") if isinstance(imu_snap, dict) else None
+            if (
+                isinstance(imu_snap, dict)
+                and not imu_snap.get("stale", True)
+                and isinstance(rpy, (list, tuple))
+                and len(rpy) >= 2
+            ):
+                roll, pitch = float(rpy[0]), float(rpy[1])
+        if roll is None or pitch is None:
+            raise RuntimeError("尚未收到机身 IMU 反馈" if imu is None else "机身 IMU 反馈更新中断")
         if not (math.isfinite(roll) and math.isfinite(pitch)):
             raise RuntimeError("IMU 倾角包含非有限值")
         if max(abs(roll), abs(pitch)) >= self._max_tilt_rad:

@@ -137,6 +137,8 @@ class _FakeState:
         battery_enabled: bool = True,
         battery_error: int = 0,
         motor_stale: bool = False,
+        imu_stale: bool = True,
+        imu_rpy: tuple[float, float, float] = (0.0, 0.0, 0.0),
         offline_idx: int | None = None,
         disabled_idx: int | None = None,
         error_idx: int | None = None,
@@ -147,6 +149,8 @@ class _FakeState:
         self.battery_enabled = battery_enabled
         self.battery_error = battery_error
         self.motor_stale = motor_stale
+        self.imu_stale = imu_stale
+        self.imu_rpy = list(imu_rpy)
         self.offline = [0] * 25
         self.enabled = [1] * 25
         self.error_code = [0] * 25
@@ -163,6 +167,8 @@ class _FakeState:
     def _snapshot(self, name: str) -> dict:
         if name == "motion_state":
             return {"current_motion_task": self.motion, "stale": self.motion_stale}
+        if name == "imu":
+            return {"stale": self.imu_stale, "rpy_rad": list(self.imu_rpy)}
         if name == "battery":
             return {
                 "stale": self.battery_stale,
@@ -225,6 +231,7 @@ class _TeachHarness:
         self.imu_roll = 0.0
         self.imu_pitch = 0.0
         self.keep_telemetry_fresh = True
+        self.push_imu = True
 
         teach_cfg = {
             "db_path": str(tmp_path / "teach.db"),
@@ -277,11 +284,12 @@ class _TeachHarness:
                 velocity=list(self.velocities_rad_s),
             )
         )
-        self.controller._on_imu(
-            types.SimpleNamespace(
-                rpy=types.SimpleNamespace(x=self.imu_roll, y=self.imu_pitch)
+        if self.push_imu:
+            self.controller._on_imu(
+                types.SimpleNamespace(
+                    rpy=types.SimpleNamespace(x=self.imu_roll, y=self.imu_pitch)
+                )
             )
-        )
 
     def set_arm_deg(self, side: str, angles_deg: list[float], vel_rad_s: list[float] | None = None) -> None:
         for idx, deg in zip(TD.ARM_INDICES[side], angles_deg):
@@ -781,6 +789,25 @@ def test_safety_gates_fail_closed_and_release_failed_recovery(tmp_path: Path) ->
     _wait_until(lambda: not env.p2p.motion_active())
     assert env.p2p.dispatch("status", {})["last_operation"]["state"] == "error"
     env.keep_telemetry_fresh = True
+    env.push_telemetry()
+
+    # 5b. StatePlugin IMU snapshot fallback preserves drag when direct IMU topic pauses, while keeping tilt guard.
+    env.push_imu = False
+    with env.controller._telemetry_lock:
+        env.controller._latest_imu = (env.clock() - 5.0, 0.0, 0.0)
+    env.state.imu_stale = False
+    env.state.imu_rpy = [0.01, -0.01, 0.0]
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["state"] == "dragging"
+    _wait_until(lambda: env.p2p.motion_active())
+    start_t = env.clock()
+    _wait_until(lambda: env.clock() - start_t >= 0.4)
+    assert env.p2p.motion_active() is True
+    env.state.imu_rpy = [0.35, 0.0, 0.0]
+    _wait_until(lambda: not env.p2p.motion_active())
+    assert "机身倾角过大" in env.p2p.dispatch("status", {})["last_operation"]["error"]
+    env.state.imu_stale = True
+    env.state.imu_rpy = [0.0, 0.0, 0.0]
+    env.push_imu = True
     env.push_telemetry()
 
     # 6. Excessive playback tracking error aborts playback cleanly.
