@@ -1,0 +1,103 @@
+mcp_port: 15752
+ros_namespace: ""   # Leave empty to auto-use sanitized hostname
+name: "X-humanoid Omni Bundle"
+
+# Robot-side ROS2 stack runs on host domain 0 (loopback 127.0.0.1);
+# Agent Core runs on domain 42 (loopback 127.0.0.1).
+robot_domain_id: 0
+core_domain_id: 42
+
+plugins:
+  state:
+    enabled: true
+    # Publish rates (Hz) to Agent Core domain 42
+    joints_hz: 10.0
+    imu_hz: 10.0
+    posture_hz: 5.0
+    battery_hz: 2.0
+    motors_hz: 2.0
+    power_board_hz: 2.0
+    # Posture classification thresholds (degrees from vertical)
+    tilt_warn_deg: 20.0
+    fallen_deg: 45.0
+
+  loco_state:
+    enabled: true
+    hz: 10.0
+    status_topic: "/hric/motion/status"
+    stale_timeout_s: 1.5
+
+  loco:
+    enabled: true
+    cmd_vel_topic: "/hric/robot/cmd_vel"
+    set_mode_service: "/hric/motion/set_motion_mode"
+    # Conservative Agent operating limits (vendor LocoMode.yaml max is [-0.5, 1.0], ±0.5, ±1.0)
+    max_vx_forward: 0.6
+    max_vx_backward: 0.4
+    max_vy: 0.3
+    max_vyaw: 0.8
+    # Maximum allowed duration for timed move() calls (seconds)
+    max_move_duration_s: 15.0
+    # Publish rate while executing timed move() (Hz; rl_control timeout is 0.5s)
+    cmd_publish_hz: 20.0
+    # Mode switch safety thresholds
+    status_stale_s: 1.5
+    max_enter_loco_tilt_deg: 20.0
+    enter_loco_timeout_s: 15.0
+    service_call_timeout_s: 3.0
+
+  loco_servo:
+    enabled: true
+    # Always default to dry_run=true until velocity sign/magnitude is verified on hardware.
+    dry_run: true
+    rotate_only: false
+    require_loco_mode: true
+    require_auto_mode: true
+    expected_hz: 10.0
+    max_vx_forward: 0.6
+    max_vx_backward: 0.4
+    max_vy: 0.3
+    max_wz: 0.8
+    vx_accel: 0.8
+    vy_accel: 0.5
+    wz_accel: 1.5
+    # Standstill deadband floor (LocoMode.yaml cmd_deadzone=0.05; verify on real hardware)
+    min_vx: 0.05
+    min_vy: 0.05
+    min_wz: 0.05
+    # Static torso/shoulder envelope estimated from omni_ultra.xml
+    footprint_half_width: 0.24
+    footprint_front: 0.14
+    footprint_rear: 0.14
+    footprint_height: 1.40
+    footprint_source: "estimate"
+
+  smart_motion:
+    enabled: true
+
+  light:
+    enabled: true
+    topic: "/power/ctrl"
+    default_duration_s: 5.0
+
+  speaker:
+    enabled: true
+    # Leave empty for auto-detecting first available ALSA playback device
+    alsa_device: ""
+    sample_rate: 16000
+    channels: 1
+
+  lidar:
+    enabled: true
+    # Livox Mid-360s ROS2 topic when livox_mid360s.service is running
+    input_topics:
+      - "/lidar_points"
+      - "/livox/lidar"
+    hz: 10.0
+
+  ext_mic:
+    enabled: true
+
+  ext_camera:
+    enabled: true
+    jpeg_quality: 80

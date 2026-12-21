@@ -1,0 +1,1214 @@
+"""Robot-side telemetry hub and sensor/resource plugins for X-humanoid Omni.
+
+Subscribes on domain 0 (Omni host stack):
+  - /body/status        (xhumanoid_msgs/msg/BodyStatus)
+  - /power/status       (xhumanoid_msgs/msg/PowerStatus)
+  - /sbus_data/event    (bodyctrl_msgs/msg/SbusData)
+  - /hric/motion/status (hric_msgs/msg/MotionStatus)
+  - /lidar_points       (sensor_msgs/msg/PointCloud2, optional Livox Mid-360s)
+
+Publishes to Agent Core on domain 42:
+  - /{ns}/state/joints      (sensor/skeleton — 21-DOF exact URDF joint names)
+  - /{ns}/state/imu         (data/json)
+  - /{ns}/state/posture     (data/json)
+  - /{ns}/state/battery     (data/json)
+  - /{ns}/state/motors      (data/json)
+  - /{ns}/state/power_board (data/json)
+  - /{ns}/state/remote      (data/json)
+  - /{ns}/loco/state        (data/json)
+  - /{ns}/state/odom        (state/odom — motus.odom/1)
+  - /{ns}/lidar/cloud       (sensor/pointcloud)
+"""
+from __future__ import annotations
+
+import array as _array
+import json
+import math
+import queue
+import struct
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from common.odom import build_interface, build_sample, mean_twist, resolve_stamp_ms
+from joints_spec import (
+    LOCO_BALANCED_MODES,
+    MOTOR_ID_TO_SPEC,
+    OMNI_JOINTS,
+    walk_mode_description,
+    walk_mode_name,
+)
+
+
+def _qos_reliable(depth: int = 10):
+    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+    return QoSProfile(
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=depth,
+        durability=DurabilityPolicy.VOLATILE,
+    )
+
+
+def _qos_best_effort(depth: int = 10):
+    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+    return QoSProfile(
+        reliability=ReliabilityPolicy.BEST_EFFORT,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=depth,
+        durability=DurabilityPolicy.VOLATILE,
+    )
+
+
+def _ros_stamp_ms(header: Any) -> int | None:
+    try:
+        stamp = header.stamp
+        sec = int(stamp.sec)
+        nsec = int(stamp.nanosec)
+        if sec <= 0 and nsec <= 0:
+            return None
+        return sec * 1000 + nsec // 1_000_000
+    except Exception:
+        return None
+
+
+def compute_tilt_deg(quat_wxyz: tuple[float, float, float, float]) -> float | None:
+    """Return angle (degrees) between body +Z axis and world +Z axis from unit quaternion."""
+    w, x, y, z = quat_wxyz
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    if not math.isfinite(norm) or norm < 1e-6:
+        return None
+    w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    # R[2][2] = 1 - 2*(x^2 + y^2) = cos(tilt)
+    cos_tilt = max(-1.0, min(1.0, 1.0 - 2.0 * (x * x + y * y)))
+    return math.degrees(math.acos(cos_tilt))
+
+
+def classify_posture(
+    quat_wxyz: tuple[float, float, float, float] | None,
+    tilt_warn_deg: float = 20.0,
+    fallen_deg: float = 45.0,
+) -> dict:
+    """Derive honest upright / tilted / fallen classification from IMU orientation."""
+    if quat_wxyz is None:
+        return {
+            "posture": "unknown",
+            "tilt_deg": None,
+            "upright": False,
+            "reason": "no_imu_data",
+        }
+    tilt = compute_tilt_deg(quat_wxyz)
+    if tilt is None:
+        return {
+            "posture": "unknown",
+            "tilt_deg": None,
+            "upright": False,
+            "reason": "invalid_imu_quaternion",
+        }
+    if tilt >= fallen_deg:
+        label = "fallen"
+    elif tilt >= tilt_warn_deg:
+        label = "tilted"
+    else:
+        label = "upright"
+    return {
+        "posture": label,
+        "tilt_deg": round(tilt, 2),
+        "upright": label == "upright",
+        "thresholds_deg": {"tilt_warn": tilt_warn_deg, "fallen": fallen_deg},
+    }
+
+
+# ── Shared Telemetry Hub (domain 0) ──────────────────────────────────────────
+
+class OmniTelemetryHub:
+    """Single domain-0 subscriber cache shared by state, loco, switch_mode, and loco_servo."""
+
+    def __init__(
+        self,
+        ros2: Any = None,
+        *,
+        status_topic: str = "/hric/motion/status",
+        tilt_warn_deg: float = 20.0,
+        fallen_deg: float = 45.0,
+    ):
+        self._ros2 = ros2
+        self._status_topic = status_topic
+        self._tilt_warn_deg = float(tilt_warn_deg)
+        self._fallen_deg = float(fallen_deg)
+
+        self._lock = threading.RLock()
+        self._node = None
+        self._subs: list[Any] = []
+        self._started = False
+
+        # Latest cached snapshots + monotonic timestamps
+        self._body: dict | None = None
+        self._body_mono: float = 0.0
+        self._body_count: int = 0
+
+        self._power: dict | None = None
+        self._power_mono: float = 0.0
+        self._power_count: int = 0
+
+        self._sbus: dict | None = None
+        self._sbus_mono: float = 0.0
+        self._sbus_count: int = 0
+
+        self._motion: dict | None = None
+        self._motion_mono: float = 0.0
+        self._motion_count: int = 0
+
+        # Listeners for event-driven consumers (e.g. LocoStatePlugin 10Hz mean_twist window)
+        self._motion_listeners: list[Any] = []
+        self._remote_listeners: list[Any] = []
+
+    def add_motion_listener(self, cb) -> None:
+        with self._lock:
+            self._motion_listeners.append(cb)
+
+    def add_remote_listener(self, cb) -> None:
+        with self._lock:
+            self._remote_listeners.append(cb)
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started or self._ros2 is None:
+                return
+            self._started = True
+
+        from rclpy.node import Node
+
+        self._node = Node("omni_telemetry_hub", context=self._ros2.ctx_robot)
+        self._ros2.executor_robot.add_node(self._node)
+
+        try:
+            from xhumanoid_msgs.msg import BodyStatus, PowerStatus
+            self._subs.append(
+                self._node.create_subscription(
+                    BodyStatus, "/body/status", self._on_body_status, _qos_reliable(5)
+                )
+            )
+            self._subs.append(
+                self._node.create_subscription(
+                    PowerStatus, "/power/status", self._on_power_status, _qos_reliable(5)
+                )
+            )
+            print("[telemetry] subscribed /body/status, /power/status (domain 0)", flush=True)
+        except Exception as exc:
+            print(f"[telemetry] WARNING: xhumanoid_msgs unavailable: {exc}", flush=True)
+
+        try:
+            from bodyctrl_msgs.msg import SbusData
+            self._subs.append(
+                self._node.create_subscription(
+                    SbusData, "/sbus_data/event", self._on_sbus_event, _qos_reliable(5)
+                )
+            )
+            print("[telemetry] subscribed /sbus_data/event (domain 0)", flush=True)
+        except Exception as exc:
+            print(f"[telemetry] WARNING: bodyctrl_msgs unavailable: {exc}", flush=True)
+
+        try:
+            from hric_msgs.msg import MotionStatus
+            self._subs.append(
+                self._node.create_subscription(
+                    MotionStatus, self._status_topic, self._on_motion_status, _qos_reliable(5)
+                )
+            )
+            print(f"[telemetry] subscribed {self._status_topic} (domain 0)", flush=True)
+        except Exception as exc:
+            print(f"[telemetry] WARNING: hric_msgs unavailable: {exc}", flush=True)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._started = False
+            node = self._node
+            self._node = None
+            self._subs.clear()
+        if node is not None and self._ros2 is not None:
+            try:
+                self._ros2.executor_robot.remove_node(node)
+            except Exception:
+                pass
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+
+    # ── Ingestion helpers (also directly callable from unit tests) ───────────
+
+    def ingest_body_dict(self, data: dict, now_mono: float | None = None) -> None:
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            self._body = data
+            self._body_mono = ts
+            self._body_count += 1
+            listeners = list(self._remote_listeners)
+        rc = data.get("remote_control")
+        if rc is not None:
+            for cb in listeners:
+                try:
+                    cb(rc)
+                except Exception:
+                    pass
+
+    def ingest_power_dict(self, data: dict, now_mono: float | None = None) -> None:
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            self._power = data
+            self._power_mono = ts
+            self._power_count += 1
+
+    def ingest_motion_dict(self, data: dict, now_mono: float | None = None) -> None:
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            self._motion = data
+            self._motion_mono = ts
+            self._motion_count += 1
+            listeners = list(self._motion_listeners)
+        for cb in listeners:
+            try:
+                cb(data)
+            except Exception:
+                pass
+
+    def ingest_sbus_dict(self, data: dict, now_mono: float | None = None) -> None:
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            self._sbus = data
+            self._sbus_mono = ts
+            self._sbus_count += 1
+            listeners = list(self._remote_listeners)
+        for cb in listeners:
+            try:
+                cb(data)
+            except Exception:
+                pass
+
+    # ── ROS 2 callbacks ──────────────────────────────────────────────────────
+
+    def _on_body_status(self, msg: Any) -> None:
+        motors_by_id: dict[int, dict] = {}
+        for ms in msg.motor_status:
+            mid = int(ms.name)
+            if mid == 0:
+                continue
+            spec = MOTOR_ID_TO_SPEC.get(mid)
+            motors_by_id[mid] = {
+                "motor_id": mid,
+                "idx": spec.idx if spec else -1,
+                "name": spec.name if spec else f"motor_{mid}",
+                "group": spec.group if spec else "unknown",
+                "q": float(ms.pos),
+                "dq": float(ms.speed),
+                "tau": float(ms.tor),
+                "current": float(ms.current),
+                "temperature": float(ms.temperature),
+                "voltage": float(ms.vol),
+                "error": int(ms.error),
+            }
+
+        imu = msg.imu_status
+        quat = [
+            float(imu.orientation.w),
+            float(imu.orientation.x),
+            float(imu.orientation.y),
+            float(imu.orientation.z),
+        ]
+        imu_dict = {
+            "quaternion": quat,
+            "euler": {
+                "roll": float(imu.euler.roll),
+                "pitch": float(imu.euler.pitch),
+                "yaw": float(imu.euler.yaw),
+            },
+            "angular_velocity": [
+                float(imu.angular_velocity.x),
+                float(imu.angular_velocity.y),
+                float(imu.angular_velocity.z),
+            ],
+            "linear_acceleration": [
+                float(imu.linear_acceleration.x),
+                float(imu.linear_acceleration.y),
+                float(imu.linear_acceleration.z),
+            ],
+            "error": int(imu.error),
+        }
+
+        rc = msg.remote_control
+        rc_dict = {
+            "source": "/body/status",
+            "key_event_new": int(rc.key_event_new),
+            "key_event_old": int(rc.key_event_old),
+            "buttons": {
+                "a": int(rc.button_a),
+                "b": int(rc.button_b),
+                "c": int(rc.button_c),
+                "d": int(rc.button_d),
+                "e": int(rc.button_e),
+                "f": int(rc.button_f),
+                "g": int(rc.button_g),
+                "h": int(rc.button_h),
+            },
+            "sticks": {
+                "x1": round(float(rc.x1), 4),
+                "y1": round(float(rc.y1), 4),
+                "x2": round(float(rc.x2), 4),
+                "y2": round(float(rc.y2), 4),
+            },
+        }
+
+        self.ingest_body_dict({
+            "stamp_ms": _ros_stamp_ms(msg.header),
+            "received_ms": int(time.time() * 1000),
+            "motors_by_id": motors_by_id,
+            "imu": imu_dict,
+            "remote_control": rc_dict,
+        })
+
+    def _on_power_status(self, msg: Any) -> None:
+        is_estop = bool(msg.is_estop.data)
+        is_remote_estop = bool(msg.is_remote_estop.data)
+        is_power_on = bool(msg.is_power_on.data)
+        estop_sta = int(msg.estop_sta)
+        estop_active = is_estop or is_remote_estop or (estop_sta != 0)
+        self.ingest_power_dict({
+            "stamp_ms": _ros_stamp_ms(msg.header),
+            "received_ms": int(time.time() * 1000),
+            "software_version": int(msg.software_version),
+            "hardware_version": int(msg.hardware_version),
+            "battery_installed": int(msg.battery_installed),
+            "battery_working": int(msg.battery_working),
+            "master_battery": {
+                "voltage": round(float(msg.master_battery_voltage), 3),
+                "current": round(float(msg.master_battery_current), 3),
+                "soc_pct": round(float(msg.master_battery_power), 2),
+                "soh": int(msg.master_battery_soh),
+                "sop": int(msg.master_battery_sop),
+                "temperature1": int(msg.master_battery_temperature1),
+                "temperature2": int(msg.master_battery_temperature2),
+                "warn": int(msg.master_battery_warn),
+            },
+            "little_battery": {
+                "voltage": round(float(msg.little_battery_voltage), 3),
+                "current": round(float(msg.little_battery_current), 3),
+                "soc_pct": round(float(msg.little_battery_power), 2),
+            },
+            "estop": {
+                "active": estop_active,
+                "is_estop": is_estop,
+                "is_remote_estop": is_remote_estop,
+                "estop_sta": estop_sta,
+            },
+            "is_power_on": is_power_on,
+            "work_time_s": int(msg.work_time),
+            "bus": {
+                "voltage": round(float(msg.bus_volt), 3),
+                "current": round(float(msg.bus_current), 3),
+                "volt_24v_a": round(float(msg.a_volt_24v), 3),
+                "volt_24v_b": round(float(msg.b_volt_24v), 3),
+                "volt_12v": round(float(msg.volt_12v), 3),
+                "volt_5v": round(float(msg.volt_5v), 3),
+            },
+            "mos_temperatures_c": {
+                "waist": round(float(msg.waist_temp), 2),
+                "arm_a": round(float(msg.arm_a_temp), 2),
+                "arm_b": round(float(msg.arm_b_temp), 2),
+                "leg_a": round(float(msg.leg_a_temp), 2),
+                "leg_b": round(float(msg.leg_b_temp), 2),
+            },
+            "branch_currents_a": {
+                "waist": round(float(msg.waist_curr), 3),
+                "arm_a": round(float(msg.arm_a_curr), 3),
+                "arm_b": round(float(msg.arm_b_curr), 3),
+                "leg_a": round(float(msg.leg_a_curr), 3),
+                "leg_b": round(float(msg.leg_b_curr), 3),
+                "head": round(float(msg.head_curr), 3),
+            },
+        })
+
+    def _on_sbus_event(self, msg: Any) -> None:
+        self.ingest_sbus_dict({
+            "source": "/sbus_data/event",
+            "stamp_ms": _ros_stamp_ms(msg.header),
+            "received_ms": int(time.time() * 1000),
+            "key_event_new": int(msg.key_event_new),
+            "key_event_old": int(msg.key_event_old),
+            "buttons": {
+                "a": int(msg.button_a),
+                "b": int(msg.button_b),
+                "c": int(msg.button_c),
+                "d": int(msg.button_d),
+                "e": int(msg.button_e),
+                "f": int(msg.button_f),
+                "g": int(msg.button_g),
+                "h": int(msg.button_h),
+            },
+            "sticks": {
+                "x1": round(float(msg.x1), 4),
+                "y1": round(float(msg.y1), 4),
+                "x2": round(float(msg.x2), 4),
+                "y2": round(float(msg.y2), 4),
+            },
+        })
+
+    def _on_motion_status(self, msg: Any) -> None:
+        vel = msg.velocity
+        self.ingest_motion_dict({
+            "vendor_stamp_ms": _ros_stamp_ms(msg.header),
+            "received_ms": int(time.time() * 1000),
+            "walk_mode": int(msg.walk_mode),
+            "walk_mode_name": walk_mode_name(int(msg.walk_mode)),
+            "is_console_control": bool(msg.is_console_control),
+            "auto_mode": not bool(msg.is_console_control),
+            "is_swing_arm": bool(msg.is_swing_arm),
+            "error_code": int(msg.error_code),
+            "vx": float(vel.linear.x),
+            "vy": float(vel.linear.y),
+            "vz": float(vel.linear.z),
+            "wx": float(vel.angular.x),
+            "wy": float(vel.angular.y),
+            "wz": float(vel.angular.z),
+        })
+
+    # ── Read-only snapshot accessors ─────────────────────────────────────────
+
+    def get_body(self) -> tuple[dict | None, float | None]:
+        with self._lock:
+            if self._body is None:
+                return None, None
+            return self._body, max(0.0, time.monotonic() - self._body_mono)
+
+    def get_power(self) -> tuple[dict | None, float | None]:
+        with self._lock:
+            if self._power is None:
+                return None, None
+            return self._power, max(0.0, time.monotonic() - self._power_mono)
+
+    def get_motion(self) -> tuple[dict | None, float | None]:
+        with self._lock:
+            if self._motion is None:
+                return None, None
+            return self._motion, max(0.0, time.monotonic() - self._motion_mono)
+
+    def get_sbus(self) -> tuple[dict | None, float | None]:
+        with self._lock:
+            if self._sbus is None:
+                return None, None
+            return self._sbus, max(0.0, time.monotonic() - self._sbus_mono)
+
+    def get_posture(self, max_age_s: float = 2.0) -> dict:
+        body, age = self.get_body()
+        if body is None or age is None or age > max_age_s:
+            return {
+                "posture": "unknown",
+                "tilt_deg": None,
+                "upright": False,
+                "stale": True,
+                "age_s": round(age, 3) if age is not None else None,
+            }
+        imu = body.get("imu") or {}
+        quat = imu.get("quaternion")
+        qtuple = tuple(quat[:4]) if isinstance(quat, (list, tuple)) and len(quat) >= 4 else None
+        out = classify_posture(qtuple, self._tilt_warn_deg, self._fallen_deg)
+        out["stale"] = False
+        out["age_s"] = round(age, 3)
+        return out
+
+    def is_estop_active(self, max_age_s: float = 3.0) -> tuple[bool | None, dict]:
+        power, age = self.get_power()
+        if power is None or age is None:
+            return None, {"available": False, "reason": "no_power_status"}
+        estop = power.get("estop") or {}
+        return bool(estop.get("active", False)), {
+            "available": True,
+            "stale": age > max_age_s,
+            "age_s": round(age, 3),
+            **estop,
+        }
+
+    def stats(self) -> dict:
+        now = time.monotonic()
+        with self._lock:
+            return {
+                "body_received": self._body_count,
+                "body_age_s": round(now - self._body_mono, 3) if self._body_count else None,
+                "power_received": self._power_count,
+                "power_age_s": round(now - self._power_mono, 3) if self._power_count else None,
+                "motion_received": self._motion_count,
+                "motion_age_s": round(now - self._motion_mono, 3) if self._motion_count else None,
+                "sbus_received": self._sbus_count,
+                "sbus_age_s": round(now - self._sbus_mono, 3) if self._sbus_count else None,
+            }
+
+
+# ── StatePlugin (model, joints, imu, posture, battery, motors, power_board, remote_event) ─
+
+class StatePlugin:
+    PREFIX = "state"
+
+    def __init__(self, plugin_config: dict, namespace: str, ros2: Any, hub: OmniTelemetryHub):
+        self._cfg = dict(plugin_config or {})
+        self._namespace = namespace
+        self._ros2 = ros2
+        self._hub = hub
+
+        self._topics = {
+            "joints":      f"/{namespace}/state/joints",
+            "imu":         f"/{namespace}/state/imu",
+            "posture":     f"/{namespace}/state/posture",
+            "battery":     f"/{namespace}/state/battery",
+            "motors":      f"/{namespace}/state/motors",
+            "power_board": f"/{namespace}/state/power_board",
+            "remote_event": f"/{namespace}/state/remote",
+        }
+        self._formats = {
+            "joints":      "sensor/skeleton",
+            "imu":         "data/json",
+            "posture":     "data/json",
+            "battery":     "data/json",
+            "motors":      "data/json",
+            "power_board": "data/json",
+            "remote_event": "data/json",
+        }
+
+        self._urdf_path = Path(__file__).parent / "resource" / "omni_model.urdf"
+        self._node = None
+        self._pubs: dict[str, Any] = {}
+        self._stop_event = threading.Event()
+        self._pub_thread: threading.Thread | None = None
+        self._last_remote_sig: tuple | None = None
+
+    def get_tools(self) -> list[dict]:
+        return [
+            {
+                "name": "model",
+                "type": "resource",
+                "description": "X-humanoid Omni (Omni-Ultra 21-DOF) URDF model for 3D skeleton rendering",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "joints",
+                "type": "sensor",
+                "multiInstance": False,
+                "description": f"Omni 21-DOF joint states (legs, waist, arms) + IMU orientation at 10Hz on {self._topics['joints']}",
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": [{"topic": self._topics["joints"], "format": "sensor/skeleton"}],
+            },
+            {
+                "name": "imu",
+                "type": "sensor",
+                "multiInstance": False,
+                "description": f"Omni torso IMU (quaternion, euler, angular velocity, linear acceleration) at 10Hz on {self._topics['imu']}",
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": [{"topic": self._topics["imu"], "format": "data/json"}],
+            },
+            {
+                "name": "posture",
+                "type": "sensor",
+                "multiInstance": False,
+                "description": f"Omni body posture classification (upright / tilted / fallen) and tilt angle derived from IMU on {self._topics['posture']}",
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": [{"topic": self._topics["posture"], "format": "data/json"}],
+            },
+            {
+                "name": "battery",
+                "type": "sensor",
+                "multiInstance": False,
+                "description": f"Omni main/backup battery voltage, current, SOC, temperature, warnings and estop flag on {self._topics['battery']}",
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": [{"topic": self._topics["battery"], "format": "data/json"}],
+            },
+            {
+                "name": "motors",
+                "type": "sensor",
+                "multiInstance": False,
+                "description": f"Omni 21-motor diagnostics (temperature, current, voltage, error codes, max temperature) on {self._topics['motors']}",
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": [{"topic": self._topics["motors"], "format": "data/json"}],
+            },
+            {
+                "name": "power_board",
+                "type": "sensor",
+                "multiInstance": False,
+                "description": f"Omni power board status: physical/remote estop, bus voltage/current, MOS temperatures and uptime on {self._topics['power_board']}",
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": [{"topic": self._topics["power_board"], "format": "data/json"}],
+            },
+            {
+                "name": "remote_event",
+                "type": "sensor",
+                "multiInstance": False,
+                "description": f"Omni RC transmitter button/switch/stick events (including AUTO/MANUAL E+F+A and C estop) on {self._topics['remote_event']}",
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": [{"topic": self._topics["remote_event"], "format": "data/json"}],
+            },
+        ]
+
+    def start(self) -> None:
+        if self._ros2 is not None and self._node is None:
+            from rclpy.node import Node
+            from std_msgs.msg import String
+
+            self._node = Node("omni_state_pub", context=self._ros2.ctx_core)
+            self._ros2.executor_core.add_node(self._node)
+            for key, topic in self._topics.items():
+                self._pubs[key] = self._node.create_publisher(String, topic, _qos_best_effort(10))
+
+        self._hub.add_remote_listener(self._on_remote_update)
+
+        if self._pub_thread is None or not self._pub_thread.is_alive():
+            self._stop_event.clear()
+            self._pub_thread = threading.Thread(
+                target=self._publish_loop, daemon=True, name="omni_state_pub_loop"
+            )
+            self._pub_thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._pub_thread is not None:
+            self._pub_thread.join(timeout=2.0)
+            self._pub_thread = None
+        if self._node is not None and self._ros2 is not None:
+            try:
+                self._ros2.executor_core.remove_node(self._node)
+            except Exception:
+                pass
+            try:
+                self._node.destroy_node()
+            except Exception:
+                pass
+            self._node = None
+            self._pubs.clear()
+
+    def _publish_json(self, key: str, payload: dict) -> None:
+        pub = self._pubs.get(key)
+        if pub is None:
+            return
+        from std_msgs.msg import String
+        msg = String()
+        msg.data = json.dumps(payload, ensure_ascii=False)
+        pub.publish(msg)
+
+    def _on_remote_update(self, rc: dict) -> None:
+        btns = rc.get("buttons") or {}
+        sig = (
+            rc.get("key_event_new"),
+            btns.get("a"), btns.get("b"), btns.get("c"), btns.get("d"),
+            btns.get("e"), btns.get("f"), btns.get("g"), btns.get("h"),
+        )
+        if sig == self._last_remote_sig:
+            return
+        self._last_remote_sig = sig
+        self._publish_json("remote_event", rc)
+
+    def build_joints_payload(self) -> dict | None:
+        body, age = self._hub.get_body()
+        if body is None:
+            return None
+        motors = body.get("motors_by_id") or {}
+        joints = []
+        for spec in OMNI_JOINTS:
+            m = motors.get(spec.motor_id)
+            if m is not None:
+                joints.append({
+                    "idx": spec.idx,
+                    "motor_id": spec.motor_id,
+                    "name": spec.name,
+                    "q": round(float(m["q"]), 5),
+                    "dq": round(float(m["dq"]), 5),
+                    "tau": round(float(m["tau"]), 4),
+                })
+        imu = body.get("imu") or {}
+        return {
+            "joints": joints,
+            "imu_quat": imu.get("quaternion", [1.0, 0.0, 0.0, 0.0]),
+            "age_s": round(age, 3) if age is not None else None,
+        }
+
+    def build_motors_payload(self) -> dict | None:
+        body, age = self._hub.get_body()
+        if body is None:
+            return None
+        motors_by_id = body.get("motors_by_id") or {}
+        items = []
+        max_temp = None
+        fault_motors = []
+        for spec in OMNI_JOINTS:
+            m = motors_by_id.get(spec.motor_id)
+            if m is None:
+                continue
+            temp = float(m["temperature"])
+            max_temp = temp if max_temp is None else max(max_temp, temp)
+            err = int(m["error"])
+            if err != 0:
+                fault_motors.append({"motor_id": spec.motor_id, "name": spec.name, "error": err})
+            items.append({
+                "idx": spec.idx,
+                "motor_id": spec.motor_id,
+                "name": spec.name,
+                "group": spec.group,
+                "temperature_c": round(temp, 1),
+                "current_a": round(float(m["current"]), 3),
+                "voltage_v": round(float(m["voltage"]), 2),
+                "torque_nm": round(float(m["tau"]), 3),
+                "error": err,
+            })
+        return {
+            "count": len(items),
+            "expected_count": len(OMNI_JOINTS),
+            "max_temperature_c": round(max_temp, 1) if max_temp is not None else None,
+            "fault_count": len(fault_motors),
+            "faults": fault_motors,
+            "motors": items,
+            "age_s": round(age, 3) if age is not None else None,
+        }
+
+    def build_battery_payload(self) -> dict | None:
+        power, age = self._hub.get_power()
+        if power is None:
+            return None
+        master = power.get("master_battery") or {}
+        little = power.get("little_battery") or {}
+        estop = power.get("estop") or {}
+        return {
+            "battery_installed": power.get("battery_installed"),
+            "battery_working": power.get("battery_working"),
+            "voltage_v": master.get("voltage"),
+            "current_a": master.get("current"),
+            "soc_pct": master.get("soc_pct"),
+            "soh": master.get("soh"),
+            "temperature1_c": master.get("temperature1"),
+            "temperature2_c": master.get("temperature2"),
+            "warn": master.get("warn"),
+            "little_battery": little,
+            "estop_active": bool(estop.get("active", False)),
+            "is_power_on": bool(power.get("is_power_on", False)),
+            "age_s": round(age, 3) if age is not None else None,
+        }
+
+    def _publish_loop(self) -> None:
+        intervals = {
+            "joints":      1.0 / max(1.0, float(self._cfg.get("joints_hz", 10.0))),
+            "imu":         1.0 / max(1.0, float(self._cfg.get("imu_hz", 10.0))),
+            "posture":     1.0 / max(0.5, float(self._cfg.get("posture_hz", 5.0))),
+            "battery":     1.0 / max(0.2, float(self._cfg.get("battery_hz", 2.0))),
+            "motors":      1.0 / max(0.2, float(self._cfg.get("motors_hz", 2.0))),
+            "power_board": 1.0 / max(0.2, float(self._cfg.get("power_board_hz", 2.0))),
+        }
+        last_sent = {k: 0.0 for k in intervals}
+
+        while not self._stop_event.is_set():
+            now = time.monotonic()
+            if now - last_sent["joints"] >= intervals["joints"]:
+                payload = self.build_joints_payload()
+                if payload is not None:
+                    self._publish_json("joints", payload)
+                    last_sent["joints"] = now
+
+            if now - last_sent["imu"] >= intervals["imu"]:
+                body, age = self._hub.get_body()
+                if body is not None and body.get("imu"):
+                    self._publish_json("imu", {**body["imu"], "age_s": round(age, 3) if age is not None else None})
+                    last_sent["imu"] = now
+
+            if now - last_sent["posture"] >= intervals["posture"]:
+                posture = self._hub.get_posture()
+                if not posture.get("stale"):
+                    self._publish_json("posture", posture)
+                    last_sent["posture"] = now
+
+            if now - last_sent["battery"] >= intervals["battery"]:
+                bat = self.build_battery_payload()
+                if bat is not None:
+                    self._publish_json("battery", bat)
+                    last_sent["battery"] = now
+
+            if now - last_sent["motors"] >= intervals["motors"]:
+                mot = self.build_motors_payload()
+                if mot is not None:
+                    self._publish_json("motors", mot)
+                    last_sent["motors"] = now
+
+            if now - last_sent["power_board"] >= intervals["power_board"]:
+                power, age = self._hub.get_power()
+                if power is not None:
+                    self._publish_json("power_board", {**power, "age_s": round(age, 3) if age is not None else None})
+                    last_sent["power_board"] = now
+
+            self._stop_event.wait(0.02)
+
+    def dispatch(self, action: str, args: dict) -> dict | None:
+        tool_name = args.get("_tool_name", action)
+
+        if tool_name == "model" or action == "model":
+            if not self._urdf_path.is_file():
+                return {"error": f"URDF file missing: {self._urdf_path}"}
+            return {"urdf": self._urdf_path.read_text(encoding="utf-8")}
+
+        if action == "start":
+            return {"state": "running"}
+        if action == "stop":
+            return {"state": "idle"}
+        if action == "info":
+            if tool_name not in self._topics:
+                return None
+            out: dict[str, Any] = {
+                "state": "running",
+                "topic_out": [{
+                    "topic": self._topics[tool_name],
+                    "format": self._formats[tool_name],
+                }],
+                "link": self._hub.stats(),
+            }
+            if tool_name == "posture":
+                out["latest"] = self._hub.get_posture()
+            elif tool_name == "battery":
+                out["latest"] = self.build_battery_payload()
+            elif tool_name == "motors":
+                mot = self.build_motors_payload()
+                if mot is not None:
+                    out["latest"] = {
+                        "count": mot["count"],
+                        "max_temperature_c": mot["max_temperature_c"],
+                        "fault_count": mot["fault_count"],
+                    }
+            elif tool_name == "power_board":
+                power, _ = self._hub.get_power()
+                if power is not None:
+                    out["latest"] = {
+                        "estop": power.get("estop"),
+                        "is_power_on": power.get("is_power_on"),
+                        "bus": power.get("bus"),
+                    }
+            return out
+        return None
+
+
+# ── LocoStatePlugin (loco_state + motus.odom/1 state/odom) ───────────────────
+
+class LocoStatePlugin:
+    PREFIX = "loco_state"
+
+    def __init__(self, plugin_config: dict, namespace: str, ros2: Any, hub: OmniTelemetryHub):
+        self._cfg = dict(plugin_config or {})
+        self._namespace = namespace
+        self._ros2 = ros2
+        self._hub = hub
+        self._hz = max(1.0, min(50.0, float(self._cfg.get("hz", 10.0))))
+        self._interval = 1.0 / self._hz
+        self._stale_timeout_s = float(self._cfg.get("stale_timeout_s", 1.5))
+
+        self._state_topic = f"/{namespace}/loco/state"
+        self._odom_topic = f"/{namespace}/state/odom"
+
+        # Validated motus.odom/1 interface declaration:
+        # /hric/motion/status carries body-frame waist velocity (vx, vy, wz).
+        # vz, wx, wy are NOT measured as odometry axes -> strictly None in samples.
+        self._odom_interface = build_interface(
+            provides=["vx", "vy", "wz"],
+            rate_hz=self._hz,
+            pose_drift="unbounded",
+            frame="body",
+            timing={"stamp_source": "received"},
+        )
+
+        self._lock = threading.Lock()
+        self._burst: list[list[float | None]] = []
+        self._last_pub_mono: float = 0.0
+        self._published_count: int = 0
+        self._latest_state: dict | None = None
+
+        self._node = None
+        self._state_pub = None
+        self._odom_pub = None
+
+    def get_tool(self) -> dict:
+        return {
+            "name": "loco_state",
+            "type": "sensor",
+            "multiInstance": False,
+            "description": (
+                "Omni locomotion state (walk_mode, AUTO/MANUAL authority, velocity) "
+                f"on {self._state_topic} and standard motus.odom/1 on {self._odom_topic}"
+            ),
+            "inputSchema": {"type": "object", "properties": {}},
+            "topic_out": [
+                {"topic": self._state_topic, "format": "data/json"},
+                {"topic": self._odom_topic, "format": "state/odom"},
+            ],
+        }
+
+    def start(self) -> None:
+        if self._ros2 is not None and self._node is None:
+            from rclpy.node import Node
+            from std_msgs.msg import String
+
+            self._node = Node("omni_loco_state_pub", context=self._ros2.ctx_core)
+            self._ros2.executor_core.add_node(self._node)
+            self._state_pub = self._node.create_publisher(String, self._state_topic, _qos_best_effort(10))
+            self._odom_pub = self._node.create_publisher(String, self._odom_topic, _qos_best_effort(10))
+
+        self._hub.add_motion_listener(self._on_motion_sample)
+
+    def stop(self) -> None:
+        if self._node is not None and self._ros2 is not None:
+            try:
+                self._ros2.executor_core.remove_node(self._node)
+            except Exception:
+                pass
+            try:
+                self._node.destroy_node()
+            except Exception:
+                pass
+            self._node = None
+            self._state_pub = None
+            self._odom_pub = None
+
+    def _on_motion_sample(self, sample: dict) -> None:
+        """Accumulate high-rate MotionStatus readings and publish 10Hz window means."""
+        now = time.monotonic()
+        vx = float(sample["vx"]) if math.isfinite(float(sample.get("vx", 0.0))) else None
+        vy = float(sample["vy"]) if math.isfinite(float(sample.get("vy", 0.0))) else None
+        wz = float(sample["wz"]) if math.isfinite(float(sample.get("wz", 0.0))) else None
+        row: list[float | None] = [vx, vy, None, None, None, wz]
+
+        with self._lock:
+            self._burst.append(row)
+            if self._last_pub_mono > 0.0 and (now - self._last_pub_mono) < self._interval:
+                return
+            self._last_pub_mono = now
+            burst, self._burst = self._burst, []
+
+        avg_twist = mean_twist(burst)
+        stamp_ms, provenance = resolve_stamp_ms(
+            vendor_ms=sample.get("vendor_stamp_ms"),
+            received_ms=int(sample.get("received_ms") or time.time() * 1000),
+        )
+        walk_mode = int(sample["walk_mode"])
+        is_console = bool(sample["is_console_control"])
+
+        odom_msg = build_sample(
+            stamp_ms=stamp_ms,
+            twist=avg_twist,
+            frame="body",
+            pose=None,
+            vendor={
+                **provenance,
+                "samples": len(burst),
+                "walk_mode": walk_mode,
+                "walk_mode_name": walk_mode_name(walk_mode),
+                "is_console_control": is_console,
+                "auto_mode": not is_console,
+                "balanced": walk_mode in LOCO_BALANCED_MODES,
+                "error_code": int(sample.get("error_code", 0)),
+            },
+        )
+        state_msg = {
+            "stamp_ms": stamp_ms,
+            "walk_mode": walk_mode,
+            "walk_mode_name": walk_mode_name(walk_mode),
+            "description": walk_mode_description(walk_mode),
+            "is_console_control": is_console,
+            "authority": "MANUAL" if is_console else "AUTO",
+            "balanced": walk_mode in LOCO_BALANCED_MODES,
+            "error_code": int(sample.get("error_code", 0)),
+            "velocity": [avg_twist[0], avg_twist[1], avg_twist[5]],
+            "vx": avg_twist[0],
+            "vy": avg_twist[1],
+            "yaw_speed": avg_twist[5],
+        }
+
+        with self._lock:
+            self._latest_state = state_msg
+            self._published_count += 1
+
+        self._publish_string(self._state_pub, state_msg)
+        self._publish_string(self._odom_pub, odom_msg)
+
+    @staticmethod
+    def _publish_string(pub: Any, payload: dict) -> None:
+        if pub is None:
+            return
+        from std_msgs.msg import String
+        msg = String()
+        msg.data = json.dumps(payload, ensure_ascii=False)
+        pub.publish(msg)
+
+    def dispatch(self, action: str, args: dict) -> dict | None:
+        if action == "start":
+            return {"state": "running"}
+        if action == "stop":
+            return {"state": "idle"}
+        if action == "info":
+            motion, age = self._hub.get_motion()
+            fresh = motion is not None and age is not None and age <= self._stale_timeout_s
+            with self._lock:
+                latest = self._latest_state
+                pub_count = self._published_count
+            return {
+                "state": "running",
+                "topic_out": [
+                    {"topic": self._state_topic, "format": "data/json"},
+                    {"topic": self._odom_topic, "format": "state/odom"},
+                ],
+                "odom_interface": self._odom_interface,
+                "available": fresh,
+                "age_s": round(age, 3) if age is not None else None,
+                "published": pub_count,
+                "latest": latest,
+            }
+        return None
+
+
+# ── LidarPlugin (Livox Mid-360s PointCloud2 passthrough) ─────────────────────
+
+class LidarPlugin:
+    PREFIX = "lidar"
+
+    def __init__(self, plugin_config: dict, namespace: str, ros2: Any):
+        self._cfg = dict(plugin_config or {})
+        self._namespace = namespace
+        self._ros2 = ros2
+        self._input_topics = list(self._cfg.get("input_topics") or ["/lidar_points", "/livox/lidar"])
+        self._interval = 1.0 / max(1.0, min(20.0, float(self._cfg.get("hz", 10.0))))
+        self._cloud_topic = f"/{namespace}/lidar/cloud"
+
+        self._sub_node = None
+        self._pub_node = None
+        self._pub = None
+        self._subs: list[Any] = []
+        self._queue: queue.Queue = queue.Queue(maxsize=2)
+        self._stop_event = threading.Event()
+        self._worker: threading.Thread | None = None
+
+        self._last_rx_mono: float = 0.0
+        self._last_pub_mono: float = 0.0
+        self._rx_count: int = 0
+        self._pub_count: int = 0
+        self._drop_count: int = 0
+        self._active_source: str | None = None
+
+    def get_tool(self) -> dict:
+        return {
+            "name": "lidar_cloud",
+            "type": "sensor",
+            "multiInstance": False,
+            "description": (
+                "Livox Mid-360s 3D point cloud passthrough at 10Hz "
+                f"(binary [uint32 point_step][uint32 total_points][PointCloud2 bytes]) on {self._cloud_topic}"
+            ),
+            "inputSchema": {"type": "object", "properties": {}},
+            "topic_out": [{"topic": self._cloud_topic, "format": "sensor/pointcloud"}],
+        }
+
+    def start(self) -> None:
+        if self._ros2 is None or self._pub_node is not None:
+            return
+        from rclpy.node import Node
+        from sensor_msgs.msg import PointCloud2
+        from std_msgs.msg import UInt8MultiArray
+
+        self._pub_node = Node("omni_lidar_pub", context=self._ros2.ctx_core)
+        self._ros2.executor_core.add_node(self._pub_node)
+        self._pub = self._pub_node.create_publisher(UInt8MultiArray, self._cloud_topic, _qos_best_effort(5))
+
+        self._sub_node = Node("omni_lidar_sub", context=self._ros2.ctx_robot)
+        self._ros2.executor_robot.add_node(self._sub_node)
+        for topic in self._input_topics:
+            self._subs.append(
+                self._sub_node.create_subscription(
+                    PointCloud2,
+                    topic,
+                    lambda msg, t=topic: self._on_cloud(msg, t),
+                    _qos_best_effort(5),
+                )
+            )
+        self._stop_event.clear()
+        self._worker = threading.Thread(target=self._worker_loop, daemon=True, name="omni_lidar_worker")
+        self._worker.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._worker is not None:
+            self._worker.join(timeout=2.0)
+            self._worker = None
+        if self._sub_node is not None and self._ros2 is not None:
+            try:
+                self._ros2.executor_robot.remove_node(self._sub_node)
+                self._sub_node.destroy_node()
+            except Exception:
+                pass
+            self._sub_node = None
+            self._subs.clear()
+        if self._pub_node is not None and self._ros2 is not None:
+            try:
+                self._ros2.executor_core.remove_node(self._pub_node)
+                self._pub_node.destroy_node()
+            except Exception:
+                pass
+            self._pub_node = None
+            self._pub = None
+
+    def _on_cloud(self, msg: Any, source_topic: str) -> None:
+        now = time.monotonic()
+        self._rx_count += 1
+        self._last_rx_mono = now
+        self._active_source = source_topic
+        if now - self._last_pub_mono < self._interval:
+            return
+        self._last_pub_mono = now
+        point_step = int(msg.point_step)
+        total_points = int(msg.width) * int(msg.height)
+        raw = bytes(msg.data)
+        try:
+            self._queue.put_nowait((point_step, total_points, raw))
+        except queue.Full:
+            self._drop_count += 1
+
+    def _worker_loop(self) -> None:
+        from std_msgs.msg import UInt8MultiArray
+        while not self._stop_event.is_set():
+            try:
+                item = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            point_step, total_points, raw = item
+            header = struct.pack("<II", point_step, total_points)
+            buf = bytearray(8 + len(raw))
+            buf[:8] = header
+            buf[8:] = raw
+            ros_msg = UInt8MultiArray()
+            ros_msg.data = _array.array("B", buf)
+            if self._pub is not None:
+                self._pub.publish(ros_msg)
+                self._pub_count += 1
+
+    def dispatch(self, action: str, args: dict) -> dict | None:
+        if action == "start":
+            return {"state": "running"}
+        if action == "stop":
+            return {"state": "idle"}
+        if action == "info":
+            now = time.monotonic()
+            age = round(now - self._last_rx_mono, 3) if self._rx_count else None
+            return {
+                "state": "running",
+                "topic_out": [{"topic": self._cloud_topic, "format": "sensor/pointcloud"}],
+                "input_topics": self._input_topics,
+                "active_source": self._active_source,
+                "received": self._rx_count,
+                "published": self._pub_count,
+                "dropped": self._drop_count,
+                "age_s": age,
+                "available": age is not None and age < 2.0,
+            }
+        return None

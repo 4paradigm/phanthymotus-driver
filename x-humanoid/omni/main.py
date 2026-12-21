@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""x-humanoid/omni/main.py — X-humanoid Omni (Omni-Ultra 21-DOF) driver bundle entry point.
+
+Loads plugins from config.yaml and exposes them as an MCP HTTP server (JSON-RPC 2.0
+over POST /mcp + file uploads over POST /file/upload). Bridges Omni's host ROS 2
+stack (domain 0, 127.0.0.1) to Phanthy Motus Agent Core (domain 42, 127.0.0.1).
+"""
+from __future__ import annotations
+
+# Install atomic line writer before anything prints so Docker logs stay valid.
+try:
+    from common import logsafe
+    logsafe.install()
+except ImportError as _e:
+    import pathlib as _pathlib
+    import sys as _sys
+    _repo_root = str(_pathlib.Path(__file__).resolve().parents[2])
+    if _repo_root not in _sys.path:
+        _sys.path.insert(0, _repo_root)
+    try:
+        from common import logsafe
+        logsafe.install()
+    except ImportError:
+        _sys.stderr.write(f"[bundle] logsafe unavailable ({_e}); stdout unprotected\n")
+
+import json
+import os
+import re
+import signal
+import socket
+import ssl
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+try:
+    from common import lifecycle as _lifecycle
+except ImportError:
+    _root = str(Path(__file__).resolve().parents[2])
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
+    from common import lifecycle as _lifecycle
+
+
+# ── Config ────────────────────────────────────────────────────────────────────
+
+def _load_config() -> dict:
+    config_path = os.environ.get("CONFIG_PATH", str(Path(__file__).parent / "config.yaml"))
+    with open(config_path, encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def _resolve_namespace(cfg: dict) -> str:
+    ns = str(cfg.get("ros_namespace", "")).strip()
+    if ns:
+        return re.sub(r"[^a-zA-Z0-9_]", "_", ns)
+    return re.sub(r"[^a-zA-Z0-9_]", "_", socket.gethostname())
+
+
+# ── Bundle ────────────────────────────────────────────────────────────────────
+
+class OmniDeviceBundle:
+    """Aggregates all enabled Omni plugins and dispatches MCP tool calls."""
+
+    def __init__(
+        self,
+        cfg: dict,
+        namespace: str,
+        ros2: Any = None,
+        *,
+        hub: Any = None,
+        motion_backend: Any = None,
+    ):
+        self._cfg = dict(cfg or {})
+        self._namespace = namespace
+        self._ros2 = ros2
+        self._plugins: list[Any] = []
+
+        plugins_cfg = self._cfg.get("plugins", {})
+        state_cfg = plugins_cfg.get("state", {})
+        loco_state_cfg = plugins_cfg.get("loco_state", {})
+        loco_cfg = plugins_cfg.get("loco", {})
+
+        from omni_state import OmniTelemetryHub
+        self._hub = hub or OmniTelemetryHub(
+            ros2,
+            status_topic=str(loco_state_cfg.get("status_topic", "/hric/motion/status")),
+            tilt_warn_deg=float(state_cfg.get("tilt_warn_deg", 20.0)),
+            fallen_deg=float(state_cfg.get("fallen_deg", 45.0)),
+        )
+
+        from loco import OmniMotionBackend
+        self._motion_backend = motion_backend or OmniMotionBackend(
+            ros2,
+            cmd_vel_topic=str(loco_cfg.get("cmd_vel_topic", "/hric/robot/cmd_vel")),
+            set_mode_service=str(loco_cfg.get("set_mode_service", "/hric/motion/set_motion_mode")),
+            service_timeout_s=float(loco_cfg.get("service_call_timeout_s", 3.0)),
+        )
+
+        if state_cfg.get("enabled", True):
+            from omni_state import StatePlugin
+            self._plugins.append(StatePlugin(state_cfg, namespace, ros2, self._hub))
+            print("[bundle] StatePlugin loaded", flush=True)
+
+        if loco_state_cfg.get("enabled", True):
+            from omni_state import LocoStatePlugin
+            self._plugins.append(LocoStatePlugin(loco_state_cfg, namespace, ros2, self._hub))
+            print("[bundle] LocoStatePlugin loaded", flush=True)
+
+        loco_plugin = None
+        if loco_cfg.get("enabled", True):
+            from loco import LocoPlugin
+            loco_plugin = LocoPlugin(loco_cfg, namespace, self._hub, self._motion_backend)
+            self._plugins.append(loco_plugin)
+            print("[bundle] LocoPlugin (loco + switch_mode) loaded", flush=True)
+
+        loco_servo_plugin = None
+        if plugins_cfg.get("loco_servo", {}).get("enabled", True):
+            from loco_servo import OmniLocoServoPlugin
+            loco_servo_plugin = OmniLocoServoPlugin(
+                plugins_cfg["loco_servo"],
+                namespace,
+                ros2,
+                self._hub,
+                self._motion_backend,
+                can_start=loco_plugin.is_base_available if loco_plugin else None,
+            )
+            if loco_plugin is not None:
+                loco_plugin.set_loco_servo(loco_servo_plugin)
+            self._plugins.append(loco_servo_plugin)
+            print("[bundle] OmniLocoServoPlugin loaded (dry_run default)", flush=True)
+
+        if plugins_cfg.get("light", {}).get("enabled", True):
+            from light import LightPlugin
+            self._plugins.append(LightPlugin(plugins_cfg["light"], namespace, ros2))
+            print("[bundle] LightPlugin loaded", flush=True)
+
+        speaker_plugin = None
+        if plugins_cfg.get("speaker", {}).get("enabled", True):
+            from audio_devices import SpeakerPlugin
+            speaker_plugin = SpeakerPlugin(plugins_cfg["speaker"], namespace, ros2)
+            self._plugins.append(speaker_plugin)
+            print("[bundle] SpeakerPlugin loaded", flush=True)
+
+        if plugins_cfg.get("lidar", {}).get("enabled", True):
+            from omni_state import LidarPlugin
+            self._plugins.append(LidarPlugin(plugins_cfg["lidar"], namespace, ros2))
+            print("[bundle] LidarPlugin loaded", flush=True)
+
+        if plugins_cfg.get("ext_mic", {}).get("enabled", True):
+            from ext_devices import ExtMicPlugin
+            self._plugins.append(ExtMicPlugin(plugins_cfg["ext_mic"], namespace, ros2))
+            print("[bundle] ExtMicPlugin loaded (multiInstance)", flush=True)
+
+        if plugins_cfg.get("ext_camera", {}).get("enabled", True):
+            from ext_devices import ExtCameraPlugin
+            self._plugins.append(ExtCameraPlugin(plugins_cfg["ext_camera"], namespace, ros2))
+            print("[bundle] ExtCameraPlugin loaded (multiInstance)", flush=True)
+
+        # SmartMotion placed last so it receives references to loco, loco_servo, speaker
+        if plugins_cfg.get("smart_motion", {}).get("enabled", True):
+            from loco import SmartMotionPlugin
+            self._plugins.append(SmartMotionPlugin(
+                plugins_cfg.get("smart_motion", {}),
+                namespace,
+                loco_plugin=loco_plugin,
+                loco_servo_plugin=loco_servo_plugin,
+                speaker_plugin=speaker_plugin,
+            ))
+            print("[bundle] SmartMotionPlugin loaded", flush=True)
+
+    def start_all(self) -> None:
+        self._hub.start()
+        for i, plugin in enumerate(self._plugins):
+            try:
+                plugin.start()
+            except Exception as exc:
+                print(f"[bundle] Plugin {i} ({type(plugin).__name__}) start() failed: {exc}", flush=True)
+        print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
+
+    def stop_all(self) -> None:
+        # Stop motion actuators first before tearing down telemetry hub
+        motion_names = {"loco_servo", "loco", "smart_motion"}
+        first = [p for p in self._plugins if getattr(p, "PREFIX", "") in motion_names]
+        rest = [p for p in self._plugins if p not in first]
+        for plugin in first + rest:
+            try:
+                plugin.stop()
+            except Exception as exc:
+                print(f"[bundle] {type(plugin).__name__}.stop() error: {exc}", flush=True)
+        try:
+            self._hub.stop()
+        except Exception:
+            pass
+        print("[bundle] All plugins stopped", flush=True)
+
+    def get_all_tools(self) -> list[dict]:
+        tools: list[dict] = []
+        for plugin in self._plugins:
+            if hasattr(plugin, "get_tools"):
+                tools.extend(plugin.get_tools())
+            else:
+                tools.append(plugin.get_tool())
+        return tools
+
+    def dispatch(self, tool_name: str, args: dict) -> dict | None:
+        call_args = dict(args or {})
+        for plugin in self._plugins:
+            plugin_tools = plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()]
+            for tool_def in plugin_tools:
+                if tool_def["name"] == tool_name:
+                    if tool_def["type"] == "resource":
+                        return plugin.dispatch(tool_name, call_args)
+                    action = call_args.pop("action", tool_name)
+                    call_args["_tool_name"] = tool_name
+                    result = plugin.dispatch(action, call_args)
+                    if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):
+                        return _lifecycle.reply(action)
+                    return result
+        return None
+
+
+# ── MCP HTTP Server ───────────────────────────────────────────────────────────
+
+_bundle: OmniDeviceBundle | None = None
+
+
+def make_handler():
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            msg = fmt % args
+            if '"POST /mcp' in msg and "200" in msg:
+                return
+            safe = msg.encode("unicode_escape").decode("ascii")[:200]
+            print(f"[mcp] {self.address_string()} {safe}", flush=True)
+
+        def _send(self, status: int, body: str):
+            encoded = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self):
+            self.send_response(404)
+            self.end_headers()
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+            self.end_headers()
+
+        def do_POST(self):
+            # Must run before rfile.read(...) and before any self.path check.
+            # Imported inside do_POST so AST-lifted tests remain self-contained.
+            try:
+                from common import file_intake as _file_intake
+            except ImportError:
+                _file_intake = None
+            if _file_intake is not None and _file_intake.serve_upload(self):
+                return
+
+            if self.path not in ("/mcp", "/"):
+                self._send(404, json.dumps({"error": "Not found"}))
+                return
+
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length)
+            try:
+                rpc = json.loads(raw)
+            except Exception:
+                self._send(400, json.dumps({
+                    "jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32700, "message": "Parse error"},
+                }))
+                return
+
+            rid = rpc.get("id")
+            method = rpc.get("method", "")
+            params = rpc.get("params") or {}
+
+            if rid is None:
+                self.send_response(202)
+                self.end_headers()
+                return
+
+            def ok(result):
+                self._send(200, json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}, ensure_ascii=False))
+
+            def err(code, message):
+                self._send(200, json.dumps({
+                    "jsonrpc": "2.0", "id": rid,
+                    "error": {"code": code, "message": message},
+                }, ensure_ascii=False))
+
+            try:
+                if method == "initialize":
+                    ok({
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "x-humanoid-omni-bundle", "version": "1.0.0"},
+                    })
+                elif method == "tools/list":
+                    ok({"tools": _bundle.get_all_tools() if _bundle else []})
+                elif method == "tools/call":
+                    name = params.get("name", "")
+                    args = params.get("arguments") or {}
+                    result = _bundle.dispatch(name, args) if _bundle else None
+                    if result is None:
+                        err(-32601, f"Unknown tool: {name}")
+                    else:
+                        ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
+                else:
+                    err(-32601, f"Method not found: {method}")
+            except Exception as exc:
+                err(-32603, str(exc))
+
+    return Handler
+
+
+def _start_registration(mcp_port: int, name: str, category: str) -> None:
+    """Register with Agent Core and send a 30s heartbeat."""
+    agent_core_url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
+    payload = json.dumps({
+        "id": "omni-driver",
+        "name": name,
+        "url": f"http://localhost:{mcp_port}/mcp",
+        "category": category,
+        "transport": "http",
+    }).encode("utf-8")
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    def _loop():
+        while True:
+            try:
+                req = urllib.request.Request(
+                    f"{agent_core_url}/api/mcp",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3, context=ctx):
+                    pass
+                time.sleep(30)
+            except Exception as exc:
+                print(f"[register] failed: {exc}, retrying in 5s", flush=True)
+                time.sleep(5)
+
+    threading.Thread(target=_loop, daemon=True, name="omni_register").start()
+
+
+def main() -> None:
+    global _bundle
+
+    cfg = _load_config()
+    namespace = _resolve_namespace(cfg)
+    mcp_port = int(cfg.get("mcp_port", 15752))
+    robot_domain_id = int(cfg.get("robot_domain_id", 0))
+    core_domain_id = int(cfg.get("core_domain_id", 42))
+
+    print(
+        f"[bundle] X-humanoid Omni starting namespace={namespace} "
+        f"mcp_port={mcp_port} domains={robot_domain_id}->{core_domain_id}",
+        flush=True,
+    )
+
+    from domain_bridge import DualDomainROS2
+    ros2 = DualDomainROS2(robot_domain_id=robot_domain_id, core_domain_id=core_domain_id)
+
+    _bundle = OmniDeviceBundle(cfg, namespace, ros2)
+    _bundle.start_all()
+    ros2.start_spin()
+
+    _start_registration(mcp_port, cfg.get("name", "X-humanoid Omni Bundle"), "driver")
+
+    server = ThreadingHTTPServer(("", mcp_port), make_handler())
+    print(f"[bundle] MCP server listening on http://localhost:{mcp_port}/mcp", flush=True)
+
+    def _shutdown(signum, _frame):
+        print(f"[bundle] signal {signum}, shutting down", flush=True)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    try:
+        server.serve_forever()
+    finally:
+        try:
+            _bundle.stop_all()
+        finally:
+            ros2.shutdown()
+
+
+if __name__ == "__main__":
+    main()

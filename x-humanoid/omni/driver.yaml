@@ -1,0 +1,31 @@
+id: omni-driver
+name: X-humanoid Omni Bundle
+category: driver
+hardware_provider: x-humanoid
+hardware_model: "omni"
+image_name: omni
+port: 15752
+mcp_url: "http://localhost:15752/mcp"
+description: "X-humanoid Omni (天骄 / Omni-Ultra 21DOF) — 运动控制(loco/switch_mode/loco_servo) + 统一打断(smart_motion) + 电源板状态灯(light) + 21关节骨架与URDF + IMU/姿态/电池/电机/电源板/遥控器状态 + Livox雷达点云 + 外接麦克风/摄像头/扬声器"
+build_context_extras:
+  - ../../common
+# Cards this bundle exposes, kept in sync with config.yaml's `plugins.*.enabled`.
+cards:
+  - { name: model,        type: resource }
+  - { name: joints,       type: sensor }
+  - { name: imu,          type: sensor }
+  - { name: posture,      type: sensor }
+  - { name: battery,      type: sensor }
+  - { name: motors,       type: sensor }
+  - { name: power_board,  type: sensor }
+  - { name: remote_event, type: sensor }
+  - { name: loco_state,   type: sensor }
+  - { name: loco,         type: actuator }
+  - { name: switch_mode,  type: actuator }
+  - { name: loco_servo,   type: actuator }
+  - { name: smart_motion, type: actuator }
+  - { name: light,        type: actuator }
+  - { name: speaker,      type: actuator }
+  - { name: lidar_cloud,  type: sensor }
+  - { name: ext_mic,      type: sensor }
+  - { name: ext_camera,   type: sensor }
