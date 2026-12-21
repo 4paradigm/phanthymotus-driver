@@ -1,4 +1,5 @@
 """Dual-arm joint position control through the motion board's ROSA joint service."""
+import json
 import math
 import threading
 import time
@@ -8,6 +9,25 @@ from device import _finite_number, _acp_notify, _require_confirmation, _motion_s
 from joint_contract import ARM_JOINT_ORDER, arm_joint_ids
 
 ARM_NAMES = ('肩部俯仰', '肩部横滚', '肩部偏航', '肘部横滚', '肘部偏航', '腕部横滚', '腕部俯仰')
+
+
+def _angles(value, name):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = value.replace(',', ' ').split()
+    if not isinstance(value, list) or len(value) != len(ARM_JOINT_ORDER):
+        raise ValueError(name + '_must_have_7_angles')
+    numbers = []
+    for item in value:
+        if isinstance(item, str):
+            try:
+                item = float(item)
+            except ValueError:
+                raise ValueError(name + '_must_have_7_angles') from None
+        numbers.append(_finite_number(item, name))
+    return numbers
 
 
 class ArmJointPlugin:
@@ -102,11 +122,7 @@ class ArmJointPlugin:
     def _targets(self, args, states):
         targets = []
         for side in ('left', 'right'):
-            values = args.get(side)
-            if not isinstance(values, list) or len(values) != len(ARM_JOINT_ORDER):
-                raise ValueError(side + '_must_have_7_angles')
-            for joint, value in zip(arm_joint_ids(side[0]), values):
-                degrees = _finite_number(value, side)
+            for joint, degrees in zip(arm_joint_ids(side[0]), _angles(args.get(side), side)):
                 if not -360 <= degrees <= 360:
                     raise ValueError('angle_out_of_physical_range:' + joint)
                 position = math.radians(degrees)

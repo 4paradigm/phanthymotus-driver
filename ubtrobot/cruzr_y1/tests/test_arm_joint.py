@@ -167,6 +167,21 @@ class ArmJointCardTests(unittest.TestCase):
         self.assertEqual([], [entry for entry in worker.log if entry[0] != 'arm_joint.states'])
         self.assertIsNone(gate.owner)
 
+    def test_angles_accept_canvas_text_and_split_forms(self):
+        card = ArmJointPlugin({}, fake_worker(), MotionGate())
+        states = {joint: 0. for joint in ARM_JOINT_IDS}
+        states.update({'joint-l-shoulder-pitch': math.radians(75.6), 'joint-l-shoulder-roll': math.radians(7.5)})
+        forms = ('[75.6, 7.5, 0, 0, 0, 0, 5]', '75.6, 7.5, 0 0 0 0 5',
+                 ['75.6', '7.5', '0', '0', '0', '0', '5'], [75.6, 7.5, 0, 0, 0, 0, 5])
+        for form in forms:
+            with self.subTest(form=form):
+                targets = card._targets({'left': form, 'right': [0] * 7}, states)
+                self.assertAlmostEqual(math.radians(5), targets[6]['position'])
+                self.assertEqual('joint-l-wrist-pitch', targets[6]['joint_id'])
+        for form in ('', '[1, 2]', 'a, b, c, d, e, f, g', '[1, 2, 3, 4, 5, 6]', None):
+            with self.subTest(form=form), self.assertRaisesRegex(ValueError, '_must_have_7_angles'):
+                card._targets({'left': form, 'right': [0] * 7}, states)
+
     def test_configured_step_limit_is_enforced_in_degrees(self):
         card = ArmJointPlugin({'max_step_deg': 5}, fake_worker(), MotionGate())
         with patch('arm_joint.threading.Thread') as thread:
