@@ -1742,9 +1742,12 @@ class ArmControlPlugin:
         # 头部独立插值目标（与手臂 terminal 会话共享，不竞争 rt/lowcmd 写入）
         self._head_start = {}
         self._head_target = {}
+        self._head_goal = {}
         self._head_span = 0.0
         self._head_started_at = 0.0
+        self._head_elapsed = 0.0
         self._head_done = False
+        self._head_settled_since = None
 
     @staticmethod
     def _joint_index(joint_name: str) -> int:
@@ -1815,6 +1818,8 @@ class ArmControlPlugin:
     _HOLD_TOL = math.radians(.05)
     _HOLD_SPAN = 2.
     _POSITION_TOL = math.radians(0.5)
+    # 头部到位容差：给正常稳态误差留余量，但明显未到位（如 20° vs 40°）不能报到位
+    _HEAD_TOL = math.radians(3.0)
     # Ordinary manual terminal steps only. Card, precise and hold tolerances
     # remain independent of this acceptance threshold.
     # Large humanoids hold centimetre-scale steady-state error; a 1.5° gate
@@ -1852,12 +1857,19 @@ class ArmControlPlugin:
         # power interruption. Do not claim a successful handoff on this path.
         self._last_error = self._last_error or message
         self._cancel_air_hand()
-        self._head_start = {}
-        self._head_target = {}
-        self._head_done = False
+        self._clear_head()
         self._prepared = None
         self._settled_since = None
         self._changed.notify_all()
+
+    def _clear_head(self):
+        """清空头部插值/到位状态（不触碰手臂 _path/_elapsed/_segment_id）。"""
+        self._head_start = {}
+        self._head_target = {}
+        self._head_goal = {}
+        self._head_done = False
+        self._head_elapsed = 0.0
+        self._head_settled_since = None
 
     def _invalidate_feedback(self, reason):
         self._state_ready.clear()
@@ -1932,6 +1944,17 @@ class ArmControlPlugin:
                 self._settled_since = None
             elif self._settled_since is None:
                 self._settled_since = now
+            # 头部到位静稳：插值结束 + 实测在容差内 + 头部速度低于到位阈值
+            head_ready = bool(self._active and self._head_goal and self._head_done
+                              and self._last_error is None
+                              and self._release_started_at is None
+                              and all(abs(q[i] - goal) <= self._HEAD_TOL + self._ANGLE_EPS
+                                      and abs(dq[i]) <= self._ARRIVAL_SPEED
+                                      for i, goal in self._head_goal.items()))
+            if not head_ready:
+                self._head_settled_since = None
+            elif self._head_settled_since is None:
+                self._head_settled_since = now
             self._observe_plateau(now, q, dq)
             if (isinstance(self._path, DualStopPath) and self._active and self._terminal
                     and self._release_started_at is None and not self._last_error):
@@ -2105,9 +2128,7 @@ class ArmControlPlugin:
         self._pending_takeover["rejection"] = error
         self._pending_takeover = None
         self._active = self._streaming = self._terminal = False
-        self._head_start = {}
-        self._head_target = {}
-        self._head_done = False
+        self._clear_head()
         self._target_q.clear()
         self._seg_start.clear()
         self._tolerances.clear()
@@ -2168,9 +2189,12 @@ class ArmControlPlugin:
                     eased = self._ease(elapsed / self._seg_span)
                     for i, start in self._seg_start.items():
                         current[i] = start + (self._target_q[i] - start) * eased
-                # 头部独立平滑插值：与手臂路径并存，不覆盖手臂目标
+                # 头部独立平滑插值：与手臂路径并存，不覆盖手臂目标。
+                # 单帧推进量按控制周期上限累加：调度延迟只拉长运动时间，不追赶跳变。
                 if self._head_target:
-                    head_u = min(1.0, (now - self._head_started_at) / self._head_span) \
+                    head_step = max(0.0, min(dt, 1.0 / self._rate_hz))
+                    self._head_elapsed = min(self._head_span, self._head_elapsed + head_step)
+                    head_u = (self._head_elapsed / self._head_span) \
                         if self._head_span > 0 else 1.0
                     head_eased = self._ease(head_u)
                     for i, start in self._head_start.items():
@@ -2431,9 +2455,7 @@ class ArmControlPlugin:
                 self._prepared = None
                 if self._pending_takeover is not None and not self._last_error:
                     self._cancel_takeover_locked(self._error("ARM_INTERRUPTED", "Stopped before takeover"))
-                self._head_start = {}
-                self._head_target = {}
-                self._head_done = False
+                self._clear_head()
                 if not self._active and not shutdown and not self._last_error:
                     return {"success": True, "state": "idle"}
                 if self._active and not self._last_error:
@@ -2488,8 +2510,14 @@ class ArmControlPlugin:
                     or self._phase(now) != "STABLE_OFFSET"):
                 return self._error("HOLD_UNAVAILABLE", "No eligible measured offset for this segment")
         elif self._active and not self._target_q and self._head_done:
-            # 头-only 保持态：无需手臂到位判定，直接检查静稳与限位
-            return self._measurement_error()
+            # 头-only 保持态：无需手臂到位判定，但必须按实测判断头部是否到位
+            error = self._measurement_error()
+            if error:
+                return error
+            if not self._head_at_target(now):
+                return self._error("OFFSET_WARNING",
+                                   "头部实测未到位，可继续 head_pitch 或手动调整")
+            return None
         elif self._active and not self._settled(now):
             phase = self._phase(now)
             if phase == "INTERPOLATING":
@@ -2517,6 +2545,16 @@ class ArmControlPlugin:
                     return self._error("MEASURED_LIMIT", f"{name} outside card range")
         return None
 
+    def _head_at_target(self, now):
+        """头部到位判定：插值完成 + 实测在容差内 + 持续静稳。"""
+        if not self._head_done or not self._head_goal:
+            return False
+        if not self._fresh(now) or self._head_settled_since is None:
+            return False
+        if self._sample_time is None or self._sample_time - self._head_settled_since < self._ARRIVAL_S:
+            return False
+        return True
+
     def _set_head(self, targets, preferred_span, angles):
         """头部俯仰/偏航：与手臂 terminal 会话共享同一控制器，不竞争 rt/lowcmd。
 
@@ -2530,10 +2568,6 @@ class ArmControlPlugin:
             error = self._ready_error()
             if error:
                 return error
-            # 首次接管复用全身静稳/限位检查（速度超限会被拒绝）
-            error = self._measurement_error()
-            if error:
-                return error
             if not self._power_ok():
                 return self._error("POWER_UNCONFIRMED",
                                    "PAC emergency-stop status unknown, stale or active")
@@ -2541,6 +2575,16 @@ class ArmControlPlugin:
                 return self._error("RESOURCE_BUSY", "Another upper-body action owns LowCmd")
             if not self._thread or not self._thread.is_alive():
                 return self._error("ARM_STOPPED", "Start the feedback and writer threads first")
+            if self._active and self._target_q and not self._settled(now):
+                # 手臂轨迹仍在执行：明确拒绝，不触碰 _path/_segment_id/_elapsed
+                return self._error("ARM_MOVING", "手臂轨迹仍在执行，暂不支持并发转头")
+            if (self._active and self._path is not None
+                    and not self._path.done and self._path.reason is None):
+                return self._error("ARM_MOVING", "手臂轨迹仍在执行，暂不支持并发转头")
+            # 首次接管复用全身静稳/限位检查（速度超限会被拒绝）
+            error = self._measurement_error()
+            if error:
+                return error
             if not self._active:
                 # 头-only 首次接管：持有当前全身姿态，进入 terminal 会话。
                 # 首帧从当前实测姿态连续开始，不设置 _accepted_id（由 writer 首帧后赋值）。
@@ -2550,12 +2594,17 @@ class ArmControlPlugin:
                 self._active = True
                 self._streaming = True
                 self._terminal = True
-            self._segment_id += 1
-            self._final_at = self._settled_since = None
-            self._elapsed = 0.0
+                self._segment_id += 1
+                self._final_at = self._settled_since = None
+                self._elapsed = 0.0
+                self._fixed_arrival = False
+            # 头部目标独立于手臂状态：不重置 _segment_id/_final_at/_settled_since/_elapsed
             self._head_start = {i: self._seg_current[i] for i in targets}
             self._head_target = dict(targets)
+            self._head_goal = dict(targets)
+            self._head_elapsed = 0.0
             self._head_done = False
+            self._head_settled_since = None
             # 五次平滑峰值 1.875，单帧最大 _TERMINAL_INCREMENT（0.2°），据此自动最短时长
             distance = max(abs(goal - self._head_start[i]) for i, goal in self._head_target.items())
             limit = self._TERMINAL_INCREMENT * self._rate_hz
@@ -2917,12 +2966,13 @@ class ArmControlPlugin:
             responses = (dict(self._responses()) if tracking and self._fixed_arrival
                          and self._target_q else {})
             phase = self._phase(now)
+            head_at_target = self._head_at_target(now) if head_only else False
             if head_only:
-                phase = "AT_TARGET"   # 头-only 保持态：头部到位，可自然续接手臂
+                # 头-only 保持态：按实测判断到位，明显未到位如实报 OFFSET_WARNING
+                phase = "AT_TARGET" if head_at_target else "OFFSET_WARNING"
             offsets = set(self._misses()) if phase == "OFFSET_WARNING" else set()
             worker = bool(self._thread and self._thread.is_alive())
-            # 头-only 保持态不经过手臂 _step_error 的到位/静稳判定，视为可续发
-            block = None if head_only else (self._step_error(now) if tracking else None)
+            block = self._step_error(now) if tracking else None
             ready = tracking and worker and block is None
             joints = {}
             for key, (label, name, lo, hi) in ARM_JOINT_CONTROLS.items():
@@ -2953,8 +3003,10 @@ class ArmControlPlugin:
                     "measured_deg": round(math.degrees(measured), 5) if fresh else None,
                     "commanded_deg": (round(math.degrees(self._seg_current[i]), 5)
                                       if self._active and self._last_write_at is not None else None),
-                    "target_deg": (round(math.degrees(self._head_target[i]), 5)
-                                   if i in self._head_target else None),
+                    "target_deg": (round(math.degrees(self._head_goal[i]), 5)
+                                   if i in self._head_goal else None),
+                    "at_target": (self._head_at_target(now) if self._head_goal else None),
+                    "tolerance_deg": round(math.degrees(self._HEAD_TOL), 5),
                     "limits_deg": {"minimum": lo, "maximum": hi},
                 }
             return {
@@ -2978,7 +3030,7 @@ class ArmControlPlugin:
                           else "active" if self._active else "idle"),
                 "owner": "terminal" if self._terminal else "card" if self._active else None,
                 "tracking_joint_count": (len(self._target_q) + (1 if head_only else len(self._head_target))),
-                "settled": (self._head_done if head_only else self._settled(now)),
+                "settled": (head_at_target if head_only else self._settled(now)),
                 # Completion is not an assertion of accuracy or permission to move.
                 # In fixed mode, a stable residual already has its own review handshake.
                 "segment_complete": bool(tracking and (
@@ -2988,11 +3040,11 @@ class ArmControlPlugin:
                                   if self._joint_index(name) in offsets] if offsets else [],
                 "arrival_mode": ("fixed" if self._fixed_arrival else
                                  "hold" if self._hold_record else "precise") if tracking else None,
-                "within_tolerance": (True if head_only else not self._misses()) if tracking else None,
-                "moving": (False if head_only else (self._final_at is None or any(
-                    abs(self._current_dq[i]) > self._ARRIVAL_SPEED for i in self._target_q))
-                    if tracking else None),
-                "motion_observed": (True if head_only else
+                "within_tolerance": (head_at_target if head_only else not self._misses()) if tracking else None,
+                "moving": ((not head_at_target) if head_only else (self._final_at is None or any(
+                    abs(self._current_dq[i]) > self._ARRIVAL_SPEED for i in self._target_q)))
+                    if tracking else None,
+                "motion_observed": ((head_at_target) if head_only else
                                     (True if self._path and self._path.observed else
                                      "moved" in responses.values() if responses else None)),
                 "ready_for_next": ready,
