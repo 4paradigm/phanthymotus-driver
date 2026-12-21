@@ -19,6 +19,7 @@ RUN . /etc/os-release && \
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros2-archive-keyring.gpg] ${ROS_APT_MIRROR} ${UBUNTU_CODENAME} main" > /etc/apt/sources.list.d/ros2.list && \
     apt-get update && apt-get install -y --no-install-recommends \
       python3-yaml \
+      python3-venv \
       systemd \
       util-linux \
       pulseaudio-utils \
@@ -58,6 +59,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && \
     test -s /tmp/panther-encoder.mp4 && rm /tmp/panther-encoder.mp4 && \
     rm -rf /var/lib/apt/lists/*
 
+# The IK planner is isolated from the driver runtime so pinocchio's NumPy
+# cannot perturb the ROS/OpenCV ABI. The card invokes this interpreter only for
+# short-lived FK/IK subprocesses.
+RUN python3 -m venv /opt/panther-pink && \
+    /opt/panther-pink/bin/pip install --no-cache-dir \
+      --index-url https://mirrors.aliyun.com/pypi/simple/ \
+      pin-pink==4.0.0 daqp==0.11.2 && \
+    rm -rf /root/.cache/pip
+
 # Runtime dependencies deliberately come from Ubuntu/ROS apt packages. This
 # avoids duplicate pip NumPy/OpenCV wheels and keeps their ABI aligned with ROS.
 # nav-msgs is required for the /odom Odometry subscription; removing the
@@ -69,6 +79,7 @@ COPY --from=interface-builder /panther_ws/install /panther_ws/install
 WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py plugins.py contracts.py core_bridge.py camera.py stereo_camera.py audio.py controlled_spatial.py spatial_map.py spatial_inputs.py base_servo.py joint_display.py panther_media.py config.yaml driver.yaml /work/
+COPY arm_ik.py arm_collision.py arm_staged.py arm_move_to_point.py /work/
 COPY resource/panther.urdf /work/resource/panther.urdf
 COPY resource/cyclonedds-muzzle.xml /work/resource/cyclonedds-muzzle.xml
 COPY entrypoint.sh /work/entrypoint.sh
@@ -80,4 +91,3 @@ ENV PYTHONUNBUFFERED=1
 ENV RCUTILS_COLORIZED_OUTPUT=0
 EXPOSE 15792
 CMD ["/work/entrypoint.sh"]
-
