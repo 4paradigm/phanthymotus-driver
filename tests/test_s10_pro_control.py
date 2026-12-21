@@ -467,7 +467,8 @@ def test_robot_ros_samples_are_forwarded_to_agent_core(s10_ros, monkeypatch):
     loco_definition = next(card for card in state_card.get_tools() if card["name"] == "loco_state")
     assert loco_definition["topic_out"] == [{"topic": "/robot/loco_state", "format": "data/json"}]
     odom_definition = next(card for card in state_card.get_tools() if card["name"] == "odom")
-    assert odom_definition["topic_out"] == [nodes.topics["odom"]]
+    assert odom_definition["topic_out"] == [
+        nodes.topics["odom"], {"topic": "/robot/state/odometry", "format": "data/json"}]
 
     # An unsynchronized robot clock uses the receipt of each new MotionInfo.
     # Navi can use these sample times without a separate component timestamp.

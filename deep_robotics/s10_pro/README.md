@@ -14,7 +14,7 @@ charging and navigation.
 | LiDAR | 22 historical/live PointCloud2 candidates; `/ACCUMULATED_POINTS_MAP` remains the map source | Split `lidar_cloud` and `lidar_map` `sensor/pointcloud` streams with bounded latest-frame workers; only one fresh cloud source is active at a time |
 | IMU | `/IMU` (`sensor_msgs/msg/Imu`) | source `header.stamp`, quaternion (w,x,y,z), angular velocity, linear acceleration, Euler angles (radians), temperature |
 | `loco_servo` | `control/velocity` (`motus.control/1`, twist) | bounded continuous velocity commands to the native S10 TCP controller; dry-run by default |
-| Odom | `/MOTION_INFO` (`drdds/msg/MotionInfo`) | `state/odom` with measured body `vx`, `vy`, and `wz`; no fabricated pose |
+| Odom | `/MOTION_INFO`, optional local odometry and the existing body IMU feed | `state/odom` with measured body velocities, followed by a `data/json` motion snapshot |
 | `mic` | AOS ALSA capture device, local or SSH-forwarded | `/{namespace}/mic/audio`, `audio/pcm-16k` (`audio_msgs/msg/AudioChunk`), for the Perception ASR card |
 | `speaker` | connected `audio/pcm-16k` input topic | plays TTS PCM on the AOS ALSA playback device, locally or over SSH |
 
@@ -173,6 +173,46 @@ return unique `action_id` values and post one terminal completion. A zero-durati
 loco command is a synchronous stop and creates no ACP pending action. The continuous
 servo has no ACP completion because it is a persistent stream: navigation pauses it
 before taking the base, and the servo refuses to start while a navigation task owns it.
+
+## Odom outputs
+
+Output 0 stays at `/{namespace}/state/odom`. It publishes the measured body
+`vx`, `vy` and `wz` from each MotionInfo message, with the original timestamp
+policy, vendor fields and null pose. Existing consumers can keep their wiring.
+
+Output 1 at `/{namespace}/state/odometry` follows the Tianyi loco_state JSON
+layout. The driver publishes one snapshot per MotionInfo message. The `read`
+and `get` actions return a copy of the latest snapshot. The `info` action
+includes both ports in wire order, `preview_topic` pointing to output 1,
+sample age, observed rates and errors. These actions do not enable LIO.
+
+- `available` requires fresh position, attitude and measured velocity.
+  Position and RPY come from two consecutive valid odometry samples.
+  The embedded `imu` uses the latest body IMU sample independently.
+  `mode` and `body_height` remain null in this snapshot.
+- `motion_status` is moving at a horizontal speed of at least 0.05 m/s
+  or an absolute yaw rate of at least 0.02 rad/s. These thresholds apply
+  only to the label. Missing speed yields unknown.
+- `/LIO_ODOM` and `/LIO_ODOM_HIGH_FREQUENCY` accept the native `map` frame
+  with an empty child. Local `odom` or `lio_odom` with child `base_link` is
+  supported on those topics and on `/ODOM`. The latter never contributes
+  to mileage. The native clock is checked against MotionInfo. Snapshot
+  timestamps use receipt time on the driver host.
+- Pose and speed expire after 500 ms. The body IMU expires after 250 ms.
+  On a timeout the snapshot invalidates stale values and retains the last
+  mileage with its original sample time and an error. The first port only
+  publishes on MotionInfo.
+- `length` sums horizontal LIO steps of at least 2 cm from the last accepted
+  point. Only one source contributes at a time. The driver checkpoints
+  changes to `/opt/phanthy-motus/data/s10_pro/lio_mileage.json` once a second
+  and on clean shutdown. Override with `S10_LIO_MILEAGE_FILE` and keep the
+  directory on a persistent volume to retain totals across deployments.
+- `displacement.distance` is the 3D distance from the current segment origin.
+  After a gap of up to 2 s the same publisher and frame can resume that
+  origin when the position differs by at most 0.30 m, yaw by at most
+  0.35 rad and the clock intervals agree within 200 ms. Longer outages,
+  source changes and discontinuities start a new segment. Mileage excludes
+  the gap in both cases.
 
 ## Runtime
 
