@@ -92,6 +92,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._received_at: dict[str, float] = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -109,6 +110,16 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            self._received_at[key] = time.monotonic()
+
+    def cached_report(self, message_type: int, command: int) -> tuple[dict | None, float | None]:
+        key = f"{message_type}:{command}"
+        with self._state_lock:
+            payload = self.latest.get(key)
+            received_at = self._received_at.get(key)
+            if received_at is None:
+                return None, None
+            return payload, max(0.0, time.monotonic() - received_at)
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -157,6 +168,9 @@ class BasicServerClient:
 
     def _close_tcp(self):
         with self._tcp_lock:
+            with self._state_lock:
+                self.latest.clear()
+                self._received_at.clear()
             if self._tcp:
                 try: self._tcp.close()
                 except OSError: pass

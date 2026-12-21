@@ -827,6 +827,12 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if config.get("localization_status", {}).get("enabled", True) is True:
+            from deep_robotics.lynx_m20.localization_status import M20LocalizationStatusPlugin
+
+            loc_status = M20LocalizationStatusPlugin(nodes, config, namespace)
+            loc_status.prepare_publisher()
+            plugins.append(loc_status)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

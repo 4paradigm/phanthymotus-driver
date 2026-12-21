@@ -39,3 +39,4 @@ cards:
   - { name: device,                type: actuator }
   - { name: lights,                type: actuator }
   - { name: battery,               type: sensor }
+  - { name: localization_status,   type: sensor }
