@@ -192,9 +192,11 @@ a dynamic, ground-projected `motus.camera_mount/1`:
   set `realsense_mount` to `null`, restart the driver and rebind navi.
 - Only mounted depth declares `timestamp_semantics: source_capture_mapped`
   and a `clock_reference`. Check the matching mount status for each frame.
-- `accuracy_validated` is `false`. Keep the mount disabled for navigation
-  until the floor projects to about 0 m on this robot both level and tilted.
-  The level-trunk test alone does not establish the IMU roll/pitch signs.
+- Enabling `realsense_mount` for navigation requires checking on the robot first
+  that the floor projects to about 0 m with the body level and tilted in both
+  pitch and roll. On 2026-12-21, pitch was verified on one Go2, but roll was
+  not: commanded ±8° produced only about ±1°. `accuracy_validated` stays
+  `false`.
 
 ## Build and verification
 

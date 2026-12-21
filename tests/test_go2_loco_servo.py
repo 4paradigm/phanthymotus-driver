@@ -9,6 +9,8 @@ Run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_go2_loco_serv
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
 import time
 
 import pytest
@@ -42,11 +44,11 @@ def test_the_normal_preset_bounds_vx_and_zero_stops_immediately():
     assert limits["max_delta_per_step"][5] == pytest.approx(YAW_STEP)
 
 
-def test_rate_and_footprint_follow_the_s10_shape():
+def test_rate_and_footprint_use_the_go2_measurements():
     d = loco_servo.build_descriptor()
-    assert d["rate"]["watchdog_ms"] == 1000
-    assert d["rate"]["max_command_ttl_ms"] == 1000
-    assert d["rate"]["max_obs_age_ms"] == 1000
+    assert d["rate"]["watchdog_ms"] == 500
+    assert d["rate"]["max_command_ttl_ms"] == 500
+    assert d["rate"]["max_obs_age_ms"] == 500
     assert d["footprint"] == {"half_width": pytest.approx(0.205),
                               "half_length": pytest.approx(0.35), "source": "estimate"}
     assert d["force_torque"] is None
@@ -167,7 +169,7 @@ def test_resume_after_pause_ramps_up_from_zero():
 def test_a_silent_stream_trips_the_watchdog_into_a_stop():
     proxy = FakeProxy()
     c = started(proxy=proxy)
-    send(c, [0.02, 0, 0, 0, 0, 0], ttl_ms=5000)
+    send(c, [0.02, 0, 0, 0, 0, 0], ttl_ms=500)
     stops = proxy.stops
     time.sleep((loco_servo.WATCHDOG_MS + 80) / 1000.0)
     c._tick()
@@ -182,6 +184,14 @@ def test_an_expired_command_stops_the_chassis():
     time.sleep(0.1)
     c._tick()
     assert proxy.stops == stops + 1
+
+
+def test_a_command_ttl_above_500_ms_is_rejected():
+    proxy = FakeProxy()
+    c = started(proxy=proxy)
+    send(c, [0.02, 0, 0, 0, 0, 0], ttl_ms=501)
+    assert proxy.moves == []
+    assert c.dispatch("info", {})["last_command"]["verdict"] == "REJECTED"
 
 
 def test_an_unconfirmed_stop_is_retried_until_confirmed(capsys):
@@ -335,11 +345,15 @@ class FakeServo:
 
 
 def test_loco_move_pauses_the_servo_before_driving():
-    plugin = _device_loco()({}, "go2", None, FakeProxy())
+    proxy = FakeProxy()
+    seen_claims = []
+    plugin = _device_loco()({}, "go2", None, proxy)
+    proxy.Move = lambda *args: seen_claims.append(plugin._claims) or 0
     servo = FakeServo()
     plugin.attach_servo(servo)
     plugin.dispatch("move", {"vx": 0.1})
     assert servo.reasons == ["loco.move"]
+    assert seen_claims == [1]
 
 
 def test_loco_refuses_to_move_when_the_servo_cannot_confirm_its_stop():
@@ -360,6 +374,38 @@ def test_loco_preferences_do_not_pause_the_servo():
     plugin.attach_servo(servo)
     plugin.dispatch("speed_level", {"level": 0})
     assert servo.reasons == []
+
+
+def test_loco_info_and_unknown_do_not_pause_or_claim_the_servo():
+    plugin = _device_loco()({}, "go2", None, FakeProxy())
+    servo = FakeServo()
+    plugin.attach_servo(servo)
+    assert plugin.dispatch("info", {}) is None
+    assert plugin.dispatch("unknown", {}) is None
+    assert servo.reasons == []
+    assert plugin._claims == 0
+
+
+def test_every_loco_dispatch_action_is_classified():
+    source = (Path(__file__).resolve().parents[1] / "unitree" / "go2" / "device.py").read_text(
+        encoding="utf-8")
+    tree = ast.parse(source)
+    loco = next(node for node in tree.body
+                if isinstance(node, ast.ClassDef) and node.name == "LocoPlugin")
+    dispatch = next(node for node in loco.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "_dispatch")
+    actions = {
+        node.comparators[0].value
+        for node in ast.walk(dispatch)
+        if (isinstance(node, ast.Compare) and isinstance(node.left, ast.Name)
+            and node.left.id == "action" and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.Eq) and len(node.comparators) == 1
+            and isinstance(node.comparators[0], ast.Constant)
+            and isinstance(node.comparators[0].value, str))
+    }
+    cls = _device_loco()
+    assert actions == cls._MOTION_ACTIONS | cls._NON_MOTION
+    assert cls._MOTION_ACTIONS.isdisjoint(cls._NON_MOTION)
 
 
 def test_loco_reports_a_continuous_move_as_moving():

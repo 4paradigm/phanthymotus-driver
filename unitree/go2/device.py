@@ -579,10 +579,20 @@ class LocoPlugin:
     """Go2 locomotion control via SportClient RPC — exposes 4 tools."""
     PREFIX = "loco"
 
-    # Actions that only read or set a preference; everything else drives the
-    # chassis and pauses loco_servo first.
+    # Actions that only read or set a preference.
     _NON_MOTION = {"speed_level", "switch_joystick", "auto_recovery_set",
                    "auto_recovery_get"}
+    # Actions below actually command the chassis and pause loco_servo first.
+    _MOTION_ACTIONS = {
+        "move", "stop_move", "balance_stand", "stand_up", "stand_down",
+        "recovery_stand", "damp", "euler", "free_walk", "free_bound",
+        "free_jump", "free_avoid", "classic_walk", "walk_upright",
+        "cross_step", "trot_run", "static_walk", "economic_gait",
+        "switch_avoid_mode", "hello", "stretch", "content", "heart",
+        "scrape", "sit", "rise_sit", "pose", "dance1", "dance2",
+        "front_flip", "back_flip", "left_flip", "front_jump",
+        "front_pounce", "hand_stand",
+    }
     # Still allowed when loco_servo cannot confirm its own stop.
     _STOP_ACTIONS = {"stop_move", "damp"}
 
@@ -797,7 +807,7 @@ class LocoPlugin:
             return {"state": "ready"}
         if action == "stop":
             return {"state": "idle"}
-        if self._servo is None or action in self._NON_MOTION:
+        if self._servo is None or action not in self._MOTION_ACTIONS:
             return self._dispatch(action, args)
         # An explicit instruction outranks a streaming policy, as on the S10
         # Pro: pause loco_servo under its lifecycle lock, then claim the

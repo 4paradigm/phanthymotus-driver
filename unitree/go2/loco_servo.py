@@ -34,10 +34,16 @@ DEFAULT_SETTINGS = {"dry_run": True, "rotate_only": False, "require_standing": T
 BUNDLE_KEYS = ("enabled", "expected_hz")
 DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
-# Same rate envelope as the S10 Pro servo.
-WATCHDOG_MS = 1000
-MAX_COMMAND_TTL_MS = 1000
-MAX_OBS_AGE_MS = 1000
+# Measured on Go2 on 2026-12-21 across six real navi runs
+# (`/actucore/navi/cmd` beside `rt/sportmodestate`): navi publishes at 10 Hz,
+# tick gaps have a 100 ms median, p99 at most 121 ms, and a 489 ms maximum.
+# 500 ms covers the longest observed gap while halving blind travel at the
+# 1.0 m/s fast ceiling (0.5 m instead of 1 m).
+# After a zero command, forward speed fell below 0.05 m/s within 160-180 ms,
+# measured only at 0.07-0.26 m/s. Stop latency at higher speed was not measured.
+WATCHDOG_MS = 500
+MAX_COMMAND_TTL_MS = 500
+MAX_OBS_AGE_MS = 500
 # Unitree's Go2 specification: 700 x 310 mm standing (length x width). The
 # half-width adds a 0.05 m gait margin, as the S10 Pro servo does.
 FOOTPRINT_HALF_WIDTH = 0.310 / 2.0 + 0.05
@@ -119,7 +125,7 @@ class ConfigErrorAdapter:
 
 
 class LocoServoPlugin:
-    PREFIX = "locoservo"      # no underscore: the Go2 bundle routes on tool name
+    PREFIX = "loco_servo"
 
     def __init__(self, plugin_config, namespace, executor, proxy,
                  loco_plugin=None, state_source=None):
@@ -179,7 +185,7 @@ class LocoServoPlugin:
             "wz_limit": {"type": "number", "exclusiveMinimum": 0, "maximum": WZ_LIMIT,
                          "description": "转向速度上限（rad/s）；同步用于规划器声明和执行限幅，修改后重启 navi 读取新上限。"},
         }
-        return {"name": "loco_servo", "type": "actuator", "multiInstance": False,
+        return {"name": self.PREFIX, "type": "actuator", "multiInstance": False,
                 "description": "Go2 连续速度控制：订阅 control/velocity 指令流驱动底盘，给 navi 等导航模型用；默认空跑。普通走动用 loco 的 move。",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["start", "stop", "pause", "resume", "info", "config"]},
@@ -277,7 +283,8 @@ class LocoServoPlugin:
 
     def _new_sink(self):
         self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold,
-                                 on_abort=self._hold, hold_on_command_expiry=True)
+                                 on_abort=self._hold, hold_on_command_expiry=True,
+                                 max_ttl_ms=MAX_COMMAND_TTL_MS)
         self._last_output = [0.] * 6
         self._sink.rebase(self._last_output)
 

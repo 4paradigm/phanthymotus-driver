@@ -2497,7 +2497,7 @@ when the installation is unknown. Once a dynamic mount is declared,
 
 ### Declaration on the depth port
 
-The reader is [navi's mount_topic and capture_mount](https://github.com/4paradigm/phanthymotus/blob/b17abd6a46c30943505675982cc3479631b6ce9f/actucore/plugins/navi/camera.py#L220-L292).
+The reader is `phanthymotus/actucore/plugins/navi/camera.py`, functions `mount_topic` and `capture_mount`.
 It checks the following fields on the depth entry.
 
 | Under `vendor` | Meaning |
