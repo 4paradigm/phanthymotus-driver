@@ -73,11 +73,11 @@ HEAD_GESTURE_SHAKE_DEFAULT_DEG = 15.0
 HEAD_GESTURE_SCAN_MIN_DEG = 5.0
 HEAD_GESTURE_SCAN_MAX_DEG = 19.0
 HEAD_GESTURE_SCAN_DEFAULT_DEG = 15.0
-# - scan_hold_s [0.2, 2.0] s (default 0.8 s): idle pause window during which no
-#   setpoints are published; verified stable at 1.0 s on Panther hardware
-#   (VALIDATION.md, 2026-12-21).
+# - scan_hold_s [0.2, 1.0] s (default 0.8 s): idle pause window during which no
+#   setpoints are published; capped at the 1.0 s hold verified stable on Panther
+#   hardware (VALIDATION.md, 2026-12-21).
 HEAD_GESTURE_SCAN_HOLD_MIN_S = 0.2
-HEAD_GESTURE_SCAN_HOLD_MAX_S = 2.0
+HEAD_GESTURE_SCAN_HOLD_MAX_S = 1.0
 HEAD_GESTURE_SCAN_HOLD_DEFAULT_S = 0.8
 # Delivery budget above worst-case motion duration. Only the 5 s HTTP response
 # barrier (HEAD_GESTURE_RESPONSE_BARRIER_S) sits on the critical path;

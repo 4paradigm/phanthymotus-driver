@@ -437,10 +437,10 @@ controller state goes stale). Schema amplitude bounds and defaults are derived
 via `device.schema_joint_limits_deg()` inside the reachable bundled envelope
 (`joint_head0` `[-0.349, 1.482] rad` / `[-20.0, 84.9] deg`, live
 `[-19.94, 85.94] deg`): `nod` `[5, 20]°` (default `12°`), `shake` and `scan`
-`[5, 19]°` (default `15°`), and `scan_hold_s` `[0.2, 2.0] s` (default `0.8 s`).
+`[5, 19]°` (default `15°`), and `scan_hold_s` `[0.2, 1.0] s` (default `0.8 s`).
 `x-completion.timeout` is derived from the configured worst-case duration
-(with the shipped config and bundled URDF, `58.55 s` for `cycles: 3` at `low`
-speed) plus a conservative 15 s delivery buffer (`74 s` total; only the 5 s
+(with the shipped config and bundled URDF, `52.55 s` for `cycles: 3` at `low`
+speed) plus a conservative 15 s delivery buffer (`68 s` total; only the 5 s
 HTTP response barrier is on the critical path; `_notify_completion` retries run
 in a detached thread), and ACP completion waits behind `CompletionGate` until
 the MCP HTTP response carrying the driver-minted `action_id` is written (or

@@ -265,15 +265,15 @@ class PantherHeadGesturePlanningTest(unittest.TestCase):
         )
 
         scan_pts, scan_meta = contracts.plan_head_gesture(
-            "scan", {"cycles": 1, "scan_amplitude_deg": 18.0, "scan_hold_s": 1.2}, self.head_cfg
+            "scan", {"cycles": 1, "scan_amplitude_deg": 18.0, "scan_hold_s": 1.0}, self.head_cfg
         )
         self.assertEqual(
             scan_meta,
-            {"speed": "high", "cycles": 1, "amplitude_deg": 18.0, "hold_s": 1.2},
+            {"speed": "high", "cycles": 1, "amplitude_deg": 18.0, "hold_s": 1.0},
         )
         self.assertEqual(
             [(round(math.degrees(y), 3), round(h, 3)) for y, _p, h in scan_pts],
-            [(18.0, 1.2), (-18.0, 1.2), (0.0, 0.0)],
+            [(18.0, 1.0), (-18.0, 1.0), (0.0, 0.0)],
         )
 
         reset_pts, reset_meta = contracts.plan_head_gesture("reset", {}, self.head_cfg)
@@ -292,7 +292,7 @@ class PantherHeadGesturePlanningTest(unittest.TestCase):
             ("shake", {"shake_amplitude_deg": 20.0}),
             ("scan", {"scan_amplitude_deg": 20.0}),
             ("scan", {"scan_hold_s": 0.1}),
-            ("scan", {"scan_hold_s": 2.5}),
+            ("scan", {"scan_hold_s": 1.1}),
             ("nod", {"speed": "turbo"}),
             ("reset", {"speed": "high"}),
             ("reset", {"speed": "turbo"}),
@@ -416,7 +416,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             )
             started = plugin.dispatch(
                 "scan",
-                {"cycles": 2, "scan_amplitude_deg": 15.0, "scan_hold_s": 1.5, "speed": "high"},
+                {"cycles": 2, "scan_amplitude_deg": 15.0, "scan_hold_s": 0.9, "speed": "high"},
             )
             plugin.response_sent(started["action_id"])
             self.assertEqual(started["state"], "queued")
@@ -870,6 +870,41 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
         self.assertNotEqual(r1["action_id"], "dup")
         self.assertNotEqual(r2["action_id"], "dup")
         self.assertNotEqual(r1["action_id"], r2["action_id"])
+
+    def test_build_plugins_falls_back_on_misconfigured_head_config(self):
+        class FakeDevice:
+            topics = {}
+
+            def schema_joint_limits_deg(self):
+                return _bundled_limits_deg()
+
+            def __getattr__(self, _name):
+                return lambda *_args, **_kwargs: None
+
+        bad_cases = (
+            ("missing_home_pose", {"enabled": True, "low_speed_deg_s": 10.0, "high_speed_deg_s": 20.0}),
+            ("non_positive_speed", {
+                "enabled": True, "low_speed_deg_s": 0.0, "high_speed_deg_s": 20.0,
+                "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0},
+            }),
+            ("non_overlapping_limits", {
+                "enabled": True, "yaw_min_deg": 90.0, "yaw_max_deg": 90.0,
+                "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0},
+            }),
+        )
+        for name, bad_head in bad_cases:
+            with self.subTest(case=name):
+                built = plugins.build_plugins(
+                    {"plugins": {"head": bad_head, "head_gesture": {"enabled": True}}},
+                    "test",
+                    FakeDevice(),
+                )
+                names = {p.name for p in built}
+                self.assertEqual(names, {"head", "head_gesture"})
+                gesture = next(p for p in built if p.name == "head_gesture")
+                tool = gesture.get_tool()
+                self.assertEqual(tool["inputSchema"]["x-completion"]["timeout"], 90)
+                self.assertEqual(tool["inputSchema"]["properties"]["shake_amplitude_deg"]["default"], 15.0)
 
 
 if __name__ == "__main__":

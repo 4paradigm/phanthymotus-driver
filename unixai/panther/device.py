@@ -1887,9 +1887,7 @@ class PantherDevice:
             hold_limit_tolerance_rad=0.0,
         )
 
-        waypoints, meta = plan_head_gesture(
-            action, args, cfg, model_limits_deg=self.schema_joint_limits_deg()
-        )
+        waypoints, meta = plan_head_gesture(action, args, cfg)
         for yaw_rad, pitch_rad, _hold_s in waypoints:
             validate_joint_target(
                 HEAD_JOINTS, [yaw_rad, pitch_rad], effective_limits, current
@@ -1944,7 +1942,7 @@ class PantherDevice:
         if joint_msg is None or not fresh(received):
             raise RuntimeError("fresh /joint_states lost during head_gesture")
         controllers, controllers_at = self._get("controllers")
-        if not fresh(controllers_at, 3.0) or not controllers:
+        if not fresh(controllers_at) or not controllers:
             raise RuntimeError("fresh controller_manager state lost during head_gesture")
         if controllers.get("head_forward_position_controller") != "active":
             raise RuntimeError("head_forward_position_controller is no longer active")
@@ -2010,9 +2008,7 @@ class PantherDevice:
             with self._head_lock:
                 if self._head_active is active:
                     self._head_active = None
-            if active["stop"].is_set():
-                self._head_gesture_gate.close(active["action_id"])
-            elif not self._head_gesture_gate.wait(
+            if not self._head_gesture_gate.wait(
                 active["action_id"], HEAD_GESTURE_RESPONSE_BARRIER_S
             ):
                 print(

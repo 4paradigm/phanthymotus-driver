@@ -10,9 +10,18 @@ from contracts import (
     HEAD_GESTURE_CYCLES_DEFAULT,
     HEAD_GESTURE_CYCLES_MAX,
     HEAD_GESTURE_CYCLES_MIN,
+    HEAD_GESTURE_NOD_DEFAULT_DEG,
+    HEAD_GESTURE_NOD_MAX_DEG,
+    HEAD_GESTURE_NOD_MIN_DEG,
+    HEAD_GESTURE_SCAN_DEFAULT_DEG,
     HEAD_GESTURE_SCAN_HOLD_DEFAULT_S,
     HEAD_GESTURE_SCAN_HOLD_MAX_S,
     HEAD_GESTURE_SCAN_HOLD_MIN_S,
+    HEAD_GESTURE_SCAN_MAX_DEG,
+    HEAD_GESTURE_SCAN_MIN_DEG,
+    HEAD_GESTURE_SHAKE_DEFAULT_DEG,
+    HEAD_GESTURE_SHAKE_MAX_DEG,
+    HEAD_GESTURE_SHAKE_MIN_DEG,
     head_gesture_amplitude_bounds_deg,
     head_gesture_completion_timeout_s,
     odom_interface,
@@ -514,13 +523,26 @@ def build_plugins(config, namespace, device):
     if on("head_gesture"):
         head_cfg = {**enabled.get("head", {}), **enabled.get("head_gesture", {})}
         head_limits = device.schema_joint_limits_deg() or {}
-        bounds = head_gesture_amplitude_bounds_deg(head_cfg, head_limits)
+        try:
+            bounds = head_gesture_amplitude_bounds_deg(head_cfg, head_limits)
+            timeout_s = head_gesture_completion_timeout_s(head_cfg, head_limits)
+        except (ValueError, TypeError, RuntimeError):
+            # Fall back to safe static hints so a misconfigured head block never
+            # prevents the rest of the bundle from registering; dispatch still
+            # validates config, bundled URDF, and live URDF strictly.
+            bounds = {
+                "nod": (HEAD_GESTURE_NOD_MIN_DEG, HEAD_GESTURE_NOD_MAX_DEG, HEAD_GESTURE_NOD_DEFAULT_DEG),
+                "shake": (HEAD_GESTURE_SHAKE_MIN_DEG, HEAD_GESTURE_SHAKE_MAX_DEG, HEAD_GESTURE_SHAKE_DEFAULT_DEG),
+                "scan": (HEAD_GESTURE_SCAN_MIN_DEG, HEAD_GESTURE_SCAN_MAX_DEG, HEAD_GESTURE_SCAN_DEFAULT_DEG),
+            }
+            timeout_s = 90
         nod_min, nod_max, nod_default = bounds["nod"]
         shake_min, shake_max, shake_default = bounds["shake"]
         scan_min, scan_max, scan_default = bounds["scan"]
-        low_speed = head_cfg.get("low_speed_deg_s", 10.0)
-        high_speed = head_cfg.get("high_speed_deg_s", 20.0)
-        timeout_s = head_gesture_completion_timeout_s(head_cfg, head_limits)
+        raw_low = head_cfg.get("low_speed_deg_s", 10.0)
+        raw_high = head_cfg.get("high_speed_deg_s", 20.0)
+        low_speed = float(raw_low) if isinstance(raw_low, (int, float)) and not isinstance(raw_low, bool) and raw_low > 0 else 10.0
+        high_speed = float(raw_high) if isinstance(raw_high, (int, float)) and not isinstance(raw_high, bool) and raw_high > 0 else 20.0
         schema = _action_schema(
             ["start", "info", "nod", "shake", "scan", "reset", "stop"],
             {
