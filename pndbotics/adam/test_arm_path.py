@@ -45,9 +45,11 @@ class Rig:
             return False
         values = [m.q for m in message.motor_cmd]
         assert len(values) == 31 and all(m.mode==1 for m in message.motor_cmd)
+        head = (device.ADAM_PRO_JOINTS.index("neckYaw"),
+                device.ADAM_PRO_JOINTS.index("neckPitch"))
         for i, (a,b) in enumerate(zip(self.last, values)):
             assert abs(a-b) <= math.radians(.200001)
-            if i not in IDX:
+            if i not in IDX and i not in head:
                 assert a == b
         self.last = values
         self.writes.append(tuple(values[i] for i in IDX))

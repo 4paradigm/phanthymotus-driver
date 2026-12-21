@@ -1744,6 +1744,7 @@ class ArmControlPlugin:
         self._head_target = {}
         self._head_span = 0.0
         self._head_started_at = 0.0
+        self._head_done = False
 
     @staticmethod
     def _joint_index(joint_name: str) -> int:
@@ -1851,6 +1852,9 @@ class ArmControlPlugin:
         # power interruption. Do not claim a successful handoff on this path.
         self._last_error = self._last_error or message
         self._cancel_air_hand()
+        self._head_start = {}
+        self._head_target = {}
+        self._head_done = False
         self._prepared = None
         self._settled_since = None
         self._changed.notify_all()
@@ -2101,6 +2105,9 @@ class ArmControlPlugin:
         self._pending_takeover["rejection"] = error
         self._pending_takeover = None
         self._active = self._streaming = self._terminal = False
+        self._head_start = {}
+        self._head_target = {}
+        self._head_done = False
         self._target_q.clear()
         self._seg_start.clear()
         self._tolerances.clear()
@@ -2171,6 +2178,7 @@ class ArmControlPlugin:
                     if head_u >= 1.0:
                         self._head_start = {}
                         self._head_target = {}
+                        self._head_done = True
                 for i in self._seg_start:
                     if self._terminal and abs(current[i] - self._seg_current[i]) > self._TERMINAL_INCREMENT + 1e-10:
                         self._fault("terminal increment exceeded")
@@ -2423,6 +2431,9 @@ class ArmControlPlugin:
                 self._prepared = None
                 if self._pending_takeover is not None and not self._last_error:
                     self._cancel_takeover_locked(self._error("ARM_INTERRUPTED", "Stopped before takeover"))
+                self._head_start = {}
+                self._head_target = {}
+                self._head_done = False
                 if not self._active and not shutdown and not self._last_error:
                     return {"success": True, "state": "idle"}
                 if self._active and not self._last_error:
@@ -2476,6 +2487,9 @@ class ArmControlPlugin:
             if (type(hold_segment) is not int or hold_segment != self._segment_id
                     or self._phase(now) != "STABLE_OFFSET"):
                 return self._error("HOLD_UNAVAILABLE", "No eligible measured offset for this segment")
+        elif self._active and not self._target_q and self._head_done:
+            # 头-only 保持态：无需手臂到位判定，直接检查静稳与限位
+            return self._measurement_error()
         elif self._active and not self._settled(now):
             phase = self._phase(now)
             if phase == "INTERPOLATING":
@@ -2516,6 +2530,10 @@ class ArmControlPlugin:
             error = self._ready_error()
             if error:
                 return error
+            # 首次接管复用全身静稳/限位检查（速度超限会被拒绝）
+            error = self._measurement_error()
+            if error:
+                return error
             if not self._power_ok():
                 return self._error("POWER_UNCONFIRMED",
                                    "PAC emergency-stop status unknown, stale or active")
@@ -2525,18 +2543,26 @@ class ArmControlPlugin:
                 return self._error("ARM_STOPPED", "Start the feedback and writer threads first")
             if not self._active:
                 # 头-only 首次接管：持有当前全身姿态，进入 terminal 会话。
+                # 首帧从当前实测姿态连续开始，不设置 _accepted_id（由 writer 首帧后赋值）。
                 self._hold_q = self._current_q.copy()
                 self._seg_current = self._current_q.copy()
+                self._last_write_at = None
                 self._active = True
                 self._streaming = True
                 self._terminal = True
-                self._segment_id += 1
-                self._accepted_id = self._segment_id
-                self._last_write_at = None
+            self._segment_id += 1
+            self._final_at = self._settled_since = None
+            self._elapsed = 0.0
             self._head_start = {i: self._seg_current[i] for i in targets}
             self._head_target = dict(targets)
-            self._head_span = max(float(preferred_span or self._DEFAULT_TRANSITION_SECONDS),
-                                  1.0 / self._rate_hz)
+            self._head_done = False
+            # 五次平滑峰值 1.875，单帧最大 _TERMINAL_INCREMENT（0.2°），据此自动最短时长
+            distance = max(abs(goal - self._head_start[i]) for i, goal in self._head_target.items())
+            limit = self._TERMINAL_INCREMENT * self._rate_hz
+            requested = (self._DEFAULT_TRANSITION_SECONDS if preferred_span is None
+                         else max(0.1, preferred_span))
+            self._head_span = (max(requested, self._EASE_PEAK_RATE * distance / limit)
+                               if distance else 0.25)
             self._head_started_at = now
             self._changed.notify_all()
         return {"success": True, "state": "active", "action": "set_head",
@@ -2587,7 +2613,7 @@ class ArmControlPlugin:
             if error:
                 return error
             actual = tuple(self._current_q[i] for i in ids)
-            if self._active:
+            if self._active and self._target_q:
                 if (set(self._target_q) != set(ids) or
                         any(abs(self._seg_current[i]-y) > math.radians(.00001)
                             for i,y in zip(ids, previous))):
@@ -2883,13 +2909,20 @@ class ArmControlPlugin:
         with self._changed:
             now = time.monotonic()
             fresh = self._fresh(now)
-            tracking = bool(self._active and self._terminal and self._target_q and
-                            fresh and not self._last_error and self._release_started_at is None)
-            responses = dict(self._responses()) if tracking and self._fixed_arrival else {}
+            head_only = bool(not self._target_q and self._head_done)
+            tracking = bool(self._active and self._terminal
+                            and (self._target_q or head_only)
+                            and fresh and not self._last_error
+                            and self._release_started_at is None)
+            responses = (dict(self._responses()) if tracking and self._fixed_arrival
+                         and self._target_q else {})
             phase = self._phase(now)
+            if head_only:
+                phase = "AT_TARGET"   # 头-only 保持态：头部到位，可自然续接手臂
             offsets = set(self._misses()) if phase == "OFFSET_WARNING" else set()
             worker = bool(self._thread and self._thread.is_alive())
-            block = self._step_error(now) if tracking else None
+            # 头-only 保持态不经过手臂 _step_error 的到位/静稳判定，视为可续发
+            block = None if head_only else (self._step_error(now) if tracking else None)
             ready = tracking and worker and block is None
             joints = {}
             for key, (label, name, lo, hi) in ARM_JOINT_CONTROLS.items():
@@ -2944,7 +2977,8 @@ class ArmControlPlugin:
                 "state": ("error" if self._last_error else "releasing" if self._release_started_at
                           else "active" if self._active else "idle"),
                 "owner": "terminal" if self._terminal else "card" if self._active else None,
-                "tracking_joint_count": len(self._target_q), "settled": self._settled(now),
+                "tracking_joint_count": (len(self._target_q) + (1 if head_only else len(self._head_target))),
+                "settled": (self._head_done if head_only else self._settled(now)),
                 # Completion is not an assertion of accuracy or permission to move.
                 # In fixed mode, a stable residual already has its own review handshake.
                 "segment_complete": bool(tracking and (
@@ -2954,12 +2988,13 @@ class ArmControlPlugin:
                                   if self._joint_index(name) in offsets] if offsets else [],
                 "arrival_mode": ("fixed" if self._fixed_arrival else
                                  "hold" if self._hold_record else "precise") if tracking else None,
-                "within_tolerance": not self._misses() if tracking else None,
-                "moving": (self._final_at is None or any(
-                    abs(self._current_dq[i]) > self._ARRIVAL_SPEED for i in self._target_q)
+                "within_tolerance": (True if head_only else not self._misses()) if tracking else None,
+                "moving": (False if head_only else (self._final_at is None or any(
+                    abs(self._current_dq[i]) > self._ARRIVAL_SPEED for i in self._target_q))
                     if tracking else None),
-                "motion_observed": (True if self._path and self._path.observed else
-                                    "moved" in responses.values() if responses else None),
+                "motion_observed": (True if head_only else
+                                    (True if self._path and self._path.observed else
+                                     "moved" in responses.values() if responses else None)),
                 "ready_for_next": ready,
                 "next_block": None if ready else (block or {"code": "ARM_STOPPED" if not worker else phase}),
                 "hold_record": dict(self._hold_record) if self._hold_record and self._active else None,
