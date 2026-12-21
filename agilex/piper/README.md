@@ -1,8 +1,8 @@
-# PiPER Arm control, Joints and On camera
+# PiPER Arm control and feedback sensors
 
-The current bundle provides three canvas cards: **Arm control** (`arm_control`),
-**Joints** (`joints`) and **On camera** (`piper_camera_live`). Joints and On camera
-are independent read-only sensors. They share the existing driver lifecycle and
+The current bundle provides **Arm control** (`arm_control`), **Joints** (`joints`),
+**End-effector feedback** (`eef_feedback`) and **On camera** (`piper_camera_live`).
+The three sensors are independent and read-only. They share the existing driver lifecycle and
 keep monitoring when the control card stops. No Parameters or
 `state/parameters` stream is published; **Get status** returns feedback, limits,
 motor state, faults, capabilities and actual task outcomes.
@@ -46,6 +46,26 @@ stopping latency require separate supervised acceptance.
 Joints publishes the official PiPER chain at 10 Hz, with measured radians and
 stale-feedback freezing. `model` returns `{"urdf":"..."}`. Finger translation is
 not animated by the current Core; real opening width is available in Get status.
+End-effector feedback publishes at up to 10 Hz on
+`/<namespace>/piper/state/eef_feedback` (default `/agilex/piper/state/eef_feedback`),
+using ROS2 `std_msgs/msg/String` and the `data/json` format. Each message contains
+the measured SDK pose:
+
+```json
+{"timestamp": 1797858000.123, "timestamp_ms": 1797858000123, "frame_id": "base_link", "reference": "sdk_end_pose", "position_m": [0.2, 0.0, 0.25], "orientation_xyzw": [0.0, 0.0, 0.0, 1.0]}
+```
+
+`timestamp` is the SDK feedback time in Unix seconds (the oldest constituent
+CAN frame where available). `timestamp_ms` carries the same measurement time
+in Unix milliseconds, matching FR3 and CRA sensor timestamp conventions.
+Position is in metres and orientation is a unit
+XYZW quaternion using the SDK roll/pitch/yaw convention Rz Ry Rx. The pose
+reference is the SDK end pose; a calibrated gripper-tip TCP is a separate
+reference. The sensor shares the existing CAN listener and can be started or
+stopped independently through its sensor lifecycle. Invalid, stale (>0.5 s)
+and duplicate samples are suppressed; inspect sensor Info for the latest
+publication or connection error.
+
 On camera publishes the existing JPEG topic when its configured live stream and
 camera permission are enabled. Optional photo capture/import remains available.
 
