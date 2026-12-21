@@ -213,6 +213,26 @@ def preview(card, action="look_around", **kwargs):
     return result
 
 
+@pytest.mark.parametrize("target", [-90, -17.25, 0, 90])
+def test_visible_reference_compares_one_hardware_sample_only(modules, monkeypatch, target):
+    check, card = modules
+    fake_reader(monkeypatch, check, encode([frame(i) for i in range(3)]))
+    c = card.WaistControlPlugin({}, "test", None)
+    result = await_check(c, {"angle_deg": target})
+    assert result["state"] == "sampled" and result["reference_deg"] == target
+    assert result["last_waist_deg_right_positive"] == 30
+    assert result["delta_from_sample_deg"] == target - 30
+    assert not result["hardware_command"] and not result.get("preview_only")
+    assert not result["position_verified"] and "angle_verified" not in result
+    assert f"目标 {target:g}°" in c.dispatch("info", {})["description"]
+    blank = await_check(c)
+    assert "reference_deg" not in blank and "delta_from_sample_deg" not in blank
+    fake_reader(monkeypatch, check, encode([dict(frame(i), errors=[1]+[0]*20) for i in range(3)]))
+    flagged = await_check(c, {"angle_deg": target})
+    assert flagged["state"] == "attention" and "delta_from_sample_deg" not in flagged
+    assert "目标减实测" not in c.dispatch("info", {})["description"]
+
+
 def test_read_only_isolated_from_angle_backend_and_previous_motion(modules, monkeypatch):
     check, card = modules
     fake_reader(monkeypatch, check, encode(standing_frames()))
@@ -223,6 +243,7 @@ def test_read_only_isolated_from_angle_backend_and_previous_motion(modules, monk
     result = await_check(c, {"backend":"sdk", "confirm":True, "angle_deg":999,
                                   "path":"/etc/passwd", "action_id":"untrusted"})
     assert result["state"] == "sampled" and result["last_waist_deg_right_positive"] == 30
+    assert result["reference_ignored"] and "reference_deg" not in result
     assert result["median_arrival_gap_ms"] == 300 and result["source_stamp_unit"] == "unknown"
     assert result["unique_frames"] == 3 and result["workmodes"] == [2]
     assert not result["position_verified"] and not result["standing_waist_supported"]

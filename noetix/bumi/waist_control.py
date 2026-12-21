@@ -73,18 +73,25 @@ class WaistControlPlugin:
         with self._lock:
             preview = self._backend == "simulation"
             slots = dict(self._slots)
-        title = "Bumi 转腰（只读检查）"
-        description = ("Bumi 转腰默认只读检查。齿轮可绑定本机已核实的转腰示教。"
-                       "无任意角度直控，不用整机转向代替。"
-                       if self._playback else "Bumi 转腰只读检查。真机示教需要高层控制器与 loco 卡。")
+        title = "Bumi 转腰（只读测角）"
+        unavailable = "未绑定示教" if self._playback else "缺高层控制器或 loco"
+        description = (f"Bumi 转腰当前只读，{unavailable}。可填目标角度并用 check 测量实际腰角和差值。"
+                       "本机示教只能按已验证的编号回放，不能直接控制任意腰角。")
         actions = {
-            "check": ("真机只读检查", "仅读取关节与 IMU，约 4 秒，不驱动机器人"),
+            "check": ("测腰角，不动作", "仅读取关节与 IMU，约 4 秒。可选填角度，核对目标和实测值之差"),
             "info": ("状态", "查看腰部反馈和上次检查。用户要求双脚不动只转腰时，查询能力并如实说明，不能报告已经转动。"),
             "start": ("准备", "准备卡片，不执行动作"),
             "stop": ("停止", "取消当前检查或模拟"),
         }
         completion = ["check"]
-        properties = {}
+        # Canvas hides every field absent from the selected action's params.
+        # Keep the angle on the first, non-actuating view, even with no SDK.
+        properties = {"angle_deg": {
+            "type": "number", "minimum": -90, "maximum": 90,
+            "description": f"−90° 至 90°，右正左负。{unavailable}，只测角",
+        }}
+        actions["run"] = (f"转腰（{unavailable}）", f"{unavailable}，无法执行转腰。请先查询 info")
+        actions["reset"] = ("退出示教（未启用）", "未启用示教，不会执行回正")
         if slots:
             title = "Bumi 转腰（真机示教）"
             available = "、".join(f"{a:g}°" for a in sorted(slots))
@@ -93,8 +100,7 @@ class WaistControlPlugin:
             actions["run"] = ("真机转腰", "仅播放现场确认的已绑定示教。请核对角度、编号及周围安全")
             actions["reset"] = ("退出并核对回正", "只退出本卡播放，忽略角度。现场确认站稳和双脚位置")
             actions["stop"] = ("中断", "阻止尚未发出的动作，已下发时须现场确认并用 reset 退出")
-            properties["angle_deg"] = {"type": "number", "minimum": -90, "maximum": 90,
-                                       "description": f"只能填写已绑定角度 {available}，向右为正"}
+            properties["angle_deg"]["description"] = f"右正左负。run 仅可选 {available}，check 可留空"
             # Canvas retains values across actions and stale tabs. Bind the
             # confirmation to both the angle and this robot's recording ID.
             choices = {"no": "未确认", **{f"{a:g}={i}": f"确认转腰 {a:g}°（示教 {i}）"
@@ -111,8 +117,7 @@ class WaistControlPlugin:
             description = ("Bumi 转腰卡比较腰角读数与看向目标，完成仅指比较结束。当前仅模拟，不驱动真机、不采集画面。"
                            "只有明确要求模拟时才预览。真机转腰请求请查询能力，不用于走动或整机转向。"
                            "每次动作自动检查静止站姿。说明未执行的原因，不改用底盘或自动起身。")
-            properties["angle_deg"] = {"type": "number", "minimum": -90, "maximum": 90,
-                                       "description": "绝对腰角 −90° 至 90°，右转为正"}
+            properties["angle_deg"]["description"] = "绝对腰角 −90° 至 90°，右转为正。仅模拟"
             actions["run"] = ("模拟转腰", "仅模拟指定的绝对腰角，右正左负，不驱动真机")
             actions["reset"] = ("模拟回正", "仅模拟回正到 0°，不驱动真机")
             for name, (label, hint, _) in LOOKS.items():
@@ -124,8 +129,8 @@ class WaistControlPlugin:
                       for name, (label, _) in actions.items()],
         }
         params = {k: {"params": [], "description": hint} for k, (_, hint) in actions.items()}
-        if "run" in params:
-            params["run"].update(params=["angle_deg"], required=["angle_deg"])
+        params["check"]["params"] = ["angle_deg"]
+        params["run"].update(params=["angle_deg"], required=["angle_deg"])
         if slots:
             for name in ("run", "reset"):
                 fields = (["angle_deg"] if name == "run" else []) + ["confirm"]
@@ -342,11 +347,18 @@ class WaistControlPlugin:
             return "无法核对底盘状态"
         return None
 
-    def _capture_for(self, action, angles):
+    def _capture_for(self, action, angles, *, reference=None):
         # The diagnostic and every Canvas/DecisionCore preview share one slot.
         # No previous check, controller cache or caller-supplied posture is trusted.
         flags = {"action": action, "hardware_command": False,
                  "position_verified": False, "standing_waist_supported": False}
+        if action == "check" and reference is not None:
+            try:
+                flags["reference_deg"] = target_angle("run", reference)
+            except (ValueError, OverflowError):
+                # A diagnostic must remain usable after switching from a
+                # different action with an invalid residual input.
+                flags["reference_ignored"] = True
         with self._lock:
             if self._busy:
                 return {"state": "busy", "message": "卡片正在执行。", **flags}
@@ -417,6 +429,16 @@ class WaistControlPlugin:
         except Exception:
             report = {"state": "unavailable", "reason": "CHECK_FAILED",
                       "message": "只读检查失败。未下发动作，请核对采集组件。"}
+        if flags["action"] == "check" and report.get("state") == "sampled":
+            sample = report.get("last_waist_deg_right_positive")
+            if "reference_deg" in flags and sample is not None:
+                target = flags["reference_deg"]
+                delta = round(target - sample, 2)
+                report = {**report, "delta_from_sample_deg": delta,
+                          "message": (f"只读测角。目标 {target:g}°，实测 {sample:.2f}°，"
+                                      f"目标减实测 {delta:+.2f}°。未执行转腰。" + report["message"])}
+            elif flags.get("reference_ignored"):
+                report = {**report, "message": "目标角度无效，仅检查反馈。" + report["message"]}
         if angles:
             try:
                 preview = self._preview(report, angles, cancel)
@@ -543,7 +565,7 @@ class WaistControlPlugin:
                     self._configure({"simulation": False, "instance_id": self._preview_owner})
                 return self.stop()
         if action == "check":
-            return self._capture_for(action, ())
+            return self._capture_for(action, (), reference=args.get("angle_deg"))
         if action == "info":
             with self._lock:
                 status = self._status()
@@ -574,6 +596,18 @@ class WaistControlPlugin:
         with self._lock:
             if self._slots and action in ("run", "reset"):
                 return self._admit_real(action, args)
+            if self._backend == "read_only" and action in ("run", "reset"):
+                try:
+                    target = target_angle(action, args.get("angle_deg"))
+                except (ValueError, OverflowError):
+                    return self._refuse("请填写 −90° 到 90° 的数字，右正左负")
+                if not self._playback:
+                    reason = "高层控制器或 loco 不可用，当前只能测角"
+                elif action == "reset":
+                    reason = "本卡没有持有播放，不能通过退出示教回正"
+                else:
+                    reason = "未绑定本机已验证的示教。当前 SDK 无独立腰角直控，请勿猜编号"
+                return {**self._refuse(reason), "target_deg": target, "backend": "read_only"}
             # DecisionCore includes a card id. The single-instance actuator's
             # manual Execute button sends only the visible action arguments.
             if self._backend != "simulation" or (

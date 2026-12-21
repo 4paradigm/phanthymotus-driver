@@ -151,7 +151,7 @@ def test_canvas_actions_and_lifecycle_never_reuse_a_saved_mode(standing):
     assert "mode" not in schema["inputSchema"]["properties"]
     assert schema["inputSchema"]["properties"]["action"]["enum"] == [
         "check", "info", "start", "stop", "run", "reset", *LOOKS]
-    assert schema["inputSchema"]["x-action-params"]["check"]["params"] == []
+    assert schema["inputSchema"]["x-action-params"]["check"]["params"] == ["angle_deg"]
     assert schema["inputSchema"]["properties"]["angle_deg"]["minimum"] == -90
     assert schema["inputSchema"]["properties"]["angle_deg"]["maximum"] == 90
 
@@ -236,7 +236,7 @@ def test_real_http_mcp_contract_for_canvas_actions(monkeypatch, standing, previe
         tools = rpc("tools/list", {})["result"]["tools"]
         assert [(t["name"], t["type"]) for t in tools] == [("waist_control", "actuator")]
         assert "转腰" in tools[0]["description"]
-        assert "run" not in tools[0]["inputSchema"]["x-action-params"]
+        assert "run" in tools[0]["inputSchema"]["x-action-params"]
         assert "只读" in tools[0]["title"]
 
         def call(arguments):
@@ -246,9 +246,7 @@ def test_real_http_mcp_contract_for_canvas_actions(monkeypatch, standing, previe
         main._bundle._plugins[0]._notify = lambda *event: standing.put(event)
         if not preview:
             schema = tools[0]["inputSchema"]
-            assert schema["properties"]["action"]["enum"] == ["check", "info", "start", "stop"]
-            assert "angle_deg" not in schema["properties"]
-            assert set(schema["x-action-params"]) == {"check", "info", "start", "stop"}
+            assert_default_form(schema)
             info = call({"action": "info", "simulation": True})
             assert info["backend"] == "read_only" and info["standing_waist_supported"] is False
             for action in ("run", "reset", *LOOKS):
@@ -331,7 +329,8 @@ def test_single_card_manual_execute_and_new_instance_default(standing):
     assert finish(card, "run", {"angle_deg": 30})["sequence_deg"] == [30]
     assert card.dispatch("look_right", {"instance_id": "other"})["state"] == "error"
     assert card.dispatch("start", {"instance_id": "new"})["backend"] == "read_only"
-    assert "run" not in card.get_tool()["inputSchema"]["x-action-params"]
+    assert_default_form(card.get_tool()["inputSchema"])
+    assert card.dispatch("run", {"angle_deg": 30})["state"] == "error"
     card.dispatch("config", {"instance_id": "new", "simulation": True})
     card.dispatch("stop", {"instance_id": "new"})
     assert card.dispatch("run", {"angle_deg": 30})["state"] == "error"
@@ -420,12 +419,24 @@ def test_waist_image_excludes_sender_and_low_level_binding():
     assert not (BUMI / "waist_worker.py").exists()
 
 
+def assert_default_form(schema):
+    props = schema["properties"]
+    actions = schema["x-action-params"]
+    assert set(props) == {"angle_deg", "action"}
+    assert props["angle_deg"]["type"] == "number"
+    assert (props["angle_deg"]["minimum"], props["angle_deg"]["maximum"]) == (-90, 90)
+    assert props["action"]["enum"] == ["check", "info", "start", "stop", "run", "reset"]
+    assert set(actions) == set(props["action"]["enum"])
+    assert actions["check"]["params"] == ["angle_deg"] and not actions["check"].get("required")
+    assert actions["run"]["params"] == actions["run"]["required"] == ["angle_deg"]
+    assert actions["reset"]["params"] == []
+    assert schema["x-completion"] == {"actions": ["check"], "timeout": 15}
+
+
 def test_read_only_rejects_every_preview_even_with_argument_override():
     card = card_module.WaistControlPlugin({}, "test", None)
     schema = card.get_tool()["inputSchema"]
-    assert schema["properties"]["action"]["enum"] == ["check", "info", "start", "stop"]
-    assert schema["x-completion"] == {"actions": ["check"], "timeout": 15}
-    assert set(schema["properties"]) == {"action"}
+    assert_default_form(schema)
     for action in ("run", "reset", *LOOKS):
         reply = card.dispatch(action, {"backend": "simulation", "angle_deg": 1})
         assert reply["state"] == "error" and reply["hardware_command"] is False
@@ -447,6 +458,7 @@ def test_bundle_requires_explicit_preview_configuration(monkeypatch, tmp_path, s
         config_path.write_text(original, encoding="utf-8")
         legacy = main.BumiDeviceBundle(main._load_config(), "test", None, None, None)
         assert [t["name"] for t in legacy.get_all_tools()] == ["waist_control"]
+        assert_default_form(legacy.get_all_tools()[0]["inputSchema"])
         assert legacy.dispatch("waist_control", {"action": "info"})["backend"] == "read_only"
         assert legacy.dispatch("waist_control", {"action": "run"})["state"] == "error"
         assert config_path.read_text(encoding="utf-8") == original

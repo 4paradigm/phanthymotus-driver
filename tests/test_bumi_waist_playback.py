@@ -66,13 +66,32 @@ class Rig:
         self.card.response_sent(queued["action_id"])
         aid, status, result, tool = self.events.get(timeout=3)
         assert aid == queued["action_id"] == result["action_id"]
-        assert tool == "waist_control" and status == result["state"]
+        assert tool == "waist_control"
+        if result["action"] == "check":
+            assert status == "completed" and result["state"] == "sampled"
+        else:
+            assert status == result["state"]
         return result
 
 
 @pytest.fixture
 def rig(monkeypatch):
     return Rig(monkeypatch)
+
+
+def test_default_canvas_with_controller_never_authorizes_motion(rig):
+    schema = rig.card.get_tool()["inputSchema"]
+    assert schema["x-action-params"]["check"]["params"] == ["angle_deg"]
+    assert "未绑定示教" in schema["properties"]["angle_deg"]["description"]
+    assert rig.execute("check", RUN)["delta_from_sample_deg"] == 10
+    assert not rig.commands
+    for name, args, target in [("run", RUN, 10), ("reset", RESET, 0)]:
+        denied = rig.card.dispatch(name, args)
+        assert denied["state"] == "error" and not denied["hardware_command"]
+        assert denied["target_deg"] == target and not rig.commands
+    for angle in [91, -91, False, float("nan"), 10**400]:
+        assert "target_deg" not in rig.card.dispatch("run", {"angle_deg": angle})
+    assert not rig.commands and not rig.loco.is_moving()
 
 
 def test_zero_velocity_edges_and_exit(rig):
