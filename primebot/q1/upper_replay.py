@@ -1,4 +1,5 @@
 """Retiming measured arm paths on the Q1 MC interface, independent of PlayCustomMotion."""
+from collections import deque
 import json
 import math
 import os
@@ -17,6 +18,9 @@ CAPTURE_SECONDS = 30
 TRACKING_LIMIT = .10  # rad, hard stop for all ten joints
 SLOW_START = .035
 SLOW_FULL = .075
+HOLD_ENTER = .080
+HOLD_RELEASE = .055
+HOLD_TIMEOUT_NS = 500_000_000
 VELOCITY = 1.5  # Maximum retimed arm joint speed, rad/s
 DEFAULT_REPLAY_DIR = "/opt/phanthy-motus/data/q1_replays"
 NS = 1_000_000_000
@@ -173,6 +177,10 @@ class UpperReplay:
 
     def reset_stats(self):
         self.progress = {}
+        self.history = deque(maxlen=100)
+        self.hold_since = None
+        self.hold_count = 0
+        self.recovery_stamp = None
         self.gaps = [0] * 5
         self.max_gap_ms = self.max_tracking_rad = self.max_tick_ms = 0.
         self.rejected = self.consecutive_rejects = 0
@@ -307,6 +315,18 @@ class UpperReplay:
         if self.failure:
             result["error"] = self.failure
         result.update(self.progress)
+        if self.progress:
+            result["tracking_hold"] = self.playing and self.hold_since is not None
+        if self.failure in ("tracking_error", "tracking_hold_timeout") and self.history:
+            # Use the faulting joint throughout, even if another joint was worst earlier.
+            joint = UPPER.index(self.progress["tracking_joint"])
+            result["tracking_history"] = {
+                "joint": UPPER[joint],
+                "columns": ["elapsed_ms", "target_rad", "measured_rad", "abs_error_rad"],
+                "rows": [[round((t - self.started_ns) / 1e6, 1), round(q[joint], 6),
+                          round(y[joint], 6), round(abs(q[joint] - y[joint]), 6)]
+                         for t, q, y in self.history],
+            }
         result["output_enabled"] = self.output_enabled
         if not self.output_enabled:
             result["message"] = "硬件输出未启用，仅可采集和校验轨迹。ready 表示轨迹已通过校验，无法回放。"
@@ -485,6 +505,30 @@ class UpperReplay:
             if any((y - x) * (z - y) < 0 for x, y, z in zip(a, b, c)):
                 break
 
+    def _track(self, now, dt, tracking):
+        if tracking > TRACKING_LIMIT:
+            raise ValueError("tracking_error")
+        if self.hold_since is None and tracking >= HOLD_ENTER:
+            self.hold_since = now
+            self.hold_count += 1
+            self.recovery_stamp = None
+        if self.hold_since is not None:
+            if now - self.hold_since >= HOLD_TIMEOUT_NS:
+                raise ValueError("tracking_hold_timeout")
+            # Require two different valid observations below the lower threshold.
+            stamp = self.sample[0]
+            if tracking > HOLD_RELEASE:
+                self.recovery_stamp = None
+            elif self.recovery_stamp is None:
+                self.recovery_stamp = stamp
+            elif stamp > self.recovery_stamp:
+                self.hold_since = None
+            if self.hold_since is not None:
+                self.pace = 0.
+                return
+        lag = min(1., max(0., (tracking - SLOW_START) / (SLOW_FULL - SLOW_START)))
+        self.pace = min(1. - .75 * lag, self.pace + dt)
+
     def tick(self):
         try:
             now = self.clock()
@@ -524,16 +568,16 @@ class UpperReplay:
                                  position_s=pos / NS, elapsed_s=(now - self.started_ns) / NS,
                                  tracking_joint=UPPER[worst], tracking_rad=tracking,
                                  target_rad=target[worst], measured_rad=pose[worst],
-                                 tracking_scale=self.pace, feedback_age_ms=(now - self.sample[0]) / 1e6)
-            if tracking > TRACKING_LIMIT:
-                raise ValueError("tracking_error")
-            # Slow the next interval under lag. Recover gradually without skipping
-            # samples or accumulating a wall-clock catch-up on the next tick.
-            lag = min(1., max(0., (tracking - SLOW_START) / (SLOW_FULL - SLOW_START)))
-            self.pace = min(1. - .75 * lag, self.pace + dt)
-            self.progress["tracking_scale"] = self.pace
+                                 feedback_age_ms=(now - self.sample[0]) / 1e6)
+            self.history.append((now, target, pose))
+            try:
+                self._track(now, dt, tracking)
+            finally:
+                self.progress.update(tracking_scale=self.pace, hold_count=self.hold_count,
+                                     hold_ms=0 if self.hold_since is None else (now - self.hold_since) / 1e6)
+            # Keep sending the same validated target while path time is frozen.
             self.publish(target)
-            if pos >= self.frames[-1][0]:
+            if pos >= self.frames[-1][0] and self.hold_since is None:
                 self.tempo, self.state = None, "commands_sent"
         except Exception as exc:
             self.abort(str(exc))

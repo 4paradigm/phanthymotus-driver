@@ -594,8 +594,13 @@ transition, file import or robot-side save is performed.
    during alignment take effect on the trajectory. Recorded, loaded and
    commanded positions must satisfy the SDK joint limits.
    Tracking error above 0.035 rad progressively slows the path clock to
-   25% at 0.075 rad. Recovery is gradual. Above 0.10 rad the driver still
-   aborts immediately. These are experimental settings pending commissioning.
+   25% at 0.075 rad. At 0.080 rad the driver freezes path time and repeats
+   the validated target. It resumes gradually after two distinct feedback
+   samples at or below 0.055 rad on every joint. Speed requests during the
+   hold affect subsequent playback only. A hold reaching 500 ms aborts with
+   tracking_hold_timeout. Above 0.10 rad the driver aborts immediately.
+   Stop, feedback, mode, timing and total duration checks remain active.
+   These settings are experimental and require hardware validation.
 4. While playing, use `motion_speed_control` with
    `{"action":"preset","preset":"0.5x"}` or
    `{"action":"set_speed","speed_scale":1.5}`. Use `info` or the UI-visible
@@ -610,7 +615,10 @@ transition, file import or robot-side save is performed.
 5. Select `status` on `action_recording` in the canvas or read the
    `replay` field of `action_recording.info`. On tracking_error check
    tracking_joint, target_rad, measured_rad, feedback_age_ms, phase and
-   position_s. The failed target was withheld. The speed card also returns
+   position_s. tracking_hold, hold_ms and hold_count describe catch-up.
+   For tracking_error and tracking_hold_timeout, tracking_history contains
+   up to 100 control ticks for the final worst joint, including the rejected
+   tick. Targets are computed values, not confirmation of publication. The speed card also returns
    these details after a fault. No Decision Core connection is needed for
    a direct card query.
    Use `action_recording.stop_replay` (UI-visible), `stop`, or `stop_playback`

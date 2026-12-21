@@ -230,7 +230,10 @@ class ReplayController:
                 return
             if state == 'error':
                 message = '回放异常终止；不确认机身已停止或到位。'
-                if sample.get('error') == 'tracking_error' and sample.get('tracking_joint'):
+                if sample.get('error') == 'tracking_hold_timeout':
+                    message = (f"回放未完成。等待关节跟上超时，当前最大偏差关节为 {sample.get('tracking_joint')}。"
+                               "已停止发送指令，请现场确认机身状态。")
+                elif sample.get('error') == 'tracking_error' and sample.get('tracking_joint'):
                     message = (f"回放未完成。{sample['tracking_joint']} 跟踪误差超过 0.10 rad，"
                                "已停止发送指令，请现场确认机身状态。")
                 self._complete_replay(run, 'error', {

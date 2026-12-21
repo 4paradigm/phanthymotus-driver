@@ -1,4 +1,5 @@
 import math
+from itertools import groupby
 import sys
 import threading
 import time
@@ -301,12 +302,67 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(positions[-1], 4.)
         self.assertLess(self.replay.max_tracking_rad, .10)
         arm = [q[2] - STAND[2] for q in self.commands]
-        peaks = [b for a, b, c in zip(arm, arm[1:], arm[2:]) if a < b >= c]
+        # A constant target during catch-up is not a direction reversal.
+        moving = [angle for angle, _ in groupby(arm)]
+        peaks = [b for a, b, c in zip(moving, moving[1:], moving[2:]) if a < b > c]
         self.assertEqual(len(peaks), 2)
         for peak in peaks:
             self.assertAlmostEqual(peak, 1.1, delta=.01)
         self.assertLessEqual(max(abs(a-b) for a, b in zip(arm, arm[1:])), .015000001)
         self.assertAlmostEqual(arm[-1], 0.)
+
+    def test_zjy_excerpt_lag_freezes_then_resumes_without_skipping_peak(self):
+        # Left roll from the user's printed trace, in ms and degrees.
+        # Remaining joints and feedback latency are synthetic.
+        samples = [(9520, 26.66), (9540, 27.39), (9580, 29.24), (9600, 30.24),
+                   (9620, 31.41), (9640, 32.44), (9660, 33.61), (9700, 35.92),
+                   (9740, 38.35), (9780, 40.94), (9800, 42.29), (9840, 44.89),
+                   (9880, 47.36), (9917, 49.56), (9940, 50.84), (9980, 52.99),
+                   (10020, 55.14), (10040, 56.01), (10080, 58.06), (10120, 60.35),
+                   (10160, 62.43), (10200, 64.70), (10240, 66.96), (10260, 68.10),
+                   (10300, 70.35), (10340, 72.47), (10380, 74.69), (10420, 76.84),
+                   (10460, 78.76), (10500, 80.63), (10540, 82.42), (10560, 83.15),
+                   (10580, 83.61), (10600, 83.87), (10639, 83.82), (10660, 83.61),
+                   (10700, 82.85), (10720, 82.24), (10740, 81.65), (10779, 79.72),
+                   (10819, 77.10), (10858, 74.11), (10880, 72.49), (10920, 68.81),
+                   (10960, 65.63)]
+        def pose(angle):
+            return STAND[:3] + (math.radians(angle),) + STAND[4:]
+
+        self.owner.dispatch("capture", {})
+        start = self.now + 20_000_000
+        for t, angle in samples:
+            self.now = start + (t - samples[0][0]) * 1_000_000
+            self.replay.observe(self.now, pose(angle))
+        self.assertEqual(self.owner.dispatch("finish", {})["state"], "ready")
+        self.now += 20_000_000
+        self.replay.observe(self.now, pose(26.66))
+        self.play()
+        for i in range(200):
+            self.now += 10_000_000
+            measured = self.commands[-1] if self.commands else pose(26.66)
+            self.replay.observe(self.now, pose(min(63.83, math.degrees(measured[3]))))
+            self.replay.tick()
+            if self.replay.info().get("tracking_hold") or not self.replay.playing:
+                break
+        self.assertIsNone(self.replay.failure)
+        frozen = self.replay.info()["position_s"]
+        target = self.commands[-1]
+        reply = self.speed.dispatch("preset", {"preset": "1.5x"})
+        self.assertEqual(reply["current_speed_scale"], 0.)
+        for _ in range(12):
+            self.now += 10_000_000
+            self.replay.observe(self.now, pose(63.83))
+            self.replay.tick()
+            self.assertEqual(self.commands[-1], target)
+            self.assertEqual(self.replay.info()["position_s"], frozen)
+        self.advance(1)
+        self.assertTrue(self.replay.info()["tracking_hold"])
+        self.advance(300)
+        self.assertEqual(self.replay.state, "commands_sent")
+        self.assertAlmostEqual(max(math.degrees(q[3]) for q in self.commands), 83.87)
+        self.assertAlmostEqual(math.degrees(self.commands[-1][3]), 65.63)
+        self.assertLessEqual(max(abs(a[3] - b[3]) for a, b in zip(self.commands, self.commands[1:])), .015000001)
 
     def test_stalled_arm_still_trips_and_speed_card_preserves_fault(self):
         self.play()
@@ -319,13 +375,62 @@ class ReplayTest(unittest.TestCase):
         count = len(self.commands)
         for action, args in [("status", {}), ("preset", {"preset": "2x"})]:
             reply = self.speed.dispatch(action, args)
-            self.assertEqual(reply["code"], "tracking_error")
+            self.assertEqual(reply["code"], "tracking_hold_timeout")
             self.assertEqual(reply["tracking_joint"], "left_shoulder_pitch_joint")
-            self.assertGreater(reply["tracking_rad"], .10)
+            self.assertLess(reply["tracking_rad"], .10)
+            self.assertEqual(reply["hold_ms"], 500)
+            trace = reply["tracking_history"]
+            self.assertEqual(trace["joint"], reply["tracking_joint"])
+            self.assertLessEqual(len(trace["rows"]), 100)
+            self.assertAlmostEqual(trace["rows"][-1][3], reply["tracking_rad"], places=5)
             self.assertLess(reply["position_s"], reply["duration_s"])
             self.assertFalse(reply["active"])
         self.advance(10)
         self.assertEqual(len(self.commands), count)
+
+    def enter_hold(self):
+        self.play()
+        self.now += 10_000_000
+        self.replay.observe(self.now, STAND[:3] + (STAND[3] - .085,) + STAND[4:])
+        self.replay.tick()
+        self.assertTrue(self.replay.info()["tracking_hold"])
+
+    def test_stop_during_hold_is_immediate(self):
+        self.enter_hold()
+        self.owner.dispatch("stop", {})
+        self.advance(10)
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(self.replay.state, "stopped")
+        self.assertFalse(self.replay.info()["tracking_hold"])
+
+    def test_hold_cannot_mask_stale_feedback(self):
+        self.enter_hold()
+        for _ in range(11):
+            self.now += 10_000_000
+            self.replay.tick()
+        self.assertEqual(self.replay.failure, "stale_joint_feedback")
+
+    def test_hold_cannot_mask_hard_tracking_loss(self):
+        self.enter_hold()
+        self.now += 10_000_000
+        self.replay.observe(self.now, STAND[:3] + (STAND[3] - .100328,) + STAND[4:])
+        self.replay.tick()
+        self.assertEqual(self.replay.failure, "tracking_error")
+        self.assertEqual(len(self.commands), 1)
+        trace = self.replay.info()["tracking_history"]
+        self.assertEqual(trace["joint"], "left_shoulder_roll_joint")
+        self.assertAlmostEqual(trace["rows"][-1][3], .100328)
+
+    def test_same_feedback_cannot_release_hold_twice(self):
+        self.enter_hold()
+        self.advance(1)
+        for _ in range(3):
+            self.now += 10_000_000
+            self.replay.tick()
+        self.assertTrue(self.replay.info()["tracking_hold"])
+        self.advance(1)
+        self.assertFalse(self.replay.info()["tracking_hold"])
+        self.assertEqual(len(set(self.commands)), 1)
 
     def test_slowdown_does_not_extend_wall_clock_deadline(self):
         self.play()
