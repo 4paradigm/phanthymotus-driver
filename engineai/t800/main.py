@@ -364,6 +364,8 @@ class T800DeviceBundle:
 
             teach_controller = T800ArmTeachController(config, ros2, state)
             teach_controller.set_interrupt_group(motion_interrupt_group)
+            if "joint_plan" in instances:
+                teach_controller.set_joint_plan(instances["joint_plan"])
             if p2p_enabled:
                 instance = Point2PointTeachPlugin(teach_controller)
                 motion_interrupt_group.register(

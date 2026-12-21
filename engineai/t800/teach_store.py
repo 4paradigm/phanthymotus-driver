@@ -1,4 +1,4 @@
-"""Persistent, arm-scoped SQLite storage for T800 taught points, sequences, and trajectories."""
+"""Persistent, group-scoped SQLite storage for T800 taught points, sequences, and trajectories."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 if __package__:
-    from .teach_dynamics import ARM_DOF, validate_side
+    from .teach_dynamics import group_dof, validate_side
 else:
-    from teach_dynamics import ARM_DOF, validate_side
+    from teach_dynamics import group_dof, validate_side
 
 
 def label(value: object) -> str:
@@ -27,9 +27,9 @@ def label(value: object) -> str:
     return cleaned
 
 
-def _validate_angles(angles: object) -> list[float]:
-    if not isinstance(angles, (list, tuple)) or len(angles) != ARM_DOF:
-        raise ValueError(f"关节角数组长度必须为 {ARM_DOF}")
+def _validate_angles(angles: object, *, dof: int) -> list[float]:
+    if not isinstance(angles, (list, tuple)) or len(angles) != dof:
+        raise ValueError(f"关节角数组长度必须为 {dof}")
     out: list[float] = []
     for value in angles:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -97,7 +97,7 @@ class TeachStore:
     def record(self, side: str, name: str, angles: list[float] | tuple[float, ...]) -> dict:
         side = validate_side(side)
         name = label(name)
-        clean_angles = _validate_angles(angles)
+        clean_angles = _validate_angles(angles, dof=group_dof(side))
         with closing(self.connect()) as db, db:
             try:
                 db.execute(
@@ -123,7 +123,7 @@ class TeachStore:
                         (side, name, index, point),
                     )
                 except sqlite3.IntegrityError as exc:
-                    raise ValueError(f"{side} 手臂没有点位 {point}") from exc
+                    raise ValueError(f"{side} 部位没有点位 {point}") from exc
         return {"side": side, "sequence": name, "points": clean_points}
 
     def get(self, side: str, kind: str, name: str) -> list[dict]:
@@ -150,7 +150,8 @@ class TeachStore:
                 raise ValueError("kind 必须是 point 或 sequence")
         if not rows:
             raise ValueError(f"未找到 {side} {kind} {name}")
-        return [{"name": point, "joints_deg": _validate_angles(json.loads(angles))} for point, angles in rows]
+        dof = group_dof(side)
+        return [{"name": point, "joints_deg": _validate_angles(json.loads(angles), dof=dof)} for point, angles in rows]
 
     def list(self, side: str) -> dict:
         side = validate_side(side)
@@ -221,10 +222,12 @@ class TeachStore:
             except (sqlite3.Error, OSError, RuntimeError, TypeError, ValueError) as exc:
                 errors.append(exc)
 
+        dof = group_dof(side)
+
         def append(t: float, angles: list[float] | tuple[float, ...]) -> None:
             if errors:
                 raise RuntimeError(f"录制写盘失败：{errors[0]}")
-            clean_angles = _validate_angles(angles)
+            clean_angles = _validate_angles(angles, dof=dof)
             try:
                 frames.put_nowait((float(t), clean_angles))
             except queue.Full:
@@ -307,7 +310,8 @@ class TeachStore:
     ) -> None:
         side = validate_side(side)
         name = label(name)
-        clean_samples = [(float(t), _validate_angles(q)) for t, q in samples]
+        dof = group_dof(side)
+        clean_samples = [(float(t), _validate_angles(q, dof=dof)) for t, q in samples]
         if len(clean_samples) < 2:
             raise ValueError("轨迹至少需要两帧")
         with closing(self.connect()) as db, db:
@@ -351,7 +355,8 @@ class TeachStore:
                 raise ValueError("轨迹录制不完整，已保留采样；请选择完整轨迹回放")
         if row is None:
             raise ValueError(f"未找到 {side} 轨迹 {name}")
-        return [(float(t), _validate_angles(q)) for t, q in json.loads(row[0])]
+        dof = group_dof(side)
+        return [(float(t), _validate_angles(q, dof=dof)) for t, q in json.loads(row[0])]
 
     def partial_summary(self, side: str, name: str) -> dict | None:
         side = validate_side(side)

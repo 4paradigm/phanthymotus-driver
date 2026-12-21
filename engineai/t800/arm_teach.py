@@ -1,4 +1,4 @@
-"""Single-arm gravity-compensated teaching cards (point2point_teach & trajectory_teach) for EngineAI T800."""
+"""Single-arm, dual-arm, and upper-body gravity-compensated teaching cards for EngineAI T800."""
 
 from __future__ import annotations
 
@@ -16,9 +16,13 @@ if __package__:
     from .control import action_schema
     from .teach_dynamics import (
         ARM_DOF,
-        ARM_INDICES,
         DEFAULT_DRAG_DAMPING,
         DEFAULT_GRAVITY_SCALE,
+        DEFAULT_HEAD_DRAG_DAMPING,
+        DEFAULT_HEAD_MAX_GRAVITY_TORQUE_NM,
+        DEFAULT_HEAD_PLAYBACK_DAMPING,
+        DEFAULT_HEAD_PLAYBACK_STIFFNESS,
+        DEFAULT_HEAD_VELOCITY_LIMIT_DEG_S,
         DEFAULT_LIMIT_MARGIN_RAD,
         DEFAULT_MAX_DRAG_SPEED_RAD_S,
         DEFAULT_MAX_GRAVITY_TORQUE_NM,
@@ -27,8 +31,18 @@ if __package__:
         DEFAULT_PLAYBACK_STIFFNESS,
         DEFAULT_SOFT_LIMIT_MARGIN_RAD,
         DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S,
+        DEFAULT_TORSO_DRAG_DAMPING,
+        DEFAULT_TORSO_MAX_GRAVITY_TORQUE_NM,
+        DEFAULT_TORSO_PLAYBACK_DAMPING,
+        DEFAULT_TORSO_PLAYBACK_STIFFNESS,
+        DEFAULT_TORSO_VELOCITY_LIMIT_DEG_S,
+        TEACH_GROUPS,
+        TEACH_INDICES,
         TORSO_JOINT_INDEX,
         T800ArmGravityModel,
+        compose_group_vector,
+        group_dof,
+        group_includes_head,
         validate_side,
     )
     from .teach_store import TeachStore, label
@@ -46,9 +60,13 @@ else:
     from control import action_schema
     from teach_dynamics import (
         ARM_DOF,
-        ARM_INDICES,
         DEFAULT_DRAG_DAMPING,
         DEFAULT_GRAVITY_SCALE,
+        DEFAULT_HEAD_DRAG_DAMPING,
+        DEFAULT_HEAD_MAX_GRAVITY_TORQUE_NM,
+        DEFAULT_HEAD_PLAYBACK_DAMPING,
+        DEFAULT_HEAD_PLAYBACK_STIFFNESS,
+        DEFAULT_HEAD_VELOCITY_LIMIT_DEG_S,
         DEFAULT_LIMIT_MARGIN_RAD,
         DEFAULT_MAX_DRAG_SPEED_RAD_S,
         DEFAULT_MAX_GRAVITY_TORQUE_NM,
@@ -57,8 +75,18 @@ else:
         DEFAULT_PLAYBACK_STIFFNESS,
         DEFAULT_SOFT_LIMIT_MARGIN_RAD,
         DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S,
+        DEFAULT_TORSO_DRAG_DAMPING,
+        DEFAULT_TORSO_MAX_GRAVITY_TORQUE_NM,
+        DEFAULT_TORSO_PLAYBACK_DAMPING,
+        DEFAULT_TORSO_PLAYBACK_STIFFNESS,
+        DEFAULT_TORSO_VELOCITY_LIMIT_DEG_S,
+        TEACH_GROUPS,
+        TEACH_INDICES,
         TORSO_JOINT_INDEX,
         T800ArmGravityModel,
+        compose_group_vector,
+        group_dof,
+        group_includes_head,
         validate_side,
     )
     from teach_store import TeachStore, label
@@ -247,32 +275,143 @@ class T800ArmTeachController:
             teach_cfg.get("velocity_limits_deg_s", DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S),
             "arm_teach.velocity_limits_deg_s",
         )
+        torso_vel_limit = _finite_number(
+            teach_cfg.get("torso_velocity_limit_deg_s", DEFAULT_TORSO_VELOCITY_LIMIT_DEG_S),
+            "arm_teach.torso_velocity_limit_deg_s",
+            minimum=1.0,
+            maximum=360.0,
+        )
+        head_vel_limits = _positive_vector(
+            teach_cfg.get("head_velocity_limits_deg_s", DEFAULT_HEAD_VELOCITY_LIMIT_DEG_S),
+            "arm_teach.head_velocity_limits_deg_s",
+            count=2,
+        )
         self._max_gravity_torque_nm = _positive_vector(
             teach_cfg.get("max_gravity_torque_nm", DEFAULT_MAX_GRAVITY_TORQUE_NM),
             "arm_teach.max_gravity_torque_nm",
         )
-        self._playback_stiffness = {
-            "left": _positive_vector(
-                teach_cfg.get("left_playback_stiffness", DEFAULT_PLAYBACK_STIFFNESS["left"]),
-                "arm_teach.left_playback_stiffness",
-            ),
-            "right": _positive_vector(
-                teach_cfg.get("right_playback_stiffness", DEFAULT_PLAYBACK_STIFFNESS["right"]),
-                "arm_teach.right_playback_stiffness",
-            ),
-        }
-        self._playback_damping = _positive_vector(
+        torso_max_torque = _finite_number(
+            teach_cfg.get("torso_max_gravity_torque_nm", DEFAULT_TORSO_MAX_GRAVITY_TORQUE_NM),
+            "arm_teach.torso_max_gravity_torque_nm",
+            minimum=0.1,
+            maximum=50.0,
+        )
+        head_max_torque = _positive_vector(
+            teach_cfg.get("head_max_gravity_torque_nm", DEFAULT_HEAD_MAX_GRAVITY_TORQUE_NM),
+            "arm_teach.head_max_gravity_torque_nm",
+            count=2,
+        )
+        left_kp = _positive_vector(
+            teach_cfg.get("left_playback_stiffness", DEFAULT_PLAYBACK_STIFFNESS["left"]),
+            "arm_teach.left_playback_stiffness",
+        )
+        right_kp = _positive_vector(
+            teach_cfg.get("right_playback_stiffness", DEFAULT_PLAYBACK_STIFFNESS["right"]),
+            "arm_teach.right_playback_stiffness",
+        )
+        torso_kp = _finite_number(
+            teach_cfg.get("torso_playback_stiffness", DEFAULT_TORSO_PLAYBACK_STIFFNESS),
+            "arm_teach.torso_playback_stiffness",
+            minimum=1.0,
+            maximum=500.0,
+        )
+        head_kp = _positive_vector(
+            teach_cfg.get("head_playback_stiffness", DEFAULT_HEAD_PLAYBACK_STIFFNESS),
+            "arm_teach.head_playback_stiffness",
+            count=2,
+        )
+        arm_kd = _positive_vector(
             teach_cfg.get("playback_damping", DEFAULT_PLAYBACK_DAMPING),
             "arm_teach.playback_damping",
         )
-        # Validate limit margins early against URDF.
-        for arm_side in ("left", "right"):
-            self._model.limits_deg(arm_side, margin_rad=self._limit_margin_rad)
+        torso_kd = _finite_number(
+            teach_cfg.get("torso_playback_damping", DEFAULT_TORSO_PLAYBACK_DAMPING),
+            "arm_teach.torso_playback_damping",
+            minimum=0.1,
+            maximum=50.0,
+        )
+        head_kd = _positive_vector(
+            teach_cfg.get("head_playback_damping", DEFAULT_HEAD_PLAYBACK_DAMPING),
+            "arm_teach.head_playback_damping",
+            count=2,
+        )
+        arm_drag_kd = _positive_vector(
+            teach_cfg.get("drag_damping", DEFAULT_DRAG_DAMPING),
+            "arm_teach.drag_damping",
+        )
+        torso_drag_kd = _finite_number(
+            teach_cfg.get("torso_drag_damping", DEFAULT_TORSO_DRAG_DAMPING),
+            "arm_teach.torso_drag_damping",
+            minimum=0.1,
+            maximum=50.0,
+        )
+        head_drag_kd = _positive_vector(
+            teach_cfg.get("head_drag_damping", DEFAULT_HEAD_DRAG_DAMPING),
+            "arm_teach.head_drag_damping",
+            count=2,
+        )
+
+        self._velocity_limits_by_group = {
+            group: compose_group_vector(
+                group,
+                left=self._velocity_limits_deg_s,
+                right=self._velocity_limits_deg_s,
+                torso=torso_vel_limit,
+                head=head_vel_limits,
+            )
+            for group in TEACH_GROUPS
+        }
+        self._max_gravity_torque_by_group = {
+            group: compose_group_vector(
+                group,
+                left=self._max_gravity_torque_nm,
+                right=self._max_gravity_torque_nm,
+                torso=torso_max_torque,
+                head=head_max_torque,
+            )
+            for group in TEACH_GROUPS
+        }
+        self._playback_stiffness = {
+            group: compose_group_vector(
+                group,
+                left=left_kp,
+                right=right_kp,
+                torso=torso_kp,
+                head=head_kp,
+            )
+            for group in TEACH_GROUPS
+        }
+        self._playback_damping = arm_kd
+        self._playback_damping_by_group = {
+            group: compose_group_vector(
+                group,
+                left=arm_kd,
+                right=arm_kd,
+                torso=torso_kd,
+                head=head_kd,
+            )
+            for group in TEACH_GROUPS
+        }
+        self._drag_damping_by_group = {
+            group: compose_group_vector(
+                group,
+                left=arm_drag_kd,
+                right=arm_drag_kd,
+                torso=torso_drag_kd,
+                head=head_drag_kd,
+            )
+            for group in TEACH_GROUPS
+        }
+        # Validate limit margins early against URDF for every supported group.
+        for group in TEACH_GROUPS:
+            self._model.limits_deg(group, margin_rad=self._limit_margin_rad)
 
         self._admission_lock = threading.Lock()
         self._lock = threading.RLock()
         self._telemetry_lock = threading.Lock()
         self._interrupt_group = None
+        self._joint_plan = None
+        self._head_owned_by: str | None = None
 
         self._node = None
         self._override_pub = None
@@ -317,6 +456,27 @@ class T800ArmTeachController:
 
     def set_interrupt_group(self, group) -> None:
         self._interrupt_group = group
+
+    def set_joint_plan(self, joint_plan) -> None:
+        self._joint_plan = joint_plan
+
+    def _release_head_owner(self) -> None:
+        with self._lock:
+            head_owner = self._head_owned_by
+            self._head_owned_by = None
+        if head_owner is not None and self._joint_plan is not None:
+            release = getattr(self._joint_plan, "release_head", None)
+            if callable(release):
+                release(head_owner)
+
+    def controls_head_active(self, owner: str) -> bool:
+        with self._lock:
+            if self._head_owned_by == owner:
+                return True
+            if self._owner != owner:
+                return False
+            active = (self._worker is not None and self._worker.is_alive()) or self._paused
+            return bool(active and self._active_side is not None and group_includes_head(self._active_side))
 
     def start(self) -> None:
         with self._lock:
@@ -402,6 +562,7 @@ class T800ArmTeachController:
                 if owner:
                     self._status_by_owner[owner] = {"state": "cancelled", "operation": owner}
                     self._last_op_by_owner[owner] = dict(self._status_by_owner[owner])
+        self._release_head_owner()
         release_ok = True
         if had_session or self._release_failed:
             release_ok = self._publish_release(side)
@@ -455,16 +616,16 @@ class T800ArmTeachController:
         age = self._clock() - frame.stamp
         if age > self._feedback_timeout_sec:
             raise RuntimeError(f"关节状态反馈已过期 ({age:.3f}s)")
-        indices = ARM_INDICES[side]
+        indices = TEACH_INDICES[side]
         if len(frame.positions_rad) <= max(indices):
             raise RuntimeError("关节状态维度不足")
-        arm_rad = [frame.positions_rad[i] for i in indices]
-        if not all(math.isfinite(v) for v in arm_rad):
+        group_rad = [frame.positions_rad[i] for i in indices]
+        if not all(math.isfinite(v) for v in group_rad):
             raise RuntimeError("关节角存在非有限值")
         lows_deg, highs_deg = self._model.limits_deg(side, margin_rad=self._limit_margin_rad)
         return {
             "side": side,
-            "joints_deg": [math.degrees(v) for v in arm_rad],
+            "joints_deg": [math.degrees(v) for v in group_rad],
             "min_deg": lows_deg,
             "max_deg": highs_deg,
         }
@@ -478,13 +639,13 @@ class T800ArmTeachController:
             raise RuntimeError("尚未收到关节状态反馈")
         if now - frame.stamp > self._feedback_timeout_sec:
             raise RuntimeError("关节状态反馈更新中断")
-        indices = ARM_INDICES[side]
+        indices = TEACH_INDICES[side]
         if len(frame.positions_rad) <= max(*indices, TORSO_JOINT_INDEX) or len(frame.velocities_rad_s) <= max(indices):
             raise RuntimeError("关节反馈维度不足")
-        q_arm = [frame.positions_rad[i] for i in indices]
-        dq_arm = [frame.velocities_rad_s[i] for i in indices]
+        q_group = [frame.positions_rad[i] for i in indices]
+        dq_group = [frame.velocities_rad_s[i] for i in indices]
         torso_yaw = frame.positions_rad[TORSO_JOINT_INDEX]
-        if not all(math.isfinite(v) for v in (*q_arm, *dq_arm, torso_yaw)):
+        if not all(math.isfinite(v) for v in (*q_group, *dq_group, torso_yaw)):
             raise RuntimeError("关节反馈包含非有限值")
         roll: float | None = None
         pitch: float | None = None
@@ -506,7 +667,7 @@ class T800ArmTeachController:
             raise RuntimeError("IMU 倾角包含非有限值")
         if max(abs(roll), abs(pitch)) >= self._max_tilt_rad:
             raise RuntimeError(f"机身倾角过大 (roll={roll:.3f}, pitch={pitch:.3f} rad)")
-        return q_arm, dq_arm, torso_yaw, roll, pitch
+        return q_group, dq_group, torso_yaw, roll, pitch
 
     def _check_ready(self, side: str) -> tuple[list[float], list[float], float, float, float]:
         if self._release_failed:
@@ -534,7 +695,7 @@ class T800ArmTeachController:
                 offline = motor.get("offline", [])
                 enabled = motor.get("enabled", [])
                 error_code = motor.get("error_code", [])
-                for idx in ARM_INDICES[side]:
+                for idx in TEACH_INDICES[side]:
                     if idx >= len(offline) or idx >= len(enabled) or idx >= len(error_code):
                         raise RuntimeError("电机健康反馈维度不足")
                     if offline[idx] or not enabled[idx] or int(error_code[idx]) != 0:
@@ -554,17 +715,19 @@ class T800ArmTeachController:
     ) -> None:
         if self._override_pub is None:
             raise RuntimeError("关节覆盖发布器未初始化")
+        indices = TEACH_INDICES[side]
+        dof = len(indices)
         self._last_release_side = side
         msg = self._override_msg_type() if self._override_msg_type is not None else _SimpleOverrideMsg()
         if self._node is not None:
             msg.header.stamp = self._node.get_clock().now().to_msg()
             msg.header.frame_id = ""
         msg.weight = float(weight)
-        msg.joint_indices = list(ARM_INDICES[side])
+        msg.joint_indices = list(indices)
         msg.position = [float(v) for v in position_rad]
         msg.velocity = [float(v) for v in velocity_rad_s]
         msg.feed_forward_torque = [float(v) for v in feed_forward_torque]
-        msg.torque = [0.0] * ARM_DOF
+        msg.torque = [0.0] * dof
         msg.stiffness = [float(v) for v in stiffness]
         msg.damping = [float(v) for v in damping]
         self._override_pub.publish(msg)
@@ -573,7 +736,7 @@ class T800ArmTeachController:
         if self._override_pub is None:
             return True
         self._last_release_side = side
-        zeros = [0.0] * ARM_DOF
+        zeros = [0.0] * group_dof(side)
         try:
             for _ in range(self._RELEASE_FRAMES):
                 self._publish_override(
@@ -644,6 +807,15 @@ class T800ArmTeachController:
             except (RuntimeError, ValueError, TypeError) as exc:
                 return _error_reply("not_ready", str(exc))
 
+            if group_includes_head(side) and self._joint_plan is not None:
+                acquire = getattr(self._joint_plan, "acquire_head", None)
+                if callable(acquire):
+                    busy = acquire(owner)
+                    if busy is not None:
+                        head_owner = busy.get("owner") or busy.get("error") or "head"
+                        return _error_reply("head_busy", f"头部正被其他模块占用: {head_owner}")
+                    self._head_owned_by = owner
+
             self._owner = owner
             self._active_side = side
             self._cancel = threading.Event()
@@ -701,6 +873,7 @@ class T800ArmTeachController:
                     self._allowed_rates = ()
                     self._owner = None
                     self._active_side = None
+                self._release_head_owner()
                 self._pause_event.set()
                 ready_ev.set()
                 notify_id = final_snapshot.get("action_id") or action_id
@@ -751,6 +924,7 @@ class T800ArmTeachController:
     # ── Drag & Record Implementation ──────────────────────────────────────────
 
     def _run_drag(self, side: str, report, *, name: str | None = None, record: bool = False) -> dict:
+        dof = group_dof(side)
         period = 1.0 / self._control_rate_hz
         sample_period = 1.0 / self._record_hz
         samples: list[tuple[float, list[float]]] = []
@@ -758,24 +932,24 @@ class T800ArmTeachController:
         last_sample_t = -sample_period
         smooth_released = False
 
-        def step_drag(q_arm: list[float], torso_yaw: float, roll: float, pitch: float, scale: float) -> None:
+        def step_drag(q_group: list[float], torso_yaw: float, roll: float, pitch: float, scale: float) -> None:
             ff, _soft, _clamped = self._model.drag_feedforward(
                 side,
-                q_arm,
+                q_group,
                 torso_yaw,
                 roll,
                 pitch,
                 scale=scale,
-                max_torque_nm=self._max_gravity_torque_nm,
+                max_torque_nm=self._max_gravity_torque_by_group[side],
                 soft_limit_margin_rad=self._soft_limit_margin_rad,
             )
             self._publish_override(
                 side,
                 weight=1.0,
-                position_rad=q_arm,
-                velocity_rad_s=[0.0] * ARM_DOF,
-                stiffness=[0.0] * ARM_DOF,
-                damping=DEFAULT_DRAG_DAMPING,
+                position_rad=q_group,
+                velocity_rad_s=[0.0] * dof,
+                stiffness=[0.0] * dof,
+                damping=self._drag_damping_by_group[side],
                 feed_forward_torque=ff,
             )
 
@@ -845,7 +1019,7 @@ class T800ArmTeachController:
             if not self._save_recording:
                 return {"state": "cancelled", "name": name, "complete": False, "samples": len(samples)}
             kept = trim_edges(samples)
-            trace = Trajectory(kept)
+            trace = Trajectory(kept, expected_dof=dof)
             return {"_kept": kept, "_trace": trace}
 
         if not record:
@@ -895,7 +1069,7 @@ class T800ArmTeachController:
             roll,
             pitch,
             scale=1.0,
-            max_torque_nm=self._max_gravity_torque_nm,
+            max_torque_nm=self._max_gravity_torque_by_group[side],
         )
         self._publish_override(
             side,
@@ -903,11 +1077,12 @@ class T800ArmTeachController:
             position_rad=q_cmd_rad,
             velocity_rad_s=qd_cmd_rad_s,
             stiffness=self._playback_stiffness[side],
-            damping=self._playback_damping,
+            damping=self._playback_damping_by_group[side],
             feed_forward_torque=ff,
         )
 
     def _execute_waypoint_trajectory(self, side: str, traj, report, *, phase: str, extra_meta: dict | None = None, release_on_end: bool = True) -> dict:
+        dof = group_dof(side)
         period = 1.0 / self._control_rate_hz
         t0 = self._clock()
         next_tick = t0
@@ -940,7 +1115,7 @@ class T800ArmTeachController:
             settle_end = self._clock() + self._END_SETTLE_SEC
             while not self._cancel.is_set() and self._clock() < settle_end:
                 q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
-                self._publish_position_hold(side, traj.end_deg, [0.0] * ARM_DOF, q_arm, torso_yaw, roll, pitch, weight=1.0)
+                self._publish_position_hold(side, traj.end_deg, [0.0] * dof, q_arm, torso_yaw, roll, pitch, weight=1.0)
                 if self._wait_step(min(period, max(0.0, settle_end - self._clock()))):
                     return {"state": "cancelled"}
             if self._cancel.is_set():
@@ -961,7 +1136,7 @@ class T800ArmTeachController:
         traj = build_waypoint_trajectory(
             snapshot["joints_deg"],
             waypoints,
-            self._velocity_limits_deg_s,
+            self._velocity_limits_by_group[side],
             speed_pct=speed_pct,
             blend_deg=blend_deg,
         )
@@ -981,7 +1156,7 @@ class T800ArmTeachController:
         approach_traj = build_waypoint_trajectory(
             snapshot["joints_deg"],
             [trace.angles[0]],
-            self._velocity_limits_deg_s,
+            self._velocity_limits_by_group[side],
             speed_pct=self._return_speed_pct,
             blend_deg=0.0,
         )
@@ -1011,10 +1186,12 @@ class T800ArmTeachController:
         report,
         initial_action_id: str | None,
     ) -> dict:
+        dof = group_dof(side)
+        v_limits = self._velocity_limits_by_group[side]
         snapshot = self._snapshot_arm(side)
-        preview = trace.preview(snapshot, self._velocity_limits_deg_s)
+        preview = trace.preview(snapshot, v_limits)
         if not preview["within_limits"]:
-            raise ValueError("轨迹超出所选臂当前软限位，请预览并重新示教")
+            raise ValueError("轨迹超出所选部位当前软限位，请预览并重新示教")
 
         if timing == "path":
             try:
@@ -1029,7 +1206,7 @@ class T800ArmTeachController:
                 path_traj = build_smooth_path_trajectory(
                     start_now,
                     simplified,
-                    self._velocity_limits_deg_s,
+                    v_limits,
                     speed_pct=speed_pct,
                 )
                 res = self._execute_waypoint_trajectory(
@@ -1041,11 +1218,11 @@ class T800ArmTeachController:
                 self._publish_release(side)
                 raise
 
-        allowed = trace.allowed_rates(self._velocity_limits_deg_s)
+        allowed = trace.allowed_rates(v_limits)
         if rate not in allowed:
             peaks = preview["peak_speed_deg_s"]
             raise ValueError(
-                f"按 {rate} 倍速回放超出关节示教速度上限 {list(self._velocity_limits_deg_s)}°/s "
+                f"按 {rate} 倍速回放超出关节示教速度上限 {list(v_limits)}°/s "
                 f"(轨迹峰值 {peaks}°/s)"
             )
         with self._lock:
@@ -1121,7 +1298,7 @@ class T800ArmTeachController:
                     hold_next = self._clock()
                     while not self._cancel.is_set() and not self._resume_event.is_set():
                         hq, _hdq, h_torso, h_roll, h_pitch = self._check_ready(side)
-                        self._publish_position_hold(side, pause_pose, [0.0] * ARM_DOF, hq, h_torso, h_roll, h_pitch, weight=1.0)
+                        self._publish_position_hold(side, pause_pose, [0.0] * dof, hq, h_torso, h_roll, h_pitch, weight=1.0)
                         hold_next += period
                         rem = hold_next - self._clock()
                         if rem > 0.0:
@@ -1181,7 +1358,7 @@ class T800ArmTeachController:
             settle_end = self._clock() + self._END_SETTLE_SEC
             while not self._cancel.is_set() and self._clock() < settle_end:
                 q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
-                self._publish_position_hold(side, trace.angles[-1], [0.0] * ARM_DOF, q_arm, torso_yaw, roll, pitch, weight=1.0)
+                self._publish_position_hold(side, trace.angles[-1], [0.0] * dof, q_arm, torso_yaw, roll, pitch, weight=1.0)
                 if self._wait_step(min(period, max(0.0, settle_end - self._clock()))):
                     return {"state": "cancelled", "name": name}
             if self._cancel.is_set():
@@ -1211,7 +1388,7 @@ class T800ArmTeachController:
         if action == "info":
             return {
                 "state": "ready" if self._started else "idle",
-                "sides": ["left", "right"],
+                "sides": list(TEACH_GROUPS),
                 "gravity_scale": self._gravity_scale,
                 "required_motion_state": "lower_body_balance",
                 **self.status("point2point_teach"),
@@ -1272,7 +1449,7 @@ class T800ArmTeachController:
                 if active_other:
                     st = self._status_by_owner.get(self._owner, {})
                     if self._owner != "point2point_teach" or st.get("state") != "dragging" or st.get("side") != side:
-                        return _error_reply("busy", "只能在观察或选定手臂拖动期间记录点位")
+                        return _error_reply("busy", "只能在观察或所选部位拖动期间记录点位")
                 session_marker = self._worker
             try:
                 angles_deg = self._snapshot_arm(side)["joints_deg"]
@@ -1339,7 +1516,7 @@ class T800ArmTeachController:
         if action == "info":
             return {
                 "state": "ready" if self._started else "idle",
-                "sides": ["left", "right"],
+                "sides": list(TEACH_GROUPS),
                 "gravity_scale": self._gravity_scale,
                 "record_hz": self._record_hz,
                 "rates": list(RATES),
@@ -1473,8 +1650,8 @@ class T800ArmTeachController:
             if partial is not None:
                 return {"side": side, "name": name, **partial}
             try:
-                trace = Trajectory(self.store.trajectory(side, name))
-                return {"side": side, "name": name, **trace.preview(self._snapshot_arm(side), self._velocity_limits_deg_s)}
+                trace = Trajectory(self.store.trajectory(side, name), expected_dof=group_dof(side))
+                return {"side": side, "name": name, **trace.preview(self._snapshot_arm(side), self._velocity_limits_by_group[side])}
             except (ValueError, RuntimeError) as exc:
                 return _error_reply("preview_failed", str(exc))
 
@@ -1487,13 +1664,14 @@ class T800ArmTeachController:
             return _error_reply("invalid_argument", f"rate 可选 {', '.join(RATES)}")
         try:
             speed_pct = _finite_number(args.get("speed_pct", 10.0), "speed_pct", minimum=1.0, maximum=100.0) if timing == "path" else 10.0
-            trace = Trajectory(self.store.trajectory(side, name))
-            preview = trace.preview(self._snapshot_arm(side), self._velocity_limits_deg_s)
+            v_limits = self._velocity_limits_by_group[side]
+            trace = Trajectory(self.store.trajectory(side, name), expected_dof=group_dof(side))
+            preview = trace.preview(self._snapshot_arm(side), v_limits)
             if not preview["within_limits"]:
-                raise ValueError("轨迹超出所选臂当前软限位，请预览并重新示教")
+                raise ValueError("轨迹超出所选部位当前软限位，请预览并重新示教")
             if timing == "recorded" and rate not in preview["allowed_rates"]:
                 raise ValueError(
-                    f"按 {rate} 倍速回放超出关节示教速度上限 {list(self._velocity_limits_deg_s)}°/s"
+                    f"按 {rate} 倍速回放超出关节示教速度上限 {list(v_limits)}°/s"
                 )
         except (TypeError, ValueError, RuntimeError) as exc:
             code = "limit_exceeded" if "限" in str(exc) else "invalid_argument"
@@ -1526,7 +1704,7 @@ class _SimpleOverrideMsg:
 
 
 class Point2PointTeachPlugin:
-    """Single-arm gravity-compensated drag point & sequence teaching card."""
+    """Single-arm, dual-arm, and upper-body gravity-compensated drag point & sequence teaching card."""
 
     PREFIX = "point2point_teach"
     SELF_ARBITRATED_ACTIONS = ("end_drag", "record_point", "save_sequence", "preview", "delete")
@@ -1548,6 +1726,9 @@ class Point2PointTeachPlugin:
     def motion_active(self) -> bool:
         return self._controller.motion_active(self.PREFIX)
 
+    def controls_head_active(self) -> bool:
+        return self._controller.controls_head_active(self.PREFIX)
+
     def start(self) -> None:
         self._controller.start()
 
@@ -1563,16 +1744,16 @@ class Point2PointTeachPlugin:
 
     def get_tool(self) -> dict:
         actions = {
-            "start": ([], "启动单臂点位示教卡片"),
+            "start": ([], "启动点位示教卡片"),
             "stop": ([], "停用卡片并停止当前拖动或回放"),
-            "info": ([], "返回单臂点位示教能力与状态"),
+            "info": ([], "返回点位示教能力与状态"),
             "status": ([], "查看拖动、回放进度和最近一次结果"),
-            "list": (["side"], "列出选定手臂的点位和序列"),
-            "begin_drag": (["side", "confirm"], "开启选定手臂重力补偿自由拖动"),
+            "list": (["side"], "列出所选部位的点位和序列"),
+            "begin_drag": (["side", "confirm"], "开启所选部位重力补偿自由拖动"),
             "end_drag": ([], "平滑卸力并退出本卡开启的拖动"),
-            "record_point": (["side", "name"], "记录选定手臂当前实测五轴位置"),
+            "record_point": (["side", "name"], "记录所选部位当前实测关节位置"),
             "save_sequence": (["side", "name", "point_names"], "按给定点名顺序保存序列，同名序列更新"),
-            "preview": (["side", "kind", "name"], "查看各点五轴目标、相对当前角度差和软限位余量"),
+            "preview": (["side", "kind", "name"], "查看各点目标、相对当前角度差和软限位余量"),
             "play": (["side", "kind", "name", "speed_pct", "blend_deg", "confirm"], "一次回放一个点或整个序列"),
             "stop_motion": ([], "停止本卡的回放或立即结束拖动"),
             "delete": (["side", "kind", "name"], "删除点位或序列"),
@@ -1580,12 +1761,16 @@ class Point2PointTeachPlugin:
         schema = action_schema(
             actions,
             {
-                "side": {"type": "string", "enum": ["left", "right"], "description": "选择单臂"},
+                "side": {
+                    "type": "string",
+                    "enum": list(TEACH_GROUPS),
+                    "description": "示教部位：left（左臂 5 轴）、right（右臂 5 轴）、arms（双臂 10 轴）、upper_body（上半身 13 轴：腰+双臂+头）",
+                },
                 "confirm": {
                     "type": "boolean",
                     "enum": [False, True],
                     "default": False,
-                    "description": "确认本次进入单臂重力补偿拖动或开始回放",
+                    "description": "确认本次进入重力补偿拖动或开始回放",
                 },
                 "kind": {"type": "string", "enum": ["point", "sequence"], "default": "point", "description": "目标类型"},
                 "name": {"type": "string", "description": "点位或序列名称"},
@@ -1593,13 +1778,13 @@ class Point2PointTeachPlugin:
                 "speed_pct": {"type": "number", "minimum": 1, "maximum": 100, "default": 10, "description": "示教回放速度比例（%）"},
                 "blend_deg": {"type": "number", "minimum": 0, "default": 0, "description": "中间点圆滑角度（°），0 为逐点到位"},
             },
-            "T800 单臂点位示教动作",
+            "T800 点位示教动作",
             completion=(["play"], POINT2POINT_TIMEOUT_S),
         )
         optional = {"speed_pct", "blend_deg"}
         for act_name, (params, _desc) in actions.items():
             schema["x-action-params"][act_name]["required"] = [p for p in params if p not in optional]
-        schema["x-resource"] = "arm"
+        schema["x-resource"] = ["torso", "arm_l", "arm_r", "head"]
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_motion"},
@@ -1609,7 +1794,7 @@ class Point2PointTeachPlugin:
             "name": self.PREFIX,
             "type": "actuator",
             "multiInstance": False,
-            "description": "T800 无 VR 单臂重力补偿拖动点位示教、实测点位记录、预览与有序回放。",
+            "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动点位示教、实测点位记录、预览与有序回放。",
             "inputSchema": schema,
         }
 
@@ -1618,7 +1803,7 @@ class Point2PointTeachPlugin:
 
 
 class TrajectoryTeachPlugin:
-    """Single-arm gravity-compensated continuous trajectory teaching card."""
+    """Single-arm, dual-arm, and upper-body gravity-compensated continuous trajectory teaching card."""
 
     PREFIX = "trajectory_teach"
     SELF_ARBITRATED_ACTIONS = ("stop_recording", "pause", "set_rate", "preview", "delete")
@@ -1640,6 +1825,9 @@ class TrajectoryTeachPlugin:
     def motion_active(self) -> bool:
         return self._controller.motion_active(self.PREFIX)
 
+    def controls_head_active(self) -> bool:
+        return self._controller.controls_head_active(self.PREFIX)
+
     def start(self) -> None:
         self._controller.start()
 
@@ -1655,25 +1843,29 @@ class TrajectoryTeachPlugin:
 
     def get_tool(self) -> dict:
         actions = {
-            "start": ([], "启动单臂轨迹示教卡片"),
+            "start": ([], "启动轨迹示教卡片"),
             "stop": ([], "停用卡片并停止当前录制或回放"),
-            "info": ([], "返回单臂轨迹示教能力与状态"),
+            "info": ([], "返回轨迹示教能力与状态"),
             "status": ([], "查看录制、回起点、回放进度和最近结果"),
-            "list": (["side"], "列出所选手臂已保存的轨迹"),
-            "start_recording": (["side", "name", "confirm"], "切入重力补偿拖动，开始录制所选手臂连续轨迹"),
+            "list": (["side"], "列出所选部位已保存的轨迹"),
+            "start_recording": (["side", "name", "confirm"], "切入重力补偿拖动，开始录制所选部位连续轨迹"),
             "stop_recording": ([], "平滑退出拖动，裁首尾静止段并保存轨迹"),
             "preview": (["side", "name"], "查看时长、起终点、当前到起点的差值、允许倍率与软限位"),
             "play": (["side", "name", "timing", "rate", "speed_pct", "confirm"], "低速自动回起点，然后按设定节奏回放一次轨迹"),
             "pause": ([], "按录制节奏回放时减速悬停在轨迹上，保留续播位置"),
-            "resume": (["confirm"], "核对手臂仍在暂停位置，从该处继续按录制节奏播放"),
+            "resume": (["confirm"], "核对关节仍在暂停位置，从该处继续按录制节奏播放"),
             "set_rate": (["rate", "confirm"], "调整播放中或暂停中的节奏倍率"),
             "stop_motion": ([], "中止录制或回放，已采样的数据保留为不完整录制"),
-            "delete": (["side", "name"], "删除所选手臂的指定轨迹"),
+            "delete": (["side", "name"], "删除所选部位的指定轨迹"),
         }
         schema = action_schema(
             actions,
             {
-                "side": {"type": "string", "enum": ["left", "right"], "description": "选择单臂"},
+                "side": {
+                    "type": "string",
+                    "enum": list(TEACH_GROUPS),
+                    "description": "示教部位：left（左臂 5 轴）、right（右臂 5 轴）、arms（双臂 10 轴）、upper_body（上半身 13 轴：腰+双臂+头）",
+                },
                 "name": {"type": "string", "description": "轨迹名称"},
                 "timing": {
                     "type": "string",
@@ -1698,17 +1890,17 @@ class TrajectoryTeachPlugin:
                     "type": "boolean",
                     "enum": [False, True],
                     "default": False,
-                    "description": "确认所选手臂进入拖动，或自动回起点并回放/续播/调速",
+                    "description": "确认所选部位进入拖动，或自动回起点并回放/续播/调速",
                 },
             },
-            "T800 单臂轨迹示教动作",
+            "T800 轨迹示教动作",
             completion=(["play", "resume"], TRAJECTORY_TIMEOUT_S),
         )
         optional = {"timing", "rate", "speed_pct"}
         for act_name, (params, _desc) in actions.items():
             schema["x-action-params"][act_name]["required"] = [p for p in params if p not in optional]
         schema["x-action-params"]["set_rate"]["required"] = ["rate", "confirm"]
-        schema["x-resource"] = "arm"
+        schema["x-resource"] = ["torso", "arm_l", "arm_r", "head"]
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_motion"},
@@ -1718,7 +1910,7 @@ class TrajectoryTeachPlugin:
             "name": self.PREFIX,
             "type": "actuator",
             "multiInstance": False,
-            "description": "T800 无 VR 单臂重力补偿拖动轨迹录制、预览、自动回起点与可暂停调速回放。",
+            "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动轨迹录制、预览、自动回起点与可暂停调速回放。",
             "inputSchema": schema,
         }
 

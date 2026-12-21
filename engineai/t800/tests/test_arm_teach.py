@@ -292,10 +292,10 @@ class _TeachHarness:
             )
 
     def set_arm_deg(self, side: str, angles_deg: list[float], vel_rad_s: list[float] | None = None) -> None:
-        for idx, deg in zip(TD.ARM_INDICES[side], angles_deg):
+        for idx, deg in zip(TD.TEACH_INDICES[side], angles_deg):
             self.positions_rad[idx] = math.radians(deg)
         if vel_rad_s is not None:
-            for idx, v in zip(TD.ARM_INDICES[side], vel_rad_s):
+            for idx, v in zip(TD.TEACH_INDICES[side], vel_rad_s):
                 self.velocities_rad_s[idx] = float(v)
         self.push_telemetry()
 
@@ -354,6 +354,75 @@ def test_gravity_torques_match_finite_difference_potential_energy(side: str) -> 
             - _numerical_potential_energy(model, side, q_lo, 0.18, 0.04, -0.05)
         ) / (2.0 * eps)
         assert abs(analytic[idx] - d_u) < 1e-6
+
+
+def _numerical_upper_body_potential_energy(
+    model: TD.T800ArmGravityModel,
+    q_upper_rad: list[float],
+    imu_roll_rad: float,
+    imu_pitch_rad: float,
+) -> float:
+    q_map = {
+        name: val
+        for name, val in zip(TD.TEACH_JOINT_NAMES["upper_body"], q_upper_rad)
+    }
+    g_base = TD._rpy_to_rot(imu_roll_rad, imu_pitch_rad, 0.0).T @ TD._WORLD_GRAVITY
+    torso_step = model._chains["left"][0]
+    pos_12 = torso_step.xyz.copy()
+    rot_12 = torso_step.rot_offset @ TD._axis_angle_rot(torso_step.axis, q_upper_rad[0])
+    com_waist = pos_12 + rot_12 @ torso_step.com_local
+    energy = -torso_step.mass * float(np.dot(g_base, com_waist))
+    for branch_key in ("left", "right", "head"):
+        pos = pos_12.copy()
+        rot = rot_12.copy()
+        for step in model._chains[branch_key][1:]:
+            pos = pos + rot @ step.xyz
+            rot = rot @ step.rot_offset
+            if step.joint_type == "revolute":
+                rot = rot @ TD._axis_angle_rot(step.axis, q_map[step.joint_name])
+            com_world = pos + rot @ step.com_local
+            energy += -step.mass * float(np.dot(g_base, com_world))
+    return energy
+
+
+def test_upper_body_and_arms_gravity_torques_match_finite_difference() -> None:
+    model = TD.T800ArmGravityModel()
+    q_upper = [
+        math.radians(v)
+        for v in (
+            18.0,  # J12 torso yaw
+            -35.0, 12.0, 10.0, -70.0, -8.0,  # left arm
+            -25.0, -15.0, -12.0, -55.0, 10.0,  # right arm
+            12.0, -20.0,  # head pitch, head yaw
+        )
+    ]
+
+    # Upright robot: vertical torso yaw axis has zero gravitational torque.
+    upright = model.gravity_torques("upper_body", q_upper, imu_roll_rad=0.0, imu_pitch_rad=0.0)
+    assert len(upright) == 13
+    assert abs(upright[0]) < 1e-12
+    assert upright[11] != 0.0  # head pitch experiences real gravitational moment
+
+    # Tilted robot: all 13 joints match numerical dU/dq to 1e-6 N·m.
+    roll, pitch = 0.05, -0.06
+    analytic = model.gravity_torques("upper_body", q_upper, imu_roll_rad=roll, imu_pitch_rad=pitch)
+    eps = 1e-6
+    for idx in range(13):
+        q_hi = list(q_upper)
+        q_lo = list(q_upper)
+        q_hi[idx] += eps
+        q_lo[idx] -= eps
+        d_u = (
+            _numerical_upper_body_potential_energy(model, q_hi, roll, pitch)
+            - _numerical_upper_body_potential_energy(model, q_lo, roll, pitch)
+        ) / (2.0 * eps)
+        assert abs(analytic[idx] - d_u) < 1e-6
+
+    # Dual-arm ("arms") equals concatenation of left and right gravity torques.
+    arms_tau = model.gravity_torques("arms", q_upper[1:11], torso_yaw_rad=q_upper[0], imu_roll_rad=roll, imu_pitch_rad=pitch)
+    assert len(arms_tau) == 10
+    for a, b in zip(arms_tau, analytic[1:11]):
+        assert abs(a - b) < 1e-12
 
 
 def test_stage0_calibrated_right_arm_pose_gravity_sign_and_magnitude() -> None:
@@ -614,10 +683,15 @@ def test_p2p_tool_schema_and_confirm_gates(tmp_path: Path) -> None:
     assert tool["name"] == "point2point_teach"
     assert tool["type"] == "actuator"
     schema = tool["inputSchema"]
-    assert schema["x-resource"] == "arm"
+    assert schema["x-resource"] == ["torso", "arm_l", "arm_r", "head"]
+    assert schema["properties"]["side"]["enum"] == ["left", "right", "arms", "upper_body"]
     assert schema["x-is-dangerous"] is True
     assert schema["properties"]["confirm"]["default"] is False
     assert schema["x-completion"]["actions"] == ["play"]
+
+    traj_schema = env.traj.get_tool()["inputSchema"]
+    assert traj_schema["x-resource"] == ["torso", "arm_l", "arm_r", "head"]
+    assert traj_schema["properties"]["side"]["enum"] == ["left", "right", "arms", "upper_body"]
 
     no_confirm = env.p2p.dispatch("begin_drag", {"side": "right"})
     assert no_confirm["state"] == "error" and no_confirm["code"] == "confirm_required"
@@ -933,10 +1007,124 @@ def test_cross_card_exclusivity_and_bundle_arbitration(tmp_path: Path) -> None:
         assert env.p2p.motion_active() is False
 
 
+def test_upper_body_and_arms_p2p_trajectory_and_head_arbitration(tmp_path: Path) -> None:
+    import head_servo as HS
+
+    env = _TeachHarness(tmp_path)
+
+    class _FakeJointPlan:
+        def __init__(self):
+            self.owner: str | None = None
+
+        def acquire_head(self, owner: str) -> dict | None:
+            if self.owner not in (None, owner):
+                return {"error": "head is busy", "owner": self.owner}
+            self.owner = owner
+            return None
+
+        def release_head(self, owner: str) -> None:
+            if self.owner == owner:
+                self.owner = None
+
+        def head_status(self) -> dict:
+            return {"owner": self.owner, "request_id": None}
+
+    joint_plan = _FakeJointPlan()
+    env.controller.set_joint_plan(joint_plan)
+
+    # 1. Head busy rejects upper_body, while single-arm left still works without claiming head.
+    joint_plan.owner = "head"
+    blocked = env.p2p.dispatch("begin_drag", {"side": "upper_body", "confirm": True})
+    assert blocked["code"] == "head_busy"
+
+    left_drag = env.p2p.dispatch("begin_drag", {"side": "left", "confirm": True})
+    assert left_drag["state"] == "dragging"
+    assert env.p2p.controls_head_active() is False
+    assert HS.head_conflict({"point2point_teach": env.p2p}) == ""
+    assert env.p2p.dispatch("end_drag", {})["state"] == "drag_ended"
+    joint_plan.owner = None
+
+    # 2. Motor fault on J12 torso or J23 head rejects upper_body but does not block left arm.
+    env.state.error_code[12] = 4
+    assert env.p2p.dispatch("begin_drag", {"side": "upper_body", "confirm": True})["code"] == "not_ready"
+    env.state.error_code[12] = 0
+    env.state.error_code[23] = 5
+    assert env.p2p.dispatch("begin_drag", {"side": "upper_body", "confirm": True})["code"] == "not_ready"
+    env.state.error_code[23] = 0
+
+    # 3. Full 13-DOF upper_body p2p lifecycle: drag -> record P1/P2 -> end_drag -> play sequence.
+    pose1 = [10.0, -20.0, 10.0, 0.0, -45.0, 5.0, -15.0, -10.0, 0.0, -40.0, -5.0, 5.0, -10.0]
+    pose2 = [-12.0, -40.0, 15.0, 5.0, -70.0, 8.0, -35.0, -15.0, -5.0, -65.0, -8.0, -8.0, 15.0]
+    env.set_arm_deg("upper_body", pose1)
+    assert env.p2p.dispatch("begin_drag", {"side": "upper_body", "confirm": True})["state"] == "dragging"
+    _wait_until(lambda: any(m.weight == 1.0 and len(m.joint_indices) == 13 for m in env.pub.snapshot()))
+    assert joint_plan.head_status()["owner"] == "point2point_teach"
+    assert env.p2p.controls_head_active() is True
+    assert "point2point_teach" in HS.head_conflict({"point2point_teach": env.p2p, "joint_plan": joint_plan})
+
+    drag_msg = next(m for m in env.pub.snapshot() if m.weight == 1.0 and len(m.joint_indices) == 13)
+    assert drag_msg.joint_indices == list(range(12, 25))
+    assert drag_msg.stiffness == [0.0] * 13
+    assert drag_msg.damping[0] == TD.DEFAULT_TORSO_DRAG_DAMPING
+    assert drag_msg.damping[-2:] == list(TD.DEFAULT_HEAD_DRAG_DAMPING)
+
+    assert env.p2p.dispatch("record_point", {"side": "upper_body", "name": "U1"})["name"] == "U1"
+    env.set_arm_deg("upper_body", pose2)
+    assert env.p2p.dispatch("record_point", {"side": "upper_body", "name": "U2"})["name"] == "U2"
+    assert env.p2p.dispatch("end_drag", {})["state"] == "drag_ended"
+    assert joint_plan.head_status()["owner"] is None
+    assert HS.head_conflict({"point2point_teach": env.p2p, "joint_plan": joint_plan}) == ""
+
+    assert env.p2p.dispatch("save_sequence", {"side": "upper_body", "name": "US1", "point_names": ["U1", "U2"]})["points"] == ["U1", "U2"]
+    env.pub.messages.clear()
+    play_res = env.p2p.dispatch(
+        "play", {"side": "upper_body", "kind": "sequence", "name": "US1", "speed_pct": 80, "confirm": True}
+    )
+    aid = play_res["action_id"]
+    _wait_until(lambda: any(e[0] == aid and e[1] == "completed" for e in env.acp_events), timeout_s=6.0)
+    play_msg = next(m for m in env.pub.snapshot() if m.weight == 1.0 and max(m.stiffness) > 0.0)
+    assert play_msg.joint_indices == list(range(12, 25))
+    assert play_msg.stiffness == list(TD.DEFAULT_PLAYBACK_STIFFNESS["upper_body"])
+    assert play_msg.damping == list(TD.default_playback_damping("upper_body"))
+    assert env.pub.snapshot()[-1].weight == 0.0
+    assert joint_plan.head_status()["owner"] is None
+
+    # 4. 13-DOF upper_body trajectory smooth path & recorded playback + 10-DOF arms trajectory.
+    upper_samples = [
+        (
+            i * 0.1,
+            [pose1[j] + (pose2[j] - pose1[j]) * (i / 10.0) for j in range(13)],
+        )
+        for i in range(11)
+    ]
+    env.controller.store.save_trajectory("upper_body", "bow_wave", upper_samples)
+    env.set_arm_deg("upper_body", pose1)
+    prev_upper = env.traj.dispatch("preview", {"side": "upper_body", "name": "bow_wave"})
+    assert prev_upper["within_limits"] is True and len(prev_upper["start_deg"]) == 13
+
+    play_path = env.traj.dispatch(
+        "play", {"side": "upper_body", "name": "bow_wave", "timing": "path", "speed_pct": 80, "confirm": True}
+    )
+    aid_path = play_path["action_id"]
+    _wait_until(lambda: any(e[0] == aid_path and e[1] == "completed" for e in env.acp_events), timeout_s=6.0)
+    assert joint_plan.head_status()["owner"] is None
+
+    arms_samples = [(t, q[1:11]) for t, q in upper_samples]
+    env.controller.store.save_trajectory("arms", "dual_wave", arms_samples)
+    env.set_arm_deg("arms", arms_samples[0][1])
+    play_arms = env.traj.dispatch(
+        "play", {"side": "arms", "name": "dual_wave", "timing": "recorded", "rate": "1x", "confirm": True}
+    )
+    aid_arms = play_arms["action_id"]
+    _wait_until(lambda: any(e[0] == aid_arms and e[1] == "completed" for e in env.acp_events), timeout_s=6.0)
+    assert env.pub.snapshot()[-1].joint_indices == list(range(13, 23))
+    assert env.pub.snapshot()[-1].weight == 0.0
+
+
 # ── E. Package Wiring Contracts ───────────────────────────────────────────────
 
 
-def test_t800_package_wiring_and_metadata_contracts() -> None:
+def test_t800_package_wiring_and_metadata_contracts(tmp_path: Path) -> None:
     with _with_ros_stubs() as (_device_mod, t800_main):
         assert "point2point_teach" in t800_main.T800DeviceBundle._MOTION_OUTPUT_TOOLS
         assert "trajectory_teach" in t800_main.T800DeviceBundle._MOTION_OUTPUT_TOOLS
@@ -948,6 +1136,11 @@ def test_t800_package_wiring_and_metadata_contracts() -> None:
     assert "arm_teach" in plugins
     assert plugins["point2point_teach"]["enabled"] is True
     assert plugins["trajectory_teach"]["enabled"] is True
+    # Upper-body playback gains loaded from config.yaml align with motion_recorder.
+    cfg_copy = {"plugins": {"arm_teach": {**plugins["arm_teach"], "db_path": str(tmp_path / "cfg_teach.db")}}}
+    ctrl = AT.T800ArmTeachController(cfg_copy, None, _FakeState())
+    assert list(ctrl._playback_stiffness["upper_body"]) == plugins["motion_recorder"]["playback_stiffness"]
+    assert list(ctrl._playback_damping_by_group["upper_body"]) == plugins["motion_recorder"]["playback_damping"]
 
     driver_meta = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
     card_names = [card["name"] for card in driver_meta["cards"]]

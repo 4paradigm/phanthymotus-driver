@@ -220,6 +220,11 @@ def head_conflict(peers: dict) -> str:
         active = getattr(plugin, "motion_active", None)
         if callable(active) and active():
             return f"{key} is currently active; stop {key} before starting/resuming head_servo"
+    for key in ("point2point_teach", "trajectory_teach"):
+        plugin = peers.get(key)
+        head_active = getattr(plugin, "controls_head_active", None) or getattr(plugin, "motion_active", None)
+        if callable(head_active) and head_active():
+            return f"{key} is currently active; stop {key} before starting/resuming head_servo"
     joint_plan = peers.get("joint_plan")
     head_status = getattr(joint_plan, "head_status", None)
     owner = (head_status() or {}).get("owner") if callable(head_status) else None

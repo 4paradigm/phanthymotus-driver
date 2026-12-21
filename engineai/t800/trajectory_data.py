@@ -1,4 +1,4 @@
-"""Time-stamped 5-axis trajectory validation, trimming, preview, and waypoint blending for T800."""
+"""Time-stamped multi-axis trajectory validation, trimming, preview, and waypoint blending for T800."""
 
 from __future__ import annotations
 
@@ -30,14 +30,17 @@ def distance(a: Sequence[float], b: Sequence[float]) -> float:
 
 
 def preview_points(snapshot: dict, points: list[dict]) -> dict:
-    """Inspect waypoint targets against current arm angles and soft limits without moving."""
+    """Inspect waypoint targets against current joint angles and soft limits without moving."""
     measured = [float(v) for v in snapshot["joints_deg"]]
+    dof = len(measured)
     min_deg = [float(v) for v in snapshot["min_deg"]]
     max_deg = [float(v) for v in snapshot["max_deg"]]
+    if dof == 0 or len(min_deg) != dof or len(max_deg) != dof:
+        raise ValueError("快照关节维度无效")
     rows = []
     for item in points:
         target = [float(v) for v in item["joints_deg"]]
-        if len(target) != ARM_DOF or not all(math.isfinite(v) for v in target):
+        if len(target) != dof or not all(math.isfinite(v) for v in target):
             raise ValueError(f"点位 {item.get('name', '')} 关节角无效")
         margin = [min(q - lo, hi - q) for q, lo, hi in zip(target, min_deg, max_deg)]
         rows.append({
@@ -88,18 +91,19 @@ def _pchip_slopes(
 ) -> list[list[float]]:
     """Compute monotone C1 Fritsch-Carlson cubic Hermite slopes (deg/unit)."""
     n = len(ts)
+    dof = len(qs[0]) if qs else ARM_DOF
     if n < 2:
-        return [[0.0] * ARM_DOF for _ in range(n)]
+        return [[0.0] * dof for _ in range(n)]
     hs = [ts[k + 1] - ts[k] for k in range(n - 1)]
     secants = [
-        [(qs[k + 1][j] - qs[k][j]) / hs[k] for j in range(ARM_DOF)]
+        [(qs[k + 1][j] - qs[k][j]) / hs[k] for j in range(dof)]
         for k in range(n - 1)
     ]
-    slopes = [[0.0] * ARM_DOF for _ in range(n)]
+    slopes = [[0.0] * dof for _ in range(n)]
     for k in range(1, n - 1):
         w1 = 2.0 * hs[k] + hs[k - 1]
         w2 = hs[k] + 2.0 * hs[k - 1]
-        for j in range(ARM_DOF):
+        for j in range(dof):
             d0 = secants[k - 1][j]
             d1 = secants[k][j]
             if d0 == 0.0 or d1 == 0.0 or (d0 > 0.0) != (d1 > 0.0):
@@ -119,10 +123,11 @@ def _eval_pchip(
     t: float,
 ) -> tuple[list[float], list[float]]:
     """Evaluate C1 monotone cubic Hermite spline (position, derivative)."""
+    dof = len(qs[0])
     if t <= ts[0]:
-        return list(qs[0]), [0.0] * ARM_DOF
+        return list(qs[0]), [0.0] * dof
     if t >= ts[-1]:
-        return list(qs[-1]), [0.0] * ARM_DOF
+        return list(qs[-1]), [0.0] * dof
     k = bisect_right(ts, t) - 1
     k = max(0, min(k, len(ts) - 2))
     dt = ts[k + 1] - ts[k]
@@ -138,28 +143,33 @@ def _eval_pchip(
     dh11 = 3.0 * u2 - 2.0 * u
     pos = [
         h00 * qs[k][j] + h10 * (slopes[k][j] * dt) + h01 * qs[k + 1][j] + h11 * (slopes[k + 1][j] * dt)
-        for j in range(ARM_DOF)
+        for j in range(dof)
     ]
     vel = [
         (dh00 * qs[k][j] + dh10 * (slopes[k][j] * dt) + dh01 * qs[k + 1][j] + dh11 * (slopes[k + 1][j] * dt)) / dt
-        for j in range(ARM_DOF)
+        for j in range(dof)
     ]
     return pos, vel
 
 
 class Trajectory:
-    """Validated 5-DOF time-stamped joint trajectory (degrees, seconds)."""
+    """Validated multi-DOF time-stamped joint trajectory (degrees, seconds)."""
 
-    def __init__(self, samples: Sequence[tuple[float, Sequence[float]]]):
+    def __init__(self, samples: Sequence[tuple[float, Sequence[float]]], *, expected_dof: int | None = None):
         if len(samples) < 2:
             raise ValueError("轨迹至少需要两帧")
+        first_q = samples[0][1]
+        dof = expected_dof if expected_dof is not None else len(first_q)
+        if dof <= 0:
+            raise ValueError("轨迹关节维度无效")
+        self.dof = int(dof)
         self.times: list[float] = []
         self.angles: list[list[float]] = []
         for raw_t, raw_q in samples:
             t = float(raw_t)
             if not math.isfinite(t) or (self.times and t <= self.times[-1]):
                 raise ValueError("轨迹时间必须严格递增")
-            if len(raw_q) != ARM_DOF or not all(
+            if len(raw_q) != self.dof or not all(
                 not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
                 for v in raw_q
             ):
@@ -187,7 +197,7 @@ class Trajectory:
         return max(0.2, min(float(max_tol_deg), excursion / 4.0))
 
     def peak_speed(self) -> list[float]:
-        peaks = [0.0] * ARM_DOF
+        peaks = [0.0] * self.dof
         for i in range(1, len(self.times)):
             dt = self.times[i] - self.times[i - 1]
             for axis, (a, b) in enumerate(zip(self.angles[i - 1], self.angles[i])):
@@ -196,13 +206,16 @@ class Trajectory:
 
     def allowed_rates(
         self,
-        velocity_limits_deg_s: Sequence[float] = DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S,
+        velocity_limits_deg_s: Sequence[float] | None = None,
     ) -> tuple[str, ...]:
+        limits = DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S if velocity_limits_deg_s is None else velocity_limits_deg_s
+        if len(limits) != self.dof:
+            raise ValueError(f"速度上限长度必须为 {self.dof}")
         peaks = self.peak_speed()
         return tuple(
             key
             for key, multiplier in RATES.items()
-            if all(peak * multiplier <= float(limit) + 1e-6 for peak, limit in zip(peaks, velocity_limits_deg_s))
+            if all(peak * multiplier <= float(limit) + 1e-6 for peak, limit in zip(peaks, limits))
         )
 
     def summary(self) -> dict:
@@ -219,12 +232,14 @@ class Trajectory:
     def preview(
         self,
         snapshot: dict,
-        velocity_limits_deg_s: Sequence[float] = DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S,
+        velocity_limits_deg_s: Sequence[float] | None = None,
     ) -> dict:
         summary = self.summary()
         measured = [float(v) for v in snapshot["joints_deg"]]
         min_lim = [float(v) for v in snapshot["min_deg"]]
         max_lim = [float(v) for v in snapshot["max_deg"]]
+        if len(measured) != self.dof or len(min_lim) != self.dof or len(max_lim) != self.dof:
+            raise ValueError(f"快照关节维度必须为 {self.dof}")
         axes = list(zip(*self.angles))
         margin = [
             min(min(axis) - lo, hi - max(axis))
@@ -271,7 +286,7 @@ class Trajectory:
 
 
 class WaypointTrajectory:
-    """C1-continuous 5-axis trajectory across ordered waypoints (quintic or parabolic-blended)."""
+    """C1-continuous multi-axis trajectory across ordered waypoints (quintic or blended)."""
 
     def __init__(
         self,
@@ -304,13 +319,14 @@ def _quintic_trajectory(
     points: list[list[float]],
     v_max: list[float],
 ) -> WaypointTrajectory:
+    dof = len(points[0])
     segments: list[tuple[float, float, list[float], list[float], float]] = []
     t_cursor = 0.0
     for p0, p1 in itertools.pairwise(points):
         delta = [b - a for a, b in zip(p0, p1)]
         seg_dur = max(
             0.1,
-            *(1.875 * abs(delta[j]) / v_max[j] for j in range(ARM_DOF)),
+            *(1.875 * abs(delta[j]) / v_max[j] for j in range(dof)),
         )
         segments.append((t_cursor, t_cursor + seg_dur, p0, delta, seg_dur))
         t_cursor += seg_dur
@@ -320,9 +336,9 @@ def _quintic_trajectory(
 
     def evaluate(t: float) -> tuple[list[float], list[float]]:
         if t <= 0.0:
-            return list(points[0]), [0.0] * ARM_DOF
+            return list(points[0]), [0.0] * dof
         if t >= total_dur:
-            return list(end_pose), [0.0] * ARM_DOF
+            return list(end_pose), [0.0] * dof
         for t_start, t_end, p0, delta, dur in segments:
             if t <= t_end or t_end == total_dur:
                 u = (t - t_start) / dur
@@ -330,10 +346,10 @@ def _quintic_trajectory(
                 u3 = u2 * u
                 s = u3 * (10.0 - 15.0 * u + 6.0 * u2)
                 ds = (30.0 * u2 * (1.0 - 2.0 * u + u2)) / dur
-                pos = [p0[j] + delta[j] * s for j in range(ARM_DOF)]
-                vel = [delta[j] * ds for j in range(ARM_DOF)]
+                pos = [p0[j] + delta[j] * s for j in range(dof)]
+                vel = [delta[j] * ds for j in range(dof)]
                 return pos, vel
-        return list(end_pose), [0.0] * ARM_DOF
+        return list(end_pose), [0.0] * dof
 
     return WaypointTrajectory(duration_s=total_dur, evaluator=evaluate, end_pose_deg=end_pose)
 
@@ -343,15 +359,16 @@ def _blended_trajectory(
     v_max: list[float],
     blend_deg: float,
 ) -> WaypointTrajectory:
+    dof = len(points[0])
     m = len(points) - 1
     seg_lengths = [distance(points[k], points[k + 1]) for k in range(m)]
     seg_durs: list[float] = []
     seg_vels: list[list[float]] = []
     for k in range(m):
-        delta = [points[k + 1][j] - points[k][j] for j in range(ARM_DOF)]
-        dur = max(0.1, *(abs(delta[j]) / v_max[j] for j in range(ARM_DOF)))
+        delta = [points[k + 1][j] - points[k][j] for j in range(dof)]
+        dur = max(0.1, *(abs(delta[j]) / v_max[j] for j in range(dof)))
         seg_durs.append(dur)
-        seg_vels.append([delta[j] / dur for j in range(ARM_DOF)])
+        seg_vels.append([delta[j] / dur for j in range(dof)])
 
     taus = [0.0] * (m + 1)
     taus[0] = min(0.25, 0.35 * seg_durs[0])
@@ -372,48 +389,48 @@ def _blended_trajectory(
     # Start acceleration blend [0, 2*tau_0]
     v0 = seg_vels[0]
     if taus[0] > 0.0:
-        acc0 = [v0[j] / (2.0 * taus[0]) for j in range(ARM_DOF)]
-        intervals.append((0.0, 2.0 * taus[0], list(points[0]), [0.0] * ARM_DOF, acc0))
+        acc0 = [v0[j] / (2.0 * taus[0]) for j in range(dof)]
+        intervals.append((0.0, 2.0 * taus[0], list(points[0]), [0.0] * dof, acc0))
 
     for k in range(m):
         cruise_start = corners[k] + taus[k]
         cruise_end = corners[k + 1] - taus[k + 1]
         vk = seg_vels[k]
         if cruise_end > cruise_start + 1e-12:
-            q_cruise = [points[k][j] + vk[j] * taus[k] for j in range(ARM_DOF)]
-            intervals.append((cruise_start, cruise_end, q_cruise, list(vk), [0.0] * ARM_DOF))
+            q_cruise = [points[k][j] + vk[j] * taus[k] for j in range(dof)]
+            intervals.append((cruise_start, cruise_end, q_cruise, list(vk), [0.0] * dof))
         if k + 1 < m:
             blend_start = cruise_end
             blend_end = corners[k + 1] + taus[k + 1]
             dt_blend = blend_end - blend_start
             if dt_blend > 1e-12:
                 v_next = seg_vels[k + 1]
-                q_blend = [points[k + 1][j] - vk[j] * taus[k + 1] for j in range(ARM_DOF)]
-                acc = [(v_next[j] - vk[j]) / dt_blend for j in range(ARM_DOF)]
+                q_blend = [points[k + 1][j] - vk[j] * taus[k + 1] for j in range(dof)]
+                acc = [(v_next[j] - vk[j]) / dt_blend for j in range(dof)]
                 intervals.append((blend_start, blend_end, q_blend, list(vk), acc))
 
     # End deceleration blend [corners[m] - tau_m, total_dur]
     vm = seg_vels[-1]
     if taus[m] > 0.0:
         end_start = corners[m] - taus[m]
-        q_end_start = [points[m][j] - vm[j] * taus[m] for j in range(ARM_DOF)]
-        acc_m = [-vm[j] / (2.0 * taus[m]) for j in range(ARM_DOF)]
+        q_end_start = [points[m][j] - vm[j] * taus[m] for j in range(dof)]
+        acc_m = [-vm[j] / (2.0 * taus[m]) for j in range(dof)]
         intervals.append((end_start, total_dur, q_end_start, list(vm), acc_m))
 
     end_pose = list(points[-1])
 
     def evaluate(t: float) -> tuple[list[float], list[float]]:
         if t <= 0.0:
-            return list(points[0]), [0.0] * ARM_DOF
+            return list(points[0]), [0.0] * dof
         if t >= total_dur:
-            return list(end_pose), [0.0] * ARM_DOF
+            return list(end_pose), [0.0] * dof
         for t_start, t_end, q0, v_init, acc in intervals:
             if t <= t_end or t_end == total_dur:
                 dt = t - t_start
-                pos = [q0[j] + v_init[j] * dt + 0.5 * acc[j] * dt * dt for j in range(ARM_DOF)]
-                vel = [v_init[j] + acc[j] * dt for j in range(ARM_DOF)]
+                pos = [q0[j] + v_init[j] * dt + 0.5 * acc[j] * dt * dt for j in range(dof)]
+                vel = [v_init[j] + acc[j] * dt for j in range(dof)]
                 return pos, vel
-        return list(end_pose), [0.0] * ARM_DOF
+        return list(end_pose), [0.0] * dof
 
     return WaypointTrajectory(duration_s=total_dur, evaluator=evaluate, end_pose_deg=end_pose)
 
@@ -421,15 +438,17 @@ def _blended_trajectory(
 def build_waypoint_trajectory(
     start_deg: Sequence[float],
     waypoints_deg: Sequence[Sequence[float]],
-    velocity_limits_deg_s: Sequence[float] = DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S,
+    velocity_limits_deg_s: Sequence[float] | None = None,
     speed_pct: float = 10.0,
     blend_deg: float = 0.0,
 ) -> WaypointTrajectory:
-    """Build a C1-continuous 5-axis waypoint trajectory starting from ``start_deg``."""
-    if len(start_deg) != ARM_DOF or not all(math.isfinite(float(v)) for v in start_deg):
+    """Build a C1-continuous multi-axis waypoint trajectory starting from ``start_deg``."""
+    dof = len(start_deg)
+    if dof == 0 or not all(math.isfinite(float(v)) for v in start_deg):
         raise ValueError("起始关节角无效")
-    if len(velocity_limits_deg_s) != ARM_DOF or any(
-        not math.isfinite(float(v)) or float(v) <= 0.0 for v in velocity_limits_deg_s
+    limits = DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S if velocity_limits_deg_s is None else velocity_limits_deg_s
+    if len(limits) != dof or any(
+        not math.isfinite(float(v)) or float(v) <= 0.0 for v in limits
     ):
         raise ValueError("速度上限配置无效")
     if not math.isfinite(float(speed_pct)) or not (1.0 <= float(speed_pct) <= 100.0):
@@ -439,7 +458,7 @@ def build_waypoint_trajectory(
 
     deduped = [[float(v) for v in start_deg]]
     for wp in waypoints_deg:
-        if len(wp) != ARM_DOF or not all(math.isfinite(float(v)) for v in wp):
+        if len(wp) != dof or not all(math.isfinite(float(v)) for v in wp):
             raise ValueError("目标路点关节角无效")
         pt = [float(v) for v in wp]
         if distance(deduped[-1], pt) > 1e-6:
@@ -449,12 +468,12 @@ def build_waypoint_trajectory(
         pose = list(deduped[0])
         return WaypointTrajectory(
             duration_s=0.0,
-            evaluator=lambda _t: (list(pose), [0.0] * ARM_DOF),
+            evaluator=lambda _t: (list(pose), [0.0] * dof),
             end_pose_deg=pose,
         )
 
     scale = float(speed_pct) / 100.0
-    v_max = [float(limit) * scale for limit in velocity_limits_deg_s]
+    v_max = [float(limit) * scale for limit in limits]
     if float(blend_deg) <= 0.0 or len(deduped) < 3:
         return _quintic_trajectory(deduped, v_max)
     return _blended_trajectory(deduped, v_max, float(blend_deg))
@@ -463,14 +482,16 @@ def build_waypoint_trajectory(
 def build_smooth_path_trajectory(
     start_deg: Sequence[float],
     waypoints_deg: Sequence[Sequence[float]],
-    velocity_limits_deg_s: Sequence[float] = DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S,
+    velocity_limits_deg_s: Sequence[float] | None = None,
     speed_pct: float = 10.0,
 ) -> WaypointTrajectory:
     """Build a C1 continuous multi-waypoint trajectory without intermediate stops."""
-    if len(start_deg) != ARM_DOF or not all(math.isfinite(float(v)) for v in start_deg):
+    dof = len(start_deg)
+    if dof == 0 or not all(math.isfinite(float(v)) for v in start_deg):
         raise ValueError("起始关节角无效")
-    if len(velocity_limits_deg_s) != ARM_DOF or any(
-        not math.isfinite(float(v)) or float(v) <= 0.0 for v in velocity_limits_deg_s
+    limits = DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S if velocity_limits_deg_s is None else velocity_limits_deg_s
+    if len(limits) != dof or any(
+        not math.isfinite(float(v)) or float(v) <= 0.0 for v in limits
     ):
         raise ValueError("速度上限配置无效")
     if not math.isfinite(float(speed_pct)) or not (1.0 <= float(speed_pct) <= 100.0):
@@ -478,7 +499,7 @@ def build_smooth_path_trajectory(
 
     deduped = [[float(v) for v in start_deg]]
     for wp in waypoints_deg:
-        if len(wp) != ARM_DOF or not all(math.isfinite(float(v)) for v in wp):
+        if len(wp) != dof or not all(math.isfinite(float(v)) for v in wp):
             raise ValueError("目标路点关节角无效")
         pt = [float(v) for v in wp]
         if distance(deduped[-1], pt) > 1e-6:
@@ -488,12 +509,12 @@ def build_smooth_path_trajectory(
         pose = list(deduped[0])
         return WaypointTrajectory(
             duration_s=0.0,
-            evaluator=lambda _t: (list(pose), [0.0] * ARM_DOF),
+            evaluator=lambda _t: (list(pose), [0.0] * dof),
             end_pose_deg=pose,
         )
 
     scale = float(speed_pct) / 100.0
-    v_max = [float(limit) * scale for limit in velocity_limits_deg_s]
+    v_max = [float(limit) * scale for limit in limits]
     s_knots = [0.0]
     for p0, p1 in itertools.pairwise(deduped):
         ds = max(1e-6, *(abs(b - a) / vm for a, b, vm in zip(p0, p1, v_max)))
@@ -504,7 +525,7 @@ def build_smooth_path_trajectory(
     peak_ratio = 1.0
     for k in range(len(s_knots) - 1):
         span = s_knots[k + 1] - s_knots[k]
-        for j in range(ARM_DOF):
+        for j in range(dof):
             dq = deduped[k + 1][j] - deduped[k][j]
             m0 = slopes[k][j] * span
             m1 = slopes[k + 1][j] * span
@@ -524,9 +545,9 @@ def build_smooth_path_trajectory(
 
         def eval_short(t: float) -> tuple[list[float], list[float]]:
             if t <= 0.0:
-                return list(deduped[0]), [0.0] * ARM_DOF
+                return list(deduped[0]), [0.0] * dof
             if t >= total_dur:
-                return list(end_pose), [0.0] * ARM_DOF
+                return list(end_pose), [0.0] * dof
             u = t / total_dur
             u2 = u * u
             s = total_s * u2 * u * (10.0 - 15.0 * u + 6.0 * u2)
@@ -543,9 +564,9 @@ def build_smooth_path_trajectory(
 
     def eval_smooth(t: float) -> tuple[list[float], list[float]]:
         if t <= 0.0:
-            return list(deduped[0]), [0.0] * ARM_DOF
+            return list(deduped[0]), [0.0] * dof
         if t >= total_dur:
-            return list(end_pose), [0.0] * ARM_DOF
+            return list(end_pose), [0.0] * dof
         if t < t_acc:
             u = t / t_acc
             s = s_acc * (u - math.sin(math.pi * u) / math.pi)

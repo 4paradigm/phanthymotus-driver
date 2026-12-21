@@ -41,8 +41,8 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `joint_plan` | actuator | 索引/名称关节轨迹、头部/单臂姿态、当前位置保持、取消、复位和预置动作 |
 | `motion_recorder` | actuator | 按指定采样率录制关节轨迹，手动/定时停止均自动落盘，并支持管理与回放 |
 | `teleop_control` | actuator | 接收 PICO 双手输入，预览双臂姿态或在满足条件时控制 J13–J22 |
-| `point2point_teach` | actuator | 无 VR 单臂重力补偿拖动点位示教、实测点位记录、预览与有序回放 |
-| `trajectory_teach` | actuator | 无 VR 单臂重力补偿拖动连续轨迹录制、裁剪、预览、自动回起点与可暂停调速回放 |
+| `point2point_teach` | actuator | 无 VR 单臂/双臂/上半身重力补偿拖动点位示教、实测点位记录、预览与有序回放 |
+| `trajectory_teach` | actuator | 无 VR 单臂/双臂/上半身重力补偿拖动连续轨迹录制、裁剪、预览、自动回起点与可暂停调速回放 |
 | `head` | actuator | 头部语义控制：点头、摇头、预设视线与 rotate_to 绝对角度 |
 | `head_servo` | actuator | `motus.control/1` 头部连续角速度伺服：接收 `navi` 头部端口（`head_cmd`）的 `twist` 速度流驱动 J23/J24 跟踪目标（需 `lower_body_balance`，默认 `dry_run=true`；明确的运动指令会先暂停它） |
 | `joint_plan_state` | sensor | 规划 request id、状态和进度 |
@@ -310,27 +310,28 @@ Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环�
   `last_ik_timeout` 记录该帧序号、检测阶段和可用的计时数据。
 - `joint_gap_count` 统计进入短暂关节反馈中断处理的次数。
 
-## 无 VR 单臂重力补偿示教（`point2point_teach` / `trajectory_teach`）
+## 无 VR 单臂/双臂/上半身重力补偿示教（`point2point_teach` / `trajectory_teach`）
 
-两张卡片共享同一套基于 `resource/serial_t800.urdf` 的解析重力补偿拖动控制器与 SQLite 存储（默认 `/opt/phanthy-motus/data/t800_teach/teach.db`，可通过 `T800_TEACH_DB` 或 `plugins.arm_teach.db_path` 覆盖），每次仅操作单臂（`left` 对应 `J13–J17`，`right` 对应 `J18–J22`）。
+两张卡片共享同一套基于 `resource/serial_t800.urdf` 的解析重力补偿拖动控制器与 SQLite 存储（默认 `/opt/phanthy-motus/data/t800_teach/teach.db`，可通过 `T800_TEACH_DB` 或 `plugins.arm_teach.db_path` 覆盖），支持按 `side` 选择示教部位：`left`（左臂 `J13–J17`，5 轴）、`right`（右臂 `J18–J22`，5 轴）、`arms`（双臂 `J13–J22`，10 轴）或 `upper_body`（上半身 `J12–J24`，13 轴：腰 + 双臂 + 头）。
 
 ### 前置条件与拖动原理
 
-- 机器人必须处于 `lower_body_balance` 状态，电源与所选臂 5 轴电机在线无故障、关节与 IMU 反馈新鲜、机身横滚/俯仰倾角 `< 0.25 rad`。
-- 进入拖动时，驱动以 100 Hz 向 `/motion/joint_override_command` 下发 `kp=0`、固件固定速度阻尼 `kd=3.0` 与实测位姿实时计算的前馈重力矩 `feed_forward_torque = scale * tau_g(q)`（默认 `scale=0.90`，含腰角 `J12` 与 IMU 倾角修正、距硬限位 `0.10 rad` 内外向力矩清零、逐轴上限 `[18, 18, 8, 8, 4] N·m`）。
+- 机器人必须处于 `lower_body_balance` 状态，电源健康（有新鲜遥测时校验）、所选部位全部电机在线无故障、关节与 IMU 反馈新鲜、机身横滚/俯仰倾角 `< 0.25 rad`；选择 `upper_body` 时还会通过 `joint_plan` 头部锁及 `head_servo` 冲突检查与头部控制卡互斥。
+- 进入拖动时，驱动以 100 Hz 向 `/motion/joint_override_command` 下发 `kp=0`、阻尼（双臂/头 `kd=3.0`、腰 `kd=5.0`）与基于实测位姿和 IMU 倾角实时计算的前馈重力矩 `feed_forward_torque = scale * tau_g(q)`（默认 `scale=0.90`，距硬限位 `0.10 rad` 内外向力矩清零，逐轴上限：腰 `6 N·m`、双臂 `[18, 18, 8, 8, 4] N·m`、头 `[4, 2] N·m`）。
+- 回放时对齐官方 `motion_recorder` 上半身增益（腰 `kp=200, kd=3`；左臂 `[30, 30, 15, 30, 15], kd=1`；右臂 `[40, 40, 20, 40, 20], kd=1`；头 `[100, 100], kd=3`）并叠加重力前馈。
 - 拖动速度超过 `3.0 rad/s` 或离开 `lower_body_balance` 时立即触发 `weight=0.0` 释放。
 
-### 单臂点位示教 `point2point_teach`
+### 点位示教 `point2point_teach`
 
-1. 调用 `begin_drag(side, confirm=true)` 进入单臂自由拖动；手掰摆位并停稳后多次调用 `record_point(side, name)` 记录命名点（或仅在空闲观察时记录当前实测角）。
+1. 调用 `begin_drag(side, confirm=true)` 进入所选部位自由拖动；手掰摆位并停稳后多次调用 `record_point(side, name)` 记录命名点（或仅在空闲观察时记录当前实测角）。
 2. 调用 `end_drag` 平滑卸力退出拖动；调用 `save_sequence(side, name, point_names)` 编排有序序列。
 3. 调用 `preview(side, kind, name)` 查看差值与软限位余量；确认空间畅通后调用 `play(side, kind, name, speed_pct, blend_deg, confirm=true)`（默认速度 `10%`、`blend_deg=0` 逐点到位，`blend_deg > 0` 开启中间点关节空间抛物线过渡）。
 
-### 单臂轨迹示教 `trajectory_teach`
+### 轨迹示教 `trajectory_teach`
 
 1. 调用 `start_recording(side, name, confirm=true)` 开启拖动并以 50 Hz 实时写入缓冲帧（单段上限 5 分钟）；调用 `stop_recording` 平滑退出拖动，按单轴变化 `> 0.1°` 裁掉首尾静止段并写入完整轨迹表；异常中断或 `stop_motion` 会保留不完整采样并拒绝回放。
-2. 调用 `preview(side, name)` 检查起终点、时长、软限位余量与允许倍率档位（按示教安全速度上限 `[90, 90, 120, 90, 120] °/s` 校验）。
-3. 确认运动空间后调用 `play(side, name, timing, rate, speed_pct, confirm=true)`：若偏离起点先以 `15%` 速度平滑回起点，再按 `timing="recorded"`（100 Hz 保留示范节奏，支持 `0.25x`～`2x`）或 `timing="path"`（关节空间抽稀后重新定速）回放一次。
+2. 调用 `preview(side, name)` 检查起终点、时长、软限位余量与允许倍率档位（按示教安全速度上限校验：腰 `60 °/s`、双臂 `[90, 90, 120, 90, 120] °/s`、头 `[60, 90] °/s`）。
+3. 确认运动空间后调用 `play(side, name, timing, rate, speed_pct, confirm=true)`：若偏离起点先以 `15%` 速度平滑回起点，再按 `timing="recorded"`（100 Hz C1 PCHIP 连续插值保留示范节奏，支持 `0.25x`～`2x`）或 `timing="path"`（关节空间抽稀后 C1 连续无停顿重新定速）回放一次。
 4. `recorded` 模式回放期间支持 `pause`（减速并在暂停点保持主动位置+重力前馈悬停，原 `action_id` 上报 ACP `cancelled/paused`）、`set_rate(rate, confirm=true)`（播放中或暂停态动态改速）及 `resume(confirm=true)`（核对未偏离暂停点后以新 `action_id` 续播），也可随时调用 `stop_motion` 释放控制权。
 
 ## 运行

@@ -195,10 +195,20 @@ plugins:
     soft_limit_margin_rad: 0.10
     limit_margin_rad: 0.03
     velocity_limits_deg_s: [90.0, 90.0, 120.0, 90.0, 120.0]
+    torso_velocity_limit_deg_s: 60.0
+    head_velocity_limits_deg_s: [60.0, 90.0]
     max_gravity_torque_nm: [18.0, 18.0, 8.0, 8.0, 4.0]
+    torso_max_gravity_torque_nm: 6.0
+    head_max_gravity_torque_nm: [4.0, 2.0]
     left_playback_stiffness: [30.0, 30.0, 15.0, 30.0, 15.0]
     right_playback_stiffness: [40.0, 40.0, 20.0, 40.0, 20.0]
+    torso_playback_stiffness: 200.0
+    head_playback_stiffness: [100.0, 100.0]
     playback_damping: [1.0, 1.0, 1.0, 1.0, 1.0]
+    torso_playback_damping: 3.0
+    head_playback_damping: [3.0, 3.0]
+    torso_drag_damping: 5.0
+    head_drag_damping: [3.0, 3.0]
   point2point_teach:
     enabled: true
   trajectory_teach:
