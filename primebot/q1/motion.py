@@ -101,6 +101,8 @@ class MotionController:
                 return {"state": "ready"}
             if action == "stop":
                 self.disabled_tools.add(tool_name)
+                if getattr(self, "servo_transitioning", False):
+                    self._cancel_servo_transition_locked()
                 if self.active_tool == tool_name and self.state["busy"]:
                     self.cancel.set()
                     self.state = {**self.state, "state": "stopping"}
