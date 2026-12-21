@@ -33,3 +33,4 @@ cards:
 
   - {name: controlled_spatial, type: actuator}
   - {name: spatial_map, type: actuator}
+  - {name: object_localization, type: actuator}
