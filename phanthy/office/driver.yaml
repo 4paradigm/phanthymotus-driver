@@ -10,5 +10,6 @@ description: "Office 驱动提供前台访客查询、访客贴打印及范式+�
 build_context_extras:
   - ../../common
 cards:
+  - { name: fanshi_message_receive, type: sensor }
   - { name: visitor_badge, type: actuator }
   - { name: fanshi_message_send, type: actuator }

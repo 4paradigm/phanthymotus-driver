@@ -3,6 +3,7 @@
 
 import signal
 import threading
+from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from ipaddress import ip_address
 
@@ -10,14 +11,19 @@ from fanshi_message_send import MAX_IMAGE_BYTES, validate_image_upload
 from common import logsafe
 from common.vendor_runtime import DriverBundle, load_config, make_handler, start_registration
 from device import build_plugins
+from fanshi_callback import callback_handler
+from fanshi_message_receive import FanshiMessageReceivePlugin
 
 DRIVER_ID = "phanthy-office-driver"
 
 
 def make_office_handler(bundle_getter):
+    def receiver():
+        return next(p for p in bundle_getter().plugins if p.PREFIX == FanshiMessageReceivePlugin.PREFIX)
+
     base_handler = make_handler(bundle_getter, "phanthy-office", DRIVER_ID)
 
-    class OfficeHandler(base_handler):
+    class OfficeHandler(callback_handler(base_handler, receiver)):
         cors_allow_headers = "Content-Type, Accept, X-Access-Token"
 
         def do_POST(self):
@@ -56,20 +62,43 @@ def make_office_handler(bundle_getter):
     return OfficeHandler
 
 
+@contextmanager
+def office_node():
+    try:
+        import rclpy
+        from rclpy.context import Context
+    except ImportError:
+        print("[phanthy-office] ROS 2 unavailable; topic publishing disabled", flush=True)
+        yield None
+        return
+
+    context = Context()
+    rclpy.init(args=[], context=context)
+    try:
+        node = rclpy.create_node("phanthy_office", context=context)
+        try:
+            yield node
+        finally:
+            node.destroy_node()
+    finally:
+        rclpy.try_shutdown(context=context)
+
+
 def main() -> None:
     logsafe.install()
     config = load_config(__file__)
     port = int(config["mcp_port"])
-    bundle = DriverBundle(build_plugins(config))
-    start_registration(port, config, DRIVER_ID)
-    with ThreadingHTTPServer(("", port), make_office_handler(lambda: bundle)) as server:
-        # shutdown() blocks until serve_forever returns, so not on the serving thread.
-        signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
-        print(f"[bundle] {DRIVER_ID} port={port}", flush=True)
-        try:
-            server.serve_forever()
-        finally:
-            bundle.stop_all()
+    with office_node() as node:
+        bundle = DriverBundle(build_plugins(config, node))
+        start_registration(port, config, DRIVER_ID)
+        with ThreadingHTTPServer(("", port), make_office_handler(lambda: bundle)) as server:
+            # shutdown() blocks until serve_forever returns, so not on the serving thread.
+            signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+            print(f"[bundle] {DRIVER_ID} port={port}", flush=True)
+            try:
+                server.serve_forever()
+            finally:
+                bundle.stop_all()
 
 
 if __name__ == "__main__":
