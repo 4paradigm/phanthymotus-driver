@@ -36,7 +36,6 @@ from common.teleop_contract import (
     MAX_INPUT_AGE_NS,
     STATE_TOPIC,
     binding_from_topic,
-    canonical_instance,
     host_clock_id,
     validate_input,
 )
@@ -321,7 +320,7 @@ class TeleopControlPlugin:
     def live(self) -> bool:
         return self._mode == "live"
 
-    def _build_kinematics(self) -> PantherArmKinematics:
+    def build_kinematics(self) -> PantherArmKinematics:
         live_limits = self.device.teleop_joint_limits() or None
         return PantherArmKinematics(
             self._urdf_path,
@@ -331,7 +330,7 @@ class TeleopControlPlugin:
 
     def _get_kinematics(self) -> PantherArmKinematics:
         if self._kinematics is None:
-            self._kinematics = self._build_kinematics()
+            self._kinematics = self.build_kinematics()
         return self._kinematics
 
     def get_tool(self) -> dict:
@@ -518,7 +517,7 @@ class TeleopControlPlugin:
             if action in ("inspect", "start_difference"):
                 recording, limits = self._load_recording(args.get("filename"))
                 if action == "inspect":
-                    return self._inspect_recording(recording)
+                    return self.inspect_recording(recording)
                 current = self.device.arm_joint_positions(max_age_s=REPLAY_WATCHDOG_S)
                 if current is None:
                     raise ValueError("replay_joint_feedback_unavailable")
@@ -538,6 +537,10 @@ class TeleopControlPlugin:
             return {"state": "error", "code": str(exc), "error": str(exc)}
 
     @property
+    def recording_dir(self) -> Path:
+        return self._recording_dir
+
+    @property
     def teaching_directory(self):
         return self._recording_dir.parent / "skills"
 
@@ -546,7 +549,7 @@ class TeleopControlPlugin:
             return self._generation
 
     def teaching_model_ready(self):
-        return self._build_kinematics() is not None
+        return self.build_kinematics() is not None
 
     def check_teaching_replay(self, generation):
         with self._lock:
@@ -585,11 +588,11 @@ class TeleopControlPlugin:
                     and frame and 0 <= self._clock() - frame["received_monotonic_ns"] <= MAX_INPUT_AGE_NS
                     and all(frame[part]["tracked"] for part in ("head_reference", "left", "right")))
 
-    def _recording_binding(self) -> dict:
+    def recording_binding(self) -> dict:
         return {"model_sha256": hashlib.sha256(self._urdf_path.read_bytes()).hexdigest()}
 
     @staticmethod
-    def _recording_limits(kinematics):
+    def recording_limits(kinematics):
         return tuple((joint.lower, joint.upper)
                      for side in ("left", "right") for joint in kinematics.chains[side])
 
@@ -601,8 +604,8 @@ class TeleopControlPlugin:
                 raise ValueError("live_mapped_teleop_required")
             if self.device.arm_joint_positions(max_age_s=REPLAY_WATCHDOG_S) is None:
                 raise ValueError("recording_joint_feedback_unavailable")
-            self._recorder = TrajectoryRecorder(self._recording_dir, self._recording_binding(),
-                                                self._recording_limits(self._get_kinematics()), self._clock)
+            self._recorder = TrajectoryRecorder(self._recording_dir, self.recording_binding(),
+                                                self.recording_limits(self._get_kinematics()), self._clock)
             return self._recorder.status()
 
     def _record_stop(self) -> dict:
@@ -618,11 +621,11 @@ class TeleopControlPlugin:
         return tuple(limits.get(name) for name in JOINT_NAMES)
 
     def _load_recording(self, filename):
-        limits = self._recording_limits(self._build_kinematics())
-        return read_recording(self._recording_dir, filename, self._recording_binding(), limits), limits
+        limits = self.recording_limits(self.build_kinematics())
+        return read_recording(self._recording_dir, filename, self.recording_binding(), limits), limits
 
     @staticmethod
-    def _inspect_recording(recording):
+    def inspect_recording(recording):
         frames = recording["frames"]
         sampled = frames[::max(1, (len(frames) + 179) // 180)]
         if sampled[-1] is not frames[-1]:
@@ -893,7 +896,7 @@ class TeleopControlPlugin:
 
             # Validate both modes without taking hardware ownership until calibration.
             self.device.teleop_prepare(live=False, enable_gripper=False)
-            self._kinematics = self._build_kinematics()
+            self._kinematics = self.build_kinematics()
 
             with self._lock:
                 self._generation += 1

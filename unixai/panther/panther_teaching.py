@@ -106,12 +106,12 @@ class PantherTeachingAdapter:
             "scope": "dual_arm", "end_effectors": "双夹爪", "joint_names": JOINT_NAMES.copy(),
             "driver": "unixai/panther", "tool": "panther_teaching", "package_api": PACKAGE_SCHEMA,
             "recording_schema": RECORDING_SCHEMA, "driver_version": os.getenv("IMAGE_TAG", "unknown"),
-            "requires_local_trial": True, **self.control._recording_binding(),
+            "requires_local_trial": True, **self.control.recording_binding(),
         }
 
     def export_recording(self, recording):
         # Panther headers contain the model digest only, no device or session identity.
-        path = self.control._recording_dir / recording["filename"]
+        path = self.control.recording_dir / recording["filename"]
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             data = stream.read(MAX_BYTES + 1)
@@ -124,7 +124,7 @@ class PantherTeachingAdapter:
         for key in current.keys() - {"driver_version", "labels"}:
             if manifest["compatibility"].get(key) != current[key]:
                 raise ValueError("incompatible_robot_" + key)
-        directory = self.control._recording_dir
+        directory = self.control.recording_dir
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         filename = "panther-" + secrets.token_hex(16) + ".jsonl"
         # Never publish an unchecked trajectory in the recording picker.
@@ -134,10 +134,10 @@ class PantherTeachingAdapter:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            limits = self.control._recording_limits(self.control._build_kinematics())
-            clip = read_recording(staging, filename, self.control._recording_binding(), limits)
+            limits = self.control.recording_limits(self.control.build_kinematics())
+            clip = read_recording(staging, filename, self.control.recording_binding(), limits)
             os.link(path, directory / filename)
-        return self._preview(self.control._inspect_recording(clip))
+        return self._preview(self.control.inspect_recording(clip))
 
     def inspect(self, filename, expected=None):
         clip = self._call("inspect", filename=filename)

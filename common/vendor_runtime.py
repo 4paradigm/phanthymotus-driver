@@ -334,7 +334,7 @@ def make_handler(
                         "Origin" in self.headers
                         or not ipaddress.ip_address(self.client_address[0]).is_loopback
                     ):
-                        error(-32600, "teleop control requires loopback without Origin")
+                        error(-32600, f"{name} requires loopback without Origin")
                         return
                     result = bundle.dispatch(name, params.get("arguments") or {})
                     # A card may mark a string in its result to say "tell me

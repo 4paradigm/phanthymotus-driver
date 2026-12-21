@@ -278,7 +278,9 @@ class TestPantherHTTP(unittest.TestCase):
         for tool in ("teleop_control", "panther_teaching"):
             for peer, origin in (("192.0.2.1", None), ("127.0.0.1", "https://example.org"), ("::1", "")):
                 self.bundle.dispatch.reset_mock()
-                self.assertEqual(self.call(tool, peer, origin)["error"]["code"], -32600)
+                err = self.call(tool, peer, origin)["error"]
+                self.assertEqual(err["code"], -32600)
+                self.assertIn(tool, err["message"])
                 self.bundle.dispatch.assert_not_called()
             for peer in ("127.0.0.1", "::1"):
                 self.assertIn("result", self.call(tool, peer))
@@ -1113,8 +1115,8 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
     def test_replay_frozen_feedback_aborts_mid_segment_and_releases(self):
         from teleop_trajectory import TrajectoryRecorder
         plugin, robot = self.make_plugin()
-        limits = plugin._recording_limits(plugin._build_kinematics())
-        recorder = TrajectoryRecorder(plugin._recording_dir, plugin._recording_binding(), limits, self.clock)
+        limits = plugin.recording_limits(plugin.build_kinematics())
+        recorder = TrajectoryRecorder(plugin.recording_dir, plugin.recording_binding(), limits, self.clock)
         origin = list(robot.q16)
         target = origin.copy()
         target[0] += 0.2
