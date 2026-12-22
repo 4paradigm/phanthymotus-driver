@@ -202,6 +202,22 @@ def replayed(move):
     raise AssertionError("no start found")
 
 
+# Turns of 2026-12-22 (release.261222.3362ad1): (vyaw, duration), command time, mean end point in
+# degrees by the chassis's gyros or wheel odometry x 1.081 (its ratio to them), runs.
+ROBOT_TURNS = [((90, 1), 1.286, 88.0, 7), ((-90, 1), 1.311, 92.1, 3), ((30, 3), 2.663, 87.9, 1),
+               ((-30, 3), 2.663, 87.7, 1), ((30, 6), 5.353, 176.1, 1), ((180, 2), 2.704, 350.6, 2),
+               ((-180, 2), 2.791, 371.6, 1)]
+
+
+@pytest.mark.parametrize("turn", ROBOT_TURNS, ids=lambda turn: f"{turn[0]}")
+def test_the_default_calibration_centres_the_robot_turns(turn):
+    (vyaw, duration), sent, measured, _ = turn
+    plan = bd.plan(0.0, 0.0, vyaw, duration, CALIBRATION)
+    c = CALIBRATION[plan.direction]
+    model = [travelled(t, abs(vyaw) * c["scale"], c["accel"], c["decel"], c["lag_s"]) for t in (sent, plan.command_s)]
+    assert measured + model[1] - model[0] == pytest.approx(abs(vyaw) * duration, rel=0.01)
+
+
 @pytest.mark.parametrize("move", ROBOT_MOVES, ids=lambda move: f"{move[0]}-{move[1]}")
 def test_the_base_model_reproduces_the_robot_moves(move):
     # One model covers both: dated from the first 10 cm, moves of a base that was still awake
