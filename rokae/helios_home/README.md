@@ -8,7 +8,9 @@ Standalone MCP actuator card for charging-point management and VMR auto-charging
 - `list_docks` / `get_dock`: read charging points for the current map
 - `register_dock`: save the current localized pose as a charging point and select it
 - `set_dock` / `delete_dock`: select or remove a charging point
-- `go_home`: send a VMR charge task and wait for completion
+- `go_home`: navigate to the dock, recognise the V block, align, reverse in and confirm charging
+- `dock_here`: same final dock without navigation, for a base placed 0.3–0.6 m in front of the dock (rear facing it)
+- `set_auto_redock`: enable/disable automatic re-dock after the base is pushed off a dock (opt-in)
 - `cancel`: cancel the active charge task
 - `set_dock_type`: select VMR `ChargeDockType` 0/1/2
 - `start` / `stop`: create or clean up the VMR worker and event subscription
@@ -17,13 +19,48 @@ Standalone MCP actuator card for charging-point management and VMR auto-charging
 - `charger` sensor: SOC, current, voltage, `charge_arrive`, on-dock and confirmed-charge state
 
 Docks are stored per map in a SQLite database. `go_home` first free-navigates
-(`nav.async_NavigateTo`) to the dock pose, then performs the final approach with
-the V-block dock (`dock_method: vslot`, default): a low-speed straight reverse,
-decided frame-by-frame, that stops immediately on the VMR-native `charge_arrive`
-signal. Two speed tiers (default 0.15 -> 0.05 m/s), a hard distance cap, and a
-confirmed zero-speed command before releasing SDK control keep the reverse safe.
-No point-cloud subscription is used, so the worker's RPC thread stays responsive.
-`async_charge_task` is issued after the approach; VMR owns motor enablement.
+(`nav.async_NavigateTo`) to the dock pose, then performs the final approach into
+the V block (`dock_method: vslot`, default):
+
+1. **Recognition** (`dock_vision`, own process): the rear depth cloud is cut to
+   an ROI, several lines are extracted with sequential RANSAC, and only a line
+   pair forming a plausible V is accepted (included angle, both faces reaching
+   the vertex, face length, fit residual, V axis along travel).  Faces are
+   re-split and refit around the vertex to remove bias.  A 5-frame median is
+   published as `stable` only when >=3 frames are valid and agree; the
+   controller never steers on a non-stable fit.  `home.status` shows the live
+   fit under `dock_vision` for calibration.
+2. **Align first** (omni base, x=0): strafe and rotate until the vertex offset
+   and bisector angle are inside the coarse tolerance, then insert.  An error
+   that grows instead of shrinking stops the dock (`align_diverging`); flip
+   `vslot_lateral_sign`/`vslot_yaw_sign` only after checking the trace.
+3. **Insert**: slow reverse with 3-DOF servo and two-tier deadzones.  Sustained
+   deviation before the last `vslot_commit_m`, or a stall (person/obstacle),
+   ends the attempt.  At the distance cap the base waits `vslot_seat_wait_s`
+   for `charge_arrive` before calling it a miss.
+4. **Retry**: drive straight out `vslot_backoff_m` and repeat, up to
+   `vslot_max_attempts`.
+
+Position is tracked absolutely along the docking axis for the whole manoeuvre,
+from VMR localization (when fresh and consistent) and bounded by the net
+commanded reverse, so retries can never extend the `vslot_max_distance_m`
+safety cap and the slow tier is a position, not a per-attempt budget.  Live
+`charge_arrive` stops the base immediately; zero speed is confirmed before SDK
+control is released.  `async_charge_task` is issued after the approach; VMR owns
+motor enablement.
+
+Calibration: seat the base on the dock by hand and read `dock_vision.apex_y`,
+`bis` and `apex_x` from `home.status`; write them to `vslot_y_ref`,
+`vslot_angle_ref` and `vslot_seat_apex_x`.  With `vslot_seat_apex_x` set, the
+measured range to the block also governs speed and hard-stops overtravel.
+
+Auto re-dock (`auto_redock`, default off): after a successful dock the card
+watches `charge_arrive`.  If the base leaves the dock, stays within
+`auto_redock_max_offset_m` of it and stops moving for `auto_redock_grace_s`, it
+runs `go_home` again (at most `auto_redock_max_per_hour`).  `undock`, `cancel`,
+`relay`, `stop`, a new `go_home`, a map change or moving the base farther away
+disarm it.  It starts motion without a new command, so enable it only where
+that is acceptable.
 
 `go_home` requires `confirm_move=true` and localized pose health
 (`localization_ok_statuses`, confidence and age limits). It does **not** gate on

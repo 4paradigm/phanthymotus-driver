@@ -16,10 +16,19 @@ geometric, distribution-independent pose reference.
 Features written atomically to a JSON file for the worker:
 
   apex_x, apex_y - V guide-block vertex in base frame (m).  apex_y tracks
-                   lateral offset; aligned reference ~ -0.046 m.
+                   lateral offset; aligned reference ~ -0.046 m.  apex_x is a
+                   measured range to the block (used as a distance governor).
   bis            - angle-bisector direction (deg, [0,180)).  aligned ~92.8 deg
                    (deviation from 90 deg = relative heading error).
-  inc            - included angle of the two faces (deg), sanity check ~40 deg.
+  inc            - acute angle between the two face lines (deg), ~40 deg.
+  stable         - True only when >=3 of the last 5 frames passed the V
+                   geometry checks AND agree (apex_y / bis spread small).  The
+                   worker never steers on non-stable output.
+
+Recognition is gated, not best-effort: sequential RANSAC extracts several
+lines (faces, wall behind the dock, clutter) and only a pair forming a
+plausible V is accepted -- included angle near INC_REF, both faces reaching
+the vertex, minimum face length, low residual, V axis along travel.
 
 On-robot 12-frame validation: apex_y jitter <1.6 cm, bis <1.8 deg, fit RMS
 ~6 mm.  Deliberately numpy-free: the SDK python has NO numpy.
@@ -36,14 +45,36 @@ import time
 
 
 # ROI for the vertical V guide faces (metres, base frame).  z>0.12 excludes the
-# floor / floor guide line that polluted earlier fits; x in rear-near field.
-VX_LO, VX_HI = -0.82, -0.44
+# floor / floor guide line that polluted earlier fits.  The x window is wide
+# enough to see the block from ~50 cm out (the seated apex is ~0.75 m behind
+# the base origin); walls and clutter that enter the wider window are rejected
+# by the V-geometry checks below, not by the ROI.  Override per robot with
+# HELIOS_DOCK_ROI="x_lo,x_hi,y_lo,y_hi,z_lo,z_hi".
+VX_LO, VX_HI = -1.40, -0.40
 VZ_LO, VZ_HI = 0.12, 0.50
 VY_LO, VY_HI = -0.40, 0.30
-MAX_SAMPLE = 3000  # bound work per frame (plain Python)
-RANSAC_ITERS = 150
+MAX_SAMPLE = 12000  # bound per-frame point scan (plain Python); ROI cut comes next
+MAX_ROI = 900      # bound RANSAC cost after ROI filtering
+RANSAC_ITERS = 120
 RANSAC_THR = 0.012   # 12 mm inlier threshold
 RANSAC_MIN = 12
+MAX_LINES = 4        # sequential RANSAC: V faces + wall/clutter candidates
+
+# V-geometry acceptance.  ``inc`` is the ACUTE angle between the two face
+# lines (on-robot ~40 deg; the physical opening is its 140 deg supplement).
+INC_REF = 40.0
+INC_TOL = 12.0
+MAX_APEX_GAP = 0.08    # a face must reach within 8 cm of the fitted vertex
+MIN_FACE_SPAN = 0.06   # each face must be at least 6 cm long
+MAX_FACE_RMS = 0.010   # orthogonal fit residual per face (m)
+MIN_OPENING_X = 0.5    # V must open toward the base (+x), cos of max tilt
+
+# Temporal acceptance: a feature is "stable" (usable for control) only when
+# enough recent frames are valid and they agree with each other.
+WIN_LEN = 5
+MIN_VALID_IN_WIN = 3
+MAX_APEX_Y_SPREAD = 0.015
+MAX_BIS_SPREAD = 2.0
 
 # On-robot aligned references (12-frame medians).
 APEX_Y_REF = -0.046
@@ -83,34 +114,192 @@ def _eig_main(pts):
             "rms": rms, "cnt": n}
 
 
+def _fit_from(inliers):
+    r = _eig_main(inliers)
+    if r is not None:
+        r["pts"] = inliers
+    return r
+
+
 def _ransac_line(pts, iters=RANSAC_ITERS, thr=RANSAC_THR, seed=3):
-    """RANSAC + orthogonal least-squares refinement of one guide face."""
+    """RANSAC (2-point hypotheses) + orthogonal least-squares refinement.
+
+    Returns the refined line with its inlier list under ``pts``.
+    """
     rng = random.Random(seed)
     n = len(pts)
-    if n < 8:
+    if n < RANSAC_MIN:
         return None
-    best = None
+    best_inl = None
     for _ in range(iters):
-        idx = rng.sample(range(n), 8)
-        m = _eig_main([pts[i] for i in idx])
-        if m is None:
+        i, j = rng.sample(range(n), 2)
+        (x1, y1), (x2, y2) = pts[i], pts[j]
+        dx, dy = x2 - x1, y2 - y1
+        ln = math.hypot(dx, dy)
+        if ln < 0.02:          # too close: direction is noise
             continue
-        cx, cy = m["c"]
-        nx, ny = m["n"]
-        inliers = [p for p in pts
-                   if abs((p[0] - cx) * nx + (p[1] - cy) * ny) < thr]
-        if len(inliers) < RANSAC_MIN:
-            continue
-        r = _eig_main(inliers)
-        if r is not None and (best is None or r["cnt"] > best["cnt"]):
-            best = r
-    return best
+        nx, ny = -dy / ln, dx / ln
+        inl = [p for p in pts if abs((p[0] - x1) * nx + (p[1] - y1) * ny) < thr]
+        if len(inl) >= RANSAC_MIN and (best_inl is None or len(inl) > len(best_inl)):
+            best_inl = inl
+    if best_inl is None:
+        return None
+    # One refit + re-collect pass so the inlier set matches the LS line.
+    r = _eig_main(best_inl)
+    if r is None:
+        return None
+    cx, cy = r["c"]
+    nx, ny = r["n"]
+    inl = [p for p in pts if abs((p[0] - cx) * nx + (p[1] - cy) * ny) < thr]
+    if len(inl) < RANSAC_MIN:
+        return None
+    return _fit_from(inl)
+
+
+def _find_lines(pts, max_lines=MAX_LINES):
+    """Sequential RANSAC: peel off up to ``max_lines`` dominant lines."""
+    lines = []
+    rest = list(pts)
+    for k in range(max_lines):
+        if len(rest) < RANSAC_MIN:
+            break
+        line = _ransac_line(rest, seed=3 + k)
+        if line is None:
+            break
+        lines.append(line)
+        used = set(line["pts"])
+        rest = [p for p in rest if p not in used]
+    return lines
+
+
+def _intersect(a, b):
+    ux, uy = a["d"]
+    lx, ly = b["d"]
+    det = ux * (-ly) - (-lx) * uy
+    if abs(det) < 1e-6:
+        return None
+    cxp, cyp = a["c"]
+    cxl, cyl = b["c"]
+    dx, dy = cxl - cxp, cyl - cyp
+    t = (dx * (-ly) - (-lx) * dy) / det
+    return cxp + t * ux, cyp + t * uy
+
+
+def _ray(line, apex):
+    """Face as a ray from the apex: unit direction into its points.
+
+    Returns (direction, near, far, behind) where near/far are robust (5th /
+    95th percentile) distances of the face points from the apex along the ray
+    and ``behind`` is the fraction of points on the far side of the apex
+    (stray clutter on the line's extension, or a crossing X/T junction).
+    """
+    dx, dy = line["d"]
+    ax, ay = apex
+    ts = [(p[0] - ax) * dx + (p[1] - ay) * dy for p in line["pts"]]
+    if sum(ts) < 0:
+        dx, dy = -dx, -dy
+        ts = [-t for t in ts]
+    ts.sort()
+    n = len(ts)
+    behind = sum(1 for t in ts if t < -MAX_APEX_GAP) / float(n)
+    front = [t for t in ts if t >= -MAX_APEX_GAP] or ts
+    m = len(front)
+    return (dx, dy), front[int(0.05 * (m - 1))], front[int(0.95 * (m - 1))], behind
+
+
+def _evaluate_pair(a, b, inc_ref=INC_REF, inc_tol=INC_TOL):
+    """Score a line pair as the V guide block; None if geometry is implausible."""
+    apex = _intersect(a, b)
+    if apex is None:
+        return None
+    ux, uy = a["d"]
+    lx, ly = b["d"]
+    aU = math.degrees(math.atan2(uy, ux)) % 180.0
+    aL = math.degrees(math.atan2(ly, lx)) % 180.0
+    inc = abs(aU - aL)
+    inc = min(inc, 180.0 - inc)
+    if abs(inc - inc_ref) > inc_tol:
+        return None
+    if a["rms"] > MAX_FACE_RMS or b["rms"] > MAX_FACE_RMS:
+        return None
+    (rax, ray), amin, amax, aback = _ray(a, apex)
+    (rbx, rby), bmin, bmax, bback = _ray(b, apex)
+    # Each face must actually reach the vertex (not an extrapolated crossing
+    # of two unrelated lines) and be long enough to be a guide face.
+    if amin > MAX_APEX_GAP or bmin > MAX_APEX_GAP:
+        return None
+    if aback > 0.2 or bback > 0.2:
+        return None   # line continues through the apex: X/T junction, not a V
+    if amax - max(amin, 0.0) < MIN_FACE_SPAN or bmax - max(bmin, 0.0) < MIN_FACE_SPAN:
+        return None
+    # The V axis must lie roughly along the travel (x) axis, either way round.
+    ox, oy = rax + rbx, ray + rby
+    ol = math.hypot(ox, oy)
+    if ol < 1e-6 or abs(ox) / ol < MIN_OPENING_X:
+        return None
+    # Bisector in the historical convention (lines aligned to the same sign),
+    # so the on-robot reference bis ~92.8 deg keeps its meaning.
+    if ux * lx + uy * ly < 0:
+        lx, ly = -lx, -ly
+    bx, by = ux + lx, uy + ly
+    if math.hypot(bx, by) < 1e-6:
+        return None
+    bis = math.degrees(math.atan2(by, bx)) % 180.0
+    return {"apex": apex, "bis": bis, "inc": inc,
+            "score": a["cnt"] + b["cnt"],
+            "rms": max(a["rms"], b["rms"]),
+            "n": (a["cnt"], b["cnt"])}
+
+
+def _refine_pair(a, b, pts, apex, iters=2, apex_clear=0.025, thr=RANSAC_THR):
+    """Re-split points between the two faces and refit both.
+
+    Sequential RANSAC lets the first line swallow the other face's points near
+    the vertex (they are within the inlier band there), which biases the
+    vertex by several mm.  Assign each point to the nearer line, ignore the
+    ambiguous zone around the vertex, refit, and repeat.
+    """
+    for _ in range(iters):
+        sa, sb = [], []
+        (acx, acy), (anx, any_) = a["c"], a["n"]
+        (bcx, bcy), (bnx, bny) = b["c"], b["n"]
+        ax0, ay0 = apex
+        for p in pts:
+            if math.hypot(p[0] - ax0, p[1] - ay0) < apex_clear:
+                continue
+            da = abs((p[0] - acx) * anx + (p[1] - acy) * any_)
+            db = abs((p[0] - bcx) * bnx + (p[1] - bcy) * bny)
+            if da < thr and da <= db:
+                sa.append(p)
+            elif db < thr and db < da:
+                sb.append(p)
+        if len(sa) < RANSAC_MIN or len(sb) < RANSAC_MIN:
+            return a, b
+        na, nb = _fit_from(sa), _fit_from(sb)
+        if na is None or nb is None:
+            return a, b
+        a, b = na, nb
+        new_apex = _intersect(a, b)
+        if new_apex is None:
+            return a, b
+        apex = new_apex
+    return a, b
+
+
+def _empty(count, reason):
+    return {"apex_x": None, "apex_y": None, "bis": None, "inc": None,
+            "count": count, "valid": False, "reject": reason}
 
 
 def compute_features(points):
     """Fit the V guide block; return vertex, bisector and included angle.
 
     points: iterable of objects/float-triples with .x/.y/.z (SDK PointXYZ).
+
+    Robust to walls/clutter in the ROI: several lines are extracted with
+    sequential RANSAC and only a pair that forms a plausible V (included
+    angle, faces meeting at the vertex, enough length, low residual, axis
+    along travel) is accepted.  Otherwise ``valid`` is False with a reason.
     """
     total = len(points) if hasattr(points, "__len__") else 0
     step = 1
@@ -131,49 +320,110 @@ def compute_features(points):
                 x, y, z = float(p[0]), float(p[1]), float(p[2])
             except Exception:
                 continue
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            continue
         if VX_LO <= x < VX_HI and VZ_LO <= z < VZ_HI and VY_LO < y < VY_HI:
             roi.append((x, y))
 
     if len(roi) < 40:
-        return {"apex_x": None, "apex_y": None, "bis": None,
-                "inc": None, "count": len(roi)}
+        return _empty(len(roi), "too_few_points")
+    if len(roi) > MAX_ROI:
+        stride = len(roi) // MAX_ROI + 1
+        roi = roi[::stride]
+    # Identical (x, y) duplicates would make the set-based peel ambiguous.
+    roi = list(dict.fromkeys(roi))
 
-    ys = sorted(p[1] for p in roi)
-    ymid = ys[len(ys) // 2]
-    upper = [p for p in roi if p[1] >= ymid]   # +y face
-    lower = [p for p in roi if p[1] < ymid]    # -y face
-    U = _ransac_line(upper)
-    L = _ransac_line(lower)
-    if U is None or L is None:
-        return {"apex_x": None, "apex_y": None, "bis": None,
-                "inc": None, "count": len(roi)}
-
-    ux, uy = U["d"]
-    lx, ly = L["d"]
-    det = ux * (-ly) - (-lx) * uy
-    if abs(det) < 1e-6:
-        return {"apex_x": None, "apex_y": None, "bis": None,
-                "inc": None, "count": len(roi)}
-    cxp, cyp = U["c"]
-    cxl, cyl = L["c"]
-    dx, dy = cxl - cxp, cyl - cyp
-    t = (dx * (-ly) - (-lx) * dy) / det
-    ax, ay = cxp + t * ux, cyp + t * uy
-
-    # Bisector direction: sum of the two unit directions (aligned to same sign).
-    if ux * lx + uy * ly < 0:
-        lx, ly = -lx, -ly
-    bx, by = ux + lx, uy + ly
-    bl = math.hypot(bx, by)
-    bis = math.degrees(math.atan2(by, bx)) % 180.0 if bl > 1e-6 else None
-    aU = math.degrees(math.atan2(uy, ux)) % 180.0
-    aL = math.degrees(math.atan2(ly, lx)) % 180.0
-    inc = abs(aU - aL)
-    inc = min(inc, 180.0 - inc)
-
+    lines = _find_lines(roi)
+    if len(lines) < 2:
+        return _empty(len(roi), "no_line_pair")
+    best = None
+    for i in range(len(lines)):
+        for j in range(i + 1, len(lines)):
+            cand = _evaluate_pair(lines[i], lines[j])
+            if cand is not None and (best is None or cand["score"] > best["score"]):
+                best = cand
+                best["pair"] = (lines[i], lines[j])
+    if best is not None:
+        a, b = _refine_pair(best["pair"][0], best["pair"][1], roi, best["apex"])
+        refined = _evaluate_pair(a, b)
+        if refined is not None:
+            best = refined
+    if best is None:
+        return _empty(len(roi), "no_v_shape")
+    ax, ay = best["apex"]
+    if not (VX_LO - 0.1 <= ax <= VX_HI + 0.1 and VY_LO - 0.1 <= ay <= VY_HI + 0.1):
+        return _empty(len(roi), "apex_out_of_roi")
     return {"apex_x": round(ax, 4), "apex_y": round(ay, 4),
-            "bis": round(bis, 2) if bis is not None else None,
-            "inc": round(inc, 1), "count": len(roi)}
+            "bis": round(best["bis"], 2), "inc": round(best["inc"], 1),
+            "rms": round(best["rms"], 4), "faces": list(best["n"]),
+            "count": len(roi), "valid": True}
+
+
+def _median(vals):
+    good = sorted(v for v in vals if v is not None)
+    if not good:
+        return None
+    n = len(good)
+    return good[n // 2] if n % 2 else (good[n // 2 - 1] + good[n // 2]) / 2.0
+
+
+class FeatureFilter:
+    """Sliding-window median with an explicit stability verdict.
+
+    Only frames that passed the geometric checks enter the window.  The
+    output is ``stable`` when at least ``min_valid`` of the last ``win_len``
+    frames were valid and their apex_y / bisector spread is small, i.e. the
+    detections agree.  The controller acts only on stable output.
+    """
+
+    def __init__(self, win_len=WIN_LEN, min_valid=MIN_VALID_IN_WIN,
+                 max_y_spread=MAX_APEX_Y_SPREAD, max_bis_spread=MAX_BIS_SPREAD):
+        self.win_len = int(win_len)
+        self.min_valid = int(min_valid)
+        self.max_y_spread = float(max_y_spread)
+        self.max_bis_spread = float(max_bis_spread)
+        self.win = []   # (valid, apex_x, apex_y, bis)
+
+    def update(self, feats):
+        valid = bool(feats.get("valid", feats.get("apex_y") is not None))
+        if valid:
+            self.win.append((True, feats["apex_x"], feats["apex_y"], feats["bis"]))
+        else:
+            self.win.append((False, None, None, None))
+        if len(self.win) > self.win_len:
+            self.win.pop(0)
+        good = [w for w in self.win if w[0]]
+        if not good:
+            return {"apex_x": None, "apex_y": None, "bis": None,
+                    "valid_frames": 0, "stable": False,
+                    "reject": feats.get("reject")}
+        ys = [w[2] for w in good]
+        bs = [w[3] for w in good]
+        stable = (len(good) >= self.min_valid
+                  and max(ys) - min(ys) <= self.max_y_spread
+                  and max(bs) - min(bs) <= self.max_bis_spread)
+        return {"apex_x": _median([w[1] for w in good]),
+                "apex_y": _median(ys),
+                "bis": _median(bs),
+                "valid_frames": len(good),
+                "y_spread": round(max(ys) - min(ys), 4),
+                "bis_spread": round(max(bs) - min(bs), 2),
+                "stable": bool(stable),
+                "reject": None if valid else feats.get("reject")}
+
+
+def _apply_roi_env():
+    """Per-robot ROI override: HELIOS_DOCK_ROI=x_lo,x_hi,y_lo,y_hi,z_lo,z_hi."""
+    global VX_LO, VX_HI, VY_LO, VY_HI, VZ_LO, VZ_HI
+    raw = os.environ.get("HELIOS_DOCK_ROI", "").strip()
+    if not raw:
+        return
+    try:
+        vals = [float(v) for v in raw.split(",")]
+    except ValueError:
+        return
+    if len(vals) == 6 and vals[0] < vals[1] and vals[2] < vals[3] and vals[4] < vals[5]:
+        VX_LO, VX_HI, VY_LO, VY_HI, VZ_LO, VZ_HI = vals
 
 
 def _atomic_write(path, payload):
@@ -193,6 +443,7 @@ def main():
     logsafe.install()
 
     state_path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_STATE_PATH
+    _apply_roi_env()
     host = os.environ.get("VMR_HOST", "192.168.0.100")
     port = int(os.environ.get("VMR_PORT", "9003"))
 
@@ -233,22 +484,13 @@ def main():
         time.sleep(1.0)
 
     latest = {"apex_x": None, "apex_y": None, "bis": None, "inc": None,
-              "count": 0, "ts": 0.0, "frame_ts_ns": None}
+              "count": 0, "ts": 0.0, "frame_ts_ns": None, "stable": False}
     stale_after = 0.6
     prev_write = 0.0
-    # 5-frame sliding median: single-frame apex_y jitter is ~5.6mm std / 17mm
-    # peak-to-peak, too noisy for the 1cm tolerance. Median cuts it to ~3mm
-    # std / 8.5mm p2p and bis to ~0.33deg std, enough for tight tolerances.
-    win = []
-    win_len = 5
-
-    def _median_or_none(vals):
-        good = [v for v in vals if v is not None]
-        if not good:
-            return None
-        s = sorted(good)
-        n = len(s)
-        return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+    # Geometry-validated frames only, 5-frame median + agreement check.
+    # Single-frame apex_y jitter was ~5.6mm std / 17mm p2p; the median cuts it
+    # to ~3mm std, and the spread check refuses to steer on disagreeing frames.
+    filt = FeatureFilter()
 
     def on_cloud(cloud):
         nonlocal latest
@@ -259,19 +501,16 @@ def main():
         except Exception:
             return
         frame_ts_ns = _jsonable_ns(getattr(cloud, "timestamp_ns", None))
-        win.append((feats.get("apex_x"), feats.get("apex_y"), feats.get("bis")))
-        if len(win) > win_len:
-            win.pop(0)
-        if feats.get("apex_y") is not None:
-            latest = {
-                "apex_x": _median_or_none([w[0] for w in win]),
-                "apex_y": _median_or_none([w[1] for w in win]),
-                "bis": _median_or_none([w[2] for w in win]),
-                "inc": feats.get("inc"),
-                "count": feats.get("count", 0),
-                "ts": time.monotonic(),
-                "frame_ts_ns": frame_ts_ns,
-            }
+        out = filt.update(feats)
+        out.update({
+            "inc": feats.get("inc"),
+            "rms": feats.get("rms"),
+            "frame_valid": bool(feats.get("valid")),
+            "count": feats.get("count", 0),
+            "ts": time.monotonic(),
+            "frame_ts_ns": frame_ts_ns,
+        })
+        latest = out
 
     point_cloud.point_cloud_pub(on_cloud)
 

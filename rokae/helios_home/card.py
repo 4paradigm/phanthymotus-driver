@@ -87,7 +87,45 @@ class HomeCard:
             "coarse_ang_tol_deg": float(config.get("vslot_coarse_ang_tol_deg", 2.0)),
             "fine_lat_tol_m": float(config.get("vslot_fine_lat_tol_m", 0.01)),
             "fine_ang_tol_deg": float(config.get("vslot_fine_ang_tol_deg", 1.0)),
+            # Control signs (base frame +y left, +yaw CCW).  Flip only after an
+            # on-robot trace shows the error growing.
+            "lateral_sign": float(config.get("vslot_lateral_sign", 1.0)),
+            "yaw_sign": float(config.get("vslot_yaw_sign", 1.0)),
+            # Align-before-insert, retry with absolute position tracking.
+            "pre_align": bool(config.get("vslot_pre_align", True)),
+            "align_timeout_s": float(config.get("vslot_align_timeout_s", 8.0)),
+            "align_hold_s": float(config.get("vslot_align_hold_s", 0.3)),
+            "align_min_lateral_speed": float(config.get("vslot_align_min_lateral_mps", 0.01)),
+            "align_min_yaw_rate": float(config.get("vslot_align_min_yaw_rps", 0.02)),
+            "diverge_lat_m": float(config.get("vslot_diverge_lat_m", 0.015)),
+            "diverge_ang_deg": float(config.get("vslot_diverge_ang_deg", 3.0)),
+            "max_attempts": int(config.get("vslot_max_attempts", 3)),
+            "backoff_m": float(config.get("vslot_backoff_m", 0.20)),
+            "abort_lat_tol_m": float(config.get("vslot_abort_lat_tol_m", 0.03)),
+            "abort_ang_tol_deg": float(config.get("vslot_abort_ang_tol_deg", 3.0)),
+            "bad_duration_s": float(config.get("vslot_bad_duration_s", 0.5)),
+            "commit_m": float(config.get("vslot_commit_m", 0.06)),
+            "seat_wait_s": float(config.get("vslot_seat_wait_s", 1.5)),
+            "stall_s": float(config.get("vslot_stall_s", 2.0)),
+            "require_vision": bool(config.get("vslot_require_vision", False)),
+            "vision_wait_s": float(config.get("vslot_vision_wait_s", 1.5)),
+            "seat_apex_x": (float(config["vslot_seat_apex_x"])
+                            if config.get("vslot_seat_apex_x") is not None else None),
+            "seat_overtravel_m": float(config.get("vslot_seat_overtravel_m", 0.02)),
         }
+        # Auto re-dock after the base is knocked / pushed off a dock it had
+        # successfully docked on.  Opt-in: it starts motion without a new
+        # command, so it is off unless enabled in config or via set_auto_redock.
+        self.auto_redock = bool(config.get("auto_redock", False))
+        self.redock_grace_s = float(config.get("auto_redock_grace_s", 20))
+        self.redock_max_offset_m = float(config.get("auto_redock_max_offset_m", 1.0))
+        self.redock_still_m = float(config.get("auto_redock_still_m", 0.05))
+        self.redock_max_per_hour = int(config.get("auto_redock_max_per_hour", 3))
+        self._redock = {"armed": False, "map_name": None, "dock": None,
+                        "lost_since": None, "lost_pose": None, "history": [],
+                        "last": None}
+        self._redock_stop = threading.Event()
+        self._redock_thread = None
         self._lock = threading.RLock()
         self._pool = None
         self._job = None
@@ -107,7 +145,11 @@ class HomeCard:
                 "delete_dock": (["name"], "删除当前地图的充电点，不移动机器人"),
                 "get_dock": ([], "读取当前地图选中的充电点"),
                 "go_home": (["name", "timeout", "dock_type", "confirm_move"],
-                            "导航到充电点并执行 VMR 充电任务"),
+                            "导航到充电点，深度相机识别 V 型块对准后倒车入桩并确认充电"),
+                "dock_here": (["name", "timeout", "dock_type", "confirm_move"],
+                              "机器人已被放到桩前 0.3-0.6 米（尾部朝桩）时，不导航，直接识别对准入桩充电"),
+                "set_auto_redock": (["enabled", "confirm_move"],
+                                    "开关掉桩自动回充：成功充电后被推离桩且静止一段时间，自动重新回桩"),
                 "cancel": ([], "取消当前回桩充电任务"),
                 "start": ([], "启动 home 卡，不发运动指令"),
                 "stop": ([], "停止 home 卡并取消正在进行的回桩任务"),
@@ -125,6 +167,7 @@ class HomeCard:
                 "confirm_move": {"type": "boolean",
                                  "description": "回桩/退桩/继电器会改变状态，必须手动输入 true"},
                 "state": {"type": "boolean", "description": "继电器 true=开，false=关"},
+                "enabled": {"type": "boolean", "description": "掉桩自动回充 true=开，false=关"},
                 "distance_m": {"type": "number", "minimum": 0.1, "maximum": 1.5,
                                "default": float(self.config.get("undock_distance_m", 0.4)),
                                "description": "退桩距离（米）"},
@@ -138,7 +181,7 @@ class HomeCard:
         # charge in the worker, then adds charge-confirmation telemetry.  The
         # completion deadline must cover that total plus the ACP delivery margin.
         schema["x-completion"] = {
-            "actions": ["go_home", "undock"],
+            "actions": ["go_home", "dock_here", "undock"],
             # go_home shares one <=1800 s budget + confirm; undock is bounded
             # by the worker at 45 s.  Cover both with a generous single value.
             "timeout": int(_MAX_GO_HOME_TIMEOUT + self.charge_confirm_timeout + 30),
@@ -147,8 +190,9 @@ class HomeCard:
         return tool(
             "home",
             "actuator",
-            "Helios 充电桩管理：保存/选择充电点，调用 VMR 自动回桩充电，只读地图与定位状态。"
-            "回桩依赖底盘地图、定位和 VMR 充电任务；末端 V 型块/雷达对正由底盘完成。",
+            "Helios 充电桩管理：保存/选择充电点，自动回桩充电，只读地图与定位状态。"
+            "末端由后深度相机识别 V 型块，先原地对准再低速倒车入桩，失败自动退出重试；"
+            "可选掉桩自动回充（默认关）。",
             schema,
         )
 
@@ -175,6 +219,7 @@ class HomeCard:
             self.client.start()
             self._available = True
             self._start_error = None
+            self._start_redock_monitor()
         except (VmrUnavailable, OSError, RuntimeError) as exc:
             self._available = False
             self._start_error = str(exc) or type(exc).__name__
@@ -182,8 +227,10 @@ class HomeCard:
         return {"state": "ready" if self._available else "unavailable"}
 
     def stop(self):
+        self._stop_redock_monitor()
         with self._lock:
             self._accepting = False
+            self._redock_disarm_locked()
             job = self._job
             if job is not None:
                 job["cancel"].set()
@@ -241,6 +288,10 @@ class HomeCard:
             return self._set_dock_type(args)
         if action == "go_home":
             return self._go_home(args)
+        if action == "dock_here":
+            return self._go_home(args, navigate=False)
+        if action == "set_auto_redock":
+            return self._set_auto_redock(args)
         if action == "cancel":
             return self._cancel()
         if action == "relay":
@@ -303,6 +354,8 @@ class HomeCard:
             "charger": self.charger.snapshot() if self.charger is not None else None,
             "active_job": self._job is not None,
             "capabilities": snapshot.get("capabilities"),
+            "dock_vision": snapshot.get("dock_vision"),
+            "auto_redock": self._redock_status(),
         }
 
     def _map_and_snapshot(self):
@@ -385,9 +438,13 @@ class HomeCard:
                 f"VMR localization sample is stale ({age_ms:.1f} ms > "
                 f"{self.max_age_ms:.1f} ms); retry after localization updates")
 
-    def _go_home(self, args):
+    def _go_home(self, args, navigate=True, internal=False):
+        label_action = "go_home" if navigate else "dock_here"
         if args.get("confirm_move") is not True:
-            raise ValueError("confirm_move=true is required for go_home")
+            raise ValueError(f"confirm_move=true is required for {label_action}")
+        if not navigate and not (self.coarse_dock and self.dock_method == "vslot"
+                                 and self.dock_opts.get("align")):
+            raise RuntimeError("dock_here needs coarse_dock, dock_method=vslot and vslot_align")
         requested_name = args.get("name")
         timeout = args.get("timeout", self.charge_timeout)
         if (not isinstance(timeout, (int, float)) or isinstance(timeout, bool)
@@ -412,15 +469,20 @@ class HomeCard:
             if self._job is not None:
                 raise RuntimeError("another go_home action is active")
             job = {
-                "action_id": f"rokae_home_{uuid4().hex}",
+                "action_id": (f"rokae_home_auto_{uuid4().hex}" if internal
+                              else f"rokae_home_{uuid4().hex}"),
                 "cancel": threading.Event(),
                 "job_id": None,
                 "response_sent": threading.Event(),
                 "map_name": map_name,
                 "dock": dock,
                 "charge_job": None,
+                "internal": internal,
             }
             self._job = job
+            if not internal:
+                # A new explicit dock supersedes any auto re-dock state.
+                self._redock_disarm_locked()
         try:
             charge_job = self.client.charge(
                 dock["x"], dock["y"], dock["theta"],
@@ -429,6 +491,7 @@ class HomeCard:
                 approach=self.approach_first, coarse_dock=self.coarse_dock,
                 coarse_max_distance=self.coarse_max_distance,
                 dock_method=self.dock_method, dock_opts=self.dock_opts,
+                navigate=navigate,
             )
             with self._lock:
                 job["job_id"] = charge_job.job_id
@@ -521,15 +584,32 @@ class HomeCard:
             # and do not post a terminal completion that would hide motion.
             print(f"[home] {job['action_id']} stop pending; job kept for retry", flush=True)
             return
+        if job.get("internal"):
+            with self._lock:
+                if self._job is job:
+                    self._job = None
+                self._redock["last"] = {"status": status, "ts": time.time(),
+                                        "error": result.get("error")
+                                        if isinstance(result, dict) else None}
+                if status == "completed":
+                    self._redock_arm_locked(job)
+                else:
+                    self._redock_disarm_locked()
+            print(f"[home] auto re-dock {status}", flush=True)
+            return
         if self.notify is None:
             job["response_sent"].wait(10)
         with self._lock:
             if self._job is job:
                 self._job = None
+            if status == "completed":
+                self._redock_arm_locked(job)
         self._deliver(job["action_id"], status, result)
 
     def _relay(self, args):
         self._require_no_active_job("relay")
+        with self._lock:
+            self._redock_disarm_locked()
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required for relay changes")
         state = args.get("state")
@@ -540,6 +620,9 @@ class HomeCard:
 
     def _undock(self, args):
         self._require_no_active_job("undock")
+        with self._lock:
+            # Leaving the dock on purpose must never trigger an auto re-dock.
+            self._redock_disarm_locked()
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required for undock")
         distance = args.get("distance_m", self.config.get("undock_distance_m", 0.4))
@@ -624,6 +707,7 @@ class HomeCard:
 
     def _cancel(self):
         with self._lock:
+            self._redock_disarm_locked()
             job = self._job
             if job is None:
                 return {"state": "idle", "reason": "no_active_job"}
@@ -635,6 +719,122 @@ class HomeCard:
             except Exception as exc:
                 return {"state": "cancelling", "error": str(exc) or type(exc).__name__}
         return {"state": "cancelling", "action_id": job["action_id"]}
+
+    # ---- auto re-dock after human intervention --------------------------
+    def _redock_arm_locked(self, job):
+        if job.get("kind") == "undock" or not job.get("dock"):
+            return
+        self._redock.update({"armed": True, "map_name": job.get("map_name"),
+                             "dock": job.get("dock"), "lost_since": None,
+                             "lost_pose": None})
+
+    def _redock_disarm_locked(self):
+        self._redock.update({"armed": False, "lost_since": None, "lost_pose": None})
+
+    def _redock_status(self):
+        with self._lock:
+            r = self._redock
+            return {"enabled": self.auto_redock, "armed": r["armed"],
+                    "off_dock_s": (round(time.monotonic() - r["lost_since"], 1)
+                                   if r["lost_since"] else None),
+                    "recent": len([t for t in r["history"]
+                                   if time.monotonic() - t < 3600]),
+                    "last": r["last"]}
+
+    def _set_auto_redock(self, args):
+        if args.get("confirm_move") is not True:
+            raise ValueError("confirm_move=true is required for set_auto_redock")
+        enabled = args.get("enabled")
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be boolean")
+        with self._lock:
+            self.auto_redock = enabled
+            if not enabled:
+                self._redock["lost_since"] = None
+        return {"state": "set", "auto_redock": self._redock_status()}
+
+    def _start_redock_monitor(self):
+        if self._redock_thread is not None and self._redock_thread.is_alive():
+            return
+        self._redock_stop.clear()
+        self._redock_thread = threading.Thread(
+            target=self._redock_loop, name="helios-home-redock", daemon=True)
+        self._redock_thread.start()
+
+    def _stop_redock_monitor(self):
+        self._redock_stop.set()
+        thread = self._redock_thread
+        self._redock_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
+
+    def _redock_loop(self):
+        while not self._redock_stop.wait(1.0):
+            try:
+                self._redock_tick()
+            except Exception as exc:   # never let the monitor die silently
+                print(f"[home] auto re-dock check failed: {exc}", flush=True)
+
+    def _redock_tick(self, now=None):
+        """One watchdog step.  Returns a short decision string (for tests)."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            r = self._redock
+            if not (self.auto_redock and r["armed"] and self._accepting
+                    and self._available and self._job is None):
+                r["lost_since"] = None
+                return "idle"
+        if self.charger is None:
+            return "no_charger"
+        charger = self.charger.snapshot()
+        if not charger.get("available"):
+            return "charger_unavailable"     # never act on missing telemetry
+        if charger.get("on_dock") or charger.get("charge_confirmed"):
+            with self._lock:
+                r["lost_since"] = None
+                r["lost_pose"] = None
+            return "on_dock"
+        try:
+            map_name, snapshot = self._map_and_snapshot()
+            self._require_localization(snapshot)
+        except Exception:
+            return "no_localization"
+        pose = snapshot.get("pose") or {}
+        with self._lock:
+            dock = r["dock"]
+            if map_name != r["map_name"] or not dock:
+                self._redock_disarm_locked()
+                return "map_changed"
+            offset = math.hypot(pose["x"] - dock["x"], pose["y"] - dock["y"])
+            if offset > self.redock_max_offset_m:
+                # Taken away on purpose (or driven off by another card).
+                self._redock_disarm_locked()
+                print(f"[home] auto re-dock disarmed: base {offset:.2f} m from dock",
+                      flush=True)
+                return "too_far"
+            if r["lost_since"] is None or r["lost_pose"] is None:
+                r["lost_since"], r["lost_pose"] = now, (pose["x"], pose["y"])
+                return "lost"
+            moved = math.hypot(pose["x"] - r["lost_pose"][0],
+                               pose["y"] - r["lost_pose"][1])
+            if moved > self.redock_still_m:
+                # Still being pushed/driven: restart the grace period.
+                r["lost_since"], r["lost_pose"] = now, (pose["x"], pose["y"])
+                return "moving"
+            if now - r["lost_since"] < self.redock_grace_s:
+                return "waiting"
+            r["history"] = [t for t in r["history"] if now - t < 3600]
+            if len(r["history"]) >= self.redock_max_per_hour:
+                self._redock_disarm_locked()
+                print("[home] auto re-dock disarmed: hourly limit reached", flush=True)
+                return "rate_limited"
+            r["history"].append(now)
+            r["lost_since"] = None
+            dock_name = dock.get("name")
+        print(f"[home] base off dock {offset:.2f} m and still; auto re-docking", flush=True)
+        self._go_home({"name": dock_name, "confirm_move": True,
+                       "timeout": int(self.charge_timeout)}, internal=True)
+        return "redocking"
 
     def _deliver(self, action_id, status, result):
         if self.notify is not None:

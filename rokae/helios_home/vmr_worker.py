@@ -88,6 +88,38 @@ def _jsonable(value, depth=0):
     return str(value)
 
 
+_VSLOT_OPTS = (
+    "max_distance", "fast_speed", "slow_speed", "slow_when_remaining", "align",
+    "k_lat", "k_ang", "k_y", "y_ref", "angle_ref", "max_yaw_rate", "align_from_m",
+    "max_lateral_speed", "fine_from_m", "coarse_lat_tol_m", "coarse_ang_tol_deg",
+    "fine_lat_tol_m", "fine_ang_tol_deg", "lateral_sign", "yaw_sign",
+    "max_attempts", "backoff_m", "abort_lat_tol_m", "abort_ang_tol_deg",
+    "bad_duration_s", "commit_m", "seat_wait_s", "stall_s", "stall_min_progress_m",
+    "pre_align", "align_timeout_s", "align_hold_s", "align_min_lateral_speed",
+    "align_min_yaw_rate", "diverge_lat_m", "diverge_ang_deg", "require_vision",
+    "vision_wait_s", "seat_apex_x", "seat_overtravel_m",
+)
+_VSLOT_BOOL = ("align", "pre_align", "require_vision")
+
+
+def _vslot_kwargs(opts):
+    """Whitelist + type-check dock options coming over the JSON channel."""
+    out = {}
+    for key in _VSLOT_OPTS:
+        if key not in (opts or {}):
+            continue
+        value = opts[key]
+        if key in _VSLOT_BOOL:
+            out[key] = bool(value)
+        elif key == "max_attempts":
+            out[key] = int(value)
+        elif value is None:
+            out[key] = None
+        elif _finite(value):
+            out[key] = float(value)
+    return out
+
+
 class Worker:
     def __init__(self, host, port, output):
         self.vision_state_path = os.environ.get(
@@ -123,7 +155,20 @@ class Worker:
         config.port = int(port)
         config.connect_timeout_ms = 3000
         config.call_timeout_ms = 3000
-        if not rpc.init_client(config):
+        # The VMR RPC server can refuse a connection right after a chassis or
+        # container restart (seen on-robot as repeated "could not connect"
+        # worker crashes).  Retry briefly before failing startup.
+        connected = False
+        for attempt in range(3):
+            try:
+                connected = bool(rpc.init_client(config))
+            except Exception:
+                connected = False
+            if connected:
+                break
+            if attempt < 2:
+                time.sleep(1.0)
+        if not connected:
             raise RuntimeError("VMR client could not connect")
         required = [
             ("localization", localization, "has_location_dev"),
@@ -305,6 +350,7 @@ class Worker:
             "age_ms": round((time.monotonic() - reading["received_at"]) * 1000, 1),
             "capabilities": self.capabilities(),
             "sensors": self._sensor_snapshot(),
+            "dock_vision": self._vision_snapshot(),
         }
 
     def _sensor_snapshot(self):
@@ -378,16 +424,17 @@ class Worker:
         dock_opts = args.get("dock_opts") or {}
         if not isinstance(dock_opts, dict):
             dock_opts = {}
+        navigate = bool(args.get("navigate", True))
         with self.jobs_lock:
             self.jobs[job_id] = {"handle": None, "loop": None,
                                  "cancel": threading.Event(),
                                  "done": threading.Event()}
         threading.Thread(target=self._run_charge,
                          args=(job_id, pose, timeout, approach, avoidance, coarse_dock,
-                               coarse_max_distance, dock_method, dock_opts),
+                               coarse_max_distance, dock_method, dock_opts, navigate),
                          name="helios-home-charge", daemon=True).start()
         return {"job_id": job_id, "accepted": True, "avoidance": avoidance,
-                "dock_method": dock_method}
+                "dock_method": dock_method, "navigate": navigate}
 
     async def _navigate_async(self, job, pose, timeout):
         """Explicit free-space leg: auto-plan a path that avoids obstacles."""
@@ -520,19 +567,27 @@ class Worker:
         except Exception:
             return False
 
-    def _dock_vision_features(self, max_age_s=0.4):
-        """Read latest V-guide fit from the standalone vision process.
-
-        Returns {'apex_x', 'apex_y', 'bis', 'inc'} or None if stale/missing.
-        The file is written atomically by dock_vision, so a read is a snapshot.
-        """
+    def _dock_vision_raw(self):
         path = getattr(self, "vision_state_path", "/tmp/helios-dock-vision.json")
         try:
             with open(path, "r") as fh:
                 d = json.load(fh)
         except (OSError, ValueError):
             return None
-        if not isinstance(d, dict) or d.get("stale") or d.get("error"):
+        return d if isinstance(d, dict) else None
+
+    def _dock_vision_features(self, max_age_s=0.4):
+        """Read latest V-guide fit from the standalone vision process.
+
+        Returns {'apex_x', 'apex_y', 'bis'} or None if stale/missing/unstable.
+        The file is written atomically by dock_vision, so a read is a snapshot.
+        Only geometry-validated, temporally consistent output is returned
+        (``stable``); the controller never steers on a doubtful detection.
+        """
+        d = self._dock_vision_raw()
+        if d is None or d.get("stale") or d.get("error"):
+            return None
+        if "stable" in d and not d.get("stable"):
             return None
         ts = d.get("ts")
         if not _finite(ts) or (time.monotonic() - float(ts)) > max_age_s:
@@ -542,38 +597,85 @@ class Worker:
             return None
         return {"apex_x": float(ax), "apex_y": float(ay), "bis": float(bis)}
 
+    def _vision_snapshot(self):
+        """Compact read-only view of the dock perception for status/calibration."""
+        d = self._dock_vision_raw()
+        if d is None:
+            return {"available": False}
+        out = {k: d.get(k) for k in ("apex_x", "apex_y", "bis", "inc", "stable",
+                                     "valid_frames", "y_spread", "bis_spread",
+                                     "frame_valid", "reject", "count", "stale",
+                                     "error")
+               if k in d}
+        ts = d.get("ts")
+        if _finite(ts):
+            out["age_ms"] = round((time.monotonic() - float(ts)) * 1000, 1)
+        out["available"] = not d.get("error")
+        return out
+
+    def _odom_pose(self, max_age_s=0.3):
+        """Latest VMR localization pose (map frame) if fresh, else None."""
+        lock = getattr(self, "latest_lock", None)
+        if lock is None:
+            return None
+        with lock:
+            reading = getattr(self, "latest", None)
+        if not reading:
+            return None
+        if time.monotonic() - reading.get("received_at", 0) > max_age_s:
+            return None
+        return reading["x"], reading["y"], reading["yaw"]
+
     async def _vslot_dock(self, job, timeout, max_distance=0.6,
                           fast_speed=0.15, slow_speed=0.05,
                           slow_when_remaining=0.2, tick=0.05,
-                          align=False, k_lat=0.8, k_ang=0.02, k_y=0.8,
+                          align=False, k_lat=0.0, k_ang=0.02, k_y=0.8,
                           y_ref=-0.046, angle_ref=92.8,
                           max_yaw_rate=0.20, align_from_m=0.50,
                           max_lateral_speed=0.05, fine_from_m=0.15,
                           coarse_lat_tol_m=0.02, coarse_ang_tol_deg=2.0,
-                          fine_lat_tol_m=0.01, fine_ang_tol_deg=1.0):
-        """Low-speed reverse into the V-block dock with real-time 3-DOF servo.
+                          fine_lat_tol_m=0.01, fine_ang_tol_deg=1.0,
+                          lateral_sign=1.0, yaw_sign=1.0,
+                          max_attempts=3, backoff_m=0.20,
+                          abort_lat_tol_m=0.03, abort_ang_tol_deg=3.0,
+                          bad_duration_s=0.5, commit_m=0.06,
+                          seat_wait_s=1.5, stall_s=2.0, stall_min_progress_m=0.01,
+                          pre_align=True, align_timeout_s=8.0, align_hold_s=0.3,
+                          align_min_lateral_speed=0.01, align_min_yaw_rate=0.02,
+                          diverge_lat_m=0.015, diverge_ang_deg=3.0,
+                          require_vision=False, vision_wait_s=1.5,
+                          seat_apex_x=None, seat_overtravel_m=0.02,
+                          odom_disagree_m=0.10):
+        """Final-metre dock into the V block: align, insert, seat, retry.
 
-        The Helios chassis is omni/steer-wheeled and the VMR Twist carries
-        linear.y, so all three degrees are corrected simultaneously each tick:
-          - linear.x  = reverse (approach / speed tiers)
-          - angular.z = heading error from the fitted bisector (angle bisector)
-          - linear.y  = lateral error from the fitted V-vertex apex_y
-        This converges in ONE pass -- no back-off / re-dock cycle needed.
+        Position is tracked ABSOLUTELY along the docking axis for the whole
+        manoeuvre (all attempts), as ``s`` = net reverse progress from where
+        the dock started.  The safety cap ``max_distance`` bounds ``s``, so
+        backing off and retrying can never buy extra reverse distance, and the
+        slow tier / alignment window are positions, not per-attempt budgets.
+        ``s`` comes from VMR localization when it is fresh and agrees with
+        the commanded motion; otherwise from integrated commands.  Each insert
+        segment is additionally bounded by its own commanded distance, so a
+        frozen or jumping pose can never extend the cap.  If ``seat_apex_x``
+        (the apex_x read while seated) is configured, the measured range to
+        the block also governs speed and hard-stops overtravel.
 
-        Alignment engages from ``align_from_m`` (50cm) so error is removed
-        early; tolerances tighten near the post: coarse (2cm/2deg) until
-        ``fine_from_m`` (15cm), then fine (1cm/1deg).  Features come from the
-        5-frame-median-filtered rear depth-camera fit (dock_vision).
-
-        Lateral direction is verified by closed loop, not a hard-coded sign:
-        each tick uses signed error with a conservative gain; the trace lets
-        us confirm convergence on-robot (flip the sign if it diverges).
-
-        Safety unchanged: third-party speed control at >20Hz with chassis
-        obstacle stopping active; live charge_arrive (`_on_dock`) stops reverse
-        the instant contacts close; distance is a hard safety cap; zero speed
-        is commanded and CONFIRMED before releasing SDK control; cancel checked
-        every tick.
+        Per attempt:
+          1. approach: straight reverse until inside ``align_from_m``;
+          2. align (omni, x=0): strafe + rotate until the fit is within the
+             coarse tolerance for ``align_hold_s`` -- the base is put on the
+             axis BEFORE it enters the guide instead of being dragged in;
+             if the error grows the sign is wrong: stop, never retry;
+          3. insert: slow reverse with 3-DOF servo; a sustained deviation
+             beyond abort tolerance (outside the last ``commit_m``) or a
+             stall (person/obstacle, base not moving) ends the attempt;
+          4. seat: at the cap, wait ``seat_wait_s`` for charge_arrive before
+             calling it a miss (slow contact signal must not cause re-ramming);
+          5. miss: drive straight out ``backoff_m`` and start again.
+        Live charge_arrive stops the base the instant contacts close; cancel
+        and the deadline are checked every tick; zero speed is commanded and
+        CONFIRMED before SDK control is released.  ``docked`` in the result is
+        the only success signal; ``state`` is "docked" or "not_docked".
         """
         nav = self.nav
         if nav is None or not getattr(nav, "has_nav_dev", lambda: True)():
@@ -585,109 +687,285 @@ class Worker:
 
         started = time.monotonic()
         deadline = started + max(0.1, float(timeout))
-        travelled = 0.0
-        reason = "cap_reached"
         stop_confirmed = False
         release_confirmed = False
         align_trace = []
-        last_trace_at = 0.0
+        trace_path = str(getattr(self, "vision_state_path",
+                                 "/tmp/helios-dock-vision.json")) + ".trace"
         if align:
             try:
-                open(str(getattr(self, "vision_state_path",
-                                 "/tmp/helios-dock-vision.json")) + ".trace", "w").close()
+                open(trace_path, "w").close()
             except OSError:
                 pass
 
         # Sanity-clamp safety params.
         max_distance = max(0.05, min(float(max_distance), 1.0))
-        fast_speed = abs(float(fast_speed))
-        slow_speed = abs(float(slow_speed))
+        fast_speed = min(abs(float(fast_speed)), 0.3)
+        slow_speed = min(abs(float(slow_speed)), fast_speed or 0.3)
+        tick = max(0.01, float(tick))
         align_from_m = abs(float(align_from_m))
         fine_from_m = abs(float(fine_from_m))
-        max_lateral_speed = abs(float(max_lateral_speed))
-        coarse_lat_tol_m = abs(float(coarse_lat_tol_m))
-        coarse_ang_tol_deg = abs(float(coarse_ang_tol_deg))
-        fine_lat_tol_m = abs(float(fine_lat_tol_m))
-        fine_ang_tol_deg = abs(float(fine_ang_tol_deg))
+        max_lateral_speed = min(abs(float(max_lateral_speed)), 0.1)
+        max_yaw_rate = min(abs(float(max_yaw_rate)), 0.5)
+        lateral_sign = -1.0 if float(lateral_sign) < 0 else 1.0
+        yaw_sign = -1.0 if float(yaw_sign) < 0 else 1.0
+        max_attempts = max(1, min(int(max_attempts), 5))
+        backoff_m = max(0.0, min(float(backoff_m), 0.4))
+        commit_m = max(0.0, float(commit_m))
+        seat_apex_x = float(seat_apex_x) if _finite(seat_apex_x) else None
+
+        # ---- absolute position along the docking axis --------------------
+        track = {"s_cmd": 0.0, "vx_rev": 0.0, "last": time.monotonic(),
+                 "odom0": self._odom_pose(), "odom_ok": None, "s": 0.0}
+        track["odom_ok"] = track["odom0"] is not None
+
+        def s_odom():
+            o0 = track["odom0"]
+            if o0 is None or not track["odom_ok"]:
+                return None
+            cur = self._odom_pose()
+            if cur is None:
+                return None
+            dx, dy = cur[0] - o0[0], cur[1] - o0[1]
+            # Reverse = along -heading at start.
+            return -(dx * math.cos(o0[2]) + dy * math.sin(o0[2]))
+
+        def update_position():
+            now = time.monotonic()
+            # The last command was held from its send time until now.
+            track["s_cmd"] += track["vx_rev"] * max(0.0, now - track["last"])
+            track["last"] = now
+            so = s_odom()
+            # Localization claiming MORE progress toward the post than was
+            # commanded is a jump, not motion: stop trusting it.  Claiming
+            # less is normal lag or a stall; the commanded bound covers it.
+            if so is not None and so - track["s_cmd"] > odom_disagree_m:
+                track["odom_ok"] = False
+                so = None
+            track["s"] = so if so is not None else track["s_cmd"]
+            return track["s"]
+
+        async def send(x=0.0, y=0.0, z=0.0):
+            update_position()
+            twist = nav.Twist()
+            twist.linear.x = float(x)
+            twist.linear.y = float(y)
+            twist.angular.z = float(z)
+            err = _task_error(await nav.async_send_third_expected_speed(twist),
+                              "VMR speed command")
+            track["vx_rev"] = -float(x) if not err else 0.0
+            track["last"] = time.monotonic()
+            return err is None
+
+        def errors(feats):
+            return feats["apex_y"] - y_ref, feats["bis"] - angle_ref
+
+        last_trace = [0.0]
+
+        def trace(phase, feats, e_lat, e_ang, y, z, remaining, attempt):
+            now = time.monotonic()
+            if feats is None or now - last_trace[0] < 0.2:   # ~5 Hz
+                return
+            last_trace[0] = now
+            sample = {"at": attempt, "ph": phase,
+                      "ay": round(feats["apex_y"], 3), "ax": round(feats["apex_x"], 3),
+                      "bis": round(feats["bis"], 1),
+                      "e_lat": round(e_lat, 3), "e_ang": round(e_ang, 1),
+                      "y": round(y, 3), "z": round(z, 3),
+                      "s": round(track["s"], 3), "rem": round(remaining, 3)}
+            align_trace.append(sample)
+            try:
+                with open(trace_path, "a") as tf:
+                    tf.write(json.dumps(sample) + "\n")
+            except (OSError, ValueError):
+                pass
+
+        def remaining_now(feats):
+            """Distance still allowed toward the post (hard cap), and the
+            distance used for speed/alignment decisions.
+
+            Bounded by BOTH the measured position and the net commanded
+            reverse (reverse minus back-off) over the whole manoeuvre, so
+            neither a frozen/jumping pose nor a retry can extend the cap.
+            """
+            rem = min(max_distance - track["s"],
+                      max_distance + 0.03 - track["s_cmd"])
+            gov = rem
+            if seat_apex_x is not None and feats is not None:
+                vis = seat_apex_x - feats["apex_x"]
+                gov = min(gov, max(vis, 0.0))
+                if vis < -abs(seat_overtravel_m):
+                    rem = min(rem, 0.0)
+            return rem, gov
+
+        def stop_reason():
+            if job["cancel"].is_set():
+                return "cancelled"
+            if time.monotonic() >= deadline:
+                return "timeout"
+            return None
+
         docked = False
+        reason = "not_docked"
+        attempts = 0
+        history = []
+        fatal = False
 
         try:
-            last = time.monotonic()
-            while time.monotonic() < deadline:
-                if job["cancel"].is_set():
-                    reason = "cancelled"
-                    break
-                if self._on_dock():       # live charge_arrive: seated
-                    reason = "on_dock"
-                    docked = True
-                    break
-                now = time.monotonic()
-                elapsed = max(0.0, now - last)
-                last = now
-                remaining = max_distance - travelled
-                if remaining <= 0:
-                    reason = "cap_reached"
-                    break
-                speed = slow_speed if remaining <= slow_when_remaining else fast_speed
-                step = min(speed, remaining / max(tick, 0.01))
-                twist = nav.Twist()
-                twist.linear.x = -step        # reverse toward the post
-                twist.linear.y = 0.0
-                twist.angular.z = 0.0
+            for attempts in range(1, max_attempts + 1):
+                outcome = None
+                aligned_once = not (align and pre_align)
+                vision_missing_since = None
+                bad_since = None
+                stall_ref = None        # (time, s) for stall detection
 
-                # Real-time 3-DOF correction from the 5-frame-median point-cloud
-                # fit: heading (angular.z) + lateral (linear.y) together.
-                e_lat = e_ang = None
-                if align and remaining <= align_from_m:
-                    feats = self._dock_vision_features()
-                    if feats is not None:
-                        e_lat = feats["apex_y"] - y_ref
-                        e_ang = feats["bis"] - angle_ref
-                        fine = remaining <= fine_from_m
-                        # Tighter tolerance inside fine_from_m; deadzone so we
-                        # stop nudging once aligned (avoids jitter/overshoot).
+                # ---------------- approach / align / insert ---------------
+                while True:
+                    r = stop_reason()
+                    if r:
+                        outcome, fatal = r, True
+                        break
+                    if self._on_dock():
+                        outcome, docked = "on_dock", True
+                        break
+                    update_position()
+                    feats = self._dock_vision_features() if align else None
+                    rem, gov = remaining_now(feats)
+                    if rem <= 0:
+                        outcome = "seat_check"
+                        break
+                    in_window = gov <= align_from_m
+
+                    if align and in_window and feats is None:
+                        if vision_missing_since is None:
+                            vision_missing_since = time.monotonic()
+                        waited = time.monotonic() - vision_missing_since
+                        if require_vision or not aligned_once:
+                            # Do not enter the guide blind: hold and wait for a
+                            # stable fit; give up the attempt if it never comes.
+                            if waited >= vision_wait_s:
+                                if require_vision:
+                                    outcome, fatal = "vision_unavailable", True
+                                    break
+                                aligned_once = True   # degrade: mechanical guide
+                            else:
+                                stall_ref = None
+                                if not await send():
+                                    outcome, fatal = "speed_command_rejected", True
+                                    break
+                                await asyncio.sleep(tick)
+                                continue
+                    else:
+                        vision_missing_since = None
+
+                    # ---- stationary alignment before entering the guide ----
+                    if align and in_window and feats is not None and not aligned_once:
+                        res = await self._vslot_align_phase(
+                            job, deadline, send, errors, trace, attempts, gov,
+                            k_lat=k_lat, k_ang=k_ang, k_y=k_y,
+                            lateral_sign=lateral_sign, yaw_sign=yaw_sign,
+                            max_lateral_speed=max_lateral_speed,
+                            max_yaw_rate=max_yaw_rate,
+                            lat_tol=coarse_lat_tol_m, ang_tol=coarse_ang_tol_deg,
+                            timeout_s=align_timeout_s, hold_s=align_hold_s,
+                            min_lat=align_min_lateral_speed,
+                            min_yaw=align_min_yaw_rate,
+                            diverge_lat=diverge_lat_m, diverge_ang=diverge_ang_deg,
+                            tick=tick, vision_wait_s=vision_wait_s)
+                        if res == "aligned":
+                            aligned_once = True
+                            bad_since = None
+                            stall_ref = None
+                            continue
+                        if res in ("cancelled", "timeout", "speed_command_rejected",
+                                   "align_diverging", "on_dock"):
+                            outcome = res
+                            docked = res == "on_dock"
+                            fatal = res != "on_dock"
+                            break
+                        outcome = res            # align_timeout -> retry
+                        break
+
+                    # ---- reverse (approach or insert with servo) ----
+                    speed = slow_speed if gov <= slow_when_remaining else fast_speed
+                    step = min(speed, rem / tick)
+                    y = z = 0.0
+                    if align and in_window and feats is not None:
+                        e_lat, e_ang = errors(feats)
+                        fine = gov <= fine_from_m
                         lat_tol = fine_lat_tol_m if fine else coarse_lat_tol_m
                         ang_tol = fine_ang_tol_deg if fine else coarse_ang_tol_deg
-                        # heading: sign from base frame (+yaw CCW/left)
                         if abs(e_lat) > lat_tol or abs(e_ang) > ang_tol:
-                            twist.angular.z = max(
-                                -max_yaw_rate,
-                                min(max_yaw_rate, -k_lat * e_lat + k_ang * e_ang))
-                        # lateral: omni chassis supports linear.y. Correct the
-                        # cross-track error directly; only outside deadzone.
-                        # Sign verified on-robot (flip k_y if it diverges).
+                            z = yaw_sign * max(-max_yaw_rate, min(
+                                max_yaw_rate, -k_lat * e_lat + k_ang * e_ang))
                         if abs(e_lat) > lat_tol:
-                            twist.linear.y = max(
-                                -max_lateral_speed,
-                                min(max_lateral_speed, -k_y * e_lat))
-                        if now - last_trace_at >= 0.2:
-                            sample = {"ay": round(feats["apex_y"], 3),
-                                      "ax": round(feats["apex_x"], 3),
-                                      "bis": round(feats["bis"], 1),
-                                      "e_lat": round(e_lat, 3),
-                                      "e_ang": round(e_ang, 1),
-                                      "y": round(twist.linear.y, 3),
-                                      "z": round(twist.angular.z, 3),
-                                      "fine": 1 if fine else 0,
-                                      "rem": round(remaining, 3)}
-                            align_trace.append(sample)
-                            last_trace_at = now
-                            try:
-                                tp = str(getattr(
-                                    self, "vision_state_path",
-                                    "/tmp/helios-dock-vision.json")) + ".trace"
-                                with open(tp, "a") as tf:
-                                    tf.write(json.dumps(sample) + "\n")
-                            except (OSError, ValueError):
-                                pass
+                            y = lateral_sign * max(-max_lateral_speed, min(
+                                max_lateral_speed, k_y * e_lat))
+                        trace("insert", feats, e_lat, e_ang, y, z, gov, attempts)
+                        # Sustained gross deviation before the commit zone:
+                        # this attempt will not seat cleanly -> back out.
+                        bad = abs(e_lat) > abort_lat_tol_m or abs(e_ang) > abort_ang_tol_deg
+                        now = time.monotonic()
+                        if bad and gov > commit_m:
+                            bad_since = bad_since or now
+                            if now - bad_since >= bad_duration_s:
+                                outcome = "misaligned"
+                                break
+                        else:
+                            bad_since = None
 
-                if _task_error(await nav.async_send_third_expected_speed(twist),
-                               "VMR speed command"):
-                    reason = "speed_command_rejected"
+                    # Stall: commanding reverse but the pose does not move
+                    # (person/obstacle behind, chassis obstacle stop).
+                    if track["odom_ok"] and step > 0:
+                        now = time.monotonic()
+                        if stall_ref is None:
+                            stall_ref = (now, track["s"])
+                        elif track["s"] - stall_ref[1] >= stall_min_progress_m:
+                            stall_ref = (now, track["s"])
+                        elif now - stall_ref[0] >= stall_s:
+                            outcome = "seat_check" if gov <= commit_m else "stalled"
+                            break
+
+                    if not await send(-step, y, z):
+                        outcome, fatal = "speed_command_rejected", True
+                        break
+                    await asyncio.sleep(tick)
+
+                # ---------------- seat check ------------------------------
+                if outcome == "seat_check" and not docked:
+                    if not await send():
+                        outcome, fatal = "speed_command_rejected", True
+                    else:
+                        wait_until = min(deadline, time.monotonic() + max(0.0, seat_wait_s))
+                        outcome = "cap_reached"
+                        while time.monotonic() < wait_until:
+                            r = stop_reason()
+                            if r:
+                                outcome, fatal = r, True
+                                break
+                            if self._on_dock():
+                                outcome, docked = "on_dock", True
+                                break
+                            await asyncio.sleep(min(0.05, tick))
+                        else:
+                            if self._on_dock():
+                                outcome, docked = "on_dock", True
+
+                history.append({"attempt": attempts, "outcome": outcome,
+                                "s": round(track["s"], 3)})
+                reason = outcome
+                if docked or fatal or attempts >= max_attempts:
                     break
-                # Integrate reverse distance by actual commanded step.
-                travelled += step * elapsed
-                await asyncio.sleep(tick)
+
+                # ---------------- back off straight, then retry -----------
+                r = await self._vslot_backoff(job, deadline, send, update_position,
+                                              track, backoff_m, slow_speed, tick)
+                if r:
+                    reason, fatal = r, True
+                    history.append({"attempt": attempts, "outcome": r})
+                    break
+                await send()
+                await asyncio.sleep(0.3)      # let the fit settle
         finally:
             # CRITICAL: command + CONFIRM zero before releasing SDK control.
             try:
@@ -709,18 +987,129 @@ class Worker:
             raise RuntimeError(
                 "VMR V-slot reverse stop not confirmed "
                 f"(zero={stop_confirmed}, release={release_confirmed})")
-        result = {"state": "completed",
+        update_position()
+        result = {"state": "docked" if docked else "not_docked",
                   "docked": docked,
-                  "distance_m": round(travelled, 3),
+                  "distance_m": round(track["s"], 3),
+                  "commanded_m": round(track["s_cmd"], 3),
+                  "position_source": "localization" if track["odom_ok"] else "commanded",
                   "reason": reason,
+                  "attempts": attempts,
+                  "history": history,
                   "duration_s": round(time.monotonic() - started, 2)}
         if align_trace:
-            result["align_trace"] = align_trace
+            result["align_trace"] = align_trace[-150:]
         return result
+
+    async def _vslot_align_phase(self, job, deadline, send, errors, trace, attempt,
+                                 gov, *, k_lat, k_ang, k_y, lateral_sign, yaw_sign,
+                                 max_lateral_speed, max_yaw_rate, lat_tol, ang_tol,
+                                 timeout_s, hold_s, min_lat, min_yaw,
+                                 diverge_lat, diverge_ang, tick, vision_wait_s):
+        """Hold x=0 and strafe/rotate onto the dock axis (omni chassis).
+
+        Returns "aligned", "align_timeout", "align_diverging", "on_dock",
+        "cancelled", "timeout" or "speed_command_rejected".
+        """
+        t0 = time.monotonic()
+        best_lat = best_ang = None
+        ok_since = None
+        lost_since = None
+        while True:
+            if job["cancel"].is_set():
+                return "cancelled"
+            now = time.monotonic()
+            if now >= deadline:
+                return "timeout"
+            if now - t0 >= timeout_s:
+                return "align_timeout"
+            if self._on_dock():
+                return "on_dock"
+            feats = self._dock_vision_features()
+            if feats is None:
+                lost_since = lost_since or now
+                if now - lost_since >= vision_wait_s:
+                    return "align_timeout"
+                if not await send():
+                    return "speed_command_rejected"
+                await asyncio.sleep(tick)
+                continue
+            lost_since = None
+            e_lat, e_ang = errors(feats)
+            a_lat, a_ang = abs(e_lat), abs(e_ang)
+            best_lat = a_lat if best_lat is None else min(best_lat, a_lat)
+            best_ang = a_ang if best_ang is None else min(best_ang, a_ang)
+            # Wrong sign / wrong frame shows up as growing error: stop for
+            # good rather than drive the base away from the dock.
+            if a_lat > best_lat + diverge_lat or a_ang > best_ang + diverge_ang:
+                await send()
+                return "align_diverging"
+            if a_lat <= lat_tol and a_ang <= ang_tol:
+                ok_since = ok_since or now
+                if not await send():
+                    return "speed_command_rejected"
+                trace("align", feats, e_lat, e_ang, 0.0, 0.0, gov, attempt)
+                if now - ok_since >= hold_s:
+                    return "aligned"
+                await asyncio.sleep(tick)
+                continue
+            ok_since = None
+            y = z = 0.0
+            if a_lat > lat_tol:
+                y = max(-max_lateral_speed, min(max_lateral_speed, k_y * e_lat))
+                if abs(y) < min_lat:
+                    y = math.copysign(min_lat, e_lat)
+                y *= lateral_sign
+            if a_ang > ang_tol:
+                z = max(-max_yaw_rate, min(max_yaw_rate, k_ang * e_ang - k_lat * e_lat))
+                if abs(z) < min_yaw:
+                    z = math.copysign(min_yaw, z or e_ang)
+                z *= yaw_sign
+            trace("align", feats, e_lat, e_ang, y, z, gov, attempt)
+            if not await send(0.0, y, z):
+                return "speed_command_rejected"
+            await asyncio.sleep(tick)
+
+    async def _vslot_backoff(self, job, deadline, send, update_position, track,
+                             backoff_m, speed, tick):
+        """Drive straight forward (away from the post) by ``backoff_m``.
+
+        Distance is measured by the same absolute tracker as the insert, so
+        the next attempt starts from a known position.  Bounded by commanded
+        distance and time as well, so a frozen pose cannot run it away.
+        """
+        if backoff_m <= 0:
+            return None
+        s_start = update_position()
+        cmd_start = track["s_cmd"]
+        t_end = time.monotonic() + backoff_m / max(speed, 0.01) * 2.0 + 1.0
+        speed = max(speed, 0.02)
+        while True:
+            if job["cancel"].is_set():
+                return "cancelled"
+            now = time.monotonic()
+            if now >= deadline:
+                return "timeout"
+            s = update_position()
+            if s_start - s >= backoff_m or cmd_start - track["s_cmd"] >= backoff_m + 0.05:
+                return None
+            if now >= t_end:
+                return None
+            if not await send(min(speed, (backoff_m - (s_start - s)) / tick), 0.0, 0.0):
+                return "speed_command_rejected"
+            await asyncio.sleep(tick)
+
+    async def _wait_dock_visible(self, job, timeout):
+        end = time.monotonic() + max(0.1, timeout)
+        while time.monotonic() < end and not job["cancel"].is_set():
+            if self._dock_vision_features() is not None:
+                return True
+            await asyncio.sleep(0.1)
+        return False
 
     async def _charge_async(self, job_id, pose, timeout, approach=True,
                             avoidance=None, coarse_dock=True, coarse_max_distance=0.3,
-                            dock_method="vslot", dock_opts=None):
+                            dock_method="vslot", dock_opts=None, navigate=True):
         with self.jobs_lock:
             job = self.jobs.get(job_id)
         if job is None:
@@ -732,7 +1121,15 @@ class Worker:
         deadline = time.monotonic() + timeout
         coarse = None
         if approach and self.nav is not None:
-            await self._navigate_async(job, pose, max(0.1, deadline - time.monotonic()))
+            if navigate:
+                await self._navigate_async(job, pose, max(0.1, deadline - time.monotonic()))
+            elif dock_method == "vslot" and (dock_opts or {}).get("align"):
+                # dock_here: the base was put near the dock by hand.  Only
+                # proceed when the dock is actually recognised behind it.
+                if not await self._wait_dock_visible(job, min(5.0, timeout)):
+                    raise RuntimeError(
+                        "dock not recognised behind the base; move it to ~0.3-0.6 m "
+                        "in front of the dock, rear facing it, and retry")
             if job["cancel"].is_set():
                 raise RuntimeError("charge task cancelled")
             coarse_budget = deadline - time.monotonic()
@@ -743,25 +1140,7 @@ class Worker:
                     # live arrival/current signal.  No point-cloud subscription
                     # needed, so the worker RPC thread stays responsive.
                     coarse = await self._vslot_dock(
-                        job, coarse_budget,
-                        max_distance=opts.get("max_distance", 0.6),
-                        fast_speed=opts.get("fast_speed", 0.15),
-                        slow_speed=opts.get("slow_speed", 0.05),
-                        slow_when_remaining=opts.get("slow_when_remaining", 0.2),
-                        align=bool(opts.get("align", False)),
-                        k_lat=opts.get("k_lat", 0.8),
-                        k_ang=opts.get("k_ang", 0.02),
-                        k_y=opts.get("k_y", 0.8),
-                        y_ref=opts.get("y_ref", -0.046),
-                        angle_ref=opts.get("angle_ref", 92.8),
-                        max_yaw_rate=opts.get("max_yaw_rate", 0.20),
-                        align_from_m=opts.get("align_from_m", 0.50),
-                        max_lateral_speed=opts.get("max_lateral_speed", 0.05),
-                        fine_from_m=opts.get("fine_from_m", 0.15),
-                        coarse_lat_tol_m=opts.get("coarse_lat_tol_m", 0.02),
-                        coarse_ang_tol_deg=opts.get("coarse_ang_tol_deg", 2.0),
-                        fine_lat_tol_m=opts.get("fine_lat_tol_m", 0.01),
-                        fine_ang_tol_deg=opts.get("fine_ang_tol_deg", 1.0))
+                        job, coarse_budget, **_vslot_kwargs(opts))
                 else:
                     # Legacy point-cloud corridor alignment (kept for opt-in).
                     has_cloud = (self.point_cloud is not None
@@ -810,12 +1189,12 @@ class Worker:
 
     def _run_charge(self, job_id, pose, timeout, approach=True, avoidance=None,
                     coarse_dock=True, coarse_max_distance=0.3,
-                    dock_method="vslot", dock_opts=None):
+                    dock_method="vslot", dock_opts=None, navigate=True):
         try:
             result = asyncio.run(self._charge_async(job_id, pose, timeout,
                                                     approach, avoidance, coarse_dock,
                                                     coarse_max_distance, dock_method,
-                                                    dock_opts))
+                                                    dock_opts, navigate))
             self._emit({"event": "charge_done", "job_id": job_id,
                         "ok": True, "result": _jsonable(result)})
         except Exception as exc:

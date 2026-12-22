@@ -82,8 +82,10 @@ class FakeClient:
 
     def charge(self, x, y, theta, *, dock_type=None, timeout=900,
                stop_dist=None, slow_dist=None, approach=True, coarse_dock=True,
-               coarse_max_distance=0.3, dock_method="vslot", dock_opts=None):
+               coarse_max_distance=0.3, dock_method="vslot", dock_opts=None,
+               navigate=True):
         self.charged = (x, y, theta, dock_type, timeout)
+        self.navigate = navigate
         self.avoidance = (stop_dist, slow_dist, approach)
         self.coarse_dock = coarse_dock
         self.coarse_max_distance = coarse_max_distance
@@ -137,7 +139,7 @@ def test_action_parameter_map_exposes_confirmation(home):
     assert set(schema["x-action-params"]) == {
         "info", "status", "list_docks", "register_dock", "set_dock",
         "delete_dock", "get_dock", "go_home", "cancel", "set_dock_type",
-        "relay", "undock", "start", "stop",
+        "relay", "undock", "start", "stop", "dock_here", "set_auto_redock",
     }
     assert "confirm_move" in schema["x-action-params"]["go_home"]["params"]
     assert schema["x-resource"] == "base"
@@ -1313,24 +1315,241 @@ def test_dock_vision_features_reads_and_rejects_stale(tmp_path):
     assert worker._dock_vision_features() is None
 
 
-def test_vslot_dock_alignment_signs():
-    """3-DOF alignment: heading from bisector, lateral from apex_y.
+class _SimTwist:
+    def __init__(self):
+        self.linear = SimpleNamespace(x=0.0, y=0.0)
+        self.angular = SimpleNamespace(z=0.0)
 
-    +y = left, +yaw = CCW/left. apex_y above ref (e_lat>0) -> negative yaw
-    and negative lateral.y; bis above ref (e_ang>0) -> positive yaw.
+
+class SimBase:
+    """Kinematic omni base reversing into a V dock at the map origin.
+
+    The base faces +x (away from the dock); seated when the base origin is
+    ``seat_x`` in front of the dock apex, on axis.  Commands are integrated in
+    real time.  Rear-camera features are synthesised from the true relative
+    pose, so the controller is tested in closed loop, not with fixed inputs.
     """
+
+    def __init__(self, x=1.35, y=0.0, yaw=0.0, seat_x=0.75, y_ref=-0.046,
+                 angle_ref=92.8, blocked=False, seat_tol=0.012, odom=True,
+                 frozen_odom=False, arrive_delay=0.0):
+        import time as _t
+        self._t = _t
+        self.x, self.y, self.yaw = x, y, yaw
+        self.seat_x = seat_x
+        self.y_ref, self.angle_ref = y_ref, angle_ref
+        self.blocked = blocked
+        self.seat_tol = seat_tol
+        self.odom = odom
+        self.frozen = (x, y, yaw) if frozen_odom else None
+        self.arrive_delay = arrive_delay
+        self.cmd = (0.0, 0.0, 0.0)
+        self.last = _t.monotonic()
+        self.min_x = x
+        self.commands = []
+        self.seated_at = None
+        self.closed = False
+
+    # -- physics --
+    def step(self):
+        import math as _m
+        now = self._t.monotonic()
+        dt, self.last = now - self.last, now
+        vx, vy, wz = self.cmd
+        if self.blocked:
+            vx = vy = wz = 0.0
+        c, s = _m.cos(self.yaw), _m.sin(self.yaw)
+        nx = self.x + (c * vx - s * vy) * dt
+        ny = self.y + (s * vx + c * vy) * dt
+        self.yaw += wz * dt
+        # Physical stop: the V block. Misaligned bases jam 2 cm earlier.
+        aligned = abs(ny) <= self.seat_tol and abs(_m.degrees(self.yaw)) <= 2.0
+        stop = self.seat_x if aligned else self.seat_x + 0.02
+        self.x, self.y = max(nx, stop), ny
+        self.min_x = min(self.min_x, self.x)
+        if self.x <= self.seat_x + 0.003 and aligned and self.seated_at is None:
+            self.seated_at = now
+
+    def on_dock(self):
+        self.step()
+        return (self.seated_at is not None
+                and self._t.monotonic() - self.seated_at >= self.arrive_delay)
+
+    def features(self):
+        import math as _m
+        self.step()
+        rx, ry = -self.x, -self.y
+        c, s = _m.cos(self.yaw), _m.sin(self.yaw)
+        bx, by = c * rx + s * ry, -s * rx + c * ry
+        return {"apex_x": bx, "apex_y": self.y_ref + by,
+                "bis": self.angle_ref - _m.degrees(self.yaw)}
+
+    def pose(self):
+        self.step()
+        if not self.odom:
+            return None
+        if self.frozen:
+            return self.frozen
+        return (self.x, self.y, self.yaw)
+
+    # -- nav SDK surface --
+    def has_nav_dev(self):
+        return True
+
+    async def async_set_third_speed_ctrl(self):
+        return True
+
+    async def async_close_third_speed_ctrl(self):
+        self.closed = True
+        return True
+
+    def Twist(self):
+        return _SimTwist()
+
+    async def async_send_third_expected_speed(self, twist):
+        self.step()
+        self.cmd = (twist.linear.x, twist.linear.y, twist.angular.z)
+        self.commands.append((self.x, *self.cmd))
+        return True
+
+
+def _sim_worker(sim, vision=True):
+    from rokae.helios_home.vmr_worker import Worker
+    w = object.__new__(Worker)
+    w.nav = sim
+    w._on_dock = sim.on_dock
+    w._dock_vision_features = sim.features if vision else (lambda: None)
+    w._odom_pose = sim.pose
+    w.vision_state_path = "/nonexistent/helios-dock-vision.json"
+    return w
+
+
+_FAST = dict(max_distance=0.6, fast_speed=0.3, slow_speed=0.1,
+             slow_when_remaining=0.2, tick=0.01, align=True, k_ang=0.05,
+             k_y=2.0, max_lateral_speed=0.1, max_yaw_rate=0.3,
+             align_from_m=0.5, align_hold_s=0.05, align_timeout_s=3.0,
+             bad_duration_s=0.15, seat_wait_s=0.3, stall_s=0.5,
+             backoff_m=0.15, vision_wait_s=0.3)
+
+
+def _run_dock(sim, timeout=20.0, vision=True, **kw):
+    opts = dict(_FAST)
+    opts.update(kw)
+    w = _sim_worker(sim, vision)
+    job = {"cancel": threading.Event()}
+    return asyncio.run(w._vslot_dock(job, timeout, **opts))
+
+
+def test_vslot_aligned_start_docks_first_attempt():
+    sim = SimBase()
+    r = _run_dock(sim)
+    assert r["docked"] is True and r["state"] == "docked"
+    assert r["attempts"] == 1
+    assert sim.closed
+
+
+def test_vslot_aligns_lateral_offset_before_insert_and_docks():
+    """4 cm to the right + 3 deg: the base strafes/rotates onto the axis
+    (x=0) first, then reverses in and seats."""
+    import math as _m
+    sim = SimBase(y=-0.04, yaw=_m.radians(3))
+    r = _run_dock(sim)
+    assert r["docked"] is True, r
+    # Pure alignment commands (x == 0, y or z != 0) happened before seating.
+    assert any(x == 0.0 and (y != 0.0 or z != 0.0) for _, x, y, z in sim.commands)
+    # Lateral sign: base right of the dock axis -> strafe left (+y).
+    first_lat = next(y for _, x, y, z in sim.commands if y != 0.0)
+    assert first_lat > 0
+
+
+def test_vslot_wrong_lateral_sign_stops_without_retry():
+    sim = SimBase(y=-0.04)
+    r = _run_dock(sim, lateral_sign=-1.0)
+    assert r["docked"] is False
+    assert r["reason"] == "align_diverging"
+    assert r["attempts"] == 1
+    assert abs(sim.y) < 0.04 + 0.03   # stopped before running away
+
+
+def test_vslot_retries_never_extend_reverse_cap():
+    """Regression for the 90ce8d9 hazard: a dock that never signals arrival
+    forces every retry; the TRUE reverse travel must stay within the cap."""
+    sim = SimBase(seat_x=0.40)          # seat beyond the cap: never reachable
+    start_x = sim.x
+    r = _run_dock(sim, max_distance=0.3, max_attempts=3)
+    assert r["docked"] is False
+    assert r["attempts"] == 3
+    assert start_x - sim.min_x <= 0.3 + 0.02, (start_x - sim.min_x, r)
+
+
+def test_vslot_retry_uses_slow_speed_near_post():
+    """Speed tier is an absolute position: on a retry the last stretch is
+    still slow (the old per-attempt budget restarted at fast speed)."""
+    sim = SimBase(seat_x=0.40)
+    start_x = sim.x
+    _run_dock(sim, max_distance=0.3, max_attempts=3, slow_when_remaining=0.15)
+    near = [x for (px, x, _, _) in sim.commands
+            if x < 0 and start_x - px >= 0.3 - 0.15 + 0.02]
+    assert near and all(abs(x) <= 0.1 + 1e-9 for x in near)
+
+
+def test_vslot_seat_wait_absorbs_slow_arrival_signal():
+    """charge_arrive asserted late: wait at the cap, do not back out."""
+    sim = SimBase(arrive_delay=0.15)
+    r = _run_dock(sim)
+    assert r["docked"] is True
+    assert r["attempts"] == 1
+
+
+def test_vslot_stall_ends_attempt_and_respects_cap():
+    sim = SimBase(blocked=True)
+    r = _run_dock(sim, max_attempts=2, timeout=8.0)
+    assert r["docked"] is False
+    assert any(h["outcome"] == "stalled" for h in r["history"]), r["history"]
+
+
+def test_vslot_frozen_odometry_is_bounded_by_commands():
+    """A frozen pose must not let retries reverse past the cap."""
+    sim = SimBase(seat_x=0.40, frozen_odom=True)
+    start_x = sim.x
+    r = _run_dock(sim, max_distance=0.3, max_attempts=3, stall_s=10.0)
+    assert r["docked"] is False
+    assert start_x - sim.min_x <= 0.3 + 0.03 + 0.02
+
+
+def test_vslot_reports_timeout_reason():
+    sim = SimBase(seat_x=0.40)
+    r = _run_dock(sim, timeout=0.4, max_distance=0.3, fast_speed=0.05,
+                  slow_speed=0.05)
+    assert r["reason"] == "timeout"
+    assert r["state"] == "not_docked"
+
+
+def test_vslot_require_vision_refuses_blind_insert():
+    sim = SimBase()
+    r = _run_dock(sim, vision=False, require_vision=True)
+    assert r["reason"] == "vision_unavailable"
+    assert r["docked"] is False
+
+
+def test_vslot_without_vision_degrades_to_guided_reverse():
+    sim = SimBase()
+    r = _run_dock(sim, vision=False)
+    assert r["docked"] is True
+
+
+def test_vslot_dock_alignment_signs():
+    """Insert-phase servo signs (pre-align off): +y = left, +yaw = CCW.
+    apex_y above ref (e_lat>0) -> +lateral.y (move toward the dock axis);
+    bis above ref (e_ang>0) -> positive yaw."""
     from rokae.helios_home.vmr_worker import Worker
 
-    class L:
-        def __init__(self): self.x = 0.0; self.y = 0.0
-    class Twist:
-        def __init__(self): self.linear = L(); self.angular = type("A", (), {"z": 0.0})()
     class Nav:
         def __init__(self): self.states = []
         def has_nav_dev(self): return True
         async def async_set_third_speed_ctrl(self): return True
         async def async_close_third_speed_ctrl(self): return True
-        def Twist(self): return Twist()
+        def Twist(self): return _SimTwist()
         async def async_send_third_expected_speed(self, twist):
             self.states.append((twist.linear.x, twist.angular.z, twist.linear.y))
             return True
@@ -1340,63 +1559,21 @@ def test_vslot_dock_alignment_signs():
         w.nav = Nav()
         w._on_dock = lambda: False
         w._dock_vision_features = lambda: features
+        w._odom_pose = lambda: None
         job = {"cancel": threading.Event()}
         asyncio.run(w._vslot_dock(
-            job, 1.0, max_distance=0.5, fast_speed=0.15, slow_speed=0.05,
-            tick=0.01, align=True, k_lat=0.8, k_ang=0.02, k_y=0.8,
-            y_ref=-0.046, angle_ref=92.8, max_yaw_rate=0.20, align_from_m=0.6))
+            job, 0.5, max_distance=0.5, fast_speed=0.15, slow_speed=0.05,
+            tick=0.01, align=True, pre_align=False, k_lat=0.0, k_ang=0.02,
+            k_y=0.8, y_ref=-0.046, angle_ref=92.8, max_yaw_rate=0.20,
+            align_from_m=0.6, abort_lat_tol_m=1.0, abort_ang_tol_deg=90))
         return w.nav.states
 
-    # Post 4 cm left (apex_y above ref, e_lat>0) -> negative yaw + negative lateral.
     left = run({"apex_x": -0.745, "apex_y": -0.006, "bis": 92.8})
-    yaws = [z for _, z, _ in left if z != 0.0]
     lats = [y for _, _, y in left if y != 0.0]
-    assert yaws and all(z < 0 for z in yaws)
-    assert lats and all(y < 0 for y in lats)
-    # bis +10 deg above ref (e_ang>0) with lateral neutral -> yaw positive.
+    assert lats and all(y > 0 for y in lats)
     ang = run({"apex_x": -0.745, "apex_y": -0.046, "bis": 102.8})
     yaws2 = [z for _, z, _ in ang if z != 0.0]
     assert yaws2 and all(z > 0 for z in yaws2)
-
-
-def test_vslot_corrects_all_three_dof_simultaneously():
-    """Omni dock drives x (reverse), angular.z (heading) and y (lateral)
-    in the SAME tick when the fit shows both lateral and angular error."""
-    from rokae.helios_home.vmr_worker import Worker
-
-    class L:
-        def __init__(self): self.x = 0.0; self.y = 0.0
-    class Twist:
-        def __init__(self): self.linear = L(); self.angular = type("A", (), {"z": 0.0})()
-    class Nav:
-        def __init__(self): self.states = []
-        def has_nav_dev(self): return True
-        async def async_set_third_speed_ctrl(self): return True
-        async def async_close_third_speed_ctrl(self): return True
-        def Twist(self): return Twist()
-        async def async_send_third_expected_speed(self, twist):
-            self.states.append((twist.linear.x, twist.angular.z, twist.linear.y))
-            return True
-
-    w = object.__new__(Worker)
-    w.nav = Nav()
-    w._on_dock = lambda: False
-    # large lateral + angular error, engage from far
-    w._dock_vision_features = lambda: {
-        "apex_x": -0.75, "apex_y": 0.10, "bis": 100.0}
-    job = {"cancel": threading.Event()}
-    asyncio.run(w._vslot_dock(
-        job, 1.0, max_distance=0.6, fast_speed=0.15, slow_speed=0.05,
-        tick=0.01, align=True, k_lat=0.8, k_ang=0.02, k_y=0.8,
-        align_from_m=2.0))
-    states = w.nav.states
-    assert states, "no commands sent"
-    # Every alignment tick must drive reverse + heading + lateral at once.
-    align_states = [s for s in states if s[1] != 0.0 or s[2] != 0.0]
-    assert align_states
-    assert all(s[0] < 0 for s in align_states), "reverse (x<0) alongside correction"
-    assert all(s[1] != 0 for s in align_states), "heading correction present"
-    assert all(s[2] != 0 for s in align_states), "lateral correction present"
 
 
 def test_vslot_deadzone_stops_nudging_when_aligned():
@@ -1459,3 +1636,115 @@ def test_vslot_stops_immediately_when_seated():
     assert result["reason"] == "on_dock"
     assert result["docked"] is True
     assert not any(s < 0 for s in w.nav.steps), "no reverse once seated"
+
+
+def test_dock_here_skips_navigation(home):
+    plugin, fake, received, done = home
+    plugin.dock_opts["align"] = True
+    plugin.dispatch("register_dock", {"name": "main"})
+    result = plugin.dispatch("dock_here", {"name": "main", "confirm_move": True,
+                                           "timeout": 60})
+    assert result["state"] == "running"
+    assert fake.navigate is False
+    assert done.wait(5)
+
+
+def test_dock_here_requires_vision_alignment(home):
+    plugin, _, _, _ = home
+    plugin.dock_opts["align"] = False
+    plugin.dispatch("register_dock", {"name": "main"})
+    with pytest.raises(RuntimeError, match="dock_here needs"):
+        plugin.dispatch("dock_here", {"name": "main", "confirm_move": True})
+
+
+def _armed(plugin):
+    plugin.auto_redock = True
+    plugin.redock_grace_s = 5
+    plugin.dispatch("register_dock", {"name": "main"})
+    dock = plugin.store.get("helioslab", "main")
+    with plugin._lock:
+        plugin._redock_arm_locked({"map_name": "helioslab", "dock": dock})
+    return dock
+
+
+def test_auto_redock_after_push_off_and_still(home):
+    plugin, fake, received, done = home
+    _armed(plugin)
+    plugin.charger.state = {"available": True, "on_dock": False,
+                            "charge_confirmed": False}
+    assert plugin._redock_tick(now=100.0) == "lost"
+    assert plugin._redock_tick(now=103.0) == "waiting"
+    plugin.charger.wait_charging = lambda timeout: {"charge_confirmed": True}
+    assert plugin._redock_tick(now=106.0) == "redocking"
+    assert fake.charged is not None
+    import time as _t
+    deadline = _t.monotonic() + 3
+    while plugin._redock["last"] is None and _t.monotonic() < deadline:
+        _t.sleep(0.01)
+    # Internal job: finished, re-armed, and NOT reported to Core as an ACP action.
+    assert plugin._redock["last"]["status"] == "completed"
+    assert plugin._redock["armed"] is True
+    assert received == []
+
+
+def test_auto_redock_disabled_or_disarmed_does_nothing(home):
+    plugin, fake, _, _ = home
+    _armed(plugin)
+    plugin.charger.state = {"available": True, "on_dock": False}
+    plugin.auto_redock = False
+    assert plugin._redock_tick(now=1.0) == "idle"
+    plugin.auto_redock = True
+    plugin.dispatch("cancel", {})          # explicit cancel disarms
+    assert plugin._redock_tick(now=2.0) == "idle"
+    assert fake.charged is None
+
+
+def test_auto_redock_disarms_when_taken_far_away(home, monkeypatch):
+    plugin, fake, _, _ = home
+    _armed(plugin)
+    plugin.charger.state = {"available": True, "on_dock": False}
+    far = dict(fake.snapshot())
+    far["pose"] = {"x": 9.0, "y": 9.0, "yaw": 0.0}
+    monkeypatch.setattr(fake, "snapshot", lambda: far)
+    assert plugin._redock_tick(now=1.0) == "too_far"
+    assert plugin._redock_tick(now=50.0) == "idle"
+    assert fake.charged is None
+
+
+def test_auto_redock_ignores_missing_charger_telemetry(home):
+    plugin, fake, _, _ = home
+    _armed(plugin)
+    plugin.charger.state = {"available": False, "state": "stale"}
+    assert plugin._redock_tick(now=1.0) == "charger_unavailable"
+    assert fake.charged is None
+
+
+def test_auto_redock_restarts_grace_while_moving(home, monkeypatch):
+    plugin, fake, _, _ = home
+    dock = _armed(plugin)
+    plugin.charger.state = {"available": True, "on_dock": False}
+    poses = iter([0.0, 0.2, 0.2])
+
+    def snap():
+        base = {"map_name": "helioslab", "confidence": 0.9, "status": 0, "age_ms": 10}
+        base["pose"] = {"x": dock["x"] + next(poses), "y": dock["y"], "yaw": 0.0}
+        return base
+
+    monkeypatch.setattr(fake, "snapshot", snap)
+    assert plugin._redock_tick(now=0.0) == "lost"
+    assert plugin._redock_tick(now=6.0) == "moving"     # pushed further: reset
+    assert plugin._redock_tick(now=8.0) == "waiting"    # 2 s still < 5 s grace
+
+
+def test_successful_go_home_arms_auto_redock_and_undock_disarms(home):
+    plugin, fake, received, done = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+    assert done.wait(5)
+    import time as _t
+    deadline = _t.monotonic() + 2
+    while not plugin._redock["armed"] and _t.monotonic() < deadline:
+        _t.sleep(0.01)
+    assert plugin._redock["armed"] is True
+    plugin.dispatch("undock", {"confirm_move": True})
+    assert plugin._redock["armed"] is False

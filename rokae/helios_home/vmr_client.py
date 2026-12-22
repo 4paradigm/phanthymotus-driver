@@ -188,11 +188,11 @@ class VmrClient:
                                                   args=(self._process,),
                                                   name="helios-home-vmr-watchdog", daemon=True)
                 self._watchdog.start()
-                self._start_vision_process(env)
             except BaseException:
                 parent.close()
                 raise
-        deadline = time.monotonic() + 8
+        # The worker retries its VMR connection (up to ~11 s worst case).
+        deadline = time.monotonic() + 15
         while not self._ready:
             if self._process is not None and self._process.poll() is not None:
                 raise VmrUnavailable("VMR worker exited during startup")
@@ -201,6 +201,9 @@ class VmrClient:
             if time.monotonic() >= deadline:
                 raise VmrUnavailable("VMR worker did not become ready")
             time.sleep(0.05)
+        # Start perception only after the worker holds its VMR connection, so
+        # the two processes do not race the RPC server at startup.
+        self._start_vision_process(env)
 
     def _read_loop(self):
         with self._lock:
@@ -298,9 +301,11 @@ class VmrClient:
 
     def charge(self, x, y, theta, *, dock_type=None, timeout=900,
                stop_dist=None, slow_dist=None, approach=True, coarse_dock=True,
-               coarse_max_distance=0.3, dock_method="vslot", dock_opts=None):
+               coarse_max_distance=0.3, dock_method="vslot", dock_opts=None,
+               navigate=True):
         args = {"x": float(x), "y": float(y), "theta": float(theta), "timeout": timeout,
                 "approach": bool(approach), "coarse_dock": bool(coarse_dock),
+                "navigate": bool(navigate),
                 "coarse_max_distance": float(coarse_max_distance),
                 "dock_method": str(dock_method), "dock_opts": dock_opts or {}}
         if dock_type is not None:

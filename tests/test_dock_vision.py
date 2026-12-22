@@ -117,3 +117,109 @@ def test_main_installs_logsafe_before_sdk_import():
     assert log_pos != -1, "main() must call logsafe.install()"
     assert sdk_pos != -1
     assert log_pos < sdk_pos, "logsafe.install() must precede SDK import"
+
+
+def make_wide_v(apex=(-0.80, -0.046), rays=(70, -70), length=0.25, noise=0.003,
+                seed=0):
+    """On-robot geometry: faces at ~70/110 deg (acute line angle ~40 deg)."""
+    import random
+    rng = random.Random(seed)
+    pts = []
+    for a in rays:
+        a = math.radians(a)
+        for i in range(1, 80):
+            t = length * i / 80
+            pts.append((apex[0] + math.cos(a) * t + rng.gauss(0, noise),
+                        apex[1] + math.sin(a) * t + rng.gauss(0, noise),
+                        rng.uniform(0.15, 0.45)))
+    return pts
+
+
+def make_wall(x=-1.0, noise=0.003, seed=1):
+    import random
+    rng = random.Random(seed)
+    return [(x + rng.gauss(0, noise), -0.39 + 0.68 * i / 150, rng.uniform(0.15, 0.45))
+            for i in range(150)]
+
+
+def test_wide_v_vertex_is_unbiased():
+    """Vertex refit removes the near-apex bias of sequential RANSAC."""
+    ys = []
+    for seed in range(10):
+        f = dv.compute_features([P(*p) for p in make_wide_v(noise=0.003, seed=seed)])
+        assert f["valid"]
+        ys.append(f["apex_y"])
+    mean = sum(ys) / len(ys)
+    assert abs(mean - (-0.046)) < 0.002
+    assert max(ys) - min(ys) < 0.015
+
+
+def test_wall_behind_dock_does_not_capture_fit():
+    pts = make_wide_v(apex=(-1.2, 0.0)) + make_wall(x=-1.32)
+    f = dv.compute_features([P(*p) for p in pts])
+    assert f["valid"]
+    assert abs(f["apex_x"] - (-1.2)) < 0.01
+    assert abs(f["apex_y"]) < 0.01
+
+
+def test_wall_or_clutter_alone_is_rejected():
+    import random
+    rng = random.Random(4)
+    clutter = [(rng.uniform(-1.3, -0.5), rng.uniform(-0.35, 0.25), 0.3)
+               for _ in range(300)]
+    for pts in (make_wall(), clutter):
+        f = dv.compute_features([P(*p) for p in pts])
+        assert f["valid"] is False
+        assert f["apex_y"] is None
+        assert f["reject"]
+
+
+def test_wrong_included_angle_is_rejected():
+    # Two faces meeting at 90 deg (e.g. a box corner) are not the dock.
+    f = dv.compute_features([P(*p) for p in make_wide_v(rays=(45, -45))])
+    assert f["valid"] is False
+
+
+def test_filter_requires_agreeing_frames():
+    filt = dv.FeatureFilter()
+    good = {"valid": True, "apex_x": -0.8, "apex_y": -0.046, "bis": 92.8}
+    bad = {"valid": False, "reject": "no_v_shape"}
+    assert filt.update(good)["stable"] is False          # 1 frame
+    filt.update(good)
+    assert filt.update(good)["stable"] is True           # 3 agreeing frames
+    # A wildly different detection makes the window disagree -> not stable.
+    jump = dict(good, apex_y=0.05)
+    assert filt.update(jump)["stable"] is False
+    # Mostly invalid frames -> not stable.
+    filt2 = dv.FeatureFilter()
+    for f in (good, bad, bad, good, bad):
+        out = filt2.update(f)
+    assert out["stable"] is False
+
+
+def test_roi_env_override(monkeypatch):
+    saved = (dv.VX_LO, dv.VX_HI, dv.VY_LO, dv.VY_HI, dv.VZ_LO, dv.VZ_HI)
+    try:
+        monkeypatch.setenv("HELIOS_DOCK_ROI", "-1.0,-0.5,-0.3,0.3,0.1,0.4")
+        dv._apply_roi_env()
+        assert (dv.VX_LO, dv.VX_HI) == (-1.0, -0.5)
+        monkeypatch.setenv("HELIOS_DOCK_ROI", "garbage")
+        dv._apply_roi_env()
+        assert (dv.VX_LO, dv.VX_HI) == (-1.0, -0.5)
+    finally:
+        dv.VX_LO, dv.VX_HI, dv.VY_LO, dv.VY_HI, dv.VZ_LO, dv.VZ_HI = saved
+
+
+def test_v_found_in_heavy_clutter():
+    import random
+    rng = random.Random(0)
+    pts = []
+    for k in range(4):
+        pts += make_wide_v(apex=(-1.0, 0.0), seed=k)
+    pts += make_wall(x=-1.12) * 3
+    pts += [(rng.uniform(-2, 0), rng.uniform(-1, 1), rng.uniform(-0.1, 1))
+            for _ in range(20000)]
+    f = dv.compute_features([P(*p) for p in pts])
+    assert f["valid"]
+    assert abs(f["apex_x"] - (-1.0)) < 0.02
+    assert abs(f["apex_y"]) < 0.015
