@@ -392,7 +392,15 @@ class DdsLinkTest(unittest.TestCase):
 
                     # The unchanged TTS card need not post any Core hooks.
                     publish("b", BEGIN)
-                    wait(lambda: len(calls) >= 5, "native speaking event missed")
+                    # The service records calls before returning its response.
+                    # Wait for the card to own the face so the idle check below
+                    # exercises native speech, not the busy-screen queue.
+                    wait(lambda: len(calls) >= 5 and not media.screen.lock.locked(),
+                         "native speaking response pending")
+                    effect = media.dispatch("info", {})["speech_effect"]
+                    self.assertEqual(effect["showing"], "on_speaking")
+                    self.assertTrue(effect["native_speech"])
+                    self.assertEqual(len(calls), 5)
                     self.assertEqual(calls[-1], ("emotion", [3027], [], 0, 0))
                     publish("b", PLAYING)
                     self.assertEqual(media.dispatch("effect", {"hook_id": "on_idle"})["state"], "skipped")
