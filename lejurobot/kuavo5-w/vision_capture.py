@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from common import snapshot_archive as archive
+from common.ffmpeg import ffmpeg_executable
 from common.vendor_runtime import action_schema, tool
 from camera_specs import jpeg_dimensions
 
@@ -176,7 +177,7 @@ class VisionCapturePlugin:
                 active = None
         result = archive.ok('idle' if self._stopped.is_set() else 'ready',
                           camera=self._cameras[0], cameras=self._sources(),
-                          output_dir=str(self._output), encoder_available=bool(shutil.which('ffmpeg')),
+                          output_dir=str(self._output), encoder_available=bool(ffmpeg_executable()),
                           fps=FPS, max_duration_s=MAX_DURATION_S, active_recording=active,
                           last_capture=capture, last_recording=last)
         stop_error = self._stop_error
@@ -269,9 +270,11 @@ class VisionCapturePlugin:
                 return archive.error('STOPPED', '请先启动 vision_capture')
             if not self._peripherals.rgb_frame(camera)[0]:
                 return archive.error('CAMERA_UNAVAILABLE', f'请先启动 {camera} 相机卡')
-            if not shutil.which('ffmpeg'):
+            executable = ffmpeg_executable()
+            if not executable:
                 return archive.error('ENCODER_UNAVAILABLE', 'Recording requires ffmpeg')
-            reply = self._recorder.start(lambda session: self._record(session, camera), duration_s=duration)
+            reply = self._recorder.start(
+                lambda session: self._record(session, camera, executable), duration_s=duration)
             if not reply['ok']:
                 # Only an admission may register an action_id with Agent Core.
                 reply.pop('action_id', None)
@@ -280,7 +283,7 @@ class VisionCapturePlugin:
             return {**reply, 'camera': camera, 'media_type': 'video',
                     'requested_duration_s': duration, 'expected_duration_s': duration}
 
-    def _record(self, session, camera):
+    def _record(self, session, camera, executable):
         self._check_dirs()
         folder = self._output / 'videos'
         folder.mkdir(parents=True, exist_ok=True)
@@ -295,7 +298,7 @@ class VisionCapturePlugin:
         with tempfile.NamedTemporaryFile(dir=folder, prefix='.recording-', suffix='.mp4') as tmp:
             session.set_temp_output(tmp.name)
             try:
-                _encode(session, source, tmp.name, limit)
+                _encode(session, source, tmp.name, limit, executable)
             except UnsupportedResolution as exc:
                 return archive.error('UNSUPPORTED_RESOLUTION', str(exc))
             except archive.FrameUnavailable as exc:
@@ -317,7 +320,7 @@ class VisionCapturePlugin:
                               frames=session.duration_s * FPS, fps=FPS, include_audio=False)
 
 
-def _encode(session, source, output, limit):
+def _encode(session, source, output, limit, executable):
     """Pace JPEG sampling by wall time, with bounded backpressure and no frame queue."""
     first = source.take_frame()
     width, height = source.dimensions
@@ -325,7 +328,7 @@ def _encode(session, source, output, limit):
         raise UnsupportedResolution(f'RGB resolution {width}x{height} requires even dimensions and at most 8847360 pixels')
     count = session.duration_s * FPS
     command = [
-        'ffmpeg', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
+        executable, '-nostdin', '-loglevel', 'error', '-xerror', '-y',
         '-f', 'mjpeg', '-framerate', str(FPS), '-i', 'pipe:0', '-an',
         '-c:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
         '-maxrate', '3M', '-bufsize', '3M', '-fs', str(limit),

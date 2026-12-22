@@ -34,7 +34,7 @@ WORKDIR /work
 # by hash in common/requirements.media.lock.  pip fetches it from the
 # same ${PYPI_MIRROR} as the other wheels and --require-hashes refuses any file
 # whose sha256 differs.  av_recording.py locates the binary through
-# imageio_ffmpeg.get_ffmpeg_exe(); the build fails if it lacks either encoder.
+# common.ffmpeg.ffmpeg_executable(); the build fails if it lacks either encoder.
 COPY common/requirements.media.lock /tmp/agibot-a3-requirements.media.lock
 RUN pip3 install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
         --progress-bar off -i ${PYPI_MIRROR} -r /tmp/agibot-a3-requirements.media.lock && \
