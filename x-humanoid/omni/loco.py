@@ -1764,6 +1764,10 @@ class LocoPlugin:
             if tool_name not in (None, "switch_mode"):
                 return {"error": f"Tool '{tool_name}' does not accept password configuration."}
             new_pwd = str(args["password"]).strip()
+            if not new_pwd:
+                return {
+                    "error": "操作员安全密码不能为空，受保护模式切换保持锁定（Fail-Closed）。",
+                }
             if not self._mode_switch_password:
                 self._mode_switch_password = new_pwd
             elif hmac.compare_digest(new_pwd, self._mode_switch_password):

@@ -7,16 +7,22 @@ stack (domain 0, 127.0.0.1) to Phanthy Motus Agent Core (domain 42, 127.0.0.1).
 """
 from __future__ import annotations
 
+import pathlib as _pathlib
+import sys as _sys
+
+
+def _ensure_repo_root() -> None:
+    root = str(_pathlib.Path(__file__).resolve().parents[2])
+    if root not in _sys.path:
+        _sys.path.insert(0, root)
+
+
 # Install atomic line writer before anything prints so Docker logs stay valid.
 try:
     from common import logsafe
     logsafe.install()
 except ImportError as _e:
-    import pathlib as _pathlib
-    import sys as _sys
-    _repo_root = str(_pathlib.Path(__file__).resolve().parents[2])
-    if _repo_root not in _sys.path:
-        _sys.path.insert(0, _repo_root)
+    _ensure_repo_root()
     try:
         from common import logsafe
         logsafe.install()
@@ -42,9 +48,7 @@ import yaml
 try:
     from common import lifecycle as _lifecycle
 except ImportError:
-    _root = str(Path(__file__).resolve().parents[2])
-    if _root not in sys.path:
-        sys.path.insert(0, _root)
+    _ensure_repo_root()
     from common import lifecycle as _lifecycle
 
 
@@ -268,21 +272,18 @@ def make_handler():
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(encoded)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
             self.end_headers()
             self.wfile.write(encoded)
 
         def do_GET(self):
+            if self.headers.get("Origin"):
+                self._send(403, json.dumps({"error": "Cross-origin browser requests are forbidden"}))
+                return
             self._send(404, json.dumps({"error": "Not found"}))
 
         def do_OPTIONS(self):
-            self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
-            self.end_headers()
+            # MCP endpoint is strictly server-to-server (Agent Core on loopback); never emit CORS.
+            self._send(405, json.dumps({"error": "Method not allowed"}))
 
         def do_POST(self):
             # Must run before rfile.read(...) and before any self.path check.
@@ -292,6 +293,11 @@ def make_handler():
             except ImportError:
                 _file_intake = None
             if _file_intake is not None and _file_intake.serve_upload(self):
+                return
+
+            # Block cross-origin browser requests (Agent Core's Python HTTP client never sends Origin).
+            if self.headers.get("Origin"):
+                self._send(403, json.dumps({"error": "Cross-origin browser requests are forbidden"}))
                 return
 
             if self.path not in ("/mcp", "/"):

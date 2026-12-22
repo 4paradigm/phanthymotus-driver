@@ -45,9 +45,6 @@ ALLOWED_HOST_UNITS: frozenset[str] = frozenset({
     "rl_control.service",
 })
 
-# Default Jetson L4T `nvidia` group GID (rl_control.service runs as User=nvidia).
-DEFAULT_SHM_GROUP_GID = 1000
-
 
 def _env_enabled(cfg: dict) -> bool:
     raw_env = os.environ.get("OMNI_AUTO_START_HOST_SERVICES")
@@ -196,20 +193,15 @@ def _telemetry_already_live(hub: Any, key: str | None) -> bool:
     return False
 
 
-def _resolve_shm_group_gid(shm_dir: str, configured_gid: int | None) -> int:
-    """Resolve the non-root vendor group GID (`nvidia`, default 1000) for group-scoped 0660 SHM."""
-    if configured_gid is not None and int(configured_gid) > 0:
-        return int(configured_gid)
-    # Auto-detect from any existing non-root FastDDS SHM file if present
-    for pattern in ("fastrtps_*", "sem.fastrtps_*"):
-        for path in glob.glob(os.path.join(shm_dir, pattern)):
-            try:
-                st = os.stat(path)
-                if st.st_uid != 0 and st.st_gid > 0:
-                    return int(st.st_gid)
-            except OSError:
-                pass
-    return DEFAULT_SHM_GROUP_GID
+def _resolve_shm_group_gid(configured_gid: int | None) -> int | None:
+    """Return explicit positive GID for opt-in 0660 SHM grant, or None to skip SHM chmod."""
+    if configured_gid is None:
+        return None
+    try:
+        gid = int(configured_gid)
+    except (TypeError, ValueError):
+        return None
+    return gid if gid > 0 else None
 
 
 def _grant_fastdds_shm_group(
@@ -220,6 +212,9 @@ def _grant_fastdds_shm_group(
     chown_fn: Callable[[str, int, int], None] = os.chown,
 ) -> int:
     """Grant group-scoped (0660, NEVER world-writable 0666) access on root-owned Omni SHM files.
+
+    Strictly opt-in: does nothing (returns 0) unless an explicit positive `target_gid`
+    (from `host_services.shm_group_gid` in config.yaml) is supplied.
 
     Why this is needed and why it does NOT affect Agent Core / Perception:
       * Fleet containers load `/opt/phanthy-motus/dds-local.xml` (`useBuiltinTransports=false`,
@@ -235,10 +230,12 @@ def _grant_fastdds_shm_group(
         helper therefore assumes Omni's host `body_control.service` is the sole root-owned
         FastDDS SHM participant on this Jetson robot (all Phanthy Motus fleet containers run
         on `dds-local.xml` UDP-only and create zero FastDDS SHM files). On multi-robot or
-        shared hosts running unrelated root FastDDS SHM participants, disable this bootstrap
-        (`OMNI_AUTO_START_HOST_SERVICES=0`) and manage host permissions outside the container.
+        shared hosts running unrelated root FastDDS SHM participants, omit `shm_group_gid`
+        (or set `OMNI_AUTO_START_HOST_SERVICES=0`) and manage host permissions outside the container.
     """
-    gid = _resolve_shm_group_gid(shm_dir, target_gid)
+    gid = _resolve_shm_group_gid(target_gid)
+    if gid is None:
+        return 0
     touched: list[str] = []
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     for pattern in ("fastrtps_*", "sem.fastrtps_*"):
@@ -334,7 +331,7 @@ def ensure_host_services(
         return _record({"enabled": True, "skipped": "no_units_configured", "results": {}})
 
     cfg_gid = cfg.get("shm_group_gid")
-    effective_gid = shm_group_gid if shm_group_gid is not None else (int(cfg_gid) if cfg_gid is not None else None)
+    effective_gid = _resolve_shm_group_gid(shm_group_gid if shm_group_gid is not None else cfg_gid)
 
     def _grant_shm() -> int:
         return _grant_fastdds_shm_group(

@@ -1613,7 +1613,9 @@ def _pack_pointcloud_xyz(
     Livox Mid-360s emits ~20k points x 26B = ~519 KB/frame (~64% zero padding),
     which exceeds the 128 KB loopback UDP rmem_default under dds-local.xml and
     causes heavy BEST_EFFORT frame drops. Compact 12B xyz shrinks frames ~6x to
-    ~85 KB while remaining natively compatible with PointCloudRenderer.
+    ~85 KB while matching Agent Core's `sensor/pointcloud` wire contract in
+    `phanthymotus/agent-core/web/js/renderers/pointcloud.js:5,163-167`
+    (`[uint32 point_step < 256][uint32 total_points][raw bytes]`).
     """
     xyz_offsets, err = _resolve_xyz_offsets(fields, point_step, is_bigendian=is_bigendian)
     if xyz_offsets is None or err is not None:

@@ -716,6 +716,10 @@ def test_switch_mode_password_protection_and_config_update(monkeypatch):
     assert "error" in loco_empty.dispatch("config", {"password": "x", "_trace_id": "llm-turn-1", "_tool_name": "switch_mode"})
     assert "error" in loco_empty.dispatch("switch_mode", {"mode": "enter_fixed_pose", "password": "x"})
     assert backend_empty.sbus_cmds == []
+    # Empty or whitespace-only password MUST return an error (never {"status": "configured"})
+    assert "error" in loco_empty.dispatch("config", {"password": "", "_tool_name": "switch_mode"})
+    assert "error" in loco_empty.dispatch("config", {"password": "   ", "_tool_name": "switch_mode"})
+    assert "error" in loco_empty.dispatch("switch_mode", {"mode": "enter_fixed_pose", "password": ""})
     # Unknown action returns explicit error dict rather than None
     unk = loco_empty.dispatch("nonexistent_action", {"_tool_name": "switch_mode"})
     assert isinstance(unk, dict) and "error" in unk
@@ -2362,6 +2366,11 @@ def test_grant_fastdds_shm_group_skips_symlinks_and_non_root_owners(tmp_path, mo
     monkeypatch.setattr(hs.os, "fchown", lambda fd, uid, gid: touched_chown.append((fd_to_path[fd], uid, gid)))
     monkeypatch.setattr(hs.os, "fchmod", lambda fd, mode: touched_chmod.append((fd_to_path[fd], mode)))
 
+    # Opt-in guard: omitted / zero / invalid target_gid MUST skip SHM chmod completely (no implicit gid=1000 fallback)
+    assert hs._grant_fastdds_shm_group(shm_dir=str(tmp_path), target_gid=None) == 0
+    assert hs._grant_fastdds_shm_group(shm_dir=str(tmp_path), target_gid=0) == 0
+    assert touched_chown == [] and touched_chmod == []
+
     adjusted = hs._grant_fastdds_shm_group(shm_dir=str(tmp_path), target_gid=1000)
     assert adjusted == 1
     assert touched_chown == [(str(root_file), -1, 1000)]
@@ -2516,3 +2525,61 @@ def test_fixed_pose_and_actuation_reject_zero_stiffness_and_zero_holding_effort_
     body["motors_by_id"][54]["voltage"] = 49.3
     hub.ingest_body_dict(body)
     assert loco.dispatch("get_current_mode", {})["actuation_healthy"] is True
+
+
+def test_mcp_http_server_blocks_cross_origin_and_omits_wildcard_cors(monkeypatch):
+    """MCP loopback server must never emit Access-Control-Allow-Origin: * and must reject browser Origin headers."""
+    import http.client
+    cfg = yaml.safe_load((OMNI_DIR / "config.yaml").read_text(encoding="utf-8"))
+    hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub)
+    bundle = omni_main.OmniDeviceBundle(cfg, "omni_test", ros2=None, hub=hub, motion_backend=FakeMotionBackend())
+    monkeypatch.setattr(omni_main, "_bundle", bundle)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), omni_main.make_handler())
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1) Normal server-to-server POST /mcp succeeds without any CORS header
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/mcp", body=body, headers={"Content-Type": "application/json"})
+        r_ok = conn.getresponse()
+        assert r_ok.status == 200
+        assert r_ok.getheader("Access-Control-Allow-Origin") is None
+        r_ok.read()
+        conn.close()
+
+        # 2) Browser cross-origin POST /mcp (including simple text/plain CSRF) -> 403, no CORS header
+        conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn2.request(
+            "POST", "/mcp", body=body,
+            headers={"Content-Type": "text/plain", "Origin": "https://evil.example"},
+        )
+        r_csrf = conn2.getresponse()
+        assert r_csrf.status == 403
+        assert r_csrf.getheader("Access-Control-Allow-Origin") is None
+        r_csrf.read()
+        conn2.close()
+
+        # 3) OPTIONS preflight -> 405, no CORS header
+        conn3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn3.request("OPTIONS", "/mcp", headers={"Origin": "https://evil.example"})
+        r_opt = conn3.getresponse()
+        assert r_opt.status == 405
+        assert r_opt.getheader("Access-Control-Allow-Origin") is None
+        r_opt.read()
+        conn3.close()
+
+        # 4) GET with Origin -> 403, no CORS header
+        conn4 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn4.request("GET", "/", headers={"Origin": "https://evil.example"})
+        r_get = conn4.getresponse()
+        assert r_get.status == 403
+        assert r_get.getheader("Access-Control-Allow-Origin") is None
+        r_get.read()
+        conn4.close()
+    finally:
+        server.shutdown()
+        server.server_close()
