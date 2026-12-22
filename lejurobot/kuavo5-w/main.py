@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import yaml
+from common.vendor_runtime import marked_strings
 
 ROOT = Path(__file__).resolve().parent
 PROFILE = Path("/opt/phanthy-motus/dds-local.xml")
@@ -25,7 +26,7 @@ _bundle = None
 
 class _McpRequestLog:
     """One bounded sampler shared by all HTTP connections/worker threads."""
-    TOOLS = frozenset(('base_drive', 'base_servo', 'head_servo', 'controlled_spatial', 'arm', 'leg', 'waist', 'head', 'speaker', 'mic', 'ext_mic',
+    TOOLS = frozenset(('base_drive', 'base_servo', 'head_servo', 'controlled_spatial', 'arm', 'leg', 'waist', 'head', 'teleop_control', 'kuavo5w_teaching', 'speaker', 'mic', 'ext_mic',
                        'joints', 'imu', 'loco_state', 'model',
                        'battery', 'laser_scan', 'camera_left', 'camera_right', 'camera_head', 'camera_depth'))
     STATES = frozenset(('ready', 'idle', 'running', 'executing', 'paused',
@@ -179,6 +180,14 @@ def _handler():
         def do_POST(self):
             if not self._local_request():
                 return
+            # Core forwards a format:file argument here before calling import.
+            # The returned absolute path belongs to this driver container.
+            try:
+                from common import file_intake as _file_intake
+            except ImportError:  # a checkout without common/ on the path
+                _file_intake = None
+            if _file_intake is not None and _file_intake.serve_upload(self):
+                return
             if self.path.split("?", 1)[0] != "/mcp":
                 self._error(-32601, "Not found", status=404)
                 return
@@ -203,6 +212,7 @@ def _handler():
                 self.end_headers()
                 return
             rid, method, params = rpc["id"], rpc["method"], rpc.get("params", {})
+            marked = []
             if method == "initialize":
                 result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
                           "serverInfo": {"name": "lejurobot-kuavo5-w", "version": "0.1.0"}}
@@ -219,6 +229,7 @@ def _handler():
                 if value is None:
                     self._error(-32601, f"Unknown tool: {params['name']}", rid)
                     return
+                marked = marked_strings(value)
                 result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]}
                 if value.get("error") or value.get("state") in ("error", "rejected"):
                     result["isError"] = True
@@ -229,7 +240,13 @@ def _handler():
             else:
                 self._error(-32601, f"Method not found: {method}", rid)
                 return
-            self._reply(200, {"jsonrpc": "2.0", "id": rid, "result": result})
+            try:
+                self._reply(200, {"jsonrpc": "2.0", "id": rid, "result": result})
+            finally:
+                # A trial/playback holds its completion until Core has seen
+                # the accepted action id in this MCP response.
+                for action_id in marked:
+                    _bundle.action_response_sent(action_id)
 
         def do_OPTIONS(self):
             if self._local_request():

@@ -170,6 +170,18 @@ def fixture_joint_limits(ros):
 
 
 class DriverContractTests(unittest.TestCase):
+    def enable_preview_teaching_cards(self):
+        # The base fixture represents a persisted config predating teleop.
+        # Opt into preview explicitly for catalogue/lifecycle checks.
+        from kuavo_teleop import KuavoTeleopPlugin
+        from kuavo_teleop.teaching import KuavoTeachingPlugin
+        control = KuavoTeleopPlugin({'mode': 'preview'}, 'test_robot', self.node, bundle=self.bundle)
+        self.bundle.plugins.append(control)
+        self.bundle.plugins.append(KuavoTeachingPlugin({}, 'test_robot', self.node, bundle=self.bundle,
+                                                       control=control))
+        self.bundle._enabled.update(('teleop_control', 'kuavo5w_teaching'))
+        return control
+
     def setUp(self):
         self.callbacks = []
         self.callback_patch = patch.object(driver, "_acp_complete", side_effect=lambda *a: self.callbacks.append(a))
@@ -186,6 +198,26 @@ class DriverContractTests(unittest.TestCase):
 
     def tearDown(self):
         self.bundle.close()
+
+    def test_control_blocker_is_the_public_readiness_check_for_streamed_arms(self):
+        with self.bundle.tracker.lock:
+            self.assertIsNone(self.bundle.control_blocker())
+            self.bundle.state.motion_send_uncertain = True
+            self.assertEqual(self.bundle.control_blocker(), 'robot_control_reconciliation_required')
+            self.bundle.state.motion_send_uncertain = False
+            self.bundle._closing = True
+            self.assertEqual(self.bundle.control_blocker(), 'robot_control_transition_or_shutdown')
+            self.bundle._closing = False
+            with patch.object(self.bundle.spatial, 'unresolved', return_value=True):
+                self.assertEqual(self.bundle.control_blocker(), 'spatial_control_busy')
+            self.assertIsNone(self.bundle.control_blocker())
+
+    def test_playback_active_asks_each_card_through_playing(self):
+        from kuavo_teleop.teach import playback_active
+        self.assertFalse(playback_active(self.bundle))
+        self.bundle.plugins.append(types.SimpleNamespace(PREFIX='replayer', playing=lambda: True,
+                                                         stop=lambda: None))
+        self.assertTrue(playback_active(self.bundle))
         self.callback_patch.stop()
 
     def call(self, card, action, **args):
@@ -417,6 +449,7 @@ class DriverContractTests(unittest.TestCase):
 
     def test_metadata_and_schema_actions_agree(self):
         import yaml
+        self.enable_preview_teaching_cards()
         self.assertTrue(self.bundle.state.snapshot()['motion_enabled'])
         tools = {tool["name"]: tool for tool in self.bundle.get_all_tools()}
         metadata = yaml.safe_load((ROOT / "driver.yaml").read_text())
@@ -425,8 +458,13 @@ class DriverContractTests(unittest.TestCase):
             if tool['type'] != 'actuator':
                 continue
             schema = tool["inputSchema"]
-            self.assertEqual(set(schema["properties"]["action"]["enum"]) - ({"start", "stop", "info"} if name in ("base_servo", "head_servo") else set()),
-                             set(schema["x-action-params"]))
+            actions = set(schema["properties"]["action"]["enum"])
+            if 'x-workbench' in schema:
+                self.assertEqual(actions, set(schema['x-workbench']['actions']))
+                self.assertLessEqual(set(schema['x-action-params']), actions)
+            else:
+                self.assertEqual(actions - ({"start", "stop", "info"} if name in ("base_servo", "head_servo") else set()),
+                                 set(schema["x-action-params"]))
             self.assertTrue(all(set(a["params"]) <= set(schema["properties"])
                                 for a in schema["x-action-params"].values()))
             if not tool.get('topic_in'):
@@ -537,6 +575,14 @@ class DriverContractTests(unittest.TestCase):
                 for plugin in self.bundle.plugins:
                     if plugin.PREFIX == 'base_drive':
                         continue  # Explicit start now prepares the chassis.
+                    if plugin.PREFIX == 'teleop_control':
+                        # A stream consumer needs a connected input. Missing
+                        # routing must fail without waiting for the robot lock.
+                        result = self.call(plugin.PREFIX, 'start')
+                        self.assertEqual(result['state'], 'error')
+                        self.assertIn('input_topic', result['error'])
+                        self.assertEqual(self.call(plugin.PREFIX, 'stop')['state'], 'idle')
+                        continue
                     self.assertEqual(self.call(plugin.PREFIX, 'start'), {'state': 'ready'})
                     self.assertEqual(self.call(plugin.PREFIX, 'stop'), {'state': 'idle'})
             self.assertTrue(thread.is_alive())
@@ -545,6 +591,38 @@ class DriverContractTests(unittest.TestCase):
         finally:
             release.set()
             thread.join(1)
+
+    def test_teleop_binding_and_bundle_shutdown_do_not_call_robot_control(self):
+        plugin = self.enable_preview_teaching_cards()
+        buses = []
+        class Bus:
+            def __init__(self, *args):
+                self.closed = False
+                buses.append(self)
+            def start(self): pass
+            def status(self): return {'state': 'running'}
+            def close(self): self.closed = True
+        plugin._bus_factory = Bus
+        self.assertEqual(self.call('teleop_control', 'start', input_topic='/teleop/command')['state'], 'ready')
+        self.assertTrue(plugin.session.running)
+        self.bundle.close()
+        self.assertFalse(plugin.session.running)
+        self.assertTrue(buses[0].closed)
+
+    def test_teleop_stop_failures_do_not_skip_remaining_bundle_cleanup(self):
+        control = self.enable_preview_teaching_cards()
+        teaching = next(p for p in self.bundle.plugins if p.PREFIX == 'kuavo5w_teaching')
+        with patch.object(control, 'stop', side_effect=RuntimeError('teleop_transport_stop_timeout')), \
+                patch.object(teaching, 'stop', side_effect=RuntimeError('teaching_stop_failed')), \
+                patch.object(self.bundle.state, 'close', wraps=self.bundle.state.close) as state, \
+                patch.object(self.bundle.spatial_map, 'close', wraps=self.bundle.spatial_map.close) as mapping, \
+                patch.object(self.bundle.spatial, 'close', wraps=self.bundle.spatial.close) as spatial, \
+                patch.object(self.bundle.tracker, 'close', wraps=self.bundle.tracker.close) as tracker:
+            self.bundle.close()
+            for close in (state, mapping, spatial, tracker):
+                close.assert_called_once()
+        self.assertEqual(self.ros.published, [])
+        self.assertEqual(self.ros.sent_services, [])
 
     def test_lifecycle_stop_keeps_active_action_tracked_until_explicit_interrupt(self):
         action = self.call('arm', 'set_pose', frame='world', left_position=[0, .4, 0],
