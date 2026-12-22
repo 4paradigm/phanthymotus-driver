@@ -1654,6 +1654,7 @@ class LidarPlugin:
 
     def _worker_loop(self) -> None:
         from std_msgs.msg import UInt8MultiArray
+        last_err: str | None = None
         while not self._stop_event.is_set():
             try:
                 item = self._queue.get(timeout=0.5)
@@ -1676,9 +1677,15 @@ class LidarPlugin:
                 if pub is not None:
                     pub.publish(ros_msg)
                     self._pub_count += 1
+                    if last_err is not None:
+                        print("[lidar] publish recovered", flush=True)
+                        last_err = None
             except Exception as exc:
                 if not self._stop_event.is_set():
-                    print(f"[lidar] publish error: {exc}", flush=True)
+                    err_str = str(exc)
+                    if err_str != last_err:
+                        print(f"[lidar] publish error: {err_str}", flush=True)
+                        last_err = err_str
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":

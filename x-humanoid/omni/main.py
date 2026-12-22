@@ -180,6 +180,10 @@ class OmniDeviceBundle:
             ))
             print("[bundle] SmartMotionPlugin loaded", flush=True)
 
+    @property
+    def hub(self) -> Any:
+        return self._hub
+
     def start_all(self) -> None:
         self._hub.start()
         for i, plugin in enumerate(self._plugins):
@@ -363,6 +367,8 @@ def _start_registration(mcp_port: int, name: str, category: str) -> None:
     ctx.verify_mode = ssl.CERT_NONE
 
     def _loop():
+        last_err: str | None = None
+        last_err_log = 0.0
         while True:
             try:
                 req = urllib.request.Request(
@@ -373,9 +379,17 @@ def _start_registration(mcp_port: int, name: str, category: str) -> None:
                 )
                 with urllib.request.urlopen(req, timeout=3, context=ctx):
                     pass
+                if last_err is not None:
+                    print("[register] reconnected to Agent Core", flush=True)
+                    last_err = None
                 time.sleep(30)
             except Exception as exc:
-                print(f"[register] failed: {exc}, retrying in 5s", flush=True)
+                err_str = str(exc)
+                now = time.monotonic()
+                if err_str != last_err or (now - last_err_log) >= 60.0:
+                    print(f"[register] failed: {err_str}, retrying in 5s", flush=True)
+                    last_err = err_str
+                    last_err_log = now
                 time.sleep(5)
 
     threading.Thread(target=_loop, daemon=True, name="omni_register").start()
@@ -404,7 +418,7 @@ def main() -> None:
     ros2.start_spin()
 
     from host_services import start_host_services_async
-    start_host_services_async(cfg.get("host_services"), hub=_bundle._hub)
+    start_host_services_async(cfg.get("host_services"), hub=_bundle.hub)
 
     _start_registration(mcp_port, cfg.get("name", "X-humanoid Omni Bundle"), "driver")
 

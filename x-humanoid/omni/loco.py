@@ -58,9 +58,7 @@ from joints_spec import (
 
 def _acp_notify(action_id: str, status: str, result: dict, tool: str = "loco") -> None:
     """POST async action completion to Agent Core's ACP endpoint."""
-    import os as _os
-
-    agent_core_url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
+    agent_core_url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE

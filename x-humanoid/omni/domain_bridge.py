@@ -57,13 +57,20 @@ class DualDomainROS2:
             return
 
         def _spin(executor: Any, ctx: Context, label: str) -> None:
+            last_err: str | None = None
             while not self._stop_event.is_set() and rclpy.ok(context=ctx):
                 try:
                     executor.spin_once(timeout_sec=0.05)
+                    if last_err is not None:
+                        print(f"[ros2] {label} spin recovered", flush=True)
+                        last_err = None
                 except Exception as exc:
                     if self._stop_event.is_set() or not rclpy.ok(context=ctx):
                         break
-                    print(f"[ros2] {label} spin error: {exc}", flush=True)
+                    err_str = str(exc)
+                    if err_str != last_err:
+                        print(f"[ros2] {label} spin error: {err_str}", flush=True)
+                        last_err = err_str
                     time.sleep(0.05)
             print(f"[ros2] {label} spin exited", flush=True)
 
