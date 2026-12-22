@@ -407,3 +407,25 @@ class BaseServoTests(unittest.TestCase):
             self.send(values=(.2, 0., 0., 0., 0., 0.))
             self.assertTrue(wait_until(lambda: self.nonzero()))
             self.assertEqual(self.servo._applied, 1)
+
+    def test_start_recovers_stale_upper_bridge_stop_unconfirmed_via_guarded_prepare(self):
+        from controlled_spatial import ControlledSpatialPlugin, SpatialStore
+        from test_controlled_spatial import Client
+        spatial = self.bundle.spatial
+        with tempfile.TemporaryDirectory() as folder:
+            spatial.store = SpatialStore(folder + '/db')
+            spatial.client = Client()
+            spatial._restored = True
+            spatial._preparation = {'delivery_uncertain': False, 'stage': 'upper_bridge_stop_unconfirmed'}
+            spatial._persist()
+            self.assertTrue(spatial.bridge_stop_recoverable())
+            with patch.object(spatial, 'start_chassis', side_effect=lambda: ControlledSpatialPlugin.start_chassis(spatial)), \
+                    patch.object(spatial, 'startup_status', side_effect=lambda: ControlledSpatialPlugin.startup_status(spatial)):
+                started = self.start()
+                self.assertEqual(started['state'], 'ready')
+                self.assertFalse(self.servo._paused)
+                spatial._startup_thread.join(2)
+                self.assertEqual(spatial.startup_status()['state'], 'running')
+                self.assertIsNone(spatial._preparation)
+                self.assertFalse(spatial.unresolved())
+            spatial.store.close()

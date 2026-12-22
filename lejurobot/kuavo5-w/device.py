@@ -1336,7 +1336,8 @@ class KuavoBundle:
             if self._mode_unresolved():
                 raise RuntimeError('remote mode change is unresolved; motion remains blocked')
             base_only = action in ('prepare_chassis', 'mapping_velocity')
-            if base_only and self.spatial.unresolved():
+            if base_only and self.spatial.unresolved() and not (
+                    action == 'prepare_chassis' and self.spatial.bridge_stop_recoverable()):
                 raise RuntimeError(self.spatial.motion_block_reason())
             occupied = 'base' in self.tracker._active if base_only else bool(self.tracker._active)
             if self._closing or self._transition is not None or occupied:

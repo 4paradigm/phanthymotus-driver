@@ -174,7 +174,8 @@ class BaseServo:
                     defer_control = ('base' in self.bundle.tracker._active
                                      or self.bundle.spatial.mapping_active()
                                      or boot_pending
-                                     or (self.bundle.spatial.unresolved() and not joining_start))
+                                     or (self.bundle.spatial.unresolved() and not joining_start
+                                         and not self.bundle.spatial.bridge_stop_recoverable()))
                     self.bundle.state.require_motion_enabled()
                     self._sink = self._new_sink()
                     from std_msgs.msg import String
@@ -217,7 +218,8 @@ class BaseServo:
                     if ((self.bundle._transition is not None and not joining_start)
                             or 'base' in self.bundle.tracker._active
                             or self.bundle.spatial.mapping_active()
-                            or (self.bundle.spatial.unresolved() and not joining_start)):
+                            or (self.bundle.spatial.unresolved() and not joining_start
+                                and not self.bundle.spatial.bridge_stop_recoverable())):
                         raise RuntimeError('base is busy; stop the current action first')
                     self._sink = self._new_sink()
                     self._lease = None
