@@ -249,3 +249,69 @@ def test_closed_empty_grasp_does_not_latch_holding_state(ros_stubs):
     assert plugin.held_sides() == ["left"]
 
     plugin.stop()
+
+
+def test_control_grasp_ros_bridge_and_state_grasp_ack(ros_stubs, monkeypatch):
+    """Verify `eef_grasp` exposes `control/grasp` + `state/grasp` ports, bridges `/eef_grasp/`
+    through `bridged_publisher`, executes `motus.grasp/1` commands via `command_executor`,
+    and publishes `motus.grasp/1` acks on `state/grasp`."""
+    import json
+
+    std_msgs = types.ModuleType("std_msgs")
+    std_msgs_msg = types.ModuleType("std_msgs.msg")
+
+    class _FakeString:
+        def __init__(self):
+            self.data = ""
+
+    std_msgs_msg.String = _FakeString
+    std_msgs.msg = std_msgs_msg
+    monkeypatch.setitem(sys.modules, "std_msgs", std_msgs)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msgs_msg)
+
+    # Check bridge whitelist includes `/eef_grasp/`
+    bp_spec = importlib.util.spec_from_file_location("tianyi_bp_check", TIANYI_DIR / "bridged_publisher.py")
+    rclpy_qos = sys.modules["rclpy.qos"]
+    rclpy_qos.DurabilityPolicy = types.SimpleNamespace(TRANSIENT_LOCAL="transient_local", VOLATILE="volatile")
+    bp_mod = importlib.util.module_from_spec(bp_spec)
+    bp_spec.loader.exec_module(bp_mod)
+    assert bp_mod.should_use_bridge("/nvidia_desktop/eef_grasp/state") is True
+
+    executed = []
+    ros2 = types.SimpleNamespace(
+        ctx_tianyi=object(),
+        ctx_core=object(),
+        executor_tianyi=types.SimpleNamespace(add_node=lambda n: None, remove_node=lambda n: None),
+        executor_core=types.SimpleNamespace(add_node=lambda n: None, remove_node=lambda n: None),
+    )
+    plugin = eef_mod.TianyiEefGraspPlugin(
+        {"stage_delay_s": 0.0, "feedback_wait_s": 0.0},
+        "nvidia_desktop",
+        ros2,
+        command_executor=lambda act, a: (executed.append(act), plugin.dispatch(act, a))[1],
+    )
+    tool = plugin.get_tool()
+    assert tool["topic_in"][0]["format"] == "control/grasp"
+    assert tool["topic_out"][0]["format"] == "state/grasp"
+    assert tool["topic_out"][0]["topic"] == "/nvidia_desktop/eef_grasp/state"
+
+    start_res = plugin.dispatch("start", {"input_topic": "/actucore/armnavi/grasp_cmd"})
+    assert start_res["state"] == "ready"
+    assert start_res["grasp_input"] == "/actucore/armnavi/grasp_cmd"
+    assert plugin._state_pub is not None
+
+    # Handle `prepare_grasp` command and verify ack on `state/grasp`
+    handoff = {"arm": "arm_l", "standoff_m": 0.12, "target_extent_m": [0.06, 0.18]}
+    ack = plugin._handle_grasp_cmd(
+        "g_req1", "prepare_grasp", {"side": "auto", "handoff": handoff}
+    )
+    assert executed == ["prepare_grasp"]
+    assert ack["schema"] == "motus.grasp/1"
+    assert ack["req_id"] == "g_req1"
+    assert ack["status"] == "done"
+    assert ack["side"] == "left"
+    assert ack["align_and_insert"]["arm"] == "arm_l"
+    assert len(plugin._state_pub.sent) == 1
+    wire = json.loads(plugin._state_pub.sent[-1].data)
+    assert wire["req_id"] == "g_req1" and wire["status"] == "done"
+    plugin.stop()

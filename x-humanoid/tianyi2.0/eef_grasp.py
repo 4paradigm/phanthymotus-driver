@@ -455,10 +455,13 @@ class TianyiEefGraspPlugin:
     - 仅声明 `x-resource: ["hand_l", "hand_r"]`，不与 14-DoF `arm_servo` 冲突。
     """
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, *, command_executor=None):
         self._cfg = dict(plugin_config or {})
-        self._ns = namespace
+        self._ns = (namespace or "tianyi").strip("/")
         self._ros2 = ros2
+        self._command_executor = command_executor
+        self._state_topic = f"/{self._ns}/eef_grasp/state"
+        self._cmd_input_topic = ""
         raw_stage = self._cfg.get("stage_delay_s", 0.25)
         try:
             stage_s = float(raw_stage) if type(raw_stage) is not bool else 0.25
@@ -477,10 +480,13 @@ class TianyiEefGraspPlugin:
         self._last_grasp_plan: dict[str, dict] = {}
         self._holding_sides: set[str] = set()
         self._pub_node = None
+        self._core_node = None
+        self._state_pub = None
         self._left_pub = None
         self._right_pub = None
         self._started = False
         self._start_error = ""
+        self._last_req_id = ""
 
     def get_tool(self) -> dict:
         return {
@@ -560,6 +566,19 @@ class TianyiEefGraspPlugin:
                     },
                 },
             },
+            "topic_in": [
+                {
+                    "format": "control/grasp",
+                    "desc": "可选：接收 armnavi 下发的通用抓取指令（motus.grasp/1），实现无需大模型微操的一键 pick",
+                },
+            ],
+            "topic_out": [
+                {
+                    "topic": self._state_topic,
+                    "format": "state/grasp",
+                    "desc": "抓取执行结果、对准推进参数与力/位反馈（motus.grasp/1，可回连 armnavi）",
+                },
+            ],
         }
 
     def start(self):
@@ -627,10 +646,143 @@ class TianyiEefGraspPlugin:
                         pass
                 print(f"[TianyiEefGraspPlugin] WARNING: ROS init failed ({exc})")
 
+    def _ensure_core_bridge(self, input_topic: str = "") -> None:
+        """Open optional domain-42 `control/grasp` subscription & `state/grasp` publisher."""
+        ctx_core = getattr(self._ros2, "ctx_core", None) if self._ros2 is not None else None
+        if ctx_core is None:
+            return
+        with self._io_lock:
+            if self._core_node is not None and (not input_topic or input_topic == self._cmd_input_topic):
+                return
+            self._teardown_core_node_locked()
+            core_node = None
+            added = False
+            try:
+                from rclpy.node import Node
+                from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+                from std_msgs.msg import String
+
+                qos = QoSProfile(
+                    reliability=ReliabilityPolicy.BEST_EFFORT,
+                    history=HistoryPolicy.KEEP_LAST,
+                    depth=5,
+                )
+                core_node = Node("tianyi2_eef_grasp_core", context=ctx_core)
+                state_pub = core_node.create_publisher(String, self._state_topic, qos)
+                if input_topic and isinstance(input_topic, str) and input_topic.startswith("/"):
+                    core_node.create_subscription(String, input_topic, self._on_grasp_cmd_msg, qos)
+                    self._cmd_input_topic = input_topic
+                else:
+                    self._cmd_input_topic = ""
+                if getattr(self._ros2, "executor_core", None) is not None:
+                    self._ros2.executor_core.add_node(core_node)
+                    added = True
+                self._core_node = core_node
+                self._state_pub = state_pub
+            except Exception as exc:
+                if core_node is not None:
+                    if added and getattr(self._ros2, "executor_core", None) is not None:
+                        try:
+                            self._ros2.executor_core.remove_node(core_node)
+                        except Exception:
+                            pass
+                    try:
+                        core_node.destroy_node()
+                    except Exception:
+                        pass
+                print(f"[TianyiEefGraspPlugin] WARNING: core grasp bridge init failed ({exc})")
+
+    def _teardown_core_node_locked(self) -> None:
+        core_node = self._core_node
+        self._core_node = None
+        self._state_pub = None
+        self._cmd_input_topic = ""
+        if core_node is not None:
+            try:
+                if self._ros2 is not None and getattr(self._ros2, "executor_core", None) is not None:
+                    self._ros2.executor_core.remove_node(core_node)
+            except Exception:
+                pass
+            try:
+                core_node.destroy_node()
+            except Exception:
+                pass
+
+    def _publish_grasp_state(self, payload: dict) -> None:
+        pub = self._state_pub
+        if pub is None:
+            return
+        try:
+            import json
+            from std_msgs.msg import String
+
+            msg = String()
+            msg.data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+            pub.publish(msg)
+        except Exception as exc:
+            print(f"[TianyiEefGraspPlugin] WARNING: state/grasp publish failed ({exc})")
+
+    def _on_grasp_cmd_msg(self, message) -> None:
+        import json
+
+        try:
+            payload = json.loads(getattr(message, "data", "") or "")
+        except Exception:
+            return
+        if not isinstance(payload, dict) or payload.get("schema") != "motus.grasp/1":
+            return
+        req_id = str(payload.get("req_id") or "").strip()
+        op = str(payload.get("op") or "").strip()
+        if op not in ("prepare_grasp", "grasp", "hold", "release"):
+            return
+        with self._state_lock:
+            if req_id and req_id == self._last_req_id:
+                return
+            self._last_req_id = req_id
+
+        # Run in a daemon thread so ROS spin callback never blocks on stage_delay_s / feedback_wait_s
+        threading.Thread(
+            target=self._handle_grasp_cmd,
+            args=(req_id, op, payload),
+            daemon=True,
+            name="eef_grasp_cmd",
+        ).start()
+
+    def _handle_grasp_cmd(self, req_id: str, op: str, payload: dict) -> dict:
+        cmd_args = {
+            k: payload[k]
+            for k in ("side", "grasp_type", "force_level", "object_width_m", "handoff", "wait_s")
+            if k in payload and payload[k] is not None
+        }
+        try:
+            if self._command_executor is not None:
+                res = self._command_executor(op, cmd_args)
+            else:
+                res = self.dispatch(op, cmd_args)
+        except Exception as exc:
+            res = {"state": "error", "error": str(exc)}
+        is_err = isinstance(res, dict) and (res.get("state") == "error" or "error" in res)
+        ack = {
+            "schema": "motus.grasp/1",
+            "req_id": req_id,
+            "op": op,
+            "status": "error" if is_err else "done",
+            "side": (res or {}).get("side", cmd_args.get("side", "auto")),
+            "held": (res or {}).get("held"),
+            "grasp_status": (res or {}).get("grasp_status"),
+            "align_and_insert": (res or {}).get("align_and_insert"),
+            "error": str((res or {}).get("error") or "") if is_err else "",
+            "stamp_ms": int(time.time() * 1000),
+        }
+        self._publish_grasp_state(ack)
+        return ack
+
     def stop(self):
         with self._io_lock:
             with self._state_lock:
                 self._holding_sides.clear()
+                self._last_req_id = ""
+            self._teardown_core_node_locked()
             node = self._pub_node
             self._pub_node = None
             self._left_pub = None
@@ -882,10 +1034,30 @@ class TianyiEefGraspPlugin:
                     "error": f"eef_grasp ROS 初始化失败：{self._start_error or 'unknown error'}",
                     "eef_profile": self._eef_profile(),
                 }
-            return {"state": "ready", "eef_profile": self._eef_profile(), "held_sides": self.held_sides()}
+            # Bind optional `control/grasp` input topic & `state/grasp` output topic on domain 42
+            in_topic = str(args.get("input_topic") or "").strip()
+            if not in_topic and isinstance(args.get("input_topics"), list):
+                for t in args["input_topics"]:
+                    if isinstance(t, str) and t.startswith("/"):
+                        in_topic = t
+                        break
+            self._ensure_core_bridge(in_topic)
+            return {
+                "state": "ready",
+                "eef_profile": self._eef_profile(),
+                "held_sides": self.held_sides(),
+                "topic_out": [{"topic": self._state_topic, "format": "state/grasp"}],
+                "grasp_input": self._cmd_input_topic,
+            }
 
         if action == "info":
-            return {"state": "ready", "eef_profile": self._eef_profile(), "held_sides": self.held_sides()}
+            return {
+                "state": "ready",
+                "eef_profile": self._eef_profile(),
+                "held_sides": self.held_sides(),
+                "topic_out": [{"topic": self._state_topic, "format": "state/grasp"}],
+                "grasp_input": self._cmd_input_topic,
+            }
 
         if action == "stop":
             self.stop()

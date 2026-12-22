@@ -422,6 +422,7 @@ def should_use_bridge(topic: str) -> bool:
         "/state/",
         "/servo/",
         "/arm_servo/",
+        "/eef_grasp/",
         "/camera/",
         "/asr/",
         "/nav/",

@@ -436,7 +436,12 @@ class TianyiDeviceBundle:
         self._eef_grasp = None
         if plugins_cfg.get("eef_grasp", {}).get("enabled", False):
             from eef_grasp import TianyiEefGraspPlugin
-            self._eef_grasp = TianyiEefGraspPlugin(plugins_cfg["eef_grasp"], namespace, ros2)
+            self._eef_grasp = TianyiEefGraspPlugin(
+                plugins_cfg["eef_grasp"],
+                namespace,
+                ros2,
+                command_executor=lambda act, cmd_args: self.dispatch("eef_grasp", {"action": act, **(cmd_args or {})}),
+            )
             self._plugins.append(self._eef_grasp)
             print("[bundle] TianyiEefGraspPlugin loaded")
 
