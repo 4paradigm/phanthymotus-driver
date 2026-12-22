@@ -18,6 +18,10 @@ basic_server:
 battery:
   enabled: true
   stale_after_s: 3.0
+camera_front:
+  enabled: true
+camera_rear:
+  enabled: true
 topics:
   battery: "/BATTERY_DATA"
   motion_info: "/MOTION_INFO"

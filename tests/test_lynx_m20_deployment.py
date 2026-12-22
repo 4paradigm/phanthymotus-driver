@@ -71,6 +71,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("odom.py", dockerfile)
         self.assertIn("camera.py", dockerfile)
         self.assertIn("camera_specs.py", dockerfile)
         self.assertRegex(dockerfile, r"ffmpeg -hide_banner -decoders \| grep .*hevc")
@@ -144,6 +145,7 @@ class DeploymentTests(unittest.TestCase):
 
 class RuntimeIntegrationTests(unittest.TestCase):
     def test_factory_retains_manifest_and_pro_capabilities(self):
+        from common.odom import parse_interface
         from common.vendor_runtime import DriverBundle
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
@@ -158,43 +160,60 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
-        for variant in ("standard", "pro"):
-            with self.subTest(variant=variant):
+        cameras = ("camera_front", "camera_rear")
+        for variant, disabled in (("standard", None), ("pro", None),
+                                  ("standard", "camera_front"), ("pro", "camera_rear")):
+            with self.subTest(variant=variant, disabled=disabled):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
-                native.latest_report.return_value = (None, {"state": "waiting"})
+                native.report.return_value = {"state": "waiting"}
                 core.errors.return_value = {}
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
                 with patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": "/test/dds.xml", "M20_MODEL_VARIANT": variant}, clear=True), patch.object(device, "BasicServerClient", return_value=native):
-                    plugins = device.build_plugins(config, "lynx_m20", ros2)
+                    settings = {**config, disabled: {"enabled": False}} if disabled else config
+                    plugins = device.build_plugins(settings, "lynx_m20", ros2)
                     nodes = plugins[0].nodes
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "odometry_raw", "navigation"} if variant == "pro" else set()
-                        self.assertCountEqual(expected | extra, [card["name"] for card in cards])
+                        extra = {"odometry", "navigation"} if variant == "pro" else set()
+                        self.assertCountEqual((expected | extra) - {disabled}, [card["name"] for card in cards])
+                        capabilities = bundle.dispatch("capabilities", {})
+                        self.assertIn("odom", capabilities["standard"])
+                        self.assertCountEqual(extra | {"localization"} if variant == "pro" else set(),
+                                              capabilities["pro_only_enabled"])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         base = "/lynx_m20/lynx_m20"
                         topics = [call.args[1] for call in core.create_publisher.call_args_list]
-                        cameras = ("camera_front", "camera_rear")
-                        sensors = (*cameras, *device.NATIVE_REPORTS)
-                        for name in ("lidar", "lidar_rear", "state", *sensors):
-                            self.assertEqual(1, topics.count(f"{base}/{name}"), name)
+                        for name in ("lidar", "lidar_rear", "state", *cameras):
+                            self.assertEqual(0 if name == disabled else 1, topics.count(f"{base}/{name}"), name)
+                        for name in device.NATIVE_REPORTS:
+                            self.assertNotIn(f"{base}/{name}", topics)
+                            self.assertNotIn(name, nodes.streams)
                         self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
                         self.assertEqual(f"{base}/motion_info", nodes.streams["motion_info"]["topic"])
                         port = {"topic": f"{base}/state/odom", "format": "state/odom"}
+                        subscriptions = [call.args[1] for call in robot.create_subscription.call_args_list]
+                        self.assertEqual(1, subscriptions.count("/MOTION_INFO"))
+                        self.assertEqual(1, topics.count(port["topic"]))
+                        core.create_publisher.assert_any_call(imports["std_msgs.msg"].String, port["topic"], 10)
+                        query = bundle.dispatch("odom", {"action": "info"})
+                        interface = parse_interface(query["odom_interface"])
+                        self.assertEqual(10, interface.rate_hz)
+                        self.assertEqual(("vx", "vy", "wz"), interface.provides)
+                        self.assertEqual({"stamp_source": "received"}, interface.timing)
+                        self.assertEqual([port], query["topic_out"])
+                        self.assertEqual(port, {k: query[k] for k in port})
+                        self.assertEqual("/MOTION_INFO", query["robot_topic"])
+                        self.assertEqual("/MOTION_INFO", query["stream_status"]["odom"]["robot_topic"])
                         if variant == "pro":
+                            self.assertEqual(1, subscriptions.count("/ODOM"))
                             core.create_publisher.assert_any_call(imports["nav_msgs.msg"].Odometry, f"{base}/odometry", 10)
-                            core.create_publisher.assert_any_call(imports["std_msgs.msg"].String, port["topic"], 10)
-                            query = bundle.dispatch("odometry", {})
-                            self.assertEqual(0, query["odom_interface"]["rate_hz"])
-                            self.assertNotIn("timing", query["odom_interface"])
-                            self.assertEqual([port], query["topic_out"])
-                            self.assertEqual(port, {k: query[k] for k in port})
-                            self.assertEqual("/MOTION_INFO", query["robot_topic"])
-                            self.assertEqual("/MOTION_INFO", query["stream_status"]["odom"]["robot_topic"])
+                        else:
+                            self.assertNotIn("/ODOM", subscriptions)
+                            self.assertNotIn(f"{base}/odometry", topics)
                         with patch.object(nodes, "stop_velocity") as safe_stop, patch.object(device.M20CameraPlugin, "_run"):
                             for card in cards:
                                 name = card["name"]
@@ -203,15 +222,21 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                     if name in cameras:
                                         self.assertEqual(bundle.dispatch(name, {}), bundle.dispatch(name, {"action": "read"}))
                                         start = "loading"  # No first frame from the mocked camera worker.
-                                    if name == "odometry":
+                                    if name in device.NATIVE_REPORTS:
+                                        self.assertNotIn("topic_out", card)
+                                        self.assertEqual({"state": "waiting"}, bundle.dispatch(name, {}))
+                                    if name == "odom":
                                         self.assertEqual([port], card["topic_out"])
-                                    if name == "odometry_raw":
+                                    if name == "odometry":
+                                        self.assertNotIn("odom_interface", bundle.dispatch(name, {"action": "info"}))
                                         self.assertEqual([{"topic": f"{base}/odometry", "format": "data/odometry"}],
                                                          card["topic_out"])
                                     for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
                                         reply = bundle.dispatch(name, {"action": action})
                                         self.assertEqual(state, reply["state"])
-                                        if name in ("odometry", "odometry_raw") or name in sensors:
+                                        if name in device.NATIVE_REPORTS:
+                                            self.assertNotIn("topic_out", reply)
+                                        if (name in ("odometry", "odom") or name in cameras) and action != "stop":
                                             self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
                         native.request.assert_not_called()
@@ -225,7 +250,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 core.destroy_node.assert_called_once()
 
     def test_startup_failure_cleans_up_without_sending_stop_command(self):
-        nodes = Mock(is_pro=True, streams={})
+        nodes = Mock(is_pro=True, streams={"motion_info": {"robot_topic": "/MOTION_INFO"}})
         nodes.core.start.side_effect = RuntimeError("worker unavailable")
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes), patch.dict(
                 sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {})),

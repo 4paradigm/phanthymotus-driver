@@ -165,24 +165,21 @@ class BasicServerClient:
             self._reports[key] = time.monotonic(), payload
         return body
 
-    def latest_report(self, command: int, now=None) -> tuple[float | None, dict]:
+    def report(self, command: int) -> dict:
         """Return the current heartbeat report or its status."""
         if not self.enabled:
-            return None, {"state": "disabled"}
+            return {"state": "disabled"}
         key = f"1002:{command}"
         with self._state_lock:
             received_at, payload = self._reports.get(key, (None, None))
             error = self._report_errors.get(key)
         if error:
-            return None, {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
+            return {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
         if received_at is None:
-            return None, {"state": "waiting", "report": key}
-        if (time.monotonic() if now is None else now) - received_at >= REPORT_STALE_AFTER_S:
-            return received_at, {"state": "stale", "report": key}
-        return received_at, payload
-
-    def report(self, command: int) -> dict:
-        return self.latest_report(command)[1]
+            return {"state": "waiting", "report": key}
+        if time.monotonic() - received_at >= REPORT_STALE_AFTER_S:
+            return {"state": "stale", "report": key}
+        return payload
 
     def localization(self):
         report = self.report(7)
@@ -246,11 +243,14 @@ class BasicServerClient:
 
     def snapshot(self) -> dict:
         with self._state_lock:
+            now = time.monotonic()
             latest = {key: payload for key, (_, payload) in self._reports.items()}
+            stale = [key for key, (at, _) in self._reports.items()
+                     if key in REPORT_GROUPS and now - at >= REPORT_STALE_AFTER_S]
             errors = dict(self._report_errors)
             connected = self._tcp is not None
         return {"enabled": self.enabled, "host": self.host, "connected": connected,
-                "last_error": self.last_error, "reports": latest, "report_errors": errors}
+                "last_error": self.last_error, "reports": latest, "stale_reports": stale, "report_errors": errors}
 
     def _close_tcp(self):
         # Caller holds _tcp_lock. Invalidate reports before another request can reconnect.

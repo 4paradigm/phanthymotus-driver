@@ -31,6 +31,7 @@ def _ffmpeg_command(url: str) -> list[str]:
 
 
 class M20CameraPlugin:
+    PREFIX = "camera"
     STALE_SECONDS = 5.0
     STARTUP_SECONDS = 10.0
     MISSING_REFERENCE = b"Could not find ref with POC"
