@@ -17,23 +17,20 @@ import sys
 from pathlib import Path
 
 
+from servo_ipc import (
+    MAX_RPC as _MAX_RPC,
+    install_child_logging as _install_child_logging_shared,
+    recv_exact as _recv_exact,
+    recv_packet as _recv_packet,
+    send_packet as _send_packet,
+    terminate_process_group as _terminate_process_group,
+)
+
+
 def _install_child_logging():
-    """Install atomic log writer and resolve import roots in the child process."""
-    here = Path(__file__).resolve().parent
-    if str(here) not in sys.path:
-        sys.path.insert(0, str(here))
-    for source_root in Path(__file__).resolve().parents:
-        if (source_root / "common" / "logsafe.py").is_file():
-            if str(source_root) not in sys.path:
-                sys.path.insert(0, str(source_root))
-            break
-    try:
-        from common import logsafe
-        logsafe.install(check_fd=False)
-    except ImportError as exc:
-        sys.stderr.write(
-            f"[head-servo-worker] logsafe unavailable ({exc}); stdout unprotected\n"
-        )
+    _install_child_logging_shared(
+        "head-servo-worker", __file__, include_script_dir=True
+    )
 
 
 if __name__ == "__main__":
@@ -42,16 +39,13 @@ if __name__ == "__main__":
 import copy
 import json
 import os
-import signal
 import socket
-import struct
 import subprocess
 import threading
 import uuid
 
 from head_servo import HeadServoPlugin as _Core
 
-_MAX_RPC = 262144
 _RPC_TIMEOUT_S = 5.0
 _STOP_WAIT_S = 2.0
 _CONFIG_KEYS = (
@@ -65,30 +59,6 @@ _CONFIG_KEYS = (
     "yaw_max_deg",
     "max_lead_deg",
 )
-
-
-def _send_packet(channel: socket.socket, value: dict) -> None:
-    data = json.dumps(value, allow_nan=False).encode("utf-8")
-    if len(data) > _MAX_RPC:
-        raise ValueError("head_servo RPC exceeds size limit")
-    channel.sendall(struct.pack("!I", len(data)) + data)
-
-
-def _recv_exact(channel: socket.socket, count: int) -> bytes:
-    chunks = bytearray()
-    while len(chunks) < count:
-        part = channel.recv(count - len(chunks))
-        if not part:
-            raise EOFError("head_servo control channel closed")
-        chunks.extend(part)
-    return bytes(chunks)
-
-
-def _recv_packet(channel: socket.socket) -> dict:
-    (size,) = struct.unpack("!I", _recv_exact(channel, 4))
-    if size > _MAX_RPC:
-        raise ValueError("head_servo RPC exceeds size limit")
-    return json.loads(_recv_exact(channel, size).decode("utf-8"))
 
 
 class _ChildROS2:
@@ -323,22 +293,7 @@ class HeadServoPlugin:
         return result
 
     def _terminate_group(self) -> None:
-        process = self._process
-        if process is None:
-            return
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            try:
-                process.kill()
-            except OSError:
-                pass
-        try:
-            process.wait(timeout=1.0)
-        except Exception:
-            pass
+        _terminate_process_group(self._process, wait_timeout_s=1.0)
 
     def _mark_fault(self, reason: str) -> None:
         with self._state_lock:

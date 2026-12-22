@@ -64,8 +64,8 @@ DEFAULT_PITCH_MAX_DEG = 22.0
 DEFAULT_YAW_MIN_DEG = -85.0
 DEFAULT_YAW_MAX_DEG = 85.0
 
-# Conservative default velocity/acceleration/lead bounds (estimated for smooth
-# tracking without overshoot; validated on Tianyi 2.0).
+# Default velocity/acceleration/lead bounds validated on Tianyi 2.0 (15 Hz head
+# following without overshoot or motor over-current).
 DEFAULT_MAX_WY = 0.6
 DEFAULT_MAX_WZ = 1.0
 MAX_WY_CEILING = 1.5

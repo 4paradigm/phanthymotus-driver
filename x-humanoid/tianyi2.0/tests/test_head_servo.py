@@ -1677,3 +1677,4 @@ def test_process_facade_wired_in_main_and_dockerfile():
     dockerfile_text = (driver_dir / "Dockerfile").read_text(encoding="utf-8")
     assert "from head_servo_process import HeadServoPlugin" in main_text
     assert "head_servo_process.py" in dockerfile_text
+    assert "servo_ipc.py" in dockerfile_text

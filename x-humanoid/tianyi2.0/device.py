@@ -8127,6 +8127,8 @@ class LaserScanPlugin:
         self._running = False
         self._stop_event = None
         self._thread = None
+        self._publish_errors = 0
+        self._last_error = ""
 
         self._pub_node = Node("tianyi2_laserscan_pub", context=ros2.ctx_core)
         ros2.executor_core.add_node(self._pub_node)
@@ -8218,8 +8220,21 @@ class LaserScanPlugin:
                         cloud = UInt8MultiArray()
                         cloud.data = array("B", self._pack_pointcloud(laser_points))
                         self._points_pub.publish(cloud)
-            except Exception:
-                pass
+                        if self._last_error:
+                            print("[LaserScanPlugin] scan publish recovered", flush=True)
+                            self._last_error = ""
+                elif isinstance(data, dict) and "error" in data:
+                    err = str(data["error"])
+                    self._publish_errors += 1
+                    if err != self._last_error:
+                        self._last_error = err
+                        print(f"[LaserScanPlugin] scan fetch failed: {err}", flush=True)
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+                self._publish_errors += 1
+                if err != self._last_error:
+                    self._last_error = err
+                    print(f"[LaserScanPlugin] poll error: {err}", flush=True)
             remaining = period - (time.monotonic() - t0)
             if remaining > 0.005:
                 stop_ev.wait(remaining)
@@ -8233,7 +8248,9 @@ class LaserScanPlugin:
             return None
         return {"state": "running" if self._running else "idle",
                 "scan_interface": copy.deepcopy(self._scan_interface),
-                "topic_out": self._topic_out()}
+                "topic_out": self._topic_out(),
+                "publish_errors": self._publish_errors,
+                "last_error": self._last_error}
 
 
 # ══════════════════════════════════════════════════════════════════════════════

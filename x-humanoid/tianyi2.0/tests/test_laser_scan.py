@@ -113,3 +113,44 @@ def test_laser_scan_stop_then_start_while_poll_blocked_does_not_leak_old_thread(
 
     plugin.stop()
     stop_thread.join(timeout=1.0)
+
+
+def test_laser_scan_poll_loop_counts_and_recovers_from_errors(monkeypatch):
+    import sys
+    import threading
+
+    class _FakeArrayMsg:
+        def __init__(self):
+            self.data = None
+
+    fake_std = types.ModuleType("std_msgs")
+    fake_std_msg = types.ModuleType("std_msgs.msg")
+    fake_std_msg.UInt8MultiArray = _FakeArrayMsg
+    monkeypatch.setitem(sys.modules, "std_msgs", fake_std)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", fake_std_msg)
+
+    calls = [0]
+    done = threading.Event()
+
+    def get_laser_scan():
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("slamtec unreachable")
+        if calls[0] == 2:
+            return {"error": "http 503"}
+        done.set()
+        return {"laser_points": [{"angle": 0.0, "distance": 1.2, "valid": True}]}
+
+    slamtec = types.SimpleNamespace(get_laser_scan=get_laser_scan)
+    plugin = DEV.LaserScanPlugin({"poll_hz": 20.0}, "nvidia_desktop", _Ros2(), slamtec)
+    published = []
+    plugin._points_pub = types.SimpleNamespace(publish=published.append)
+
+    plugin.start()
+    assert done.wait(timeout=2.0)
+    plugin.stop()
+
+    info = plugin.dispatch("info", {})
+    assert info["publish_errors"] == 2
+    assert info["last_error"] == ""
+    assert len(published) >= 1
