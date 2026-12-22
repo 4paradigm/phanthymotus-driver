@@ -431,7 +431,15 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         return tool(self.NAME, 'actuator', self.DESCRIPTION, schema)
 
     def _read_current_joints(self, required_names: tuple[str, ...] = ALL_ARM_JOINTS) -> dict[str, float]:
-        raw = self.worker.call('joints.latest')
+        try:
+            raw = self.worker.call('joints.latest')
+        except WorkerError:
+            with self.lock:
+                subscribed = self._joints_subscribed
+            if subscribed:
+                # A restarted worker has lost this subscription; restore it for the next read.
+                self.worker.call('joints.start', owner=self.NAME)
+            raise
         if not isinstance(raw, dict):
             raise RuntimeError('joints_feedback_invalid')
         states = raw.get('states')
@@ -523,7 +531,8 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 'component_names': components,
                 'mode': 1,
                 'goals': [goal],
-                # Required shape only: mode 1 re-plans timing and ignores this value on hardware.
+                # Required shape only: mode 1 ignored this value on hardware
+                # (20 s requested, about 1.3 s actual, peak about 26 deg/s).
                 'durations': [1.0],
             },
             'completionTimeoutMs': MOVE_TIMEOUT_MS,

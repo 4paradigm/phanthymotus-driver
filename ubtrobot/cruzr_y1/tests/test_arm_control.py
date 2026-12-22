@@ -547,6 +547,28 @@ class ArmControlTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(set(), worker.joint_owners)
 
+    def test_joint_subscription_is_restored_after_worker_restart_only_while_started(self):
+        class RestartableWorker(FakeArmWorker):
+            def call(self, method, **params):
+                if method == 'joints.latest' and not self.joint_owners:
+                    raise WorkerError('RuntimeError: factory_subscription_not_started')
+                return super().call(method, **params)
+
+        card, worker, _, _, done = self._make_card(worker=RestartableWorker())
+        move = {'side': 'left', 'wrist_pitch': 5, 'confirm_motion': True}
+        self.assertTrue(card.dispatch('start', {})['joints_ready'])
+
+        worker.joint_owners.clear()
+        self.assertEqual('error', card.dispatch('move', move)['state'])
+        self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
+        self.assertEqual({'arm_control'}, worker.joint_owners)
+        self.assertEqual('running', card.dispatch('move', move)['state'])
+        self.assertTrue(done.wait(3.0))
+
+        card.dispatch('stop', {})
+        self.assertEqual('error', card.dispatch('move', move)['state'])
+        self.assertEqual(set(), worker.joint_owners)
+
     def test_move_separate_commands_only_the_named_arm(self):
         for field, component, other_joint in (
             ('l_wrist_pitch', 'left_arm', 'R_shoulder_roll_joint'),
