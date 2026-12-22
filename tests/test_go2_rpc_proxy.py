@@ -1,6 +1,8 @@
 """Go2 RPC request pairing without spawning workers or loading the SDK."""
 
 import queue
+import threading
+import time
 from unittest import mock
 
 import pytest
@@ -14,6 +16,82 @@ def proxy():
         context.return_value.Queue.side_effect = [queue.Queue(), mock.Mock(), queue.Queue(), mock.Mock()]
         context.return_value.Process.side_effect = [mock.Mock(), mock.Mock()]
         return rpc_proxy.RpcProxy()
+
+
+def test_expired_move_returns_a_quiet_error_without_running(proxy, capsys):
+    client = mock.Mock()
+    cmd = {"id": 1, "client": "sport", "method": "Move",
+           "args": (0.1, 0, 0), "deadline": time.monotonic() - 1}
+    reply = rpc_proxy._execute_rpc(client, cmd, queue.Queue())
+    assert reply["id"] == 1 and "error" in reply
+    proxy._sport._result_q.get.return_value = reply
+    assert proxy.Move(0.1, 0, 0, timeout=0.5) == 3104
+    client.Move.assert_not_called()
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("method", ["StopMove", "Damp"])
+def test_only_the_last_expired_stop_runs(method):
+    client = mock.Mock()
+    getattr(client, method).return_value = 0
+    commands = queue.Queue()
+    stale = {"id": 1, "client": "sport", "method": method, "deadline": time.monotonic() - 1}
+    commands.put({**stale, "id": 2})
+    reply = rpc_proxy._execute_rpc(client, stale, commands)
+    assert reply["id"] == 1 and "error" in reply
+    assert client.mock_calls == []
+
+    assert rpc_proxy._execute_rpc(client, commands.get_nowait(), commands) == {"id": 2, "result": 0}
+    assert client.mock_calls == [mock.call.SetTimeout(0.5), getattr(mock.call, method)()]
+
+
+def test_sport_timeout_uses_remaining_time_and_resets_for_default_call(proxy):
+    client = mock.Mock()
+    client.StopMove.return_value = client.StandUp.return_value = 0
+    commands = proxy._sport._cmd_q
+    proxy._sport._result_q.get.side_effect = lambda timeout: rpc_proxy._execute_rpc(
+        client, commands.get_nowait(), commands)
+    with mock.patch.object(rpc_proxy, "time") as clock:
+        clock.monotonic.side_effect = [10, 10, 10.375, 11, 11, 11]
+        assert proxy.StopMove(timeout=0.5) == 0
+        assert proxy.StandUp() == 0
+    assert client.mock_calls == [mock.call.SetTimeout(0.125), mock.call.StopMove(),
+                                 mock.call.SetTimeout(10.0), mock.call.StandUp()]
+
+
+def test_lost_stop_reply_only_blocks_one_caller_timeout(proxy):
+    client = mock.Mock()
+    commands = proxy._sport._cmd_q
+    proxy._sport._result_q = queue.Queue()
+
+    def stop_move():
+        if client.StopMove.call_count == 1:
+            time.sleep(client.SetTimeout.call_args.args[0])
+            return 3104
+        return 0
+
+    def worker():
+        for _ in range(2):
+            cmd = commands.get(timeout=1)
+            proxy._sport._result_q.put(rpc_proxy._execute_rpc(client, cmd, commands))
+
+    client.StopMove.side_effect = stop_move
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    start = time.monotonic()
+    assert proxy.StopMove(timeout=0.1) == 3104
+    assert proxy.StopMove(timeout=0.1) == 0
+    assert 0.08 <= time.monotonic() - start < 0.5
+    thread.join(timeout=1)
+
+
+def test_expired_other_lane_move_still_runs_without_setting_timeout():
+    client = mock.Mock()
+    client.Move.return_value = 42
+    cmd = {"id": 7, "client": "obstacles_avoid", "method": "Move",
+           "args": (0.1, 0, 0), "deadline": time.monotonic() - 1}
+    assert rpc_proxy._execute_rpc(client, cmd, queue.Queue()) == {"id": 7, "result": 42}
+    assert client.mock_calls == [mock.call.Move(0.1, 0, 0)]
 
 
 @pytest.mark.parametrize("late", [{"result": 0}, {"error": "late error"}])

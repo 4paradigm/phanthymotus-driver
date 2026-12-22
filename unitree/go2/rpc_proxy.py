@@ -18,6 +18,24 @@ import time
 DEFAULT_RPC_TIMEOUT_S = 15.0
 
 
+def _execute_rpc(client, cmd, cmd_queue):
+    """Run one SDK method and return its paired reply."""
+    method = cmd.get("method")
+    if cmd["client"] == "sport":
+        remaining = cmd["deadline"] - time.monotonic()
+        if remaining <= 0:
+            # Keep the last stop even if its caller has already timed out.
+            if method not in ("StopMove", "Damp") or not cmd_queue.empty():
+                return {"id": cmd["id"], "error": "request expired", "expired": True}
+            timeout = 0.5
+        else:
+            timeout = max(0.05, min(10.0, remaining))
+        client.SetTimeout(timeout)
+
+    result = getattr(client, method)(*cmd.get("args", []), **cmd.get("kwargs", {}))
+    return {"id": cmd["id"], "result": result}
+
+
 def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.Queue,
                 network_iface: str, lane: str):
     """Process one lane of RPC commands sequentially."""
@@ -83,9 +101,6 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
 
         request_id = cmd["id"]
         client_name = cmd.get("client")
-        method = cmd.get("method")
-        args = cmd.get("args", [])
-        kwargs = cmd.get("kwargs", {})
 
         try:
             client = clients.get(client_name)
@@ -95,6 +110,8 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
 
             # Special handling for audiohub commands
             if client_name == "audiohub":
+                args = cmd.get("args", [])
+                kwargs = cmd.get("kwargs", {})
                 api_id = args[0] if args else kwargs.get("api_id", 0)
                 param = args[1] if len(args) > 1 else kwargs.get("param", {})
                 if api_id == 4003 and isinstance(param, bytes):
@@ -118,9 +135,7 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
                 result_queue.put({"id": request_id, "result": 0})
                 continue
 
-            fn = getattr(client, method)
-            result = fn(*args, **kwargs)
-            result_queue.put({"id": request_id, "result": result})
+            result_queue.put(_execute_rpc(client, cmd, cmd_queue))
         except Exception as e:
             result_queue.put({"id": request_id, "error": str(e)})
 
@@ -154,8 +169,9 @@ class _RpcLane:
             deadline = time.monotonic() + timeout
         try:
             self._request_id += 1
+            # Linux CLOCK_MONOTONIC is system-wide, so the worker can compare this deadline.
             self._cmd_q.put({"id": self._request_id, "client": client, "method": method,
-                             "args": args, "kwargs": kwargs})
+                             "args": args, "kwargs": kwargs, "deadline": deadline})
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -168,7 +184,8 @@ class _RpcLane:
                 if r["id"] == self._request_id:
                     break
             if "error" in r:
-                print(f"[RpcProxy] {client}.{method} error: {r['error']}", flush=True)
+                if not r.get("expired"):
+                    print(f"[RpcProxy] {client}.{method} error: {r['error']}", flush=True)
                 return None
             return r["result"]
         finally:
