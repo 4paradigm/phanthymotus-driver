@@ -1,4 +1,5 @@
 """Bounded Hikvision ISAPI requests using explicit host and mounted secrets."""
+
 import http.client
 import ipaddress
 import json
@@ -9,17 +10,19 @@ import urllib.request
 from pathlib import Path, PurePosixPath
 
 
-def positive_id(v):
+def positive_id(v: int) -> int:
     if type(v) is not int or not 1 <= v <= 65535:
         raise ValueError("explicit positive channel/rule ID required")
     return v
 
 
-def credentials_from_config(cfg):
-    """One bounded Secret contract for video, ISAPI and TwoWayAudio."""
-    secret = PurePosixPath(cfg.get("credential_file") or "/run/secrets/m20_hikvision.json")
-    if not secret.is_absolute() or secret.parent != PurePosixPath("/run/secrets"):
-        raise ValueError("mount credential file under /run/secrets")
+def credentials_from_config(cfg: dict) -> tuple[str, str]:
+    """One bounded Secret contract for visible video and still images."""
+    secret = PurePosixPath(
+        cfg.get("credential_file") or "/run/secrets/hikvision/m20_hikvision.json"
+    )
+    if not secret.is_absolute() or secret.parent != PurePosixPath("/run/secrets/hikvision"):
+        raise ValueError("mount credential file under /run/secrets/hikvision")
     with Path(str(secret)).open("rb") as stream:
         raw = stream.read(8193)
     if len(raw) > 8192:
@@ -28,24 +31,29 @@ def credentials_from_config(cfg):
         auth = json.loads(raw)
     except (ValueError, UnicodeError):
         raise ValueError("invalid credential file") from None
-    if not isinstance(auth, dict) or any(not isinstance(auth.get(key), str) or not auth[key]
-                                        for key in ("username", "password")):
+    if not isinstance(auth, dict) or any(
+        not isinstance(auth.get(key), str) or not auth[key] for key in ("username", "password")
+    ):
         raise ValueError("invalid credential file")
     return auth["username"], auth["password"]
 
 
-def tls_settings(cfg, *, require_ca=False):
-    host = str(ipaddress.IPv4Address(cfg.get("host", "10.21.31.64")))
+def tls_settings(cfg: dict) -> tuple[str, str | None]:
+    host = str(ipaddress.IPv4Address(cfg.get("host", "")))
     name = cfg.get("tls_server_name") or host
-    if (not isinstance(name, str) or not name or len(name) > 253
-            or any(c in name for c in "/\\:@?#\r\n")):
+    if (
+        not isinstance(name, str)
+        or not name
+        or len(name) > 253
+        or any(c in name for c in "/\\:@?#\r\n")
+    ):
         raise ValueError("invalid TLS server name")
     ca_file = cfg.get("tls_ca_file")
     if ca_file:
         ca = PurePosixPath(ca_file)
-        if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets"):
-            raise ValueError("mount TLS trust certificate under /run/secrets")
-    elif require_ca or name != host:
+        if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets/hikvision"):
+            raise ValueError("mount TLS trust certificate under /run/secrets/hikvision")
+    elif name != host:
         raise ValueError("custom TLS identity requires mounted trust certificate")
     return name, str(ca_file) if ca_file else None
 
@@ -57,12 +65,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class DeviceHTTPSConnection(http.client.HTTPSConnection):
     """Connect to the device IP while verifying its configured TLS identity."""
+
     def __init__(self, host, *, connect_host, **kwargs):
         self.connect_host = connect_host
         super().__init__(host, **kwargs)
 
     def connect(self):
-        raw = socket.create_connection((self.connect_host, self.port), self.timeout, self.source_address)
+        raw = socket.create_connection(
+            (self.connect_host, self.port), self.timeout, self.source_address
+        )
         try:
             self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
         except Exception:
@@ -77,8 +88,11 @@ class DeviceHTTPSHandler(urllib.request.HTTPSHandler):
 
     def https_open(self, req):
         return self.do_open(
-            lambda host, **kwargs: DeviceHTTPSConnection(host, connect_host=self.connect_host, **kwargs),
-            req, context=self._context,
+            lambda host, **kwargs: DeviceHTTPSConnection(
+                host, connect_host=self.connect_host, **kwargs
+            ),
+            req,
+            context=self._context,
         )
 
 
@@ -89,10 +103,10 @@ class Client:
     def credentials(self):
         return credentials_from_config(self.cfg)
 
-    def request_response(self, path, method="GET", data=None, *, max_bytes=1024*1024, timeout=3):
+    def request(self, path: str, *, max_bytes: int = 1024 * 1024, timeout: float = 3) -> bytes:
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 3:
             raise ValueError("invalid request timeout")
-        if not path.startswith("/ISAPI/") or not 1 <= max_bytes <= 16*1024*1024:
+        if not path.startswith("/ISAPI/") or not 1 <= max_bytes <= 16 * 1024 * 1024:
             raise ValueError("invalid request")
         host = str(ipaddress.IPv4Address(self.cfg["host"]))
         scheme = self.cfg.get("scheme", "https")
@@ -126,14 +140,9 @@ class Client:
         mgr.add_password(None, base, username, password)
         handlers.append(urllib.request.HTTPDigestAuthHandler(mgr))
         opener = urllib.request.build_opener(*handlers)
-        if data is not None:
-            headers["Content-Type"] = "application/xml"
-        req = urllib.request.Request(base+path, data=data, method=method, headers=headers)
+        req = urllib.request.Request(base + path, headers=headers)
         with opener.open(req, timeout=timeout) as response:
-            raw = response.read(max_bytes+1)
+            raw = response.read(max_bytes + 1)
             if len(raw) > max_bytes:
                 raise ValueError("response too large")
-            return response.headers.get("Content-Type", ""), raw
-
-    def request(self, path, method="GET", data=None, *, max_bytes=1024*1024, timeout=3):
-        return self.request_response(path, method, data, max_bytes=max_bytes, timeout=timeout)[1]
+            return raw

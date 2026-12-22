@@ -1,18 +1,44 @@
 """Continuous preview for the visible-light camera."""
+
+import os
 import threading
 import time
 from array import array
 
 from common.vendor_runtime import action_schema, tool
-from hikvision_client import Client, positive_id
-from hikvision_video import CAMERA_INPUTS, Video, video_settings
+from deep_robotics.lynx_m20.hikvision_client import Client, positive_id
+from deep_robotics.lynx_m20.hikvision_video import CAMERA_INPUTS, Video, video_settings
 
 MAX_FRAME = 8 * 1024 * 1024
-SOF = {0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf}
+SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
 
 
-def jpeg_dimensions(raw):
-    if not 4 <= len(raw) <= MAX_FRAME or not raw.startswith(b"\xff\xd8") or not raw.endswith(b"\xff\xd9"):
+# Only these keys come from /opt/phanthy-motus/.env. Everything else keeps the
+# image config.yaml defaults, so image upgrades are never masked by a full YAML.
+ENV_FLAGS = {
+    "enabled": "M20_INSPECTION_CAMERA_ENABLED",
+    "allow_insecure_rtsp": "M20_HIKVISION_ALLOW_INSECURE_RTSP",
+}
+ENV_TLS_SERVER_NAME = "M20_HIKVISION_TLS_SERVER_NAME"
+
+
+def camera_config(config: dict) -> dict:
+    """Overlay the deployment switches; any flag value other than "true" fails closed."""
+    cfg = dict(config.get("inspection_camera") or {})
+    for key, name in ENV_FLAGS.items():
+        if (value := os.environ.get(name)) is not None:
+            cfg[key] = value.strip().lower() == "true"
+    if name := os.environ.get(ENV_TLS_SERVER_NAME, "").strip():
+        cfg["tls_server_name"] = name
+    return cfg
+
+
+def jpeg_dimensions(raw: bytes) -> tuple[int, int]:
+    if (
+        not 4 <= len(raw) <= MAX_FRAME
+        or not raw.startswith(b"\xff\xd8")
+        or not raw.endswith(b"\xff\xd9")
+    ):
         raise ValueError("invalid JPEG framing")
     i = 2
     while i + 4 <= len(raw):
@@ -24,18 +50,18 @@ def jpeg_dimensions(raw):
             break
         marker = raw[i]
         i += 1
-        if marker in (0xd9, 0xda):
+        if marker in (0xD9, 0xDA):
             break
-        if marker == 1 or 0xd0 <= marker <= 0xd7:
+        if marker == 1 or 0xD0 <= marker <= 0xD7:
             continue
         if i + 2 > len(raw):
             break
-        size = int.from_bytes(raw[i:i+2], "big")
+        size = int.from_bytes(raw[i : i + 2], "big")
         if size < 2 or i + size > len(raw) - 2:
             break
         if marker in SOF and size >= 8:
-            h = int.from_bytes(raw[i+3:i+5], "big")
-            w = int.from_bytes(raw[i+5:i+7], "big")
+            h = int.from_bytes(raw[i + 3 : i + 5], "big")
+            w = int.from_bytes(raw[i + 5 : i + 7], "big")
             if 0 < w <= 8192 and 0 < h <= 8192 and w * h <= 32_000_000:
                 return w, h
             break
@@ -74,17 +100,27 @@ class Camera:
         self.metrics_start = self.metrics_last = None
 
     def get_tool(self):
-        definition = tool(self.name, "sensor", "Continuous video from one physical camera",
-                    action_schema({"start": ([], "Start continuous video preview"),
-                                   "stop": ([], "Stop preview"),
-                                   "info": ([], "Query frame status"),
-                                   "config": (list(self.PREVIEW_SCHEMA), "Configure preview")}, self.PREVIEW_SCHEMA),
-                    topic_out=[{"topic": self.topic, "format": "image/jpeg"}])
+        definition = tool(
+            self.name,
+            "sensor",
+            "Continuous video from one physical camera",
+            action_schema(
+                {
+                    "start": ([], "Start continuous video preview"),
+                    "stop": ([], "Stop preview"),
+                    "info": ([], "Query frame status"),
+                    "config": (list(self.PREVIEW_SCHEMA), "Configure preview"),
+                },
+                self.PREVIEW_SCHEMA,
+            ),
+            topic_out=[{"topic": self.topic, "format": "image/jpeg"}],
+        )
         definition["configSchema"] = {"type": "object", "properties": self.PREVIEW_SCHEMA}
         return definition
 
     def prepare_core(self):
         from sensor_msgs.msg import CompressedImage
+
         if self.pub is None:
             self.pub = self.nodes.core.create_publisher(CompressedImage, self.topic, 2)
 
@@ -94,6 +130,7 @@ class Camera:
     @staticmethod
     def _message(frame):
         from sensor_msgs.msg import CompressedImage
+
         msg = CompressedImage()
         msg.format = "jpeg"
         # ROS Humble accepts uint8 arrays directly. Assigning bytes takes the
@@ -106,15 +143,22 @@ class Camera:
         channel = positive_id(self.cfg.get("snapshot_channel_id"))
         if CAMERA_INPUTS.get(self.name) != channel // 100:
             raise ValueError("snapshot channel does not belong to this physical camera")
-        frame = self.client.request(f"/ISAPI/Streaming/channels/{channel}/picture", max_bytes=MAX_FRAME)
-        return frame, jpeg_dimensions(frame)
+        frame = self.client.request(
+            f"/ISAPI/Streaming/channels/{channel}/picture", max_bytes=MAX_FRAME
+        )
+        return frame
 
     def info(self):
         with self.lock:
-            running = self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
+            running = (
+                self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
+            )
             age = time.monotonic() - self.last if self.last is not None else None
-            duration = (self.metrics_last - self.metrics_start
-                        if self.metrics_start is not None and self.metrics_last is not None else 0)
+            duration = (
+                self.metrics_last - self.metrics_start
+                if self.metrics_start is not None and self.metrics_last is not None
+                else 0
+            )
             if running:
                 state = "running"
             elif not self.cancel.is_set():
@@ -122,21 +166,29 @@ class Camera:
                 state = "ready" if self.worker is None else "error"
             else:
                 state = "idle"
-            return {"state": state,
-                    "ready": running and age is not None and age <= 3,
-                    "frames": self.count, "last_frame_age_s": age, "error": self.error,
-                    "retries": self.retries, "preview_dimensions": self.dimensions,
-                    "source": self.source, "degraded": self.source == "jpeg_fallback",
-                    "rtsp_channel_id": self._channel_for_info("rtsp_channel_id"),
-                    "first_frame_s": self.first_frame_s, "output_bytes": self.output_bytes,
-                    "output_fps": (self.count - 1) / duration if duration > 0 else None,
-                    "decoded_frames": self.decoded + (self.video.frames if self.video else 0),
-                    "dropped_frames": self.dropped + (self.video.overwritten if self.video else 0),
-                    "buffer_capacity": 1, "max_queue_age_s": self.max_queue_age,
-                    "mean_publish_s": self.publish_seconds / self.count if self.count else None,
-                    "max_publish_s": self.max_publish_seconds,
-                    "camera_info": [self._camera_info()],
-                    "topic_out": self.get_tool()["topic_out"]}
+            return {
+                "state": state,
+                "ready": running and age is not None and age <= 3,
+                "frames": self.count,
+                "last_frame_age_s": age,
+                "error": self.error,
+                "retries": self.retries,
+                "preview_dimensions": self.dimensions,
+                "source": self.source,
+                "degraded": self.source == "jpeg_fallback",
+                "rtsp_channel_id": self._channel_for_info("rtsp_channel_id"),
+                "first_frame_s": self.first_frame_s,
+                "output_bytes": self.output_bytes,
+                "output_fps": (self.count - 1) / duration if duration > 0 else None,
+                "decoded_frames": self.decoded + (self.video.frames if self.video else 0),
+                "dropped_frames": self.dropped + (self.video.overwritten if self.video else 0),
+                "buffer_capacity": 1,
+                "max_queue_age_s": self.max_queue_age,
+                "mean_publish_s": self.publish_seconds / self.count if self.count else None,
+                "max_publish_s": self.max_publish_seconds,
+                "camera_info": [self._camera_info()],
+                "topic_out": self.get_tool()["topic_out"],
+            }
 
     def _channel_for_info(self, key):
         value = self.cfg.get(key)
@@ -144,17 +196,17 @@ class Camera:
 
     def _camera_info(self):
         from common.camera_info import build
-        width = self.cfg.get("preview_width", self.PREVIEW_SCHEMA["preview_width"]["default"])
-        height = self.cfg.get("preview_height", self.PREVIEW_SCHEMA["preview_height"]["default"])
+
+        width, height = self.dimensions or (None, None)
         return build(
             topic=self.topic,
-            id=f"deep-robotics/lynx-m20/{self.name}",
+            id=f"deeprobotics/lynx-m20/{self.name}",
             format="image/jpeg",
             width=width,
             height=height,
             source="unknown",
             pipeline=[self.name],
-            vendor={"note": "HIKMICRO visible-light RTSP preview"},
+            vendor={"note": "HIKMICRO visible-light preview"},
         )
 
     def _publish(self, frame, captured, source):
@@ -169,7 +221,9 @@ class Camera:
             self.last = now
             self.dimensions = list(dimensions)
             self.source = source
-            self.error = "RTSP unavailable; low-rate JPEG fallback" if source == "jpeg_fallback" else None
+            self.error = (
+                "RTSP unavailable; low-rate JPEG fallback" if source == "jpeg_fallback" else None
+            )
             self.output_bytes += len(frame)
             self.publish_seconds += now - before
             self.max_publish_seconds = max(self.max_publish_seconds, now - before)
@@ -233,7 +287,7 @@ class Camera:
                     if self.cancel.is_set():
                         break
                     try:
-                        frame, _ = self._read()
+                        frame = self._read()
                         self._publish(frame, time.monotonic(), "jpeg_fallback")
                     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                         with self.lock:
@@ -249,6 +303,8 @@ class Camera:
             return self.info()
         if self.cfg.get("enabled") is not True:
             return {"state": "error", "error": "disabled"}
+        if self.pub is None:
+            return {"state": "error", "error": "preview publisher not registered"}
         stopped = self.stop()
         if stopped["state"] == "error":
             return stopped
@@ -257,8 +313,7 @@ class Camera:
                 positive_id(self.cfg.get("snapshot_channel_id"))
             video_settings(self.cfg)
             self.client.credentials()
-            if self.pub is None:
-                self.prepare_core()
+
         except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError):
             return {"state": "error", "error": "preview source unavailable"}
         with self.lock:
@@ -270,7 +325,9 @@ class Camera:
             self.first_frame_s = self.metrics_start = self.metrics_last = None
             self.output_bytes = self.decoded = self.dropped = 0
             self.publish_seconds = self.max_publish_seconds = self.max_queue_age = 0.0
-            self.worker = threading.Thread(target=self._loop, daemon=True, name=self.name + "-video")
+            self.worker = threading.Thread(
+                target=self._loop, daemon=True, name=self.name + "-video"
+            )
             self.worker.start()
         return self.info()
 
@@ -295,7 +352,7 @@ class Camera:
                 self.error = None
             return self.info()
 
-    def _configure(self, args):
+    def _configure(self, args: dict) -> dict:
         changes = {key: args[key] for key in self.PREVIEW_SCHEMA if key in args}
         candidate = {**self.cfg, **changes}
         try:
@@ -313,10 +370,15 @@ class Camera:
                 result = self._open()
                 if result["state"] == "error":
                     return result
-        return {"state": "configured",
-                "config": {key: self.cfg.get(key, schema["default"]) for key, schema in self.PREVIEW_SCHEMA.items()}}
+        return {
+            "state": "configured",
+            "config": {
+                key: self.cfg.get(key, schema["default"])
+                for key, schema in self.PREVIEW_SCHEMA.items()
+            },
+        }
 
-    def dispatch(self, action, args):
+    def dispatch(self, action: str, args: dict) -> dict:
         if action == "info":
             return self.info()
         with self.lifecycle_lock:

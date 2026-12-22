@@ -8,7 +8,7 @@ deep-robotics-lynx-m20:
     # Compose path interpolation. An unprovisioned robot gets an empty bind.
     - type: bind
       source: /opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision
-      target: /run/secrets
+      target: /run/secrets/hikvision
       read_only: true
       bind:
         create_host_path: true

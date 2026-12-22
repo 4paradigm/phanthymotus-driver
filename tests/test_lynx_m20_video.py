@@ -1,8 +1,9 @@
 """Physical-source, secret transport and independent video lifecycle contracts."""
-import importlib.util
+
 import io
 import json
 import os
+import struct
 import sys
 import threading
 import time
@@ -12,35 +13,35 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
-sys.path.insert(0, str(DRIVER))
-from hikvision_camera import Camera, jpeg_dimensions
-from hikvision_video import Video, video_settings
+from deep_robotics.lynx_m20.hikvision_camera import Camera, jpeg_dimensions
+from deep_robotics.lynx_m20.hikvision_video import Video, video_settings
 
 JPEG = bytes.fromhex("ffd8ffc0000b080002000301011100ffd9")
 
 
-def m20_device():
-    # Other drivers' tests leave their own top-level `device` in sys.modules.
-    spec = importlib.util.spec_from_file_location("lynx_m20_camera_device", DRIVER / "device.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from deep_robotics.lynx_m20 import device
 
 
 def config():
-    return {"enabled": True, "host": "127.0.0.1", "camera_name": "inspection_camera",
-            "rtsp_channel_id": 102, "snapshot_channel_id": 101,
-            "allow_insecure_rtsp": True}
+    return {
+        "enabled": True,
+        "host": "127.0.0.1",
+        "camera_name": "inspection_camera",
+        "rtsp_channel_id": 102,
+        "snapshot_channel_id": 101,
+        "allow_insecure_rtsp": True,
+    }
 
 
 class Stream:
     """Finite cadence without involving camera requests or shared resources."""
+
     def __init__(self, *args):
         self.closed = threading.Event()
         self.frames = self.overwritten = 0
 
     def next_frame(self):
-        if self.closed.wait(.005):
+        if self.closed.wait(0.005):
             return None
         self.frames += 1
         return JPEG, time.monotonic()
@@ -51,11 +52,12 @@ class Stream:
 
 class VideoTests(unittest.TestCase):
     def test_visible_camera_exposes_one_live_video_port(self):
-        from inspection_camera import build as visible
-        card = visible(None, "test", config())
+        card = Camera(None, "test", Camera.PREFIX, config())
         definition = card.get_tool()
-        self.assertEqual([{"topic": "/test/lynx_m20/inspection_camera", "format": "image/jpeg"}],
-                         definition["topic_out"])
+        self.assertEqual(
+            [{"topic": "/test/lynx_m20/inspection_camera", "format": "image/jpeg"}],
+            definition["topic_out"],
+        )
         self.assertNotIn("snapshot", definition["inputSchema"]["properties"]["action"]["enum"])
         card.client.request = Mock()
         with self.assertRaises(ValueError):
@@ -81,8 +83,14 @@ class VideoTests(unittest.TestCase):
         card.client.request.assert_not_called()
 
     def test_invalid_configuration_rejected(self):
-        for key, value in (("target_fps", 0), ("target_fps", True), ("preview_width", 1),
-                           ("preview_height", 10000), ("rtsp_port", False), ("jpeg_fallback", "yes")):
+        for key, value in (
+            ("target_fps", 0),
+            ("target_fps", True),
+            ("preview_width", 1),
+            ("preview_height", 10000),
+            ("rtsp_port", False),
+            ("jpeg_fallback", "yes"),
+        ):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 video_settings({**config(), key: value})
 
@@ -91,13 +99,13 @@ class VideoTests(unittest.TestCase):
             cfg = {**config(), "allow_insecure_rtsp": approval}
             with self.subTest(approval=approval), self.assertRaises(ValueError):
                 video_settings(cfg)
-            with patch("hikvision_video.subprocess.Popen") as spawn:
+            with patch("deep_robotics.lynx_m20.hikvision_video.subprocess.Popen") as spawn:
                 with self.assertRaises(ValueError):
                     Video(cfg, ("synthetic-user", "synthetic-password"))
                 spawn.assert_not_called()
         card = self.card()
         card.cfg["allow_insecure_rtsp"] = False
-        with patch("hikvision_camera.Video") as spawn:
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video") as spawn:
             self.assertEqual("error", card.dispatch("start", {})["state"])
             spawn.assert_not_called()
         card.client.credentials.assert_not_called()
@@ -109,7 +117,9 @@ class VideoTests(unittest.TestCase):
         process.stdin.close = lambda: manifest.append(process.stdin.getvalue())
         process.stdout = io.BytesIO()
         process.poll.return_value = 0
-        with patch("hikvision_video.subprocess.Popen", return_value=process) as spawn:
+        with patch(
+            "deep_robotics.lynx_m20.hikvision_video.subprocess.Popen", return_value=process
+        ) as spawn:
             video = Video(config(), ("synthetic-user", "p@ss'word"))
             video.close()
         command = spawn.call_args.args[0]
@@ -117,15 +127,109 @@ class VideoTests(unittest.TestCase):
         self.assertNotIn("rtsp://", " ".join(command))
         self.assertEqual("p@ss'word", json.loads(manifest[0])["credentials"][1])
         self.assertIsNotNone(spawn.call_args.kwargs["stderr"])
-        self.assertTrue(command[-1].endswith("hikvision_video.py"))
+        self.assertEqual(["-m", "deep_robotics.lynx_m20.hikvision_video"], command[-2:])
+
+    def test_camera_info_tracks_published_size(self):
+        from common.camera_info import parse
+
+        card = self.card()
+        before = parse(card.dispatch(card.PREFIX, {})["camera_info"][0])
+        self.assertIsNone(before.width)
+        card.started_at = time.monotonic()
+        card._publish(JPEG, time.monotonic(), "rtsp")
+        after = parse(card.info()["camera_info"][0])
+        self.assertEqual((3, 2), (after.width, after.height))
+        self.assertEqual(card.topic, after.topic)
+
+    def test_partial_reads_embedded_markers_and_invalid_length(self):
+        class Partial(io.BytesIO):
+            def read(self, size):
+                return super().read(min(2, size))
+
+        payload = JPEG[:2] + JPEG + JPEG[2:]
+        for suffix in (
+            b"\x00",
+            struct.pack("!I", 10) + b"bad",
+            struct.pack("!I", 0),
+            struct.pack("!I", 2**30),
+        ):
+            process = Mock(
+                stdin=io.BytesIO(),
+                stdout=Partial(struct.pack("!I", len(payload)) + payload + suffix),
+            )
+            process.poll.return_value = 0
+            with patch(
+                "deep_robotics.lynx_m20.hikvision_video.subprocess.Popen", return_value=process
+            ):
+                video = Video(config(), ("user", "password"))
+                video.reader.join(1)
+                self.assertEqual(1, video.frames)
+                self.assertEqual(payload, video.next_frame()[0])
+                video.close()
+
+    def test_close_releases_pipes_on_join_timeout(self):
+        video = Video.__new__(Video)
+        video.closed = threading.Event()
+        video.reader = Mock()
+        video.process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO())
+        with self.assertRaises(RuntimeError):
+            video._close()
+        self.assertTrue(video.process.stdout.closed)
+        self.assertTrue(video.process.stdin.closed)
+
+    def test_config_validation_does_not_grant_transport(self):
+        card = self.card()
+        card.cfg["allow_insecure_rtsp"] = False
+        self.assertEqual("configured", card.dispatch("config", {"target_fps": 10})["state"])
+        self.assertEqual("error", card.dispatch("start", {})["state"])
+
+    def test_decode_encodes_real_jpeg_with_length(self):
+        try:
+            import av
+        except ImportError:
+            self.skipTest("PyAV not installed outside the driver image")
+        from fractions import Fraction
+
+        from deep_robotics.lynx_m20.hikvision_video import decode
+
+        settings, host, port, channel = video_settings(config())
+        manifest = json.dumps(
+            dict(
+                settings=settings,
+                host=host,
+                port=port,
+                channel=channel,
+                credentials=["user", "password"],
+            )
+        )
+        source = Mock()
+        source.streams.video = [Mock()]
+        frame = av.VideoFrame(64, 48, "yuv420p")
+        for plane in frame.planes:
+            plane.update(bytes([128]) * plane.buffer_size)
+        frame.pts, frame.time_base = 0, Fraction(1, 25)
+        source.decode.return_value = [frame]
+        output = io.BytesIO()
+        level = av.logging.get_level()
+        self.addCleanup(av.logging.set_level, level)
+        with (
+            patch("av.open") as connect,
+            patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(manifest.encode()))),
+            patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
+        ):
+            connect.return_value.__enter__.return_value = source
+            decode()
+        data = output.getvalue()
+        self.assertEqual(len(data) - 4, struct.unpack("!I", data[:4])[0])
+        self.assertEqual((64, 48), jpeg_dimensions(data[4:]))
 
     def test_latest_frame_slot_is_bounded(self):
         process = Mock()
         process.stdin = io.BytesIO()
         process.stdin.close = lambda: None
-        process.stdout = io.BytesIO(JPEG*20)
+        process.stdout = io.BytesIO((struct.pack("!I", len(JPEG)) + JPEG) * 20)
         process.poll.return_value = 0
-        with patch("hikvision_video.subprocess.Popen", return_value=process):
+        with patch("deep_robotics.lynx_m20.hikvision_video.subprocess.Popen", return_value=process):
             video = Video(config(), ("user", "password"))
             video.reader.join(1)
             self.assertEqual(1, video.pending.qsize())
@@ -136,13 +240,13 @@ class VideoTests(unittest.TestCase):
 
     def test_start_stop_idempotent_and_restart(self):
         visible = self.card()
-        with patch("hikvision_camera.Video", Stream):
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video", Stream):
             try:
                 visible.dispatch("start", {})
                 worker = visible.worker
                 visible.dispatch("start", {})
                 self.assertIs(worker, visible.worker)
-                time.sleep(.05)
+                time.sleep(0.05)
                 self.assertEqual("idle", visible.stop()["state"])
                 self.assertEqual("idle", visible.stop()["state"])
                 self.assertIsNone(visible.worker)
@@ -157,12 +261,19 @@ class VideoTests(unittest.TestCase):
         card = self.card()
         card.cfg["jpeg_fallback"] = True
         published = []
+
         def publish(frame, captured, source):
             published.append(source)
             card.cancel.set()
+
         card._publish = publish
-        with patch("hikvision_camera.Video", side_effect=RuntimeError("synthetic failure")), \
-             patch.object(card.cancel, "wait", side_effect=lambda _: card.cancel.is_set()):
+        with (
+            patch(
+                "deep_robotics.lynx_m20.hikvision_camera.Video",
+                side_effect=RuntimeError("synthetic failure"),
+            ),
+            patch.object(card.cancel, "wait", side_effect=lambda _: card.cancel.is_set()),
+        ):
             card._loop()
         self.assertEqual(3, card.retries)
         self.assertEqual(["jpeg_fallback"], published)
@@ -172,7 +283,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual((3, 2), jpeg_dimensions(JPEG))
         card = self.card()
         card.cfg.pop("snapshot_channel_id")
-        with patch("hikvision_camera.Video", Stream):
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video", Stream):
             try:
                 self.assertEqual("running", card.dispatch("start", {})["state"])
             finally:
@@ -183,7 +294,7 @@ class VideoTests(unittest.TestCase):
         card = self.card()
         fields = card.get_tool()["configSchema"]["properties"]
         self.assertIn("target_fps", fields)
-        with patch("hikvision_camera.Video", Stream):
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video", Stream):
             try:
                 self.assertEqual("configured", card.dispatch("config", {"target_fps": 15})["state"])
                 card.dispatch("start", {})
@@ -191,7 +302,9 @@ class VideoTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     card.dispatch("config", {"target_fps": True})
                 self.assertIs(worker, card.worker)
-                config_result = card.dispatch("config", {"preview_width": 352, "rtsp_channel_id": 202})
+                config_result = card.dispatch(
+                    "config", {"preview_width": 352, "rtsp_channel_id": 202}
+                )
                 self.assertEqual(352, config_result["config"]["preview_width"])
                 self.assertEqual(102, card.cfg["rtsp_channel_id"])
                 self.assertIsNot(worker, card.worker)
@@ -200,15 +313,19 @@ class VideoTests(unittest.TestCase):
 
     def test_decoder_close_failure_is_reported_and_stop_recovers(self):
         card = self.card()
+
         class Stuck(Stream):
             attempts = 0
+
             def next_frame(self):
                 raise RuntimeError("RTSP decoder exited")
+
             def close(self):
                 Stuck.attempts += 1
                 if Stuck.attempts == 1:
                     raise RuntimeError("RTSP reader did not stop")
-        with patch("hikvision_camera.Video", Stuck):
+
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video", Stuck):
             self.assertEqual("running", card.dispatch("start", {})["state"])
             card.worker.join(1)
         info = card.info()
@@ -222,14 +339,17 @@ class VideoTests(unittest.TestCase):
 
     def test_failed_stop_blocks_restart(self):
         card = self.card()
-        with patch.object(card, "stop", return_value={"state": "error"}), patch("hikvision_camera.Video") as spawn:
+        with (
+            patch.object(card, "stop", return_value={"state": "error"}),
+            patch("deep_robotics.lynx_m20.hikvision_camera.Video") as spawn,
+        ):
             self.assertEqual("error", card.dispatch("start", {})["state"])
             spawn.assert_not_called()
 
     def test_disabled_does_not_read_credentials_or_open_stream(self):
         card = self.card()
         card.cfg["enabled"] = False
-        with patch("hikvision_camera.Video") as spawn:
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video") as spawn:
             self.assertEqual("error", card.dispatch("start", {})["state"])
             spawn.assert_not_called()
         card.client.credentials.assert_not_called()
@@ -237,40 +357,46 @@ class VideoTests(unittest.TestCase):
 
     def test_camera_ports_register_before_bridge_only_when_enabled(self):
         import yaml
-        device = m20_device()
 
         defaults = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
                 core = Mock()
-                nodes = SimpleNamespace(core=core, core_bridge=core, is_pro=True, robot=Mock(), close=Mock())
-                cfg = {**defaults}
+                nodes = SimpleNamespace(
+                    core=core, core_bridge=core, is_pro=True, robot=Mock(), close=Mock()
+                )
+                cfg = {**defaults, "gas_sensor": {"enabled": False}}
                 cfg["battery"] = {"enabled": False}
-                cfg["inspection_camera"] = {**cfg["inspection_camera"],
-                                            "enabled": enabled}
+                cfg["inspection_camera"] = {**cfg["inspection_camera"], "enabled": enabled}
                 image = SimpleNamespace(CompressedImage=type("CompressedImage", (), {}))
-                with patch.object(device, "M20Nodes", return_value=nodes), \
-                     patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), \
-                     patch.dict(sys.modules, {"sensor_msgs.msg": image}):
+                with (
+                    patch.object(device, "M20Nodes", return_value=nodes),
+                    patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True),
+                    patch.dict(sys.modules, {"sensor_msgs.msg": image}),
+                ):
                     plugins = device.build_plugins(cfg, "test", Mock())
                 ports = {call.args[1] for call in core.create_publisher.call_args_list}
                 self.assertEqual({"/test/lynx_m20/inspection_camera"} if enabled else set(), ports)
-                self.assertEqual({"inspection_camera"} if enabled else set(),
-                                 {p.name for p in plugins if isinstance(p, Camera)})
+                self.assertEqual(
+                    {"inspection_camera"} if enabled else set(),
+                    {p.name for p in plugins if isinstance(p, Camera)},
+                )
                 self.assertEqual("start", core.method_calls[-1][0])
 
     def test_pro_cameras_do_not_register_on_standard_model(self):
         import yaml
-        device = m20_device()
 
         cfg = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         cfg["battery"] = {"enabled": False}
         cfg["inspection_camera"]["enabled"] = True
         core = Mock()
-        nodes = SimpleNamespace(core=core, core_bridge=core, is_pro=False,
-                                robot=Mock(), close=Mock())
-        with patch.object(device, "M20Nodes", return_value=nodes), \
-             patch.dict(os.environ, {"M20_MODEL_VARIANT": "standard"}, clear=True):
+        nodes = SimpleNamespace(
+            core=core, core_bridge=core, is_pro=False, robot=Mock(), close=Mock()
+        )
+        with (
+            patch.object(device, "M20Nodes", return_value=nodes),
+            patch.dict(os.environ, {"M20_MODEL_VARIANT": "standard"}, clear=True),
+        ):
             plugins = device.build_plugins(cfg, "test", Mock())
         self.assertFalse(any(isinstance(plugin, Camera) for plugin in plugins))
         core.create_publisher.assert_not_called()

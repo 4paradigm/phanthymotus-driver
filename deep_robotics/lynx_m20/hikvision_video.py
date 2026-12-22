@@ -1,26 +1,32 @@
 """Continuous libav decode in a child process with credentials supplied on stdin."""
+
 import ipaddress
 import json
 import queue
+import struct
 import subprocess
 import sys
 import threading
 import time
 from urllib.parse import quote
 
-from hikvision_client import positive_id
+from deep_robotics.lynx_m20.hikvision_client import positive_id
 
 MAX_FRAME = 8 * 1024 * 1024
 # Physical input behind each card's channel family. Thermal can extend this map.
 CAMERA_INPUTS = {"inspection_camera": 1}
 
 
-def video_settings(cfg, *, require_transport=True):
+def video_settings(cfg: dict, *, require_transport: bool = True) -> tuple[dict, str, int, int]:
     if require_transport and cfg.get("allow_insecure_rtsp") is not True:
         raise ValueError("plaintext RTSP requires explicit allow_insecure_rtsp approval")
     settings = {}
-    for key, default, maximum in (("preview_width", 704, 2688), ("preview_height", 576, 1520),
-                                  ("target_fps", 25, 30), ("jpeg_quality", 5, 31)):
+    for key, default, maximum in (
+        ("preview_width", 704, 2688),
+        ("preview_height", 576, 1520),
+        ("target_fps", 25, 30),
+        ("jpeg_quality", 5, 31),
+    ):
         value = cfg.get(key, default)
         minimum = 2 if key in ("preview_width", "preview_height") else 1
         if type(value) is not int or not minimum <= value <= maximum:
@@ -40,72 +46,78 @@ def video_settings(cfg, *, require_transport=True):
 
 class Video:
     """One camera owns one decoder, one reader and one replaceable frame slot."""
+
     def __init__(self, cfg, credentials):
         settings, host, port, channel = video_settings(cfg)
         # libav opens the URL inside the child. Neither ps nor a subprocess
         # error can expose authentication. The child has no inherited stderr.
-        command = [sys.executable, __file__]
-        manifest = json.dumps({"settings": settings, "host": host, "port": port,
-                               "channel": channel, "credentials": credentials})
+        command = [sys.executable, "-m", "deep_robotics.lynx_m20.hikvision_video"]
+        manifest = json.dumps(
+            {
+                "settings": settings,
+                "host": host,
+                "port": port,
+                "channel": channel,
+                "credentials": credentials,
+            }
+        )
         self.pending = queue.Queue(maxsize=1)
         self.closed = threading.Event()
         self.close_lock = threading.Lock()
-        self.frames = self.overwritten = self.bytes = 0
+        self.frames = self.overwritten = 0
         self.started = time.monotonic()
         self.last = None
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, bufsize=0)
+        self.process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
         try:
             self.process.stdin.write(manifest.encode("utf-8"))
             self.process.stdin.close()
-            self.reader = threading.Thread(target=self._read, daemon=True, name=f"hikvision-video-{channel}")
+            self.reader = threading.Thread(
+                target=self._read, daemon=True, name=f"hikvision-video-{channel}"
+            )
             self.reader.start()
         except BaseException:
             self.close()
             raise
 
-    def _read(self):
-        buffer = bytearray()
+    def _read_exact(self, size: int) -> bytes:
+        data = bytearray()
+        while len(data) < size:
+            if self.closed.is_set():
+                raise EOFError
+            chunk = self.process.stdout.read(min(size - len(data), 65536))
+            if not chunk:
+                raise EOFError
+            data.extend(chunk)
+        return bytes(data)
+
+    def _read(self) -> None:
         try:
             while not self.closed.is_set():
-                chunk = self.process.stdout.read(65536)
-                if not chunk:
-                    break
-                buffer.extend(chunk)
-                while not self.closed.is_set():
-                    start = buffer.find(b"\xff\xd8")
-                    if start < 0:
-                        buffer[:] = buffer[-1:]
-                        break
-                    end = buffer.find(b"\xff\xd9", start + 2)
-                    if end < 0:
-                        if start:
-                            del buffer[:start]
-                        if len(buffer) > MAX_FRAME:
-                            return
-                        break
-                    frame = bytes(buffer[start:end + 2])
-                    del buffer[:end + 2]
-                    if len(frame) > MAX_FRAME:
-                        return
-                    captured = time.monotonic()
-                    self.frames += 1
-                    self.bytes += len(frame)
-                    self.last = captured
+                (size,) = struct.unpack("!I", self._read_exact(4))
+                if not 0 < size <= MAX_FRAME:
+                    return
+                frame = self._read_exact(size)
+                captured = time.monotonic()
+                self.frames += 1
+                self.last = captured
+                try:
+                    self.pending.put_nowait((frame, captured))
+                except queue.Full:
                     try:
-                        self.pending.put_nowait((frame, captured))
-                    except queue.Full:
-                        try:
-                            self.pending.get_nowait()
-                            self.overwritten += 1
-                        except queue.Empty:
-                            pass
-                        try:
-                            self.pending.put_nowait((frame, captured))
-                        except queue.Full:
-                            self.overwritten += 1
-        except (OSError, ValueError):
-            pass
+                        self.pending.get_nowait()
+                        self.overwritten += 1
+                    except queue.Empty:
+                        pass
+                    # The reader is the only producer.
+                    self.pending.put_nowait((frame, captured))
+        except (EOFError, OSError, ValueError):
+            return
 
     def next_frame(self, timeout=0.2):
         try:
@@ -123,42 +135,53 @@ class Video:
 
     def _close(self):
         self.closed.set()
-        if self.process.poll() is None:
-            try:
-                self.process.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                self.process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
+        try:
+            if self.process.poll() is None:
                 try:
-                    self.process.kill()
+                    self.process.terminate()
                 except ProcessLookupError:
                     pass
-                self.process.wait(timeout=1)
-        reader = getattr(self, "reader", None)
-        if reader:
-            reader.join(timeout=1)
-            if reader.is_alive():
-                raise RuntimeError("RTSP reader did not stop")
-        self.process.stdout.close()
-        if not self.process.stdin.closed:
-            self.process.stdin.close()
+                try:
+                    self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    try:
+                        self.process.kill()
+                    except ProcessLookupError:
+                        pass
+                    self.process.wait(timeout=1)
+            reader = getattr(self, "reader", None)
+            if reader and reader.ident is not None:
+                reader.join(timeout=1)
+                if reader.is_alive():
+                    raise RuntimeError("RTSP reader did not stop")
+        finally:
+            self.process.stdout.close()
+            if not self.process.stdin.closed:
+                self.process.stdin.close()
 
 
-def decode():
+def decode() -> None:
     """The only process importing libav; no impact on other Cards' logging."""
-    import av
     from fractions import Fraction
+
+    import av
 
     av.logging.set_level(av.logging.PANIC)
     data = json.loads(sys.stdin.buffer.read(16385))
     settings = data["settings"]
     user, password = (quote(value, safe="") for value in data["credentials"])
-    url = f'rtsp://{user}:{password}@{data["host"]}:{data["port"]}/Streaming/Channels/{data["channel"]}'
-    with av.open(url, format="rtsp", timeout=(4, 3),
-                 options={"rtsp_transport": "tcp", "allowed_media_types": "video",
-                          "analyzeduration": "200000", "probesize": "65536"}) as source:
+    url = f"rtsp://{user}:{password}@{data['host']}:{data['port']}/Streaming/Channels/{data['channel']}"
+    with av.open(
+        url,
+        format="rtsp",
+        timeout=(4, 3),
+        options={
+            "rtsp_transport": "tcp",
+            "allowed_media_types": "video",
+            "analyzeduration": "200000",
+            "probesize": "65536",
+        },
+    ) as source:
         stream = source.streams.video[0]
         stream.codec_context.thread_count = 2
         encoder = None
@@ -167,12 +190,15 @@ def decode():
         for frame in source.decode(stream):
             # Rate limiting discards excess frames and never repeats one.
             stamp = frame.time if frame.time is not None else time.monotonic()
-            bucket = int((stamp + .002) * settings["target_fps"])
+            bucket = int((stamp + 0.002) * settings["target_fps"])
             if last_bucket is not None and bucket == last_bucket:
                 continue
             last_bucket = bucket
-            ratio = min(1, settings["preview_width"] / frame.width,
-                        settings["preview_height"] / frame.height)
+            ratio = min(
+                1,
+                settings["preview_width"] / frame.width,
+                settings["preview_height"] / frame.height,
+            )
             width = max(2, int(frame.width * ratio) // 2 * 2)
             height = max(2, int(frame.height * ratio) // 2 * 2)
             if encoder is None or (encoder.width, encoder.height) != (width, height):
@@ -190,6 +216,7 @@ def decode():
                 raw = bytes(packet)
                 if len(raw) > MAX_FRAME:
                     raise ValueError("encoded frame too large")
+                sys.stdout.buffer.write(struct.pack("!I", len(raw)))
                 sys.stdout.buffer.write(raw)
                 sys.stdout.buffer.flush()
 

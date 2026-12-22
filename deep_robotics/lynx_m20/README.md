@@ -105,8 +105,8 @@ visible-light RTSP channel 102 as one `image/jpeg` output on
 `config`; no snapshot action or output is exposed. `preview_width` /
 `preview_height` bound the output without cropping or upscaling, `target_fps`
 caps the rate, and Core may push them through `config`. `jpeg_fallback` is off
-by default; when enabled it reports a degraded state. `thermal_camera` is a
-separate contribution (PR #764) and is not registered by this image.
+by default. When enabled it reports a degraded state. Camera metadata uses the
+last published JPEG dimensions, unknown until the first frame.
 
 The card is disabled in `config.yaml` and is not listed in `driver.yaml`'s
 static catalogue; when enabled it appears through the live MCP tool list.
@@ -127,8 +127,7 @@ Provision the root-owned directory
 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision` (mode 0700)
 once, containing `m20_hikvision.json` (`{"username": ..., "password": ...}`,
 mode 0600) and `m20_hikvision_device_cert.pem` (mode 0600).
-The directory is bound read-only to `/run/secrets` in both standard
-deployments and `run-pr-image.sh`. Existing installations can copy the two
+The directory is bound read-only to `/run/secrets/hikvision`. Existing installations can copy the two
 files here with the indicated permissions; host-path variables are no longer needed.
 If unprovisioned, Compose creates an empty directory; other cards still start.
 Never put credentials in YAML, `.env` or Git.

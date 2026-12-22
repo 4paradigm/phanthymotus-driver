@@ -11,7 +11,7 @@ import threading
 import time
 from array import array
 
-from basic_server import BasicServerClient
+from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -827,10 +827,10 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
-        from inspection_camera import build, camera_config
+        from deep_robotics.lynx_m20.hikvision_camera import Camera, camera_config
         camera_cfg = camera_config(config)
         if nodes.is_pro and camera_cfg.get("enabled") is True:
-            camera = build(nodes, namespace, camera_cfg)
+            camera = Camera(nodes, namespace, Camera.PREFIX, camera_cfg)
             camera.prepare_core()
             plugins.append(camera)
         nodes.core.start()
