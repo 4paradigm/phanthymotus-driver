@@ -28,17 +28,19 @@ DOF = len(ARM_JOINT_NAMES)
 ARM_JOINT_OFFSET = 4
 CARD_CONTROL_MODE = 3
 
-# Safety & streaming thresholds (initial conservative estimates verified on Kuavo 5-W #026 with ActuCore IK):
+# Safety & streaming thresholds (initial conservative estimates aligned with sibling arm servo cards):
 # - DEFAULT_EXPECTED_HZ (20 Hz) / MAX_HZ (50 Hz): estimated to match `/kuavo_arm_traj` ROS1 bridge rate
-#   and keep per-step interpolation smooth without saturating rosbridge (~20-30 Hz verified on #026).
-# - WATCHDOG_MS (300 ms): estimated (~6 missed frames at 20 Hz) before holding measured pose on stream stall.
-# - MAX_OBS_AGE_MS (500 ms): estimated staleness guard on upstream `obs_stamp_ms` from `joints` card (~10-50 Hz).
+#   and keep per-step interpolation smooth without saturating rosbridge.
+# - WATCHDOG_MS (250 ms): ~5 missed frames at 20 Hz before holding measured pose on stream stall.
+# - MAX_OBS_AGE_MS (300 ms): aligned with sibling arm servos (rm75/tianyi2.0) to cap observation staleness.
+# - MAX_COMMAND_TTL_MS (300 ms): caps upstream `ttl_ms` in both ControlSink and post-enable `_fresh()`.
 # - DEFAULT_MAX_SPEED_RAD_S (1.0 rad/s): conservative estimated cap (~57 deg/s, well below vendor joint peak);
 #   `max_delta_per_step = max_speed_rad_s / expected_hz` is derived directly from this cap.
 DEFAULT_EXPECTED_HZ = 20.0
 MAX_HZ = 50.0
-WATCHDOG_MS = 300
-MAX_OBS_AGE_MS = 500
+WATCHDOG_MS = 250
+MAX_OBS_AGE_MS = 300
+MAX_COMMAND_TTL_MS = 300
 DEFAULT_MAX_SPEED_RAD_S = 1.0
 # Fallback bounds exposed in info() before runtime model discovery completes;
 # live motion in _apply() still requires verified sensors.joint_bounds('arm').
@@ -103,6 +105,7 @@ def build_descriptor(
             'max_hz': MAX_HZ,
             'watchdog_ms': WATCHDOG_MS,
             'max_obs_age_ms': MAX_OBS_AGE_MS,
+            'max_command_ttl_ms': MAX_COMMAND_TTL_MS,
         },
         'force_torque': None,
         **({'urdf_topic': urdf_topic} if urdf_topic else {}),
@@ -425,18 +428,18 @@ class ArmServo:
             raise InterruptedError('arm servo superseded by stop')
 
     def _fresh(self) -> bool:
-        """Re-check active command TTL and obs age after a potentially slow start_motion enable wait."""
+        """Re-check active command TTL (capped at MAX_COMMAND_TTL_MS) and obs age after start_motion."""
         cmd = self._active_command
         if not isinstance(cmd, dict):
-            return True
+            return False
         now_ms = int(time.time() * 1000)
         try:
             stamp_ms = int(cmd['stamp_ms'])
-            ttl_ms = int(cmd['ttl_ms'])
+            ttl_ms = min(int(cmd['ttl_ms']), MAX_COMMAND_TTL_MS)
             obs_ms = int(cmd['obs_stamp_ms'])
         except (KeyError, TypeError, ValueError):
             return False
-        if stamp_ms + ttl_ms < now_ms:
+        if ttl_ms <= 0 or stamp_ms + ttl_ms < now_ms:
             return False
         if (now_ms - obs_ms) > MAX_OBS_AGE_MS:
             return False
@@ -457,12 +460,11 @@ class ArmServo:
         )
 
     def _hold_current_pose(self):
-        try:
-            measured = self._measured_arm_rad()
-        except Exception:
-            return
+        # Let stale/unavailable sensor reads propagate so preempt() marks motion_send_uncertain
+        # instead of silently finishing the lease without holding the arms.
+        measured = self._measured_arm_rad()
         if measured is None:
-            return
+            raise RuntimeError('missing measured arm joint_positions during hold')
         deg_values = [math.degrees(v) for v in measured]
         self._publish_arm_deg(deg_values)
         if self._sink is not None:
@@ -480,13 +482,8 @@ class ArmServo:
                 self._applied += 1
             return
 
-        # Fail-closed until runtime URDF + vendor arm bounds are verified.
-        bounds = self.bundle.sensors.joint_bounds('arm')
-        for i, (val, (lo, hi)) in enumerate(zip(values, bounds)):
-            if not (lo <= float(val) <= hi):
-                raise ValueError(
-                    f'arm joint {ARM_JOINT_NAMES[i]}={val:.4f} rad out of verified bounds [{lo:.4f}, {hi:.4f}]'
-                )
+        # Re-confirm runtime arm bounds remain verified (hard-limit enforcement itself lives in ControlSink).
+        self.bundle.sensors.joint_bounds('arm')
 
         # Re-validate live control state on every frame so external disable / mode drop stops streaming immediately.
         self.bundle.state.require_motion((CARD_CONTROL_MODE,))

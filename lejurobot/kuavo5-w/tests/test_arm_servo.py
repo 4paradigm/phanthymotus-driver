@@ -507,3 +507,41 @@ def test_stale_first_frame_after_slow_start_motion_holds_instead_of_publishing(m
             assert payload['position'][0] == pytest.approx(0.0, abs=1e-3)
     finally:
         servo.close()
+
+
+def test_fresh_caps_generous_upstream_ttl_and_fails_closed_without_command():
+    bundle = _FakeBundle(verified_bounds=True)
+    servo = ArmServo(bundle, _FakeNode(), config={'expected_hz': 20.0})
+    # Missing active command fails closed
+    assert servo._fresh() is False
+    # Upstream claims ttl_ms=10_000 ms, but stamp is 400 ms old (> MAX_COMMAND_TTL_MS=300 ms) -> rejected
+    old_ms = int(time.time() * 1000) - 400
+    servo._active_command = {'stamp_ms': old_ms, 'ttl_ms': 10_000, 'obs_stamp_ms': int(time.time() * 1000)}
+    assert servo._fresh() is False
+
+
+def test_hold_failure_during_preempt_propagates_and_marks_uncertain(monkeypatch):
+    """If sensors.joint_positions() raises during preempt(), do not swallow it silently."""
+    _String = _install_std_msgs(monkeypatch)
+    bundle = _FakeBundle(verified_bounds=True)
+    node = _FakeNode()
+    servo = ArmServo(bundle, node, config={'expected_hz': 20.0})
+    try:
+        assert servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
+        node.subscriptions[0].cb(_String(json.dumps(_cmd([0.02] * 14, seq=1))))
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not bundle.ros1.published:
+            time.sleep(0.02)
+        assert bundle.ros1.published
+
+        # Break joint_positions() right before preempt()
+        def _stale():
+            raise RuntimeError('joint feedback stale')
+
+        bundle.sensors.joint_positions = _stale
+        res = servo.dispatch('pause', {})
+        assert res['state'] == 'error'
+        assert bundle.state.motion_send_uncertain is True
+        assert bundle.state.motion_blocked is True
+    finally:
+        servo.close()
