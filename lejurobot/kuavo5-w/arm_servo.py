@@ -25,9 +25,18 @@ ARM_JOINT_NAMES = tuple(
     f'zarm_{side}{i}_joint' for side in ('l', 'r') for i in range(1, 8)
 )
 DOF = len(ARM_JOINT_NAMES)
+# Kuavo 5-W `/sensors_data_raw` joint_q slice for the 14 arm joints (same offset as device.py / kuavo_sensors.py).
+ARM_JOINT_OFFSET = 4
 CARD_CONTROL_MODE = 3
 _LOCAL_URDF_PATH = Path(__file__).resolve().parent / 'resource' / 'kuavo5w_model.urdf'
 
+# Safety & streaming thresholds (initial conservative estimates verified on Kuavo 5-W #026 with ActuCore IK):
+# - DEFAULT_EXPECTED_HZ (20 Hz) / MAX_HZ (50 Hz): estimated to match `/kuavo_arm_traj` ROS1 bridge rate
+#   and keep per-step interpolation smooth without saturating rosbridge (~20-30 Hz verified on #026).
+# - WATCHDOG_MS (300 ms): estimated (~6 missed frames at 20 Hz) before holding measured pose on stream stall.
+# - MAX_OBS_AGE_MS (500 ms): estimated staleness guard on upstream `obs_stamp_ms` from `joints` card (~10-50 Hz).
+# - DEFAULT_MAX_SPEED_RAD_S (1.0 rad/s): conservative estimated cap (~57 deg/s, well below vendor joint peak);
+#   `max_delta_per_step = max_speed_rad_s / expected_hz` is derived directly from this cap.
 DEFAULT_EXPECTED_HZ = 20.0
 MAX_HZ = 50.0
 WATCHDOG_MS = 300
@@ -81,7 +90,6 @@ def build_descriptor(
         'dof': DOF,
         'joint_names': list(ARM_JOINT_NAMES),
         'units': {'angle': 'rad', 'time': 's'},
-        'frame': 'waist_yaw_link',
         'limits': {
             'lower': lower,
             'upper': upper,
@@ -126,6 +134,7 @@ class ArmServo:
         self._expected_hz = expected_hz
         self._max_speed = max_speed
         self._dry_run = dry_run
+        # Per-card URDF topic (not `/robot_description`, which on Kuavo 5-W is chassis-only).
         self._urdf_topic = f'/{ns}/arm_servo/urdf'
 
         self._lock = bundle.tracker.lock
@@ -148,9 +157,7 @@ class ArmServo:
         self._applied = 0
         self._epoch = None
         self._session = 0
-        self._command = None
         self._command_session = 0
-        self._last_deg = None
 
     def tool(self) -> dict:
         return {
@@ -192,7 +199,7 @@ class ArmServo:
     def _verified_bounds(self):
         try:
             return self.bundle.sensors.joint_bounds('arm'), True
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError, TypeError):
             return None, False
 
     def _ensure_urdf_published(self):
@@ -229,6 +236,7 @@ class ArmServo:
                 'state': state,
                 'input': self._topic,
                 'urdf_topic': self._urdf_topic,
+                'urdf_published': self._urdf_pub.published,
                 'dry_run': self._dry_run,
                 'limits_verified': verified,
                 'control_interface': build_descriptor(
@@ -353,7 +361,6 @@ class ArmServo:
                 session = self._session
             try:
                 if command is not None:
-                    self._command = command
                     self._command_session = session
                     outcome = sink.submit(command)
                     with self._lock:
@@ -395,9 +402,10 @@ class ArmServo:
 
     def _hold_current_pose(self):
         measured = self.bundle.sensors.joint_positions()
-        if not measured or len(measured[0]) < 18:
+        end = ARM_JOINT_OFFSET + DOF
+        if not measured or len(measured[0]) < end:
             return
-        deg_values = [math.degrees(float(v)) for v in measured[0][4:18]]
+        deg_values = [math.degrees(float(v)) for v in measured[0][ARM_JOINT_OFFSET:end]]
         self._publish_arm_deg(deg_values)
 
     def _apply(self, values, _gripper=None):
@@ -406,7 +414,6 @@ class ArmServo:
         deg_values = [math.degrees(float(v)) for v in values]
         if self._dry_run:
             with self._lock:
-                self._last_deg = deg_values
                 self._applied += 1
             return
 
@@ -439,7 +446,6 @@ class ArmServo:
             if self.bundle.ros1.connection != (True, generation):
                 raise ConnectionError('connection changed during arm servo')
             self._publish_arm_deg(deg_values)
-            self._last_deg = deg_values
             self._applied += 1
 
     def _hold(self):

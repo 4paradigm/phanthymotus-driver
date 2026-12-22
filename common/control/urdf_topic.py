@@ -12,8 +12,11 @@ on machines without a ROS 2 installation.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Callable
+
+log = logging.getLogger(__name__)
 
 
 def qos_latched():
@@ -50,10 +53,15 @@ class LatchedUrdfPublisher:
         self._urdf_getter = urdf_getter
         self._publisher = None
         self._published = False
+        self._last_error: str | None = None
 
     @property
     def published(self) -> bool:
         return self._published
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
 
     def read_urdf(self) -> str:
         """Read URDF XML from the runtime getter first, falling back to `urdf_path`."""
@@ -89,6 +97,9 @@ class LatchedUrdfPublisher:
             msg.data = xml
             self._publisher.publish(msg)
             self._published = True
+            self._last_error = None
             return True
-        except Exception:
+        except Exception as exc:
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            log.warning("Failed to publish latched URDF on %s: %s", self.topic, self._last_error)
             return False

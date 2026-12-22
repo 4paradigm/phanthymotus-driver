@@ -160,7 +160,7 @@ def test_descriptor_and_tool_contract():
     assert desc['mode'] == 'joint_position'
     assert desc['dof'] == 14
     assert desc['joint_names'] == list(ARM_JOINT_NAMES)
-    assert desc['frame'] == 'waist_yaw_link'
+    assert 'frame' not in desc
     assert desc['urdf_ref'] == 'model'
     assert [g['name'] for g in desc['groups']] == ['arm_l', 'arm_r']
 
@@ -170,7 +170,9 @@ def test_descriptor_and_tool_contract():
     assert tool['type'] == 'actuator'
     assert tool['topic_in'][0]['format'] == 'control/joint'
     assert 'topic_out' not in tool
-    assert servo.info()['urdf_topic'] == '/kuavo/arm_servo/urdf'
+    info = servo.info()
+    assert info['urdf_topic'] == '/kuavo/arm_servo/urdf'
+    assert 'urdf_published' in info
     assert 'info' in tool['inputSchema']['properties']['action']['enum']
     assert tool['inputSchema']['x-hooks']['on_interrupt_all']['action'] == 'pause'
 
@@ -265,3 +267,115 @@ def test_info_exposes_urdf_topic_and_publishes_latched_urdf(monkeypatch):
     assert len(urdf_pubs) == 1
     assert len(urdf_pubs[0].messages) == 1
     assert '<robot' in urdf_pubs[0].messages[0].data
+    assert info['urdf_published'] is True
+
+
+def test_watchdog_expiry_holds_measured_pose_and_releases_lease(monkeypatch):
+    _String = _install_std_msgs(monkeypatch)
+    bundle = _FakeBundle(verified_bounds=True)
+    # Place distinct measured arm angles at slice [4:18] so hold publish is verifiable
+    bundle.sensors.positions = [0.0] * 4 + [0.25] * 7 + [-0.25] * 7 + [0.0] * 2
+    node = _FakeNode()
+    servo = ArmServo(bundle, node, config={'expected_hz': 20.0, 'max_speed_rad_s': 2.0})
+    try:
+        assert servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
+        node.subscriptions[0].cb(_String(json.dumps(_cmd([0.05] * 14, seq=1))))
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not bundle.ros1.published:
+            time.sleep(0.02)
+        assert bundle.ros1.published
+        assert 'arms' in bundle.tracker._active
+
+        # Stop sending new commands -> watchdog / command expiry fires _hold()
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and 'arms' in bundle.tracker._active:
+            time.sleep(0.02)
+        assert 'arms' not in bundle.tracker._active
+        assert servo._lease is None
+        # Last published frame must hold the measured pose (deg)
+        _, _, hold_payload = bundle.ros1.published[-1]
+        assert hold_payload['position'][0] == pytest.approx(math.degrees(0.25), abs=1e-3)
+        assert hold_payload['position'][7] == pytest.approx(math.degrees(-0.25), abs=1e-3)
+        assert any(item[3] == 'cancelled' and item[4] == {'reason': 'servo_hold'} for item in bundle.tracker.finished)
+    finally:
+        servo.close()
+
+
+def test_resume_refuses_while_arms_busy(monkeypatch):
+    _install_std_msgs(monkeypatch)
+    bundle = _FakeBundle(verified_bounds=True)
+    node = _FakeNode()
+    servo = ArmServo(bundle, node, config={'expected_hz': 20.0})
+    try:
+        # Another arm action owns the 'arms' channel when arm_servo starts
+        bundle.tracker._active['arms'] = 'arm-99'
+        started = servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})
+        assert started['state'] == 'ready'
+        assert started['stream_state'] == 'paused'
+
+        # resume must refuse while 'arms' is busy
+        resumed = servo.dispatch('resume', {})
+        assert resumed['state'] == 'error'
+        assert 'busy' in resumed['error'].lower()
+
+        # Once 'arms' is free, resume succeeds
+        bundle.tracker._active.pop('arms', None)
+        resumed_ok = servo.dispatch('resume', {})
+        assert resumed_ok['state'] == 'running'
+    finally:
+        servo.close()
+
+
+def test_arm_card_preempts_arm_servo_via_bundle_dispatch(monkeypatch):
+    """Explicit `arm` commands in KuavoBundle.dispatch must preempt `arm_servo`."""
+    import ast
+    import __future__
+
+    _install_std_msgs(monkeypatch)
+    bundle = _FakeBundle(verified_bounds=True)
+    node = _FakeNode()
+    servo = ArmServo(bundle, node, config={'expected_hz': 20.0})
+    bundle.arm_servo = servo
+    bundle.base_servo = types.SimpleNamespace(preempt=lambda: None, dispatch=lambda a, kw: {'state': 'idle'})
+    arm_calls = []
+    arm_plugin = types.SimpleNamespace(
+        PREFIX='arm',
+        dispatch=lambda action, args: arm_calls.append((action, args)) or {'ok': True},
+    )
+    bundle.plugins = [arm_plugin]
+    bundle.sensors = types.SimpleNamespace(
+        **{
+            'joint_bounds': bundle.sensors.joint_bounds,
+            'joint_positions': bundle.sensors.joint_positions,
+            'dispatch': lambda *a: None,
+        }
+    )
+    bundle.peripherals = types.SimpleNamespace(dispatch=lambda *a: None)
+    bundle.speaker = types.SimpleNamespace(PREFIX='speaker')
+    bundle.microphones = types.SimpleNamespace(dispatch=lambda *a: None)
+    bundle.spatial = types.SimpleNamespace(PREFIX='controlled_spatial')
+    bundle.spatial_map = types.SimpleNamespace(PREFIX='spatial_map')
+    bundle.ensure_live_discovery = lambda: None
+    bundle._enabled = {'arm', 'arm_servo'}
+    bundle._closing = False
+
+    # Extract KuavoBundle.dispatch from device.py without ROS imports
+    tree = ast.parse((KUAVO_DIR / 'device.py').read_text(encoding='utf-8'))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'KuavoBundle')
+    dispatch_fn = next(m for m in cls.body if isinstance(m, ast.FunctionDef) and m.name == 'dispatch')
+    ns: dict = {'PERIPHERAL_CARDS': (), 'SENSOR_CARDS': (), '_safe_log': lambda x: str(x)}
+    code = compile(ast.Module(body=[dispatch_fn], type_ignores=[]), str(KUAVO_DIR / 'device.py'), 'exec',
+                   flags=__future__.annotations.compiler_flag)
+    exec(code, ns)
+
+    try:
+        assert servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
+        assert servo.info()['state'] == 'running'
+
+        # Sending an explicit `arm` set command must preempt arm_servo into paused state
+        reply = ns['dispatch'](bundle, 'arm', {'action': 'set', 'positions': [0.0] * 14})
+        assert reply == {'ok': True}
+        assert servo.info()['state'] == 'paused'
+        assert arm_calls == [('set', {'positions': [0.0] * 14})]
+    finally:
+        servo.close()
