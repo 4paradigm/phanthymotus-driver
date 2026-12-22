@@ -109,9 +109,9 @@ class GasSensorPlugin:
             self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
 
     def start(self):
-        # The bundle starts every card after publishers are registered.  The
-        # relay is exclusive, so this is the only place the receiver opens.
-        return self._open()
+        # DriverBundle.start_all() does not acquire the dispatch lock.
+        with self.lifecycle_lock:
+            return self._open()
 
     def _telemetry(self):
         with self.lock:
@@ -215,65 +215,83 @@ class GasSensorPlugin:
                 if self.cancel.is_set():
                     return {"state": "error", "error": "gas worker still stopping"}
                 return self._info()
-            if not self.exclusive_authorized:
-                # The bundle has already prepared the lane; report why it has no readings.
-                if self.publisher is not None:
-                    try:
-                        self._publish()
-                    except Exception:
-                        self.error = "gas blocked status publication failed"
-                return self._info()
-            self.prepare_publisher()
-            self._clear_sample()
-            self.cancel.clear()
-            try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            except OSError:
-                return {"state": "error", "error": "gas relay unavailable"}
-            try:
-                sock.settimeout(0.25)
-                sock.connect((self.cfg.get("host", "127.0.0.1"), self.cfg.get("udp_port", 8686)))
+            blocked = not self.exclusive_authorized
+        if blocked:
+            # The bundle has already prepared the lane; report why it has no readings.
+            if self.publisher is not None:
                 try:
-                    sock.send(b"read")
-                except (ConnectionRefusedError, ConnectionResetError):
-                    # The worker retries registration after the usual silence interval.
-                    pass
-                self.worker = threading.Thread(
-                    target=self._loop, args=(sock,), name="m20-gas_sensor-receiver", daemon=True)
-                self.worker.start()
-            except (OSError, RuntimeError):
-                self.worker = None
-                sock.close()
-                return {"state": "error", "error": "gas relay unavailable"}
+                    self._publish()
+                except Exception:
+                    with self.lock:
+                        self.error = "gas blocked status publication failed"
             return self._info()
+
+        # Resource acquisition and publisher creation happen outside the state lock.
+        self.prepare_publisher()
+        self._clear_sample()
+        self.cancel.clear()
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(0.25)
+            sock.connect((self.cfg.get("host", "127.0.0.1"), self.cfg.get("udp_port", 8686)))
+            try:
+                sock.send(b"read")
+            except (ConnectionRefusedError, ConnectionResetError):
+                # The worker retries registration after the usual silence interval.
+                pass
+            worker = threading.Thread(
+                target=self._loop, args=(sock,), name="m20-gas_sensor-receiver", daemon=True)
+            with self.lock:
+                if self.cancel.is_set():
+                    sock.close()
+                    return {"state": "error", "error": "gas start cancelled"}
+                self.worker = worker
+            worker.start()
+        except (OSError, RuntimeError):
+            with self.lock:
+                self.worker = None
+            if sock is not None:
+                sock.close()
+            return {"state": "error", "error": "gas relay unavailable"}
+        return self._info()
 
     def stop(self):
         with self.lifecycle_lock:
             self.cancel.set()
-            worker = self.worker
+            with self.lock:
+                worker = self.worker
+                if worker is not None:
+                    self._stop_pending = True
+
+            # Join without the sample lock so info() and the receiver can finish.
             if worker is not None:
-                self._stop_pending = True
-                # The receiver owns the socket. Its read timeout bounds cancellation.
                 worker.join(1)
                 if worker.is_alive():
                     with self.lock:
                         self.error = "gas worker has not stopped; retry stop"
                     return {"state": "error", "error": self.error}
-                self._stop_needs_publish = True
+
             with self.lock:
                 self.worker = None
-                self._clear_sample()
-                if self._stop_needs_publish:
-                    try:
-                        self._publish(stopped=True)
-                    except Exception:
+                self.sample = None
+                self.received_mono = None
+                needs_publish = worker is not None
+                self._stop_needs_publish = needs_publish
+
+            if needs_publish:
+                try:
+                    self._publish(stopped=True)
+                except Exception:
+                    with self.lock:
                         self.error = "gas stopped state publication failed"
-                        return {**self._info(), "error": self.error}
-                    self._stop_needs_publish = False
+                    return {**self._info(), "error": self.error}
+
             with self.lock:
+                self._stop_needs_publish = False
                 self._stop_pending = False
                 self.error = None
-                return {**self._info(), "state": "idle"}
+            return {**self._info(), "state": "idle"}
 
     def dispatch(self, action, args):
         # Serialize lifecycle calls without holding the sample lock across join.
@@ -281,4 +299,4 @@ class GasSensorPlugin:
             with self.lifecycle_lock: return self._open()
         if action == "stop": return self.stop()
         if action in ("info", self.PREFIX): return self._info()
-        return None
+        raise ValueError(f"Unsupported gas_sensor action: {action}")
