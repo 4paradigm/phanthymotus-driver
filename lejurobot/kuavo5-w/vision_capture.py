@@ -96,6 +96,9 @@ class VisionCapturePlugin:
     def __init__(self, peripherals, cameras):
         self._peripherals = peripherals
         self._cameras = tuple(cameras)
+        # Encoder probing may start a subprocess. Resolve before publishing
+        # the card so no request or lifecycle lock waits for that probe.
+        self._encoder_executable = ffmpeg_executable()
         self._root = Path(os.environ.get('KUAVO_DATA_DIR', '/opt/phanthy-motus/data')) / self.PREFIX
         self._output = self._root / ARCHIVE_SUBDIR
         self._recorder = archive.RecordingSlot(self.PREFIX, notify=self._notify_recording)
@@ -177,7 +180,7 @@ class VisionCapturePlugin:
                 active = None
         result = archive.ok('idle' if self._stopped.is_set() else 'ready',
                           camera=self._cameras[0], cameras=self._sources(),
-                          output_dir=str(self._output), encoder_available=bool(ffmpeg_executable()),
+                          output_dir=str(self._output), encoder_available=bool(self._encoder_executable),
                           fps=FPS, max_duration_s=MAX_DURATION_S, active_recording=active,
                           last_capture=capture, last_recording=last)
         stop_error = self._stop_error
@@ -270,7 +273,7 @@ class VisionCapturePlugin:
                 return archive.error('STOPPED', '请先启动 vision_capture')
             if not self._peripherals.rgb_frame(camera)[0]:
                 return archive.error('CAMERA_UNAVAILABLE', f'请先启动 {camera} 相机卡')
-            executable = ffmpeg_executable()
+            executable = self._encoder_executable
             if not executable:
                 return archive.error('ENCODER_UNAVAILABLE', 'Recording requires ffmpeg')
             reply = self._recorder.start(

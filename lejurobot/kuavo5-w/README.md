@@ -832,6 +832,8 @@ Linux ARM64 独立编码器包，与 A3 使用同一锁文件。即使基础镜�
 两款驱动均通过 `common.ffmpeg.ffmpeg_executable()` 定位编码器，优先使用 wheel 的可执行文件。
 开发环境缺少可用 wheel 时，再查找 PATH；两者都缺失则报告 `ENCODER_UNAVAILABLE`。
 卡片直接执行解析后的路径，使用 wheel 时无需创建 `/usr/local/bin/ffmpeg` 链接。
+库瓦索卡片在初始化时定位一次并缓存编码器，状态查询和录制受理使用该缓存。
+安装或更换编码器后需重启驱动使其生效。
 容器内 `du -sk /usr/local/lib/python3.10/dist-packages/imageio_ffmpeg*` 测得包目录为
 127,944 KiB（约 124.95 MiB），其中编码器可执行文件为 130,865,896 字节。
 该值表示解包后的编码器目录占用，完整镜像的压缩层增量另行测量。

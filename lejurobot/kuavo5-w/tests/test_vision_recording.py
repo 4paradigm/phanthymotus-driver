@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -25,12 +26,18 @@ class RecordingTests(unittest.TestCase):
         env = patch.dict(os.environ, KUAVO_DATA_DIR=root.name, PHANTHY_CHANNEL_OUTPUT_DIR='/channel')
         env.start()
         self.addCleanup(env.stop)
-        self.bundle = driver.KuavoBundle({'host_runtime': {'enabled': False}}, 'test', FakeRos1(), FakeNode())
-        self.bundle.dispatch('camera_head', {'action': 'start'})
         self.events = []
         notify = patch.object(vision.archive, 'acp_notify', side_effect=lambda *args, **kw: self.events.append(args))
         notify.start()
         self.addCleanup(notify.stop)
+        with patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg'):
+            self.make_bundle()
+
+    def make_bundle(self):
+        if hasattr(self, 'bundle'):
+            self.bundle.close()
+        self.bundle = driver.KuavoBundle({'host_runtime': {'enabled': False}}, 'test', FakeRos1(), FakeNode())
+        self.bundle.dispatch('camera_head', {'action': 'start'})
         self.addCleanup(self.bundle.close)
 
     def call(self, action, **args):
@@ -62,6 +69,8 @@ class RecordingTests(unittest.TestCase):
         for camera in ('camera_depth', 'camera_right', '../foo'):
             self.assertEqual(self.call('record_video', camera=camera)['state'], 'error')
         with patch.object(vision, 'ffmpeg_executable', return_value=None):
+            self.make_bundle()
+            self.assertFalse(self.call('info')['encoder_available'])
             self.assertEqual(self.call('record_video')['code'], 'ENCODER_UNAVAILABLE')
         self.assertFalse(self.events)
         self.assertFalse(self.videos.exists())
@@ -69,18 +78,45 @@ class RecordingTests(unittest.TestCase):
     def test_wheel_encoder_without_a_path_entry_is_used_for_recording(self):
         executable = '/site/imageio_ffmpeg/binaries/ffmpeg'
         wheel = types.SimpleNamespace(get_ffmpeg_exe=lambda: executable)
-        with patch.dict(sys.modules, imageio_ffmpeg=wheel), self.simulated_frames(), \
+        with patch.dict(sys.modules, imageio_ffmpeg=wheel), \
                 patch('shutil.which', return_value=None) as lookup, \
                 patch.object(vision.subprocess, 'Popen', side_effect=OSError('test launch failure')) as spawn:
-            self.assertTrue(self.call('info')['encoder_available'])
-            aid = self.admit()
-            self.bundle.action_response_sent(aid)
-            self.assertEqual(self.event(aid, 'error')['message'], 'test launch failure')
-            self.assertEqual(spawn.call_args.args[0][0], executable)
-            lookup.assert_not_called()
+            self.make_bundle()
+            with self.simulated_frames():
+                self.assertTrue(self.call('info')['encoder_available'])
+                aid = self.admit()
+                self.bundle.action_response_sent(aid)
+                self.assertEqual(self.event(aid, 'error')['message'], 'test launch failure')
+                self.assertEqual(spawn.call_args.args[0][0], executable)
+                lookup.assert_not_called()
 
-    @patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg')
-    def test_odd_resolution_is_reported_without_starting_encoder(self, _):
+    def test_cached_encoder_keeps_requests_and_cancellation_out_of_resolver(self):
+        with patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg') as initial_probe:
+            self.make_bundle()
+            initial_probe.assert_called_once()
+        release = threading.Event()
+
+        def stalled_probe():
+            release.wait(5)
+            return '/fake/ffmpeg'
+
+        with patch.object(vision, 'ffmpeg_executable', side_effect=stalled_probe) as resolve, \
+                ThreadPoolExecutor(2) as pool:
+            try:
+                info = pool.submit(self.call, 'info').result(timeout=2)
+                self.assertTrue(info['encoder_available'])
+                reply = pool.submit(self.call, 'record_video', duration_s=300).result(timeout=2)
+                self.assertEqual(reply['state'], 'queued')
+                aid = reply['action_id']
+                self.bundle.action_response_sent(aid)
+                self.assertEqual(pool.submit(self.call, 'cancel').result(timeout=2)['state'], 'idle')
+                self.event(aid, 'cancelled')
+                self.assertEqual(pool.submit(self.call, 'stop').result(timeout=2), {'state': 'idle'})
+                resolve.assert_not_called()
+            finally:
+                release.set()
+
+    def test_odd_resolution_is_reported_without_starting_encoder(self):
         with self.simulated_frames(width=641), patch.object(vision.subprocess, 'Popen') as spawn:
             aid = self.admit()
             self.bundle.action_response_sent(aid)
@@ -90,8 +126,7 @@ class RecordingTests(unittest.TestCase):
             spawn.assert_not_called()
         self.assertFalse(list(self.videos.iterdir()))
 
-    @patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg')
-    def test_fast_failure_waits_for_admission_and_busy_reply_cannot_release_it(self, _):
+    def test_fast_failure_waits_for_admission_and_busy_reply_cannot_release_it(self):
         with patch('shutil.disk_usage') as usage:
             usage.return_value.free = 0
             aid = self.admit()
@@ -104,8 +139,7 @@ class RecordingTests(unittest.TestCase):
             self.bundle.action_response_sent(aid)
             self.assertEqual(self.event(aid, 'error')['code'], 'INSUFFICIENT_STORAGE')
 
-    @patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg')
-    def test_five_minute_disk_budget_matches_ffmpeg_limit(self, _):
+    def test_five_minute_disk_budget_matches_ffmpeg_limit(self):
         limit = vision._video_limit(300)
         self.assertEqual(limit, vision.MAX_VIDEO_BYTES)
         self.assertEqual(limit, 128 * 1024**2)
@@ -127,8 +161,7 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual(command[command.index('-fs') + 1], str(limit))
         self.assertFalse(list(self.videos.iterdir()))
 
-    @patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg')
-    def test_encoder_backpressure_reports_camera_and_cleans_up(self, _):
+    def test_encoder_backpressure_reports_camera_and_cleans_up(self):
         reader, writer = MagicMock(), MagicMock()
         writer.sendall.side_effect = vision.socket.timeout('timed out')
         with self.simulated_frames(), \
@@ -144,8 +177,7 @@ class RecordingTests(unittest.TestCase):
             spawn.return_value.terminate.assert_called_once()
         self.assertFalse(list(self.videos.iterdir()))
 
-    @patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg')
-    def test_exact_size_limit_requires_all_requested_frames(self, _):
+    def test_exact_size_limit_requires_all_requested_frames(self):
         # FFmpeg can exit successfully even if -fs cut off the recording.
         def launch(command, **kwargs):
             Path(command[-1]).write_bytes(b'x' * size)
@@ -175,8 +207,7 @@ class RecordingTests(unittest.TestCase):
                     self.assertEqual(result['code'], 'RECORD_FAILED')
                     self.assertFalse(list(self.videos.iterdir()))
 
-    @patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg')
-    def test_cancel_interrupts_first_frame_wait_and_removes_only_its_own_file(self, _):
+    def test_cancel_interrupts_first_frame_wait_and_removes_only_its_own_file(self):
         self.videos.mkdir(parents=True)
         older = self.videos / 'older.mp4'
         older.write_bytes(b'old')
@@ -199,8 +230,7 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(older.read_bytes(), b'old')
         self.assertEqual(self.call('info')['state'], 'ready')
 
-    @patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg')
-    def test_shutdown_drains_recording_even_if_encoder_writes_after_stop(self, _):
+    def test_shutdown_drains_recording_even_if_encoder_writes_after_stop(self):
         writing = threading.Event()
 
         def encode(session, source, output, limit, executable):
@@ -216,8 +246,7 @@ class RecordingTests(unittest.TestCase):
         self.event(aid, 'cancelled')
         self.assertFalse(list(self.videos.iterdir()))
 
-    @patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg')
-    def test_stop_timeout_blocks_restart_until_the_old_thread_exits(self, _):
+    def test_stop_timeout_blocks_restart_until_the_old_thread_exits(self):
         plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'vision_capture')
         for action in ('stop', 'cancel'):
             with self.subTest(action=action):
@@ -255,6 +284,7 @@ class RecordingTests(unittest.TestCase):
 
     @unittest.skipUnless(vision.ffmpeg_executable(), 'needs ffmpeg with libx264')
     def test_real_encoder_and_decode(self):
+        self.make_bundle()
         image = self.image()
         publish = vision.archive.publish_file
 
@@ -282,8 +312,7 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(self.call('delete', name=path.name)['state'], 'deleted')
         self.assertFalse(list(self.videos.iterdir()))
 
-    @patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg')
-    def test_permission_failure_does_not_publish_or_leave_a_partial_clip(self, _):
+    def test_permission_failure_does_not_publish_or_leave_a_partial_clip(self):
         def encode(session, source, output, limit, executable):
             Path(output).write_bytes(b'finished clip')
 
@@ -300,6 +329,7 @@ class RecordingTests(unittest.TestCase):
 
     @unittest.skipUnless(vision.ffmpeg_executable(), 'needs ffmpeg with libx264')
     def test_stop_during_encoding_reaps_ffmpeg_and_does_not_publish(self):
+        self.make_bundle()
         image = self.image()
         started = threading.Event()
         processes = []
@@ -323,6 +353,7 @@ class RecordingTests(unittest.TestCase):
 
     @unittest.skipUnless(vision.ffmpeg_executable(), 'needs ffmpeg with libx264')
     def test_frozen_frame_cannot_become_a_successful_recording(self):
+        self.make_bundle()
         image = self.image()
         frame = None
 
