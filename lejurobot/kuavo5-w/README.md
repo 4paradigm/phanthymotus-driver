@@ -825,8 +825,9 @@ Dockerfile 已按此布局配置，并将部署片段放入镜像 `/deploy/servi
 基础镜像已提供 `python3-pip`；Dockerfile 仅在缺失时安装 ROS2 FastDDS RMW、`std_msgs` 和 `sensor_msgs`，
 并条件补充openssh-client/sshpass，分别用于DDS participant、遥测/图像及跨机自动部署。
 `vision_capture` 在容器内用 FFmpeg 编码 H.264。
-如果基础镜像缺少 FFmpeg，构建时从 `PYPI_MIRROR` 安装 `common/requirements.media.lock` 锁定版本和 SHA-256 的
-Linux ARM64 独立编码器包，构建时用一帧测试图检查 libx264。
+构建时始终从 `PYPI_MIRROR` 按 `common/requirements.media.lock` 安装锁定版本和 SHA-256 的
+Linux ARM64 独立编码器包，与 A3 使用同一锁文件。即使基础镜像已有 FFmpeg，
+也将 `/usr/local/bin/ffmpeg` 指向该包的编码器，检查命令解析路径，并用一帧测试图检查 libx264。
 容器内 `du -sk /usr/local/lib/python3.10/dist-packages/imageio_ffmpeg*` 测得包目录为
 127,944 KiB（约 124.95 MiB），其中编码器可执行文件为 130,865,896 字节。
 该值表示解包后的编码器目录占用，完整镜像的压缩层增量另行测量。

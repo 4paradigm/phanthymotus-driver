@@ -33,14 +33,15 @@ RUN set -eu; \
     python3 -c 'import yaml, websocket'
 # vision_capture only needs the executable. The self-contained ARM64 wheel
 # avoids installing Ubuntu's graphics stack on a headless robot.
+# Always install the shared lock and select that encoder, matching A3 even
+# when a newer ros-base already has an ffmpeg executable.
 COPY common/requirements.media.lock /tmp/kuavo-requirements.media.lock
 RUN set -eu; \
-    if ! command -v ffmpeg >/dev/null; then \
-        pip3 install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
-            -i ${PYPI_MIRROR} -r /tmp/kuavo-requirements.media.lock; \
-        ln -s "$(python3 -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" /usr/local/bin/ffmpeg; \
-    fi; \
+    pip3 install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
+        -i ${PYPI_MIRROR} -r /tmp/kuavo-requirements.media.lock; \
+    ln -sf "$(python3 -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" /usr/local/bin/ffmpeg; \
     rm /tmp/kuavo-requirements.media.lock; \
+    test "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg; \
     ffmpeg -nostdin -v error -f lavfi -i color=size=16x16 -frames:v 1 -c:v libx264 -f null -
 # The existing ros-base audio_msgs overlay is shared with Agent Core; reuse it.
 RUN /bin/bash -c 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && python3 -c "from audio_msgs.msg import AudioChunk"'
