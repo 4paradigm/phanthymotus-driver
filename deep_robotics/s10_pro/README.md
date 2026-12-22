@@ -194,18 +194,34 @@ on output 0. The table uses the default `s10_pro` namespace.
    Check `pose_source` and `sample_timestamps_ms.pose` for LIO updates.
    The first snapshot appears after the first MotionInfo message.
 
+### Which contract applies to each output?
+
+`info.odom_interface.topic` identifies output 0 by its actual topic, including
+the configured namespace. Only this output implements `motus.odom/1`.
+Its `pose` stays null even when LIO is available, so `pose_drift: none`
+describes the absence of a pose on this port. Output 1 shows an LIO estimate
+that can drift. Use `pose_source` and `frame_id` from that snapshot when
+interpreting its position.
+
+Output 1 keeps the 22 top-level fields of Tianyi 2.0's `loco_state` so the
+same monitor layout can display both robots. The S10 adapter uses MotionInfo,
+the existing body IMU feed and LIO. It preserves the S10 motion thresholds
+and the measured coordinate frame. The nested `imu.availibilityBitMap` uses
+Tianyi's spelling and bit assignments to flag valid fields in this snapshot.
+The adapter omits `imu.uptime_ms` because the S10 feed has no equivalent
+uptime. The standalone IMU stream keeps its original field names.
+
 ### Timing and availability
 
-The `odom_interface` declaration describes only output 0.
-`pose_drift: none` means output 0 carries no pose. LIO on output 1 can drift.
 The nominal MotionInfo stream is 20 Hz (50 ms median interval on the S10
 test unit). The 10 Hz acceleration settings apply to command generation.
 
-`info.odom_interface.timing.stamp_source` is a live observation of the most
-recent velocity sample. It starts at `received` and may change on each frame.
-`resolve_stamp_ms` uses `robot` for an accepted robot clock and `received`
-for a missing or skewed stamp. Consumers should use each message's `stamp_ms`
-and `vendor.stamp_source` even if they cached the interface at startup.
+Consumers can cache the interface at startup. Its `timing.stamp_source`
+stays at `received` to declare the host receipt clock available as a fallback.
+For each velocity sample, use `stamp_ms` and read `vendor.stamp_source` for
+the actual clock. `resolve_stamp_ms` keeps a usable robot timestamp
+(`robot`) and falls back to receipt time (`received`) for a missing or
+skewed timestamp.
 
 The `info` action reports outputs in wire order, sample age, observed rates
 and errors. If the second publisher cannot start, only output 0 is listed.
@@ -260,9 +276,13 @@ distances from the origin. If LIO stops, `errors.length` reports
 start a new measurement. Travel during the gap is excluded.
 
 - `length` sums horizontal LIO steps of at least 2 cm from the last accepted
-  point. Only one source contributes at a time. The driver checkpoints
-  changes to `/opt/phanthy-motus/data/s10_pro/lio_mileage.json` once a second
-  and on clean shutdown. Override with `S10_LIO_MILEAGE_FILE` and keep the
+  point. Only one source contributes at a time. A slow movement can reach
+  this threshold across several samples. The `stationary` label does not
+  freeze the total, so a position fluctuation of 2 cm or more can also count.
+- The driver saves changes to `/opt/phanthy-motus/data/s10_pro/lio_mileage.json`
+  once a second and attempts a final save on shutdown. Shutdown waits up to
+  one second for the reader, so a slow write may leave the final increment
+  unsaved. Override the path with `S10_LIO_MILEAGE_FILE` and keep the
   directory on a persistent volume to retain totals across deployments.
   The adjacent `.lock` file stays on disk. Its OS lock permits a single writer.
   If a save fails after initialization, the in-memory total keeps updating.
@@ -277,6 +297,17 @@ start a new measurement. Travel during the gap is excluded.
   0.35 rad and the clock intervals agree within 200 ms. Longer outages,
   source changes and discontinuities start a new segment. Mileage excludes
   the gap in both cases.
+
+### Publishing cost
+
+The second output adds one CoreBridge publisher process per driver instance.
+Each output has its own one-message queue. Keeping them separate prevents
+a new JSON snapshot from replacing a pending velocity message. The driver
+enqueues the velocity first, then builds and serializes the snapshot.
+This uses additional CPU and memory. The LIO reader runs in a separate
+thread that starts only when the driver discovers a matching LIO topic.
+It keeps the latest high-rate pose with its own timestamp. Averaging
+positions across a turn would smooth the path used to compute mileage.
 
 ## Runtime
 

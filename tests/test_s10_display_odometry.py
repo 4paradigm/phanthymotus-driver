@@ -595,6 +595,9 @@ def test_velocity_health_is_independent_of_optional_pose(rig):
     rig.nodes.robot.count_publishers = lambda topic: 2 if topic == "/MOTION_INFO" else 1
     q = rig.send(0)
     info = odom_info(rig)
+    interface = info["odom_interface"]
+    assert interface["topic"] == OUTPUTS[0]["topic"]
+    assert interface["pose_drift"] == "none"
     assert info["state"] == "running" and info["velocity_available"]
     assert not info["pose_available"] and not info["available"] and not q["available"]
     assert last(rig.nodes, "odom")["twist"][0] == -.2
@@ -605,12 +608,16 @@ def test_velocity_health_is_independent_of_optional_pose(rig):
     rig.send(100, pose(100), LIO)
     info = odom_info(rig)
     assert info["state"] == "running" and info["pose_available"] and info["available"]
+    assert info["odom_interface"] == interface
+    assert last(rig.nodes, "odom")["pose"] is None
+    assert last(rig.nodes, "odom_state")["pose_source"] == LIO
     status = rig.nodes.stream_status()["odom_state"]
     assert status["pose_source"] == LIO and status["pose_reason"] is None
     assert status["motion_publishers"] == 2 and status["pose_publishers"] == 1
     rig.send(750)
     info = odom_info(rig)
     assert info["state"] == "running" and not info["pose_available"]
+    assert info["odom_interface"] == interface
     assert rig.nodes.stream_status()["odom_state"]["pose_reason"] == "stale_odometry_pose"
 
 
@@ -744,21 +751,20 @@ def test_odom_retains_original_card_layout(pro_rpc):
     assert card["topic_out"] == OUTPUTS
 
 
-def test_odom_interface_tracks_the_original_velocity_clock(rig):
+def test_odom_interface_is_stable_while_velocity_timestamps_keep_their_source(rig):
     from common.odom import parse_interface
     initial = parse_interface(odom_info(rig)["odom_interface"])
     assert initial.timing == {"stamp_source": "received"}
     assert initial.rate_hz == 20 and initial.provides == ("vx", "vy", "wz")
-    for ms, msg, source in [(0, stamped_speed(0), "robot"),
-                            (50, stamped_speed(149050), "received"),
-                            (100, speed(), "received"),
-                            (150, stamped_speed(150), "robot")]:
+    for ms, msg, source, stamp in [(0, stamped_speed(15), "robot", 15),
+                                   (50, stamped_speed(149050), "received", 50),
+                                   (100, speed(), "received", 100),
+                                   (150, stamped_speed(140), "robot", 140)]:
         rig.send(ms, motion=msg)
         port = last(rig.nodes, "odom")
-        interface = parse_interface(odom_info(rig)["odom_interface"])
-        assert interface.timing == {"stamp_source": source}
+        assert odom_info(rig)["odom_interface"] == initial.raw
         assert port["vendor"]["stamp_source"] == source
-        assert port["stamp_ms"] == 1795000000000 + ms
+        assert port["stamp_ms"] == 1795000000000 + stamp
         assert port["pose"] is None
 
 
@@ -865,10 +871,13 @@ def test_publisher_init_failure_only_advertises_original_port(s10_ros, monkeypat
 
 def test_missing_publisher_keeps_original_odom_available(pro_bundle, monkeypatch):
     nodes = pro_bundle.nodes
+    interface = odom_info(pro_bundle)["odom_interface"]
     monkeypatch.delitem(nodes.publishers, "odom_state")
     nodes.robot.subscriptions["/MOTION_INFO"](speed())
     info = odom_info(pro_bundle)
     assert info["topic_out"] == OUTPUTS[:1]
+    assert info["odom_interface"] == interface
+    assert interface["topic"] == OUTPUTS[0]["topic"]
     assert info["errors"]["output"] == "odom_publisher_unavailable"
     assert info["velocity_available"] and info["state"] == "error"
     assert "speed" not in info["errors"]

@@ -246,7 +246,6 @@ class S10Nodes:
         self._imu_samples = deque(maxlen=250)
         self._display_pose = DisplayOdometry()
         self._odom_telemetry = OdomTelemetry()
-        self.odom_stamp_source = "received"
         self._source_topics = {
             "imu": topics.get("imu", "/IMU"),
             "joints": topics.get("joints", "/JOINTS_DATA_10HZ"),
@@ -689,7 +688,6 @@ class S10Nodes:
             stamp_ms=stamp_ms, twist=twist,
             vendor={"motion_state": motion, "gait_state": gait, **stamp_provenance}))
 
-        self.odom_stamp_source = stamp_provenance["stamp_source"]
         self._odom_telemetry.observe_velocity(twist)
         self._publish_odom_state(twist, vendor_ms)
 
@@ -1124,12 +1122,13 @@ class S10StatePlugin:
                     result["errors"]["output"] = error
                     result["available"] = False
                     result["state"] = "error"
-                # Only port 0 carries motus.odom/1. Its clock follows resolve_stamp_ms,
-                # independently of the LIO pose and receipt times on port 1.
+                # Navi caches this declaration. Advertise the receipt-time fallback
+                # and keep each sample's actual clock in vendor.stamp_source.
                 result["odom_interface"] = build_interface(
                     provides=["vx", "vy", "wz"], frame="body", rate_hz=20,
-                    pose_drift="none",
-                    timing={"stamp_source": self.nodes.odom_stamp_source if self.nodes else "received"})
+                    pose_drift="none", timing={"stamp_source": "received"})
+                if result.get("topic_out"):
+                    result["odom_interface"]["topic"] = result["topic_out"][0]["topic"]
             if name == "loco_state":
                 result["odom_interface"] = build_interface(
                     provides=["vx", "vy", "wz"], frame="body", rate_hz=10,
