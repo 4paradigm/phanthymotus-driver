@@ -1459,7 +1459,24 @@ class KuavoBundle:
                 raise RuntimeError(prepared['error'])
         joined = self._wait_for_chassis_start(request_epoch)
         self.state.require_motion_enabled()
-        chassis_mode = self.spatial.motion_chassis_mode() if channel == 'base' else None
+        upper_velocity = tool != 'controlled_spatial'
+        upper_fast_ready = False
+        if channel == 'base' and upper_velocity:
+            with self.tracker.lock:
+                ukey = (self._stop_epoch, self.ros1.connection)
+                uvel, _ = self.state.read('upper_velocity_enabled')
+                csrc, _ = self.state.read('base_velocity_source')
+                try:
+                    uena = self.state.confirmed_enable()
+                except RuntimeError:
+                    uena = None
+                upper_fast_ready = (
+                    self._upper_route_key == ukey
+                    and self.upper_bridge.info().get('state') == 'ready'
+                    and uena is True and not self.state.motion_blocked
+                    and uvel is True and csrc in (None, 'nav_mpc_move_base')
+                )
+        chassis_mode = 'AUTO' if upper_fast_ready else (self.spatial.motion_chassis_mode() if channel == 'base' else None)
         if not self.tracker.lock.acquire(timeout=DISPATCH_LOCK_TIMEOUT_S):
             raise RuntimeError('control transition is busy; query state before retrying')
         try:
@@ -1517,7 +1534,8 @@ class KuavoBundle:
             if mapping and not (enabled is True and not self.state.motion_blocked and compatible and fresh):
                 raise RuntimeError('manual_mapping_disallows_shared_enable_or_mode_changes; finish mapping first')
             if (enabled is True and not self.state.motion_blocked and compatible and fresh and velocity_ready
-                    and not (channel == 'base' and upper_velocity)):
+                    and (not (channel == 'base' and upper_velocity)
+                         or self.upper_bridge.info().get('state') == 'ready')):
                 return self._publish_motion_locked(channel, tool, modes, publish, validate, preparation, notify=notify)
             base_handoff_only = (channel == 'base' and enabled is True and not self.state.motion_blocked
                                  and compatible and fresh and (upper_velocity or not velocity_ready))
@@ -1652,6 +1670,50 @@ class KuavoBundle:
                     pass  # An unconfirmed stop retains whole-body fallback.
             self.pause('automatic_control_preparation_failed', status='error', expected_transition=token)
             raise
+        finally:
+            self._end_control(token)
+
+    def prewarm_upper_route(self, request_epoch=None):
+        """Pre-warm upper velocity bridge & chassis mux while base_servo is idle.
+
+        Avoids a ~10-17s cold SSH handoff on the first 200ms-TTL navi frame
+        (which would otherwise trigger navi's 3s stall timeout). Never enables
+        motors or publishes nonzero velocity.
+        """
+        if not self.spatial.base_preparation_required:
+            return
+        with self.tracker.lock:
+            if (self._closing or self._transition is not None
+                    or 'base' in self.tracker._active
+                    or self.spatial.mapping_active()
+                    or self.spatial.unresolved()
+                    or self.spatial.boot_remote_pending()):
+                return
+            if request_epoch is not None and request_epoch != self._stop_epoch:
+                return
+            key = (self._stop_epoch, self.ros1.connection)
+            bridge_ready = self.upper_bridge.info().get('state') == 'ready'
+            if self._upper_route_key == key and bridge_ready:
+                return
+            token = self._new_transition('prewarm_upper_route')
+            token['tool'] = 'base_servo_prewarm'
+        try:
+            self.upper_bridge.ensure()
+            with self.tracker.lock:
+                self._check_transition(token)
+                need_handoff = self._upper_route_key != key
+            if need_handoff:
+                with self.spatial._native_lock:
+                    self.spatial.ensure_auto_for_motion(token)
+                    handoff = self.spatial.client.native('upper_handoff')
+                    with self.tracker.lock:
+                        self._check_transition(token)
+                        if (handoff.get('success') is True and handoff.get('stationary') is True
+                                and handoff.get('software_estop') is False
+                                and handoff.get('velocity_source') == 'nav_mpc_move_base'):
+                            self._upper_route_key = key
+        except Exception:
+            pass  # Best-effort pre-warm; start_motion() still enforces full guarded path.
         finally:
             self._end_control(token)
 

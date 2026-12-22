@@ -267,7 +267,17 @@ class BaseServo:
                 command, self._latest = self._latest, None
                 sink = self._sink
                 session = self._session
+                need_prewarm = (
+                    command is None and self._lease is None
+                    and startup['state'] == 'running'
+                    and self.bundle.spatial.base_preparation_required
+                    and (self.bundle._upper_route_key != (self.bundle._stop_epoch, self.bundle.ros1.connection)
+                         or self.bundle.upper_bridge.info().get('state') != 'ready')
+                )
             try:
+                if need_prewarm:
+                    self.bundle.prewarm_upper_route(request_epoch=self._epoch)
+                    continue
                 if command is not None:
                     # submit may need ROS1 enable/mode services, so no callback
                     # or driver lock is held across this operation.
