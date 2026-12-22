@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "deep_robotics" / "lynx_m20"
+sys.path.insert(0, str(ROOT))
 from deep_robotics.lynx_m20.gas_sensor import (
     GasSensorPlugin,
     decode_frame,
