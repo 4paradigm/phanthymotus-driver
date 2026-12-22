@@ -40,7 +40,7 @@ Verified against Omni's onboard `rl_control` (`deploy_omni_sim_real/main.py` + `
 ## One-Click Host Service Bootstrap & RC Cheat Sheet
 
 - **Zero-SSH Bootstrap (`host_services.py` + `deploy/service.yml`)**:
-  - `deploy/service.yml` mounts `/run/dbus/system_bus_socket` so the container can idempotently `StartUnit` Omni's pre-installed host services (`body_control.service`, `rl_control.service`, `livox_mid360s.service`) at startup (`OMNI_AUTO_START_HOST_SERVICES=1`).
+  - `deploy/service.yml` mounts `/run/dbus/system_bus_socket` (with `security_opt: apparmor:unconfined` required on Ubuntu 24.04 Jetson Thor so `dbus-send` is not blocked by `docker-default` AppArmor) so the container can idempotently `StartUnit` Omni's pre-installed host services (`body_control.service`, `rl_control.service`, `livox_mid360s.service`) at startup (`OMNI_AUTO_START_HOST_SERVICES=1`).
   - Checks live ROS 2 telemetry and systemd `ActiveState` first so manually launched `bash omni_run.sh` tmux sessions or an already-standing robot are never disturbed; container stop never calls `StopUnit`.
   - `rl_control` boots strictly into `PASSIVE` (zero torque). Set `OMNI_AUTO_START_HOST_SERVICES=0` to disable; if managing host services manually via SSH (`bash omni_run.sh`), you may also drop the `/run/dbus/system_bus_socket` mount, `/dev/shm:rw` mount, and `CHOWN`/`FOWNER` capabilities from `deploy/service.yml`.
 - **Physical RC Transmitter Reference** (from Omni operation card):

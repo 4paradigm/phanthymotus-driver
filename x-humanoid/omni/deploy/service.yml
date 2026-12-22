@@ -5,6 +5,9 @@ x-humanoid-omni:
   # Least-privilege container hardening (no privileged mode, no ipc: host):
   # - CHOWN/FOWNER are needed strictly to grant group-rw (0660, nvidia gid) on
   #   root-owned /dev/shm/fastrtps_* & sem.fastrtps_* created by body_control.service.
+  # - apparmor:unconfined is required on Ubuntu 24.04 (Jetson Thor) so dbus-send
+  #   can talk to the mounted host /run/dbus/system_bus_socket (docker-default
+  #   AppArmor blocks system D-Bus registration otherwise).
   # - device_cgroup_rules + read-only /dev bind allow ONLY hot-pluggable V4L2
   #   cameras (major 81) and ALSA audio devices (major 116), same as rokae/helios.
   cap_drop:
@@ -14,6 +17,7 @@ x-humanoid-omni:
     - FOWNER
   security_opt:
     - no-new-privileges:true
+    - apparmor:unconfined
   device_cgroup_rules:
     - "c 81:* rw"
     - "c 116:* rw"
