@@ -153,7 +153,10 @@ class FacePlugin:
                 names = json.load(handle)
         except (OSError, ValueError):
             return []
-        return sorted(name for name in names if isinstance(name, str) and NAME.fullmatch(name)) if isinstance(names, list) else []
+        if not isinstance(names, list):
+            return []
+        # A vendor animation is never something this card uploaded.
+        return sorted(name for name in names if isinstance(name, str) and NAME.fullmatch(name) and name not in BUILTIN)
 
     def _write(self, names):
         """Replace the list in one step, so a reader never sees it half written."""

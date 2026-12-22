@@ -161,8 +161,14 @@ class FaceCardTests(FaceCase):
         with open(self.registry, 'w') as handle:
             handle.write('{"not": "a list"}')
         self.assertEqual(list(BUILTIN + ('zz_configured',)), self.card({'custom': ['zz_configured']}).dispatch('info', {})['expressions'])
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_uploaded', 'red'], handle)
+        # A vendor animation is never listed as an upload, whatever the file says.
+        self.assertEqual(['zz_uploaded'], self.card().registered())
+        self.assertEqual(1, [item['name'] for item in self.card().dispatch('list', {})['expressions']].count('red'))
 
     def test_every_vendor_animation_can_be_shown_by_its_english_name(self):
+        self.assertEqual(set(BUILTIN), set(face.MEANING), 'every vendor animation has an English meaning')
         remote = worker()
         card = FacePlugin({'registry_file': self.registry}, remote)
         for expression in BUILTIN:
