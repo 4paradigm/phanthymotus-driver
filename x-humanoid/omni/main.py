@@ -50,10 +50,37 @@ except ImportError:
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
+_ALLOWED_MCP_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
 def _load_config() -> dict:
     config_path = os.environ.get("CONFIG_PATH", str(Path(__file__).parent / "config.yaml"))
     with open(config_path, encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
+
+
+def _load_driver_id() -> str:
+    """Read bundle id from driver.yaml so registration cannot drift from manifest."""
+    driver_path = Path(__file__).parent / "driver.yaml"
+    try:
+        meta = yaml.safe_load(driver_path.read_text(encoding="utf-8")) or {}
+        driver_id = str(meta.get("id", "")).strip()
+        if driver_id:
+            return driver_id
+    except Exception:
+        pass
+    return "omni-driver"
+
+
+def _resolve_mcp_host(cfg: dict) -> str:
+    """Enforce loopback-only MCP bind host so unauthenticated motion/config APIs never expose on LAN."""
+    host = str((cfg or {}).get("mcp_host", "127.0.0.1")).strip() or "127.0.0.1"
+    if host not in _ALLOWED_MCP_HOSTS:
+        raise ValueError(
+            f"Refusing non-loopback mcp_host={host!r}; Omni MCP endpoint must bind loopback only "
+            f"({', '.join(sorted(_ALLOWED_MCP_HOSTS))})."
+        )
+    return host
 
 
 def _resolve_namespace(cfg: dict) -> str:
@@ -340,11 +367,11 @@ def make_handler():
     return Handler
 
 
-def _start_registration(mcp_port: int, name: str, category: str) -> None:
+def _start_registration(mcp_port: int, name: str, category: str, driver_id: str | None = None) -> None:
     """Register with Agent Core and send a 30s heartbeat."""
     agent_core_url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
     payload = json.dumps({
-        "id": "omni-driver",
+        "id": driver_id or _load_driver_id(),
         "name": name,
         "url": f"http://localhost:{mcp_port}/mcp",
         "category": category,
@@ -409,9 +436,9 @@ def main() -> None:
     from host_services import start_host_services_async
     start_host_services_async(cfg.get("host_services"), hub=_bundle.hub)
 
-    _start_registration(mcp_port, cfg.get("name", "X-humanoid Omni Bundle"), "driver")
+    _start_registration(mcp_port, cfg.get("name", "X-humanoid Omni Bundle"), "driver", _load_driver_id())
 
-    mcp_host = str(cfg.get("mcp_host", "127.0.0.1")).strip() or "127.0.0.1"
+    mcp_host = _resolve_mcp_host(cfg)
     server = ThreadingHTTPServer((mcp_host, mcp_port), make_handler())
     print(f"[bundle] MCP server listening on http://{mcp_host}:{mcp_port}/mcp", flush=True)
 

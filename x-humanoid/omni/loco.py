@@ -1693,7 +1693,9 @@ class LocoPlugin:
             #    solely on Agent Core's `_trace_id` injection.
             # Cross-repo provenance: Agent Core stamps `_trace_id` on every LLM tool call
             # (agent-core/src/event/llm.py:3081, re-attached at mcp_client.py:1057-1059),
-            # whereas dashboard ⚙ saves and reconnect restores omit it.
+            # whereas dashboard ⚙ saves and reconnect restores dispatch `{"action": "config",
+            # "password": "..."}` with neither `_trace_id` nor `mode` (verified live on omni-87
+            # and asserted in tests/test_omni_driver.py::test_switch_mode_password_protection_and_config_update).
             if args.get("_trace_id") or args.get("mode"):
                 return {
                     "error": (

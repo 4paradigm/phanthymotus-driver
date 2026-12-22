@@ -230,6 +230,13 @@ def _grant_fastdds_shm_group(
         for `/body/cmd_ctrl` unless group-rw is granted to `nvidia`.
       * Applying `chown(owner, target_gid)` + `chmod(0o660)` grants `rw` strictly to `root`
         and the vendor `nvidia` group while keeping `other` bits at `0` (never world-writable).
+      * Single-occupant host assumption: because the driver container does NOT use `pid: host`,
+        it cannot map host `/dev/shm` files back to vendor PIDs via `/proc/<pid>/maps`. This
+        helper therefore assumes Omni's host `body_control.service` is the sole root-owned
+        FastDDS SHM participant on this Jetson robot (all Phanthy Motus fleet containers run
+        on `dds-local.xml` UDP-only and create zero FastDDS SHM files). On multi-robot or
+        shared hosts running unrelated root FastDDS SHM participants, disable this bootstrap
+        (`OMNI_AUTO_START_HOST_SERVICES=0`) and manage host permissions outside the container.
     """
     gid = _resolve_shm_group_gid(shm_dir, target_gid)
     touched: list[str] = []

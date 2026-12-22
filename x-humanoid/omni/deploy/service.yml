@@ -26,10 +26,12 @@ x-humanoid-omni:
     - /dev:/dev:ro
     # Host /dev/shm rw mount is needed solely so host_services.py (with CHOWN/FOWNER)
     # can grant group-rw (0660 root:nvidia) on root-owned Omni FastDDS SHM/sem files
-    # (`fastrtps_*`, `sem.fastrtps_*`). Security note: this exposes host /dev/shm to
-    # the container; fleet containers using dds-local.xml (useBuiltinTransports=false)
-    # do not create FastDDS SHM segments. Remove together with the D-Bus mount below
-    # and CHOWN/FOWNER caps if launching `bash omni_run.sh` manually over SSH.
+    # (`fastrtps_*`, `sem.fastrtps_*`). Single-occupant host assumption: without
+    # `pid: host` the container cannot scope SHM globs by host PID; this assumes
+    # Omni's body_control.service is the only root FastDDS SHM participant on this
+    # Jetson (fleet containers using dds-local.xml have useBuiltinTransports=false
+    # and do not create FastDDS SHM segments). Remove together with the D-Bus mount
+    # below and CHOWN/FOWNER caps if launching `bash omni_run.sh` manually over SSH.
     - /dev/shm:/dev/shm:rw
     - /opt/phanthy-motus/data:/opt/phanthy-motus/data
     # System D-Bus socket for one-click zero-SSH startup of Omni's pre-installed

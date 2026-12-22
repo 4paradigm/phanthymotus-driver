@@ -1539,18 +1539,75 @@ class LocoStatePlugin:
 
 # ── LidarPlugin (Livox Mid-360s PointCloud2 compact xyz bridge) ──────────────
 
+_POINTFIELD_FLOAT32 = 7  # sensor_msgs/msg/PointField.FLOAT32
+
+
+def _resolve_xyz_offsets(
+    fields: Any,
+    point_step: int,
+    is_bigendian: bool = False,
+) -> tuple[tuple[int, int, int] | None, str | None]:
+    """Validate PointCloud2 endianness and extract little-endian float32 x/y/z byte offsets.
+
+    Returns `((ox, oy, oz), None)` when valid, or `(None, reason)` when unsupported.
+    When `fields is None`, defaults to `(0, 4, 8)` if `point_step >= 12` (legacy direct callers).
+    """
+    if is_bigendian:
+        return None, "big_endian_unsupported"
+    if point_step < 12:
+        return None, f"point_step_too_small({point_step})"
+    if fields is None:
+        return (0, 4, 8), None
+
+    offsets: dict[str, int] = {}
+    try:
+        for f in fields:
+            name = f["name"] if isinstance(f, dict) else getattr(f, "name", "")
+            if name not in ("x", "y", "z"):
+                continue
+            datatype = int(f["datatype"] if isinstance(f, dict) else getattr(f, "datatype", 0))
+            count = int(f["count"] if isinstance(f, dict) else getattr(f, "count", 1))
+            offset = int(f["offset"] if isinstance(f, dict) else getattr(f, "offset", -1))
+            if datatype != _POINTFIELD_FLOAT32:
+                return None, f"field_{name}_datatype_{datatype}_not_float32"
+            if count < 1:
+                return None, f"field_{name}_invalid_count({count})"
+            if offset < 0 or offset + 4 > point_step:
+                return None, f"field_{name}_offset_{offset}_out_of_bounds(step={point_step})"
+            offsets[name] = offset
+    except Exception as exc:
+        return None, f"invalid_fields({exc})"
+
+    missing = [axis for axis in ("x", "y", "z") if axis not in offsets]
+    if missing:
+        return None, f"missing_xyz_fields({','.join(missing)})"
+    return (offsets["x"], offsets["y"], offsets["z"]), None
+
+
 def _pack_pointcloud_xyz(
-    point_step: int, total_points: int, raw: bytes, max_points: int = 40000
+    point_step: int,
+    total_points: int,
+    raw: bytes,
+    max_points: int = 40000,
+    *,
+    fields: Any = None,
+    is_bigendian: bool = False,
 ) -> tuple[int, int, bytes]:
-    """Repack PointCloud2 (little-endian float32 x,y,z at offsets 0,4,8) into
-    compact 12-byte xyz records, dropping (0,0,0) padding and non-finite points.
+    """Repack little-endian PointCloud2 float32 x/y/z records into compact 12-byte xyz
+    records, dropping (0,0,0) padding and non-finite points.
+
+    Validates `is_bigendian` and `fields` (`x`/`y`/`z` FLOAT32 offsets) rather than blindly
+    assuming offsets 0/4/8. Unsupported layouts drop cleanly as `(12, 0, b"")`.
 
     Livox Mid-360s emits ~20k points x 26B = ~519 KB/frame (~64% zero padding),
     which exceeds the 128 KB loopback UDP rmem_default under dds-local.xml and
     causes heavy BEST_EFFORT frame drops. Compact 12B xyz shrinks frames ~6x to
     ~85 KB while remaining natively compatible with PointCloudRenderer.
     """
-    if point_step < 12 or total_points <= 0 or len(raw) < 12:
+    xyz_offsets, err = _resolve_xyz_offsets(fields, point_step, is_bigendian=is_bigendian)
+    if xyz_offsets is None or err is not None:
+        return 12, 0, b""
+    if total_points <= 0 or len(raw) < point_step:
         return 12, 0, b""
     n = min(total_points, len(raw) // point_step)
     if n <= 0:
@@ -1558,7 +1615,14 @@ def _pack_pointcloud_xyz(
     try:
         import numpy as np
         arr = np.frombuffer(raw, dtype=np.uint8, count=n * point_step).reshape(n, point_step)
-        xyz = np.ascontiguousarray(arr[:, :12]).view("<f4").reshape(n, 3)
+        ox, oy, oz = xyz_offsets
+        if (ox, oy, oz) == (0, 4, 8):
+            xyz = np.ascontiguousarray(arr[:, :12]).view("<f4").reshape(n, 3)
+        else:
+            x = np.ascontiguousarray(arr[:, ox:ox + 4]).view("<f4").reshape(n)
+            y = np.ascontiguousarray(arr[:, oy:oy + 4]).view("<f4").reshape(n)
+            z = np.ascontiguousarray(arr[:, oz:oz + 4]).view("<f4").reshape(n)
+            xyz = np.column_stack((x, y, z))
         mask = (
             np.isfinite(xyz).all(axis=1)
             & ((xyz[:, 0] != 0.0) | (xyz[:, 1] != 0.0) | (xyz[:, 2] != 0.0))
@@ -1598,6 +1662,7 @@ class LidarPlugin:
         self._drop_count: int = 0
         self._active_source: str | None = None
         self._active: bool = True
+        self._last_layout_warn: str | None = None
 
     def get_tool(self) -> dict:
         return {
@@ -1679,9 +1744,39 @@ class LidarPlugin:
         self._last_pub_mono = now
         point_step = int(msg.point_step)
         total_points = int(msg.width) * int(msg.height)
+        is_bigendian = bool(getattr(msg, "is_bigendian", False))
+        raw_fields = getattr(msg, "fields", None)
+        fields_spec = (
+            tuple(
+                {
+                    "name": getattr(f, "name", f.get("name", "") if isinstance(f, dict) else ""),
+                    "offset": int(getattr(f, "offset", f.get("offset", -1) if isinstance(f, dict) else -1)),
+                    "datatype": int(getattr(f, "datatype", f.get("datatype", 0) if isinstance(f, dict) else 0)),
+                    "count": int(getattr(f, "count", f.get("count", 1) if isinstance(f, dict) else 1)),
+                }
+                for f in raw_fields
+            )
+            if raw_fields is not None
+            else None
+        )
+        xyz_offsets, layout_err = _resolve_xyz_offsets(fields_spec, point_step, is_bigendian=is_bigendian)
+        if xyz_offsets is None or layout_err is not None:
+            self._drop_count += 1
+            warn_key = f"{source_topic}:{layout_err}"
+            if warn_key != self._last_layout_warn:
+                print(
+                    f"[lidar] dropping unsupported PointCloud2 layout from {source_topic}: {layout_err}",
+                    flush=True,
+                )
+                self._last_layout_warn = warn_key
+            return
+        if self._last_layout_warn is not None:
+            print(f"[lidar] PointCloud2 layout recovered on {source_topic}", flush=True)
+            self._last_layout_warn = None
         raw = bytes(msg.data)
+        item = (point_step, total_points, raw, fields_spec, is_bigendian)
         try:
-            self._queue.put_nowait((point_step, total_points, raw))
+            self._queue.put_nowait(item)
         except queue.Full:
             # Drop stale frame in favor of latest point cloud
             try:
@@ -1690,7 +1785,7 @@ class LidarPlugin:
             except queue.Empty:
                 pass
             try:
-                self._queue.put_nowait((point_step, total_points, raw))
+                self._queue.put_nowait(item)
             except queue.Full:
                 self._drop_count += 1
 
@@ -1707,8 +1802,10 @@ class LidarPlugin:
             if not self._active:
                 continue
             try:
-                point_step, total_points, raw = item
-                out_step, out_points, payload = _pack_pointcloud_xyz(point_step, total_points, raw)
+                point_step, total_points, raw, fields_spec, is_bigendian = item
+                out_step, out_points, payload = _pack_pointcloud_xyz(
+                    point_step, total_points, raw, fields=fields_spec, is_bigendian=is_bigendian
+                )
                 header = struct.pack("<II", out_step, out_points)
                 buf = bytearray(8 + len(payload))
                 buf[:8] = header

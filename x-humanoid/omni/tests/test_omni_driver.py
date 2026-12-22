@@ -2370,3 +2370,63 @@ def test_grant_fastdds_shm_group_skips_symlinks_and_non_root_owners(tmp_path, mo
     assert all(str(real_target) not in item[0] and str(symlink_path) not in item[0] for item in touched_chown)
     assert all(str(non_root_file) not in item[0] for item in touched_chown)
     assert _stat.S_ISLNK(hs.os.lstat(symlink_path).st_mode)
+
+
+def test_lidar_pointcloud_validates_fields_endianness_and_custom_offsets():
+    """_pack_pointcloud_xyz & LidarPlugin._on_cloud must verify is_bigendian and PointField layout."""
+    import struct
+    import types
+    from omni_state import LidarPlugin, _pack_pointcloud_xyz
+
+    def _pf(name: str, offset: int, datatype: int = 7, count: int = 1):
+        return types.SimpleNamespace(name=name, offset=offset, datatype=datatype, count=count)
+
+    # 1) Custom little-endian float32 offsets (x@4, y@8, z@12 in a 20-byte point_step)
+    custom_fields = [_pf("tag", 0, datatype=2), _pf("x", 4), _pf("y", 8), _pf("z", 12)]
+    raw_custom = (
+        b"\x01\x02\x03\x04" + struct.pack("<fff", 1.5, -2.5, 3.25) + b"\x00\x00\x00\x00"
+        + b"\x05\x06\x07\x08" + struct.pack("<fff", 0.0, 0.0, 0.0) + b"\x00\x00\x00\x00"
+    )
+    step, count, payload = _pack_pointcloud_xyz(20, 2, raw_custom, fields=custom_fields, is_bigendian=False)
+    assert step == 12 and count == 1 and len(payload) == 12
+    assert struct.unpack("<fff", payload) == pytest.approx((1.5, -2.5, 3.25), abs=1e-6)
+
+    # 2) Big-endian PointCloud2 MUST be rejected cleanly
+    assert _pack_pointcloud_xyz(20, 2, raw_custom, fields=custom_fields, is_bigendian=True) == (12, 0, b"")
+
+    # 3) Missing z field, wrong datatype (FLOAT64=8), or out-of-bounds offset MUST be rejected
+    assert _pack_pointcloud_xyz(20, 2, raw_custom, fields=[_pf("x", 4), _pf("y", 8)]) == (12, 0, b"")
+    bad_dtype = [_pf("x", 4, datatype=8), _pf("y", 8), _pf("z", 12)]
+    assert _pack_pointcloud_xyz(20, 2, raw_custom, fields=bad_dtype) == (12, 0, b"")
+    oob_fields = [_pf("x", 4), _pf("y", 8), _pf("z", 18)]
+    assert _pack_pointcloud_xyz(20, 2, raw_custom, fields=oob_fields) == (12, 0, b"")
+
+    # 4) LidarPlugin._on_cloud drops bad layout without enqueuing and accepts valid custom layout
+    lidar = LidarPlugin({"hz": 10.0}, "omni_test", ros2=None)
+    bad_msg = types.SimpleNamespace(
+        point_step=20, width=2, height=1, data=raw_custom, fields=custom_fields, is_bigendian=True
+    )
+    lidar._on_cloud(bad_msg, "/lidar_points")
+    assert lidar._queue.empty()
+    assert lidar._drop_count == 1
+
+    good_msg = types.SimpleNamespace(
+        point_step=20, width=2, height=1, data=raw_custom, fields=custom_fields, is_bigendian=False
+    )
+    lidar._last_pub_mono = 0.0
+    lidar._on_cloud(good_msg, "/lidar_points")
+    assert not lidar._queue.empty()
+
+
+def test_mcp_host_enforces_loopback_and_driver_id_matches_manifest():
+    """MCP HTTP server must reject non-loopback binds, and registration id must match driver.yaml."""
+    assert omni_main._resolve_mcp_host({}) == "127.0.0.1"
+    assert omni_main._resolve_mcp_host({"mcp_host": "localhost"}) == "localhost"
+    assert omni_main._resolve_mcp_host({"mcp_host": "::1"}) == "::1"
+
+    for bad_host in ("0.0.0.0", "192.168.123.195", "::"):
+        with pytest.raises(ValueError, match="loopback"):
+            omni_main._resolve_mcp_host({"mcp_host": bad_host})
+
+    driver_meta = yaml.safe_load((OMNI_DIR / "driver.yaml").read_text(encoding="utf-8"))
+    assert omni_main._load_driver_id() == driver_meta["id"]
