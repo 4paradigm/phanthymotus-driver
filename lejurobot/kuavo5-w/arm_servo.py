@@ -6,8 +6,9 @@ Follows the same ownership, pause/preempt and ControlSink safety pattern as
   convention: `zarm_l1_joint..zarm_l7_joint`, `zarm_r1_joint..zarm_r7_joint`).
 - Validates limits against live verified `sensors.joint_bounds('arm')` before
   publishing to ROS 1 `/kuavo_arm_traj` (degrees).
-- Publishes live 14-DoF arm `state/joint` (rad) for upstream ActuCore IK/VLA
-  cards to use as real-time seed and non-IK-arm hold reference.
+- Publishes the robot URDF on a latched ROS 2 topic (`urdf_topic`) via
+  `common.control.LatchedUrdfPublisher` for upstream ActuCore IK cards.
+  Real-time joint feedback is provided by the existing `joints` sensor card.
 """
 
 from __future__ import annotations
@@ -125,12 +126,10 @@ class ArmServo:
         self._expected_hz = expected_hz
         self._max_speed = max_speed
         self._dry_run = dry_run
-        self._state_topic = f'/{ns}/arm_servo/joint_state'
         self._urdf_topic = f'/{ns}/arm_servo/urdf'
 
         self._lock = bundle.tracker.lock
         self._subscription = None
-        self._state_publisher = None
         self._urdf_pub = LatchedUrdfPublisher(
             self._urdf_topic,
             urdf_path=_LOCAL_URDF_PATH,
@@ -166,10 +165,6 @@ class ArmServo:
             'topic_in': [
                 {'format': 'control/joint',
                  'desc': '14维双臂目标关节角[zarm_l1..l7, zarm_r1..r7]；rad'},
-            ],
-            'topic_out': [
-                {'topic': self._state_topic, 'format': 'state/joint',
-                 'desc': '14维双臂实时关节状态；rad'},
             ],
             'inputSchema': {
                 'type': 'object',
@@ -233,7 +228,6 @@ class ArmServo:
             return {
                 'state': state,
                 'input': self._topic,
-                'topic': self._state_topic,
                 'urdf_topic': self._urdf_topic,
                 'dry_run': self._dry_run,
                 'limits_verified': verified,
@@ -288,9 +282,6 @@ class ArmServo:
                     generation = self._subscription_generation
                     self._subscription = self.node.create_subscription(
                         String, topic, lambda msg: self._receive(msg, generation), qos)
-                    if self._state_publisher is None and hasattr(self.node, 'create_publisher'):
-                        self._state_publisher = self.node.create_publisher(
-                            String, self._state_topic, qos)
                     self._topic, self._paused = topic, defer_control
                     self._epoch = self.bundle._stop_epoch
                     self._error = None
@@ -348,35 +339,9 @@ class ArmServo:
                     and (generation is None or generation == self._subscription_generation)):
                 self._latest = command
 
-    def _publish_joint_state(self):
-        pub = self._state_publisher
-        if pub is None:
-            return
-        try:
-            measured = self.bundle.sensors.joint_positions()
-        except Exception:
-            return
-        if not measured or len(measured[0]) < 18:
-            return
-        arm_rad = [float(v) for v in measured[0][4:18]]
-        if not all(math.isfinite(v) for v in arm_rad):
-            return
-        from std_msgs.msg import String
-        msg = String()
-        msg.data = json.dumps({
-            'values': arm_rad,
-            'joint_names': list(ARM_JOINT_NAMES),
-            'stamp_ms': int(time.time() * 1000),
-        }, separators=(',', ':'))
-        try:
-            pub.publish(msg)
-        except Exception:
-            pass
-
     def _run(self):
         period = 1.0 / self._expected_hz
         while not self._closed.wait(period):
-            self._publish_joint_state()
             with self._lock:
                 if self._paused or self._subscription is None:
                     continue

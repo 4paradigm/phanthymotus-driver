@@ -169,8 +169,8 @@ def test_descriptor_and_tool_contract():
     assert tool['name'] == 'arm_servo'
     assert tool['type'] == 'actuator'
     assert tool['topic_in'][0]['format'] == 'control/joint'
-    assert tool['topic_out'][0]['format'] == 'state/joint'
-    assert tool['topic_out'][0]['topic'] == '/kuavo/arm_servo/joint_state'
+    assert 'topic_out' not in tool
+    assert servo.info()['urdf_topic'] == '/kuavo/arm_servo/urdf'
     assert 'info' in tool['inputSchema']['properties']['action']['enum']
     assert tool['inputSchema']['x-hooks']['on_interrupt_all']['action'] == 'pause'
 
