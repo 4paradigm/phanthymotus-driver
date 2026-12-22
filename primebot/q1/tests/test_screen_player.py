@@ -15,6 +15,17 @@ from screen_player import STOP_REPLY_TIMEOUT, ScreenPlayer, playback_spec, effec
 
 
 class ScreenPlayerContracts(unittest.TestCase):
+    def test_no_extra_dds_worker_for_a_bundle_without_an_active_screen_or_effects(self):
+        with patch.dict(os.environ, {}, clear=True):
+            player = ScreenPlayer(93)
+        self.addCleanup(player.stop)
+        with patch.object(player.worker, "start") as launch:
+            player.start()
+            player.dispatch("stop", {})
+            launch.assert_not_called()
+            player.dispatch("start", {})
+            launch.assert_called_once_with()
+
     def test_presets_allow_specific_overrides_and_keep_speech_environment(self):
         config = {"effects": {"on_kws_wakeup": {"emotion": "happy"},
                               "on_hearing": {"e_path": "/opt/hear.mp4", "duration_s": 2.5, "repeat": 2},

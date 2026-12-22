@@ -244,15 +244,27 @@ class ScreenPlayer:
         observe_speech = self.speech_effect is not None and "on_speaking" in self.speech_effect.hooks
         self.events = ctx.Queue(maxsize=64) if observe_speech else None
         self.listener = None
+        self._loaded = False
+        self._boot_lock = threading.Lock()
         self.worker = ctx.Process(target=screen_worker,
                                   args=(robot_domain, self.child, self.stopping, self.events, active_since))
 
     def start(self):
-        self.worker.start()
-        self.child.close()
-        if self.events is not None:
-            self.listener = threading.Thread(target=self._listen, name="q1-screen-speech", daemon=True)
-            self.listener.start()
+        self._loaded = True
+        # A bundle loads every plugin, even on canvases without a screen.
+        # Only configured hooks need DDS discovery before the first event.
+        if self.speech_effect is not None:
+            self._connect()
+
+    def _connect(self):
+        with self._boot_lock:
+            if not self._loaded or self.closed.is_set() or self.worker.pid:
+                return
+            self.worker.start()
+            self.child.close()
+            if self.events is not None:
+                self.listener = threading.Thread(target=self._listen, name="q1-screen-speech", daemon=True)
+                self.listener.start()
 
     def _listen(self):
         # Never block the ROS callback on a PlayEmotion response from its own node.
@@ -275,8 +287,9 @@ class ScreenPlayer:
                                                reply_timeout=STOP_REPLY_TIMEOUT)
             except Exception as exc:
                 print(f"[screen_media] speech release during shutdown failed: {type(exc).__name__}", flush=True)
-        self.closed.set()
-        self.stopping.set()
+        with self._boot_lock:
+            self.closed.set()
+            self.stopping.set()
         if self.listener is not None:
             self.listener.join(timeout=STOP_REPLY_TIMEOUT + .3)
         if self.events is not None:
@@ -291,6 +304,8 @@ class ScreenPlayer:
 
     def _request(self, action, args, *, reply_timeout=None):
         """Send one worker request while the caller owns the shared screen lock."""
+        if not self.worker.pid:
+            self._connect()
         if self.closed.is_set() or not self.worker.is_alive():
             return {"state": "error", "request_sent": False, "accepted": False,
                     "playback_completed": None,
@@ -333,6 +348,8 @@ class ScreenPlayer:
 
     def dispatch(self, action, args):
         if action in ("start", "stop"):
+            if action == "start":
+                self._connect()
             if self.speech_effect is not None:
                 if action == "stop":
                     return self.speech_effect.stop_canvas(blocking=False, reply_timeout=STOP_REPLY_TIMEOUT)
