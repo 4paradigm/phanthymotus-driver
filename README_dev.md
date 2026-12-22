@@ -2266,6 +2266,12 @@ skewed clock be quoted, and on a clock that drifts rather than merely sits offse
 that decays into a wrong answer which still looks principled. `stamp_skew_ms` is
 reported so the skew can be measured first.
 
+When the consumer compares `stamp_ms` with its own clock and drops a sample
+stamped ahead of it — actucore's `navi` does — pass `quote_vendor=False`: the
+arrival time is published whatever the vendor clock says, that clock is still
+measured and reported, and the interface declares `timing: {stamp_source:
+received}` to match, as `agibot/A3/leg_odometry.py` does.
+
 ### Verifying `frame`, and why the robot cannot be its own witness
 
 `frame` is the one field a consumer cannot sanity-check — `common/odom.py` takes it
@@ -2333,6 +2339,8 @@ cannot push a stalled robot over navi's "below 20% of commanded" stuck threshold
 - [ ] `frame` is right; if it is `world`, say so rather than relabelling it body.
       **Check it against a trajectory you know in advance** — see below
 - [ ] `stamp_ms` comes from `resolve_stamp_ms`, and its provenance is in `vendor`
+- [ ] the interface's `timing` says what the samples carry: `quote_vendor=False`
+      wherever `stamp_source` is declared `received`
 - [ ] the 10 Hz publish averages the window with `mean_twist` rather than
       publishing one reading out of every N
 - [ ] vendor-specific fields are under `vendor`, not at the top level

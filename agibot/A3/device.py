@@ -50,14 +50,15 @@ from uuid import uuid4
 
 from agibot.A3.teleop_motion_player import DEFAULT_MDU_HOST, MOTION_PLAYER_PORT, validate_mdu_host
 from common.vendor_runtime import action_schema, jsonable, tool
-from leg_odometry import SOURCE_TOPIC, LegOdometryStream, orientation_yaw
 try:
     from .domain_bridge import BridgePublisher, CoreBridge
+    from .leg_odometry import SOURCE_TOPIC, LegOdometryStream, orientation_yaw
     from .skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
     from . import cameras as a3_cameras
     from . import face_play as a3_face
 except ImportError:  # main.py loads this module as a top-level file in the image
     from domain_bridge import BridgePublisher, CoreBridge
+    from leg_odometry import SOURCE_TOPIC, LegOdometryStream, orientation_yaw
     from skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
     import cameras as a3_cameras
     import face_play as a3_face

@@ -437,3 +437,21 @@ class TestWiring:
         nodes = plugins["imu"].nodes
         assert nodes._odom_pub is None
         assert nodes.leg_odom.collect(make_msg()) is False
+
+    def test_odom_alone_still_subscribes_and_publishes(self, harness):
+        # The subscription exists when either card is on, and with loco off
+        # nothing parses the stream for turn confirmation.
+        config = json.loads(json.dumps(harness.BASE_CONFIG))
+        config["plugins"] = {"odom": {"enabled": True}}
+        plugins, _ = harness.build_bundle_plugins(config)
+        nodes = plugins["odom"].nodes
+        assert any(topic.endswith("/legged_odometry_node/legged_odometry")
+                   for topic, _callback in nodes.robot.subscriptions)
+        nodes.robot.get_clock = lambda: types.SimpleNamespace(
+            nanoseconds=int(time.time() * 1e9))
+
+        nodes._on_loco_odometry(make_msg(vx=0.3))
+        assert nodes.loco_odometry is None
+        nodes._odom_timer.callback()
+        sample = json.loads(nodes._odom_pub.published[0].data)
+        assert odom_format.axis(sample, "vx") == pytest.approx(0.3)
