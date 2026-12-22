@@ -59,8 +59,9 @@ class Tests(unittest.TestCase):
     def test_no_public_diagnostic_action_opens_a_socket(self):
         card=GasSensorPlugin(None,"test",{"enabled":True,"allow_exclusive_registration":True})
         with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as s:
-            for action in ("read","refresh","register","query"):
-                self.assertIsNone(card.dispatch(action,{}))
+            for action in ("read", "refresh", "register", "query"):
+                with self.assertRaises(ValueError):
+                    card.dispatch(action, {})
             s.assert_not_called()
 
 class IntegrationTests(unittest.TestCase):
