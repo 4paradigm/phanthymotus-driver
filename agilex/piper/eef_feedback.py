@@ -9,7 +9,7 @@ from common.vendor_runtime import tool
 from agilex.piper.intent_motion import end_pose
 from agilex.piper.monitor import _RosPublisher
 from agilex.piper.runtime import PiperRuntime
-from agilex.piper.status_card import PiperStatusCard
+from agilex.piper.status_card import ReadOnlyReceiver
 
 
 def pose_sample(driver):
@@ -107,9 +107,10 @@ class EndPoseStream:
                 self.runtime.connection_lock.release()
 
 
-class ArmFeedback(PiperStatusCard):
+class ArmFeedback(ReadOnlyReceiver):
     def __init__(self, runtime, ros2, *, side=None, owns_runtime=False):
-        super().__init__(runtime, EndPoseStream(runtime, ros2, side=side), auto_connect=True)
+        super().__init__(runtime, EndPoseStream(runtime, ros2, side=side), auto_connect=True,
+                         reopen_runtime=True, protect_arm_control=not owns_runtime)
         self.owns_runtime = owns_runtime
 
     def stop(self):
@@ -119,24 +120,6 @@ class ArmFeedback(PiperStatusCard):
             if self.owns_runtime:
                 self.runtime.stop()
 
-    def start(self):
-        with self.runtime.lifecycle:
-            if self.runtime.closed:
-                if self.runtime.gate.locked():
-                    raise RuntimeError('The driver is stopping; retry after it completes.')
-                self.runtime.closed = False
-                self.runtime.stopped_cards.add('arm_control')
-                self.runtime.cancel.clear()
-        return super().start()
-
-    def info(self):
-        result = self.monitor.info()
-        result.update(connection_error=self._connection_error,
-                      connection_stopping=bool(self._connection_stop.is_set()
-                          and self._connection_thread is not None and self._connection_thread.is_alive()))
-        if result['connection_stopping']:
-            result['state'] = 'stopping'
-        return result
 
 class EefFeedback:
     def __init__(self, runtime, ros2):

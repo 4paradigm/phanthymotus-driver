@@ -6,40 +6,37 @@ from agilex.piper.direct_control import direct_schema, install_direct_control
 import threading
 
 
-class PiperStatusCard:
-    def __init__(self, runtime, monitor=None, *, auto_connect=False):
+class ReadOnlyReceiver:
+    """Manage a passive sampler and its CAN connection worker."""
+
+    def __init__(self, runtime, monitor, *, auto_connect=False,
+                 reopen_runtime=False, protect_arm_control=False):
         self.runtime = runtime
-        self.monitor = monitor or PiperMonitorPlugin(
-            lambda: read_passive_snapshot(runtime),
-            namespace=runtime.topic.rsplit("/", 1)[0],
-            device_name=runtime.config.get("name", "机械臂 1"))
+        self.monitor = monitor
+        self.reopen_runtime = reopen_runtime
+        self.protect_arm_control = protect_arm_control
         self.auto_connect = auto_connect
         self._connection_stop = threading.Event()
         self._connection_thread = None
         self._connection_lock = threading.Lock()
         self._connection_error = None
 
-    def get_tools(self):
-        actions = {"start": ([], "开始骨架监控"),
-                   "stop": ([], "停止骨架监控"), "info": ([], "查看监控信息")}
-        schema = action_schema(actions, {})
-        schema.update({"additionalProperties": False})
-        schema["properties"]["action"].update(title="操作", default="info",
-            oneOf=[{"const": key, "title": label} for key, (_, label) in actions.items()])
-        # Core's sensor template always adds its broken detail-stream button.
-        # Expose this read-only state as a resource instead: lifecycle and topic
-        # publishing remain intact, and its renderer is only the monitor page.
-        definition = tool("piper_status", "resource", "自动检测实测六轴位置并持续发布骨架；顶部「监控」显示，不使能、不移动。",
-                          schema, topic_out=self.monitor._topics()[:1])
-        definition["title"] = "骨架动作检测"
-        return [definition, self.monitor.get_tools()[1]]
-
     def start(self):
         with self._connection_lock:
             if (self._connection_stop.is_set() and self._connection_thread is not None
                     and self._connection_thread.is_alive()):
-                raise RuntimeError("只读连接仍在结束，请稍后重启检测")
-            self.monitor.start()
+                message = ("The read-only connection is still stopping; retry shortly."
+                           if self.reopen_runtime else "只读连接仍在结束，请稍后重启检测")
+                raise RuntimeError(message)
+            if self.reopen_runtime:
+                self._reopen_runtime()
+            try:
+                self.monitor.start()
+            except RuntimeError as exc:
+                if not self.reopen_runtime:
+                    raise
+                from agilex.piper.intent_control import public_error
+                raise RuntimeError(public_error(exc)) from exc
             if self.auto_connect and self.runtime.driver is None:
                 if self._connection_thread is None or not self._connection_thread.is_alive():
                     self._connection_stop.clear()
@@ -47,6 +44,16 @@ class PiperStatusCard:
                                                                name="piper-pose-connection")
                     self._connection_thread.start()
         return self.info()
+
+    def _reopen_runtime(self):
+        with self.runtime.lifecycle:
+            if self.runtime.closed:
+                if self.runtime.gate.locked():
+                    raise RuntimeError("The driver is stopping; retry after it completes.")
+                if self.protect_arm_control:
+                    self.runtime.stopped_cards.add("arm_control")
+                self.runtime.cancel.clear()
+                self.runtime.closed = False
 
     def stop(self):
         with self._connection_lock:
@@ -59,8 +66,11 @@ class PiperStatusCard:
 
     def info(self):
         info = self.monitor.info()
-        info["topic_out"] = self.monitor._topics()[:1]
-        info["connection_error"] = self._connection_error
+        error = self._connection_error
+        if error and self.reopen_runtime:
+            from agilex.piper.intent_control import public_error
+            error = public_error(error)
+        info["connection_error"] = error
         thread = self._connection_thread
         info["connection_stopping"] = bool(
             self._connection_stop.is_set() and thread is not None and thread.is_alive())
@@ -97,6 +107,35 @@ class PiperStatusCard:
                 finally:
                     runtime.connection_lock.release()
             self._connection_stop.wait(2)
+
+class PiperStatusCard(ReadOnlyReceiver):
+    def __init__(self, runtime, monitor=None, **kwargs):
+        if monitor is None:
+            monitor = PiperMonitorPlugin(
+                lambda: read_passive_snapshot(runtime),
+                namespace=runtime.topic.rsplit("/", 1)[0],
+                device_name=runtime.config.get("name", "机械臂 1"))
+        super().__init__(runtime, monitor, **kwargs)
+
+    def get_tools(self):
+        actions = {"start": ([], "开始骨架监控"),
+                   "stop": ([], "停止骨架监控"), "info": ([], "查看监控信息")}
+        schema = action_schema(actions, {})
+        schema.update({"additionalProperties": False})
+        schema["properties"]["action"].update(title="操作", default="info",
+            oneOf=[{"const": key, "title": label} for key, (_, label) in actions.items()])
+        # Core's sensor template always adds its broken detail-stream button.
+        # Expose this read-only state as a resource instead: lifecycle and topic
+        # publishing remain intact, and its renderer is only the monitor page.
+        definition = tool("piper_status", "resource", "自动检测实测六轴位置并持续发布骨架；顶部「监控」显示，不使能、不移动。",
+                          schema, topic_out=self.monitor._topics()[:1])
+        definition["title"] = "骨架动作检测"
+        return [definition, self.monitor.get_tools()[1]]
+
+    def info(self):
+        info = super().info()
+        info["topic_out"] = self.monitor._topics()[:1]
+        return info
 
     def dispatch(self, action, args):
         if args.get("_tool_name") == "model":

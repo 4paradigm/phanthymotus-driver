@@ -128,7 +128,7 @@ class EefFeedbackTests(unittest.TestCase):
             def open_left(interface):
                 if not left_can_available.is_set():
                     failed_to_open.set()
-                    raise RuntimeError('CAN interface is unavailable')
+                    raise RuntimeError('连接失败')
                 return IntentDriver(interface)
 
             left.runtime.factory = open_left
@@ -148,7 +148,10 @@ class EefFeedbackTests(unittest.TestCase):
             right_transport.callback()
             self.assertEqual(left_transport.messages, [])
             self.assertEqual(right_transport.messages[-1][1]['arm'], 'right')
-            self.assertIn('CAN interface is unavailable', feedback.info()['arms']['left']['connection_error'])
+            # The factory signals before the connection worker records the error.
+            with left.runtime.connection_lock:
+                self.assertEqual(feedback.info()['arms']['left']['connection_error'],
+                                 'The CAN connection is unavailable.')
             self.assertIsNone(feedback.info()['arms']['right']['publish_error'])
 
             left_can_available.set()
@@ -185,6 +188,11 @@ class EefFeedbackTests(unittest.TestCase):
                 transport.callback()
                 self.assertEqual(len(transport.messages), 2)
                 self.assertEqual(transport.closed, 1)
+
+            bundle.dispatch('eef_feedback', {'action': 'start'})
+            left._connection_thread.join(timeout=2)
+            self.assertIsNotNone(left.runtime.driver)
+            self.assertNotIn('arm_control', left.runtime.stopped_cards)
 
     def test_dual_arm_config_rejects_duplicate_and_incomplete_maps(self):
         for mapping in ({'left': 'can_a', 'right': 'can_a'}, {'left': 'can_a'},
