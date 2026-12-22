@@ -41,8 +41,11 @@ MAX_HZ = 20.0
 # tick gaps have a 100 ms median and p99 at most 121 ms. The only 489 ms gap
 # preceded navi's first non-zero command 0.9 s into a run (0 to 0.47 m/s).
 # Mid-stream gaps across all six runs were at most 129 ms.
-# 500 ms covers the longest observed gap while halving blind travel at the
-# 1.0 m/s fast ceiling (0.5 m instead of 1 m).
+# 500 ms covers the longest observed gap and bounds blind travel at 0.5 m
+# at 1.0 m/s when commands stop and RPCs are healthy.
+# If a Move reply is lost, we wait up to MOVE_TIMEOUT_S before sending the
+# first StopMove, about 0.6 s after the last accepted command at 10 Hz and
+# at most about 1.0 s (derived, not measured). No stop arrives while DDS is down.
 # After a zero command, forward speed fell below 0.05 m/s within 160-180 ms,
 # measured only at 0.07-0.26 m/s. Stop latency at higher speed was not measured.
 WATCHDOG_MS = 500
@@ -495,6 +498,11 @@ class LocoServoPlugin:
         # and disarm the stream before another non-zero command.
         self._disarm(reason)
         raise RuntimeError(reason)
+
+    def receive_fault(self, reason):
+        with self._lock:
+            if self._running or self._stop_pending:
+                self._disarm(reason)
 
     def _disarm(self, reason):
         with self._lock:

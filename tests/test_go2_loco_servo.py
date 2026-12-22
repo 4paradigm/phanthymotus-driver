@@ -159,6 +159,67 @@ def test_dry_run_reaches_neither_move_nor_stop():
 
 # ── holding and stopping ─────────────────────────────────────────────────────
 
+def test_receive_fault_stops_once_and_requires_a_new_start():
+    proxy = FakeProxy()
+    c = started(proxy=proxy)
+    velocity = [0.02, 0, 0, 0, 0, 0]
+    send(c, velocity)
+    reason = "ROS 收消息线程异常：RuntimeError: callback failed"
+    c.receive_fault(reason)
+    info = c.dispatch("info", {})
+    assert info["state"] == "error" and reason in info["message"]
+    assert proxy.stops == 1 and not info["stop_pending"]
+    c.receive_fault("another fault")
+    send(c, velocity, seq=2)
+    assert c.dispatch("resume", {}) == {"state": "error", "message": info["message"]}
+    send(c, velocity, seq=3)
+    assert len(proxy.moves) == 1 and proxy.stops == 1
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "ready"
+    assert c.dispatch("info", {})["state"] == "running"
+    send(c, velocity)
+    assert len(proxy.moves) == 2 and proxy.stops == 1
+
+
+def test_receive_fault_retries_an_unconfirmed_stop_without_a_tick():
+    proxy = FakeProxy(stop_ret=3104)
+    c = started(proxy=proxy)
+    c.receive_fault("spin failed")
+    assert proxy.stops == 1 and c.dispatch("info", {})["stop_pending"]
+    proxy.stop_ret = 0
+    c.receive_fault("still failing")
+    info = c.dispatch("info", {})
+    assert proxy.stops == 2 and not info["stop_pending"]
+    assert info["state"] == "error" and "still failing" in info["message"]
+    c.receive_fault("again")
+    assert proxy.stops == 2
+
+
+def test_receive_fault_leaves_an_idle_card_alone():
+    proxy = FakeProxy()
+    c = card(proxy=proxy)
+    c.receive_fault("spin failed")
+    assert proxy.stops == 0 and c.dispatch("info", {})["state"] == "idle"
+
+
+def test_receive_fault_disarms_without_stopping_a_stand_locked_dog():
+    proxy = FakeProxy()
+    c = started(proxy=proxy, state=FakeState(code=STAND_LOCK))
+    c.receive_fault("spin failed")
+    assert proxy.stops == 0 and c.dispatch("info", {})["state"] == "error"
+
+
+def test_receive_fault_leaves_a_loco_move_alone():
+    proxy = FakeProxy()
+    loco = _device_loco()({}, "go2", None, proxy)
+    c = started(proxy=proxy, loco=loco)
+    loco.dispatch("move", {"vx": 0.1})
+    assert c.dispatch("info", {})["state"] == "paused" and loco.is_moving()
+    stops = proxy.stops
+    c.receive_fault("spin failed")
+    assert proxy.stops == stops and loco.is_moving()
+    assert c.dispatch("info", {})["state"] == "error"
+
+
 def test_a_move_timeout_stops_the_chassis_and_disarms_the_stream():
     proxy = FakeProxy(move_ret=3104)
     c = started(proxy=proxy)

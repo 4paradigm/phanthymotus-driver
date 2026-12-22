@@ -1851,9 +1851,10 @@ number to hard-code.
 ### `dry_run` — say when commands are swallowed
 
 In dry run, add `dry_run: true` to the `control_interface` returned by `start` and
-`info`. Omit it when live. This optional, additive status hint sets no limits and
-grants no permissions. `parse_descriptor` ignores it during validation. navi reads
-it and warns that commands are accepted and counted but the robot will not move.
+`info`. When live, omit it or set it to `false`. This optional, additive status
+hint sets no limits and grants no permissions. `parse_descriptor` ignores it
+during validation. When `dry_run` is `true`, navi warns that commands are accepted
+and counted but the robot will not move.
 Only an operator may disable dry run, so keep that action out of `x-action-params`.
 The R1, G1, AS2W, Bumi, Tianyi 2.0 and Go2 cards report it.
 `deep_robotics/s10_pro` does not yet, so a missing key does not prove that a
