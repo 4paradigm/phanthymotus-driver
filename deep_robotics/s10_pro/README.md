@@ -250,8 +250,13 @@ timestamps observed in those snapshots. With MotionInfo at 20 Hz and no LIO,
 
 - `available` requires fresh position, attitude and measured velocity.
   Position and RPY come from two consecutive valid odometry samples.
-  The embedded `imu` uses the latest body IMU sample independently.
+  If `available` is false while `position` is populated, check
+  `errors.speed`. Check `imu.available` separately for the body IMU.
   `mode` and `body_height` remain null in this snapshot.
+- A snapshot can have `available: true` while `length` is null. Check
+  `errors.length` before using the total. If only `errors.storage`
+  reports `lio_mileage_save_failed`, the live total is still usable,
+  but a restart can lose the latest changes until a save succeeds.
 - `motion_status` is moving at a horizontal speed of at least 0.05 m/s
   or an absolute yaw rate of at least 0.02 rad/s. These thresholds apply
   only to the label. Missing speed yields unknown.
