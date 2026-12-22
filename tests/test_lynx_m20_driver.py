@@ -40,6 +40,23 @@ def load_entry():
         return load("m20_entry", DRIVER / "main.py")
 
 
+def make_state_nodes():
+    nodes = object.__new__(m20.M20Nodes)
+    nodes.lock = threading.Lock()
+    nodes.values, nodes._received_at, nodes._publish_errors = {}, {}, {}
+    nodes.streams, nodes.derived_streams = {}, {}
+    nodes.robot, nodes.core = Mock(), Mock()
+    nodes.core.errors.return_value = {}
+    nodes.native = protocol.BasicServerClient({})
+    return nodes
+
+
+def remember_report(client, command, items):
+    payload = {"PatrolDevice": {"Type": 1002, "Command": command, "Items": items}}
+    client._remember(payload)
+    return payload
+
+
 class FakeNative:
     def __init__(self): self.velocity_calls = []
     def request(self, message_type, command, items=None):
@@ -194,12 +211,11 @@ class LynxM20ContractTests(unittest.TestCase):
 
         frame = b"\xff\xd8jpeg\xff\xd9"
         messages = SimpleNamespace(CompressedImage=lambda: SimpleNamespace(header=SimpleNamespace()))
-        for name, path in (("camera_front", "video1"), ("camera_rear", "video2")):
+        for name, powered in (("camera_front", True), ("camera_rear", False)):
             with (self.subTest(camera=name), patch.dict(sys.modules, {"sensor_msgs.msg": messages}),
                   patch.object(threading, "Thread") as worker, patch.object(time, "monotonic", return_value=1) as clock):
-                nodes = Mock(native=protocol.BasicServerClient({}))
-                nodes.core.errors.return_value = {}
-                url = f"rtsp://10.21.31.103:8554/{path}"
+                nodes = make_state_nodes()
+                url = f"rtsp://camera/{name}"
                 camera = m20.M20CameraPlugin(nodes, "host", name, url)
                 port = {"topic": f"/host/lynx_m20/{name}", "format": "image/jpeg"}
                 expected = dict(port, schema="motus.camera/1", id=f"deep_robotics/lynx_m20/{name}",
@@ -217,24 +233,21 @@ class LynxM20ContractTests(unittest.TestCase):
                     return reply
 
                 self.assertEqual({"state": "ready", "stream_state": "idle"}, dispatch("info"))
-                nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 5, "Items": {
-                    "DevEnable": {"Video": {"Front": 1, "Back": 0}},
-                }}})
+                remember_report(nodes.native, 5, {"DevEnable": {"Video": {"Front": 1, "Back": 0}}})
                 loading = {"state": "loading", "stream_state": "waiting", "message": "等待相机首帧"}
                 worker.return_value.is_alive.return_value = True
                 self.assertEqual(loading, dispatch("start"))
                 clock.return_value = 2
-                self.assertEqual(loading, dispatch("info", power=name == "camera_front"))
+                self.assertEqual(loading, dispatch("info", power=powered))
                 self.assertEqual(loading, dispatch("start"))
                 clock.return_value = 1 + camera.STARTUP_SECONDS
                 timeout = dispatch("info")
                 self.assertEqual("error", timeout["state"])
                 self.assertEqual(timeout, dispatch("start"))
-                worker.assert_called_once()
 
                 camera._process = Mock(**{"poll.return_value": None})
                 self.assertEqual({"state": "waiting", "source_url": url, "source_format": "video/h265"}, dispatch(name))
-                camera._read_frames([b"\xff\xd8partial", frame[:1], frame[1:-1], frame[-1:]])
+                camera._publish_frames([b"\xff\xd8partial", frame[:1], frame[1:-1], frame[-1:]])
                 publish = nodes.core.create_publisher.return_value.publish
                 publish.assert_called_once()
                 image = publish.call_args.args[0]
@@ -257,16 +270,10 @@ class LynxM20ContractTests(unittest.TestCase):
                 self.assertEqual(2, worker.call_count)
 
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
-        class FakeImu:
-            def __init__(self):
-                self.orientation = {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}
-
-        nodes = object.__new__(m20.M20Nodes)
-        nodes.lock = threading.Lock()
-        nodes.values, nodes._received_at, nodes._publish_errors = {}, {}, {}
+        nodes = make_state_nodes()
         publisher = Mock()
         callback = nodes._callback("imu", publisher, as_json=True, string_type=SimpleNamespace)
-        callback(FakeImu())
+        callback(SimpleNamespace(orientation={"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}))
 
         payload = json.loads(publisher.publish.call_args.args[0].data)
         self.assertEqual({"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, payload["orientation"])
@@ -534,17 +541,217 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertNotRegex(metadata, r"[\u4e00-\u9fff]")
 
 
+class LynxM20OdomTests(unittest.TestCase):
+    def _make_odom(self, *, is_pro=False):
+        nodes = make_state_nodes()
+        nodes.is_pro = is_pro
+        nodes.streams["motion_info"] = {"topic": None, "robot_topic": "/MOTION_INFO"}
+        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}):
+            nodes.odom = m20.M20OdomPlugin(nodes, "core")
+        period, flush = nodes.robot.create_timer.call_args.args
+        self.assertEqual(0.1, period)
+        return nodes, nodes._callback("motion_info", None), flush
+
+    def test_standard_odom_averages_valid_axes_without_localization(self):
+        nodes, receive, flush = self._make_odom()
+        nodes.native.localization = Mock()
+        receive({"data": {"vel_x": True, "vel_y": float("nan")}})
+        flush()
+        nodes.odom.publisher.publish.assert_not_called()
+        receive({"data": {"vel_x": 1, "vel_y": -2, "vel_yaw": False}})
+        receive({"data": {"vel_x": 3, "vel_y": float("inf"), "vel_yaw": 0}})
+        nodes.odom.publisher.publish.assert_not_called()
+        flush()
+        flush()
+        nodes.odom.publisher.publish.assert_called_once()
+        self.assertEqual([2.0, -2.0, None, None, None, 0.0], nodes.values["odom"]["twist"])
+        self.assertEqual(2, nodes.values["odom"]["vendor"]["samples"])
+        self.assertNotIn("localization", nodes.values["odom"]["vendor"])
+        nodes.native.localization.assert_not_called()
+        receive({"data": {"vel_x": 0}})
+        flush()
+        self.assertEqual([0.0, None, None, None, None, None], nodes.values["odom"]["twist"])
+
+    def test_odometry_uses_measurement_or_arrival_time_before_publish_delay(self):
+        from common.odom import is_fresh
+
+        nodes, receive, flush = self._make_odom()
+        now = 1_800_000_000_000
+        for sec, offset, origin in ((0, 0, "received"), (5, 0, "received"),
+                                    (1_799_999_999, -1000, "robot"), (1_800_000_001, 0, "received")):
+            with patch.object(time, "time_ns", return_value=now * 1_000_000) as clock:
+                receive({"header": {"stamp": {"sec": sec}}, "data": {"vel_x": 0}})
+                clock.return_value = (now + 4500) * 1_000_000
+                flush()
+            sample = nodes.values["odom"]
+            self.assertEqual((now + offset, origin), (sample["stamp_ms"], sample["vendor"]["stamp_source"]))
+            self.assertEqual({}, nodes.odom.dispatch("info", {})["odom_interface"].get("timing", {}))
+            self.assertTrue(is_fresh(sample, now, 3000))
+            self.assertFalse(is_fresh(sample, now + 4500, 3000))
+            if sec * 1000 > now:
+                self.assertEqual(-1000, sample["vendor"]["stamp_skew_ms"])
+                self.assertTrue(sample["vendor"]["stamp_reason"])
+
+    def test_odom_publish_failure_preserves_motion_feedback_and_recovers(self):
+        nodes, receive, flush = self._make_odom()
+        nodes.publish_motion_event = Mock()
+        nodes._last_motion_state = None
+        nodes.odom.publisher.publish.side_effect = [None, RuntimeError("queue failed"), None]
+        receive({"data": {"vel_x": 0.25, "motion_state": {"state": 4}}})
+        flush()
+        receive({"data": {"vel_x": 0, "motion_state": {"state": 0}}})
+        flush()
+        status = nodes.snapshot()["stream_status"]
+        self.assertEqual("fresh", status["motion_info"]["state"])
+        self.assertEqual("publish_error", status["odom"]["state"])
+        self.assertEqual("queue failed", status["odom"]["error"])
+        self.assertEqual(0, nodes.values["motion_info"]["data"]["vel_x"])
+        self.assertEqual(0.25, nodes.values["odom"]["twist"][0])
+        self.assertEqual(2, nodes.publish_motion_event.call_count)
+        receive({"data": {"vel_x": 0}})
+        flush()
+        self.assertEqual("fresh", nodes.snapshot()["stream_status"]["odom"]["state"])
+        self.assertEqual(0, nodes.values["odom"]["twist"][0])
+
+    def test_bad_localization_never_interrupts_motion_odometry(self):
+        nodes, receive, flush = self._make_odom(is_pro=True)
+        nodes.streams["odometry"] = {"robot_topic": "/ODOM", "topic": "/core/odometry", "format": "data/odometry"}
+        valid = {"LocationStatus": {"Location": 1, "Confidence": 0.0}}
+        remember_report(nodes.native, 7, valid)
+        receive({"data": {"vel_x": 0}})
+        flush()
+        self.assertEqual(0.0, nodes.values["odom"]["vendor"]["localization"]["confidence"])
+        for items in (None, [], {}, {"LocationStatus": None}, {"LocationStatus": {"Location": float("nan")}},
+                      {"ErrorCode": 57347}, {"ErrorCode": "9", "LocationStatus": {"Location": 1}}):
+            with self.subTest(items=items):
+                remember_report(nodes.native, 7, items)
+                nodes.odom.publisher.reset_mock()
+                receive({"data": {"vel_x": 0.25}})
+                flush()
+                nodes.odom.publisher.publish.assert_called_once()
+                sample = json.loads(nodes.odom.publisher.publish.call_args.args[0].data)
+                self.assertEqual([0.25, None, None, None, None, None], sample["twist"])
+                location = sample["vendor"]["localization"]
+                self.assertIn(location["report_state"], ("invalid", "error"))
+                self.assertIsNone(location["code"])
+        status = nodes.snapshot()["stream_status"]
+        self.assertEqual(("fresh", "waiting"), (status["odom"]["state"], status["odometry"]["state"]))
+        nodes.core.errors.return_value = {"/core/odometry": "publish_failed"}
+        self.assertEqual("publish_error", nodes.snapshot()["stream_status"]["odometry"]["state"])
+        self.assertEqual("running", nodes.odom.dispatch("odom", {})["state"])
+        nodes.core.errors.return_value = {"/core/lynx_m20/state/odom": "worker_exited"}
+        for action in ("info", "start", "odom"):
+            result = nodes.odom.dispatch(action, {})
+            self.assertEqual(("publish_error", "worker_exited"), (result["stream_state"], result["error"]))
+            self.assertEqual("publish_error", result["stream_status"]["odom"]["state"])
+        nodes.core.errors.return_value = {}
+        self.assertEqual("running", nodes.odom.dispatch("odom", {})["state"])
+
+
+class LynxM20NativeStatusTests(unittest.TestCase):
+    def test_native_queries_preserve_vendor_fields_in_state(self):
+        nodes = make_state_nodes()
+        plugin = m20.M20StatePlugin(nodes)
+        reports = (
+            ("native_motion_status", 4, {"MotorStatus": {"Joint": [0.1, 0.2, 0.3, 4.0] * 4}}),
+            ("native_device_status", 5, {"CPU": {"AOS": {"Temperature": 62.5}},
+                                         "DevEnable": {"Video": {"Front": 1, "Back": 0}}}),
+            ("native_basic_status", 6, {"BasicStatus": {"ControlUsageMode": 1, "Direction": 0, "Sleep": 0}}),
+        )
+        for name, command, items in reports:
+            payload = remember_report(nodes.native, command, items)
+            self.assertEqual(payload, plugin.dispatch(name, {"_tool_name": name}))
+        state = plugin.dispatch("state", {"_tool_name": "state"})
+        for name, command, items in reports:
+            self.assertEqual(items, state["basic_server"]["reports"][f"1002:{command}"]["PatrolDevice"]["Items"])
+            self.assertNotIn(name, state["stream_status"])
+
+    def test_native_errors_invalidate_cached_reports_until_recovery(self):
+        nodes, name = make_state_nodes(), "native_motion_status"
+        plugin = m20.M20StatePlugin(nodes)
+
+        def query():
+            return plugin.dispatch(name, {"_tool_name": name})
+
+        with patch.object(time, "monotonic", return_value=100) as clock:
+            self.assertEqual("waiting", query()["state"])
+            for invalid in ({"ErrorCode": 57347}, {"BasicStatus": {"Gait": 0}}, {"MotionStatus": {}},
+                            {"MotorStatus": {"Joint": [None, {}, []]}}, []):
+                remember_report(nodes.native, 4, invalid)
+                self.assertIn(query()["state"], ("error", "invalid"))
+            good = {"ErrorCode": "0", "MotionStatus": {"Roll": 0}}
+            remember_report(nodes.native, 4, good)
+            clock.return_value += 0.2
+            remember_report(nodes.native, 4, {"ErrorCode": 57347, "MotionStatus": {"Roll": 9}})
+            self.assertEqual("error", query()["state"])
+            self.assertNotIn("1002:4", nodes.native.snapshot()["reports"])
+            remember_report(nodes.native, 4, good)
+            self.assertEqual(good, query()["PatrolDevice"]["Items"])
+            self.assertEqual({}, nodes.native.snapshot()["report_errors"])
+            clock.return_value += protocol.REPORT_STALE_AFTER_S
+            self.assertEqual("stale", query()["state"])
+            snapshot = nodes.snapshot()["basic_server"]
+            self.assertEqual(["1002:4"], snapshot["stale_reports"])
+            self.assertEqual(good, snapshot["reports"]["1002:4"]["PatrolDevice"]["Items"])
+
+    def test_tcp_timeout_preserves_reports_until_expiry(self):
+        client = protocol.BasicServerClient({})
+        client._tcp = Mock()
+        client._tcp.recv.side_effect = TimeoutError()
+        with patch.object(time, "monotonic", return_value=1) as clock:
+            for command, items in ((6, {"BasicStatus": {"Gait": 0}}), (7, {"LocationStatus": {"Location": 1}})):
+                remember_report(client, command, items)
+            with self.assertRaises(TimeoutError):
+                client.request(1101, 2)
+            self.assertIn("PatrolDevice", client.report(6))
+            self.assertEqual(1, client.localization()["code"])
+            clock.return_value += protocol.REPORT_STALE_AFTER_S
+            self.assertEqual("stale", client.report(6)["state"])
+            self.assertEqual("stale", client.localization()["report_state"])
+
+    def test_consecutive_heartbeat_timeouts_reconnect(self):
+        client, first, second = protocol.BasicServerClient({}), Mock(), Mock()
+        frame = protocol.encode_frame
+        first.recv.side_effect = [TimeoutError(), frame(2, 100, 100), TimeoutError(), TimeoutError()]
+        second.recv.return_value = frame(5, 100, 100) + frame(0, 1002, 6, {"BasicStatus": {"Gait": 0}})
+
+        def timeout():
+            with self.assertRaises(TimeoutError):
+                client.request(100, 100)
+
+        with patch.object(protocol.socket, "create_connection", side_effect=[first, second]):
+            timeout()
+            client.request(100, 100)  # Success resets the timeout count.
+            timeout()
+            first.close.assert_not_called()
+            timeout()
+            self.assertFalse(client.snapshot()["connected"])
+            client.request(100, 100)
+        first.close.assert_called_once()
+        self.assertIn("PatrolDevice", client.report(6))
+
+    def test_tcp_disconnect_invalidates_pending_reports_until_reconnected(self):
+        client, first, second = protocol.BasicServerClient({}), Mock(), Mock()
+        frame = protocol.encode_frame
+        first.recv.side_effect = [frame(0, 1002, 6, {"BasicStatus": {"Gait": 1}}) +
+                                  frame(0, 1002, 5, {"ErrorCode": 9}), b""]
+        second.recv.side_effect = [frame(2, 100, 100),
+                                   frame(3, 100, 100) + frame(0, 1002, 6, {"BasicStatus": {"Gait": 0}})]
+        with patch.object(protocol.socket, "create_connection", side_effect=[first, second]):
+            with self.assertRaises(ConnectionError):
+                client.request(100, 100)
+            self.assertEqual("waiting", client.report(6)["state"])
+            self.assertEqual({}, client.snapshot()["report_errors"])
+            client.request(100, 100)
+            self.assertEqual("waiting", client.report(6)["state"])
+            client.request(100, 100)
+            self.assertEqual({"BasicStatus": {"Gait": 0}}, client.report(6)["PatrolDevice"]["Items"])
+
+
 class LynxM20LidarDeploymentTests(unittest.TestCase):
     def setUp(self):
-        self.nodes = object.__new__(m20.M20Nodes)
-        self.nodes.lock = threading.Lock()
-        self.nodes.values, self.nodes._received_at = {}, {}
-        self.nodes._publish_errors = {}
-        self.nodes.robot = Mock()
-        self.nodes.core = SimpleNamespace(errors=dict)
-        self.nodes.native = protocol.BasicServerClient({})
-        self.nodes.streams = {"lidar": {"topic": "/core/lidar", "robot_topic": "/LIDAR/POINTS"}}
-        self.nodes.derived_streams = {}
+        self.nodes = make_state_nodes()
+        self.nodes.streams["lidar"] = {"topic": "/core/lidar", "robot_topic": "/LIDAR/POINTS"}
 
     def test_replayed_cloud_goes_stale_and_reset_needs_progress(self):
         publisher = Mock()
@@ -595,7 +802,8 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.assertEqual("publish_error", nodes.snapshot()["stream_status"]["joints"]["state"])
         receive(msg)
         self.assertEqual("fresh", nodes.snapshot()["stream_status"]["joints"]["state"])
-        status = nodes._stream_status("joints", time.monotonic(), {"/skeleton": "failed"})
+        nodes.core.errors.return_value = {"/skeleton": "failed"}
+        _, status = nodes.stream_snapshot("joints")
         self.assertEqual("publish_error", status["state"])
 
     def test_state_omits_zero_payload_and_normalizes_nonfinite_values(self):
@@ -608,217 +816,6 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             self.assertIsNone(cached["vel_x"])
             self.assertEqual(load or None, cached.get("payload"))
             self.assertEqual(load, self.nodes.values["motion_info"]["data"]["payload"])
-
-    def _attach_odom(self, *, is_pro=False):
-        nodes = self.nodes
-        nodes.is_pro = is_pro
-        nodes.streams["motion_info"] = {"topic": None, "robot_topic": "/MOTION_INFO"}
-        nodes.core.create_publisher = Mock()
-        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}):
-            nodes.odom = m20.M20OdomPlugin(nodes, "core")
-        period, flush = nodes.robot.create_timer.call_args.args
-        self.assertEqual(0.1, period)
-        return nodes._callback("motion_info", None), flush
-
-    def test_standard_odom_averages_valid_axes_without_localization(self):
-        nodes = self.nodes
-        nodes.native.localization = Mock()
-        receive, flush = self._attach_odom()
-        receive({"data": {"vel_x": True, "vel_y": float("nan")}})
-        flush()
-        nodes.odom.publisher.publish.assert_not_called()
-        receive({"data": {"vel_x": 1, "vel_y": -2, "vel_yaw": False}})
-        receive({"data": {"vel_x": 3, "vel_y": float("inf"), "vel_yaw": 0}})
-        nodes.odom.publisher.publish.assert_not_called()
-        flush()
-        flush()
-        nodes.odom.publisher.publish.assert_called_once()
-        self.assertEqual([2.0, -2.0, None, None, None, 0.0], nodes.values["odom"]["twist"])
-        self.assertEqual(2, nodes.values["odom"]["vendor"]["samples"])
-        self.assertNotIn("localization", nodes.values["odom"]["vendor"])
-        nodes.native.localization.assert_not_called()
-        receive({"data": {"vel_x": 0}})
-        flush()
-        self.assertEqual([0.0, None, None, None, None, None], nodes.values["odom"]["twist"])
-
-    def test_odometry_uses_measurement_or_arrival_time_before_publish_delay(self):
-        from common.odom import is_fresh
-
-        nodes = self.nodes
-        receive, flush = self._attach_odom()
-        now = 1_800_000_000_000
-        for sec, offset, origin in ((0, 0, "received"), (5, 0, "received"),
-                                    (1_799_999_999, -1000, "robot"), (1_800_000_001, 0, "received")):
-            with patch.object(time, "time_ns", return_value=now * 1_000_000) as clock:
-                receive({"header": {"stamp": {"sec": sec}}, "data": {"vel_x": 0}})
-                clock.return_value = (now + 4500) * 1_000_000
-                flush()
-            sample = nodes.values["odom"]
-            self.assertEqual((now + offset, origin), (sample["stamp_ms"], sample["vendor"]["stamp_source"]))
-            self.assertEqual({}, nodes.odom.dispatch("info", {})["odom_interface"].get("timing", {}))
-            self.assertTrue(is_fresh(sample, now, 3000))
-            self.assertFalse(is_fresh(sample, now + 4500, 3000))
-            if sec * 1000 > now:
-                self.assertEqual(-1000, sample["vendor"]["stamp_skew_ms"])
-                self.assertTrue(sample["vendor"]["stamp_reason"])
-
-    def test_odom_publish_failure_preserves_motion_feedback_and_recovers(self):
-        nodes = self.nodes
-        receive, flush = self._attach_odom()
-        nodes.publish_motion_event = Mock()
-        nodes._last_motion_state = None
-        nodes.odom.publisher.publish.side_effect = [None, RuntimeError("queue failed"), None]
-        receive({"data": {"vel_x": 0.25, "motion_state": {"state": 4}}})
-        flush()
-        receive({"data": {"vel_x": 0, "motion_state": {"state": 0}}})
-        flush()
-        status = nodes.snapshot()["stream_status"]
-        self.assertEqual("fresh", status["motion_info"]["state"])
-        self.assertEqual("publish_error", status["odom"]["state"])
-        self.assertEqual("queue failed", status["odom"]["error"])
-        self.assertEqual(0, nodes.values["motion_info"]["data"]["vel_x"])
-        self.assertEqual(0.25, nodes.values["odom"]["twist"][0])
-        self.assertEqual(2, nodes.publish_motion_event.call_count)
-        receive({"data": {"vel_x": 0}})
-        flush()
-        self.assertEqual("fresh", nodes.snapshot()["stream_status"]["odom"]["state"])
-        self.assertEqual(0, nodes.values["odom"]["twist"][0])
-
-    def test_bad_localization_never_interrupts_motion_odometry(self):
-        nodes = self.nodes
-        receive, flush = self._attach_odom(is_pro=True)
-        nodes.streams["odometry"] = {"robot_topic": "/ODOM", "topic": "/core/odometry", "format": "data/odometry"}
-        valid = {"LocationStatus": {"Location": 1, "Confidence": 0.0}}
-        nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 7, "Items": valid}})
-        receive({"data": {"vel_x": 0}})
-        flush()
-        self.assertEqual(0.0, nodes.values["odom"]["vendor"]["localization"]["confidence"])
-        for items in (None, [], {}, {"LocationStatus": None}, {"LocationStatus": {"Location": float("nan")}},
-                      {"ErrorCode": 57347}, {"ErrorCode": "9", "LocationStatus": {"Location": 1}}):
-            with self.subTest(items=items):
-                nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 7, "Items": items}})
-                nodes.odom.publisher.reset_mock()
-                receive({"data": {"vel_x": 0.25}})
-                flush()
-                nodes.odom.publisher.publish.assert_called_once()
-                sample = json.loads(nodes.odom.publisher.publish.call_args.args[0].data)
-                self.assertEqual([0.25, None, None, None, None, None], sample["twist"])
-                location = sample["vendor"]["localization"]
-                self.assertIn(location["report_state"], ("invalid", "error"))
-                self.assertIsNone(location["code"])
-        status = nodes.snapshot()["stream_status"]
-        self.assertEqual(("fresh", "waiting"), (status["odom"]["state"], status["odometry"]["state"]))
-        nodes.core.errors = Mock(return_value={"/core/odometry": "publish_failed"})
-        self.assertEqual("publish_error", nodes.snapshot()["stream_status"]["odometry"]["state"])
-        self.assertEqual("running", nodes.odom.dispatch("odom", {})["state"])
-        nodes.core.errors = Mock(return_value={"/core/lynx_m20/state/odom": "worker_exited"})
-        for action in ("info", "start", "odom"):
-            result = nodes.odom.dispatch(action, {})
-            self.assertEqual(("publish_error", "worker_exited"), (result["stream_state"], result["error"]))
-            self.assertEqual("publish_error", result["stream_status"]["odom"]["state"])
-        nodes.core.errors = dict
-        self.assertEqual("running", nodes.odom.dispatch("odom", {})["state"])
-
-    def test_native_queries_preserve_vendor_fields_in_state(self):
-        plugin = m20.M20StatePlugin(self.nodes)
-        reports = (
-            ("native_motion_status", 4, {"MotorStatus": {"Joint": [0.1, 0.2, 0.3, 4.0] * 4}}),
-            ("native_device_status", 5, {"CPU": {"AOS": {"Temperature": 62.5}},
-                                         "DevEnable": {"Video": {"Front": 1, "Back": 0}}}),
-            ("native_basic_status", 6, {"BasicStatus": {"ControlUsageMode": 1, "Direction": 0, "Sleep": 0}}),
-        )
-        for name, command, items in reports:
-            payload = {"PatrolDevice": {"Type": 1002, "Command": command, "Items": items}}
-            self.nodes.native._remember(payload)
-            self.assertEqual(payload, plugin.dispatch(name, {"_tool_name": name}))
-        state = plugin.dispatch("state", {"_tool_name": "state"})
-        for name, command, items in reports:
-            self.assertEqual(items, state["basic_server"]["reports"][f"1002:{command}"]["PatrolDevice"]["Items"])
-            self.assertNotIn(name, state["stream_status"])
-
-    def test_native_errors_invalidate_cached_reports_until_recovery(self):
-        nodes, name = self.nodes, "native_motion_status"
-        plugin = m20.M20StatePlugin(nodes)
-
-        def query():
-            return plugin.dispatch(name, {"_tool_name": name})
-
-        def receive(items):
-            nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 4, "Items": items}})
-
-        with patch.object(time, "monotonic", return_value=100) as clock:
-            self.assertEqual("waiting", query()["state"])
-            for invalid in ({"ErrorCode": 57347}, {"BasicStatus": {"Gait": 0}}, {"MotionStatus": {}},
-                            {"MotorStatus": {"Joint": [None, {}, []]}}, []):
-                receive(invalid)
-                self.assertIn(query()["state"], ("error", "invalid"))
-            good = {"ErrorCode": "0", "MotionStatus": {"Roll": 0}}
-            receive(good)
-            clock.return_value += 0.2
-            receive({"ErrorCode": 57347, "MotionStatus": {"Roll": 9}})
-            self.assertEqual("error", query()["state"])
-            self.assertNotIn("1002:4", nodes.native.snapshot()["reports"])
-            receive(good)
-            self.assertEqual(good, query()["PatrolDevice"]["Items"])
-            self.assertEqual({}, nodes.native.snapshot()["report_errors"])
-            clock.return_value += protocol.REPORT_STALE_AFTER_S
-            self.assertEqual("stale", query()["state"])
-            snapshot = nodes.snapshot()["basic_server"]
-            self.assertEqual(["1002:4"], snapshot["stale_reports"])
-            self.assertEqual(good, snapshot["reports"]["1002:4"]["PatrolDevice"]["Items"])
-
-    def test_tcp_timeout_preserves_reports_until_expiry(self):
-        client = self.nodes.native
-        client._tcp = Mock()
-        client._tcp.recv.side_effect = TimeoutError()
-        with patch.object(time, "monotonic", return_value=1) as clock:
-            for command, items in ((6, {"BasicStatus": {"Gait": 0}}), (7, {"LocationStatus": {"Location": 1}})):
-                client._remember({"PatrolDevice": {"Type": 1002, "Command": command, "Items": items}})
-            with self.assertRaises(TimeoutError):
-                client.request(1101, 2)
-            self.assertIn("PatrolDevice", client.report(6))
-            self.assertEqual(1, client.localization()["code"])
-            clock.return_value += protocol.REPORT_STALE_AFTER_S
-            self.assertEqual("stale", client.report(6)["state"])
-            self.assertEqual("stale", client.localization()["report_state"])
-
-    def test_consecutive_heartbeat_timeouts_reconnect(self):
-        client, first, second = self.nodes.native, Mock(), Mock()
-        frame = protocol.encode_frame
-        first.recv.side_effect = [TimeoutError(), frame(2, 100, 100), TimeoutError(), TimeoutError()]
-        second.recv.return_value = frame(5, 100, 100) + frame(0, 1002, 6, {"BasicStatus": {"Gait": 0}})
-
-        def timeout():
-            with self.assertRaises(TimeoutError):
-                client.request(100, 100)
-
-        with patch.object(protocol.socket, "create_connection", side_effect=[first, second]):
-            timeout()
-            client.request(100, 100)  # Success resets the timeout count.
-            timeout()
-            first.close.assert_not_called()
-            timeout()
-            self.assertFalse(client.snapshot()["connected"])
-            client.request(100, 100)
-        first.close.assert_called_once()
-        self.assertIn("PatrolDevice", client.report(6))
-
-    def test_tcp_disconnect_invalidates_pending_reports_until_reconnected(self):
-        client, first, second = self.nodes.native, Mock(), Mock()
-        frame = protocol.encode_frame
-        first.recv.side_effect = [frame(0, 1002, 6, {"BasicStatus": {"Gait": 1}}) +
-                                  frame(0, 1002, 5, {"ErrorCode": 9}), b""]
-        second.recv.side_effect = [frame(2, 100, 100),
-                                   frame(3, 100, 100) + frame(0, 1002, 6, {"BasicStatus": {"Gait": 0}})]
-        with patch.object(protocol.socket, "create_connection", side_effect=[first, second]):
-            with self.assertRaises(ConnectionError):
-                client.request(100, 100)
-            self.assertEqual("waiting", client.report(6)["state"])
-            self.assertEqual({}, client.snapshot()["report_errors"])
-            client.request(100, 100)
-            self.assertEqual("waiting", client.report(6)["state"])
-            client.request(100, 100)
-            self.assertEqual({"BasicStatus": {"Gait": 0}}, client.report(6)["PatrolDevice"]["Items"])
 
     def test_compose_model_selection(self):
         import yaml

@@ -105,7 +105,7 @@ class M20CameraPlugin:
                 with camera_process(command, stderr=subprocess.PIPE) as process:
                     with self._lock:
                         self._process, self._last_frame_at = process, None
-                    self._read_frames(self._read_pipe(process))
+                    self._publish_frames(self._read_pipe(process))
                 code = process.returncode
                 failure = None if code in (None, 0, -15) else f"ffmpeg exited with {code}"
             except (OSError, ValueError) as exc:
@@ -148,28 +148,23 @@ class M20CameraPlugin:
         if log:
             raise ValueError(log[-1].replace(self.url, "RTSP")[:180])
 
-    def _read_frames(self, chunks):
+    def _publish_frames(self, chunks):
         for frame in jpeg_frames(chunks, latest_only=True):
-            if self._stop.is_set():
-                return
-            self._publish(frame)
-
-    def _publish(self, frame):
-        message = self._image_type()
-        message.header.stamp = self.clock.now().to_msg()
-        message.format = "jpeg"
-        message.data = array("B", frame)
-        with self._lock:
-            if self._stop.is_set():
-                return
-            self._last_frame_at, self._last_error = time.monotonic(), None
-        failure = None
-        try:
-            self.publisher.publish(message)
-        except Exception as exc:
-            failure = str(exc) or type(exc).__name__
-        with self._lock:
-            self._publish_failure = failure
+            message = self._image_type()
+            message.header.stamp = self.clock.now().to_msg()
+            message.format = "jpeg"
+            message.data = array("B", frame)
+            with self._lock:
+                if self._stop.is_set():
+                    return
+                self._last_frame_at, self._last_error = time.monotonic(), None
+            failure = None
+            try:
+                self.publisher.publish(message)
+            except Exception as exc:
+                failure = str(exc) or type(exc).__name__
+            with self._lock:
+                self._publish_failure = failure
 
     def _status(self, action):
         if self._stop.is_set():
@@ -178,8 +173,7 @@ class M20CameraPlugin:
                     return dict(state="error", stream_state="stopping", error="相机仍在停止")
                 return dict(state="stopping", stream_state="stopping")
             return dict(state="ready", stream_state="idle") if action == "info" else dict(state="idle")
-        failure = self.core.errors().get(self.topic) or self._publish_failure
-        if failure:
+        if failure := self.core.errors().get(self.topic) or self._publish_failure:
             return dict(state="error", stream_state="publish_error", error=failure)
 
         now, error = time.monotonic(), self._last_error
@@ -193,9 +187,10 @@ class M20CameraPlugin:
                 error = error or self.STREAM_LOST
         if error:
             result.update(state="unavailable", error=error)
-        if action in ("start", "info"):
-            result["stream_state"] = result["state"]
-        if result.get("stream_state") not in ("waiting", "unavailable"):
+        if action not in ("start", "info"):
+            return result
+        result["stream_state"] = result["state"]
+        if result["state"] == "running":
             return result
         if now < self._startup_deadline:
             return dict(result, state="loading", message="等待相机首帧")

@@ -160,9 +160,9 @@ class BasicServerClient:
             if error:
                 self._reports.pop(key, None)
                 self._report_errors[key] = error
-                return body
-            self._report_errors.pop(key, None)
-            self._reports[key] = time.monotonic(), payload
+            else:
+                self._report_errors.pop(key, None)
+                self._reports[key] = time.monotonic() + REPORT_STALE_AFTER_S, payload
         return body
 
     def report(self, command: int) -> dict:
@@ -171,15 +171,13 @@ class BasicServerClient:
             return {"state": "disabled"}
         key = f"1002:{command}"
         with self._state_lock:
-            received_at, payload = self._reports.get(key, (None, None))
+            expires_at, payload = self._reports.get(key, (None, None))
             error = self._report_errors.get(key)
         if error:
             return {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
-        if received_at is None:
-            return {"state": "waiting", "report": key}
-        if time.monotonic() - received_at >= REPORT_STALE_AFTER_S:
-            return {"state": "stale", "report": key}
-        return payload
+        if expires_at is not None and time.monotonic() < expires_at:
+            return payload
+        return {"state": "waiting" if expires_at is None else "stale", "report": key}
 
     def localization(self):
         report = self.report(7)
@@ -244,13 +242,14 @@ class BasicServerClient:
     def snapshot(self) -> dict:
         with self._state_lock:
             now = time.monotonic()
-            latest = {key: payload for key, (_, payload) in self._reports.items()}
-            stale = [key for key, (at, _) in self._reports.items()
-                     if key in REPORT_GROUPS and now - at >= REPORT_STALE_AFTER_S]
-            errors = dict(self._report_errors)
-            connected = self._tcp is not None
-        return {"enabled": self.enabled, "host": self.host, "connected": connected,
-                "last_error": self.last_error, "reports": latest, "stale_reports": stale, "report_errors": errors}
+            latest, stale = {}, []
+            for key, (expires_at, payload) in self._reports.items():
+                latest[key] = payload
+                if key in REPORT_GROUPS and now >= expires_at:
+                    stale.append(key)
+            return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None,
+                    "last_error": self.last_error, "reports": latest, "stale_reports": stale,
+                    "report_errors": dict(self._report_errors)}
 
     def _close_tcp(self):
         # Caller holds _tcp_lock. Invalidate reports before another request can reconnect.

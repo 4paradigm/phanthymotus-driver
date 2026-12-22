@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 from array import array
+from itertools import chain
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -515,8 +516,8 @@ class M20Nodes:
         errors = self.core.errors()
         with self.lock:
             now = time.monotonic()
-            streams = {**self.streams, **self.derived_streams}
-            statuses = {key: self._stream_status(key, now, errors) for key in streams}
+            streams = chain(self.streams.items(), self.derived_streams.items())
+            statuses = {key: self._stream_status(key, stream, now, errors) for key, stream in streams}
             values = dict(self.values, stream_status=statuses)
         if errors:
             values["publish_errors"] = errors
@@ -527,28 +528,32 @@ class M20Nodes:
         values["basic_server"] = _state_json_value(self.native.snapshot())
         return values
 
-    def _stream_status(self, key, now, errors):
-        stream = self.streams.get(key) or self.derived_streams[key]
+    def _stream_status(self, key, stream, now, errors):
         received_at = self._received_at.get(key)
-        age = None if received_at is None else round(max(0, now - received_at), 3)
-        if failure := errors.get(stream["topic"]) or self._publish_errors.get(key):
-            return dict(robot_topic=stream["robot_topic"], age_s=age, state="publish_error", error=failure)
-        if key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
+        age = None if received_at is None else max(0, now - received_at)
+        state = "fresh"
+        failure = errors.get(stream["topic"]) or self._publish_errors.get(key)
+        if failure:
+            state = "publish_error"
+        elif key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
             state = "invalid"
         elif key == "joints" and self._joint_invalid:
             state = "invalid"
-        elif received_at is None:
+        elif age is None:
             state = "waiting"
-        elif now - received_at >= STREAM_STALE_AFTER_S:
+        elif age >= STREAM_STALE_AFTER_S:
             state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
-        else:
-            state = "fresh"
-        return dict(robot_topic=stream["robot_topic"], age_s=age, state=state)
+        result = dict(robot_topic=stream["robot_topic"], state=state,
+                      age_s=None if age is None else round(age, 3))
+        if failure:
+            result["error"] = failure
+        return result
 
     def stream_snapshot(self, key):
         errors = self.core.errors()
         with self.lock:
-            return self.values.get(key), self._stream_status(key, time.monotonic(), errors)
+            stream = self.streams.get(key) or self.derived_streams[key]
+            return self.values.get(key), self._stream_status(key, stream, time.monotonic(), errors)
 
     def lidar_status(self, key):
         sample, status = self.stream_snapshot(key)
@@ -586,9 +591,8 @@ class M20StatePlugin:
     def _topic_out(self, name):
         if name == "state":
             return self.nodes.state_output
-        if name in self.streams:
-            stream = self.streams[name]
-            return [{"topic": stream["topic"], "format": stream["format"]}]
+        stream = self.streams[name]
+        return [{"topic": stream["topic"], "format": stream["format"]}]
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
@@ -611,7 +615,7 @@ class M20StatePlugin:
             return {"state": state, "topic_out": self._topic_out(name)}
         if name == "state": return self.nodes.snapshot()
         if name in LIDAR_CARDS: return {**self.streams[name], **self.nodes.lidar_status(name)}
-        if name in self.streams: return {"state": "running", **self.streams[name]}
+        return {"state": "running", **self.streams[name]}
 
 
 class M20MotionPlugin:

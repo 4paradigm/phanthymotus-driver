@@ -164,12 +164,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
-        cameras = ("camera_front", "camera_rear")
+        cameras = {"camera_front": "video1", "camera_rear": "video2"}
         for variant, disabled in (("standard", None), ("pro", None),
                                   ("standard", "camera_front"), ("pro", "camera_rear")):
             with self.subTest(variant=variant, disabled=disabled):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
-                native.report.return_value = {"state": "waiting"}
                 core.errors.return_value = {}
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
@@ -181,6 +180,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
+                        by_name = {card["name"]: card for card in cards}
                         extra = {"odometry", "navigation"} if variant == "pro" else set()
                         self.assertCountEqual((expected | extra) - {disabled}, [card["name"] for card in cards])
                         core.start.assert_called_once()
@@ -189,17 +189,17 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         topics = [call.args[1] for call in core.create_publisher.call_args_list]
                         for name in ("lidar", "lidar_rear", "state", *cameras):
                             self.assertEqual(0 if name == disabled else 1, topics.count(f"{base}/{name}"), name)
+                        for name, path in cameras.items():
+                            if name != disabled:
+                                camera = bundle.dispatch(name, {"action": "read"})
+                                self.assertEqual(f"rtsp://{native.host}:8554/{path}", camera["source_url"])
                         for name in device.NATIVE_REPORTS:
                             self.assertNotIn(f"{base}/{name}", topics)
-                            self.assertNotIn(name, nodes.streams)
-                        self.assertNotIn("odom", nodes.streams)
-                        self.assertIn("odom", nodes.derived_streams)
+                            self.assertNotIn("topic_out", by_name[name])
                         self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
                         self.assertTrue(set(topics).isdisjoint(f"{base}/{name}" for name in removed))
-                        self.assertIsNone(nodes.streams["motion_info"]["topic"])
                         self.assertNotIn(f"{base}/joints", topics)
                         self.assertIn("urdf", bundle.dispatch("model", {}))
-                        by_name = {card["name"]: card for card in cards}
                         for name, path, fmt in (("joints", "state/joints", "sensor/skeleton"), ("imu", "imu", "data/json")):
                             topic = f"{base}/{path}"
                             self.assertEqual(1, topics.count(topic))
@@ -217,11 +217,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         interface = parse_interface(query["odom_interface"])
                         self.assertEqual(10, interface.rate_hz)
                         self.assertEqual(("vx", "vy", "wz"), interface.provides)
-                        self.assertEqual({}, interface.timing)
                         self.assertEqual([port], query["topic_out"])
-                        self.assertEqual(port, {k: query[k] for k in port})
-                        self.assertEqual("/MOTION_INFO", query["robot_topic"])
                         self.assertEqual("/MOTION_INFO", query["stream_status"]["odom"]["robot_topic"])
+                        self.assertEqual("running", bundle.dispatch("odom", {"action": "start"})["state"])
+                        self.assertEqual("idle", bundle.dispatch("odom", {"action": "stop"})["state"])
                         if variant == "pro":
                             self.assertEqual(1, subscriptions.count("/ODOM"))
                             core.create_publisher.assert_any_call(imports["nav_msgs.msg"].Odometry, f"{base}/odometry", 10)
