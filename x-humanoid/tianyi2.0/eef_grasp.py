@@ -537,7 +537,7 @@ class TianyiEefGraspPlugin:
                         "type": "string",
                         "enum": ["auto", "left", "right", "both"],
                         "default": "auto",
-                        "description": "控制哪只手：auto（默认，传入 handoff 时自动从 handoff.arm 推导，否则右手）或 left / right / both",
+                        "description": "控制哪只手：auto（默认，传入 handoff 时按 handoff.arm 自动推导；release 无 handoff 且仅单手持物时自动释放该侧，否则右手）或 left / right / both",
                     },
                     "grasp_type": {
                         "type": "string",
@@ -569,7 +569,7 @@ class TianyiEefGraspPlugin:
                 "x-resource": ["hand_l", "hand_r"],
                 "x-action-params": {
                     "prepare_grasp": {
-                        "params": ["side", "grasp_type", "object_width_m", "handoff", "force_level"],
+                        "params": ["side", "grasp_type", "object_width_m", "handoff"],
                         "description": "armnavi 抵近完成后调用：预先对置拇指、张开四指，并返回 align_and_insert 推进参数",
                     },
                     "grasp": {
@@ -910,10 +910,23 @@ class TianyiEefGraspPlugin:
     def dispatch(self, action: str, args: dict) -> dict:
         args = args or {}
 
+        def _parse_handoff(raw):
+            if isinstance(raw, dict):
+                return raw
+            if isinstance(raw, str) and raw.strip().startswith("{"):
+                import json as _json
+                try:
+                    parsed = _json.loads(raw)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:
+                    pass
+            return None
+
         if action == "prepare_grasp":
             if not self._started:
                 self.start()
-            handoff = args.get("handoff") if isinstance(args.get("handoff"), dict) else None
+            handoff = _parse_handoff(args.get("handoff"))
             try:
                 plan = plan_grasp_alignment(
                     args.get("side"),
@@ -946,7 +959,7 @@ class TianyiEefGraspPlugin:
         if action in ("grasp", "hold"):
             if not self._started:
                 self.start()
-            handoff = args.get("handoff") if isinstance(args.get("handoff"), dict) else None
+            handoff = _parse_handoff(args.get("handoff"))
             try:
                 plan = plan_grasp_alignment(
                     args.get("side"),
@@ -1045,7 +1058,7 @@ class TianyiEefGraspPlugin:
         if action == "release":
             if not self._started:
                 self.start()
-            handoff = args.get("handoff") if isinstance(args.get("handoff"), dict) else None
+            handoff = _parse_handoff(args.get("handoff"))
             raw_side = args.get("side")
             if (not raw_side or str(raw_side).strip().lower() == "auto") and handoff is None:
                 with self._state_lock:
