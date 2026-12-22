@@ -206,6 +206,7 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
             except Exception as exc:
                 mount_errors.append(f"RealSense global time unavailable: {exc}")
             try:
+                # Keep a reference to the DDS subscriber so it stays alive during capture.
                 poses, state_subscriber = _start_pose_feed(network_iface)
             except Exception as exc:  # Mounts go out as unavailable; depth keeps streaming.
                 mount_errors.append(f"body pose feed unavailable: {exc}")

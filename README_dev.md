@@ -1848,6 +1848,14 @@ reads `min_magnitude` at negotiation and raises its own ceilings off it
 (`plugins/navi/policy.py::adopt_limits`) — that is the pattern to copy, not a
 number to hard-code.
 
+### `dry_run` — say when commands are swallowed
+
+In dry run, add `dry_run: true` to the `control_interface` returned by `start` and
+`info`. Omit it when live. This optional, additive status hint sets no limits and
+grants no permissions. `parse_descriptor` ignores it during validation. navi reads
+it and warns that commands are accepted and counted but the robot will not move.
+Only an operator may disable dry run, so keep that action out of `x-action-params`.
+
 ### `footprint` — declare the space your robot occupies
 
 Optional, and additive to `motus.control/1`: an existing consumer that has never

@@ -176,12 +176,13 @@ class LocoServoPlugin:
         return {"name": self.PREFIX, "type": "actuator", "multiInstance": False,
                 "description": "Go2 连续速度控制：订阅 control/velocity 指令流驱动底盘，给 navi 等导航模型用；默认空跑。普通走动用 loco 的 move。",
                 "inputSchema": {"type": "object", "properties": {
-                    "action": {"type": "string", "enum": ["start", "stop", "pause", "resume", "info", "config"]},
-                    "input_topic": {"type": "string"},
-                    **copy.deepcopy(properties)}, "required": ["action"], "x-is-dangerous": True,
-                    "x-action-params": {"start": {"params": ["input_topic", *properties]}, "stop": {"params": []},
-                        "pause": {"params": []}, "resume": {"params": [], "description": "继续执行"}, "info": {"params": []},
-                        "config": {"params": [*properties]}}, "x-resource": "base",
+                    "action": {"type": "string", "enum": ["start", "stop", "pause", "resume", "info"]},
+                    "input_topic": {"type": "string"}}, "required": ["action"], "x-is-dangerous": True,
+                    # agent-core makes each entry callable by the model. Keep start and config
+                    # on the canvas because both accept dry_run and only an operator may disable it.
+                    "x-action-params": {
+                        "pause": {"params": [], "description": "停车并暂停执行"},
+                        "resume": {"params": [], "description": "继续执行"}}, "x-resource": "base",
                     "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                                 "on_interrupt_all": {"action": "pause"}}},
                 "configSchema": {"type": "object", "properties": {

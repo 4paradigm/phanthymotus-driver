@@ -142,6 +142,8 @@ class _RpcLane:
 
     def _call(self, client: str, method: str, *args, timeout: float = DEFAULT_RPC_TIMEOUT_S, **kwargs):
         lock_timeout = kwargs.pop("_lock_timeout", None)
+        # A short timeout covers lock wait and RPC, so set the deadline before acquiring.
+        # Default calls wait indefinitely for the lock and time only the RPC.
         if timeout < DEFAULT_RPC_TIMEOUT_S or lock_timeout is not None:
             deadline = time.monotonic() + timeout
             wait = timeout if lock_timeout is None else min(timeout, lock_timeout)

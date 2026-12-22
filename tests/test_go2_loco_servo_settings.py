@@ -96,8 +96,18 @@ def test_start_applies_settings_from_the_canvas():
     assert r["control_interface"]["limits"]["upper"][0] == pytest.approx(1.0)
 
 
-def test_config_is_offered_with_its_parameters():
-    schema = card().get_tool()["inputSchema"]
-    assert "config" in schema["properties"]["action"]["enum"]
-    assert "speed_preset" in schema["x-action-params"]["config"]["params"]
-    assert "speed_preset" in schema["properties"]
+def test_only_pause_and_resume_are_offered_to_the_model():
+    c = loco_servo.LocoServoPlugin({}, "go2", object(), FakeProxy())
+    tool = c.get_tool()
+    schema = tool["inputSchema"]
+    actions = schema["x-action-params"]
+    assert set(actions) == {"pause", "resume"}
+    assert all(entry["params"] == [] for entry in actions.values())
+    assert set(schema["properties"]) == {"action", "input_topic"}
+    assert "config" not in schema["properties"]["action"]["enum"]
+
+    settings = tool["configSchema"]["properties"]
+    assert set(settings) == set(loco_servo.DEFAULT_SETTINGS)
+    assert settings["dry_run"]["default"] is True
+    assert c.dispatch("config", {"dry_run": False})["ok"] is True
+    assert c.dispatch("info", {})["dry_run"] is False
