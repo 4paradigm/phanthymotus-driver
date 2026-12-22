@@ -415,8 +415,8 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                               'Move left and right arms independently using symmetric target angles (deg); empty joints hold current angle.'),
             'home': ([],
                      'Move to the configured factory home preset; the step cap does not apply. Rejected if home_preset is not configured.'),
-            'stop': ([], 'Stop the active arm workflow and release joint subscription.'),
-            'cancel': ([], 'Cancel the active arm workflow.'),
+            'stop': ([], 'Request cancellation of the active arm workflow and release joint subscription. A move in progress may still finish.'),
+            'cancel': ([], 'Request cancellation of the active arm workflow. A move in progress may still finish; this is not an emergency stop.'),
             'action_status': ([], 'Query the active or latest arm workflow status.'),
         }
         schema = action_schema(actions, properties)

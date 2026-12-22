@@ -49,7 +49,7 @@
 
 - **对称坐标**：画布输入（`move` / `move_separate`）、`info.current_deg` 与返回 `target_deg` 均为度且采用对称坐标——左臂等于 URDF 原始角度，右臂等于原始角度乘驱动加载的 URDF 推导的矢状面镜像符号 `(-1, 1, -1, 1, -1, 1, -1)`，同一数值在左右臂产生对称动作。动作、`side` 与 `l_*`/`r_*` 前缀沿用 Panther `arm_control`，但没有 `duration_s`，关节字段名也不同，且 Panther 的 `side=right` 与 `r_*` 是原始 URDF 角度、仅 `both` 镜像；Y1 对 `right`、`r_*`、`both` 都镜像，两者数值不能直接互用。URDF 缺失时 fail-closed 拒绝；镜像推导失败时拒绝 `right`/`both`/`r_*`，仅保留左臂。
 - **安全限制与启用方式**：`move` / `move_separate` 按驱动加载的 URDF 限位与单步转角上限 `max_step_deg`（默认 30°，保守估计，非实测）校验；速度由原厂规划器决定，不可设置：`mode=1` 不执行传入的 `durations`（2026-12-22 实测下发 20 s，20° 约 1.3 s 走完，峰值约 26°/s）。不要改用 `mode=2`：单个目标点会使运控板 `robot_app` 报致命错误退出。`home` 执行原厂预设，幅度由原厂决定，不受 `max_step_deg` 约束（与 `arm_gesture` 同一预设一致）；关节新鲜度由 worker 按 1 s 判定。默认关闭；启用需在 `config.yaml` 设 `enabled: true`，并在 `driver.yaml` 的 `cards` 中紧跟 `arm_gesture` 之后添加 `{ name: arm_control, type: actuator }`（位置必须紧跟，测试按 `build_plugins` 的顺序比较）。
-- **实机状态**：2026-12-21 早期版本（`1eb12908`）验证 `mode=1`、7 关节命名与运动方式、`side=both` 镜像、`move_separate`、`max_step_deg` 拦截；2026-12-22 用 PR 镜像 `01cfe82` 验证英文文案、左右臂 `wrist_pitch` 对称动作、`home` 预设（画布默认 `side=left`）；同日用 `73faccd` 验证右臂改为对称坐标后的 `move_separate`（双腕 5°）与 `home`。未验证：大角度运动、运动中途取消、URDF 限位边界与各关节正负方向未在实机上逐一核对。
+- **实机状态**：2026-12-21 早期版本（`1eb12908`）验证 `mode=1`、7 关节命名与运动方式、`side=both` 镜像、`move_separate`、`max_step_deg` 拦截；2026-12-22 用 PR 镜像 `01cfe82` 验证英文文案、左右臂 `wrist_pitch` 对称动作、`home` 预设（画布默认 `side=left`）；同日用 `73faccd` 与 `080a07e` 验证右臂改为对称坐标后的 `move_separate`（双腕 5°）与 `home`。**`cancel` 不能当急停用**：`080a07e` 实测 20° 动作转到 3.6° 时发出 `cancel`，原厂 `StopWorkflow` 约 0.9 s 后才返回，手腕仍走完 20°，终态为 `succeeded`；`stop` 走同一请求，紧急停止须按急停按钮。未验证：大角度运动、URDF 限位边界与各关节正负方向未在实机上逐一核对。
 
 ### lifting — 与 Panther 参数一致
 
