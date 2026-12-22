@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import importlib.util
+import inspect
 import subprocess
 import sys
 import threading
@@ -255,8 +256,10 @@ def test_xos_chat_wait_cancel_and_timeout_budget():
         + ld.MicPlugin._CHAT_POLL_TIMEOUT_S
         + ld.MicPlugin._DEVICE_PROBE_TIMEOUT_S
     )
-    # Keep worst-case start budget below agent-core's 30s sensor MCP timeout.
-    assert budget < 30.0
+    # _START_BUDGET_S caps total pre-Popen time below agent-core's 30s MCP timeout
+    # (leaving headroom for spawn_lock, exit probe, and abort cleanup).
+    assert ld.MicPlugin._START_BUDGET_S < 30.0
+    assert budget - ld.MicPlugin._DEVICE_PROBE_TIMEOUT_S < ld.MicPlugin._START_BUDGET_S
 
 
 def test_retry_after_stop_does_not_resurrect_or_close_xos_chat():
@@ -754,15 +757,16 @@ def test_double_pause_for_audio_preserves_resume_and_explicit_owner():
         mic.pause_for_audio()
         chat_state["on"] = True
         mic.resume_after_audio()
+        assert mic.dispatch("info", {})["state"] == "idle"
+        assert set_calls == []
+        mic.resume_after_audio()
         assert _wait_running(mic)["state"] == "running"
         assert set_calls == ["/robot/chat/quit_chat?lang=zh"]
         assert m["Popen"].call_count == 2
 
 
 def test_stop_remote_mic_capture_logs_timeout(capsys):
-    import inspect
     assert inspect.signature(ld._stop_remote_mic_capture).parameters["timeout"].default >= 5.0
-    assert ld.MicPlugin._DEVICE_PROBE_TIMEOUT_S == 15.0
     with patch.object(
         ld, "_q5_remote_command",
         side_effect=ld.subprocess.TimeoutExpired(cmd="ssh", timeout=5.0),
@@ -801,3 +805,18 @@ def test_audio_play_resumes_mic_after_releasing_xos_chat_lock():
         res = plugin._play({"path": "/tmp/a.wav"}, 1)
     assert res["state"] == "error"
     assert lock_free_on_resume == [True]
+
+
+def test_audio_play_resumes_mic_when_play_raises():
+    plugin = object.__new__(ld.AudioPlugin)
+    plugin._xos_chat_start_for_playback = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    resumed = []
+    with patch.object(ld, "_stop_active_speaker_plugin"), \
+         patch.object(ld, "_stop_active_mic_plugin"), \
+         patch.object(ld, "_start_active_mic_plugin", side_effect=lambda: resumed.append(True)):
+        try:
+            plugin._play({"path": "/tmp/a.wav"}, 1)
+            assert False, "expected RuntimeError"
+        except RuntimeError as exc:
+            assert "boom" in str(exc)
+    assert resumed == [True]
