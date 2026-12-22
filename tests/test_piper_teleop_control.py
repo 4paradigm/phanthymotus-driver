@@ -672,6 +672,8 @@ def test_receive_blocks_dry_run_while_disarming_and_dispatch_rejects_extra_args(
             bundle.dispatch(pad.NAME, {'action': 'info', 'typo': 1})
         with pytest.raises(ValueError, match='Unsupported parameter'):
             bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True, 'extra': 1})
+        # Canvas injects wired `input_topic` on non-start actions (e.g. info/arm/disarm).
+        assert bundle.dispatch(pad.NAME, {'action': 'info', 'input_topic': '/teleop/gamepad'})['state'] == 'ready'
 
         ready = feed(False)
         joints_before = list(ready['simulated_joints_deg'])

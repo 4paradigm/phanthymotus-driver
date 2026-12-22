@@ -870,7 +870,8 @@ class TeleopControl:
         }
         if action not in allowed:
             raise ValueError('Unsupported teleop_control action')
-        extra = set(args) - allowed[action] - {'_tool_name', 'action', 'instance_id'}
+        # Agent Core injects canvas-wired `input_topic` on every action call, not only `start`.
+        extra = set(args) - allowed[action] - {'_tool_name', 'action', 'instance_id', 'input_topic'}
         if extra:
             raise ValueError(f'Unsupported parameter(s) for teleop_control {action}: {sorted(extra)}')
         if action == 'stop':
