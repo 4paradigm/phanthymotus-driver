@@ -128,10 +128,10 @@
     <parent link="head_roll_link"/><child link="head_tip_link"/>
   </joint>
 
-  <!-- ═══ Left Arm (7 DOF) ═══ -->
+  <!-- ═══ Left Arm (7 DOF, dimensions aligned to Tianyi 2.0 official CAD URDF) ═══ -->
   <link name="left_shoulder_pitch_link"><inertial><mass value="1.0"/></inertial></link>
   <joint name="left_shoulder_pitch_joint" type="revolute">
-    <origin xyz="0 0.22 -0.02" rpy="0 0 0"/>
+    <origin xyz="0 0.14539 -0.02" rpy="0.087266 0 0"/>
     <parent link="torso_link"/><child link="left_shoulder_pitch_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-2.967" upper="2.967" effort="91" velocity="9.2"/>
@@ -139,7 +139,7 @@
 
   <link name="left_shoulder_roll_link"><inertial><mass value="0.8"/></inertial></link>
   <joint name="left_shoulder_roll_joint" type="revolute">
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0 0.068 0" rpy="0 0 0"/>
     <parent link="left_shoulder_pitch_link"/><child link="left_shoulder_roll_link"/>
     <axis xyz="1 0 0"/>
     <limit lower="-0.262" upper="2.618" effort="60" velocity="12.6"/>
@@ -147,7 +147,7 @@
 
   <link name="left_shoulder_yaw_link"><inertial><mass value="0.6"/></inertial></link>
   <joint name="left_shoulder_yaw_joint" type="revolute">
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.1025" rpy="0 0 0"/>
     <parent link="left_shoulder_roll_link"/><child link="left_shoulder_yaw_link"/>
     <axis xyz="0 0 1"/>
     <limit lower="-2.967" upper="2.967" effort="30" velocity="7.6"/>
@@ -155,7 +155,7 @@
 
   <link name="left_elbow_pitch_link"><inertial><mass value="0.5"/></inertial></link>
   <joint name="left_elbow_pitch_joint" type="revolute">
-    <origin xyz="0 0 -0.30" rpy="0 0 0"/>
+    <origin xyz="0.02 0 -0.1975" rpy="0 0 0"/>
     <parent link="left_shoulder_yaw_link"/><child link="left_elbow_pitch_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-2.618" upper="0.262" effort="30" velocity="7.6"/>
@@ -163,7 +163,7 @@
 
   <link name="left_wrist_yaw_link"><inertial><mass value="0.3"/></inertial></link>
   <joint name="left_wrist_yaw_joint" type="revolute">
-    <origin xyz="0 0 -0.24" rpy="0 0 0"/>
+    <origin xyz="-0.02 0 -0.0543" rpy="0 0 0"/>
     <parent link="left_elbow_pitch_link"/><child link="left_wrist_yaw_link"/>
     <axis xyz="0 0 1"/>
     <limit lower="-2.967" upper="2.967" effort="15" velocity="15.3"/>
@@ -171,7 +171,7 @@
 
   <link name="left_wrist_pitch_link"><inertial><mass value="0.2"/></inertial></link>
   <joint name="left_wrist_pitch_joint" type="revolute">
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0 0.002 -0.1887" rpy="0 0 0"/>
     <parent link="left_wrist_yaw_link"/><child link="left_wrist_pitch_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-0.785" upper="1.047" effort="9" velocity="7.5"/>
@@ -179,16 +179,16 @@
 
   <link name="left_wrist_roll_link"><inertial><mass value="0.4"/></inertial></link>
   <joint name="left_wrist_roll_joint" type="revolute">
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0.00005 0 -0.020" rpy="0 0 0"/>
     <parent link="left_wrist_pitch_link"/><child link="left_wrist_roll_link"/>
     <axis xyz="1 0 0"/>
     <limit lower="-1.658" upper="1.309" effort="9" velocity="7.5"/>
   </joint>
 
-  <!-- ═══ Right Arm (7 DOF) ═══ -->
+  <!-- ═══ Right Arm (7 DOF, dimensions aligned to Tianyi 2.0 official CAD URDF) ═══ -->
   <link name="right_shoulder_pitch_link"><inertial><mass value="1.0"/></inertial></link>
   <joint name="right_shoulder_pitch_joint" type="revolute">
-    <origin xyz="0 -0.22 -0.02" rpy="0 0 0"/>
+    <origin xyz="0 -0.14539 -0.02" rpy="-0.087266 0 0"/>
     <parent link="torso_link"/><child link="right_shoulder_pitch_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-2.967" upper="2.967" effort="91" velocity="9.2"/>
@@ -196,7 +196,7 @@
 
   <link name="right_shoulder_roll_link"><inertial><mass value="0.8"/></inertial></link>
   <joint name="right_shoulder_roll_joint" type="revolute">
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0 -0.068 0" rpy="0 0 0"/>
     <parent link="right_shoulder_pitch_link"/><child link="right_shoulder_roll_link"/>
     <axis xyz="1 0 0"/>
     <limit lower="-2.618" upper="0.262" effort="60" velocity="12.6"/>
@@ -204,7 +204,7 @@
 
   <link name="right_shoulder_yaw_link"><inertial><mass value="0.6"/></inertial></link>
   <joint name="right_shoulder_yaw_joint" type="revolute">
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.1025" rpy="0 0 0"/>
     <parent link="right_shoulder_roll_link"/><child link="right_shoulder_yaw_link"/>
     <axis xyz="0 0 1"/>
     <limit lower="-2.967" upper="2.967" effort="30" velocity="7.6"/>
@@ -212,7 +212,7 @@
 
   <link name="right_elbow_pitch_link"><inertial><mass value="0.5"/></inertial></link>
   <joint name="right_elbow_pitch_joint" type="revolute">
-    <origin xyz="0 0 -0.30" rpy="0 0 0"/>
+    <origin xyz="0.02 0 -0.1975" rpy="0 0 0"/>
     <parent link="right_shoulder_yaw_link"/><child link="right_elbow_pitch_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-2.618" upper="0.262" effort="30" velocity="7.6"/>
@@ -220,7 +220,7 @@
 
   <link name="right_wrist_yaw_link"><inertial><mass value="0.3"/></inertial></link>
   <joint name="right_wrist_yaw_joint" type="revolute">
-    <origin xyz="0 0 -0.24" rpy="0 0 0"/>
+    <origin xyz="-0.02 0 -0.0543" rpy="0 0 0"/>
     <parent link="right_elbow_pitch_link"/><child link="right_wrist_yaw_link"/>
     <axis xyz="0 0 1"/>
     <limit lower="-2.967" upper="2.967" effort="15" velocity="15.3"/>
@@ -228,7 +228,7 @@
 
   <link name="right_wrist_pitch_link"><inertial><mass value="0.2"/></inertial></link>
   <joint name="right_wrist_pitch_joint" type="revolute">
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0 -0.002 -0.1887" rpy="0 0 0"/>
     <parent link="right_wrist_yaw_link"/><child link="right_wrist_pitch_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-0.785" upper="1.047" effort="9" velocity="7.5"/>
@@ -236,7 +236,7 @@
 
   <link name="right_wrist_roll_link"><inertial><mass value="0.4"/></inertial></link>
   <joint name="right_wrist_roll_joint" type="revolute">
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0.00005 0 -0.020" rpy="0 0 0"/>
     <parent link="right_wrist_pitch_link"/><child link="right_wrist_roll_link"/>
     <axis xyz="1 0 0"/>
     <limit lower="-1.309" upper="1.658" effort="9" velocity="7.5"/>
@@ -245,8 +245,8 @@
   <!-- ═══ Left Inspire Hand (6 status values: 4 fingers + thumb bend + thumb rotation) ═══ -->
   <link name="left_palm_link"><inertial><mass value="0.15"/></inertial></link>
   <joint name="left_wrist_to_palm" type="fixed">
-    <!-- Turn the palm toward the robot centre: fingers extend along -Y. -->
-    <origin xyz="0 0 0" rpy="0 0 -1.570796"/>
+    <!-- Wrist flange to Inspire hand base (L_base_link, 8.48 cm distal per official CAD). -->
+    <origin xyz="0 0 -0.0848" rpy="0 0 -1.570796"/>
     <parent link="left_wrist_roll_link"/><child link="left_palm_link"/>
   </joint>
 
@@ -357,8 +357,8 @@
   <!-- ═══ Right Inspire Hand (mirrored lightweight skeleton) ═══ -->
   <link name="right_palm_link"><inertial><mass value="0.15"/></inertial></link>
   <joint name="right_wrist_to_palm" type="fixed">
-    <!-- Turn the palm toward the robot centre: fingers extend along +Y. -->
-    <origin xyz="0 0 0" rpy="0 0 1.570796"/>
+    <!-- Wrist flange to Inspire hand base (R_base_link, 8.48 cm distal per official CAD). -->
+    <origin xyz="0 0 -0.0848" rpy="0 0 1.570796"/>
     <parent link="right_wrist_roll_link"/><child link="right_palm_link"/>
   </joint>
 

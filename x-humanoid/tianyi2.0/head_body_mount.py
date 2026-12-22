@@ -33,16 +33,17 @@ _CAM_X_M = 0.070
 _CAM_Y_M = 0.007
 _HEAD_PITCH_OFFSET_RAD = math.radians(29.35)
 
-# URDF torso_link -> head_yaw_joint -> head_roll_link -> head camera mount:
-#   torso_link -> head_yaw_joint: (0, 0, 0.15) m (resource/tianyi2_model.urdf)
-#   head_roll_link -> head_tip_link: (0, 0, 0.12) m, with calibrated forward/lateral
-#   camera offsets (_CAM_X_M = 0.070, _CAM_Y_M = 0.007) and pitch (_HEAD_PITCH_OFFSET_RAD).
-# Note: rotating (_CAM_X_M, _CAM_Y_M) inside head_roll_link introduces an expected
-# few-cm translation difference relative to compute_body_from_camera() when the head
-# yaws/pitches away from zero (0.4 deg live check validated orientation only); hence
-# `torso_accuracy_validated` defaults to False until full-pose hand-eye calibration.
-_TORSO_TO_HEAD_Z_M = 0.150
-_HEAD_TO_CAM_XYZ_M = (_CAM_X_M, _CAM_Y_M, 0.120)
+# Official Tianyi 2.0 CAD head-to-camera kinematic chain relative to `torso_link`
+# (where `shoulder_pitch_{l,r}_joint` sits at z = -0.02 m, matching `tianyi2_model.urdf`):
+#   torso_link -> head_yaw_joint:  (-0.002, 0.0, 0.16787) m  (0.56508 - 0.37721 - 0.02)
+#   head_yaw_link -> head_pitch_joint: (0.01455, 0.0, 0.0304) m, static pitch +0.2618 rad (15 deg)
+#   head_roll_link -> camera_head_link: (0.075288, 0.010935, 0.07441) m
+# Total downward pitch at head_pitch=0 keeps the live-calibrated `_HEAD_PITCH_OFFSET_RAD` (29.35 deg,
+# within 0.65 deg of CAD 30.0 deg) while matching the exact CAD translation chain.
+_TORSO_TO_HEAD_YAW_XYZ_M = (-0.002, 0.0, 0.16787)
+_HEAD_YAW_TO_PITCH_XYZ_M = (0.01455, 0.0, 0.0304)
+_HEAD_PITCH_STATIC_RAD = 0.2618
+_HEAD_TO_CAM_XYZ_M = (0.075288, 0.010935, 0.07441)
 
 # Maximum timing tolerance when matching motor status to depth capture stamps.
 _MAX_BRACKET_GAP_NS = 200_000_000    # 200 ms between bracketing motor samples
@@ -137,15 +138,28 @@ def compute_torso_from_camera(
     if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vals):
         raise ValueError("non-finite value in torso camera mount FK")
 
-    # Head kinematic chain: R_torso_head = R_z(head_yaw) @ R_y(head_pitch) @ R_x(head_roll)
-    r_head = _matmul3(_matmul3(_rot_z(head_yaw), _rot_y(head_pitch)), _rot_x(head_roll))
-    cx, cy, cz = float(cam_xyz_in_head[0]), float(cam_xyz_in_head[1]), float(cam_xyz_in_head[2])
-    tx = r_head[0][0] * cx + r_head[0][1] * cy + r_head[0][2] * cz
-    ty = r_head[1][0] * cx + r_head[1][1] * cy + r_head[1][2] * cz
-    tz = _TORSO_TO_HEAD_Z_M + r_head[2][0] * cx + r_head[2][1] * cy + r_head[2][2] * cz
+    # Official Tianyi 2.0 CAD head kinematic chain:
+    #   T_torso_yaw   = trans(_TORSO_TO_HEAD_YAW_XYZ_M) @ R_z(head_yaw)
+    #   T_yaw_pitch   = trans(_HEAD_YAW_TO_PITCH_XYZ_M) @ R_y(_HEAD_PITCH_STATIC_RAD + head_pitch)
+    #   T_pitch_roll  = R_x(head_roll)
+    #   T_roll_cam    = trans(cam_xyz_in_head) @ R_y(pitch_offset_rad - _HEAD_PITCH_STATIC_RAD) @ _OPTICAL_TO_BODY
+    r_yaw = _rot_z(head_yaw)
+    r_pitch_roll = _matmul3(_rot_y(_HEAD_PITCH_STATIC_RAD + head_pitch), _rot_x(head_roll))
+    r_head = _matmul3(r_yaw, r_pitch_roll)
 
-    # Camera optical orientation in head frame: R_y(pitch_offset_rad) @ _OPTICAL_TO_BODY
-    r_cam_in_head = _matmul3(_rot_y(pitch_offset_rad), _OPTICAL_TO_BODY)
+    px, py, pz = _HEAD_YAW_TO_PITCH_XYZ_M
+    cx, cy, cz = float(cam_xyz_in_head[0]), float(cam_xyz_in_head[1]), float(cam_xyz_in_head[2])
+    # Point of head_pitch_joint in torso_link
+    p_pitch_x = _TORSO_TO_HEAD_YAW_XYZ_M[0] + r_yaw[0][0] * px + r_yaw[0][1] * py + r_yaw[0][2] * pz
+    p_pitch_y = _TORSO_TO_HEAD_YAW_XYZ_M[1] + r_yaw[1][0] * px + r_yaw[1][1] * py + r_yaw[1][2] * pz
+    p_pitch_z = _TORSO_TO_HEAD_YAW_XYZ_M[2] + r_yaw[2][0] * px + r_yaw[2][1] * py + r_yaw[2][2] * pz
+    # Camera optical origin in torso_link
+    tx = p_pitch_x + r_head[0][0] * cx + r_head[0][1] * cy + r_head[0][2] * cz
+    ty = p_pitch_y + r_head[1][0] * cx + r_head[1][1] * cy + r_head[1][2] * cz
+    tz = p_pitch_z + r_head[2][0] * cx + r_head[2][1] * cy + r_head[2][2] * cz
+
+    # Camera optical orientation in torso_link
+    r_cam_in_head = _matmul3(_rot_y(pitch_offset_rad - _HEAD_PITCH_STATIC_RAD), _OPTICAL_TO_BODY)
     rot = _matmul3(r_head, r_cam_in_head)
     return [
         [rot[0][0], rot[0][1], rot[0][2], tx],

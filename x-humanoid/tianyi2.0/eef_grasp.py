@@ -48,19 +48,23 @@ FORCE_LEVELS = ("gentle", "medium", "firm")
 #   left_palm_link  -> TCP: R = diag(-1, +1, -1) = R_y(pi), quat = [0, 1, 0, 0]
 #   right_palm_link -> TCP: R = diag(+1, -1, -1) = R_x(pi), quat = [1, 0, 0, 0]
 #
-# Functional grasp pocket (estimated from Inspire RH56 palm/finger kinematics, pending
-# caliper measurement): ~3.0 cm in front of the palm (+X_palm) and 9.5 cm distal along
-# the fingers (-Z_palm).
-INSPIRE_GRASP_POCKET_XYZ = (0.030, 0.0, -0.095)
+# Functional grasp pocket relative to `{left,right}_palm_link` (Inspire RH56 base `L/R_base_link`,
+# 8.48 cm distal from `wrist_roll_link` per official Tianyi 2.0 CAD URDF):
+#   - thumb base sits at 6.6 cm, MCP knuckles at 13.7 cm, extended fingertips at ~21.4 cm;
+#   - functional grasp pocket sits ~3.0 cm in front of the palm (+X_palm) and ~11.5 cm
+#     distal from hand base (-Z_palm), with ~9.5 cm fingertip overhang past TCP.
+INSPIRE_GRASP_POCKET_XYZ = (0.030, 0.0, -0.115)
 LEFT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 0.0, 1.0, 0.0, 0.0)
 RIGHT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 1.0, 0.0, 0.0, 0.0)
 
-INSPIRE_FINGER_LENGTH_M = 0.085
+INSPIRE_FINGER_LENGTH_M = 0.095
 # Estimated radial capsule radius across palm/fingers (~9 cm width, pending caliper
 # measurement; finger length is represented by the palm_link -> tcp_offset segment).
 INSPIRE_ENVELOPE_RADIUS_M = 0.045
-INSPIRE_DEFAULT_STANDOFF_M = 0.12
-INSPIRE_DEFAULT_INSERT_M = 0.10
+# 16 cm standoff leaves ~6 cm clear air gap in front of extended fingertips (~9.5 cm overhang)
+# so wrist reorientation during `approach` never sweeps the bottle before `align_and_insert`.
+INSPIRE_DEFAULT_STANDOFF_M = 0.16
+INSPIRE_DEFAULT_INSERT_M = 0.14
 INSPIRE_DEFAULT_RETREAT_M = 0.14
 # Maximum comfortable span between opposed thumb tip and curled fingers (~11 cm).
 INSPIRE_MAX_GRASP_WIDTH_M = 0.11

@@ -175,10 +175,10 @@ def test_torso_camera_fk_matches_urdf_and_calibrated_head_pitch():
     assert np.allclose(M[:3, :3].T @ M[:3, :3], np.eye(3), atol=1e-6)
     assert math.isclose(float(np.linalg.det(M[:3, :3])), 1.0, abs_tol=1e-6)
 
-    # At head=0: x=0.070, y=0.007, z=0.15 (head_yaw_joint) + 0.12 (head_to_tip) = 0.270 m
-    assert math.isclose(M[0, 3], 0.070, abs_tol=1e-6)
-    assert math.isclose(M[1, 3], 0.007, abs_tol=1e-6)
-    assert math.isclose(M[2, 3], 0.270, abs_tol=1e-6)
+    # At head=0: matches official Tianyi 2.0 CAD head-to-camera kinematic chain relative to torso_link
+    assert math.isclose(M[0, 3], 0.1045, abs_tol=1e-3)
+    assert math.isclose(M[1, 3], 0.0109, abs_tol=1e-3)
+    assert math.isclose(M[2, 3], 0.2507, abs_tol=1e-3)
     # Optical +Z axis pitches down by 29.35 deg in torso_link
     assert abs(math.degrees(math.asin(-M[2, 2])) - 29.35) < 0.05
 
