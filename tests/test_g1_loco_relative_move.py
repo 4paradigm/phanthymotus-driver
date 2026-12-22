@@ -374,6 +374,88 @@ class FeedbackBackend:
         return self.send_ret
 
 
+class _RecordingServo:
+    """Stands in for G1LocoServoPlugin: records what the point card asks of it."""
+    def __init__(self, refuse=False):
+        self.calls = []
+        self.refuse = refuse
+
+    def dispatch(self, action, args):
+        self.calls.append(action)
+        if self.refuse:
+            raise RuntimeError("servo refused")
+        return {"state": "paused"}
+
+
+class TestLocoServoArbitration(unittest.TestCase):
+    """The streaming velocity card and this one drive the same chassis.
+
+    `can_start` here reports SmartMotion / explicit-loco ownership and cannot see
+    loco_servo, so without these two wires a live velocity stream and a point move
+    both write the base — and a safety `pause` of the stream gets refused by the
+    very card that is holding the base.
+    """
+
+    def card(self, servo=None):
+        backend = FeedbackBackend()
+        card = LocoRelativeMovePlugin({}, backend, lambda *a, **k: None,
+                                      admission=lambda: {'admitted': True})
+        if servo is not None:
+            card.set_loco_servo(servo)
+        return card, backend
+
+    def test_point_move_pauses_a_running_velocity_stream_first(self):
+        servo = _RecordingServo()
+        card, _ = self.card(servo)
+        result = card.dispatch('move', {'x': .5})
+        self.addCleanup(card.cancel_and_stop)
+        self.assertEqual(result.get('state'), 'moving', msg=result)
+        self.assertEqual(servo.calls, ['pause'])
+
+    def test_a_noop_or_refused_move_does_not_brake_the_stream(self):
+        servo = _RecordingServo()
+        card, _ = self.card(servo)
+        self.assertTrue(card.dispatch('move', {'x': 0, 'y': 0, 'yaw': 0}).get('noop'))
+        card.active = {'id': 'busy'}
+        self.assertIn('error', card.dispatch('move', {'x': .5}))
+        card.active = None
+        self.assertEqual(servo.calls, [])
+
+    def test_a_failing_servo_does_not_block_the_point_move(self):
+        servo = _RecordingServo(refuse=True)
+        card, _ = self.card(servo)
+        result = card.dispatch('move', {'x': .5})
+        self.addCleanup(card.cancel_and_stop)
+        self.assertEqual(result.get('state'), 'moving', msg=result)
+
+    def test_pause_and_info_reach_the_peer_card_while_this_one_holds_the_base(self):
+        card, _ = self.card()
+        servo = _RecordingServo()
+        card.active = {'id': 'busy'}
+        self.addCleanup(lambda: setattr(card, 'active', None))
+        for action in ('pause', 'info'):
+            with self.subTest(action=action):
+                self.assertEqual(card.dispatch_base(servo, action, {}), {"state": "paused"})
+        self.assertEqual(servo.calls, ['pause', 'info'])
+        # Everything else is still refused while this card owns the chassis.
+        refused = card.dispatch_base(servo, 'start', {'input_topic': '/actucore/navi/cmd'})
+        self.assertIn('error', refused)
+        self.assertEqual(servo.calls, ['pause', 'info'])
+
+    def test_passing_pause_through_does_not_cancel_this_card(self):
+        card, _ = self.card()
+        job = {'id': 'busy'}
+        card.active = job
+        self.addCleanup(lambda: setattr(card, 'active', None))
+        card.dispatch_base(_RecordingServo(), 'pause', {})
+        self.assertIs(card.active, job)
+
+    def test_main_wires_the_point_card_to_the_servo(self):
+        source = (Path(__file__).resolve().parents[1] / 'unitree/g1/main.py').read_text()
+        self.assertIn('self._point_card.set_loco_servo(servo_card)', source)
+        self.assertIn('self._loco_servo_plugin = servo_plugin', source)
+
+
 class TestClosedLoopCard(unittest.TestCase):
     def card(self, backend=None):
         backend = backend or FeedbackBackend()
