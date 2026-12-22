@@ -186,8 +186,6 @@ class HeadServoPlugin:
         self._events: list[dict] = []
         self._input_topic = ""
         self._sink = None
-        self._sink_start_stamp_ms = 0
-        self._session_stamp_ms = 0
         self._sub_node = None
         self._cmd_sub = None
         self._pub_node = None
@@ -425,10 +423,24 @@ class HeadServoPlugin:
                 self._last_apply_at = None
                 self._moving_cmd = False
                 self._watchdog_hold_published = False
-                self._session_stamp_ms = int(time.time() * 1000)
                 if self._sink is not None:
-                    self._sink.rebase([0.0] * 6)
+                    self._sink = self._new_sink()
         return self._info()
+
+    def _new_sink(self) -> ControlSink:
+        sink = ControlSink(
+            self._parsed_descriptor,
+            self._apply,
+            on_watchdog=self._hold,
+            on_abort=self._hold,
+            hold_on_command_expiry=True,
+            require_observation=True,
+            max_ttl_ms=WATCHDOG_MS,
+            future_tolerance_ms=50,
+            min_stamp_ms=int(time.time() * 1000),
+        )
+        sink.rebase([0.0] * 6)
+        return sink
 
     def _start(self, args: dict) -> dict:
         raw_topic = args.get("input_topic")
@@ -466,18 +478,7 @@ class HeadServoPlugin:
                 self._destroy_subscription(cmd_sub)
                 return {"state": "error", "error": f"head_servo ROS init failed: {exc}"}
             self._commit_config(validated)
-            session_stamp_ms = int(time.time() * 1000)
-            self._sink_start_stamp_ms = session_stamp_ms
-            self._session_stamp_ms = session_stamp_ms
-            self._sink = ControlSink(
-                self._parsed_descriptor, self._apply,
-                on_watchdog=self._hold, on_abort=self._hold,
-                hold_on_command_expiry=True,
-                require_observation=True,
-                max_ttl_ms=WATCHDOG_MS,
-                future_tolerance_ms=50,
-                min_stamp_ms=session_stamp_ms)
-            self._sink.rebase([0.0] * 6)
+            self._sink = self._new_sink()
             self._input_topic = topic
             self._running = True
             self._paused = False
@@ -511,8 +512,6 @@ class HeadServoPlugin:
             self._last_apply_at = None
             self._target_rad = None
             self._sink = None
-            self._sink_start_stamp_ms = 0
-            self._session_stamp_ms = 0
             topic = self._input_topic
             self._input_topic = ""
             cmd_sub, self._cmd_sub = self._cmd_sub, None
@@ -568,9 +567,8 @@ class HeadServoPlugin:
             self._target_rad = None
             self._moving_cmd = False
             self._last_apply_at = None
-            self._session_stamp_ms = int(time.time() * 1000)
-            if self._sink is not None:
-                self._sink.rebase([0.0] * 6)
+            if was_paused and self._sink is not None:
+                self._sink = self._new_sink()
             if was_paused:
                 self._announce("resumed_from_pause", "explicit resume")
         return self._info()
@@ -789,15 +787,6 @@ class HeadServoPlugin:
                 self._counts["rejected"] += 1
                 self._last_error = f"invalid JSON: {exc}"
                 return
-            if self._session_stamp_ms > self._sink_start_stamp_ms and isinstance(payload, dict):
-                stamp = payload.get("stamp_ms")
-                if (not isinstance(stamp, bool) and isinstance(stamp, (int, float))
-                        and math.isfinite(float(stamp))
-                        and float(stamp) < self._session_stamp_ms):
-                    self._counts["rejected"] += 1
-                    self._last_error = "command predates the current start/resume"
-                    self._last = {"verdict": "REJECTED", "reason": self._last_error}
-                    return
             # Preflight hardware/power safety BEFORE submitting to ControlSink so
             # blocked commands never advance the slew baseline or mark sink active.
             err = self._safety_check(time.monotonic())

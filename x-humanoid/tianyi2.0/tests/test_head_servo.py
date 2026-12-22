@@ -932,10 +932,11 @@ def test_idempotent_start_updates_config_on_same_topic_and_rejects_topic_change(
     assert started["state"] == "running" and started["dry_run"] is True
     sink_before = plugin._sink
 
-    # Same input_topic with dry_run=False arms in place without reopening ROS or replacing sink.
+    # Same input_topic with dry_run=False arms without reopening ROS and
+    # rebuilds ControlSink with a fresh session barrier.
     armed = plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC, "dry_run": False})
     assert armed["state"] == "running" and armed["dry_run"] is False
-    assert plugin._sink is sink_before
+    assert plugin._sink is not sink_before
     assert opened == [TEST_INPUT_TOPIC]
 
     # Different input_topic while running is rejected.
@@ -1309,6 +1310,44 @@ def test_session_stamp_barrier_rejects_commands_predating_start_resume_and_arm(m
     now_wall[0] += 0.02
     post_resume = _twist_msg(0.0, 0.2, seq=5, now_ms=int(now_wall[0] * 1000))
     plugin._on_message(types.SimpleNamespace(data=json.dumps(post_resume)))
+    assert len(published) == 2
+    plugin.stop()
+
+
+def test_resume_rebuilds_sink_without_spurious_watchdog_hold(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now_mono = [1450.0]
+    now_wall = [1_700_000_000.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now_mono[0])
+    monkeypatch.setattr(HS.time, "time", lambda: now_wall[0])
+
+    plugin = _make_plugin(dry_run=False, expected_hz=15.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
+    plugin._on_power_status(_power_msg())
+
+    # Apply one live motion command so the sink holds an active lease/deadline.
+    msg = _twist_msg(0.0, 0.3, seq=1, now_ms=int(now_wall[0] * 1000))
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(msg)))
+    assert len(published) == 1
+
+    # Pause -> sleep longer than WATCHDOG_MS -> resume -> tick immediately.
+    assert plugin.dispatch("pause", {})["state"] == "paused"
+    assert len(published) == 2  # pause brake hold
+    now_mono[0] += (HS.WATCHDOG_MS / 1000.0) + 1.0
+    now_wall[0] += (HS.WATCHDOG_MS / 1000.0) + 1.0
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.05))
+    plugin._on_power_status(_power_msg())
+
+    assert plugin.dispatch("resume", {})["state"] == "running"
+    holds_before_tick = plugin._counts["holds"]
+    plugin._tick()
+    assert plugin._counts["holds"] == holds_before_tick
+    assert plugin._holding_state == ""
     assert len(published) == 2
     plugin.stop()
 
