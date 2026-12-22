@@ -85,3 +85,21 @@ def test_latched_urdf_publisher_handles_missing_node_or_urdf():
     assert pub.ensure_published(_FakeNode()) is False
     assert pub.published is False
     assert qos_latched() is not None
+
+
+def test_latched_urdf_publisher_republishes_on_content_change(monkeypatch):
+    _install_fake_std_msgs(monkeypatch)
+    current = ["<robot name='v1'/>"]
+    node = _FakeNode()
+    pub = LatchedUrdfPublisher("/demo/servo/urdf", urdf_getter=lambda: current[0])
+    assert pub.ensure_published(node) is True
+    assert node.publishers[0].messages == ["<robot name='v1'/>"]
+
+    # Same content -> idempotent
+    assert pub.ensure_published(node) is True
+    assert len(node.publishers[0].messages) == 1
+
+    # Updated runtime URDF -> republishes on the existing latched publisher
+    current[0] = "<robot name='v2'/>"
+    assert pub.ensure_published(node) is True
+    assert node.publishers[0].messages == ["<robot name='v1'/>", "<robot name='v2'/>"]

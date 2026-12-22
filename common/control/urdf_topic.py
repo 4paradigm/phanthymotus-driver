@@ -7,11 +7,13 @@ generic processors such as ActuCore `ik` then fetch the robot model over DDS
 with zero per-robot path configuration.
 
 `rclpy` and `std_msgs` are imported lazily so `common.control` remains testable
-on machines without a ROS 2 installation.
+on machines without a ROS 2 installation. Because `common/control` is imported
+by every driver image, this module stays strictly stdlib-only at import time.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import Callable
@@ -53,6 +55,7 @@ class LatchedUrdfPublisher:
         self._urdf_getter = urdf_getter
         self._publisher = None
         self._published = False
+        self._published_hash: str | None = None
         self._last_error: str | None = None
 
     @property
@@ -81,14 +84,15 @@ class LatchedUrdfPublisher:
         return ""
 
     def ensure_published(self, node) -> bool:
-        """Idempotently publish the URDF XML on `node` once. Returns True if published."""
-        if self._published:
-            return True
+        """Publish the URDF XML on `node` when not yet published or when its content changes."""
         if not self.topic or node is None or not hasattr(node, "create_publisher"):
             return False
         xml = self.read_urdf()
         if not xml:
             return False
+        digest = hashlib.sha256(xml.encode("utf-8")).hexdigest()
+        if self._published and self._published_hash == digest:
+            return True
         try:
             from std_msgs.msg import String
             if self._publisher is None:
@@ -97,6 +101,7 @@ class LatchedUrdfPublisher:
             msg.data = xml
             self._publisher.publish(msg)
             self._published = True
+            self._published_hash = digest
             self._last_error = None
             return True
         except Exception as exc:

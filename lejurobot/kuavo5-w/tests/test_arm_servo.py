@@ -37,9 +37,10 @@ class _FakeTracker:
 
 
 class _FakeSensors:
-    def __init__(self, verified=True):
+    def __init__(self, verified=True, urdf='<robot name="runtime_kuavo"/>'):
         self.verified = verified
         self.positions = [0.0] * 20
+        self._urdf = urdf if verified else None
 
     def joint_bounds(self, card):
         assert card == 'arm'
@@ -379,3 +380,49 @@ def test_arm_card_preempts_arm_servo_via_bundle_dispatch(monkeypatch):
         assert arm_calls == [('set', {'positions': [0.0] * 14})]
     finally:
         servo.close()
+
+
+def test_first_command_is_step_clamped_from_measured_pose(monkeypatch):
+    """The very first command after start and resume must be step-clamped from measured arm joints."""
+    _String = _install_std_msgs(monkeypatch)
+    bundle = _FakeBundle(verified_bounds=True)
+    # Measured arm starts at 0.0 rad; expected_hz=20, max_speed=1.0 -> max_delta_per_step = 0.05 rad
+    bundle.sensors.positions = [0.0] * 20
+    node = _FakeNode()
+    servo = ArmServo(bundle, node, config={'expected_hz': 20.0, 'max_speed_rad_s': 1.0})
+    try:
+        assert servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
+        # Send a huge first target (0.80 rad); ControlSink must clamp to <= 0.05 rad from measured 0.0
+        node.subscriptions[0].cb(_String(json.dumps(_cmd([0.80] * 14, seq=1))))
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not bundle.ros1.published:
+            time.sleep(0.02)
+        assert bundle.ros1.published
+        _, _, payload = bundle.ros1.published[0]
+        assert payload['position'][0] == pytest.approx(math.degrees(0.05), abs=1e-2)
+
+        # Pause, update measured pose to 0.30 rad, resume, and verify first post-resume frame is clamped to 0.35 rad
+        servo.dispatch('pause', {})
+        bundle.ros1.published.clear()
+        bundle.sensors.positions = [0.0] * 4 + [0.30] * 14 + [0.0] * 2
+        assert servo.dispatch('resume', {})['state'] == 'running'
+        node.subscriptions[0].cb(_String(json.dumps(_cmd([1.00] * 14, seq=2))))
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not bundle.ros1.published:
+            time.sleep(0.02)
+        assert bundle.ros1.published
+        _, _, payload2 = bundle.ros1.published[0]
+        assert payload2['position'][0] == pytest.approx(math.degrees(0.35), abs=1e-2)
+    finally:
+        servo.close()
+
+
+def test_unverified_runtime_urdf_is_not_published(monkeypatch):
+    """Before runtime discovery provides verified sensors._urdf, never publish reference URDF."""
+    _install_std_msgs(monkeypatch)
+    bundle = _FakeBundle(verified_bounds=False)
+    node = _FakeNode()
+    servo = ArmServo(bundle, node, namespace='kuavo')
+    info = servo.info()
+    assert info['urdf_published'] is False
+    assert [t for t, _, _ in node.publishers if t == '/kuavo/arm_servo/urdf'] == []

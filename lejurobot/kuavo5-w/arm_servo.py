@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
 import threading
 import time
 
@@ -28,7 +27,6 @@ DOF = len(ARM_JOINT_NAMES)
 # Kuavo 5-W `/sensors_data_raw` joint_q slice for the 14 arm joints (same offset as device.py / kuavo_sensors.py).
 ARM_JOINT_OFFSET = 4
 CARD_CONTROL_MODE = 3
-_LOCAL_URDF_PATH = Path(__file__).resolve().parent / 'resource' / 'kuavo5w_model.urdf'
 
 # Safety & streaming thresholds (initial conservative estimates verified on Kuavo 5-W #026 with ActuCore IK):
 # - DEFAULT_EXPECTED_HZ (20 Hz) / MAX_HZ (50 Hz): estimated to match `/kuavo_arm_traj` ROS1 bridge rate
@@ -139,10 +137,10 @@ class ArmServo:
 
         self._lock = bundle.tracker.lock
         self._subscription = None
+        # Only publish the verified runtime URDF from `sensors._urdf` (never the unverified reference file).
         self._urdf_pub = LatchedUrdfPublisher(
             self._urdf_topic,
-            urdf_path=_LOCAL_URDF_PATH,
-            urdf_getter=lambda: getattr(self.bundle.sensors, '_urdf', None),
+            urdf_getter=self._verified_runtime_urdf,
         )
         self._subscription_generation = 0
         self._thread = None
@@ -202,6 +200,23 @@ class ArmServo:
         except (RuntimeError, ValueError, TypeError):
             return None, False
 
+    def _verified_runtime_urdf(self) -> str | None:
+        _, verified = self._verified_bounds()
+        if not verified:
+            return None
+        urdf = getattr(self.bundle.sensors, '_urdf', None)
+        return urdf if isinstance(urdf, str) and urdf.strip() else None
+
+    def _measured_arm_rad(self) -> list[float] | None:
+        measured = self.bundle.sensors.joint_positions()
+        end = ARM_JOINT_OFFSET + DOF
+        if not measured or len(measured[0]) < end:
+            return None
+        vals = [float(v) for v in measured[0][ARM_JOINT_OFFSET:end]]
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        return vals
+
     def _ensure_urdf_published(self):
         self._urdf_pub.ensure_published(self.node)
 
@@ -215,24 +230,29 @@ class ArmServo:
         )
 
     def _new_sink(self):
-        return ControlSink(
+        sink = ControlSink(
             self._descriptor(),
             self._apply,
             on_watchdog=self._hold,
             on_abort=self._hold,
             hold_on_command_expiry=True,
         )
+        measured = self._measured_arm_rad()
+        if measured is not None:
+            sink.rebase(measured)
+        return sink
 
     def info(self) -> dict:
+        # Publish outside bundle.tracker.lock so ROS I/O never stalls the global control lock.
+        self._ensure_urdf_published()
         with self._lock:
-            self._ensure_urdf_published()
             bounds, verified = self._verified_bounds()
             state = (
                 'idle' if self._subscription is None
                 else 'paused' if self._paused
                 else 'running'
             )
-            return {
+            payload = {
                 'state': state,
                 'input': self._topic,
                 'urdf_topic': self._urdf_topic,
@@ -250,6 +270,9 @@ class ArmServo:
                 'error': self._error,
                 'control_ownership': self.bundle.control_ownership(),
             }
+            if not self._urdf_pub.published and self._urdf_pub.last_error:
+                payload['urdf_error'] = self._urdf_pub.last_error
+            return payload
 
     def _lifecycle_reply(self) -> dict:
         status = self.info()
@@ -361,6 +384,12 @@ class ArmServo:
                 session = self._session
             try:
                 if command is not None:
+                    if sink._last_values is None:
+                        measured = self._measured_arm_rad()
+                        if measured is not None:
+                            sink.rebase(measured)
+                        elif not self._dry_run:
+                            raise RuntimeError('missing measured arm joint_positions for first-frame step clamp')
                     self._command_session = session
                     outcome = sink.submit(command)
                     with self._lock:
@@ -401,12 +430,16 @@ class ArmServo:
         )
 
     def _hold_current_pose(self):
-        measured = self.bundle.sensors.joint_positions()
-        end = ARM_JOINT_OFFSET + DOF
-        if not measured or len(measured[0]) < end:
+        measured = self._measured_arm_rad()
+        if measured is None:
             return
-        deg_values = [math.degrees(float(v)) for v in measured[0][ARM_JOINT_OFFSET:end]]
+        deg_values = [math.degrees(v) for v in measured]
         self._publish_arm_deg(deg_values)
+        if self._sink is not None:
+            try:
+                self._sink.rebase(measured)
+            except ValueError:
+                pass
 
     def _apply(self, values, _gripper=None):
         if len(values) != DOF:
