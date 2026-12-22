@@ -995,6 +995,12 @@ class LocoPlugin:
             deadline = time.monotonic() + self._sbus_pulse_timeout_s
             attempts = 0
             while time.monotonic() < deadline and attempts < 8:
+                if hasattr(self._hub, "is_env_stopped_latched") and self._hub.is_env_stopped_latched():
+                    return self._reply(
+                        self._snapshot(),
+                        error="已触发 emergency_stop 锁死，中止权限切换。",
+                        next_action="重启宿主机 rl_control.service",
+                    )
                 attempts += 1
                 sent = self._send_sbus_pulse(
                     {"a": 1, "e": 1, "f": 1, "key_event_new": SbusKeyEvent.KEY_A_DOWN, "key_event_old": SbusKeyEvent.KEY_A_UP},
@@ -1073,6 +1079,9 @@ class LocoPlugin:
             ramp_started = False
             attempts = 0
             while time.monotonic() < deadline and attempts < 8:
+                if hasattr(self._hub, "is_env_stopped_latched") and self._hub.is_env_stopped_latched():
+                    result["error"] = "回零过程中已触发 emergency_stop 锁死，中止操作。"
+                    return
                 attempts += 1
                 sent = self._send_sbus_pulse(
                     {"d": 1, "key_event_new": SbusKeyEvent.KEY_D_DOWN, "key_event_old": SbusKeyEvent.KEY_D_UP},
@@ -1085,6 +1094,9 @@ class LocoPlugin:
                 wait_end = min(deadline, time.monotonic() + 0.25)
                 while time.monotonic() < wait_end:
                     snap = self._snapshot()
+                    if snap["env_stopped_latched"]:
+                        result["error"] = "回零过程中已触发 emergency_stop 锁死，中止操作。"
+                        return
                     estop_err = self._estop_gate_error(snap)
                     if estop_err is not None:
                         result["error"] = f"回零过程中触发急停保护：{estop_err}"
@@ -1104,6 +1116,9 @@ class LocoPlugin:
                 ramp_end = time.monotonic() + self._fixed_pose_ramp_s
                 while time.monotonic() < ramp_end:
                     s2 = self._snapshot()
+                    if s2["env_stopped_latched"]:
+                        result["error"] = "回零斜坡期间已触发 emergency_stop 锁死，中止操作。"
+                        return
                     estop_err2 = self._estop_gate_error(s2)
                     if estop_err2 is not None:
                         result["error"] = f"回零斜坡期间触发急停：{estop_err2}"
@@ -1442,6 +1457,10 @@ class LocoPlugin:
             deadline = time.monotonic() + self._enter_loco_timeout_s
             while time.monotonic() < deadline:
                 snap = self._snapshot()
+                if snap["env_stopped_latched"]:
+                    result["error"] = "Emergency stop latched during enter_loco"
+                    result["walk_mode"] = snap["walk_mode"]
+                    return
                 estop_err = self._estop_gate_error(snap)
                 if estop_err is not None:
                     result["error"] = f"E-stop gate tripped during enter_loco: {estop_err}"
@@ -1464,8 +1483,12 @@ class LocoPlugin:
                     if self._enter_loco_settle_s > 0.0:
                         settle_end = time.monotonic() + self._enter_loco_settle_s
                         while time.monotonic() < settle_end:
-                            self._backend.publish_velocity(0.0, 0.0, 0.0)
                             s2 = self._snapshot()
+                            if s2["env_stopped_latched"]:
+                                result["error"] = "Emergency stop latched during enter_loco settle"
+                                result["walk_mode"] = s2["walk_mode"]
+                                return
+                            self._backend.publish_velocity(0.0, 0.0, 0.0)
                             estop_err2 = self._estop_gate_error(s2)
                             if estop_err2 is not None:
                                 result["error"] = f"E-stop gate tripped during enter_loco settle: {estop_err2}"

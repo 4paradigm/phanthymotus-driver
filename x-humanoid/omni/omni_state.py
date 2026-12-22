@@ -1167,8 +1167,7 @@ class StatePlugin:
             voltage_v = bus.get("voltage")
         bms_soc = float(master.get("soc_pct") or 0.0)
         bms_ver = int(master.get("version") or 0)
-        soh = int(master.get("soh") or 0)
-        bms_active = (bms_soc > 0.0) or (bms_ver > 0) or (soh > 0)
+        bms_active = (bms_soc > 0.0) or (bms_ver > 0)
 
         soc_est = estimate_13s_soc_pct(voltage_v)
         if bms_active:
@@ -1532,7 +1531,7 @@ class LocoStatePlugin:
                 "published": pub_count,
                 "latest": latest,
             }
-        return None
+        return {"error": f"Unknown loco_state action: {action!r}"}
 
 
 # ── LidarPlugin (Livox Mid-360s PointCloud2 compact xyz bridge) ──────────────
@@ -1753,4 +1752,4 @@ class LidarPlugin:
                 "age_s": age,
                 "available": self._active and age is not None and age < 2.0,
             }
-        return None
+        return {"error": f"Unknown lidar_cloud action: {action!r}"}

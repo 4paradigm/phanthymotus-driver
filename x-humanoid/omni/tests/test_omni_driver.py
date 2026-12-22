@@ -285,7 +285,7 @@ def test_battery_13s_voltage_soc_fallback_for_racing_pack():
         "battery_working": 1,
         "master_battery": {
             "voltage": 48.8, "current": 0.0, "soc_pct": 0.0,
-            "soh": 0, "sop": 0, "temperature1": 0, "temperature2": 0, "warn": 0, "version": 0,
+            "soh": 100, "sop": 0, "temperature1": 0, "temperature2": 0, "warn": 0, "version": 0,
         },
         "little_battery": {"voltage": 0.0, "current": 0.0, "soc_pct": 0.0},
         "estop": {"active": False, "is_estop": False, "is_remote_estop": False, "estop_sta": 0},
@@ -1956,6 +1956,7 @@ def test_lidar_pack_pointcloud_xyz_compacts_26b_and_filters_zero_nan():
     lidar._last_pub_mono = 0.0
     lidar._on_cloud(fake_msg, "/livox/lidar")
     assert not lidar._queue.empty()
+    assert "error" in lidar.dispatch("bogus_action", {})
 
 
 def test_hardening_listeners_estop_payloads_and_http_content_length(monkeypatch):
@@ -2020,6 +2021,7 @@ def test_hardening_listeners_estop_payloads_and_http_content_length(monkeypatch)
     loco_state._last_pub_mono = 0.0
     _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
     assert len(loco_pub) >= 2
+    assert "error" in loco_state.dispatch("bogus_action", {})
 
     # Listener deduplication & cleanup across start/stop cycles
     state.start()
