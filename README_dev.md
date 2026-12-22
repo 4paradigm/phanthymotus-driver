@@ -1552,14 +1552,17 @@ Each hook entry maps a `hook_id` to an action + params that will be called direc
 | `on_kws_wakeup` | Wake word detected | LED solid / chime |
 | `on_thinking` | LLM turn starts | LED breathe animation |
 | `on_error` | LLM call fails after retries | LED red flash |
-| `on_speaking` | A speaker starts speaking (perception TTS; A3 `tts` card on `speak`) | LED / face talking |
+| `on_speaking` | A speaker starts speaking (perception TTS; A3 `tts` card on `speak`). Perception engines attach `params: {"error": true}` when the utterance reports a failure (`speak` called with `error: true`) | LED / face talking |
 | `on_idle` | LLM turn ends — every turn, including failed ones (fired alongside `on_error`, arrival order not guaranteed). Speakers also fire it when speech ends; the A3 `tts` card adds `{"after_speech": true}` | LED / face back to idle |
 | `on_interrupt_speak` | User barge-in (speech) | Stop TTS |
 | `on_interrupt_motion` | Emergency stop | Stop locomotion |
 | `on_interrupt_all` | Full interrupt | Stop all outputs |
 | `on_notify` | LLM produced a notify-worthy content string | Speak it (`{"action": "speak"}`), or flash/blink if no speaker |
 
-`on_notify` fires with `extra_params={"text": "..."}` — the text is merged into whatever static
+`on_notify` fires with `extra_params={"text": "..."}`, plus `"error": true` when the narration
+reports a failure (the narrator marks such lines `[ERROR]`; the marker is stripped before the text
+is spoken and `error` rides along, so a face/LED card can show an error state first) — the text is
+merged into whatever static
 `action`/`params` your binding declares. A speech-capable tool typically just needs `{"action":
 "speak"}` (the merged `text` key lines up with its own `speak` action). A device with no speaker
 (e.g. a drone) can bind its LED tool instead, e.g. `{"action": "set_effect", "params": {"pattern":
@@ -1593,6 +1596,11 @@ action. If your `on_notify` binding declares `x-completion` and `x-resource` lik
 curl -X POST https://localhost:15678/api/hooks/fire \
   -H 'Content-Type: application/json' \
   -d '{"hook": "on_interrupt_all"}'
+
+# With params (merged into each bound call's args — e.g. show the error state)
+curl -X POST https://localhost:15678/api/hooks/fire \
+  -H 'Content-Type: application/json' \
+  -d '{"hook": "on_speaking", "params": {"error": true}}'
 
 # List registered hooks
 curl https://localhost:15678/api/hooks
