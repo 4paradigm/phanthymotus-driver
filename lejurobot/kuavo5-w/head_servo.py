@@ -168,7 +168,7 @@ class HeadServo:
             'multiInstance': False,
             'description': (
                 'Kuavo 5-W 头部连续角速度伺服：接收 ActuCore navi（head_cmd）的 control/head_velocity 流，'
-                '在 yaw[-28,28]°、pitch[-22,22]° 软限位内按实测关节平滑积分驱动头部，断流500ms停止；'
+                '经下位机原生 /cmd_head_vel（100Hz 连续积分）在 yaw[-28,28]°、pitch[-22,22]° 软限位内平滑驱动头部，断流500ms停止；'
                 '与 head 卡互斥，显式头部绝对角度命令会暂停本流。'
             ),
             'topic_in': [{
@@ -428,12 +428,15 @@ class HeadServo:
             if self.bundle.ros1.connection != (True, generation):
                 raise ConnectionError('connection changed during head servo')
             measured = self._measured_head_deg()
-            now = time.monotonic()
-            dt = 1.0 / self._hz if self._last_apply_at is None else min(0.25, max(0.0, now - self._last_apply_at))
-            self._last_apply_at = now
-            if self._target_deg is None:
-                self._target_deg = list(measured)
-            if abs(wy) < 1e-6 and abs(wz) < 1e-6:
+            yaw_deg_s = math.degrees(wz)
+            pitch_deg_s = math.degrees(wy)
+            if (measured[0] >= self._yaw_max_deg and yaw_deg_s > 0.0) or (
+                    measured[0] <= self._yaw_min_deg and yaw_deg_s < 0.0):
+                yaw_deg_s = 0.0
+            if (measured[1] >= self._pitch_max_deg and pitch_deg_s > 0.0) or (
+                    measured[1] <= self._pitch_min_deg and pitch_deg_s < 0.0):
+                pitch_deg_s = 0.0
+            if abs(yaw_deg_s) < 1e-6 and abs(pitch_deg_s) < 1e-6:
                 if self._moving:
                     self.bundle.zero_head()
                     self._moving = False
@@ -443,19 +446,14 @@ class HeadServo:
                 ]
                 self._applied += 1
                 return
-            yaw = _clamp(self._target_deg[0] + math.degrees(wz) * dt, self._yaw_min_deg, self._yaw_max_deg)
-            pitch = _clamp(self._target_deg[1] + math.degrees(wy) * dt, self._pitch_min_deg, self._pitch_max_deg)
-            # Bound target lead ahead of measured angles so motor friction/lag
-            # cannot wind up an arbitrarily large position error.
-            yaw = _clamp(yaw, measured[0] - self._max_lead_deg, measured[0] + self._max_lead_deg)
-            pitch = _clamp(pitch, measured[1] - self._max_lead_deg, measured[1] + self._max_lead_deg)
-            yaw = _clamp(yaw, self._yaw_min_deg, self._yaw_max_deg)
-            pitch = _clamp(pitch, self._pitch_min_deg, self._pitch_max_deg)
-            self._target_deg = [yaw, pitch]
+            self._target_deg = [
+                _clamp(measured[0], self._yaw_min_deg, self._yaw_max_deg),
+                _clamp(measured[1], self._pitch_min_deg, self._pitch_max_deg),
+            ]
             self.bundle.ros1.publish(
-                '/robot_head_motion_data',
+                '/cmd_head_vel',
                 'kuavo_msgs/robotHeadMotionData',
-                {'joint_data': [yaw, pitch]},
+                {'joint_data': [yaw_deg_s, pitch_deg_s]},
             )
             self._moving = True
             self._applied += 1

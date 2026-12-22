@@ -49,7 +49,7 @@ class HeadServoTests(unittest.TestCase):
         self.servo._receive(types.SimpleNamespace(data=json.dumps(message)))
 
     def head_cmds(self):
-        return [p[2]['joint_data'] for p in self.ros.published if p[0] == '/robot_head_motion_data']
+        return [p[2]['joint_data'] for p in self.ros.published if p[0] == '/cmd_head_vel']
 
     def test_descriptor_schema_and_lifecycle_without_input(self):
         descriptor = parse_descriptor(build_descriptor())
@@ -68,25 +68,30 @@ class HeadServoTests(unittest.TestCase):
         self.assertFalse(self.ros.published)
         self.assertEqual(self.call('head_servo', 'stop'), {'state': 'idle'})
 
-    def test_stream_integrates_wy_wz_with_lead_bound_and_soft_limits(self):
+    def test_stream_publishes_native_head_vel_and_clamps_outward_at_soft_limits(self):
         self.start()
         # Keep measured joints fresh at 0 deg while commanding positive wz (left) and wy (down).
         self.ros.raw()
         self.send(values=(0.0, 0.0, 0.0, 0.0, 0.5, 0.7))
         self.assertTrue(wait_until(lambda: self.servo._applied == 1))
         cmds = self.head_cmds()
-        self.assertEqual(len(cmds), 1)
-        yaw_deg, pitch_deg = cmds[0]
-        self.assertGreater(yaw_deg, 0.0)
-        self.assertGreater(pitch_deg, 0.0)
-        # Send many steps without moving measured joints: lead must stay within max_lead_deg (8 deg).
-        for _ in range(15):
-            self.ros.raw()
-            self.send(values=(0.0, 0.0, 0.0, 0.0, 0.6, 0.8))
-            time.sleep(.06)
-        self.assertTrue(self.head_cmds())
-        self.assertLessEqual(max(c[0] for c in self.head_cmds()), 8.0 + 1e-6)
-        self.assertLessEqual(max(c[1] for c in self.head_cmds()), 8.0 + 1e-6)
+        self.assertTrue(cmds)
+        yaw_deg_s, pitch_deg_s = cmds[-1]
+        self.assertGreater(yaw_deg_s, 0.0)
+        self.assertGreater(pitch_deg_s, 0.0)
+        # At +yaw soft limit (+28 deg), outward (+wz) is zeroed while inward (-wz) is allowed.
+        self.ros.raw(q=[0.0] * 18 + [math.radians(28.0), 0.0])
+        self.send(values=(0.0, 0.0, 0.0, 0.0, 0.3, 0.5))
+        self.assertTrue(wait_until(lambda: self.servo._applied == 2))
+        self.assertEqual(self.head_cmds()[-1][0], 0.0)
+        self.assertGreater(self.head_cmds()[-1][1], 0.0)
+        self.ros.raw(q=[0.0] * 18 + [math.radians(28.0), 0.0])
+        self.send(values=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        self.assertTrue(wait_until(lambda: self.servo._applied == 3))
+        self.ros.raw(q=[0.0] * 18 + [math.radians(28.0), 0.0])
+        self.send(values=(0.0, 0.0, 0.0, 0.0, 0.0, -0.3))
+        self.assertTrue(wait_until(lambda: self.servo._applied == 4))
+        self.assertLess(self.head_cmds()[-1][0], 0.0)
         # Watchdog holds and releases head lease after TTL/watchdog expires.
         self.assertTrue(wait_until(lambda: self.servo._lease is None, timeout=2.0))
         self.assertEqual(self.ros.published[-1][0], '/cmd_head_vel')
