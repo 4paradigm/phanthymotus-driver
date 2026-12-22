@@ -31,6 +31,8 @@ import signal
 import socket
 import sys
 import threading
+import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -369,6 +371,21 @@ def _start_registration(mcp_port: int, name: str, category: str):
     threading.Thread(target=_run, daemon=True, name="register").start()
 
 
+def _spin_forever(executor, ok, sleep=time.sleep):
+    # Keep spinning after errors because loco_servo's watchdog runs on this thread.
+    errors = 0
+    while ok():
+        try:
+            executor.spin_once(timeout_sec=0.1)
+        except Exception:
+            if not ok():
+                return
+            errors += 1
+            if errors == 1 or errors % 100 == 0:
+                print(f"[bundle] spin_once error #{errors}:\n{traceback.format_exc()}", end="", flush=True)
+            sleep(0.05)
+
+
 def main():
     global _bundle
 
@@ -425,8 +442,7 @@ def main():
     _bundle.start_all()
 
     def _spin():
-        while rclpy.ok():
-            executor.spin_once(timeout_sec=0.1)
+        _spin_forever(executor, rclpy.ok)
 
     spin_thread = threading.Thread(target=_spin, daemon=True, name="bundle_spin")
     spin_thread.start()

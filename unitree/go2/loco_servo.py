@@ -403,7 +403,7 @@ class LocoServoPlugin:
     def _close(self, node, ticker):
         if node is not None and ticker is not None:
             try:
-                node.destroy_timer(ticker)
+                ticker.cancel()
             except Exception:                                 # noqa: BLE001
                 pass
         if node is not None:
