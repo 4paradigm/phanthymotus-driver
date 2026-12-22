@@ -14,7 +14,7 @@ import pytest
 from rokae.helios.inex_sdk_rpc import decode_plan_feedback
 from rokae.helios.inex_sdk_worker import serve
 from rokae.helios.joint_controller import ESTOP, JOINT, PLAN, SYSTEM, InexJointController, InexSession
-from rokae.helios.joint_move import Feedback, MotionNotSubmitted
+from rokae.helios.joint_move import Feedback, LeaseReleaseUnconfirmed, MotionNotSubmitted
 from rokae.helios.waist import HeliosWaist, waist_target
 
 HOME = (-65.0, 130.0, -65.0, 0.0)
@@ -34,6 +34,7 @@ class FakeControl:
         self.running = threading.Event()
         self.move_error = None
         self.stop_error = None
+        self.release_error = None
 
     def motion_artifacts(self):
         return []
@@ -43,6 +44,8 @@ class FakeControl:
 
     def release(self, side):
         self.calls.append(("release", side))
+        if self.release_error:
+            raise self.release_error
 
     def ready_feedback(self, side):
         return feedback(self.angles)
@@ -175,6 +178,28 @@ def test_completed_move_reports_target_and_releases_the_session(rig):
     assert payload["reason"] == "target_reached"
     assert payload["target_deg"] == [0, 0, 0, 0] and payload["speed_percent"] == 30
     assert rig.control.calls == [("acquire", "body", True), ("move", (0, 0, 0, 0), 30), ("release", "body")]
+
+
+@pytest.mark.parametrize("action,args", [
+    ("set_leg_height", {"height": 100}),
+    ("power_on", {}),
+])
+def test_unacknowledged_release_after_success_keeps_the_action_completed(rig, action, args):
+    # ms-1826: the vendor server can skip the session/release ack after a
+    # successful motion or power change; that must not become an error.
+    rig.control.release_error = LeaseReleaseUnconfirmed("iNex did not acknowledge session/release within 12 s")
+    rig.call(action, confirm_move=True, **args)
+    status, payload = rig.result()
+    assert status == "completed"
+    assert "session/release" in payload["release_warning"]
+    assert rig.control.calls[-1] == ("release", "body")
+
+
+def test_unconfirmed_release_of_a_lease_still_held_is_an_error(rig):
+    rig.control.release_error = RuntimeError("cannot confirm iNex control lease was released")
+    rig.call("set_leg_height", height=100, confirm_move=True)
+    status, payload = rig.result()
+    assert status == "error" and "cannot confirm" in payload["reason"]
 
 
 @pytest.mark.parametrize("action,args,message", [
@@ -378,7 +403,7 @@ def test_worker_switches_body_power_group_and_rejects_arm_targets():
     (service, request, _), reply = worker('["power", [1]]', struct.pack("<i", 0))
     assert (service, request, reply) == ("robot/power_on", struct.pack("<ii", 0, 3), {"result": {}})
     _, reply = worker('["load", [[1, 2, 3, 4, 5, 6, 7], 0.1]]', bytes(8))
-    assert "four axes" in reply["error"]
+    assert "body target must have 4 axes" in reply["error"]
 
 
 @pytest.mark.parametrize("sample_state,powered,not_ready,expected", [
@@ -387,6 +412,7 @@ def test_worker_switches_body_power_group_and_rejects_arm_targets():
     ("fault", True, "emergency stop is active (1)", "fault"),
     ("running", True, None, "running"),
     ("idle", True, None, "ready"),
+    ("idle", True, "robot_mode=1 does not allow body motion; use WholeBody(3) or BodyOnly(4)", "not_ready"),
     ("paused", True, None, "ready"),
 ])
 def test_status_state_follows_session_classifier(rig, sample_state, powered, not_ready, expected):

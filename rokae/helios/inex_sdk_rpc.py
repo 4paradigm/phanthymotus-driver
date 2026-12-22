@@ -24,6 +24,8 @@ _PLAN_MOTION_REPLY = struct.Struct("<5Ii")
 #: iNex part IDs and their PlanStatus slots. "body" is the four-axis waist group
 #: (leg lift j1..j3, waist yaw j4); slot 1 is the head.
 PART_IDS = {"body": 0, "left": 1, "right": 2}
+#: Joint count per part. joint_controller and inex_sdk_worker both read this.
+PART_AXES = {"body": 4, "left": 7, "right": 7}
 _PLAN_SLOTS = {"body": 0, "left": 2, "right": 3}
 
 

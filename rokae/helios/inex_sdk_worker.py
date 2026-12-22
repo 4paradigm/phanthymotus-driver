@@ -10,7 +10,7 @@ import sys
 
 from common import logsafe
 
-from .inex_sdk_rpc import InexSdkRpc
+from .inex_sdk_rpc import PART_AXES, InexSdkRpc
 
 
 #: Body iNex power group (the four-axis waist); arms are not powered from here.
@@ -19,12 +19,11 @@ BODY_POWER_GROUP = 3
 
 def waypoint_entry(wire, side, target):
     """One joint waypoint: six body slots, six unused slots, seven arm slots, blend."""
+    axes = PART_AXES[side]
+    if len(target) != axes:
+        raise ValueError(f"{side} target must have {axes} axes")
     if side == "body":
-        if len(target) != 4:
-            raise ValueError("body target must have four axes")
-        return struct.pack(wire.FMT_JOINT_WP_ENTRY, *target, *([0.0] * 15), 0.0)
-    if len(target) != 7:
-        raise ValueError("arm target must have seven axes")
+        return struct.pack(wire.FMT_JOINT_WP_ENTRY, *target, *([0.0] * (6 - axes + 6 + 7)), 0.0)
     return struct.pack(wire.FMT_JOINT_WP_ENTRY, *([0.0] * 12), *target, 0.0)
 
 

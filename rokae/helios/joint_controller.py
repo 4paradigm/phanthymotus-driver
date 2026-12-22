@@ -18,16 +18,20 @@ from uuid import uuid4
 import aiohttp
 
 from .feedback import GROUPS, validate_url
-from .joint_move import Feedback, MotionNotSubmitted, STATIONARY_SPEED_DEG_S, finite
+from .inex_sdk_rpc import PART_AXES, PART_IDS
+from .joint_move import (Feedback, LeaseReleaseUnconfirmed, MotionNotSubmitted, STATIONARY_SPEED_DEG_S,
+                         finite)
 
 
-PARTS = {"body": 0, "left": 1, "right": 2}
+#: Part IDs and axis counts come from inex_sdk_rpc, the table the native worker
+#: uses, so the WebSocket and native paths cannot disagree.
+PARTS = PART_IDS
 #: Per part: joint/state group, plan/status group, axis count, powered_mask bit.
 #: "body" is the four-axis waist: leg lift j1..j3 and waist yaw j4.
 LAYOUT = {
-    "left": ("left_arm", "left_arm", 7, 0),
-    "right": ("right_arm", "right_arm", 7, 1),
-    "body": ("waist", "body", 4, 2),
+    "left": ("left_arm", "left_arm", PART_AXES["left"], 0),
+    "right": ("right_arm", "right_arm", PART_AXES["right"], 1),
+    "body": ("waist", "body", PART_AXES["body"], 2),
 }
 #: iNex robot modes that accept body motion: WholeBody(3) or BodyOnly(4).
 BODY_ROBOT_MODES = (3, 4)
@@ -43,6 +47,13 @@ TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
 STATIONARY_SAMPLES = 3
 START_READY_TIMEOUT_S = 2.0
 LEASE_HEARTBEAT_S = 0.4
+RPC_REPLY_TIMEOUT_S = 2.0
+#: The vendor iNex server can take several seconds to acknowledge
+#: session/release on the robot (ms-1826), far beyond the normal RPC deadline.
+LEASE_RELEASE_TIMEOUT_S = 12.0
+#: InexJointController.release waits for the whole close(): native worker,
+#: heartbeat, session/release, session/status and the socket close.
+RELEASE_WAIT_S = LEASE_RELEASE_TIMEOUT_S + 8
 
 
 def _integer(value, name):
@@ -93,6 +104,7 @@ class InexSession:
         self.keepalive = None
         self.lease_error = None
         self.lease_renewed_at = 0.0
+        self.stopping = False
         self.native = None
         self.native_reader = self.native_writer = None
 
@@ -149,9 +161,10 @@ class InexSession:
             self.owned = False
             raise RuntimeError("cannot verify iNex control lease")
 
-    async def _native_command(self, action, args, *, phase=None, cancel=None):
+    async def _native_command(self, action, args, *, phase=None, cancel=None, lease=True):
         request = json.dumps([action, args], allow_nan=False).encode() + b"\n"
-        await self.renew_lease()
+        if lease:
+            await self.renew_lease()
         if cancel is not None and cancel.is_set():
             raise RuntimeError("motion interrupted")
         if phase is not None:
@@ -160,7 +173,7 @@ class InexSession:
         self.native_writer.write(request)
         await asyncio.wait_for(self.native_writer.drain(), 1)
         result = (await self._native_reply())["result"]
-        if action in ("start", "resume"):
+        if lease and action in ("start", "resume"):
             # The SDK reply can arrive with pre-start feedback still buffered
             # on the WebSocket. Consume earlier frames before sampling again.
             await self._confirm_lease()
@@ -202,8 +215,13 @@ class InexSession:
                     # The HMI can retain an orphaned lease after a disconnect.
                     # A release notification can arrive before the RPC reply.
                     self.owned = False
-                    await self.rpc("session/release", {}, lease=False)
-                    status = await self.rpc("session/status", {}, lease=False)
+                    try:
+                        await self.rpc("session/release", {}, lease=False, timeout=LEASE_RELEASE_TIMEOUT_S)
+                        status = await self.rpc("session/status", {}, lease=False)
+                    except (TimeoutError, asyncio.TimeoutError) as exc:
+                        raise LeaseReleaseUnconfirmed(
+                            f"iNex did not acknowledge session/release within {LEASE_RELEASE_TIMEOUT_S:g} s"
+                        ) from exc
                     if status.get("mine") is not False:
                         raise RuntimeError("cannot confirm iNex control lease was released")
             finally:
@@ -235,7 +253,10 @@ class InexSession:
         method, data = msg.get("method"), msg.get("params")
         if method == "session/control" and isinstance(data, dict) and data.get("mine") is False and self.owned:
             self.owned = False
-            raise RuntimeError("iNex control lease was lost")
+            self.lease_error = "iNex control lease was lost"
+            if not self.stopping:
+                # stop() keeps going without the lease; any other call fails here.
+                raise RuntimeError(self.lease_error)
         if method in TOPICS:
             if not isinstance(data, dict):
                 raise RuntimeError(f"invalid iNex {method} feedback")
@@ -252,14 +273,14 @@ class InexSession:
         if not self.owned:
             raise RuntimeError(self.lease_error or "iNex control lease is not held")
 
-    async def rpc(self, method, params, *, lease=True):
+    async def rpc(self, method, params, *, lease=True, timeout=None):
         if lease:
             self.require_lease()
         self.serial += 1
         request_id = self.serial
         await asyncio.wait_for(self.socket.send_json({"jsonrpc": "2.0", "id": request_id,
                                                       "method": method, "params": params}), 1)
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + (RPC_REPLY_TIMEOUT_S if timeout is None else timeout)
         while True:
             msg = await self.receive(deadline)
             if type(msg.get("id")) is not int or msg["id"] != request_id:
@@ -454,11 +475,11 @@ class InexSession:
         await self.halt()
         self.phase = "paused"
 
-    async def halt(self):
+    async def halt(self, *, lease=True):
         if self.native is None:
-            await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+            await self.rpc("robot/halt", {"part": self.part, "brake_level": 0}, lease=lease)
         else:
-            await self._native_command("halt", ())
+            await self._native_command("halt", (), lease=lease)
 
     async def resume(self):
         if self.phase != "paused" or self.task is None:
@@ -471,16 +492,28 @@ class InexSession:
         return self.task
 
     async def stop(self):
-        self.require_lease()
+        """Halt, confirm standstill and clear the queue, with or without the lease.
+
+        Stopping must still work when the lease is gone: another HMI client took
+        control mid-motion, or a heartbeat failed. Halt, cancel, query and the
+        standstill feedback therefore never require or renew the lease.
+        """
         if self.phase is None:
             return
+        self.stopping = True
+        try:
+            await self._stop()
+        finally:
+            self.stopping = False
+
+    async def _stop(self):
         if self.phase != "queue_only":
             # A submitted start could have taken effect even if its reply was lost.
             self.phase = "stopping"
-            await self.halt()
+            await self.halt(lease=False)
             deadline = time.monotonic() + 4
             while True:
-                sample = await self.feedback()
+                sample = await self.sample()
                 if sample.state in ("idle", "fault") and max(map(abs, sample.velocities_deg_s)) <= STATIONARY_SPEED_DEG_S:
                     break
                 if time.monotonic() >= deadline:
@@ -489,10 +522,10 @@ class InexSession:
         # Loading never starts motion. Cancel the selected queue without halting
         # a move we never started, including when the load acknowledgement is lost.
         if self.native is None:
-            await self.rpc("plan/cancel", {"part": self.part})
+            await self.rpc("plan/cancel", {"part": self.part}, lease=False)
         else:
-            await self._native_command("cancel", ())
-            plan = await self._native_command("query", ())
+            await self._native_command("cancel", (), lease=False)
+            plan = await self._native_command("query", (), lease=False)
             if plan.get("queue_is_cleared") is not True:
                 raise RuntimeError("native iNex cancel accepted but selected arm queue was not confirmed empty")
         self.phase = self.task = None
@@ -618,7 +651,7 @@ class InexJointController:
             raise RuntimeError("cannot release a different iNex session")
         try:
             if self._session is not None:
-                self._wait(self._session.close(), 10)
+                self._wait(self._session.close(), RELEASE_WAIT_S)
         finally:
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread.join(timeout=3)

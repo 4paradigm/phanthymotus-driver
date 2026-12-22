@@ -88,7 +88,11 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 腰部和 `arm_control` 使用同一个 `InexJointController`，进程内同一时间只持有一个 iNex 会话：手臂运动期间请求腰部动作会立即失败并说明会话被哪个部件占用，反之亦然。卡片同时声明 `x-resource: [arm, waist, leg]`，让 ACP 在排队层面就串行化两者。外部 HMI 客户端持有控制权时动作同样被拒绝，不抢占。
 
-运动要求 body 已上电、`robot_mode` 为 WholeBody(3) 或 BodyOnly(4)、无急停、规划器空闲且静止；`power_on` 允许控制器处于未上电状态。运动失败、超时或被 `request_stop` 中断时，先制动、确认停稳、取消队列，再释放控制权；清理未确认时回执为 `error` 并带原因。body 碰撞检测与安全监控属于厂家配置，本卡不启用。
+运动要求 body 已上电、`robot_mode` 为 WholeBody(3) 或 BodyOnly(4)、无急停、规划器空闲且静止；`power_on` 允许控制器处于未上电状态。运动失败、超时或被 `request_stop` 中断时，先制动、确认停稳、取消队列，再释放控制权；清理未确认时回执为 `error` 并带原因。制动、取消和停稳确认不依赖控制权：运动中控制权被其他 HMI 客户端取走或心跳失败时，本卡仍会发送制动。body 碰撞检测与安全监控属于厂家配置，本卡不启用。
+
+`status.state` 取值：`ready`（可运动）、`running`、`not_ready`（空闲但不可运动，如 `robot_mode` 不是 3/4，原因见 `not_ready`）、`unpowered`、`fault`、`unavailable`（后端未配置或 HMI 不可达）。
+
+释放控制权时，厂家 iNex 服务端可能数秒才应答 `session/release`，本驱动最多等 12 s。超时不改变已完成动作的回执：结果仍为 `completed`，附 `release_warning`。若 HMI 仍保留租约，下一次动作会以“控制权已被占用”拒绝，不会抢占。`arm_control` 同样适用。
 
 真机记录（旧独立驱动，ms-1826，镜像 `release.261221.2a3da6f`）：上电、升降、90° 偏航、回零、下电均已完成；未覆盖 180° 偏航和运动中中断。合并后的实现需重新验收。
 

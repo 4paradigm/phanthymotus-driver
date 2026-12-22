@@ -15,7 +15,8 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 
-from .joint_move import STATIONARY_SPEED_DEG_S, MotionNotSubmitted, completion_context, finite, post_completion
+from .joint_move import (STATIONARY_SPEED_DEG_S, LeaseReleaseUnconfirmed, MotionNotSubmitted, completion_context,
+                         finite, post_completion)
 
 
 TOOL_NAME = "waist"
@@ -259,6 +260,10 @@ class HeliosWaist:
             state = "unpowered" if not snap["powered"] else "fault"
         elif sample.state == "running":
             state = "running"
+        elif sample.not_ready:
+            # Idle but refused for motion, e.g. robot_mode is not WholeBody(3)
+            # or BodyOnly(4): never show ready while every motion would fail.
+            state = "not_ready"
         else:
             state = "ready"
         with self._lock:
@@ -313,7 +318,13 @@ class HeliosWaist:
             except Exception as exc:
                 print(f"[helios {TOOL_NAME}] release after failure: {exc}", flush=True)
             raise
-        self.control.release(PART)
+        try:
+            self.control.release(PART)
+        except LeaseReleaseUnconfirmed as exc:
+            # The motion or power change already happened; a server that skips
+            # the release ack must not turn it into an error (seen on ms-1826).
+            print(f"[helios {TOOL_NAME}] {exc}", flush=True)
+            result = {**result, "release_warning": str(exc)}
         return result
 
     def _power(self, on):
