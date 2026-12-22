@@ -20,7 +20,8 @@ HOST = """
       if (data.args.action==='reset') {
         const last_request = {card:'screen_media',action:'draw',state:'rejected',
           request_id:66,response_code:5,response_status:2,response_reason:38,message:'Fixture rejection'};
-        const speech_effect = {enabled:true, active:true, showing:'on_speaking'};
+        const speech_effect = {enabled:true, active:true, showing:'on_thinking',
+          hooks:['on_kws_wakeup','on_hearing','on_thinking','on_speaking','on_error','on_idle']};
         channel.port1.postMessage({id:data.id, result:{last_request,speech_effect}});
         return;
       }
@@ -100,7 +101,8 @@ CHECK = """
   check(draw.duration_sec===(expected?7:undefined) && draw.animate===(expected?true:undefined), 'draw args');
   $('reset').click();
   while ($('info').disabled) await new Promise(resolve => setTimeout(resolve, 20));
-  for (const text of ['Fixture rejection','#66','code=5','status=2','reason=38','正在显示说话动画']) {
+  for (const text of ['Fixture rejection','#66','code=5','status=2','reason=38','当前状态为思考',
+                      '唤醒、聆听、思考、说话、报错、空闲']) {
     check($('status').textContent.includes(text), 'missing reply details');
   }
   document.title = 'PASS';

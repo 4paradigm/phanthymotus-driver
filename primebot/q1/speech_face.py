@@ -1,4 +1,4 @@
-"""The screen_media card's speaking subset of A3 FaceArbiter (PR #716)."""
+"""The screen_media card's Q1 adaptation of A3 FaceArbiter (PR #716)."""
 import threading
 import time
 from collections import deque
@@ -9,6 +9,7 @@ def _start_timer(delay, callback):
     timer = threading.Timer(delay, callback)
     timer.daemon = True
     timer.start()
+    return timer
 
 
 class SpeakingArbiter:
@@ -19,7 +20,10 @@ class SpeakingArbiter:
     own speaking face. Q1 also correlates native TTS events by trace.
     """
 
-    HOOKS = ("on_speaking", "on_idle")
+    HOOKS = ("on_kws_wakeup", "on_hearing", "on_thinking", "on_speaking", "on_error", "on_idle")
+    BUSY = ("on_thinking", "on_speaking", "on_error")
+    ERROR_HOLD_SEC = 3.0
+    HANDBACK_EARLY_SEC = 0.3
     SPEECH_END_GRACE_SEC = 0.3
     THROTTLE_SEC = 0.5
     MANUAL_HOLD_SEC = 10.0
@@ -28,12 +32,19 @@ class SpeakingArbiter:
     RECENT_TERMINALS = 64
     HOOK_REPLY_TIMEOUT_SEC = 1.0
 
-    def __init__(self, lock, closed, send, speaking_request, idle_request, *,
+    def __init__(self, lock, closed, send, effects, idle_request, durations=None, *,
                  clock=time.monotonic, schedule=_start_timer, active_since=None):
         self.lock = lock
         self.closed = closed
         self.send = send
-        self.speaking_request = speaking_request
+        self.effects = effects
+        self.durations = durations or {}
+        # Hearing needs to know when the robot is speaking even if no
+        # speaking face is configured. Error speech may start with error=True.
+        watched = set(effects) | {"on_idle"}
+        if "on_hearing" in effects or "on_error" in effects:
+            watched.add("on_speaking")
+        self.hooks = tuple(hook for hook in self.HOOKS if hook in watched)
         self.idle_request = idle_request
         self.clock = clock
         self.schedule = schedule
@@ -49,7 +60,12 @@ class SpeakingArbiter:
         self.terminal_traces = deque(maxlen=self.RECENT_TERMINALS)
         self.showing = None
         self.manual_until = 0.0
-        self.last_speaking = None
+        self._last = {}
+        self._display_seq = 0
+        self._speech_display_seq = None
+        self._single = None
+        self._expiry = None
+        self._error_hold = False
 
     def start_canvas(self):
         # All cards are loaded at bundle boot. Only a canvas start opts this
@@ -71,8 +87,9 @@ class SpeakingArbiter:
         if trace is not None and (not isinstance(trace, str) or not 1 <= len(trace) <= 128):
             raise ValueError("q1_native_trace 须为 1 至 128 字符的字符串")
         after_speech = args.get("after_speech") is True
+        error = args.get("error") is True
         stamp = time.monotonic() if received_at is None else received_at
-        return self._run_or_defer(lambda: self._apply_hook(hook, trace, after_speech), event_stamp=stamp)
+        return self._run_or_defer(lambda: self._apply_hook(hook, trace, after_speech, error), event_stamp=stamp)
 
     def _run_or_defer(self, callback, *, canvas_stop=False, event_stamp=None):
         """Run on the free screen lock, or preserve hook order outside Core's HTTP thread."""
@@ -130,48 +147,101 @@ class SpeakingArbiter:
                 except Exception as exc:
                     print(f"[screen_media] deferred hook failed: {type(exc).__name__}", flush=True)
 
-    def _apply_hook(self, hook, trace, after_speech):
-        """Caller owns the shared screen lock."""
-        if self.closed.is_set():
+    def _apply_hook(self, hook, trace, after_speech, error):
+        """Caller owns the screen lock, including for timer callbacks."""
+        if self.closed.is_set() or hook not in self.hooks:
             return {"state": "skipped", "request_sent": False}
         if hook == "on_idle":
-            # Core tool calls can outlive the hook sender's HTTP timeout.
-            # Remember actual native terminals even if they arrive first.
-            if trace is not None and after_speech and trace not in self.terminal_traces:
-                self.terminal_traces.append(trace)
-            # A3 perception TTS emits an unmarked idle event. On Q1's native
-            # TTS we have a correlated real terminal and need not interpret
-            # a Core turn-end (also on_idle) as the end of actual speech.
-            if ((trace is not None and (trace != self.native_trace or not after_speech))
-                    or (trace is None and self.native_trace is not None)
-                    or not (self.speaking or self.showing == "on_speaking")):
+            return self._idle(trace, after_speech)
+        if hook == "on_speaking":
+            if trace in self.terminal_traces or (self.native_trace is not None and (
+                    trace == self.native_trace or (trace is None and self.pending_release != self.speech_seq))):
                 return {"state": "skipped", "request_sent": False}
+            self.speech_seq += 1
+            self._speech_display_seq = self._display_seq
+            self.speaking = True
+            self.native_trace = trace
+            if error and "on_error" in self.effects:
+                hook = "on_error"
+        return self._show(hook)
+
+    def _idle(self, trace, after_speech):
+        # Only a correlated native terminal ends Q1 TTS. Perception TTS also
+        # sends a bare on_idle. Core can send one concurrently with on_error.
+        if trace is not None:
+            if after_speech and trace not in self.terminal_traces:
+                self.terminal_traces.append(trace)
+            if trace != self.native_trace or not after_speech:
+                return {"state": "skipped", "request_sent": False}
+        elif self.native_trace is not None:
+            return {"state": "skipped", "request_sent": False}
+        if self.speaking or self.showing == "on_speaking":
             seq = self.speech_seq
             if self.pending_release == seq:
                 return {"state": "skipped", "request_sent": False}
             self.pending_release = seq
             self.schedule(self.SPEECH_END_GRACE_SEC, lambda: self.release_after_speech(seq))
             return {"state": "scheduled", "request_sent": False}
+        if after_speech or self._error_hold:
+            return {"state": "skipped", "request_sent": False}
+        return self._release(reply_timeout=self.HOOK_REPLY_TIMEOUT_SEC)
 
-        if trace in self.terminal_traces:
-            return {"state": "skipped", "request_sent": False}
-        if self.native_trace is not None and (trace == self.native_trace or (
-                trace is None and self.pending_release != self.speech_seq)):
-            return {"state": "skipped", "request_sent": False}
-        self.clear_completed_stop()
-        self.speech_seq += 1
-        self.speaking = True
-        self.native_trace = trace
+    def _cancel_expiry(self):
+        self._display_seq += 1
+        if self._expiry is not None:
+            self._expiry.cancel()
+            self._expiry = None
+        self._single = None
+        self._error_hold = False
+
+    def _shown(self, owner):
+        self._cancel_expiry()
+        self.showing = owner
+        self.manual_until = 0.0
+
+    def _show(self, hook, *, resume=False):
         now = self.clock()
-        if (self.showing == "on_speaking" or now < self.manual_until
-                or (self.last_speaking is not None and now - self.last_speaking < self.THROTTLE_SEC)):
+        last = self._last.get(hook)
+        if hook not in self.effects or (not resume and (
+                (hook == "on_hearing" and (self.speaking or self.showing in self.BUSY))
+                or (hook == "on_speaking" and (self.showing == hook or self._error_hold))
+                or (hook != "on_error" and now < self.manual_until)
+                or (last is not None and now - last < self.THROTTLE_SEC))):
             return {"state": "skipped", "request_sent": False}
-        result = self.send(*self.speaking_request, hook="on_speaking", reply_timeout=self.HOOK_REPLY_TIMEOUT_SEC)
+        request = self.effects[hook]
+        if self._single and request == self._single[0] and now < self._single[1]:
+            return {"state": "skipped", "request_sent": False}
+        result = self.send(*request, hook=hook, reply_timeout=self.HOOK_REPLY_TIMEOUT_SEC)
         if result.get("accepted") is True or result.get("state") == "unknown":
-            self.showing = "on_speaking"
-            self.manual_until = 0.0
-            self.last_speaking = now
+            self._last[hook] = now
+            self._shown(hook)
+            # Q1 provides no clip length. Only estimate a finite handback
+            # with configured metadata, never by guessing playback success.
+            if hook == "on_error":
+                self._error_hold = True
+                self._expire_after(self.ERROR_HOLD_SEC)
+            elif hook in self.durations:
+                total = self.durations[hook]
+                self._single = (request, now + total)
+                self._expire_after(max(total - self.HANDBACK_EARLY_SEC, total / 2))
         return result
+
+    def _expire_after(self, seconds):
+        seq = self._display_seq
+        self._expiry = self.schedule(seconds, lambda: self._run_or_defer(lambda: self._expire(seq)))
+
+    def _expire(self, seq):
+        if self.closed.is_set() or seq != self._display_seq or not self._active_since.value:
+            return
+        # The protection expires even if the recovery request is rejected.
+        self._error_hold = False
+        self._expiry = None
+        if (self.showing == "on_error" and self.speaking and self.pending_release != self.speech_seq
+                and "on_speaking" in self.effects):
+            self._show("on_speaking", resume=True)
+            if self.showing != "on_error":
+                return
+        self._release(reply_timeout=self.HOOK_REPLY_TIMEOUT_SEC)
 
     def release_after_speech(self, seq):
         # A newer speaking hook may be queued while the screen is busy. The
@@ -184,17 +254,21 @@ class SpeakingArbiter:
         self.pending_release = None
         self.speaking = False
         self.native_trace = None
-        self._release(reply_timeout=self.HOOK_REPLY_TIMEOUT_SEC)
+        # An error keeps its three-second window. A late speech timer must
+        # not clear a newly selected thinking face or a manual replacement.
+        if self.showing == "on_speaking" or (
+                self._speech_display_seq == self._display_seq and self.showing != "on_error"):
+            self._release(reply_timeout=self.HOOK_REPLY_TIMEOUT_SEC)
 
     def _release(self, *, reply_timeout=None, clear_unknown=True):
-        if self.closed.is_set() or self.showing != "on_speaking":
+        if self.closed.is_set() or self.showing not in self.effects:
             return {"state": "skipped", "request_sent": False}
         if reply_timeout is None:
             result = self.send(*self.idle_request, hook="on_idle")
         else:
             result = self.send(*self.idle_request, hook="on_idle", reply_timeout=reply_timeout)
         if result.get("accepted") is True or (clear_unknown and result.get("state") == "unknown"):
-            self.showing = None
+            self._shown(None)
         return result
 
     def stop_canvas(self, *, blocking=True, close=False, reply_timeout=None):
@@ -219,6 +293,8 @@ class SpeakingArbiter:
             self.lock.release()
 
     def _stop_effect(self, reply_timeout):
+        self._cancel_expiry()
+        self._last.clear()
         self.speech_seq += 1
         self.pending_release = None
         self.speaking = False
@@ -257,7 +333,7 @@ class SpeakingArbiter:
         """Called with the shared screen lock held, after a manual request."""
         if result.get("accepted") is not True and result.get("state") != "unknown":
             return
-        self.showing = None if action == "reset" else "manual"
+        self._shown(None if action == "reset" else "manual")
         if action == "reset":
             self.manual_until = 0.0
             if result.get("accepted") is True:
@@ -271,5 +347,5 @@ class SpeakingArbiter:
     def info(self):
         """Caller holds the shared screen lock."""
         return {"enabled": True, "active": bool(self._active_since.value),
-                "speaking": self.speaking, "showing": self.showing,
+                "speaking": self.speaking, "showing": self.showing, "hooks": list(self.hooks),
                 "speech_seq": self.speech_seq, "native_speech": self.native_trace is not None}

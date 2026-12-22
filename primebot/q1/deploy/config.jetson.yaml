@@ -5,9 +5,14 @@ ros:
   robot_domain_id: 0
   core_domain_id: 42
 screen_media:
-  # Speech effects require an active screen_media card on the canvas and
-  # emotion: speaking or deployment environment Q1_SPEAKING_EMOTION=speaking.
+  # Effects are off by default. Configure individual events or use
+  # Q1_SCREEN_EFFECTS=builtin, then start screen_media on the canvas.
+  # For a finite clip with known length, set duration_s to seconds per play.
   effects:
+    on_kws_wakeup: {emotion: "", e_path: "", repeat: 1}
+    on_hearing: {emotion: "", e_path: "", repeat: 1}
+    on_thinking: {emotion: "", e_path: "", repeat: 0}
     on_speaking: {emotion: "", e_path: "", repeat: 0}
+    on_error: {emotion: "", e_path: "", repeat: 1}
   idle_e_path: ""
   idle_hold: false

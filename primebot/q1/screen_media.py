@@ -381,7 +381,7 @@ class ScreenMediaCard:
         from common.vendor_runtime import action_schema, tool
 
         actions = {
-            "info": ([], "查询屏幕服务、说话联动与本卡最近一次请求"),
+            "info": ([], "查询屏幕服务、状态联动与本卡最近一次请求"),
             "show_image": (["path"], "显示 Q1 本机图片或 HTTP(S) 图片"),
             "play_video": (["path", "loop_count"], "播放 Q1 本机 MP4"),
             "show_text": (["text", "font_size", "color", "background"], "渲染并显示文字"),
@@ -389,8 +389,8 @@ class ScreenMediaCard:
             "show_drawing": (["image_base64", "background"], "接收已绘制的 PNG/JPEG/WEBP/BMP 图片 Base64"),
             "reset": ([], "请求恢复平静表情"),
             "ui": ([], "打开临时手绘工作台"),
-            "start": ([], "画布启动时启用已配置的说话联动"),
-            "stop": ([], "画布停止时关闭说话联动，保留手动显示内容"),
+            "start": ([], "画布启动时启用已配置的状态联动"),
+            "stop": ([], "画布停止时关闭状态联动，保留手动显示内容"),
         }
         schema = action_schema(actions, {
             "path": {"type": "string", "description": "Q1 本机绝对路径；图片可使用 HTTP(S) URL"},
@@ -434,10 +434,10 @@ class ScreenMediaCard:
         description = "Q1 屏幕图片、视频、文字、绘图及恢复表情。回执仅确认请求受理。"
         if self.screen.speech_effect is not None:
             schema["x-hooks"] = {hook: {"action": "effect", "params": {"hook_id": hook}}
-                                 for hook in self.screen.speech_effect.HOOKS}
+                                 for hook in self.screen.speech_effect.hooks}
             schema["x-stop"] = {"pending_states": ["stopping"], "pending_flags": {"speech_stop_pending": True},
                                 "failed_states": ["unknown", "rejected"]}
-            description += "画布启动后联动说话表情。"
+            description += "画布启动后按对话状态联动表情。"
         return tool(self.PREFIX, "actuator", description, schema)
 
     def start(self):

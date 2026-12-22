@@ -1,6 +1,6 @@
 # Jetson 关节与屏幕卡集成部署
 
-Jetson ROS 2 入口在 #687 与 #688 的基础上增加 `screen_media`。这张卡负责图片、视频、绘图和可选的说话联动。只使用这些功能时，画布上无需添加 `expression`。
+Jetson ROS 2 入口在 #687 与 #688 的基础上增加 `screen_media`。这张卡负责图片、视频、绘图和可选的对话状态联动。只使用这些功能时，画布上无需添加 `expression`。
 
 ## 工具与归属
 
@@ -31,22 +31,41 @@ Q1_MODEL_DIR=/Jetson实际路径/official-q1-model
 
 screen_media 的临时 PNG 服务默认使用 SDK 直连 Q1 的本机 IPv4 和端口 15849。可在 config.jetson.yaml 的 screen_media 段设置 image_host、image_port、font_path。Jetson 与 Q1 必须可以通过直连接口互访该端口，本机 MP4 路径必须对 Q1 固件可见。详见 [Q1 screen media](README.md#q1-screen-media)。
 
-说话联动默认关闭。要使用内置说话动画，可在 Compose 启动时设置 `Q1_SPEAKING_EMOTION=speaking`，或修改 `deploy/config.jetson.yaml` 中的 `screen_media` 配置。然后在画布上启动 `screen_media`，通过 `info.speech_effect` 确认 `enabled` 和 `active` 均为 `true`。仅启动容器不会触发表情。
+### 对话状态联动
+
+自动表情默认关闭。要试用整套预设，在部署用的 `.env` 中设置 `Q1_SCREEN_EFFECTS=builtin`，再启动容器和画布上的 `screen_media` 卡。只需说话联动时，保持该预设为空，设置 `Q1_SPEAKING_EMOTION=speaking`。只启动容器不会触发表情。
+
+在卡片上执行 `info`，查看 `speech_effect` 中的 `enabled` 和 `active` 是否均为 `true`。`hooks` 列出已绑定的事件。`showing` 记录驱动跟踪的内容，包括请求已受理或结果未知的动画。实际画面需要现场核对。
+
+| 事件 | 来源 | 预设请求 |
+| --- | --- | --- |
+| `on_kws_wakeup` | Core 收到唤醒词 | `open_eyes`（3020）一次 |
+| `on_hearing` | ASR 的语音活动检测发现说话声 | `listening`（3026）一次 |
+| `on_thinking` | Core 开始推理 | `thinking`（3025）循环 |
+| `on_speaking` | Perception 开始播报 | `speaking`（3027）循环 |
+| `on_error` | Core 报错 | `confused`（3005）循环三秒 |
+| `on_idle` | 回合或播报结束 | 释放自动表情时请求 `calm`（3001）一次 |
+
+若只需部分效果，留空 `Q1_SCREEN_EFFECTS`，在 `deploy/config.jetson.yaml` 中逐项配置。以下示例使用 Q1 本体上时长为 2.4 秒的唤醒短片和内置说话表情。请按实际文件修改路径和时长。
 
 ```yaml
 screen_media:
   effects:
-    on_speaking:
-      emotion: speaking
-      e_path: ""
-      repeat: 0
+    on_kws_wakeup: {emotion: "", e_path: "/home/user/wake.mp4", repeat: 1, duration_s: 2.4}
+    on_speaking: {emotion: speaking, e_path: "", repeat: 0}
   idle_e_path: ""
   idle_hold: false
 ```
 
-`screen_media` 通过 `x-hooks` 接收 Core 的 `on_speaking` 和 `on_idle` 事件，同时由自己的 ROS 2 客户端订阅 Q1 的 `/interaction/tts_status`。普通 Q1 Bundle 提供原生 `tts` 卡。Jetson 专用入口也能观察同一机器人域发布的原生语音状态，但不注册 `tts` 卡。
+- 每项选择内置 `emotion` 或本体可读的 MP4 绝对路径 `e_path`。启用整套预设时，YAML 中选好媒体的条目优先，空条目沿用预设。非空 `Q1_SPEAKING_*` 环境变量继续覆盖对应配置。
+- `repeat: 0` 表示循环，说话表情必须使用此值。有限动画如已知单遍秒数，可填写 `duration_s`，数值须大于 0 且不超过 3600。驱动按总时长提前 0.3 秒请求切回空闲，定时至少等待总时长的一半。未知时长时省略此字段，驱动不推测结束时间。报错使用独立的三秒计时，忽略配置遍数。
+- 空闲动画单独用 `idle_e_path` 指定。默认播放一次，配合 `idle_hold: true` 可循环播放。启动时不会自动播放空闲动画。
 
-示例在说话时循环播放内置 `speaking`（3027），语音结束后请求一次 `calm`（3001）。若有自定义动画，清空 `emotion`，将 `e_path` 设置为 Q1 固件能读取的 MP4 绝对路径，保持 `repeat: 0`。`idle_e_path` 指定语音结束后播放的动画，设置 `idle_hold: true` 可循环播放该文件。仓库未内置 A3 动画素材。其他环境变量和事件处理方式见 [Speaking face effect](README.md#speaking-face-effect-opt-in)。
+`screen_media` 通过 `x-hooks` 接收 Core 事件。部分配置只注册相关钩子和必要的语音、结束事件。它还可以直接观察同一机器人域的 `/interaction/tts_status`。普通 Q1 Bundle 提供原生 `tts` 卡，Jetson 专用入口不注册该卡。同一句话只选一条播报链路，避免同时触发原生 TTS 和 Perception TTS。
+
+联动沿用 A3 的事件处理规则，使用 Q1 自己的动画。仓库未附带 A3 原片，这条链路也没有 A3 的固件心跳，无法自动发现并重播被固件替换的画面。上述映射和时序尚待真机验收。详见 [Conversation effects](README.md#conversation-effects-opt-in)。
+
+### 启动服务
 
 可通过 `Q1_SCREEN_IMAGE_HOST` 和 `Q1_SCREEN_IMAGE_PORT` 覆盖图片服务地址与端口。
 
@@ -72,8 +91,12 @@ SDK profile 由 `Q1_ROBOT_IP` 自动生成，并验证路由走直连有线接�
 
 按本体接口和实际显示结果确认能力。仅更新驱动容器内的 SDK 不会升级本体固件。
 
-分别测试 Core 语音事件和原生语音状态。先确认未启动 `screen_media` 时语音不会触发联动，再启动该卡，观察说话、结束恢复、连续播报和打断。停止该卡时应尝试释放自动说话动画，之后的语音应不再触发联动。如果服务繁忙或不可用，可能残留循环动画，重新连接后可执行 `reset`。
+先确认未启动 `screen_media` 时事件不会改变屏幕。启动该卡后，分别测试 Core 的唤醒、聆听、思考、说话、空闲事件和原生语音的连续播报、打断与恢复。同一事件在 0.5 秒内应去重，聆听不能打断思考、说话或报错。语音结束后有 0.3 秒等待期，新一句播报可取消上一次恢复。
 
-用 `screen_media` 在播报期间手动显示内容，检查语音结束时屏幕是否保留该内容。已受理或结果未知的手动请求会抑制新动画，每次循环保护 10 秒，最多 120 秒。无限循环视频持续占屏，直到该卡发起新的手动播放或 `reset`。`expression` 的独立请求不纳入这项保护。若要保留内置表情，请先停用自动联动。
+播报中用 `screen_media` 手动显示内容，确认说话结束时内容保留。已受理或结果未知的手动播放会抑制普通联动，每次循环保护 10 秒，最多 120 秒。无限循环视频持续占屏，直到被替换或 `reset`。
+
+已配置的 `on_error` 可以覆盖手动内容。带 `error=true` 的 `on_speaking` 也会优先触发报错动画。若三秒后仍在显示报错动画，驱动会在仍有语音时切换到已配置的说话动画，其他情况回到空闲。旧定时器不得覆盖新内容。
+
+独立的 `expression` 操作不受这项保护，联动期间请避免同时用其他卡片控制屏幕。停止 `screen_media` 时应尝试释放自动动画，保留手动内容，之后的事件应不再触发联动。如果服务繁忙或不可用，重新连接后检查画面，必要时执行 `reset`。
 
 离线命令、具体用例和原始媒体替换方法见 [Q1 screen media](README.md#q1-screen-media)。

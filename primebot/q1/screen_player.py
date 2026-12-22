@@ -51,32 +51,70 @@ def playback_spec(action, args):
     return expression.playback_spec(action, args)
 
 
-def speaking_requests(config):
-    """Compile the optional A3-style speech binding to validated Q1 requests."""
+# Q1 has no named wake-up or error clip. Use open eyes and confusion.
+BUILTIN_EFFECTS = {
+    "on_kws_wakeup": ("open_eyes", 1),
+    "on_hearing": ("listening", 1),
+    "on_thinking": ("thinking", 0),
+    "on_speaking": ("speaking", 0),
+    "on_error": ("confused", 1),
+}
+
+
+def effect_requests(config):
+    """Compile A3-style bindings to Q1 built-ins or robot-local MP4s."""
     config = {} if config is None else config
     if not isinstance(config, dict):
         raise ValueError("screen_media 配置必须为字典")
     effects = config.get("effects", {})
     if not isinstance(effects, dict):
         raise ValueError("screen_media.effects 必须为字典")
-    effect = effects.get("on_speaking", {})
-    if not isinstance(effect, dict):
-        raise ValueError("screen_media.effects.on_speaking 必须为字典")
-    emotion, path = effect.get("emotion", ""), effect.get("e_path", "")
-    env_emotion = os.environ.get("Q1_SPEAKING_EMOTION", "")
-    env_path = os.environ.get("Q1_SPEAKING_E_PATH", "")
-    if env_emotion or env_path:
-        emotion, path = env_emotion, env_path
-    if not isinstance(emotion, str) or not isinstance(path, str) or (emotion and path):
-        raise ValueError("on_speaking 的 emotion 和 e_path 须为字符串，且只能选择一种")
-    if not emotion and not path:
+    if effects.keys() - BUILTIN_EFFECTS.keys():
+        raise ValueError("未知的 screen_media.effects 钩子，空闲画面请使用 idle_e_path")
+    preset = os.environ.get("Q1_SCREEN_EFFECTS", "")
+    if preset not in ("", "builtin"):
+        raise ValueError("Q1_SCREEN_EFFECTS 须为空或 builtin")
+    bindings, durations = {}, {}
+    for hook, (default_emotion, default_repeat) in BUILTIN_EFFECTS.items():
+        effect = effects.get(hook, {})
+        if not isinstance(effect, dict):
+            raise ValueError(f"screen_media.effects.{hook} 必须为字典")
+        emotion, path = effect.get("emotion", ""), effect.get("e_path", "")
+        repeat = effect.get("repeat", default_repeat)
+        if hook == "on_speaking":
+            # Preserve the original speech-only deployment settings.
+            env_emotion = os.environ.get("Q1_SPEAKING_EMOTION", "")
+            env_path = os.environ.get("Q1_SPEAKING_E_PATH", "")
+            if env_emotion or env_path:
+                emotion, path = env_emotion, env_path
+            env_repeat = os.environ.get("Q1_SPEAKING_REPEAT")
+            if env_repeat:
+                repeat = int(env_repeat)
+        if not isinstance(emotion, str) or not isinstance(path, str) or (emotion and path):
+            raise ValueError(f"{hook} 的 emotion 和 e_path 须为字符串，且只能选择一种")
+        if not emotion and not path:
+            if not preset:
+                continue
+            emotion = default_emotion
+        repeat = loop_count(repeat)
+        if hook == "on_speaking" and repeat != 0:
+            raise ValueError("说话表情 repeat 必须为 0（持续循环至语音结束）")
+        if hook == "on_error":
+            repeat = 0  # A3 holds the loop for three seconds, independent of repeat.
+        binding = ("play_video", {"path": path, "loop_count": repeat}) if path else (
+            "play_effect", {"emotion": emotion, "loop_count": repeat})
+        playback_spec(*binding)
+        bindings[hook] = binding
+        if "duration_s" in effect:
+            duration = effect["duration_s"]
+            if type(duration) not in (int, float) or not 0 < duration <= 3600:
+                raise ValueError(f"{hook}.duration_s 须大于 0 且不超过 3600 秒")
+            if repeat:
+                if duration * repeat > threading.TIMEOUT_MAX:
+                    raise ValueError(f"{hook} 总时长超过系统定时器上限")
+                durations[hook] = duration * repeat
+    if not bindings:
         return None
-    env_repeat = os.environ.get("Q1_SPEAKING_REPEAT")
-    repeat = loop_count(int(env_repeat) if env_repeat else effect.get("repeat", 0))
-    if repeat != 0:
-        raise ValueError("说话表情 repeat 必须为 0（持续循环至语音结束）")
-    speaking = ("play_video", {"path": path, "loop_count": repeat}) if path else (
-        "play_effect", {"emotion": emotion, "loop_count": repeat})
     idle_path, idle_hold = config.get("idle_e_path", ""), config.get("idle_hold", False)
     idle_path = os.environ.get("Q1_SPEAKING_IDLE_E_PATH") or idle_path
     env_idle_hold = os.environ.get("Q1_SPEAKING_IDLE_HOLD")
@@ -87,9 +125,8 @@ def speaking_requests(config):
     if not isinstance(idle_path, str) or type(idle_hold) is not bool or (idle_hold and not idle_path):
         raise ValueError("idle_e_path 须为字符串，idle_hold 须为布尔值且开启时需要 idle_e_path")
     idle = ("play_video", {"path": idle_path, "loop_count": 0 if idle_hold else 1}) if idle_path else ("reset", {})
-    playback_spec(*speaking)
     playback_spec(*idle)
-    return speaking, idle
+    return bindings, idle, durations
 
 
 def interpret_response(code, status, message, spec, *, reason=None):
@@ -193,7 +230,7 @@ class ScreenPlayer:
         ctx = multiprocessing.get_context("spawn")
         active_since = None
         try:
-            requests = speaking_requests(config)
+            requests = effect_requests(config)
         except ValueError as exc:
             self.speech_error = str(exc)
         else:
@@ -204,7 +241,8 @@ class ScreenPlayer:
 
         self.channel, self.child = ctx.Pipe()
         self.stopping = ctx.Event()
-        self.events = ctx.Queue(maxsize=64) if self.speech_effect is not None else None
+        observe_speech = self.speech_effect is not None and "on_speaking" in self.speech_effect.hooks
+        self.events = ctx.Queue(maxsize=64) if observe_speech else None
         self.listener = None
         self.worker = ctx.Process(target=screen_worker,
                                   args=(robot_domain, self.child, self.stopping, self.events, active_since))

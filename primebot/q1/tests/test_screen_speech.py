@@ -85,7 +85,7 @@ class NativeSpeechTest(unittest.TestCase):
             sent.append(hook)
             return {"accepted": True}
 
-        arbiter = SpeakingArbiter(threading.Lock(), threading.Event(), send, ("play", {}), ("reset", {}),
+        arbiter = SpeakingArbiter(threading.Lock(), threading.Event(), send, {"on_speaking": ("play", {})}, ("reset", {}),
                                   schedule=lambda delay, callback: timers.append(callback))
         with patch("speech_face.time", NS(monotonic=lambda: 9.0)):
             arbiter.start_canvas()

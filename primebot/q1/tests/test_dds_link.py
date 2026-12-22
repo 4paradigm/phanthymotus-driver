@@ -349,9 +349,17 @@ class DdsLinkTest(unittest.TestCase):
 
                 spinner = threading.Thread(target=spin)
                 screen = ExpressionCard(93)
-                config = {"image_host": "127.0.0.1", "image_port": 0,
-                          "effects": {"on_speaking": {"emotion": "speaking", "repeat": 0}}}
+                os.environ["Q1_SCREEN_EFFECTS"] = "builtin"
+                for name in list(os.environ):
+                    if name.startswith("Q1_SPEAKING_"):
+                        del os.environ[name]
+                config = {"image_host": "127.0.0.1", "image_port": 0}
                 media = ScreenMediaCard.from_config(93, config, screen.lock)
+
+                def fire(hook):
+                    spec = media.get_tool()["inputSchema"]["x-hooks"][hook]
+                    return media.dispatch(spec["action"], dict(spec["params"]))
+
                 spinner.start()
                 try:
                     screen.start()
@@ -400,14 +408,23 @@ class DdsLinkTest(unittest.TestCase):
                     self.assertEqual(len(calls), 6)
                     self.assertEqual(calls[-1], ("emotion", [3001], [], 0, 1))
 
-                    # Exercise the opt-in path on that same live DDS worker.
-                    # Stub the codec and transfer so this fixture cannot contact a board.
+                    # Exercise the actual hook bindings through the same DDS client.
+                    for hook, emotion, loops in (("on_kws_wakeup", 3020, 1), ("on_hearing", 3026, 1),
+                                                 ("on_thinking", 3025, 0), ("on_error", 3005, 0)):
+                        self.assertTrue(fire(hook)["accepted"])
+                        self.assertEqual(calls[-1], ("emotion", [emotion], [], 0, loops))
+                    self.assertEqual(fire("on_idle")["state"], "skipped")
+                    wait(lambda: len(calls) == 11, "no handback after the error window")
+                    self.assertEqual(calls[-1], ("emotion", [3001], [], 0, 1))
+                    wait(lambda: not media.screen.lock.locked(), "screen response pending")
                     self.assertEqual(media.dispatch("stop", {})["state"], "idle")
+                    self.assertEqual(fire("on_thinking")["state"], "skipped")
                     publish("c", BEGIN)
                     time.sleep(.4)
                     publish("c", END)
-                    self.assertEqual(len(calls), 6, "a stopped screen_media must not respond to speech")
+                    self.assertEqual(len(calls), 11, "a stopped screen_media must not respond to speech")
 
+                    # Stub the codec and transfer so this fixture cannot contact a board.
                     legacy = ScreenMediaCard(media.screen, {"mode": "mp4"})
                     path = "/home/user/motus_screen/fixture.mp4"
                     try:
@@ -415,7 +432,7 @@ class DdsLinkTest(unittest.TestCase):
                                 patch.object(legacy.transfer, "publish", return_value=path):
                             reply = legacy.dispatch("draw", {"drawing": "[]", "duration_sec": 1})
                         self.assertTrue(reply["accepted"], reply)
-                        self.assertEqual(calls[6:], [("file", [], [path], 0, 1)])
+                        self.assertEqual(calls[11:], [("file", [], [path], 0, 1)])
                         last = legacy.dispatch("info", {})["last_request"]
                         self.assertEqual((last["action"], last["request_id"]), ("draw", reply["request_id"]))
                     finally:

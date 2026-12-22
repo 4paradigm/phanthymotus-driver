@@ -29,7 +29,7 @@ UNKNOWN = {"state": "unknown", "accepted": None, "request_sent": None,
 
 class ScreenFixture:
     def __init__(self, config, *, active):
-        keys = ("Q1_SCREEN_MODE", "Q1_SPEAKING_EMOTION", "Q1_SPEAKING_E_PATH", "Q1_SPEAKING_REPEAT",
+        keys = ("Q1_SCREEN_EFFECTS", "Q1_SCREEN_MODE", "Q1_SPEAKING_EMOTION", "Q1_SPEAKING_E_PATH", "Q1_SPEAKING_REPEAT",
                 "Q1_SPEAKING_IDLE_E_PATH", "Q1_SPEAKING_IDLE_HOLD")
         with patch.dict(os.environ, {key: "" for key in keys}):
             self.expression = ExpressionCard(93)

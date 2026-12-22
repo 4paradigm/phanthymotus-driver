@@ -1,6 +1,9 @@
 """Deployment fragments must satisfy the ROS 2/model runtime contract."""
+import os
+import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent.parent
 
@@ -30,16 +33,38 @@ class DeployContract(unittest.TestCase):
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
 
-    def test_speaking_effect_is_opt_in_on_screen_media_only(self):
+    def test_conversation_effects_are_opt_in_on_screen_media_only(self):
         import yaml
+        repeats = {"on_kws_wakeup": 1, "on_hearing": 1, "on_thinking": 0, "on_speaking": 0, "on_error": 1}
+        disabled = {hook: {"emotion": "", "e_path": "", "repeat": count} for hook, count in repeats.items()}
         for fragment in ("config.yaml", "deploy/config.jetson.yaml"):
             with self.subTest(fragment=fragment):
                 config = yaml.safe_load((HERE / fragment).read_text(encoding="utf-8"))
                 self.assertNotIn("expression", config)
                 screen = config["screen_media"]
-                self.assertEqual(screen["effects"]["on_speaking"], {"emotion": "", "e_path": "", "repeat": 0})
+                self.assertEqual(screen["effects"], disabled)
                 self.assertEqual(screen["idle_e_path"], "")
                 self.assertIs(screen["idle_hold"], False)
+
+    def test_builtin_preset_works_with_both_deployed_configs(self):
+        import yaml
+        with patch.object(sys, "path", [str(HERE), *sys.path]):
+            from screen_player import effect_requests, playback_spec
+
+        for fragment in ("config.yaml", "deploy/config.jetson.yaml"):
+            with self.subTest(fragment=fragment), patch.dict(os.environ, {}, clear=True):
+                screen = yaml.safe_load((HERE / fragment).read_text(encoding="utf-8"))["screen_media"]
+                self.assertIsNone(effect_requests(screen))
+                os.environ["Q1_SCREEN_EFFECTS"] = "builtin"
+                effects, idle, _ = effect_requests(screen)
+                specs = {key: playback_spec(*value) for key, value in effects.items()}
+                specs["on_idle"] = playback_spec(*idle)
+                actual = {key: (spec["emotion_ids"], spec["loop_count"]) for key, spec in specs.items()}
+                self.assertEqual(actual, {
+                    "on_kws_wakeup": ([3020], 1), "on_hearing": ([3026], 1),
+                    "on_thinking": ([3025], 0), "on_speaking": ([3027], 0),
+                    "on_error": ([3005], 0), "on_idle": ([3001], 1),
+                })
 
     def test_deployments_pass_optional_screen_overrides(self):
         import yaml
@@ -48,7 +73,7 @@ class DeployContract(unittest.TestCase):
             service = document.get("services", document)["primebot-q1"]
             for name in ("Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT", "Q1_SCREEN_MODE",
                          "Q1_SCREEN_SFTP_USER", "Q1_SCREEN_SFTP_DIR", "Q1_SCREEN_IMAGE_ORIGINS",
-                         "Q1_SPEAKING_EMOTION",
+                         "Q1_SCREEN_EFFECTS", "Q1_SPEAKING_EMOTION",
                          "Q1_SPEAKING_E_PATH", "Q1_SPEAKING_REPEAT", "Q1_SPEAKING_IDLE_E_PATH",
                          "Q1_SPEAKING_IDLE_HOLD"):
                 self.assertEqual(service["environment"][name], "${" + name + ":-}")

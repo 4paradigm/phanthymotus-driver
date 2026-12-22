@@ -463,7 +463,7 @@ stop or pre-emption, and completion otherwise. A stop by the vendor assistant
 can therefore be labelled completed on firmware that reports only STOP.
 ERROR, NOT_INQUE and a missing terminal event after 120 seconds report an error.
 
-For automatic screen effects, see [Speaking face effect](#speaking-face-effect-opt-in).
+For automatic screen effects, see [Conversation effects](#conversation-effects-opt-in).
 The optional `screen_media` card observes these DDS statuses independently.
 
 ## Photos and video with `vision_capture`
@@ -545,7 +545,7 @@ The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base
 ## Q1 screen media
 
 Add `screen_media` to the canvas in either the full Q1 bundle or the standalone
-Jetson entry. It handles media, drawing and optional speech effects without an
+Jetson entry. It handles media, drawing and optional conversation effects without an
 `expression` card on the canvas. Use `expression` separately for built-in faces.
 
 Each card has its own PlayEmotion client. A shared lock serializes their requests
@@ -561,7 +561,7 @@ requests use priority 0. The firmware or other clients can also change the scree
 | `draw` | `drawing`, `background` | Render a JSON array string of graphical primitives |
 | `show_drawing` | `image_base64`, `background` | Decode a PNG/JPEG/WEBP/BMP image and fit it onto the display |
 | `reset` | — | Request calm, replacing the previous media |
-| `info` | — | Query service readiness, speech state and the last `screen_media` request |
+| `info` | — | Query service readiness, effect state and the last `screen_media` request |
 | `ui` | — | Open the built-in Motus drawing workbench |
 
 The [official Q1 SDK service definition](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs/interaction/srv/PlayEmotion.srv)
@@ -586,70 +586,102 @@ The `info` action leaves the screen unchanged. `screen_media` tracks its own
 manual requests and automatic transitions. The original `expression` card
 retains its own status and input validation.
 
-### Speaking face effect (opt-in)
+### Conversation effects (opt-in)
 
-Automatic speech effects follow the speaking portion of the A3 face arbiter.
-They are off by default. Set `Q1_SPEAKING_EMOTION=speaking` when starting the
-driver, or update the `screen_media` section in `config.yaml` or
-`deploy/config.jetson.yaml`. Then start `screen_media` on the canvas.
-Configuration alone does not activate the effect. Check `info.speech_effect`
-for `enabled` (valid configuration), `active` (canvas started), `speaking`,
-`native_speech` and `showing`. Invalid settings disable the effect and set
-`config_error`. Manual commands remain available.
+Both deployments leave automatic expressions off by default. To try all six
+events, set `Q1_SCREEN_EFFECTS=builtin` in the deployment environment and start
+`screen_media` on the canvas. For speech alone, leave the preset unset and use
+`Q1_SPEAKING_EMOTION=speaking`. Starting the container alone triggers no effect.
+Use `info.speech_effect` to check `enabled`, `active` (canvas started), `hooks`
+(bound events), `speaking` and `native_speech`. The `showing` field tracks the
+current request, including accepted and unknown results. Verify the physical
+screen separately. Invalid settings disable automatic effects and report
+`config_error`. Manual media controls remain available.
+
+| Core event | Typical source | Q1 builtin preset |
+| --- | --- | --- |
+| `on_kws_wakeup` | Agent Core detects the wake word | `open_eyes` (3020) once |
+| `on_hearing` | Perception ASR detects speech onset through VAD | `listening` (3026) once |
+| `on_thinking` | Agent Core starts inference | `thinking` (3025) on a loop |
+| `on_speaking` | Perception TTS starts speaking | `speaking` (3027) on a loop |
+| `on_error` | Agent Core signals an error | `confused` (3005) on a three-second loop timer |
+| `on_idle` | Turn or speech ends | Request `calm` (3001) once when releasing the effect |
+
+The card follows the [A3 conversation rules](../../agibot/A3/face_play.py)
+with Q1 media. The original A3 clips and firmware heartbeat are unavailable
+here. There is no heartbeat-based detection or replay if the firmware replaces
+an animation. The Q1 mappings and timing still need physical verification.
+
+#### Selecting media
+
+Edit `screen_media.effects` in `config.yaml` or `deploy/config.jetson.yaml`
+to select individual events. Without the preset, the following example enables
+just the wake-up and speaking effects. Replace the example MP4 with a file
+readable by the Q1 firmware and set its measured length.
 
 ```yaml
 screen_media:
   effects:
-    on_speaking:
-      emotion: speaking
-      e_path: ""
-      repeat: 0
+    on_kws_wakeup: {emotion: "", e_path: "/home/user/wake.mp4", repeat: 1, duration_s: 2.4}
+    on_speaking: {emotion: speaking, e_path: "", repeat: 0}
   idle_e_path: ""
   idle_hold: false
 ```
 
-Choose one of `emotion` or `e_path`. The example requests Q1's built-in `speaking`
-(3027) on a loop, followed by `calm` (3001) once when speech ends. To use a custom clip,
-clear `emotion` and set `e_path` to an absolute MP4 path readable by Q1 firmware.
-The speaking effect requires `repeat: 0`. An optional `idle_e_path` plays once
-on release, or loops with `idle_hold: true`. Startup plays no idle media. The
-driver does not include the original A3 animation files.
+- Choose one of `emotion` and `e_path` per enabled effect. A nonempty YAML
+  selection overrides the preset for that event. The preset fills in empty
+  entries, so leave `Q1_SCREEN_EFFECTS` unset to enable only selected events.
+- `repeat: 0` loops the animation and is required for `on_speaking`. For a
+  finite effect, set `duration_s` to the measured seconds per play, greater
+  than 0 and at most 3600. The card schedules a return to idle at the later of half the total
+  duration and 0.3 s before its estimated end. For the example this is 2.1 s.
+  Omit the duration when unknown. The driver then waits for a subsequent event
+  instead of guessing the end time. `on_error` uses its own timer regardless of
+  `repeat` or duration.
+- Configure idle separately with `idle_e_path` to play a Q1-local MP4 once on
+  release, or loop that MP4 with `idle_hold: true`. Startup plays no idle media.
+- Nonempty `Q1_SPEAKING_EMOTION` or `Q1_SPEAKING_E_PATH` overrides the speaking
+  selection. Set only one. `Q1_SPEAKING_REPEAT` (0), `Q1_SPEAKING_IDLE_E_PATH`
+  and `Q1_SPEAKING_IDLE_HOLD` (true/false) override their YAML counterparts.
 
-Both deployments accept `Q1_SPEAKING_EMOTION` or `Q1_SPEAKING_E_PATH` as an
-override for the choice of media. `Q1_SPEAKING_REPEAT` (0),
-`Q1_SPEAKING_IDLE_E_PATH` and `Q1_SPEAKING_IDLE_HOLD` (true/false) override
-the corresponding YAML settings when nonempty.
+#### Event handling and priority
 
-Two sources can drive the same effect while `screen_media` is active.
+Agent Core routes events to `screen_media` via `x-hooks`. A partial configuration
+registers the selected events and any necessary speech and release events.
+The screen worker can also observe Q1 `TtsStatus` on `/interaction/tts_status`.
+BEGIN or PLAYING for a recognized Motus trace marks native speech as active.
+END, STOP, failure or timeout retires the trace. Earlier terminal events and
+unmarked Core idle events cannot end a newer native sentence. The full bundle
+supplies the `tts` card. The standalone Jetson entry can observe native speech
+on the same robot domain.
 
-- Agent Core sends `on_speaking` and `on_idle` via the card's `x-hooks`
-  bindings, for example during Perception speech.
-- The screen worker subscribes to Q1 `TtsStatus` on `/interaction/tts_status`.
-  BEGIN or PLAYING for a recognized Motus trace marks speech as active. END,
-  STOP, failure or timeout retires that trace. The effect is released when
-  no tracked native speech remains. An earlier terminal event or an unmarked
-  Core idle event cannot end a newer native sentence. The full bundle supplies
-  the native `tts` card. The standalone Jetson entry can observe native statuses
-  on the same robot domain but does not register `tts`.
+Use one speech source per utterance. Avoid triggering both native and
+Perception TTS or sending duplicate hooks for the same audio. Neither `tts` nor
+`expression` needs changes. The arbitration applies only to `screen_media`.
 
-A 0.3 s grace period lets the next sentence cancel a pending release. Duplicate
-starts and starts within 0.5 s of the previous animation are suppressed. A busy
-screen defers hook processing. Automatic requests have a one-second reply budget.
-
-An accepted or unknown manual `screen_media` request protects the manual
-content from the speech-end transition. New automatic effects are suppressed
-for 10 s per repetition, up to 120 s. A looping video (`loop_count: 0`) holds
-until another manual media request or `reset`. A reset requests calm and clears
-the hold. The shared lock cannot track later `expression` actions or external
-clients. Stop the automatic effect before using `expression` if the selected face
-must remain visible.
+- The same event is throttled for 0.5 s. Hearing events cannot interrupt
+  thinking, speaking or error animations. A 0.3 s grace period lets a new
+  sentence cancel a pending speech release. A busy screen defers hook
+  processing. Automatic requests have a one-second reply budget.
+- Accepted or unknown manual `screen_media` playback suppresses ordinary
+  effects for 10 s per repetition, up to 120 s. An infinite video
+  (`loop_count: 0`) holds until replaced or reset. `reset` requests calm.
+- A configured `on_error` can override even a manual hold. An `on_speaking`
+  event marked `error=true` also selects this effect when configured. It loops
+  for three seconds. If the error still owns the screen at expiry, the driver
+  requests the speaking effect if configured and speech continues. Otherwise
+  it requests idle. An older timer cannot clear newer content. The driver
+  does not replay displaced manual media.
+- The shared request lock cannot protect a later `expression` action or external
+  client from a new event. Avoid mixing independent display controllers while
+  automatic effects are active.
 
 Stopping `screen_media` on the canvas leaves manual content in place and tries
-to release a tracked speaking animation. A busy screen returns `state=stopping`
-while Core polls `info` for the result. The `x-stop` contract treats `unknown`
-and `rejected` as unsuccessful releases. Driver shutdown also tries to release
-the animation but does not wait for an in-flight request. Check the screen and
-use `reset` after reconnecting if a loop remains.
+to release an automatic effect. A busy screen returns `state=stopping` while
+Core polls `info` for the result. The `x-stop` contract treats `unknown` and
+`rejected` as unsuccessful releases. Driver shutdown also tries to release the
+effect but does not wait for an in-flight request. Check the screen and use
+`reset` after reconnecting if a loop remains.
 
 ### Drawing and text
 
@@ -818,7 +850,7 @@ Optional local tests use FFmpeg with libx264, ffprobe, prlimit and OpenSSH.
 Set `Q1_TEST_SFTP_SERVER` to the absolute path to the local `sftp-server`
 executable to test transfer over local pipes without credentials or a device.
 Set `CHROME_BINARY` to a local Chromium executable for the workbench test.
-The speaking arbiter and native status observer tests simulate events to check
+The conversation arbiter and native status observer tests simulate events to check
 stale traces, duplicate events, terminal cleanup and manual screen ownership
 without starting the robot or Agent Core.
 
@@ -848,13 +880,16 @@ for each case:
    Confirm busy handling, no duplicate vendor requests, and visible calm reset.
 6. Invalid input, unreachable image URL, unreadable Q1-local MP4, and service
    interruption. Capture errors and ensure status does not claim physical success.
-7. Check existing Q1 functions with the optional effect disabled. Confirm
-   that native speech alone leaves the display unchanged.
-8. Configure `screen_media.effects.on_speaking` and confirm the effect remains
-   inactive before canvas start. On the full bundle, start `screen_media` and
-   `tts` without `expression` on the canvas. Verify `info.speech_effect.active`.
-   Speak two short sentences, correlate their DDS statuses by trace and record
-   visible animation, loop behavior and transition timing.
+7. Leave effects disabled and check existing Q1 functions. Set
+   `Q1_SCREEN_EFFECTS=builtin` and confirm the preset has no effect before
+   canvas start. Start `screen_media` without `expression` and check
+   `info.speech_effect.active`. Follow a Core conversation from wake word
+   through hearing, thinking, speaking and idle. Record which events fired,
+   the requests and the actual expressions. Check that repeated hearing events
+   cannot interrupt thinking or speaking.
+8. In a separate trial with native `tts` on the full bundle, speak two short
+   sentences. Correlate their DDS statuses by trace, then record the visible
+   animation, loop behavior and transition timing.
 9. Interrupt a longer sentence by trace. Test overlapping or preempted speech.
    Confirm that an older terminal cannot clear the current animation. Simulate
    missing terminal events and failures offline.
@@ -863,11 +898,11 @@ for each case:
     Reset, then check a fresh utterance outside the throttle interval. Stop
     `screen_media` while speaking and check release. Repeat with manual content
     visible. Confirm subsequent speech has no effect while the card is stopped.
-11. Where Perception speech is present, verify the same speaking and idle
-    transitions with the ordinary Core events. Once the original MP4 assets are
-    available on the Q1, repeat the speaking and idle checks using `e_path`,
-    `idle_e_path` and `idle_hold` and verify each file visibly plays.
-    Restore the agreed site setup after testing.
+11. Use simulated events to check error priority over manual media, the
+    three-second interval, speech resumption and stale timers. On Q1, use a
+    controlled test event for the error effect and record the visible result.
+    With a known-duration Q1-local clip, verify the scheduled return to idle
+    and the `idle_e_path` and `idle_hold` settings. Restore the agreed setup.
 
 On the Q1 Explorer with v1.0.0.4, standalone tests displayed text and a drawing
 from two manually staged MP4 files. The first drawing request timed out and the

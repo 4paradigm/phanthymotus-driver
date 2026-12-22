@@ -272,12 +272,16 @@
       $('status').textContent = result.message || result.state || '已返回';
       const speech = result.speech_effect;
       if (speech) {
+        const labels = {on_kws_wakeup:'唤醒', on_hearing:'聆听', on_thinking:'思考',
+                        on_speaking:'说话', on_error:'报错', on_idle:'空闲', manual:'手动显示'};
         const state = speech.config_error || (!speech.enabled ? '未配置' : !speech.active ? '画布未启动'
-          : speech.showing === 'on_speaking' ? '正在显示说话动画' : speech.speaking ? '正在说话，保留当前画面' : '已开启，等待说话');
-        $('status').textContent += '\n说话联动 · ' + state;
+          : '已开启，当前状态为' + (labels[speech.showing] || '空闲'));
+        $('status').textContent += '\n状态联动 · ' + state;
+        if (speech.hooks?.length) $('status').textContent += '\n监听事件 · ' + speech.hooks.map(h => labels[h] || h).join('、');
       }
       if (last) {
         $('status').textContent += '\n最近请求 ' + last.card + ' / ' + last.action + ' / ' + last.state;
+        if (last.emotion) $('status').textContent += ' / ' + last.emotion + ' (' + last.emotion_id + ')';
         if (last.message) $('status').textContent += '\n' + last.message;
       }
       const reply = last || result;
