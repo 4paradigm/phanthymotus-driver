@@ -18,6 +18,7 @@ from connection_defaults import DEFAULTS, DEFAULT_PASSWORDS
 ROOT = Path(__file__).resolve().parent
 FILES = ('config.yaml', 'host/install.py', 'host/install_controller.py',
          'host/controller_boot.py', 'host/install_speaker.py', 'host/speaker_relay.py',
+         'host/navigation_rpc.py', 'host/upper_velocity_bridge.py', 'host/upper_input_gate.py',
          'host/rosbridge_loopback.py', 'host/rosbridge.launch', 'host/runtime_manager.py',
          'host/battery_relay.py', 'host/logsafe.py', 'host/head_camera.launch', 'host/head_jpeg.py', 'host/head_depth.py', 'host/rgbd_geometry.py', 'host/head_imu.py', 'host/head_rgbd.py', 'host/body_mount.py')
 
@@ -104,6 +105,29 @@ class SshTransport:
         command += [f'{user}@{address}', 'python3 -c ' + shlex.quote(launcher)]
         payload = dict(request, _sudo_password=sudo_password)
         return command, env, payload
+
+    def open_module(self, role, target, request, remote_script, secrets):
+        """Launch an installed versioned module over SSH without source-string injection."""
+        if not re.fullmatch(r'/[A-Za-z0-9_./-]+', remote_script):
+            raise ProvisionError('invalid_remote_script_path')
+        command, env, payload = self._prepare(role, target, request, '', secrets)
+        command[-1] = 'python3 ' + shlex.quote(remote_script)
+        payload.pop('_sudo_password', None)
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, env=env, bufsize=0)
+        except FileNotFoundError:
+            raise ProvisionError('image_missing_openssh_or_sshpass') from None
+        try:
+            process.stdin.write((json.dumps(payload)+'\n').encode())
+            process.stdin.flush()
+        except Exception:
+            process.kill()
+            process.wait()
+            for stream in (process.stdin, process.stdout):
+                stream.close()
+            raise ProvisionError('ssh_stream_start_failed') from None
+        return process
 
     def open_stream(self, role, target, request, source, secrets):
         """Fixed image-owned helper over authenticated SSH; caller owns shutdown."""

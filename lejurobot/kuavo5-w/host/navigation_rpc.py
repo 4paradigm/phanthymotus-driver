@@ -160,72 +160,115 @@ def remote_joy_neutral(message, owner):
             and all(type(v) is int and v == 0 for v in buttons))
 
 
-class UpperTopicObservation:
-    """Read a verified upper publisher without registering it on the chassis.
+def _upper_master_rospy_worker(upper_master, ros_ip, specs, out_queue, stop_event):
+    """Run standard rospy subscribers against upper_master in an isolated child process."""
+    import os
+    os.environ['ROS_MASTER_URI'] = upper_master
+    if ros_ip:
+        os.environ['ROS_IP'] = ros_ip
+    os.environ.pop('ROS_HOSTNAME', None)
+    for path in ('/opt/ros/noetic/lib/python3/dist-packages', '/opt/jaten/lib/python3/dist-packages'):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    import rospy
+    import rosgraph
+    from geometry_msgs.msg import Twist
+    from sensor_msgs.msg import Joy
+    from std_msgs.msg import Bool
+    kinds = {'joy': Joy, 'velocity': Twist, 'enabled': Bool}
+    try:
+        rospy.init_node('kuavo5w_upper_idle_observer', anonymous=True,
+                        disable_signals=True, disable_rosout=True, log_level=rospy.FATAL)
+        publishers = dict(rosgraph.Master(rospy.get_name()).getSystemState()[0])
+        subs = []
+        for tag, topic, owner in specs:
+            if publishers.get(topic) != [owner]:
+                out_queue.put(('error', 'boot_remote_upper_publisher_unconfirmed'))
+                return
+            if tag == 'joy':
+                def on_joy(msg, _owner=owner):
+                    out_queue.put(('joy', remote_joy_neutral(msg, _owner)))
+                subs.append(rospy.Subscriber(topic, kinds[tag], on_joy, queue_size=1, tcp_nodelay=True))
+            elif tag == 'velocity':
+                def on_vel(msg, _owner=owner):
+                    hdr = getattr(msg, '_connection_header', {}) or {}
+                    vals = (msg.linear.x, msg.linear.y, msg.linear.z,
+                            msg.angular.x, msg.angular.y, msg.angular.z)
+                    quiet = (hdr.get('callerid') == _owner
+                             and all(math.isfinite(v) and abs(v) <= 1e-6 for v in vals))
+                    out_queue.put(('velocity', quiet))
+                subs.append(rospy.Subscriber(topic, kinds[tag], on_vel, queue_size=1, tcp_nodelay=True))
+            elif tag == 'enabled':
+                def on_en(msg, _owner=owner):
+                    hdr = getattr(msg, '_connection_header', {}) or {}
+                    disabled = (hdr.get('callerid') == _owner and getattr(msg, 'data', None) is False)
+                    out_queue.put(('enabled', disabled))
+                subs.append(rospy.Subscriber(topic, kinds[tag], on_en, queue_size=1))
+        out_queue.put(('ready', True))
+        while not stop_event.wait(.05) and not rospy.is_shutdown():
+            pass
+    except Exception:
+        out_queue.put(('error', 'boot_remote_upper_observer_failed'))
+    finally:
+        for sub in locals().get('subs', ()):
+            try:
+                sub.unregister()
+            except Exception:
+                pass
 
-    Uses the installed ROS TCPROS transport and message deserializer. Only
-    master/publisher queries and subscriber connections are made; no topic is
-    advertised or relayed into the chassis control graph.
-    """
-    def __init__(self, master, topic, message_type, owner, callback):
+
+class UpperMasterObserver:
+    """Observe upper-master topics via a standard rospy child process (no raw TCPROS)."""
+    def __init__(self, upper_master, specs, on_event, ros_ip=None):
+        import multiprocessing
+        import queue
         import threading
-        import xmlrpc.client
-        from rospy.impl.tcpros_base import TCPROSTransport
-        from rospy.impl.tcpros_pubsub import TCPROSSub
-        class BoundedTransport(xmlrpc.client.Transport):
-            def make_connection(self, host):
-                connection = super().make_connection(host)
-                connection.timeout = 1.
-                return connection
-        caller = '/kuavo5w_upper_idle_observer'
-        self.closed, self.failed = threading.Event(), threading.Event()
-        self.connection, self.thread = None, None
-        try:
-            with xmlrpc.client.ServerProxy(master, transport=BoundedTransport()) as proxy:
-                code, _, state = proxy.getSystemState(caller)
-                if code != 1 or dict(state[0]).get(topic) != [owner]:
-                    raise RuntimeError('boot_remote_upper_publisher_unconfirmed')
-                code, _, uri = proxy.lookupNode(caller, owner)
-                if code != 1:
-                    raise RuntimeError('boot_remote_upper_publisher_unavailable')
-            with xmlrpc.client.ServerProxy(uri, transport=BoundedTransport()) as proxy:
-                code, _, protocol = proxy.requestTopic(caller, topic, [['TCPROS']])
-            if (code != 1 or not isinstance(protocol, (list, tuple)) or len(protocol) != 3
-                    or protocol[0] != 'TCPROS' or not isinstance(protocol[1], str)
-                    or type(protocol[2]) is not int or not 1 <= protocol[2] <= 65535):
-                raise RuntimeError('boot_remote_upper_transport_unconfirmed')
-            # Process all received frames: a short nonzero sample must reset
-            # the quiet window even if zeros follow in the same socket read.
-            self.connection = TCPROSTransport(TCPROSSub(topic, message_type,
-                queue_size=None, tcp_nodelay=True), topic)
-            self.connection.connect(protocol[1], protocol[2], uri, timeout=1.)
-            header = self.connection.header
-            if (header.get('callerid') != owner or header.get('type') != message_type._type
-                    or header.get('md5sum') != message_type._md5sum):
-                raise RuntimeError('boot_remote_upper_transport_identity_mismatch')
-            def receive():
+        ctx = multiprocessing.get_context('spawn')
+        self._stop = ctx.Event()
+        self._queue = ctx.Queue()
+        self.failed = threading.Event()
+        self._ready = threading.Event()
+        self._error = None
+        self._proc = ctx.Process(
+            target=_upper_master_rospy_worker,
+            args=(upper_master, ros_ip, specs, self._queue, self._stop),
+            daemon=True,
+        )
+        self._proc.start()
+        def pump():
+            while not self._stop.is_set():
                 try:
-                    while not self.closed.is_set():
-                        for message in self.connection.receive_once():
-                            if not self.closed.is_set():
-                                callback(message)
-                except Exception:
-                    if not self.closed.is_set():
+                    tag, payload = self._queue.get(timeout=.05)
+                except queue.Empty:
+                    if not self._proc.is_alive():
                         self.failed.set()
-                finally:
-                    self.connection.close()
-            self.thread = threading.Thread(target=receive, daemon=True, name='upper-idle-observer')
-            self.thread.start()
-        except Exception:
+                        self._ready.set()
+                        return
+                    continue
+                if tag == 'ready':
+                    self._ready.set()
+                elif tag == 'error':
+                    self._error = payload
+                    self.failed.set()
+                    self._ready.set()
+                    return
+                else:
+                    on_event(tag, payload)
+        self._thread = threading.Thread(target=pump, daemon=True, name='upper-rospy-observer')
+        self._thread.start()
+        if not self._ready.wait(3.0) or self._error is not None or self.failed.is_set():
+            err = self._error or 'boot_remote_upper_observer_timeout'
             self.unregister()
-            raise
+            raise RuntimeError(err)
 
     def unregister(self):
-        self.closed.set()
-        if self.connection is not None:
-            self.connection.close()
-        if self.thread is not None:
-            self.thread.join(timeout=.2)
+        self._stop.set()
+        if self._proc.is_alive():
+            self._proc.join(timeout=.5)
+            if self._proc.is_alive():
+                self._proc.terminate()
+                self._proc.join(timeout=.5)
+        self._thread.join(timeout=.2)
 
 
 def try_idle_handoff(rospy, request):
@@ -294,36 +337,43 @@ def remote_idle_guard(rospy, owner, upper_master=None, require_joy=True, allow_d
     from sensor_msgs.msg import Joy
     from std_msgs.msg import Bool
     lock, sample = threading.Lock(), {}
-    def joy(message):
+    def apply_joy(neutral):
         with lock:
-            sample.update(joy_at=time.monotonic(), neutral=remote_joy_neutral(message, owner))
-    def velocity(message):
-        values = (message.linear.x, message.linear.y, message.linear.z,
-                  message.angular.x, message.angular.y, message.angular.z)
-        header = getattr(message, '_connection_header', {}) or {}
-        quiet = (header.get('callerid') == '/nodelet_manager'
-                 and all(math.isfinite(v) and abs(v) <= 1e-6 for v in values))
+            sample.update(joy_at=time.monotonic(), neutral=bool(neutral))
+
+    def apply_velocity(quiet):
         now = time.monotonic()
         with lock:
             if not quiet:
                 sample.pop('since', None)
                 sample['count'] = 0
             elif sample.get('quiet') is not True or now-sample.get('velocity_at', now) > .3:
-                # Measure only from the first fresh zero after motion or a
-                # stream gap, never from the last nonzero callback.
                 sample.update(since=now, count=1)
             else:
                 sample['count'] = sample.get('count', 0)+1
-            sample.update(velocity_at=now, quiet=quiet)
-    def enabled(message):
-        header = getattr(message, '_connection_header', {}) or {}
+            sample.update(velocity_at=now, quiet=bool(quiet))
+
+    def apply_enabled(disabled):
         with lock:
-            sample['disabled'] = (header.get('callerid') == '/nodelet_manager'
-                                  and getattr(message, 'data', None) is False)
+            sample['disabled'] = bool(disabled)
             if not sample['disabled']:
                 sample.pop('disabled_since', None)
             elif 'disabled_since' not in sample:
                 sample['disabled_since'] = time.monotonic()
+
+    def joy(message):
+        apply_joy(remote_joy_neutral(message, owner))
+    def velocity(message):
+        values = (message.linear.x, message.linear.y, message.linear.z,
+                  message.angular.x, message.angular.y, message.angular.z)
+        header = getattr(message, '_connection_header', {}) or {}
+        quiet = (header.get('callerid') == '/nodelet_manager'
+                 and all(math.isfinite(v) and abs(v) <= 1e-6 for v in values))
+        apply_velocity(quiet)
+    def enabled(message):
+        header = getattr(message, '_connection_header', {}) or {}
+        apply_enabled(header.get('callerid') == '/nodelet_manager'
+                      and getattr(message, 'data', None) is False)
     subscriptions = []
     def check():
         now = time.monotonic()
@@ -345,15 +395,27 @@ def remote_idle_guard(rospy, owner, upper_master=None, require_joy=True, allow_d
         for subscription in subscriptions:
             subscription.unregister()
     try:
-        for topic, kind, callback, publisher in (('/joy', Joy, joy, owner),
-                ('/move_base/base_cmd_vel', Twist, velocity, '/nodelet_manager'),
-                ('/enable_vel_control_state', Bool, enabled, '/nodelet_manager')):
-            if topic == '/joy' and not require_joy:
-                continue
-            if topic == '/enable_vel_control_state' and not allow_disabled_output:
-                continue
-            subscriptions.append(UpperTopicObservation(upper_master, topic, kind, publisher, callback)
-                if upper_master else rospy.Subscriber(topic, kind, callback, queue_size=1, tcp_nodelay=True))
+        if upper_master:
+            specs = []
+            if require_joy:
+                specs.append(('joy', '/joy', owner))
+            specs.append(('velocity', '/move_base/base_cmd_vel', '/nodelet_manager'))
+            if allow_disabled_output:
+                specs.append(('enabled', '/enable_vel_control_state', '/nodelet_manager'))
+            handlers = {'joy': apply_joy, 'velocity': apply_velocity, 'enabled': apply_enabled}
+            subscriptions.append(UpperMasterObserver(
+                upper_master, specs, lambda tag, val: handlers[tag](val),
+                ros_ip=os.environ.get('ROS_IP'),
+            ))
+        else:
+            for topic, kind, callback in (('/joy', Joy, joy),
+                    ('/move_base/base_cmd_vel', Twist, velocity),
+                    ('/enable_vel_control_state', Bool, enabled)):
+                if topic == '/joy' and not require_joy:
+                    continue
+                if topic == '/enable_vel_control_state' and not allow_disabled_output:
+                    continue
+                subscriptions.append(rospy.Subscriber(topic, kind, callback, queue_size=1, tcp_nodelay=True))
         end = time.monotonic()+3.
         while True:
             try:

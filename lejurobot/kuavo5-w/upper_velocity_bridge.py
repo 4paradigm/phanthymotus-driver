@@ -6,16 +6,9 @@ import select
 import threading
 import time
 
-from bootstrap import load_secrets, logsafe_source
+from bootstrap import load_secrets
 
-
-def stream_source(navigation_source):
-    root = Path(__file__).parent / 'host'
-    source = 'NAVIGATION_SOURCE = ' + repr(navigation_source) + '\n'
-    source += 'LOGSAFE_SOURCE = ' + repr(logsafe_source()) + '\n'
-    source += (root / 'upper_input_gate.py').read_text() + '\n'
-    source += (root / 'upper_velocity_bridge.py').read_text()
-    return source
+REMOTE_BRIDGE_SCRIPT = '/opt/phanthy-motus/kuavo5w-chassis/upper_velocity_bridge.py'
 
 
 class BridgeStream:
@@ -24,13 +17,12 @@ class BridgeStream:
         self._read_buffer = bytearray()
         manager = client.provisioner
         target = manager._target('chassis')
-        source = stream_source(client._source)
-        self.process = manager.transport.open_stream(
+        self.process = manager.transport.open_module(
             'chassis', target,
             {'master': target.get('master', 'http://127.0.0.1:11311'),
              'ros_ip': target['ros_ip'],
              'upper_master': manager.settings.get('master', 'http://192.168.26.1:11311')},
-            source,
+            REMOTE_BRIDGE_SCRIPT,
             load_secrets(os.environ.get('KUAVO_SSH_SECRETS', str(manager.state_dir / 'ssh-secrets.json'))))
         os.set_blocking(self.process.stdin.fileno(), False)
 
@@ -260,29 +252,11 @@ class UpperVelocityBridge:
 
     def owner(self):
         with self.bundle.tracker.lock:
-            b = self.bundle
-            active = b.tracker._active.get('base')
-            transition = b._transition
-            boot_final = (transition is not None and transition.get('tool') == 'boot_remote_ready'
-                          and not b.state.motion_blocked
-                          and b._upper_route_key == (b._stop_epoch, b.ros1.connection))
-            if transition is not None and not boot_final:
-                if (transition.get('tool') == 'boot_remote_ready'
-                        and transition.get('boot_zero_input') is True):
-                    return 'card'  # Input only; allowed() still blocks output.
-                return 'card' if transition.get('tool') in ('base_drive', 'base_servo', 'remote_control') else 'hold'
-            if active:
-                return 'card' if active[1] in ('base_drive', 'base_servo') else 'hold'
-            try:
-                enabled = b.state.confirmed_enable()
-            except RuntimeError:
-                enabled = False
-            if (not b._closing and not b.state.motion_blocked and not b.spatial.unresolved()
-                    and not b.spatial.mapping_active() and enabled is True
-                    and b.state.read('upper_velocity_enabled')[0] is True
-                    and b._upper_route_key == (b._stop_epoch, b.ros1.connection)):
-                return 'remote'
-            return 'hold'
+            coordinator = getattr(self.bundle, 'chassis', None)
+            if coordinator is not None:
+                return coordinator.bridge_owner_locked()
+            from chassis_coordinator import ChassisCoordinator
+            return ChassisCoordinator(self.bundle).bridge_owner_locked()
 
     def _run(self):
         stream, stop_confirmed = None, False

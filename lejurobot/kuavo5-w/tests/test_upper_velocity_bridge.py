@@ -9,7 +9,7 @@ import types
 import unittest
 from unittest.mock import patch, Mock
 
-from upper_velocity_bridge import UpperVelocityBridge, stream_source
+from upper_velocity_bridge import UpperVelocityBridge, REMOTE_BRIDGE_SCRIPT
 
 spec=importlib.util.spec_from_file_location('upper_bridge_remote',Path(__file__).resolve().parents[1]/'host/upper_velocity_bridge.py')
 remote=importlib.util.module_from_spec(spec);spec.loader.exec_module(remote)
@@ -77,34 +77,32 @@ class BridgeGateTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'bridge_failed'):
             bridge.wait_remote_ready(lambda:None)
 
-    def test_actual_assembled_payload_defines_every_bridge_dependency(self):
-        navigation = (Path(__file__).resolve().parents[1]/'host/navigation_rpc.py').read_text()
-        # An embedded main guard, including a different quote style, must not
-        # truncate any of the protocol helpers in the outer payload.
-        for text in (navigation, navigation.replace("'__main__'", '"__main__"')):
-            namespace = {'__name__': 'assembled_payload_test'}
-            exec(compile(stream_source(text), 'bridge_payload.py', 'exec'), namespace)
-            self.assertEqual(namespace['NAVIGATION_SOURCE'], text)
-            self.assertEqual(namespace['LOGSAFE_SOURCE'],
-                             (Path(__file__).resolve().parents[3]/'common/logsafe.py').read_text())
-            for name in ('receive', 'dispatch_proxy', 'run_bridge', 'upper_observer', 'UpperInputGate'):
-                self.assertTrue(callable(namespace.get(name)), name)
+    def test_versioned_bridge_module_imports_dependencies_without_exec_injection(self):
+        host_dir = Path(__file__).resolve().parents[1] / 'host'
+        bridge_source = (host_dir / 'upper_velocity_bridge.py').read_text()
+        self.assertNotIn('exec(compile', bridge_source)
+        self.assertNotIn('NAVIGATION_SOURCE', bridge_source)
+        self.assertNotIn('LOGSAFE_SOURCE', bridge_source)
+        self.assertEqual(REMOTE_BRIDGE_SCRIPT, '/opt/phanthy-motus/kuavo5w-chassis/upper_velocity_bridge.py')
+        for name in ('receive', 'dispatch_proxy', 'run_bridge', 'upper_observer', 'UpperInputGate'):
+            self.assertTrue(callable(getattr(remote, name, None)), name)
 
     @unittest.skipIf(sys.platform=='win32','observer requires fork')
     def test_observer_logging_is_atomic_and_preserves_protocol_fd_and_child_inheritance(self):
         import subprocess
-        navigation=(Path(__file__).resolve().parents[1]/'host/navigation_rpc.py').read_text()
-        payload=stream_source(navigation)
-        code='''import multiprocessing,json,sys,types,os,logging,subprocess
-N={'__name__':'observer_logging_test'}
-exec(compile(PAYLOAD,'bridge.py','exec'),N)
+        host_dir = str(Path(__file__).resolve().parents[1] / 'host')
+        repo_root = str(Path(__file__).resolve().parents[3])
+        code=f'''import multiprocessing,json,sys,types,os,logging,subprocess
+sys.path.insert(0, {host_dir!r})
+sys.path.insert(0, {repo_root!r})
+import upper_velocity_bridge as bridge
 def child():
  before=os.fstat(1)
  logger=logging.getLogger('library')
  logger.handlers=[logging.StreamHandler(sys.stdout)];logger.propagate=False
  sys.modules['ctypes']=types.SimpleNamespace(CDLL=lambda *a:types.SimpleNamespace(prctl=lambda *a:None))
- N['os'].getppid=iter([1,2]).__next__
- N['upper_observer']({},None,None,None,None,None,None)
+ bridge.os.getppid=iter([1,2]).__next__
+ bridge.upper_observer({{}},None,None,None,None,None,None)
  after=os.fstat(1)
  assert (before.st_dev,before.st_ino)==(after.st_dev,after.st_ino)
  assert sys.stdout.fileno()==sys.__stdout__.fileno()==1
@@ -113,9 +111,9 @@ def child():
 p=multiprocessing.get_context('fork').Process(target=child)
 p.start();p.join(5)
 assert p.exitcode==0,p.exitcode
-print(json.dumps({'state':'held'}),flush=True)
+print(json.dumps({{'state':'held'}}),flush=True)
 '''
-        result=subprocess.run([sys.executable,'-'],input='PAYLOAD='+repr(payload)+'\n'+code,
+        result=subprocess.run([sys.executable,'-'],input=code,
                               text=True,capture_output=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr[-300:])
         lines=result.stdout.splitlines()

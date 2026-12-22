@@ -17,6 +17,7 @@ import tempfile
 
 FILES = {'config.yaml', 'host/install.py', 'host/install_controller.py',
          'host/controller_boot.py', 'host/install_speaker.py', 'host/speaker_relay.py',
+         'host/navigation_rpc.py', 'host/upper_velocity_bridge.py', 'host/upper_input_gate.py',
          'host/rosbridge_loopback.py', 'host/rosbridge.launch', 'host/runtime_manager.py',
          'host/battery_relay.py', 'host/logsafe.py', 'host/head_camera.launch', 'host/head_jpeg.py', 'host/head_depth.py', 'host/rgbd_geometry.py', 'host/head_imu.py', 'host/head_rgbd.py', 'host/body_mount.py'}
 ROOTS = {'host': Path('/opt/phanthy-motus/kuavo5w-host'),

@@ -1,10 +1,11 @@
 """Leased replacement for the absent factory two-master wheel bridge.
 
-Executed on the chassis over SSH. The MPC remains the velocity producer;
-this helper never switches modes, selects a mux input or enables motion.
-NAVIGATION_SOURCE, LOGSAFE_SOURCE and UpperInputGate are injected.
+Executed as a versioned module on the chassis over SSH (/opt/phanthy-motus/kuavo5w-chassis).
+The MPC remains the velocity producer; this helper never switches modes, selects a mux
+input or enables motion.
 """
 import multiprocessing
+from pathlib import Path
 import queue
 import os
 import sys
@@ -13,6 +14,17 @@ import math
 import time
 import threading
 import select
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+try:
+    import logsafe
+except ImportError:
+    from common import logsafe
+import navigation_rpc
+from upper_input_gate import UpperInputGate
 
 
 def receive(stream, timeout, data):
@@ -39,14 +51,14 @@ def receive(stream, timeout, data):
     raise TimeoutError('keyboard_watchdog_expired')
 
 
-def dispatch_proxy(namespace, rospy):
+def dispatch_proxy(rospy):
     """Resolve the chassis-local dispatcher with the verified vendor ABI."""
     import rosgraph
     import rosservice
     from leju_mobile_base_msgs.srv import SetDispatchMode
     name = '/move_base/set_dispatch_mode'
     headers = rosservice.get_service_headers(name, rosgraph.Master('/motus_upper_bridge').lookupService(name))
-    kind = namespace['dispatch_service_class'](SetDispatchMode, headers.get('md5sum'))
+    kind = navigation_rpc.dispatch_service_class(SetDispatchMode, headers.get('md5sum'))
     return rospy.ServiceProxy(name, kind)
 
 
@@ -96,9 +108,7 @@ def observer_logging_handlers():
 def upper_observer(request, velocities, statuses, stopping, ownership, acknowledged, remote_ready):
     # Fresh writer/lock after fork. stdout retains fd 1 and remains reserved
     # for explicit protocol output; this child emits diagnostics via logging.
-    logsafe = {'__name__': 'upper_observer_logsafe'}
-    exec(compile(LOGSAFE_SOURCE, 'logsafe.py', 'exec'), logsafe)
-    logsafe['install'](check_fd=False)
+    logsafe.install(check_fd=False)
     observer_logging_handlers()
     # SSH process loss must not leave the observer child orphaned.
     import ctypes
@@ -131,8 +141,6 @@ def upper_observer(request, velocities, statuses, stopping, ownership, acknowled
         stopping.set()
         return
     gate = UpperInputGate(request['upper_master'])
-    navigation = {'__name__':'remote_neutral_check'}
-    exec(compile(NAVIGATION_SOURCE,'navigation_rpc.py','exec'),navigation)
     lock, state = threading.Lock(), {}
     def enable(field, message):
         if (message._connection_header or {}).get('callerid') == '/nodelet_manager':
@@ -158,7 +166,7 @@ def upper_observer(request, velocities, statuses, stopping, ownership, acknowled
         latest_put(velocities, (now, allowed, values, ownership.value))
     def joy(message):
         now=time.monotonic()
-        neutral=navigation['remote_joy_neutral'](message,'/joy_node')
+        neutral=navigation_rpc.remote_joy_neutral(message,'/joy_node')
         with lock:
             state.update(joy_at=now,neutral=neutral)
             if not neutral:state.pop('neutral_since',None)
@@ -291,8 +299,6 @@ def bridge_chassis(request, observer, velocities, statuses, stopping,
     from nav_msgs.msg import Odometry
     from jaten_msgs.msg import RobotChassisState
     from leju_mobile_base_msgs.msg import BaseCmdVelStatus
-    namespace = {'__name__':'motus_bridge_navigation'}
-    exec(compile(NAVIGATION_SOURCE,'navigation_rpc.py','exec'),namespace)
     rospy.init_node('motus_upper_velocity_bridge', anonymous=True, disable_signals=True,
                     disable_rosout=True, log_level=rospy.ERROR)
     publisher = rospy.Publisher('/move_base/base_cmd_vel', Twist, queue_size=1, latch=False)
@@ -357,13 +363,13 @@ def bridge_chassis(request, observer, velocities, statuses, stopping,
         try:
             publish([0.]*6)
             try:
-                namespace['confirm_stationary'](rospy, Odometry)
+                navigation_rpc.confirm_stationary(rospy, Odometry)
             except Exception:
-                dispatch = dispatch_proxy(namespace, rospy)
+                dispatch = dispatch_proxy(rospy)
                 if not dispatch(control_mode=0).success:
                     raise RuntimeError('upper_bridge_stop_rejected')
-                namespace['confirm_software_stop'](rospy, True)
-                namespace['confirm_stationary'](rospy, Odometry)
+                navigation_rpc.confirm_software_stop(rospy, True)
+                navigation_rpc.confirm_stationary(rospy, Odometry)
             stopped.set()
         finally:
             for sub in subscribers:sub.unregister()

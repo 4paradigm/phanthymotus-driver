@@ -387,12 +387,9 @@ class BaseServo:
                 command, self._latest = self._latest, None
                 sink = self._sink
                 session = self._session
-                need_prewarm = (
-                    not dry_run and command is None and self._lease is None
-                    and (startup['state'] == 'running' or self.bundle.spatial.preserve_upper_route())
-                    and time.monotonic() >= getattr(self.bundle, '_prewarm_retry_at', 0.0)
-                    and (self.bundle._upper_route_key != (self.bundle._stop_epoch, self.bundle.ros1.connection)
-                         or self.bundle.upper_bridge.info().get('state') != 'ready')
+                need_prewarm = self.bundle.chassis.need_idle_prewarm_locked(
+                    dry_run=dry_run, has_command=command is not None,
+                    has_lease=self._lease is not None, startup=startup,
                 )
             try:
                 if need_prewarm:

@@ -83,19 +83,19 @@ class BootstrapTests(unittest.TestCase):
                                                       {'host': {'password': 'test-secret'}})
         self.assertEqual(run.call_args.kwargs['env']['SSHPASS'], 'test-secret')
 
-    def test_real_bridge_payload_fits_linux_argv_and_roundtrips_exactly(self):
-        import shlex
-        from upper_velocity_bridge import stream_source
-        source = stream_source((ROOT / 'host/navigation_rpc.py').read_text())
-        command, _, _ = bootstrap.SshTransport(self.directory)._prepare(
-            'chassis', bootstrap.DEFAULTS['chassis'], {}, source, {})
-        self.assertLess(len(command[-1].encode()), 120_000)
-        namespace = {}
-        # Execute the exact launcher while preventing the helper entry point.
-        with patch('builtins.exec') as execute:
-            eval(compile(shlex.split(command[-1])[2], '<launcher>', 'exec'), namespace)
-        self.assertEqual(namespace['BOOTSTRAP_SOURCE'], source)
-        execute.assert_called_once()
+    def test_open_module_launches_versioned_chassis_script_without_source_injection(self):
+        from upper_velocity_bridge import REMOTE_BRIDGE_SCRIPT
+        fake_stdin = unittest.mock.MagicMock()
+        fake_proc = types.SimpleNamespace(stdin=fake_stdin, stdout=unittest.mock.MagicMock())
+        with patch.object(bootstrap.subprocess, 'Popen', return_value=fake_proc) as popen:
+            bootstrap.SshTransport(self.directory).open_module(
+                'chassis', bootstrap.DEFAULTS['chassis'], {'master': 'http://127.0.0.1:11311'},
+                REMOTE_BRIDGE_SCRIPT, {})
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[-1], 'python3 ' + REMOTE_BRIDGE_SCRIPT)
+        with self.assertRaisesRegex(bootstrap.ProvisionError, 'invalid_remote_script_path'):
+            bootstrap.SshTransport(self.directory).open_module(
+                'chassis', bootstrap.DEFAULTS['chassis'], {}, 'relative;rm -rf /', {})
 
     def test_incompressible_oversized_payload_is_rejected_before_spawn(self):
         source = base64.b64encode(os.urandom(150_000)).decode()

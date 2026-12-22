@@ -769,11 +769,23 @@ class G12GuardTests(fixtures.unittest.TestCase):
             if repeats or len(closed) == 0 and clock[0] < 10.1:
                 emit()
         upper_subscriptions = []
-        def upper_subscribe(master, topic, kind, owner, callback):
+        def upper_observe(master, specs, on_event, ros_ip=None):
             self.assertEqual(master, 'http://upper:11311')
-            self.assertEqual(owner, '/sdk' if topic == '/joy' else '/nodelet_manager')
-            subscription = subscribe(topic, kind, callback)
-            subscription.failed = threading.Event()
+            for tag, topic, owner in specs:
+                self.assertEqual(owner, '/sdk' if topic == '/joy' else '/nodelet_manager')
+                if tag == 'joy':
+                    callbacks[topic] = lambda msg, _o=owner: on_event('joy', native.remote_joy_neutral(msg, _o))
+                elif tag == 'velocity':
+                    callbacks[topic] = lambda msg: on_event(
+                        'velocity',
+                        (getattr(msg, '_connection_header', {}) or {}).get('callerid') == '/nodelet_manager'
+                        and all(abs(v) <= 1e-6 for v in (
+                            msg.linear.x, msg.linear.y, msg.linear.z,
+                            msg.angular.x, msg.angular.y, msg.angular.z)))
+            subscription = types.SimpleNamespace(
+                failed=threading.Event(),
+                unregister=lambda: closed.extend(t for _, t, _ in specs),
+            )
             upper_subscriptions.append(subscription)
             return subscription
         rospy = types.SimpleNamespace(Subscriber=subscribe if not cross_master else None)
@@ -781,7 +793,7 @@ class G12GuardTests(fixtures.unittest.TestCase):
         with patch.dict(sys.modules, {'sensor_msgs.msg': types.SimpleNamespace(Joy=object),
                                      'geometry_msgs.msg': types.SimpleNamespace(Twist=object),
                                      'std_msgs.msg': types.SimpleNamespace(Bool=object)}), \
-                patch.object(native, 'UpperTopicObservation', side_effect=upper_subscribe), \
+                patch.object(native, 'UpperMasterObserver', side_effect=upper_observe), \
                 patch.object(native.time, 'monotonic', side_effect=lambda: clock[0]), \
                 patch.object(native.time, 'sleep', side_effect=sleep):
             if not repeats or output:
@@ -827,9 +839,19 @@ class G12GuardTests(fixtures.unittest.TestCase):
 
     def test_disabled_upper_accepts_one_zero_but_live_enable_nonzero_or_disconnect_revokes_it(self):
         clock, callbacks, subscriptions = [10.], {}, []
-        def subscribe(master, topic, kind, owner, callback):
-            self.assertEqual(owner, '/nodelet_manager')
-            callbacks[topic] = callback
+        def observe(master, specs, on_event, ros_ip=None):
+            for tag, topic, owner in specs:
+                self.assertEqual(owner, '/nodelet_manager')
+                if tag == 'velocity':
+                    callbacks[topic] = lambda msg: on_event(
+                        'velocity',
+                        (getattr(msg, '_connection_header', {}) or {}).get('callerid') == '/nodelet_manager'
+                        and abs(msg.linear.x) <= 1e-6)
+                elif tag == 'enabled':
+                    callbacks[topic] = lambda msg: on_event(
+                        'enabled',
+                        (getattr(msg, '_connection_header', {}) or {}).get('callerid') == '/nodelet_manager'
+                        and getattr(msg, 'data', None) is False)
             subscription = types.SimpleNamespace(failed=threading.Event(), unregister=lambda:None)
             subscriptions.append(subscription)
             return subscription
@@ -848,7 +870,7 @@ class G12GuardTests(fixtures.unittest.TestCase):
         with patch.dict(sys.modules, {'sensor_msgs.msg':types.SimpleNamespace(Joy=object),
                 'geometry_msgs.msg':types.SimpleNamespace(Twist=object),
                 'std_msgs.msg':types.SimpleNamespace(Bool=object)}), \
-                patch.object(native,'UpperTopicObservation',side_effect=subscribe), \
+                patch.object(native,'UpperMasterObserver',side_effect=observe), \
                 patch.object(native.time,'monotonic',side_effect=lambda:clock[0]), \
                 patch.object(native.time,'sleep',side_effect=sleep):
             check, close = native.remote_idle_guard(object(), None, 'http://upper:11311',

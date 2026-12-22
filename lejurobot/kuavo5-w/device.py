@@ -28,6 +28,7 @@ from spatial_map import SpatialMap
 from base_servo import BaseServo
 from head_servo import HeadServo
 from boot_remote import BootRemote
+from chassis_coordinator import ChassisCoordinator
 from upper_velocity_bridge import UpperVelocityBridge
 from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT, SPEED_FRACTIONS
 
@@ -1270,6 +1271,7 @@ class KuavoBundle:
         self.head_servo = HeadServo(self, ros2_node, (config.get('plugins') or {}).get('head_servo'))
         self.boot_remote = BootRemote(self, config.get('host_runtime', {}).get('remote_ready_on_first_boot', False))
         self.upper_bridge = UpperVelocityBridge(self)
+        self.chassis = ChassisCoordinator(self)
         self.tracker.on_completed = self.upper_bridge.request_return
         if "plugins" in config:
             plugin_config = dict(config['plugins'])
@@ -1595,7 +1597,7 @@ class KuavoBundle:
                 with self.tracker.lock:
                     self._check_transition(token)
                     self.twist('/cmd_vel')
-                handoff = self._execute_upper_handoff(token, upper_route_key, persist_preparation=True)
+                handoff = self.chassis.execute_upper_handoff(token, upper_route_key, persist_preparation=True)
                 velocity, _ = self.state.read('upper_velocity_enabled')
                 preparation['chassis_velocity_source'] = handoff['velocity_source']
             if channel == 'base' and upper_velocity and velocity is not True:
@@ -1644,121 +1646,11 @@ class KuavoBundle:
         finally:
             self._end_control(token)
 
-    def _execute_upper_handoff(self, token, upper_route_key, *, persist_preparation=True):
-        """Shared guarded chassis upper_handoff used by start_motion and prewarm."""
-        known_stages = {
-            'read_fault_state', 'idle_handoff', 'hold_software_stop', 'cancel_old_task',
-            'pause_old_tracker', 'confirm_cancel_stationary', 'release_software_stop',
-            'confirm_release_state', 'confirm_release_stationary', 'validate_runtime',
-        }
-        with self.spatial._native_lock:
-            if persist_preparation:
-                with self.tracker.lock:
-                    self._check_transition(token)
-                    self.spatial._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
-                    self.spatial._persist()
-            self.spatial.ensure_auto_for_motion(token)
-            if persist_preparation:
-                with self.tracker.lock:
-                    self._check_transition(token)
-                    self.spatial._preparation = {'delivery_uncertain': True,
-                        'operation': 'upper_handoff', 'stage': 'native_upper_handoff'}
-                    self.spatial._persist()
-            handoff = self.spatial.client.native('upper_handoff')
-            with self.tracker.lock:
-                self._check_transition(token)
-                if persist_preparation and handoff.get('delivery_uncertain') is False:
-                    self.spatial._preparation = {'delivery_uncertain': False,
-                        'operation': 'upper_handoff', 'stage': handoff.get('stage'),
-                        'error_code': handoff.get('error_code')}
-                    self.spatial._persist()
-                if (handoff.get('success') is not True or handoff.get('stationary') is not True
-                        or handoff.get('software_estop') is not False
-                        or handoff.get('velocity_source') != 'nav_mpc_move_base'):
-                    stage = handoff.get('stage')
-                    detail = '_at_' + stage if stage in known_stages else ''
-                    raise RuntimeError('upper_chassis_velocity_handoff_unconfirmed' + detail)
-                if persist_preparation:
-                    self.spatial._preparation = None
-                    self.spatial._persist()
-                self._upper_route_key = upper_route_key
-                return handoff
-
     def prewarm_upper_route(self, request_epoch=None):
-        """Pre-warm upper velocity bridge & chassis mux while base_servo is idle.
-
-        Avoids a ~10-17s cold SSH handoff on the first 200ms-TTL navi frame
-        (which would otherwise trigger navi's 3s stall timeout). Never enables
-        motors or publishes nonzero velocity.
-        """
-        with self.tracker.lock:
-            if (self._closing or self._transition is not None
-                    or self.state.motion_blocked
-                    or 'base' in self.tracker._active
-                    or self.spatial.mapping_active()
-                    or self.spatial.unresolved()
-                    or self.spatial.boot_remote_pending()):
-                return
-            if request_epoch is not None and request_epoch != self._stop_epoch:
-                return
-            if time.monotonic() < getattr(self, '_prewarm_retry_at', 0.0):
-                return
-            key = (self._stop_epoch, self.ros1.connection)
-            bridge_ready = self.upper_bridge.info().get('state') == 'ready'
-            if self._upper_route_key == key and bridge_ready:
-                return
-            token = self._new_transition('prewarm_upper_route')
-            token['tool'] = 'base_servo_prewarm'
-        try:
-            self.upper_bridge.ensure()
-            with self.tracker.lock:
-                self._check_transition(token)
-                need_handoff = self._upper_route_key != key
-            if need_handoff:
-                self._execute_upper_handoff(token, key, persist_preparation=False)
-            with self.tracker.lock:
-                ready = (self._upper_route_key == key
-                         and self.upper_bridge.info().get('state') == 'ready')
-            if ready:
-                self._prewarm_error = None
-                self._prewarm_retry_at = 0.0
-            else:
-                self._prewarm_error = 'upper_handoff_unconfirmed'
-                self._prewarm_retry_at = time.monotonic() + 5.0
-        except Exception as exc:
-            # Best-effort pre-warm; start_motion() still enforces full guarded path.
-            self._prewarm_error = f'{type(exc).__name__}: {exc}'[:200]
-            self._prewarm_retry_at = time.monotonic() + 5.0
-            print(f'[base_servo] prewarm skipped: {self._prewarm_error}', flush=True)
-        finally:
-            self._end_control(token)
+        return self.chassis.prewarm_upper_route(request_epoch=request_epoch)
 
     def enable_remote(self):
-        """Explicit operator action: enable BaseArm, arm velocity bridge, hand back to H12 remote.
-
-        Never called automatically on restart/pause; requires explicit operator invocation
-        and never publishes nonzero velocity.
-        """
-        with self.tracker.lock:
-            self.state.require_motion_enabled()
-            self.sensors.require_profile()
-            if self.spatial.mapping_active():
-                raise RuntimeError('manual_mapping_owns_chassis_finish_mapping_first')
-            if self.spatial.unresolved() and not self.spatial.preparation_recoverable():
-                raise RuntimeError(self.spatial.motion_block_reason())
-            need_prepare = self.spatial.preparation_recoverable()
-            epoch = self._stop_epoch
-            self.boot_remote.cancel('operator_enable_remote')
-        if need_prepare:
-            self.spatial.prepare_chassis(request_epoch=epoch)
-        self.upper_bridge.ensure()
-        lease = self.start_motion('base', 'remote_control', (3,), lambda: None,
-                                  request_epoch=epoch, notify=False)
-        with self.tracker.lock:
-            if self.tracker.current('base', lease[0]):
-                self.tracker.finish('base', lease[0], 'remote_control', 'cancelled',
-                                    {'reason': 'operator_enable_remote'})
-        return {'state': 'ready', 'control_ownership': self.control_ownership()}
+        return self.chassis.enable_remote()
 
     def prepare_mapping_velocity(self, request_epoch):
         """Restore the factory remote's MPC route without enabling motors."""
@@ -1787,33 +1679,6 @@ class KuavoBundle:
         if velocity is not (tool != 'controlled_spatial'):
             raise RuntimeError('base velocity ownership changed; stop and prepare the requested base controller')
 
-    def _remote_block_reason_locked(self, enabled, velocity, bridge, owners, transition):
-        """Caller holds tracker.lock: single concise reason why H12 remote is not ready, or None."""
-        if self.spatial.boot_remote_pending():
-            return 'boot_remote_pending'
-        if self.spatial.mapping_active():
-            return 'mapping_active'
-        if self.spatial.unresolved():
-            return ('recoverable_chassis_preparation' if self.spatial.preparation_recoverable()
-                    else 'unresolved_chassis_operation_call_stop_nav')
-        if 'base' in owners:
-            return f"base_action_active:{owners['base']}"
-        if transition is not None:
-            return f"transition_in_progress:{transition['action']}"
-        if enabled is not True:
-            return 'control_disabled_call_enable_remote'
-        if self.state.motion_blocked:
-            return 'motion_blocked_call_enable_remote'
-        if velocity is not True:
-            return 'upper_velocity_disabled'
-        if self._upper_route_key != (self._stop_epoch, self.ros1.connection):
-            return 'upper_route_not_established'
-        if bridge.get('state') != 'ready':
-            return f"bridge_not_ready:{bridge.get('state', 'unknown')}"
-        if bridge.get('remote_state') != 'ready':
-            return f"remote_state:{bridge.get('remote_state', 'unavailable')}"
-        return None
-
     def control_ownership(self):
         """Read-only policy/feedback view; never prepare or switch a controller."""
         with self.tracker.lock:
@@ -1828,8 +1693,10 @@ class KuavoBundle:
             owners = {channel: active[1] for channel, active in self.tracker._active.items()}
             transition = self._transition
             bridge = self.upper_bridge.info()
-            remote_block_reason = self._remote_block_reason_locked(enabled, velocity, bridge, owners, transition)
+            chassis_mode, remote_block_reason = self.chassis.mode_and_reason_locked(
+                enabled, velocity, bridge, owners, transition)
             return {'mode_policy': 'BaseArm', 'required_mode': CARD_CONTROL_MODE,
+                    'chassis_mode': chassis_mode.value,
                     'boot_remote': self.boot_remote.info(),
                     'measured_mode': mode, 'control_enabled': enabled,
                     'motion_blocked': self.state.motion_blocked,
