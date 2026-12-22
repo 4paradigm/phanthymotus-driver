@@ -200,7 +200,8 @@ def ensure_token():
 def main():
     os.makedirs(STATE_DIR, exist_ok=True)
     ensure_token()
-    ThreadingHTTPServer(('0.0.0.0', PORT), Handler).serve_forever()
+    # Every interface unless the board narrows it with FACE_HELPER_BIND.
+    ThreadingHTTPServer((os.environ.get('FACE_HELPER_BIND', '0.0.0.0'), PORT), Handler).serve_forever()
 
 
 if __name__ == '__main__':

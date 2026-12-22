@@ -113,8 +113,11 @@ def inside_upload_dir(path):
 def helper(method, name, body=None):
     if not os.path.isfile(TOKEN_FILE):
         raise RuntimeError('face_helper_token_missing')
-    with open(TOKEN_FILE) as handle:
-        token = handle.read().strip()
+    try:
+        with open(TOKEN_FILE) as handle:
+            token = handle.read().strip()
+    except OSError:
+        raise RuntimeError('face_helper_token_unreadable') from None
     if not re.fullmatch(r'[0-9a-f]{64}', token):
         raise RuntimeError('face_helper_token_invalid')
     request = urllib.request.Request(HELPER_URL + '/face/files' + ('/' + name if name else ''), data=body,

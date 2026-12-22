@@ -322,6 +322,17 @@ class FaceCardTests(FaceCase):
         self.assertIn('face_helper_token_invalid', card.dispatch('delete', {'target': 'zz_x'})['error'])
         os.remove(self.token)
         self.assertIn('face_helper_token_missing', card.dispatch('delete', {'target': 'zz_x'})['error'])
+        with open(self.token, 'w') as handle:
+            handle.write(TOKEN)
+        real_open = open
+
+        def deny_token(file, *args, **kwargs):
+            if file == self.token:
+                raise PermissionError(13, 'Permission denied')
+            return real_open(file, *args, **kwargs)
+        # A token the driver cannot read is a stable code, not a Python message.
+        with patch('builtins.open', side_effect=deny_token):
+            self.assertEqual('face_helper_token_unreadable', card.dispatch('delete', {'target': 'zz_x'})['error'])
 
     def test_show_and_delete_take_a_typed_name_and_the_definition_names_the_vendor_expressions_in_english(self):
         with open(self.registry, 'w') as handle:

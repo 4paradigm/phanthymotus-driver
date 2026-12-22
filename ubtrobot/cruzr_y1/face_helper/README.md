@@ -12,8 +12,11 @@ What it does:
   name in `~/face-helper/installed.json`.
 - `DELETE /face/files/<name>`: remove a file that this service installed.
 - `GET /face/files`: list the files on the screen and the installed names.
-  The driver does not call this; it is there for whoever maintains the robot
-  to check what is on the screen.
+  The driver relies on this during `delete`: when it asks for a name this
+  service no longer has on record, it reads this listing and only forgets
+  the name when the file is not on the screen either. The `files` key must
+  therefore stay a JSON list of names. Whoever maintains the robot can also
+  call it to check what is on the screen.
 
 What it will not do:
 
@@ -26,7 +29,10 @@ What it will not do:
   the name stays recorded so the request can be repeated.
 
 It runs as the unprivileged maintenance user, listens on port 18760, and only
-acts when called. It does not change any vendor program or configuration.
+acts when called. It does not change any vendor program or configuration. By
+default it listens on every interface; a robot can narrow that with the
+environment variable `FACE_HELPER_BIND` (for example `192.168.1.112`) without
+editing the service.
 
 The token is sent as a plaintext bearer header over the robot's internal
 network, the same protection the vendor's own services on that network rely on.
