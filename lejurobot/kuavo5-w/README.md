@@ -287,7 +287,7 @@ ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完
 保留 `kuavo5w` 子目录是为了继续读取此前部署已经保存的照片和录像，避免升级后旧文件从列表中消失。
 库瓦索适配器使用共用模块原有的 `build_channel_path(path, output_dir)`，
 以 `vision_capture/` 为挂载根映射文件，相对路径中保留 `kuavo5w/`。
-路径随 `PHANTHY_CHANNEL_OUTPUT_DIR` 设置更新。`common/snapshot_archive.py` 沿用主干版本，
+路径随 `PHANTHY_CHANNEL_OUTPUT_DIR` 设置更新。`common/snapshot_archive.py` 的运行逻辑沿用主干版本，
 不为此机型新增共享接口参数。
 
 拍照、列表和删除的状态变化会写入 MCP 日志，重复查询仍按 5 秒窗口汇总。

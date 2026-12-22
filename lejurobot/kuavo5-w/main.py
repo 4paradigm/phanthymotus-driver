@@ -31,7 +31,7 @@ class _McpRequestLog:
                        'battery', 'laser_scan', 'camera_left', 'camera_right', 'camera_head', 'camera_depth'))
     STATES = frozenset(('ready', 'idle', 'running', 'executing', 'paused',
                         'completed', 'error', 'rejected', 'disconnected', 'queued', 'captured',
-                        'recorded', 'deleted', 'listed'))
+                        'deleted', 'listed'))
 
     def __init__(self):
         self._lock = threading.Lock()
