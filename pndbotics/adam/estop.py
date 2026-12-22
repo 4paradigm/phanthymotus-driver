@@ -100,6 +100,7 @@ class EStopPlugin:
         self._state = None
         self._received_at_ms = None
         self._active = False
+        self.servo_active = False
         self._lock = threading.Lock()
         self._node = None
         self._pub = None
@@ -183,9 +184,11 @@ class EStopPlugin:
         return build(state, received_at_ms, stale_after_ms=self._stale_after_ms)
 
     def _tick(self):
-        if not self._active or self._pub is None:
+        if self._pub is None or not (self._active or self.servo_active):
             return
         self._refresh()
+        if not self._active:
+            return  # still monitoring power for the LowCmd writer
         msg = String()
         msg.data = json.dumps(self._data(), ensure_ascii=False)
         self._pub.publish(msg)

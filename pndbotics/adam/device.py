@@ -701,6 +701,7 @@ class _StatePublisherNode(Node):
         self._battery_receiver = None
         self._latest_state = None
         self._latest_state_at_ms = None
+        self._progress_at = None
         self._active = False
         self._leg_odom_active = self._leg_odom_enabled
         self._lock = threading.Lock()
@@ -718,6 +719,11 @@ class _StatePublisherNode(Node):
         now_s = time.monotonic()
         now_ms = int(time.time() * 1000)
         with self._lock:
+            tick = getattr(state, "tick", None)
+            if tick is None:
+                self._progress_at = None
+            elif tick != getattr(self._latest_state, "tick", None):
+                self._progress_at = now_s
             self._latest_state = state
             self._latest_state_at_ms = now_ms
             leg_odom_active = self._active and self._leg_odom_active
@@ -732,6 +738,10 @@ class _StatePublisherNode(Node):
                     self._leg_odom.update(motor_q, quat, gyro, now_s, now_ms)
                 except Exception:
                     pass
+
+    def servo_feedback(self):
+        with self._lock:
+            return self._latest_state, self._progress_at
 
     def set_leg_odom_active(self, active: bool):
         """Enable or pause leg odometry acquisition/publishing while preserving pose."""
@@ -855,6 +865,7 @@ class StatePlugin:
     """Subscribes DDS rt/lowstate and publishes body state to ROS2."""
 
     PREFIX = "state"
+    _servo_active = False
 
     def __init__(self, plugin_config: dict, namespace: str, executor,
                  variant: str, dds_lowstate_sub=None, **kwargs):
@@ -976,6 +987,18 @@ class StatePlugin:
         self._battery_receiver.start()
         self._running = True
         self._node.set_active(True)
+        self._start_dds_polling()
+
+    def set_servo_active(self, active):
+        # Canvas cards stop concurrently. A sensor stop may disable its ROS
+        # output, but the shared DDS reader must outlive the release ramp.
+        self._servo_active = active
+        if active:
+            self._start_dds_polling()
+        else:
+            self._stop_dds_polling()
+
+    def _start_dds_polling(self):
         if self._lowstate_sub:
             with self._poll_lifecycle_lock:
                 if self._poll_thread is None or not self._poll_thread.is_alive():
@@ -1011,6 +1034,8 @@ class StatePlugin:
 
     def _stop_dds_polling(self):
         with self._poll_lifecycle_lock:
+            if self._running or self._servo_active:
+                return
             thread = self._poll_thread
             stop_event = self._poll_stop_event
             if stop_event is not None:
@@ -1023,6 +1048,7 @@ class StatePlugin:
             self._poll_stop_event = None
 
     def close(self):
+        self._servo_active = False
         resources = [("stop", self.stop)]
         if self._node is not None:
             if self._executor is not None:
@@ -1655,6 +1681,10 @@ class ArmControlPlugin:
         self._active = False
         self._streaming = False
         self._soft_arms = False
+        # Lifecycle and RL requests may wait for I/O. Never hold the writer
+        # lock across those waits. The writer only ever takes _lock.
+        self._worker_lock = threading.RLock()
+        self._head_servo = None
         self._release_started_at = None
         self._writes = 0
         self._last_error = None
@@ -1718,10 +1748,7 @@ class ArmControlPlugin:
                     hold_q = [float(motors[index].q) for index in range(self._DOF)]
                     if all(math.isfinite(value) for value in hold_q):
                         with self._lock:
-                            self._hold_q = hold_q
-                            self._current_q = hold_q.copy()
-                            self._seg_current = hold_q.copy()
-                            self._seg_start = {}
+                            self._seed_hold_locked(hold_q)
                             self._seg_started_at = time.monotonic()
                         self._state_ready.set()
                         return
@@ -1740,11 +1767,29 @@ class ArmControlPlugin:
         u = max(0.0, min(1.0, progress))
         return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
 
+    def _seed_hold_locked(self, q):
+        """Start from one complete LowState, without any previous arm segment."""
+        self._hold_q = q
+        self._current_q = q.copy()
+        self._seg_current = q.copy()
+        self._seg_start.clear()
+        self._target_q.clear()
+
     def _write_command(self, dt: float):
         with self._lock:
             if not self._state_ready.is_set() or self._hold_q is None:
                 return
             now = time.monotonic()
+            servo = self._head_servo
+            if servo is not None:
+                try:
+                    if not servo.sample_locked(dt):
+                        return
+                except Exception as exc:
+                    # Never fall through to publishing the previous full-body
+                    # command after losing feedback, power or the DDS peer.
+                    servo.fault_locked(str(exc))
+                    return
             active = self._active
             streaming = self._streaming
             soft_arms = self._soft_arms
@@ -1796,17 +1841,23 @@ class ArmControlPlugin:
                 motor.kp = kp * arm_scale
                 motor.kd = kd
                 motor.ki = 0.0
-            self._publisher.Write(command)
-            self._writes += 1
-            self._last_error = None
-            if finish_release:
-                with self._lock:
+            if self._publisher.Write(command) is False:
+                raise RuntimeError("DDS rejected LowCmd")
+            with self._lock:
+                self._writes += 1
+                if servo is not None:
+                    servo.writes += 1
+                self._last_error = None
+                if finish_release:
                     self._release_started_at = None
                     self._active = False
                     self._target_q.clear()
                     self._soft_arms = True
         except Exception as exc:
-            self._last_error = f"rt/lowcmd write failed: {exc}"
+            with self._lock:
+                self._last_error = f"rt/lowcmd write failed: {exc}"
+                if servo is not None:
+                    servo.fault_locked(self._last_error)
 
     def _run(self):
         self._read_initial_state()
@@ -1948,11 +1999,12 @@ class ArmControlPlugin:
         }
 
     def start(self):
-        if self._thread is None or not self._thread.is_alive():
-            self._stop_event.clear()
-            self._thread = threading.Thread(target=self._run, daemon=True,
-                                            name="adam_arm_lowcmd")
-            self._thread.start()
+        with self._worker_lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._stop_event.clear()
+                self._thread = threading.Thread(target=self._run, daemon=True,
+                                                name="adam_arm_lowcmd")
+                self._thread.start()
 
     def stop(self):
         with self._lock:
@@ -1973,6 +2025,9 @@ class ArmControlPlugin:
     def _stop_and_wait(self):
         """Stop action lifecycle: ramp gains down, then end lowcmd ownership."""
         with self._lock:
+            if self._head_servo is not None:
+                return {"success": False, "code": "RESOURCE_BUSY",
+                        "message": "Stop head_servo to release LowCmd"}
             if not (self._active or self._streaming):
                 return {"success": True, "state": "idle"}
             self._release_started_at = time.monotonic()
@@ -2019,6 +2074,9 @@ class ArmControlPlugin:
             return {"success": False, "code": "INVALID_ARGUMENT",
                     "message": "no upper-body joints were selected"}
         with self._lock:
+            if self._head_servo is not None:
+                return {"success": False, "code": "RESOURCE_BUSY",
+                        "message": "head_servo owns LowCmd"}
             target_q = self._target_q.copy()
             target_q.update({self._joint_index(name): value
                              for name, value in targets.items()})
@@ -2185,7 +2243,8 @@ class ArmControlPlugin:
             self.start()
             return {"state": "ready"}
         if action == "stop":
-            return self._stop_and_wait()
+            with self._worker_lock:
+                return self._stop_and_wait()
         if action == "reset":
             error = self._ready_error()
             if error:
@@ -5102,6 +5161,7 @@ class AdamDeviceBundle:
                  dds_arm_lowstate_sub=None, ros2_enabled: bool | None = None):
         self._plugins = []
         self._tool_map = {}  # tool_name → plugin
+        self._grpc = grpc_client
 
         variant = config.get("variant", "sp")
         plugins_cfg = config.get("plugins", {})
@@ -5117,6 +5177,7 @@ class AdamDeviceBundle:
             if hand_enabled or hand_state_enabled else None
         )
 
+        servo_feedback = servo_power = None
         # StatePlugin
         if plugins_cfg.get("state", {}).get("enabled", True) and self._ros2_enabled:
             p = StatePlugin(
@@ -5127,6 +5188,7 @@ class AdamDeviceBundle:
                 pac_url=plugins_cfg.get("estop", {}).get("pac_url") or
                     "http://{}:8626".format(os.environ.get("GRPC_HOST", config.get("grpc_host", "localhost"))),
             )
+            servo_feedback = p
             self._plugins.append(p)
 
         # Physical emergency-stop sensor. This is intentionally read-only and
@@ -5137,6 +5199,7 @@ class AdamDeviceBundle:
                 plugins_cfg.get("estop", {}), namespace, executor,
                 grpc_client=grpc_client,
             )
+            servo_power = p
             self._plugins.append(p)
 
         # The default LocoPlugin preserves the historic dashboard contract;
@@ -5200,6 +5263,10 @@ class AdamDeviceBundle:
                 self._plugins.append(WaistControlPlugin(p))
             if plugins_cfg.get("head", {}).get("enabled", True):
                 self._plugins.append(HeadControlPlugin(p))
+            if plugins_cfg.get("head_servo", {}).get("enabled", False) and self._ros2_enabled:
+                from head_servo import HeadServoPlugin
+                self._plugins.append(HeadServoPlugin(
+                    p, executor, servo_feedback, servo_power, self._motion_conflict))
         if hand_state_enabled and self._hand_state_cache is not None and self._ros2_enabled:
             p = HandStatePlugin(
                 plugins_cfg.get("hand_state", {}), namespace, executor,
@@ -5264,13 +5331,39 @@ class AdamDeviceBundle:
                 tools.append(plugin.get_tool())
         return tools
 
+    def _motion_conflict(self):
+        """Read once on reservation, never call gRPC in the LowCmd loop."""
+        loco = self._tool_map.get("loco")
+        if loco is not None:
+            with loco._move_lock:
+                if loco._pending_action_id is not None:
+                    return "loco.move is still running"
+        # RL gRPC may be offline in developer mode. The stationary LowState
+        # check and the local reservation do not depend on this service.
+        if self._grpc is not None:
+            state = self._grpc.get_robot_state()
+            if state.get("success") and (state.get("motion_playing") or state.get("tracking_playing")):
+                return "RL motion is still playing"
+        return ""
+
     def dispatch(self, tool_name: str, args: dict) -> dict:
         plugin = self._tool_map.get(tool_name)
         if plugin is None:
             return {"error": f"Unknown tool: {tool_name}"}
         action = args.pop("action", tool_name)
         args["_tool_name"] = tool_name
-        result = plugin.dispatch(action, args)
+        servo = self._tool_map.get("head_servo")
+        if servo is not None and (
+                (tool_name == "loco" and action not in ("info", "start", "stop"))
+                or (tool_name in ("motion", "tracking_motion") and action == "play")):
+            # Atomic with servo start. Stop and telemetry must remain available.
+            with servo.arm._worker_lock:
+                if servo.arm._head_servo is not None:
+                    return {"success": False, "code": "RESOURCE_BUSY",
+                            "message": "Stop head_servo before requesting RL motion"}
+                result = plugin.dispatch(action, args)
+        else:
+            result = plugin.dispatch(action, args)
         # A plugin that only knows its own verbs declines these rather than
         # failing at them — see common/lifecycle.py. Checked before the None is
         # turned into an error below, since returning nothing is also a decline.
