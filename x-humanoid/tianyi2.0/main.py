@@ -424,6 +424,11 @@ class TianyiDeviceBundle:
             self._plugins.append(HandPlugin(plugins_cfg["hand"], namespace, ros2))
             print("[bundle] HandPlugin loaded")
 
+        if plugins_cfg.get("eef_grasp", {}).get("enabled", False):
+            from eef_grasp import TianyiEefGraspPlugin
+            self._plugins.append(TianyiEefGraspPlugin(plugins_cfg["eef_grasp"], namespace, ros2))
+            print("[bundle] TianyiEefGraspPlugin loaded")
+
         if plugins_cfg.get("servo", {}).get("enabled", False):
             from servo import TianyiServoPlugin
             # Stream-shaped control of both arms and both hands (motus.control/1).
@@ -438,7 +443,7 @@ class TianyiDeviceBundle:
         if plugins_cfg.get("arm_servo", {}).get("enabled", False):
             from arm_servo import TianyiArmServoPlugin
             # 14-DoF arms-only streaming control card for ActuCore ik / armnavi
-            # (leaves hand_l / hand_r free for HandPlugin grasp/hold).
+            # (leaves hand_l / hand_r free for eef_grasp).
             self._arm_servo = TianyiArmServoPlugin(
                 plugins_cfg["arm_servo"], namespace, ros2,
                 conflict=self._arm_motion_problem)

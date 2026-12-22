@@ -109,6 +109,13 @@ plugins:
     enabled: true
   hand:
     enabled: true
+  eef_grasp:
+    # 独立末端抓取卡（Inspire 6-DoF 灵巧手），配合 ActuCore armnavi + ik + arm_servo：
+    # - 在 info() 中声明 motus.eef_profile/1（左右手镜像 TCP 偏移 + 包络半径）；
+    # - 负责抵近后的 prepare_grasp / grasp / hold / release，原 hand 卡保持纯手势/控指。
+    enabled: true
+    stage_delay_s: 0.25
+    feedback_wait_s: 0.35
   servo:
     # 执行模型（VLA 等）的连续控制入口：26 维 = 14 臂(rad) + 12 指(0 张开..1 握紧)。
     #

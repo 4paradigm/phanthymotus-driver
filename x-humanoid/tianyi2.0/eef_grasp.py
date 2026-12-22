@@ -1,0 +1,754 @@
+"""Tianyi 2.0 standalone `eef_grasp` card + Inspire 6-DoF hand grasp planner.
+
+Implements the end-effector half of the `armnavi` + `ik` + driver architecture:
+1. `build_inspire_eef_profile()` declares Tianyi 2.0's `motus.eef_profile/1`
+   grounded in `resource/tianyi2_model.urdf` (`left_palm_link` / `right_palm_link`),
+   so generic `armnavi` brings either Inspire hand's functional grasp pocket (TCP)
+   to the exact same pre-grasp pose (fingertips forward along `+Z_tcp`, thumb UP
+   along `+Y_tcp`, palm inner face facing inward toward the target).
+2. `plan_grasp_alignment()` computes Inspire-specific pre-shape angles (with thumb
+   pre-rotated into opposition before finger closure), fine `align_and_insert`
+   parameters (`insert_depth_m`, `offset_tcp`, `rot_tcp`), and width/force-adapted
+   grasp closure targets from an `armnavi` `handoff` snapshot or object width.
+3. `evaluate_grasp_feedback()` interprets live Inspire `/inspire_hand/state/*`
+   open-ratio feedback (accounting for wire polarity `1.0 = open, 0.0 = closed`)
+   to distinguish a confirmed held object from an empty fist closure.
+4. `TianyiEefGraspPlugin` exposes the dedicated `eef_grasp` canvas card (keeping
+   the existing `hand` card clean for gestures & raw finger control) with
+   `x-resource: ["hand_l", "hand_r"]` so it cooperates seamlessly with 14-DoF
+   `arm_servo` (`x-resource: ["arm_l", "arm_r"]`).
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from typing import Any, Sequence
+
+EEF_PROFILE_SCHEMA = "motus.eef_profile/1"
+
+# Inspire 6-DoF finger channel order (matches hardware IDs 1..6).
+FINGER_NAMES = ("little", "ring", "middle", "index", "thumb_bend", "thumb_rotation")
+GRASP_TYPES = ("auto", "power", "pinch", "wide", "support")
+FORCE_LEVELS = ("gentle", "medium", "firm")
+
+# ── Geometry grounded in resource/tianyi2_model.urdf ─────────────────────────
+# In both `left_palm_link` and `right_palm_link`:
+#   +X_palm = palm inner normal (fingers curl toward +X_palm)
+#   -Z_palm = finger extension axis (middle knuckle -0.0655 m, fingertip -0.1405 m)
+#   left_palm_link  +Y_palm = thumb side; right_palm_link -Y_palm = thumb side.
+#
+# TCP frame contract (`motus.eef_profile/1`):
+#   +Z_tcp = approach / insertion axis pointing toward the object (= -Z_palm)
+#   +Y_tcp = kept upright (+Z_torso) on side/front approaches (= thumb side!)
+#   +X_tcp = completes right-handed frame
+#
+# Therefore:
+#   left_palm_link  -> TCP: R = diag(-1, +1, -1) = R_y(pi), quat = [0, 1, 0, 0]
+#   right_palm_link -> TCP: R = diag(+1, -1, -1) = R_x(pi), quat = [1, 0, 0, 0]
+#
+# Functional grasp pocket sits 3.0 cm in front of the palm (+X_palm) and 9.5 cm
+# distal along the fingers (-Z_palm), leaving ~4.55 cm fingertip overhang past TCP.
+INSPIRE_GRASP_POCKET_XYZ = (0.030, 0.0, -0.095)
+LEFT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 0.0, 1.0, 0.0, 0.0)
+RIGHT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 1.0, 0.0, 0.0, 0.0)
+
+INSPIRE_FINGER_LENGTH_M = 0.085
+INSPIRE_FINGERTIP_OVERHANG_M = 0.0455
+INSPIRE_ENVELOPE_RADIUS_M = 0.085
+INSPIRE_DEFAULT_STANDOFF_M = 0.12
+INSPIRE_DEFAULT_INSERT_M = 0.10
+INSPIRE_DEFAULT_RETREAT_M = 0.14
+# Maximum comfortable span between opposed thumb tip and curled fingers (~11 cm).
+INSPIRE_MAX_GRASP_WIDTH_M = 0.11
+
+# Force-level additive closure bias (0..100 scale, higher = tighter grip).
+_FORCE_BIAS = {
+    "gentle": -8,
+    "medium": 0,
+    "firm": 10,
+}
+
+# Pre-shape poses (0=open, 100=closed): thumb is rotated into opposition BEFORE
+# closing fingers so the thumb never collides with the curling index finger.
+_PRESHAPE_ANGLES: dict[str, tuple[int, ...]] = {
+    "power": (10, 10, 10, 10, 10, 80),
+    "pinch": (85, 85, 20, 15, 25, 90),
+    "wide": (0, 0, 0, 0, 0, 65),
+    "support": (45, 45, 45, 45, 10, 25),
+}
+
+# Nominal closure targets for a ~6.5 cm diameter object (adjusted by width & force).
+_BASE_GRASP_ANGLES: dict[str, tuple[int, ...]] = {
+    "power": (78, 80, 80, 78, 66, 80),
+    "pinch": (90, 90, 74, 76, 70, 90),
+    "wide": (58, 60, 60, 58, 52, 65),
+    "support": (65, 65, 65, 65, 20, 30),
+}
+
+# Minimum thumb opposition angle before fingers close on power/pinch/wide grasps.
+_THUMB_OPPOSITION_STAGE_THRESHOLD = 45
+
+
+# ── Pure ROS-free geometry & grasp planning helpers ──────────────────────────
+
+
+def build_inspire_eef_profile(
+    *,
+    approach_mode: str = "side",
+    standoff_m: float = INSPIRE_DEFAULT_STANDOFF_M,
+    insert_depth_m: float = INSPIRE_DEFAULT_INSERT_M,
+    retreat_m: float = INSPIRE_DEFAULT_RETREAT_M,
+) -> dict[str, Any]:
+    """Build Tianyi 2.0's `motus.eef_profile/1` declaration for Inspire 6-DoF hands.
+
+    Returned from `TianyiEefGraspPlugin.dispatch("info", ...)` so `agent-core`
+    forwards it automatically to `armnavi` and `ik` on canvas start.
+    """
+    return {
+        "schema": EEF_PROFILE_SCHEMA,
+        "name": "tianyi_inspire_rh56",
+        "tcp_offset": list(RIGHT_PALM_TCP_OFFSET),
+        "approach_mode": str(approach_mode or "side"),
+        "approach_tilt_rad": 0.0,
+        "standoff_m": float(standoff_m),
+        "insert_depth_m": float(insert_depth_m),
+        "retreat_m": float(retreat_m),
+        "envelope_radius_m": INSPIRE_ENVELOPE_RADIUS_M,
+        "finger_length_m": INSPIRE_FINGER_LENGTH_M,
+        "orientation_mode": "full_6d",
+        "source": "urdf",
+        "arms": {
+            "arm_l": {
+                "name": "tianyi_inspire_rh56_left",
+                "tcp_offset": list(LEFT_PALM_TCP_OFFSET),
+            },
+            "arm_r": {
+                "name": "tianyi_inspire_rh56_right",
+                "tcp_offset": list(RIGHT_PALM_TCP_OFFSET),
+            },
+        },
+    }
+
+
+def normalize_side(side: str | None, *, handoff: dict | None = None) -> str:
+    """Resolve `left` / `right` / `both` from explicit side or `armnavi` handoff arm."""
+    if side:
+        low = str(side).strip().lower()
+        if low in ("left", "l", "arm_l", "left_arm", "左", "左手"):
+            return "left"
+        if low in ("right", "r", "arm_r", "right_arm", "右", "右手"):
+            return "right"
+        if low == "both":
+            return "both"
+        raise ValueError(f"side must be left, right, or both, got {side!r}")
+    if isinstance(handoff, dict):
+        arm = str(handoff.get("arm") or "").strip().lower()
+        if arm in ("arm_l", "left", "left_arm", "l"):
+            return "left"
+        if arm in ("arm_r", "right", "right_arm", "r"):
+            return "right"
+    return "right"
+
+
+def infer_object_width_m(
+    *,
+    object_width_m: float | None = None,
+    handoff: dict | None = None,
+) -> float | None:
+    """Extract estimated horizontal grasp width (metres) from explicit arg or `handoff`."""
+    if object_width_m is not None:
+        if isinstance(object_width_m, bool) or not isinstance(object_width_m, (int, float)):
+            raise ValueError(f"object_width_m must be a positive number, got {object_width_m!r}")
+        w = float(object_width_m)
+        if not math.isfinite(w) or w <= 0.0:
+            raise ValueError(f"object_width_m must be a positive finite number, got {object_width_m!r}")
+        return w
+
+    if isinstance(handoff, dict):
+        extent = handoff.get("target_extent_m")
+        if isinstance(extent, (list, tuple)) and len(extent) >= 1:
+            try:
+                vals = [float(v) for v in extent[:2]]
+                if all(math.isfinite(v) and v > 0.0 for v in vals):
+                    return vals[0]
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def select_grasp_type(grasp_type: str | None, object_width_m: float | None) -> str:
+    """Pick the best Inspire grasp taxonomy for the object width."""
+    req = str(grasp_type or "auto").strip().lower()
+    if req not in GRASP_TYPES:
+        raise ValueError(f"grasp_type must be one of {', '.join(GRASP_TYPES)}, got {grasp_type!r}")
+    if req != "auto":
+        return req
+    if object_width_m is None:
+        return "power"
+    if object_width_m < 0.042:
+        return "pinch"
+    if object_width_m > 0.088:
+        return "wide"
+    return "power"
+
+
+def _clamp_pct(v: float) -> int:
+    return max(0, min(100, int(round(v))))
+
+
+def compute_grasp_angles(
+    grasp_type: str,
+    *,
+    object_width_m: float | None = None,
+    force_level: str = "medium",
+) -> list[int]:
+    """Compute 6-DoF Inspire finger closure targets (0=open..100=closed)."""
+    gtype = select_grasp_type(grasp_type, object_width_m)
+    fl = str(force_level or "medium").strip().lower()
+    if fl not in FORCE_LEVELS:
+        raise ValueError(f"force_level must be one of {', '.join(FORCE_LEVELS)}, got {force_level!r}")
+
+    base = list(_BASE_GRASP_ANGLES[gtype])
+    bias = _FORCE_BIAS[fl]
+
+    # Width compensation relative to nominal 6.5 cm reference object:
+    # narrower object -> close further (+pct), wider object -> close less (-pct).
+    width_delta = 0.0
+    if object_width_m is not None and gtype in ("power", "pinch", "wide"):
+        nominal = 0.030 if gtype == "pinch" else (0.095 if gtype == "wide" else 0.065)
+        clamped_w = max(0.012, min(0.12, float(object_width_m)))
+        width_delta = (nominal - clamped_w) * 320.0
+
+    out: list[int] = []
+    for idx, val in enumerate(base):
+        if idx == 5:
+            out.append(_clamp_pct(val))
+        elif gtype == "pinch" and idx in (0, 1):
+            out.append(_clamp_pct(val))
+        elif gtype == "support":
+            out.append(_clamp_pct(val + 0.5 * bias))
+        else:
+            out.append(_clamp_pct(val + width_delta + bias))
+    return out
+
+
+def compute_preshape_angles(grasp_type: str, *, object_width_m: float | None = None) -> list[int]:
+    """Compute 6-DoF Inspire pre-shape angles to adopt before `align_and_insert`."""
+    gtype = select_grasp_type(grasp_type, object_width_m)
+    angles = list(_PRESHAPE_ANGLES[gtype])
+    if object_width_m is not None and object_width_m >= 0.080 and gtype in ("power", "wide"):
+        angles[0] = angles[1] = angles[2] = angles[3] = 0
+        angles[4] = 0
+    return angles
+
+
+def plan_grasp_alignment(
+    side: str | None,
+    *,
+    grasp_type: str = "auto",
+    handoff: dict | None = None,
+    object_width_m: float | None = None,
+    force_level: str = "medium",
+) -> dict[str, Any]:
+    """Compute Inspire-specific pre-shape + `armnavi.align_and_insert` fine alignment.
+
+    From `armnavi`'s standardized pre-grasp standoff (`tcp_pose_base` stopped
+    `standoff_m` before the target), this computes:
+    - `preshape_angles`: thumb-opposed open posture safe for insertion
+    - `align_and_insert`: exact `insert_depth_m`, `offset_tcp`, `rot_tcp`
+    - `grasp_angles`: target 6-DoF finger closure for `eef_grasp.grasp` / `eef_grasp.hold`
+    - `warnings`: explicit operator warnings (e.g. object wider than Inspire span)
+    """
+    resolved_side = normalize_side(side, handoff=handoff)
+    width_m = infer_object_width_m(object_width_m=object_width_m, handoff=handoff)
+    gtype = select_grasp_type(grasp_type, width_m)
+    preshape = compute_preshape_angles(gtype, object_width_m=width_m)
+    grasp_angles = compute_grasp_angles(gtype, object_width_m=width_m, force_level=force_level)
+
+    standoff_m = INSPIRE_DEFAULT_STANDOFF_M
+    if isinstance(handoff, dict) and handoff.get("standoff_m") is not None:
+        try:
+            s_val = float(handoff["standoff_m"])
+            if math.isfinite(s_val) and s_val >= 0.0:
+                standoff_m = s_val
+        except (TypeError, ValueError):
+            pass
+
+    if gtype == "pinch":
+        insert_depth_m = max(0.0, standoff_m - 0.025)
+    elif gtype == "wide":
+        insert_depth_m = max(0.0, standoff_m - 0.015)
+    elif gtype == "support":
+        insert_depth_m = max(0.0, standoff_m)
+    else:
+        insert_depth_m = max(0.0, standoff_m - 0.010)
+
+    dx_tcp = 0.0
+    dy_tcp = 0.0
+    if gtype == "pinch":
+        dy_tcp = -0.012
+    elif gtype in ("power", "wide"):
+        palm_clear = 0.008
+        dx_tcp = +palm_clear if resolved_side == "left" else -palm_clear
+    elif gtype == "support":
+        dy_tcp = -0.025
+
+    warnings: list[str] = []
+    if width_m is not None and width_m > INSPIRE_MAX_GRASP_WIDTH_M:
+        warnings.append(
+            f"目标估计宽度 {width_m * 100:.1f} cm 超过 Inspire 单手舒适包络 "
+            f"({INSPIRE_MAX_GRASP_WIDTH_M * 100:.0f} cm)，建议使用双手协同或 support 托举"
+        )
+
+    arm_name = "arm_l" if resolved_side == "left" else ("arm_r" if resolved_side == "right" else "")
+    return {
+        "side": resolved_side,
+        "arm": arm_name,
+        "grasp_type": gtype,
+        "force_level": str(force_level or "medium").strip().lower(),
+        "object_width_m": round(width_m, 4) if width_m is not None else None,
+        "preshape_angles": preshape,
+        "grasp_angles": grasp_angles,
+        "align_and_insert": {
+            "arm": arm_name,
+            "insert_depth_m": round(insert_depth_m, 4),
+            "offset_tcp": [round(dx_tcp, 4), round(dy_tcp, 4), 0.0],
+            "rot_tcp": [0.0, 0.0, 0.0],
+        },
+        "warnings": warnings,
+    }
+
+
+def needs_staged_thumb_opposition(
+    commanded_angles: Sequence[int],
+    measured_open_ratios: Sequence[float] | None = None,
+) -> bool:
+    """Return True if thumb rotation should be positioned before closing four fingers."""
+    if len(commanded_angles) < 6:
+        return False
+    target_thumb_rot = int(commanded_angles[5])
+    if target_thumb_rot < _THUMB_OPPOSITION_STAGE_THRESHOLD:
+        return False
+    if measured_open_ratios is not None and len(measured_open_ratios) >= 6:
+        cur_thumb_rot_pct = (1.0 - max(0.0, min(1.0, float(measured_open_ratios[5])))) * 100.0
+        if abs(cur_thumb_rot_pct - target_thumb_rot) < 20.0:
+            return False
+    return True
+
+
+def evaluate_grasp_feedback(
+    commanded_angles: Sequence[int],
+    measured_open_ratios: Sequence[float] | None,
+    *,
+    grasp_type: str = "power",
+    measured_efforts: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Classify grasp outcome from live Inspire hand state feedback.
+
+    Inspire wire polarity: `open_ratio == 1.0` means open (`0%` closure),
+    `open_ratio == 0.0` means fully closed (`100%` closure).
+    """
+    if measured_open_ratios is None or len(measured_open_ratios) < 6:
+        return {
+            "feedback_available": False,
+            "held": None,
+            "object_detected": None,
+            "status": "no_feedback",
+            "closure_pct": None,
+        }
+
+    closure_pct = [
+        round((1.0 - max(0.0, min(1.0, float(r)))) * 100.0, 1)
+        for r in measured_open_ratios[:6]
+    ]
+    active_idx = (2, 3, 4) if grasp_type == "pinch" else (0, 1, 2, 3, 4)
+    gaps = [float(commanded_angles[i]) - closure_pct[i] for i in active_idx]
+    max_gap = max(gaps) if gaps else 0.0
+    mean_closure = sum(closure_pct[i] for i in active_idx) / max(1, len(active_idx))
+
+    effort_hit = False
+    if measured_efforts is not None and len(measured_efforts) >= 6:
+        effort_hit = any(abs(float(measured_efforts[i])) >= 0.15 for i in active_idx)
+
+    if mean_closure >= 18.0 and (max_gap >= 8.0 or effort_hit):
+        status = "held"
+        held = True
+        object_detected = True
+    elif mean_closure >= 70.0 and max_gap < 6.0 and not effort_hit:
+        status = "closed_empty"
+        held = False
+        object_detected = False
+    else:
+        status = "uncertain"
+        held = None
+        object_detected = None
+
+    return {
+        "feedback_available": True,
+        "held": held,
+        "object_detected": object_detected,
+        "status": status,
+        "closure_pct": {name: val for name, val in zip(FINGER_NAMES, closure_pct)},
+        "max_residual_gap_pct": round(max_gap, 1),
+    }
+
+
+def _inspire_hand_command(angles: Sequence[int]):
+    """Build Inspire `JointState` command from percentages (0=open, 100=closed).
+
+    Hardware maps position 1.0 to open and 0.0 to closed, so invert.
+    """
+    from sensor_msgs.msg import JointState
+
+    msg = JointState()
+    msg.name = [str(i + 1) for i in range(6)]
+    msg.position = [(100 - int(a)) / 100.0 for a in angles]
+    return msg
+
+
+# ── Standalone `eef_grasp` MCP actuator card ─────────────────────────────────
+
+
+class TianyiEefGraspPlugin:
+    """天轶 2.0 独立末端抓取卡（`eef_grasp`，Inspire 6-DoF 灵巧手）。
+
+    与 `armnavi` + `ik` + `arm_servo` 协同工作：
+    - 在 `info()` 中声明标准 `motus.eef_profile/1`（含左右手镜像 TCP 偏移与包络半径），
+      由 `agent-core` 在画布启动时自动下发给 `armnavi` 与 `ik`；
+    - 独立承担抵近后的预塑形（`prepare_grasp`）、分阶段抓握/握持（`grasp`/`hold`）与
+      安全释放（`release`），保持原有 `hand` 卡纯手势/底层控指职责不变；
+    - 仅声明 `x-resource: ["hand_l", "hand_r"]`，不与 14-DoF `arm_servo` 冲突。
+    """
+
+    def __init__(self, plugin_config: dict, namespace: str, ros2):
+        self._cfg = dict(plugin_config or {})
+        self._ns = namespace
+        self._ros2 = ros2
+        self._stage_delay_s = float(self._cfg.get("stage_delay_s", 0.25))
+        self._feedback_wait_s = float(self._cfg.get("feedback_wait_s", 0.35))
+        self._state_lock = threading.Lock()
+        self._hand_feedback: dict[str, dict] = {}
+        self._last_grasp_plan: dict[str, dict] = {}
+        self._pub_node = None
+        self._left_pub = None
+        self._right_pub = None
+        self._started = False
+
+    def get_tool(self) -> dict:
+        return {
+            "name": "eef_grasp",
+            "type": "actuator",
+            "description": (
+                "天轶 2.0 末端抓取执行器（Inspire 灵巧手）— 配合 armnavi 抵近后的预塑形、分阶段抓取、"
+                "稳定握持与安全释放；并在 info() 中声明 motus.eef_profile/1 供 armnavi / ik 自动对齐 TCP。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["prepare_grasp", "grasp", "hold", "release", "info"],
+                        "description": (
+                            "prepare_grasp=抵近后按目标尺寸预塑形并计算对准推进参数 | "
+                            "grasp/hold=分阶段对指抓握并校验反馈 | "
+                            "release=先松四指再回大拇指安全释放 | "
+                            "info=查询状态与 motus.eef_profile/1"
+                        ),
+                    },
+                    "side": {
+                        "type": "string",
+                        "enum": ["left", "right", "both"],
+                        "description": "控制哪只手（传入 handoff 时可自动从 handoff.arm 推导）",
+                    },
+                    "grasp_type": {
+                        "type": "string",
+                        "enum": list(GRASP_TYPES),
+                        "default": "auto",
+                        "description": "抓取手型：auto(按目标宽度自动选) | power(包络侧抓) | pinch(捏取) | wide(大口径) | support(托举)",
+                    },
+                    "force_level": {
+                        "type": "string",
+                        "enum": list(FORCE_LEVELS),
+                        "default": "medium",
+                        "description": "抓握力度档位：gentle(轻柔) | medium(适中) | firm(紧握)",
+                    },
+                    "object_width_m": {
+                        "type": "number",
+                        "description": "可选目标宽度（米），缺省时自动从 handoff.target_extent_m 读取",
+                    },
+                    "handoff": {
+                        "type": "object",
+                        "description": "armnavi.approach 完成返回的 handoff 快照，用于计算 Inspire 专属对准推进与闭合角",
+                    },
+                    "wait_s": {
+                        "type": "number",
+                        "description": "grasp/hold 后等待手部反馈判稳的秒数（默认 0.35，0 表示不等待）",
+                    },
+                },
+                "required": ["action"],
+                "x-resource": ["hand_l", "hand_r"],
+                "x-action-params": {
+                    "prepare_grasp": {
+                        "params": ["side", "grasp_type", "object_width_m", "handoff", "force_level"],
+                        "description": "armnavi 抵近完成后调用：预先对置拇指、张开四指，并返回 align_and_insert 推进参数",
+                    },
+                    "grasp": {
+                        "params": ["side", "grasp_type", "object_width_m", "handoff", "force_level", "wait_s"],
+                        "description": "执行分阶段 Inspire 抓握闭合（先对置拇指再闭合四指）并结合实时反馈判断是否抓牢",
+                    },
+                    "hold": {
+                        "params": ["side", "grasp_type", "object_width_m", "handoff", "force_level", "wait_s"],
+                        "description": "grasp 的语义别名：按当前手型稳定握持目标",
+                    },
+                    "release": {
+                        "params": ["side", "handoff"],
+                        "description": "先张开四指再复位拇指，平滑安全松开手中物体",
+                    },
+                },
+            },
+        }
+
+    def start(self):
+        if self._started:
+            return
+        if self._ros2 is None or getattr(self._ros2, "ctx_tianyi", None) is None:
+            return
+        try:
+            from rclpy.node import Node
+            from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+            from sensor_msgs.msg import JointState
+
+            reliable_qos = QoSProfile(
+                reliability=ReliabilityPolicy.RELIABLE,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=5,
+            )
+            low_lat_qos = QoSProfile(
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+            )
+            self._pub_node = Node("tianyi2_eef_grasp", context=self._ros2.ctx_tianyi)
+            if getattr(self._ros2, "executor_tianyi", None) is not None:
+                self._ros2.executor_tianyi.add_node(self._pub_node)
+
+            self._left_pub = self._pub_node.create_publisher(
+                JointState, "/inspire_hand/ctrl/left_hand", reliable_qos
+            )
+            self._right_pub = self._pub_node.create_publisher(
+                JointState, "/inspire_hand/ctrl/right_hand", reliable_qos
+            )
+            self._pub_node.create_subscription(
+                JointState,
+                "/inspire_hand/state/left_hand",
+                lambda msg: self._on_hand_feedback("left", msg),
+                low_lat_qos,
+            )
+            self._pub_node.create_subscription(
+                JointState,
+                "/inspire_hand/state/right_hand",
+                lambda msg: self._on_hand_feedback("right", msg),
+                low_lat_qos,
+            )
+            self._started = True
+            print("[TianyiEefGraspPlugin] publishers & feedback subscriptions ready")
+        except Exception as exc:
+            print(f"[TianyiEefGraspPlugin] WARNING: ROS init failed ({exc})")
+
+    def stop(self):
+        node = self._pub_node
+        self._pub_node = None
+        self._left_pub = None
+        self._right_pub = None
+        self._started = False
+        if node is not None:
+            try:
+                if self._ros2 is not None and getattr(self._ros2, "executor_tianyi", None) is not None:
+                    self._ros2.executor_tianyi.remove_node(node)
+            except Exception:
+                pass
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+
+    def _on_hand_feedback(self, side: str, msg) -> None:
+        positions = list(getattr(msg, "position", []) or [])
+        efforts = list(getattr(msg, "effort", []) or [])
+        if len(positions) < 6:
+            return
+        with self._state_lock:
+            self._hand_feedback[side] = {
+                "positions": [float(v) for v in positions[:6]],
+                "efforts": [float(v) for v in efforts[:6]] if len(efforts) >= 6 else None,
+                "at_monotonic": time.monotonic(),
+            }
+
+    def _fresh_feedback(self, side: str, max_age_s: float = 2.0) -> dict | None:
+        with self._state_lock:
+            entry = self._hand_feedback.get(side)
+        if not entry:
+            return None
+        if time.monotonic() - entry["at_monotonic"] > max_age_s:
+            return None
+        return entry
+
+    def _eef_profile(self) -> dict:
+        return build_inspire_eef_profile(
+            approach_mode=str(self._cfg.get("approach_mode") or "side"),
+            standoff_m=float(self._cfg.get("standoff_m", INSPIRE_DEFAULT_STANDOFF_M)),
+            insert_depth_m=float(self._cfg.get("insert_depth_m", INSPIRE_DEFAULT_INSERT_M)),
+            retreat_m=float(self._cfg.get("retreat_m", INSPIRE_DEFAULT_RETREAT_M)),
+        )
+
+    def _send_angles(self, side: str, angles: Sequence[int]) -> dict:
+        if not self._left_pub or not self._right_pub:
+            return {"error": "eef_grasp publishers not initialized"}
+        try:
+            pubs = []
+            if side in ("left", "both"):
+                pubs.append(self._left_pub)
+            if side in ("right", "both"):
+                pubs.append(self._right_pub)
+            for pub in pubs:
+                pub.publish(_inspire_hand_command(angles))
+            return {"state": "moving", "side": side, "angles": list(angles)}
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def dispatch(self, action: str, args: dict) -> dict:
+        args = args or {}
+
+        if action == "prepare_grasp":
+            if not self._started:
+                self.start()
+            handoff = args.get("handoff") if isinstance(args.get("handoff"), dict) else None
+            try:
+                plan = plan_grasp_alignment(
+                    args.get("side"),
+                    grasp_type=args.get("grasp_type", "auto"),
+                    handoff=handoff,
+                    object_width_m=args.get("object_width_m"),
+                    force_level=args.get("force_level", "medium"),
+                )
+            except ValueError as exc:
+                return {"error": str(exc)}
+            side = plan["side"]
+            result = self._send_angles(side, plan["preshape_angles"])
+            if "error" in result:
+                return result
+            sides = ["left", "right"] if side == "both" else [side]
+            with self._state_lock:
+                for s in sides:
+                    self._last_grasp_plan[s] = plan
+            return {
+                **result,
+                "mode": "prepare_grasp",
+                "grasp_type": plan["grasp_type"],
+                "preshape_angles": plan["preshape_angles"],
+                "recommended_grasp_angles": plan["grasp_angles"],
+                "align_and_insert": plan["align_and_insert"],
+                "object_width_m": plan["object_width_m"],
+                "warnings": plan["warnings"],
+            }
+
+        if action in ("grasp", "hold"):
+            if not self._started:
+                self.start()
+            handoff = args.get("handoff") if isinstance(args.get("handoff"), dict) else None
+            try:
+                plan = plan_grasp_alignment(
+                    args.get("side"),
+                    grasp_type=args.get("grasp_type", "auto"),
+                    handoff=handoff,
+                    object_width_m=args.get("object_width_m"),
+                    force_level=args.get("force_level", "medium"),
+                )
+            except ValueError as exc:
+                return {"error": str(exc)}
+            side = plan["side"]
+            target_angles = plan["grasp_angles"]
+            sides = ["left", "right"] if side == "both" else [side]
+
+            staged = False
+            for s in sides:
+                fb = self._fresh_feedback(s)
+                if needs_staged_thumb_opposition(
+                    target_angles, fb["positions"] if fb else None
+                ):
+                    pre = list(plan["preshape_angles"])
+                    pre[5] = target_angles[5]
+                    stage_res = self._send_angles(s, pre)
+                    if "error" in stage_res:
+                        return stage_res
+                    staged = True
+            if staged and self._stage_delay_s > 0.0:
+                time.sleep(self._stage_delay_s)
+
+            result = self._send_angles(side, target_angles)
+            if "error" in result:
+                return result
+
+            wait_s = self._feedback_wait_s
+            if args.get("wait_s") is not None:
+                try:
+                    wait_s = max(0.0, min(3.0, float(args["wait_s"])))
+                except (TypeError, ValueError):
+                    return {"error": f"wait_s must be a number, got {args.get('wait_s')!r}"}
+            if wait_s > 0.0:
+                time.sleep(wait_s)
+
+            feedback_by_side = {}
+            for s in sides:
+                fb = self._fresh_feedback(s)
+                feedback_by_side[s] = evaluate_grasp_feedback(
+                    target_angles,
+                    fb["positions"] if fb else None,
+                    grasp_type=plan["grasp_type"],
+                    measured_efforts=fb["efforts"] if fb else None,
+                )
+            primary_fb = feedback_by_side[sides[0]]
+            return {
+                **result,
+                "mode": action,
+                "grasp_type": plan["grasp_type"],
+                "force_level": plan["force_level"],
+                "staged_thumb_opposition": staged,
+                "held": primary_fb["held"],
+                "object_detected": primary_fb["object_detected"],
+                "grasp_status": primary_fb["status"],
+                "feedback": feedback_by_side if len(sides) > 1 else primary_fb,
+                "warnings": plan["warnings"],
+            }
+
+        if action == "release":
+            if not self._started:
+                self.start()
+            handoff = args.get("handoff") if isinstance(args.get("handoff"), dict) else None
+            try:
+                side = normalize_side(args.get("side"), handoff=handoff)
+            except ValueError as exc:
+                return {"error": str(exc)}
+            stage_res = self._send_angles(side, [0, 0, 0, 0, 0, 60])
+            if "error" in stage_res:
+                return stage_res
+            if self._stage_delay_s > 0.0:
+                time.sleep(min(0.15, self._stage_delay_s))
+            final_res = self._send_angles(side, [0, 0, 0, 0, 0, 0])
+            if "error" in final_res:
+                return final_res
+            return {**final_res, "mode": "release", "released": True}
+
+        if action == "start":
+            self.start()
+            return {"state": "ready", "eef_profile": self._eef_profile()}
+
+        if action == "info":
+            return {"state": "ready", "eef_profile": self._eef_profile()}
+
+        if action == "stop":
+            return {"state": "idle"}
+
+        return {"error": f"unknown action: {action}"}

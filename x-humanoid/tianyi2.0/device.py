@@ -5119,61 +5119,21 @@ class HandPlugin:
         self._left_calibrate = None
         self._right_calibrate = None
         self._srv_timeout = plugin_config.get("call_timeout", 3.0)
-        self._stage_delay_s = float(plugin_config.get("grasp_stage_delay_s", 0.25))
-        self._feedback_wait_s = float(plugin_config.get("grasp_feedback_wait_s", 0.35))
-        self._state_lock = threading.Lock()
-        self._hand_feedback: dict[str, dict] = {}
-        self._last_grasp_plan: dict[str, dict] = {}
 
     def get_tool(self) -> dict:
         _GESTURE_ACTIONS = list(self._GESTURE_PRESETS.keys())
-        _GRASP_ACTIONS = ["prepare_grasp", "grasp", "hold", "release"]
         return {
             "name": "hand",
             "type": "actuator",
-            "description": (
-                "天轶2.0 Inspire 灵巧手 — 预设手势 + 底层全量控指 + 抵近后预塑形/抓取/保持/释放 + 重置。"
-                "在 info() 中声明 Inspire 灵巧手的 motus.eef_profile/1 供 armnavi/ik 自动对齐 TCP。"
-            ),
+            "description": "天轶2.0 Inspire 灵巧手 — 预设手势 + 底层全量控指 + 重置",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": _GESTURE_ACTIONS + _GRASP_ACTIONS + ["set_fingers_raw", "reset", "info"],
-                        "description": (
-                            "控制模式: 预设手势(thumbs_up/fist/victory/handshake/point/ok/open_palm) | "
-                            "prepare_grasp=抵近后按目标尺寸预塑形并计算对准推进参数 | "
-                            "grasp/hold=分阶段对指抓握并校验反馈 | release=先松四指再回大拇指安全释放 | "
-                            "set_fingers_raw=底层全量控指 | reset=清除错误+力控校准"
-                        ),
-                    },
+                    "action": {"type": "string",
+                               "enum": _GESTURE_ACTIONS + ["set_fingers_raw", "reset"],
+                               "description": "控制模式: 预设手势(thumbs_up/fist/victory/handshake/point/ok/open_palm) | set_fingers_raw=底层全量控指 | reset=清除错误+力控校准"},
                     "side": {"type": "string", "enum": ["left", "right", "both"],
-                             "description": "控制哪只手（传入 handoff 时可自动从 handoff.arm 推导）"},
-                    "grasp_type": {
-                        "type": "string",
-                        "enum": ["auto", "power", "pinch", "wide", "support"],
-                        "default": "auto",
-                        "description": "抓取手型：auto(按目标宽度自动选) | power(包络侧抓) | pinch(捏取) | wide(大口径) | support(托举)",
-                    },
-                    "force_level": {
-                        "type": "string",
-                        "enum": ["gentle", "medium", "firm"],
-                        "default": "medium",
-                        "description": "抓握力度档位：gentle(轻柔) | medium(适中) | firm(紧握)",
-                    },
-                    "object_width_m": {
-                        "type": "number",
-                        "description": "可选目标宽度（米），缺省时自动从 handoff.target_extent_m 读取",
-                    },
-                    "handoff": {
-                        "type": "object",
-                        "description": "armnavi.approach 完成返回的 handoff 快照，用于计算 Inspire 专属对准推进与闭合角",
-                    },
-                    "wait_s": {
-                        "type": "number",
-                        "description": "grasp/hold 后等待手部反馈判稳的秒数（默认 0.35，0 表示不等待）",
-                    },
+                             "description": "控制哪只手"},
                     "little": {"type": "number",
                                "description": "little finger (0=open, 100=closed)"},
                     "ring": {"type": "number",
@@ -5194,22 +5154,6 @@ class HandPlugin:
                     **{g: {"params": ["side"],
                            "description": f"预设手势: {self._GESTURE_LABELS[g]}"}
                        for g in _GESTURE_ACTIONS},
-                    "prepare_grasp": {
-                        "params": ["side", "grasp_type", "object_width_m", "handoff", "force_level"],
-                        "description": "armnavi 抵近完成后调用：预先对置拇指、张开四指，并返回 Inspire 专属 align_and_insert 推进参数",
-                    },
-                    "grasp": {
-                        "params": ["side", "grasp_type", "object_width_m", "handoff", "force_level", "wait_s"],
-                        "description": "执行分阶段 Inspire 抓握闭合（先对置拇指再闭合四指）并结合实时反馈判断是否抓牢",
-                    },
-                    "hold": {
-                        "params": ["side", "grasp_type", "object_width_m", "handoff", "force_level", "wait_s"],
-                        "description": "grasp 的语义别名：按当前手型稳定握持目标",
-                    },
-                    "release": {
-                        "params": ["side"],
-                        "description": "先张开四指再复位拇指，平滑安全松开手中物体",
-                    },
                     "set_fingers_raw": {
                         "params": ["side", "little", "ring", "middle", "index", "thumb_bend", "thumb_rotation"],
                         "description": "底层全量控指: 逐指输入角度(0=张开,100=握紧), 不填默认0, 直接下发硬件",
@@ -5234,17 +5178,6 @@ class HandPlugin:
             print(f"[HandPlugin] WARNING: msg import failed ({e})")
 
         try:
-            from sensor_msgs.msg import JointState
-            self._pub_node.create_subscription(
-                JointState, "/inspire_hand/state/left_hand",
-                lambda msg: self._on_hand_feedback("left", msg), _LOW_LAT_QOS)
-            self._pub_node.create_subscription(
-                JointState, "/inspire_hand/state/right_hand",
-                lambda msg: self._on_hand_feedback("right", msg), _LOW_LAT_QOS)
-        except Exception:
-            pass
-
-        try:
             from bodyctrl_msgs.srv import SetClearError
             self._left_clear_error = self._pub_node.create_client(
                 SetClearError, "/inspire_hand/set_clear_error/left_hand")
@@ -5267,31 +5200,6 @@ class HandPlugin:
     def stop(self):
         pass
 
-    def _on_hand_feedback(self, side: str, msg) -> None:
-        positions = list(getattr(msg, "position", []) or [])
-        efforts = list(getattr(msg, "effort", []) or [])
-        if len(positions) < 6:
-            return
-        with self._state_lock:
-            self._hand_feedback[side] = {
-                "positions": [float(v) for v in positions[:6]],
-                "efforts": [float(v) for v in efforts[:6]] if len(efforts) >= 6 else None,
-                "at_monotonic": time.monotonic(),
-            }
-
-    def _fresh_feedback(self, side: str, max_age_s: float = 2.0) -> dict | None:
-        with self._state_lock:
-            entry = self._hand_feedback.get(side)
-        if not entry:
-            return None
-        if time.monotonic() - entry["at_monotonic"] > max_age_s:
-            return None
-        return entry
-
-    def _eef_profile(self) -> dict:
-        from hand_grasp import build_inspire_eef_profile
-        return build_inspire_eef_profile()
-
     def dispatch(self, action: str, args: dict) -> dict:
         # ── 预设手势 (thumbs_up / fist / victory / handshake / point / ok / open_palm) ──
         if action in self._GESTURE_PRESETS:
@@ -5304,135 +5212,6 @@ class HandPlugin:
                 result["gesture"] = action
                 result["gesture_label"] = self._GESTURE_LABELS[action]
             return result
-
-        # ── 抵近后预塑形 + Inspire 对准规划 ──
-        elif action == "prepare_grasp":
-            from hand_grasp import plan_grasp_alignment
-            handoff = args.get("handoff") if isinstance(args.get("handoff"), dict) else None
-            try:
-                plan = plan_grasp_alignment(
-                    args.get("side"),
-                    grasp_type=args.get("grasp_type", "auto"),
-                    handoff=handoff,
-                    object_width_m=args.get("object_width_m"),
-                    force_level=args.get("force_level", "medium"),
-                )
-            except ValueError as exc:
-                return {"error": str(exc)}
-            side = plan["side"]
-            result = self._send_angles(side, plan["preshape_angles"])
-            if "error" in result:
-                return result
-            sides = ["left", "right"] if side == "both" else [side]
-            with self._state_lock:
-                for s in sides:
-                    self._last_grasp_plan[s] = plan
-            return {
-                **result,
-                "mode": "prepare_grasp",
-                "grasp_type": plan["grasp_type"],
-                "preshape_angles": plan["preshape_angles"],
-                "recommended_grasp_angles": plan["grasp_angles"],
-                "align_and_insert": plan["align_and_insert"],
-                "object_width_m": plan["object_width_m"],
-                "warnings": plan["warnings"],
-            }
-
-        # ── 分阶段抓握 / 握持 + 反馈校验 ──
-        elif action in ("grasp", "hold"):
-            from hand_grasp import (
-                evaluate_grasp_feedback,
-                needs_staged_thumb_opposition,
-                plan_grasp_alignment,
-            )
-            handoff = args.get("handoff") if isinstance(args.get("handoff"), dict) else None
-            try:
-                plan = plan_grasp_alignment(
-                    args.get("side"),
-                    grasp_type=args.get("grasp_type", "auto"),
-                    handoff=handoff,
-                    object_width_m=args.get("object_width_m"),
-                    force_level=args.get("force_level", "medium"),
-                )
-            except ValueError as exc:
-                return {"error": str(exc)}
-            side = plan["side"]
-            target_angles = plan["grasp_angles"]
-            sides = ["left", "right"] if side == "both" else [side]
-
-            # Stage 1: oppose thumb first if not already opposed, preventing thumb-index jam.
-            staged = False
-            for s in sides:
-                fb = self._fresh_feedback(s)
-                if needs_staged_thumb_opposition(
-                    target_angles, fb["positions"] if fb else None
-                ):
-                    pre = list(plan["preshape_angles"])
-                    pre[5] = target_angles[5]
-                    stage_res = self._send_angles(s, pre)
-                    if "error" in stage_res:
-                        return stage_res
-                    staged = True
-            if staged and self._stage_delay_s > 0.0:
-                time.sleep(self._stage_delay_s)
-
-            # Stage 2: close fingers onto target.
-            result = self._send_angles(side, target_angles)
-            if "error" in result:
-                return result
-
-            wait_s = self._feedback_wait_s
-            if args.get("wait_s") is not None:
-                try:
-                    wait_s = max(0.0, min(3.0, float(args["wait_s"])))
-                except (TypeError, ValueError):
-                    return {"error": f"wait_s must be a number, got {args.get('wait_s')!r}"}
-            if wait_s > 0.0:
-                time.sleep(wait_s)
-
-            feedback_by_side = {}
-            for s in sides:
-                fb = self._fresh_feedback(s)
-                feedback_by_side[s] = evaluate_grasp_feedback(
-                    target_angles,
-                    fb["positions"] if fb else None,
-                    grasp_type=plan["grasp_type"],
-                    measured_efforts=fb["efforts"] if fb else None,
-                )
-            primary_fb = feedback_by_side[sides[0]]
-            return {
-                **result,
-                "mode": action,
-                "grasp_type": plan["grasp_type"],
-                "force_level": plan["force_level"],
-                "staged_thumb_opposition": staged,
-                "held": primary_fb["held"],
-                "object_detected": primary_fb["object_detected"],
-                "grasp_status": primary_fb["status"],
-                "feedback": feedback_by_side if len(sides) > 1 else primary_fb,
-                "warnings": plan["warnings"],
-            }
-
-        # ── 安全释放：先松开四指再归零拇指 ──
-        elif action == "release":
-            from hand_grasp import normalize_side
-            handoff = args.get("handoff") if isinstance(args.get("handoff"), dict) else None
-            try:
-                side = normalize_side(args.get("side"), handoff=handoff)
-            except ValueError as exc:
-                return {"error": str(exc)}
-            # Open four fingers + thumb bend while keeping thumb rotation briefly,
-            # then relax thumb rotation to fully open palm.
-            open_fingers = [0, 0, 0, 0, 0, 60]
-            stage_res = self._send_angles(side, open_fingers)
-            if "error" in stage_res:
-                return stage_res
-            if self._stage_delay_s > 0.0:
-                time.sleep(min(0.15, self._stage_delay_s))
-            final_res = self._send_angles(side, [0, 0, 0, 0, 0, 0])
-            if "error" in final_res:
-                return final_res
-            return {**final_res, "mode": "release", "released": True}
 
         # ── 底层全量控指 ──
         elif action == "set_fingers_raw":
@@ -5465,7 +5244,7 @@ class HandPlugin:
                     "clear_error": clear_result, "calibrate": calib_result}
 
         elif action in ("start", "info"):
-            return {"state": "ready", "eef_profile": self._eef_profile()}
+            return {"state": "ready"}
         elif action == "stop":
             return {"state": "idle"}
         return {"error": f"unknown action: {action}"}

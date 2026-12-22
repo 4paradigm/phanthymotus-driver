@@ -40,6 +40,7 @@ cards:
   - { name: arm_gesture,        type: actuator }
   - { name: waist,              type: actuator }
   - { name: hand,               type: actuator }
+  - { name: eef_grasp,          type: actuator }
   - { name: tts,                type: actuator }
   - { name: voice_play,         type: actuator }
   - { name: nav,                type: actuator }

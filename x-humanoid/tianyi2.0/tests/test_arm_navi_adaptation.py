@@ -7,10 +7,10 @@ Covers:
 3. Inspire 6-DoF hand `motus.eef_profile/1`, pre-shape/alignment planning,
    staged thumb-opposition grasp/hold, wire-polarity feedback evaluation, and release.
 4. Cross-repo closed-loop integration (when sibling `phanthymotus` checkout is present):
-   Tianyi URDF + `arm_servo` + `HandPlugin` + `HeadBodyMountSource` (`torso_link`)
-   running closed-loop through ActuCore `IKPlugin` + `ArmNaviPlugin` for BOTH
-   `arm_r` and `arm_l` (`approach` -> `prepare_grasp` -> `align_and_insert` ->
-   `grasp` -> `retreat`).
+   Tianyi URDF + `arm_servo` + standalone `eef_grasp` (`TianyiEefGraspPlugin`) +
+   `HeadBodyMountSource` (`torso_link`) running closed-loop through ActuCore
+   `IKPlugin` + `ArmNaviPlugin` for BOTH `arm_r` and `arm_l`
+   (`approach` -> `prepare_grasp` -> `align_and_insert` -> `grasp` -> `retreat`).
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ def _load_tianyi_module(name: str, filename: str, *, extra_stubs: dict | None = 
 
 
 hbm_mod = _load_tianyi_module("tianyi_hbm_armnavi_test", "head_body_mount.py")
-hand_grasp_mod = _load_tianyi_module("tianyi_hand_grasp_test", "hand_grasp.py")
+eef_grasp_mod = _load_tianyi_module("tianyi_eef_grasp_test", "eef_grasp.py")
 
 
 def _make_ros_stubs():
@@ -286,11 +286,11 @@ def test_wrist_camera_extrinsics_optional_and_fail_closed():
         )
 
 
-# ── 3. Inspire hand grasp planner & HandPlugin tests ─────────────────────────
+# ── 3. Inspire eef_grasp planner & standalone TianyiEefGraspPlugin tests ────
 
 
 def test_inspire_eef_profile_and_alignment_planner():
-    prof = hand_grasp_mod.build_inspire_eef_profile()
+    prof = eef_grasp_mod.build_inspire_eef_profile()
     assert prof["schema"] == "motus.eef_profile/1"
     assert prof["name"] == "tianyi_inspire_rh56"
     assert prof["approach_mode"] == "side"
@@ -298,7 +298,7 @@ def test_inspire_eef_profile_and_alignment_planner():
     assert prof["arms"]["arm_r"]["tcp_offset"][3:] == [1.0, 0.0, 0.0, 0.0]
 
     # Small object -> auto selects pinch with shorter insert & downward Y bias
-    pinch_plan = hand_grasp_mod.plan_grasp_alignment(
+    pinch_plan = eef_grasp_mod.plan_grasp_alignment(
         None,
         handoff={"arm": "arm_r", "standoff_m": 0.12, "target_extent_m": [0.025, 0.05]},
     )
@@ -309,22 +309,22 @@ def test_inspire_eef_profile_and_alignment_planner():
     assert pinch_plan["align_and_insert"]["offset_tcp"][1] < 0.0
 
     # Cup (6.5 cm) -> power grasp; mirrored lateral offset between left and right hand
-    plan_r = hand_grasp_mod.plan_grasp_alignment(
+    plan_r = eef_grasp_mod.plan_grasp_alignment(
         "right", handoff={"standoff_m": 0.12, "target_extent_m": [0.065, 0.11]}
     )
-    plan_l = hand_grasp_mod.plan_grasp_alignment(
+    plan_l = eef_grasp_mod.plan_grasp_alignment(
         "left", handoff={"standoff_m": 0.12, "target_extent_m": [0.065, 0.11]}
     )
     assert plan_r["grasp_type"] == "power"
     assert plan_r["align_and_insert"]["offset_tcp"][0] == -plan_l["align_and_insert"]["offset_tcp"][0]
 
     # Oversized object -> wide grasp + explicit warning
-    wide_plan = hand_grasp_mod.plan_grasp_alignment("right", object_width_m=0.14)
+    wide_plan = eef_grasp_mod.plan_grasp_alignment("right", object_width_m=0.14)
     assert wide_plan["grasp_type"] == "wide"
     assert wide_plan["warnings"]
 
 
-def test_hand_plugin_exposes_eef_profile_and_executes_grasp_lifecycle(monkeypatch):
+def test_eef_grasp_plugin_exposes_eef_profile_and_keeps_hand_plugin_clean(monkeypatch):
     stubs = _make_ros_stubs()
     for k, v in stubs.items():
         monkeypatch.setitem(sys.modules, k, v)
@@ -333,17 +333,21 @@ def test_hand_plugin_exposes_eef_profile_and_executes_grasp_lifecycle(monkeypatc
     device_mod = _load_tianyi_module("tianyi_device_hand_test", "device.py", extra_stubs=stubs)
     ros2 = SimpleNamespace(
         ctx_tianyi=object(),
-        executor_tianyi=SimpleNamespace(add_node=lambda n: None),
+        executor_tianyi=SimpleNamespace(add_node=lambda n: None, remove_node=lambda n: None),
     )
-    hand = device_mod.HandPlugin(
-        {"grasp_stage_delay_s": 0.0, "grasp_feedback_wait_s": 0.0},
+    eef = eef_grasp_mod.TianyiEefGraspPlugin(
+        {"stage_delay_s": 0.0, "feedback_wait_s": 0.0},
         "tianyi",
         ros2,
     )
-    hand.start()
+    tool = eef.get_tool()
+    assert tool["name"] == "eef_grasp"
+    assert tool["type"] == "actuator"
+    assert tool["inputSchema"]["x-resource"] == ["hand_l", "hand_r"]
+    eef.start()
 
     # 1. info() declares motus.eef_profile/1
-    info = hand.dispatch("info", {})
+    info = eef.dispatch("info", {})
     assert info["state"] == "ready"
     assert info["eef_profile"]["schema"] == "motus.eef_profile/1"
     assert "arm_l" in info["eef_profile"]["arms"]
@@ -351,23 +355,22 @@ def test_hand_plugin_exposes_eef_profile_and_executes_grasp_lifecycle(monkeypatc
 
     # 2. prepare_grasp sends pre-shape with inverted wire polarity (1.0 - angle/100)
     handoff = {"arm": "arm_r", "standoff_m": 0.12, "target_extent_m": [0.065, 0.10]}
-    prep = hand.dispatch("prepare_grasp", {"handoff": handoff})
+    prep = eef.dispatch("prepare_grasp", {"handoff": handoff})
     assert prep["mode"] == "prepare_grasp"
     assert prep["grasp_type"] == "power"
     assert prep["side"] == "right"
     assert "align_and_insert" in prep
-    assert len(hand._right_pub.messages) == 1
-    wire_pos = hand._right_pub.messages[0].position
+    assert len(eef._right_pub.messages) == 1
+    wire_pos = eef._right_pub.messages[0].position
     assert math.isclose(wire_pos[5], 1.0 - prep["preshape_angles"][5] / 100.0, abs_tol=1e-4)
 
     # 3. grasp stages thumb opposition, then closes fingers; live feedback confirms held object!
-    # Feed simulated open-ratio feedback showing object arrested fingers around 52% closure
     fb_msg = stubs["sensor_msgs.msg"].JointState()
     fb_msg.position = [0.48, 0.45, 0.44, 0.46, 0.50, 0.20]  # 52..56% closed, thumb opposed 80%
     fb_msg.effort = [0.3, 0.4, 0.4, 0.3, 0.3, 0.0]
-    hand._on_hand_feedback("right", fb_msg)
+    eef._on_hand_feedback("right", fb_msg)
 
-    res_grasp = hand.dispatch("grasp", {"handoff": handoff, "wait_s": 0.0})
+    res_grasp = eef.dispatch("grasp", {"handoff": handoff, "wait_s": 0.0})
     assert res_grasp["mode"] == "grasp"
     assert res_grasp["held"] is True
     assert res_grasp["object_detected"] is True
@@ -377,23 +380,28 @@ def test_hand_plugin_exposes_eef_profile_and_executes_grasp_lifecycle(monkeypatc
     empty_msg = stubs["sensor_msgs.msg"].JointState()
     empty_msg.position = [0.22, 0.20, 0.20, 0.22, 0.34, 0.20]
     empty_msg.effort = [0.0] * 6
-    hand._on_hand_feedback("right", empty_msg)
-    res_empty = hand.dispatch("hold", {"side": "right", "grasp_type": "power", "wait_s": 0.0})
+    eef._on_hand_feedback("right", empty_msg)
+    res_empty = eef.dispatch("hold", {"side": "right", "grasp_type": "power", "wait_s": 0.0})
     assert res_empty["held"] is False
     assert res_empty["grasp_status"] == "closed_empty"
 
     # 4. release opens four fingers first, then returns thumb rotation to 0
-    prev_n = len(hand._right_pub.messages)
-    rel = hand.dispatch("release", {"side": "right"})
+    prev_n = len(eef._right_pub.messages)
+    rel = eef.dispatch("release", {"side": "right"})
     assert rel["released"] is True
-    assert len(hand._right_pub.messages) == prev_n + 2
-    assert hand._right_pub.messages[-2].position[:5] == [1.0, 1.0, 1.0, 1.0, 1.0]
-    assert hand._right_pub.messages[-1].position == [1.0] * 6
+    assert len(eef._right_pub.messages) == prev_n + 2
+    assert eef._right_pub.messages[-2].position[:5] == [1.0, 1.0, 1.0, 1.0, 1.0]
+    assert eef._right_pub.messages[-1].position == [1.0] * 6
 
-    # 5. Existing gestures remain intact
+    # 5. Original HandPlugin stays purely for gestures/raw fingers without duplicate eef_profile
+    hand = device_mod.HandPlugin({}, "tianyi", ros2)
+    hand.start()
+    hand_info = hand.dispatch("info", {})
+    assert "eef_profile" not in hand_info
     gest = hand.dispatch("thumbs_up", {"side": "left"})
     assert gest["gesture"] == "thumbs_up"
     assert len(hand._left_pub.messages) == 1
+    eef.stop()
 
 
 # ── 4. Cross-repo closed-loop integration (Tianyi + ActuCore ik + armnavi) ───
@@ -407,11 +415,11 @@ def test_hand_plugin_exposes_eef_profile_and_executes_grasp_lifecycle(monkeypatc
     ("arm_r", "right", [0.42, -0.18, -0.15]),
     ("arm_l", "left", [0.42, +0.18, -0.15]),
 ])
-def test_closed_loop_tianyi_urdf_armnavi_ik_arm_servo_and_inspire_hand(
+def test_closed_loop_tianyi_urdf_armnavi_ik_arm_servo_and_eef_grasp(
     monkeypatch, arm_name, side, target_torso
 ):
     """Full end-to-end closed loop with real Tianyi URDF, real arm_servo ControlSink,
-    real HeadBodyMountSource (torso_link), real HandPlugin eef_profile & grasp,
+    real HeadBodyMountSource (torso_link), standalone TianyiEefGraspPlugin (`eef_grasp`),
     and real ActuCore IKPlugin + ArmNaviPlugin.
     """
     stubs = _make_ros_stubs()
@@ -421,7 +429,6 @@ def test_closed_loop_tianyi_urdf_armnavi_ik_arm_servo_and_inspire_hand(
     monkeypatch.syspath_prepend(str(PHANTHYMOTUS_ROOT / "actucore"))
 
     arm_servo_mod = _load_tianyi_module("tianyi_e2e_arm_servo", "arm_servo.py", extra_stubs=stubs)
-    device_mod = _load_tianyi_module("tianyi_e2e_device", "device.py", extra_stubs=stubs)
 
     from plugins.armnavi import ArmNaviPlugin  # noqa: E402
     from plugins.armnavi.geometry import invert_transform, quat_to_matrix  # noqa: E402
@@ -429,16 +436,16 @@ def test_closed_loop_tianyi_urdf_armnavi_ik_arm_servo_and_inspire_hand(
 
     urdf_xml = URDF_PATH.read_text(encoding="utf-8")
 
-    # 1. Instantiate Tianyi HandPlugin -> get authoritative motus.eef_profile/1
+    # 1. Instantiate Tianyi standalone `eef_grasp` card -> authoritative motus.eef_profile/1
     ros2 = SimpleNamespace(
         ctx_core=object(),
         ctx_tianyi=object(),
         executor_core=SimpleNamespace(add_node=lambda n: None, remove_node=lambda n: None),
         executor_tianyi=SimpleNamespace(add_node=lambda n: None, remove_node=lambda n: None),
     )
-    hand = device_mod.HandPlugin({"grasp_stage_delay_s": 0.0, "grasp_feedback_wait_s": 0.0}, "tianyi", ros2)
-    hand.start()
-    eef_profile = hand.dispatch("info", {})["eef_profile"]
+    eef_grasp = eef_grasp_mod.TianyiEefGraspPlugin({"stage_delay_s": 0.0, "feedback_wait_s": 0.0}, "tianyi", ros2)
+    eef_grasp.start()
+    eef_profile = eef_grasp.dispatch("info", {})["eef_profile"]
 
     # 2. Instantiate Tianyi arm_servo -> descriptor + real ControlSink
     arm_servo = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 1.2, "expected_hz": 30.0}, "tianyi", ros2)
@@ -632,8 +639,8 @@ def test_closed_loop_tianyi_urdf_armnavi_ik_arm_servo_and_inspire_hand(
     else:
         assert palm_inner[1] > 0.7, f"right palm not facing inward: {palm_inner}"
 
-    # 7. Phase B: HandPlugin.prepare_grasp -> Inspire pre-shape + align_and_insert plan
-    prep = hand.dispatch("prepare_grasp", {"handoff": handoff})
+    # 7. Phase B: eef_grasp.prepare_grasp -> Inspire pre-shape + align_and_insert plan
+    prep = eef_grasp.dispatch("prepare_grasp", {"handoff": handoff})
     assert prep["grasp_type"] == "power"
     align_args = prep["align_and_insert"]
 
@@ -642,12 +649,12 @@ def test_closed_loop_tianyi_urdf_armnavi_ik_arm_servo_and_inspire_hand(
     assert ins["state"] == "running"
     assert _run_closed_loop(120), f"align_and_insert failed: status={armnavi._state.status} reason={armnavi._state.reason}"
 
-    # 9. Phase D: HandPlugin.grasp -> closes Inspire hand & confirms held cup
+    # 9. Phase D: eef_grasp.grasp -> closes Inspire hand & confirms held cup
     fb = stubs["sensor_msgs.msg"].JointState()
     fb.position = [0.46, 0.45, 0.44, 0.47, 0.49, 0.20]
     fb.effort = [0.35] * 5 + [0.0]
-    hand._on_hand_feedback(side, fb)
-    grasp_res = hand.dispatch("grasp", {"handoff": handoff, "wait_s": 0.0})
+    eef_grasp._on_hand_feedback(side, fb)
+    grasp_res = eef_grasp.dispatch("grasp", {"handoff": handoff, "wait_s": 0.0})
     assert grasp_res["held"] is True
 
     # 10. Phase E: armnavi.retreat -> safely lifts grasped cup upward
@@ -659,4 +666,5 @@ def test_closed_loop_tianyi_urdf_armnavi_ik_arm_servo_and_inspire_hand(
     z_after = ik._solvers[arm_name].forward(sim_q[sl["offset"]:sl["offset"] + sl["count"]])[2]
     assert z_after > z_before + 0.07
 
+    eef_grasp.stop()
     arm_servo.stop()
