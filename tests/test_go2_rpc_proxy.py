@@ -47,3 +47,18 @@ def test_default_move_timeout_starts_after_acquiring_the_lock(proxy):
     proxy._result_q.get.return_value = {"id": 1, "result": 0}
     assert proxy.Move(0.1, 0, 0) == 0
     proxy._lock.acquire.assert_called_once_with()
+
+
+def test_any_short_rpc_timeout_bounds_the_lock_wait(proxy):
+    proxy._lock = mock.Mock()
+    proxy._lock.acquire.return_value = False
+    assert proxy._call("sport", "Damp", timeout=0.5) is None
+    proxy._lock.acquire.assert_called_once_with(timeout=0.5)
+    assert proxy._cmd_q.empty()
+
+
+def test_default_stop_move_keeps_its_bounded_default_lock_wait(proxy):
+    proxy._lock = mock.Mock()
+    proxy._lock.acquire.return_value = False
+    assert proxy.StopMove() == 3104
+    proxy._lock.acquire.assert_called_once_with(timeout=rpc_proxy.DEFAULT_RPC_TIMEOUT_S)

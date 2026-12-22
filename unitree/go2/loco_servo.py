@@ -26,8 +26,10 @@ AXES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 # clamps Move to; navi's real-robot runs on Go2 peaked at 0.55 m/s.
 VX_LIMIT, WZ_LIMIT = 1.0, 1.0
 SPEED_PRESETS = {"slow": .30, "normal": .60, "fast": 1.00}
+# min_vx: at 0.20 m/s for 3 s one Go2 moved only 0.09 m (2026-12-21). Declared
+# to the planner only; slower commands are not boosted.
 DEFAULT_SETTINGS = {"dry_run": True, "rotate_only": False, "require_standing": True,
-                    "speed_preset": "normal", "min_vx": 0., "min_wz": 0.,
+                    "speed_preset": "normal", "min_vx": 0.25, "min_wz": 0.,
                     "linear_acceleration": .3, "angular_acceleration": 2.,
                     "wz_limit": WZ_LIMIT}
 # Bundle keys in config.yaml's loco_servo block that are not card settings.
@@ -450,9 +452,6 @@ class LocoServoPlugin:
 
     def _apply(self, values, _gripper=None):
         values = [0.0 if value == 0 else value for value in values]
-        if self._settings["rotate_only"]:
-            values[0] = values[1] = 0.
-        values[5] = max(-self._settings["wz_limit"], min(self._settings["wz_limit"], values[5]))
         problem = self._standing_problem()
         if problem:
             self._refused += 1

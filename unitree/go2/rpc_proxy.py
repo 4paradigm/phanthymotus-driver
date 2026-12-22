@@ -13,6 +13,9 @@ import threading
 import time
 
 
+DEFAULT_RPC_TIMEOUT_S = 15.0
+
+
 def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.Queue,
                 network_iface: str):
     """Subprocess: holds dedicated RPC clients, processes commands sequentially."""
@@ -148,11 +151,12 @@ class RpcProxy:
         self._lock = threading.Lock()
         self._request_id = 0
 
-    def _call(self, client: str, method: str, *args, timeout: float = 15.0, **kwargs):
-        # Servo moves and stops must also be bounded while another RPC owns the queue.
-        if method == "StopMove" or (method == "Move" and timeout < 15.0):
+    def _call(self, client: str, method: str, *args, timeout: float = DEFAULT_RPC_TIMEOUT_S, **kwargs):
+        lock_timeout = kwargs.pop("_lock_timeout", None)
+        if timeout < DEFAULT_RPC_TIMEOUT_S or lock_timeout is not None:
             deadline = time.monotonic() + timeout
-            if not self._lock.acquire(timeout=timeout):
+            wait = timeout if lock_timeout is None else min(timeout, lock_timeout)
+            if not self._lock.acquire(timeout=wait):
                 return None
         else:
             self._lock.acquire()
@@ -213,8 +217,10 @@ class RpcProxy:
     def BalanceStand(self):
         return self._call_code("sport", "BalanceStand")
 
-    def StopMove(self, timeout: float = 15.0):
-        return self._call_code("sport", "StopMove", timeout=timeout)
+    def StopMove(self, timeout: float = DEFAULT_RPC_TIMEOUT_S):
+        # Keep the historical bounded 15 s default while other default calls
+        # acquire the queue lock without a timeout.
+        return self._call_code("sport", "StopMove", timeout=timeout, _lock_timeout=timeout)
 
     def StandUp(self):
         return self._call_code("sport", "StandUp")
@@ -228,7 +234,7 @@ class RpcProxy:
     def Euler(self, roll: float, pitch: float, yaw: float):
         return self._call_code("sport", "Euler", roll, pitch, yaw)
 
-    def Move(self, vx: float, vy: float, vyaw: float, timeout: float = 15.0):
+    def Move(self, vx: float, vy: float, vyaw: float, timeout: float = DEFAULT_RPC_TIMEOUT_S):
         return self._call_code("sport", "Move", vx, vy, vyaw, timeout=timeout)
 
     def Sit(self):

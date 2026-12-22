@@ -195,6 +195,9 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
             from std_msgs.msg import String
             from body_mount import sample as mount_sample
             mount_errors = []
+            if fps == 6 and not usb_type.startswith('3'):
+                mount_errors.append(
+                    "realsense_mount needs USB 3 (15 fps); on USB 2 mounted frames may be unavailable")
             try:
                 if sensor.supports(rs.option.global_time_enabled):
                     sensor.set_option(rs.option.global_time_enabled, 1)
@@ -202,12 +205,12 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
                     mount_errors.append("RealSense global time not supported")
             except Exception as exc:
                 mount_errors.append(f"RealSense global time unavailable: {exc}")
-            if mount_errors:
-                logging.warning("%s", mount_errors[0])
             try:
                 poses, state_subscriber = _start_pose_feed(network_iface)
             except Exception as exc:  # Mounts go out as unavailable; depth keeps streaming.
                 mount_errors.append(f"body pose feed unavailable: {exc}")
+            for error in mount_errors:
+                logging.warning("%s", error)
             status["body_mount"]["error"] = "; ".join(mount_errors) or None
         profiles = []
         for kind, fmt, index in ((rs.stream.depth, rs.format.z16, 0),

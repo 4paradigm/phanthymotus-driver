@@ -90,6 +90,27 @@ class DeclarationTests(unittest.TestCase):
                                         realsense=True, factory=factory)
         self.assertEqual((decl['K'], decl['source']), (None, 'unknown'))
 
+    def test_mount_declares_the_capture_clock_for_depth_and_infrared_only_when_configured(self):
+        for channel in ('depth', 'infrared'):
+            with self.subTest(channel=channel):
+                plain = camera_specs.declaration(
+                    topic=f'/r/{channel}', format='image/jpeg', channel=channel,
+                    namespace='r', width=640, height=480, realsense=True)
+                self.assertFalse(set(('clock_id', 'clock_reference', 'timestamp_semantics'))
+                                 & set(plain['vendor']))
+                mounted = camera_specs.declaration(
+                    topic=f'/r/{channel}', format='image/jpeg', channel=channel,
+                    namespace='r', width=640, height=480, realsense=True,
+                    mount_epoch='epoch')
+                parse(mounted)
+                vendor = mounted['vendor']
+                self.assertEqual(vendor['clock_id'], camera_specs.body_mount.CLOCK_ID)
+                self.assertEqual(vendor['clock_reference']['clock_id'], 'host_realtime')
+                self.assertEqual(vendor['timestamp_semantics'], 'source_capture_mapped')
+                if channel == 'infrared':
+                    self.assertEqual(vendor['timestamp_fallback'], 'host_processing')
+                    self.assertNotIn('body_mount', vendor)
+
 
 class ProbeTests(unittest.TestCase):
     def test_probe_reports_intrinsics_or_error_through_the_queue(self):

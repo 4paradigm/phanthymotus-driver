@@ -26,10 +26,10 @@ VERSION = "1"
 SOURCE = "go2_sportmodestate_body_height_imu"
 #: The capture process maps RealSense global-time stamps onto this clock.
 CLOCK_ID = "go2_realsense_global_time_host_realtime"
-# Estimated freshness limit, not a measured synchronization guarantee. Compare
-# DDS receipt with mapped capture time (both host realtime). At USB 2's 6 fps
-# a single queued frame (~167 ms) can exceed it even with a live pose feed.
-# Reject that pairing rather than projecting with a potentially newer attitude.
+# At 15 fps on USB 3 the frame interval is ~67 ms. On 2026-12-21, one Go2
+# with RealSense on USB 3 paired every mounted depth frame, 241/241 and
+# 307/307 samples in two sessions. At USB 2's 6 fps, a queued frame
+# (~167 ms) exceeds this limit, so realsense_mount requires USB 3.
 MAX_POSE_SKEW_NS = 100_000_000
 #: A standing Go2 carries its trunk ~0.3 m up; below this it is lying down.
 MIN_BODY_HEIGHT_M = 0.10

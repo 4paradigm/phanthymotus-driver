@@ -186,12 +186,16 @@ a dynamic, ground-projected `motus.camera_mount/1`:
   (~167 ms) can exceed it even while state messages keep arriving.
 - **Once a mount is declared, navi requires a matching usable sample.**
   It can wait or stop instead of switching to 2D. Repeated USB 2 queue
-  delays or unmapped timestamps can keep it waiting. If DDS initialization
-  fails, every sample is unavailable until the capture process restarts.
+  delays or unmapped timestamps can keep it waiting. A measured mount requires
+  USB 3 (15 fps); on USB 2 mounted frames may be unavailable. If DDS
+  initialization fails, every sample is unavailable until the capture process restarts.
   Check `info().body_mount.error` and `last_reason`. To use 2D navigation,
   set `realsense_mount` to `null`, restart the driver and rebind navi.
-- Only mounted depth declares `timestamp_semantics: source_capture_mapped`
-  and a `clock_reference`. Check the matching mount status for each frame.
+- With a measured mount, depth and left infrared both declare
+  `timestamp_semantics: source_capture_mapped` and a `clock_reference`.
+  If infrared capture time cannot be mapped, its header uses host processing
+  time (`host_processing`), as reported by `info().last_timestamp`; mounted
+  depth remains unavailable for that frame. Check the matching mount status.
 - Enabling `realsense_mount` for navigation requires checking on the robot first
   that the floor projects to about 0 m with the body level and tilted in both
   pitch and roll. On 2026-12-21, pitch was verified on one Go2, but roll was

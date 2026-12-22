@@ -11,8 +11,8 @@ instead of declaring `registration_to_color`, whose `unknown` navi reads as
 BLIND.
 A plain USB camera has no calibration and is declared `unknown`.
 
-With a measured `realsense_mount`, the depth entry also declares the capture
-clock and a dynamic `vendor.body_mount` (see body_mount.py).
+With a measured `realsense_mount`, depth and left infrared declare the capture
+clock. Depth also carries the dynamic `vendor.body_mount` (see body_mount.py).
 """
 from __future__ import annotations
 
@@ -88,16 +88,19 @@ def declaration(*, topic: str, format: str, channel: str, namespace: str, width=
         if channel == 'depth':
             vendor.update(registered_view='infrared_left', depth_aligned_to_rgb=False,
                           depth_unit='mm', depth_quantity='optical_z', invalid_depth_value=0)
-            if mount_epoch:
-                vendor.update(
-                    clock_id=body_mount.CLOCK_ID,
-                    clock_reference={'domain_id': namespace or 'go2_host',
-                                     'clock_id': 'host_realtime',
-                                     'timestamp_basis': 'host_realtime'},
-                    timestamp_semantics='source_capture_mapped',
-                    timestamp_source='realsense_global_time',
-                    body_mount=body_mount.declaration(topic=f'{topic}/body_mount',
-                                                      frame_id=frame_id, epoch=mount_epoch))
+        if mount_epoch:
+            vendor.update(
+                clock_id=body_mount.CLOCK_ID,
+                clock_reference={'domain_id': namespace or 'go2_host',
+                                 'clock_id': 'host_realtime',
+                                 'timestamp_basis': 'host_realtime'},
+                timestamp_semantics='source_capture_mapped',
+                timestamp_source='realsense_global_time')
+            if channel == 'infrared':
+                vendor['timestamp_fallback'] = 'host_processing'
+            else:
+                vendor['body_mount'] = body_mount.declaration(
+                    topic=f'{topic}/body_mount', frame_id=frame_id, epoch=mount_epoch)
     else:
         ident = COLOR_ID if realsense else USB_ID
         vendor = {}

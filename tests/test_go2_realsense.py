@@ -183,7 +183,7 @@ class StereoCaptureTests(unittest.TestCase):
 
     def capture(self, samples, usb_path='/sys/devices/usb1/1-1', physical_port=None,
                 clock_error=None, mounted=False, domain='global', pose_error=None, channel=None,
-                clock_supported=True):
+                clock_supported=True, usb_type='3.2'):
         if mounted and channel is None:
             channel = 'depth'
         clock = [100.0]
@@ -194,10 +194,12 @@ class StereoCaptureTests(unittest.TestCase):
         self.destroyed = []
         samples = iter(samples)
 
+        fps_value = 15 if usb_type.startswith('3') else 6
+
         def profile(kind, fmt, index):
             return types.SimpleNamespace(
                 stream_type=lambda: kind, format=lambda: fmt,
-                stream_index=lambda: index, fps=lambda: 6,
+                stream_index=lambda: index, fps=lambda: fps_value,
                 as_video_stream_profile=lambda: types.SimpleNamespace(
                     width=lambda: 640, height=lambda: 480))
 
@@ -229,7 +231,7 @@ class StereoCaptureTests(unittest.TestCase):
         device = types.SimpleNamespace(
             supports=lambda key: True,
             get_info=lambda key: {'physical_port': physical_port or usb_path + '/1-1:1.0/video4linux/video0',
-                                  'usb_type_descriptor': '2.1', 'name': 'D435i'}[key],
+                                  'usb_type_descriptor': usb_type, 'name': 'D435i'}[key],
             first_depth_sensor=lambda: sensor)
         sdk = types.SimpleNamespace(
             timestamp_domain=types.SimpleNamespace(global_time='global', system_time='system'),
@@ -350,6 +352,15 @@ class StereoCaptureTests(unittest.TestCase):
                                      clock_error=RuntimeError('clock unavailable'))
         self.assertEqual(errors, [])
         self.assertEqual(self.info['body_mount']['error'], 'RealSense global time unavailable: clock unavailable')
+        self.assertEqual(self.info['frames_published'], 1)
+
+    def test_usb2_mount_reports_the_usb3_requirement_and_keeps_streaming(self):
+        with self.assertLogs(level='WARNING') as logs:
+            errors, _ = self.capture([(.1, 'depth')], mounted=True, usb_type='2.1')
+        message = 'realsense_mount needs USB 3 (15 fps); on USB 2 mounted frames may be unavailable'
+        self.assertIn(message, self.info['body_mount']['error'])
+        self.assertEqual(sum(message in entry for entry in logs.output), 1)
+        self.assertEqual(errors, [])
         self.assertEqual(self.info['frames_published'], 1)
 
     def test_unsupported_global_time_and_pose_failure_are_both_reported(self):

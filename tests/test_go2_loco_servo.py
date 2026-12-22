@@ -125,6 +125,28 @@ def test_rotate_only_zeroes_translation_but_keeps_the_turn():
     assert proxy.moves == [(0.0, 0.0, 0.1)]
 
 
+def test_rotate_only_sink_rejects_out_of_descriptor_translation():
+    proxy = FakeProxy()
+    c = started(proxy=proxy, rotate_only=True)
+    send(c, [0.3, 0, 0, 0, 0, 0.1])
+    send(c, [0.7, 0, 0, 0, 0, 0.1], seq=2)
+    send(c, [0, 0.1, 0, 0, 0, 0.1], seq=3)
+    assert proxy.moves == [(0.0, 0.0, 0.1)]
+
+
+def test_runtime_rotate_only_and_wz_limit_reconfigure_sink_limits():
+    proxy = FakeProxy()
+    c = started(proxy=proxy)
+    send(c, [0.3, 0, 0, 0, 0, 0.1])
+    assert c.dispatch("config", {"rotate_only": True})["ok"] is True
+    send(c, [0.3, 0, 0, 0, 0, 0.1], seq=2)
+    assert proxy.moves[-1] == (0.0, 0.0, 0.1)
+    assert c.dispatch("config", {"wz_limit": 0.1})["ok"] is True
+    moves = list(proxy.moves)
+    send(c, [0, 0, 0, 0, 0, 0.2], seq=3)
+    assert proxy.moves == moves
+
+
 def test_dry_run_reaches_neither_move_nor_stop():
     proxy = FakeProxy()
     c = started(proxy=proxy, dry_run=True)

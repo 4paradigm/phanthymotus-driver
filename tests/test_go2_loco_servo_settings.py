@@ -53,7 +53,11 @@ def test_acceleration_sets_the_step_per_command():
 def test_min_magnitude_is_declared_only_as_configured():
     d = loco_servo.build_descriptor(10.0, {"min_vx": 0.1, "min_wz": 0.2})
     assert d["limits"]["min_magnitude"] == [0.1, 0, 0, 0, 0, 0.2]
-    assert loco_servo.build_descriptor()["limits"]["min_magnitude"] == [0, 0, 0, 0, 0, 0]
+    assert loco_servo.build_descriptor()["limits"]["min_magnitude"] == [0.25, 0, 0, 0, 0, 0]
+
+
+def test_min_vx_zero_remains_an_explicitly_valid_override():
+    assert loco_servo._validated_settings({"min_vx": 0})["min_vx"] == 0.0
 
 
 def test_rotate_only_declares_no_forward_speed():
