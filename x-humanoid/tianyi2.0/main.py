@@ -534,6 +534,20 @@ class TianyiDeviceBundle:
             self._plugins.append(self._head_servo)
             print("[bundle] HeadServoPlugin loaded")
 
+        self._head_motions_for = self._plugins
+        self._head_motions = self._build_head_motions()
+
+    def _build_head_motions(self) -> dict[str, set[str]]:
+        # Derived from the plugins' own HEAD_MOTION_ACTIONS so a new head-moving
+        # action cannot silently bypass head_servo arbitration.
+        return {
+            tool["name"]: set(plugin.HEAD_MOTION_ACTIONS)
+            for plugin in self._plugins
+            if getattr(plugin, "HEAD_MOTION_ACTIONS", None)
+            for tool in (plugin.get_tools() if hasattr(plugin, "get_tools")
+                         else [plugin.get_tool()])
+        }
+
     # 核心插件始终自动启动，其余等 MCP action:start 触发（懒启动）
     _ALWAYS_START = {
         'StatePlugin', 'AsrPlugin', 'RemoteStatePlugin', 'TtsPlugin',
@@ -616,16 +630,10 @@ class TianyiDeviceBundle:
                         self._base_owner = ""
                 return result
         head_servo = self._head_servo
-        # Derived from the plugins' own HEAD_MOTION_ACTIONS so a new head-moving
-        # action cannot silently bypass head_servo arbitration.
-        head_motions = {
-            tool["name"]: set(plugin.HEAD_MOTION_ACTIONS)
-            for plugin in self._plugins
-            if getattr(plugin, "HEAD_MOTION_ACTIONS", None)
-            for tool in (plugin.get_tools() if hasattr(plugin, "get_tools")
-                         else [plugin.get_tool()])
-        }
-        head_motion_action = action in head_motions.get(tool_name, set())
+        if getattr(self, "_head_motions_for", None) is not self._plugins:
+            self._head_motions = self._build_head_motions()
+            self._head_motions_for = self._plugins
+        head_motion_action = action in self._head_motions.get(tool_name, set())
         if head_servo is not None and (
                 (tool_name == "head_servo" and action != "info")
                 or head_motion_action):

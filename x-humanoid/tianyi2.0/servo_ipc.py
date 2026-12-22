@@ -20,8 +20,6 @@ MAX_RPC = 262144
 def install_child_logging(
     worker_label: str,
     script_file: str,
-    *,
-    include_script_dir: bool = False,
 ) -> None:
     """Install atomic log writer and resolve import roots in a worker child.
 
@@ -31,8 +29,6 @@ def install_child_logging(
     `/work/`. Walk existing parents instead of indexing past the root.
     """
     script_path = Path(script_file).resolve()
-    if include_script_dir and str(script_path.parent) not in sys.path:
-        sys.path.insert(0, str(script_path.parent))
     for source_root in script_path.parents:
         if (source_root / "common" / "logsafe.py").is_file():
             if str(source_root) not in sys.path:

@@ -22,7 +22,6 @@ if _WORKER_DIR not in sys.path and (Path(_WORKER_DIR) / "servo_ipc.py").is_file(
     sys.path.insert(0, _WORKER_DIR)
 
 from servo_ipc import (
-    MAX_RPC as _MAX_RPC,
     install_child_logging as _install_child_logging_shared,
     recv_exact as _recv_exact,
     recv_packet as _recv_packet,
@@ -32,9 +31,7 @@ from servo_ipc import (
 
 
 def _install_child_logging():
-    _install_child_logging_shared(
-        "head-servo-worker", __file__, include_script_dir=True
-    )
+    _install_child_logging_shared("head-servo-worker", __file__)
 
 
 if __name__ == "__main__":

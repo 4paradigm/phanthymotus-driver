@@ -52,7 +52,6 @@ if _WORKER_DIR not in sys.path and (Path(_WORKER_DIR) / "servo_ipc.py").is_file(
     sys.path.insert(0, _WORKER_DIR)
 
 from servo_ipc import (
-    MAX_RPC as _MAX_RPC,
     recv_exact as _recv_exact,
     recv_packet as _recv_packet,
     send_packet as _send_packet,
