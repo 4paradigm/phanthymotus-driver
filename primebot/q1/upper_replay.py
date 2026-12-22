@@ -11,7 +11,6 @@ from replay_tempo import REPLAY_BUDGET_S, ReplayTempo, validate_speed_scale
 
 UPPER = JOINT_NAMES[12:]
 UPPER_TOPIC = "/upper_body_joint_states"
-STAND_TOLERANCE = .05  # rad, retained as SDK stand reference constant
 # SDK custom-upper example stand pose, radians (2 waist + 8 arm joints).
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
 CAPTURE_SECONDS = 30
@@ -33,10 +32,11 @@ WAIST_YAW_VELOCITY = 1.0  # rad/s, torso rotation cap for waist_yaw_joint
 APPROACH_VELOCITY = .40  # rad/s, smooth alignment speed to the first recorded frame
 JOINT_VELOCITIES = (WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY) + (VELOCITY,) * 8
 DEFAULT_REPLAY_DIR = "/opt/phanthy-motus/data/q1_replays"
+MAX_CLIP_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB guard against oversized stray JSON on startup
 NS = 1_000_000_000
 MAX_SOURCE_FUTURE_NS = int(STAMP_MAX_FUTURE * NS)
 
-# Q1 SDK joint table, radians. The stand-relative window remains an additional gate.
+# Q1 SDK joint table, radians.
 LIMITS = {
     "waist_roll_joint": (-.2618, .2618), "waist_yaw_joint": (-1.5708, 1.5708),
     "left_shoulder_pitch_joint": (-3.1416, 1.5708), "right_shoulder_pitch_joint": (-3.1416, 1.5708),
@@ -160,6 +160,8 @@ class UpperReplay:
             if not valid_clip_name(name):
                 continue
             try:
+                if path.stat().st_size > MAX_CLIP_FILE_BYTES:
+                    continue
                 doc = json.loads(path.read_text(encoding="utf-8"))
                 frames, maximum = _validate_frames(doc.get("frames"))
                 self.clips[name] = {

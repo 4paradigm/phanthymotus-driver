@@ -12,8 +12,8 @@ from action_recording import ActionRecordingCard
 from playback_speed import PlaybackSpeedCard, ReplayController, SPEED_PRESETS
 from preset_postures import BODY
 from upper_replay import (APPROACH_VELOCITY, FEEDBACK_LIMIT_MARGIN, HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS,
-                          LIMITS, NS, STAND, TRACKING_LIMIT, UPPER, WAIST_ROLL_TRACKING_LIMIT,
-                          WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY, UpperReplay)
+                          LIMITS, MAX_CLIP_FILE_BYTES, NS, STAND, TRACKING_LIMIT, UPPER,
+                          WAIST_ROLL_TRACKING_LIMIT, WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY, UpperReplay)
 
 
 class ReplayTest(unittest.TestCase):
@@ -144,7 +144,10 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(self.play()["speed_scale"], 1.)
 
     def test_motion_contract(self):
-        from jsonschema import Draft202012Validator
+        try:
+            from jsonschema import Draft202012Validator
+        except ImportError:
+            Draft202012Validator = None
         card = ActionRecordingCard(0, motion_link=Mock(), robot=Mock(), replay=self.owner)
         schema = card.get_tool()["inputSchema"]
         self.assertIs(schema["x-is-dangerous"], True)
@@ -157,26 +160,29 @@ class ReplayTest(unittest.TestCase):
         self.assertIn("play_replay", schema["x-completion"]["actions"])
         self.assertNotIn("switch_replay_mode", schema["x-completion"]["actions"])
         self.assertGreater(schema["x-completion"]["timeout"], 75)
-        Draft202012Validator.check_schema(schema)
-        validator = Draft202012Validator(schema)
-        for action in ("capture_replay", "finish_replay_capture", "list_replays", "info", "stop_replay"):
-            self.assertTrue(validator.is_valid({"action": action}))
-        self.assertTrue(validator.is_valid({"action": "capture_replay", "clip_name": "Wave-1"}))
-        self.assertFalse(validator.is_valid({"action": "delete_replay", "clip_name": "Wave-1"}))
-        self.assertTrue(validator.is_valid({"action": "delete_replay", "clip_name": "Wave-1", "confirm_delete": True}))
-        self.assertFalse(validator.is_valid({"action": "play_replay"}))
-        self.assertFalse(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "custom_upper"}))
-        self.assertFalse(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "passive", "confirm": True}))
-        self.assertTrue(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "custom_upper", "confirm": True}))
-        self.assertTrue(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "walk_run", "confirm": True}))
+        self.assertIn("allOf", schema)
         for value in (False, 1, "true", None):
-            self.assertFalse(validator.is_valid({"action": "play_replay", "confirm": value}))
             self.assertEqual(card.dispatch("play_replay", {"confirm": value})["code"], "CONFIRM_REQUIRED")
-        self.assertTrue(validator.is_valid({"action": "play_replay", "confirm": True}))
         speed_schema = self.speed.get_tool()["inputSchema"]
-        Draft202012Validator.check_schema(speed_schema)
         self.assertIn("status", speed_schema["properties"]["action"]["enum"])
         self.assertIn("status", speed_schema["x-action-params"])
+        if Draft202012Validator is not None:
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(schema)
+            for action in ("capture_replay", "finish_replay_capture", "list_replays", "info", "stop_replay"):
+                self.assertTrue(validator.is_valid({"action": action}))
+            self.assertTrue(validator.is_valid({"action": "capture_replay", "clip_name": "Wave-1"}))
+            self.assertFalse(validator.is_valid({"action": "delete_replay", "clip_name": "Wave-1"}))
+            self.assertTrue(validator.is_valid({"action": "delete_replay", "clip_name": "Wave-1", "confirm_delete": True}))
+            self.assertFalse(validator.is_valid({"action": "play_replay"}))
+            self.assertFalse(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "custom_upper"}))
+            self.assertFalse(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "passive", "confirm": True}))
+            self.assertTrue(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "custom_upper", "confirm": True}))
+            self.assertTrue(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "walk_run", "confirm": True}))
+            for value in (False, 1, "true", None):
+                self.assertFalse(validator.is_valid({"action": "play_replay", "confirm": value}))
+            self.assertTrue(validator.is_valid({"action": "play_replay", "confirm": True}))
+            Draft202012Validator.check_schema(speed_schema)
 
     def test_input(self):
         self.assertEqual(self.speed.dispatch("preset", {"preset": "1x"})["error"], "no_adjustable_replay")
@@ -706,6 +712,18 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(self.replay.state, "commands_sent")
         self.assertEqual(self.commands[-1][:2], STAND[:2])
         self.assertIsNone(self.replay.failure)
+
+    def test_oversized_persisted_clip_is_skipped_on_load(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            frames = [[i * 20_000_000, list(STAND)] for i in range(60)]
+            (Path(tmp) / "Good.json").write_text(
+                json.dumps({"version": 2, "clip_name": "Good", "joints": list(UPPER), "frames": frames}),
+                encoding="utf-8")
+            (Path(tmp) / "Oversized.json").write_bytes(b" " * (MAX_CLIP_FILE_BYTES + 1))
+            reloaded = UpperReplay(self.check, self.commands.append, lambda: self.now, storage_dir=tmp)
+            self.assertIn("Good", reloaded.clips)
+            self.assertNotIn("Oversized", reloaded.clips)
 
     def test_legacy_8_joint_clip_loads_and_replays_holding_live_waist(self):
         import json, tempfile

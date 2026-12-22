@@ -64,7 +64,7 @@ class LinkSession:
         if kind == "replay":
             if self.replay is None or time.monotonic() >= deadline:
                 result = {"error": "replay_unavailable"}
-            elif payload[0] == "play" and (self.tracker is not None or self.motion.state["busy"]):
+            elif payload[0] == "play" and (self.tracker is not None or (self.motion is not None and self.motion.state.get("busy"))):
                 result = {"error": "motion_busy"}
             else:
                 result = self.replay.handle(*payload)

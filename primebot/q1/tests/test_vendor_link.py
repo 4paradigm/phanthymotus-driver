@@ -278,6 +278,15 @@ class SessionTest(unittest.TestCase):
         session.handle("replay_mode", "m7", 1002, deadline)
         self.assertEqual(sent[-1][2]["state"], "busy")
 
+    def test_replay_play_tolerates_missing_motion_state(self):
+        transport, sent = FakeTransport(), []
+        session = LinkSession(transport, sent.append)
+        session.replay = Mock(playing=False)
+        session.replay.handle.return_value = {"state": "playing"}
+        session.handle("replay", "r1", ("play", {"confirm": True}), time.monotonic() + 5)
+        session.replay.handle.assert_called_once_with("play", {"confirm": True})
+        self.assertEqual(sent[-1][2], {"state": "playing"})
+
 
 def fake_link(domain, conn, cancelled):
     """A link process without ROS: one battery sample, then scripted answers."""

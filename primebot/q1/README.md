@@ -674,7 +674,8 @@ transition, file import or robot-side save is performed.
    A successful lifecycle `stop` returns `idle` with the child state in
    `replay_state`. An unconfirmed stop returns `unknown`. The completion
    watcher retries only read-only polls. If no terminal result arrives within
-   62 s it requests stop before Core's 75 s timeout. An unanswered play
+   302 s (`REPLAY_TIMEOUT_S - 13`, leaving margin past the 300 s preflight
+   budget) it requests stop before Core's 345 s card timeout. An unanswered play
    request also prompts a stop, never a second play. If that stop cannot be
    confirmed, capture and replay remain blocked until an explicit stop succeeds.
    During playback, the preset posture `status` query returns `busy` instead
@@ -690,10 +691,11 @@ transition, file import or robot-side save is performed.
    a stale local sample or a source gap over 200 ms still aborts capture.
    Invalid poses and non-increasing source stamps abort active playback.
 
-The replay guards are provisional commissioning constraints. The nearest arm
-joint limit in the SDK table is right shoulder roll (0.0873 rad versus
--0.22262 rad standing), leaving 0.30992 rad. The 0.30 rad window is a joint
-position check, not collision clearance. The trial velocity caps are
+The replay guards are provisional commissioning constraints. Captured, loaded
+and commanded positions across all ten upper-body joints must stay within the
+Q1 SDK joint table (`LIMITS`), while live sensor feedback during playback
+allows a `0.05 rad` overshoot/calibration margin. Joint-limit checks are not
+collision clearance. The trial velocity caps are
 0.8 rad/s on `waist_roll_joint` (conservative lateral balance bound), 1.0 rad/s
 on `waist_yaw_joint` and 1.5 rad/s on the eight arm joints (below the SDK arm
 maximum of 22 rad/s). Approach across all ten joints is limited to 0.40 rad/s.

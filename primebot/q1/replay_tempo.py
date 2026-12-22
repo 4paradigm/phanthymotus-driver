@@ -1,8 +1,16 @@
-"""Shared wall-clock retiming for G1 and Q1 recorded trajectories.
+"""Wall-clock retiming for Q1 recorded trajectories (derived from G1).
 
 The clock is deliberately independent of either driver's motion API.  Callers
 validate a recording and decide when to publish its samples; this module only
 tracks how far along that recording's relative timeline playback has reached.
+
+Ownership & known drift vs ``unitree/g1/playback_speed.py``:
+- Owned by ``primebot/q1`` in this PR to avoid modifying the untested
+  ``unitree/g1`` driver.
+- ``REPLAY_BUDGET_S = 300`` here vs G1's ``PLAY_BUDGET = 550``.
+- ``ReplayTempo.__init__`` accepts an optional ``initial_position_ns=0``
+  parameter (G1 hard-codes ``-50_000_000`` ns).
+Future consolidation into ``common/`` can parameterize both differences.
 """
 import math
 import threading
