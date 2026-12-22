@@ -137,26 +137,49 @@ class VisionCapturePlugin:
             self._stopped.clear()
         return {'state': 'ready'}
 
+    def _recording_phase(self):
+        # Caller holds the slot lock. Output and cleanup are final when the
+        # slot commits last, but it remains occupied until ACP delivery ends.
+        action_id = self._recorder.active_action_id
+        if action_id is None:
+            return None
+        last = self._recorder.last
+        return 'notifying' if last and last['action_id'] == action_id else 'recording'
+
     def _cancel_recording(self):
-        # Caller holds _lifecycle. A timed-out join must not advertise idle or
-        # let start() admit work before the previous thread has drained.
+        # _lifecycle prevents a new admission between stop and the phase check.
         result = self._recorder.stop()
+        # Cancellation cleanup can hold the slot lock past the join deadline.
+        # Only report idle if we can confirm that output has stopped.
+        if result['state'] == 'stopping' and self._recorder.lock.acquire(blocking=False):
+            try:
+                phase = self._recording_phase()
+            finally:
+                self._recorder.lock.release()
+            if phase is None:
+                result['state'] = 'idle'
+            elif phase == 'notifying':
+                result.update(state='idle', completion_pending=True)
         if result['state'] == 'idle':
             self._stop_error = None
             return result
         self._stopped.set()
         self._stop_error = archive.error(
             'RECORD_STOP_TIMEOUT', '录制收尾尚未完成，请稍后重试 stop 或 start')
-        with self._photo:
-            return dict(self._stop_error)
+        return dict(self._stop_error)
 
     def stop(self):
         with self._lifecycle:
             self._stopped.set()
             result = self._cancel_recording()
+            if result['state'] == 'error':
+                # An in-flight photo can also be waiting on the slot lock.
+                return result
             # Drain an in-flight synchronous photo before acknowledging stop.
             with self._photo:
-                return result if result['state'] == 'error' else {'state': 'idle'}
+                if result.get('completion_pending'):
+                    return {'state': 'idle', 'completion_pending': True}
+                return {'state': 'idle'}
 
     def response_sent(self, action_id):
         self._recorder.response_sent(action_id)
@@ -180,8 +203,8 @@ class VisionCapturePlugin:
         with self._recorder.lock:
             capture = self._last_capture
             last = self._recorder.last
-            # The terminal result can precede ACP delivery and slot release.
-            active = self._recording if self._recorder.active_action_id is not None else None
+            phase = self._recording_phase()
+            active = dict(self._recording, phase=phase) if phase else None
         result = archive.ok('idle' if self._stopped.is_set() else 'ready',
                           camera=self._cameras[0], cameras=self._sources(),
                           output_dir=str(self._output), encoder_available=bool(self._encoder_executable),

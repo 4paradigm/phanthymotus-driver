@@ -140,29 +140,55 @@ class RecordingTests(unittest.TestCase):
             self.bundle.action_response_sent(aid)
             self.assertEqual(self.event(aid, 'error')['code'], 'INSUFFICIENT_STORAGE')
 
-    def test_recording_stays_active_until_acp_notification_returns(self):
+    def test_cancel_and_stop_during_notification_preserve_the_finished_clip(self):
         entered, release = threading.Event(), threading.Event()
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'vision_capture')
+
+        def encode(session, source, output, limit, executable):
+            Path(output).write_bytes(b'finished clip')
 
         def notify(*args, **kwargs):
+            self.events.append(args)
             entered.set()
             release.wait(3)
 
-        with patch.object(vision.archive, 'acp_notify', notify), patch('shutil.disk_usage') as usage:
-            usage.return_value.free = 0
+        with patch.object(vision.archive, 'acp_notify', notify), patch.object(vision, '_encode', encode), \
+                patch.object(plugin._recorder, '_join_timeout_s', .02):
             aid = self.admit()
             self.bundle.action_response_sent(aid)
             try:
                 self.assertTrue(entered.wait(1))
-                info = self.call('info')
-                self.assertEqual(info['last_recording']['action_id'], aid)
-                self.assertEqual(info['active_recording']['action_id'], aid)
+                clip = Path(self.event(aid, 'completed')['file_path'])
+                for action, state in [('cancel', 'ready'), ('stop', 'idle')]:
+                    with self.subTest(action=action):
+                        result = self.call(action)
+                        self.assertEqual(result['state'], 'idle')
+                        self.assertTrue(result['completion_pending'])
+                        self.assertEqual(marked_strings(result), [])
+                        info = self.call('info')
+                        self.assertEqual(info['state'], state)
+                        self.assertEqual(info['last_recording']['action_id'], aid)
+                        self.assertEqual(info['active_recording']['action_id'], aid)
+                        self.assertEqual(info['active_recording']['phase'], 'notifying')
+                        self.assertEqual(clip.read_bytes(), b'finished clip')
+                        self.assertEqual(self.call('record_video')['code'],
+                                         'RECORD_IN_PROGRESS' if action == 'cancel' else 'STOPPED')
+                self.assertEqual(self.call('start'), {'state': 'ready'})
                 self.assertEqual(self.call('record_video')['code'], 'RECORD_IN_PROGRESS')
             finally:
                 release.set()
             self.assertTrue(wait_until(lambda: self.call('info')['active_recording'] is None))
+            self.assertEqual(self.call('info')['last_recording']['status'], 'completed')
+            self.assertEqual(len(self.events), 1)
         next_aid = self.admit()
         self.bundle.action_response_sent(next_aid)
         self.assertEqual(self.call('cancel')['state'], 'idle')
+
+    def test_slot_released_between_join_timeout_and_phase_check_is_idle(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'vision_capture')
+        with patch.object(plugin._recorder, 'stop', return_value=vision.archive.ok('stopping')):
+            self.assertEqual(self.call('stop'), {'state': 'idle'})
+            self.assertEqual(self.call('info')['state'], 'idle')
 
     def test_five_minute_disk_budget_matches_ffmpeg_limit(self):
         limit = vision._video_limit(300)
@@ -246,7 +272,9 @@ class RecordingTests(unittest.TestCase):
             self.assertTrue(wait_until(lambda: len(list(self.videos.iterdir())) == 2))
         partial = next(path for path in self.videos.iterdir() if path.name.startswith('.recording-'))
         self.assertEqual(stat.S_IMODE(partial.stat().st_mode), 0o600)
-        self.assertEqual(self.call('info')['active_recording']['action_id'], aid)
+        active = self.call('info')['active_recording']
+        self.assertEqual(active['action_id'], aid)
+        self.assertEqual(active['phase'], 'recording')
         self.assertEqual(self.call('record_video')['code'], 'RECORD_IN_PROGRESS')
         self.assertEqual([f['filename'] for f in self.call('list')['files']], [older.name])
         with patch('builtins.print') as logged:
@@ -272,6 +300,52 @@ class RecordingTests(unittest.TestCase):
             self.assertTrue(writing.wait(1))
             self.bundle.close()
         self.event(aid, 'cancelled')
+        self.assertFalse(list(self.videos.iterdir()))
+
+    def test_stop_timeout_does_not_wait_for_the_cleanup_lock_again(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'vision_capture')
+        encoding, cleaning, release = threading.Event(), threading.Event(), threading.Event()
+        photo_started, photo_waiting = threading.Event(), threading.Event()
+        remove = vision.archive.remove_partial
+
+        def encode(session, source, output, limit, executable):
+            encoding.set()
+            session.cancel_event.wait(3)
+
+        def blocked_cleanup(path):
+            cleaning.set()
+            release.wait(3)
+            return remove(path)
+
+        def finish_photo():
+            # A concurrent photo publishes its result under the slot lock.
+            with plugin._photo:
+                photo_started.set()
+                self.assertTrue(cleaning.wait(2))
+                photo_waiting.set()
+                with plugin._recorder.lock:
+                    pass
+
+        with patch.object(vision, '_encode', encode), \
+                patch.object(vision.archive, 'remove_partial', blocked_cleanup), \
+                patch.object(plugin._recorder, '_join_timeout_s', .1), ThreadPoolExecutor(2) as pool:
+            aid = self.admit()
+            self.bundle.action_response_sent(aid)
+            self.assertTrue(encoding.wait(1))
+            photo = pool.submit(finish_photo)
+            try:
+                self.assertTrue(photo_started.wait(1))
+                stopping = pool.submit(self.call, 'stop')
+                self.assertTrue(photo_waiting.wait(1))
+                result = stopping.result(timeout=1)
+                self.assertFalse(photo.done())
+                self.assertEqual(result['state'], 'error')
+                self.assertEqual(result['code'], 'RECORD_STOP_TIMEOUT')
+            finally:
+                release.set()
+                photo.result(timeout=2)
+        self.event(aid, 'cancelled')
+        self.assertEqual(self.call('start'), {'state': 'ready'})
         self.assertFalse(list(self.videos.iterdir()))
 
     def test_stop_timeout_blocks_restart_until_the_old_thread_exits(self):

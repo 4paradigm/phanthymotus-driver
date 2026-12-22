@@ -85,6 +85,22 @@ class VisionCaptureTests(unittest.TestCase):
         self.assertIsNone(self.schema())
         self.assertIsNone(self.call('info'))
 
+    def test_vision_capture_enabled_requires_a_yaml_boolean(self):
+        invalid_flags = [{'enabled': value} for value in ('false', 'true', 0, 1, None, [], {})]
+        for config in invalid_flags + [None, False, 'false', []]:
+            with self.subTest(vision_capture=config), self.assertRaisesRegex(
+                    ValueError, r'plugins\.vision_capture\.enabled must be a YAML boolean'):
+                self.make_bundle(camera_head={}, vision_capture=config)
+
+    def test_vision_capture_default_and_explicit_enable_respect_rgb_availability(self):
+        for config in ({}, {'enabled': True}):
+            with self.subTest(vision_capture=config):
+                self.make_bundle(camera_rgb={}, vision_capture=config)
+                self.assertEqual(self.schema()['properties']['camera']['enum'], ['camera_left'])
+                self.make_bundle(camera_head={'enabled': False}, camera_depth={}, vision_capture=config)
+                self.assertIsNone(self.schema())
+                self.assertIsNone(self.call('info'))
+
     def test_recording_cancel_scope_is_disjoint_from_motion_resources(self):
         schemas = {tool['name']: tool['inputSchema'] for tool in self.bundle.get_all_tools()}
         self.assertEqual(schemas['vision_capture']['x-hooks'],

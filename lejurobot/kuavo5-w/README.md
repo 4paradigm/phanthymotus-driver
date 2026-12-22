@@ -251,6 +251,7 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 将 `vision_capture` 拖到画布，开启智能控制。卡片直接读取已有 RGB 流，无需连线。
 默认配置会启动头部 `camera_head`、底盘左侧 `camera_left` 和右侧 `camera_right`。
 旧配置只要启用了其中一路，就会显示此卡。可在 `plugins` 下设置 `vision_capture: {enabled: false}` 关闭。
+`enabled` 只接受 YAML 布尔值 `true/false`，不接受带引号的字符串或数字。
 卡片不会自行打开相机、移动头部、采集麦克风或在启动时写入影像。
 
 | ACTION | 操作与验收 |
@@ -266,7 +267,7 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 也可以在录像时拍照、查询进度或管理已保存文件。录像及其完成回调收尾期间，
 再次录像会返回 `RECORD_IN_PROGRESS`。此时请等待上一次回调结束后重试。
 完成结果已出现在 `last_recording`、但回调仍在收尾时，`active_recording` 保留本次录像，
-直到录制槽释放后才清空；看到空值后可再次开录。
+并以 `phase: notifying` 标明通知收尾，直到录制槽释放后才清空；看到空值后可再次开录。
 显式调用 `sync` 仍会等待。录像受理结果的 `expected_duration_s` 等于请求秒数，
 ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完成回调。
 
@@ -279,9 +280,12 @@ ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完
 验收时可让主代理开始长录像，期间查询 `info`，再明确要求取消录像。
 核对同一 `action_id` 收到 `cancelled`，`info.active_recording` 清空，`list` 没有新增半成品。
 
-`stop` 仅在线程退出并完成拍照收尾后返回 `idle`。录制收尾超出等待窗口时，
-`stop/cancel` 返回 `error` 与 `RECORD_STOP_TIMEOUT`，并保持卡片停止。
-后续 `start` 会重新确认收尾完成，成功后才恢复 `ready`；也可重试 `stop`。
+`stop` 返回 `idle` 表示拍摄输出已停止，正在进行的同步拍照也已完成收尾。
+若录像输出已结束、仅剩 ACP 通知，`stop/cancel` 返回 `idle` 并附带
+`completion_pending: true`；`last_recording.status` 已为 `completed` 的视频保留，结果不会被改写为录制失败。
+此时 `active_recording.phase` 为 `notifying`，通知收尾前仍不接受新录像。
+只有编码或文件清理超出等待窗口时，才返回 `error` 与 `RECORD_STOP_TIMEOUT`，并保持卡片停止。
+后续 `start` 会重新确认输出收尾，成功后恢复 `ready`；也可重试 `stop`。
 
 机器人上的文件默认保存在 `/opt/phanthy-motus/data/vision_capture/kuavo5w/` 下的
 `photos/` 和 `videos/`。拍摄结果的 `file_path` 是机器人路径，`channel_reply_path`
@@ -863,6 +867,10 @@ A3 只调整锁文件来源，保留安装参数和编码器检查，编码器�
 视频编码器另由上述媒体锁文件安装，不安装完整厂商 SDK。
 遥操包和共用示教工作台属于新增运行源码；共用包位于 `common/skill_workbench`，随两款驱动已有的 `COPY common/` 入镜像。库瓦索不引用 G1 目录，也不重复复制工作台或 DDS profile。源码文件体积与压缩镜像层大小不同，最终镜像增量须构建后测量。
 这些是运行所需的依赖；实际基础镜像是否已提供及最终镜像增量仍需容器构建核实，不能用离线测试替代。
+Kuavo 与 A3 共用的媒体锁只固定了 Linux ARM64 wheel 的哈希，两款生产镜像的目标平台均为
+`linux/arm64`。在 x86_64 开发机上也应指定 `--platform linux/arm64`，并使用支持 ARM64 的
+构建节点或仿真环境；仓库 `build.sh` 已指定此平台。源码运行时查找 PATH 的兜底
+不代表此锁文件支持原生 x86_64 镜像构建。
 本地仅构建、不推送的示例（从仓库根目录运行）：
 
 ```sh
