@@ -7,7 +7,7 @@ import threading
 from common.vendor_runtime import action_schema, tool
 from device import FrankaPlugin, JointControlPlugin
 from franka.fr3.gripper_hardware import GripperSession
-from hardware import SessionManager
+from hardware import DEFAULT_GRIPPER_SPEED_M_S, SessionManager
 
 
 class GripperPlugin(JointControlPlugin):
@@ -46,7 +46,7 @@ class GripperPlugin(JointControlPlugin):
     def _validate(cfg):
         cfg = FrankaPlugin._validate(cfg)
         cfg["speed_mm_s"] = JointControlPlugin._number(
-            cfg.get("speed_mm_s", 20), "speed_mm_s", 0.1, 100)
+            cfg.get("speed_mm_s", DEFAULT_GRIPPER_SPEED_M_S * 1000), "speed_mm_s", 0.1, 100)
         cfg["force_n"] = JointControlPlugin._number(cfg.get("force_n", 30), "force_n", 30, 70)
         return cfg
 
@@ -184,6 +184,7 @@ class GripperPlugin(JointControlPlugin):
                     speed_source="argument")
             if action == "grasp":
                 options.update(self._grasp_options(args))
+            self._pause_servo_peer(instance)
             action_id = session.command(self._owner_key(instance_id), action, **options)
             instance.last_action_id = action_id
             instance.acp = {"action_id": action_id, "state": "waiting_for_motion"}

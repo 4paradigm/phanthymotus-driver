@@ -18,6 +18,8 @@ import uuid
 JOINT_LOWER = (-2.9007, -1.8361, -2.9007, -3.077, -2.8763, 0.4398, -3.0508)
 JOINT_UPPER = (2.9007, 1.8361, 2.9007, -0.1169, 2.8763, 4.6216, 3.0508)
 JOINT_MARGIN = 0.01
+MAX_JOINT_SPEED_RAD_S = math.radians(10)
+DEFAULT_GRIPPER_SPEED_M_S = 0.02
 TERMINAL_STATUSES = frozenset(("succeeded", "cancelled", "failed", "rejected"))
 
 
@@ -173,7 +175,7 @@ class RobotSession:
             if not low + JOINT_MARGIN <= value <= high - JOINT_MARGIN:
                 raise ValueError(f"J{index} target is outside the permitted FR3 range")
         for name, value, low, high in (
-                ("speed_rad_s", speed_rad_s, math.radians(0.1), math.radians(10)),
+                ("speed_rad_s", speed_rad_s, math.radians(0.1), MAX_JOINT_SPEED_RAD_S),
                 ("tolerance_rad", tolerance_rad, 0.0, math.radians(1)),
                 ("timeout_s", timeout_s, 1.0, 600.0)):
             if (isinstance(value, bool) or not isinstance(value, (int, float))
@@ -209,6 +211,40 @@ class RobotSession:
                   *(value for end, controls in segments for value in
                     (end, *(q for point in controls for q in point))))
         return self._submit_motion(owner, segments[-1][1][-1], "TIMED", fields, timeout_s)
+
+    def start_servo(self, owner, *, max_speed_rad_s=MAX_JOINT_SPEED_RAD_S, watchdog_s=0.25):
+        """Start a continuous 1 kHz streaming servo session on the native backend."""
+        for name, value, low, high in (
+                ("max_speed_rad_s", max_speed_rad_s, math.radians(0.1), MAX_JOINT_SPEED_RAD_S),
+                ("watchdog_s", watchdog_s, 0.05, 5.0)):
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or not low <= value <= high):
+                raise ValueError(f"{name} is outside its permitted range")
+        return self._submit_motion(
+            owner, None, "SERVO_START", (max_speed_rad_s, watchdog_s), math.inf)
+
+    def send_servo_target(self, owner, command_id, target_rad):
+        """Stream the latest joint target (rad) to an active SERVO_START session."""
+        target = _joints(target_rad, "target_rad")
+        for index, (value, low, high) in enumerate(zip(target, JOINT_LOWER, JOINT_UPPER), 1):
+            if not low + JOINT_MARGIN <= value <= high - JOINT_MARGIN:
+                raise ValueError(f"J{index} target is outside the permitted FR3 range")
+        with self._changed:
+            if owner not in self._owners:
+                raise RuntimeError("Control card does not own this session")
+            if self._closing or self._stop.is_set():
+                raise RuntimeError("Franka session is stopping")
+            if self._active != command_id or command_id not in self._motions:
+                raise RuntimeError("No active servo session matches command_id")
+            record = self._motions[command_id]
+            if record["owner"] != owner:
+                raise RuntimeError("This servo session belongs to another control card")
+            if record["status"] in TERMINAL_STATUSES or record["status"] == "stopping":
+                raise RuntimeError("Servo session is no longer active")
+            record["target"] = target
+            self._send_locked(
+                "SERVO_TARGET " + command_id + " "
+                + " ".join(format(v, ".17g") for v in target))
 
     def _submit_motion(self, owner, target, verb, fields, timeout_s, *, validate=None, stop=False):
         """Atomically validate ownership/state and submit one non-replayed command."""
@@ -404,6 +440,7 @@ class RobotSession:
             if type(captured) is int and type(published) is int and 0 < captured <= published <= received_ns:
                 previous = (self._sample or {}).get("captured_ns")
                 sample.update(captured_ns=captured,
+                              capture_timestamp_ms=(time.time_ns() - (received_ns - captured)) // 1_000_000,
                               capture_gap_ms=None if previous is None else round((captured - previous) / 1e6, 1),
                               capture_to_publish_ms=round((published - captured) / 1e6, 1),
                               publish_to_python_ms=round((received_ns - published) / 1e6, 1))
@@ -414,7 +451,8 @@ class RobotSession:
     def _accept_event(self, event):
         kind, status, command_id = (event.get(key) for key in ("event", "status", "command_id"))
         valid = {"motion": {"accepted", "running", *TERMINAL_STATUSES},
-                 "stop": {"stopped", "idle", "failed"}}
+                 "stop": {"stopped", "idle", "failed"},
+                 "servo": {"rejected"}}
         if (not isinstance(kind, str) or kind not in valid
                 or not isinstance(status, str) or status not in valid[kind]
                 or not isinstance(command_id, str)):
@@ -428,6 +466,16 @@ class RobotSession:
                                     or not math.isfinite(maximum) or maximum < 0):
             raise ValueError("Motion max_error must be finite and non-negative")
         with self._changed:
+            if kind == "servo":
+                reason = error or "Native backend rejected servo target"
+                if command_id == self._active:
+                    self._finish_locked("rejected", reason)
+                elif command_id in self._motions:
+                    record = self._motions[command_id]
+                    if record["status"] not in TERMINAL_STATUSES:
+                        record.update(status="rejected", error=reason)
+                        self._changed.notify_all()
+                return
             if command_id != self._active:
                 return  # Delayed/duplicate events can never complete a new move.
             record = self._motions[command_id]

@@ -509,7 +509,7 @@ class JointControlPlugin(FrankaPlugin):
     READY_TIMEOUT = 5.0
     CONFIG_FIELDS = FrankaPlugin.CONFIG_FIELDS + ("speed_deg_s",)
 
-    def __init__(self, *args, acp_callback=None, controller_configuration=None, **kwargs):
+    def __init__(self, *args, acp_callback=None, controller_configuration=None, servo_peer=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._acp_callback = acp_callback or self._post_completion
         config = args[0] if args else kwargs.get("config", {})
@@ -522,6 +522,7 @@ class JointControlPlugin(FrankaPlugin):
         self._endpoint_lock = threading.RLock()
         self._controller_configuration = controller_configuration
         self._arm_ip_peer = None
+        self._servo_peer = servo_peer
 
     def _apply_arm_ip_mapping(self, addresses):
         from franka.fr3.arm_ips import mapping
@@ -897,6 +898,10 @@ class JointControlPlugin(FrankaPlugin):
                 or acknowledgement.get("action_id") != action_id):
             raise RuntimeError("Agent Core did not acknowledge this action_id")
 
+    def _pause_servo_peer(self, instance):
+        if self._servo_peer is not None:
+            self._servo_peer.pause_for_robot(instance.config.get("robot_ip"))
+
     def _dispatch(self, action, args):
         if args.get("_tool_name", action) != self.PREFIX:
             return None
@@ -944,6 +949,7 @@ class JointControlPlugin(FrankaPlugin):
             if action in ("set", "jog"):
                 self._check_execution(args.get("_execution_epoch", self._execution_epoch))
                 target, speed = self._prepare_target(action, args, instance)
+                self._pause_servo_peer(instance)
                 session = instance.session
                 action_id = session.move(self._owner_key(instance_id), target,
                                          speed_rad_s=speed, tolerance_rad=math.radians(0.5), timeout_s=120)
@@ -976,9 +982,12 @@ def build_plugins(config, namespace, ros2, access_configured=None):
     from franka.fr3.arm_ip_sync import ControllerConfiguration
     from franka.fr3.camera import ExtCameraPlugin
     from franka.fr3.gripper import GripperPlugin
+    from franka.fr3.gripper_hardware import GripperSession
     from franka.fr3.pnp_remote_teleop import PnpRemoteTeleopPlugin
+    from franka.fr3.servo import FrankaServoPlugin
     if access_configured is None:
         from franka.fr3.arm_ip_sync import access_configured
+    gripper_manager = SessionManager(session_factory=GripperSession)
     if not access_configured():
         # Without a trusted PNP controller nothing can verify which address is
         # which arm, and every motion card would refuse to move. Run the cards
@@ -991,26 +1000,34 @@ def build_plugins(config, namespace, ros2, access_configured=None):
               "visual pick-and-place and controller configuration are unavailable", flush=True)
         standalone = {key: value for key, value in config.items() if key != "motion_arm_ips"}
         sensor = FrankaPlugin(standalone, namespace, ros2)
+        servo = FrankaServoPlugin(standalone, namespace, ros2, manager=sensor._manager,
+                                  gripper_manager=gripper_manager)
         controller = JointControlPlugin(standalone, namespace, ros2,
-            manager=sensor._manager, discovery=sensor._discovery)
-        gripper = GripperPlugin(standalone, namespace, ros2, discovery=sensor._discovery)
+            manager=sensor._manager, discovery=sensor._discovery, servo_peer=servo)
+        gripper = GripperPlugin(standalone, namespace, ros2, discovery=sensor._discovery,
+                               manager=gripper_manager, servo_peer=servo)
         return [sensor, controller, gripper,
                 ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2),
-                PnpRemoteTeleopPlugin()]
+                PnpRemoteTeleopPlugin(), servo]
     from franka.fr3.pick_place import PickPlacePlugin
     controller_configuration = ControllerConfiguration(config.get("motion_arm_ips", {}))
     controller_configuration.start()
     sensor = PnpJointStatesPlugin(config, namespace, ros2, controller_configuration)
+    servo = FrankaServoPlugin(config, namespace, ros2, manager=sensor._manager,
+                              gripper_manager=gripper_manager,
+                              controller_configuration=controller_configuration)
     controller = JointControlPlugin(config, namespace, ros2,
-        manager=sensor._manager, discovery=sensor._discovery, controller_configuration=controller_configuration)
-    gripper = GripperPlugin(config, namespace, ros2, discovery=sensor._discovery,
-                           controller_configuration=controller_configuration)
+        manager=sensor._manager, discovery=sensor._discovery,
+        controller_configuration=controller_configuration, servo_peer=servo)
+    gripper = GripperPlugin(config, namespace, ros2, discovery=sensor._discovery, manager=gripper_manager,
+                           controller_configuration=controller_configuration, servo_peer=servo)
     controller._arm_ip_peer = gripper
     gripper._arm_ip_peer = controller
     camera = ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2)
-    pick = PickPlacePlugin(config, sensor._manager, camera, ros2, gripper_manager=gripper._manager,
+    pick = PickPlacePlugin(config, sensor._manager, camera, ros2, gripper_manager=gripper_manager,
                            controller_configuration=controller_configuration, acquire_gripper=gripper.acquire_for_vision)
 
     return [controller_configuration, sensor, controller, gripper, camera, pick,
             PnpRemoteTeleopPlugin(controller_configuration=controller_configuration,
-                                 joint_streams=sensor.joint_streams)]
+                                 joint_streams=sensor.joint_streams),
+            servo]

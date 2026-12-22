@@ -216,6 +216,24 @@ class NativeSessionTest(NativeProcessCase):
         self.assertEqual(result["status"], "failed")
         self.assertIn("tolerance", result["error"])
 
+    def test_servo_watchdog_holds_before_explicit_stop(self):
+        item = self.start()
+        self.send(item, "SERVO_START servo 0.17453292519943295 0.2")
+        self.wait_for(item, lambda r: r.get("command_id") == "servo" and
+                      r.get("status") == "running")
+        self.send(item, "SERVO_TARGET servo 0.5 -0.5 0 -1.5 0 1.5 0")
+        moving = self.wait_for(item, lambda r: r.get("type") == "state" and r["q_d"][0] > .001)
+        held = self.wait_for(item, lambda r: r.get("type") == "state" and
+                             r["captured_ns"] >= moving["captured_ns"] + 1_000_000_000)
+        later = self.wait_for(item, lambda r: r.get("type") == "state" and
+                              r["captured_ns"] >= held["captured_ns"] + 100_000_000)
+        self.assertEqual(held["q_d"], later["q_d"])
+        self.assertLess(held["q_d"][0], .4)
+        self.send(item, "STOP servo")
+        self.assertEqual(self.terminal(item)["status"], "cancelled")
+        stopped = self.wait_for(item, lambda r: r.get("event") == "stop")
+        self.assertEqual((stopped["command_id"], stopped["status"]), ("servo", "stopped"))
+
     def test_stop_busy_and_no_automatic_resume(self):
         item = self.start()
         self.move(item, target=0.2)

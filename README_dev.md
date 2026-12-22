@@ -1752,6 +1752,13 @@ cadence, not a strict wall-clock acceleration guarantee under a different frame
 rate. Keep this limit in the descriptor and let the shared sink clamp it; do
 not implement another ramp inside the driver's SDK callback.
 
+A `joint_position` card may opt into `ControlSink(..., clamp_joint_velocity=True)`
+when bursty or jittery producers would otherwise trip step 5's `max_velocity`
+check after a nominal step clamp. When enabled, `ControlSink` drops zero-`dt`
+duplicate ticks, rejects out-of-range position bounds before clamping, and
+bounds step 4 by `min(max_delta_per_step, max_velocity * dt)` so clamped
+targets stay within the declared velocity limit.
+
 A velocity base may explicitly declare `limits.zero_immediate: true` to treat
 an exact zero on any twist axis as an immediate stop on that axis, bypassing
 only the step clamp. This opt-in is valid only for `twist`; other modes and
@@ -1978,6 +1985,10 @@ The chain, in order:
 | 8 | continuity / committed window | *your controller's job — see below* |
 | 9 | `watchdog_ms` with no valid command | hold |
 | 10 | N consecutive watchdog periods | **stand down** (recoverable) |
+
+When `clamp_joint_velocity=True` is enabled on `ControlSink`, position bounds
+(step 5) are checked before step 4, zero-`dt` commands are dropped, and step 4
+clamps by `min(max_delta_per_step, max_velocity * dt)`.
 
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody
