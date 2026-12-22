@@ -272,6 +272,8 @@ ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完
 需要取消时，明确调用 `cancel`，或用 `stop` 停用本卡。
 本卡将 `cancel` 绑定到自定义钩子 `on_interrupt_vision_capture`，使取消可绕过等待，
 并与关节录制的 `on_interrupt_recording` 分开。后台录像的终态由驱动通过 ACP 回报。
+`arm`、`leg`、`head`、`base_drive` 和 `controlled_spatial` 声明各自的运动资源，
+与 `vision_capture` 分离，取消录像时保留这些运动卡在 Agent Core 中的在途动作。
 验收时可让主代理开始长录像，期间查询 `info`，再明确要求取消录像。
 核对同一 `action_id` 收到 `cancelled`，`info.active_recording` 清空，`list` 没有新增半成品。
 

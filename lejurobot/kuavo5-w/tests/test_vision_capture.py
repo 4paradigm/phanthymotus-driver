@@ -85,6 +85,20 @@ class VisionCaptureTests(unittest.TestCase):
         self.assertIsNone(self.schema())
         self.assertIsNone(self.call('info'))
 
+    def test_recording_cancel_scope_is_disjoint_from_motion_resources(self):
+        schemas = {tool['name']: tool['inputSchema'] for tool in self.bundle.get_all_tools()}
+        self.assertEqual(schemas['vision_capture']['x-hooks'],
+                         {'on_interrupt_vision_capture': {'action': 'cancel'}})
+        scope = {schemas['vision_capture']['x-resource']}
+        expected = {'arm': {'arm_l', 'arm_r'}, 'leg': {'lower_body'},
+                    'head': {'head'}, 'base_drive': {'base'}, 'controlled_spatial': {'base'}}
+        for name, resources in expected.items():
+            with self.subTest(card=name):
+                declared = schemas[name].get('x-resource')
+                actual = {declared} if isinstance(declared, str) else set(declared or [])
+                self.assertEqual(actual, resources)
+                self.assertTrue(scope.isdisjoint(actual))
+
     def test_only_new_frames_from_the_selected_camera_are_saved(self):
         head = self.source('camera_head')
         left = self.source('camera_left')

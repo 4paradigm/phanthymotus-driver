@@ -16,8 +16,8 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Used by the recording adapters in agibot/A3, primebot/q1 and lejurobot/kuavo5-w.
-qarmbot/armcafe also uses CompletionGate, AdmittedAction, and acp_notify.
+Users today: agibot/A3 (full snapshot archive) and qarmbot/armcafe
+(CompletionGate, AdmittedAction, and acp_notify).
 """
 
 from __future__ import annotations
