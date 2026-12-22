@@ -51,12 +51,12 @@ class _PipeJointSource:
         with self._lock:
             buf = self._history.get(group)
             if not buf:
-                return None, None
+                return None
             # Find sample closest to stamp_ns (within 0.5 s).
             best = min(buf, key=lambda item: abs(item[0] - stamp_ns))
             if abs(best[0] - stamp_ns) > 500_000_000:
-                return None, None
-            return dict(best[1]), best[0]
+                return None
+            return dict(best[1])
 
 
 class _DummyExecutor:
@@ -398,8 +398,8 @@ class RgbdCameraProcessProxy:
                     now_ns = time.time_ns()
                     groups = {}
                     for group in ("leg", "waist", "head"):
-                        pos, _ = src.sample_motor_positions(group, now_ns)
-                        if pos:
+                        pos = src.sample_motor_positions(group, now_ns)
+                        if isinstance(pos, dict) and pos:
                             groups[group] = {str(k): float(v) for k, v in pos.items()}
                     if groups:
                         self._send_raw({"cmd": "joints", "stamp_ns": now_ns, "groups": groups})
