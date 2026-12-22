@@ -404,7 +404,8 @@ class AgentCoreEventTests(unittest.TestCase):
         import yaml
         from common import file_intake
         service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["phanthy-office"]
-        self.assertIn("/opt/phanthy-motus/.env", service["env_file"])
+        self.assertNotIn("env_file", service)
+        self.assertIn("ACCESS_TOKEN=${ACCESS_TOKEN:-}", service["environment"])
         url, received = self.serve()
         for token, expected in (("core-token", "Bearer core-token"), ("", None)):
             with self.subTest(token=token), patch.dict("os.environ", {"AGENT_CORE_URL": url, "ACCESS_TOKEN": token}), \

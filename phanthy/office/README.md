@@ -5,6 +5,8 @@ Office 卡片共用 MCP 端口 15750，可与不同机型的硬件驱动一起�
 Office 在分发任何 MCP `tools/call` 之前统一鉴权，包括各卡的首次配置。
 本机 Agent Core 从回环地址发起且不带 `Origin` 的调用可直接使用。远程调用或带 `Origin` 的调用
 要求 Office 已配置 `ACCESS_TOKEN`，且请求头 `X-Access-Token` 与其匹配。
+这也适用于局域网直接调用 `visitor_badge` 的客户端。画布通过本机 Agent Core 调用。
+工具发现（`tools/list`）和健康检查（`GET /health`）仍可免令牌访问。
 
 机器人查询当天的访客（默认未入场，也可按状态查已入场/已离场/全部），并在前台打印机上打印访客贴。
 
@@ -134,7 +136,8 @@ Agent Core 优先读取这个优先级，将消息交给主智能体。群成员
 - 只有 `@` 没有文字的消息仍会发布到 ROS 2 并可补读。带文字的消息才会唤醒 Agent Core。
   接收卡停止或更换绑定时，尚在队列中的 Agent Core 通知会被丢弃。
 - Agent Core 配置了 `ACCESS_TOKEN` 时，`/api/event` 需要 `Authorization: Bearer <ACCESS_TOKEN>`。
-  Office 的 Compose 服务通过 `env_file` 载入宿主机的 `/opt/phanthy-motus/.env`，从环境读取同一令牌并随请求发送。
+  Compose 从部署环境或项目目录的 `.env`（默认位于 `/opt/phanthy-motus`）解析 `ACCESS_TOKEN`，
+  将它传给 Office。未提供令牌时使用空值；缺少 `.env` 也可创建容器。
   更新令牌后需重新创建 Office 容器。
 - 推送失败时日志打印 `agent_notify_failed`，消息仍留在收件箱。`info` 的 `agent_notify` 给出 `sent`、`failed`、`dropped` 计数。
 - 群内任何能 @ 这个群机器人的成员都能发起请求。只把机器人放进可信的群。
