@@ -96,7 +96,7 @@ class OutputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             lock = Path(root)/"arm.lock"
             for lock_path, kind in ((None, "joint"), (str(lock), "arm")):
-                channel = JointRepeatChannel(lock_path)
+                channel = JointRepeatChannel(lock_path, kind)
                 channel.send(lambda: None, 0)
                 self.assertEqual(lock.exists(), lock_path is not None)
                 self.assertEqual(channel.thread_name, f"a3-{kind}-repeat")
@@ -106,6 +106,8 @@ class OutputTests(unittest.TestCase):
                     channel.stop()
                 channel.thread = None
                 channel.stop()
+                with self.assertRaisesRegex(ValueError, f"^invalid_{kind}_repeat_request$"):
+                    channel.send(lambda: None, -1)
 
 
 if __name__ == "__main__":

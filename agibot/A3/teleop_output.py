@@ -373,12 +373,13 @@ class JointRepeatChannel:
     A new command joins the previous repeater before sending; stop returning
     confirms software write completion, not physical stopping. Only arm
     writers take the cross-process arm lease; pass lock_path=None otherwise.
+    ``kind`` names the writer in its thread and errors, independent of the lease.
     """
-    def __init__(self, lock_path):
+    def __init__(self, lock_path, kind="arm"):
         self.lock = threading.RLock()
         self.cancel = threading.Event()
         self.thread = None
-        kind = "arm" if lock_path is not None else "joint"
+        self.kind = kind
         self.lease = ArmLease(lock_path) if lock_path is not None else _NoLease()
         # Arm and head writers stay distinguishable in errors and thread dumps.
         self.stop_unconfirmed = f"{kind}_write_thread_stop_unconfirmed"
@@ -400,7 +401,7 @@ class JointRepeatChannel:
 
     def send(self, publish, duration_ms):
         if not callable(publish) or type(duration_ms) is not int or duration_ms < 0:
-            raise ValueError("invalid_arm_repeat_request")
+            raise ValueError(f"invalid_{self.kind}_repeat_request")
         with self.lock:
             self._stop()
             self.lease.acquire()

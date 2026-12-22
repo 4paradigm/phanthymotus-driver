@@ -1905,9 +1905,9 @@ class A3Nodes:
         publisher.publish(wrapper)
 
     # Joint publishers whose holds run on one cancellable writer each:
-    # pub_attr -> (node attribute, takes the cross-process arm lease).
-    _REPEAT_CHANNELS = {"arm_command_pub": ("_arm_repeat_channel", True),
-                        "neck_command_pub": ("_neck_repeat_channel", False)}
+    # pub_attr -> (node attribute, writer kind, takes the cross-process arm lease).
+    _REPEAT_CHANNELS = {"arm_command_pub": ("_arm_repeat_channel", "arm", True),
+                        "neck_command_pub": ("_neck_repeat_channel", "joint", False)}
 
     def stop_joint_channel(self, pub_attr):
         """End the hold on one joint publisher; raises if its writer will not stop."""
@@ -1943,13 +1943,13 @@ class A3Nodes:
 
         if pub_attr in self._REPEAT_CHANNELS:
             from agibot.A3.teleop_output import JointRepeatChannel
-            attr, arm_writer = self._REPEAT_CHANNELS[pub_attr]
+            attr, kind, arm_writer = self._REPEAT_CHANNELS[pub_attr]
             # Serialise channel creation without holding the node lock across publish/join.
             with self.lock:
                 channel = getattr(self, attr, None)
                 if channel is None:
                     # Only arm writers take the cross-process arm lease.
-                    channel = JointRepeatChannel(self.arm_output_lock if arm_writer else None)
+                    channel = JointRepeatChannel(self.arm_output_lock if arm_writer else None, kind)
                     setattr(self, attr, channel)
             channel.send(lambda: publisher.publish(frame()), int(duration_ms or 0))
             return
