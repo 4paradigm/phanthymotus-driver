@@ -15,7 +15,8 @@ STAND_TOLERANCE = .05  # rad, retained as SDK stand reference constant
 # SDK custom-upper example stand pose, radians (2 waist + 8 arm joints).
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
 CAPTURE_SECONDS = 30
-TRACKING_LIMIT = .25  # rad, hard stop for all ten joints (~5.0 N·m at kp=20)
+TRACKING_LIMIT = .25  # rad, hard stop for waist_yaw + arm joints (~5.0 N·m at kp=20)
+WAIST_ROLL_TRACKING_LIMIT = .30  # rad, hard stop for gravity-loaded waist_roll_joint
 SLOW_START = .14
 SLOW_FULL = .175
 HOLD_ENTER = .18
@@ -521,7 +522,7 @@ class UpperReplay:
         self.nominal = nominal
         rate = advance / remaining
         origin = self.active_frames[0][1] if previous < self.start_ns else self.last_target
-        if distance(origin, pose) >= HOLD_ENTER:
+        if distance(origin[1:], pose[1:]) >= HOLD_ENTER:
             return
         while remaining > 0:
             end, b = self.active_frames[self.index]
@@ -529,10 +530,10 @@ class UpperReplay:
             if speed <= 0:
                 break
             start, a = self.active_frames[self.index - 1]
-            # Intersect the segment with each upper-body joint's tracking window.
-            # A lagging stationary joint must not consume another joint's travel.
+            # Intersect the segment with waist_yaw + arm tracking windows.
+            # Gravity-loaded waist_roll keeps its own hard stop instead of stalling playback.
             fraction = 1.
-            for x, y, measured in zip(a, b, pose, strict=True):
+            for x, y, measured in zip(a[1:], b[1:], pose[1:], strict=True):
                 if y > measured + HOLD_ENTER and y > x:
                     fraction = min(fraction, (measured + HOLD_ENTER - x) / (y - x))
                 elif y < measured - HOLD_ENTER and y < x:
@@ -596,7 +597,7 @@ class UpperReplay:
             dt = (now - self.last) / NS
             previous = self.path_anchor
             check_limits(UPPER, pose, FEEDBACK_LIMIT_MARGIN)
-            prior_error = distance(self.last_target, pose)
+            prior_error = distance(self.last_target[1:], pose[1:])
             self.path_anchor = self._path_time(now)
             if previous < self.start_ns:
                 # Limit the alignment portion too. Do not advance into the
@@ -618,18 +619,25 @@ class UpperReplay:
             target = tuple(x + (y - x) * fraction for x, y in zip(a, b))
             check_limits(UPPER, target)
             errors = [abs(x - y) for x, y in zip(target, pose, strict=True)]
-            worst = max(range(len(errors)), key=errors.__getitem__)
-            tracking = errors[worst]
+            waist_roll_err = errors[0]
+            paced_worst = 1 + max(range(len(errors) - 1), key=lambda i: errors[i + 1])
+            paced_tracking = errors[paced_worst]
+            if waist_roll_err > WAIST_ROLL_TRACKING_LIMIT:
+                worst, tracking, limit = 0, waist_roll_err, WAIST_ROLL_TRACKING_LIMIT
+            else:
+                worst, tracking, limit = paced_worst, paced_tracking, TRACKING_LIMIT
             self.max_tracking_rad = max(self.max_tracking_rad, tracking)
             self.progress = dict(phase="approach" if approaching else "trajectory",
                                  position_s=pos / NS, elapsed_s=(now - self.started_ns) / NS,
                                  tracking_joint=UPPER[worst], tracking_rad=tracking,
-                                 tracking_limit_rad=TRACKING_LIMIT,
+                                 tracking_limit_rad=limit, waist_roll_error_rad=waist_roll_err,
                                  target_rad=target[worst], measured_rad=pose[worst],
                                  previous_target_rad=self.last_target[worst], prior_error_rad=prior_error,
                                  feedback_age_ms=(now - self.sample[0]) / 1e6)
             self.history.append((now, target, pose))
             try:
+                if worst == 0:
+                    raise ValueError("tracking_error")
                 self._track(now, dt, tracking)
             finally:
                 self.progress.update(tracking_scale=self.pace, hold_count=self.hold_count,

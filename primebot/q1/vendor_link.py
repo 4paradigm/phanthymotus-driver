@@ -70,6 +70,26 @@ class LinkSession:
                 result = self.replay.handle(*payload)
             self.send(("reply", rid, result))
             return
+        if kind == "replay_mode":
+            if self.replay is not None and (self.replay.playing or self.replay.capture is not None):
+                self.send(("reply", rid, {"state": "busy", "error": "upper_replay_busy",
+                                          "accepted": False, "execution_confirmed": False,
+                                          "message": "本地录制或回放正在进行，请先停止后再切换模式"}))
+                return
+            if self.tracker is not None or (self.motion is not None and self.motion.state.get("busy")):
+                self.send(("reply", rid, {"state": "busy", "accepted": False,
+                                          "execution_confirmed": False,
+                                          "message": "其他运动指令仍在执行，请稍后再切换模式"}))
+                return
+            t = self.transport
+            t.deadline = deadline
+            controller = self._controller(t, lambda data: self.send(("progress", rid, data)))
+            try:
+                result = controller.switch_replay_mode(payload)
+            finally:
+                t.deadline = float("inf")
+            self.send(("reply", rid, result))
+            return
         # A preset status probe can wait on a vendor RPC and posture feedback.
         # Keep it out of the replay loop without blocking interrupts or cached info.
         if kind == "status" and self.replay is not None and self.replay.playing:
@@ -400,7 +420,7 @@ class VendorLink:
         reserving = kind == "reserve_teaching"
         # stop_motion can issue DEFAULT_POS or a mode switch. No preset can
         # be active under a teaching reservation, so never reset the arms here.
-        changes_pose = kind in ("motion", "stop_motion") or (
+        changes_pose = kind in ("motion", "stop_motion", "replay_mode") or (
             kind == "locomotion" and payload[0] not in ("info", "status", "start", "stop", "stop_move"))
         replay_play = kind == "replay" and payload[0] == "play"
         if exclusive:

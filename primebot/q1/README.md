@@ -592,6 +592,11 @@ transition, file import or robot-side save is performed.
 
    Verify `output_enabled` with `action_recording.status`. This flag does
    not change the MC mode, start a replay or bypass per-play confirmation.
+   To switch between `BIPED_WALK_RUN` and `BIPED_CUSTOM_UPPER` directly from
+   the canvas without a terminal, use `action_recording.switch_replay_mode`
+   with `replay_mode="custom_upper"` or `"walk_run"` and `confirm=true`.
+   `confirm` and `confirm_delete` expose `enum: [false, true]` without a
+   default value so callers must explicitly confirm hazardous actions.
 3. `action_recording.play_replay` requires `confirm=true`, defaults to 1x and accepts
    `speed_scale` from 0.5 to 2 and an optional `clip_name` to select a saved
    clip (or omit `clip_name` to replay the latest clip). The 100 Hz MC command
@@ -621,13 +626,16 @@ transition, file import or robot-side save is performed.
    margin before aborting with `joint_limit:<joint>`.
    Tracking error above 0.14 rad progressively slows the path clock to
    25% at 0.175 rad. Before advancing, the driver compares feedback with
-   the last published target. Each arm segment is clipped in time at the
-   first joint reaching its tracking window (`0.18 rad`). It preserves the path and
-   discards unused time. At 0.18 rad the driver freezes path time and repeats
-   the validated target. It resumes gradually after two distinct feedback
-   samples at or below 0.12 rad on every joint. Speed requests during the
-   hold affect subsequent playback only. A hold reaching 1000 ms aborts with
-   tracking_hold_timeout. Above 0.25 rad the driver aborts immediately.
+   the last published target. Each `waist_yaw` and arm segment is clipped in
+   time at the first joint reaching its tracking window (`0.18 rad`). It preserves
+   the path and discards unused time. At 0.18 rad the driver freezes path time
+   and repeats the validated target. It resumes gradually after two distinct
+   feedback samples at or below 0.12 rad on every paced joint. Speed requests
+   during the hold affect subsequent playback only. A hold reaching 1000 ms
+   aborts with tracking_hold_timeout. Above 0.25 rad on `waist_yaw`/arm joints
+   or above 0.30 rad on gravity-loaded `waist_roll_joint`, the driver aborts
+   immediately (`waist_roll_joint` static standing sag does not trigger global
+   slowdown or hold).
    Command timer ticks must stay within 100 ms.
    Stop, feedback, mode, timing and total duration checks remain active.
    These settings are experimental and require hardware validation.

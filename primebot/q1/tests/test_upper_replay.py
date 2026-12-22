@@ -12,8 +12,8 @@ from action_recording import ActionRecordingCard
 from playback_speed import PlaybackSpeedCard, ReplayController, SPEED_PRESETS
 from preset_postures import BODY
 from upper_replay import (APPROACH_VELOCITY, FEEDBACK_LIMIT_MARGIN, HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS,
-                          LIMITS, NS, STAND, TRACKING_LIMIT, UPPER, WAIST_ROLL_VELOCITY,
-                          WAIST_YAW_VELOCITY, UpperReplay)
+                          LIMITS, NS, STAND, TRACKING_LIMIT, UPPER, WAIST_ROLL_TRACKING_LIMIT,
+                          WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY, UpperReplay)
 
 
 class ReplayTest(unittest.TestCase):
@@ -150,8 +150,12 @@ class ReplayTest(unittest.TestCase):
         self.assertIs(schema["x-is-dangerous"], True)
         self.assertCountEqual(schema["x-resource"], BODY)
         self.assertNotIn("default", schema["properties"]["confirm"])
+        self.assertEqual(schema["properties"]["confirm"]["enum"], [False, True])
+        self.assertEqual(schema["properties"]["confirm_delete"]["enum"], [False, True])
         self.assertEqual(schema["x-action-params"]["play_replay"]["required"], ["confirm"])
+        self.assertEqual(schema["x-action-params"]["switch_replay_mode"]["required"], ["replay_mode", "confirm"])
         self.assertIn("play_replay", schema["x-completion"]["actions"])
+        self.assertNotIn("switch_replay_mode", schema["x-completion"]["actions"])
         self.assertGreater(schema["x-completion"]["timeout"], 75)
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema)
@@ -161,6 +165,10 @@ class ReplayTest(unittest.TestCase):
         self.assertFalse(validator.is_valid({"action": "delete_replay", "clip_name": "Wave-1"}))
         self.assertTrue(validator.is_valid({"action": "delete_replay", "clip_name": "Wave-1", "confirm_delete": True}))
         self.assertFalse(validator.is_valid({"action": "play_replay"}))
+        self.assertFalse(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "custom_upper"}))
+        self.assertFalse(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "passive", "confirm": True}))
+        self.assertTrue(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "custom_upper", "confirm": True}))
+        self.assertTrue(validator.is_valid({"action": "switch_replay_mode", "replay_mode": "walk_run", "confirm": True}))
         for value in (False, 1, "true", None):
             self.assertFalse(validator.is_valid({"action": "play_replay", "confirm": value}))
             self.assertEqual(card.dispatch("play_replay", {"confirm": value})["code"], "CONFIRM_REQUIRED")
@@ -774,6 +782,33 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(self.replay.state, "commands_sent")
         self.assertEqual(self.replay.hold_count, 0)
         self.assertEqual(min_scale, 1.)
+
+    def test_static_waist_roll_offset_does_not_slow_2x_replay_but_trips_above_030(self):
+        self.play(2.)
+        scales = []
+        for _ in range(100):
+            self.now += 10_000_000
+            ref = self.commands[-1] if self.commands else STAND
+            self.replay.observe(self.now, (ref[0] - .16,) + ref[1:])
+            self.replay.tick()
+            info = self.replay.info()
+            self.assertFalse(info["tracking_hold"])
+            scales.append(info["tracking_scale"])
+        self.assertEqual(self.replay.state, "commands_sent")
+        self.assertEqual(len(self.commands), 100)
+        self.assertEqual(self.replay.hold_count, 0)
+        self.assertEqual(min(scales), 1.)
+
+        self.now += 10_000_000
+        self.replay.observe(self.now, STAND)
+        self.play()
+        self.now += 10_000_000
+        self.replay.observe(self.now, (LIMITS["waist_roll_joint"][1] + .04,) + STAND[1:])
+        self.replay.tick()
+        self.assertEqual(self.replay.failure, "tracking_error")
+        info = self.replay.info()
+        self.assertEqual(info["tracking_joint"], "waist_roll_joint")
+        self.assertEqual(info["tracking_limit_rad"], WAIST_ROLL_TRACKING_LIMIT)
 
     def test_waist_limit_violation_during_capture_is_rejected(self):
         self.owner.dispatch("capture", {})

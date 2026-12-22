@@ -21,6 +21,8 @@ STOPPED_END = 2
 FAILED_END = 3
 NATURAL_END = 4  # Q1 task engine's MC playback-ended result
 SESSION_START_ACTIONS = ("start_recording", "play_recording", "play_replay")
+CONFIRM_ACTIONS = (*SESSION_START_ACTIONS, "switch_replay_mode")
+REPLAY_MODES = {"custom_upper": 1014, "walk_run": 1002}
 REPLAY_ACTIONS = ("capture_replay", "finish_replay_capture", "play_replay", "delete_replay")
 REPLAY_BUSY_STATES = ("capturing", "playing", "unknown")
 
@@ -111,6 +113,9 @@ class ActionRecordingCard:
             "delete_replay": (["clip_name", "confirm_delete"],
                               "Delete one saved local variable-speed replay clip by name."),
             "stop_replay": ([], "Stop the local variable-speed capture or replay (does not act as hardware emergency stop)."),
+            "switch_replay_mode": (["replay_mode", "confirm"],
+                                   "Switch between BIPED_CUSTOM_UPPER (custom_upper) for variable-speed replay "
+                                   "and BIPED_WALK_RUN (walk_run) for normal standing/walking. Requires confirm=true."),
             "rename_recording": (["target_recording", "recording_name"], "Enter the current and new recording names."),
             "delete_recording": (["target_recording", "confirm_delete"],
                                  "Permanently delete one recording by name from the Q1."),
@@ -125,8 +130,13 @@ class ActionRecordingCard:
                                "description": "Use 1 to 32 letters, Chinese characters, digits or hyphens. "
                                               "You can leave this blank when starting a recording."},
             "confirm": {"type": "boolean", "title": "Confirm recording or playback",
+                        "enum": [False, True],
                         "description": "Confirm that the Q1 is standing steadily, its arms can move freely "
                                        "and you can reach the emergency stop."},
+            "replay_mode": {"type": "string", "title": "Target motion mode",
+                            "enum": ["custom_upper", "walk_run"], "default": "custom_upper",
+                            "description": "Choose custom_upper (BIPED_CUSTOM_UPPER) before play_replay, "
+                                           "or walk_run (BIPED_WALK_RUN) to return to normal standing/walking."},
             "clip_name": {"type": "string", "title": "Replay clip name", "maxLength": 32,
                           "description": "Optional name (1 to 32 letters, digits, underscores or hyphens) to save or play a local variable-speed clip. Leave blank to use the latest clip."},
             "speed_scale": {"type": "number", "title": "Replay speed scale",
@@ -136,6 +146,7 @@ class ActionRecordingCard:
                                  "description": "Enter the exact resource_key from list_recordings, e.g. Wave. "
                                                 "Omit the timestamp and .csv suffix."},
             "confirm_delete": {"type": "boolean", "title": "Confirm permanent deletion",
+                               "enum": [False, True],
                                "description": "Delete the named recording from the Q1. This cannot be undone."},
         })
         schema["x-is-dangerous"] = True
@@ -150,11 +161,16 @@ class ActionRecordingCard:
                             "pending_flags": {"body_control_reserved": True}}
         for action in SESSION_START_ACTIONS:
             schema["x-action-params"][action]["required"] = ["confirm"]
+        schema["x-action-params"]["switch_replay_mode"]["required"] = ["replay_mode", "confirm"]
         for action in ("delete_recording", "rename_recording", "delete_replay"):
             schema["x-action-params"][action]["required"] = actions[action][0]
         schema["allOf"] = [
-            {"if": {"properties": {"action": {"enum": list(SESSION_START_ACTIONS)}}, "required": ["action"]},
+            {"if": {"properties": {"action": {"enum": list(CONFIRM_ACTIONS)}}, "required": ["action"]},
              "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}}},
+            {"if": {"properties": {"action": {"const": "switch_replay_mode"}}, "required": ["action"]},
+             "then": {"required": ["replay_mode", "confirm"],
+                      "properties": {"replay_mode": {"enum": ["custom_upper", "walk_run"]},
+                                     "confirm": {"const": True}}}},
             {"if": {"properties": {"action": {"const": "delete_recording"}}},
              "then": {"required": ["target_recording", "confirm_delete"],
                       "properties": {"confirm_delete": {"const": True}, "target_recording": {"minLength": 1}}}},
@@ -542,9 +558,9 @@ class ActionRecordingCard:
         return {**result, "state": state, "execution_confirmed": False}
 
     def dispatch(self, action, args):
-        if action in SESSION_START_ACTIONS and (not isinstance(args, dict) or args.get("confirm") is not True):
+        if action in CONFIRM_ACTIONS and (not isinstance(args, dict) or args.get("confirm") is not True):
             return {**self._reject("Check that the area is safe, then pass confirm=true as a boolean "
-                                   "to start recording or playback."),
+                                   "to start recording, playback or mode switching."),
                     "code": "CONFIRM_REQUIRED", "action": action, "execution_confirmed": False}
         if not isinstance(args, dict):
             return self._reject("Card arguments must be a JSON object.")
@@ -632,6 +648,23 @@ class ActionRecordingCard:
                           "play_replay": "play",
                           "delete_replay": "delete_clip"}[action]
                 return self._replay.dispatch(mapped, args)
+            finally:
+                self._operation.release()
+        if action == "switch_replay_mode":
+            mode_key = args.get("replay_mode")
+            if not isinstance(mode_key, str) or mode_key not in REPLAY_MODES:
+                return self._reject("Select replay_mode as custom_upper or walk_run.")
+            if not self._operation.acquire(blocking=False):
+                return self._reject("The previous operation is still in progress.")
+            try:
+                with self._lock:
+                    if self._session is not None:
+                        return self._reject("A library recording or playback session is active or unconfirmed. "
+                                            "End it before switching motion modes.")
+                if self._replay_busy():
+                    return self._reject("Local variable-speed capture or replay is active or unconfirmed. "
+                                        "Call stop_replay before switching motion modes.")
+                return self._motion_link.request("replay_mode", REPLAY_MODES[mode_key], 18.0)
             finally:
                 self._operation.release()
         if action not in ("list_recordings", "start_recording", "finish_and_save_recording", "play_recording",

@@ -102,13 +102,17 @@ class RecordingCardTests(unittest.TestCase):
         schema = tool["inputSchema"]
         confirm = schema["properties"]["confirm"]
         self.assertEqual(confirm["type"], "boolean")
+        self.assertEqual(confirm["enum"], [False, True])
         self.assertNotIn("default", confirm)
+        self.assertEqual(schema["properties"]["confirm_delete"]["enum"], [False, True])
         self.assertNotIn("confirm", tool["configSchema"]["properties"])
         self.assertNotIn("confirm", schema["required"])
-        starts = {"start_recording", "play_recording", "play_replay"}
+        starts = {"start_recording", "play_recording", "play_replay", "switch_replay_mode"}
         for action, spec in schema["x-action-params"].items():
             self.assertEqual("confirm" in spec["params"], action in starts)
-            if action in starts:
+            if action == "switch_replay_mode":
+                self.assertEqual(spec["required"], ["replay_mode", "confirm"])
+            elif action in starts:
                 self.assertEqual(spec["required"], ["confirm"])
         condition = next(rule for rule in schema["allOf"] if "confirm" in rule["then"]["required"])
         self.assertEqual(set(condition["if"]["properties"]["action"]["enum"]), starts)
@@ -117,7 +121,7 @@ class RecordingCardTests(unittest.TestCase):
     def test_unconfirmed_starts_never_contact_the_worker(self):
         self.card.robot = Mock(wraps=self.vendor)
         self.call("config", resource_key="demo-1", confirm=True)
-        for action in ("start_recording", "play_recording", "play_replay"):
+        for action in ("start_recording", "play_recording", "play_replay", "switch_replay_mode"):
             for args in ({}, {"confirm": False}, {"confirm": None}, {"confirm": "true"},
                          {"confirm": 1}, {"confirm": []}, {"confirm": {}}, {"confirm_delete": True}):
                 with self.subTest(action=action, args=args):
@@ -939,6 +943,23 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
         self.assertEqual(play_call[2]["clip_name"], "Wave-1")
         self.assertEqual(self.call("delete_replay", clip_name="Wave-1")["state"], "rejected")
         self.assertEqual(self.call("delete_replay", clip_name="Wave-1", confirm_delete=True)["state"], "deleted")
+
+    def test_switch_replay_mode_forwards_target_and_respects_busy_sessions(self):
+        self.link.request = Mock(return_value={"state": "ready", "accepted": True, "mode_value": 1014})
+        self.assertEqual(self.call("switch_replay_mode", replay_mode="passive", confirm=True)["state"], "rejected")
+        self.link.request.assert_not_called()
+        res = self.call("switch_replay_mode", replay_mode="custom_upper", confirm=True)
+        self.assertEqual(res["state"], "ready")
+        self.assertEqual(self.link.request.call_args.args[:2], ("replay_mode", 1014))
+        res_back = self.call("switch_replay_mode", replay_mode="walk_run", confirm=True)
+        self.assertEqual(res_back["state"], "ready")
+        self.assertEqual(self.link.request.call_args.args[:2], ("replay_mode", 1002))
+        self.replay_link.state = "playing"
+        self.assertEqual(self.call("switch_replay_mode", replay_mode="walk_run", confirm=True)["state"], "rejected")
+        self.replay_link.state = "idle"
+        self.assertTrue(self.call("start_recording", confirm=True)["accepted"])
+        self.assertEqual(self.call("switch_replay_mode", replay_mode="custom_upper", confirm=True)["state"], "rejected")
+        self.assertTrue(self.call("finish_and_save_recording")["save_confirmed"])
 
 
 if __name__ == "__main__":

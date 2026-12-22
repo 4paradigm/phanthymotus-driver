@@ -239,6 +239,45 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(sent[-1][2]["state"], "rejected")
         self.assertIsNone(session.tracker)
 
+    def test_replay_mode_switches_between_walk_run_and_custom_upper_and_blocks_while_busy(self):
+        transport, sent, motion = FakeTransport(mode=1002), [], Mock()
+        motion.state = {"busy": False}
+        session = LinkSession(transport, sent.append, motion)
+        session.replay = Mock(playing=False, capture=None)
+        deadline = time.monotonic() + 10
+
+        session.handle("replay_mode", "m1", 1014, deadline)
+        self.assertEqual(sent[-1][2]["state"], "ready")
+        self.assertEqual(sent[-1][2]["mode"], "BIPED_CUSTOM_UPPER")
+        self.assertEqual(transport.calls, [("mode", 1014)])
+
+        session.handle("replay_mode", "m2", 1014, deadline)
+        self.assertTrue(sent[-1][2]["already_in_mode"])
+        self.assertEqual(transport.calls, [("mode", 1014)])
+
+        session.handle("replay_mode", "m3", 1002, deadline)
+        self.assertEqual(sent[-1][2]["state"], "ready")
+        self.assertEqual(sent[-1][2]["mode"], "BIPED_WALK_RUN")
+        self.assertEqual(transport.calls, [("mode", 1014), ("mode", 1002)])
+
+        transport.mode = 1005
+        transport.calls.clear()
+        session.handle("replay_mode", "m4", 1014, deadline)
+        self.assertEqual(sent[-1][2]["state"], "ready")
+        self.assertEqual(transport.calls, [("mode", 1002), ("mode", 1014)])
+
+        session.replay.playing = True
+        session.handle("replay_mode", "m5", 1002, deadline)
+        self.assertEqual(sent[-1][2]["error"], "upper_replay_busy")
+        session.replay.playing = False
+        session.replay.capture = []
+        session.handle("replay_mode", "m6", 1002, deadline)
+        self.assertEqual(sent[-1][2]["error"], "upper_replay_busy")
+        session.replay.capture = None
+        motion.state = {"busy": True}
+        session.handle("replay_mode", "m7", 1002, deadline)
+        self.assertEqual(sent[-1][2]["state"], "busy")
+
 
 def fake_link(domain, conn, cancelled):
     """A link process without ROS: one battery sample, then scripted answers."""
