@@ -357,6 +357,18 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
     return Handler
 
 
+_ANNOUNCEMENTS: dict = {}
+
+
+def announce_now(driver_id: str) -> None:
+    """Ask Agent Core to re-read a driver's tool schemas immediately."""
+    announce = _ANNOUNCEMENTS.get(driver_id)
+    if announce is None and len(_ANNOUNCEMENTS) == 1:
+        announce = next(iter(_ANNOUNCEMENTS.values()))
+    if announce is not None:
+        announce()
+
+
 def start_registration(
     port: int,
     config: dict,
@@ -378,6 +390,18 @@ def start_registration(
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
+
+    def announce_now():
+        # Re-announce at once so Agent Core re-reads the tool schemas; a card
+        # whose definitions changed does not have to wait for the next beat.
+        try:
+            request = urllib.request.Request(f"{url}/api/mcp", data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(request, timeout=3, context=context):
+                pass
+        except Exception:
+            pass
+
+    _ANNOUNCEMENTS[driver_id] = announce_now
 
     def loop():
         announced = False

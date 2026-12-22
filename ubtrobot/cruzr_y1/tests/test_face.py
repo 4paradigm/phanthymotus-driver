@@ -132,18 +132,16 @@ class FaceCardTests(FaceCase):
         with open(self.registry, 'w') as handle:
             json.dump(['zz_uploaded'], handle)
         card = self.card({'custom': ['zz_configured']})
-        listed = card.dispatch('list', {})
-        self.assertEqual(('idle', list(BUILTIN + ('zz_configured', 'zz_uploaded'))), (listed['state'], listed['expressions']))
-        self.assertEqual(['zz_configured', 'zz_uploaded'], listed['custom'])
         info = card.dispatch('info', {})
-        self.assertEqual(listed['expressions'], info['expressions'])
+        self.assertEqual(('idle', list(BUILTIN + ('zz_configured', 'zz_uploaded'))), (info['state'], info['expressions']))
+        self.assertEqual('unknown_action', card.dispatch('list', {})['error'])
         self.assertEqual(list(RESERVED), info['reserved'])
         self.assertEqual(('ready', 'idle'), (card.dispatch('start', {})['state'], card.dispatch('start', {})['expressing']))
         self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
         self.assertEqual('error', card.dispatch('wave', {})['state'])
         with open(self.registry, 'w') as handle:
             handle.write('{"not": "a list"}')
-        self.assertEqual(list(BUILTIN + ('zz_configured',)), self.card({'custom': ['zz_configured']}).dispatch('list', {})['expressions'])
+        self.assertEqual(list(BUILTIN + ('zz_configured',)), self.card({'custom': ['zz_configured']}).dispatch('info', {})['expressions'])
 
     def test_show_rejects_names_outside_the_list_before_any_io(self):
         for expression in ('boot', 'e_stop', 'zz_unknown', 'task_normal.mp4', '', None, 3, ['default']):
@@ -174,8 +172,9 @@ class FaceCardTests(FaceCase):
         self.assertEqual(('PUT', '/face/files/zz_demo', 'Bearer ' + TOKEN), (method, target, authorization))
         self.assertEqual(mp4(), body)
         self.assertEqual(['zz_demo'], card.registered())
-        self.assertIn('zz_demo', card.dispatch('list', {})['expressions'])
-        self.assertEqual('completed', card.dispatch('show', {'expression': 'zz_demo'})['state'])
+        self.assertTrue(result['shown'])
+        self.assertEqual(('face.express', {'expression': 'zz_demo'}), card.worker.calls[-1])
+        self.assertIn('zz_demo', card.dispatch('info', {})['expressions'])
 
     def test_upload_rejects_bad_names_files_and_clips_without_calling_the_helper(self):
         card, path = self.card(), self.uploaded(mp4())
@@ -185,7 +184,7 @@ class FaceCardTests(FaceCase):
                  ({'file': path + '.missing', 'name': 'zz_x'}, 'face_file_unreadable')]
         for args, message in cases:
             with self.subTest(args=args):
-                self.assertEqual(message, card.dispatch('upload', args)['error'])
+                self.assertTrue(card.dispatch('upload', args)['error'].startswith(message))
         for label, data in {'not_mp4': b'RIFF' + bytes(64), 'wide': mp4(width=640, height=480), 'long': mp4(frames=301)}.items():
             with self.subTest(label=label):
                 self.assertEqual('error', card.dispatch('upload', {'file': self.uploaded(data), 'name': 'zz_x'})['state'])
@@ -256,6 +255,38 @@ class FaceCardTests(FaceCase):
         self.assertEqual('没有可删除的表情', properties['target']['oneOf'][0]['title'])
         self.assertEqual('face_expression_not_deletable', self.card().dispatch('delete', {'target': 'none'})['error'])
 
+    def test_upload_derives_the_name_from_the_file_when_none_is_given(self):
+        path = self.uploaded(mp4())
+        card = self.card()
+        result = card.dispatch('upload', {'file': path, 'name': ''})
+        self.assertEqual(('completed', 'clip'), (result['state'], result['expression']))
+        self.assertEqual('/face/files/clip', FakeHelper.seen[0][1])
+        os.rename(path, os.path.join(UPLOAD_DIR, 'My Clip (2).MP4'))
+        result = card.dispatch('upload', {'file': os.path.join(UPLOAD_DIR, 'My Clip (2).MP4'), 'name': ''})
+        self.assertEqual('my_clip_2', result['expression'])
+        self.assertIn('face_name_invalid', card.dispatch('upload', {'file': path, 'name': 'Bad-Name'})['error'])
+
+    def test_upload_does_not_show_the_new_expression_during_an_estop(self):
+        path = self.uploaded(mp4())
+        card = self.card(safety={'estop': True, 'fault': False})
+        result = card.dispatch('upload', {'file': path, 'name': 'zz_demo'})
+        self.assertEqual(('completed', False), (result['state'], result['shown']))
+        self.assertEqual(['zz_demo'], card.registered())
+        self.assertNotIn('face.express', [method for method, _ in card.worker.calls])
+
+    def test_upload_and_delete_ask_agent_core_to_reread_the_tool_definitions(self):
+        with patch.dict(face.vendor_runtime._ANNOUNCEMENTS, {'ubtrobot-cruzr-y1-driver': Mock()}) as registrations:
+            path = self.uploaded(mp4())
+            card = self.card()
+            card.dispatch('upload', {'file': path, 'name': 'zz_demo'})
+            registrations['ubtrobot-cruzr-y1-driver'].assert_called_once()
+            with open(self.registry, 'w') as handle:
+                json.dump(['zz_gone'], handle)
+            card.dispatch('delete', {'target': 'zz_gone'})
+            self.assertEqual(2, registrations['ubtrobot-cruzr-y1-driver'].call_count)
+            card.dispatch('upload', {'file': path, 'name': 'default'})
+            self.assertEqual(2, registrations['ubtrobot-cruzr-y1-driver'].call_count)
+
     def test_custom_names_are_validated_when_the_card_is_built(self):
         self.assertEqual(BUILTIN + ('zz_demo', 'hello_2'), self.card({'custom': ['zz_demo', 'hello_2']}).allowed)
         schema = self.card().get_tool()
@@ -266,7 +297,7 @@ class FaceCardTests(FaceCase):
         self.assertEqual(['file', 'name'], upload)
         self.assertEqual(('file', 'mcp'), (schema['inputSchema']['properties']['file']['format'],
                                          schema['inputSchema']['properties']['file']['uploadTo']))
-        for action in ('start', 'info', 'list', 'show', 'upload', 'delete', 'stop'):
+        for action in ('start', 'info', 'show', 'upload', 'delete', 'stop'):
             self.assertNotIn('confirm_motion', schema['inputSchema']['x-action-params'][action]['params'])
         for custom in ('zz_demo', ['e_stop'], ['boot'], ['task_normal'], ['a-b'], ['Demo'], ['x.mp4'], [''], ['a', 'a'], [1], ['x' * 33]):
             with self.subTest(custom=custom), self.assertRaisesRegex(ValueError, 'face_custom_names_invalid'):

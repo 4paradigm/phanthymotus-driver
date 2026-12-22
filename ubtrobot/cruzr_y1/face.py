@@ -9,6 +9,7 @@ import os
 import re
 import urllib.error
 import urllib.request
+from common import vendor_runtime
 from common.vendor_runtime import tool, action_schema
 
 BUILTIN = ('default', 'task_normal', 'task_paused', 'abnormal')
@@ -17,6 +18,7 @@ LABELS = {'default': '待机', 'task_normal': '任务进行中', 'task_paused': 
 # must never show, overwrite or delete them.
 RESERVED = ('boot', 'charging', 'full_battery', 'low_battery', 'e_stop', 'fault')
 NAME = re.compile(r'[a-z0-9_]{1,32}')
+NAME_RULE = '名称只能由小写字母、数字和下划线组成，长度 1 到 32，且不能使用原厂保留的名称'
 MAX_BYTES = 2 * 1024 * 1024
 UPLOAD_DIR = os.environ.get('FILE_INTAKE_DIR', '/work/uploads')
 REGISTRY_FILE = os.environ.get('CRUZR_Y1_FACE_REGISTRY', '/opt/phanthy-motus/data/cruzr_y1/face-custom.json')
@@ -108,8 +110,9 @@ def helper(method, name, body=None):
 
 
 class FacePlugin:
-    def __init__(self, config, worker):
+    def __init__(self, config, worker, driver_id='ubtrobot-cruzr-y1-driver'):
         self.worker = worker
+        self.driver_id = driver_id
         self.registry_file = config.get('registry_file') or REGISTRY_FILE
         custom = config.get('custom', [])
         if not isinstance(custom, list) or any(not isinstance(name, str) or not NAME.fullmatch(name) for name in custom):
@@ -141,9 +144,8 @@ class FacePlugin:
         schema = action_schema({
             'start': ([], '检查表情屏服务是否可用；不改变表情。'),
             'info': ([], '读取表情屏报告的状态，以及允许显示的表情列表。'),
-            'list': ([], '列出当前所有表情：内置表情和已上传的自定义表情。'),
             'show': (['expression'], '从下拉列表中选择一个表情，在头部表情屏上显示，直到被替换。'),
-            'upload': (['file', 'name'], '上传一个自定义表情动画，添加到表情屏并加入表情列表。文件必须是 H.264 编码的正方形 mp4，不超过 2 MB、10 秒；名称只含小写字母、数字和下划线。上传后刷新画布，新的表情才会出现在下拉列表里。'),
+            'upload': (['file', 'name'], '上传一个自定义表情动画，添加到表情屏并立即显示。文件必须是 H.264 编码的正方形 mp4，不超过 2 MB、10 秒。名称可以留空，留空时按文件名生成；名称只含小写字母、数字和下划线。'),
             'delete': (['target'], '从下拉列表中选择一个已上传的自定义表情并删除。内置表情不能删除。删除后刷新画布，下拉列表才会更新。'),
             'stop': ([], '关闭卡片；不改变表情。')},
             {'expression': {'type': 'string', 'enum': expressions,
@@ -155,8 +157,8 @@ class FacePlugin:
                         'description': '要删除的自定义表情。'},
              'file': {'type': 'string', 'format': 'file', 'accept': '.mp4', 'uploadTo': 'mcp',
                       'description': '要上传的动画文件，mp4 格式。'},
-             'name': {'type': 'string', 'pattern': '^[a-z0-9_]{1,32}$',
-                      'description': '上传后的表情名称，只含小写字母、数字和下划线，不能与已有表情重名。'}})
+             'name': {'type': 'string', 'pattern': '^[a-z0-9_]{0,32}$',
+                      'description': '上传后的表情名称，只含小写字母、数字和下划线，不能与已有表情重名。留空时按文件名生成。'}})
         schema.update({'x-resource': 'face', 'x-is-dangerous': False})
         return tool('face', 'actuator', 'Y1 头部表情屏：从下拉列表显示或删除表情，上传自定义表情动画。急停或故障期间不更换表情。', schema)
 
@@ -166,6 +168,10 @@ class FacePlugin:
     def stop(self):
         return {'state': 'idle'}
 
+    def _announce(self):
+        # The dropdowns are built from the tool definition, so ask for a refresh.
+        vendor_runtime.announce_now(self.driver_id)
+
     def _safety_clear(self):
         safety = self.worker.call('estop.latest')
         if safety.get('estop') is True or safety.get('fault') is True:
@@ -174,9 +180,6 @@ class FacePlugin:
     def dispatch(self, action, args):
         if action == 'stop':
             return {'state': 'idle'}
-        if action == 'list':
-            return {'state': 'idle', 'expressions': list(self.allowed), 'builtin': list(BUILTIN),
-                    'custom': [name for name in self.allowed if name not in BUILTIN]}
         if action in ('start', 'info'):
             try:
                 status = self.worker.call('face.status')
@@ -197,9 +200,17 @@ class FacePlugin:
                 self.worker.call('face.express', expression=expression)
                 return {'state': 'completed', 'expression': expression}
             if action == 'upload':
-                name, path = args.get('name'), args.get('file')
-                if not isinstance(name, str) or not NAME.fullmatch(name) or name in RESERVED:
-                    raise ValueError('face_name_invalid')
+                name, path = args.get('name') or '', args.get('file')
+                if not isinstance(name, str) or (name and not NAME.fullmatch(name)):
+                    raise ValueError('face_name_invalid:' + NAME_RULE)
+                if not name:
+                    if not isinstance(path, str):
+                        raise ValueError('face_file_path_invalid')
+                    name = re.sub(r'[^a-z0-9]+', '_', os.path.basename(path).rsplit('.', 1)[0].lower()).strip('_')[:32]
+                    if not name:
+                        raise ValueError('face_name_invalid:' + NAME_RULE)
+                if name in RESERVED:
+                    raise ValueError('face_name_invalid:' + NAME_RULE)
                 if name in self.allowed:
                     raise ValueError('face_name_already_used')
                 if not isinstance(path, str) or not path.startswith(UPLOAD_DIR.rstrip(os.sep) + os.sep):
@@ -214,7 +225,18 @@ class FacePlugin:
                 if reply.get('ok') is not True:
                     raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
                 self.register(self.registered() + [name])
-                return {'state': 'completed', 'expression': name, **details}
+                self._announce()
+                # Show the new expression right away, unless a vendor safety
+                # screen must stay visible.
+                shown = False
+                try:
+                    self._safety_clear()
+                    self.worker.call('face.express', expression=name)
+                    shown = True
+                except RuntimeError as exc:
+                    if str(exc) != 'face_safety_expression_active':
+                        raise
+                return {'state': 'completed', 'expression': name, 'shown': shown, **details}
             if action == 'delete':
                 expression = args.get('target')
                 if not isinstance(expression, str) or expression not in self.registered() or expression in self.configured:
@@ -223,6 +245,7 @@ class FacePlugin:
                 if reply.get('ok') is not True:
                     raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
                 self.register([name for name in self.registered() if name != expression])
+                self._announce()
                 # Leave no reference to a file that no longer exists, unless a
                 # vendor safety screen must stay visible.
                 try:
