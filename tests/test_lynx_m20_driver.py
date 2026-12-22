@@ -246,8 +246,8 @@ class LynxM20ContractTests(unittest.TestCase):
                                  dispatch("info"))
                 nodes.core.errors.return_value = {}
                 self.assertEqual("running", dispatch("info")["state"])
-                for action in ("stop", "info"):
-                    self.assertEqual({"state": "idle", "stream_state": "stopping"}, dispatch(action))
+                self.assertEqual({"state": "stopping", "stream_state": "stopping"}, dispatch("stop"))
+                self.assertEqual({"state": "stopping", "stream_state": "stopping"}, dispatch("info"))
                 self.assertEqual("error", dispatch("start")["state"])
                 worker.assert_called_once()
                 worker.return_value.is_alive.return_value = False
@@ -512,6 +512,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.nodes.core = SimpleNamespace(errors=dict)
         self.nodes.native = protocol.BasicServerClient({})
         self.nodes.streams = {"lidar": {"topic": "/core/lidar", "robot_topic": "/LIDAR/POINTS"}}
+        self.nodes.derived_streams = {}
 
     def test_replayed_cloud_goes_stale_and_reset_needs_progress(self):
         publisher = Mock()
@@ -550,6 +551,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
     def _attach_odom(self, *, is_pro=False):
         nodes = self.nodes
         nodes.is_pro = is_pro
+        nodes.derived_streams = {}
         nodes.streams["motion_info"] = {"topic": "/core/motion_info", "robot_topic": "/MOTION_INFO"}
         nodes.core.create_publisher = Mock()
         with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}):
@@ -597,7 +599,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
                 flush()
             sample = nodes.values["odom"]
             self.assertEqual((now + offset, origin), (sample["stamp_ms"], sample["vendor"]["stamp_source"]))
-            self.assertEqual(origin, nodes.odom.dispatch("info", {})["odom_interface"]["timing"]["stamp_source"])
+            self.assertEqual({}, nodes.odom.dispatch("info", {})["odom_interface"].get("timing", {}))
             self.assertTrue(is_fresh(sample, now, 3000))
             self.assertFalse(is_fresh(sample, now + 4500, 3000))
             if sec * 1000 > now:

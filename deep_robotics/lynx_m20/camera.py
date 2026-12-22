@@ -176,7 +176,7 @@ class M20CameraPlugin:
             if self._thread and self._thread.is_alive():
                 if action == "start":
                     return dict(state="error", stream_state="stopping", error="相机仍在停止")
-                return dict(state="idle", stream_state="stopping")
+                return dict(state="stopping", stream_state="stopping")
             return dict(state="ready", stream_state="idle") if action == "info" else dict(state="idle")
         failure = self.core.errors().get(self.topic) or self._publish_failure
         if failure:

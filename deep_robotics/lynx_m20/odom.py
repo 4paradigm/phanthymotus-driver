@@ -22,8 +22,10 @@ class M20OdomPlugin:
         self._string_type = String
         topic = f"/{namespace}/lynx_m20/state/odom"
         self.topic_out = [{"topic": topic, "format": "state/odom"}]
-        nodes.streams[self.PREFIX] = dict(self.topic_out[0], robot_topic=nodes.streams["motion_info"]["robot_topic"])
+        self.stream = dict(self.topic_out[0], robot_topic=nodes.streams["motion_info"]["robot_topic"])
+        nodes.derived_streams[self.PREFIX] = self.stream
         self.publisher = nodes.core.create_publisher(String, topic, 10)
+        self._odom_interface = build_interface(provides=["vx", "vy", "wz"], rate_hz=self.RATE_HZ)
         # The timer and motion subscription share the node's mutually exclusive callback group.
         self._twists = []
         nodes.robot.create_timer(1 / self.RATE_HZ, self._publish_window)
@@ -64,15 +66,11 @@ class M20OdomPlugin:
     def dispatch(self, action, args):
         if action == "stop":
             return {"state": "idle"}
-        sample, status = self.nodes.stream_snapshot(self.PREFIX)
-        # Report the last published sample's clock, with receipt time as the initial fallback.
-        source = sample["vendor"]["stamp_source"] if sample else "received"
-        interface = build_interface(provides=["vx", "vy", "wz"], rate_hz=self.RATE_HZ,
-                                    timing={"stamp_source": source})
+        _, status = self.nodes.stream_snapshot(self.PREFIX)
         stream_state = "running" if status["state"] == "fresh" else status["state"]
         state = {"info": "ready", "start": "running"}.get(action, stream_state)
-        result = dict(self.nodes.streams[self.PREFIX], state=state, stream_state=stream_state,
-                      stream_status={self.PREFIX: status}, topic_out=self.topic_out, odom_interface=interface)
+        result = dict(self.stream, state=state, stream_state=stream_state,
+                      stream_status={self.PREFIX: status}, topic_out=self.topic_out, odom_interface=self._odom_interface)
         if "error" in status:
             result.update(state="error", error=status["error"])
         return result

@@ -45,10 +45,10 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
 - 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
 - 三张原生状态卡只读心跳缓存的 `1002/4`、`1002/5`、`1002/6` 原协议报文，无独立输出端口。满 3 秒后查询返回 `stale`。聚合快照 `state.basic_server.reports` 保留最后一次有效报文，`stale_reports` 列出过期的上报键。错误或全空上报立即清除对应报文，并记入 `report_errors`。单次响应超时保留缓存，连续两次超时或 TCP 断开时清空缓存，下一次请求重连并等待新上报。
-- 前后相机默认启用，可通过 `config.yaml` 的 `camera_front.enabled` 和 `camera_rear.enabled` 分别关闭。禁用后不注册该卡及其发布器。启用的相机在卡片启动时才拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。编码上限为 30 FPS，低帧率输入不补帧。等首帧时返回 `loading`，重复启动不延长等待时间。断流后自动重连。停止时工作线程尚未退出会返回 `stream_state=stopping`。
+- 前后相机默认启用，可通过 `config.yaml` 的 `camera_front.enabled` 和 `camera_rear.enabled` 分别关闭。禁用后不注册该卡及其发布器。启用的相机在卡片启动时才拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。编码上限为 30 FPS，低帧率输入不补帧。等首帧时返回 `loading`，重复启动不延长等待时间。断流后自动重连。停止时工作线程尚未退出会返回 `state=stopping` 和 `stream_state=stopping`。
 - 相机 `info` 在启动前即可返回 `motus.camera/1` 声明。视场角未标定，`half_fov_rad` 为 `null`，`source` 为 `unknown`。`info.power_on` 表示电源状态，缺少有效上报时为 `null`。
 - **Standard 和 Pro** 均提供 `odom` 速度卡，复用 `/MOTION_INFO` 订阅（[官方标称 20 Hz](https://developer.deeprobotics.cn/docs/m20/guide/communication/ros2-dds/)），按 10 Hz 输出 `/<ns>/lynx_m20/state/odom`（`motus.odom/1`）。每 100 ms 对前向、侧向速度（m/s）和偏航角速度（rad/s）分别取均值，未测轴为 `null`，空窗口不发消息。`vendor.samples` 记录有效帧数。速度流独立于 `/ODOM`，状态见 `state.stream_status.odom`。
-- 速度流使用窗口内最后一条有效帧的时间。机器人时间超出偏差范围、晚于接收时间或缺失时，回退到该帧的接收时间。`info.odom_interface.timing.stamp_source` 反映最近输出的时间来源，首帧前为 `received`，每帧以 `vendor.stamp_source` 为准。
+- 速度流使用窗口内最后一条有效帧的时间。机器人时间超出偏差范围、晚于接收时间或缺失时，回退到该帧的接收时间。`vendor.stamp_source` 在每个样本中记录实际采用的 `robot` 或 `received` 来源。由于来源可能逐帧回退，`info.odom_interface` 不声明固定的 `timing.stamp_source`。
 - **仅 Pro** 注册原始位姿卡 `odometry` 和导航卡 `navigation`。`odometry` 将本体 `/ODOM` 转发到 Core 域 42 的 `/<ns>/lynx_m20/odometry`（`data/odometry`），状态见 `state.stream_status.odometry`。仅 Pro 的速度样本附带 `vendor.localization`。定位上报异常时，`report_state` 标明原因，定位码和置信度置空，速度照常发布。
 
 ### 原生状态与 ROS 数据来源

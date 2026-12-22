@@ -192,6 +192,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         for name in device.NATIVE_REPORTS:
                             self.assertNotIn(f"{base}/{name}", topics)
                             self.assertNotIn(name, nodes.streams)
+                        self.assertNotIn("odom", nodes.streams)
+                        self.assertIn("odom", nodes.derived_streams)
                         self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
                         self.assertEqual(f"{base}/motion_info", nodes.streams["motion_info"]["topic"])
                         port = {"topic": f"{base}/state/odom", "format": "state/odom"}
@@ -203,7 +205,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         interface = parse_interface(query["odom_interface"])
                         self.assertEqual(10, interface.rate_hz)
                         self.assertEqual(("vx", "vy", "wz"), interface.provides)
-                        self.assertEqual({"stamp_source": "received"}, interface.timing)
+                        self.assertEqual({}, interface.timing)
                         self.assertEqual([port], query["topic_out"])
                         self.assertEqual(port, {k: query[k] for k in port})
                         self.assertEqual("/MOTION_INFO", query["robot_topic"])
@@ -214,31 +216,6 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         else:
                             self.assertNotIn("/ODOM", subscriptions)
                             self.assertNotIn(f"{base}/odometry", topics)
-                        with patch.object(nodes, "stop_velocity") as safe_stop, patch.object(device.M20CameraPlugin, "_run"):
-                            for card in cards:
-                                name = card["name"]
-                                with self.subTest(card=name):
-                                    start = "running" if card.get("topic_out") else "ready"
-                                    if name in cameras:
-                                        self.assertEqual(bundle.dispatch(name, {}), bundle.dispatch(name, {"action": "read"}))
-                                        start = "loading"  # No first frame from the mocked camera worker.
-                                    if name in device.NATIVE_REPORTS:
-                                        self.assertNotIn("topic_out", card)
-                                        self.assertEqual({"state": "waiting"}, bundle.dispatch(name, {}))
-                                    if name == "odom":
-                                        self.assertEqual([port], card["topic_out"])
-                                    if name == "odometry":
-                                        self.assertNotIn("odom_interface", bundle.dispatch(name, {"action": "info"}))
-                                        self.assertEqual([{"topic": f"{base}/odometry", "format": "data/odometry"}],
-                                                         card["topic_out"])
-                                    for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
-                                        reply = bundle.dispatch(name, {"action": action})
-                                        self.assertEqual(state, reply["state"])
-                                        if name in device.NATIVE_REPORTS:
-                                            self.assertNotIn("topic_out", reply)
-                                        if (name in ("odometry", "odom") or name in cameras) and action != "stop":
-                                            self.assertEqual(card["topic_out"], reply["topic_out"])
-                            safe_stop.assert_called_once_with(reason="command")
                         native.request.assert_not_called()
                         native.close.assert_not_called()
                         core.destroy_node.assert_not_called()

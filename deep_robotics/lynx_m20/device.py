@@ -111,6 +111,7 @@ class M20Nodes:
         self._received_at = {}
         self._publish_errors = {}
         self.streams = {}
+        self.derived_streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
         self._motion_condition = threading.Condition(threading.Lock())
@@ -460,7 +461,8 @@ class M20Nodes:
         errors = self.core.errors()
         with self.lock:
             now = time.monotonic()
-            statuses = {key: self._stream_status(key, now, errors) for key in self.streams}
+            streams = {**self.streams, **self.derived_streams}
+            statuses = {key: self._stream_status(key, now, errors) for key in streams}
             values = dict(self.values, stream_status=statuses)
         if errors:
             values["publish_errors"] = errors
@@ -472,7 +474,7 @@ class M20Nodes:
         return values
 
     def _stream_status(self, key, now, errors):
-        stream = self.streams[key]
+        stream = self.streams.get(key) or self.derived_streams[key]
         received_at = self._received_at.get(key)
         age = None if received_at is None else round(max(0, now - received_at), 3)
         if failure := errors.get(stream["topic"]) or self._publish_errors.get(key):
@@ -533,7 +535,7 @@ class M20StatePlugin:
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
         result.extend(
             tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=self._topic_out(key))
-            for key in self.nodes.streams if key != M20OdomPlugin.PREFIX
+            for key in self.nodes.streams
         )
         result.extend(tool(name, "sensor", description) for name, (_, description) in NATIVE_REPORTS.items())
         result.extend([
