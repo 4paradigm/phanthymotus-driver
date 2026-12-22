@@ -11,6 +11,8 @@ from urllib.parse import quote
 from hikvision_client import positive_id
 
 MAX_FRAME = 8 * 1024 * 1024
+# Physical input behind each card's channel family. Thermal can extend this map.
+CAMERA_INPUTS = {"inspection_camera": 1}
 
 
 def video_settings(cfg, *, require_transport=True):
@@ -31,7 +33,7 @@ def video_settings(cfg, *, require_transport=True):
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("invalid RTSP port")
     channel = positive_id(cfg.get("rtsp_channel_id"))
-    if cfg.get("camera_name") != "inspection_camera" or channel // 100 != 1:
+    if CAMERA_INPUTS.get(cfg.get("camera_name")) != channel // 100:
         raise ValueError("RTSP channel does not belong to this physical camera")
     return settings, host, port, channel
 
