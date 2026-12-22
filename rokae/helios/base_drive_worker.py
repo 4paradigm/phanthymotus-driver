@@ -24,12 +24,14 @@ from rokae.helios.relative_move_worker import RATE_HZ, WAKE_MAX_S, WAKE_S, Stopp
 log = shared.log
 
 # The base wakes its motors and steers its wheels first (up to 2.7 s on the robot) and discards the
-# command meanwhile. It counts as started once its speed along the move reaches START_FRACTION of
-# the speed it should reach: a fixed 1.5 deg threshold was tripped by the wheels steering, up to
-# 2 s before the turn itself began. The floors keep feedback noise at rest from starting the clock.
-START_FRACTION = 0.5
-START_MIN = {"linear": 0.01, "angular": math.radians(1)}
-START_MAX = {"linear": 0.2, "angular": math.radians(20)}  # fast moves: do not wait out the ramp
+# command meanwhile. The start is read back from the ramp: every step of the odometry (1 cm, about
+# 1.7 deg) dates it once by the calibrated ramp, and the median counts. The robot's ramp repeats
+# within a few hundredths of a second; a speed threshold dated the start up to 0.4 s late and was
+# behind most of the scatter between runs.
+START_PROGRESS = {"linear": 0.1, "angular": math.radians(10)}  # dated when this far, at most
+START_SHARE = 0.4  # or at this share of the progress expected when the speed is zeroed
+START_STEP = {"linear": 0.005, "angular": math.radians(0.5)}  # smaller changes are no step
+START_PAUSE_S = 0.4  # standing still this long after a step: that was the wheels steering
 START_GRACE_S = 5.0  # no start seen: the clock starts anyway
 SPEED_WINDOW_S = 0.15
 # The axis with more tolerance units to cover decides the command time of a combined move.
@@ -41,8 +43,8 @@ SETTLE_WINDOW_S, SETTLE_LIMIT_S = 0.4, 6.0  # 3 m/s coasts several seconds
 TRACE_PERIOD_S, TRACE_SAMPLES = 0.05, 160  # logged for calibration: first and last 8 s of a move
 
 # axis, unit direction (linear) or sign (angular), calibration direction, command time from the
-# first motion and the highest speed the base should reach (SI, radians).
-Plan = namedtuple("Plan", "target axis along direction command_s peak")
+# start, the highest speed the base should reach, the cruise speed and the ramp (SI, radians).
+Plan = namedtuple("Plan", "target axis along direction command_s peak speed accel")
 
 
 def nominal_endpoint(vx, vy, wz, duration):
@@ -61,6 +63,18 @@ def command_time(travel, speed, accel, decel, lag):
     if accel * ramp <= speed:
         return max(0.0, ramp - lag), accel * ramp
     return max(0.0, travel / speed + speed / (2 * accel) - speed / (2 * decel) - lag), speed
+
+
+def ramp_progress(t, speed, accel):
+    """Progress t seconds after the start of a ramp to speed at accel."""
+    return accel * t * t / 2 if accel * t <= speed else speed * t - speed * speed / (2 * accel)
+
+
+def ramp_time(progress, speed, accel):
+    """Inverse of ramp_progress."""
+    if progress <= speed * speed / (2 * accel):
+        return math.sqrt(2 * progress / accel)
+    return progress / speed + speed / (2 * accel)
 
 
 def measured_error(points, speed):
@@ -94,7 +108,7 @@ def plan(vx, vy, vyaw_deg, duration, calibration):
     c = calibration[direction]
     travel -= min(measured_error(c["error"], speed / unit) * unit, travel / 2)
     command_s, peak = command_time(travel, speed * c["scale"], c["accel"] * unit, c["decel"] * unit, c["lag_s"])
-    return Plan(target, axis, along, direction, command_s, peak)
+    return Plan(target, axis, along, direction, command_s, peak, speed * c["scale"], c["accel"] * unit)
 
 
 def relative(origin, pose):
@@ -118,7 +132,8 @@ class OpenLoop:
         feedback.jump_rad = shared.JUMP_RAD + JUMP_INTERVALS_S * abs(self.twist[2])
         self.origins = {}
         self.track = []  # (arrival, progress along the move) over SPEED_WINDOW_S
-        self.speeds = []  # (middle of the window, speed) until the base has started
+        self.steps = []  # (arrival, progress) of the odometry steps since the base last stood still
+        self.baseline = self.level = 0.0  # progress before those steps, and at the last one
         self.track_source = None
         self.source = self.moved = None
         self.start_delay = self.start_reason = None
@@ -160,10 +175,10 @@ class OpenLoop:
                 raise Stopped(why)
             if now > deadline:
                 raise Stopped("timeout")
-            speed = self._speed()
+            self._speed()
             self._record()
             if end is None:
-                started = self._started(speed, now, first)
+                started = self._started(now, first)
                 if started is not None:
                     self.start_delay = started - first
                     end = started + self.plan.command_s
@@ -193,21 +208,23 @@ class OpenLoop:
         source = next((s for s in ("odometry", "localization")
                        if s in self.origins and self.feedback.pose(s)), None)
         if source != self.track_source:
-            self.track, self.speeds, self.track_source = [], [], source
+            self.track, self.steps, self.track_source = [], [], source
+            self.baseline = self.level = None
         if source is None:
             return None
         with self.feedback.lock:
             sample = self.feedback.poses.get(source)
         if sample and (not self.track or sample[4] > self.track[-1][0]):
-            self.track.append((sample[4], self._progress(relative(self.origins[source], sample[:3]))))
+            progress = self._progress(relative(self.origins[source], sample[:3]))
+            self.track.append((sample[4], progress))
+            if self.start_reason is None:
+                self._step(sample[4], progress)
             while len(self.track) > 2 and self.track[-1][0] - self.track[1][0] >= SPEED_WINDOW_S - 1e-6:
                 self.track.pop(0)
             span = self.track[-1][0] - self.track[0][0]
             if span >= SPEED_WINDOW_S - 1e-6:
                 speed = (self.track[-1][1] - self.track[0][1]) / span
                 self.peak = max(self.peak, speed)
-                if self.start_reason is None:
-                    self.speeds.append(((self.track[0][0] + self.track[-1][0]) / 2, speed))
                 return speed
         return None
 
@@ -231,20 +248,34 @@ class OpenLoop:
         return [f"trace {source} " + " ".join(f"{t:.2f}:{p * scale:.3f}" for t, p in [*head, *tail])
                 for source, (head, tail) in self.trace.items()]
 
-    def _started(self, speed, now, first):
+    def _step(self, at, progress):
+        """Collect the odometry steps along the move; standing still in between starts over."""
+        if self.level is None:
+            self.baseline = self.level = progress
+        if progress <= self.level - START_STEP[self.plan.axis]:  # the wheels steer it backwards
+            self.steps, self.baseline, self.level = [], progress, progress
+        if progress - self.level < START_STEP[self.plan.axis]:
+            return
+        if self.steps and at - self.steps[-1][0] > START_PAUSE_S + self._pause():
+            self.steps, self.baseline = [], self.level
+        self.steps.append((at, progress))
+        self.level = progress
+
+    def _pause(self):
+        """Time a steady slow move needs from one odometry step to the next (up to 2 cm, 2 deg)."""
+        return (0.02 if self.plan.axis == "linear" else math.radians(2)) / self.plan.speed
+
+    def _started(self, now, first):
         """When the base started to follow the command, or None while it has not."""
-        axis, peak = self.plan.axis, self.plan.peak
-        threshold = max(min(START_MIN[axis], 0.8 * peak), min(START_MAX[axis], START_FRACTION * peak))
-        if speed is not None and speed >= threshold:
+        p = self.plan
+        enough = min(START_PROGRESS[p.axis], START_SHARE * ramp_progress(p.command_s, p.speed, p.accel))
+        if self.steps and self.steps[-1][1] - self.baseline >= enough:
             self.start_reason = "moving"
-            # Extend the measured ramp back to standstill through its half-speed point. Only the
-            # shape of the ramp counts, so odometry reading turns short does not shift the start.
-            reached, half = self.speeds[-1][0], self.speeds[-1][0]
-            for (t0, v0), (t1, v1) in zip(self.speeds[-2::-1], self.speeds[:0:-1]):
-                if v0 <= speed / 2:
-                    half = t0 + (t1 - t0) * (speed / 2 - v0) / (v1 - v0)
-                    break
-            return max(first, 2 * half - reached)
+            # The first steps are the least certain ones: a small error in progress is a long time.
+            dated = sorted(at - ramp_time(progress - self.baseline, p.speed, p.accel)
+                           for at, progress in self.steps if progress - self.baseline >= 0.3 * enough)
+            middle = len(dated) // 2
+            return max(first, (dated[middle] + dated[~middle]) / 2)
         if self.track_source is None or now - first >= START_GRACE_S:
             self.start_reason = "no_feedback" if self.track_source is None else "grace"
             return now
@@ -252,7 +283,7 @@ class OpenLoop:
 
     def _measure(self):
         """Displacement from the start: localization when it is healthy (wheel odometry reads
-        turns in place about 11 % short), otherwise odometry."""
+        turns in place 7 to 11 % short), otherwise odometry."""
         for source, origin in self.origins.items():
             pose = self.feedback.pose(source)
             if pose:

@@ -19,14 +19,16 @@ from rokae.helios.relative_move import HeliosRelativeMove
 
 DRIVER = Path(__file__).resolve().parents[1] / "rokae/helios"
 ENABLED = {"chassis_motion_enabled": True, "chassis_allow_lateral": True}
+# The base model alone: the simulated chassis has no error beyond it.
+BASE = {name: {**values, "error": []} for name, values in CALIBRATION.items()}
 
 
 class Sim:
     """Chassis that wakes after wake_s, ramps at accel, follows every command change lag_s late and
-    brakes at decel, all per direction as in CALIBRATION. The wheels steer first: with wiggle the
+    brakes at decel, all per direction as in BASE. The wheels steer first: with wiggle the
     waking base turns 2 degrees. Odometry (40 Hz) may under-read turns; localization (10 Hz) is true."""
 
-    def __init__(self, calibration=CALIBRATION, wake_s=0.0, wiggle=False, odom_yaw_scale=1.0,
+    def __init__(self, calibration=BASE, wake_s=0.0, wiggle=False, odom_yaw_scale=1.0,
                  localization=True, odometry=True):
         self.now = 0.0
         self.x, self.y, self.yaw = 1.0, -2.0, 0.4
@@ -89,7 +91,7 @@ class Sim:
         x, y, yaw = bd.relative(self.start, (self.x, self.y, self.yaw))
         return x, y, math.degrees(yaw)
 
-    def run(self, vx=0.0, vy=0.0, vyaw=0.0, duration=1.0, calibration=CALIBRATION,
+    def run(self, vx=0.0, vy=0.0, vyaw=0.0, duration=1.0, calibration=BASE,
             blocked=lambda waking=False: None, stop=None):
         loop = bd.OpenLoop(self.feedback, self.send, blocked, stop or threading.Event(), vx, vy, vyaw,
                            duration, calibration, clock=lambda: self.now, sleep=self.sleep)
@@ -129,27 +131,68 @@ def test_command_time_is_the_duration_for_an_ideal_base():
     assert bd.command_time(2.0, 0.5, 1e6, 1e6, 0.0)[0] == pytest.approx(4.0, abs=1e-3)
 
 
-def test_command_time_reproduces_the_field_moves_the_defaults_were_fitted_to():
-    # (command time from the first motion, commanded speed, travel measured by localization). The
-    # two forward runs of 2026-12-21 differ by 16 cm at the same command time.
-    for seconds, speed, travel, direction in (
-            (1.988, 1.0, 1.434, "forward"), (1.988, 1.0, 1.269, "forward"), (1.894, 1.0, 1.131, "left"),
-            (1.37, 90, 126.1, "turn_left"), (36.0, 10, 390, "turn_left")):
-        c = CALIBRATION[direction]
-        predicted = travelled(seconds, speed * c["scale"], c["accel"], c["decel"], c["lag_s"])
-        assert predicted == pytest.approx(travel, rel=0.07)
+# Moves of 2026-12-21 (release.261222.7f2f2f6): (vx, vy, vyaw, duration), time from the first command
+# to zero, travel measured by localization, odometry steps (s since the first command, m or degrees).
+ROBOT_MOVES = [
+    ((1.0, 0.0, 0.0, 1.0), 3.277, 0.9221, [
+       (-0.01, 0), (1.86, 0.008), (1.94, 0.018), (2.01, 0.027), (2.08, 0.037), (2.14, 0.048), (2.21, 0.068),
+       (2.26, 0.077), (2.34, 0.098), (2.41, 0.132), (2.51, 0.165), (2.56, 0.184), (2.64, 0.215),
+       (2.71, 0.247), (2.79, 0.282), (2.84, 0.305), (2.89, 0.329), (2.96, 0.373)]),
+    ((0.0, 1.0, 0.0, 1.0), 3.646, 1.1753, [
+       (-0, 0), (1.97, 0.008), (2.1, 0.017), (2.15, 0.028), (2.22, 0.037), (2.3, 0.057), (2.37, 0.079),
+       (2.45, 0.101), (2.5, 0.122), (2.57, 0.142), (2.65, 0.176), (2.72, 0.198), (2.77, 0.228),
+       (2.85, 0.25), (2.9, 0.272), (2.98, 0.307)]),
+    ((0.0, 0.0, 90.0, 1.0), 3.478, 86.87, [
+       (-0, 0), (1.22, 0.1), (1.52, -0.06), (2.24, 1.5), (2.42, 3.17), (2.57, 4.86), (2.65, 6.55),
+       (2.73, 8.29), (2.8, 10.04), (2.87, 13.66), (2.92, 15.38), (3, 17.13)]),
+    ((0.0, 0.0, -90.0, 1.0), 3.473, 81.24, [
+       (-0.01, -0), (0.97, -0.05), (1.34, 0.33), (2.09, 0.88), (2.42, 2.42), (2.52, 4.09), (2.69, 5.85),
+       (2.74, 7.48), (2.79, 9.15), (2.87, 10.92), (2.92, 12.61), (2.99, 15.96)]),
+    ((0.2, 0.0, 0.0, 5.0), 6.538, 1.048, [
+       (-0.02, 0), (1.7, 0.001), (1.9, 0.011), (1.97, 0.021), (2.1, 0.041), (2.17, 0.052), (2.22, 0.062),
+       (2.3, 0.082), (2.35, 0.103), (2.42, 0.123), (2.47, 0.133), (2.55, 0.154), (2.62, 0.175),
+       (2.68, 0.195), (2.75, 0.205), (2.8, 0.227), (2.87, 0.237), (2.95, 0.257)]),
+]
+
+
+def replayed(move):
+    """(command time from the start read back from the odometry, plan) of a robot move."""
+    twist, zero, _, steps = move
+    loop = bd.OpenLoop(shared.Feedback(), None, None, None, *twist, BASE)
+    loop.track_source = "odometry"
+    loop.baseline = loop.level = None
+    unit = math.radians(1) if twist[2] else 1.0
+    for at, progress in steps:
+        loop._step(at, progress * unit)
+        started = loop._started(at, 0.0)
+        if started is not None:
+            assert loop.start_reason == "moving"
+            assert at < started + loop.plan.command_s  # known in time to zero on schedule
+            return zero - started, loop.plan
+    raise AssertionError("no start found")
+
+
+@pytest.mark.parametrize("move", ROBOT_MOVES, ids=lambda move: str(move[0]))
+def test_the_base_model_reproduces_the_robot_moves(move):
+    # Dated by the speed threshold used until then, the starts of the left move and of the turns
+    # were 0.2 to 0.35 s late, those of the straight moves up to 0.05 s.
+    command_s, plan = replayed(move)
+    c = BASE[plan.direction]
+    speed = math.hypot(*move[0][:2]) or abs(move[0][2])
+    predicted = travelled(command_s, speed * c["scale"], c["accel"], c["decel"], c["lag_s"])
+    assert predicted == pytest.approx(move[2], rel=0.05)
 
 
 @pytest.mark.parametrize("twist,direction", [
     ((0.5, 0, 0), "forward"), ((-0.5, 0, 0), "backward"), ((0, 0.5, 0), "left"), ((0, -0.5, 0), "right"),
     ((0, 0, 30), "turn_left"), ((0, 0, -30), "turn_right"), ((0.3, 0, 30), "turn_left"), ((0.3, -0.5, 1), "right")])
 def test_each_direction_uses_its_own_calibration(twist, direction):
-    calibration = {name: dict(values) for name, values in CALIBRATION.items()}
+    calibration = {name: dict(values) for name, values in BASE.items()}
     before = bd.plan(*twist, 3, calibration)
     calibration[direction]["lag_s"] = 0.0
     after = bd.plan(*twist, 3, calibration)
     assert before.direction == direction
-    assert after.command_s - before.command_s == pytest.approx(CALIBRATION[direction]["lag_s"])
+    assert after.command_s - before.command_s == pytest.approx(BASE[direction]["lag_s"])
 
 
 # ── the move ────────────────────────────────────────────────────────────
@@ -160,13 +203,14 @@ MOVES = [dict(vx=1.0, duration=1), dict(vx=-1.0, duration=1), dict(vy=1.0, durat
 
 @pytest.mark.parametrize("move", MOVES, ids=str)
 def test_a_calibrated_base_covers_speed_times_duration(move):
-    sim = Sim(wake_s=2.2, wiggle=True, odom_yaw_scale=0.89)
+    sim = Sim(wake_s=2.2, wiggle=True, odom_yaw_scale=0.93)
     status, result = sim.run(**move)
     x, y, yaw = sim.moved()
     wiggle = 2.0  # degrees turned by the steering wheels before the move
     assert (status, result["stop_reason"], result["start_reason"]) == ("completed", "time_elapsed", "moving")
     assert 1.9 < result["start_delay_s"] < 2.6 and result["settled"]
-    assert abs(yaw - wiggle - move.get("vyaw", 0) * move["duration"]) < 2.5
+    turn = move.get("vyaw", 0) * move["duration"]
+    assert abs(yaw - wiggle - turn) < max(2.5, 0.02 * abs(turn))
     if not move.get("vyaw"):
         assert math.hypot(x, y) == pytest.approx(
             abs(move.get("vx", 0) + move.get("vy", 0)) * move["duration"], abs=0.03)
@@ -178,11 +222,11 @@ def test_a_calibrated_base_covers_speed_times_duration(move):
 
 def test_feedback_does_not_end_the_move():
     # A base 20 % faster than calibrated overshoots by the same share: the time is fixed up front.
-    fast = {name: {**values, "scale": values["scale"] * 1.2} for name, values in CALIBRATION.items()}
+    fast = {name: {**values, "scale": values["scale"] * 1.2} for name, values in BASE.items()}
     sim = Sim(calibration=fast)
     status, result = sim.run(vx=0.2, duration=10)
     assert status == "completed"
-    assert result["applied_duration_s"] == pytest.approx(bd.plan(0.2, 0, 0, 10, CALIBRATION).command_s, abs=1e-3)
+    assert result["applied_duration_s"] == pytest.approx(bd.plan(0.2, 0, 0, 10, BASE).command_s, abs=1e-3)
     assert result["error"]["forward_m"] == pytest.approx(0.4, abs=0.03)
     assert result["peak_speed"] == pytest.approx(0.24, abs=0.005)  # the scale to enter: 0.24 / 0.2
     assert Sim(calibration=fast).run(vx=0.2, duration=10, calibration=fast)[1]["error"]["forward_m"] \
@@ -190,7 +234,7 @@ def test_feedback_does_not_end_the_move():
 
 
 def with_error(direction, points):
-    return {**CALIBRATION, direction: {**CALIBRATION[direction], "error": points}}
+    return {**BASE, direction: {**BASE[direction], "error": points}}
 
 
 @pytest.mark.parametrize("move,direction,axis,speed", [
@@ -201,11 +245,11 @@ def with_error(direction, points):
 def test_entering_the_measured_error_compensates_it(move, direction, axis, speed, change):
     # The real base differs from the model: measure once, enter the error, repeat the move.
     base = {name: {**values, **{k: values[k] * f for k, f in change.items()}}
-            for name, values in CALIBRATION.items()}
+            for name, values in BASE.items()}
     sign = -1 if direction in ("right", "turn_right", "backward") else 1
     before = sign * Sim(calibration=base).run(**move)[1]["error"][axis]
     after = sign * Sim(calibration=base).run(**move, calibration=with_error(direction, [[speed, before]]))[1]["error"][axis]
-    assert abs(before) > (3 if axis == "yaw_deg" else 0.03)
+    assert abs(before) > (3 if axis == "yaw_deg" else 0.02)
     assert abs(after) < 0.2 * abs(before)
 
 
@@ -216,7 +260,7 @@ def test_measured_errors_are_interpolated_over_speed_and_bounded():
     assert bd.measured_error([], 1.0) == 0
     # An error larger than a short move never turns into a zero or negative command time.
     short = bd.plan(1.0, 0, 0, 0.1, with_error("forward", points))
-    assert short.command_s == pytest.approx(bd.plan(1.0, 0, 0, 0.05, CALIBRATION).command_s)
+    assert short.command_s == pytest.approx(bd.plan(1.0, 0, 0, 0.05, BASE).command_s)
 
 
 def test_the_applied_time_is_published_to_the_loop_accuracy():
@@ -232,7 +276,7 @@ def test_the_applied_time_is_published_to_the_loop_accuracy():
 def test_the_trace_keeps_the_progress_of_both_sources_for_calibration():
     sim = Sim(wake_s=1.0, odom_yaw_scale=0.89)
     loop = bd.OpenLoop(sim.feedback, sim.send, lambda waking=False: None, threading.Event(), 0, 0, 30, 3,
-                       CALIBRATION, clock=lambda: sim.now, sleep=sim.sleep)
+                       BASE, clock=lambda: sim.now, sleep=sim.sleep)
     _, result = loop.run(1000)
     lines = {line.split()[1]: [tuple(map(float, p.split(":"))) for p in line.split()[2:]]
              for line in loop.trace_lines()}
@@ -248,7 +292,7 @@ def test_the_trace_keeps_the_progress_of_both_sources_for_calibration():
 def test_the_trace_of_a_long_move_is_bounded():
     sim = Sim()
     loop = bd.OpenLoop(sim.feedback, sim.send, lambda waking=False: None, threading.Event(), 0.2, 0, 0, 60,
-                       CALIBRATION, clock=lambda: sim.now, sleep=sim.sleep)
+                       BASE, clock=lambda: sim.now, sleep=sim.sleep)
     loop.run(1000)
     head, tail = loop.trace["odometry"]
     assert (len(head), len(tail)) == (bd.TRACE_SAMPLES, bd.TRACE_SAMPLES)

@@ -42,19 +42,21 @@ The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the work
 
 | Direction | `scale` | `accel` | `decel` | `lag_s` |
 |---|---|---|---|---|
-| `forward`, `backward` | 1.0 | 0.34 m/s² | 1.35 m/s² | 0.53 |
-| `left`, `right` | 1.0 | 0.36 m/s² | 1.35 m/s² | 0.34 |
-| `turn_left`, `turn_right` | 1.08 | 60°/s² | 380°/s² | 0.61 |
+| `forward`, `backward` | 1.0 | 0.365 m/s² | 1.35 m/s² | 0.32 |
+| `left`, `right` | 1.0 | 0.36 m/s² | 1.35 m/s² | 0.35 |
+| `turn_left`, `turn_right` | 1.08 | 50°/s² | 380°/s² | 0.42 |
 
-These are estimates, not a finished calibration. The ramp is fitted to the robot moves of 2026-12-03 and 2026-12-14, made with earlier versions of this card. `lag_s` is fitted to the first moves with this version (2026-12-21, `release.261222.065d5fa`), which ended too far with the earlier estimates of 0.18, 0.20 and 0.24:
+They are fitted to the traces of the robot moves of 2026-12-21 (`release.261222.7f2f2f6`) together with the start detection below, and reproduce the localization travel of the 1 m/s, 0.2 m/s and 90°/s moves within 5 %:
 
-| Move | Runs | Localization | Tape / protractor |
-|---|---|---|---|
-| 1 m/s × 1 s forward | 2 | 143 cm, 127 cm | 126 cm |
-| 1 m/s × 1 s left | 1 | 113 cm | 115 cm |
-| 90°/s × 1 s left | 1 | 126° | 135° |
+| Move | Localization | Tape / protractor |
+|---|---|---|
+| 1 m/s × 1 s forward | 92.2 cm | 91 cm |
+| 1 m/s × 1 s left | 117.5 cm | 118 cm |
+| 0.2 m/s × 5 s forward | 104.8 cm | 103 cm |
+| 90°/s × 1 s left | 86.9° | 95° |
+| 90°/s × 1 s right | 81.2° | not measured |
 
-`lag_s` therefore also covers how late the start is detected. The forward value is the mean of two runs that differ by 16 cm at the same command time, and the turn follows localization. `backward`, `right` and `turn_right` have no run of their own and take the opposite direction's values; no speed other than these has been measured with this version.
+`backward` and `right` have no run of their own and take the opposite direction's values. The default `error` entries are 3 cm at 0.2 m/s forward, where the base overshoots its speed at first, and 8.5° at 90°/s for both turns: the protractor read 95° and 135° where localization reported 86.9° and 126.1°. Which of the two is right is not settled; if localization is, set the turns' `error` to `[]`. Until then `error` in the result of a turn, which is localization's, shows about −8.5° when the protractor reads the requested angle.
 
 **Measured error.** `error: [[speed, error], ...]` per direction holds what was measured on the floor at a commanded speed: measured minus requested travel, in m or degrees, positive when the base went too far. It is taken off the travel before the time is computed: interpolated between speeds, proportional to the speed below the first point, constant above the last, and never more than half the travel. If a repeat still shows an error, add it to the entry.
 
@@ -66,9 +68,9 @@ HELIOS_BASE_DRIVE_CALIBRATION='{"forward":{"error":[[1.0,0.08]]},"turn_left":{"e
 
 **Combined moves.** The axis with more tolerance units to cover (3 cm, 1.5°) selects the direction, and its command time applies to the whole twist. The other axis is not compensated.
 
-**When the clock starts.** The base wakes its motors and steers its wheels first (up to 2.7 s on the robot) and discards the command meanwhile. The clock starts when the base starts to follow the command: once its speed along the move reaches half the expected peak (at most 0.2 m/s or 20°/s), the measured ramp is extended back to standstill. A fixed 1.5° threshold started it up to 2 s early on the robot, because steering the wheels already turns the body. Wheel odometry is used here (40 Hz, quiet at rest), localization if there is none. If no motion is seen within 5 s the clock starts anyway (`grace`); without any feedback it starts at once (`no_feedback`).
+**When the clock starts.** The base wakes its motors and steers its wheels first (up to 2.7 s on the robot) and discards the command meanwhile. The clock starts when the base starts to follow the command. That moment is read back from the ramp: once the base has moved 10 cm or 10° (less for short or slow moves), every odometry step so far (1 cm, about 1.7°) is dated back to standstill with the calibrated ramp, and the median is the start. Steps followed by a pause of 0.4 s, or going backwards, are the wheels steering and are dropped. Earlier versions used a fixed 1.5° threshold, then a speed threshold; the traces show that the latter dated the start 0 to 0.4 s late, differently each time, which caused most of the scatter between runs. Wheel odometry is used here (40 Hz, quiet at rest), localization if there is none. If no motion is seen within 5 s the clock starts anyway (`grace`); without any feedback it starts at once (`no_feedback`).
 
-**Accuracy.** An open-loop move cannot correct a base that behaves differently from run to run. In simulation a calibrated base ends within 1 cm / 0.5°, but 10 % less acceleration (battery, floor, load) shortens 1 m/s × 1 s by 12 cm and 90°/s × 1 s by 10°. Slower moves are much less sensitive: 0.2 m/s × 5 s changes by 1 cm. Use `loco_relative_move` when the endpoint matters.
+**Accuracy.** An open-loop move cannot correct a base that behaves differently from run to run. In simulation with the odometry steps and random wake-up times of the robot, 20 runs of 1 m/s × 1 s end within 98–101 cm and of 90°/s × 1 s within 88.5–91°, but 10 % less acceleration (battery, floor, load) shortens 1 m/s × 1 s by 12 cm and 90°/s × 1 s by 10°. Slower moves are much less sensitive: 0.2 m/s × 5 s changes by 1 cm. Use `loco_relative_move` when the endpoint matters.
 
 ### Calibration procedure
 
@@ -86,7 +88,7 @@ Terminal ACP results and `info.last_move` include:
 
 - `stop_reason`: `time_elapsed`, `cancelled`, `chassis_exception …`, `timeout`, `speed_command_failed`, `speed control not acquired`, `stop_unconfirmed`;
 - `requested_duration_s`, `applied_duration_s` (from the first motion), `published_duration_s` (including the wake-up), `start_delay_s`, `start_reason` (`moving`, `grace`, `no_feedback`), `calibration` (the direction used);
-- `target`, `moved` and `error` (`forward_m`, `left_m`, `yaw_deg` in the starting body frame) with `pose_source`: localization when healthy, otherwise wheel odometry, which reads turns in place about 11 % short;
+- `target`, `moved` and `error` (`forward_m`, `left_m`, `yaw_deg` in the starting body frame) with `pose_source`: localization when healthy, otherwise wheel odometry, which reads turns in place 7 to 11 % short;
 - the container log has one `trace <source> time:progress …` line per pose source and move (20 Hz at most, first and last 8 s; seconds since the first command, metres or degrees along the move), written after the base has been released;
 - `settled` (still within 3 mm / 0.3° for 0.4 s, at most 6 s), `expected_peak_speed`, `peak_speed` and `coast` along the move (m, m/s or degrees, degrees/s), `commands_sent`, `max_command_gap_s`, `stop_confirmed`.
 

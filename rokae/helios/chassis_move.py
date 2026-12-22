@@ -39,14 +39,15 @@ OVERHEAD_S = 40.0
 MOVE_MAX_DURATION_S = MOVE_COMPLETION_TIMEOUT_S - 2 * STOP_GRACE_S - OVERHEAD_S - 15.0
 
 # Per direction: scale = actual / commanded cruise speed, accel and decel in m/s^2 or deg/s^2,
-# lag_s = delay from the zero command to braking plus how late the start is detected. The ramp is
-# fitted to the 2026-12-03 and 2026-12-14 field moves, lag_s to the first moves with this worker
-# (2026-12-21: 1 m/s x 1 s forward twice and left once, 90 deg/s x 1 s left once); backward and
-# right take the opposite direction's values. error = [[speed, error], ...]:
-# measured minus requested travel (m or deg) at a commanded speed, ascending; it is compensated.
-_STRAIGHT = {"scale": 1.0, "accel": 0.34, "decel": 1.35, "lag_s": 0.53, "error": []}
-_LATERAL = {"scale": 1.0, "accel": 0.36, "decel": 1.35, "lag_s": 0.34, "error": []}
-_TURN = {"scale": 1.08, "accel": 60.0, "decel": 380.0, "lag_s": 0.61, "error": []}
+# lag_s = delay from the zero command to braking, fitted together to the localization traces of
+# 2026-12-21 (1 m/s x 1 s forward and left, 90 deg/s x 1 s both ways, 0.2 m/s x 5 s, 2-10 deg/s x 1 s).
+# error = [[speed, error], ...]: measured minus requested travel (m or deg) at a commanded speed,
+# ascending; it is compensated. Forward: 0.2 m/s overshoots its speed at first and gains 3 cm.
+# Turns: the protractor read 8 to 9 deg more than localization in both turns measured that day.
+# Backward takes the forward values, right the left ones.
+_STRAIGHT = {"scale": 1.0, "accel": 0.365, "decel": 1.35, "lag_s": 0.32, "error": [[0.2, 0.03], [1.0, 0.0]]}
+_LATERAL = {"scale": 1.0, "accel": 0.36, "decel": 1.35, "lag_s": 0.35, "error": []}
+_TURN = {"scale": 1.08, "accel": 50.0, "decel": 380.0, "lag_s": 0.42, "error": [[90.0, 8.5]]}
 CALIBRATION = {"forward": _STRAIGHT, "backward": _STRAIGHT, "left": _LATERAL, "right": _LATERAL,
                "turn_left": _TURN, "turn_right": _TURN}
 CALIBRATION_ENV = "HELIOS_BASE_DRIVE_CALIBRATION"
