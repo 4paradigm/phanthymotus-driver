@@ -210,6 +210,30 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 device.build_plugins({}, "lynx_m20", Mock())
         nodes.close.assert_called_once_with(stop_motion=False)
 
+    def test_optional_gas_publisher_failure_does_not_abort_driver_startup(self):
+        nodes = Mock(is_pro=True, streams={})
+        with (
+            patch.dict(
+                os.environ,
+                {"M20_MODEL_VARIANT": "pro", "M20_GAS_RELAY_EXCLUSIVE": "true"},
+                clear=True,
+            ),
+            patch.object(device, "M20Nodes", return_value=nodes),
+            patch(
+                "deep_robotics.lynx_m20.gas_sensor.GasSensorPlugin.prepare_publisher",
+                side_effect=RuntimeError("duplicate gas lane"),
+            ),
+        ):
+            plugins = device.build_plugins(
+                {"battery": {"enabled": False}}, "lynx_m20", Mock()
+            )
+            gas = next(plugin for plugin in plugins if type(plugin).__name__ == "GasSensorPlugin")
+            self.assertIsNone(gas.publisher)
+            self.assertEqual("error", gas.start()["state"])
+            self.assertEqual("gas publisher unavailable", gas.error)
+            nodes.core.start.assert_called_once()
+        nodes.close.assert_not_called()
+
     def test_bridge_worker_failure_triggers_existing_shutdown_path(self):
         instance = object.__new__(bridge.CoreBridge)
         instance._stop = Mock()

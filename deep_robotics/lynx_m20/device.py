@@ -891,7 +891,12 @@ def build_plugins(config, namespace, ros2):
         if nodes.is_pro and gas_cfg["enabled"] is True:
             gas = GasSensorPlugin(nodes, namespace, gas_cfg)
             # Declare its lane before Bridge.start; no vendor registration here.
-            gas.prepare_publisher()
+            # A broken optional publisher must be reported by the card after
+            # the shared bridge starts, without taking down motion and state.
+            try:
+                gas.prepare_publisher()
+            except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+                pass
             plugins.append(gas)
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
