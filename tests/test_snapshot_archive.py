@@ -215,6 +215,24 @@ def test_list_all_orders_photos_and_videos_by_mtime(tmp_path):
     assert names == ["video.mp4", "photo.jpg"]
 
 
+@pytest.mark.parametrize("limit, expected", [
+    (None, ["new.jpg", "middle.mp4", "old.jpg"]),
+    (2, ["new.jpg", "middle.mp4"]),
+    (10, ["new.jpg", "middle.mp4", "old.jpg"]),
+    (0, []),
+])
+def test_list_all_limit_is_applied_after_merging_directories(tmp_path, limit, expected):
+    for folder, name, mtime in (("photos", "old.jpg", 1000),
+                                ("videos", "middle.mp4", 2000),
+                                ("photos", "new.jpg", 3000)):
+        directory = tmp_path / folder
+        directory.mkdir(exist_ok=True)
+        path = directory / name
+        path.write_bytes(b"media")
+        os.utime(path, (mtime, mtime))
+    assert [f["filename"] for f in sa.list_all(tmp_path, limit=limit)["files"]] == expected
+
+
 @pytest.mark.parametrize("name", [None, 123, ["x.jpg"], {"name": "x.jpg"}])
 def test_delete_by_ext_rejects_non_strings(tmp_path, name):
     result = sa.delete_by_ext(tmp_path, name)

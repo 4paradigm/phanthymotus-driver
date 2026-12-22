@@ -16,8 +16,8 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Users today: agibot/A3 only. With a single adapter the seam is still hypothetical;
-it becomes real when a second driver's card adopts it.
+Used by vision_capture adapters including agibot/A3, primebot/q1 and
+robotera/q5_bundle.
 """
 
 from __future__ import annotations
@@ -181,10 +181,7 @@ def list_all(output_dir, limit=None):
     # (photos vs videos, custom vs generated names), so name order is wrong.
     all_files.sort(key=_file_mtime, reverse=True)
     if limit is not None:
-        try:
-            all_files = all_files[:max(1, int(limit))]
-        except (TypeError, ValueError):
-            pass
+        all_files = all_files[:limit]
     return ok("listed", files=all_files)
 
 

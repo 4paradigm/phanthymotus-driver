@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import threading
 import time
+from uuid import uuid4
 
 from common import snapshot_archive as sa
 from q5_acp import notify as _acp_notify
@@ -14,9 +15,8 @@ from q5_acp import notify as _acp_notify
 
 CARD = "vision_capture"
 _FIRST_FRAME_TIMEOUT_S = 5.0
-# Newest N entries only: the card surfaces a path and a channel path per
-# file, so an archive captured over weeks must not flood the model context.
-_LIST_LIMIT = 200
+# At roughly 330 bytes per entry, 20 entries target a ~7 KB tool result.
+_LIST_LIMIT = 20
 
 
 class Plugin:
@@ -47,7 +47,7 @@ class Plugin:
                     "start": {"params": [], "description": "检查相机 worker 是否就绪。"},
                     "capture_photo": {"params": [], "description": "拍摄并保存一张当前 RGB 照片。"},
                     "record_video": {"params": ["duration_s"], "description": "录制并保存 1–30 秒 RGB 视频，默认 5 秒。"},
-                    "list": {"params": [], "description": "列出已保存的照片和视频，新的在前；每项带 path 与 channel_reply_path。"},
+                    "list": {"params": [], "description": "列出最新的最多 20 条照片和视频；每项带 path 与 channel_reply_path。"},
                     "delete": {"params": ["name"], "description": "按完整文件名删除照片或视频。"},
                     "info": {"params": [], "description": "查看保存目录与相机状态。"},
                     "stop": {"params": [], "description": "停止卡片。"},
@@ -93,33 +93,16 @@ class Plugin:
                 "max_duration_s": self._max_duration_s, "latest_frame_age_s": age,
                 "source": "q5_camera_worker", "active_recording": active}
 
-    def _recording_path(self):
-        with self._recording_lock:
-            active = self._active_recording
-            return active.get("path") if active else None
-
     def _list_media(self, args):
         # Delegate to the shared archive so this card keeps one shape with the
         # other vision_capture cards: filename, path, channel_reply_path, size,
         # mime.  Only channel_reply_path is openable from Agent Core, which
         # mounts the data directory at /work/resource.
         del args
-        result = sa.list_all(self._output_dir, limit=_LIST_LIMIT)
-        # A recording is written straight to its final name, so it would
-        # otherwise be listed as a normal entry while still incomplete; a
-        # caller could then try to open or delete half a file.
-        recording = self._recording_path()
-        if recording and result.get("ok"):
-            active = Path(recording).name
-            result["files"] = [f for f in result.get("files", []) if f.get("filename") != active]
-        return result
+        return sa.list_all(self._output_dir, limit=_LIST_LIMIT)
 
     def _delete_media(self, args):
-        name = args.get("name")
-        recording = self._recording_path()
-        if recording and isinstance(name, str) and Path(name).name == Path(recording).name:
-            return sa.error("RESOURCE_BUSY", f"media file is being written: {name}")
-        return sa.delete_by_ext(self._output_dir, name)
+        return sa.delete_by_ext(self._output_dir, args.get("name"))
 
     def _frame(self, after_sequence=None, timeout_s=_FIRST_FRAME_TIMEOUT_S):
         if not self._camera_ready():
@@ -135,18 +118,13 @@ class Plugin:
         return frame, sequence
 
     def _capture_photo(self, args):
-        try:
-            frame, _ = self._frame()
-            directory = self._output_dir / "photos"
-            directory.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            path = directory / f"IMG_{stamp}.jpg"
-            path.write_bytes(frame["data"])
-            return {"ok": True, "media_type": "photo", "file_path": str(path),
-                    "captured_at": datetime.now().isoformat(timespec="seconds"),
-                    "frame_age_s": round(max(0.0, time.time() - frame.get("timestamp_ms", 0) / 1000), 2)}
-        except Exception as exc:
-            return {"ok": False, "code": "CAPTURE_FAILED", "message": str(exc)}
+        return sa.save_photo(self, self._output_dir)
+
+    def take_frame(self):
+        frame, _ = self._frame()
+        timestamp_ms = frame.get("timestamp_ms", 0)
+        age = max(0.0, time.time() - timestamp_ms / 1000) if timestamp_ms else None
+        return sa.Frame(frame["data"], age)
 
     @staticmethod
     def _cancelled_result():
@@ -196,7 +174,7 @@ class Plugin:
     def _record_video(self, requested, cancel_event, active=None):
         process = None
         path = None
-        completed = False
+        temporary = None
         try:
             _, sequence = self._frame()
             if cancel_event.is_set():
@@ -205,10 +183,11 @@ class Plugin:
             directory.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             path = directory / f"video_{stamp}.mp4"
-            self._set_recording_value(active, "path", str(path))
+            temporary = directory / f".{path.stem}.{uuid4().hex}.tmp.mp4"
+            self._set_recording_value(active, "path", str(temporary))
             process = subprocess.Popen([
                 "ffmpeg", "-y", "-loglevel", "error", "-f", "mjpeg", "-r", str(self._fps), "-i", "-",
-                "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path),
+                "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(temporary),
             ], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
             self._set_recording_value(active, "process", process)
             if cancel_event.is_set():
@@ -229,12 +208,17 @@ class Plugin:
                                max(0.0, deadline - time.monotonic())))
             process.stdin.close()
             stderr = process.stderr.read().decode("utf-8", "replace")
-            if process.wait(timeout=10) != 0 or not path.exists():
+            if process.wait(timeout=10) != 0 or not temporary.exists():
                 raise RuntimeError(stderr.strip() or "ffmpeg failed to create MP4")
-            if cancel_event.is_set():
-                return self._cancelled_result()
-            completed = True
+            size = temporary.stat().st_size
+            with self._recording_lock:
+                if cancel_event.is_set():
+                    return self._cancelled_result()
+                sa.publish_file(temporary, path)
             return {"ok": True, "media_type": "video", "file_path": str(path),
+                    "filename": path.name,
+                    "channel_reply_path": sa.build_channel_path(path, self._output_dir),
+                    "mime": "video/mp4", "size": size,
                     "recorded_duration_s": requested, "frames": frames,
                     "captured_at": datetime.now().isoformat(timespec="seconds")}
         except Exception as exc:
@@ -255,9 +239,9 @@ class Plugin:
                 except Exception:
                     pass
             self._set_recording_value(active, "process", None)
-            if not completed and path is not None:
+            if temporary is not None:
                 try:
-                    path.unlink(missing_ok=True)
+                    temporary.unlink(missing_ok=True)
                 except Exception:
                     pass
 
