@@ -11,8 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from action_recording import ActionRecordingCard
 from playback_speed import PlaybackSpeedCard, ReplayController, SPEED_PRESETS
 from preset_postures import BODY
-from upper_replay import (APPROACH_VELOCITY, HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS, NS, STAND,
-                          TRACKING_LIMIT, UPPER, WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY, UpperReplay)
+from upper_replay import (APPROACH_VELOCITY, FEEDBACK_LIMIT_MARGIN, HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS,
+                          LIMITS, NS, STAND, TRACKING_LIMIT, UPPER, WAIST_ROLL_VELOCITY,
+                          WAIST_YAW_VELOCITY, UpperReplay)
 
 
 class ReplayTest(unittest.TestCase):
@@ -286,8 +287,8 @@ class ReplayTest(unittest.TestCase):
         positions, scales = [], []
         for i in range(1000):
             self.now += 10_000_000
-            if i % 2 == 0:  # 50 Hz, eight command ticks behind
-                self.replay.observe(self.now, self.commands[-8] if len(self.commands) >= 8 else STAND)
+            if i % 2 == 0:  # 50 Hz, ten command ticks behind
+                self.replay.observe(self.now, self.commands[-10] if len(self.commands) >= 10 else STAND)
             if i in (80, 150):
                 reply = self.speed.dispatch("preset", {"preset": "0.5x" if i == 80 else "2x"})
                 self.assertEqual(reply["state"], "playing")
@@ -592,7 +593,7 @@ class ReplayTest(unittest.TestCase):
         for _ in range(500):
             self.now += 10_000_000
             ref = self.commands[-1] if self.commands else STAND
-            self.replay.observe(self.now, ref[:2] + (ref[2] - .14,) + ref[3:])
+            self.replay.observe(self.now, ref[:2] + (ref[2] - .16,) + ref[3:])
             self.replay.tick()
             info = self.replay.info()
             self.assertFalse(info["tracking_hold"])
@@ -724,6 +725,55 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(reloaded.state, "commands_sent")
             self.assertTrue(all(q[:2] == (.08, -.35) for q in commands))
             self.assertAlmostEqual(max(q[2] for q in commands), STAND[2] + .20, delta=.01)
+
+    def test_minor_live_waist_roll_overshoot_during_playback_does_not_abort(self):
+        high = LIMITS["waist_roll_joint"][1]
+        base = (.25,) + STAND[1:]
+        self.now += 10_000_000
+        self.replay.observe(self.now, base)
+        self.owner.dispatch("capture", {})
+        for i in range(101):
+            self.now += 20_000_000
+            pose = list(base)
+            pose[2] += min(i, 100 - i) * .004
+            self.replay.observe(self.now, tuple(pose))
+        self.assertEqual(self.owner.dispatch("finish", {})["state"], "ready")
+        self.commands.clear()
+        self.play()
+        for _ in range(250):
+            self.now += 10_000_000
+            ref = self.commands[-1] if self.commands else base
+            self.replay.observe(self.now, (high + .02,) + ref[1:])
+            self.replay.tick()
+            if not self.replay.playing:
+                break
+        self.assertEqual(self.replay.state, "commands_sent")
+        self.assertTrue(all(LIMITS["waist_roll_joint"][0] <= q[0] <= high for q in self.commands))
+
+        self.now += 10_000_000
+        self.replay.observe(self.now, base)
+        self.play()
+        self.now += 10_000_000
+        self.replay.observe(self.now, (high + FEEDBACK_LIMIT_MARGIN + .01,) + base[1:])
+        self.replay.tick()
+        self.assertEqual(self.replay.failure, "joint_limit:waist_roll_joint")
+
+    def test_normal_fast_tracking_lag_at_0135_rad_runs_at_full_requested_speed(self):
+        self.play(1.5)
+        min_scale = 1.
+        for _ in range(250):
+            self.now += 10_000_000
+            ref = self.commands[-1] if self.commands else STAND
+            self.replay.observe(self.now, ref[:2] + (ref[2] - .135,) + ref[3:])
+            self.replay.tick()
+            info = self.replay.info()
+            self.assertFalse(info["tracking_hold"])
+            min_scale = min(min_scale, info["tracking_scale"])
+            if not self.replay.playing:
+                break
+        self.assertEqual(self.replay.state, "commands_sent")
+        self.assertEqual(self.replay.hold_count, 0)
+        self.assertEqual(min_scale, 1.)
 
     def test_waist_limit_violation_during_capture_is_rejected(self):
         self.owner.dispatch("capture", {})

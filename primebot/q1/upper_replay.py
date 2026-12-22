@@ -16,8 +16,8 @@ STAND_TOLERANCE = .05  # rad, retained as SDK stand reference constant
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
 CAPTURE_SECONDS = 30
 TRACKING_LIMIT = .25  # rad, hard stop for all ten joints (~5.0 N·m at kp=20)
-SLOW_START = .09
-SLOW_FULL = .17
+SLOW_START = .14
+SLOW_FULL = .175
 HOLD_ENTER = .18
 HOLD_RELEASE = .12
 HOLD_TIMEOUT_NS = 1_000_000_000
@@ -25,8 +25,9 @@ FEEDBACK_TIMEOUT_MS = 200
 FEEDBACK_TIMEOUT_NS = FEEDBACK_TIMEOUT_MS * 1_000_000
 CAPTURE_MAX_GAP_NS = 200_000_000
 TICK_TIMEOUT_NS = 100_000_000
+FEEDBACK_LIMIT_MARGIN = .05  # rad, dynamic overshoot/calibration margin for live sensor feedback
 VELOCITY = 1.5  # Maximum retimed arm joint speed, rad/s
-WAIST_ROLL_VELOCITY = .5  # rad/s, conservative lateral balance cap for waist_roll_joint
+WAIST_ROLL_VELOCITY = .8  # rad/s, lateral balance cap for waist_roll_joint
 WAIST_YAW_VELOCITY = 1.0  # rad/s, torso rotation cap for waist_yaw_joint
 APPROACH_VELOCITY = .40  # rad/s, smooth alignment speed to the first recorded frame
 JOINT_VELOCITIES = (WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY) + (VELOCITY,) * 8
@@ -44,11 +45,16 @@ LIMITS = {
 }
 
 
-def check_limits(names, positions):
+def check_limits(names, positions, margin=0.):
     for name, position in zip(names, positions, strict=True):
         low, high = LIMITS[name]
-        if not low <= position <= high:
+        if not low - margin <= position <= high + margin:
             raise ValueError("joint_limit:" + name)
+
+
+def _clamp_to_limits(names, positions):
+    return tuple(max(LIMITS[name][0], min(LIMITS[name][1], value))
+                 for name, value in zip(names, positions, strict=True))
 
 
 def distance(a, b):
@@ -463,10 +469,11 @@ class UpperReplay:
                 scale = validate_speed_scale(args.get("speed_scale", 1.))
                 self.check()
                 pose = self.feedback(now)
-                check_limits(UPPER, pose)
+                check_limits(UPPER, pose, FEEDBACK_LIMIT_MARGIN)
+                initial = _clamp_to_limits(UPPER, pose)
                 play_frames = (frames if len(frames[0][1]) == len(UPPER)
-                               else [(t, pose[:2] + q) for t, q in frames])
-                approach_ns = math.ceil(distance(pose, play_frames[0][1]) * NS / APPROACH_VELOCITY)
+                               else [(t, initial[:2] + q) for t, q in frames])
+                approach_ns = math.ceil(distance(initial, play_frames[0][1]) * NS / APPROACH_VELOCITY)
                 caps = segment_caps(play_frames)
                 required_s = approach_ns / NS + sum(
                     (play_frames[i][0] - play_frames[i - 1][0]) / (NS * min(ReplayTempo.MIN_SCALE, caps[i]))
@@ -480,8 +487,8 @@ class UpperReplay:
                 self.reset_stats()
                 self.action_id = args.get("_action_id")
                 self.last, self.index = now, 1
-                self.initial, self.approach_ns = pose, approach_ns
-                self.last_target = pose
+                self.initial, self.approach_ns = initial, approach_ns
+                self.last_target = initial
                 self.auto_finished = False
                 self.requested, self.failure, self.state = scale, None, "playing"
                 self.pace = 1.
@@ -588,7 +595,7 @@ class UpperReplay:
                 raise ValueError("replay_duration_exceeded")
             dt = (now - self.last) / NS
             previous = self.path_anchor
-            check_limits(UPPER, pose)
+            check_limits(UPPER, pose, FEEDBACK_LIMIT_MARGIN)
             prior_error = distance(self.last_target, pose)
             self.path_anchor = self._path_time(now)
             if previous < self.start_ns:

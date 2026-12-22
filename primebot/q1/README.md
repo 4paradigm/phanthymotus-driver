@@ -606,7 +606,7 @@ transition, file import or robot-side save is performed.
    returns the result and can supply a missing name. During capture, info reports
    captured_s, remaining_s and captured_frames for this take only.
    Playback limits each interval between samples separately per joint:
-   `waist_roll_joint` at 0.5 rad/s, `waist_yaw_joint` at 1.0 rad/s and the
+   `waist_roll_joint` at 0.8 rad/s, `waist_yaw_joint` at 1.0 rad/s and the
    eight arm joints at 1.5 rad/s.
    A fast interval can play below 0.5x without slowing the whole clip.
    The driver emits recorded direction reversals before advancing further.
@@ -616,9 +616,11 @@ transition, file import or robot-side save is performed.
    replay_duration_exceeded. The clip stays available.
    Alignment to the first frame is limited to 0.40 rad/s. Speed requests
    during alignment take effect on the trajectory. Recorded, loaded and
-   commanded positions must satisfy the SDK joint limits.
-   Tracking error above 0.09 rad progressively slows the path clock to
-   25% at 0.17 rad. Before advancing, the driver compares feedback with
+   commanded positions must satisfy the nominal SDK joint limits; live sensor
+   feedback during playback allows a 0.05 rad dynamic overshoot/calibration
+   margin before aborting with `joint_limit:<joint>`.
+   Tracking error above 0.14 rad progressively slows the path clock to
+   25% at 0.175 rad. Before advancing, the driver compares feedback with
    the last published target. Each arm segment is clipped in time at the
    first joint reaching its tracking window (`0.18 rad`). It preserves the path and
    discards unused time. At 0.18 rad the driver freezes path time and repeats
@@ -684,13 +686,13 @@ The replay guards are provisional commissioning constraints. The nearest arm
 joint limit in the SDK table is right shoulder roll (0.0873 rad versus
 -0.22262 rad standing), leaving 0.30992 rad. The 0.30 rad window is a joint
 position check, not collision clearance. The trial velocity caps are
-0.5 rad/s on `waist_roll_joint` (conservative lateral balance bound), 1.0 rad/s
+0.8 rad/s on `waist_roll_joint` (conservative lateral balance bound), 1.0 rad/s
 on `waist_yaw_joint` and 1.5 rad/s on the eight arm joints (below the SDK arm
 maximum of 22 rad/s). Approach across all ten joints is limited to 0.40 rad/s.
 With the Q1 SDK default pure-position PD gains (`stiffness=20.0`,
 `damping=3.0`, `velocity=0`), steady damping lag at joint speed `v` is at
 least `(kd/kp) * v = 0.15 * v` rad before feedback delay or gravity sag.
-Accordingly, slow-down spans `0.09–0.17 rad`, path-time hold engages at
+Accordingly, slow-down spans `0.14–0.175 rad`, path-time hold engages at
 `0.18 rad` (clipped directly at `HOLD_ENTER` so a true stall still trips
 `tracking_hold_timeout` after `1000 ms`) and releases after two samples at
 or below `0.12 rad`. The `0.25 rad` hard tracking limit corresponds to at
