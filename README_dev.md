@@ -2446,6 +2446,34 @@ may publish several ports and a consumer may have several inputs, so neither sid
 can join on list position — and joining on the upstream *card's name* would undo
 the reason cards dispatch inputs by what they carry.
 
+### Registered RGB-D and capture clocks
+
+For a measured RGB-D pair, declare the following fields in each applicable
+`motus.camera/1` port's `vendor` object. They describe independent properties.
+
+| Field | Port | Meaning |
+|---|---|---|
+| `registration_to_color` | Native depth | `"registered"` means each depth pixel corresponds to the matching colour ray. Use `"unknown"` when alignment cannot be guaranteed. Missing or unrecognised values give no assurance of registration. |
+| `clock_id` | RGB and depth | A non-empty string identifying the time base of the published ROS `header.stamp`, e.g. `"host_realtime"` for a pair stamped on one host. Declare it on both outputs when known. |
+
+For registered `image/depth-zlib`, report optical Z in millimetres in the
+colour frame. Use the same camera `id` for the pair. Declare each port's
+actual width, height and intrinsics when available. If one grid is a
+full-frame resize, scale the first and second rows of K by the horizontal
+and vertical ratios respectively. Registration alone supplies no missing
+calibration. A monocular estimate must preserve its provenance in `pipeline`.
+Copying a colour port's metadata cannot establish measured depth.
+
+Before comparing timestamps, verify a common time base and epoch. Different
+clock IDs require conversion before pairing. A missing ID leaves clock
+compatibility unverified. Identical clock names on different hosts alone
+do not establish synchronisation.
+
+For example, [G1](unitree/g1/camera_specs.py) declares registration and
+`clock_id` on depth. Its [publisher](unitree/g1/device.py) stamps both
+images in a frameset together. Older declarations with no RGB `clock_id`
+need that producer-side check before relying on the paired stamps.
+
 ### How it reaches a consumer
 
 Returned from the camera tool's `info()`. agent-core already calls `info()` on
