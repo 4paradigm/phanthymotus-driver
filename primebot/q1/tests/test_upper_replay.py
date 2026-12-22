@@ -12,8 +12,9 @@ from action_recording import ActionRecordingCard
 from playback_speed import PlaybackSpeedCard, ReplayController, SPEED_PRESETS
 from preset_postures import BODY
 from upper_replay import (APPROACH_VELOCITY, FEEDBACK_LIMIT_MARGIN, HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS,
-                          LIMITS, MAX_CLIP_FILE_BYTES, NS, TRACKING_LIMIT, UPPER,
-                          WAIST_ROLL_TRACKING_LIMIT, WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY, UpperReplay)
+                          JOINT_VELOCITIES, LIMITS, MAX_CLIP_FILE_BYTES, NS, TRACKING_LIMIT, UPPER,
+                          VELOCITY_FEEDFORWARD_GAIN, WAIST_ROLL_TRACKING_LIMIT, WAIST_ROLL_VELOCITY,
+                          WAIST_YAW_VELOCITY, UpperReplay)
 
 # SDK custom-upper example stand pose, radians (2 waist + 8 arm joints).
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
@@ -870,6 +871,31 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(g.status(self.now), self.replay.tempo.status(self.now))
             self.assertAlmostEqual(g.position(self.now) - origin, self.replay.tempo.position(self.now))
             self.now += 10_000_000
+
+    def test_info_exposes_action_id_while_playing(self):
+        self.assertEqual(self.replay.handle("play", {"confirm": True, "_action_id": "q1_replay_123"})["action_id"],
+                         "q1_replay_123")
+        self.assertEqual(self.replay.handle("info", {})["action_id"], "q1_replay_123")
+        self.replay.handle("stop", {})
+        self.assertNotIn("action_id", self.replay.handle("info", {}))
+
+    def test_velocity_feedforward_is_bounded_and_zeroed_on_hold_and_end(self):
+        self.assertGreater(VELOCITY_FEEDFORWARD_GAIN, 0.)
+        self.play(1.)
+        self.advance(20)
+        self.assertGreater(self.replay.last_velocity[2], 0.)
+        for vel, vmax in zip(self.replay.last_velocity, JOINT_VELOCITIES, strict=True):
+            self.assertLessEqual(abs(vel), vmax + 1e-12)
+        lagged = list(self.commands[-1])
+        lagged[2] -= HOLD_ENTER + .005
+        self.now += 10_000_000
+        self.replay.observe(self.now, tuple(lagged))
+        self.replay.tick()
+        self.assertIsNotNone(self.replay.hold_since)
+        self.assertEqual(self.replay.last_velocity, (0.,) * len(UPPER))
+        self.advance(300)
+        self.assertEqual(self.replay.state, "commands_sent")
+        self.assertEqual(self.replay.last_velocity, (0.,) * len(UPPER))
 
 
 class CompletionLink:

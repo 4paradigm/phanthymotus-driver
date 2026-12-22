@@ -29,6 +29,8 @@ WAIST_ROLL_VELOCITY = .8  # rad/s, lateral balance cap for waist_roll_joint
 WAIST_YAW_VELOCITY = 1.0  # rad/s, torso rotation cap for waist_yaw_joint
 APPROACH_VELOCITY = .40  # rad/s, smooth alignment speed to the first recorded frame
 JOINT_VELOCITIES = (WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY) + (VELOCITY,) * 8
+VELOCITY_FEEDFORWARD_GAIN = .8  # Compensate ~80% of pure-position PD damping lag while keeping 20% margin
+VELOCITY_SMOOTH_ALPHA = .35  # First-order low-pass factor at 100 Hz to damp segment slope steps
 DEFAULT_REPLAY_DIR = "/opt/phanthy-motus/data/q1_replays"
 MAX_CLIP_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB guard against oversized stray JSON on startup
 NS = 1_000_000_000
@@ -138,6 +140,8 @@ class UpperReplay:
         # Owned here rather than by the ROS callback so a new capture/play can
         # start a fresh ordering epoch after a robot clock step backwards.
         self.last_source = None
+        self.action_id = None
+        self.last_velocity = (0.,) * len(UPPER)
         self.reset_stats()
         self._load_persisted_clips()
 
@@ -266,6 +270,7 @@ class UpperReplay:
     def abort(self, reason):
         self.tempo = self.capture = None
         self.pending_clip_name = None
+        self.last_velocity = (0.,) * len(UPPER)
         self.state, self.failure = "error", reason
 
     def finish(self, clip_name=None):
@@ -394,6 +399,8 @@ class UpperReplay:
             result["speed_scale"] = min(cap, self.requested)
             result["current_speed_scale"] = (min(cap, result["current_speed_scale"]) * self.pace
                                              if virtual >= self.start_ns else 0.)
+            if self.action_id is not None:
+                result["action_id"] = self.action_id
         return result
 
     def _path_time(self, now):
@@ -408,6 +415,7 @@ class UpperReplay:
                 if self.playing or self.capture is not None:
                     self.tempo = self.capture = None
                     self.pending_clip_name = None
+                    self.last_velocity = (0.,) * len(UPPER)
                     self.state = "stopped"
             elif action == "set_speed":
                 if not self.playing:
@@ -490,6 +498,7 @@ class UpperReplay:
                 self.last, self.index = now, 1
                 self.initial, self.approach_ns = initial, approach_ns
                 self.last_target = initial
+                self.last_velocity = (0.,) * len(UPPER)
                 self.auto_finished = False
                 self.requested, self.failure, self.state = scale, None, "playing"
                 self.pace = 1.
@@ -643,9 +652,23 @@ class UpperReplay:
                 self.progress.update(tracking_scale=self.pace, hold_count=self.hold_count,
                                      hold_ms=0 if self.hold_since is None else (now - self.hold_since) / 1e6)
             # Keep sending the same validated target while path time is frozen.
+            at_end = pos >= self.active_frames[-1][0]
+            if self.hold_since is not None or at_end or dt <= 0:
+                velocity = (0.,) * len(UPPER)
+            else:
+                velocity = tuple(
+                    max(-vmax, min(vmax,
+                        prev * (1. - VELOCITY_SMOOTH_ALPHA)
+                        + VELOCITY_SMOOTH_ALPHA * VELOCITY_FEEDFORWARD_GAIN * ((cur - old) / dt)))
+                    for cur, old, prev, vmax in zip(target, self.last_target, self.last_velocity,
+                                                    JOINT_VELOCITIES, strict=True)
+                )
+                if not all(map(math.isfinite, velocity)):
+                    velocity = (0.,) * len(UPPER)
+            self.last_velocity = velocity
             self.publish(target)
             self.last_target = target
-            if pos >= self.active_frames[-1][0] and self.hold_since is None:
+            if at_end and self.hold_since is None:
                 self.tempo, self.state = None, "commands_sent"
         except Exception as exc:
             self.abort(str(exc))
@@ -663,7 +686,7 @@ def attach_replay(node, motion, enabled, storage_dir=DEFAULT_REPLAY_DIR):
         publisher = node.create_publisher(McCustomJointCommand, "/aima/mc/custom/joint/command",
                                           QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
         command = McCustomJointCommand()
-        command.joints = [JointCommand(name=name, stiffness=20., damping=3.) for name in UPPER]
+        command.joints = [JointCommand(name=name, velocity=0., stiffness=20., damping=3.) for name in UPPER]
 
     def check():
         if publisher is None:
@@ -682,8 +705,9 @@ def attach_replay(node, motion, enabled, storage_dir=DEFAULT_REPLAY_DIR):
             raise ValueError("command_clock_fault")
         command.header.stamp = stamp
         command.header.sequence += 1
-        for joint, value in zip(command.joints, target, strict=True):
+        for joint, value, vel in zip(command.joints, target, replay.last_velocity, strict=True):
             joint.position = value
+            joint.velocity = vel
         publisher.publish(command)
 
     replay = UpperReplay(check, publish, storage_dir=storage_dir)

@@ -287,6 +287,29 @@ class SessionTest(unittest.TestCase):
         session.replay.handle.assert_called_once_with("play", {"confirm": True})
         self.assertEqual(sent[-1][2], {"state": "playing"})
 
+    def test_replay_mode_waits_for_switch_ready_on_custom_upper(self):
+        class DelayedReadyTransport(FakeTransport):
+            def __init__(self):
+                super().__init__(mode=1002)
+                self.custom_queries = 0
+
+            def query(self):
+                info = super().query()
+                if self.mode == 1014:
+                    self.custom_queries += 1
+                    info["switch_ready"] = self.custom_queries >= 3
+                return info
+
+        transport, sent, motion = DelayedReadyTransport(), [], Mock()
+        motion.state = {"busy": False}
+        session = LinkSession(transport, sent.append, motion)
+        session.replay = Mock(playing=False, capture=None)
+        session.handle("replay_mode", "m1", 1014, time.monotonic() + 10)
+        self.assertEqual(transport.custom_queries, 3)
+        self.assertEqual(sent[-1][2]["state"], "ready")
+        self.assertEqual(sent[-1][2]["mode"], "BIPED_CUSTOM_UPPER")
+        self.assertTrue(sent[-1][2]["execution_confirmed"])
+
 
 def fake_link(domain, conn, cancelled):
     """A link process without ROS: one battery sample, then scripted answers."""

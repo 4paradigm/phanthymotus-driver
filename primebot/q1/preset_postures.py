@@ -292,7 +292,7 @@ class PresetController:
             failure = self._issue("set_mode", step)
             if failure:
                 return failure
-            self._wait_mode(step, origin, normalize_mode=True, allow_unready_target=True,
+            self._wait_mode(step, origin, normalize_mode=True,
                             interrupt_message="运控进入其他模式，取消后续切换",
                             timeout_message="未确认目标模式就绪；不自动重试")
             origin = step
@@ -302,7 +302,7 @@ class PresetController:
                 "execution_confirmed": True,
                 "message": f"已切换至 {MODE_NAMES[target]} 模式并确认就绪"}
 
-    def _wait_mode(self, target, original, *, normalize_mode=False, allow_unready_target=False,
+    def _wait_mode(self, target, original, *, normalize_mode=False,
                    interrupt_message="运控进入其他模式，取消后续动作",
                    timeout_message="未确认目标模式就绪，未发送后续动作；不自动重试"):
         t = self.transport
@@ -311,8 +311,7 @@ class PresetController:
             t.pause(.5)
             info = t.query()
             value = _mode_id(info) if normalize_mode else info["value"]
-            ready = info["switch_ready"] or (allow_unready_target and target == 1014)
-            if value == target and info["status"] == 100 and ready:
+            if value == target and info["status"] == 100 and info["switch_ready"]:
                 return
             if value not in {original, target}:
                 raise ValueError(interrupt_message)

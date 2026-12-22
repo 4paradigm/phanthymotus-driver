@@ -702,10 +702,18 @@ maximum of 22 rad/s). Approach across all ten joints is limited to 0.40 rad/s.
 With the Q1 SDK default pure-position PD gains (`stiffness=20.0`,
 `damping=3.0`, `velocity=0`), steady damping lag at joint speed `v` is at
 least `(kd/kp) * v = 0.15 * v` rad before feedback delay or gravity sag.
-At the `1.5 rad/s` arm cap, that theoretical lag is `0.225 rad` — only
-`0.025 rad` below the `0.25 rad` hard abort — so fast segments are naturally
-converged down to roughly `~1.0–1.2 rad/s` by the `0.14–0.175 rad` slow-down
-band; watch `tracking_rad` on fast shoulder/elbow swings during commissioning.
+To reduce this lag without raising `kp`, the publisher now sends smoothed,
+clamped velocity feedforward (`VELOCITY_FEEDFORWARD_GAIN = 0.8`,
+first-order low-pass `alpha = 0.35`, clamped to `JOINT_VELOCITIES`, and
+immediately zeroed on hold, stop, abort and the final frame), which
+theoretically lowers steady damping lag from `0.15 * v` to roughly
+`0.03 * v` (hardware verification of MC `joint.velocity` response and
+corner smoothness is required).
+At the `1.5 rad/s` arm cap, pure-position lag would be `0.225 rad` — only
+`0.025 rad` below the `0.25 rad` hard abort — so fast segments without
+feedforward effect are naturally converged down to roughly `~1.0–1.2 rad/s`
+by the `0.14–0.175 rad` slow-down band; watch `tracking_rad` on fast
+shoulder/elbow swings during commissioning.
 Accordingly, slow-down spans `0.14–0.175 rad`, path-time hold engages at
 `0.18 rad` (clipped directly at `HOLD_ENTER` so a true stall still trips
 `tracking_hold_timeout` after `1000 ms`) and releases after two samples at

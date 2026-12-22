@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from action_recording import ActionRecordingCard
 from common.vendor_runtime import DriverBundle
 from playback_speed import PlaybackSpeedCard, ReplayController
-from upper_replay import UPPER, attach_replay
+from upper_replay import JOINT_VELOCITIES, UPPER, attach_replay
 from vendor_link import LinkSession
 
 # SDK custom-upper example stand pose, radians (2 waist + 8 arm joints).
@@ -252,3 +252,12 @@ class ReplayBridgeTest(unittest.TestCase):
         self.step(2)
         self.assertEqual(self.call("info")["error"], "custom_upper_required")
         self.assertFalse(self.sent)
+
+    def test_published_commands_carry_bounded_velocity_feedforward_and_zero_at_end(self):
+        self.step(300)
+        self.assertEqual(self.call("info")["state"], "commands_sent")
+        self.assertTrue(any(m.joints[3].velocity > 0. for m in self.sent))
+        for msg in self.sent:
+            for idx, joint in enumerate(msg.joints):
+                self.assertLessEqual(abs(joint.velocity), JOINT_VELOCITIES[idx] + 1e-12)
+        self.assertTrue(all(j.velocity == 0. for j in self.sent[-1].joints))
