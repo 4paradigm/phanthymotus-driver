@@ -14,6 +14,7 @@ CLOCK = "s10_pro_imu_ros_header"
 MANUAL_M = (.00952, .03409, .05630)
 TIMEOUT_NS = 500_000_000
 FUTURE_NS = 50_000_000
+# Chosen guard tolerance. A delay growing by up to 1 ms/s can look like drift.
 MAX_DRIFT_PPM = 1_000
 FUSION_REASON = "separate_capture_clocks"
 
@@ -24,7 +25,11 @@ def _lever_arm(imu_m, camera_m):
     return [round(sum(a*b for a, b in zip(row, delta)), 8) for row in OPTICAL_FROM_FLU]
 
 
-def _vector(msg, key):
+def imu_vector(msg, key):
+    # sensor_msgs/Imu uses all zeros for unknown covariance and -1 in
+    # element zero for a missing estimate of this particular quantity.
+    if not isinstance(msg, dict):
+        return None
     cov = msg.get(key + "_covariance")
     if isinstance(cov, (list, tuple)) and cov and cov[0] == -1:
         return None
@@ -46,6 +51,7 @@ class CameraImu:
         self._epoch = uuid4().hex
         self._stamp = self._received = self._offset = None
         self._frame = None
+        self._input_frame_id = None
         self._reason = "waiting_for_body_imu"
         self._attempts = self._max_gap = 0
         self._rejected = self._bridge_failures = 0
@@ -59,6 +65,7 @@ class CameraImu:
                 "state": "unavailable" if reason else "available",
                 **({"reason": reason} if reason else {}),
                 "epoch": self._epoch if self._stamp is not None else None,
+                "input_frame_id": self._input_frame_id,
                 "publication_attempts": self._attempts,
                 "rejected_samples": self._rejected,
                 "bridge_failures": self._bridge_failures,
@@ -77,18 +84,17 @@ class CameraImu:
 
     def sample(self, values, stamp_ns, now_ns):
         with self._lock:
-            if type(stamp_ns) is not int or not 0 < stamp_ns < 2**63:
+            header = values.get("header") if isinstance(values, dict) else None
+            frame = header.get("frame_id", "") if isinstance(header, dict) else None
+            self._input_frame_id = frame if isinstance(frame, str) else None
+            if not isinstance(header, dict) or type(stamp_ns) is not int or not 0 < stamp_ns < 2**63:
                 return self._reject("invalid_measurement_stamp")
-            gyro = _vector(values, "angular_velocity")
-            accel = _vector(values, "linear_acceleration")
-            if gyro is None or accel is None:
-                return self._reject("invalid_six_axis_sample")
-            header = values.get("header")
-            if not isinstance(header, dict):
-                return self._reject("invalid_measurement_stamp")
-            frame = header.get("frame_id", "")
             if frame not in ("", "base_link", "body"):
                 return self._reject("unsupported_input_frame")
+            gyro = imu_vector(values, "angular_velocity")
+            accel = imu_vector(values, "linear_acceleration")
+            if gyro is None or accel is None:
+                return self._reject("invalid_six_axis_sample")
             # Compare elapsed times without mixing absolute robot and board clocks.
             offset = now_ns - stamp_ns
             if stamp_ns == self._stamp:

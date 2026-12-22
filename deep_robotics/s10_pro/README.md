@@ -235,16 +235,29 @@ The `imu` card has three outputs. All carry JSON in `std_msgs/msg/String`.
 | 1 | `/{namespace}/state/imu` | `data/json` | Tianyi 2.0 preview, up to 30 Hz |
 | 2 | `/{namespace}/camera/rgbd/imu` | `sensor/imu` | Named `camera_imu` output, one packet per valid sample |
 
-The info response selects index 1 via `preview_topic`. Older canvases may
-show the first output. The order of existing connections stays unchanged.
+The canvas action **查看数据流** opens the original output at index 0.
+Existing connections keep their indices. With the IMU card on the canvas,
+open **监控** and find `/s10_pro/state/imu` (shown as `…/state/imu` with
+the default namespace). Select **最新** for the latest values or **日志**
+for individual messages. No rewiring is required.
 
 The IMU card uses the body IMU. Its new output at index 1
 carries `available`, `timestamp_ms` and any valid `linear_acceleration` (m/s²)
 and `angular_velocity` (rad/s) vectors with x/y/z members. It uses the
 sensor timestamp when available, otherwise receipt time. Sensor and board
-clocks can differ. It emits at most 30 Hz and reports unavailability on a
-half-second timer when input stops. The original full-rate output retains
-the original timestamp, orientation and covariance fields when supplied.
+clocks can differ. The original full-rate output retains the original
+timestamp, orientation and covariance fields when supplied.
+
+Both new outputs follow [ROS 2 sensor_msgs/Imu](https://github.com/ros2/common_interfaces/blob/humble/sensor_msgs/msg/Imu.msg).
+An all-zero covariance means the uncertainty is unknown. A first element
+of `-1` marks only the corresponding estimate as unavailable. The preview
+shows any remaining complete, finite vector. The third output requires both
+vectors. Orientation covariance has no effect on either vector.
+
+After the first input, a half-second timer sends one `waiting_for_upstream_imu`
+notice per outage once input has been silent for at least 500 ms. Stopping
+the card cancels pending notices. After restart the next input arms the timer
+again. The shared subscription continues to serve live measurements.
 
 ### Camera IMU output
 
@@ -259,17 +272,26 @@ Both vectors use the same original ROS timestamp in nanoseconds.
 Keep it separate from RGB publication times and LiDAR-derived depth time.
 The driver compares source and arrival intervals, rejects duplicate,
 reordered or invalid samples and starts a new epoch after a gap over 500 ms.
-The delay baseline can rise by at most 1 ms per second to track gradual
-clock drift. This guard never modifies the source time. The info response
+The 1,000 ppm drift limit is a design tolerance. A gradual increase in
+latency of up to 1 ms per second can be absorbed by the delay baseline.
+This guard never modifies the source time. The info response
 reports the current `imu_status.epoch`, input rejections (`rejected_samples`),
 valid packet attempts (`publication_attempts`) and local bridge failures
 (`bridge_failures`). For this FIFO, `published` counts successful enqueues.
 A downstream subscriber must check actual reception independently.
 Inspect `imu_status.fusion` on the info response before using motion with images.
 
+Two archived S10 Pro `/IMU` captures (1,203 samples each) both reported
+an empty `header.frame_id`. For this case the driver labels the assumed
+forward/left/up axes at the IMU origin as `s10_pro_imu_flu_model`.
+It also accepts `base_link` and `body` as forward/left/up. A change between
+accepted frames starts a new epoch. Any other frame stops that sample at
+the third output with `unsupported_input_frame`. Inspect the received name
+in `info.imu_status.input_frame_id`. The driver does not infer a transform
+for an unknown frame. Both JSON outputs continue.
+
 The default front mount uses the [S10 manual](https://developer.deeprobotics.cn/docs/s10/guide/hardware/mechanics/)
-for positions in the body frame. For an empty source frame ID the model
-assumes forward/left/up axes at the IMU origin. The stock front optical
+for positions in the body frame. The stock front optical
 frame is right/down/forward. The rotation maps source vectors to optical
 coordinates. The translation in metres is the rotated difference between
 IMU and optical centre positions. Vectors retain their source components.

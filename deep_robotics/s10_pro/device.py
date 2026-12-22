@@ -18,7 +18,7 @@ from pathlib import Path
 
 from basic_server import BasicServerClient, _protocol_int
 from common.vendor_runtime import action_schema, tool
-from camera_imu import CameraImu
+from camera_imu import CameraImu, imu_vector
 from domain_bridge import CoreBridge
 from media_workers import MediaWorkers, encode_pointcloud
 from undistortion import CameraUndistortion
@@ -243,6 +243,9 @@ class S10Nodes:
         self.body_height_m = None
         self.body_height_received_at = None
         self._imu_state_last = -math.inf
+        self._imu_notice_lock = threading.Lock()
+        self._imu_notice_enabled = True
+        self._imu_notice_due = None
         self._imu_samples = deque(maxlen=250)
         self._source_topics = {
             "imu": topics.get("imu", "/IMU"),
@@ -526,6 +529,9 @@ class S10Nodes:
         # Preserve the full-rate flat output. The second port shares this
         # subscription but has its own bounded, latest-only bridge queue.
         now = time.monotonic()
+        with self._imu_notice_lock:
+            if self._imu_notice_enabled:
+                self._imu_notice_due = now + 0.5
         if now - self._imu_state_last < 1.0 / 30.0:
             return
         self._imu_state_last = now
@@ -536,21 +542,28 @@ class S10Nodes:
                              else int(time.time() * 1000)),
         }
         for key in ("linear_acceleration", "angular_velocity"):
-            covariance = payload.get(key + "_covariance")
-            if isinstance(covariance, (tuple, list)) and covariance and covariance[0] == -1:
-                continue
-            vector = {axis: payload.get(key + "_" + axis) for axis in "xyz"}
-            if all(type(v) in (float, int) and math.isfinite(v) for v in vector.values()):
-                state[key] = vector
+            vector = imu_vector(values, key)
+            if vector is not None:
+                state[key] = dict(zip("xyz", vector))
         state["available"] = "linear_acceleration" in state or "angular_velocity" in state
         if not state["available"]:
             state.update(source=None, reason="invalid_upstream_imu")
         self._record_stream("imu_state", "received")
         self._publish_imu_preview(state)
 
+    def set_imu_notices(self, enabled):
+        # The shared subscription stays live for passive monitors.
+        with self._imu_notice_lock:
+            self._imu_notice_enabled = enabled
+            if not enabled:
+                self._imu_notice_due = None
+
     def _imu_unavailable(self):
-        # Never repeat an old measurement with a new timestamp.
-        if time.monotonic() - self._imu_state_last >= 0.5:
+        # Send one notice per outage, only after the first upstream sample.
+        with self._imu_notice_lock:
+            if self._imu_notice_due is None or time.monotonic() < self._imu_notice_due:
+                return
+            self._imu_notice_due = None
             self._publish_imu_preview({
                 "available": False, "timestamp_ms": int(time.time() * 1000),
                 "source": None, "reason": "waiting_for_upstream_imu",
@@ -1057,8 +1070,6 @@ class S10StatePlugin:
             definition = tool(name, "sensor", description, topic_out=outputs)
             if name == "imu" and outputs:
                 definition["topic_out"] = self._imu_outputs()
-                if hasattr(self.nodes, "camera_imu"):
-                    definition["imu_status"] = self.nodes.camera_imu.status()
             if name in CAMERA_MOUNTS and outputs:
                 definition["camera_info"] = [self._camera_info(name)]
                 definition["inputSchema"] = action_schema({
@@ -1079,11 +1090,8 @@ class S10StatePlugin:
         if name == "imu" and self.nodes and name in self.nodes.topics:
             outputs = self._imu_outputs()
             result = {"state": state, "topic_out": outputs}
-            if state == "ready":
-                if "imu_state" in self.nodes.topics:
-                    result["preview_topic"] = self.nodes.topics["imu_state"]["topic"]
-                if hasattr(self.nodes, "camera_imu"):
-                    result["imu_status"] = self.nodes.camera_imu.status()
+            if state == "ready" and hasattr(self.nodes, "camera_imu"):
+                result["imu_status"] = self.nodes.camera_imu.status()
             return result
         result = {"state": state}
         if self.nodes and name in self.nodes.topics:
@@ -1111,12 +1119,16 @@ class S10StatePlugin:
             return result
         if action == "start":
             self.native.start()
+            if name == "imu" and hasattr(self.nodes, "set_imu_notices"):
+                self.nodes.set_imu_notices(True)
             if name in CAMERA_MOUNTS and self.nodes and hasattr(self.nodes, "acquire_camera"):
                 self.nodes.acquire_camera(name, "card")
             return self._topic_result(name, "running")
         if action == "stop":
             # The TCP client is shared by every S10 card and is closed only
             # when the driver bundle itself shuts down.
+            if name == "imu" and hasattr(self.nodes, "set_imu_notices"):
+                self.nodes.set_imu_notices(False)
             if name in CAMERA_MOUNTS and self.nodes and hasattr(self.nodes, "release_camera"):
                 self.nodes.release_camera(name, "card")
             return self._topic_result(name, "idle")

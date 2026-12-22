@@ -47,7 +47,10 @@ def test_camera_imu_full_packet(pro_bundle):
     assert len(tools["imu"]["topic_out"]) == 3
     assert nodes.publishers["imu_camera"].queue_settings == {"queue_depth": 40, "latest_only": False}
     assert not nodes.publishers["imu"].queue_settings
-    assert tools["imu"]["imu_status"]["state"] == "unavailable"
+    assert "imu_status" not in tools["imu"]
+    waiting = bundle.dispatch("imu", {"action": "info"})["imu_status"]
+    assert waiting["reason"] == "waiting_for_body_imu"
+    assert waiting["input_frame_id"] is None
     nodes.robot.subscriptions["/IMU"](sample())
     packet = last(nodes, "imu_camera")
     assert list(packet) == TIANYI_FIELDS
@@ -67,7 +70,7 @@ def test_camera_imu_full_packet(pro_bundle):
         assert packet["camera_from_" + key + "_translation"] == [-.03409, -.00957, -.26113]
     assert len(packet["epoch"]) == 32
     result = bundle.dispatch("imu", {"action": "info"})
-    assert result["preview_topic"] == "/test/state/imu"
+    assert result["imu_status"]["input_frame_id"] == ""
     assert result["imu_status"]["state"] == "available"
     assert result["imu_status"]["fusion"]["state"] == "unavailable"
     assert "imu_status" not in bundle.dispatch("odom", {"action": "info"})
@@ -123,6 +126,51 @@ def test_invalid_measurement_preserves_old_ports(pro_bundle, fault):
     assert nodes.camera_imu.status()["state"] == "unavailable"
 
 
+@pytest.mark.parametrize("accel_missing,gyro_missing", [
+    (False, False), (True, False), (False, True), (True, True),
+])
+def test_ros_imu_covariance_is_per_quantity(pro_bundle, accel_missing, gyro_missing):
+    nodes = pro_bundle.nodes
+    msg = sample()
+    # An unavailable orientation has no bearing on the two measured vectors.
+    msg["orientation_covariance"] = [-1.] + [0.] * 8
+    groups = {"linear_acceleration": accel_missing, "angular_velocity": gyro_missing}
+    for key, missing in groups.items():
+        msg[key + "_covariance"] = [-1. if missing else 0.] + [0.] * 8
+    nodes.robot.subscriptions["/IMU"](msg)
+    raw, view = last(nodes, "imu"), last(nodes, "imu_state")
+    for key, missing in groups.items():
+        assert raw[key + "_covariance"] == msg[key + "_covariance"]
+        assert raw[key + "_z"] == msg[key]["z"]
+        if missing:
+            assert key not in view
+        else:
+            assert view[key] == msg[key]
+    assert view["available"] == (not all(groups.values()))
+    if any(groups.values()):
+        assert not nodes.publishers["imu_camera"].messages
+        assert nodes.camera_imu.status()["reason"] == "invalid_six_axis_sample"
+    else:
+        assert last(nodes, "imu_camera")["stamp_ns"] == STAMP
+
+
+def test_unknown_frame_is_reported_and_does_not_block_recovery(pro_bundle):
+    nodes, bundle = pro_bundle.nodes, pro_bundle.bundle
+    receive = nodes.robot.subscriptions["/IMU"]
+    receive(sample(frame="imu_link"))
+    status = bundle.dispatch("imu", {"action": "info"})["imu_status"]
+    assert status["reason"] == "unsupported_input_frame" and status["input_frame_id"] == "imu_link"
+    assert status["rejected_samples"] == 1 and status["epoch"] is None
+    assert last(nodes, "imu")["angular_velocity_z"] == -.03
+    assert last(nodes, "imu_state")["available"]
+    assert not nodes.publishers["imu_camera"].messages
+    receive(sample(STAMP + 5_000_000))
+    status = bundle.dispatch("imu", {"action": "info"})["imu_status"]
+    assert status["state"] == "available" and status["input_frame_id"] == ""
+    assert status["rejected_samples"] == 1
+    assert last(nodes, "imu_camera")["gyro_frame_id"] == "s10_pro_imu_flu_model"
+
+
 def test_discontinuity_and_recovery(pro_bundle):
     stream = pro_bundle.nodes.camera_imu
     t = 500_000_000
@@ -150,14 +198,16 @@ def test_failure_isolation(pro_bundle, monkeypatch):
     assert nodes.camera_imu.status()["reason"] == "imu_bridge_error"
 
 
-def test_http_port_keeps_second_preview(pro_rpc):
+def test_http_imu_port_order_and_info_diagnostics(pro_rpc):
     cards = pro_rpc("tools/list", {})["result"]["tools"]
     info = next(t for t in cards if t["name"] == "imu")
     assert [p["format"] for p in info["topic_out"]] == ["data/json", "data/json", "sensor/imu"]
     result = pro_rpc("tools/call", {"name": "imu", "arguments": {"action": "info"}})
     data = json.loads(result["result"]["content"][0]["text"])
     assert data["topic_out"] == info["topic_out"]
-    assert data["preview_topic"] == data["topic_out"][1]["topic"]
+    assert "imu_status" not in info
+    assert set(data) == {"topic_out", "state", "imu_status"}
+    assert data["topic_out"][1]["topic"] == "/test/state/imu"
     assert info["topic_out"][2]["name"] == "camera_imu"
     assert info["topic_out"][2]["description"] == "相机 IMU（里程计输入）"
 
@@ -241,6 +291,12 @@ def test_two_clock_rates_and_sudden_step(pro_bundle, drift_ns):
 
 
 def test_optical_transform_and_frame_epoch(pro_bundle):
+    from camera_imu import MANUAL_M
+
+    # Check both origins independently against the S10 manual (millimetres).
+    assert [x * 1000 for x in MANUAL_M] == pytest.approx([9.52, 34.09, 56.30])
+    front = pro_bundle.device.CAMERA_MOUNTS["camera_front"]
+    assert [x * 1000 for x in front] == pytest.approx([270.65, 0., 46.73])
     stream = pro_bundle.nodes.camera_imu
     first = stream.sample(sample(), STAMP, 0)
     second = stream.sample(sample(STAMP + 5_000_000, "body"), STAMP + 5_000_000, 5_000_000)
@@ -249,12 +305,10 @@ def test_optical_transform_and_frame_epoch(pro_bundle):
     for sensor in ("gyro", "accel"):
         matrix = second["camera_from_" + sensor]
         t = second["camera_from_" + sensor + "_translation"]
-        # The projected body basis is right-handed and the camera centre maps to zero.
+        # Forward, left and up expressed in the optical frame.
         forward, left, up = zip(*matrix)
         assert forward == (0, 0, 1) and left == (-1, 0, 0) and up == (0, -1, 0)
-        camera_from_imu_in_body_m = (.26113, -.03409, -.00957)
-        assert [sum(a*b for a, b in zip(row, camera_from_imu_in_body_m)) + offset
-                for row, offset in zip(matrix, t)] == pytest.approx([0, 0, 0])
+        assert t == pytest.approx([-.03409, -.00957, -.26113])
     assert stream.status()["fusion"] == {"state": "unavailable", "reason": "separate_capture_clocks"}
 
 
@@ -267,6 +321,7 @@ def test_negative_stamp_keeps_raw_and_preview_uses_receipt_time(pro_bundle, monk
     assert not nodes.publishers["imu_camera"].messages
     assert nodes.camera_imu.status()["reason"] == "invalid_measurement_stamp"
 
+
 def test_preview_and_original_indices_survive_start_stop(pro_bundle):
     nodes, bundle = pro_bundle.nodes, pro_bundle.bundle
     callbacks = dict(nodes.robot.subscriptions)
@@ -277,14 +332,11 @@ def test_preview_and_original_indices_survive_start_stop(pro_bundle):
     for action in ("info", "start", "stop", "info"):
         result = bundle.dispatch("imu", {"action": action})
         assert result["topic_out"] == expected
-        if action == "info":
-            assert result["preview_topic"] == expected[1]["topic"]
-        else:
-            assert "preview_topic" not in result
+        assert ("imu_status" in result) == (action == "info")
     assert nodes.robot.subscriptions == callbacks
     assert not nodes.media_workers.started_calls
     nodes._imu_unavailable()
-    assert last(nodes, "imu_state")["reason"] == "waiting_for_upstream_imu"
+    assert not nodes.publishers["imu_state"].messages
     msg = sample()
     msg["angular_velocity_covariance"] = [-1.] + [0.] * 8
     callbacks["/IMU"](msg)
@@ -294,6 +346,46 @@ def test_preview_and_original_indices_survive_start_stop(pro_bundle):
     }
     assert last(nodes, "imu")["angular_velocity_z"] == -.03
     assert not nodes.publishers["imu_camera"].messages
+
+
+def test_preview_timeout_once_per_outage_and_no_notices_while_stopped(pro_bundle, monkeypatch):
+    nodes, bundle = pro_bundle.nodes, pro_bundle.bundle
+    now = 0
+    monkeypatch.setattr(pro_bundle.device.time, "monotonic", lambda: now / 1e9)
+    monkeypatch.setattr(pro_bundle.device.time, "monotonic_ns", lambda: now)
+    receive = nodes.robot.subscriptions["/IMU"]
+    messages = nodes.publishers["imu_state"].messages
+    nodes._imu_unavailable()
+    assert not messages
+    receive(sample())
+    now = 5_000_000
+    receive(sample(STAMP + now))  # Rate-limited, still counts as a fresh input.
+    now = 500_000_000
+    nodes._imu_unavailable()
+    assert len(messages) == 1 and last(nodes, "imu_state")["available"]
+    now += 5_000_000
+    nodes._imu_unavailable()
+    assert last(nodes, "imu_state")["reason"] == "waiting_for_upstream_imu"
+    now += 500_000_000
+    nodes._imu_unavailable()
+    assert len(messages) == 2
+    receive(sample(STAMP + now))
+    bundle.dispatch("imu", {"action": "stop"})
+    now += 500_000_000
+    nodes._imu_unavailable()
+    assert len(messages) == 3
+    receive(sample(STAMP + now))
+    now += 500_000_000
+    nodes._imu_unavailable()
+    bundle.dispatch("imu", {"action": "start"})
+    nodes._imu_unavailable()
+    assert len(messages) == 4 and last(nodes, "imu_state")["available"]
+    receive(sample(STAMP + now))
+    now += 500_000_000
+    nodes._imu_unavailable()
+    assert len(messages) == 6
+    assert last(nodes, "imu_state")["reason"] == "waiting_for_upstream_imu"
+    assert len(nodes.publishers["imu"].messages) == len(nodes.publishers["imu_camera"].messages) == 5
 
 
 def test_no_valid_group_and_preview_failure_are_isolated(pro_bundle, monkeypatch):
