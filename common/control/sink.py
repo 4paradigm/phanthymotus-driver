@@ -243,6 +243,7 @@ class ControlSink:
         # bursts against `expected_hz` without allowing sustained overspeed.
         self._last_values: tuple[float, ...] | None = None
         self._last_apply_ms: int | None = None
+        self._last_msg_stamp_ms: int | None = None
         self._apply_history: list[tuple[int, tuple[float, ...]]] = []
         self._command_expires_ms: float | None = None
         # Highest-priority source seen recently, and the last seq per source.
@@ -295,7 +296,7 @@ class ControlSink:
                 f"step clamped on {len(clamped)} joint(s): {', '.join(clamped)}"
             )
 
-        outcome = self._check_hard_limits(values, now)
+        outcome = self._check_hard_limits(values, now, message.get("stamp_ms"))
         if outcome is not None:
             return self._count(outcome)
 
@@ -304,6 +305,12 @@ class ControlSink:
 
         self._last_values = values
         self._last_apply_ms = now
+        raw_stamp = message.get("stamp_ms")
+        self._last_msg_stamp_ms = (
+            int(raw_stamp)
+            if isinstance(raw_stamp, (int, float)) and not isinstance(raw_stamp, bool)
+            else None
+        )
         self._apply_history.append((now, values))
         expected_hz = self.descriptor.expected_hz
         keep_ms = max(200, int(4000.0 / expected_hz)) if expected_hz > 0 else 200
@@ -448,6 +455,7 @@ class ControlSink:
         """
         self._last_values = None
         self._last_apply_ms = None
+        self._last_msg_stamp_ms = None
         self._apply_history.clear()
         self._command_expires_ms = None
         self._holder = None
@@ -703,7 +711,9 @@ class ControlSink:
                 clamped.append(self.descriptor.joint_names[offset])
         return tuple(out), clamped
 
-    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+    def _check_hard_limits(
+        self, values: tuple[float, ...], now: int, msg_stamp_ms: int | float | None = None
+    ) -> Outcome | None:
         """5. Physical limits. Reject the whole command; never clamp to the bound.
 
         The opposite of step clamping, and deliberately so. Clamping to a joint
@@ -741,25 +751,36 @@ class ControlSink:
         expected_hz = self.descriptor.expected_hz
         nom_dt = (1.0 / expected_hz) if (self._burst_velocity_window and expected_hz and expected_hz > 0) else 0.0
         if nom_dt > 0.0 and wall_dt < nom_dt:
-            # Transport jitter (e.g. cross-container socket bridge) can deliver two
-            # consecutive nominal-rate frames closer than `1 / expected_hz`. Checking
-            # immediate delta against `nom_dt` catches single huge jumps immediately,
-            # while checking total displacement over a ~2.5-tick (~80-100 ms) window
-            # tolerates isolated 50/16 ms jitter pairs while rejecting sustained overspeed.
-            checks: list[tuple[tuple[float, ...], float]] = [(self._last_values, nom_dt)]
-            window_s = max(0.08, 2.5 * nom_dt)
-            anchor = None
-            for ts_h, vals_h in reversed(self._apply_history):
-                span_s = (now - ts_h) / 1000.0
-                if span_s >= window_s:
-                    anchor = (vals_h, span_s)
-                    break
-            if anchor is None and self._apply_history:
-                ts_0, vals_0 = self._apply_history[0]
-                if ts_0 < self._last_apply_ms:
-                    anchor = (vals_0, max((now - ts_0) / 1000.0, window_s))
-            if anchor is not None:
-                checks.append(anchor)
+            # Opt-in socket-bridge jitter handling: when a frame arrives earlier than
+            # `1 / expected_hz` in wall time, derive the per-step interval from the
+            # sender's own `stamp_ms` gap (capped at `nom_dt`). A sender that truly
+            # blasts faster than nominal rate has small `stamp_dt` and is rejected on
+            # the very first frame; a sender that forges `stamp_ms` is caught by the
+            # sustained wall-clock history check over ~2 nominal ticks (`1.9 * nom_dt`).
+            step_dt = wall_dt
+            if (
+                isinstance(msg_stamp_ms, (int, float))
+                and not isinstance(msg_stamp_ms, bool)
+                and self._last_msg_stamp_ms is not None
+            ):
+                stamp_dt = (float(msg_stamp_ms) - float(self._last_msg_stamp_ms)) / 1000.0
+                if stamp_dt > wall_dt:
+                    step_dt = min(stamp_dt, nom_dt)
+            checks: list[tuple[tuple[float, ...], float]] = [(self._last_values, step_dt)]
+            if step_dt > wall_dt:
+                window_s = 1.9 * nom_dt
+                anchor = None
+                for ts_h, vals_h in reversed(self._apply_history):
+                    span_s = (now - ts_h) / 1000.0
+                    if span_s >= window_s:
+                        anchor = (vals_h, span_s)
+                        break
+                if anchor is None and self._apply_history:
+                    ts_0, vals_0 = self._apply_history[0]
+                    if ts_0 < self._last_apply_ms:
+                        anchor = (vals_0, max((now - ts_0) / 1000.0, nom_dt))
+                if anchor is not None:
+                    checks.append(anchor)
         else:
             checks = [(self._last_values, wall_dt)]
 

@@ -758,12 +758,24 @@ class TianyiEefGraspPlugin:
             return
         req_id = str(payload.get("req_id") or "").strip()
         op = str(payload.get("op") or "").strip()
-        if op not in ("prepare_grasp", "grasp", "hold", "release"):
+        if not req_id or op not in ("prepare_grasp", "grasp", "hold", "release"):
             return
-        with self._state_lock:
-            if req_id and req_id == self._in_flight_req_id:
+        # Reject stale queued commands (> 5 s old when stamp_ms shares wall-clock epoch)
+        # so an old RELIABLE release/grasp cannot fire unexpectedly after reconnect.
+        raw_stamp = payload.get("stamp_ms")
+        if (
+            isinstance(raw_stamp, (int, float))
+            and not isinstance(raw_stamp, bool)
+            and math.isfinite(float(raw_stamp))
+            and raw_stamp > 0
+        ):
+            now_ms = int(time.time() * 1000)
+            if abs(now_ms - int(raw_stamp)) < 86_400_000 and (now_ms - int(raw_stamp)) > 5000:
                 return
-            if req_id and req_id == self._last_req_id:
+        with self._state_lock:
+            if req_id == self._in_flight_req_id:
+                return
+            if req_id == self._last_req_id:
                 cached_ack = dict(self._last_ack) if isinstance(self._last_ack, dict) else None
                 if cached_ack is not None:
                     self._publish_grasp_state(cached_ack)
@@ -819,8 +831,10 @@ class TianyiEefGraspPlugin:
 
     def stop(self):
         with self._io_lock:
+            # Preserve `_holding_sides` across canvas stop: the physical fingers remain
+            # closed around any held object until `release` is called, so bundle-level
+            # arbitration must keep protecting the hand from `hand`/`servo`/`arm_gesture`.
             with self._state_lock:
-                self._holding_sides.clear()
                 self._last_req_id = ""
                 self._in_flight_req_id = ""
                 self._last_ack = None

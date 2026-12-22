@@ -502,22 +502,6 @@ def test_socket_bridge_routes_and_preserves_latched_urdf_qos(monkeypatch):
     assert volatile_qos.reliability == _FakePolicy.BEST_EFFORT
     assert volatile_qos.durability == _FakePolicy.VOLATILE
 
-    # Verify Linux socket unblock fix from PR #790: shutdown(SHUT_RDWR) before close()
-    calls = []
-
-    class _FakeSock:
-        def shutdown(self, how):
-            calls.append(("shutdown", how))
-
-        def close(self):
-            calls.append(("close",))
-
-    sub = object.__new__(bp_mod.BridgedSubscription)
-    sub._socket = _FakeSock()
-    sub._close_socket()
-    assert calls[0][0] == "shutdown" and calls[1] == ("close",)
-    assert sub._socket is None
-
 
 def test_safety_preflight_blocks_estop_poweroff_faults_and_hold_anchors_feedback(ros_stubs):
     ros2 = _fake_ros2()

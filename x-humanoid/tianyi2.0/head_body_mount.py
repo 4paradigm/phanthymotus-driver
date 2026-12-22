@@ -129,10 +129,11 @@ def compute_torso_from_camera(
 ) -> list[list[float]]:
     """Compute 4x4 `torso_link <- camera_optical` from live head joints (rad).
 
-    Follows Tianyi 2.0's URDF head chain (`torso_link` -> `head_yaw_joint` at
-    `z = +0.15 m` -> `head_pitch_joint` -> `head_roll_joint` -> camera mount
-    offset `cam_xyz_in_head` with downward pitch `pitch_offset_rad`).
-    Independent of leg lift and waist joints, matching `arm_servo`'s `torso_link`.
+    Follows Tianyi 2.0's official CAD head chain (`torso_link` -> `head_yaw_joint`
+    at `z = +0.16787 m` -> `head_pitch_joint` at `(+0.0258, 0, +0.029)` with 15°
+    static tilt -> `head_roll_joint` -> camera mount offset `cam_xyz_in_head` with
+    total downward pitch `pitch_offset_rad`). Independent of leg lift and waist
+    joints, matching `arm_servo`'s `torso_link` and `resource/tianyi2_model.urdf`.
     """
     vals = (head_roll, head_pitch, head_yaw, pitch_offset_rad, *cam_xyz_in_head)
     if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vals):
@@ -358,7 +359,7 @@ class HeadBodyMountSource:
             "mode": "dynamic",
             "length_unit": "m",
             "transform_direction": "body_from_camera",
-            "source": "measured" if self._torso_accuracy_validated else "urdf_plus_calibrated_head_pitch",
+            "source": "measured" if self._torso_accuracy_validated else "cad_head_fk_plus_calibrated_pitch",
             "version": "tianyi_torso_head_fk_v1",
             "epoch": self.epoch,
             "accuracy_validated": self._torso_accuracy_validated,

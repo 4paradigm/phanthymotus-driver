@@ -103,9 +103,10 @@ def build_descriptor(
     """Build and validate Tianyi 2.0's 14-DoF arms-only `motus.control/1` descriptor."""
     lower, upper = _arm_limits_rad()
     max_vel = [float(arm_speed)] * DOF
-    period = 1.0 / float(expected_hz)
-    # Floor (never round up) to 6 decimals so `max_delta / period <= max_vel` holds strictly
-    # when ControlSink._clamp_step clamps to max_delta_per_step.
+    # Use floored integer-ms period (e.g. 33 ms at 30 Hz) so a step clamped to
+    # `max_delta_per_step` always satisfies `max_delta / wall_dt <= max_vel` on an
+    # integer-millisecond clock.
+    period = max(1, math.floor(1000.0 / float(expected_hz))) / 1000.0
     max_delta = [math.floor(v * period * 1_000_000.0) / 1_000_000.0 for v in max_vel]
 
     raw = {
@@ -392,13 +393,14 @@ class TianyiArmServoPlugin:
             return self._config(args)
         return {"state": "error", "error": f"Unknown action: {action}"}
 
-    def _config(self, args: dict) -> dict:
-        # 1. Validate ALL arguments up front before mutating any state.
+    @staticmethod
+    def _validate_motion_args(args: dict) -> tuple[bool | None, float | None, str]:
+        """Validate optional `dry_run` and `arm_speed` before mutating card state."""
         new_dry_run: bool | None = None
         if "dry_run" in args and args["dry_run"] is not None:
             val = args["dry_run"]
             if type(val) is not bool:
-                return {"state": "error", "error": "dry_run must be boolean"}
+                return None, None, "dry_run must be boolean"
             new_dry_run = val
 
         new_speed: float | None = None
@@ -408,13 +410,21 @@ class TianyiArmServoPlugin:
                     raise TypeError("bool")
                 spd = float(args["arm_speed"])
             except (TypeError, ValueError):
-                return {"state": "error", "error": f"invalid arm_speed: {args['arm_speed']!r}"}
+                return None, None, f"invalid arm_speed: {args['arm_speed']!r}"
             if not math.isfinite(spd) or not ARM_SPEED_RANGE[0] <= spd <= ARM_SPEED_RANGE[1]:
-                return {
-                    "state": "error",
-                    "error": f"arm_speed must be in [{ARM_SPEED_RANGE[0]}, {ARM_SPEED_RANGE[1]}] rad/s",
-                }
+                return (
+                    None,
+                    None,
+                    f"arm_speed must be in [{ARM_SPEED_RANGE[0]}, {ARM_SPEED_RANGE[1]}] rad/s",
+                )
             new_speed = spd
+        return new_dry_run, new_speed, ""
+
+    def _config(self, args: dict) -> dict:
+        # 1. Validate ALL arguments up front before mutating any state.
+        new_dry_run, new_speed, err = self._validate_motion_args(args)
+        if err:
+            return {"state": "error", "error": err}
 
         # 2. Enforce lock order `_sink_lock -> _lock` (never acquire `_sink_lock` inside `_lock`).
         updated = {}
@@ -480,25 +490,9 @@ class TianyiArmServoPlugin:
             }
 
         # Validate optional dry_run & arm_speed BEFORE any state mutation.
-        arg_dry_run: bool | None = None
-        if "dry_run" in args and args["dry_run"] is not None:
-            if type(args["dry_run"]) is not bool:
-                return {"state": "error", "error": "dry_run must be boolean"}
-            arg_dry_run = args["dry_run"]
-        arg_speed: float | None = None
-        if "arm_speed" in args and args["arm_speed"] is not None:
-            try:
-                if type(args["arm_speed"]) is bool:
-                    raise TypeError("bool")
-                spd = float(args["arm_speed"])
-            except (TypeError, ValueError):
-                return {"state": "error", "error": f"invalid arm_speed: {args['arm_speed']!r}"}
-            if not math.isfinite(spd) or not ARM_SPEED_RANGE[0] <= spd <= ARM_SPEED_RANGE[1]:
-                return {
-                    "state": "error",
-                    "error": f"arm_speed must be in [{ARM_SPEED_RANGE[0]}, {ARM_SPEED_RANGE[1]}] rad/s",
-                }
-            arg_speed = spd
+        arg_dry_run, arg_speed, err = self._validate_motion_args(args)
+        if err:
+            return {"state": "error", "error": err}
 
         self._ensure_urdf_published()
 
@@ -594,12 +588,9 @@ class TianyiArmServoPlugin:
                 return {"state": "error", "error": pre_safety}
         with self._sink_lock:
             with self._lock:
-                if not self._running:
+                if not self._running or self._sink is None:
                     return {"state": "error", "error": "arm_servo 未启动，请先在画布启动后再 resume"}
                 sink = self._sink
-                if sink is None:
-                    sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold)
-                    self._sink = sink
             # Re-anchor slew baseline BEFORE clearing `_paused` so no command slips in
             # against a stale pre-pause baseline.
             measured = self._fresh_measured_arm_pose()

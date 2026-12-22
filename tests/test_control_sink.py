@@ -708,34 +708,47 @@ def test_velocity_limit_tolerates_single_burst_jitter_when_opted_in_only():
     assert sink.has_baseline is True
     # Advance >16 normal frames to exercise the 16-entry history cap cleanly
     pos = 0.0
+    prod_ms = clock()
     for seq in range(2, 22):
         clock.advance(34)
+        prod_ms += 34
         pos += 0.010  # ~0.294 rad/s <= 0.5
-        assert sink.submit(message(clock, [pos, 0.0], seq=seq)).verdict is Verdict.APPLIED
+        assert sink.submit(message(clock, [pos, 0.0], seq=seq, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
     assert len(sink._apply_history) <= 16
 
-    # Delayed frame + 14 ms bridge burst at nominal step (+0.014 rad) -> ACCEPTED
+    # Delayed frame + 14 ms bridge burst where sender produced at nominal 33 ms cadence -> ACCEPTED
     clock.advance(52)
+    prod_ms += 33
     pos += 0.014
-    assert sink.submit(message(clock, [pos, 0.0], seq=22)).verdict is Verdict.APPLIED
+    assert sink.submit(message(clock, [pos, 0.0], seq=22, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
     clock.advance(14)
+    prod_ms += 33
     pos += 0.014
-    assert sink.submit(message(clock, [pos, 0.0], seq=23)).verdict is Verdict.APPLIED
-    # Repeating 33/50/16 ms nominal-30 Hz jitter pattern at 0.85x speed -> ACCEPTED
+    assert sink.submit(message(clock, [pos, 0.0], seq=23, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
+    # Repeating 33/50/16 ms bridge arrival jitter at nominal 33 ms sender cadence -> ACCEPTED
     seq_n = 23
     for dt_ms in (33, 50, 16, 33, 50, 17, 33):
         clock.advance(dt_ms)
+        prod_ms += 33
         seq_n += 1
         pos += 0.014
-        assert sink.submit(message(clock, [pos, 0.0], seq=seq_n)).verdict is Verdict.APPLIED
+        assert sink.submit(message(clock, [pos, 0.0], seq=seq_n, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
 
-    # Buggy upstream blasts +0.014 rad every 10 ms -> sustained 1.4 rad/s MUST be rejected!
+    # Buggy sender genuinely producing frames every 14 ms (small stamp_ms gap) -> REJECTED immediately!
+    clock.advance(14)
+    seq_n += 1
+    bad_fast = sink.submit(message(clock, [pos + 0.014, 0.0], seq=seq_n, stamp_ms=prod_ms + 14))
+    assert bad_fast.verdict is Verdict.REJECTED
+    assert "would move at" in bad_fast.reason
+
+    # Sender forging nominal +33 ms stamp_ms every 10 ms wall time -> REJECTED by wall-clock window!
     rejected = False
     for _ in range(4):
         clock.advance(10)
+        prod_ms += 33
         seq_n += 1
         pos += 0.014
-        out = sink.submit(message(clock, [pos, 0.0], seq=seq_n))
+        out = sink.submit(message(clock, [pos, 0.0], seq=seq_n, stamp_ms=prod_ms))
         if out.verdict is Verdict.REJECTED:
             assert "would move at" in out.reason
             rejected = True

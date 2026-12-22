@@ -221,10 +221,13 @@ def test_prepare_grasp_staged_grasp_two_stage_release_and_error_format(ros_stubs
     assert left_pub.sent[-1].position == [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
     assert plugin.is_holding("left") is False
 
-    # Stop tears down ROS node cleanly
+    # Stop tears down ROS node cleanly while PRESERVING holding state until `release`
+    plugin.dispatch("grasp", {"side": "left", "wait_s": 0.0})
+    assert plugin.is_holding("left") is True
     stop_res = plugin.dispatch("stop", {})
     assert stop_res == {"state": "idle"}
     assert plugin._started is False
+    assert plugin.is_holding("left") is True  # physical fingers are still closed!
 
 
 def test_closed_empty_grasp_does_not_latch_holding_state(ros_stubs):

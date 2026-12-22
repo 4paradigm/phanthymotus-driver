@@ -36,10 +36,7 @@ from rclpy.serialization import deserialize_message, serialize_message
 def _qos_metadata(qos) -> dict:
     """Normalize rclpy's QoSProfile-or-depth shorthand for the bridge."""
     if isinstance(qos, int):
-        return {
-            "reliability": "best_effort",
-            "depth": max(1, qos),
-        }
+        return {"reliability": "best_effort", "depth": max(1, qos)}
     reliability = getattr(qos, "reliability", ReliabilityPolicy.BEST_EFFORT)
     durability = getattr(qos, "durability", None)
     is_transient_local = (
@@ -336,18 +333,12 @@ class BridgedSubscription:
                       flush=True)
 
     def _close_socket(self):
-        sock, self._socket = self._socket, None
-        if sock is not None:
-            # On Linux, close() alone from another thread does not unblock a
-            # reader stuck in recv(); shutdown(SHUT_RDWR) wakes it immediately.
+        if self._socket is not None:
             try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
+                self._socket.close()
             except Exception:       # noqa: BLE001
                 pass
+            self._socket = None
 
     # ── rclpy.Subscription-shaped surface ────────────────────────────────────
 

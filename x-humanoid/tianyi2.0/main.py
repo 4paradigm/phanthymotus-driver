@@ -718,7 +718,7 @@ class TianyiDeviceBundle:
                         elif arm_release_action and ok and self._arm_owner.startswith(tool_name):
                             self._arm_owner = ""
                     return result
-        if tool_name in ("hand", "eef_grasp") and action not in ("info", "start", "stop"):
+        if tool_name in ("hand", "eef_grasp", "weigh") and action not in ("info", "start", "stop"):
             with self._hand_command_lock:
                 if self._servo_active():
                     return {
@@ -729,14 +729,14 @@ class TianyiDeviceBundle:
                             f"pause/stop servo before {tool_name}.{action}"
                         ),
                     }
-                if tool_name == "hand":
+                if tool_name in ("hand", "weigh"):
                     side = str(args.get("side") or "both")
                     problem = self._hand_motion_problem(side)
                     if problem:
                         return {
                             "state": "error",
                             "owner": "eef_grasp",
-                            "error": f"{problem} (blocked hand.{action})",
+                            "error": f"{problem} (blocked {tool_name}.{action})",
                         }
                 return self._dispatch(tool_name, args)
         return self._dispatch(tool_name, args)
@@ -746,9 +746,7 @@ class TianyiDeviceBundle:
         if servo is None:
             return False
         try:
-            if hasattr(servo, "reserves_arms_and_hands"):
-                return bool(servo.reserves_arms_and_hands())
-            return servo.dispatch("info", {}).get("state") == "running"
+            return bool(servo.reserves_arms_and_hands())
         except Exception:
             # Fail closed if servo reservation query raises unexpectedly.
             return True
