@@ -59,24 +59,6 @@ class BridgeGateTests(unittest.TestCase):
         self.assertFalse(gate(10., 2, 2, 2, True, True, 10.05, 10.1))
         self.assertFalse(gate(9., 2, 2, 2, True, True, 8., 10.1))
 
-    def test_ready_wait_checks_current_control_and_actual_bridge_ack(self):
-        b = types.SimpleNamespace()
-        bridge = UpperVelocityBridge(b)
-        bridge.thread = Mock()
-        bridge.thread.is_alive.return_value = True
-        bridge.remote_state = 'blocked'
-        check = Mock()
-        def progress(_):bridge.remote_state = 'ready'
-        with patch.object(bridge.closed, 'wait', side_effect=progress):
-            bridge.wait_remote_ready(check)
-        self.assertGreaterEqual(check.call_count, 2)
-        bridge.remote_state = 'ready'
-        with self.assertRaisesRegex(RuntimeError, 'operator_stop'):
-            bridge.wait_remote_ready(Mock(side_effect=RuntimeError('operator_stop')))
-        bridge.error = 'disconnected'
-        with self.assertRaisesRegex(RuntimeError, 'bridge_failed'):
-            bridge.wait_remote_ready(lambda:None)
-
     def test_versioned_bridge_module_imports_dependencies_without_exec_injection(self):
         host_dir = Path(__file__).resolve().parents[1] / 'host'
         bridge_source = (host_dir / 'upper_velocity_bridge.py').read_text()
@@ -267,33 +249,6 @@ print(json.dumps({{'state':'held'}}),flush=True)
         bundle.state.motion_blocked=True;self.assertEqual(bridge.owner(),'hold')
         bundle.state.motion_blocked=False;enabled[0]=False;self.assertEqual(bridge.owner(),'hold')
         enabled[0]=True;bundle.spatial.mapping_active=lambda:True;self.assertEqual(bridge.owner(),'hold')
-
-    def test_boot_zero_input_opens_card_gate_without_forwarding_motion(self):
-        bundle, _ = self.remote_bundle()
-        bridge = UpperVelocityBridge(bundle)
-        bundle.state.motion_blocked = True
-        bundle._upper_route_key = None
-        bundle._transition = {'tool': 'boot_remote_ready'}
-        self.assertEqual(bridge.owner(), 'hold')
-        bundle._transition['boot_zero_input'] = True
-        self.assertEqual(bridge.owner(), 'card')
-        self.assertFalse(bridge.allowed())
-        bundle._transition = {'tool': 'controlled_spatial', 'boot_zero_input': True}
-        self.assertEqual(bridge.owner(), 'hold')
-
-    def test_input_handoff_requires_new_ack_and_checks_cancellation(self):
-        bundle, _ = self.remote_bundle()
-        bridge = UpperVelocityBridge(bundle)
-        bridge.thread = Mock()
-        bridge.thread.is_alive.return_value = True
-        bridge.input_owner = 'card'
-        with self.assertRaisesRegex(RuntimeError, 'input_owner_unconfirmed'):
-            bridge.wait_input_owner('card', lambda: None, timeout=.01)
-        def acknowledge():
-            bridge.input_ack_count += 1
-        bridge.wait_input_owner('card', acknowledge)
-        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
-            bridge.wait_input_owner('card', Mock(side_effect=RuntimeError('cancelled')))
 
     def test_completed_native_navigation_requests_handoff_without_resuming_a_paused_body(self):
         bundle,enabled=self.remote_bundle();bridge=UpperVelocityBridge(bundle)

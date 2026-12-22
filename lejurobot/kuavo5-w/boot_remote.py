@@ -1,22 +1,16 @@
-"""One-shot, persistent first-boot handoff to G12; never a recovery loop.
+"""One-shot, persistent first-boot handoff to H12 remote; never a recovery loop.
 
-The controller boot owner still initializes and pauses. This worker can consume
-one fresh boot permit, under the same transition/native locks as all cards.
-An operator action, stop, reconnect, failed guard or container restart never
-replays a consumed permit. No nonzero motion or posture targets are sent here.
+Claims a durable per-host-boot and per-controller-boot permit before delegating
+the actual BaseArm enable and chassis velocity handoff to ChassisCoordinator.
 """
+from pathlib import Path
 import threading
 import time
-from pathlib import Path
 from uuid import UUID
-from spatial_client import NavigationStateUnavailable
-from bootstrap import ProvisionError
 
 
 class BootRemote:
     WINDOW_S = 60.
-    MAP_RECOVERY_WINDOW_S = 180.
-    CHASSIS_READ_WAIT_S = 20.
 
     def __init__(self, bundle, enabled=False):
         if type(enabled) is not bool:
@@ -26,15 +20,10 @@ class BootRemote:
         self.cancelled = False
         self.thread = None
         self.status = {'state': 'waiting' if enabled else 'disabled'}
-        self.token = None
         self.connection = None
         self.deadline = None
-        self.map_recovery_boot = None
-        self.stage = 'waiting_for_controller_boot'
         self.enrolled = not enabled
         if enabled:
-            # Bind the automatic attempt before MCP starts accepting requests,
-            # including restarts that occur before controller feedback arrives.
             try:
                 host_boot = str(UUID(Path('/proc/sys/kernel/random/boot_id').read_text().strip()))
                 self.enrolled = bundle.spatial.store.claim_boot_remote('driver-host:' + host_boot)
@@ -45,17 +34,10 @@ class BootRemote:
 
     def info(self):
         with self.bundle.tracker.lock:
-            # cancel() replaces self.status atomically with a new dict without taking tracker.lock.
             return dict(self.status)
 
     def cancel(self, reason):
-        # Only flags/Event.set and atomic reference assignments: lifecycle-only
-        # callers can cancel without waiting for tracker.lock. Never do IO here.
         self.cancelled = True
-        token = self.token
-        if token is not None:
-            token.setdefault('cancel_reason', reason)
-            token['cancelled'].set()
         if self.enabled and self.status['state'] not in ('ready', 'error', 'skipped'):
             self.status = {'state': 'skipped', 'reason': reason}
 
@@ -73,28 +55,7 @@ class BootRemote:
             return None
         return identity
 
-    def _check(self, token):
-        b = self.bundle
-        b._check_transition(token)
-        if self.closed.is_set() or self.cancelled:
-            raise InterruptedError('boot_remote_preparation_cancelled')
-        b.state.require_motion_enabled()
-        b.sensors.require_profile()
-        boot = b.state.snapshot()['controller_boot']
-        if (self.permit(boot) != token['boot_id'] or boot['age_s'] > 1.
-                or type(boot.get('ready_age_s')) not in (int, float)
-                or not 0 <= boot['ready_age_s'] <= self._boot_window(token['boot_id'])
-                or (self.deadline is not None and time.monotonic() > self.deadline)
-                or not isinstance(boot.get('g12_owner'), str) or not boot['g12_owner'].startswith('/')
-                or boot.get('g12_neutral') is not True
-                or type(boot.get('g12_age_s')) not in (int, float) or not 0 <= boot['g12_age_s'] <= .3
-                or b.spatial.mapping_active() or b.spatial.boot_handoff_blocked()
-                or b.spatial.boot_navigation_state() != token['pending_navigation']
-                or b.tracker._active):
-            raise RuntimeError('boot_remote_guard_changed')
-
     def _readiness(self, boot):
-        """All asynchronous read-only dependencies share the same boot window."""
         if boot['age_s'] > 1.:
             return 'waiting_for_fresh_boot_feedback'
         try:
@@ -111,29 +72,7 @@ class BootRemote:
             return 'waiting_for_verified_neutral_g12'
         return None
 
-    def _unresolved_blocks_boot(self):
-        return self.bundle.spatial.boot_handoff_blocked()
-
-    def _await_prewrite(self, token):
-        b = self.bundle
-        while True:
-            with b.tracker.lock:
-                b._check_transition(token)
-                if self.closed.is_set() or self.cancelled:
-                    raise InterruptedError('boot_remote_preparation_cancelled')
-                boot = b.state.snapshot()['controller_boot']
-                if (self.permit(boot) != token['boot_id'] or self.deadline is None
-                        or time.monotonic() > self.deadline):
-                    raise RuntimeError('boot_remote_prewrite_window_expired_or_boot_changed')
-                stage = self._readiness(boot)
-                if stage is None:
-                    self._check(token)
-                    return
-                self.status = {'state': 'preparing', 'stage': stage, 'motion_target_sent': False}
-            self.closed.wait(.2)
-
     def attempt(self):
-        """Wait for read-only checks before claiming the one-shot handoff."""
         b = self.bundle
         with b.tracker.lock:
             if not self.enabled or not self.enrolled:
@@ -153,232 +92,37 @@ class BootRemote:
                 return False
             age = boot.get('ready_age_s')
             now = time.monotonic()
-            if self.map_recovery_boot is not None and self.map_recovery_boot != identity:
-                self.status = {'state': 'skipped', 'reason': 'controller_boot_changed_during_map_recovery'}
-                return True
-            map_pending = b.spatial.recoverable_map_operation()
-            recovery = (connection[0] and not self.cancelled and not self.closed.is_set()
-                        and boot['age_s'] <= 1. and b._transition is None and not b.tracker._active
-                        and map_pending)
-            if (recovery and self.map_recovery_boot is None
-                    and type(age) in (int, float) and 0 <= age <= self.WINDOW_S
-                    and (self.deadline is None or now <= self.deadline)):
-                self.map_recovery_boot = identity
-                if self.deadline is not None:
-                    self.deadline += self.MAP_RECOVERY_WINDOW_S - self.WINDOW_S
-            window = self._boot_window(identity)
-            within_window = type(age) in (int, float) and 0 <= age <= window
+            within_window = type(age) in (int, float) and 0 <= age <= self.WINDOW_S
             if within_window:
-                proposed = now + window - age
+                proposed = now + self.WINDOW_S - age
                 self.deadline = proposed if self.deadline is None else min(self.deadline, proposed)
                 within_window = now <= self.deadline
-            recover_mapping = recovery and within_window
-            if recover_mapping:
-                self.status = {'state': 'waiting', 'stage': 'waiting_for_previous_map_operation',
-                               'motion_target_sent': False}
-            else:
-                blocked = (b._transition is not None or b.tracker._active
-                           or self._unresolved_blocks_boot() or b.spatial.mapping_active())
-                # The boot report and enable-verification probe are independent
-                # subscribers. Receiving COMPLETE first is not a failed handoff.
-                # Keep waiting read-only without consuming the controller permit.
-                if within_window and not (blocked or self.cancelled or self.closed.is_set()):
-                    stage = self._readiness(boot)
-                    if stage:
-                        self.status = {'state': 'waiting', 'stage': stage,
-                                       'motion_target_sent': False}
-                        return False
-                # An INSERT OR IGNORE transaction claims BEFORE all control writes.
-                # Persist skips as well: operator actions may precede boot feedback.
-                if not b.spatial.store.claim_boot_remote(identity):
-                    self.status = {'state': 'skipped', 'reason': 'boot_permit_already_consumed'}
-                    return True
-                if (self.cancelled or self.closed.is_set() or not within_window or boot['age_s'] > 1.
-                        or (self.deadline is not None and time.monotonic() > self.deadline)
-                        or blocked):
-                    reason = ('previous_map_operation_unconfirmed'
-                              if self.map_recovery_boot == identity and map_pending and not within_window
-                              and not self.cancelled and not self.closed.is_set()
-                              else 'boot_window_expired_or_control_already_used')
-                    self.status = {'state': 'skipped', 'reason': reason}
-                    return True
-                token = None
-                try:
-                    # Never resume an already-enabled/manual/external controller.
-                    if b.state.confirmed_enable() is not False:
-                        raise RuntimeError('boot_remote_requires_confirmed_initial_pause')
-                    token, _, was_blocked = b._begin_control('boot_remote_ready')
-                    token['was_blocked'] = was_blocked
-                    token['boot_id'], token['tool'] = identity, 'boot_remote_ready'
-                    token['pending_navigation'] = b.spatial.boot_navigation_state()
-                    self.token = token
-                    self._check(token)
-                    self.status = {'state': 'preparing', 'message': 'Preparing G12 remote control; no motion target is sent.'}
-                except Exception as exc:
-                    if token is not None:
-                        b.state.motion_blocked = token['was_blocked']
-                        b._end_control(token)
-                    self.token = None
-                    self.status = {'state': 'skipped', 'reason': str(exc)[:200]}
-                    return True
-        if recover_mapping:
-            # Do chassis I/O outside tracker.lock. Recheck the boot report and
-            # control ownership on the next iteration.
-            b.spatial.reconcile_map_at_boot()
-            return False
-        writes_attempted = False
+            blocked = (b._transition is not None or b.tracker._active
+                       or b.spatial.boot_handoff_blocked() or b.spatial.mapping_active())
+            if within_window and not (blocked or self.cancelled or self.closed.is_set()):
+                stage = self._readiness(boot)
+                if stage:
+                    self.status = {'state': 'waiting', 'stage': stage, 'motion_target_sent': False}
+                    return False
+            if not b.spatial.store.claim_boot_remote(identity):
+                self.status = {'state': 'skipped', 'reason': 'boot_permit_already_consumed'}
+                return True
+            if (self.cancelled or self.closed.is_set() or not within_window or boot['age_s'] > 1.
+                    or blocked):
+                self.status = {'state': 'skipped', 'reason': 'boot_window_expired_or_control_already_used'}
+                return True
+            if b.state.confirmed_enable() is not False:
+                self.status = {'state': 'skipped', 'reason': 'boot_remote_requires_confirmed_initial_pause'}
+                return True
+            self.status = {'state': 'preparing', 'message': 'Preparing G12 remote control; no motion target is sent.'}
         try:
-            # The two ROS masters have no native velocity link. Establish the
-            # held bridge before enabling; lifecycle start must not be needed
-            # to make the first remote command reach the chassis.
-            self.stage = 'establish_velocity_bridge'
-            self.status.update(stage=self.stage)
-            b.upper_bridge.ensure()
-            self._await_prewrite(token)
-            with b.spatial.chassis_command_lock():
-                # The chassis web service may become ready after the controller.
-                # Retry only observation, inside this single claimed attempt;
-                # never replay a hold, enable, mux switch or release operation.
-                deadline = time.monotonic() + self.CHASSIS_READ_WAIT_S
-                while True:
-                    self._await_prewrite(token)
-                    try:
-                        observation = b.spatial.client.observe(required=('agvState', 'state'))
-                        break
-                    except NavigationStateUnavailable:
-                        # The factory web UI may lag behind the actual chassis.
-                        # This fallback only reads ROS health and odometry; it
-                        # performs no mode, hold, enable or task mutation.
-                        fallback = getattr(b.spatial.client, 'observe_remote_chassis', None)
-                        if callable(fallback):
-                            try:
-                                observation = fallback()
-                                break
-                            except (NavigationStateUnavailable, ProvisionError) as exc:
-                                # Only transport/read readiness failures retry.
-                                # Explicit health/mode rejection is terminal.
-                                if (isinstance(exc, ProvisionError) and str(exc) not in
-                                        ('ssh_operation_timeout', 'ssh_auth_host_key_or_remote_access_failed')):
-                                    raise
-                                if time.monotonic() >= deadline:
-                                    raise
-                        if time.monotonic() >= deadline:
-                            raise
-                        self.status = {'state': 'preparing', 'stage': 'waiting_for_chassis_feedback',
-                                       'motion_target_sent': False}
-                        self.closed.wait(.25)
-                b.spatial._check_chassis_faults(observation)
-                if (observation['agvState'].get('isMapping') is not False
-                        or observation['agvState'].get('runningMode') != 'AUTO'
-                        or observation['state'].get('driving') is not False):
-                    raise RuntimeError('boot_remote_requires_idle_auto_nonmapping_chassis')
-                self._await_prewrite(token)
-                with b.tracker.lock:
-                    self._check(token)
-                    writes_attempted = True
-                    self.stage = 'hold_and_cancel_old_chassis_task'
-                    previous_preparation = b.spatial.pending_preparation()
-                    previous_task, uncertain = token['pending_navigation']
-                held = b.spatial.client.native('soft_stop')
-                if not (held.get('success') is True and held.get('stationary') is True
-                        and held.get('software_estop') is True):
-                    raise RuntimeError('boot_remote_chassis_hold_unconfirmed')
-                recovering_control = previous_preparation is not None or previous_task is not None or uncertain
-                if recovering_control and held.get('older_release_fenced') is not True:
-                    raise RuntimeError('boot_remote_previous_release_not_fenced')
-                with b.tracker.lock:
-                    self._check(token)
-                    b.spatial.record_boot_hold(identity, previous_preparation)
-                    token['pending_navigation'] = (None, False)
-                    token['boot_zero_input'] = True
-                # HOLD disconnects ROS velocity publishers from MPC. Open the
-                # card input only after confirmed chassis hold, and wait for
-                # the actual gate acknowledgement before publishing zero.
-                # The bridge still forwards no motion during this transition.
-                self.stage = 'connect_zero_velocity_input'
-                b.upper_bridge.wait_input_owner('card', lambda: self._check(token))
-                self.stage = 'disable_upper_velocity'
-                b.confirm_control(token, '/enable_vel_control', 'std_srvs/SetBool',
-                    {'data': False}, 'success', 'upper_velocity_enabled', False)
-                with b.tracker.lock:
-                    self._check(token)
-                    b.twist('/cmd_vel')
-                issued = time.monotonic()
-                self.stage = 'enable_initialized_controller'
-                b.confirm_control(token, '/enable_control', 'std_srvs/SetBool',
-                    {'data': True}, 'success', 'control_enabled', True)
-                self.stage = 'confirm_base_arm_mode'
-                if b.wait_mode_feedback(token, issued) != 3:
-                    raise RuntimeError('boot_remote_requires_initialized_base_arm')
-                with b.tracker.lock:
-                    self._check(token)
-                with b.tracker.lock:
-                    self._check(token)
-                    b.twist('/cmd_vel')
-                # Chassis-local checks gate the FINAL release: AUTO, no mapping,
-                # fresh stationary odometry, zero upper output and fresh G12.
-                # This RPC shares the native lock with stop/map/navigation.
-                self.stage = 'verify_neutral_zero_and_release_chassis'
-                result = b.spatial.client.native('remote_ready',
-                    g12_owner=b.state.snapshot()['controller_boot'].get('g12_owner'))
-                if result.get('success') is False:
-                    code = result.get('error_code')
-                    if (isinstance(code, str) and len(code) <= 160
-                            and code.replace('_', '').isalnum()
-                            and code.startswith(('native_', 'chassis_', 'boot_remote_'))):
-                        self.status['native_failure'] = {
-                            'stage': result.get('stage'), 'error_code': code,
-                            'delivery_uncertain': result.get('delivery_uncertain') is True}
-                        raise RuntimeError(code)
-                if not (result.get('success') is True and result.get('stationary') is True
-                        and result.get('software_estop') is False and result.get('old_task_cancelled') is True):
-                    raise RuntimeError('boot_remote_chassis_release_unconfirmed')
-                # Factory MPC suppresses velocity output while chassis status
-                # says soft-stop. Release with verified velocity-disable + zero
-                # first; the bridge still blocks all motion in this transition.
-                self.stage = 'enable_upper_velocity'
-                b.confirm_control(token, '/enable_vel_control', 'std_srvs/SetBool',
-                    {'data': True}, 'success', 'upper_velocity_enabled', True)
-                with b.tracker.lock:
-                    self._check(token)
-                    if b.state.confirmed_enable() is not True or b.state.read('upper_velocity_enabled')[0] is not True:
-                        raise RuntimeError('boot_remote_control_feedback_changed')
-                    b.state.motion_blocked = False
-                    b.spatial.finish_boot_handoff()
-                    b._upper_route_key = (b._stop_epoch, b.ros1.connection)
-                self.stage = 'confirm_remote_input_and_velocity_bridge'
-                def check_remote_ready():
-                    with b.tracker.lock:
-                        self._check(token)
-                        if (b.state.confirmed_enable() is not True
-                                or b.state.read('upper_velocity_enabled')[0] is not True):
-                            raise RuntimeError('boot_remote_control_feedback_changed')
-                b.upper_bridge.wait_remote_ready(check_remote_ready)
-                with b.tracker.lock:
-                    check_remote_ready()
-                    self.status = {'state': 'ready', 'controller': 'g12_upper_mpc', 'motion_target_sent': False}
+            b.chassis.enable_remote(from_boot=True)
+            with b.tracker.lock:
+                self.status = {'state': 'ready', 'controller': 'g12_upper_mpc', 'motion_target_sent': False}
         except Exception as exc:
-            detail = self.status.get('native_failure')
-            if writes_attempted:
-                b.pause('boot_remote_preparation_failed', expected_transition=token)
             with b.tracker.lock:
-                if not writes_attempted and b._transition is token:
-                    b.state.motion_blocked = token['was_blocked']
-                self.status = {'state': 'error', 'stage': self.stage, 'control_writes_attempted': writes_attempted,
-                               'error': str(exc)[:200], 'automatic_retry': False}
-                if token.get('cancel_reason'):
-                    self.status['cancel_reason'] = token['cancel_reason']
-                if detail is not None:
-                    self.status['native_failure'] = detail
-        finally:
-            with b.tracker.lock:
-                b._end_control(token)
-                self.token = None
+                self.status = {'state': 'error', 'error': str(exc)[:200], 'automatic_retry': False}
         return True
-
-    def _boot_window(self, identity):
-        # Only a map recovery seen during the normal window gets extra time.
-        return self.MAP_RECOVERY_WINDOW_S if self.map_recovery_boot == identity else self.WINDOW_S
 
     def start(self):
         if not self.enabled or not self.enrolled or self.thread is not None:
@@ -398,7 +142,3 @@ class BootRemote:
 
     def close(self):
         self.closed.set()
-        with self.bundle.tracker.lock:
-            self.cancel('driver_shutdown')
-        if self.thread and self.thread is not threading.current_thread():
-            self.thread.join(5)

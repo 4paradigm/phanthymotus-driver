@@ -1446,7 +1446,8 @@ class KuavoBundle:
             # its transition. It must not cancel that newer boot owner.
             if tool == 'remote_control' and self.spatial.boot_remote_pending():
                 raise RuntimeError('boot_remote_handoff_pending')
-            self.boot_remote.cancel('motion_requested')
+            if tool != 'boot_remote_ready':
+                self.boot_remote.cancel('motion_requested')
         fresh_base_start = (channel == 'base' and tool != 'controlled_spatial'
                             and self.spatial.base_preparation_required and not self.spatial.mapping_active())
         if fresh_base_start:

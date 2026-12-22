@@ -63,79 +63,13 @@ class NativeMasterTests(unittest.TestCase):
 
 
 class UpperObservationTests(unittest.TestCase):
-    def test_navigation_rpc_has_no_raw_tcpros_socket_code(self):
+    def test_navigation_rpc_is_chassis_local_without_raw_tcpros_or_cross_master_observer(self):
         source = (Path(__file__).resolve().parents[1] / 'host/navigation_rpc.py').read_text()
         self.assertNotIn('TCPROSTransport', source)
         self.assertNotIn('TCPROSSub', source)
-        self.assertTrue(callable(rpc.UpperMasterObserver))
-        self.assertTrue(callable(rpc._upper_master_rospy_worker))
-
-    def test_worker_verifies_publisher_and_forwards_rospy_callbacks(self):
-        import queue
-        out = queue.Queue()
-        stop = threading.Event()
-        callbacks = {}
-        unregistered = []
-        fake_rospy = types.SimpleNamespace(
-            FATAL=16,
-            init_node=lambda *a, **kw: None,
-            get_name=lambda: '/kuavo5w_upper_idle_observer',
-            is_shutdown=lambda: stop.is_set(),
-            Subscriber=lambda topic, kind, cb, **kw: (
-                callbacks.__setitem__(topic, cb)
-                or types.SimpleNamespace(unregister=lambda: unregistered.append(topic))
-            ),
-        )
-        fake_rosgraph = types.SimpleNamespace(
-            Master=lambda name: types.SimpleNamespace(
-                getSystemState=lambda: ([('/joy', ['/sdk']), ('/move_base/base_cmd_vel', ['/nodelet_manager'])], [], [])
-            )
-        )
-        mods = {
-            'rospy': fake_rospy, 'rosgraph': fake_rosgraph,
-            'geometry_msgs.msg': types.SimpleNamespace(Twist=object),
-            'sensor_msgs.msg': types.SimpleNamespace(Joy=object),
-            'std_msgs.msg': types.SimpleNamespace(Bool=object),
-        }
-        with patch.dict(sys.modules, mods):
-            t = threading.Thread(
-                target=rpc._upper_master_rospy_worker,
-                args=('http://upper:11311', None, [('joy', '/joy', '/sdk')], out, stop),
-                daemon=True,
-            )
-            t.start()
-            self.assertEqual(out.get(timeout=2), ('ready', True))
-            callbacks['/joy'](types.SimpleNamespace(
-                axes=[0.] * 8, buttons=[0] * 11,
-                _connection_header={'callerid': '/sdk', 'latching': '0'},
-            ))
-            self.assertEqual(out.get(timeout=2), ('joy', True))
-            stop.set()
-            t.join(2)
-        self.assertEqual(unregistered, ['/joy'])
-
-    def test_worker_rejects_unverified_publisher(self):
-        import queue
-        out = queue.Queue()
-        stop = threading.Event()
-        fake_rospy = types.SimpleNamespace(
-            FATAL=16, init_node=lambda *a, **kw: None,
-            get_name=lambda: '/kuavo5w_upper_idle_observer', is_shutdown=lambda: True,
-        )
-        fake_rosgraph = types.SimpleNamespace(
-            Master=lambda name: types.SimpleNamespace(
-                getSystemState=lambda: ([('/joy', ['/other'])], [], [])
-            )
-        )
-        mods = {
-            'rospy': fake_rospy, 'rosgraph': fake_rosgraph,
-            'geometry_msgs.msg': types.SimpleNamespace(Twist=object),
-            'sensor_msgs.msg': types.SimpleNamespace(Joy=object),
-            'std_msgs.msg': types.SimpleNamespace(Bool=object),
-        }
-        with patch.dict(sys.modules, mods):
-            rpc._upper_master_rospy_worker('http://upper:11311', None, [('joy', '/joy', '/sdk')], out, stop)
-        self.assertEqual(out.get(timeout=1), ('error', 'boot_remote_upper_publisher_unconfirmed'))
+        self.assertNotIn('UpperTopicObservation', source)
+        self.assertNotIn('remote_idle_guard', source)
+        self.assertTrue(callable(rpc.try_idle_handoff))
 
 
 if __name__ == '__main__':

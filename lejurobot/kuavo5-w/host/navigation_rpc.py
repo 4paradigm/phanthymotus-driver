@@ -160,274 +160,31 @@ def remote_joy_neutral(message, owner):
             and all(type(v) is int and v == 0 for v in buttons))
 
 
-def _upper_master_rospy_worker(upper_master, ros_ip, specs, out_queue, stop_event):
-    """Run standard rospy subscribers against upper_master in an isolated child process."""
-    import os
-    os.environ['ROS_MASTER_URI'] = upper_master
-    if ros_ip:
-        os.environ['ROS_IP'] = ros_ip
-    os.environ.pop('ROS_HOSTNAME', None)
-    for path in ('/opt/ros/noetic/lib/python3/dist-packages', '/opt/jaten/lib/python3/dist-packages'):
-        if path not in sys.path:
-            sys.path.insert(0, path)
-    import rospy
-    import rosgraph
-    from geometry_msgs.msg import Twist
-    from sensor_msgs.msg import Joy
-    from std_msgs.msg import Bool
-    kinds = {'joy': Joy, 'velocity': Twist, 'enabled': Bool}
-    try:
-        rospy.init_node('kuavo5w_upper_idle_observer', anonymous=True,
-                        disable_signals=True, disable_rosout=True, log_level=rospy.FATAL)
-        publishers = dict(rosgraph.Master(rospy.get_name()).getSystemState()[0])
-        subs = []
-        for tag, topic, owner in specs:
-            if publishers.get(topic) != [owner]:
-                out_queue.put(('error', 'boot_remote_upper_publisher_unconfirmed'))
-                return
-            if tag == 'joy':
-                def on_joy(msg, _owner=owner):
-                    out_queue.put(('joy', remote_joy_neutral(msg, _owner)))
-                subs.append(rospy.Subscriber(topic, kinds[tag], on_joy, queue_size=1, tcp_nodelay=True))
-            elif tag == 'velocity':
-                def on_vel(msg, _owner=owner):
-                    hdr = getattr(msg, '_connection_header', {}) or {}
-                    vals = (msg.linear.x, msg.linear.y, msg.linear.z,
-                            msg.angular.x, msg.angular.y, msg.angular.z)
-                    quiet = (hdr.get('callerid') == _owner
-                             and all(math.isfinite(v) and abs(v) <= 1e-6 for v in vals))
-                    out_queue.put(('velocity', quiet))
-                subs.append(rospy.Subscriber(topic, kinds[tag], on_vel, queue_size=1, tcp_nodelay=True))
-            elif tag == 'enabled':
-                def on_en(msg, _owner=owner):
-                    hdr = getattr(msg, '_connection_header', {}) or {}
-                    disabled = (hdr.get('callerid') == _owner and getattr(msg, 'data', None) is False)
-                    out_queue.put(('enabled', disabled))
-                subs.append(rospy.Subscriber(topic, kinds[tag], on_en, queue_size=1))
-        out_queue.put(('ready', True))
-        while not stop_event.wait(.05) and not rospy.is_shutdown():
-            pass
-    except Exception:
-        out_queue.put(('error', 'boot_remote_upper_observer_failed'))
-    finally:
-        for sub in locals().get('subs', ()):
-            try:
-                sub.unregister()
-            except Exception:
-                pass
-
-
-class UpperMasterObserver:
-    """Observe upper-master topics via a standard rospy child process (no raw TCPROS)."""
-    def __init__(self, upper_master, specs, on_event, ros_ip=None):
-        import multiprocessing
-        import queue
-        import threading
-        ctx = multiprocessing.get_context('spawn')
-        self._stop = ctx.Event()
-        self._queue = ctx.Queue()
-        self.failed = threading.Event()
-        self._ready = threading.Event()
-        self._error = None
-        self._proc = ctx.Process(
-            target=_upper_master_rospy_worker,
-            args=(upper_master, ros_ip, specs, self._queue, self._stop),
-            daemon=True,
-        )
-        self._proc.start()
-        def pump():
-            while not self._stop.is_set():
-                try:
-                    tag, payload = self._queue.get(timeout=.05)
-                except queue.Empty:
-                    if not self._proc.is_alive():
-                        self.failed.set()
-                        self._ready.set()
-                        return
-                    continue
-                if tag == 'ready':
-                    self._ready.set()
-                elif tag == 'error':
-                    self._error = payload
-                    self.failed.set()
-                    self._ready.set()
-                    return
-                else:
-                    on_event(tag, payload)
-        self._thread = threading.Thread(target=pump, daemon=True, name='upper-rospy-observer')
-        self._thread.start()
-        if not self._ready.wait(3.0) or self._error is not None or self.failed.is_set():
-            err = self._error or 'boot_remote_upper_observer_timeout'
-            self.unregister()
-            raise RuntimeError(err)
-
-    def unregister(self):
-        self._stop.set()
-        if self._proc.is_alive():
-            self._proc.join(timeout=.5)
-            if self._proc.is_alive():
-                self._proc.terminate()
-                self._proc.join(timeout=.5)
-        self._thread.join(timeout=.2)
-
-
-def try_idle_handoff(rospy, request):
-    """Reuse a healthy idle AUTO route without cycling the software stop.
-
-    Active tasks and an existing software stop still use the held recovery
-    path. Missing/stale feedback is an error, never evidence of an idle route.
-    """
-    from jaten_msgs.msg import RobotChassisState
+def try_idle_handoff(rospy, operation):
+    """Reuse a healthy idle AUTO chassis without cycling software_estop."""
+    from jaten_msgs.msg import MotionState, PathTrackState, RobotChassisState
     from nav_msgs.msg import Odometry
-
-    def idle():
-        state = rospy.wait_for_message('/jaten_behavior_manager/robot_state', RobotChassisState, timeout=2.)
-        if state.estop or state.bumper or state.driver_error:
-            raise RuntimeError('chassis_hardware_stop_or_fault_active')
-        if state.soft_estop or state.manual_mode or state.mapping or not state.driver_enable:
-            return False
-        from jaten_msgs.msg import MotionState, PathTrackState
-        motion = rospy.wait_for_message('/mpc_path_track/motion_state', MotionState, timeout=2.)
-        path = rospy.wait_for_message('/mpc_path_track/path_track_state', PathTrackState, timeout=2.)
-        if not tracker_live_message(motion) or not tracker_live_message(path):
-            raise RuntimeError('chassis_idle_handoff_feedback_stale')
-        return motion.motion_type == 2 and path.num_edge_remain == 0 and not list(path.edges_remain)
-
-    if not idle():
+    state = rospy.wait_for_message('/jaten_behavior_manager/robot_state', RobotChassisState, timeout=2.)
+    if state.estop or state.bumper or state.driver_error:
+        raise RuntimeError('chassis_hardware_stop_or_fault_active')
+    if state.soft_estop or state.manual_mode or state.mapping or not state.driver_enable:
+        return None
+    motion = rospy.wait_for_message('/mpc_path_track/motion_state', MotionState, timeout=2.)
+    path = rospy.wait_for_message('/mpc_path_track/path_track_state', PathTrackState, timeout=2.)
+    if not tracker_live_message(motion) or not tracker_live_message(path):
+        raise RuntimeError('chassis_idle_handoff_feedback_stale')
+    if not (motion.motion_type == 2 and path.num_edge_remain == 0 and not list(path.edges_remain)):
         return None
     epoch = stop_epoch()
-    process = tracker_process_identity()
-    operation = request['operation']
-    guard, close = remote_idle_guard(rospy, request.get('args', {}).get('g12_owner'),
-        request.get('upper_master'), require_joy=operation == 'remote_ready', allow_disabled_output=True)
-    try:
-        def check():
-            guard()
-            if not idle() or tracker_process_identity() != process:
-                raise RuntimeError('chassis_idle_handoff_state_changed')
-            guard()
-        confirm_stationary(rospy, Odometry, guard=check)
-        check()
-        def select():
-            # Do not hold the stop-generation lock across blocking ROS reads.
-            guard()
-            if operation in ('remote_ready', 'upper_handoff'):
-                select_navigation_source(rospy, 'nav_mpc_move_base')
-            guard()
-        guarded_navigation_release(epoch, select)
-        check()
-        result = {'success': True, 'stationary': True, 'software_estop': False,
-                  'old_task_cancelled': True, 'released': False,
-                  'completion_basis': 'fresh_idle_tracker_zero_sources_and_stationary_odometry'}
-        if operation == 'upper_handoff':
-            result['velocity_source'] = 'nav_mpc_move_base'
-        return result
-    finally:
-        close()
-
-
-def remote_idle_guard(rospy, owner, upper_master=None, require_joy=True, allow_disabled_output=False):
-    """Live guard retained through mux selection and software-stop release.
-
-    Ignore initial latched upper velocity alone: require >=3 callbacks spanning
-    0.3s plus fresh nonlatched G12. No ROS input is fabricated by this probe.
-    """
-    import threading
-    from geometry_msgs.msg import Twist
-    from sensor_msgs.msg import Joy
-    from std_msgs.msg import Bool
-    lock, sample = threading.Lock(), {}
-    def apply_joy(neutral):
-        with lock:
-            sample.update(joy_at=time.monotonic(), neutral=bool(neutral))
-
-    def apply_velocity(quiet):
-        now = time.monotonic()
-        with lock:
-            if not quiet:
-                sample.pop('since', None)
-                sample['count'] = 0
-            elif sample.get('quiet') is not True or now-sample.get('velocity_at', now) > .3:
-                sample.update(since=now, count=1)
-            else:
-                sample['count'] = sample.get('count', 0)+1
-            sample.update(velocity_at=now, quiet=bool(quiet))
-
-    def apply_enabled(disabled):
-        with lock:
-            sample['disabled'] = bool(disabled)
-            if not sample['disabled']:
-                sample.pop('disabled_since', None)
-            elif 'disabled_since' not in sample:
-                sample['disabled_since'] = time.monotonic()
-
-    def joy(message):
-        apply_joy(remote_joy_neutral(message, owner))
-    def velocity(message):
-        values = (message.linear.x, message.linear.y, message.linear.z,
-                  message.angular.x, message.angular.y, message.angular.z)
-        header = getattr(message, '_connection_header', {}) or {}
-        quiet = (header.get('callerid') == '/nodelet_manager'
-                 and all(math.isfinite(v) and abs(v) <= 1e-6 for v in values))
-        apply_velocity(quiet)
-    def enabled(message):
-        header = getattr(message, '_connection_header', {}) or {}
-        apply_enabled(header.get('callerid') == '/nodelet_manager'
-                      and getattr(message, 'data', None) is False)
-    subscriptions = []
-    def check():
-        now = time.monotonic()
-        with lock:
-            # Disabled MPC publishes its final latched zero only once. Require
-            # a verified live disable-state connection and a quiet observation
-            # window; any nonzero output or enable callback revokes this path.
-            disabled_idle = (allow_disabled_output
-                and sample.get('disabled') is True and sample.get('quiet') is True
-                and now-max(sample.get('since', now), sample.get('disabled_since', now)) >= .3)
-            if ((require_joy and (sample.get('neutral') is not True or now-sample.get('joy_at', 0) > .3))
-                    or (not disabled_idle and (sample.get('quiet') is not True
-                        or now-sample.get('velocity_at', 0) > .3
-                        or sample.get('count', 0) < 3 or now-sample.get('since', now) < .3))
-                    or any(getattr(s, 'failed', None) is not None and s.failed.is_set()
-                           for s in subscriptions)):
-                raise RuntimeError('boot_remote_fresh_neutral_or_zero_output_unconfirmed')
-    def close():
-        for subscription in subscriptions:
-            subscription.unregister()
-    try:
-        if upper_master:
-            specs = []
-            if require_joy:
-                specs.append(('joy', '/joy', owner))
-            specs.append(('velocity', '/move_base/base_cmd_vel', '/nodelet_manager'))
-            if allow_disabled_output:
-                specs.append(('enabled', '/enable_vel_control_state', '/nodelet_manager'))
-            handlers = {'joy': apply_joy, 'velocity': apply_velocity, 'enabled': apply_enabled}
-            subscriptions.append(UpperMasterObserver(
-                upper_master, specs, lambda tag, val: handlers[tag](val),
-                ros_ip=os.environ.get('ROS_IP'),
-            ))
-        else:
-            for topic, kind, callback in (('/joy', Joy, joy),
-                    ('/move_base/base_cmd_vel', Twist, velocity),
-                    ('/enable_vel_control_state', Bool, enabled)):
-                if topic == '/joy' and not require_joy:
-                    continue
-                if topic == '/enable_vel_control_state' and not allow_disabled_output:
-                    continue
-                subscriptions.append(rospy.Subscriber(topic, kind, callback, queue_size=1, tcp_nodelay=True))
-        end = time.monotonic()+3.
-        while True:
-            try:
-                check()
-                return check, close
-            except RuntimeError:
-                if time.monotonic() >= end:
-                    raise
-                time.sleep(.02)
-    except Exception:
-        close()
-        raise
+    confirm_stationary(rospy, Odometry)
+    if operation in ('remote_ready', 'upper_handoff'):
+        guarded_navigation_release(epoch, lambda: select_navigation_source(rospy, 'nav_mpc_move_base'))
+    result = {'success': True, 'stationary': True, 'software_estop': False,
+              'old_task_cancelled': True, 'released': False,
+              'completion_basis': 'fresh_idle_tracker_and_stationary_odometry'}
+    if operation == 'upper_handoff':
+        result['velocity_source'] = 'nav_mpc_move_base'
+    return result
 
 
 def map_archive_read(operation, args, root=Path('/home/jt/jmap_config/jmaps')):
@@ -829,14 +586,7 @@ def main(request):
         healthy(state())
         if operation in ('remote_ready', 'upper_handoff'):
             request['_preparation_stage'] = 'idle_handoff'
-            try:
-                idle_result = try_idle_handoff(rospy, request)
-            except Exception:
-                try:
-                    command(0)
-                except Exception:
-                    pass
-                raise
+            idle_result = try_idle_handoff(rospy, operation)
             if idle_result is not None:
                 return idle_result
             request['_preparation_stage'] = 'hold_software_stop'
@@ -852,36 +602,22 @@ def main(request):
         current = state()
         healthy(current)
         released = bool(current.soft_estop)
-        guard, close_guard = None, None
         try:
             if operation in ('remote_ready', 'upper_handoff'):
-                if (current.manual_mode or current.mapping or not current.driver_enable):
+                if current.manual_mode or current.mapping or not current.driver_enable:
                     raise RuntimeError('boot_remote_requires_healthy_auto_nonmapping')
-                guard, close_guard = remote_idle_guard(rospy, args.get('g12_owner'), request.get('upper_master'),
-                                                       require_joy=operation == 'remote_ready',
-                                                       allow_disabled_output=True)
                 select_navigation_source(rospy, 'nav_mpc_move_base')
-                guard()
-                current = state()
-                healthy(current)
-                if current.manual_mode or current.mapping or not current.driver_enable or not current.soft_estop:
-                    raise RuntimeError('boot_remote_chassis_state_changed')
-                guard()  # state() can block; do not release on an older neutral check.
             if released:
                 request['_preparation_stage'] = 'release_software_stop'
                 guarded_navigation_release(preparation_epoch, lambda: command(1))
             request['_preparation_stage'] = 'confirm_release_state'
             end = time.monotonic() + 3.
             while time.monotonic() < end:
-                if guard is not None:
-                    guard()
                 current = state()
-                if guard is not None:
-                    guard()
                 healthy(current)
                 if not current.soft_estop:
                     request['_preparation_stage'] = 'confirm_release_stationary'
-                    confirm_stationary(rospy, Odometry) if guard is None else confirm_stationary(rospy, Odometry, guard=guard)
+                    confirm_stationary(rospy, Odometry)
                     result = {'success': True, 'stationary': True, 'software_estop': False,
                               'old_task_cancelled': True, 'released': released}
                     if operation == 'upper_handoff':
@@ -894,9 +630,6 @@ def main(request):
             except Exception:
                 pass
             raise
-        finally:
-            if close_guard is not None:
-                close_guard()
     if operation not in names:
         raise ValueError('unsupported_navigation_operation')
     proxy = rospy.ServiceProxy(names[operation], types[operation])

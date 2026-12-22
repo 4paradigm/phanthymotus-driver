@@ -219,45 +219,15 @@ class ControlledSpatialPlugin:
             'error': str(exc)[:180].encode('unicode_escape').decode('ascii'),
             'preparation': self._preparation})
 
-    def boot_navigation_state(self):
-        """Snapshot the pending navigation fields under the tracker lock."""
-        self._restore()
-        return self._task, self._uncertain
-
     def boot_handoff_blocked(self):
         self._restore()
         return (self._map_pending is not None
                 or (self._preparation is not None
                     and not is_native_release_preparation(self._preparation)))
 
-    def recoverable_map_operation(self):
-        return False
-
-    def reconcile_map_at_boot(self):
-        return False
-
     def chassis_command_lock(self):
         """Serialize native chassis commands with submit and cancel."""
         return self._native_lock
-
-    def pending_preparation(self):
-        self._restore()
-        return self._preparation
-
-    def record_boot_hold(self, boot_id, previous_preparation):
-        """Record the fresh hold after the caller has fenced old releases."""
-        if self._preparation != previous_preparation:
-            raise RuntimeError('boot_remote_guard_changed')
-        self._task = None
-        self._uncertain = False
-        self._preparation = {'delivery_uncertain': True, 'owner': 'boot_remote_ready',
-                             'boot_id': boot_id}
-        self._persist()
-
-    def finish_boot_handoff(self):
-        self._preparation = None
-        self._persist()
-        self.base_preparation_required = False
 
     def record_preparation_unresolved(self, stage):
         """Caller holds tracker.lock: mark base preparation unresolved when stop is unconfirmed."""
