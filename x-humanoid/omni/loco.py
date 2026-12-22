@@ -316,6 +316,9 @@ class LocoPlugin:
         self._enter_loco_timeout_s = float(self._cfg.get("enter_loco_timeout_s", 15.0))
         self._enter_loco_settle_s = max(0.0, float(self._cfg.get("enter_loco_settle_s", 1.0)))
         self._fixed_pose_ramp_s = max(0.0, float(self._cfg.get("fixed_pose_ramp_s", 2.0)))
+        self._max_fixed_pose_tracking_err_rad = max(
+            0.05, float(self._cfg.get("max_fixed_pose_tracking_error_rad", 0.35))
+        )
         self._sbus_pulse_timeout_s = max(0.2, float(self._cfg.get("sbus_pulse_timeout_s", 2.0)))
 
         self._loco_servo = None
@@ -565,10 +568,16 @@ class LocoPlugin:
         else:
             desc = walk_mode_description(walk_mode)
 
+        actuation_diag = (
+            self._diagnose_leg_actuation()
+            if (fsm_state == FSM_FIXED_POSE and not self._fsm_busy.locked())
+            else None
+        )
         snap = {
             "fsm_state": fsm_state,
             "authority": authority,
             "balanced": balanced,
+            "actuation_healthy": actuation_diag is None,
             "posture": posture.get("posture"),
             "tilt_deg": posture.get("tilt_deg"),
             "upright": bool(posture.get("upright", False)),
@@ -586,7 +595,16 @@ class LocoPlugin:
             "posture_detail": posture,
             "fsm_transition_in_flight": self._fsm_busy.locked(),
         }
-        snap["recommended_next_action"] = self._recommend_next_action(snap)
+        if actuation_diag is not None:
+            snap["leg_tracking_error_rad"] = actuation_diag["max_leg_tracking_error_rad"]
+            snap["actuation_cause"] = actuation_diag["cause"]
+            snap["actuation_solution"] = actuation_diag["solution"]
+            snap["recommended_next_action"] = (
+                f"⚠ 检测到关节未实际出力跟踪 FIXEDPOSE（{actuation_diag['worst_joint']} 误差 "
+                f"{actuation_diag['max_leg_tracking_error_rad']:.2f} rad）：{actuation_diag['solution']}"
+            )
+        else:
+            snap["recommended_next_action"] = self._recommend_next_action(snap)
         return snap
 
     @staticmethod
@@ -1013,7 +1031,28 @@ class LocoPlugin:
                     time.sleep(min(0.1, max(0.01, ramp_end - time.monotonic())))
 
             final = self._snapshot()
-            # Check if physical joints actually tracked FixedPose targets (detects SHM / motor-enable block)
+            # Hard verification: physical leg joints MUST track FixedPose targets after the ramp
+            diag = self._diagnose_leg_actuation()
+            if diag is not None:
+                status = "error"
+                result = {
+                    "mode": "enter_fixed_pose",
+                    "error": diag["error"],
+                    "solution": diag["solution"],
+                    "next_action": diag["next_action"],
+                    "cause": diag["cause"],
+                    "max_leg_tracking_error_rad": diag["max_leg_tracking_error_rad"],
+                    "worst_joint": diag["worst_joint"],
+                    "fsm_state": final["fsm_state"],
+                    "authority": final["authority"],
+                    "confirmed_by_telemetry": confirmed,
+                    "ramp_s": self._fixed_pose_ramp_s,
+                }
+                for extra_k in ("min_leg_voltage_v", "max_leg_abs_current_a", "max_leg_abs_torque_nm", "faults"):
+                    if extra_k in diag:
+                        result[extra_k] = diag[extra_k]
+                return
+
             tracking_err_rad = self._fixed_pose_tracking_error_rad()
             status = "completed"
             result["fsm_state"] = final["fsm_state"]
@@ -1022,11 +1061,6 @@ class LocoPlugin:
             result["ramp_s"] = self._fixed_pose_ramp_s
             if tracking_err_rad is not None:
                 result["max_leg_tracking_error_rad"] = round(tracking_err_rad, 4)
-                if tracking_err_rad > 0.35:
-                    result["warning"] = (
-                        f"rl_control 已进入 FIXEDPOSE，但实测腿部关节最大跟踪误差仍达 {tracking_err_rad:.2f} rad。"
-                        "请检查 body_control.service 是否正常收到 /body/cmd_ctrl（可重启 body_control 与 rl_control 服务后重试）。"
-                    )
             result["next_action"] = final["recommended_next_action"]
         except Exception as exc:
             result["error"] = f"{type(exc).__name__}: {exc}"
@@ -1065,6 +1099,154 @@ class LocoPlugin:
             "from_walk_mode_name": walk_mode_name(start_walk_mode),
             "action_id": action_id,
         }
+
+    def _diagnose_leg_actuation(self) -> dict[str, Any] | None:
+        """Diagnose unactuated legs when /body/cmd_ctrl is active in FIXEDPOSE.
+
+        Returns None when legs track within `_max_fixed_pose_tracking_err_rad` or when
+        `/body/cmd_ctrl` / `/body/status` telemetry is unavailable. Otherwise returns
+        a structured refusal dict with `cause`, `error`, `solution`, and `next_action`.
+        """
+        if not hasattr(self._hub, "get_cmd_ctrl"):
+            return None
+        cmd_ctrl, cmd_age = self._hub.get_cmd_ctrl()
+        body, body_age = self._hub.get_body()
+        if (
+            cmd_ctrl is None
+            or body is None
+            or (cmd_age is not None and cmd_age > 1.5)
+            or (body_age is not None and body_age > 1.5)
+        ):
+            return None
+        motors_by_id = body.get("motors_by_id") or {}
+        leg_ids = (51, 54, 61, 64)
+        present = [mid for mid in leg_ids if mid in cmd_ctrl and mid in motors_by_id]
+        if not present:
+            return None
+
+        errs = {mid: abs(float(cmd_ctrl[mid]) - float(motors_by_id[mid]["q"])) for mid in present}
+        max_mid = max(errs, key=lambda m: errs[m])
+        max_err = errs[max_mid]
+        if max_err <= self._max_fixed_pose_tracking_err_rad:
+            return None
+
+        faults = [
+            f"{motors_by_id[mid].get('name', mid)}(err={int(motors_by_id[mid].get('error', 0))})"
+            for mid in present
+            if int(motors_by_id[mid].get("error", 0)) != 0
+        ]
+        volts = [float(motors_by_id[mid].get("voltage", 0.0)) for mid in present]
+        min_volt = min(volts) if volts else 0.0
+        max_abs_curr = max(abs(float(motors_by_id[mid].get("current", 0.0))) for mid in present)
+        max_abs_tau = max(abs(float(motors_by_id[mid].get("tau", 0.0))) for mid in present)
+        worst_name = str(motors_by_id[max_mid].get("name", f"motor_{max_mid}"))
+
+        if faults:
+            fault_str = ", ".join(faults)
+            solution = (
+                "1) 确认有人扶稳或安全放平机器人；"
+                "2) 排查急停、过流或过温原因并断电重启机器人清除电机报错；"
+                "3) 开机后确认 motors 卡片 fault_count=0 再重新执行 enter_fixed_pose。"
+            )
+            return {
+                "cause": "motor_fault",
+                "max_leg_tracking_error_rad": round(max_err, 4),
+                "worst_joint": worst_name,
+                "faults": fault_str,
+                "error": (
+                    f"腿部关节未跟踪 FIXEDPOSE 指令（{worst_name} 误差 {max_err:.2f} rad > "
+                    f"{self._max_fixed_pose_tracking_err_rad:.2f} rad），检测到电机报错：{fault_str}，拒绝继续切换。"
+                ),
+                "solution": solution,
+                "next_action": solution,
+            }
+
+        if min_volt < 35.0:
+            solution = (
+                "1) 检查电池开关是否开启、主电池是否插紧及急停按钮是否复位；"
+                "2) 查看 battery 卡片确认电压恢复至 42 V 以上；"
+                "3) 供电恢复后重启宿主机 body_control.service 与 rl_control.service（或整机重启）再重试。"
+            )
+            return {
+                "cause": "low_motor_voltage",
+                "max_leg_tracking_error_rad": round(max_err, 4),
+                "worst_joint": worst_name,
+                "min_leg_voltage_v": round(min_volt, 2),
+                "error": (
+                    f"腿部关节未跟踪 FIXEDPOSE 指令（{worst_name} 误差 {max_err:.2f} rad），"
+                    f"检测到腿部电机供电电压异常（最低 {min_volt:.1f} V < 35 V），关节无法上电出力，拒绝继续切换。"
+                ),
+                "solution": solution,
+                "next_action": solution,
+            }
+
+        if max_abs_curr >= 2.0 or max_abs_tau >= 5.0:
+            solution = (
+                "1) 检查机器人的腿部/脚部是否被吊架、地面或障碍物顶住卡滞；"
+                "2) 确认机器人悬空或扶正站稳无机械干涉；"
+                "3) 如需重新归零，请先在护机下调用 switch_mode(mode='return_passive', password=...) 退回 PASSIVE，排除阻挡后再执行 enter_fixed_pose。"
+            )
+            return {
+                "cause": "leg_obstructed",
+                "max_leg_tracking_error_rad": round(max_err, 4),
+                "worst_joint": worst_name,
+                "min_leg_voltage_v": round(min_volt, 2),
+                "max_leg_abs_current_a": round(max_abs_curr, 3),
+                "max_leg_abs_torque_nm": round(max_abs_tau, 3),
+                "error": (
+                    f"腿部电机已在出力（最大电流 {max_abs_curr:.2f} A / 力矩 {max_abs_tau:.2f} Nm），"
+                    f"但未到达 FIXEDPOSE 目标角（{worst_name} 误差 {max_err:.2f} rad > "
+                    f"{self._max_fixed_pose_tracking_err_rad:.2f} rad），疑似机械受阻或卡滞，拒绝继续切换。"
+                ),
+                "solution": solution,
+                "next_action": solution,
+            }
+
+        solution = (
+            "请在确保机器人安全放稳/有人扶机的前提下，按以下任一方案恢复后再重新回零："
+            "① 整机重启机器人（推荐：开机后驱动容器会自动按正确顺序放开 FastDDS SHM 与信号量权限并拉起 body_control 和 rl_control）；"
+            "② 宿主机 SSH 执行：sudo systemctl stop rl_control.service && sudo systemctl restart body_control.service，"
+            "随后重启驱动容器（或手动执行 sudo chmod 0666 /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* && sudo systemctl start rl_control.service）。"
+        )
+        return {
+            "cause": "cmd_ctrl_not_actuated",
+            "max_leg_tracking_error_rad": round(max_err, 4),
+            "worst_joint": worst_name,
+            "min_leg_voltage_v": round(min_volt, 2),
+            "max_leg_abs_current_a": round(max_abs_curr, 3),
+            "max_leg_abs_torque_nm": round(max_abs_tau, 3),
+            "error": (
+                f"rl_control 已切入 FIXEDPOSE，但物理腿部关节未实际出力跟踪指令"
+                f"（{worst_name} 误差 {max_err:.2f} rad > {self._max_fixed_pose_tracking_err_rad:.2f} rad，"
+                f"电压 {min_volt:.1f} V 正常但实测最大电流仅 {max_abs_curr:.2f} A / 力矩 {max_abs_tau:.2f} Nm），拒绝继续进入行走模式。"
+                "常见原因：body_control 未收到 rl_control 发布的 /body/cmd_ctrl（例如升级驱动镜像后未重启宿主机服务，"
+                "旧进程仍沿用无权访问 /dev/shm/sem.fastrtps_* 信号量锁的断开通道）。"
+            ),
+            "solution": solution,
+            "next_action": solution,
+        }
+
+    def _actuation_refusal(self, snap: dict, diag: dict[str, Any]) -> dict:
+        extra = {
+            k: diag[k]
+            for k in (
+                "cause",
+                "max_leg_tracking_error_rad",
+                "worst_joint",
+                "min_leg_voltage_v",
+                "max_leg_abs_current_a",
+                "max_leg_abs_torque_nm",
+                "faults",
+            )
+            if k in diag
+        }
+        return self._reply(
+            snap,
+            error=diag["error"],
+            solution=diag["solution"],
+            next_action=diag["next_action"],
+            **extra,
+        )
 
     def _fixed_pose_tracking_error_rad(self) -> float | None:
         """Max |actual_q - cmd_pos| across key leg joints (detects severed /body/cmd_ctrl -> body_control)."""
@@ -1442,6 +1624,10 @@ class LocoPlugin:
                     error=f"当前状态为 {fsm}，仅允许在 FIXEDPOSE 或 LOCOMODE 下切入 AUTO 权限。",
                     next_action=snap["recommended_next_action"],
                 )
+            if fsm == FSM_FIXED_POSE:
+                diag = self._diagnose_leg_actuation()
+                if diag is not None:
+                    return self._actuation_refusal(snap, diag)
             return self._toggle_authority_closed_loop(True)
 
         if mode == "disable_auto":
@@ -1506,6 +1692,9 @@ class LocoPlugin:
                 )
             fsm = snap["fsm_state"]
             if fsm == FSM_FIXED_POSE:
+                diag = self._diagnose_leg_actuation()
+                if diag is not None:
+                    return self._actuation_refusal(snap, diag)
                 return self._reply(
                     snap,
                     info="当前已在 FIXEDPOSE 回零站立态，无需重复回零。",
@@ -1604,6 +1793,12 @@ class LocoPlugin:
                 error=f"当前状态 {fsm}（walk_mode={snap['walk_mode']}）不允许直接 enter_loco。",
                 next_action=snap["recommended_next_action"],
             )
+
+        # Hard actuation gate: never claim/enter LOCOMODE if physical legs did not track FIXEDPOSE!
+        if fsm == FSM_FIXED_POSE:
+            diag = self._diagnose_leg_actuation()
+            if diag is not None:
+                return self._actuation_refusal(snap, diag)
 
         if snap["authority"] != "AUTO":
             return self._reply(

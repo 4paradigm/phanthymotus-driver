@@ -74,6 +74,9 @@ plugins:
     enter_loco_timeout_s: 15.0
     # Post-transition zero-velocity settle hold before reporting enter_loco completed
     enter_loco_settle_s: 1.0
+    # Max allowable leg joint tracking error (rad) after FixedPose ramp (~20 deg);
+    # detects severed /body/cmd_ctrl -> body_control SHM link or motor faults/power loss
+    max_fixed_pose_tracking_error_rad: 0.35
     service_call_timeout_s: 3.0
 
   loco_servo:

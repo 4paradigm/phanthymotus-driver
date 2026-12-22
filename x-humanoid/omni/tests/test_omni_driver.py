@@ -856,6 +856,113 @@ def test_fsm_state_resolution_when_walk_mode_stuck_at_zero():
     assert servo.submit_command(cmd)["verdict"] in ("applied", "clamped")
 
 
+def test_unactuated_legs_hard_fails_fixed_pose_and_refuses_enter_loco_with_solution():
+    """If physical legs do not follow /body/cmd_ctrl (e.g. severed SHM/sem, fault, low-volt,
+    or mechanical obstruction), enter_fixed_pose MUST fail (status='error') and enable_auto /
+    enter_loco / repeated enter_fixed_pose MUST refuse with actionable recovery solutions."""
+    hub = OmniTelemetryHub(ros2=None)
+    kp_active = {mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+
+    def _seed_limp_legs(
+        *, walk_mode=WalkMode.STOP, is_console=False, volt=48.4, err=0, curr=0.04, tau=0.1,
+    ):
+        _seed_hub(hub, walk_mode=walk_mode, is_console=is_console)
+        body, _ = hub.get_body()
+        assert body is not None
+        for mid in FIXED_POSE_TARGET_BY_MOTOR_ID:
+            body["motors_by_id"][mid]["q"] = -0.04   # limp straight leg, 0.60 rad away from knee +0.5585!
+            body["motors_by_id"][mid]["voltage"] = volt
+            body["motors_by_id"][mid]["current"] = curr
+            body["motors_by_id"][mid]["tau"] = tau
+            body["motors_by_id"][mid]["error"] = err
+
+    def _on_sbus(cmd: dict):
+        if cmd.get("key_event_new") == SbusKeyEvent.KEY_D_DOWN:
+            # rl_control transitions internally to FIXEDPOSE and sends target angles,
+            # while body_control fails to receive /body/cmd_ctrl so actual_q stays limp!
+            hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active)
+            hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active)
+        return True
+
+    backend = FakeMotionBackend(on_sbus=_on_sbus)
+    notified = []
+    loco = LocoPlugin(
+        {"fixed_pose_ramp_s": 0.05}, "omni_test", hub, backend,
+        acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
+    )
+
+    # 1) Case A: SHM / body_control not receiving /body/cmd_ctrl (48.4V OK, err=0, near-0 A/Nm, legs limp)
+    _seed_limp_legs(walk_mode=WalkMode.STOP, is_console=False, volt=48.4, err=0)
+    hub.ingest_cmd_ctrl_dict({mid: -0.04 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}, kp_by_id=kp_active)
+    res_fp = loco.dispatch("enter_fixed_pose", {"password": "123456"})
+    assert res_fp["status"] == "executing"
+    assert _wait_for(lambda: len(notified) == 1, timeout=2.0)
+    _aid, status, detail, _tool = notified[0]
+    assert status == "error"
+    assert detail["cause"] == "cmd_ctrl_not_actuated"
+    assert "body_control" in detail["error"] and "sem.fastrtps_*" in detail["solution"]
+    assert "systemctl" in detail["solution"] and "整机重启" in detail["solution"]
+    assert detail["max_leg_tracking_error_rad"] > 0.55
+
+    # get_current_mode MUST immediately flag actuation_healthy=False + recovery solution
+    snap = loco.dispatch("get_current_mode", {})
+    assert snap["fsm_state"] == FSM_FIXED_POSE
+    assert snap["actuation_healthy"] is False
+    assert snap["actuation_cause"] == "cmd_ctrl_not_actuated"
+    assert "整机重启" in snap["recommended_next_action"]
+
+    # Repeated enter_fixed_pose AND enable_auto MUST also refuse with solution (not silently say "已在 FIXEDPOSE")
+    sbus_before = len(backend.sbus_cmds)
+    res_fp_again = loco.dispatch("enter_fixed_pose", {"password": "123456"})
+    assert list(res_fp_again.keys())[:3] == ["error", "solution", "next_action"]
+    assert res_fp_again["cause"] == "cmd_ctrl_not_actuated"
+    res_auto_blocked = loco.dispatch("enable_auto", {"password": "123456"})
+    assert list(res_auto_blocked.keys())[:3] == ["error", "solution", "next_action"]
+    assert res_auto_blocked["cause"] == "cmd_ctrl_not_actuated"
+    assert len(backend.sbus_cmds) == sbus_before
+
+    # enter_loco MUST refuse without ever calling SetMotionMode(3), with error & solution FIRST!
+    _seed_limp_legs(walk_mode=WalkMode.STOP, is_console=True, volt=48.4, err=0)
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active)
+    res_loco = loco.dispatch("enter_loco", {})
+    assert list(res_loco.keys())[:3] == ["error", "solution", "next_action"]
+    assert res_loco["cause"] == "cmd_ctrl_not_actuated"
+    assert "sem.fastrtps_*" in res_loco["solution"]
+    assert backend.mode_calls == []
+
+    # 2) Case B: Motor error code -> distinct motor_fault diagnosis & solution
+    _seed_limp_legs(walk_mode=WalkMode.STOP, is_console=True, volt=48.4, err=7)
+    res_fault = loco.dispatch("enter_loco", {})
+    assert res_fault["cause"] == "motor_fault"
+    assert "err=7" in res_fault["error"]
+    assert "断电重启" in res_fault["solution"]
+
+    # 3) Case C: Low motor voltage -> distinct low_motor_voltage diagnosis & solution
+    _seed_limp_legs(walk_mode=WalkMode.STOP, is_console=True, volt=12.0, err=0)
+    res_lowv = loco.dispatch("enter_loco", {})
+    assert res_lowv["cause"] == "low_motor_voltage"
+    assert "12.0 V" in res_lowv["error"]
+    assert "电池" in res_lowv["solution"]
+
+    # 4) Case D: High current/torque while off-target -> leg_obstructed (NOT misdiagnosed as SHM!)
+    _seed_limp_legs(walk_mode=WalkMode.STOP, is_console=True, volt=48.4, err=0, curr=4.5, tau=12.0)
+    res_obs = loco.dispatch("enter_loco", {})
+    assert res_obs["cause"] == "leg_obstructed"
+    assert "卡滞" in res_obs["error"] and "障碍物" in res_obs["solution"]
+    assert "sem.fastrtps_*" not in res_obs["solution"]
+
+    # Safety escape hatches (return_passive) MUST still work even while legs are unactuated!
+    res_ret = loco.dispatch("return_passive", {"password": "123456"})
+    assert res_ret["status"] == "completed" and res_ret["mode"] == "return_passive"
+
+    # 5) Once legs actually track FIXEDPOSE within 0.35 rad, enter_loco succeeds cleanly!
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=True)
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active)
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active)
+    res_ok = loco.dispatch("enter_loco", {})
+    assert res_ok["status"] == "executing"
+
+
 # ── 4. loco Timed Move, Arbitration & SmartMotion ────────────────────────────
 
 def test_loco_move_clamps_preempts_servo_and_notifies_acp():
@@ -1311,6 +1418,46 @@ def test_host_services_bootstrap_is_idempotent_and_respects_live_telemetry(tmp_p
         sleep_fn=lambda _s: None,
     )
     assert disabled["enabled"] is False
+
+
+def test_host_services_warns_when_stale_sem_relaxed_while_rl_control_already_running(tmp_path, monkeypatch):
+    """If container is upgraded without restarting host services, relaxing 0644 sem.fastrtps_*
+    while rl_control.service is ALREADY running MUST chmod to 0666 and emit shm_warning."""
+    fake_sock = tmp_path / "system_bus_socket"
+    fake_sock.write_text("")
+    fake_shm = tmp_path / "shm"
+    fake_shm.mkdir()
+    sem_file = fake_shm / "sem.fastrtps_port7004_mutex"
+    sem_file.write_bytes(b"sem")
+    sem_file.chmod(0o644)
+
+    hub = OmniTelemetryHub(ros2=None)
+    hub.ingest_body_dict({"motors_by_id": {}, "imu": {}, "remote_control": None})
+    hub.ingest_motion_dict({"walk_mode": 0, "is_console_control": False})
+
+    def fake_runner(cmd: list[str], _timeout: float):
+        joined = " ".join(cmd)
+        if "LoadUnit" in joined:
+            return 0, "/org/freedesktop/systemd1/unit/livox", ""
+        if "ActiveState" in joined:
+            return 0, '   variant       string "active"\n', ""
+        return 1, "", "unexpected"
+
+    cfg = yaml.safe_load((OMNI_DIR / "config.yaml").read_text(encoding="utf-8"))
+    monkeypatch.delenv("OMNI_AUTO_START_HOST_SERVICES", raising=False)
+    res = host_services.ensure_host_services(
+        {**cfg["host_services"], "startup_wait_s": 0.0},
+        hub=hub,
+        socket_path=str(fake_sock),
+        shm_dir=str(fake_shm),
+        runner=fake_runner,
+        which=lambda name: "/usr/bin/dbus-send" if name == "dbus-send" else None,
+        sleep_fn=lambda _s: None,
+    )
+    assert (sem_file.stat().st_mode & 0o666) == 0o666
+    assert res["results"]["rl_control.service"]["action"] == "skipped"
+    assert "shm_warning" in res
+    assert "systemctl stop rl_control.service" in res["shm_warning"]
 
 
 def test_remote_event_prefers_sbus_and_does_not_flicker_against_body_status(tmp_path):

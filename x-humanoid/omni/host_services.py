@@ -249,6 +249,7 @@ def ensure_host_services(
         return {"enabled": True, "skipped": "no_units_configured", "results": {}}
 
     results: dict[str, Any] = {}
+    total_relaxed = 0
     for entry in units:
         if isinstance(entry, str):
             unit = entry
@@ -266,7 +267,7 @@ def ensure_host_services(
         # 1) Never conflict with a manually launched omni_run.sh session
         if _telemetry_already_live(hub, telemetry_key):
             if unit == "body_control.service":
-                _relax_fastdds_shm_permissions(shm_dir)
+                total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
             results[unit] = {"action": "skipped", "reason": "telemetry_already_live"}
             print(f"[host_services] {unit}: skipped (live telemetry already arriving)", flush=True)
             continue
@@ -280,14 +281,14 @@ def ensure_host_services(
 
         if active_state in ("active", "activating"):
             if unit == "body_control.service":
-                _relax_fastdds_shm_permissions(shm_dir)
+                total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
             results[unit] = {"action": "skipped", "reason": f"already_{active_state}"}
             print(f"[host_services] {unit}: already {active_state}", flush=True)
             continue
 
         # 3) Strictly idempotent StartUnit
         if unit == "rl_control.service":
-            _relax_fastdds_shm_permissions(shm_dir)
+            total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
         try:
             ok, detail = client.start_unit(unit)
         except Exception as exc:
@@ -308,15 +309,25 @@ def ensure_host_services(
                 sleep_fn(step)
                 waited += step
                 if unit in ("body_control.service", "rl_control.service"):
-                    _relax_fastdds_shm_permissions(shm_dir)
+                    total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
         if ok and after_delay > 0.0:
             sleep_fn(after_delay)
         if ok:
-            _relax_fastdds_shm_permissions(shm_dir)
+            total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
 
     # Final pass so any newly created root/nvidia SHM segments & semaphores are mutually accessible
-    _relax_fastdds_shm_permissions(shm_dir)
-    return {"enabled": True, "backend": client.backend, "results": results}
+    total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
+    out: dict[str, Any] = {"enabled": True, "backend": client.backend, "results": results}
+    rl_res = results.get("rl_control.service") or {}
+    if total_relaxed > 0 and rl_res.get("action") == "skipped":
+        warn = (
+            f"relaxed {total_relaxed} stale FastDDS SHM/sem file(s) while rl_control.service was already running; "
+            "if joints do not actuate in FIXEDPOSE, reboot the robot or run "
+            "'sudo systemctl stop rl_control.service && sudo systemctl restart body_control.service' and restart the driver container."
+        )
+        print(f"[host_services] WARNING: {warn}", flush=True)
+        out["shm_warning"] = warn
+    return out
 
 
 def start_host_services_async(host_cfg: dict | None, *, hub: Any = None) -> threading.Thread | None:
