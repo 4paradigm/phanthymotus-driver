@@ -124,6 +124,7 @@ class NativeSessionTest(NativeProcessCase):
     def test_non_rt_kernel_with_fifo_refuses_motion_but_keeps_state(self):
         item = self.start(realtime=False, FR3_FAKE_EXPECT_CONFIG="ignore")
         state = self.wait_for(item, lambda r: r.get("type") == "state")
+        self.assertIs(state["current_errors"], False)
         self.assertFalse(state["rt_kernel"])
         self.assertTrue(state["sched_fifo"])
         self.assertFalse(state["control_ready"])
@@ -135,6 +136,7 @@ class NativeSessionTest(NativeProcessCase):
         item = self.start(realtime=False, FRANKA_REALTIME_POLICY="standard",
                           FR3_FAKE_EXPECT_CONFIG="ignore")
         state = self.wait_for(item, lambda r: r.get("type") == "state")
+        self.assertIs(state["current_errors"], False)
         self.assertFalse(state["rt_kernel"])
         self.assertTrue(state["control_ready"])
         self.assertEqual(state["realtime_policy"], "standard")

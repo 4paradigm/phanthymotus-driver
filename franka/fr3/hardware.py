@@ -377,7 +377,7 @@ class RobotSession:
         if control_error is not None and not isinstance(control_error, str):
             raise ValueError("Reader control_error must be text or null")
         sample.update(control_ready=ready, control_error=control_error)
-        for name in ("rt_kernel", "sched_fifo"):
+        for name in ("rt_kernel", "sched_fifo", "current_errors"):
             if name in record:
                 if not isinstance(record[name], bool):
                     raise ValueError(f"Reader {name} must be boolean")
@@ -569,6 +569,14 @@ class SessionManager:
         self._retiring = {}
         self._exclusive = {}
         self._closed = False
+
+    def active_snapshots(self):
+        """Copy session references before reading, without claiming ownership."""
+        with self._lock:
+            sessions = {ip: entry[0] for ip, entry in self._sessions.items()}
+        result = self._joint_streams.active_snapshots() if self._joint_streams is not None else {}
+        result.update({ip: session.snapshot() for ip, session in sessions.items()})
+        return result
 
     def read_active_state(self, address):
         with self._lock:
