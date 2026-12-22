@@ -280,7 +280,7 @@ class OmniLocoServoPlugin:
     def _check_hardware_admission(self) -> str | None:
         # Fail-closed hardware safety contract: always require fresh, non-estop
         # /power/status AND fresh /hric/motion/status in AUTO + balanced LOCOMODE.
-        estop_active, estop_detail = self._hub.is_estop_active()
+        estop_active, estop_detail = self._hub.is_estop_active(max_age_s=self._status_stale_s)
         if estop_active is True:
             return "estop_active"
         if estop_active is None or not estop_detail.get("available"):
@@ -510,6 +510,13 @@ class OmniLocoServoPlugin:
             with self._lock:
                 if self._state != "paused":
                     return {"state": self._state}
+                if self._can_start is not None:
+                    avail = self._can_start()
+                    if not avail.get("available", True):
+                        return {
+                            "error": f"Cannot resume loco_servo: chassis busy ({avail.get('reason', 'unavailable')})",
+                            "state": self._state,
+                        }
                 if not self._dry_run:
                     problem = self._check_hardware_admission()
                     if problem is not None:

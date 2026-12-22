@@ -64,6 +64,7 @@ COPY common/ /work/common/
 COPY *.py config.yaml driver.yaml /work/
 COPY deploy/ /deploy/
 
+# Loopback-only MCP endpoint (main.py binds 127.0.0.1:15752 under network_mode: host)
 EXPOSE 15752
 
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && [ -f /ros_ws/install/setup.bash ] && source /ros_ws/install/setup.bash || true; source /omni_ws/install/setup.bash && python3 /work/main.py"]

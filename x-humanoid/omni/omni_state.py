@@ -813,7 +813,9 @@ class OmniTelemetryHub:
         out["age_s"] = round(age, 3)
         return out
 
-    def is_estop_active(self, max_age_s: float = 3.0) -> tuple[bool | None, dict]:
+    def is_estop_active(self, max_age_s: float = 1.5) -> tuple[bool | None, dict]:
+        # Default 1.5 s matches config.yaml status_stale_s (3x vendor cmd_vel_timeout=0.5 s;
+        # ~30 missed frames at live 20 Hz /power/status on omni-87).
         power, age = self.get_power()
         if power is None or age is None:
             return None, {"available": False, "reason": "no_power_status"}

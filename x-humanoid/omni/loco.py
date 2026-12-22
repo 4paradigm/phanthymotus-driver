@@ -565,7 +565,7 @@ class LocoPlugin:
     def _snapshot(self) -> dict:
         motion, motion_age = self._hub.get_motion()
         fresh = motion is not None and motion_age is not None and motion_age <= self._status_stale_s
-        estop_active, estop_detail = self._hub.is_estop_active()
+        estop_active, estop_detail = self._hub.is_estop_active(max_age_s=self._status_stale_s)
         posture = self._hub.get_posture()
         walk_mode = int(motion["walk_mode"]) if motion is not None else None
         # Verified in libcommunication.so (CommunicationNav::publishMotionStatus @ 0x13a520):
@@ -1614,11 +1614,12 @@ class LocoPlugin:
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "config":
-            # Agent Core's dashboard ⚙ tool-config modal (`PUT /api/canvas/tool-config/...`
-            # and `_restore_saved_configs`) pushes `action="config"` without `_trace_id`.
-            # Every LLM tool call from Agent Core (`event/llm.py`) carries `_trace_id`
-            # (and `config` is also excluded from `x-action-params`). Hard-reject any
-            # LLM-traced attempt to mutate the operator password.
+            # Defense-in-depth password update gate:
+            # 1) Reject any LLM-traced (`_trace_id`) or mode-piggybacked call.
+            # 2) Allow bootstrapping from empty (fresh deploy or container restart restore from
+            #    dashboard ⚙) and idempotent same-password replays, but once a password is active,
+            #    require matching `current_password` to rotate it — so protection does not rely
+            #    solely on Agent Core's `_trace_id` injection.
             if args.get("_trace_id") or args.get("mode"):
                 return {
                     "error": (
@@ -1630,7 +1631,21 @@ class LocoPlugin:
             if "password" in args and args["password"] is not None:
                 if tool_name not in (None, "switch_mode"):
                     return {"error": f"Tool '{tool_name}' does not accept password configuration."}
-                self._mode_switch_password = str(args["password"]).strip()
+                new_pwd = str(args["password"]).strip()
+                if not self._mode_switch_password:
+                    self._mode_switch_password = new_pwd
+                elif hmac.compare_digest(new_pwd, self._mode_switch_password):
+                    pass
+                else:
+                    cur = str(args.get("current_password") or "").strip()
+                    if not cur or not hmac.compare_digest(cur, self._mode_switch_password):
+                        return {
+                            "error": (
+                                "安全密码已生效，修改已有密码需提供匹配的 current_password"
+                                "（或在画布 switch_mode ⚙ 中保存新密码后重启驱动容器生效）。"
+                            ),
+                        }
+                    self._mode_switch_password = new_pwd
             return {"status": "configured"}
         if action == "start":
             return {"state": "ready"}

@@ -2,8 +2,7 @@ x-humanoid-omni:
   image: __IMAGE__
   container_name: embodied-x-humanoid-omni
   network_mode: host
-  ipc: host
-  # Least-privilege container hardening (no privileged mode):
+  # Least-privilege container hardening (no privileged mode, no ipc: host):
   # - CHOWN/FOWNER are needed strictly to grant group-rw (0660, nvidia gid) on
   #   root-owned /dev/shm/fastrtps_* & sem.fastrtps_* created by body_control.service.
   # - device_cgroup_rules + read-only /dev bind allow ONLY hot-pluggable V4L2

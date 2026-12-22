@@ -255,8 +255,7 @@ def make_handler():
             self.wfile.write(encoded)
 
         def do_GET(self):
-            self.send_response(404)
-            self.end_headers()
+            self._send(404, json.dumps({"error": "Not found"}))
 
         def do_OPTIONS(self):
             self.send_response(204)

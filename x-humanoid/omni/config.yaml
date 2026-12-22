@@ -74,7 +74,8 @@ plugins:
     # Publish rate while executing timed move() (Hz; rl_control timeout is 0.5s)
     cmd_publish_hz: 20.0
     # Mode switch safety thresholds
-    # 3x vendor ros_service.yaml cmd_vel_timeout (0.5 s); also used for leg telemetry staleness
+    # 3x vendor ros_service.yaml cmd_vel_timeout (0.5 s); governs /hric/motion/status,
+    # /power/status e-stop freshness (~30 frames at 20 Hz), and leg telemetry staleness.
     status_stale_s: 1.5
     max_enter_loco_tilt_deg: 20.0
     enter_loco_timeout_s: 15.0

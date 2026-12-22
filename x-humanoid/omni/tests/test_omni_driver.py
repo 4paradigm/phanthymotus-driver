@@ -204,7 +204,7 @@ def test_urdf_matches_21_omni_joints_exactly():
     assert set(WALK_MODE_NAMES.keys()) == set(range(12))
     for code in range(12):
         assert not walk_mode_description(code).startswith("unrecognized")
-    assert SetModeRequest.STAND == 3 and SetModeRequest.LOCO == SetModeRequest.STAND
+    assert SetModeRequest.STAND == 3 and SetModeRequest.LOCO == 3 and SetModeRequest.LOCO == SetModeRequest.STAND
 
 
 def test_posture_classification_angles():
@@ -501,10 +501,10 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
     # Blocking in live mode may publish zero-stop, NEVER non-zero velocity
     assert all(v == (0.0, 0.0, 0.0) for v in backend.velocities)
 
-    # 2) Stale /power/status (10s old > 3.0s max_age_s) -> BOTH loco and loco_servo STILL refuse
+    # 2) Stale /power/status (2.0s old > 1.5s status_stale_s) -> BOTH loco and loco_servo STILL refuse
     hub.ingest_power_dict(
         {"estop": {"active": False, "is_estop": False, "is_remote_estop": False, "estop_sta": 0}, "is_power_on": True},
-        now_mono=time.monotonic() - 10.0,
+        now_mono=time.monotonic() - 2.0,
     )
     r_move_stale = loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
     assert "error" in r_move_stale and ("过期" in r_move_stale["error"] or "stale" in r_move_stale["error"].lower())
@@ -754,8 +754,16 @@ def test_switch_mode_password_protection_and_config_update(monkeypatch):
     assert "error" in loco.dispatch("config", {"password": "hacked", "mode": "enter_fixed_pose", "_tool_name": "switch_mode"})
     assert "error" in loco.dispatch("switch_mode", {"mode": "enter_fixed_pose", "password": "hacked"})
 
-    # Dashboard ⚙ update rotates password directly (zero SSH) without leaking new password
-    assert loco.dispatch("config", {"password": "ops-2026", "_tool_name": "switch_mode"}) == {"status": "configured"}
+    # Even WITHOUT _trace_id, overwriting an already-active password without current_password MUST be refused!
+    assert "error" in loco.dispatch("config", {"password": "rogue-no-trace", "_tool_name": "switch_mode"})
+    assert "error" in loco.dispatch("config", {"password": "rogue-no-trace", "current_password": "wrong", "_tool_name": "switch_mode"})
+    # Idempotent replay of the same password succeeds (Agent Core reconnect/restore)
+    assert loco.dispatch("config", {"password": secret, "_tool_name": "switch_mode"}) == {"status": "configured"}
+
+    # Rotating with matching current_password succeeds without leaking new password
+    assert loco.dispatch(
+        "config", {"password": "ops-2026", "current_password": secret, "_tool_name": "switch_mode"}
+    ) == {"status": "configured"}
     assert "ops-2026" not in json.dumps(loco.get_tools()[1], ensure_ascii=False)
     r_old = loco.dispatch("switch_mode", {"mode": "enter_fixed_pose", "password": secret})
     assert "error" in r_old and r_old.get("requires_password") is True
@@ -1276,9 +1284,16 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     assert servo.dispatch("info", {})["state"] == "paused"
     assert "action_id" in res
 
+    # While loco.move is actively running, loco_servo.resume MUST be refused (no dual writers on cmd_vel!)
+    resume_busy = servo.dispatch("resume", {})
+    assert "error" in resume_busy and "busy" in resume_busy["error"].lower()
+    assert servo.dispatch("info", {})["state"] == "paused"
+
     assert _wait_for(lambda: len(notified) == 1, timeout=2.0)
     assert notified[0][0] == res["action_id"]
     assert notified[0][1] == "completed"
+    # Once loco.move finishes, loco_servo.resume is allowed again
+    assert servo.dispatch("resume", {})["state"] == "running"
     # Active published velocities must ramp softly at start and reach full clamped target (0.5, pi/4)
     non_zero_vxs = [vx for vx, _vy, _wz in backend.velocities if vx > 0.0]
     assert len(non_zero_vxs) >= 2
