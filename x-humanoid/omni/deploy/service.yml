@@ -3,17 +3,37 @@ x-humanoid-omni:
   container_name: embodied-x-humanoid-omni
   network_mode: host
   ipc: host
-  privileged: true
+  # Least-privilege container hardening (no privileged mode):
+  # - CHOWN/FOWNER are needed strictly to grant group-rw (0660, nvidia gid) on
+  #   root-owned /dev/shm/fastrtps_* & sem.fastrtps_* created by body_control.service.
+  # - device_cgroup_rules + read-only /dev bind allow ONLY hot-pluggable V4L2
+  #   cameras (major 81) and ALSA audio devices (major 116), same as rokae/helios.
+  cap_drop:
+    - ALL
+  cap_add:
+    - CHOWN
+    - FOWNER
+  security_opt:
+    - no-new-privileges:true
+  device_cgroup_rules:
+    - "c 81:* rw"
+    - "c 116:* rw"
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
-    - /dev:/dev
+    - /dev:/dev:ro
+    - /dev/shm:/dev/shm:rw
     - /opt/phanthy-motus/data:/opt/phanthy-motus/data
+    # System D-Bus socket for one-click zero-SSH startup of Omni's 3 allowlisted
+    # pre-installed vendor units (body_control, livox_mid360s, rl_control;
+    # StartUnit only, enforced by ALLOWED_HOST_UNITS in host_services.py).
+    # Opt out via OMNI_AUTO_START_HOST_SERVICES=0.
     - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
     - OMNI_AUTO_START_HOST_SERVICES=${OMNI_AUTO_START_HOST_SERVICES:-1}
+    - OMNI_MODE_SWITCH_PASSWORD=${OMNI_MODE_SWITCH_PASSWORD:-}
     - PYTHONUNBUFFERED=1
     - RCUTILS_COLORIZED_OUTPUT=0
   logging:

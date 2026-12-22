@@ -7,7 +7,8 @@ Follows the unitree/g1 and unitree/r1 loco_servo contract:
   * `dry_run: true` by default — wiring/starting the card validates and logs
     commands without moving hardware until explicitly disabled.
   * Admission gates: requires fresh `/hric/motion/status` in balanced LOCOMODE
-    (STAND/WALK), AUTO authority (`is_console_control == False`), and no estop.
+    (STAND/WALK), AUTO authority (`is_console_control == True`, verified in
+    vendor `libcommunication.so`), and no estop.
   * Explicit arbitration with call-shaped `LocoPlugin`: `loco` always outranks
     streaming policies and pauses `loco_servo` first.
 """
@@ -462,6 +463,21 @@ class OmniLocoServoPlugin:
 
         if action == "config":
             with self._lock:
+                wants_live = (
+                    "dry_run" in args
+                    and args["dry_run"] is not None
+                    and not bool(args["dry_run"])
+                )
+                if wants_live and self._state == "running":
+                    problem = self._check_hardware_admission()
+                    if problem is not None:
+                        self._last_block_reason = problem
+                        return {
+                            "error": f"Cannot switch running loco_servo to live mode: {problem}",
+                            "state": self._state,
+                            "dry_run": self._dry_run,
+                            "rotate_only": self._rotate_only,
+                        }
                 self._apply_config_args(args)
                 return {
                     "state": self._state,

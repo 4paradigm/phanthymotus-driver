@@ -27,8 +27,10 @@ libcommunication.so @ omni-87):
 """
 from __future__ import annotations
 
+import hmac
 import json
 import math
+import os
 import ssl
 import sys
 import threading
@@ -298,7 +300,12 @@ class LocoPlugin:
         self._backend = backend
         self._acp_notify = acp_notify or _acp_notify
 
-        self._mode_switch_password = str(self._cfg.get("mode_switch_password", "123456"))
+        # Provision operator confirmation password out-of-band via OMNI_MODE_SWITCH_PASSWORD
+        # env var or host config.yaml (never hardcoded in repo, never echoed in tool schemas).
+        # Empty password fails closed for all protected mode transitions.
+        env_pwd = os.environ.get("OMNI_MODE_SWITCH_PASSWORD", "")
+        cfg_pwd = str(self._cfg.get("mode_switch_password") or "")
+        self._mode_switch_password = str(env_pwd or cfg_pwd).strip()
         self._max_vx_fwd = float(self._cfg.get("max_vx_forward", 0.6))
         self._max_vx_bwd = float(self._cfg.get("max_vx_backward", 0.4))
         self._max_vy = float(self._cfg.get("max_vy", 0.3))
@@ -453,12 +460,24 @@ class LocoPlugin:
             "configSchema": {
                 "type": "object",
                 "properties": {
-                    "password": {
+                    "current_password": {
                         "type": "string",
-                        "description": "受保护模式切换（enable_auto / disable_auto / enter_fixed_pose / return_passive）所需的操作员确认密码，初始密码为 123456",
-                        "default": self._mode_switch_password,
+                        "title": "当前密码",
+                        "description": "修改受保护模式切换密码时必填，须与当前生效密码一致。",
                         "format": "password",
-                        "x-sensitive": False,
+                        "x-sensitive": True,
+                        "scope": "shared",
+                    },
+                    "new_password": {
+                        "type": "string",
+                        "title": "新密码",
+                        "description": (
+                            "受保护模式切换（enable_auto / disable_auto / enter_fixed_pose / return_passive）"
+                            "的新操作员确认密码；初始密码须通过宿主机环境变量 OMNI_MODE_SWITCH_PASSWORD "
+                            "或本地部署配置预置。"
+                        ),
+                        "format": "password",
+                        "x-sensitive": True,
                         "scope": "shared",
                     },
                 },
@@ -652,6 +671,12 @@ class LocoPlugin:
         return None
 
     def _check_mode_password(self, args: dict, mode: str) -> str | None:
+        if not self._mode_switch_password:
+            return (
+                f"模式切换 '{mode}' 已锁定：尚未配置操作员安全密码（Fail-Closed）。"
+                "请由运维人员在宿主机部署环境中设置环境变量 OMNI_MODE_SWITCH_PASSWORD"
+                "（或在本地 config.yaml 中配置 plugins.loco.mode_switch_password）并重启驱动容器。"
+            )
         pwd = str(args.get("password") or "")
         if not pwd:
             extra = ""
@@ -663,7 +688,7 @@ class LocoPlugin:
                 f"模式切换 '{mode}' 为受保护操作，需要操作员密码。{extra}"
                 "请向现场操作员确认安全并索取密码后，通过 password 参数传入。"
             )
-        if pwd != self._mode_switch_password:
+        if not hmac.compare_digest(pwd, self._mode_switch_password):
             return "密码错误（Incorrect password）。请向现场操作员确认正确密码后重试。"
         return None
 
@@ -979,6 +1004,7 @@ class LocoPlugin:
         try:
             deadline = time.monotonic() + self._sbus_pulse_timeout_s
             confirmed = False
+            ramp_started = False
             attempts = 0
             while time.monotonic() < deadline and attempts < 8:
                 attempts += 1
@@ -1006,18 +1032,15 @@ class LocoPlugin:
                     if snap["fsm_state"] == FSM_FIXED_POSE or snap["walk_mode"] == WalkMode.ZERO:
                         confirmed = True
                         break
+                    if snap["fsm_state"] == FSM_TRANSITIONAL:
+                        ramp_started = True
+                        break
                     time.sleep(0.03)
-                if confirmed:
+                if confirmed or ramp_started:
                     break
 
-            # On omni-87 when cmd_ctrl is not yet observed or still ramping (2s),
-            # also accept after pulse delivery once FixedPose ramp completes if no estop/cancel.
-            if not confirmed:
-                if hasattr(self._hub, "set_tracked_fsm_state"):
-                    self._hub.set_tracked_fsm_state(FSM_FIXED_POSE)
-
-            # Hold through FixedPose 2.0s interpolation ramp while continuously watching safety
-            if self._fixed_pose_ramp_s > 0.0:
+            # Hold through FixedPose 2.0s interpolation ramp while watching safety & confirmation
+            if (confirmed or ramp_started) and self._fixed_pose_ramp_s > 0.0:
                 ramp_end = time.monotonic() + self._fixed_pose_ramp_s
                 while time.monotonic() < ramp_end:
                     s2 = self._snapshot()
@@ -1025,12 +1048,45 @@ class LocoPlugin:
                     if estop_err2 is not None:
                         result["error"] = f"回零斜坡期间触发急停：{estop_err2}"
                         return
+                    if s2["fsm_state"] == FSM_FIXED_POSE or s2["walk_mode"] == WalkMode.ZERO:
+                        confirmed = True
                     if s2["fsm_state"] == FSM_PASSIVE and s2["fsm_state_source"] == "motion_status" and confirmed:
                         result["error"] = "回零期间机器人退回了 PASSIVE，请检查硬件/遥控器 C 键。"
                         return
                     time.sleep(min(0.1, max(0.01, ramp_end - time.monotonic())))
 
             final = self._snapshot()
+            if final["fsm_state"] == FSM_FIXED_POSE or final["walk_mode"] == WalkMode.ZERO:
+                confirmed = True
+
+            # NEVER fabricate tracked FSM_FIXED_POSE when telemetry never confirmed the transition!
+            if not confirmed:
+                solution = (
+                    "请检查：① 宿主机 rl_control.service 是否正在运行并正常接收 /sbus_data/event；"
+                    "② 机器人是否处于 PASSIVE + MANUAL 权限且急停未触发；"
+                    "③ 可先尝试物理遥控器按 D 键确认本体是否响应。"
+                )
+                status = "error"
+                result = {
+                    "mode": "enter_fixed_pose",
+                    "error": (
+                        f"已发送 {attempts} 次 D 键回零脉冲，但遥测未确认切入 FIXEDPOSE"
+                        f"（当前实测状态仍为 {final['fsm_state']} / {final['walk_mode_name']}）。"
+                    ),
+                    "solution": solution,
+                    "next_action": solution,
+                    "confirmed_by_telemetry": False,
+                    "fsm_state": final["fsm_state"],
+                    "walk_mode": final["walk_mode"],
+                    "walk_mode_name": final["walk_mode_name"],
+                    "authority": final["authority"],
+                    "attempts": attempts,
+                }
+                return
+
+            if final["walk_mode"] == WalkMode.STOP and hasattr(self._hub, "set_tracked_fsm_state"):
+                self._hub.set_tracked_fsm_state(FSM_FIXED_POSE)
+
             # Hard verification: physical leg joints MUST track FixedPose targets after the ramp
             diag = self._diagnose_leg_actuation()
             if diag is not None:
@@ -1204,9 +1260,10 @@ class LocoPlugin:
 
         solution = (
             "请在确保机器人安全放稳/有人扶机的前提下，按以下任一方案恢复后再重新回零："
-            "① 整机重启机器人（推荐：开机后驱动容器会自动按正确顺序放开 FastDDS SHM 与信号量权限并拉起 body_control 和 rl_control）；"
+            "① 整机重启机器人（推荐：开机后驱动容器会自动按正确顺序设置 root:nvidia 0660 FastDDS SHM/信号量权限并拉起 body_control 和 rl_control）；"
             "② 宿主机 SSH 执行：sudo systemctl stop rl_control.service && sudo systemctl restart body_control.service，"
-            "随后重启驱动容器（或手动执行 sudo chmod 0666 /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* && sudo systemctl start rl_control.service）。"
+            "随后重启驱动容器（或手动执行 sudo chgrp nvidia /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* && "
+            "sudo chmod 0660 /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* && sudo systemctl start rl_control.service）。"
         )
         return {
             "cause": "cmd_ctrl_not_actuated",
@@ -1373,43 +1430,87 @@ class LocoPlugin:
             }
         self._fsm_active = "return_passive"
         try:
+            start_snap = self._snapshot()
+            start_wm = start_snap.get("walk_mode")
             self._pause_loco_servo("switch_mode.return_passive")
             self._cancel_active_move(send_zero=True, notify_cancelled=True)
-            sent = self._backend.publish_sbus_command(
-                c=1, e=0, f=0, g=0, h=0,
-                key_event_new=SbusKeyEvent.KEY_C_DOWN,
-                key_event_old=SbusKeyEvent.KEY_C_UP,
-            )
-            if not sent:
+
+            confirmed = False
+            attempts = 0
+            max_attempts = 2
+            while attempts < max_attempts and not confirmed:
+                attempts += 1
+                sent = self._backend.publish_sbus_command(
+                    c=1, e=0, f=0, g=0, h=0,
+                    key_event_new=SbusKeyEvent.KEY_C_DOWN,
+                    key_event_old=SbusKeyEvent.KEY_C_UP,
+                )
+                if not sent:
+                    return {
+                        "error": "无法发布 /sbus_data/event（SbusData 发布器不可用）。请按遥控器 C 键或紧急时调用 emergency_stop。",
+                        "next_action": "按物理遥控器 C 键，或紧急时调用 emergency_stop",
+                    }
+                time.sleep(0.04)
+                self._backend.publish_sbus_command(
+                    c=-1, e=0, f=0, g=0, h=0,
+                    key_event_new=SbusKeyEvent.KEY_C_UP,
+                    key_event_old=SbusKeyEvent.KEY_C_DOWN,
+                )
+                # Poll for REAL telemetry confirmation — NEVER write tracked FSM_PASSIVE before observing it!
+                wait_end = time.monotonic() + 0.25
+                while time.monotonic() < wait_end:
+                    s = self._snapshot()
+                    if (
+                        s["fsm_state"] == FSM_PASSIVE
+                        and s["authority"] == "MANUAL"
+                        and s["fsm_state_source"] != "tracked_event"
+                    ):
+                        confirmed = True
+                        break
+                    # Standard firmware where walk_mode transitions from non-zero -> STOP (0) + MANUAL
+                    if (
+                        start_wm not in (None, WalkMode.STOP)
+                        and s["walk_mode"] == WalkMode.STOP
+                        and s["authority"] == "MANUAL"
+                    ):
+                        confirmed = True
+                        break
+                    time.sleep(0.03)
+
+            if confirmed:
+                if hasattr(self._hub, "set_tracked_fsm_state"):
+                    self._hub.set_tracked_fsm_state(FSM_PASSIVE)
+                final = self._snapshot()
                 return {
-                    "error": "无法发布 /sbus_data/event（SbusData 发布器不可用）。请按遥控器 C 键或紧急时调用 emergency_stop。",
-                    "next_action": "按物理遥控器 C 键，或紧急时调用 emergency_stop",
+                    "status": "completed",
+                    "mode": "return_passive",
+                    "confirmed_by_telemetry": True,
+                    "fsm_state": final["fsm_state"],
+                    "authority": final["authority"],
+                    "recoverable": True,
+                    "attempts": attempts,
+                    "note": "已发送 C 键并经遥测确认退回可恢复的 PASSIVE 阻尼保护态（未触发不可逆锁死，无需重启 rl_control）。",
+                    "next_action": final["recommended_next_action"],
                 }
-            time.sleep(0.05)
-            self._backend.publish_sbus_command(
-                c=-1, e=0, f=0, g=0, h=0,
-                key_event_new=SbusKeyEvent.KEY_C_UP,
-                key_event_old=SbusKeyEvent.KEY_C_DOWN,
-            )
-            if hasattr(self._hub, "set_tracked_fsm_state"):
-                self._hub.set_tracked_fsm_state(FSM_PASSIVE)
-            # Wait briefly for rl_control to drop AUTO -> MANUAL (main.py:554)
-            wait_end = time.monotonic() + 0.35
-            while time.monotonic() < wait_end:
-                s = self._snapshot()
-                if s["fsm_state"] == FSM_PASSIVE and s["authority"] == "MANUAL":
-                    break
-                time.sleep(0.03)
+
+            # Telemetry did NOT confirm PASSIVE — report the real unconfirmed state!
             final = self._snapshot()
-            return {
-                "status": "completed",
-                "mode": "return_passive",
-                "fsm_state": final["fsm_state"],
-                "authority": final["authority"],
-                "recoverable": True,
-                "note": "已发送 C 键退回可恢复的 PASSIVE 阻尼保护态（未触发不可逆锁死，无需重启 rl_control）。",
-                "next_action": final["recommended_next_action"],
-            }
+            solution = (
+                "请保持扶机/吊架保护，检查 rl_control.service 是否正常接收 /sbus_data/event，"
+                "或直接使用物理遥控器按 C 键退回 PASSIVE；如遇紧急情况请立即调用 switch_mode(mode='emergency_stop')。"
+            )
+            return self._reply(
+                final,
+                error=(
+                    f"已发送 {attempts} 次 C 键退回 PASSIVE 脉冲，但遥测未确认切入 PASSIVE"
+                    f"（当前实测仍为 {final['fsm_state']} / {final['authority']}）。机器人可能仍在维持平衡，切勿松手护机。"
+                ),
+                solution=solution,
+                next_action="使用物理遥控器按 C 键，或紧急时调用 switch_mode(mode='emergency_stop')",
+                mode="return_passive",
+                confirmed_by_telemetry=False,
+                attempts=attempts,
+            )
         finally:
             self._fsm_active = None
             self._fsm_busy.release()
@@ -1440,8 +1541,26 @@ class LocoPlugin:
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "config":
-            if "password" in args and args["password"] is not None:
-                self._mode_switch_password = str(args["password"])
+            requested_new = args.get("new_password")
+            if requested_new is None and "password" in args:
+                requested_new = args.get("password")
+            if requested_new is not None:
+                if not self._mode_switch_password:
+                    return {
+                        "error": (
+                            "拒绝通过 MCP config 首次设置密码：操作员密码必须通过宿主机环境变量 "
+                            "OMNI_MODE_SWITCH_PASSWORD 或本地部署配置预置。"
+                        ),
+                    }
+                current_pwd = str(args.get("current_password") or "")
+                if not current_pwd or not hmac.compare_digest(current_pwd, self._mode_switch_password):
+                    return {
+                        "error": "修改密码被拒绝：必须提供正确的 current_password 验证当前操作员身份。",
+                    }
+                new_pwd = str(requested_new).strip()
+                if not new_pwd:
+                    return {"error": "新密码不能为空。"}
+                self._mode_switch_password = new_pwd
             return {"status": "configured"}
         if action == "start":
             return {"state": "ready"}
@@ -1522,7 +1641,8 @@ class LocoPlugin:
             mode = action if action != "switch_mode" else str(args.get("mode", "")).strip()
             return self._handle_switch_mode(mode, args)
 
-        return None
+        tool_label = str(args.get("_tool_name") or "loco")
+        return {"error": f"Unknown action '{action}' for tool '{tool_label}'"}
 
     def _handle_switch_mode(self, mode: str, args: dict) -> dict:
         if mode == "get_current_mode":

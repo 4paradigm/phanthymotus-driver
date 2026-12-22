@@ -394,8 +394,9 @@ def main() -> None:
 
     _start_registration(mcp_port, cfg.get("name", "X-humanoid Omni Bundle"), "driver")
 
-    server = ThreadingHTTPServer(("", mcp_port), make_handler())
-    print(f"[bundle] MCP server listening on http://localhost:{mcp_port}/mcp", flush=True)
+    mcp_host = str(cfg.get("mcp_host", "127.0.0.1")).strip() or "127.0.0.1"
+    server = ThreadingHTTPServer((mcp_host, mcp_port), make_handler())
+    print(f"[bundle] MCP server listening on http://{mcp_host}:{mcp_port}/mcp", flush=True)
 
     def _shutdown(signum, _frame):
         print(f"[bundle] signal {signum}, shutting down", flush=True)

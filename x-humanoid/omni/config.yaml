@@ -13,6 +13,8 @@ core_domain_id: 42
 host_services:
   auto_start: true
   startup_wait_s: 1.5
+  # Jetson `nvidia` group GID for group-scoped 0660 /dev/shm/fastrtps_* access
+  shm_group_gid: 1000
   units:
     - unit: "body_control.service"
       telemetry_key: "body"
@@ -55,8 +57,10 @@ plugins:
     set_mode_service: "/hric/motion/set_motion_mode"
     sbus_topic: "/sbus_data/event"
     # Operator confirmation password for protected switch_mode actions
-    # (enable_auto, disable_auto, enter_fixed_pose, return_passive; same pattern as tianyi2.0/controlled_spatial)
-    mode_switch_password: "123456"
+    # (enable_auto, disable_auto, enter_fixed_pose, return_passive).
+    # Intentionally blank in repo — provision out-of-band via OMNI_MODE_SWITCH_PASSWORD
+    # env var (or local host override); when unset, protected switches fail closed.
+    mode_switch_password: ""
     # Conservative Agent operating limits (vendor LocoMode.yaml max is [-0.5, 1.0], ±0.5, ±1.0 rad/s)
     max_vx_forward: 0.6
     max_vx_backward: 0.4

@@ -61,7 +61,7 @@ ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
 
 COPY resource/ /work/resource/
 COPY common/ /work/common/
-COPY main.py domain_bridge.py host_services.py joints_spec.py omni_state.py loco.py loco_servo.py light.py audio_devices.py camera.py ext_devices.py config.yaml driver.yaml /work/
+COPY *.py config.yaml driver.yaml /work/
 COPY deploy/ /deploy/
 
 EXPOSE 15752

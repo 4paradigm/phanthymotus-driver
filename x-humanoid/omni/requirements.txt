@@ -1,4 +1,5 @@
-# pyyaml is preinstalled in ros-base; keep numpy<2 pin so OpenCV never upgrades
-# ros-base's numpy 1.21.5 and breaks Humble C extensions.
+# ros-base (deploy/ros-base/Dockerfile) only installs python3-pip + audio_msgs on
+# ros:humble-ros-base and does NOT ship cv2 (perception uses a separate Jetson base).
+# Keep numpy<2 pin so OpenCV never upgrades ros-base's numpy 1.21.5 and breaks Humble C extensions.
 numpy>=1.21,<2
 opencv-python-headless>=4.8,<4.11

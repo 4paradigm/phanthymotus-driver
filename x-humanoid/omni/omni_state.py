@@ -360,9 +360,15 @@ class OmniTelemetryHub:
     def ingest_motion_dict(self, data: dict, now_mono: float | None = None) -> None:
         ts = time.monotonic() if now_mono is None else float(now_mono)
         with self._lock:
+            prev_wm = int(self._motion["walk_mode"]) if self._motion is not None else None
             self._motion = data
             self._motion_mono = ts
             self._motion_count += 1
+            new_wm = int(data.get("walk_mode", 0))
+            # If the firmware reports real non-zero walk_mode and drops back to 0 (STOP),
+            # clear any stale tracked fallback so resolve_fsm_state() never masks PASSIVE.
+            if prev_wm not in (None, WalkMode.STOP) and new_wm == WalkMode.STOP:
+                self._tracked_fsm_state = None
             listeners = list(self._motion_listeners)
         for cb in listeners:
             try:
@@ -739,19 +745,24 @@ class OmniTelemetryHub:
                 # 1) Zero stiffness (kp == 0) is always definitively PASSIVE.
                 if kp_vals and max(kp_vals) <= 1e-3:
                     return FSM_PASSIVE, "cmd_ctrl_kp_zero"
-                # 2) Tracked LOCO_MODE / RUN_MODE once policy output diverges from static FixedPose.
+                # 2) Verified live on omni-87: active omni_rl_sdk PassiveMode keeps real.kp
+                #    (200/150/20/50) while mirroring actual joint q (|pos - q| <= 0.00002 rad) so
+                #    spring torque kp*(pos-q) == 0. Checked BEFORE tracked/FixedPose loose match so
+                #    a passive robot resting near FixedPose (or returning from LOCO via C) is
+                #    never misclassified as active FIXEDPOSE/LOCOMODE.
+                if err_actual is not None and err_actual <= 0.002 and err_default > 0.005:
+                    return FSM_PASSIVE, "cmd_ctrl_passive"
+                # 3) Tracked LOCO_MODE / RUN_MODE once policy output diverges from static FixedPose.
                 if tracked in (FSM_LOCO_MODE, FSM_RUN_MODE) and (err_default > 0.03 or cmd_delta > 0.005):
                     return tracked, "tracked+cmd_ctrl"
-                # 3) Constant command matching all 6 key FixedPose targets -> FIXEDPOSE
+                # 4) Constant command matching all 6 exact FixedPose targets (<= 0.005 rad) -> FIXEDPOSE
                 #    (works even after actual q has converged to FIXED_POSE_TARGET_BY_MOTOR_ID).
-                if err_default <= 0.03 and cmd_delta <= 0.005:
+                if err_default <= 0.005 and cmd_delta <= 0.005:
                     return FSM_FIXED_POSE, "cmd_ctrl_fixed_pose"
-                # 4) Verified live on omni-87: active omni_rl_sdk PassiveMode keeps real.kp
-                #    (200/150/20/50) while mirroring actual joint q (|pos - q| < 0.001 rad) so
-                #    spring torque kp*(pos-q) == 0.
+                # 5) Fallback passive mirror check with wider tolerance when untracked/passive.
                 if err_actual is not None and err_actual <= 0.02 and tracked in (None, FSM_PASSIVE):
                     return FSM_PASSIVE, "cmd_ctrl_passive"
-                if tracked is not None:
+                if tracked in (FSM_LOCO_MODE, FSM_RUN_MODE):
                     return tracked, "tracked+cmd_ctrl"
                 if kp_vals:
                     return FSM_TRANSITIONAL, "cmd_ctrl_active_unknown"

@@ -36,6 +36,17 @@ _SYSTEMD_MGR = "org.freedesktop.systemd1.Manager"
 _SYSTEMD_UNIT_IFACE = "org.freedesktop.systemd1.Unit"
 _DBUS_PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
+# Code-level allowlist: config.yaml may NEVER instruct D-Bus to start arbitrary
+# host systemd units — only Omni's three pre-installed read-only vendor units.
+ALLOWED_HOST_UNITS: frozenset[str] = frozenset({
+    "body_control.service",
+    "livox_mid360s.service",
+    "rl_control.service",
+})
+
+# Default Jetson L4T `nvidia` group GID (rl_control.service runs as User=nvidia).
+DEFAULT_SHM_GROUP_GID = 1000
+
 
 def _env_enabled(cfg: dict) -> bool:
     raw_env = os.environ.get("OMNI_AUTO_START_HOST_SERVICES")
@@ -184,31 +195,65 @@ def _telemetry_already_live(hub: Any, key: str | None) -> bool:
     return False
 
 
-def _relax_fastdds_shm_permissions(shm_dir: str = "/dev/shm") -> int:
-    """Make FastDDS SHM segments and POSIX semaphores accessible across root & nvidia.
-
-    On Omni, `body_control.service` runs as `User=root` and creates `0644`
-    `/dev/shm/fastrtps_*` AND `/dev/shm/sem.fastrtps_*` files, while
-    `rl_control.service` runs as `User=nvidia`. Without `0666` on `fastrtps_*`,
-    `rl_control` stalls on `/body/status`; without `0666` on `sem.fastrtps_*`
-    (e.g. `sem.fastrtps_port7004_mutex`), `rl_control` gets EACCES when pushing
-    `/body/cmd_ctrl` descriptors into `body_control_node`'s SHM port, leaving
-    motors unactuated even while `rl_control` switches FSM states.
-    Scoped strictly to `fastrtps_*` and `sem.fastrtps_*`; requires `ipc: host`.
-    """
-    changed = 0
-    patterns = ("fastrtps_*", "sem.fastrtps_*")
-    for pattern in patterns:
+def _resolve_shm_group_gid(shm_dir: str, configured_gid: int | None) -> int:
+    """Resolve the non-root vendor group GID (`nvidia`, default 1000) for group-scoped 0660 SHM."""
+    if configured_gid is not None and int(configured_gid) > 0:
+        return int(configured_gid)
+    # Auto-detect from any existing non-root FastDDS SHM file if present
+    for pattern in ("fastrtps_*", "sem.fastrtps_*"):
         for path in glob.glob(os.path.join(shm_dir, pattern)):
             try:
                 st = os.stat(path)
-                if (st.st_mode & 0o666) != 0o666:
-                    os.chmod(path, 0o666)
-                    changed += 1
+                if st.st_uid != 0 and st.st_gid > 0:
+                    return int(st.st_gid)
+            except OSError:
+                pass
+    return DEFAULT_SHM_GROUP_GID
+
+
+def _grant_fastdds_shm_group(
+    shm_dir: str = "/dev/shm",
+    *,
+    target_gid: int | None = None,
+    owner_uid: int = 0,
+    chown_fn: Callable[[str, int, int], None] = os.chown,
+) -> int:
+    """Grant group-scoped (0660, NEVER world-writable 0666) access on root-owned Omni SHM files.
+
+    Why this is needed and why it does NOT affect Agent Core / Perception:
+      * Fleet containers load `/opt/phanthy-motus/dds-local.xml` (`useBuiltinTransports=false`,
+        UDPv4 127.0.0.1 only) and do NOT create FastDDS SHM segments.
+      * Host vendor `body_control.service` (`User=root`) creates `0644 root:root` files under
+        `/dev/shm/fastrtps_*` and `/dev/shm/sem.fastrtps_*`, while `rl_control.service` runs
+        as `User=nvidia` (`gid=1000`) and gets EACCES opening `sem.fastrtps_port7004_mutex`
+        for `/body/cmd_ctrl` unless group-rw is granted to `nvidia`.
+      * Applying `chown(owner, target_gid)` + `chmod(0o660)` grants `rw` strictly to `root`
+        and the vendor `nvidia` group while keeping `other` bits at `0` (never world-writable).
+    """
+    gid = _resolve_shm_group_gid(shm_dir, target_gid)
+    changed = 0
+    for pattern in ("fastrtps_*", "sem.fastrtps_*"):
+        for path in glob.glob(os.path.join(shm_dir, pattern)):
+            try:
+                st = os.stat(path)
+                if st.st_uid != owner_uid:
+                    continue
+                needs_gid = st.st_gid != gid
+                needs_mode = (st.st_mode & 0o777) != 0o660
+                if not needs_gid and not needs_mode:
+                    continue
+                if needs_gid:
+                    chown_fn(path, -1, gid)
+                if needs_mode:
+                    os.chmod(path, 0o660)
+                changed += 1
             except OSError:
                 pass
     if changed:
-        print(f"[host_services] relaxed permissions on {changed} FastDDS SHM/sem file(s) in {shm_dir}", flush=True)
+        print(
+            f"[host_services] set group-rw (0660, gid={gid}) on {changed} root-owned FastDDS SHM/sem file(s) in {shm_dir}",
+            flush=True,
+        )
     return changed
 
 
@@ -218,11 +263,14 @@ def ensure_host_services(
     hub: Any = None,
     socket_path: str = DEFAULT_DBUS_SOCKET,
     shm_dir: str = "/dev/shm",
+    shm_group_gid: int | None = None,
+    shm_owner_uid: int = 0,
+    chown_fn: Callable[[str, int, int], None] = os.chown,
     runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
     which: Callable[[str], str | None] = shutil.which,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Ensure configured Omni host systemd units are running (idempotent)."""
+    """Ensure allowlisted Omni host systemd units are running (idempotent)."""
     cfg = dict(host_cfg or {})
     if not _env_enabled(cfg):
         return {"enabled": False, "results": {}}
@@ -248,8 +296,16 @@ def ensure_host_services(
     if not units:
         return {"enabled": True, "skipped": "no_units_configured", "results": {}}
 
+    cfg_gid = cfg.get("shm_group_gid")
+    effective_gid = shm_group_gid if shm_group_gid is not None else (int(cfg_gid) if cfg_gid is not None else None)
+
+    def _grant_shm() -> int:
+        return _grant_fastdds_shm_group(
+            shm_dir, target_gid=effective_gid, owner_uid=shm_owner_uid, chown_fn=chown_fn,
+        )
+
     results: dict[str, Any] = {}
-    total_relaxed = 0
+    total_adjusted = 0
     for entry in units:
         if isinstance(entry, str):
             unit = entry
@@ -264,10 +320,16 @@ def ensure_host_services(
         if not unit:
             continue
 
+        # Hard allowlist check — never start arbitrary units from config.yaml
+        if unit not in ALLOWED_HOST_UNITS:
+            results[unit] = {"action": "rejected", "reason": "unit_not_allowlisted"}
+            print(f"[host_services] {unit}: rejected (not in ALLOWED_HOST_UNITS)", flush=True)
+            continue
+
         # 1) Never conflict with a manually launched omni_run.sh session
         if _telemetry_already_live(hub, telemetry_key):
             if unit == "body_control.service":
-                total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
+                total_adjusted += _grant_shm()
             results[unit] = {"action": "skipped", "reason": "telemetry_already_live"}
             print(f"[host_services] {unit}: skipped (live telemetry already arriving)", flush=True)
             continue
@@ -281,14 +343,14 @@ def ensure_host_services(
 
         if active_state in ("active", "activating"):
             if unit == "body_control.service":
-                total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
+                total_adjusted += _grant_shm()
             results[unit] = {"action": "skipped", "reason": f"already_{active_state}"}
             print(f"[host_services] {unit}: already {active_state}", flush=True)
             continue
 
-        # 3) Strictly idempotent StartUnit
+        # 3) Strictly idempotent StartUnit — grant group-rw once before starting rl_control
         if unit == "rl_control.service":
-            total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
+            total_adjusted += _grant_shm()
         try:
             ok, detail = client.start_unit(unit)
         except Exception as exc:
@@ -308,22 +370,26 @@ def ensure_host_services(
                 step = min(poll_step, wait_telemetry_s - waited)
                 sleep_fn(step)
                 waited += step
-                if unit in ("body_control.service", "rl_control.service"):
-                    total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
         if ok and after_delay > 0.0:
             sleep_fn(after_delay)
-        if ok:
-            total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
+        if ok and unit == "body_control.service":
+            total_adjusted += _grant_shm()
 
-    # Final pass so any newly created root/nvidia SHM segments & semaphores are mutually accessible
-    total_relaxed += _relax_fastdds_shm_permissions(shm_dir)
+    # Single final pass so any newly created root SHM segments & semaphores are group-accessible
+    total_adjusted += _grant_shm()
     out: dict[str, Any] = {"enabled": True, "backend": client.backend, "results": results}
+    body_res = results.get("body_control.service") or {}
     rl_res = results.get("rl_control.service") or {}
-    if total_relaxed > 0 and rl_res.get("action") == "skipped":
+    preexisting = [
+        name for name, r in (("body_control.service", body_res), ("rl_control.service", rl_res))
+        if r.get("action") == "skipped"
+    ]
+    if total_adjusted > 0 and preexisting:
         warn = (
-            f"relaxed {total_relaxed} stale FastDDS SHM/sem file(s) while rl_control.service was already running; "
-            "if joints do not actuate in FIXEDPOSE, reboot the robot or run "
-            "'sudo systemctl stop rl_control.service && sudo systemctl restart body_control.service' and restart the driver container."
+            f"adjusted {total_adjusted} stale root-owned FastDDS SHM/sem file(s) to 0660 while "
+            f"{', '.join(preexisting)} already running; if joints do not actuate in FIXEDPOSE, "
+            "reboot the robot or run 'sudo systemctl stop rl_control.service && "
+            "sudo systemctl restart body_control.service' and restart the driver container."
         )
         print(f"[host_services] WARNING: {warn}", flush=True)
         out["shm_warning"] = warn
