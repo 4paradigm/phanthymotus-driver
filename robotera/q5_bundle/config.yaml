@@ -65,6 +65,7 @@ plugins:
     jpeg_quality: 60
     remote_start:
       enabled: true
+      # Must be a private, loopback, or link-local IP literal (enforced by q5_ssh; hostnames are rejected).
       host: "192.168.8.100"
       user: "developer"
       password: "developer"
@@ -142,6 +143,25 @@ plugins:
     hold_repetitions: 3
   odom:
     enabled: true
+  imu:
+    enabled: true
+    publish_rate_hz: 10.0
+    # Primary source is ROS 2 (/camera/camera/accel|gyro/sample).
+    # Intentionally enabled: true with fail-closed ssh_host: "" so the card
+    # stays registered in the Canvas sidebar and operators can configure the
+    # opt-in HID-IIO SSH fallback via the gear UI or Q5_IMU_SSH_* env vars.
+    # Out of the box it publishes available: false until RobotEra enables the
+    # RealSense ROS 2 IMU topics or an operator supplies NUC SSH settings.
+    # imu.ssh_* targets the same Q5 NUC developer container as camera_rgb.remote_start above.
+    # Changing ssh_host, ssh_port, or ssh_user requires re-entering ssh_pass
+    # (rejections appear in data.config_error and container logs).
+    # SSH host keys persist in /opt/phanthy-motus/data/q5_ssh_known_hosts
+    # (accept-new); delete that file after reflashing the NUC to re-trust it,
+    # or set Q5_SSH_KNOWN_HOSTS to a managed file for strict pinning.
+    ssh_host: ""
+    ssh_port: 2222
+    ssh_user: ""
+    ssh_pass: ""
   teleop_state:
     enabled: true
   robot_status:

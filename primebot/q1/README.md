@@ -144,6 +144,171 @@ animation (`DEFAULT_POS` with interrupt) or leaves the mimic mode a routine runs
 not an emergency stop and the firmware may refuse it. With no motion of this card running it
 sends nothing.
 
+## Upper-body recording and playback with `action_recording`
+
+Add **Actuator → action_recording** to the canvas. Choose an operation in the
+**ACTION** menu and type the recording name. Run **list_recordings** to check the
+names stored on this Q1. Use the exact `resource_key` (for example, `Wave`).
+The `name` field in the response is the robot's timestamped file name.
+
+| Operation | What to enter |
+| --- | --- |
+| `start_recording` | Optionally set `recording_name` to `Wave`. |
+| `play_recording` | Set `resource_key` to `Wave` or leave it empty to use the saved default. |
+| `rename_recording` | Set `target_recording` to `Wave` and `recording_name` to the new name. |
+| `delete_recording` | Enter the current name in `target_recording` and confirm permanent deletion. |
+
+The Q1 saves new recordings under the temporary name `unnamed`. If a recording
+still has this name, rename it before starting another recording.
+
+The driver allows 2.5 seconds for a standalone library query, including DDS
+discovery. During playback, a list request can spend up to 0.7 seconds of
+that budget waiting for an in-progress `GetTaskInfo` poll to finish. If the
+catalog reply times out, the driver retries the read once within the same budget.
+Recording, playback and library changes are never automatically resent.
+
+Each **start_recording** and **play_recording** call requires explicit boolean
+`confirm=true`. Check the robot's stance, arm clearance and emergency stop access
+before confirming. Saving a playback selection does not store confirmation.
+**finish_and_save_recording** and **stop_playback** remain available without it.
+
+With the robot standing steadily, choose **start_recording**. Optionally set
+`recording_name` to a unique name such as `Wave` (1–32 letters, Chinese characters,
+digits or hyphens). Once teaching is active, guide its upper body by hand and choose
+**finish_and_save_recording** directly on the same canvas card. A follow-up agent
+command for the body can wait behind the recording itself. Keep the manufacturer's
+app and other controllers idle throughout recording and library changes.
+
+Both **start_recording** and **play_recording** reserve body control in the Q1
+bundle before sending a start request. An accepted start also returns an
+`action_id` for ACP. While the reservation is active, the bundle rejects
+competing posture and walking commands, including direct canvas calls.
+`preset_postures.stop_motion` can reposition the arms, so it also returns
+`busy` during recording or playback, even on a platform interrupt. The
+`action_recording` interrupt hook handles playback stops separately.
+Other drivers and the manufacturer's app do not share this reservation.
+
+If **info** reports `result_unknown=true` and `body_control_reserved=true`,
+check `state` and `message`. While `stopping`, wait for the Q1's end result.
+If the state is `unknown`, verify on site that the operation has stopped
+before using **confirm_session_ended** on the original card. A timeout can
+end the ACP wait while body control remains reserved.
+Keep the original card instance until the session is closed. If it
+was deleted and the outcome is unknown, verify on site that the Q1 is no longer
+recording or playing back before restarting the driver to clear its local state.
+A restart cannot confirm or stop motion on the Q1.
+
+After the save request, the driver checks the device library for exactly one new
+`unnamed` recording with the previous entries intact. Only then does it report
+`save_confirmed=true` and complete the original ACP action. If a name was supplied,
+check `naming.catalog_confirmed` separately. If naming failed, refresh the library
+and rename the saved entry manually. Do not repeat the save.
+
+If the save was rejected, the recording remains open. An unknown result or a
+315-second recording timeout keeps body control reserved. Check on site that
+teaching has ended, then run **confirm_session_ended** on the same card instance
+that started recording. Manual recovery never reports a successful recording.
+
+### Rename or delete one saved recording
+
+Enter the exact, case-sensitive name in `target_recording`. If an older canvas
+or API client stored a file name such as `Wave_1234_12.csv`, replace it with
+`Wave`. The playback setting is never used as the edit target.
+
+- **rename_recording** takes a new `recording_name`.
+- **delete_recording** permanently deletes one recording from the Q1 and requires
+  an explicit boolean `confirm_delete=true`. This also removes it from the app's library.
+
+Both edits require an idle card and a unique live library entry. If the Q1 reports
+a different version of a previously listed recording, the driver refuses the edit.
+Run **list_recordings** and check the new entry before trying again. Only a verified
+catalog change produces `renamed` or `deleted`. If the result is `unknown`, refresh
+the library before taking any further action.
+
+After a verified rename, the driver updates matching playback defaults in memory.
+Save the new name in the card settings to keep it across restarts. Deleting a
+recording or losing the result of an edit clears its in-memory default.
+
+### Playback
+
+Choose **play_recording** and type the exact name in `resource_key`. To set a
+default, type it in **Default recording name** in the card settings and save.
+Shared solutions include this name. The recording itself must exist on the
+target Q1. An explicit name takes precedence. The driver checks the Q1 library
+before playback.
+
+On the original card, **stop_playback** and **stop** both request a playback
+stop. Core also routes `on_interrupt_motion` and `on_interrupt_all` to
+**stop_playback**. An interrupt without an instance ID targets only this
+driver's current playback. It cannot select another recording or clear the
+reservation.
+
+**During recording**, project **stop** returns `rejected` and Core reports a
+failed stop for this card. This is intentional. Neither project stop nor either
+interrupt automatically saves or discards a recording. Use
+**finish_and_save_recording** on the card that started recording, then stop
+the project.
+
+**During playback**, project **stop** and **info** report `stopping` after a
+stop acknowledgement. If the reply is lost while the driver is still polling
+the same playback, both continue to report `stopping`. The acknowledgement
+remains unknown (`accepted=null`) and another project stop sends no new command.
+If tracking ends without a confirmed result, **info** returns `unknown` and
+body control stays reserved.
+
+[Agent Core #334](https://github.com/4paradigm/phanthymotus/pull/334)
+added this stop protocol. In `agent-core/src/api/config.py`,
+[`stop_rules`](https://github.com/4paradigm/phanthymotus/blob/70933d54668e137e361e3b91f8d2b348ef11db45/agent-core/src/api/config.py#L318-L352)
+reads `x-stop.failed_states` and `pending_flags`.
+[`_stop_cards`](https://github.com/4paradigm/phanthymotus/blob/70933d54668e137e361e3b91f8d2b348ef11db45/agent-core/src/api/config.py#L1151-L1179)
+treats `rejected` and `unknown` as stop failures for this card. Otherwise
+`body_control_reserved=true` keeps the stop pending. If Core times out, check
+**info** before attempting another operation.
+
+The initial reply acknowledges the request. The driver polls the Q1's `GetTaskInfo`
+service for teaching playback (task type 4). It checks the resource key and the
+robot's start and finish timestamps, then releases the session automatically and
+reports the outcome to Core through ACP. A normal end has `finish_reason=4`.
+A matching `finish_reason=2` releases body control even when the manufacturer's
+app or the robot initiated the stop. Core receives `cancelled` with
+`state=stopped` and `execution_confirmed=false`. You can start another playback
+with a fresh confirmation. **info** shows the last outcome in `last_playback`.
+
+Q1 returns a saved end result only once. Avoid querying the same playback task
+from another client while this card is tracking it. An idle reply, an elapsed
+file duration or a stop acknowledgement alone cannot release a playback. A
+lost start reply, an unknown end reason or a 330-second tracking timeout keeps
+body control reserved. Check on site that motion has stopped, then run
+**confirm_session_ended** on the same card instance that started playback.
+
+### Recording interface source and compatibility
+
+The recording definitions follow the Q1 firmware's app-facing `interface` package.
+During review on 2026-12-16, we compared the definitions against the files under
+`/robot/software/interface/aimdk_msgs/share/aimdk_msgs/` on Q1 firmware
+`v1.0.0.4` (`/robot/software/firmware_version`). The interface release was
+`release-v1.2.1.17` (`/robot/software/interface/.version`) and `package.xml`
+reported `aimdk_msgs` version `1.0.0`. These versions identify the comparison
+target. The public SDK v1.1.8.0 supplies the build dependencies.
+
+| Firmware files relative to that directory | Corresponding driver files |
+| --- | --- |
+| `msg/CustomMotionInfo.msg`, `msg/TaskState.msg` | [Recording messages](recording_interfaces/msg/) |
+| `srv/RecordMotion.srv`, `srv/PlayCustomMotion.srv`, `srv/GetTaskInfo.srv` | [Recording and playback services](recording_interfaces/srv/) |
+| `srv/GetCustomMotionList.srv`, `srv/RenameResource.srv`, `srv/DeleteResource.srv` | [Library services](recording_interfaces/srv/) |
+
+All eight definitions matched the firmware's field names, types, order and
+service request/response boundaries. In particular, `PlayCustomMotion.operation_type`
+is `uint8` and `RecordMotion.record_area` is `int32`. The local `TaskState.msg`
+keeps `TASK_PLAY_CUS_MOTION=4` and omits 21 unused constants. All serialized
+fields are present. The SDK's `CommonRequest`, `CommonResponse`, `RequestHeader`,
+`ResponseHeader`, `CommonState` and `TokenCommon` also matched the firmware layouts.
+
+Repeat the field comparison when changing firmware or SDK versions. Hardware
+acceptance should cover all six services using a disposable recording. Check
+listing, recording and saving, renaming, playback and its `GetTaskInfo` outcome,
+then explicitly confirm deletion of only the test recording.
+
 ## Locomotion
 
 The canvas exposes two locomotion actuators. Both use the Q1 base and return an `action_id` on acceptance. Agent Core receives the terminal result through ACP. Agent-dispatched actions that need the same base wait for completion.
@@ -176,6 +341,12 @@ cards. The driver process itself only talks to Core on domain 42 with Core's loo
 DDS profiles are process-wide, which is why the two never share a process. If the link
 process dies it is restarted after 5 s, and no request is ever replayed.
 
+`action_recording` starts a separate worker on demand using the same vendor DDS
+network settings. On an external Orin, the Q1 firmware must expose `RecordMotion`,
+`GetCustomMotionList`, `PlayCustomMotion` and `GetTaskInfo` over the wired link. Naming uses
+`RenameResource` and single-record deletion uses `DeleteResource`. The driver reads
+and updates the Q1 library through these services and needs no host recordings directory.
+
 ### External Jetson Orin
 
 Core runs on the Orin; one Orin Ethernet port is cabled directly to the Q1's motion-control
@@ -202,7 +373,14 @@ The image builds the `aimdk_msgs` package of the official PrimeBot SDK v1.1.8.0 
 [PrimeBot developer site](https://dev.primebot.com/download) and checked against its SHA-256.
 Build argument `Q1_SDK_URL` points to a mirror of the same ZIP. The image also compiles
 the [firmware motion-state message definitions](motion_msgs/README.md) used by the action
-worker. These definitions ship in the repository and require no host directory mount.
+worker and the app message and service definitions in [recording_interfaces/](recording_interfaces/).
+These definitions ship in the repository and require no host directory mount.
+
+The pinned v1.1.8.0 ZIP has 36 messages and 20 services under `aimdk_msgs`.
+None shares a filename with the two messages and six services in
+`recording_interfaces/`, so copying them into the package only adds definitions.
+The SDK ZIP is pinned by SHA-256, so this holds until the pin changes; recheck the names
+when upgrading the SDK.
 
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 
@@ -318,10 +496,14 @@ process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK 
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
-  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
-    /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
+  <driver image> bash -ec '/usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
 ```
+
+The image registers its ROS and overlay paths both through environment variables and a
+`.pth` file, so plain `python3` finds `rclpy`, `aimdk_msgs` and `audio_msgs` without
+sourcing `setup.bash` — including when a runner replaces `PYTHONPATH`, as the review
+runner does.
 
 ## joints card
 
