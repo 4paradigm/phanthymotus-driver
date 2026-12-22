@@ -3507,10 +3507,14 @@ def _notify_async(action_id, status, result, tool_name):
                      daemon=True, name=f"a3_acp_{action_id}").start()
 
 
-def _motion_gate(rpc, card: str):
-    """Structured rejection for actuators that only act in MOTION, else None."""
+def _motion_gate(rpc, card: str, timeout=None):
+    """Structured rejection for actuators that only act in MOTION, else None.
+
+    ``timeout`` bounds the GetAction call for callers on a control loop, where
+    the client default (5 s) would stall every command during an MDU outage.
+    """
     try:
-        info = _mc_info(rpc)
+        info = _mc_info(rpc, timeout)
     except Exception as exc:
         return _rejected("NOT_READY", f"无法读取运动控制状态: {exc}",
                          "检查 MDU 连接后重试", current="UNKNOWN")
@@ -3903,6 +3907,8 @@ class LocoPlugin:
     - 任务在零速帧发出成功后才结算；零速帧发不出去报 PUBLISH_FAILED。
     - 固件速度限制读不到或不合法时拒绝 move（不退回卡片默认限制）。
     - mc_mode 姿态切换期间（block）拒绝 move。
+    - loco_servo 的连续速度流经同一条发布循环执行（open/submit/close_velocity_stream）：
+      同一时刻只有一个所有者；速度流占用底盘时拒绝 move，姿态切换和 loco.stop 先暂停它。
     """
 
     RATE_HZ = 20.0
@@ -3938,6 +3944,10 @@ class LocoPlugin:
         self._publish_error = None # why the current/last stream died, None if it stopped cleanly
         self._blocked = None       # reason walks are refused (mc_mode transition)
         self._seq = 0
+        self._servo = None         # attached loco_servo plugin (continuous velocity stream owner)
+        self._stream_owner = None  # its token while the stream is open
+        self._stream_target = None # {"forward","lateral","angular"} while open, None when closed
+        self._stream_fault = None  # why the velocity stream was braked, None while healthy
 
     def get_tool(self):
         lim = self.CARD_LIMITS
@@ -4000,6 +4010,10 @@ class LocoPlugin:
 
     def halt(self, reason, wait=False):
         """Ramp to zero and end the current walk (cancelled). Returns its action_id."""
+        servo = self._servo
+        if servo is not None:
+            # A stop on this card stops the chassis, whoever was driving it.
+            servo.pause_for_explicit_command(f"loco {reason}")
         with self._lock:
             task = self._task
             if task is not None and task["ending"] is None:
@@ -4017,6 +4031,11 @@ class LocoPlugin:
         zero frames (or none was running); False if it is still running after
         BLOCK_STOP_TIMEOUT_S or died on a publish error.
         """
+        servo = self._servo
+        if servo is not None:
+            # Before the lock: the pause zeroes the velocity stream through it.
+            # The caller's reason already names its card.
+            servo.pause_for_explicit_command(reason)
         with self._lock:
             self._motion_revision += 1
             self._blocked = reason
@@ -4040,10 +4059,98 @@ class LocoPlugin:
         with self._lock:
             self._blocked = None
 
+    # -- continuous velocity stream (loco_servo) -------------------------------
+
+    def attach_servo(self, servo):
+        self._servo = servo
+
+    def walk_blocked(self):
+        """Reason walks and velocity streams are refused right now, "" if none."""
+        with self._lock:
+            return self._blocked or ""
+
+    def walk_conflict(self):
+        """Why loco_servo cannot take the chassis now, "" when it can."""
+        with self._lock:
+            if self._blocked is not None:
+                return f"{self._blocked} 进行中"
+            if self._task is not None or any(self._velocity.values()):
+                return "loco 行走尚未停稳，请先 stop_move 并等待停稳"
+            return ""
+
+    def stream_running(self):
+        with self._lock:
+            return self._thread is not None
+
+    def stream_fault(self):
+        """{"code", "reason"} once the velocity stream was braked, else None."""
+        with self._lock:
+            return dict(self._stream_fault) if self._stream_fault is not None else None
+
+    def open_velocity_stream(self, owner, firmware_limits):
+        """Reserve the publisher for loco_servo, after its own MOTION gate.
+
+        Raises RuntimeError while a walk or another stream owns the chassis or
+        walks are blocked. ``firmware_limits`` is _firmware_limits()'s answer,
+        read before the call so no RPC runs under the publisher's lock.
+        """
+        with self._lock:
+            if self._blocked is not None:
+                raise RuntimeError(f"{self._blocked} 进行中，暂不接受速度流")
+            if self._task is not None or any(self._velocity.values()):
+                raise RuntimeError("loco 行走尚未停稳，请先 stop_move 并等待停稳")
+            if self._stream_owner is not None and self._stream_owner is not owner:
+                raise RuntimeError("速度流已被其他卡片占用")
+            self._stream_owner = owner
+            self._stream_target = dict.fromkeys(self.AXES, 0.0)
+            self._stream_fault = None
+            self._stream_limits = firmware_limits
+            if self._thread is None and self._publish_error is not None:
+                # A previous stream died without confirming a stop. Retry its
+                # zero frames now, before anything can follow a new command.
+                self._start_stream()
+
+    def submit_stream_velocity(self, owner, target, gated=False):
+        """Follow ``target`` ({forward, lateral, angular}; angular in deg/s).
+
+        A zero target ramps to a stop. The publisher exits after its zero
+        frames; restarting it for motion needs a fresh MOTION gate from the
+        caller (``gated``), as loco.move's own gate does.
+        """
+        with self._lock:
+            if owner is None or owner is not self._stream_owner or self._stream_target is None:
+                raise RuntimeError("loco_servo 速度流未打开")
+            if self._blocked is not None:
+                raise RuntimeError(f"{self._blocked} 进行中，暂不接受速度指令")
+            self._stream_target = {axis: float(target[axis]) for axis in self.AXES}
+            if any(self._stream_target.values()) and self._thread is None:
+                if not gated:
+                    raise RuntimeError("速度流重新启动前需要通过运动状态检查")
+                self._state_at = time.monotonic()
+                self._start_stream()
+
+    def close_velocity_stream(self, owner):
+        """Give the publisher back; a target still being followed ramps to zero."""
+        with self._lock:
+            if owner is not None and owner is self._stream_owner:
+                self._stream_owner = self._stream_target = None
+
+    def _brake_stream(self, code, reason):
+        """Called with the lock held: stop the velocity stream and say why."""
+        if self._stream_target is None:
+            return
+        self._stream_target = dict.fromkeys(self.AXES, 0.0)
+        self._stream_fault = {"code": code, "reason": reason}
+
     # -- move -------------------------------------------------------------------
 
     def _busy(self):
         return _rejected("BUSY", f"{self._blocked} 进行中，暂不接受行走", "等待姿态切换完成后重试")
+
+    @staticmethod
+    def _stream_busy():
+        return _rejected("BUSY", "loco_servo 正在通过速度流控制底盘，暂不接受行走",
+                         "请先 pause 或 stop loco_servo")
 
     @classmethod
     def _display_axes(cls, values):
@@ -4090,6 +4197,8 @@ class LocoPlugin:
         with self._lock:
             if self._blocked is not None:
                 return self._busy()
+            if self._stream_owner is not None:
+                return self._stream_busy()
             motion_revision = self._motion_revision
         try:
             firmware = self._firmware_limits()
@@ -4130,6 +4239,11 @@ class LocoPlugin:
             # the block (and is halted by it) or is refused here.
             if self._blocked is not None:
                 return self._busy()
+            if self._stream_owner is not None:
+                # Re-checked under the lock open_velocity_stream takes: a walk
+                # either lands before the stream opens (and is refused there)
+                # or is refused here.
+                return self._stream_busy()
             old = self._task
             if self._motion_revision != motion_revision:
                 return _rejected("NOT_READY", "行走校验期间运动控制状态已变化，请重试")
@@ -4291,11 +4405,22 @@ class LocoPlugin:
                                                             "target": task["request"]})
                         if task["ending"] is not None:
                             task["target"] = dict.fromkeys(self.AXES, 0.0)
-                    target = task["target"] if task is not None else dict.fromkeys(self.AXES, 0.0)
+                    if task is not None:
+                        target = task["target"]
+                    elif self._stream_target is not None:
+                        # loco_servo's continuous stream: no deadline, but the
+                        # same motion-feedback watchdog as a walk.
+                        stale = time.monotonic() - self._state_at
+                        if any(self._stream_target.values()) and stale >= self.MONITOR_STALE_S:
+                            self._brake_stream("STATE_UNAVAILABLE", f"{stale:.1f} 秒未读到 GetAction")
+                        target = self._stream_target
+                    else:
+                        target = dict.fromkeys(self.AXES, 0.0)
                     self._ramp(target, dt)
                     velocity = dict(self._velocity)
                     stopped = not any(velocity.values())
-                    if task is None and stopped and zero_frames >= self.STOP_FRAMES:
+                    if (task is None and stopped and not any(target.values())
+                            and zero_frames >= self.STOP_FRAMES):
                         self._thread = None
                         break
                 try:
@@ -4322,6 +4447,7 @@ class LocoPlugin:
             task, self._task, self._thread = self._task, None, None
             self._velocity = dict.fromkeys(self.AXES, 0.0)
             self._publish_error = str(exc)
+            self._brake_stream("PUBLISH_FAILED", str(exc))
         print(f"[loco] publish failed: {exc}", flush=True)
         if task is not None:
             _notify_async(task["id"], "error", {"code": "PUBLISH_FAILED", "reason": str(exc)}, "loco")
@@ -4340,6 +4466,7 @@ class LocoPlugin:
                     self._state_at = time.monotonic()
                     continue
                 self._motion_revision += 1
+                self._brake_stream("LEFT_MOTION", f"运动控制状态变为 {info['action']}/{info['status']}")
                 task = self._task
                 if task and (task["ending"] is None or task["ending"][0] == "completed"):
                     task["target"] = dict.fromkeys(self.AXES, 0.0)
@@ -7379,6 +7506,18 @@ def build_plugins(config, namespace, ros2):
     wrapper_cmds = nodes.wrapper_available
     if enabled("loco") and wrapper_cmds:
         plugins["loco"] = LocoPlugin(nodes)
+    if enabled("loco_servo") and wrapper_cmds:
+        loco = plugins.get("loco")
+        if loco is None:
+            print("[loco_servo] disabled: it drives the chassis through the loco card, "
+                  "which is not enabled", flush=True)
+        else:
+            from loco_servo import LocoServoPlugin
+            plugins["loco_servo"] = LocoServoPlugin(
+                nodes, loco, plugins_cfg.get("loco_servo") or {},
+                gate=lambda: _motion_gate(nodes.rpc, "loco_servo",
+                                          timeout=LocoPlugin.MONITOR_RPC_TIMEOUT_S))
+            loco.attach_servo(plugins["loco_servo"])
     if enabled("mc_mode"):
         # mc_mode brings loco to a stop before any posture switch.
         plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))
