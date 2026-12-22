@@ -6,7 +6,7 @@ Same card contract as `agilex/bunker-mini` `base_drive`: `move` drives at a cons
 
 | Parameter | Unit | Notes |
 |---|---|---|
-| `vx` | m/s | forward positive, `|vx| ≤ chassis_max_linear_m_s` (default 3.0, may only be lowered) |
+| `vx` | m/s | forward positive; `vx` and `vy` together stay within `chassis_max_linear_m_s` (default 3.0, may only be lowered) |
 | `vy` | m/s | left positive; shown and accepted only with `HELIOS_CHASSIS_ALLOW_LATERAL=1` |
 | `vyaw` | °/s | counter-clockwise positive, `≤ chassis_max_angular_deg_s` (default 180) |
 | `duration_s` | s | 0.05 to 3525 |
@@ -29,7 +29,7 @@ Each move runs `base_drive_worker.py` under the SDK's CPython 3.12 (`/opt/sdk-py
 - zero speed and release on every exit; if the SDK rejects them, a still base (≤ 5 mm / 0.5° for 1 s) confirms the stop;
 - the result on a dedicated pipe, stdout left to the container log with `[base_drive pid=…]` lines; the worker exits right after writing it.
 
-The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the worker lifecycle: asynchronous `stop_move` confirmed by the worker, an unconfirmed-stop latch cleared only by a confirmed `stop_move` recovery, completions posted after the reply that carries the `action_id`. `base_drive` and `loco_relative_move` are linked in `main.py`: while one has a worker running or stopping, the other refuses `move`.
+The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the worker lifecycle: asynchronous `stop_move` confirmed by the worker (its reply carries an `expected_duration_s` of 45 s, so a stop does not get the static 3600 s), an unconfirmed-stop latch cleared only by a confirmed `stop_move` recovery, completions posted after the reply that carries the `action_id`. `base_drive` and `loco_relative_move` are linked in `main.py`: while one has a worker running or stopping, the other refuses `move`.
 
 ## Open loop with calibration
 
@@ -69,7 +69,7 @@ Nothing faster than 1 m/s has been driven for this fit: above it the command tim
 
 **Measured error.** `error: [[speed, error], ...]` per direction holds what was measured on the floor at a commanded speed: measured minus requested travel, in m or degrees, positive when the base went too far. It is taken off the travel before the time is computed: interpolated between speeds, proportional to the speed below the first point, constant above the last, and never more than half the travel. If a repeat still shows an error, add it to the entry.
 
-**Where to set it.** `chassis_calibration` in `config.yaml`, or `HELIOS_BASE_DRIVE_CALIBRATION` with the same mapping as JSON, which wins; both override single values. For example, 8 cm too far at 1 m/s forward and 4° short at 90°/s left:
+**Where to set it.** `chassis_calibration` in `config.yaml`, or `HELIOS_BASE_DRIVE_CALIBRATION` with the same mapping as JSON, which wins; both override single values. An invalid variable does not stop the driver: this card then refuses `move` and reports it in `info` as `calibration_error`. An invalid `config.yaml` still fails startup. For example, 8 cm too far at 1 m/s forward and 4° short at 90°/s left:
 
 ```bash
 HELIOS_BASE_DRIVE_CALIBRATION='{"forward":{"error":[[1.0,0.08]]},"turn_left":{"error":[[90,-4]]}}'

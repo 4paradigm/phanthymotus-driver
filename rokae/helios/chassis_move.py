@@ -30,6 +30,8 @@ from .relative_move import STOP_GRACE_S, HeliosRelativeMove, _positive, acp_noti
 MOVE_MIN_DURATION_S = 0.05
 MOVE_COMPLETION_TIMEOUT_S = 3600
 MOVE_COMPLETION_GRACE_S = 10.0
+# A stop takes up to 2 x STOP_GRACE_S and may queue behind another one; posting it takes up to 5 s.
+STOP_BUDGET_S = 4 * STOP_GRACE_S + 5.0
 HARD_MAX_LINEAR_M_S = 3.0
 HARD_MAX_ANGULAR_DEG_S = 180.0
 # Worker setup (feedback 3 s, rest wait 4 s, speed-control acquisition up to ~11 s), the start
@@ -86,23 +88,20 @@ def _valid(key, value):
     return _is_number(value) and low <= value <= high
 
 
-def _calibration(config):
-    """CALIBRATION, overridden per value by config chassis_calibration, then by the environment."""
-    table = {direction: dict(values) for direction, values in CALIBRATION.items()}
-    env = os.environ.get(CALIBRATION_ENV)
-    for name, override in (("chassis_calibration", config.get("chassis_calibration")),
-                           (CALIBRATION_ENV, json.loads(env) if env else None)):
-        if override is None:
-            continue
-        if not isinstance(override, dict):
-            raise ValueError(f"{name} must map directions to calibration values")
-        for direction, values in override.items():
-            if direction not in table or not isinstance(values, dict) or set(values) - set(table[direction]):
-                raise ValueError(f"{name}: unknown direction or value in {direction}: {values}")
-            for key, value in values.items():
-                if not _valid(key, value):
-                    raise ValueError(f"{name}: invalid {direction}.{key}: {value}")
-                table[direction][key] = value
+def _calibrate(table, name, override):
+    """The table with the values of one override (config or environment) put in; ValueError if invalid."""
+    table = {direction: dict(values) for direction, values in table.items()}
+    if override is None:
+        return table
+    if not isinstance(override, dict):
+        raise ValueError(f"{name} must map directions to calibration values")
+    for direction, values in override.items():
+        if direction not in table or not isinstance(values, dict) or set(values) - set(table[direction]):
+            raise ValueError(f"{name}: unknown direction or value in {direction}: {values}")
+        for key, value in values.items():
+            if not _valid(key, value):
+                raise ValueError(f"{name}: invalid {direction}.{key}: {value}")
+            table[direction][key] = value
     return table
 
 
@@ -127,7 +126,16 @@ class HeliosChassisMove(HeliosRelativeMove):
         # Off unless the deployment opts in (empty variable: config.yaml decides).
         self._enabled = _flag("HELIOS_CHASSIS_MOTION_ENABLED", config, "chassis_motion_enabled")
         self._allow_lateral = _flag("HELIOS_CHASSIS_ALLOW_LATERAL", config, "chassis_allow_lateral")
-        self._calibration = _calibration(config)
+        self._calibration = _calibrate(CALIBRATION, "chassis_calibration", config.get("chassis_calibration"))
+        self._calibration_error = None
+        try:
+            env = os.environ.get(CALIBRATION_ENV)
+            self._calibration = _calibrate(self._calibration, CALIBRATION_ENV, json.loads(env) if env else None)
+        except ValueError as exc:
+            # Typed at deployment: a slip must neither stop the driver's other cards nor let this
+            # one move with values the operator did not intend.
+            self._calibration_error = f"{CALIBRATION_ENV} is not usable: {exc}"
+            print(f"[base_drive] move is refused: {self._calibration_error}", flush=True)
         self._active = None
         self._last_move = None
         self._info_lock = threading.Lock()
@@ -185,6 +193,8 @@ class HeliosChassisMove(HeliosRelativeMove):
             return super().dispatch(action, args)  # start, stop, stop_move; unknown -> None
         if not self._enabled:
             raise RuntimeError("chassis movement is disabled (chassis_motion_enabled / HELIOS_CHASSIS_MOTION_ENABLED)")
+        if self._calibration_error:
+            raise RuntimeError(self._calibration_error)
         vx, vy, vyaw, duration = self._validate(args)
         move = plan(vx, vy, vyaw, duration, self._calibration)
         if move.command_s > MOVE_MAX_DURATION_S + 5:
@@ -212,13 +222,19 @@ class HeliosChassisMove(HeliosRelativeMove):
         vx, vy, vyaw = (_number(args, key) for key in ("vx", "vy", "vyaw"))
         if vy and not self._allow_lateral:
             raise ValueError("lateral movement (vy) is disabled (chassis_allow_lateral / HELIOS_CHASSIS_ALLOW_LATERAL)")
-        if max(abs(vx), abs(vy)) > self._max_linear + 1e-9:
-            raise ValueError(f"vx/vy exceed the configured limit ±{self._max_linear:g} m/s")
+        if math.hypot(vx, vy) > self._max_linear + 1e-9:
+            raise ValueError(f"vx and vy together exceed the configured limit {self._max_linear:g} m/s")
         if abs(vyaw) > self._max_angular_deg + 1e-9:
             raise ValueError(f"vyaw exceeds the configured limit ±{self._max_angular_deg:g} deg/s")
         if vx == 0 and vy == 0 and vyaw == 0:
             raise ValueError("move needs a non-zero vx, vy or vyaw")
         return vx, vy, vyaw, duration
+
+    def _stop_move_async(self):
+        reply = super()._stop_move_async()
+        if "action_id" in reply:  # the static timeout is sized for the longest move
+            reply["expected_duration_s"] = STOP_BUDGET_S
+        return reply
 
     def _launch(self, vx, vy, vyaw, timeout, action_id=None, duration=0.0):
         """Called under _lock. No action id means a stop-only recovery worker."""
@@ -245,5 +261,6 @@ class HeliosChassisMove(HeliosRelativeMove):
                            "min_duration_s": MOVE_MIN_DURATION_S, "max_duration_s": MOVE_MAX_DURATION_S,
                            "lateral_enabled": self._allow_lateral},
                 "calibration": self._calibration,
+                "calibration_error": self._calibration_error,
                 "stop_fault": self._stop_fault,
                 "last_move": last}

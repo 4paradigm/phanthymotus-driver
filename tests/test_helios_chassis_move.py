@@ -16,7 +16,7 @@ from common import logsafe
 from rokae.helios import base_drive_worker as bd
 from rokae.helios import relative_move_worker as shared
 from rokae.helios.chassis_move import CALIBRATION, MOVE_MAX_DURATION_S, HeliosChassisMove
-from rokae.helios.relative_move import HeliosRelativeMove
+from rokae.helios.relative_move import STOP_GRACE_S, HeliosRelativeMove
 
 DRIVER = Path(__file__).resolve().parents[1] / "rokae/helios"
 ENABLED = {"chassis_motion_enabled": True, "chassis_allow_lateral": True}
@@ -614,9 +614,28 @@ def test_deployment_calibration_overrides_config_per_value(monkeypatch):
     assert calibration["backward"] == CALIBRATION["backward"]  # the defaults are not shared or changed
     monkeypatch.setenv("HELIOS_BASE_DRIVE_CALIBRATION", "")
     assert HeliosChassisMove({}).dispatch("info", {})["calibration"] == CALIBRATION
-    monkeypatch.setenv("HELIOS_BASE_DRIVE_CALIBRATION", "{turn")
-    with pytest.raises(ValueError):
-        HeliosChassisMove({})
+
+
+@pytest.mark.parametrize("env", ["{turn", "[1]", '{"up": {"scale": 1}}', '{"left": {"scale": NaN}}'])
+def test_a_bad_deployment_calibration_disables_only_this_cards_move(monkeypatch, env):
+    # main.py builds every card at startup: raising here would take the whole driver down.
+    monkeypatch.setenv("HELIOS_BASE_DRIVE_CALIBRATION", env)
+    move, calls, _, _ = card()
+    with pytest.raises(RuntimeError, match="HELIOS_BASE_DRIVE_CALIBRATION is not usable"):
+        move.dispatch("move", {"vx": 0.1, "duration_s": 1})
+    assert not calls
+    assert "HELIOS_BASE_DRIVE_CALIBRATION" in move.dispatch("info", {})["calibration_error"]
+    assert move.dispatch("stop_move", {}) == {"state": "idle", "stopped": False}
+    monkeypatch.setenv("HELIOS_BASE_DRIVE_CALIBRATION", "")
+    assert HeliosChassisMove({}).dispatch("info", {})["calibration_error"] is None
+
+
+def test_the_speed_limit_holds_for_the_diagonal():
+    move, calls, _, _ = card({**ENABLED, "chassis_max_linear_m_s": 1.0})
+    with pytest.raises(ValueError, match="together exceed"):
+        move.dispatch("move", {"vx": 0.8, "vy": -0.8, "duration_s": 1})
+    assert not calls
+    assert move.dispatch("move", {"vx": 0.6, "vy": -0.8, "duration_s": 1})["state"] == "running"
 
 
 def test_move_runs_the_worker_with_the_calibration_and_completes():
@@ -650,6 +669,8 @@ def test_stop_move_confirms_through_the_worker():
     move.dispatch("move", {"vx": 0.5, "duration_s": 20})
     reply = move.dispatch("stop_move", {})
     assert reply["state"] == "stopping"
+    # Core must not hold the base for the longest move's 3600 s if a stop is never reported.
+    assert 2 * STOP_GRACE_S < reply["expected_duration_s"] <= 60
     assert wait_for(lambda: any(n[0] == reply["action_id"] for n in notified))
     assert next(n for n in notified if n[0] == reply["action_id"])[1] == "completed"
     assert not move.busy()

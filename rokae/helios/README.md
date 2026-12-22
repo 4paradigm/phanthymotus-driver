@@ -129,11 +129,13 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 
 - 标定按前、后、左、右、左转、右转分开，共两层。基础模型（速度比例、加速度、减速度、停车延迟）按速度和距离换算发令时长；在此之上，把某个速度下实测的误差（实测−目标，米或度）填进 `error`，下次发令时长按差值补偿，不同速度之间线性插值。
 - 配置写在 `config.yaml` 的 `chassis_calibration`，或部署时用 `HELIOS_BASE_DRIVE_CALIBRATION` 传同样结构的 JSON（优先）。例如前进 1 m/s 多走 8 cm、左转 90°/s 少转 4°：`{"forward":{"error":[[1.0,0.08]]},"turn_left":{"error":[[90,-4]]}}`。
-- 默认标定由 2026-12-21 的真机曲线拟合（前进、左移、左右转）；转角以激光定位为准；后退和右移沿用相反方向的值，仍需实测。
+- 默认标定：平移由 2026-12-21 的真机动作拟合，以激光定位为准，四个方向共用一组值，其中 0.2、0.5 m/s 横移未实测，沿用前后方向的结果；转弯由 2026-12-22 的 25 次转弯重新拟合，以里程计×1.081（与底盘三路陀螺仪之比）为准。转弯时激光定位会漂移，不要用它标定转角。
+- 实测覆盖到平移 1 m/s、转弯 180°/s。平移超过 1 m/s 时发令时长是外推值，提高速度前先在空旷场地实测。
+- `HELIOS_BASE_DRIVE_CALIBRATION` 写错时不影响驱动里的其他卡片，只是本卡拒绝 `move`，原因见 `info` 的 `calibration_error`。
 - 底盘唤醒和轮子转向期间（最长约 2.7 s）不计时，按里程计的起步行程反推真正起步的时刻，从那一刻开始计时。
 - 停稳后返回实测位移和误差（定位优先，否则里程计），用于标定。开环无法修正每次加速快慢的差异，速度越高、时间越短越明显；要求终点准确时用 `loco_relative_move`。
 
-运动默认关闭：部署时设置 `HELIOS_CHASSIS_MOTION_ENABLED=1`（横移另设 `HELIOS_CHASSIS_ALLOW_LATERAL=1`），变量为空时按 `config.yaml`。速度上限 `chassis_max_linear_m_s`（3.0）和 `chassis_max_angular_deg_s`（180）只能调低。动作在独立 SDK 子进程中执行，连接、底盘唤醒和刹车码容忍、获取控速重试、零速与释放确认、`stop_move` 异步确认和未确认停车锁存都与 `loco_relative_move` 共用同一套实现（`relative_move_worker.serve`）。两张卡互斥：一张在走或在停时，另一张的 `move` 被拒绝。
+运动默认关闭：部署时设置 `HELIOS_CHASSIS_MOTION_ENABLED=1`（横移另设 `HELIOS_CHASSIS_ALLOW_LATERAL=1`），变量为空时按 `config.yaml`。速度上限 `chassis_max_linear_m_s`（3.0，`vx` 与 `vy` 的合速度）和 `chassis_max_angular_deg_s`（180）只能调低。动作在独立 SDK 子进程中执行，连接、底盘唤醒和刹车码容忍、获取控速重试、零速与释放确认、`stop_move` 异步确认和未确认停车锁存都与 `loco_relative_move` 共用同一套实现（`relative_move_worker.serve`）。两张卡互斥：一张在走或在停时，另一张的 `move` 被拒绝。
 
 ### 相对移动
 
