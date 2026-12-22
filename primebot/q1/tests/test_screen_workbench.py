@@ -62,6 +62,7 @@ CHECK = """
   }
   const expected = EXPECT_MP4;
   check((await result()).action==='info', 'connection');
+  check($('video-label').textContent === (expected ? 'MP4 兼容模式' : '原生图片模式'), 'active delivery mode');
   check($('timing').hidden===!expected && $('animation').hidden===!expected, 'mode');
   $('duration').value = 7;
   $('animate').checked = true;

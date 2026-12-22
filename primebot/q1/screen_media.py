@@ -233,6 +233,16 @@ def render_image_bytes(data, args):
     return png(background)
 
 
+def _wired_endpoint(robot):
+    # The SDK network module uses Linux-only interfaces. Keep it lazy so
+    # local drawing tools can still import the renderer on other platforms.
+    if __package__:
+        from .sdk_network import wired_endpoint
+    else:
+        from sdk_network import wired_endpoint
+    return wired_endpoint(robot)
+
+
 class TemporaryImages:
     """Serve only generated PNGs, under unguessable URLs, with bounded memory."""
 
@@ -274,9 +284,8 @@ class TemporaryImages:
         if auto_host:
             if not robot:
                 raise RuntimeError("请配置 Q1_ROBOT_IP、Q1_SCREEN_IMAGE_HOST 或 screen_media.image_host 以发布临时图片")
-            from sdk_network import wired_endpoint
             try:
-                endpoint = wired_endpoint(robot)
+                endpoint = _wired_endpoint(robot)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise RuntimeError("无法自动确定图片地址，请配置 Q1_SCREEN_IMAGE_HOST 或 screen_media.image_host 为 Q1 可访问的本机 IPv4 地址") from exc
             host = endpoint[1] if endpoint else robot
@@ -292,9 +301,8 @@ class TemporaryImages:
             # A loopback URL only works for firmware on this host. The SDK
             # reports an external endpoint when the driver runs beside the Q1.
             if not auto_host:
-                from sdk_network import wired_endpoint
                 try:
-                    endpoint = wired_endpoint(robot)
+                    endpoint = _wired_endpoint(robot)
                 except (OSError, ValueError, RuntimeError) as exc:
                     raise RuntimeError(f"无法确认 Q1 是否与驱动同机，请将 {host_label} 设为 Q1 可访问的本机 IPv4 地址") from exc
             if endpoint is not None:

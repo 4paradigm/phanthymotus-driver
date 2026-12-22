@@ -1,5 +1,6 @@
 """No hardware playback in these tests."""
 import os
+import subprocess
 import sys
 import threading
 import unittest
@@ -7,17 +8,27 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
-Q1_DIR = Path(__file__).resolve().parents[1]
-REPO_ROOT = Path(__file__).resolve().parents[3]
-for path in (Q1_DIR, REPO_ROOT):
-    if str(path) not in sys.path:
-        sys.path.insert(0, str(path))
-
-from expression import (EMOTIONS, REPLY_TIMEOUT, STOP_REPLY_TIMEOUT, ExpressionCard, interpret_response,
-                        playback_spec, speaking_requests)
+from primebot.q1.expression import (EMOTIONS, REPLY_TIMEOUT, STOP_REPLY_TIMEOUT, ExpressionCard,
+                                    interpret_response, playback_spec, speaking_requests)
 
 
 class ExpressionContracts(unittest.TestCase):
+    def test_import_from_repo_and_driver_without_path_overrides(self):
+        q1 = Path(__file__).resolve().parents[1]
+        # Some Windows Python launchers leave a line ending in sys.executable.
+        python = sys.executable.rstrip("\r\n")
+        # Ignore PYTHONPATH, site packages and other tests' sys.path edits.
+        for cwd, prefix in ((q1.parents[1], "from primebot.q1 "), (q1, "")):
+            with self.subTest(cwd=cwd):
+                code = (
+                    "import sys\n"
+                    "paths = sys.path.copy()\n"
+                    f"{prefix}import expression, speech_face\n"
+                    "assert expression.SpeakingArbiter is speech_face.SpeakingArbiter\n"
+                    "assert sys.path == paths\n"
+                )
+                subprocess.run([python, "-ESB", "-c", code], cwd=cwd, check=True, timeout=10)
+
     def test_catalog_and_single_play_request(self):
         self.assertEqual(len(EMOTIONS), 33)
         for name, number in EMOTIONS.items():
@@ -143,7 +154,7 @@ class ExpressionContracts(unittest.TestCase):
                 card.channel.send.side_effect = send
                 card.channel.poll.side_effect = poll
                 card._request = ExpressionCard._request.__get__(card)
-                with card.lock, patch("expression.time.monotonic", side_effect=lambda: elapsed[0]):
+                with card.lock, patch("primebot.q1.expression.time.monotonic", side_effect=lambda: elapsed[0]):
                     reply = card._request("reset", {}, reply_timeout=timeout)
                 self.assertEqual(reply["state"], "unknown")
                 self.assertAlmostEqual(elapsed[0], expected)

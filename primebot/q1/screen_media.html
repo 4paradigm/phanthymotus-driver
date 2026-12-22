@@ -36,7 +36,7 @@
       <button id="draw-tab" aria-pressed="true">手绘画板</button>
       <button id="image-tab" aria-pressed="false">本地图片</button>
     </div>
-    <span class="muted">Q1 &nbsp;·&nbsp; 800 × 480<span id="video-label" hidden> &nbsp;·&nbsp; MP4 兼容模式</span></span>
+    <span class="muted">Q1 &nbsp;·&nbsp; 800 × 480 &nbsp;·&nbsp; <span id="video-label"></span></span>
   </header>
   <div id="draw-tools" class="tools">
     <label>工具 <select id="mode"><option value="polyline">自由笔</option><option value="line">直线</option><option value="rectangle">矩形</option><option value="circle">圆形</option><option value="arrow">箭头</option></select></label>
@@ -67,7 +67,8 @@
   const $ = id => document.getElementById(id);
   const board = $('board'), ctx = board.getContext('2d');
   const video = '__Q1_SCREEN_MODE__' === 'mp4';
-  $('timing').hidden = $('animation').hidden = $('video-label').hidden = !video;
+  $('video-label').textContent = video ? 'MP4 兼容模式' : '原生图片模式';
+  $('timing').hidden = $('animation').hidden = !video;
   let imageMode = false, imageData = '';
   const shapes = [];
   let draft = null, port = null, serial = 0, busy = false;

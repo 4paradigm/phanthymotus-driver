@@ -45,7 +45,8 @@ class ScreenTransfer:
         identity = AUTH / "id_ed25519"
         hosts = AUTH / "known_hosts"
         if not identity.is_file() or not hosts.is_file():
-            raise RuntimeError("MP4 模式尚未挂载专用 SFTP 身份及已核验的主机公钥")
+            raise RuntimeError("MP4 模式缺少 SFTP 专用身份或主机公钥，请检查只读挂载。"
+                               "Dashboard 重新部署后需重新应用 compose.screen-mp4.yaml")
         cmd = ["sftp", "-q", "-F", "/dev/null", "-b", "-", "-i", str(identity),
                "-oBatchMode=yes", "-oIdentitiesOnly=yes", "-oIdentityAgent=none",
                "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",

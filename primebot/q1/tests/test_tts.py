@@ -13,7 +13,8 @@ from contextlib import ExitStack
 from unittest.mock import Mock, call, patch
 import pytest
 sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 3)]
-from tts import DOMAIN, HOOK_TIMEOUT_S, MAX_TEXT_LENGTH, NativeTtsCard, SERVICES, SpeechAction, TtsSession, _HookSender
+from tts import (DOMAIN, HOOK_TIMEOUT_S, MAX_PLAYING, MAX_TEXT_LENGTH, PLAYBACK_TIMEOUT_S,
+                 NativeTtsCard, SERVICES, SpeechAction, TtsSession, _HookSender)
 from loco import LocoCard
 
 
@@ -173,6 +174,33 @@ def test_speech_hooks_track_only_latest_started_trace(env):
             call("on_speaking", {"q1_native_trace": "new"}),
             call("on_idle", {"after_speech": True, "q1_native_trace": "new"}),
         ]
+
+
+def test_speech_progress_is_bounded_and_expires_without_terminal(env):
+    session, _, replies = env
+    with ExitStack() as cleanup, patch("tts.time") as clock:
+        clock.monotonic.return_value = 0
+        for i in range(MAX_PLAYING + 1):
+            trace = f"speech-{i}"
+            reader, writer = mp.Pipe(duplex=False)
+            cleanup.enter_context(reader)
+            cleanup.enter_context(writer)
+            item = begin(env, args={"text": trace, "_trace": trace, "_completion": writer}, rid=trace)
+            if i < MAX_PLAYING:
+                item["future"].set_result(N(header=N(header=N(code=0), status=N(value=1), message=""),
+                                            tts_resp=N(is_success=True, trace_id=trace)))
+                session.tick()
+            observe(session, trace, 1)
+            observe(session, trace, 2)
+        assert replies[-1][2]["error"] == "busy"
+        assert session._started_speech == set(session.playing)
+        assert len(session._started_speech) == session._hooks.fire.call_count == MAX_PLAYING
+        clock.monotonic.return_value = PLAYBACK_TIMEOUT_S
+        session.tick()
+        assert not session.playing and not session._started_speech
+        assert session._hooks.fire.call_count == MAX_PLAYING + 1
+        session._hooks.fire.assert_called_with("on_idle", {"after_speech": True,
+                                                          "q1_native_trace": f"speech-{MAX_PLAYING - 1}"})
 
 
 def test_speech_hooks_clear_active_trace_on_session_close(env):

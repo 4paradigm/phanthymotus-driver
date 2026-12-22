@@ -7,7 +7,10 @@ import time
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
-from speech_face import SpeakingArbiter
+if __package__:
+    from .speech_face import SpeakingArbiter
+else:
+    from speech_face import SpeakingArbiter
 
 EMOTIONS = {
     "calm": 3001, "cool": 3002, "happy": 3003, "curious": 3004, "confused": 3005,
@@ -115,7 +118,10 @@ def expression_worker(domain, channel, stopping):
     from common import logsafe
     logsafe.install(check_fd=False)
     import rclpy
-    from sdk_network import configure_robot_dds
+    if __package__:
+        from .sdk_network import configure_robot_dds
+    else:
+        from sdk_network import configure_robot_dds
     from aimdk_msgs.srv import PlayEmotion
 
     node = None
@@ -222,6 +228,8 @@ class ExpressionCard:
         if self.speech_effect is not None:
             schema["x-hooks"] = {hook: {"action": "effect", "params": {"hook_id": hook}}
                                  for hook in SpeakingArbiter.HOOKS}
+            # An unknown release may leave the speech loop active. Core only
+            # polls while pending, and info cannot confirm playback later.
             schema["x-stop"] = {"pending_states": ["stopping"], "pending_flags": {"speech_stop_pending": True},
                                 "failed_states": ["unknown", "rejected"]}
             description += "已启用说话状态表情联动。"

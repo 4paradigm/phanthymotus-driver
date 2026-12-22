@@ -16,6 +16,10 @@ services:
       # Empty optional overrides fall back to the mounted card configuration.
       Q1_SCREEN_IMAGE_HOST: "${Q1_SCREEN_IMAGE_HOST:-}"
       Q1_SCREEN_IMAGE_PORT: "${Q1_SCREEN_IMAGE_PORT:-}"
+      Q1_SCREEN_MODE: "${Q1_SCREEN_MODE:-}"
+      Q1_SCREEN_SFTP_USER: "${Q1_SCREEN_SFTP_USER:-}"
+      Q1_SCREEN_SFTP_DIR: "${Q1_SCREEN_SFTP_DIR:-}"
+      Q1_SCREEN_IMAGE_ORIGINS: "${Q1_SCREEN_IMAGE_ORIGINS:-}"
       Q1_SPEAKING_EMOTION: "${Q1_SPEAKING_EMOTION:-}"
       Q1_SPEAKING_E_PATH: "${Q1_SPEAKING_E_PATH:-}"
       Q1_SPEAKING_REPEAT: "${Q1_SPEAKING_REPEAT:-}"

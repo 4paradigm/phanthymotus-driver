@@ -116,6 +116,17 @@ class ScreenMp4Tests(unittest.TestCase):
             last = self.card.dispatch("info", {})["last_request"]
             self.assertEqual((last["action"], last["state"]), ("show_text", "error"))
 
+    def test_dashboard_redeploy_without_mount_does_not_fall_back_to_image(self):
+        with tempfile.TemporaryDirectory() as empty, patch.object(transfer, "AUTH", Path(empty)), \
+                patch.object(media, "encode_mp4", return_value=b"clip"), \
+                patch.object(subprocess, "run") as start:
+            result = self.card.dispatch("draw", {"drawing": "[]"})
+            self.assertFalse(result["request_sent"])
+            self.assertIn("compose.screen-mp4.yaml", result["message"])
+            self.assertIsNone(self.card.images.server)
+            self.screen._request.assert_not_called()
+            start.assert_not_called()
+
     def test_image_origin_and_size_limits(self):
         picture = media.render_drawing(DRAW, FONT)
         seen = []

@@ -35,7 +35,9 @@ class DeployContract(unittest.TestCase):
         for fragment in ("service.yml", "compose.jetson.yaml"):
             document = yaml.safe_load((HERE / "deploy" / fragment).read_text())
             service = document.get("services", document)["primebot-q1"]
-            for name in ("Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT", "Q1_SPEAKING_EMOTION",
+            for name in ("Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT", "Q1_SCREEN_MODE",
+                         "Q1_SCREEN_SFTP_USER", "Q1_SCREEN_SFTP_DIR", "Q1_SCREEN_IMAGE_ORIGINS",
+                         "Q1_SPEAKING_EMOTION",
                          "Q1_SPEAKING_E_PATH", "Q1_SPEAKING_REPEAT", "Q1_SPEAKING_IDLE_E_PATH",
                          "Q1_SPEAKING_IDLE_HOLD"):
                 self.assertEqual(service["environment"][name], "${" + name + ":-}")
@@ -54,7 +56,7 @@ class DeployContract(unittest.TestCase):
         import yaml
         doc = yaml.safe_load((HERE / "deploy" / "compose.screen-mp4.yaml").read_text())
         service = doc["services"]["primebot-q1"]
-        self.assertEqual(service["environment"]["Q1_SCREEN_MODE"], "mp4")
+        self.assertEqual(set(service), {"volumes"})
         mount, = service["volumes"]
         self.assertTrue(mount["read_only"])
         self.assertFalse(mount["bind"]["create_host_path"])
@@ -63,7 +65,7 @@ class DeployContract(unittest.TestCase):
         for fragment in ("service.yml", "compose.jetson.yaml"):
             base = (HERE / "deploy" / fragment).read_text()
             self.assertNotIn("Q1_SCREEN_AUTH_DIR", base)
-            self.assertNotIn("Q1_SCREEN_MODE", base)
+            self.assertNotIn("/run/q1-screen", base)
         dockerfile = (HERE / "Dockerfile").read_text()
         self.assertIn("COPY deploy/compose.screen-mp4.yaml /deploy/", dockerfile)
         for name in ("openssh-client", "prlimit", "libx264"):

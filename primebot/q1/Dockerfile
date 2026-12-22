@@ -18,10 +18,14 @@ COPY tts_interfaces/msg/*.msg src/aimdk_msgs/msg/
 COPY tts_interfaces/srv/*.srv src/aimdk_msgs/srv/
 RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
 # WenQuanYi Micro Hei covers Chinese text while keeping the font payload small.
-RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s openssh-client util-linux gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends ffmpeg openssh-client util-linux gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei && rm -rf /var/lib/apt/lists/*; \
+RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei && rm -rf /var/lib/apt/lists/*; \
     fi
-RUN command -v sftp >/dev/null && command -v prlimit >/dev/null && ffmpeg -hide_banner -encoders | grep -qw libx264
+# One Q1 image supports both firmware paths. Keep the SFTP cost independently
+# measurable in the registry and reuse the existing media layer on rebuilds.
+RUN if ! command -v sftp >/dev/null || ! command -v ssh >/dev/null; then \
+      apt-get update && apt-get install -y --no-install-recommends openssh-client && rm -rf /var/lib/apt/lists/*; \
+    fi && command -v sftp >/dev/null && command -v ssh >/dev/null && command -v prlimit >/dev/null && ffmpeg -hide_banner -encoders | grep -qw libx264
 WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
 COPY deploy/compose.screen-mp4.yaml /deploy/
@@ -73,7 +77,7 @@ RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
     && /usr/bin/python3 -B -c "from primebot.q1 import camera_rgb, camera_relay"
 RUN /usr/bin/python3 -B -c "from io import BytesIO; from pathlib import Path; \
-    from primebot.q1 import screen_media; from PIL import Image, ImageFont; \
+    from primebot.q1 import expression, screen_media; from PIL import Image, ImageFont; \
     assert Path(screen_media.__file__).with_name('screen_media.html').is_file(), 'Q1 drawing workbench missing'; \
     png = screen_media.render_text({'text':'\u6b22\u8fce Q1'}, screen_media.FONT_PATH); \
     assert Image.open(BytesIO(png)).size == (800, 480), 'Q1 screen image dimensions mismatch'; \

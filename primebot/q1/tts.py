@@ -208,6 +208,8 @@ class TtsSession:
                         for action, name in SERVICES.items()}
         self.active_trace = None
         self._hooks = _HookSender()
+        # Subset of playing (at most MAX_PLAYING). Even a missing terminal
+        # goes through ended() when the playback deadline expires in tick().
         self._started_speech = set()
         self._hook_trace = None
         self.stop_requests = {}  # trace -> set of local RPC IDs that can stop it

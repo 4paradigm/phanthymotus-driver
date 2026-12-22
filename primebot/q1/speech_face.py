@@ -11,6 +11,13 @@ def _start_timer(delay, callback):
 
 
 class SpeakingArbiter:
+    """Keep the speech rules in sync with agibot/A3/face_play.py and device.py.
+
+    Advance speech_seq before throttling or yielding to a manual display.
+    After the end grace period, only the current utterance may release its
+    own speaking face. Q1 also correlates native TTS events by trace.
+    """
+
     HOOKS = ("on_speaking", "on_idle")
     SPEECH_END_GRACE_SEC = 0.3
     THROTTLE_SEC = 0.5

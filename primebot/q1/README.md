@@ -620,8 +620,10 @@ holds the screen until a replacement manual request or `reset`. Manual `reset`
 clears the hold and requests calm. Stopping the expression card on the canvas
 attempts to release the automatic effect with a one-second reply budget. A busy
 screen schedules that release and reports `state=stopping` until it finishes.
-Core polls `info` to observe the pending state and release result. An unknown or
-rejected release is reported explicitly so the operator can check or reset the screen.
+Core polls `info` to observe the pending state and release result. This card
+explicitly declares `unknown` and `rejected` as failed releases in `x-stop`.
+After the reply deadline, no further query can confirm that a continuous
+speaking loop ended. Check the screen and use `reset` if necessary.
 Manual screen content stays in place. Driver shutdown also attempts to release the automatic
 speaking effect, with a one-second reply budget. It does not wait for an
 in-flight screen request, so a busy or unavailable service can leave an
@@ -749,8 +751,11 @@ loop count directly to the player. It never uploads or removes that file.
 
 ### MP4 compatibility mode
 
-Set `Q1_SCREEN_MODE=mp4` at deployment or set `screen_media.mode` to `mp4` in
-the driver configuration. A nonempty environment value takes precedence.
+Persist `Q1_SCREEN_MODE=mp4` in the Compose project's `.env` or set
+`screen_media.mode` to `mp4` in the driver configuration. A nonempty environment
+value takes precedence. The workbench shows the active delivery mode.
+One image supports both firmware versions so the operator can select the mode
+at deployment. The OpenSSH client has a separately measurable image layer.
 For `show_text`, `draw`, `show_drawing` and `show_image`, the driver renders
 the content, encodes a silent H.264 clip at 800×480 and 25 fps, transfers it
 over SFTP and requests `PlayEmotion(type="file", loop_count=1)`. The driver
@@ -785,15 +790,24 @@ directory listing, read, write, chmod, rename and removal within this area.
 See the OpenSSH [SFTP commands](https://man.openbsd.org/sftp.1) and
 [server restrictions](https://man.openbsd.org/sshd_config.5#ForceCommand).
 
-Apply [compose.screen-mp4.yaml](deploy/compose.screen-mp4.yaml) to the
-existing Compose project for `primebot-q1`. The image also includes it at
+Both base services forward the mode, SFTP account, SFTP directory and
+allowed image origins. Persist these in the project's environment file.
+Apply [compose.screen-mp4.yaml](deploy/compose.screen-mp4.yaml) to add only
+the read-only identity mount. The image includes the overlay at
 `/deploy/compose.screen-mp4.yaml`. Dashboard `service.yml` is a fragment
-and needs the generated project's top-level `services` mapping. For the
-standalone Jetson configuration, validate the merged settings offline with
-`Q1_IMAGE`, `Q1_MODEL_DIR` and `Q1_SCREEN_AUTH_DIR` set.
+and needs the generated project's top-level `services` mapping.
+
+**After a Dashboard redeploy**, reapply the mount overlay to the current
+Compose project. Dashboard replaces the service entry and drops manual
+mounts. With `Q1_SCREEN_MODE=mp4` persisted, a missing identity causes a
+local error with `request_sent=false`. It never falls back to a native image
+request. Check the mode on the board before testing.
+
+For standalone Jetson, put `Q1_IMAGE`, `Q1_MODEL_DIR`, `Q1_SCREEN_MODE=mp4`
+and `Q1_SCREEN_AUTH_DIR` in `deploy/.env`. Validate the merged settings offline.
 
 ```bash
-docker compose -f deploy/compose.jetson.yaml -f deploy/compose.screen-mp4.yaml config --quiet
+docker compose --env-file deploy/.env -f deploy/compose.jetson.yaml -f deploy/compose.screen-mp4.yaml config --quiet
 ```
 
 For `show_image`, use a regular picture directly in `/home/user/motus_screen/`
