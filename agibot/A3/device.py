@@ -50,6 +50,7 @@ from uuid import uuid4
 
 from agibot.A3.teleop_motion_player import DEFAULT_MDU_HOST, MOTION_PLAYER_PORT, validate_mdu_host
 from common.vendor_runtime import action_schema, jsonable, tool
+from leg_odometry import SOURCE_TOPIC, LegOdometryStream, orientation_yaw
 try:
     from .domain_bridge import BridgePublisher, CoreBridge
     from .skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
@@ -899,12 +900,12 @@ class A3Nodes:
         self.loco_odometry = None
         # One leg-odometry subscription feeds both the loco card's turn
         # confirmation and the odom card's stream; create it when either is on.
-        from leg_odometry import SOURCE_TOPIC, LegOdometryStream
         self.leg_odom = LegOdometryStream(config.get("plugins", {}).get("odom"))
         # Why no sample will ever be published, or None once the stream can flow.
         self.leg_odom_error = None
-        if (config.get("plugins", {}).get("loco", {}).get("enabled")
-                or self.leg_odom.enabled):
+        # Only the loco card confirms turns from this stream.
+        self._loco_reads_leg_odometry = bool(config.get("plugins", {}).get("loco", {}).get("enabled"))
+        if self._loco_reads_leg_odometry or self.leg_odom.enabled:
             try:
                 from nav_msgs.msg import Odometry
                 self.robot.create_subscription(Odometry, SOURCE_TOPIC,
@@ -1874,7 +1875,10 @@ class A3Nodes:
         return self._wrapper_msg_type
 
     def _on_loco_odometry(self, msg):
-        self.loco_odometry = LocoOdometry.from_odometry(msg, self.robot.get_clock().now().nanoseconds)
+        # With loco off nothing reads the turn confirmation; the odom card
+        # buffers the raw message itself.
+        if self._loco_reads_leg_odometry:
+            self.loco_odometry = LocoOdometry.from_odometry(msg, self.robot.get_clock().now().nanoseconds)
         self.leg_odom.collect(msg)
 
     def _publish_odom(self):
@@ -3872,7 +3876,6 @@ class LocoOdometry:
 
     @classmethod
     def from_odometry(cls, msg, clock_ns):
-        from leg_odometry import orientation_yaw
         stamp = msg.header.stamp
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
         age = (clock_ns - stamp_ns) / 1e9

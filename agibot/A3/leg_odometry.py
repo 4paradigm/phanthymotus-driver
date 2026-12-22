@@ -19,8 +19,9 @@ and the interface says so (``timing.stamp_source: received``), as
 tianyi2.0/loco_state.py does. navi ages a sample against its own clock; the
 robot's clock may run up to 2 s ahead of the host's, and navi drops a sample
 stamped after its own clock. The cost is that a reading delayed in transport
-looks as new as its arrival; the robot's own stamp is reported as
-``vendor.stamp_skew_ms`` so the clock offset stays observable.
+looks as new as its arrival. The shared ``resolve_stamp_ms`` measures the
+robot's clock all the same: ``vendor.stamp_reason`` says why the arrival time
+stands in and ``vendor.stamp_skew_ms`` how far that clock sits from the host's.
 
 The node states its twist in the odometry frame, not in ``child_frame_id`` as
 nav_msgs/Odometry prescribes: passed on unchanged, a walk straight ahead did
@@ -135,9 +136,11 @@ class LegOdometryStream:
         body_vx = cos_yaw * vx + sin_yaw * vy
         body_vy = -sin_yaw * vx + cos_yaw * vy
         # Stamp the reading's arrival: it is comparable with the consumer's
-        # clock, which the robot's own stamp is not guaranteed to be. Keep that
-        # stamp only to report how far the robot's clock sits from ours.
-        received_ms = int(time.time() * 1000)
+        # clock, which the robot's own stamp is not guaranteed to be. The shared
+        # helper only measures that clock and records why the arrival time stands in.
+        stamp_ms, provenance = odom_format.resolve_stamp_ms(
+            vendor_ms=source_stamp_ms, received_ms=int(time.time() * 1000),
+            quote_vendor=False)
         with self._lock:
             # Unmeasured axes stay None: zero would claim the robot measured no
             # vertical motion, roll rate or pitch rate.
@@ -147,7 +150,7 @@ class LegOdometryStream:
             self._latest = {"pose": (x, y, z), "yaw": yaw, "twist_odom": (vx, vy, wz),
                             "frame_id": frames[0],
                             "child_frame_id": frames[1],
-                            "stamp_ms": received_ms, "source_stamp_ms": source_stamp_ms}
+                            "stamp_ms": stamp_ms, "provenance": provenance}
         return True
 
     def sample(self):
@@ -176,11 +179,7 @@ class LegOdometryStream:
                     "samples": len(burst),
                     # The node's own twist, before it was rotated by `pose.yaw`.
                     "twist_odom": list(latest["twist_odom"]),
-                    "stamp_source": "received",
-                    # host clock minus robot clock, when the robot's stamp is a
-                    # wall clock at all; a boot-relative stamp has no offset.
-                    "stamp_skew_ms": (latest["stamp_ms"] - latest["source_stamp_ms"]
-                                      if latest["source_stamp_ms"] >= 1_000_000_000_000 else None)})
+                    **latest["provenance"]})
         with self._lock:
             self._last_sample = sample
             self._published_ms = int(time.time() * 1000)

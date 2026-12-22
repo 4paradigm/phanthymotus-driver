@@ -184,8 +184,9 @@ which no reading arrives publishes nothing: silence rather than a sample with
   it, `provides` and `rate_hz` included. The robot's own clock is not quoted:
   on `a3-016` it can run ahead of the host's, and navi drops a sample stamped
   after its own clock. The accepted cost is that a reading delayed in transport
-  reads as new. `vendor.stamp_skew_ms` (host clock minus robot clock, `null`
-  for a boot-relative stamp) keeps the offset observable.
+  reads as new. `resolve_stamp_ms(..., quote_vendor=False)` still measures the
+  robot's clock: `vendor.stamp_reason` says why the arrival time stands in and
+  `vendor.stamp_skew_ms` how far that clock sits from the host's.
 
 The subscription is shared with `loco`, which reads the same topic to confirm
 relative turns; it exists when either card is enabled.

@@ -370,7 +370,8 @@ def mean_twist(readings) -> list:
 MAX_CLOCK_SKEW_MS = 2000
 
 
-def resolve_stamp_ms(*, vendor_ms, received_ms, max_skew_ms=MAX_CLOCK_SKEW_MS):
+def resolve_stamp_ms(*, vendor_ms, received_ms, max_skew_ms=MAX_CLOCK_SKEW_MS,
+                     quote_vendor=True):
     """Pick the timestamp to publish, and say where it came from.
 
     Returns `(stamp_ms, provenance)`; put the provenance straight into the
@@ -395,6 +396,12 @@ def resolve_stamp_ms(*, vendor_ms, received_ms, max_skew_ms=MAX_CLOCK_SKEW_MS):
     merely sits offset it would decay into a wrong answer that still looks
     principled. Measure the skew first — `stamp_skew_ms` is reported for that
     purpose — and add correction only if it turns out to be constant.
+
+    `quote_vendor=False` publishes the arrival time whatever the vendor clock
+    says, for a producer whose consumer compares `stamp_ms` with its own clock
+    and drops a sample stamped ahead of it. The vendor clock is then only
+    measured: the provenance still says why the arrival time stands in and how
+    far that clock sits from ours.
     """
     received = int(received_ms)
     # NaN and infinity are in this list because a vendor SDK deserialising a
@@ -414,6 +421,10 @@ def resolve_stamp_ms(*, vendor_ms, received_ms, max_skew_ms=MAX_CLOCK_SKEW_MS):
                                           f"({vendor} ms)",
                           "stamp_skew_ms": received - vendor}
     skew = received - vendor
+    if not quote_vendor:
+        return received, {"stamp_source": "received",
+                          "stamp_reason": "vendor clock is not quoted",
+                          "stamp_skew_ms": skew}
     if abs(skew) > int(max_skew_ms):
         return received, {"stamp_source": "received",
                           "stamp_reason": f"vendor clock is {skew} ms off ours",

@@ -272,13 +272,22 @@ class TestStampResolution:
             sample["stamp_ms"] - robot_stamp_ms, abs=1)
 
     @pytest.mark.parametrize("robot_stamp_ms", [5000, 0])
-    def test_boot_relative_robot_stamp_reports_no_skew(self, stream, robot_stamp_ms):
-        # A stamp since power-on is not a wall clock; there is no offset to take.
+    def test_boot_relative_robot_stamp_is_reported_as_not_a_wall_clock(self, stream, robot_stamp_ms):
+        # A stamp since power-on is not a wall clock; the shared helper's reason
+        # for using the arrival time is passed on as it is.
         stream.collect(make_msg(stamp_ms=robot_stamp_ms))
         vendor = stream.sample()["vendor"]
         assert vendor["stamp_source"] == "received"
-        assert vendor["stamp_skew_ms"] is None
-        assert "stamp_reason" not in vendor
+        assert "not a wall clock" in vendor["stamp_reason"]
+
+    def test_provenance_comes_from_the_shared_helper(self, stream):
+        # README_dev.md: stamp_ms comes from resolve_stamp_ms and its provenance
+        # is in vendor. The robot clock is measured, never quoted.
+        stream.collect(make_msg(stamp_ms=int(time.time() * 1000) - 20))
+        vendor = stream.sample()["vendor"]
+        assert vendor["stamp_source"] == "received"
+        assert "not quoted" in vendor["stamp_reason"]
+        assert 0 <= vendor["stamp_skew_ms"] < 5000
 
 
 class TestNaviContract:
