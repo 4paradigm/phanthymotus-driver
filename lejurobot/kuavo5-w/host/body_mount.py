@@ -127,6 +127,8 @@ class BodyMount:
         self.conflict = False
         self.epoch = uuid.uuid4().hex
         self.last_tf = 0
+        self.buffer = tf2_ros.Buffer()
+        self.listener = tf2_ros.TransformListener(self.buffer)
         self.broadcaster = tf2_ros.TransformBroadcaster()
         self.publisher = rospy.Publisher('/motus/kuavo5w/body_mount', String, queue_size=4)
         self.subs = [rospy.Subscriber('/tf', TFMessage, self.check_authority, queue_size=20),

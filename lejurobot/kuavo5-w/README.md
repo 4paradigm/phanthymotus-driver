@@ -342,6 +342,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 `base_servo.start` 成功接受输入订阅统一返回执行器生命周期 `state: ready`；
 `stream_state` 与 `startup` 单独报告 paused/loading/running 和底盘准备结果。
 ready 仅表示卡片生命周期已接受，不表示底盘已完成准备或已使能；未完成准备时不执行速度输入。
+当 `base_servo` 处于 `running` 且底盘空闲无原生导航任务时，后台会自动预热上位机速度桥并将底盘 mux 切至 `nav_mpc_move_base`（`prewarm_upper_route`），以便首帧速度直通并保持 H12 遥控就绪。
 `info` 保留实际流状态，重复 start 同样返回 ready，且不重新接管其他底盘动作。
 
 速度依据为2026-11-19真机只读核对：正在使用的 `humanoid_wheel_interface/config/kuavo_s63/task.info` 中 `wheel_move.max_vel=[0.8,0.8,1.6]`；底盘 `leju_node.launch` 及运行时 `/leju_node/max_linear_vel`、`max_angular_vel` 均为1.0。驱动取交集：平移合速度0.8m/s、旋转1rad/s。这是厂商软件命令包络，不宣称硬件极限；其他固件仍可能进一步限幅。官方《轮臂控制API》给出了单位和停止语义，没有统一的硬件最高速度数字。`controlled_spatial`仍遵守厂商路径规划器自己的速度限制。
