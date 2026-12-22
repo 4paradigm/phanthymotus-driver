@@ -165,14 +165,26 @@ def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg")
     return ok("listed", files=[entry for _, entry in entries])
 
 
-def list_all(output_dir):
-    """List photos and videos in a single call (convenience for the card)."""
+def list_all(output_dir, limit=None):
+    """List photos and videos in a single call (convenience for the card).
+
+    *limit* caps the returned entries, newest first, after both directories
+    are merged.  A robot that has been capturing for weeks otherwise puts its
+    whole archive — path, channel_reply_path, size, mime per file — into one
+    tool result and then into the model's context.  ``None`` keeps the
+    historical unbounded behaviour for callers that need it.
+    """
     photos = list_files(output_dir, "photos", ".jpg", "image/jpeg")
     videos = list_files(output_dir, "videos", ".mp4", "video/mp4")
     all_files = list(photos.get("files", [])) + list(videos.get("files", []))
     # Sort across both directories by mtime: filename prefixes differ
     # (photos vs videos, custom vs generated names), so name order is wrong.
     all_files.sort(key=_file_mtime, reverse=True)
+    if limit is not None:
+        try:
+            all_files = all_files[:max(1, int(limit))]
+        except (TypeError, ValueError):
+            pass
     return ok("listed", files=all_files)
 
 

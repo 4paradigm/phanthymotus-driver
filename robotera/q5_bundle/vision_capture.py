@@ -14,6 +14,9 @@ from q5_acp import notify as _acp_notify
 
 CARD = "vision_capture"
 _FIRST_FRAME_TIMEOUT_S = 5.0
+# Newest N entries only: the card surfaces a path and a channel path per
+# file, so an archive captured over weeks must not flood the model context.
+_LIST_LIMIT = 200
 
 
 class Plugin:
@@ -101,7 +104,7 @@ class Plugin:
         # mime.  Only channel_reply_path is openable from Agent Core, which
         # mounts the data directory at /work/resource.
         del args
-        result = sa.list_all(self._output_dir)
+        result = sa.list_all(self._output_dir, limit=_LIST_LIMIT)
         # A recording is written straight to its final name, so it would
         # otherwise be listed as a normal entry while still incomplete; a
         # caller could then try to open or delete half a file.

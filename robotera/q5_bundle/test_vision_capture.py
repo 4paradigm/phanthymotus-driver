@@ -196,6 +196,20 @@ class MediaManagementTests(unittest.TestCase):
         self.assertTrue(keep.exists())
         self.assertTrue(outside.exists())
 
+    def test_list_is_capped_to_the_newest_entries(self):
+        original = vision_capture._LIST_LIMIT
+        vision_capture._LIST_LIMIT = 2
+        try:
+            for index in range(3):
+                self._write("photos", f"IMG_{index}.jpg")
+                os.utime(self.dir / "photos" / f"IMG_{index}.jpg",
+                         (1_700_000_000 + index, 1_700_000_000 + index))
+            result = self.plugin.dispatch("list", {})
+        finally:
+            vision_capture._LIST_LIMIT = original
+        self.assertEqual([f["filename"] for f in result["files"]],
+                         ["IMG_2.jpg", "IMG_1.jpg"])
+
     def test_list_hides_the_in_progress_recording(self):
         self._write("videos", "video_done.mp4")
         live = self._write("videos", "video_live.mp4")
