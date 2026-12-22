@@ -269,12 +269,21 @@ class LocoPlugin:
     # - _MIN_LEG_VOLTAGE_V (35.0 V): hardware basis from Omni's TA300 Robot 13S-16S charger
     #   output floor (35 V) and 13S LiPo cutoff (13 * 2.7 V = 35.1 V; nominal pack verified
     #   42.9..54.6 V across 34 omni-87 rosbags).
+    # - _MIN_LEG_KP (1e-3): positive stiffness guard on primary leg joints (51, 54, 61, 64);
+    #   FixedPose commands kp=150..200 while zero-torque PASSIVE commands kp=0.
+    # - _MIN_HOLD_CURRENT_A (0.10 A) / _MIN_HOLD_TORQUE_NM (0.20 Nm): positive holding-effort
+    #   floor separating unpowered/severed-SHM legs (<= 0.04 A / <= 0.10 Nm on omni-87) from
+    #   actuated FixedPose legs (7.5..10.0 A / 10.7..14.3 Nm on omni-87), catching a zero-torque
+    #   robot whose legs happen to rest near the FixedPose target angles.
     # - _OBSTRUCTION_CURRENT_A (2.0 A) / _OBSTRUCTION_TORQUE_NM (5.0 Nm): cleanly above
     #   omni-87's unactuated 0-cmd baseline (<= 0.04 A / <= 0.10 Nm) and PASSIVE idle
     #   (0.3..1.1 A / 0.6..2.6 Nm), and well below actuated FixedPose holding
     #   (7.5..10.0 A / 10.7..14.3 Nm) to distinguish mechanically obstructed active legs
     #   from severed /body/cmd_ctrl.
     _MIN_LEG_VOLTAGE_V = 35.0
+    _MIN_LEG_KP = 1e-3
+    _MIN_HOLD_CURRENT_A = 0.10
+    _MIN_HOLD_TORQUE_NM = 0.20
     _OBSTRUCTION_CURRENT_A = 2.0
     _OBSTRUCTION_TORQUE_NM = 5.0
 
@@ -646,13 +655,7 @@ class LocoPlugin:
                 snap["leg_tracking_error_rad"] = actuation_diag["max_leg_tracking_error_rad"]
             snap["actuation_cause"] = actuation_diag["cause"]
             snap["actuation_solution"] = actuation_diag["solution"]
-            if actuation_diag.get("max_leg_tracking_error_rad") is not None:
-                snap["recommended_next_action"] = (
-                    f"⚠ 检测到关节未实际出力跟踪 FIXEDPOSE（{actuation_diag['worst_joint']} 误差 "
-                    f"{actuation_diag['max_leg_tracking_error_rad']:.2f} rad）：{actuation_diag['solution']}"
-                )
-            else:
-                snap["recommended_next_action"] = f"⚠ {actuation_diag['error']} {actuation_diag['solution']}"
+            snap["recommended_next_action"] = f"⚠ {actuation_diag['error']} {actuation_diag['solution']}"
         else:
             snap["recommended_next_action"] = self._recommend_next_action(snap)
         hs_res = (
@@ -681,7 +684,9 @@ class LocoPlugin:
         if fsm == FSM_FIXED_POSE:
             if auth != "AUTO":
                 return "调用 switch_mode(mode='enable_auto', password=...)（或遥控器按 E下+F下+A）切到 AUTO，再调用 switch_mode(mode='enter_loco') 进入平衡行走。"
-            if snap.get("tilt_deg") is not None and not snap.get("upright"):
+            if snap.get("tilt_deg") is None:
+                return "无法读取机身 IMU 姿态倾角（/body/status 缺失或过期），请确认 body_control.service 正常后再调用 switch_mode(mode='enter_loco')。"
+            if not snap.get("upright"):
                 return f"当前机身倾角 {snap['tilt_deg']:.1f}° 过大，请扶正直立站稳后再调用 switch_mode(mode='enter_loco')。"
             return "可直接调用 switch_mode(mode='enter_loco') 进入 LOCOMODE 平衡行走。"
         if fsm == FSM_LOCO_MODE:
@@ -1339,9 +1344,13 @@ class LocoPlugin:
         errs = {mid: abs(float(cmd_ctrl[mid]) - float(motors_by_id[mid]["q"])) for mid in present}
         max_mid = max(errs, key=lambda m: errs[m])
         max_err = errs[max_mid]
-        if max_err <= self._max_fixed_pose_tracking_err_rad:
-            return _ret(None, max_err)
 
+        cmd_kp, _ = (
+            self._hub.get_cmd_ctrl_kp()
+            if hasattr(self._hub, "get_cmd_ctrl_kp")
+            else (None, None)
+        )
+        leg_kps = {mid: float(cmd_kp[mid]) for mid in present if cmd_kp and mid in cmd_kp}
         faults = [
             f"{motors_by_id[mid].get('name', mid)}(err={int(motors_by_id[mid].get('error', 0))})"
             for mid in present
@@ -1353,6 +1362,8 @@ class LocoPlugin:
         max_abs_tau = max(abs(float(motors_by_id[mid].get("tau", 0.0))) for mid in present)
         worst_name = str(motors_by_id[max_mid].get("name", f"motor_{max_mid}"))
 
+        # Positive actuation checks run BEFORE accepting small tracking error, so a faulted,
+        # unpowered, or zero-torque robot resting near FixedPose angles can NEVER pass healthy.
         if faults:
             fault_str = ", ".join(faults)
             solution = (
@@ -1366,8 +1377,8 @@ class LocoPlugin:
                 "worst_joint": worst_name,
                 "faults": fault_str,
                 "error": (
-                    f"腿部关节未跟踪 FIXEDPOSE 指令（{worst_name} 误差 {max_err:.2f} rad > "
-                    f"{self._max_fixed_pose_tracking_err_rad:.2f} rad），检测到电机报错：{fault_str}，拒绝继续切换。"
+                    f"腿部关节检测到电机报错：{fault_str}（{worst_name} 跟踪误差 {max_err:.2f} rad），"
+                    "拒绝继续切换。"
                 ),
                 "solution": solution,
                 "next_action": solution,
@@ -1385,12 +1396,56 @@ class LocoPlugin:
                 "worst_joint": worst_name,
                 "min_leg_voltage_v": round(min_volt, 2),
                 "error": (
-                    f"腿部关节未跟踪 FIXEDPOSE 指令（{worst_name} 误差 {max_err:.2f} rad），"
-                    f"检测到腿部电机供电电压异常（最低 {min_volt:.1f} V < {self._MIN_LEG_VOLTAGE_V:.0f} V），关节无法上电出力，拒绝继续切换。"
+                    f"腿部电机供电电压异常（最低 {min_volt:.1f} V < {self._MIN_LEG_VOLTAGE_V:.0f} V，"
+                    f"{worst_name} 跟踪误差 {max_err:.2f} rad），关节无法上电出力，拒绝继续切换。"
                 ),
                 "solution": solution,
                 "next_action": solution,
             }, max_err)
+
+        if len(leg_kps) < len(present) or min(leg_kps.values()) <= self._MIN_LEG_KP:
+            min_kp = min(leg_kps.values()) if leg_kps else 0.0
+            solution = (
+                "1) 保持扶机/吊架安全，切勿松手；"
+                "2) 当前腿部控制刚度 kp 为 0 或缺失（零力矩被动状态），请先确认处于 MANUAL + PASSIVE 后重新执行 "
+                "switch_mode(mode='enter_fixed_pose', password=...) 或遥控器按 D 键重新回零上刚度。"
+            )
+            return _ret({
+                "cause": "zero_stiffness_passive",
+                "max_leg_tracking_error_rad": round(max_err, 4),
+                "worst_joint": worst_name,
+                "min_leg_kp": round(min_kp, 4),
+                "error": (
+                    f"腿部关键关节控制刚度异常（min_kp={min_kp:.3f} <= {self._MIN_LEG_KP:.3f}），"
+                    "无法确认机器人已上刚度持姿（即使关节角度恰好接近 FIXEDPOSE 目标），拒绝继续切换。"
+                ),
+                "solution": solution,
+                "next_action": solution,
+            }, max_err)
+
+        if max_err <= self._max_fixed_pose_tracking_err_rad:
+            if max_abs_curr < self._MIN_HOLD_CURRENT_A and max_abs_tau < self._MIN_HOLD_TORQUE_NM:
+                solution = (
+                    "1) 保持扶机/吊架安全，切勿松手；"
+                    "2) 当前腿部虽接近 FIXEDPOSE 角度，但实测电流与力矩均接近零（疑似被动/未使能或 /body/cmd_ctrl 未生效）；"
+                    "3) 请先调用 switch_mode(mode='return_passive', password=...) 或重启宿主机 body_control/rl_control 后重新执行 enter_fixed_pose。"
+                )
+                return _ret({
+                    "cause": "no_holding_effort",
+                    "max_leg_tracking_error_rad": round(max_err, 4),
+                    "worst_joint": worst_name,
+                    "max_leg_current_a": round(max_abs_curr, 3),
+                    "max_leg_torque_nm": round(max_abs_tau, 3),
+                    "error": (
+                        f"腿部虽接近 FIXEDPOSE 目标角（误差 {max_err:.2f} rad），但实测持姿电流/力矩接近零"
+                        f"（max|I|={max_abs_curr:.2f} A < {self._MIN_HOLD_CURRENT_A:.2f} A 且 "
+                        f"max|tau|={max_abs_tau:.2f} Nm < {self._MIN_HOLD_TORQUE_NM:.2f} Nm），"
+                        "无法确认腿部已真实上电出力，拒绝继续切换。"
+                    ),
+                    "solution": solution,
+                    "next_action": solution,
+                }, max_err)
+            return _ret(None, max_err)
 
         if max_abs_curr >= self._OBSTRUCTION_CURRENT_A or max_abs_tau >= self._OBSTRUCTION_TORQUE_NM:
             solution = (
@@ -2000,7 +2055,16 @@ class LocoPlugin:
                 next_action="switch_mode(mode='enable_auto', password=...) -> switch_mode(mode='enter_loco')",
             )
         tilt = snap.get("tilt_deg")
-        if tilt is not None and tilt > self._max_enter_loco_tilt_deg:
+        if tilt is None:
+            return self._reply(
+                snap,
+                error=(
+                    "无法读取机身 IMU 姿态倾角（tilt_deg 缺失或 /body/status 已过期，Fail-Closed）。"
+                    "出于安全禁止在姿态未知时进入 LOCOMODE。"
+                ),
+                next_action="保持扶机/吊架安全，检查宿主机 body_control.service（/body/status）恢复姿态遥测后再重试 switch_mode(mode='enter_loco')",
+            )
+        if tilt > self._max_enter_loco_tilt_deg:
             return self._reply(
                 snap,
                 error=(

@@ -714,6 +714,12 @@ class OmniTelemetryHub:
                 return None, None
             return dict(self._cmd_ctrl), max(0.0, time.monotonic() - self._cmd_ctrl_mono)
 
+    def get_cmd_ctrl_kp(self) -> tuple[dict[int, float] | None, float | None]:
+        with self._lock:
+            if self._cmd_ctrl_kp is None:
+                return None, None
+            return dict(self._cmd_ctrl_kp), max(0.0, time.monotonic() - self._cmd_ctrl_mono)
+
     def resolve_fsm_state(self, max_age_s: float = 2.0) -> tuple[str, str]:
         """Resolve logical FSM state (`passive`/`fixed_pose`/`loco_mode`/`run_mode`/`transitional`/`unknown`).
 
@@ -761,14 +767,17 @@ class OmniTelemetryHub:
                     if cmd_prev else 0.0
                 )
                 kp_vals = [cmd_kp[mid] for mid in present if cmd_kp and mid in cmd_kp]
+                leg_ids = (51, 54, 61, 64)
+                leg_kp_vals = [cmd_kp[mid] for mid in leg_ids if cmd_kp and mid in cmd_kp]
+                has_leg_stiffness = len(leg_kp_vals) == len(leg_ids) and min(leg_kp_vals) > 1e-3
                 motors_by_id = (body or {}).get("motors_by_id") or {}
                 present_actual = [mid for mid in present if mid in motors_by_id]
                 err_actual = (
                     max(abs(cmd_ctrl[mid] - float(motors_by_id[mid]["q"])) for mid in present_actual)
                     if present_actual else None
                 )
-                # 1) Zero stiffness (kp == 0) is always definitively PASSIVE.
-                if kp_vals and max(kp_vals) <= 1e-3:
+                # 1) Zero stiffness (kp == 0 on all joints or any primary leg joint) is definitively PASSIVE.
+                if (kp_vals and max(kp_vals) <= 1e-3) or (leg_kp_vals and min(leg_kp_vals) <= 1e-3):
                     return FSM_PASSIVE, "cmd_ctrl_kp_zero"
                 # 2) Verified live on omni-87: active omni_rl_sdk PassiveMode keeps real.kp
                 #    (200/150/20/50) while mirroring actual joint q (|pos - q| <= 0.0004 rad) so
@@ -783,9 +792,11 @@ class OmniTelemetryHub:
                 #    separates FixedPose (<= 0.005) from balanced LOCOMODE (>= 0.0283).
                 if tracked in (FSM_LOCO_MODE, FSM_RUN_MODE) and (err_default > 0.015 or cmd_delta > 0.005):
                     return tracked, "tracked+cmd_ctrl"
-                # 4) Constant command matching all 6 exact FixedPose targets (<= 0.005 rad) -> FIXEDPOSE
-                #    (works even after actual q has converged to FIXED_POSE_TARGET_BY_MOTOR_ID).
-                if err_default <= 0.005 and cmd_delta <= 0.005:
+                # 4) Constant command matching all 6 exact FixedPose targets (<= 0.005 rad) WITH
+                #    positive leg stiffness (kp > 0 on all 4 primary leg joints) -> FIXEDPOSE.
+                #    Refuses to classify a zero-stiffness or kp-missing robot as FIXEDPOSE even if
+                #    suspended legs happen to sit at the FixedPose angles.
+                if err_default <= 0.005 and cmd_delta <= 0.005 and has_leg_stiffness:
                     return FSM_FIXED_POSE, "cmd_ctrl_fixed_pose"
                 # 5) Fallback passive mirror check with wider tolerance when untracked/passive.
                 if err_actual is not None and err_actual <= 0.02 and tracked in (None, FSM_PASSIVE):

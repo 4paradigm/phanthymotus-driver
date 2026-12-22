@@ -2430,3 +2430,89 @@ def test_mcp_host_enforces_loopback_and_driver_id_matches_manifest():
 
     driver_meta = yaml.safe_load((OMNI_DIR / "driver.yaml").read_text(encoding="utf-8"))
     assert omni_main._load_driver_id() == driver_meta["id"]
+
+
+def test_enter_loco_fails_closed_when_imu_posture_missing():
+    """enter_loco upright gate & recommendation MUST fail closed when tilt_deg is None."""
+    hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=True)
+    body, _ = hub.get_body()
+    # Keep fresh /body/status motors intact, but drop IMU quaternion so posture/tilt_deg is unknown
+    body["imu"]["quaternion"] = None
+    hub.ingest_body_dict(body)
+
+    backend = FakeMotionBackend()
+    loco = LocoPlugin({}, "omni_test", hub, backend)
+
+    snap = loco.dispatch("get_current_mode", {})
+    assert snap["tilt_deg"] is None
+    assert "可直接调用" not in snap["recommended_next_action"]
+    assert "IMU" in snap["recommended_next_action"]
+
+    res = loco.dispatch("enter_loco", {})
+    assert "error" in res and "Fail-Closed" in res["error"]
+    assert backend.mode_calls == []
+
+
+def test_fixed_pose_and_actuation_reject_zero_stiffness_and_zero_holding_effort_at_target_angles():
+    """Zero-kp, zero-holding-effort, faulted, or under-voltage legs MUST be rejected even at err==0."""
+    hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=True, seed_cmd_ctrl=False)
+    body, _ = hub.get_body()
+    for mid, val in FIXED_POSE_TARGET_BY_MOTOR_ID.items():
+        if mid in body["motors_by_id"]:
+            body["motors_by_id"][mid]["q"] = val
+            body["motors_by_id"][mid]["current"] = 7.5
+            body["motors_by_id"][mid]["tau"] = 10.7
+    hub.ingest_body_dict(body)
+
+    # A) walk_mode=0, exact FixedPose angles, arms kp>0 but leg motor 54 kp=0 -> MUST classify PASSIVE, not FIXEDPOSE
+    kp_leg_zero = {mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+    kp_leg_zero[54] = 0.0
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_leg_zero)
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_leg_zero)
+    fsm, src = hub.resolve_fsm_state()
+    assert fsm == FSM_PASSIVE and src == "cmd_ctrl_kp_zero"
+
+    # B) WalkMode.ZERO with err==0 but leg kp=0 -> actuation_healthy=False (zero_stiffness_passive)
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=True, seed_cmd_ctrl=False)
+    hub.ingest_body_dict(body)
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_leg_zero)
+    backend = FakeMotionBackend()
+    loco = LocoPlugin({}, "omni_test", hub, backend)
+    snap_kp0 = loco.dispatch("get_current_mode", {})
+    assert snap_kp0["actuation_healthy"] is False
+    assert snap_kp0["actuation_cause"] == "zero_stiffness_passive"
+    r_kp0 = loco.dispatch("enter_loco", {})
+    assert r_kp0["cause"] == "zero_stiffness_passive" and backend.mode_calls == []
+
+    # C) WalkMode.ZERO with err==0 and kp=200, but zero holding current/torque (<= 0.04 A / <= 0.10 Nm) -> no_holding_effort
+    kp_active = {mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active)
+    for mid in (51, 54, 61, 64):
+        body["motors_by_id"][mid]["current"] = 0.02
+        body["motors_by_id"][mid]["tau"] = 0.04
+    hub.ingest_body_dict(body)
+    r_no_hold = loco.dispatch("enter_loco", {})
+    assert r_no_hold["cause"] == "no_holding_effort" and backend.mode_calls == []
+
+    # D) WalkMode.ZERO with err==0, kp=200, healthy holding effort, but motor 54 error!=0 -> motor_fault
+    for mid in (51, 54, 61, 64):
+        body["motors_by_id"][mid]["current"] = 7.5
+        body["motors_by_id"][mid]["tau"] = 10.7
+    body["motors_by_id"][54]["error"] = 3
+    hub.ingest_body_dict(body)
+    r_fault = loco.dispatch("enter_loco", {})
+    assert r_fault["cause"] == "motor_fault" and backend.mode_calls == []
+
+    # E) Clear fault, drop voltage < 35V even at err==0 -> low_motor_voltage
+    body["motors_by_id"][54]["error"] = 0
+    body["motors_by_id"][54]["voltage"] = 24.0
+    hub.ingest_body_dict(body)
+    r_volt = loco.dispatch("enter_loco", {})
+    assert r_volt["cause"] == "low_motor_voltage" and backend.mode_calls == []
+
+    # F) Restore nominal voltage + actuated holding effort + kp=200 -> actuation_healthy=True
+    body["motors_by_id"][54]["voltage"] = 49.3
+    hub.ingest_body_dict(body)
+    assert loco.dispatch("get_current_mode", {})["actuation_healthy"] is True

@@ -415,6 +415,7 @@ def main() -> None:
     global _bundle
 
     cfg = _load_config()
+    mcp_host = _resolve_mcp_host(cfg)
     namespace = _resolve_namespace(cfg)
     mcp_port = int(cfg.get("mcp_port", 15753))
     robot_domain_id = int(cfg.get("robot_domain_id", 0))
@@ -438,7 +439,6 @@ def main() -> None:
 
     _start_registration(mcp_port, cfg.get("name", "X-humanoid Omni Bundle"), "driver", _load_driver_id())
 
-    mcp_host = _resolve_mcp_host(cfg)
     server = ThreadingHTTPServer((mcp_host, mcp_port), make_handler())
     print(f"[bundle] MCP server listening on http://{mcp_host}:{mcp_port}/mcp", flush=True)
 

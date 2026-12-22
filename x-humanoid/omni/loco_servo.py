@@ -360,12 +360,14 @@ class OmniLocoServoPlugin:
         if isinstance(payload, dict):
             self.submit_command(payload)
 
-    def _tick_loop(self) -> None:
-        while not self._tick_stop.is_set():
+    def _tick_loop(self, stop_ev: threading.Event, sink: Any) -> None:
+        while not stop_ev.is_set():
             with self._lock:
+                if self._sink is not sink:
+                    break
                 if self._state == "running":
-                    self._sink.tick()
-            self._tick_stop.wait(0.05)
+                    sink.tick()
+            stop_ev.wait(0.05)
 
     def _start_session(self, input_topic: str) -> dict:
         if self._can_start is not None:
@@ -383,8 +385,11 @@ class OmniLocoServoPlugin:
         with self._lock:
             self._input_topic = input_topic
             self._sink = self._make_sink()
+            sink = self._sink
             self._state = "running"
             self._last_block_reason = None
+            stop_ev = threading.Event()
+            self._tick_stop = stop_ev
 
         if self._ros2 is not None:
             from rclpy.node import Node
@@ -401,8 +406,12 @@ class OmniLocoServoPlugin:
             self._ros2.executor_core.add_node(self._node)
             self._sub = self._node.create_subscription(String, input_topic, self._on_ros_msg, qos)
 
-        self._tick_stop.clear()
-        self._tick_thread = threading.Thread(target=self._tick_loop, daemon=True, name="omni_loco_servo_tick")
+        self._tick_thread = threading.Thread(
+            target=self._tick_loop,
+            args=(stop_ev, sink),
+            daemon=True,
+            name="omni_loco_servo_tick",
+        )
         self._tick_thread.start()
         return {"state": "running", "input_topic": input_topic, "dry_run": self._dry_run}
 
