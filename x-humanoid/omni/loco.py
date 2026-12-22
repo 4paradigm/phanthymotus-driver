@@ -607,13 +607,17 @@ class LocoPlugin:
             "fsm_transition_in_flight": self._fsm_busy.locked(),
         }
         if actuation_diag is not None:
-            snap["leg_tracking_error_rad"] = actuation_diag["max_leg_tracking_error_rad"]
+            if actuation_diag.get("max_leg_tracking_error_rad") is not None:
+                snap["leg_tracking_error_rad"] = actuation_diag["max_leg_tracking_error_rad"]
             snap["actuation_cause"] = actuation_diag["cause"]
             snap["actuation_solution"] = actuation_diag["solution"]
-            snap["recommended_next_action"] = (
-                f"⚠ 检测到关节未实际出力跟踪 FIXEDPOSE（{actuation_diag['worst_joint']} 误差 "
-                f"{actuation_diag['max_leg_tracking_error_rad']:.2f} rad）：{actuation_diag['solution']}"
-            )
+            if actuation_diag.get("max_leg_tracking_error_rad") is not None:
+                snap["recommended_next_action"] = (
+                    f"⚠ 检测到关节未实际出力跟踪 FIXEDPOSE（{actuation_diag['worst_joint']} 误差 "
+                    f"{actuation_diag['max_leg_tracking_error_rad']:.2f} rad）：{actuation_diag['solution']}"
+                )
+            else:
+                snap["recommended_next_action"] = f"⚠ {actuation_diag['error']} {actuation_diag['solution']}"
         else:
             snap["recommended_next_action"] = self._recommend_next_action(snap)
         return snap
@@ -1089,14 +1093,19 @@ class LocoPlugin:
                     "solution": diag["solution"],
                     "next_action": diag["next_action"],
                     "cause": diag["cause"],
-                    "max_leg_tracking_error_rad": diag["max_leg_tracking_error_rad"],
-                    "worst_joint": diag["worst_joint"],
                     "fsm_state": final["fsm_state"],
                     "authority": final["authority"],
                     "confirmed_by_telemetry": confirmed,
                     "ramp_s": self._fixed_pose_ramp_s,
                 }
-                for extra_k in ("min_leg_voltage_v", "max_leg_abs_current_a", "max_leg_abs_torque_nm", "faults"):
+                for extra_k in (
+                    "max_leg_tracking_error_rad",
+                    "worst_joint",
+                    "min_leg_voltage_v",
+                    "max_leg_abs_current_a",
+                    "max_leg_abs_torque_nm",
+                    "faults",
+                ):
                     if extra_k in diag:
                         result[extra_k] = diag[extra_k]
                 return
@@ -1149,28 +1158,65 @@ class LocoPlugin:
         }
 
     def _diagnose_leg_actuation(self) -> dict[str, Any] | None:
-        """Diagnose unactuated legs when /body/cmd_ctrl is active in FIXEDPOSE.
+        """Fail-closed check that physical legs follow `/body/cmd_ctrl` in FIXEDPOSE.
 
-        Returns None when legs track within `_max_fixed_pose_tracking_err_rad` or when
-        `/body/cmd_ctrl` / `/body/status` telemetry is unavailable. Otherwise returns
-        a structured refusal dict with `cause`, `error`, `solution`, and `next_action`.
+        Returns None ONLY when BOTH `/body/cmd_ctrl` and `/body/status` are fresh
+        (`<= 1.5 s`), contain primary leg joints (51, 54, 61, 64), and track within
+        `_max_fixed_pose_tracking_err_rad`. Missing/stale telemetry fails closed
+        with `cause="telemetry_unavailable"` so a severed SHM link never passes.
         """
-        if not hasattr(self._hub, "get_cmd_ctrl"):
-            return None
-        cmd_ctrl, cmd_age = self._hub.get_cmd_ctrl()
+        cmd_ctrl, cmd_age = (
+            self._hub.get_cmd_ctrl()
+            if hasattr(self._hub, "get_cmd_ctrl")
+            else (None, None)
+        )
         body, body_age = self._hub.get_body()
-        if (
-            cmd_ctrl is None
-            or body is None
-            or (cmd_age is not None and cmd_age > 1.5)
-            or (body_age is not None and body_age > 1.5)
-        ):
-            return None
+        missing_parts: list[str] = []
+        if cmd_ctrl is None:
+            missing_parts.append("/body/cmd_ctrl 缺失")
+        elif cmd_age is not None and cmd_age > 1.5:
+            missing_parts.append(f"/body/cmd_ctrl 已过期 ({cmd_age:.2f}s > 1.5s)")
+        if body is None:
+            missing_parts.append("/body/status 缺失")
+        elif body_age is not None and body_age > 1.5:
+            missing_parts.append(f"/body/status 已过期 ({body_age:.2f}s > 1.5s)")
+        if missing_parts:
+            reason_str = "，".join(missing_parts)
+            solution = (
+                "1) 保持扶机/吊架安全，切勿松手；"
+                "2) 检查宿主机 body_control.service（/body/status）与 rl_control.service（/body/cmd_ctrl）"
+                "是否均在运行且 FastDDS SHM/信号量权限正常；"
+                "3) 建议整机重启机器人（或宿主机重启 body_control 与 rl_control 后重启驱动容器），待实时遥测恢复后重试。"
+            )
+            return {
+                "cause": "telemetry_unavailable",
+                "error": (
+                    f"无法验证腿部关节是否实际出力跟踪 FIXEDPOSE（Fail-Closed：{reason_str}），"
+                    "拒绝继续切换。"
+                ),
+                "solution": solution,
+                "next_action": solution,
+            }
+
         motors_by_id = body.get("motors_by_id") or {}
         leg_ids = (51, 54, 61, 64)
         present = [mid for mid in leg_ids if mid in cmd_ctrl and mid in motors_by_id]
-        if not present:
-            return None
+        if len(present) < len(leg_ids):
+            missing_ids = [mid for mid in leg_ids if mid not in present]
+            solution = (
+                "1) 保持扶机/吊架安全；"
+                "2) 检查 motors 卡片与宿主机 body_control.service / rl_control.service 是否上报全部 21 个关节；"
+                "3) 必要时重启机器人后再重新执行 enter_fixed_pose。"
+            )
+            return {
+                "cause": "telemetry_unavailable",
+                "error": (
+                    f"腿部关键关节遥测不完整（缺少电机 ID {missing_ids}，Fail-Closed），"
+                    "无法确认腿部已实际出力跟踪 FIXEDPOSE，拒绝继续切换。"
+                ),
+                "solution": solution,
+                "next_action": solution,
+            }
 
         errs = {mid: abs(float(cmd_ctrl[mid]) - float(motors_by_id[mid]["q"])) for mid in present}
         max_mid = max(errs, key=lambda m: errs[m])
@@ -1538,7 +1584,7 @@ class LocoPlugin:
             # Every LLM tool call from Agent Core (`event/llm.py`) carries `_trace_id`
             # (and `config` is also excluded from `x-action-params`). Hard-reject any
             # LLM-traced attempt to mutate the operator password.
-            if args.get("_trace_id"):
+            if args.get("_trace_id") or args.get("mode"):
                 return {
                     "error": (
                         "禁止通过大模型工具调用修改操作员安全密码；"
@@ -1595,6 +1641,10 @@ class LocoPlugin:
             self._cancel_active_move(send_zero=False, notify_cancelled=True)
 
             cancel = threading.Event()
+            # Matches unitree/g1/device.py: continuous moves (duration <= 0) enter an
+            # unbounded motion state until `stop_move`, so omit `action_id` and let
+            # Agent Core skip registering an ACP completion barrier (which would
+            # otherwise block `stop_move` on the shared `base` resource).
             action_id = f"omni_move_{uuid4().hex[:8]}" if duration > 0.0 else None
             thread = threading.Thread(
                 target=self._run_move_loop,
@@ -1642,17 +1692,37 @@ class LocoPlugin:
             self._pause_loco_servo("switch_mode.emergency_stop")
             self._cancel_active_move(send_zero=True, notify_cancelled=True)
             resp = self._backend.call_set_motion_mode(SetModeRequest.STOP, swing_arm=False)
-            if hasattr(self._hub, "set_env_stopped_latched"):
-                self._hub.set_env_stopped_latched(True)
-            if hasattr(self._hub, "set_tracked_fsm_state"):
-                self._hub.set_tracked_fsm_state(FSM_PASSIVE)
+            succeeded = bool(isinstance(resp, dict) and resp.get("success") is True)
+            if succeeded:
+                if hasattr(self._hub, "set_env_stopped_latched"):
+                    self._hub.set_env_stopped_latched(True)
+                if hasattr(self._hub, "set_tracked_fsm_state"):
+                    self._hub.set_tracked_fsm_state(FSM_PASSIVE)
+                return {
+                    "success": True,
+                    "status": "completed",
+                    "mode": "emergency_stop",
+                    "service_response": resp,
+                    "warning": (
+                        "Emergency STOP (damping latch) confirmed by rl_control. "
+                        "Balance is disabled (robot may fall) and rl_control must be restarted to recover."
+                    ),
+                }
+            err_detail = (
+                resp.get("error")
+                if isinstance(resp, dict) and resp.get("error")
+                else f"error_code={resp.get('error_code') if isinstance(resp, dict) else 'unknown'}"
+            )
             return {
+                "error": (
+                    f"emergency_stop 调用失败（/hric/motion/set_motion_mode(STOP) 未成功：{err_detail}），"
+                    "机器人可能仍处于平衡态！驱动已先行发送零速停步，但未能确认进入阻尼急停。"
+                ),
+                "next_action": "立即按下物理急停按钮或使用遥控器按 C 键，并保持扶机/吊架保护！",
+                "success": False,
+                "status": "error",
                 "mode": "emergency_stop",
                 "service_response": resp,
-                "warning": (
-                    "Emergency STOP (damping latch) requested unconditionally. "
-                    "Balance is disabled (robot may fall) and rl_control must be restarted to recover."
-                ),
             }
 
         if mode in self._FORBIDDEN_RAW_MODES:

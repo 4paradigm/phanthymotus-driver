@@ -39,7 +39,7 @@ int8 pgheader  # 00低，01高
 int8 pgbutton2 # 00低，01高
 
 # 以下是omni电源板新增的引脚状态
-int8 estop_sta # 00低，01高
+int8 estop_sta # 00低，01高 (omni-87 实测未拍急停/正常上电态为 0，配合 is_estop/is_remote_estop 判定)
 int8 pg_12a_in # 00低，01高
 int8 pg_24v_in_a # 00低，01高
 int8 pg_24v_in_b # 00低，01高

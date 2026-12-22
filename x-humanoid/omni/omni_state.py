@@ -551,6 +551,11 @@ class OmniTelemetryHub:
         is_estop = bool(msg.is_estop.data)
         is_remote_estop = bool(msg.is_remote_estop.data)
         is_power_on = bool(msg.is_power_on.data)
+        # Observed on live omni-87 when e-stop is released (normal power-on):
+        #   is_estop=False, is_remote_estop=False, is_power_on=True, estop_sta=0
+        # Pressed-state polarity of raw pin `estop_sta` will also be captured during the
+        # on-robot trial; folding `(estop_sta != 0)` is safe in the released state (0) and
+        # conservatively latches if pressed asserts pin high (1) in addition to `is_estop`.
         estop_sta = int(msg.estop_sta)
         estop_active = is_estop or is_remote_estop or (estop_sta != 0)
         self.ingest_power_dict({

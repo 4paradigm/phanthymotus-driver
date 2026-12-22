@@ -99,6 +99,7 @@ def _seed_hub(
     vy: float = 0.0,
     wz: float = 0.0,
     now_mono: float | None = None,
+    seed_cmd_ctrl: bool | None = None,
 ) -> None:
     motors_by_id = {
         j.motor_id: {
@@ -160,6 +161,10 @@ def _seed_hub(
         "vx": vx, "vy": vy, "vz": 0.0,
         "wx": 0.0, "wy": 0.0, "wz": wz,
     }, now_mono=now_mono)
+    # In live rl_control, /body/cmd_ctrl streams at 400 Hz while in FIXEDPOSE (WalkMode.ZERO)
+    if seed_cmd_ctrl is True or (seed_cmd_ctrl is None and walk_mode == WalkMode.ZERO):
+        kp_active = {mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+        hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active, now_mono=now_mono)
 
 
 def _wait_for(pred, timeout: float = 3.0) -> bool:
@@ -612,8 +617,24 @@ def test_emergency_stop_is_unconditional_and_sync_while_stop_move_never_calls_st
     # emergency_stop unconditionally invokes SetMotionMode(1) synchronously with NO action_id and NO password
     estop_res = loco.dispatch("emergency_stop", {})
     assert "action_id" not in estop_res
+    assert estop_res["success"] is True and estop_res["status"] == "completed"
     assert backend.mode_calls == [(SetModeRequest.STOP, False)]
     assert "warning" in estop_res
+    assert hub.is_env_stopped_latched() is True
+
+    # When SetMotionMode(STOP) fails / times out, emergency_stop MUST report success=False + error + next_action
+    # and MUST NOT falsely latch env_stopped_latched or claim the robot is damped/passive!
+    hub_fail = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub_fail, walk_mode=WalkMode.STAND, is_console=True)
+    backend_fail = FakeMotionBackend(mode_result={"success": False, "error": "service timeout"})
+    loco_fail = LocoPlugin({}, "omni_test", hub_fail, backend_fail)
+    fail_res = loco_fail.dispatch("emergency_stop", {})
+    assert fail_res["success"] is False
+    assert fail_res["status"] == "error"
+    assert "error" in fail_res and "timeout" in fail_res["error"]
+    assert "物理急停" in fail_res["next_action"]
+    assert hub_fail.is_env_stopped_latched() is False
+    assert loco_fail.dispatch("get_current_mode", {})["fsm_state"] == FSM_LOCO_MODE
 
 
 def test_switch_mode_password_protection_and_config_update(monkeypatch):
@@ -673,8 +694,9 @@ def test_switch_mode_password_protection_and_config_update(monkeypatch):
         assert "error" in r_wrong and r_wrong.get("requires_password") is True
     assert backend.sbus_cmds == []
 
-    # LLM-traced config call CANNOT overwrite configured password
+    # LLM-traced config call AND mode-piggybacked config call CANNOT overwrite configured password
     assert "error" in loco.dispatch("config", {"password": "hacked", "_trace_id": "llm-turn-2", "_tool_name": "switch_mode"})
+    assert "error" in loco.dispatch("config", {"password": "hacked", "mode": "enter_fixed_pose", "_tool_name": "switch_mode"})
     assert "error" in loco.dispatch("switch_mode", {"mode": "enter_fixed_pose", "password": "hacked"})
 
     # Dashboard ⚙ update rotates password directly (zero SSH) without leaking new password
@@ -725,6 +747,10 @@ def test_switch_mode_complete_state_machine_guards_and_guidance():
             state_box["walk_mode"] = WalkMode.STOP
             state_box["is_console"] = False
             _apply_state()
+            hub.ingest_cmd_ctrl_dict(
+                dict(FIXED_POSE_TARGET_BY_MOTOR_ID),
+                kp_by_id={mid: 0.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID},
+            )
         return True
 
     def _on_mode(req_mode: int, _swing: bool):
@@ -1085,6 +1111,78 @@ def test_unconfirmed_transitions_never_fabricate_fsm_state_and_passive_near_fixe
     assert r_ret_wm0["confirmed_by_telemetry"] is False
     assert r_ret_wm0["fsm_state"] == FSM_LOCO_MODE
     assert loco.dispatch("get_current_mode", {})["fsm_state"] == FSM_LOCO_MODE
+
+
+def test_leg_actuation_gate_fails_closed_when_cmd_ctrl_or_body_missing_or_stale():
+    """Missing or stale /body/cmd_ctrl or /body/status MUST fail closed (cause='telemetry_unavailable'),
+    never passing as actuation_healthy=True."""
+    op_pwd = "test-op-pwd"
+    kp_active = {mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+
+    # 1) Missing /body/cmd_ctrl in FIXEDPOSE -> actuation_healthy=False, enable_auto & enter_loco refuse!
+    hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False, seed_cmd_ctrl=False)
+    backend = FakeMotionBackend()
+    loco = LocoPlugin({"mode_switch_password": op_pwd}, "omni_test", hub, backend)
+
+    snap_missing = loco.dispatch("get_current_mode", {})
+    assert snap_missing["fsm_state"] == FSM_FIXED_POSE
+    assert snap_missing["actuation_healthy"] is False
+    assert snap_missing["actuation_cause"] == "telemetry_unavailable"
+    assert "/body/cmd_ctrl" in snap_missing["recommended_next_action"]
+
+    r_auto_missing = loco.dispatch("enable_auto", {"password": op_pwd})
+    assert r_auto_missing["cause"] == "telemetry_unavailable"
+    assert "solution" in r_auto_missing and backend.sbus_cmds == []
+
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=True, seed_cmd_ctrl=False)
+    r_loco_missing = loco.dispatch("enter_loco", {})
+    assert r_loco_missing["cause"] == "telemetry_unavailable"
+    assert backend.mode_calls == []
+
+    # 2) Stale /body/cmd_ctrl (> 1.5s old) -> MUST ALSO fail closed!
+    hub.ingest_cmd_ctrl_dict(
+        dict(FIXED_POSE_TARGET_BY_MOTOR_ID),
+        kp_by_id=kp_active,
+        now_mono=time.monotonic() - 5.0,
+    )
+    snap_stale_cmd = loco.dispatch("get_current_mode", {})
+    assert snap_stale_cmd["actuation_healthy"] is False
+    assert snap_stale_cmd["actuation_cause"] == "telemetry_unavailable"
+    r_loco_stale_cmd = loco.dispatch("enter_loco", {})
+    assert r_loco_stale_cmd["cause"] == "telemetry_unavailable"
+    assert "过期" in r_loco_stale_cmd["error"]
+    assert backend.mode_calls == []
+
+    # 3) Fresh /body/cmd_ctrl but stale /body/status (> 1.5s old) -> MUST ALSO fail closed!
+    hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active, now_mono=time.monotonic())
+    hub._body_mono = time.monotonic() - 5.0
+    r_loco_stale_body = loco.dispatch("enter_loco", {})
+    assert r_loco_stale_body["cause"] == "telemetry_unavailable"
+    assert "/body/status" in r_loco_stale_body["error"]
+    assert backend.mode_calls == []
+
+
+def test_continuous_move_omits_action_id_and_stops_cleanly_without_acp_hang():
+    """Continuous move (duration <= 0) follows unitree/g1: omits action_id so ACP never
+    registers an unbounded wait blocking stop_move, streams velocity, and halts cleanly on stop_move."""
+    hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
+    backend = FakeMotionBackend()
+    notified = []
+    loco = LocoPlugin(
+        {"move_ramp_s": 0.0, "cmd_publish_hz": 50.0},
+        "omni_test", hub, backend,
+        acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
+    )
+    res = loco.dispatch("move", {"vx": 0.25, "duration": 0.0})
+    assert res["state"] == "moving"
+    assert "action_id" not in res
+    assert _wait_for(lambda: any(v[0] > 0.2 for v in backend.velocities), timeout=1.0)
+    stop_res = loco.dispatch("stop_move", {})
+    assert stop_res["stopped"] is True and stop_res["had_active_move"] is True
+    assert backend.velocities[-1] == (0.0, 0.0, 0.0)
+    assert notified == []
 
 
 # ── 4. loco Timed Move, Arbitration & SmartMotion ────────────────────────────

@@ -23,10 +23,15 @@ x-humanoid-omni:
     - /dev:/dev:ro
     - /dev/shm:/dev/shm:rw
     - /opt/phanthy-motus/data:/opt/phanthy-motus/data
-    # System D-Bus socket for one-click zero-SSH startup of Omni's 3 allowlisted
-    # pre-installed vendor units (body_control, livox_mid360s, rl_control;
-    # StartUnit only, enforced by ALLOWED_HOST_UNITS in host_services.py).
-    # Opt out via OMNI_AUTO_START_HOST_SERVICES=0.
+    # System D-Bus socket for one-click zero-SSH startup of Omni's pre-installed
+    # vendor units (body_control, livox_mid360s, rl_control), matching the pattern
+    # in agilex/bunker-mini/deploy/service.yml.
+    # Security note: mounting the host system D-Bus socket allows systemd Manager
+    # calls from this container (equivalent to host root systemd control); the
+    # operator explicitly requires zero-SSH one-click startup. Mitigations:
+    # MCP binds 127.0.0.1 loopback only, host_services.py checks ALLOWED_HOST_UNITS
+    # and never calls StopUnit/RestartUnit. If you prefer starting `bash omni_run.sh`
+    # over SSH manually, remove this mount and set OMNI_AUTO_START_HOST_SERVICES=0.
     - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
   environment:
     - ROS_DOMAIN_ID=42
