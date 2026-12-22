@@ -1,4 +1,7 @@
 ARG ROS_BASE_IMAGE=ros:humble-ros-base
+# Mirror for pip.  build.sh passes this as a build arg; the default keeps a
+# plain `docker build` working outside the lab network.
+ARG PYPI_MIRROR=https://pypi.org/simple/
 
 # Build local ROS interfaces separately so compiler toolchains and Python
 # development headers do not become part of the deployed robot image.
@@ -22,6 +25,9 @@ RUN . /opt/ros/humble/setup.sh && \
 
 FROM ${ROS_BASE_IMAGE}
 
+# Redeclared after FROM: a build arg is only visible in the stage that declares it.
+ARG PYPI_MIRROR
+
 ENV ROS_DOMAIN_ID=211
 ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 ENV PYTHONUNBUFFERED=1
@@ -31,6 +37,7 @@ ENV PYTHONUNBUFFERED=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-numpy \
     python3-pil \
+    python3-pip \
     ffmpeg \
     openssh-client \
     sshpass \
@@ -44,6 +51,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-humble-diagnostic-msgs \
     ros-humble-action-msgs \
     && rm -rf /var/lib/apt/lists/*
+
+# The PR review agent installs pytest inside this image to run the bundle
+# suite; without pip it reports "could not run" (same as #907).  Install it at
+# build time from the same mirror so the suite also runs when no index is
+# reachable from the test host.
+RUN python3 -m pip install --no-cache-dir -i "${PYPI_MIRROR}" pytest
 
 WORKDIR /work
 COPY --from=interface-builder /q5_ws/install /q5_ws/install
