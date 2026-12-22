@@ -211,6 +211,48 @@ def test_global_status_can_revoke_but_never_restore_goal_ownership(intervening):
     assert feedback["reply_state"] == "pending" and not feedback.get("active_confirmed")
 
 
+@pytest.mark.parametrize("partial", [
+    {"ControlUsageMode": 1, "ErrorCode": 0},
+    {"BasicStatus": {"ControlUsageMode": 1}, "ErrorCode": 0},
+    {"BasicStatus": {"ControlUsageMode": 1, "ErrorCode": 0}},
+    {"ControlUsageMode": 1, "BasicStatus": {"ControlUsageMode": 1}},
+    {"ErrorCode": 0, "ErrorMessage": "Success", "BasicStatus": {"ControlUsageMode": 1}},
+])
+def test_successful_mode_update_keeps_original_hes_and_time(partial):
+    native = client()
+    with patch.object(protocol.time, "monotonic", return_value=10.0) as clock:
+        for prior in (0, 1, False):
+            clock.return_value = 10.0
+            native._remember(protocol.decode_frame(protocol.encode_frame(0, 1002, 6, {"HES": prior}))[1])
+            sample = native.latest_estop()
+            clock.return_value = 13.0
+            native._remember(protocol.decode_frame(protocol.encode_frame(0, 1002, 6, partial))[1])
+            assert native.latest_usage_mode() == (13.0, 1)
+            assert native.latest_estop() == sample
+
+
+@pytest.mark.parametrize("inner", [False, True])
+@pytest.mark.parametrize("fields", [{"HES": 0}, {"Gait": 0x3002}, {"HES": 0, "Gait": 0x3002}])
+def test_failed_report_cannot_refresh_mode_or_clear_hes(inner, fields):
+    native = client()
+    failure = dict(fields, ControlUsageMode=1, ErrorCode=0, ErrorMessage="Failure")
+    for report in ({"HES": 1}, {"BasicStatus": failure} if inner else failure):
+        native._remember(protocol.decode_frame(protocol.encode_frame(0, 1002, 6, report))[1])
+    assert native.latest_estop() == (None, {"state": "invalid"})
+    assert native.latest_usage_mode() == (None, None)
+
+
+@pytest.mark.parametrize("code", [1, False, "0", None, 0.0])
+def test_bad_nested_status_cannot_clear_estop_or_supply_navigation_mode(code):
+    native = client()
+    for report in ({"HES": 1}, {"ErrorCode": 0, "BasicStatus": {
+            "HES": 0, "ErrorCode": code, "ControlUsageMode": 1}}):
+        native._remember(protocol.decode_frame(protocol.encode_frame(0, 1002, 6, report))[1])
+    assert native.latest_usage_mode() == (None, None)
+    assert native.latest_estop() == (None, {"state": "invalid"})
+    assert "1002:6" not in native.snapshot()["reports"]
+
+
 @pytest.mark.parametrize("mode", [0, 1, 2])
 def test_mode_only_report_does_not_invent_clear_or_refresh_estop(mode):
     native = client()

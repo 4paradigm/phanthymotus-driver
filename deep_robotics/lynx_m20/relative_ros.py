@@ -16,6 +16,19 @@ class RosRelative:
     PERIOD = 0.05
     ODOM_AGE = 0.30
     SAFETY_AGE = 0.75
+    LINEAR_FEEDBACK = 0.005
+    ANGULAR_FEEDBACK = 0.005
+
+    @classmethod
+    def validate_offset(cls, offset):
+        # The 1/s controller cannot request more than the remaining error.
+        # Reject both components up front, before a mixed move can start.
+        distance = math.hypot(*offset[:2])
+        angle = abs(math.radians(offset[2]))
+        if 0 < distance <= cls.LINEAR_FEEDBACK:
+            raise ValueError("平移量太小，无法通过速度反馈核验，非零位移需大于 0.005 米")
+        if 0 < angle <= cls.ANGULAR_FEEDBACK:
+            raise ValueError("转角太小，无法通过速度反馈核验，非零转角需大于 0.005 弧度（约 0.2865°）")
 
     def __init__(self, card):
         self.card = card
@@ -47,20 +60,26 @@ class RosRelative:
                 self.failure = str(exc) or type(exc).__name__
                 return
 
+    def _check_mode(self):
+        at, mode = self.nodes.native.latest_usage_mode()
+        if at is None or not 0 <= time.monotonic() - at < 2.0:
+            raise ValueError("导航模式未知或过期，请核对 1002/6 的 ControlUsageMode")
+        if type(mode) is not int or mode != 1:
+            raise ValueError(f"请核对导航模式，需 1002/6 的 ControlUsageMode=1，实际为 {mode}")
+
     def _ready(self):
+        readers = self.nodes.nav_cmd_pub.get_subscription_count()
+        writers = self.nodes.robot.count_publishers(self.topic)
+        charge_present = self.nodes.robot.count_publishers(self.charge)
         if self.failure:
             raise ValueError(self.failure)
         if time.monotonic() - self.safety_at >= self.SAFETY_AGE:
             raise ValueError("原厂任务或定位反馈已过期")
-        at, mode = self.nodes.native.latest_usage_mode()
-        if (at is None or not 0 <= time.monotonic() - at < 2.0
-                or type(mode) is not int or mode != 1):
-            raise ValueError("请核对导航模式，需 1002/6 的 ControlUsageMode=1")
-        if self.nodes.nav_cmd_pub.get_subscription_count() < 1:
+        self._check_mode()
+        if readers < 1:
             raise ValueError(f"{self.topic} 未匹配运动控制订阅端")
-        if self.nodes.robot.count_publishers(self.topic) != 1:
-            raise ValueError(f"{self.topic} 发布端不唯一，请核对规划器和充电控制")
-        charge_present = self.nodes.robot.count_publishers(self.charge)
+        if writers != 1:
+            raise ValueError(f"{self.topic} 发布端数量为 {writers}，需要唯一发布端，请核对规划器和充电控制")
         with self.nodes.lock:
             m = self.nodes.values["motion_info"]["data"]
             stamp = self.nodes._received_at["motion_info"]
@@ -72,8 +91,10 @@ class RosRelative:
         if type(state) is not int or state != 17:
             raise ValueError("运动状态已改变，请确认状态 17")
         gait = m.get("gait_state")
-        if not isinstance(gait, dict) or type(gait.get("gait")) is not int or gait["gait"] != 0x3002:
-            raise ValueError("请确认平地导航步态 0x3002")
+        gait_code = gait.get("gait") if isinstance(gait, dict) else None
+        if type(gait_code) is not int or gait_code != 0x3002:
+            actual = f"0x{gait_code:04X}" if type(gait_code) is int else "未知"
+            raise ValueError(f"请确认平地导航步态 0x3002，实际为 {actual}")
         speeds = [m.get(key) for key in ("vel_x", "vel_y", "vel_yaw")]
         if any(type(v) not in (int, float) or not abs(v) < 1 for v in speeds):
             raise ValueError("运动速度反馈异常")
@@ -92,8 +113,9 @@ class RosRelative:
         if at is None or not 0 <= now - at < self.ODOM_AGE:
             raise ValueError("/ODOM 无新鲜地图位姿，请检查定位服务")
         pose, stamp = parse_ros_odom(data)
-        if not -100_000_000 <= time.time_ns() - stamp < 500_000_000:
-            raise ValueError("/ODOM 源时间异常，请核对主机时钟同步和消息延迟")
+        lag = time.time_ns() - stamp
+        if not -100_000_000 <= lag < 500_000_000:
+            raise ValueError(f"/ODOM 源时间异常，主机减消息时间为 {lag / 1e6:.1f} ms，请核对时钟同步和消息延迟")
         if self.last_sample:
             previous, old_stamp, old_at = self.last_sample
             dt = (stamp - old_stamp) * 1e-9
@@ -126,10 +148,11 @@ class RosRelative:
         raise ValueError("/ODOM 没有连续更新")
 
     def _publish(self, velocity, deadline, result):
-        # Graph calls can block. Re-read both E-stop sources and motion
-        # after discovery, before taking the cancellation/write lock.
-        self.card._guard(deadline, stationary=self.last_speed is None)
         with self.card._lock, self.nodes._motion_condition:
+            # Graph discovery and waiting for the writer lock can outlive a
+            # sample. Read both E-stops after the final local mode lookup.
+            self._check_mode()
+            self.card._guard(deadline, stationary=self.last_speed is None)
             now = time.monotonic()
             if self.card._closed or self.card._cancel.is_set() or self.nodes._motion_shutdown:
                 raise ValueError("收到停止请求")
@@ -143,6 +166,7 @@ class RosRelative:
             self.last_speed = now
             result.update(command_sent=None, stop_unconfirmed=True)
             self.nodes._publish_nav_cmd(velocity)
+            result["velocity_frames"] += 1
             result.update(command_sent=True, state="navigating")
             self.card._last.update(command_sent=True, state="navigating")
 
@@ -160,23 +184,25 @@ class RosRelative:
     def _drive(self, result, deadline, tolerances, offset):
         best = math.inf
         progress_at = time.monotonic()
-        moved = turned = False
+        result.update(velocity_frames=0, translation_observed=False, rotation_observed=False)
         translating = rotating = False
         while True:
             self.card._guard(deadline, stationary=self.last_speed is None)
             motion_at, speeds = self._ready()
             pose, _, _ = self._odom()
             error = pose_error(pose, result["target"])
+            result.update(actual=pose, **error)
             if self.last_speed is not None and motion_at > self.last_speed:
-                moved |= translating and math.hypot(*speeds[:2]) > 0.005
-                turned |= rotating and abs(speeds[2]) > 0.005
+                result["translation_observed"] |= translating and math.hypot(*speeds[:2]) > self.LINEAR_FEEDBACK
+                result["rotation_observed"] |= rotating and abs(speeds[2]) > self.ANGULAR_FEEDBACK
             velocity = ros_velocity(pose, result["target"], **tolerances)
             if not any(offset[:2]) and any(velocity[:2]):
                 raise ValueError("纯转向时位置漂移超限，停止控制")
             if not offset[2] and velocity[2]:
                 raise ValueError("平移时朝向漂移超限，停止控制")
             if velocity == _ZERO:
-                if self.last_speed is None or (translating and not moved) or (rotating and not turned):
+                if (self.last_speed is None or (translating and not result["translation_observed"])
+                        or (rotating and not result["rotation_observed"])):
                     raise ValueError("位姿变化缺少对应的运动反馈，请核对定位")
                 return
             score = error["distance_m"] + math.radians(error["yaw_error_deg"]) * 0.25
@@ -184,6 +210,9 @@ class RosRelative:
             if score < best - 0.002:
                 best, progress_at = score, now
             if score > best + 0.04 or now - progress_at > 1.5:
+                if not result["translation_observed"] and not result["rotation_observed"]:
+                    raise ValueError(f"已发布 {result['velocity_frames']} 帧速度，未检测到运动反馈，"
+                                     "请核对 /NAV_CMD 接收端和当前步态的有效速度范围")
                 raise ValueError("未持续接近目标，请核对运动模式和定位")
             translating |= bool(velocity[0] or velocity[1])
             rotating |= bool(velocity[2])

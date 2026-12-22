@@ -282,6 +282,9 @@ class M20Nodes:
         }
 
     def set_native_velocity(self, command: int, values: dict, duration: float = 0) -> dict:
+        # Reject before replacing an existing ROS stream or changing its stop path.
+        if getattr(self.native, "enabled", True) is False:
+            raise ValueError("basic_server 已关闭，未启动原厂速度流")
         self.native_velocity_command = int(command)
         action = "axis" if int(command) == 21 else "velocity"
         motion = {"action": action, "transport": "native", "x": values.get("X", 0.0), "y": values.get("Y", 0.0), "yaw": values.get("Yaw", 0.0), "duration": duration}
@@ -626,6 +629,11 @@ class M20MotionPlugin:
             return {"state": "idle"}
         transport = args.get("transport", "native")
         self.nodes.publish_motion_event("motion_requested", action=action, transport=transport, arguments={key: value for key, value in args.items() if not key.startswith("_")})
+        if action != "stopmotion" and transport not in ("native", "ros2"):
+            raise ValueError("transport 必须是 native 或 ros2，未下发运动指令")
+        if (action in ("stand", "lie", "soft_estop", "gait") and transport == "native"
+                and getattr(self.nodes.native, "enabled", True) is False):
+            raise ValueError("basic_server 已关闭，未下发原厂运动指令")
         if action in ("stand", "lie", "soft_estop"):
             target = {"stand": 1, "lie": 4, "soft_estop": 2}[action]
             if transport == "native":

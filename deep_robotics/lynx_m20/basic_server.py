@@ -100,7 +100,9 @@ class BasicServerClient:
         self.udp_port = int(native.get("udp_port", 30000))
         self.tcp_port = int(native.get("tcp_port", 30001))
         self.timeout = float(native.get("timeout", 1.5))
-        self.enabled = bool(native.get("enabled", True))
+        # Keep the legacy default. A quoted "false" is a non-empty string,
+        # never permission to start a heartbeat or send a robot command.
+        self.enabled = native.get("enabled", True) is True
         self._tcp = None
         self._udp = None
         self._decoder = StreamDecoder()
@@ -198,8 +200,7 @@ class BasicServerClient:
         with self._state_lock:
             self.latest[f"{kind[0]}:{kind[1]}"] = payload
             if kind == (1002, 6):
-                self._remember_usage_mode(items)
-                self._remember_estop(items, payload)
+                self._remember_basic_status(items, payload)
             elif kind == NAVIGATION_GOAL:
                 self._remember_goal(message_id, items, payload)
             elif kind == (1007, 1) and _query_receipt(items) != 0:
@@ -230,45 +231,38 @@ class BasicServerClient:
         elif _running_target(items, goal["target_value"]):
             goal["active_confirmed"] = True
 
-    def _remember_usage_mode(self, items):
-        # Partial 1002/6 pushes carry different fields at different rates.
-        # Only an explicit, unambiguous mode gets a new receipt timestamp.
+    def _remember_basic_status(self, items, payload):
+        # Mode and HES can arrive in separate 1002/6 reports. Validate both
+        # envelopes before using either signal, but keep independent clocks.
         if isinstance(items, dict) and isinstance(items.get("BasicStatus", {}), dict):
             parts = (items, items.get("BasicStatus", {}))
-            errors = [part["ErrorCode"] for part in parts if "ErrorCode" in part]
+            errors = [part.get("ErrorCode", 0) for part in parts]
             modes = [part["ControlUsageMode"] for part in parts if "ControlUsageMode" in part]
-            if all(type(code) is int and code == 0 for code in errors):
-                if not modes:
-                    return
-                if all(type(mode) is int and mode in (0, 1, 2) and mode == modes[0] for mode in modes):
+            hes = [part["HES"] for part in parts if "HES" in part]
+            if (all(type(code) is int and code == 0 for code in errors)
+                    and all(part.get("ErrorMessage", "Success") == "Success" for part in parts)
+                    and all(type(mode) is int and mode in (0, 1, 2) and mode == modes[0] for mode in modes)
+                    and all(type(v) is int and v in (0, 1) for v in hes)):
+                if modes:
                     self._usage_mode = (time.monotonic(), modes[0])
+                if hes:
+                    # Keep both values so the guard can veto a conflict.
+                    self._estop = time.monotonic(), payload
+                    return
+                if any(type(part.get("Gait")) is int for part in parts):
+                    return
+                # A recognized mode delta never supplies or refreshes HES.
+                allowed = {"ControlUsageMode", "ErrorCode", "ErrorMessage"}
+                if modes and items.keys() <= allowed | {"BasicStatus"} and parts[1].keys() <= allowed:
                     return
         self._usage_mode = (None, None)
+        self.latest.pop("1002:6", None)
+        self._estop = (None, {"state": "invalid"})
 
     def latest_usage_mode(self) -> tuple[float | None, int | None]:
         """Return monotonic receipt time and ControlUsageMode (1 = navigation)."""
         with self._state_lock:
             return self._usage_mode
-
-    def _remember_estop(self, items, payload):
-        # Caller holds _state_lock. Preserve both HES layouts for conflict checks.
-        if isinstance(items, dict):
-            code = items.get("ErrorCode", 0)
-            basic = items.get("BasicStatus", {})
-            if type(code) in (int, str) and code in (0, "0") and isinstance(basic, dict):
-                values = [part["HES"] for part in (items, basic) if "HES" in part]
-                if values and all(type(v) is int and v in (0, 1) for v in values):
-                    self._estop = time.monotonic(), payload
-                    return
-                # Partial status must neither clear a veto nor refresh an old sample.
-                if not values and any(type(part.get("Gait")) is int for part in (items, basic)):
-                    return
-                report = basic if items.keys() == {"BasicStatus"} else items
-                mode = report.get("ControlUsageMode")
-                if report.keys() == {"ControlUsageMode"} and type(mode) is int and mode in (0, 1, 2):
-                    return
-        self.latest.pop("1002:6", None)
-        self._estop = (None, {"state": "invalid"})
 
     def latest_estop(self):
         with self._state_lock:

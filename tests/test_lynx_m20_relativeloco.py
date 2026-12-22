@@ -671,7 +671,7 @@ def ros(rig):
     motion = n.values["motion_info"]["data"]
     motion["gait_state"] = {"gait": 0x3002}
     frames, stop, started = [], threading.Event(), threading.Event()
-    options = SimpleNamespace(freeze=False, no_motion=False, jump=False, raise_publish=False)
+    options = SimpleNamespace(freeze=False, no_motion=False, blocked=False, jump=False, raise_publish=False)
 
     def publish(velocity):
         frames.append(velocity)
@@ -682,7 +682,7 @@ def ros(rig):
     def sample():
         x = yaw = 0.
         while not stop.is_set():
-            vx, vy, omega = frames[-1] if frames else (0., 0., 0.)
+            vx, vy, omega = frames[-1] if frames and not options.blocked else (0., 0., 0.)
             x += vx * .02
             yaw += omega * .02
             t = time.monotonic()
@@ -748,6 +748,48 @@ def test_ros_preflight_and_actual_move_both_block_unsafe_conditions(ros, fault):
     assert result["state"] == "error" and not result["command_sent"] and not ros.frames
 
 
+def test_ros_preflight_with_successful_mode_delta_and_invalid_nested_hes(ros):
+    client = m20.BasicServerClient({})
+    ros.native.latest_estop = client.latest_estop
+    ros.native.latest_usage_mode = client.latest_usage_mode
+    client._remember(packet(1002, 6, HES=0))
+    client._remember(packet(1002, 6, ErrorCode=0, BasicStatus={"ControlUsageMode": 1}))
+    assert ros.call("check_ros2")["state"] == "ok"
+    client._remember(packet(1002, 6, HES=1))
+    client._remember(packet(1002, 6, BasicStatus={"ErrorCode": 1, "HES": 0}))
+    client._remember(packet(1002, 6, ControlUsageMode=1))
+    assert ros.call("check_ros2")["state"] == "error"
+    for action in ("ros2", "run"):
+        with pytest.raises(ValueError, match="硬急停"):
+            ros.call(action, x_m=-.1)
+    assert not ros.frames and not ros.native.sent
+
+
+@pytest.mark.parametrize("fault", ["uncertain", "velocity", "stand", "other", "shutdown", "old_motion"])
+def test_ros_preflight_obeys_admission(ros, fault):
+    n = ros.nodes
+    card = n.relativeloco
+    if fault == "uncertain":
+        card._uncertain = True
+    elif fault == "velocity":
+        n._motion_command = object()
+    elif fault == "stand":
+        n._stand_transition = object()
+    elif fault == "other":
+        card._other_writes = 1
+    elif fault == "shutdown":
+        n._motion_shutdown = True
+    else:
+        card._last_write = time.monotonic() + 10
+    snapshot = ros.call("status")
+    check = ros.call("check_ros2")
+    assert check["state"] == "error" and check["command_sent"] is False
+    with pytest.raises(ValueError) as error:
+        ros.run()
+    assert str(error.value) in check["message"]
+    assert not ros.frames and ros.call("status") == snapshot
+
+
 def test_ros_feedback_move_no_native_goal(ros):
     assert ros.call("check_ros2", x_m=-.1)["state"] == "ok"
     assert not ros.frames
@@ -758,6 +800,43 @@ def test_ros_feedback_move_no_native_goal(ros):
     assert result["distance_m"] <= .015
     assert all(-.1 <= vx < 0 and vy == wz == 0 for vx, vy, wz in ros.frames[:-3])
     assert ros.frames[-3:] == [(0., 0., 0.)] * 3
+    assert result["velocity_frames"] == len(ros.frames) - 3
+    assert result["translation_observed"] and not result["rotation_observed"]
+
+
+def test_ros_commands_without_response_do_not_count_as_movement(ros):
+    ros.options.blocked = True
+    reply = ros.run()
+    result = ros.terminal()
+    assert result["state"] == "error" and not result["arrival_verified"]
+    assert result["action_id"] == reply["action_id"] and result["command_sent"] is True
+    assert result["zero_frames"] == 3 and not result["stop_unconfirmed"]
+    assert all(v[0] < 0 for v in ros.frames[:-3])
+    assert ros.frames[-3:] == [(0., 0., 0.)] * 3
+    assert result["velocity_frames"] == len(ros.frames) - 3 > 0
+    assert not result["translation_observed"] and not result["rotation_observed"]
+    assert result["distance_m"] == pytest.approx(.1)
+    assert "未检测到运动反馈" in ros.call("status")["message"]
+
+
+@pytest.mark.parametrize("x, yaw", [(.004, 0), (0, .25), (-.1, .25), (.004, 90)])
+def test_ros_unverifiable_offset_rejected_before_movement(ros, x, yaw):
+    with pytest.raises(ValueError, match="反馈"):
+        ros.run(x_m=x, yaw_deg=yaw)
+    assert ros.call("status")["state"] == "idle"
+    assert not ros.frames and not ros.native.calls
+
+
+def test_ros_admission_rechecked_after_graph_discovery(ros):
+    def discover(topic):
+        if topic == "/NAV_CMD":
+            ros.nodes._motion_command = object()
+            return 1
+        return 0
+    ros.nodes.robot.count_publishers = discover
+    result = ros.call("check_ros2")
+    assert result["state"] == "error" and "底盘" in result["message"]
+    assert not ros.frames and ros.call("status")["state"] == "idle"
 
 
 @pytest.mark.parametrize("fault", ["cancel", "lost", "estop", "freeze", "jump", "no_motion", "write"])
@@ -784,7 +863,7 @@ def test_ros_all_exits_send_zero_and_never_resume(ros, fault):
         assert "Location=1" in result["error"]
 
 
-@pytest.mark.parametrize("fault", ["soft_estop", "hard_estop"])
+@pytest.mark.parametrize("fault", ["soft_estop", "hard_estop", "mode_changed", "mode_expired"])
 def test_ros_graph_read_can_never_mask_a_new_stop(ros, fault):
     checks = 0
 
@@ -795,6 +874,10 @@ def test_ros_graph_read_can_never_mask_a_new_stop(ros, fault):
             if checks == 3:  # after two stationary observations, before the first write
                 if fault == "soft_estop":
                     ros.nodes.values["motion_info"]["data"]["motion_state"]["state"] = 2
+                elif fault == "mode_changed":
+                    ros.native.latest_usage_mode = lambda: (time.monotonic(), 0)
+                elif fault == "mode_expired":
+                    ros.native.latest_usage_mode = lambda: (time.monotonic() - 5, 1)
                 else:
                     ros.nodes.values["hard_estop"]["value"] = 1
             return 1
@@ -804,6 +887,25 @@ def test_ros_graph_read_can_never_mask_a_new_stop(ros, fault):
     ros.run()
     result = ros.terminal()
     assert checks == 3 and result["state"] == "error" and not ros.frames
+
+
+def test_estop_arriving_on_last_mode_read_blocks_first_frame(ros):
+    client = m20.BasicServerClient({})
+    client._remember(packet(1002, 6, ControlUsageMode=1, HES=0))
+    ros.native.latest_estop = client.latest_estop
+    observed = threading.Event()
+
+    def latest_mode():
+        if ros.card._lock.locked():
+            client._remember(packet(1002, 6, ControlUsageMode=1, HES=1))
+            observed.set()
+        return client.latest_usage_mode()
+
+    ros.native.latest_usage_mode = latest_mode
+    ros.run()
+    result = ros.terminal()
+    assert observed.is_set() and result["state"] == "error" and "硬急停" in result["error"]
+    assert result["command_sent"] is False and not ros.frames
 
 
 def test_ros_old_source_timestamp_with_recent_receipt(ros):

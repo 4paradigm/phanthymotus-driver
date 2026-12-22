@@ -291,7 +291,12 @@ class RelativeLoco:
             self._checking = True
         try:
             if ros:
+                with self._lock:
+                    self._check_admission_locked()
                 pose = RosRelative(self).prepare()
+                # A different card can take the chassis during ROS discovery.
+                with self._lock:
+                    self._check_admission_locked()
                 return {"message": "ROS 2 检查通过，未发速度。移动无绕障，请现场确认路径安全。",
                         "state": "ok", "transport": "ros2", "command_sent": False, "pose": pose}
             pose, source = self._pose()
@@ -362,18 +367,28 @@ class RelativeLoco:
         offset = parse_offset(args)
         if not any(offset):
             raise ValueError("位移和偏航均为零，请填写本次要移动的距离或转角")
+        if action == "ros2":
+            RosRelative.validate_offset(offset)
         return self._admit(offset, action == "ros2")
+
+    def _check_admission_locked(self):
+        """Same chassis checks for read-only ROS preflight and actual admission."""
+        if self._closed or self._worker or self._other_writes:
+            raise ValueError("底盘忙或驱动已关闭")
+        if self._uncertain:
+            raise ValueError("停止未确认，请先现场核实停稳，再用 stop 复核")
+        with self.nodes._motion_condition:
+            if self.nodes._motion_shutdown or self.nodes._motion_command is not None:
+                raise ValueError("驱动正在停止或速度流占用底盘")
+        if getattr(self.nodes, "_stand_transition", None) is not None:
+            raise ValueError("正在切换站立状态")
+        self._check_motion(stationary=True, after=self._last_write)
 
     def _admit(self, offset, ros):
         with self._lock:
-            if self._closed or self._worker or self._checking or self._other_writes or self._uncertain:
-                raise ValueError("底盘忙、已关闭或停止未确认")
-            with self.nodes._motion_condition:
-                if self.nodes._motion_shutdown or self.nodes._motion_command is not None:
-                    raise ValueError("驱动正在停止或速度流占用底盘")
-            if getattr(self.nodes, "_stand_transition", None) is not None:
-                raise ValueError("正在切换站立状态")
-            self._check_motion(stationary=True, after=self._last_write)
+            if self._checking:
+                raise ValueError("底盘忙，正在检查定位或 ROS 2")
+            self._check_admission_locked()
             self._cancel.clear()
             action_id = _Admission("relativeloco_" + uuid4().hex)
             self._gate.open(action_id)
