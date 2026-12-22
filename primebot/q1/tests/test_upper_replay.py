@@ -11,8 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from action_recording import ActionRecordingCard
 from playback_speed import PlaybackSpeedCard, ReplayController, SPEED_PRESETS
 from preset_postures import BODY
-from upper_replay import (HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS, NS, STAND, TRACKING_LIMIT,
-                          UPPER, WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY, UpperReplay)
+from upper_replay import (APPROACH_VELOCITY, HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS, NS, STAND,
+                          TRACKING_LIMIT, UPPER, WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY, UpperReplay)
 
 
 class ReplayTest(unittest.TestCase):
@@ -241,20 +241,20 @@ class ReplayTest(unittest.TestCase):
 
     def test_approach_does_not_jump_or_advance_recording(self):
         initial = list(STAND)
-        initial[2] += .012
+        initial[2] += .032
         self.now += 10_000_000
         self.replay.observe(self.now, tuple(initial))
         self.assertEqual(self.play(2)["phase"], "approach")
         self.advance(4)
         self.assertEqual(self.replay.info()["position_s"], 0.)
-        self.assertAlmostEqual(self.commands[-1][2], STAND[2] + .006)
+        self.assertAlmostEqual(self.commands[-1][2], STAND[2] + .016)
         queued = self.speed.dispatch("preset", {"preset": "1x"})
         self.assertEqual(queued["phase"], "approach")
         self.assertEqual(queued["requested_speed_scale"], 1.)
         self.assertEqual(queued["current_speed_scale"], 0.)
         self.advance(5)
         self.assertAlmostEqual(self.replay.info()["position_s"], .0199, places=7)
-        self.assertLessEqual(abs(self.commands[0][2] - initial[2]), .001501)
+        self.assertLessEqual(abs(self.commands[0][2] - initial[2]), APPROACH_VELOCITY * .01 + 1e-6)
 
     def test_fixed_durations(self):
         for speed, count in [(2., 100), (1., 200), (.5, 400)]:
@@ -692,7 +692,7 @@ class ReplayTest(unittest.TestCase):
         self.now += 10_000_000
         self.replay.observe(self.now, live)
         self.replay.tick()
-        self.assertLessEqual(abs(self.commands[0][1] - live[1]), .0015 + 1e-9)
+        self.assertLessEqual(abs(self.commands[0][1] - live[1]), APPROACH_VELOCITY * .01 + 1e-9)
         self.advance(500)
         self.assertEqual(self.replay.state, "commands_sent")
         self.assertEqual(self.commands[-1][:2], STAND[:2])
@@ -793,7 +793,7 @@ class ReplayCompletionTest(unittest.TestCase):
         controller = ReplayController(Mock())
         card = ActionRecordingCard(0, motion_link=Mock(), robot=Mock(), replay=controller)
         deadline = card.get_tool()["inputSchema"]["x-completion"]["timeout"]
-        self.assertGreater(controller._timeout, 30 / .5 + .015 / .15)
+        self.assertGreater(controller._timeout, 30 / .5 + .015 / APPROACH_VELOCITY)
         self.assertLess(controller._timeout + 1 + 1 + 3 * 3 + .5 + 1, deadline)
 
     def make_card(self, info, timeout=1):

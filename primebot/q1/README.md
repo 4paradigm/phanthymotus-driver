@@ -614,7 +614,7 @@ transition, file import or robot-side save is performed.
    alignment against 300 s before starting. Actual elapsed time is also
    limited to 300 s, including feedback slowdown. An overrun returns
    replay_duration_exceeded. The clip stays available.
-   Alignment to the first frame is limited to 0.15 rad/s. Speed requests
+   Alignment to the first frame is limited to 0.40 rad/s. Speed requests
    during alignment take effect on the trajectory. Recorded, loaded and
    commanded positions must satisfy the SDK joint limits.
    Tracking error above 0.09 rad progressively slows the path clock to
@@ -686,7 +686,7 @@ joint limit in the SDK table is right shoulder roll (0.0873 rad versus
 position check, not collision clearance. The trial velocity caps are
 0.5 rad/s on `waist_roll_joint` (conservative lateral balance bound), 1.0 rad/s
 on `waist_yaw_joint` and 1.5 rad/s on the eight arm joints (below the SDK arm
-maximum of 22 rad/s). Approach across all ten joints is limited to 0.15 rad/s.
+maximum of 22 rad/s). Approach across all ten joints is limited to 0.40 rad/s.
 With the Q1 SDK default pure-position PD gains (`stiffness=20.0`,
 `damping=3.0`, `velocity=0`), steady damping lag at joint speed `v` is at
 least `(kd/kp) * v = 0.15 * v` rad before feedback delay or gravity sag.

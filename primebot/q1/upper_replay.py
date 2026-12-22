@@ -28,6 +28,7 @@ TICK_TIMEOUT_NS = 100_000_000
 VELOCITY = 1.5  # Maximum retimed arm joint speed, rad/s
 WAIST_ROLL_VELOCITY = .5  # rad/s, conservative lateral balance cap for waist_roll_joint
 WAIST_YAW_VELOCITY = 1.0  # rad/s, torso rotation cap for waist_yaw_joint
+APPROACH_VELOCITY = .40  # rad/s, smooth alignment speed to the first recorded frame
 JOINT_VELOCITIES = (WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY) + (VELOCITY,) * 8
 DEFAULT_REPLAY_DIR = "/opt/phanthy-motus/data/q1_replays"
 NS = 1_000_000_000
@@ -465,7 +466,7 @@ class UpperReplay:
                 check_limits(UPPER, pose)
                 play_frames = (frames if len(frames[0][1]) == len(UPPER)
                                else [(t, pose[:2] + q) for t, q in frames])
-                approach_ns = math.ceil(distance(pose, play_frames[0][1]) * NS / .15)
+                approach_ns = math.ceil(distance(pose, play_frames[0][1]) * NS / APPROACH_VELOCITY)
                 caps = segment_caps(play_frames)
                 required_s = approach_ns / NS + sum(
                     (play_frames[i][0] - play_frames[i - 1][0]) / (NS * min(ReplayTempo.MIN_SCALE, caps[i]))
@@ -594,8 +595,8 @@ class UpperReplay:
                 # Limit the alignment portion too. Do not advance into the
                 # recorded path when the current alignment target is behind.
                 room = max(0., HOLD_ENTER - prior_error)
-                if (self.start_ns - previous) * .15 / NS > room:
-                    self.path_anchor = min(self.path_anchor, previous + int(room * NS / .15))
+                if (self.start_ns - previous) * APPROACH_VELOCITY / NS > room:
+                    self.path_anchor = min(self.path_anchor, previous + int(room * NS / APPROACH_VELOCITY))
             self.last = now
             self._advance_path(previous, pose)
             pos = self.cursor
