@@ -620,6 +620,9 @@ class TeleopControl:
                             round(min(h_hi, max(h_lo, max(prev - self.max_hw_step_deg, min(prev + self.max_hw_step_deg, q)))), 3)
                             for q, prev, h_lo, h_hi in zip(q_deg, last_target, hard_lo, hard_hi)
                         )
+                        if any(abs(c - q) > 1e-3 for c, q in zip(clamped, q_deg)):
+                            pos, rot, _ = self._kin.fk_and_jacobian(np.radians(clamped))
+                            tgt_pos, tgt_rot = pos.copy(), rot.copy()
                         self._target_pos, self._target_rot = tgt_pos, tgt_rot
                         self.twist = applied
                         self.guards = guards
@@ -673,9 +676,11 @@ class TeleopControl:
         return {'state': 'disarmed', 'reason': reason, 'hold_submitted': attempted, 'hold_error': None}
 
     def _send_hw_gripper(self, driver, width_mm):
+        from agilex.piper.monitor import fresh_gripper
         with driver._send_lock:
             self._check_hw_active()
             grip = driver.get_gripper()
+            fresh_gripper(grip)
             if not grip.enabled or grip.error_code:
                 raise RuntimeError('Gripper must be enabled and fault-free before hardware gripper control.')
             low, high = driver.gripper_range()
@@ -723,7 +728,7 @@ class TeleopControl:
                 return
             now = monotonic_ns()
             try:
-                if len(raw) > contract.MAX_WIRE_BYTES:
+                if not isinstance(raw, str) or len(raw.encode('utf-8')) > contract.MAX_WIRE_BYTES:
                     raise ValueError('oversize')
                 frame = _validate(json.loads(raw), self.clock, now)
             except (ValueError, TypeError, OverflowError, RecursionError):
@@ -749,13 +754,13 @@ class TeleopControl:
             if not held and not frame['active']:
                 self.state, self.released, self.twist, self._hw_target_twist = 'ready', True, (0.0,) * 6, (0.0,) * 6
                 self.guards, self.limited_joints, self.boost_active = [], [], False
-                if self._hw_state not in ('armed', 'streaming'):
+                if self._hw_state not in ('armed', 'streaming', 'disarming'):
                     self._sync_target()
                 return
             if not held:
                 self.state, self.twist, self._hw_target_twist = 'ready', (0.0,) * 6, (0.0,) * 6
                 self.guards, self.limited_joints, self.boost_active = [], [], False
-                if self._hw_state not in ('armed', 'streaming'):
+                if self._hw_state not in ('armed', 'streaming', 'disarming'):
                     self._sync_target()
                 if self.released:
                     return
@@ -785,6 +790,10 @@ class TeleopControl:
                 boost_linear=self.boost_lin,
                 boost_angular=self.boost_ang,
             )
+
+            if self._hw_state == 'disarming':
+                self._hw_target_twist = (0.0,) * 6
+                return
 
             # Hardware mode: keep ROS callback strictly non-blocking; 20Hz worker performs IK & CAN writes.
             if self._hw_state in ('arming', 'armed', 'streaming'):
@@ -844,6 +853,18 @@ class TeleopControl:
             }
 
     def dispatch(self, action, args):
+        allowed = {
+            'start': {'input_topic'},
+            'arm': {'workspace_clear', 'take_control'},
+            'disarm': set(),
+            'info': set(),
+            'stop': set(),
+        }
+        if action not in allowed:
+            raise ValueError('Unsupported teleop_control action')
+        extra = set(args) - allowed[action] - {'_tool_name', 'action', 'instance_id'}
+        if extra:
+            raise ValueError(f'Unsupported parameter(s) for teleop_control {action}: {sorted(extra)}')
         if action == 'stop':
             self.stop()
             with self.lock:
@@ -853,8 +874,6 @@ class TeleopControl:
             return self._arm(args)
         if action == 'disarm':
             return self.disarm()
-        if action not in ('start', 'info'):
-            raise ValueError('Unsupported teleop_control action')
         if action == 'start':
             with self.lock:
                 self._bind(args.get('input_topic'))

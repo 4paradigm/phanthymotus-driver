@@ -625,3 +625,66 @@ def test_invalid_teleop_config_rejected(bad_cfg):
     config = {**config, 'teleop_control': {**config['teleop_control'], **bad_cfg}}
     with pytest.raises(ValueError):
         pad.TeleopControl(SimpleNamespace(ctx_core=object(), executor_core=Mock()), config)
+
+
+def test_hardware_gripper_rejects_stale_feedback(monkeypatch):
+    env = _make_hw_env(monkeypatch, extra_teleop={'hardware_gripper_enabled': True})
+    try:
+        env.sdk.gripper_enabled = True
+        orig_gripper = env.sdk.GetArmGripperMsgs
+        stale_msg = orig_gripper()
+        stale_msg.time_stamp = 0.0
+        monkeypatch.setattr(env.sdk, 'GetArmGripperMsgs', lambda: stale_msg)
+
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.feed(True, buttons_override={'circle': True})
+        aborted = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'])
+        assert 'stale' in aborted['hardware_reason'].lower() or '0.5' in aborted['hardware_reason']
+        assert aborted['hold_submitted'] is True
+        assert [c for c in env.sdk.calls if c[0] == 'gripper'] == []
+    finally:
+        env.cleanup()
+
+
+def test_receive_blocks_dry_run_while_disarming_and_dispatch_rejects_extra_args(monkeypatch):
+    bundle, feed, _, node, ros = _make_preview(monkeypatch)
+    try:
+        card = next(iter(bundle.plugins))
+        with pytest.raises(ValueError, match='Unsupported parameter'):
+            bundle.dispatch(pad.NAME, {'action': 'info', 'typo': 1})
+        with pytest.raises(ValueError, match='Unsupported parameter'):
+            bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True, 'extra': 1})
+
+        ready = feed(False)
+        joints_before = list(ready['simulated_joints_deg'])
+        with card.lock:
+            card._hw_state = 'disarming'
+        out = feed(True, {'ly': 1.0})
+        assert out['simulated_joints_deg'] == joints_before
+        assert out['state'] != 'preview'
+        with card.lock:
+            card._hw_state = 'disarmed'
+    finally:
+        bundle.stop_all()
+        node.destroy_node.assert_called_once()
+        ros.executor_core.remove_node.assert_called_once_with(node)
+
+
+def test_hardware_step_clamp_syncs_target_without_windup(monkeypatch):
+    import numpy as np
+
+    env = _make_hw_env(monkeypatch, extra_teleop={'max_hardware_step_deg': 0.1})
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.feed(True, {'ly': 1.0})
+        _wait_info(env, lambda s: s['hardware_state'] == 'streaming' and s['applied_frames'] >= 5)
+        with env.card.lock:
+            fk_pos, _, _ = env.card._kin.fk_and_jacobian(np.radians(env.card.joints))
+            drift = float(np.linalg.norm(env.card._target_pos - fk_pos))
+        assert drift < 1e-3
+    finally:
+        env.cleanup()
