@@ -254,7 +254,8 @@ class GasSensorPlugin:
             if sock is not None:
                 sock.close()
             return {"state": "error", "error": "gas relay unavailable"}
-        return self._info()
+        with self.lock:
+            return self._info()
 
     def stop(self):
         with self.lifecycle_lock:
@@ -276,7 +277,7 @@ class GasSensorPlugin:
                 self.worker = None
                 self.sample = None
                 self.received_mono = None
-                needs_publish = worker is not None
+                needs_publish = worker is not None or self._stop_needs_publish
                 self._stop_needs_publish = needs_publish
 
             if needs_publish:
@@ -285,6 +286,7 @@ class GasSensorPlugin:
                 except Exception:
                     with self.lock:
                         self.error = "gas stopped state publication failed"
+                        self._stop_needs_publish = True
                     return {**self._info(), "error": self.error}
 
             with self.lock:
