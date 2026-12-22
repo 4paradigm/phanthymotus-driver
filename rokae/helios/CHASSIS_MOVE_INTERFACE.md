@@ -42,11 +42,19 @@ The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the work
 
 | Direction | `scale` | `accel` | `decel` | `lag_s` |
 |---|---|---|---|---|
-| `forward`, `backward` | 1.0 | 0.34 m/s² | 1.35 m/s² | 0.18 |
-| `left`, `right` | 1.0 | 0.36 m/s² | 1.35 m/s² | 0.20 |
-| `turn_left`, `turn_right` | 1.08 | 60°/s² | 380°/s² | 0.24 |
+| `forward`, `backward` | 1.0 | 0.34 m/s² | 1.35 m/s² | 0.53 |
+| `left`, `right` | 1.0 | 0.36 m/s² | 1.35 m/s² | 0.34 |
+| `turn_left`, `turn_right` | 1.08 | 60°/s² | 380°/s² | 0.61 |
 
-These are estimates, not a finished calibration: they are fitted to the robot moves of 2026-12-03 and 2026-12-14 (1 m/s × 1 s forward and left; 10, 30, 90 and 180°/s), made with earlier versions of this card. `backward` and `right` had no usable run and take the opposite direction's values. The model reproduces the forward and left runs within 2 cm and the 180°/s turns within 6°, but the 90°/s turns only within 9°.
+These are estimates, not a finished calibration. The ramp is fitted to the robot moves of 2026-12-03 and 2026-12-14, made with earlier versions of this card. `lag_s` is fitted to the first moves with this version (2026-12-21, `release.261222.065d5fa`), which ended too far with the earlier estimates of 0.18, 0.20 and 0.24:
+
+| Move | Runs | Localization | Tape / protractor |
+|---|---|---|---|
+| 1 m/s × 1 s forward | 2 | 143 cm, 127 cm | 126 cm |
+| 1 m/s × 1 s left | 1 | 113 cm | 115 cm |
+| 90°/s × 1 s left | 1 | 126° | 135° |
+
+`lag_s` therefore also covers how late the start is detected. The forward value is the mean of two runs that differ by 16 cm at the same command time, and the turn follows localization. `backward`, `right` and `turn_right` have no run of their own and take the opposite direction's values; no speed other than these has been measured with this version.
 
 **Measured error.** `error: [[speed, error], ...]` per direction holds what was measured on the floor at a commanded speed: measured minus requested travel, in m or degrees, positive when the base went too far. It is taken off the travel before the time is computed: interpolated between speeds, proportional to the speed below the first point, constant above the last, and never more than half the travel. If a repeat still shows an error, add it to the entry.
 
@@ -79,6 +87,7 @@ Terminal ACP results and `info.last_move` include:
 - `stop_reason`: `time_elapsed`, `cancelled`, `chassis_exception …`, `timeout`, `speed_command_failed`, `speed control not acquired`, `stop_unconfirmed`;
 - `requested_duration_s`, `applied_duration_s` (from the first motion), `published_duration_s` (including the wake-up), `start_delay_s`, `start_reason` (`moving`, `grace`, `no_feedback`), `calibration` (the direction used);
 - `target`, `moved` and `error` (`forward_m`, `left_m`, `yaw_deg` in the starting body frame) with `pose_source`: localization when healthy, otherwise wheel odometry, which reads turns in place about 11 % short;
+- the container log has one `trace <source> time:progress …` line per pose source and move (20 Hz at most, first and last 8 s; seconds since the first command, metres or degrees along the move), written after the base has been released;
 - `settled` (still within 3 mm / 0.3° for 0.4 s, at most 6 s), `expected_peak_speed`, `peak_speed` and `coast` along the move (m, m/s or degrees, degrees/s), `commands_sent`, `max_command_gap_s`, `stop_confirmed`.
 
 An external tape or protractor measurement remains the acceptance reference.

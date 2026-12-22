@@ -130,14 +130,14 @@ def test_command_time_is_the_duration_for_an_ideal_base():
 
 
 def test_command_time_reproduces_the_field_moves_the_defaults_were_fitted_to():
-    # (command time from the first motion, commanded speed, measured travel). The clock of the
-    # 2026-12-14 logs started at 1 cm / 1.5 deg on ~0.15 s late localization; both are added back.
-    for seconds, speed, travel, direction, unit in (
-            (2.16, 1.0, 1.17, "forward", 1), (1.24, 1.0, 0.43, "forward", 1), (2.06, 1.0, 1.17, "left", 1),
-            (2.05, 180, 179.7, "turn_left", 1), (36.0, 10, 390, "turn_left", 1)):
+    # (command time from the first motion, commanded speed, travel measured by localization). The
+    # two forward runs of 2026-12-21 differ by 16 cm at the same command time.
+    for seconds, speed, travel, direction in (
+            (1.988, 1.0, 1.434, "forward"), (1.988, 1.0, 1.269, "forward"), (1.894, 1.0, 1.131, "left"),
+            (1.37, 90, 126.1, "turn_left"), (36.0, 10, 390, "turn_left")):
         c = CALIBRATION[direction]
         predicted = travelled(seconds, speed * c["scale"], c["accel"], c["decel"], c["lag_s"])
-        assert predicted == pytest.approx(travel, rel=0.05)
+        assert predicted == pytest.approx(travel, rel=0.07)
 
 
 @pytest.mark.parametrize("twist,direction", [
@@ -227,6 +227,32 @@ def test_the_applied_time_is_published_to_the_loop_accuracy():
     assert zero - moving[0] == pytest.approx(result["published_duration_s"], abs=1e-3)
     assert result["published_duration_s"] == pytest.approx(
         result["start_delay_s"] + result["applied_duration_s"], abs=0.01)
+
+
+def test_the_trace_keeps_the_progress_of_both_sources_for_calibration():
+    sim = Sim(wake_s=1.0, odom_yaw_scale=0.89)
+    loop = bd.OpenLoop(sim.feedback, sim.send, lambda waking=False: None, threading.Event(), 0, 0, 30, 3,
+                       CALIBRATION, clock=lambda: sim.now, sleep=sim.sleep)
+    _, result = loop.run(1000)
+    lines = {line.split()[1]: [tuple(map(float, p.split(":"))) for p in line.split()[2:]]
+             for line in loop.trace_lines()}
+    assert set(lines) == {"localization", "odometry"}
+    for source, scale in (("localization", 1), ("odometry", 0.89)):
+        times, progress = zip(*lines[source])
+        assert list(times) == sorted(times) and progress[0] == pytest.approx(0, abs=0.01)
+        assert times[-1] > result["published_duration_s"]  # the coast is in the trace
+        assert progress[-1] == pytest.approx(sim.moved()[2] * scale, abs=0.5)
+        assert min(b - a for a, b in zip(times, times[1:])) >= bd.TRACE_PERIOD_S - 0.011
+
+
+def test_the_trace_of_a_long_move_is_bounded():
+    sim = Sim()
+    loop = bd.OpenLoop(sim.feedback, sim.send, lambda waking=False: None, threading.Event(), 0.2, 0, 0, 60,
+                       CALIBRATION, clock=lambda: sim.now, sleep=sim.sleep)
+    loop.run(1000)
+    head, tail = loop.trace["odometry"]
+    assert (len(head), len(tail)) == (bd.TRACE_SAMPLES, bd.TRACE_SAMPLES)
+    assert head[0][0] < 0.1 and tail[-1][0] > 59
 
 
 def test_steering_while_waking_does_not_start_the_clock():
@@ -576,3 +602,5 @@ def test_worker_process_runs_the_move_and_reports_on_the_pipe(tmp_path):
     assert result["stop_confirmed"] is True and result["pose_source"] == "localization"
     assert abs(result["moved"]["forward_m"] - 0.2) < 0.03
     assert b"[base_drive pid=" in proc.stdout and b'{"status"' not in proc.stdout
+    # Written after the finish line, so that logging never delays the stop.
+    assert 0 < proc.stdout.index(b"] finish ") < proc.stdout.index(b"] trace ")

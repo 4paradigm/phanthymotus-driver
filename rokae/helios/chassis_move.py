@@ -39,13 +39,14 @@ OVERHEAD_S = 40.0
 MOVE_MAX_DURATION_S = MOVE_COMPLETION_TIMEOUT_S - 2 * STOP_GRACE_S - OVERHEAD_S - 15.0
 
 # Per direction: scale = actual / commanded cruise speed, accel and decel in m/s^2 or deg/s^2,
-# lag_s = delay from the zero command to braking. Estimates fitted to the 2026-12-03 and
-# 2026-12-14 field moves (1 m/s x 1 s; 10, 30, 90 and 180 deg/s); backward and right have no
-# usable run of their own and take the forward and left values. error = [[speed, error], ...]:
+# lag_s = delay from the zero command to braking plus how late the start is detected. The ramp is
+# fitted to the 2026-12-03 and 2026-12-14 field moves, lag_s to the first moves with this worker
+# (2026-12-21: 1 m/s x 1 s forward twice and left once, 90 deg/s x 1 s left once); backward and
+# right take the opposite direction's values. error = [[speed, error], ...]:
 # measured minus requested travel (m or deg) at a commanded speed, ascending; it is compensated.
-_STRAIGHT = {"scale": 1.0, "accel": 0.34, "decel": 1.35, "lag_s": 0.18, "error": []}
-_LATERAL = {"scale": 1.0, "accel": 0.36, "decel": 1.35, "lag_s": 0.20, "error": []}
-_TURN = {"scale": 1.08, "accel": 60.0, "decel": 380.0, "lag_s": 0.24, "error": []}
+_STRAIGHT = {"scale": 1.0, "accel": 0.34, "decel": 1.35, "lag_s": 0.53, "error": []}
+_LATERAL = {"scale": 1.0, "accel": 0.36, "decel": 1.35, "lag_s": 0.34, "error": []}
+_TURN = {"scale": 1.08, "accel": 60.0, "decel": 380.0, "lag_s": 0.61, "error": []}
 CALIBRATION = {"forward": _STRAIGHT, "backward": _STRAIGHT, "left": _LATERAL, "right": _LATERAL,
                "turn_left": _TURN, "turn_right": _TURN}
 CALIBRATION_ENV = "HELIOS_BASE_DRIVE_CALIBRATION"

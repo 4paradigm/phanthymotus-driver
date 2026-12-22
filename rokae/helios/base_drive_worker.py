@@ -16,7 +16,7 @@ import json
 import math
 import sys
 import time
-from collections import namedtuple
+from collections import deque, namedtuple
 
 from rokae.helios import relative_move_worker as shared
 from rokae.helios.relative_move_worker import RATE_HZ, WAKE_MAX_S, WAKE_S, Stopped, rotate
@@ -38,6 +38,7 @@ JUMP_INTERVALS_S = 0.3  # pose jump limit widened by this much travel at the com
 # Settling after zero: still within these bounds for SETTLE_WINDOW_S, at most SETTLE_LIMIT_S.
 SETTLE_M, SETTLE_RAD = 0.003, math.radians(0.3)
 SETTLE_WINDOW_S, SETTLE_LIMIT_S = 0.4, 6.0  # 3 m/s coasts several seconds
+TRACE_PERIOD_S, TRACE_SAMPLES = 0.05, 160  # logged for calibration: first and last 8 s of a move
 
 # axis, unit direction (linear) or sign (angular), calibration direction, command time from the
 # first motion and the highest speed the base should reach (SI, radians).
@@ -123,6 +124,8 @@ class OpenLoop:
         self.start_delay = self.start_reason = None
         self.published_s = self.peak = 0.0
         self.zero_progress = None
+        self.trace = {}  # source: (first samples, last samples) of (s since the first command, progress)
+        self.first = None
         self.settled = False
         self.stats = {"commands_sent": 0, "max_command_gap_s": 0.0}
 
@@ -145,7 +148,7 @@ class OpenLoop:
         return status, self.result(reason)
 
     def _stream(self, deadline):
-        first = last_sent = self.clock()
+        first = last_sent = self.first = self.clock()
         end = None  # time to zero the speed, known once the base has started
         while True:
             now = self.clock()
@@ -158,6 +161,7 @@ class OpenLoop:
             if now > deadline:
                 raise Stopped("timeout")
             speed = self._speed()
+            self._record()
             if end is None:
                 started = self._started(speed, now, first)
                 if started is not None:
@@ -207,6 +211,26 @@ class OpenLoop:
                 return speed
         return None
 
+    def _record(self):
+        """Keep the progress of every source for the log; never used to end or steer the move."""
+        for source, origin in self.origins.items():
+            with self.feedback.lock:
+                sample = self.feedback.poses.get(source)
+            if sample is None:
+                continue
+            head, tail = self.trace.setdefault(source, ([], deque(maxlen=TRACE_SAMPLES)))
+            kept = tail or head
+            at = sample[4] - self.first
+            if kept and at < kept[-1][0] + TRACE_PERIOD_S - 1e-6:
+                continue
+            (head if len(head) < TRACE_SAMPLES else tail).append((at, self._progress(relative(origin, sample[:3]))))
+
+    def trace_lines(self):
+        """One "time:progress" line per source, in s since the first command and m or degrees."""
+        scale = 1.0 if self.plan.axis == "linear" else math.degrees(1)
+        return [f"trace {source} " + " ".join(f"{t:.2f}:{p * scale:.3f}" for t, p in [*head, *tail])
+                for source, (head, tail) in self.trace.items()]
+
     def _started(self, speed, now, first):
         """When the base started to follow the command, or None while it has not."""
         axis, peak = self.plan.axis, self.plan.peak
@@ -243,6 +267,7 @@ class OpenLoop:
         while self.clock() - since < SETTLE_LIMIT_S:
             if self.stop.is_set() or not self.send(0.0, 0.0, 0.0) or not self._measure():
                 return
+            self._record()
             now, d = self.clock(), self.moved
             if anchor is None or math.hypot(d[0] - anchor[0], d[1] - anchor[1]) > SETTLE_M \
                     or abs(d[2] - anchor[2]) > SETTLE_RAD:
@@ -281,6 +306,7 @@ class OpenLoop:
 
 def main(host, port, vx, vy, vyaw_deg, duration_s, calibration, timeout_s, result_fd, mode="move"):
     shared.LOG_NAME = "base_drive"
+    loops = []
 
     def motion(feedback, exceptions, send, stop, deadline):
         loop = OpenLoop(feedback, send, exceptions.blocked, stop, vx, vy, vyaw_deg, duration_s,
@@ -288,8 +314,13 @@ def main(host, port, vx, vy, vyaw_deg, duration_s, calibration, timeout_s, resul
         log(f"start vx={vx} vy={vy} vyaw={vyaw_deg} duration={duration_s} "
             f"applied={loop.plan.command_s:.3f} calibration={loop.plan.direction} "
             f"budget={deadline - time.monotonic():.1f}s")
+        loops.append(loop)
         return loop.run(deadline - shared.RELEASE_RESERVE_S)
-    return shared.serve(host, port, timeout_s, result_fd, mode, motion)
+    code = shared.serve(host, port, timeout_s, result_fd, mode, motion)
+    for loop in loops:  # only now: writing the log must not delay the zero speed after a stop
+        for line in loop.trace_lines():
+            log(line)
+    return code
 
 
 if __name__ == "__main__":
