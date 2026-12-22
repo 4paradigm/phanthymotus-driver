@@ -16,6 +16,9 @@ worker:
 plugins:
   chest_panel:
     enabled: true
+  face:
+    enabled: true
+    custom: []
   ext_mic:
     enabled: true
   speaker:

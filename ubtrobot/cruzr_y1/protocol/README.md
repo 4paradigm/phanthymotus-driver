@@ -27,6 +27,13 @@ factory settings APK calls MoveTo(0.01) to open and MoveTo(-0.01) to close.
 These are factory command values, not independently measured angles. The
 driver does not expose the other generic servo methods.
 
+The Expresser (Express/GetStatus/SubscribeStatus) descriptor also comes from
+the installed motion-board hardware executable, where it is embedded as
+`rosanext/expression/grpc/expression.proto`. It drives the head expression
+screen; the device ID `expresser_face` was confirmed on the robot. The vendor
+service accepts any expression name and forwards it to the screen, so the face
+card checks names against its own allow-list before calling Express.
+
 The tablet's Android battery service is not the robot power source. The robot
 PowerManager battery level and charging fields have been read successfully;
 voltage/current/temperature are preserved as raw vendor fields until their

@@ -54,6 +54,8 @@ class NativeBackend:
     def call(self, method, params):
         if method.startswith('chest_panel.'):
             return self._chest_panel(method, params)
+        if method.startswith('face.'):
+            return self._face(method, params)
         if method.startswith('spatial.'):
             return self.spatial.call(method,params)
         if method in ('lift.status', 'lift.hold', 'lift.set_target'):
@@ -150,6 +152,21 @@ class NativeBackend:
             return self.factory.read()
         if method.startswith('camera.'):
             return self._camera(method, params)
+        raise RuntimeError('native_method_not_yet_available: '+method)
+
+    def _face(self, method, params):
+        # The vendor accepts any name and forwards it to the screen unchanged,
+        # so the card has already checked the name before this call.
+        service = 'rosanext.expression.grpc.Expresser'
+        device = {'device_id': 'expresser_face'}
+        if method == 'face.status':
+            reply = self.rpc.call('motion', service, 'GetStatus', device, timeout=2)
+            if 'value' not in reply:
+                raise RuntimeError('face_status_missing')
+            return reply['value']
+        if method == 'face.express':
+            self.rpc.call('motion', service, 'Express', {**device, 'what': params['expression']}, timeout=5)
+            return {'accepted': True}
         raise RuntimeError('native_method_not_yet_available: '+method)
 
     def _chest_panel(self, method, params=None):

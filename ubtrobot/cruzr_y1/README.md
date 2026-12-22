@@ -59,6 +59,17 @@
 
 Dockerfile只增加该卡片源文件，协议增加约1.2KB的Servo/BinarySensor裁剪描述，无新增依赖或apt/pip层。
 
+### face — 头部表情屏
+
+`show(expression)`、start/info/stop。按名称让头部表情屏显示一段循环播放的动画，直到被替换。`expression` 只接受允许列表中的名称：内置的 default（待机）、task_normal（任务进行中）、task_paused（任务暂停）、abnormal（异常提醒），以及配置项 `plugins.face.custom` 中列出的自定义表情。该卡片不产生机械运动，不需要confirm_motion。
+
+- 实现方式：运控板硬件服务上的原厂接口 `rosanext.expression.grpc.Expresser`（Express、GetStatus、SubscribeStatus），设备ID为 `expresser_face`，地址固定为运控板 `192.168.1.112:3000`。运控板通过USB让表情屏播放 `/oem/resource/<名称>.mp4`。接口定义来自运控板硬件程序内嵌的 `rosanext/expression/grpc/expression.proto`，已加入协议文件。
+- 原厂接口不检查名称：任何字符串都会被接受，并加上 `.mp4` 发给表情屏（2026-12-22 实测：不存在的名称、带扩展名的名称、空名称都返回成功）。因此卡片在调用前先核对允许列表，名单外的名称在驱动内拒绝。
+- 开机、充电、电量、急停、故障等画面由原厂自动切换，卡片不提供这些名称；读取到急停或故障状态时拒绝更换表情，以免覆盖安全提示。
+- 原厂的 GetStatus 在显示表情后仍报告 `idle`（实测），不能用来确认显示结果；info 如实返回该值，卡片以 Express 是否返回成功作为依据。
+- 自定义表情：用 H.264 编码的正方形 mp4（现有素材为 480×480、30fps、2–5 秒），通过运控板用 `adb push` 放入表情屏的 `/oem/resource`，然后把不带扩展名的文件名加入 `plugins.face.custom`。表情屏升级会重写该分区，自定义文件需要重新添加；添加前应备份 `/oem`。
+- 实机状态（2026-12-22）：在container模式下实测，内置表情和自定义动画都能显示；rosa模式下的可用性、重启后自定义文件是否保留、急停时的自动切换尚未验证。
+
 ### controlled_spatial — 与天轶对齐共有参数
 
 - `start_mapping(map_name,password,confirm_motion)`、`stop_mapping(confirm_motion)`；两者会切换底盘模式，必须显式确认。开始前要求底盘静止、无急停/故障且模式已知，记录原模式；StartMapping成功后调用EnterFreeDrive并确认自由推行。原先已自由推行则不改变模式。保存完成后仅在仍为本卡切入的自由推行且底盘静止时，按原模式调用Stop（自主）或Park（停车），并确认恢复；其他端已改模式时不覆盖。模式切换超时不重放，保留建图/恢复状态供info及stop_mapping重试；地图已保存后恢复失败，重试不会再次完成或保存地图。不要在正被推动时完成建图。模式交接本轮仅离线验证；reader重启会丢失内存中的交接记录，不能自动认领/恢复重启前的原厂任务。
