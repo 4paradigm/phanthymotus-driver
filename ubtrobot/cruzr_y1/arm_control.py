@@ -247,6 +247,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             raise ValueError('arm_control hold_limit_tolerance_deg must not be negative')
 
         self._joints_subscribed = False
+        self._release_after_move = False
         self.home_preset, self.home_preset_error = self._parse_home_preset(cfg.get('home_preset'))
 
         self.limits_rad: dict[str, tuple[float, float]] = {}
@@ -621,27 +622,24 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         if not left_updates and not right_updates:
             raise ValueError('at_least_one_arm_joint_required')
 
-        if self.mirror_signs is None:
-            current = self._read_current_joints(LEFT_ARM_JOINTS)
-            left_raw = [left_updates.get(n, current[n]) for n in LEFT_ARM_JOINTS]
-            left_cmd = set(left_updates)
-            left_val = self._validate_arm_target('left', LEFT_ARM_JOINTS, left_raw, left_cmd)
-            self._check_max_step('left', LEFT_ARM_JOINTS, left_val, current, left_cmd)
-            targets = {'left': left_val}
-            instruction = self._build_joint_instruction('left', targets)
-            side_out = 'left'
-        else:
-            current = self._read_current_joints(ALL_ARM_JOINTS)
-            left_raw = [left_updates.get(n, current[n]) for n in LEFT_ARM_JOINTS]
-            right_raw = [right_updates.get(n, current[n]) for n in RIGHT_ARM_JOINTS]
-            left_cmd, right_cmd = set(left_updates), set(right_updates)
-            left_val = self._validate_arm_target('left', LEFT_ARM_JOINTS, left_raw, left_cmd)
-            right_val = self._validate_arm_target('right', RIGHT_ARM_JOINTS, right_raw, right_cmd)
-            self._check_max_step('left', LEFT_ARM_JOINTS, left_val, current, left_cmd)
-            self._check_max_step('right', RIGHT_ARM_JOINTS, right_val, current, right_cmd)
-            targets = {'left': left_val, 'right': right_val}
-            instruction = self._build_joint_instruction('both', targets)
-            side_out = 'both'
+        # Send only the arms that were named, so the other arm gets no command.
+        requested = [
+            (arm_side, names, updates)
+            for arm_side, names, updates in (
+                ('left', LEFT_ARM_JOINTS, left_updates),
+                ('right', RIGHT_ARM_JOINTS, right_updates),
+            )
+            if updates
+        ]
+        current = self._read_current_joints(tuple(n for _, names, _ in requested for n in names))
+        targets = {}
+        for arm_side, names, updates in requested:
+            raw_values = [updates.get(n, current[n]) for n in names]
+            validated = self._validate_arm_target(arm_side, names, raw_values, set(updates))
+            self._check_max_step(arm_side, names, validated, current, set(updates))
+            targets[arm_side] = validated
+        side_out = 'both' if len(targets) == 2 else requested[0][0]
+        instruction = self._build_joint_instruction(side_out, targets)
 
         meta = {
             'action': 'move_separate',
@@ -649,6 +647,23 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             'target_deg': self._target_deg_from_targets(targets),
         }
         return instruction, meta
+
+    def _release_joints(self) -> None:
+        self.worker.call('joints.stop', owner=self.NAME)
+        with self.lock:
+            self._joints_subscribed = False
+
+    def _run(self, ident, instruction):
+        super()._run(ident, instruction)
+        with self.lock:
+            release = self._release_after_move and self.active is None
+            if release:
+                self._release_after_move = False
+        if release:
+            try:
+                self._release_joints()
+            except (ValueError, RuntimeError, WorkerError) as exc:
+                print(f'[arm_control] joint subscription release failed, stop again to retry: {exc}', flush=True)
 
     def dispatch(self, action, args):
         args = args or {}
@@ -658,21 +673,25 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         if action == 'stop':
             result = super().dispatch('stop', args)
             with self.lock:
+                if self.active is not None:
+                    # A move can outlive the stop request; keep feedback until it ends.
+                    self._release_after_move = self._joints_subscribed
+                    return result
                 subscribed = self._joints_subscribed
             if subscribed:
                 try:
-                    self.worker.call('joints.stop', owner=self.NAME)
+                    self._release_joints()
                 except (ValueError, RuntimeError, WorkerError) as exc:
                     if isinstance(result, dict) and result.get('state') == 'error':
                         return result
                     return {'state': 'error', 'error': str(exc), 'physical_state': 'subscription_stop_unconfirmed'}
-                with self.lock:
-                    self._joints_subscribed = False
             return result
 
         if action == 'start':
             if self.urdf_error or not self.limits_rad:
                 return {'state': 'error', 'error': 'arm_urdf_limits_unavailable:' + (self.urdf_error or 'missing')}
+            with self.lock:
+                self._release_after_move = False
             try:
                 self.worker.call('joints.start', owner=self.NAME)
             except (ValueError, RuntimeError, WorkerError) as exc:

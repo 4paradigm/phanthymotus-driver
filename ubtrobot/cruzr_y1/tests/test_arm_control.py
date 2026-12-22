@@ -525,6 +525,45 @@ class ArmControlTests(unittest.TestCase):
         self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
         self.assertEqual({'state': 'idle'}, card.dispatch('cancel', {}))
 
+    def test_stop_keeps_feedback_until_unstoppable_move_ends(self):
+        class StopIgnoringWorker(FakeArmWorker):
+            def call(self, method, **params):
+                if method == 'skills.stop':
+                    return {'action_id': params['action_id'], 'state': 'running', 'accepted': True}
+                return super().call(method, **params)
+
+        card, worker, gate, events, done = self._make_card(worker=StopIgnoringWorker(hold_running=True))
+        card.dispatch('start', {})
+        self.assertEqual('running', card.dispatch('move', {'side': 'left', 'wrist_pitch': 5.0, 'confirm_motion': True})['state'])
+        self.assertTrue(worker.started_event.wait(3.0))
+        card.dispatch('stop', {})
+        self.assertEqual({'arm_control'}, worker.joint_owners)
+        self.assertIsNotNone(card.dispatch('info', {})['current_deg'])
+
+        worker.release_event.set()
+        self.assertTrue(done.wait(3.0))
+        deadline = time.monotonic() + 3.0
+        while worker.joint_owners and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(set(), worker.joint_owners)
+
+    def test_move_separate_commands_only_the_named_arm(self):
+        for field, component, other_joint in (
+            ('l_wrist_pitch', 'left_arm', 'R_shoulder_roll_joint'),
+            ('r_wrist_pitch', 'right_arm', 'L_shoulder_roll_joint'),
+        ):
+            with self.subTest(field=field):
+                # The other arm reads outside its limits and must not matter.
+                worker = FakeArmWorker({other_joint: math.radians(10.0)})
+                card, worker, gate, events, done = self._make_card(worker=worker)
+                res = card.dispatch('move_separate', {field: 5.0, 'confirm_motion': True})
+                self.assertEqual('running', res['state'], res)
+                self.assertEqual(7, len(res['target_deg']))
+                self.assertTrue(done.wait(3.0))
+                inst = [p['instruction'] for m, p in worker.calls if m == 'skills.start'][-1]
+                self.assertEqual([component], inst['args']['component_names'])
+                self.assertEqual(7, len(inst['args']['goals'][0]))
+
     def test_home_unconfigured_rejected_preset_ignores_side_and_matches_gesture_timeout(self):
         card_none, worker_none, gate_none, _, _ = self._make_card(cfg={})
         self.assertIs(False, card_none.dispatch('start', {})['home_configured'])
