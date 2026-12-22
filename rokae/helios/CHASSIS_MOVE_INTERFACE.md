@@ -2,7 +2,7 @@
 
 ## Contract
 
-Same card contract as `agilex/bunker-mini` `base_drive`: `move` drives at a constant body twist for `duration_s` and stops; `stop_move` stops; `x-resource: base`; ACP completion for `move` and `stop_move`; `on_interrupt_motion` / `on_interrupt_all` call `stop_move`. `info` reports the limits, the motion switches, the coast calibration (deceleration and response delay), an unconfirmed-stop fault if any, and the last move's result.
+Same card contract as `agilex/bunker-mini` `base_drive`: `move` drives at a constant body twist for `duration_s` and stops; `stop_move` stops; `x-resource: base`; ACP completion for `move` and `stop_move`; `on_interrupt_motion` / `on_interrupt_all` call `stop_move`. `info` reports the limits, the motion switches, the calibration in use, an unconfirmed-stop fault if any, and the last move's result.
 
 | Parameter | Unit | Notes |
 |---|---|---|
@@ -17,7 +17,7 @@ Movement is off by default: `HELIOS_CHASSIS_MOTION_ENABLED=1` (or `chassis_motio
 curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo HELIOS_CHASSIS_MOTION_ENABLED=1 HELIOS_CHASSIS_ALLOW_LATERAL=1 bash -s -- <image>
 ```
 
-The `move` reply carries `action_id`, `expected_duration_s` (the worker budget plus 10 s; Core uses it as the dynamic completion wait) and `nominal_velocity_target` (speed × duration per axis). The static `x-completion.timeout` is 3600 s; the duration limit keeps the worker budget (40 s overhead + duration + 5 s extension) and stop grace inside it.
+The `move` reply carries `action_id`, `applied_duration_s` (the calibrated command time), `expected_duration_s` (the worker budget plus 10 s; Core uses it as the dynamic completion wait) and `nominal_velocity_target` (speed × duration per axis). The static `x-completion.timeout` is 3600 s; the duration limit keeps the worker budget (40 s overhead + the longer of requested and applied duration) and stop grace inside it.
 
 ## Execution
 
@@ -31,25 +31,57 @@ Each move runs `base_drive_worker.py` under the SDK's CPython 3.12 (`/opt/sdk-py
 
 The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the worker lifecycle: asynchronous `stop_move` confirmed by the worker, an unconfirmed-stop latch cleared only by a confirmed `stop_move` recovery, completions posted after the reply that carries the `action_id`. `base_drive` and `loco_relative_move` are linked in `main.py`: while one has a worker running or stopping, the other refuses `move`.
 
-## Endpoint correction
+## Open loop with calibration
 
-The move streams one constant twist at 50 Hz; it does not steer towards a pose. Its nominal endpoint is where that twist ends after `duration_s` in the starting body frame: speed × duration for a straight move, the end of the corresponding arc when translating and turning (`target`).
+`move` targets speed × `duration_s` (`target`; for a combined move, the end of the arc). It streams one constant twist at 50 Hz for a time fixed before the move and then zeroes. Feedback never ends or steers the move. This is the approach of the Q1 `loco` card, which measures the error per direction and changes the publish time; Q1 does so at one speed per direction (0.20 m/s, 45°/s). Helios accepts any speed, and accelerates slowly enough (1 m/s takes about 3 s) that the right time depends on speed and distance, so the calibration has two layers.
 
-**Progress axis.** The axis with more tolerance units to cover (3 cm for distance, 1.5° for yaw) decides the endpoint: yaw progress for turns and arcs, distance along the target direction for straight moves (`progress_axis`).
+**Base model.** From standstill the base ramps at `accel` to `scale` × the commanded speed `u`, follows the zero command `lag_s` late and brakes at `decel`. For a travel `S` the command time from the first motion is
 
-**Pose source.** Laser localization when healthy (status 0, confidence ≥ 0.5), otherwise wheel odometry. On the robot odometry reported 91° for a turn measured near 100° and missed the heading drift of a 1 m translation, so localization is preferred. If the active source drops out, the move continues on the other one from the last pose the active source delivered (`pose_source` becomes e.g. `localization+odometry`); with no fresh source the move ends on time only (`time_only`, no extension). Pose jumps latch the source as unusable for the move: more than 20 cm or 10° between samples, widened by 0.3 s of travel at the commanded speed (at 10 Hz a 180°/s turn steps ~18° per localization sample; with the fixed 10° limit fast turns lost localization mid-move on the robot).
+- `sqrt(2S / (accel · (1 + accel/decel))) − lag_s` if the base never reaches `u`,
+- `S/u + u/(2·accel) − u/(2·decel) − lag_s` otherwise.
 
-**Current progress and speed.** Localization arrives at 10 Hz and late, and a speed differenced from it is noisy (a 10°/s turn read 20°/s peaks on the robot). The worker therefore keeps a 40 Hz odometry track along the progress axis: the current progress is the last localization pose plus the odometry travelled since that pose was taken, matched by the samples' source stamps (`alignment: stamp`; by arrival time if the stamps do not overlap), and `localization_lag_s` reports the measured lag. Odometry is scaled to localization once the move has covered 10 cm / 5° (`odometry_scale`, bounded 0.8–1.25; turns in place read about 11 % short). Speed and acceleration come from a quadratic least-squares fit over the last 0.3 s of odometry (`speed_source: odometry`). Without odometry the speed falls back to localization samples over ≥ 0.2 s, carried forward at 0.4 m/s² / 45°/s² while below 90 % of the command.
+| Direction | `scale` | `accel` | `decel` | `lag_s` |
+|---|---|---|---|---|
+| `forward`, `backward` | 1.0 | 0.34 m/s² | 1.35 m/s² | 0.18 |
+| `left`, `right` | 1.0 | 0.36 m/s² | 1.35 m/s² | 0.20 |
+| `turn_left`, `turn_right` | 1.08 | 60°/s² | 380°/s² | 0.24 |
 
-**Stopping point.** After zero speed the base keeps going for a response delay `τ` (still accelerating, at the measured rate up to the command, if it was), then brakes at `a`: `coast = τ · (v + v_end) / 2 + v_end² / (2a)`. The speed is zeroed once progress plus one loop period of travel plus the coast reaches the nominal endpoint (`target_reached`). On the robot (2026-12-14) the former `v² / (2a)` model overshot 1 m/s × 1 s by 17 cm in both directions and missed 90°/s × 1 s turns by up to 10°: the coast grew with speed roughly linearly (0.8–0.9 s × v straight, 0.6–0.7 s × v turning), which a single deceleration cannot describe.
+These are estimates, not a finished calibration: they are fitted to the robot moves of 2026-12-03 and 2026-12-14 (1 m/s × 1 s forward and left; 10, 30, 90 and 180°/s), made with earlier versions of this card. `backward` and `right` had no usable run and take the opposite direction's values. The model reproduces the forward and left runs within 2 cm and the 180°/s turns within 6°, but the 90°/s turns only within 9°.
 
-**Coast calibration.** Defaults fitted to those moves: `chassis_linear_delay_s: 0.4`, `chassis_linear_decel_m_s2: 0.8`, `chassis_angular_delay_s: 0.3`, `chassis_angular_decel_deg_s2: 150`. After a completed move the worker holds zero speed until the pose is still (≤ 3 mm / 0.3° for 0.4 s, at most 6 s) and measures the coast from the zero point. If the speed was ≥ 0.05 m/s / 3°/s, the coast ≥ 5 mm / 0.3° and a single pose source was used, it returns `coast_sample`: `decel` from the slope of the odometry speed between 75 % and 25 % of its peak after zero (`decel_from: trace`; the current value if the trace is too short, `model`), and `delay_s` solved so that the model reproduces the measured coast (0–1.5 s). The card takes the first sample per axis as is and then averages with weight 0.5, bounded to 0.1–3 m/s², 5–360°/s² and 0–1.5 s, and passes the current values to the next worker. `info.deceleration` shows the current and default values and the sample counts; `chassis_decel_learning: false` disables learning. The calibration is kept in memory and resets when the driver restarts; copy settled values from `info.deceleration` into `config.yaml` to keep them.
+**Measured error.** `error: [[speed, error], ...]` per direction holds what was measured on the floor at a commanded speed: measured minus requested travel, in m or degrees, positive when the base went too far. It is taken off the travel before the time is computed: interpolated between speeds, proportional to the speed below the first point, constant above the last, and never more than half the travel. If a repeat still shows an error, add it to the entry.
 
-**Time limit.** The duration counts from the base's first measured motion (1 cm or 1.5°; the steerable wheels turn and idle motors wake first, 2.1–2.7 s on the robot), or after 5 s at most (`start_delay_s`, `start_reason`). If the endpoint is not reached by then, the command continues for `max(0.25 × duration, 1 s + speed / acceleration)`, at most 5 s (`extension_limit_s`), then stops with `time_limit`. The old `min(0.25 × duration, 1 s)` could not cover the acceleration of a 1 m/s × 1 s move.
+**Where to set it.** `chassis_calibration` in `config.yaml`, or `HELIOS_BASE_DRIVE_CALIBRATION` with the same mapping as JSON, which wins; both override single values. For example, 8 cm too far at 1 m/s forward and 4° short at 90°/s left:
+
+```bash
+HELIOS_BASE_DRIVE_CALIBRATION='{"forward":{"error":[[1.0,0.08]]},"turn_left":{"error":[[90,-4]]}}'
+```
+
+**Combined moves.** The axis with more tolerance units to cover (3 cm, 1.5°) selects the direction, and its command time applies to the whole twist. The other axis is not compensated.
+
+**When the clock starts.** The base wakes its motors and steers its wheels first (up to 2.7 s on the robot) and discards the command meanwhile. The clock starts when the base starts to follow the command: once its speed along the move reaches half the expected peak (at most 0.2 m/s or 20°/s), the measured ramp is extended back to standstill. A fixed 1.5° threshold started it up to 2 s early on the robot, because steering the wheels already turns the body. Wheel odometry is used here (40 Hz, quiet at rest), localization if there is none. If no motion is seen within 5 s the clock starts anyway (`grace`); without any feedback it starts at once (`no_feedback`).
+
+**Accuracy.** An open-loop move cannot correct a base that behaves differently from run to run. In simulation a calibrated base ends within 1 cm / 0.5°, but 10 % less acceleration (battery, floor, load) shortens 1 m/s × 1 s by 12 cm and 90°/s × 1 s by 10°. Slower moves are much less sensitive: 0.2 m/s × 5 s changes by 1 cm. Use `loco_relative_move` when the endpoint matters.
+
+### Calibration procedure
+
+Someone must watch the base, with room to overshoot. For each direction and speed that will be used:
+
+1. Run `move` three times, for example 1 m/s × 1 s, 0.5 m/s × 2 s or 90°/s × 1 s, and wait until the base is still.
+2. Measure the travel with a tape (or the turn with a protractor) from the same mark on the body. `error` in the result is the same quantity measured by localization.
+3. If the three runs agree, enter the mean error at that speed; if they scatter, the scatter is the limit of the open loop.
+4. If long moves are off in proportion to their duration, set `scale` to the steady speed over the commanded speed instead.
+5. Repeat once with the new values.
 
 ## Result
 
-Terminal ACP results and `info.last_move` include `stop_reason` (`target_reached`, `time_limit`, `time_only`, `cancelled`, `chassis_exception …`, `feedback…`, `speed control not acquired`, `stop_unconfirmed`), `pose_source`, `progress_axis`, `target`, `moved` and `error` (`forward_m`, `left_m`, `yaw_deg` in the starting body frame, from the pose source), `start_delay_s`, `start_reason`, `extension_s`, `extension_limit_s`, `settled`, `zero_progress`, `zero_speed`, `coast`, `decel_used`, `delay_used_s`, `coast_sample`, `speed_source`, `odometry_scale`, `alignment`, `localization_lag_s`, `peak_linear_m_s`, `peak_yaw_deg_s`, `commands_sent`, `max_command_gap_s` and `stop_confirmed`. `error` is measured by the pose source; an external tape / protractor measurement is still the acceptance reference.
+Terminal ACP results and `info.last_move` include:
+
+- `stop_reason`: `time_elapsed`, `cancelled`, `chassis_exception …`, `timeout`, `speed_command_failed`, `speed control not acquired`, `stop_unconfirmed`;
+- `requested_duration_s`, `applied_duration_s` (from the first motion), `published_duration_s` (including the wake-up), `start_delay_s`, `start_reason` (`moving`, `grace`, `no_feedback`), `calibration` (the direction used);
+- `target`, `moved` and `error` (`forward_m`, `left_m`, `yaw_deg` in the starting body frame) with `pose_source`: localization when healthy, otherwise wheel odometry, which reads turns in place about 11 % short;
+- `settled` (still within 3 mm / 0.3° for 0.4 s, at most 6 s), `expected_peak_speed`, `peak_speed` and `coast` along the move (m, m/s or degrees, degrees/s), `commands_sent`, `max_command_gap_s`, `stop_confirmed`.
+
+An external tape or protractor measurement remains the acceptance reference.
 
 ## Chassis prerequisites
 
@@ -59,4 +91,4 @@ The vendor controller accepts SDK speed only in auto mode. Vendor manual mode (`
 
 - The controller's own command timeout and whether obstacle avoidance applies during SDK speed control are not documented by the vendor (`122/2`, dynamic obstacle slow-down, was seen once and stops the move).
 - Charging interlock: the card does not refuse moves while charging.
-- The chassis acceleration used for extrapolation (0.4 m/s², 45°/s²) comes from the closed-loop card's tuning; turns at 60°/s and above should be measured on the robot.
+- The calibration defaults still have to be checked on the robot for every direction.
