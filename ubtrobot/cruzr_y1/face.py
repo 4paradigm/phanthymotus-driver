@@ -7,9 +7,11 @@ helper service on the motion board (face_helper/), not directly from here.
 import json
 import os
 import re
+import tempfile
 import threading
 import urllib.error
 import urllib.request
+from common import file_intake
 from common.vendor_runtime import tool, action_schema
 
 # Every animation the vendor ships on the screen, by its English name. All of
@@ -25,7 +27,8 @@ MEANING = {'default': 'standby', 'task_normal': 'task in progress', 'task_paused
 NAME = re.compile(r'[a-z0-9_]{1,32}')
 NAME_RULE = '名称只能由小写字母、数字和下划线组成，长度 1 到 32，且不能与已有表情重名'
 MAX_BYTES = 2 * 1024 * 1024
-UPLOAD_DIR = os.environ.get('FILE_INTAKE_DIR', '/work/uploads')
+# The directory the upload endpoint writes into, taken from the module that owns it.
+UPLOAD_DIR = file_intake.DEFAULT_BASE_DIR
 REGISTRY_FILE = os.environ.get('CRUZR_Y1_FACE_REGISTRY', '/opt/phanthy-motus/data/cruzr_y1/face-custom.json')
 TOKEN_FILE = os.environ.get('CRUZR_Y1_FACE_HELPER_TOKEN_FILE',
                             '/opt/phanthy-motus/data/cruzr_y1/face-helper.token')
@@ -159,12 +162,23 @@ class FacePlugin:
         return sorted(name for name in names if isinstance(name, str) and NAME.fullmatch(name) and name not in BUILTIN)
 
     def _write(self, names):
-        """Replace the list in one step, so a reader never sees it half written."""
-        os.makedirs(os.path.dirname(self.registry_file), exist_ok=True)
-        temporary = self.registry_file + '.tmp'
-        with open(temporary, 'w') as handle:
-            json.dump(sorted(names), handle)
-        os.replace(temporary, self.registry_file)
+        """Replace the list in one step and force it to disk, so that a power cut
+        can never leave the file empty."""
+        folder = os.path.dirname(self.registry_file)
+        os.makedirs(folder, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=folder, prefix='.face-custom-', suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'w') as handle:
+                json.dump(sorted(names), handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.registry_file)
+        except BaseException:
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
+            raise
 
     @property
     def allowed(self):
@@ -235,7 +249,10 @@ class FacePlugin:
             return {'state': 'idle', 'expressions': self.catalog()}
         if action in ('start', 'info'):
             try:
-                expressing = self.worker.call('face.status').get('expressing')
+                status = self.worker.call('face.status')
+                if not isinstance(status, dict):
+                    raise RuntimeError('face_status_invalid')
+                expressing = status.get('expressing')
             except Exception as exc:
                 return {'state': 'error', 'error': str(exc)}
             if action == 'start':
@@ -314,7 +331,12 @@ class FacePlugin:
                         # forget it instead of refusing forever.
                         if str(exc) != 'face_helper_rejected:not_installed_by_helper':
                             raise
-                        if expression in (helper('GET', '').get('files') or []):
+                        # Only a listing that actually came back can say the
+                        # file is absent; anything else keeps the entry.
+                        listing = helper('GET', '')
+                        if listing.get('ok') is not True or not isinstance(listing.get('files'), list):
+                            raise RuntimeError('face_screen_listing_unavailable') from None
+                        if expression in listing['files']:
                             raise RuntimeError('face_file_on_screen_but_not_tracked_by_helper') from None
                         gone_earlier = True
                     else:

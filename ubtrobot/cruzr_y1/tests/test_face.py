@@ -285,6 +285,15 @@ class FaceCardTests(FaceCase):
         self.assertEqual(('completed', 'zz_gone', 'file_was_already_off_the_screen'),
                          (result['state'], result['deleted'], result['note']))
         self.assertEqual(['zz_stranded'], card.registered())
+        # A listing that did not come back as a list of files proves nothing:
+        # the entry stays.
+        for listing in ((200, b'not json'), (200, {'ok': True, 'files': 'default'}), (200, {'files': ['zz_stranded']})):
+            with self.subTest(listing=listing):
+                FakeHelper.replies = {('DELETE', '/face/files/zz_stranded'): (409, {'ok': False, 'error': 'not_installed_by_helper'}),
+                                      ('GET', '/face/files'): listing}
+                result = self.card().dispatch('delete', {'target': 'zz_stranded'})
+                self.assertEqual(('error', 'face_screen_listing_unavailable'), (result['state'], result['error']))
+                self.assertEqual(['zz_stranded'], self.card().registered())
 
     def test_a_delete_whose_list_update_fails_can_be_repeated(self):
         # The file is already off the screen; refusing the retry forever would
@@ -361,6 +370,16 @@ class FaceCardTests(FaceCase):
                 self.assertEqual([], card.registered())
                 self.assertEqual([], [method for method, _ in card.worker.calls if method == 'face.express'])
 
+    def test_a_power_cut_while_the_list_is_saved_cannot_leave_it_empty(self):
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_kept'], handle)
+        card = self.card()
+        with patch.object(face.json, 'dump', side_effect=OSError('power cut')):
+            with self.assertRaises(OSError):
+                card._write(['zz_kept', 'zz_new'])
+        self.assertEqual(['zz_kept'], card.registered())
+        self.assertEqual([], [name for name in os.listdir(os.path.dirname(self.registry)) if name.startswith('.face-custom-')])
+
     def test_concurrent_uploads_keep_every_name(self):
         path = self.uploaded(mp4())
         card = self.card()
@@ -431,7 +450,7 @@ class FaceCardTests(FaceCase):
         for action in ('start', 'info'):
             with self.subTest(action=action):
                 result = card.dispatch(action, {})
-                self.assertEqual(('error', "'NoneType' object has no attribute 'get'"), (result['state'], result['error']))
+                self.assertEqual(('error', 'face_status_invalid'), (result['state'], result['error']))
 
     def test_an_upload_whose_registry_entry_cannot_be_written_is_taken_back_off_the_screen(self):
         # A file on the screen that the card does not list could never be
