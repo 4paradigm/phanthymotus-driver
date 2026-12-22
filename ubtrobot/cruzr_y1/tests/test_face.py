@@ -300,10 +300,13 @@ class FaceCardTests(FaceCase):
                 card = self.card(safety=safety)
                 result = card.dispatch('upload', {'file': path, 'name': 'zz_demo'})
                 self.assertEqual(('completed', False), (result['state'], result['shown']))
+                self.assertTrue(result['warning'].startswith('face_not_shown:face_safety_'))
                 self.assertEqual(['zz_demo'], card.registered())
                 with open(self.registry, 'w') as handle:
                     json.dump(['zz_demo'], handle)
-                self.assertEqual('completed', card.dispatch('delete', {'target': 'zz_demo'})['state'])
+                result = card.dispatch('delete', {'target': 'zz_demo'})
+                self.assertEqual('completed', result['state'])
+                self.assertTrue(result['warning'].startswith('face_default_not_shown:face_safety_'))
                 self.assertEqual([], card.registered())
                 self.assertEqual([], [method for method, _ in card.worker.calls if method == 'face.express'])
 
@@ -361,12 +364,37 @@ class FaceCardTests(FaceCase):
         card = FacePlugin({'registry_file': self.registry}, remote)
         result = card.dispatch('upload', {'file': path, 'name': 'zz_demo'})
         self.assertEqual(('completed', 'zz_demo', False), (result['state'], result['expression'], result['shown']))
-        self.assertEqual('face_show_failed:worker_unavailable', result['warning'])
+        self.assertEqual('face_not_shown:worker_unavailable', result['warning'])
         self.assertEqual(['zz_demo'], card.registered())
         result = card.dispatch('delete', {'target': 'zz_demo'})
         self.assertEqual(('completed', 'zz_demo'), (result['state'], result['deleted']))
-        self.assertEqual('face_reset_failed:worker_unavailable', result['warning'])
+        self.assertEqual('face_default_not_shown:worker_unavailable', result['warning'])
         self.assertEqual([], card.registered())
+
+    def test_start_and_info_report_a_status_they_cannot_read_instead_of_raising(self):
+        remote = worker()
+        answer = remote.call.side_effect
+        remote.call.side_effect = lambda method, **params: None if method == 'face.status' else answer(method, **params)
+        card = FacePlugin({'registry_file': self.registry}, remote)
+        for action in ('start', 'info'):
+            with self.subTest(action=action):
+                result = card.dispatch(action, {})
+                self.assertEqual(('error', "'NoneType' object has no attribute 'get'"), (result['state'], result['error']))
+
+    def test_an_upload_whose_registry_entry_cannot_be_written_is_taken_back_off_the_screen(self):
+        # A file on the screen that the card does not list could never be
+        # removed through the card.
+        path = self.uploaded(mp4())
+        for outcome, message in ((None, 'face_registry_write_failed:file_removed'),
+                                 ((502, {'ok': False, 'error': 'screen_unavailable'}), 'face_registry_write_failed:file_left_on_screen')):
+            with self.subTest(outcome=outcome):
+                FakeHelper.replies = {('DELETE', '/face/files/zz_demo'): outcome} if outcome else {}
+                card = self.card()
+                with patch.object(FacePlugin, '_write', side_effect=OSError('disk full')):
+                    result = card.dispatch('upload', {'file': path, 'name': 'zz_demo'})
+                self.assertEqual(('error', message), (result['state'], result['error']))
+                self.assertEqual(('DELETE', '/face/files/zz_demo'), [entry[:2] for entry in FakeHelper.seen][-1])
+                self.assertEqual([], card.registered())
 
     def test_upload_refuses_files_outside_the_upload_directory_including_through_dotdot_and_symlinks(self):
         outside = os.path.join(os.path.dirname(UPLOAD_DIR), 'face-outside-%d.mp4' % os.getpid())

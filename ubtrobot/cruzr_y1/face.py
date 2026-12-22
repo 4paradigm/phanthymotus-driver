@@ -31,7 +31,6 @@ HELPER_URL = os.environ.get('CRUZR_Y1_FACE_HELPER_URL', 'http://192.168.1.112:18
 # Below the 60 s an actuator tool call may take, so a slow transfer is reported
 # as a failure instead of completing after Agent Core has given up on the call.
 HELPER_TIMEOUT = 30
-SAFETY_ERRORS = ('face_safety_expression_active', 'face_safety_status_unknown')
 
 
 def inspect_mp4(data):
@@ -212,27 +211,25 @@ class FacePlugin:
             raise RuntimeError('face_safety_status_unknown')
 
     def _show(self, expression):
-        """Switch the screen. Returns (shown, failure); the failure is '' when a
-        vendor safety screen merely has to stay visible."""
+        """Switch the screen. Returns (shown, reason); the reason is '' once shown."""
         try:
             self._safety_clear()
             self.worker.call('face.express', expression=expression)
             return True, ''
         except Exception as exc:
-            reason = str(exc)
-            return False, '' if reason in SAFETY_ERRORS else reason
+            return False, str(exc)
 
     def dispatch(self, action, args):
         if action == 'stop':
             return {'state': 'idle'}
         if action in ('start', 'info'):
             try:
-                status = self.worker.call('face.status')
+                expressing = self.worker.call('face.status').get('expressing')
             except Exception as exc:
                 return {'state': 'error', 'error': str(exc)}
             if action == 'start':
-                return {'state': 'ready', 'expressing': status.get('expressing')}
-            return {'state': 'idle', 'expressing': status.get('expressing'), 'expressions': list(self.allowed),
+                return {'state': 'ready', 'expressing': expressing}
+            return {'state': 'idle', 'expressing': expressing, 'expressions': list(self.allowed),
                     'reserved': list(RESERVED)}
         try:
             if action == 'show':
@@ -274,13 +271,24 @@ class FacePlugin:
                     reply = helper('PUT', name, data)
                     if reply.get('ok') is not True:
                         raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
-                    self._write(self.registered() + [name])
+                    try:
+                        self._write(self.registered() + [name])
+                    except OSError:
+                        # Not listed, the file could never be removed through
+                        # the card: take it back off the screen.
+                        try:
+                            removed = helper('DELETE', name).get('ok') is True
+                        except RuntimeError:
+                            removed = False
+                        raise RuntimeError('face_registry_write_failed:' +
+                                           ('file_removed' if removed else 'file_left_on_screen')) from None
                 # The file is on the screen now whatever happens next, so the
-                # action counts as done; a failed switch is only reported.
-                shown, failure = self._show(name)
+                # action counts as done; a screen that was not switched is
+                # only reported, with the reason.
+                shown, reason = self._show(name)
                 result = {'state': 'completed', 'expression': name, 'shown': shown, **details}
-                if failure:
-                    result['warning'] = 'face_show_failed:' + failure
+                if reason:
+                    result['warning'] = 'face_not_shown:' + reason
                 return result
             if action == 'delete':
                 expression = args.get('target')
@@ -293,10 +301,10 @@ class FacePlugin:
                         raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
                     self._write([name for name in self.registered() if name != expression])
                 # Leave no reference to a file that no longer exists.
-                shown, failure = self._show('default')
+                shown, reason = self._show('default')
                 result = {'state': 'completed', 'deleted': expression}
-                if failure:
-                    result['warning'] = 'face_reset_failed:' + failure
+                if reason:
+                    result['warning'] = 'face_default_not_shown:' + reason
                 return result
             return {'state': 'error', 'error': 'unknown_action'}
         except Exception as exc:

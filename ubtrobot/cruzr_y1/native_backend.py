@@ -161,7 +161,7 @@ class NativeBackend:
         device = {'device_id': 'expresser_face'}
         if method == 'face.status':
             reply = self.rpc.call('motion', service, 'GetStatus', device, timeout=2)
-            if 'value' not in reply:
+            if not isinstance(reply.get('value'), dict):
                 raise RuntimeError('face_status_missing')
             return reply['value']
         if method == 'face.express':
