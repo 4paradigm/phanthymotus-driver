@@ -858,74 +858,34 @@ class StatePlugin:
         self._pub_thread: threading.Thread | None = None
         self._last_remote_sig: tuple | None = None
 
+    _SENSOR_SPECS: tuple[tuple[str, str, str, float, float], ...] = (
+        ("joints",       "Omni 21-DOF joint states (legs, waist, arms) + IMU orientation at 10Hz on {topic}", "joints_hz", 10.0, 1.0),
+        ("imu",          "Omni torso IMU (quaternion, euler, angular velocity, linear acceleration) at 10Hz on {topic}", "imu_hz", 10.0, 1.0),
+        ("posture",      "Omni body posture classification (upright / tilted / fallen) and tilt angle derived from IMU on {topic}", "posture_hz", 5.0, 0.5),
+        ("battery",      "Omni main/backup battery voltage, current, BMS SOC (or calibrated 13S voltage SOC fallback for racing packs without BMS), temperature, warnings and estop flag on {topic}", "battery_hz", 2.0, 0.2),
+        ("motors",       "Omni 21-motor diagnostics (temperature, current, voltage, error codes, max temperature) on {topic}", "motors_hz", 2.0, 0.2),
+        ("power_board",  "Omni power board status: physical/remote estop, bus voltage/current, MOS temperatures and uptime on {topic}", "power_board_hz", 2.0, 0.2),
+        ("remote_event", "Omni RC transmitter button/switch/stick events (including AUTO/MANUAL E+F+A and C estop) on {topic}", "remote_hz", 2.0, 0.2),
+    )
+
     def get_tools(self) -> list[dict]:
-        return [
-            {
-                "name": "model",
-                "type": "resource",
-                "description": "X-humanoid Omni (Omni-Ultra 21-DOF) URDF model for 3D skeleton rendering",
-                "inputSchema": {"type": "object", "properties": {}},
-            },
-            {
-                "name": "joints",
+        tools: list[dict] = [{
+            "name": "model",
+            "type": "resource",
+            "description": "X-humanoid Omni (Omni-Ultra 21-DOF) URDF model for 3D skeleton rendering",
+            "inputSchema": {"type": "object", "properties": {}},
+        }]
+        for name, desc_tpl, _hz_key, _def_hz, _min_hz in self._SENSOR_SPECS:
+            topic = self._topics[name]
+            tools.append({
+                "name": name,
                 "type": "sensor",
                 "multiInstance": False,
-                "description": f"Omni 21-DOF joint states (legs, waist, arms) + IMU orientation at 10Hz on {self._topics['joints']}",
+                "description": desc_tpl.format(topic=topic),
                 "inputSchema": {"type": "object", "properties": {}},
-                "topic_out": [{"topic": self._topics["joints"], "format": "sensor/skeleton"}],
-            },
-            {
-                "name": "imu",
-                "type": "sensor",
-                "multiInstance": False,
-                "description": f"Omni torso IMU (quaternion, euler, angular velocity, linear acceleration) at 10Hz on {self._topics['imu']}",
-                "inputSchema": {"type": "object", "properties": {}},
-                "topic_out": [{"topic": self._topics["imu"], "format": "data/json"}],
-            },
-            {
-                "name": "posture",
-                "type": "sensor",
-                "multiInstance": False,
-                "description": f"Omni body posture classification (upright / tilted / fallen) and tilt angle derived from IMU on {self._topics['posture']}",
-                "inputSchema": {"type": "object", "properties": {}},
-                "topic_out": [{"topic": self._topics["posture"], "format": "data/json"}],
-            },
-            {
-                "name": "battery",
-                "type": "sensor",
-                "multiInstance": False,
-                "description": (
-                    f"Omni main/backup battery voltage, current, BMS SOC (or calibrated 13S voltage SOC fallback "
-                    f"for racing packs without BMS), temperature, warnings and estop flag on {self._topics['battery']}"
-                ),
-                "inputSchema": {"type": "object", "properties": {}},
-                "topic_out": [{"topic": self._topics["battery"], "format": "data/json"}],
-            },
-            {
-                "name": "motors",
-                "type": "sensor",
-                "multiInstance": False,
-                "description": f"Omni 21-motor diagnostics (temperature, current, voltage, error codes, max temperature) on {self._topics['motors']}",
-                "inputSchema": {"type": "object", "properties": {}},
-                "topic_out": [{"topic": self._topics["motors"], "format": "data/json"}],
-            },
-            {
-                "name": "power_board",
-                "type": "sensor",
-                "multiInstance": False,
-                "description": f"Omni power board status: physical/remote estop, bus voltage/current, MOS temperatures and uptime on {self._topics['power_board']}",
-                "inputSchema": {"type": "object", "properties": {}},
-                "topic_out": [{"topic": self._topics["power_board"], "format": "data/json"}],
-            },
-            {
-                "name": "remote_event",
-                "type": "sensor",
-                "multiInstance": False,
-                "description": f"Omni RC transmitter button/switch/stick events (including AUTO/MANUAL E+F+A and C estop) on {self._topics['remote_event']}",
-                "inputSchema": {"type": "object", "properties": {}},
-                "topic_out": [{"topic": self._topics["remote_event"], "format": "data/json"}],
-            },
-        ]
+                "topic_out": [{"topic": topic, "format": self._formats[name]}],
+            })
+        return tools
 
     def start(self) -> None:
         if self._ros2 is not None and self._node is None:
@@ -1247,62 +1207,37 @@ class StatePlugin:
             "age_s": round(age, 3) if age is not None else None,
         }
 
-    def _publish_loop(self) -> None:
-        intervals = {
-            "joints":       1.0 / max(1.0, float(self._cfg.get("joints_hz", 10.0))),
-            "imu":          1.0 / max(1.0, float(self._cfg.get("imu_hz", 10.0))),
-            "posture":      1.0 / max(0.5, float(self._cfg.get("posture_hz", 5.0))),
-            "battery":      1.0 / max(0.2, float(self._cfg.get("battery_hz", 2.0))),
-            "motors":       1.0 / max(0.2, float(self._cfg.get("motors_hz", 2.0))),
-            "power_board":  1.0 / max(0.2, float(self._cfg.get("power_board_hz", 2.0))),
-            "remote_event": 1.0 / max(0.2, float(self._cfg.get("remote_hz", 2.0))),
+    def _build_posture_payload(self) -> dict | None:
+        posture = self._hub.get_posture()
+        return None if posture.get("stale") else posture
+
+    def _builders(self) -> dict[str, Any]:
+        return {
+            "joints": self.build_joints_payload,
+            "imu": self.build_imu_payload,
+            "posture": self._build_posture_payload,
+            "battery": self.build_battery_payload,
+            "motors": self.build_motors_payload,
+            "power_board": self.build_power_board_payload,
+            "remote_event": self.build_remote_payload,
         }
-        last_sent = {k: 0.0 for k in intervals}
+
+    def _publish_loop(self) -> None:
+        builders = self._builders()
+        schedule = [
+            (name, 1.0 / max(min_hz, float(self._cfg.get(hz_key, def_hz))), builders[name])
+            for name, _desc, hz_key, def_hz, min_hz in self._SENSOR_SPECS
+        ]
+        last_sent = {name: 0.0 for name, _, _ in schedule}
 
         while not self._stop_event.is_set():
             now = time.monotonic()
-            if now - last_sent["joints"] >= intervals["joints"]:
-                payload = self.build_joints_payload()
-                if payload is not None:
-                    self._publish_json("joints", payload)
-                    last_sent["joints"] = now
-
-            if now - last_sent["imu"] >= intervals["imu"]:
-                imu_payload = self.build_imu_payload()
-                if imu_payload is not None:
-                    self._publish_json("imu", imu_payload)
-                    last_sent["imu"] = now
-
-            if now - last_sent["posture"] >= intervals["posture"]:
-                posture = self._hub.get_posture()
-                if not posture.get("stale"):
-                    self._publish_json("posture", posture)
-                    last_sent["posture"] = now
-
-            if now - last_sent["battery"] >= intervals["battery"]:
-                bat = self.build_battery_payload()
-                if bat is not None:
-                    self._publish_json("battery", bat)
-                    last_sent["battery"] = now
-
-            if now - last_sent["motors"] >= intervals["motors"]:
-                mot = self.build_motors_payload()
-                if mot is not None:
-                    self._publish_json("motors", mot)
-                    last_sent["motors"] = now
-
-            if now - last_sent["power_board"] >= intervals["power_board"]:
-                pb = self.build_power_board_payload()
-                if pb is not None:
-                    self._publish_json("power_board", pb)
-                    last_sent["power_board"] = now
-
-            if now - last_sent["remote_event"] >= intervals["remote_event"]:
-                rc_payload = self.build_remote_payload()
-                if rc_payload is not None:
-                    self._publish_json("remote_event", rc_payload)
-                    last_sent["remote_event"] = now
-
+            for name, interval, builder in schedule:
+                if now - last_sent[name] >= interval:
+                    payload = builder()
+                    if payload is not None:
+                        self._publish_json(name, payload)
+                        last_sent[name] = now
             self._stop_event.wait(0.02)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
@@ -1330,26 +1265,16 @@ class StatePlugin:
             }
             if tool_name == "posture":
                 out["latest"] = self._hub.get_posture()
-            elif tool_name == "imu":
-                out["latest"] = self.build_imu_payload()
-            elif tool_name == "battery":
-                out["latest"] = self.build_battery_payload()
             elif tool_name == "motors":
                 mot = self.build_motors_payload()
                 if mot is not None:
                     out["latest"] = {
-                        "count": mot["count"],
-                        "max_temp_c": mot["max_temp_c"],
-                        "max_temp_joint": mot["max_temp_joint"],
-                        "fault_count": mot["fault_count"],
-                        "fault_summary": mot["fault_summary"],
+                        k: mot[k] for k in ("count", "max_temp_c", "max_temp_joint", "fault_count", "fault_summary")
                     }
-            elif tool_name == "power_board":
-                out["latest"] = self.build_power_board_payload()
-            elif tool_name == "remote_event":
-                out["latest"] = self.build_remote_payload()
+            elif tool_name in ("imu", "battery", "power_board", "remote_event"):
+                out["latest"] = self._builders()[tool_name]()
             return out
-        return None
+        return {"error": f"Unknown state action: {action!r}"}
 
 
 # ── LocoStatePlugin (loco_state + motus.odom/1 state/odom) ───────────────────

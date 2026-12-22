@@ -106,12 +106,15 @@ class LightPlugin:
         except Exception as exc:
             print(f"[light] WARNING: failed to create publisher on {self._topic}: {exc}", flush=True)
 
+    def _cancel_timer_locked(self) -> None:
+        self._timer_gen += 1
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
     def stop(self) -> None:
         with self._lock:
-            self._timer_gen += 1
-            if self._timer is not None:
-                self._timer.cancel()
-                self._timer = None
+            self._cancel_timer_locked()
             self._active_action = None
         if self._node is not None and self._ros2 is not None:
             try:
@@ -157,10 +160,7 @@ class LightPlugin:
             return {"state": "ready"}
         if action == "stop":
             with self._lock:
-                self._timer_gen += 1
-                if self._timer is not None:
-                    self._timer.cancel()
-                    self._timer = None
+                self._cancel_timer_locked()
             return {"state": "idle"}
         if action == "info":
             with self._lock:
@@ -183,10 +183,7 @@ class LightPlugin:
 
         cmd_code = self._COMMANDS[action]
         with self._lock:
-            self._timer_gen += 1
-            if self._timer is not None:
-                self._timer.cancel()
-                self._timer = None
+            self._cancel_timer_locked()
             try:
                 if self._active_action and self._active_action != action:
                     self._clear_active_locked()

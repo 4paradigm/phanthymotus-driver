@@ -28,6 +28,8 @@ from typing import Any
 import numpy as np
 
 
+from audio_devices import _is_hub_audio_line
+
 TARGET_PCM_BYTES = 1024  # 512 int16 samples @ 16 kHz mono (ASR VAD minimum)
 _FOURCC_PRIORITY = ("MJPG", "H264", "YUYV")
 _DEFAULT_RESOLUTIONS = ("640x480", "1280x720", "1920x1080")
@@ -40,7 +42,7 @@ def _sanitize_instance_id(instance_id: str) -> str:
 
 def _is_hub_digital_audio(desc: str) -> bool:
     low = (desc or "").lower()
-    return "controller hub" in low or ("usb2" in low and "hub" in low)
+    return _is_hub_audio_line(low) or ("usb2" in low and "hub" in low)
 
 
 def enumerate_ext_mics() -> list[dict[str, Any]]:
@@ -158,8 +160,14 @@ def enumerate_ext_cameras(*, include_gmsl: bool = False) -> list[dict[str, Any]]
 
 # ── External USB Microphone ──────────────────────────────────────────────────
 
-class ExtMicPlugin:
-    PREFIX = "ext_mic"
+# ── Shared Multi-Instance External Peripheral Lifecycle ──────────────────────
+
+class _BaseExtDevicePlugin:
+    """Shared instance-config, ROS publisher, and fail-fast startup lifecycle."""
+
+    PREFIX: str = ""
+    TOPIC_SUFFIX: str = ""
+    JOIN_TIMEOUT_S: float = 1.0
 
     def __init__(self, plugin_config: dict, namespace: str, ros2: Any = None):
         self._cfg = dict(plugin_config or {})
@@ -168,11 +176,127 @@ class ExtMicPlugin:
         self._lock = threading.RLock()
         self._instances: dict[str, dict[str, Any]] = {}
         self._instance_configs: dict[str, dict[str, Any]] = {}
-        self._available_devices: list[dict[str, Any]] = enumerate_ext_mics()
+        self._available_devices: list[dict[str, Any]] = []
 
     def _topic_for(self, instance_id: str) -> str:
         safe = _sanitize_instance_id(instance_id)
-        return f"/{self._namespace}/ext_mic/{safe}/audio"
+        return f"/{self._namespace}/{self.PREFIX}/{safe}/{self.TOPIC_SUFFIX}"
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        with self._lock:
+            ids = list(self._instances.keys())
+        for iid in ids:
+            self._stop_instance(iid)
+
+    def _stop_instance(self, instance_id: str) -> None:
+        with self._lock:
+            inst = self._instances.pop(instance_id, None)
+        if not inst:
+            return
+        inst["stop"].set()
+        proc = inst.get("proc")
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        t = inst.get("thread")
+        if t is not None:
+            t.join(timeout=self.JOIN_TIMEOUT_S)
+        node = inst.get("node")
+        if node is not None and self._ros2 is not None:
+            try:
+                self._ros2.executor_core.remove_node(node)
+                node.destroy_node()
+            except Exception:
+                pass
+
+    def _save_instance_config(
+        self, instance_id: str, args: dict, *, alias: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
+        cfg = {k: v for k, v in args.items() if k not in ("action", "instance_id", "_tool_name")}
+        if alias is not None:
+            old_k, new_k = alias
+            if old_k in cfg and not cfg.get(new_k):
+                cfg[new_k] = cfg[old_k]
+        with self._lock:
+            self._instance_configs[instance_id] = cfg
+        return {
+            "ok": True,
+            "configured": True,
+            "adapter_ok": True,
+            "instance_id": instance_id,
+            "config": cfg,
+        }
+
+    def _merge_start_args(self, instance_id: str, args: dict) -> dict[str, Any]:
+        with self._lock:
+            cached = dict(self._instance_configs.get(instance_id) or {})
+        return {
+            **cached,
+            **{
+                k: v for k, v in args.items()
+                if k not in ("action", "instance_id", "_tool_name") and v not in (None, "")
+            },
+        }
+
+    def _create_core_publisher(
+        self, node_prefix: str, instance_id: str, topic: str, msg_cls: Any, depth: int,
+    ) -> tuple[Any, Any]:
+        if self._ros2 is None:
+            return None, None
+        from rclpy.node import Node
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=depth,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        safe = _sanitize_instance_id(instance_id)
+        node = Node(f"{node_prefix}_{safe}", context=self._ros2.ctx_core)
+        self._ros2.executor_core.add_node(node)
+        return node, node.create_publisher(msg_cls, topic, qos)
+
+    def _launch_and_wait_open(
+        self,
+        instance_id: str,
+        inst: dict[str, Any],
+        *,
+        thread_name: str,
+        open_timeout: float,
+        device_label: str,
+    ) -> str | None:
+        """Start capture thread and wait until device reports opened; returns error string or None."""
+        t = threading.Thread(target=self._capture_loop, args=(inst,), daemon=True, name=thread_name)
+        inst["thread"] = t
+        with self._lock:
+            self._instances[instance_id] = inst
+        t.start()
+        ready = inst["ready"].wait(timeout=open_timeout)
+        if not ready or not inst["opened"] or inst["error"]:
+            err = inst["error"] or f"Timed out opening {device_label}"
+            self._stop_instance(instance_id)
+            return err
+        return None
+
+
+class ExtMicPlugin(_BaseExtDevicePlugin):
+    PREFIX = "ext_mic"
+    TOPIC_SUFFIX = "audio"
+    JOIN_TIMEOUT_S = 1.0
+
+    def __init__(self, plugin_config: dict, namespace: str, ros2: Any = None):
+        super().__init__(plugin_config, namespace, ros2)
+        self._available_devices = enumerate_ext_mics()
 
     @staticmethod
     def _build_mic_options(mics: list[dict[str, Any]]) -> tuple[list[dict[str, str]], str]:
@@ -240,42 +364,6 @@ class ExtMicPlugin:
             "topic_out": [{"topic": self._topic_for("default"), "format": "audio/pcm-16k"}],
         }
 
-    def start(self) -> None:
-        pass
-
-    def stop(self) -> None:
-        with self._lock:
-            ids = list(self._instances.keys())
-        for iid in ids:
-            self._stop_instance(iid)
-
-    def _stop_instance(self, instance_id: str) -> None:
-        with self._lock:
-            inst = self._instances.pop(instance_id, None)
-        if not inst:
-            return
-        inst["stop"].set()
-        proc = inst.get("proc")
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=0.5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        t = inst.get("thread")
-        if t is not None:
-            t.join(timeout=1.0)
-        node = inst.get("node")
-        if node is not None and self._ros2 is not None:
-            try:
-                self._ros2.executor_core.remove_node(node)
-                node.destroy_node()
-            except Exception:
-                pass
-
     def _capture_loop(self, inst: dict[str, Any]) -> None:
         device = inst["device"]
         stop_ev: threading.Event = inst["stop"]
@@ -339,21 +427,7 @@ class ExtMicPlugin:
         topic = self._topic_for(instance_id)
 
         if action == "config":
-            cfg = {
-                k: v for k, v in args.items()
-                if k not in ("action", "instance_id", "_tool_name")
-            }
-            if "device_index" in cfg and not cfg.get("device"):
-                cfg["device"] = cfg["device_index"]
-            with self._lock:
-                self._instance_configs[instance_id] = cfg
-            return {
-                "ok": True,
-                "configured": True,
-                "adapter_ok": True,
-                "instance_id": instance_id,
-                "config": cfg,
-            }
+            return self._save_instance_config(instance_id, args, alias=("device_index", "device"))
 
         if action == "detect":
             mics = enumerate_ext_mics()
@@ -391,12 +465,7 @@ class ExtMicPlugin:
             return {"state": "idle"}
 
         if action == "start":
-            with self._lock:
-                cached = dict(self._instance_configs.get(instance_id) or {})
-            merged = {
-                **cached,
-                **{k: v for k, v in args.items() if k not in ("action", "instance_id", "_tool_name") and v not in (None, "")},
-            }
+            merged = self._merge_start_args(instance_id, args)
             device = str(merged.get("device") or merged.get("device_index") or "").strip()
             device_name = str(merged.get("device_name") or "").strip()
             mics = enumerate_ext_mics()
@@ -406,7 +475,6 @@ class ExtMicPlugin:
             if not device:
                 if not mics:
                     return {"error": "No external USB microphone detected", "state": "idle"}
-                # Prefer a real USB mic over a hub digital audio interface when auto-selecting
                 preferred = next((m for m in mics if not m.get("warning")), mics[0])
                 device = preferred["alsa_id"]
                 device_name = device_name or preferred["name"]
@@ -417,47 +485,24 @@ class ExtMicPlugin:
                         break
 
             self._stop_instance(instance_id)
-            pub = None
-            node = None
             if self._ros2 is not None:
                 from audio_msgs.msg import AudioChunk
-                from rclpy.node import Node
-                from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-
-                qos = QoSProfile(
-                    reliability=ReliabilityPolicy.BEST_EFFORT,
-                    history=HistoryPolicy.KEEP_LAST,
-                    depth=50,
-                    durability=DurabilityPolicy.VOLATILE,
-                )
-                safe = _sanitize_instance_id(instance_id)
-                node = Node(f"omni_ext_mic_{safe}", context=self._ros2.ctx_core)
-                self._ros2.executor_core.add_node(node)
-                pub = node.create_publisher(AudioChunk, topic, qos)
+                node, pub = self._create_core_publisher("omni_ext_mic", instance_id, topic, AudioChunk, depth=50)
+            else:
+                node, pub = None, None
 
             inst = {
-                "device": device,
-                "device_name": device_name,
-                "topic": topic,
-                "node": node,
-                "pub": pub,
-                "stop": threading.Event(),
-                "ready": threading.Event(),
-                "opened": False,
-                "proc": None,
-                "chunks": 0,
-                "error": None,
+                "device": device, "device_name": device_name, "topic": topic,
+                "node": node, "pub": pub, "stop": threading.Event(), "ready": threading.Event(),
+                "opened": False, "proc": None, "chunks": 0, "error": None,
             }
-            t = threading.Thread(target=self._capture_loop, args=(inst,), daemon=True, name=f"ext_mic_{instance_id}")
-            inst["thread"] = t
-            with self._lock:
-                self._instances[instance_id] = inst
-            t.start()
-            open_timeout = float(self._cfg.get("open_timeout_s", 2.5))
-            ready = inst["ready"].wait(timeout=open_timeout)
-            if not ready or not inst["opened"] or inst["error"]:
-                err = inst["error"] or f"Timed out opening audio input device {device}"
-                self._stop_instance(instance_id)
+            err = self._launch_and_wait_open(
+                instance_id, inst,
+                thread_name=f"ext_mic_{instance_id}",
+                open_timeout=float(self._cfg.get("open_timeout_s", 2.5)),
+                device_label=f"audio input device {device}",
+            )
+            if err is not None:
                 return {"state": "idle", "device": device, "error": err}
             return {
                 "state": "running",
@@ -466,27 +511,20 @@ class ExtMicPlugin:
                 "topic_out": [{"topic": topic, "format": "audio/pcm-16k"}],
             }
 
-        return None
+        return {"error": f"Unknown ext_mic action: {action!r}"}
 
 
 # ── External USB / UVC Camera ────────────────────────────────────────────────
 
-class ExtCameraPlugin:
+class ExtCameraPlugin(_BaseExtDevicePlugin):
     PREFIX = "ext_camera"
+    TOPIC_SUFFIX = "rgb"
+    JOIN_TIMEOUT_S = 1.5
 
     def __init__(self, plugin_config: dict, namespace: str, ros2: Any = None):
-        self._cfg = dict(plugin_config or {})
-        self._namespace = namespace
-        self._ros2 = ros2
+        super().__init__(plugin_config, namespace, ros2)
         self._jpeg_quality = int(self._cfg.get("jpeg_quality", 80))
-        self._lock = threading.RLock()
-        self._instances: dict[str, dict[str, Any]] = {}
-        self._instance_configs: dict[str, dict[str, Any]] = {}
-        self._available_devices: list[dict[str, Any]] = enumerate_ext_cameras(include_gmsl=False)
-
-    def _topic_for(self, instance_id: str) -> str:
-        safe = _sanitize_instance_id(instance_id)
-        return f"/{self._namespace}/ext_camera/{safe}/rgb"
+        self._available_devices = enumerate_ext_cameras(include_gmsl=False)
 
     @staticmethod
     def _build_camera_options(
@@ -601,32 +639,6 @@ class ExtCameraPlugin:
             "topic_out": [{"topic": self._topic_for("default"), "format": "image/jpeg"}],
         }
 
-    def start(self) -> None:
-        pass
-
-    def stop(self) -> None:
-        with self._lock:
-            ids = list(self._instances.keys())
-        for iid in ids:
-            self._stop_instance(iid)
-
-    def _stop_instance(self, instance_id: str) -> None:
-        with self._lock:
-            inst = self._instances.pop(instance_id, None)
-        if not inst:
-            return
-        inst["stop"].set()
-        t = inst.get("thread")
-        if t is not None:
-            t.join(timeout=1.5)
-        node = inst.get("node")
-        if node is not None and self._ros2 is not None:
-            try:
-                self._ros2.executor_core.remove_node(node)
-                node.destroy_node()
-            except Exception:
-                pass
-
     @staticmethod
     def _parse_resolution(resolution: str) -> tuple[int, int]:
         try:
@@ -723,22 +735,7 @@ class ExtCameraPlugin:
         topic = self._topic_for(instance_id)
 
         if action == "config":
-            cfg = {
-                k: v for k, v in args.items()
-                if k not in ("action", "instance_id", "_tool_name")
-            }
-            # Backward-compatible alias: `device` -> `device_path`
-            if "device" in cfg and not cfg.get("device_path"):
-                cfg["device_path"] = cfg["device"]
-            with self._lock:
-                self._instance_configs[instance_id] = cfg
-            return {
-                "ok": True,
-                "configured": True,
-                "adapter_ok": True,
-                "instance_id": instance_id,
-                "config": cfg,
-            }
+            return self._save_instance_config(instance_id, args, alias=("device", "device_path"))
 
         if action == "detect":
             with self._lock:
@@ -756,9 +753,7 @@ class ExtCameraPlugin:
                     "resolution": res_options,
                     "pixel_format": fmt_options,
                 },
-                "help": {
-                    "device_path": help_text,
-                },
+                "help": {"device_path": help_text},
                 "available_devices": cams,
             }
 
@@ -790,12 +785,7 @@ class ExtCameraPlugin:
             return {"state": "idle"}
 
         if action == "start":
-            with self._lock:
-                cached = dict(self._instance_configs.get(instance_id) or {})
-            merged = {
-                **cached,
-                **{k: v for k, v in args.items() if k not in ("action", "instance_id", "_tool_name") and v not in (None, "")},
-            }
+            merged = self._merge_start_args(instance_id, args)
             include_gmsl = bool(merged.get("include_gmsl", False))
             device_path = str(merged.get("device_path") or merged.get("device") or "").strip()
             device_name = str(merged.get("device_name") or "").strip()
@@ -822,52 +812,27 @@ class ExtCameraPlugin:
             pixel_format = str(merged.get("pixel_format") or "auto")
 
             self._stop_instance(instance_id)
-
-            pub = None
-            node = None
             if self._ros2 is not None:
-                from rclpy.node import Node
-                from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
                 from sensor_msgs.msg import CompressedImage
-
-                qos = QoSProfile(
-                    reliability=ReliabilityPolicy.BEST_EFFORT,
-                    history=HistoryPolicy.KEEP_LAST,
-                    depth=5,
-                    durability=DurabilityPolicy.VOLATILE,
-                )
-                safe = _sanitize_instance_id(instance_id)
-                node = Node(f"omni_ext_cam_{safe}", context=self._ros2.ctx_core)
-                self._ros2.executor_core.add_node(node)
-                pub = node.create_publisher(CompressedImage, topic, qos)
+                node, pub = self._create_core_publisher("omni_ext_cam", instance_id, topic, CompressedImage, depth=5)
+            else:
+                node, pub = None, None
 
             inst = {
-                "device_path": device_path,
-                "device_name": device_name,
-                "width": width,
-                "height": height,
-                "fps": fps,
-                "pixel_format": pixel_format,
-                "available_formats": available_formats,
-                "topic": topic,
-                "node": node,
-                "pub": pub,
-                "stop": threading.Event(),
-                "ready": threading.Event(),
-                "opened": False,
-                "frames": 0,
-                "error": None,
+                "device_path": device_path, "device_name": device_name,
+                "width": width, "height": height, "fps": fps,
+                "pixel_format": pixel_format, "available_formats": available_formats,
+                "topic": topic, "node": node, "pub": pub,
+                "stop": threading.Event(), "ready": threading.Event(),
+                "opened": False, "frames": 0, "error": None,
             }
-            t = threading.Thread(target=self._capture_loop, args=(inst,), daemon=True, name=f"ext_cam_{instance_id}")
-            inst["thread"] = t
-            with self._lock:
-                self._instances[instance_id] = inst
-            t.start()
-            open_timeout = float(self._cfg.get("open_timeout_s", 3.0))
-            ready = inst["ready"].wait(timeout=open_timeout)
-            if not ready or not inst["opened"] or inst["error"]:
-                err = inst["error"] or f"Timed out opening camera device {device_path}"
-                self._stop_instance(instance_id)
+            err = self._launch_and_wait_open(
+                instance_id, inst,
+                thread_name=f"ext_cam_{instance_id}",
+                open_timeout=float(self._cfg.get("open_timeout_s", 3.0)),
+                device_label=f"camera device {device_path}",
+            )
+            if err is not None:
                 return {"state": "idle", "device_path": device_path, "error": err}
             return {
                 "state": "running",
@@ -879,4 +844,4 @@ class ExtCameraPlugin:
                 "topic_out": [{"topic": topic, "format": "image/jpeg"}],
             }
 
-        return None
+        return {"error": f"Unknown ext_camera action: {action!r}"}

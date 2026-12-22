@@ -372,13 +372,7 @@ class CameraPlugin:
             from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
             from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 
-            sub_qos = QoSProfile(
-                reliability=ReliabilityPolicy.BEST_EFFORT,
-                history=HistoryPolicy.KEEP_LAST,
-                depth=1,
-                durability=DurabilityPolicy.VOLATILE,
-            )
-            pub_qos = QoSProfile(
+            qos = QoSProfile(
                 reliability=ReliabilityPolicy.BEST_EFFORT,
                 history=HistoryPolicy.KEEP_LAST,
                 depth=1,
@@ -388,13 +382,13 @@ class CameraPlugin:
             self._pub_node = Node("omni_camera_pub", context=self._ros2.ctx_core)
             cb_group = ReentrantCallbackGroup()
 
-            self._rgb_pub = self._pub_node.create_publisher(CompressedImage, self._rgb_out_topic, pub_qos)
-            self._depth_pub = self._pub_node.create_publisher(CompressedImage, self._depth_out_topic, pub_qos)
+            self._rgb_pub = self._pub_node.create_publisher(CompressedImage, self._rgb_out_topic, qos)
+            self._depth_pub = self._pub_node.create_publisher(CompressedImage, self._depth_out_topic, qos)
 
-            self._sub_node.create_subscription(Image, self._rgb_in_topic, self._on_rgb_msg, sub_qos, callback_group=cb_group)
-            self._sub_node.create_subscription(CameraInfo, self._rgb_info_topic, self._on_rgb_info_msg, sub_qos, callback_group=cb_group)
-            self._sub_node.create_subscription(Image, self._depth_in_topic, self._on_depth_msg, sub_qos, callback_group=cb_group)
-            self._sub_node.create_subscription(CameraInfo, self._depth_info_topic, self._on_depth_info_msg, sub_qos, callback_group=cb_group)
+            self._sub_node.create_subscription(Image, self._rgb_in_topic, self._on_rgb_msg, qos, callback_group=cb_group)
+            self._sub_node.create_subscription(CameraInfo, self._rgb_info_topic, self._on_rgb_info_msg, qos, callback_group=cb_group)
+            self._sub_node.create_subscription(Image, self._depth_in_topic, self._on_depth_msg, qos, callback_group=cb_group)
+            self._sub_node.create_subscription(CameraInfo, self._depth_info_topic, self._on_depth_info_msg, qos, callback_group=cb_group)
 
             self._ros2.executor_robot.add_node(self._sub_node)
             self._ros2.executor_core.add_node(self._pub_node)
@@ -559,25 +553,22 @@ class CameraPlugin:
 
     # ── Worker Loops ─────────────────────────────────────────────────────────
 
-    def _publish_rgb_bytes(self, jpeg_bytes: bytes) -> None:
-        if self._rgb_pub is not None:
+    @staticmethod
+    def _publish_compressed(pub: Any, hook: Callable[[bytes], None] | None, fmt: str, payload: bytes) -> None:
+        if pub is not None:
             from sensor_msgs.msg import CompressedImage
             msg = CompressedImage()
-            msg.format = "jpeg"
-            msg.data = _array.array("B", jpeg_bytes)
-            self._rgb_pub.publish(msg)
-        if self._on_rgb_publish is not None:
-            self._on_rgb_publish(jpeg_bytes)
+            msg.format = fmt
+            msg.data = _array.array("B", payload)
+            pub.publish(msg)
+        if hook is not None:
+            hook(payload)
+
+    def _publish_rgb_bytes(self, jpeg_bytes: bytes) -> None:
+        self._publish_compressed(self._rgb_pub, self._on_rgb_publish, "jpeg", jpeg_bytes)
 
     def _publish_depth_bytes(self, zlib_bytes: bytes) -> None:
-        if self._depth_pub is not None:
-            from sensor_msgs.msg import CompressedImage
-            msg = CompressedImage()
-            msg.format = DEPTH_ZLIB_FORMAT
-            msg.data = _array.array("B", zlib_bytes)
-            self._depth_pub.publish(msg)
-        if self._on_depth_publish is not None:
-            self._on_depth_publish(zlib_bytes)
+        self._publish_compressed(self._depth_pub, self._on_depth_publish, DEPTH_ZLIB_FORMAT, zlib_bytes)
 
     def _process_rgb_item(self, item: dict[str, Any]) -> bool:
         import cv2
@@ -626,21 +617,29 @@ class CameraPlugin:
         self._publish_depth_bytes(zlib_bytes)
         return True
 
-    def _rgb_loop(self) -> None:
-        min_period = 1.0 / self._rgb_hz
+    def _stream_loop(
+        self,
+        stream_name: str,
+        cond: threading.Condition,
+        pending_attr: str,
+        error_attr: str,
+        process_fn: Callable[[dict[str, Any]], bool],
+        hz: float,
+    ) -> None:
+        min_period = 1.0 / hz
         next_due = 0.0
         while True:
-            with self._rgb_cond:
-                while self._running and self._pending_rgb is None:
-                    self._rgb_cond.wait(timeout=0.5)
+            with cond:
+                while self._running and getattr(self, pending_attr) is None:
+                    cond.wait(timeout=0.5)
                 if not self._running:
                     return
-                item = self._pending_rgb
-                self._pending_rgb = None
+                item = getattr(self, pending_attr)
+                setattr(self, pending_attr, None)
             if item is None:
                 continue
             with self._lock:
-                if "camera_rgb" not in self._active_streams:
+                if stream_name not in self._active_streams:
                     continue
             now = time.monotonic()
             if now - item["received_mono"] > 0.5:
@@ -648,39 +647,21 @@ class CameraPlugin:
             if now < next_due:
                 time.sleep(min(next_due - now, 0.2))
             try:
-                self._process_rgb_item(item)
+                process_fn(item)
             except Exception as exc:
                 with self._lock:
-                    self._rgb_error = str(exc)
+                    setattr(self, error_attr, str(exc))
             next_due = time.monotonic() + min_period
 
+    def _rgb_loop(self) -> None:
+        self._stream_loop(
+            "camera_rgb", self._rgb_cond, "_pending_rgb", "_rgb_error", self._process_rgb_item, self._rgb_hz,
+        )
+
     def _depth_loop(self) -> None:
-        min_period = 1.0 / self._depth_hz
-        next_due = 0.0
-        while True:
-            with self._depth_cond:
-                while self._running and self._pending_depth is None:
-                    self._depth_cond.wait(timeout=0.5)
-                if not self._running:
-                    return
-                item = self._pending_depth
-                self._pending_depth = None
-            if item is None:
-                continue
-            with self._lock:
-                if "camera_depth" not in self._active_streams:
-                    continue
-            now = time.monotonic()
-            if now - item["received_mono"] > 0.5:
-                continue
-            if now < next_due:
-                time.sleep(min(next_due - now, 0.2))
-            try:
-                self._process_depth_item(item)
-            except Exception as exc:
-                with self._lock:
-                    self._depth_error = str(exc)
-            next_due = time.monotonic() + min_period
+        self._stream_loop(
+            "camera_depth", self._depth_cond, "_pending_depth", "_depth_error", self._process_depth_item, self._depth_hz,
+        )
 
     # ── Camera Info & MCP Dispatch ───────────────────────────────────────────
 
