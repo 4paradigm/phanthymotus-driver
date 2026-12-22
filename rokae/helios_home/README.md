@@ -30,15 +30,25 @@ the V block (`dock_method: vslot`, default):
    published as `stable` only when >=3 frames are valid and agree; the
    controller never steers on a non-stable fit.  `home.status` shows the live
    fit under `dock_vision` for calibration.
-2. **Align first** (omni base, x=0): strafe and rotate until the vertex offset
+2. **Fusion** (`dock_track`): every validated frame is stamped at capture,
+   transformed into the MAP frame with the localization pose of that instant
+   and fused with up to 25 earlier frames (median, outlier gate, re-init on a
+   consistent shift such as a relocalization).  The dock is static in the
+   map, so the fused estimate has no motion lag, is ~1 mm instead of ~6 mm
+   per frame (simulation), is held through occlusion in the last centimetres
+   for up to 3 s, and a push shows up immediately as error because it moves
+   the base pose, not the dock.  `home.status.dock_vision.fused` reports the
+   number of frames and the standard error.  The direct 5-frame fit is the
+   fallback when the track is not confident.
+3. **Align first** (omni base, x=0): strafe and rotate until the vertex offset
    and bisector angle are inside the coarse tolerance, then insert.  An error
    that grows instead of shrinking stops the dock (`align_diverging`); flip
    `vslot_lateral_sign`/`vslot_yaw_sign` only after checking the trace.
-3. **Insert**: slow reverse with 3-DOF servo and two-tier deadzones.  Sustained
+4. **Insert**: slow reverse with 3-DOF servo and two-tier deadzones.  Sustained
    deviation before the last `vslot_commit_m`, or a stall (person/obstacle),
    ends the attempt.  At the distance cap the base waits `vslot_seat_wait_s`
    for `charge_arrive` before calling it a miss.
-4. **Retry**: drive straight out `vslot_backoff_m` and repeat, up to
+5. **Retry**: drive straight out `vslot_backoff_m` and repeat, up to
    `vslot_max_attempts`.
 
 Position is tracked absolutely along the docking axis for the whole manoeuvre,

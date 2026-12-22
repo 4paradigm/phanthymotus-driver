@@ -83,10 +83,10 @@ class HomeCard:
             # Omni lateral correction + two-tier (coarse/fine) deadzone.
             "max_lateral_speed": float(config.get("vslot_max_lateral_speed_mps", 0.05)),
             "fine_from_m": float(config.get("vslot_fine_from_m", 0.15)),
-            "coarse_lat_tol_m": float(config.get("vslot_coarse_lat_tol_m", 0.02)),
-            "coarse_ang_tol_deg": float(config.get("vslot_coarse_ang_tol_deg", 2.0)),
-            "fine_lat_tol_m": float(config.get("vslot_fine_lat_tol_m", 0.01)),
-            "fine_ang_tol_deg": float(config.get("vslot_fine_ang_tol_deg", 1.0)),
+            "coarse_lat_tol_m": float(config.get("vslot_coarse_lat_tol_m", 0.015)),
+            "coarse_ang_tol_deg": float(config.get("vslot_coarse_ang_tol_deg", 1.5)),
+            "fine_lat_tol_m": float(config.get("vslot_fine_lat_tol_m", 0.008)),
+            "fine_ang_tol_deg": float(config.get("vslot_fine_ang_tol_deg", 0.8)),
             # Control signs (base frame +y left, +yaw CCW).  Flip only after an
             # on-robot trace shows the error growing.
             "lateral_sign": float(config.get("vslot_lateral_sign", 1.0)),
@@ -113,6 +113,12 @@ class HomeCard:
                             if config.get("vslot_seat_apex_x") is not None else None),
             "seat_overtravel_m": float(config.get("vslot_seat_overtravel_m", 0.02)),
             "cmd_cap_factor": float(config.get("vslot_cmd_cap_factor", 2.0)),
+            # Stationary alignment target before insertion (tighter than the
+            # coarse insert deadzone now that the fused track is ~mm-level).
+            "align_lat_tol_m": float(config.get("vslot_align_lat_tol_m", 0.008)),
+            "align_ang_tol_deg": float(config.get("vslot_align_ang_tol_deg", 1.0)),
+            # Lateral error = base distance from the dock axis (heading-free).
+            "decouple": bool(config.get("vslot_decouple", True)),
         }
         # Auto re-dock after the base is knocked / pushed off a dock it had
         # successfully docked on.  Opt-in: it starts motion without a new

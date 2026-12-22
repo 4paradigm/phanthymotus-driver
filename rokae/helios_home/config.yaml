@@ -40,6 +40,7 @@ vslot_y_ref: -0.046           # 对准基准：V槽顶点横向 apex_y（米，�
 vslot_angle_ref: 92.8         # 对准基准：角平分线角 bis（度，实测）
 vslot_seat_apex_x: null       # 贴桩时实测 apex_x（米）；标定后填写，用于测距限速和防过冲
 vslot_seat_overtravel_m: 0.02 # 视觉测距超过贴桩位置此值立即停（仅 seat_apex_x 已填时）
+vslot_decouple: true          # 横向误差用"车体到桩轴线的距离"，与朝向解耦（全向底盘）
 vslot_k_lat: 0.0              # 横向偏差→yaw（差速底盘用；全向底盘用 linear.y，置 0 解耦）
 vslot_k_ang: 0.02             # 角度纠偏增益（bis偏差→yaw，度→rad/s）
 vslot_k_y: 0.8                # 横移纠偏增益（apex_y偏差→linear.y）
@@ -47,16 +48,18 @@ vslot_lateral_sign: 1         # 横移方向符号（+y 左；对准阶段若误
 vslot_yaw_sign: 1             # 转向方向符号
 vslot_max_yaw_rate_rps: 0.20  # 纠偏角速度上限（rad/s）
 vslot_max_lateral_speed_mps: 0.05  # 横移速度上限（m/s）
-# 两段死区容差：越近越严
+# 两段死区容差：越近越严（融合跟踪后估计约 1-2 mm，容差可比单帧时更紧）
 vslot_fine_from_m: 0.15       # 小于此距离用细容差（米）
-vslot_coarse_lat_tol_m: 0.02  # 粗容差 横向（米）；原地对准的收敛目标
-vslot_coarse_ang_tol_deg: 2.0 # 粗容差 角度（度）
-vslot_fine_lat_tol_m: 0.01    # 细容差 横向（米）
-vslot_fine_ang_tol_deg: 1.0   # 细容差 角度（度）
+vslot_coarse_lat_tol_m: 0.015  # 粗容差 横向（米）
+vslot_coarse_ang_tol_deg: 1.5 # 粗容差 角度（度）
+vslot_fine_lat_tol_m: 0.008    # 细容差 横向（米）
+vslot_fine_ang_tol_deg: 0.8   # 细容差 角度（度）
 # 先对准再入桩（全向底盘原地横移+转向，x=0）
 vslot_pre_align: true
 vslot_align_timeout_s: 8.0    # 原地对准超时（秒），超时算本次失败→退出重来
-vslot_align_hold_s: 0.3       # 进入粗容差后需保持（秒）
+vslot_align_hold_s: 0.3       # 进入对准容差后需保持（秒）
+vslot_align_lat_tol_m: 0.008  # 原地对准目标 横向（米）；融合跟踪精度约毫米级
+vslot_align_ang_tol_deg: 1.0  # 原地对准目标 角度（度）
 vslot_align_min_lateral_mps: 0.01  # 横移最小指令（克服底盘死区）
 vslot_align_min_yaw_rps: 0.02      # 转向最小指令
 vslot_diverge_lat_m: 0.015    # 对准中横向误差比最好值变大超过此值 → 判方向错，停止不重试

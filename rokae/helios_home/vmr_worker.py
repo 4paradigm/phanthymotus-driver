@@ -95,6 +95,8 @@ def _jsonable(value, depth=0):
     return str(value)
 
 
+_TRACK_LOCK = threading.Lock()
+
 _VSLOT_OPTS = (
     "max_distance", "fast_speed", "slow_speed", "slow_when_remaining", "align",
     "k_lat", "k_ang", "k_y", "y_ref", "angle_ref", "max_yaw_rate", "align_from_m",
@@ -105,8 +107,9 @@ _VSLOT_OPTS = (
     "pre_align", "align_timeout_s", "align_hold_s", "align_min_lateral_speed",
     "align_min_yaw_rate", "diverge_lat_m", "diverge_ang_deg", "require_vision",
     "vision_wait_s", "seat_apex_x", "seat_overtravel_m", "cmd_cap_factor",
+    "align_lat_tol_m", "align_ang_tol_deg", "decouple",
 )
-_VSLOT_BOOL = ("align", "pre_align", "require_vision")
+_VSLOT_BOOL = ("align", "pre_align", "require_vision", "decouple")
 
 
 def _vslot_kwargs(opts):
@@ -332,6 +335,40 @@ class Worker:
             return
         with self.latest_lock:
             self.latest = reading
+            hist = getattr(self, "pose_hist", None)
+            if hist is None:
+                hist = self.pose_hist = []
+            hist.append((reading["received_at"], reading["x"], reading["y"],
+                         reading["yaw"]))
+            if len(hist) > 400:
+                del hist[:len(hist) - 400]
+
+    def _pose_at(self, t, max_extrapolate_s=0.15):
+        """Localization pose at monotonic time ``t`` (interpolated)."""
+        lock = getattr(self, "latest_lock", None)
+        if lock is None:
+            return None
+        with lock:
+            hist = list(getattr(self, "pose_hist", None) or ())
+        if not hist or t < hist[0][0]:
+            return None
+        if t >= hist[-1][0]:
+            if t - hist[-1][0] > max_extrapolate_s:
+                return None
+            return hist[-1][1:]
+        lo, hi = 0, len(hist) - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if hist[mid][0] <= t:
+                lo = mid
+            else:
+                hi = mid
+        a, b = hist[lo], hist[hi]
+        if b[0] - a[0] > 0.5:          # gap in the pose stream: do not guess
+            return None
+        w = (t - a[0]) / max(b[0] - a[0], 1e-9)
+        dyaw = math.atan2(math.sin(b[3] - a[3]), math.cos(b[3] - a[3]))
+        return (a[1] + w * (b[1] - a[1]), a[2] + w * (b[2] - a[2]), a[3] + w * dyaw)
 
     def snapshot(self):
         deadline = time.monotonic() + 2
@@ -583,7 +620,61 @@ class Worker:
             return None
         return d if isinstance(d, dict) else None
 
+    def _fused_dock_features(self, raw):
+        """Map-frame fused dock (dock_track) re-projected into the base frame.
+
+        Returns features plus confidence, or None when the track is not
+        confident (too few agreeing frames, no pose, held too long).
+        """
+        with _TRACK_LOCK:
+            return self._fused_dock_features_locked(raw)
+
+    def _fused_dock_features_locked(self, raw):
+        from .dock_track import DockTracker, base_to_map, map_to_base
+        tracker = getattr(self, "_dock_tracker", None)
+        if tracker is None:
+            tracker = self._dock_tracker = DockTracker()
+        for det in (raw or {}).get("dets") or ():
+            try:
+                t = float(det["t"])
+                ax, ay, bis = float(det["ax"]), float(det["ay"]), float(det["bis"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if t <= tracker.last_mono or not _finite(t, ax, ay, bis):
+                continue
+            pose = self._pose_at(t)
+            if pose is None:
+                continue
+            tracker.add(t, *base_to_map(pose, ax, ay, bis))
+        now = time.monotonic()
+        est = tracker.estimate(now)
+        if est is None:
+            return None
+        cur = self._odom_pose()
+        if cur is None:
+            return None
+        ax, ay, bis = map_to_base(cur, est["x"], est["y"], est["phi"])
+        return {"apex_x": ax, "apex_y": ay, "bis": bis, "fused": True,
+                "n": est["n"], "std_m": est["std_m"], "age_s": est["age_s"]}
+
     def _dock_vision_features(self, max_age_s=0.4):
+        """Dock features for the controller: fused track first, then direct.
+
+        The map-frame fused track (many frames, no motion lag, held through
+        short occlusions, immune to pushes) is preferred.  If it is not
+        confident, fall back to the direct stable 5-frame fit.
+        """
+        raw = self._dock_vision_raw()
+        if getattr(self, "fuse_dock", True):
+            try:
+                fused = self._fused_dock_features(raw)
+            except Exception:
+                fused = None
+            if fused is not None:
+                return {k: fused[k] for k in ("apex_x", "apex_y", "bis")}
+        return self._direct_dock_features(raw, max_age_s)
+
+    def _direct_dock_features(self, d, max_age_s=0.4):
         """Read latest V-guide fit from the standalone vision process.
 
         Returns {'apex_x', 'apex_y', 'bis'} or None if stale/missing/unstable.
@@ -591,7 +682,6 @@ class Worker:
         Only geometry-validated, temporally consistent output is returned
         (``stable``); the controller never steers on a doubtful detection.
         """
-        d = self._dock_vision_raw()
         if d is None or d.get("stale") or d.get("error"):
             return None
         if "stable" in d and not d.get("stable"):
@@ -618,6 +708,17 @@ class Worker:
         if _finite(ts):
             out["age_ms"] = round((time.monotonic() - float(ts)) * 1000, 1)
         out["available"] = not d.get("error")
+        try:
+            self._fused_dock_features(d)      # keep the track fed for status
+        except Exception:
+            pass
+        tracker = getattr(self, "_dock_tracker", None)
+        if tracker is not None:
+            with _TRACK_LOCK:
+                est = tracker.estimate(time.monotonic())
+            out["fused"] = None if est is None else {
+                "n": est["n"], "std_mm": round(est["std_m"] * 1000, 1),
+                "age_s": round(est["age_s"], 2), "resets": tracker.resets}
         return out
 
     def _odom_pose(self, max_age_s=0.3):
@@ -652,7 +753,9 @@ class Worker:
                           diverge_lat_m=0.015, diverge_ang_deg=3.0,
                           require_vision=False, vision_wait_s=1.5,
                           seat_apex_x=None, seat_overtravel_m=0.02,
-                          odom_disagree_m=0.10, cmd_cap_factor=2.0):
+                          odom_disagree_m=0.10, cmd_cap_factor=2.0,
+                          align_lat_tol_m=None, align_ang_tol_deg=None,
+                          decouple=True):
         """Final-metre dock into the V block: align, insert, seat, retry.
 
         Position is tracked ABSOLUTELY along the docking axis for the whole
@@ -779,7 +882,23 @@ class Worker:
             return err is None
 
         def errors(feats):
-            return feats["apex_y"] - y_ref, feats["bis"] - angle_ref
+            """(lateral, heading) errors, decoupled for an omni base.
+
+            The raw vertex offset apex_y - y_ref mixes heading into lateral:
+            a pure 1 deg rotation moves the vertex ~1.3 cm sideways at 0.75 m,
+            so a lateral servo on it fights the heading servo and settles
+            off-axis.  Use instead the signed distance of the base origin from
+            the dock axis (line through the vertex along the dock direction),
+            which is zero for any heading when the base is on the axis.
+            """
+            e_ang = feats["bis"] - angle_ref
+            a = math.radians(e_ang)
+            dy = feats["apex_y"] - y_ref
+            if decouple and _finite(feats.get("apex_x")):
+                e_lat = -feats["apex_x"] * math.sin(a) + dy * math.cos(a)
+            else:
+                e_lat = dy
+            return e_lat, e_ang
 
         last_trace = [0.0]
 
@@ -869,6 +988,7 @@ class Worker:
                 vision_missing_since = None
                 bad_since = None
                 stall_ref = None        # (time, s) for stall detection
+                hyst = {"lat": False, "ang": False}
 
                 # ---------------- approach / align / insert ---------------
                 while True:
@@ -918,7 +1038,10 @@ class Worker:
                             lateral_sign=lateral_sign, yaw_sign=yaw_sign,
                             max_lateral_speed=max_lateral_speed,
                             max_yaw_rate=max_yaw_rate,
-                            lat_tol=coarse_lat_tol_m, ang_tol=coarse_ang_tol_deg,
+                            lat_tol=(coarse_lat_tol_m if align_lat_tol_m is None
+                                     else abs(float(align_lat_tol_m))),
+                            ang_tol=(coarse_ang_tol_deg if align_ang_tol_deg is None
+                                     else abs(float(align_ang_tol_deg))),
                             timeout_s=align_timeout_s, hold_s=align_hold_s,
                             min_lat=align_min_lateral_speed,
                             min_yaw=align_min_yaw_rate,
@@ -947,10 +1070,21 @@ class Worker:
                         fine = gov <= fine_from_m
                         lat_tol = fine_lat_tol_m if fine else coarse_lat_tol_m
                         ang_tol = fine_ang_tol_deg if fine else coarse_ang_tol_deg
-                        if abs(e_lat) > lat_tol or abs(e_ang) > ang_tol:
+                        # Deadzone with hysteresis: start correcting outside
+                        # the tolerance, keep going until well inside it, so a
+                        # smooth (fused) estimate does not park at the edge.
+                        if abs(e_lat) > lat_tol:
+                            hyst["lat"] = True
+                        elif abs(e_lat) < lat_tol * 0.4:
+                            hyst["lat"] = False
+                        if abs(e_ang) > ang_tol:
+                            hyst["ang"] = True
+                        elif abs(e_ang) < ang_tol * 0.4:
+                            hyst["ang"] = False
+                        if hyst["lat"] or hyst["ang"]:
                             z = yaw_sign * max(-max_yaw_rate, min(
                                 max_yaw_rate, -k_lat * e_lat + k_ang * e_ang))
-                        if abs(e_lat) > lat_tol:
+                        if hyst["lat"]:
                             y = lateral_sign * max(-max_lateral_speed, min(
                                 max_lateral_speed, k_y * e_lat))
                         trace("insert", feats, e_lat, e_ang, y, z, gov, attempts)

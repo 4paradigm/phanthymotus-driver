@@ -501,16 +501,35 @@ def main():
     # Single-frame apex_y jitter was ~5.6mm std / 17mm p2p; the median cuts it
     # to ~3mm std, and the spread check refuses to steer on disagreeing frames.
     filt = FeatureFilter()
+    # Raw per-frame validated detections with capture time (CLOCK_MONOTONIC,
+    # shared by all processes on the host).  The worker fuses them in the map
+    # frame with the localization pose of the same instant (dock_track).
+    dets = []
 
     def on_cloud(cloud):
         nonlocal latest
         if getattr(cloud, "location", None) != -2:
             return
+        # Stamp the frame BEFORE fitting (plain-Python fit takes tens of ms;
+        # stamping after it would misplace a moving base by ~1 cm).  If the
+        # SDK frame stamp is wall-clock and plausible, back-date to capture.
+        entry_mono, entry_wall = time.monotonic(), time.time()
+        frame_ts_ns = _jsonable_ns(getattr(cloud, "timestamp_ns", None))
+        captured = entry_mono
+        if frame_ts_ns:
+            lag = entry_wall - frame_ts_ns / 1e9
+            if 0.0 <= lag <= 0.5:
+                captured = entry_mono - lag
         try:
             feats = compute_features(getattr(cloud, "points", ()) or ())
         except Exception:
             return
-        frame_ts_ns = _jsonable_ns(getattr(cloud, "timestamp_ns", None))
+        if feats.get("valid"):
+            dets.append({"t": round(captured, 4), "ax": feats["apex_x"],
+                         "ay": feats["apex_y"], "bis": feats["bis"],
+                         "rms": feats.get("rms")})
+            if len(dets) > 12:
+                dets.pop(0)
         out = filt.update(feats)
         out.update({
             "inc": feats.get("inc"),
@@ -519,6 +538,7 @@ def main():
             "count": feats.get("count", 0),
             "ts": time.monotonic(),
             "frame_ts_ns": frame_ts_ns,
+            "dets": list(dets),
         })
         latest = out
 

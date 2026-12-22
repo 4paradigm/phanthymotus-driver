@@ -1415,6 +1415,59 @@ class SimBase:
         return True
 
 
+class NoisySim(SimBase):
+    """SimBase whose camera is realistic: ~15 Hz frames, per-frame noise,
+    occlusion in the last centimetres, optional push mid-insert.  The
+    worker consumes the raw detection file and fuses it itself."""
+
+    def __init__(self, noise_m=0.005, noise_deg=0.6, occlude_within=0.03,
+                 push_at=None, push_dy=0.03, seed=0, fps=15.0, **kw):
+        import random as _r
+        super().__init__(**kw)
+        self.rng = _r.Random(seed)
+        self.noise_m, self.noise_deg = noise_m, noise_deg
+        self.occlude_within = occlude_within
+        self.push_at, self.push_dy = push_at, push_dy
+        self.start_x = self.x
+        self.fps = fps
+        self.hist = []
+        self.dets = []
+        self.last_frame = 0.0
+
+    def step(self):
+        super().step()
+        now = self._t.monotonic()
+        if self.push_at is not None and self.start_x - self.x >= self.push_at:
+            self.y += self.push_dy            # a person shoves the base sideways
+            self.push_at = None
+        self.hist.append((now, self.x, self.y, self.yaw))
+        if len(self.hist) > 2000:
+            del self.hist[:1000]
+
+    def pose_at(self, t):
+        for h in reversed(self.hist):
+            if h[0] <= t:
+                return h[1:]
+        return None
+
+    def raw(self):
+        import math as _m
+        self.step()
+        now = self._t.monotonic()
+        if now - self.last_frame >= 1.0 / self.fps:
+            self.last_frame = now
+            f = SimBase.features(self)
+            occluded = self.x - self.seat_x < self.occlude_within
+            if not occluded:
+                self.dets.append({"t": now,
+                                  "ax": f["apex_x"] + self.rng.gauss(0, self.noise_m),
+                                  "ay": f["apex_y"] + self.rng.gauss(0, self.noise_m),
+                                  "bis": f["bis"] + self.rng.gauss(0, self.noise_deg)})
+                self.dets = self.dets[-12:]
+        # Direct path deliberately unusable: only the fused track can steer.
+        return {"stale": True, "dets": list(self.dets)}
+
+
 def _sim_worker(sim, vision=True):
     from rokae.helios_home.vmr_worker import Worker
     w = object.__new__(Worker)
@@ -1423,6 +1476,11 @@ def _sim_worker(sim, vision=True):
     w._dock_vision_features = sim.features if vision else (lambda: None)
     w._odom_pose = sim.pose
     w.vision_state_path = "/nonexistent/helios-dock-vision.json"
+    if isinstance(sim, NoisySim) and vision:
+        del w._dock_vision_features           # use the real fused path
+        w._dock_vision_raw = sim.raw
+        w._pose_at = sim.pose_at
+        w._dock_tracker = None
     return w
 
 
@@ -1760,3 +1818,31 @@ def test_successful_go_home_arms_auto_redock_and_undock_disarms(home):
     assert plugin._redock["armed"] is True
     plugin.dispatch("undock", {"confirm_move": True})
     assert plugin._redock["armed"] is False
+
+
+def test_fused_vision_docks_from_large_offset_with_noisy_frames():
+    """5 mm / 0.6 deg per-frame noise, 5 cm + 4 deg initial error, block
+    occluded in the last 3 cm: the map-frame fused track still seats it."""
+    import math as _m
+    for seed in range(3):
+        sim = NoisySim(y=-0.05, yaw=_m.radians(4), seed=seed)
+        r = _run_dock(sim, align_lat_tol_m=0.008, align_ang_tol_deg=1.0)
+        assert r["docked"] is True, (seed, r["reason"], r["history"])
+
+
+def test_fused_vision_recovers_from_push_during_insert():
+    sim = NoisySim(push_at=0.35, push_dy=0.04, seed=5)
+    r = _run_dock(sim, align_lat_tol_m=0.008, align_ang_tol_deg=1.0, max_attempts=4)
+    assert r["docked"] is True, (r["reason"], r["history"])
+
+
+def test_rotation_only_does_not_command_lateral_motion():
+    """Decoupled errors: a base ON the dock axis but rotated 3 deg must be
+    corrected by yaw only (the raw vertex offset would also strafe it)."""
+    import math as _m
+    sim = SimBase(y=0.0, yaw=_m.radians(3))
+    _run_dock(sim, max_attempts=1)
+    align = [(y, z) for _, x, y, z in sim.commands if x == 0.0 and (y or z)]
+    assert align, "expected a stationary alignment phase"
+    assert all(abs(y) < 0.011 for y, _ in align)      # at most the min-speed nudge
+    assert any(abs(z) > 0 for _, z in align)
