@@ -180,6 +180,14 @@ class OmniDeviceBundle:
             ))
             print("[bundle] SmartMotionPlugin loaded", flush=True)
 
+        # Static tool-name -> (plugin, tool_type) index so dispatch() is O(1)
+        # without rebuilding tool schema dicts on every call.
+        self._tool_index: dict[str, tuple[Any, str]] = {}
+        for plugin in self._plugins:
+            plugin_tools = plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()]
+            for tool_def in plugin_tools:
+                self._tool_index[tool_def["name"]] = (plugin, tool_def["type"])
+
     @property
     def hub(self) -> Any:
         return self._hub
@@ -217,20 +225,19 @@ class OmniDeviceBundle:
         return tools
 
     def dispatch(self, tool_name: str, args: dict) -> dict | None:
+        entry = self._tool_index.get(tool_name)
+        if entry is None:
+            return None
+        plugin, tool_type = entry
         call_args = dict(args or {})
-        for plugin in self._plugins:
-            plugin_tools = plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()]
-            for tool_def in plugin_tools:
-                if tool_def["name"] == tool_name:
-                    if tool_def["type"] == "resource":
-                        return plugin.dispatch(tool_name, call_args)
-                    action = call_args.pop("action", tool_name)
-                    call_args["_tool_name"] = tool_name
-                    result = plugin.dispatch(action, call_args)
-                    if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):
-                        return _lifecycle.reply(action)
-                    return result
-        return None
+        if tool_type == "resource":
+            return plugin.dispatch(tool_name, call_args)
+        action = call_args.pop("action", tool_name)
+        call_args["_tool_name"] = tool_name
+        result = plugin.dispatch(action, call_args)
+        if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):
+            return _lifecycle.reply(action)
+        return result
 
 
 # ── MCP HTTP Server ───────────────────────────────────────────────────────────

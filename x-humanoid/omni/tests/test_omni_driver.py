@@ -1448,10 +1448,13 @@ def test_light_plugin_emits_power_ctrl_and_exits_on_duration():
     light.dispatch("error", {"duration": 0.5})
     assert emitted == [14, 15, 9]
 
-    # 4) stop cancels pending timer so exit code (10) is NOT emitted
+    # 4) stop cancels pending timer so exit code (10) is NOT emitted, and info reports idle
     light.dispatch("stop", {})
+    assert light.dispatch("info", {})["state"] == "idle"
     time.sleep(0.1)
     assert emitted == [14, 15, 9]
+    assert light.dispatch("start", {})["state"] == "ready"
+    assert light.dispatch("info", {})["state"] == "ready"
 
 
 # ── 6b. Built-in Camera (`camera_rgb`, `camera_depth`) ───────────────────────
@@ -1941,6 +1944,60 @@ def test_hardening_listeners_estop_payloads_and_http_content_length(monkeypatch)
     assert state.build_battery_payload()["estop_active"] is None
     assert state.build_power_board_payload()["estop_active"] is None
 
+    # _on_power_status gates on firmware booleans (is_estop / is_remote_estop), NOT unmeasured raw pin estop_sta
+    import types
+    def _fake_power_msg(*, is_estop=False, is_remote_estop=False, estop_sta=0):
+        return types.SimpleNamespace(
+            header=types.SimpleNamespace(stamp=types.SimpleNamespace(sec=10, nanosec=0)),
+            is_estop=types.SimpleNamespace(data=is_estop),
+            is_remote_estop=types.SimpleNamespace(data=is_remote_estop),
+            is_power_on=types.SimpleNamespace(data=True),
+            estop_sta=estop_sta,
+            software_version=1, hardware_version=1, battery_installed=1, battery_working=1,
+            master_battery_voltage=48.5, master_battery_current=-2.0, master_battery_power=80.0,
+            master_battery_soh=100, master_battery_sop=100, master_battery_temperature1=25,
+            master_battery_temperature2=25, master_battery_warn=0, master_battery_version=15,
+            little_battery_voltage=0.0, little_battery_current=0.0, little_battery_power=0.0,
+            work_time=100, bus_volt=48.5, bus_current=-2.0, a_volt_24v=24.0, b_volt_24v=24.0,
+            volt_12v=12.0, volt_5v=5.0, waist_temp=30.0, arm_a_temp=30.0, arm_b_temp=30.0,
+            leg_a_temp=30.0, leg_b_temp=30.0, waist_curr=0.1, arm_a_curr=0.1, arm_b_curr=0.1,
+            leg_a_curr=0.1, leg_b_curr=0.1, head_curr=0.1,
+        )
+
+    hub._on_power_status(_fake_power_msg(is_estop=False, is_remote_estop=False, estop_sta=1))
+    act, det = hub.is_estop_active()
+    assert act is False and det["estop_sta"] == 1
+    hub._on_power_status(_fake_power_msg(is_estop=True, is_remote_estop=False, estop_sta=0))
+    act2, _ = hub.is_estop_active()
+    assert act2 is True
+
+    # StatePlugin & LocoStatePlugin dispatch("stop") genuinely pause publishing & report idle
+    published_state: list[str] = []
+    state._publish_json = lambda k, _p: published_state.append(k)
+    assert state.dispatch("stop", {"_tool_name": "remote_event"})["state"] == "idle"
+    assert state.dispatch("info", {"_tool_name": "remote_event"})["state"] == "idle"
+    assert state.dispatch("info", {"_tool_name": "battery"})["state"] == "running"
+    state._on_remote_update({"buttons": {"a": 1}, "sticks": {}, "key_event_new": 2})
+    assert published_state == []  # stopped remote_event does NOT publish
+    assert state.dispatch("start", {"_tool_name": "remote_event"})["state"] == "running"
+    assert state.dispatch("info", {"_tool_name": "remote_event"})["state"] == "running"
+    assert "error" in state.dispatch("info", {})  # explicit error when _tool_name missing
+
+    loco_pub: list[dict] = []
+    loco_state = LocoStatePlugin({"hz": 10.0}, "omni_test", None, hub)
+    loco_state._publish_string = lambda _pub, payload: loco_pub.append(payload)
+    loco_state._state_pub = object()
+    loco_state._odom_pub = object()
+    loco_state.start()
+    assert loco_state.dispatch("stop", {})["state"] == "idle"
+    assert loco_state.dispatch("info", {})["state"] == "idle"
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
+    assert loco_pub == []  # stopped loco_state does NOT publish
+    assert loco_state.dispatch("start", {})["state"] == "running"
+    loco_state._last_pub_mono = 0.0
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
+    assert len(loco_pub) >= 2
+
     # Listener deduplication & cleanup across start/stop cycles
     state.start()
     state.start()
@@ -1948,8 +2005,6 @@ def test_hardening_listeners_estop_payloads_and_http_content_length(monkeypatch)
     state.stop()
     assert len(hub._remote_listeners) == 0
 
-    loco_state = LocoStatePlugin({"hz": 10.0}, "omni_test", None, hub)
-    loco_state.start()
     loco_state.start()
     assert len(hub._motion_listeners) == 1
     loco_state.stop()

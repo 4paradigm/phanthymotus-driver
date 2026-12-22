@@ -564,11 +564,12 @@ class OmniTelemetryHub:
         is_power_on = bool(msg.is_power_on.data)
         # Observed on live omni-87 when e-stop is released (normal power-on):
         #   is_estop=False, is_remote_estop=False, is_power_on=True, estop_sta=0
-        # Pressed-state polarity of raw pin `estop_sta` will also be captured during the
-        # on-robot trial; folding `(estop_sta != 0)` is safe in the released state (0) and
-        # conservatively latches if pressed asserts pin high (1) in addition to `is_estop`.
+        # Gate strictly on the firmware-decoded booleans `is_estop` / `is_remote_estop`
+        # rather than folding the unmeasured raw pin level `estop_sta != 0` into the
+        # hard gate (raw `estop_sta` is still surfaced in `estop` / `power_board` so
+        # pressed-state polarity can be recorded during the on-robot trial).
         estop_sta = int(msg.estop_sta)
-        estop_active = is_estop or is_remote_estop or (estop_sta != 0)
+        estop_active = is_estop or is_remote_estop
         self.ingest_power_dict({
             "stamp_ms": _ros_stamp_ms(msg.header),
             "received_ms": int(time.time() * 1000),
@@ -885,6 +886,8 @@ class StatePlugin:
         self._stop_event = threading.Event()
         self._pub_thread: threading.Thread | None = None
         self._last_remote_sig: tuple | None = None
+        self._active_lock = threading.Lock()
+        self._active_topics: set[str] = set(self._topics.keys())
 
     _SENSOR_SPECS: tuple[tuple[str, str, str, float, float], ...] = (
         ("joints",       "Omni 21-DOF joint states (legs, waist, arms) + IMU orientation at 10Hz on {topic}", "joints_hz", 10.0, 1.0),
@@ -992,6 +995,9 @@ class StatePlugin:
         }
 
     def _on_remote_update(self, rc: dict) -> None:
+        with self._active_lock:
+            if "remote_event" not in self._active_topics:
+                return
         btns = rc.get("buttons") or {}
         sticks = rc.get("sticks") or {}
         sig = (
@@ -1262,7 +1268,11 @@ class StatePlugin:
 
         while not self._stop_event.is_set():
             now = time.monotonic()
+            with self._active_lock:
+                active = set(self._active_topics)
             for name, interval, builder in schedule:
+                if name not in active:
+                    continue
                 if now - last_sent[name] >= interval:
                     payload = builder()
                     if payload is not None:
@@ -1271,7 +1281,8 @@ class StatePlugin:
             self._stop_event.wait(0.02)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
-        tool_name = args.get("_tool_name", action)
+        raw_tool = args.get("_tool_name")
+        tool_name = raw_tool or action
 
         if tool_name == "model" or action == "model":
             if not self._urdf_path.is_file():
@@ -1279,30 +1290,47 @@ class StatePlugin:
             return {"urdf": self._urdf_path.read_text(encoding="utf-8")}
 
         if action == "start":
+            with self._active_lock:
+                if raw_tool in self._topics:
+                    self._active_topics.add(raw_tool)
+                else:
+                    self._active_topics.update(self._topics.keys())
+            if self._pub_thread is None or not self._pub_thread.is_alive():
+                self.start()
             return {"state": "running"}
         if action == "stop":
+            with self._active_lock:
+                if raw_tool in self._topics:
+                    self._active_topics.discard(raw_tool)
+                else:
+                    self._active_topics.clear()
             return {"state": "idle"}
         if action == "info":
-            if tool_name not in self._topics:
-                return {"error": f"Unknown state topic: {tool_name}"}
+            if not raw_tool or raw_tool not in self._topics:
+                return {
+                    "error": f"Missing or unknown state topic: {raw_tool!r}",
+                    "available_topics": sorted(self._topics.keys()),
+                }
+            with self._active_lock:
+                is_active = raw_tool in self._active_topics
             out: dict[str, Any] = {
-                "state": "running",
+                "state": "running" if is_active else "idle",
                 "topic_out": [{
-                    "topic": self._topics[tool_name],
-                    "format": self._formats[tool_name],
+                    "topic": self._topics[raw_tool],
+                    "format": self._formats[raw_tool],
                 }],
                 "link": self._hub.stats(),
             }
-            if tool_name == "posture":
+            if raw_tool == "posture":
                 out["latest"] = self._hub.get_posture()
-            elif tool_name == "motors":
+            elif raw_tool == "motors":
                 mot = self.build_motors_payload()
                 if mot is not None:
                     out["latest"] = {
                         k: mot[k] for k in ("count", "max_temp_c", "max_temp_joint", "fault_count", "fault_summary")
                     }
-            elif tool_name in ("imu", "battery", "power_board", "remote_event"):
-                out["latest"] = self._builders()[tool_name]()
+            elif raw_tool in ("imu", "battery", "power_board", "remote_event"):
+                out["latest"] = self._builders()[raw_tool]()
             return out
         return {"error": f"Unknown state action: {action!r}"}
 
@@ -1340,6 +1368,7 @@ class LocoStatePlugin:
         self._last_pub_mono: float = 0.0
         self._published_count: int = 0
         self._latest_state: dict | None = None
+        self._active: bool = True
 
         self._node = None
         self._state_pub = None
@@ -1362,6 +1391,7 @@ class LocoStatePlugin:
         }
 
     def start(self) -> None:
+        self._active = True
         if self._ros2 is not None and self._node is None:
             from rclpy.node import Node
             from std_msgs.msg import String
@@ -1374,6 +1404,7 @@ class LocoStatePlugin:
         self._hub.add_motion_listener(self._on_motion_sample)
 
     def stop(self) -> None:
+        self._active = False
         self._hub.remove_motion_listener(self._on_motion_sample)
         if self._node is not None and self._ros2 is not None:
             try:
@@ -1390,6 +1421,8 @@ class LocoStatePlugin:
 
     def _on_motion_sample(self, sample: dict) -> None:
         """Accumulate high-rate MotionStatus readings and publish 10Hz window means."""
+        if not self._active:
+            return
         now = time.monotonic()
         vx = float(sample["vx"]) if math.isfinite(float(sample.get("vx", 0.0))) else None
         vy = float(sample["vy"]) if math.isfinite(float(sample.get("vy", 0.0))) else None
@@ -1472,23 +1505,28 @@ class LocoStatePlugin:
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
+            self._active = True
             return {"state": "running"}
         if action == "stop":
+            with self._lock:
+                self._active = False
+                self._burst.clear()
             return {"state": "idle"}
         if action == "info":
             motion, age = self._hub.get_motion()
             fresh = motion is not None and age is not None and age <= self._stale_timeout_s
             with self._lock:
+                active = self._active
                 latest = self._latest_state
                 pub_count = self._published_count
             return {
-                "state": "running",
+                "state": "running" if active else "idle",
                 "topic_out": [
                     {"topic": self._state_topic, "format": "data/json"},
                     {"topic": self._odom_topic, "format": "state/odom"},
                 ],
                 "odom_interface": self._odom_interface,
-                "available": fresh,
+                "available": active and fresh,
                 "age_s": round(age, 3) if age is not None else None,
                 "published": pub_count,
                 "latest": latest,

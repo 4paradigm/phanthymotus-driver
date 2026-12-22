@@ -45,6 +45,7 @@ class LightPlugin:
         self._timer: threading.Timer | None = None
         self._timer_gen = 0
         self._active_action: str | None = None
+        self._active: bool = True
 
     def get_tool(self) -> dict:
         return {
@@ -87,6 +88,7 @@ class LightPlugin:
         }
 
     def start(self) -> None:
+        self._active = True
         if self._pub is not None or self._ros2 is None:
             return
         try:
@@ -114,11 +116,15 @@ class LightPlugin:
 
     def stop(self) -> None:
         with self._lock:
+            self._active = False
             self._cancel_timer_locked()
             self._active_action = None
         if self._node is not None and self._ros2 is not None:
             try:
                 self._ros2.executor_robot.remove_node(self._node)
+            except Exception:
+                pass
+            try:
                 self._node.destroy_node()
             except Exception:
                 pass
@@ -159,19 +165,23 @@ class LightPlugin:
             self.start()
             return {"state": "ready"}
         if action == "stop":
-            with self._lock:
-                self._cancel_timer_locked()
+            self.stop()
             return {"state": "idle"}
         if action == "info":
             with self._lock:
+                ready = self._active and self._pub is not None
                 return {
-                    "state": "ready" if self._pub is not None else "idle",
+                    "state": "ready" if ready else "idle",
                     "topic": self._topic,
                     "active_action": self._active_action,
-                    "available": self._pub is not None,
+                    "available": ready,
                 }
         if action not in self._COMMANDS:
             return {"error": f"Unknown light action: {action!r}. Available: {', '.join(self._COMMANDS)}"}
+
+        if self._pub is None and self._ros2 is not None:
+            self.start()
+        self._active = True
 
         raw_dur = args.get("duration", self._default_duration)
         try:
