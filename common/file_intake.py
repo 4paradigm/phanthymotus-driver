@@ -192,17 +192,12 @@ def access_token() -> str:
     return ""
 
 
-def check_token(provided: str | None, expected: str | None) -> None:
-    """Compare an access token in constant time.
-
-    A write-anything endpoint on a host-network container is worth gating even
-    though `tools/call` next to it is not: MCP calls are bounded by the tool
-    schema, an upload is bounded only by the disk. When the service has no token
-    configured this is a no-op, so a development deployment still works.
-    """
-    if not expected:
+def check_token(provided: str | None, expected: str | None, *, required: bool = False) -> None:
+    """An unconfigured token is allowed only when the caller makes it optional."""
+    if not expected and not required:
         return
-    if not provided or not hmac.compare_digest(str(provided), str(expected)):
+    if not (expected and provided and provided.isascii() and expected.isascii()
+            and hmac.compare_digest(provided, expected)):
         raise IntakeError("invalid or missing access token", status=401)
 
 
@@ -407,6 +402,8 @@ def serve_upload(
     max_bytes: int | None = None,
     retention_days: int | None = None,
     validate_file: Callable[[str, io.BytesIO], None] | None = None,
+    *,
+    require_token: bool = False,
 ) -> bool:
     """Answer `POST /file/upload` on a bare `ThreadingHTTPServer` handler.
 
@@ -446,16 +443,20 @@ def serve_upload(
         # else on it.
         status, payload = 413, {"ok": False, "error": f"upload must be 1..{max_bytes} bytes"}
     else:
-        status, payload = handle_upload(
-            handler.headers,
-            handler.rfile.read(length),
-            base_dir,
-            token=access_token(),
-            provided_token=handler.headers.get("X-Access-Token"),
-            max_bytes=max_bytes,
-            retention_days=retention_days,
-            validate_file=validate_file,
-        )
+        try:
+            check_token(handler.headers.get("X-Access-Token"), access_token(), required=require_token)
+        except IntakeError as error:
+            handler.close_connection = True  # The body remains unread.
+            status, payload = error.status, {"ok": False, "error": error.message}
+        else:
+            status, payload = handle_upload(
+                handler.headers,
+                handler.rfile.read(length),
+                base_dir,
+                max_bytes=max_bytes,
+                retention_days=retention_days,
+                validate_file=validate_file,
+            )
 
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)

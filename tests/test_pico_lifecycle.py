@@ -71,6 +71,10 @@ def test_real_mcp_configuration_and_null_error_success(device):
             return json.load(response)
 
     try:
+        upload = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/file/upload", data=b"")
+        with pytest.raises(urllib.error.HTTPError) as rejected_upload:
+            opener.open(upload, timeout=3)
+        assert rejected_upload.value.code == 404
         rejected_call = call("start")
         assert rejected_call["result"]["isError"]
         rejected = json.loads(rejected_call["result"]["content"][0]["text"])

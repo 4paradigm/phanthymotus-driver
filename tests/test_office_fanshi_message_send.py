@@ -520,6 +520,34 @@ class OfficeMCPTestCase(unittest.TestCase):
         return json.loads(json.loads(raw)["result"]["content"][0]["text"])
 
 
+class UploadAccessTests(OfficeMCPTestCase):
+    def test_upload_checks_access_before_handling_the_body(self):
+        from common import file_intake
+
+        cases = (
+            (self.off_host(), "", {}, 401),
+            (self.off_host(), "", {"X-Access-Token": "unused"}, 401),
+            (self.off_host(), "token", {"X-Access-Token": "wrong"}, 401),
+            (nullcontext(), "", {"Origin": ""}, 401),
+            (nullcontext(), "token", {}, 401),
+            (self.off_host(), "token", {"X-Access-Token": "token"}, 200),
+            (nullcontext(), "", {}, 200),
+        )
+        for peer, token, headers, expected in cases:
+            with self.subTest(expected=expected, headers=headers), peer, \
+                    patch.object(file_intake, "access_token", return_value=token), \
+                    patch.object(file_intake, "handle_upload", return_value=(200, {"ok": True})) as handle:
+                # For a denied request send only headers: reading the body would time out.
+                body = b"x" if expected == 200 else b""
+                status, _ = self.http("POST", "/file/upload?source=canvas", body,
+                                      headers={**headers, "Content-Length": "1"})
+                self.assertEqual(status, expected)
+                if expected == 200:
+                    handle.assert_called_once()
+                else:
+                    handle.assert_not_called()
+
+
 class VisitorAccessTests(OfficeMCPTestCase):
     def test_denied_calls_never_reach_the_bundle(self):
         from common import file_intake

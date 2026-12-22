@@ -238,6 +238,8 @@ Office 的 `fanshi_message_send` 卡片通过 HTTPS Webhook 向指定群发送�
 
 ### 图片和结果
 
+- 从局域网或带 `Origin` 的客户端上传，Office 在读取正文前验证 `X-Access-Token`。未配置令牌时，
+  仅接受不带 `Origin` 的本机回环上传。配置了令牌后，本机上传也须携带它。
 - 图片选择器标注 `uploadTo: mcp`，通过 Office 的 `POST /file/upload` 上传，
   返回的路径属于 Office 容器，可直接用于 `image_path`。
   Office 将单文件限制为 749,997 字节，另为 multipart 封装保留 64 KiB；

@@ -209,8 +209,11 @@ def test_concurrent_uploads_do_not_collide(server):
 
 # ── every bundle is wired, and wired correctly ───────────────────────────────
 
+# PICO's loopback teleop MCP port only serves /mcp. Its separate pairing
+# service is not a driver file-intake endpoint.
+MCP_ONLY = ROOT / 'pico/4ultra/main.py'
 BUNDLES = sorted(p for p in ROOT.glob('*/*/main.py')
-                 if 'def do_POST' in p.read_text(encoding='utf-8'))
+                 if p != MCP_ONLY and 'def do_POST' in p.read_text(encoding='utf-8'))
 
 
 def test_every_http_bundle_is_wired():

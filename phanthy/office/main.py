@@ -34,22 +34,23 @@ def make_office_handler(bundle_getter):
             # max_bytes bounds the file itself; file_intake separately allows
             # 64 KiB of multipart overhead and rejects larger bodies pre-read.
             if file_intake.serve_upload(self, max_bytes=MAX_IMAGE_BYTES,
-                                       validate_file=validate_image_upload):
+                                       validate_file=validate_image_upload,
+                                       require_token=not self._is_local_core_call()):
                 return
             super().do_POST()
 
+        def _is_local_core_call(self):
+            return self.headers.get("Origin") is None and ip_address(self.client_address[0]).is_loopback
+
         def _allows_tool_call(self):
-            if self.headers.get("Origin") is None and ip_address(self.client_address[0]).is_loopback:
+            if self._is_local_core_call():
                 return True
 
             from common import file_intake
 
-            expected = file_intake.access_token()
-            if not expected:
-                return False
             try:
-                file_intake.check_token(self.headers.get("X-Access-Token"), expected)
-            except (file_intake.IntakeError, TypeError):
+                file_intake.check_token(self.headers.get("X-Access-Token"), file_intake.access_token(), required=True)
+            except file_intake.IntakeError:
                 return False
             return True
 
