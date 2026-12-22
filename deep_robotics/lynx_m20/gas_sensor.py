@@ -1,4 +1,5 @@
 """Read-only gas telemetry with opt-in exclusive UDP relay acquisition."""
+
 import json
 import logging
 import math
@@ -9,7 +10,6 @@ import time
 
 from common.vendor_runtime import tool
 
-UNITS = {"CO":"PPM", "H2S":"PPM", "O2":"%VOL", "EX":"%LEL", "CO2":"PPM", "NOX":"PPM"}
 DISPLAY_CHANNELS = (
     ("co", "Carbon Monoxide", "ppm"),
     ("h2s", "Hydrogen Sulfide", "ppm"),
@@ -18,16 +18,17 @@ DISPLAY_CHANNELS = (
     ("co2", "Carbon Dioxide", "ppm"),
     ("nox", "Nitrogen Oxides", "ppm"),
 )
+UNITS = {key.upper(): unit.upper() for key, _, unit in DISPLAY_CHANNELS}
 MAGIC = bytes.fromhex("22010f01")
 
 
-def env_flag(name, default):
+def env_flag(name: str, default: bool) -> bool:
     """Deployment env overrides YAML; any value other than "true" fails closed."""
     value = os.environ.get(name)
     return default if value is None else value.strip().lower() == "true"
 
 
-def gas_config(config):
+def gas_config(config: dict) -> dict:
     """Image defaults plus the deployment switch delivered through env_file."""
     section = config.get("gas_sensor")
     if section is not None and not isinstance(section, dict):
@@ -37,9 +38,15 @@ def gas_config(config):
     cfg["enabled"] = env_flag("M20_GAS_SENSOR_ENABLED", cfg["enabled"] is True)
     return cfg
 
-def decode_frame(raw):
+
+def decode_frame(raw: bytes) -> dict[str, float]:
     """Decode exactly the six verified gas concentrations; reject unverified extras."""
-    if len(raw) < 6 or len(raw) > 8192 or raw[:4] != MAGIC or int.from_bytes(raw[4:6], "big") != len(raw)-6:
+    if (
+        len(raw) < 6
+        or len(raw) > 8192
+        or raw[:4] != MAGIC
+        or int.from_bytes(raw[4:6], "big") != len(raw) - 6
+    ):
         raise ValueError("invalid gas relay frame")
     rows = json.loads(raw[6:])
     if not isinstance(rows, list) or len(rows) != len(UNITS):
@@ -72,6 +79,7 @@ def _format_display_value(value, unit):
     rendered = str(int(number)) if number.is_integer() else f"{number:.3f}"
     return f"{rendered} {unit}"
 
+
 class GasSensorPlugin:
     PREFIX = "gas_sensor"
     # Operational defaults, not vendor timing guarantees; see README.
@@ -83,7 +91,8 @@ class GasSensorPlugin:
         # Only deployment-controlled configuration can authorize receiver takeover.
         # An explicit environment setting overrides YAML; invalid values fail closed.
         self.exclusive_authorized = env_flag(
-            "M20_GAS_RELAY_EXCLUSIVE", self.cfg.get("allow_exclusive_registration") is True)
+            "M20_GAS_RELAY_EXCLUSIVE", self.cfg.get("allow_exclusive_registration") is True
+        )
         self.topic = f"/{namespace}/lynx_m20/gas_sensor"
         self.lock = threading.RLock()
         self.lifecycle_lock = threading.RLock()
@@ -105,6 +114,7 @@ class GasSensorPlugin:
 
     def prepare_publisher(self):
         from std_msgs.msg import String
+
         if self.publisher is None:
             self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
 
@@ -115,18 +125,26 @@ class GasSensorPlugin:
 
     def _telemetry(self):
         with self.lock:
-            running = self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
-            age = None if self.received_mono is None else time.monotonic()-self.received_mono
+            running = (
+                self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
+            )
+            age = None if self.received_mono is None else time.monotonic() - self.received_mono
             fresh = running and not self.error and age is not None and age <= self.STALE_AFTER_S
             values = {
                 label: _format_display_value(self.sample.get(key), unit) if fresh else "—"
                 for key, label, unit in DISPLAY_CHANNELS
             }
             blocked = self.cfg.get("enabled") is True and not self.exclusive_authorized
-            state = "error" if blocked or self.error or self._stop_pending else ("running" if running else "ready")
+            state = (
+                "error"
+                if blocked or self.error or self._stop_pending
+                else ("running" if running else "ready")
+            )
             result = {**values, "state": state, "fresh": fresh, "age_s": age}
             if blocked:
-                result["error"] = "Exclusive relay registration requires on-site confirmation and M20_GAS_RELAY_EXCLUSIVE=true"
+                result["error"] = (
+                    "Exclusive relay registration requires on-site confirmation and M20_GAS_RELAY_EXCLUSIVE=true"
+                )
             elif self.error:
                 result["error"] = self.error
             return result
@@ -136,11 +154,13 @@ class GasSensorPlugin:
 
     def _publish(self, stopped=False):
         from std_msgs.msg import String
+
         message = String()
         # Canvas renders each field; keep MCP topic metadata out of samples.
         sample = self._telemetry()
         if stopped:
             sample["state"] = "idle"
+            sample.pop("error", None)
         message.data = json.dumps(sample, allow_nan=False)
         self.publisher.publish(message)
 
@@ -149,7 +169,7 @@ class GasSensorPlugin:
             self.sample = self.received_mono = None
             self.error = error
 
-    def _loop(self, sock):
+    def _loop(self, sock: socket.socket) -> None:
         last_fresh = False
         last_activity = time.monotonic()
         try:
@@ -163,7 +183,7 @@ class GasSensorPlugin:
                     if last_fresh and not self._telemetry()["fresh"]:
                         self._publish()
                         last_fresh = False
-                    if time.monotonic()-last_activity >= self.RESEND_INTERVAL_S:
+                    if time.monotonic() - last_activity >= self.RESEND_INTERVAL_S:
                         last_activity = time.monotonic()
                         try:
                             sock.send(b"read")
@@ -241,23 +261,25 @@ class GasSensorPlugin:
                 # The worker retries registration after the usual silence interval.
                 pass
             worker = threading.Thread(
-                target=self._loop, args=(sock,), name="m20-gas_sensor-receiver", daemon=True)
+                target=self._loop, args=(sock,), name="m20-gas_sensor-receiver", daemon=True
+            )
+            if self.cancel.is_set():
+                return {"state": "error", "error": "gas start cancelled"}
             with self.lock:
-                if self.cancel.is_set():
-                    sock.close()
-                    return {"state": "error", "error": "gas start cancelled"}
                 self.worker = worker
                 start_result = self._info()
                 # Report accepted lifecycle start deterministically. The worker
                 # may fail immediately after this point and publish its error.
                 start_result["state"] = "running"
             worker.start()
-        except (OSError, RuntimeError):
+            sock = None  # The worker now owns the socket.
+        except (OSError, RuntimeError, ValueError, OverflowError, TypeError):
             with self.lock:
                 self.worker = None
+            return {"state": "error", "error": "gas relay unavailable"}
+        finally:
             if sock is not None:
                 sock.close()
-            return {"state": "error", "error": "gas relay unavailable"}
         return start_result
 
     def stop(self):
@@ -296,12 +318,16 @@ class GasSensorPlugin:
                 self._stop_needs_publish = False
                 self._stop_pending = False
                 self.error = None
-            return {**self._info(), "state": "idle"}
+            stopped = self._info()
+            stopped.pop("error", None)
+            return {**stopped, "state": "idle"}
 
-    def dispatch(self, action, args):
+    def dispatch(self, action: str, args: dict) -> dict:
         # Serialize lifecycle calls without holding the sample lock across join.
         if action == "start":
-            with self.lifecycle_lock: return self._open()
-        if action == "stop": return self.stop()
-        if action in ("info", self.PREFIX): return self._info()
+            return self.start()
+        if action == "stop":
+            return self.stop()
+        if action in ("info", self.PREFIX):
+            return self._info()
         raise ValueError(f"Unsupported gas_sensor action: {action}")

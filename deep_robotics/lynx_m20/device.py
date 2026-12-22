@@ -494,7 +494,9 @@ class M20Nodes:
 
 
 class M20StatePlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self.optional_pro_cards = []
 
     def _topic_out(self, name):
         if name == "state":
@@ -535,7 +537,7 @@ class M20StatePlugin:
             "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
             "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
             "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
-            "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
+            "pro_only_enabled": ["odometry", "localization", "navigation", *self.optional_pro_cards] if self.nodes.is_pro else [],
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
         }
@@ -818,15 +820,10 @@ def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
+    state = M20StatePlugin(nodes)
+    plugins = [state, M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
-        if config.get("battery", {}).get("enabled", True) is True:
-            from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
-
-            battery = M20BatteryPlugin(nodes, config, namespace)
-            battery.prepare_publisher()
-            plugins.append(battery)
         from deep_robotics.lynx_m20.gas_sensor import GasSensorPlugin, gas_config
         gas_cfg = gas_config(config)
         # The gas module and its relay exist only on M20 Pro.
@@ -835,6 +832,13 @@ def build_plugins(config, namespace, ros2):
             # Declare its lane before Bridge.start; no vendor registration here.
             gas.prepare_publisher()
             plugins.append(gas)
+            state.optional_pro_cards.append(gas.PREFIX)
+        if config.get("battery", {}).get("enabled", True) is True:
+            from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
+
+            battery = M20BatteryPlugin(nodes, config, namespace)
+            battery.prepare_publisher()
+            plugins.append(battery)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
