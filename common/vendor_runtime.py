@@ -10,6 +10,7 @@ development machines without ROS installed.
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 import json
 import os
 import re
@@ -253,8 +254,10 @@ class DriverBundle:
                       flush=True)
 
 
-def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, driver_id: str,
-                 accept_uploads: bool = False):
+def make_handler(
+    bundle_getter: Callable[[], DriverBundle], server_name: str, driver_id: str, *,
+    local_only_tools: tuple[str, ...] = (), upload_max_bytes: int | None = None,
+):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             msg = fmt % args
@@ -290,11 +293,10 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
             self.end_headers()
 
         def do_POST(self):
-            # Off unless the driver asks: a driver without a file parameter
-            # has no consumer for an upload and should not accept one.
-            if accept_uploads:
+            if upload_max_bytes is not None:
                 from common import file_intake
-                if file_intake.serve_upload(self):
+
+                if file_intake.serve_upload(self, max_bytes=upload_max_bytes):
                     return
             if self.path != "/mcp":
                 self.send_json(404, {"error": "not found"})
@@ -328,6 +330,12 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     ok({"tools": bundle.get_all_tools()})
                 elif method == "tools/call":
                     name = params.get("name", "")
+                    if name in local_only_tools and (
+                        "Origin" in self.headers
+                        or not ipaddress.ip_address(self.client_address[0]).is_loopback
+                    ):
+                        error(-32600, f"{name} requires loopback without Origin")
+                        return
                     result = bundle.dispatch(name, params.get("arguments") or {})
                     # A card may mark a string in its result to say "tell me
                     # when this reply is out" (an admitted recording holds its
@@ -421,7 +429,7 @@ def run_driver(
     build_plugins: Callable[[dict, str, DualDomainROS2], Iterable[Any]],
     *,
     listen_host: str = "",
-    accept_uploads: bool = False,
+    upload_max_bytes: int | None = None,
     config: dict | None = None,
 ) -> None:
     # Every driver routed through this helper gets the atomic line writer, so a
@@ -454,7 +462,8 @@ def run_driver(
         return bundle
 
     server = ThreadingHTTPServer((listen_host, port),
-                                 make_handler(active_bundle, server_name, driver_id, accept_uploads=accept_uploads))
+                                 make_handler(active_bundle, server_name, driver_id,
+                                              upload_max_bytes=upload_max_bytes))
 
     def shutdown(signum=None, _frame=None):
         # One-shot gate. A second signal can interrupt the first handler on the main thread.

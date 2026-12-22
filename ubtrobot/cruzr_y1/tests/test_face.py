@@ -518,10 +518,10 @@ class UploadEndpointTests(unittest.TestCase):
 
     def test_this_driver_accepts_file_uploads_before_json_rpc(self):
         from common import file_intake
-        handler, instance = self.handler(accept_uploads=True)
+        handler, instance = self.handler(upload_max_bytes=4096)
         with patch.object(file_intake, 'serve_upload', return_value=True) as serve, patch.object(handler, 'send_json') as send:
             instance.do_POST()
-        serve.assert_called_once_with(instance)
+        serve.assert_called_once_with(instance, max_bytes=4096)
         send.assert_not_called()
 
     def test_a_driver_that_did_not_ask_for_uploads_still_refuses_them(self):
@@ -531,6 +531,24 @@ class UploadEndpointTests(unittest.TestCase):
             instance.do_POST()
         serve.assert_not_called()
         send.assert_called_once_with(404, {'error': 'not found'})
+
+    def test_run_driver_hands_the_upload_limit_to_its_handler(self):
+        import ast
+        source = Path(__file__).resolve().parents[3] / 'common' / 'vendor_runtime.py'
+        calls = [node for node in ast.walk(ast.parse(source.read_text(encoding='utf-8')))
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'make_handler']
+        self.assertEqual(['upload_max_bytes'], [keyword.arg for call in calls for keyword in call.keywords])
+
+    def test_this_driver_opens_uploads_with_a_limit_above_what_the_card_accepts(self):
+        import ast
+        module = ast.parse((Path(__file__).resolve().parent.parent / 'main.py').read_text(encoding='utf-8'))
+        limit = next(node.value for node in module.body if isinstance(node, ast.Assign)
+                     and any(isinstance(target, ast.Name) and target.id == 'MAX_UPLOAD_BYTES' for target in node.targets))
+        self.assertEqual(4 * 1024 * 1024, eval(compile(ast.Expression(limit), '<main.py>', 'eval'), {'__builtins__': {}}))
+        calls = [keyword.value.id for node in ast.walk(module) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == 'run_driver'
+                 for keyword in node.keywords if keyword.arg == 'upload_max_bytes']
+        self.assertEqual(['MAX_UPLOAD_BYTES'], calls)
 
 
 if __name__ == '__main__':
