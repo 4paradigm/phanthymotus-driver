@@ -218,3 +218,34 @@ def test_prepare_grasp_staged_grasp_two_stage_release_and_error_format(ros_stubs
     stop_res = plugin.dispatch("stop", {})
     assert stop_res == {"state": "idle"}
     assert plugin._started is False
+
+
+def test_closed_empty_grasp_does_not_latch_holding_state(ros_stubs):
+    """When finger feedback proves the hand closed on nothing (`closed_empty`),
+    `is_holding` must remain False so hand/arm_gesture are not falsely blocked;
+    missing feedback (`no_feedback`) remains conservatively latched."""
+    plugin = eef_mod.TianyiEefGraspPlugin(
+        {"stage_delay_s": 0.0, "feedback_wait_s": 0.0}, "tianyi", _fake_ros2()
+    )
+    plugin.start()
+
+    # Right hand closes all the way to commanded target with zero effort -> closed_empty
+    fb_empty = _FakeJointState()
+    fb_empty.position = [0.25, 0.25, 0.25, 0.25, 0.30, 0.10]
+    fb_empty.effort = [0.0] * 6
+    plugin._on_hand_feedback("right", fb_empty)
+
+    res_empty = plugin.dispatch("grasp", {"side": "right", "wait_s": 0.0})
+    assert res_empty["grasp_status"] == "closed_empty"
+    assert res_empty["held"] is False
+    assert plugin.is_holding("right") is False
+    assert plugin.held_sides() == []
+
+    # Left hand has no feedback -> conservative latch keeps is_holding("left") == True
+    res_no_fb = plugin.dispatch("grasp", {"side": "left", "wait_s": 0.0})
+    assert res_no_fb["grasp_status"] == "no_feedback"
+    assert res_no_fb["held"] is None
+    assert plugin.is_holding("left") is True
+    assert plugin.held_sides() == ["left"]
+
+    plugin.stop()

@@ -625,6 +625,9 @@ def test_bundle_arm_and_hand_arbitration_with_real_plugins(ros_stubs, monkeypatc
         monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
         monkeypatch.setitem(sys.modules, "mcp.server", mcp_server)
         monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", mcp_fast)
+    rclpy_ctx_mod = types.ModuleType("rclpy.context")
+    rclpy_ctx_mod.Context = object
+    monkeypatch.setitem(sys.modules, "rclpy.context", rclpy_ctx_mod)
     sys.modules["rclpy"].Context = object
     exec_mod = types.ModuleType("rclpy.executors")
     exec_mod.MultiThreadedExecutor = object
@@ -774,4 +777,56 @@ def test_safety_blocked_commands_do_not_advance_sink_baseline(ros_stubs):
     assert len(arm_pub.sent) == 1
     assert arm_pub.sent[0].cmds[0].pos <= 0.0201
     assert plugin.dispatch("info", {})["last_outcome"]["verdict"] == Verdict.CLAMPED.value
+    plugin.stop()
+
+
+def test_hold_brakes_on_stale_power_status_but_blocks_on_estop_and_unpub_apply(ros_stubs):
+    """Watchdog `_hold()` still publishes a feedback-anchored hold when `/power/board/key_status`
+    briefly stalls (while `/arm/status` is fresh and last power state was healthy), refuses to
+    publish when e-stop is latched, and `_apply()` does not increment `_applied` if `_arm_pub` is None."""
+    ros2 = _fake_ros2()
+    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "dry_run": False}, "tianyi", ros2)
+    assert plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd"})["state"] == "running"
+    pub_node = next(n for n in reversed(_FakeNode.instances) if n.name == "tianyi2_arm_servo_pub")
+    arm_pub = pub_node.publishers[0]
+
+    arm_st = SimpleNamespace(status=[
+        SimpleNamespace(name=mid, pos=0.05, error=0)
+        for mid in list(range(11, 18)) + list(range(21, 28))
+    ])
+    plugin._on_arm_status(arm_st)
+    plugin._on_power_status(SimpleNamespace(
+        is_estop=SimpleNamespace(data=False),
+        is_remote_estop=SimpleNamespace(data=False),
+        is_power_on=SimpleNamespace(data=True),
+    ))
+    # Simulate `/power/board/key_status` going stale (> STATUS_MAX_AGE_S) while `/arm/status` stays fresh
+    plugin._power_status_mono -= arm_servo_mod.STATUS_MAX_AGE_S + 2.0
+    plugin._hold()
+    assert len(arm_pub.sent) == 1
+    assert all(math.isclose(c.pos, 0.05, abs_tol=1e-6) for c in arm_pub.sent[-1].cmds)
+    assert plugin.dispatch("info", {})["hold_commands"] == 1
+
+    # Latched e-stop blocks `_hold()` even if power topic subsequently goes stale
+    plugin._on_power_status(SimpleNamespace(
+        is_estop=SimpleNamespace(data=True),
+        is_remote_estop=SimpleNamespace(data=False),
+        is_power_on=SimpleNamespace(data=True),
+    ))
+    plugin._power_status_mono -= arm_servo_mod.STATUS_MAX_AGE_S + 2.0
+    plugin._hold()
+    assert len(arm_pub.sent) == 1
+    assert plugin.dispatch("info", {})["hold_commands"] == 1
+
+    # `_apply()` must not increment `_applied` when `_arm_pub` is None
+    plugin._on_power_status(SimpleNamespace(
+        is_estop=SimpleNamespace(data=False),
+        is_remote_estop=SimpleNamespace(data=False),
+        is_power_on=SimpleNamespace(data=True),
+    ))
+    saved_pub = plugin._arm_pub
+    plugin._arm_pub = None
+    plugin._apply([0.05] * 14, None)
+    assert plugin.dispatch("info", {})["applied"] == 0
+    plugin._arm_pub = saved_pub
     plugin.stop()

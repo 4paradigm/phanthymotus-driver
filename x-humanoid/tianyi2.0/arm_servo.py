@@ -908,12 +908,12 @@ class TianyiArmServoPlugin:
         if require_fresh and not arm_fresh:
             return f"等待新鲜的双臂电机状态（{ARM_STATUS_TOPIC} 超时或未收到），拒绝下发双臂伺服指令"
 
-        if power_fresh:
+        if power is not None:
             if power.get("is_estop") or power.get("is_remote_estop"):
                 return "急停已触发，拒绝下发双臂伺服指令"
             if not power.get("is_power_on", True):
                 return "本体未上电，拒绝下发双臂伺服指令"
-        if arm_fresh and arm_errors:
+        if arm_errors:
             faulted = sorted(mid for mid, err in arm_errors.items() if err != 0)
             if faulted:
                 return f"双臂电机存在故障码（motor_ids={faulted}），拒绝下发指令"
@@ -951,16 +951,17 @@ class TianyiArmServoPlugin:
                 self._last_safety_error = problem
             self._record(Verdict.ABORTED.value, problem)
             return
+        if not self._publish_arms(values[LEFT_ARM], values[RIGHT_ARM], arm_speed=arm_speed):
+            return
         with self._lock:
             self._last_values = [float(v) for v in values]
             self._applied += 1
             self._last_safety_error = ""
-        self._publish_arms(values[LEFT_ARM], values[RIGHT_ARM], arm_speed=arm_speed)
 
-    def _publish_arms(self, left, right, *, arm_speed: float | None = None):
+    def _publish_arms(self, left, right, *, arm_speed: float | None = None) -> bool:
         publisher = self._arm_pub
         if publisher is None:
-            return
+            return False
         from bodyctrl_msgs.msg import CmdSetMotorPosition, SetMotorPosition
 
         spd = float(self._arm_speed if arm_speed is None else arm_speed)
@@ -977,24 +978,33 @@ class TianyiArmServoPlugin:
                 commands.append(cmd)
         message.cmds = commands
         publisher.publish(message)
+        return True
 
     def _hold(self):
         """Hold current pose on pause / watchdog expiry / stop.
 
         Following PR #790 (`head_servo`), when fresh `/arm/status` feedback is
-        available (and not in dry_run or fault/estop), publish a single
-        feedback-anchored position command at the measured joint angles so the
-        controller halts immediately instead of coasting to a prior lookahead target.
+        available (and not in dry_run or active fault/e-stop/power-off), publish
+        a single feedback-anchored position command at the measured joint angles
+        so the controller halts immediately instead of coasting to a prior
+        lookahead target.
+
+        Safety-gate nuance: we pass `require_fresh=False` to `_safety_problem`
+        here so a transient `/power/board/key_status` gap does NOT disable the
+        watchdog brake while `/arm/status` is still live (leaving motors chasing
+        an old target is worse than commanding the current measured angles). Any
+        latched e-stop, power-off, motor fault, or subscription error still
+        blocks `_hold()` unconditionally.
         """
         with self._lock:
             if self._dry_run or self._arm_pub is None:
                 return
-        if self._safety_problem():
+        if self._safety_problem(require_fresh=False):
             return
         measured = self._fresh_measured_arm_pose()
         if measured is None:
             return
         left, right = measured
-        self._publish_arms(left, right, arm_speed=ARM_SPEED_RANGE[0])
-        with self._lock:
-            self._hold_commands += 1
+        if self._publish_arms(left, right, arm_speed=ARM_SPEED_RANGE[0]):
+            with self._lock:
+                self._hold_commands += 1

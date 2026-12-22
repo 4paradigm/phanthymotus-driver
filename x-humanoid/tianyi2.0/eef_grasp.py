@@ -834,7 +834,11 @@ class TianyiEefGraspPlugin:
                     agg_held, agg_detected, agg_status = None, None, "uncertain"
             with self._state_lock:
                 for s in sides:
-                    self._holding_sides.add(s)
+                    if feedback_by_side[s]["held"] is False:
+                        self._holding_sides.discard(s)
+                    else:
+                        # Conservative latch: lock hand when held=True or feedback unavailable/uncertain (None).
+                        self._holding_sides.add(s)
             return {
                 **result,
                 "mode": action,
