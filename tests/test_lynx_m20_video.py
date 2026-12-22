@@ -188,7 +188,8 @@ class VideoTests(unittest.TestCase):
                 self.assertEqual("configured", card.dispatch("config", {"target_fps": 15})["state"])
                 card.dispatch("start", {})
                 worker = card.worker
-                self.assertEqual("error", card.dispatch("config", {"target_fps": True})["state"])
+                with self.assertRaises(ValueError):
+                    card.dispatch("config", {"target_fps": True})
                 self.assertIs(worker, card.worker)
                 config_result = card.dispatch("config", {"preview_width": 352, "rtsp_channel_id": 202})
                 self.assertEqual(352, config_result["config"]["preview_width"])
