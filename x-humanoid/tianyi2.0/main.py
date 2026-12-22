@@ -616,17 +616,16 @@ class TianyiDeviceBundle:
                         self._base_owner = ""
                 return result
         head_servo = self._head_servo
+        # Derived from the plugins' own HEAD_MOTION_ACTIONS so a new head-moving
+        # action cannot silently bypass head_servo arbitration.
         head_motions = {
-            "head": {"move_pos", "look_at"},
-            "head_gesture": {"nod", "shake", "scan", "tilt", "reset"},
+            tool["name"]: set(plugin.HEAD_MOTION_ACTIONS)
+            for plugin in self._plugins
+            if getattr(plugin, "HEAD_MOTION_ACTIONS", None)
+            for tool in (plugin.get_tools() if hasattr(plugin, "get_tools")
+                         else [plugin.get_tool()])
         }
         head_motion_action = action in head_motions.get(tool_name, set())
-        if head_motion_action:
-            head_motion_action = any(
-                tool["name"] == tool_name
-                for plugin in self._plugins
-                for tool in (plugin.get_tools() if hasattr(plugin, "get_tools")
-                             else [plugin.get_tool()]))
         if head_servo is not None and (
                 (tool_name == "head_servo" and action != "info")
                 or head_motion_action):

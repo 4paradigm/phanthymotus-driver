@@ -214,6 +214,7 @@ class HeadServoPlugin:
             "rejected": 0,
             "dropped": 0,
             "holds": 0,
+            "blocked": 0,
             "publish_errors": 0,
         }
 
@@ -282,6 +283,12 @@ class HeadServoPlugin:
                         "maximum": MAX_WZ_CEILING,
                         "description": "头部偏航最大角速度（rad/s），默认 1.0。",
                     },
+                    "angular_acceleration": {
+                        "type": "number",
+                        "default": self._angular_accel,
+                        "exclusiveMinimum": 0,
+                        "description": "头部角加速度上限（rad/s²），默认 3.0；决定每步增量上限。",
+                    },
                     "pitch_min_deg": {
                         "type": "number",
                         "default": self._pitch_min_deg,
@@ -320,6 +327,13 @@ class HeadServoPlugin:
                 },
             },
         }
+        # configSchema alone does not advertise a dispatchable config action.
+        # Copy the constraints/descriptions into the action schema, but never the
+        # form defaults: the canvas gear form saves and sends them as `config`.
+        action_settings = copy.deepcopy(tool["configSchema"]["properties"])
+        for field in action_settings.values():
+            field.pop("default", None)
+        tool["inputSchema"]["properties"].update(action_settings)
         return tool
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -364,22 +378,26 @@ class HeadServoPlugin:
                 HARD_YAW_MIN_DEG, HARD_YAW_MAX_DEG, "yaw")
             max_lead = _positive(args.get("max_lead_deg", self._max_lead_deg),
                                  "max_lead_deg", 30.0)
-            descriptor = build_descriptor(self._hz, max_wy, max_wz, self._angular_accel)
+            angular_accel = _positive(
+                args.get("angular_acceleration", self._angular_accel),
+                "angular_acceleration")
+            descriptor = build_descriptor(self._hz, max_wy, max_wz, angular_accel)
             parsed = parse_descriptor(descriptor)
         except ValueError as exc:
             return None, str(exc)
         return (dry_run, max_wy, max_wz, pitch_min, pitch_max,
-                yaw_min, yaw_max, max_lead, descriptor, parsed), None
+                yaw_min, yaw_max, max_lead, angular_accel, descriptor, parsed), None
 
     def _commit_config(self, validated):
         (dry_run, max_wy, max_wz, pitch_min, pitch_max,
-         yaw_min, yaw_max, max_lead, descriptor, parsed) = validated
+         yaw_min, yaw_max, max_lead, angular_accel, descriptor, parsed) = validated
         self._dry_run = dry_run
         self._max_wy = max_wy
         self._max_wz = max_wz
         self._pitch_min_deg, self._pitch_max_deg = pitch_min, pitch_max
         self._yaw_min_deg, self._yaw_max_deg = yaw_min, yaw_max
         self._max_lead_deg = max_lead
+        self._angular_accel = angular_accel
         self._descriptor = descriptor
         self._parsed_descriptor = parsed
 
@@ -755,7 +773,7 @@ class HeadServoPlugin:
         self._last_error = err
         self._last = {"verdict": "BLOCKED", "reason": err}
         if not self._dry_run:
-            self._counts["publish_errors"] += 1
+            self._counts["blocked"] += 1
         if sink is not None:
             sink.rebase([0.0] * 6)
 
@@ -811,14 +829,21 @@ class HeadServoPlugin:
                 return
             sink.tick()
 
-    def _safety_check(self, now: float) -> str | None:
-        if self._power_status_at is None or (now - self._power_status_at) > STATUS_MAX_AGE_S:
+    def _safety_check(self, now: float, *, require_fresh: bool = True) -> str | None:
+        """Return a block reason, or None when a command may be published.
+
+        `require_fresh=False` is for the brake hold: a hold anchors to the last
+        known feedback and is exactly the brake that must still fire when
+        `/head/status` goes stale. An explicit e-stop, power-off or motor fault
+        still blocks it.
+        """
+        if require_fresh and (self._power_status_at is None or (now - self._power_status_at) > STATUS_MAX_AGE_S):
             return f"head_servo waiting for fresh {POWER_STATUS_TOPIC}"
         if self._power_status.get("is_estop") or self._power_status.get("is_remote_estop"):
             return "head_servo blocked: emergency stop is active"
         if self._power_status.get("is_power_on") is not True:
             return "head_servo blocked: robot power is off"
-        if self._head_status_at is None or (now - self._head_status_at) > STATUS_MAX_AGE_S:
+        if require_fresh and (self._head_status_at is None or (now - self._head_status_at) > STATUS_MAX_AGE_S):
             return "head_servo waiting for fresh /head/status"
         for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW):
             st = self._head_status.get(mid)
@@ -1000,10 +1025,13 @@ class HeadServoPlugin:
             return
 
         now = time.monotonic()
-        err = self._safety_check(now)
+        # Freshness of /head/status must not suppress the brake: the hold is
+        # anchored to the last known feedback and fires precisely when feedback
+        # stops arriving. E-stop, power-off and motor faults still block it.
+        err = self._safety_check(now, require_fresh=False)
         if err:
             if self._counts["published"] > 0 or self._moving_cmd:
-                self._counts["publish_errors"] += 1
+                self._counts["blocked"] += 1
                 self._last_error = f"{source} hold blocked: {err}"
                 self._last = {"verdict": "BLOCKED", "reason": self._last_error}
             return

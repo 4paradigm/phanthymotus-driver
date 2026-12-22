@@ -3175,6 +3175,9 @@ class NavStatePlugin:
 class HeadPlugin:
     """头部3DOF位置控制 (roll/pitch/yaw)"""
 
+    # Actions that move the head; main.py blocks them while head_servo owns it.
+    HEAD_MOTION_ACTIONS = frozenset({"move_pos", "look_at"})
+
     def __init__(self, plugin_config: dict, namespace: str, ros2):
         self._ns = namespace
         self._ros2 = ros2
@@ -3272,6 +3275,9 @@ class HeadPlugin:
 
 class HeadGesturePlugin:
     """可取消的头部语义动作序列。"""
+
+    # Actions that move the head; main.py blocks them while head_servo owns it.
+    HEAD_MOTION_ACTIONS = frozenset({"nod", "shake", "scan", "tilt", "reset"})
 
     _STATUS_MAX_AGE = 2.0
     _FEEDBACK_TIMEOUT = 2.0

@@ -2516,7 +2516,7 @@ read only this layout, never a vendor JSON.
 | Field | Meaning |
 |---|---|
 | `frame_id` | `base_link` / `base_footprint` if the points are already body-frame; otherwise the sensor frame, and `mount_to_base` is applied |
-| `mount_to_base` | Sensor pose in `base_link` (`x`, `y` m, `yaw` rad, left-positive) |
+| `mount_to_base` | Sensor pose in `base_link` (`x`, `y` m, `yaw` rad, left-positive). A producer that already transforms its points into `base_link` reports `frame_id: base_link` and an identity residual `mount_to_base` that keeps only `source` (e.g. Tianyi `laser_scan`) — consumers must not apply the mount again |
 | `mount_to_base.source` | How the pose was obtained: `measured`, `chassis_sdk`, `vendor-spec` or `urdf`. Anything else — including a vendor's own name — is treated as **unverified** |
 | `self_filter_box` | Returns inside this box around `base_link` are the robot itself and are dropped |
 

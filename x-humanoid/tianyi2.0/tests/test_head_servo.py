@@ -492,9 +492,13 @@ def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeyp
     bundle._head_command_lock = threading.RLock()
     gesture_active = [True]
     owner_cb = [None]
-    head_plugin = types.SimpleNamespace(get_tool=lambda: {"name": "head", "type": "actuator"})
+    head_plugin = types.SimpleNamespace(
+        get_tool=lambda: {"name": "head", "type": "actuator"},
+        HEAD_MOTION_ACTIONS=frozenset({"move_pos", "look_at"}),
+    )
     gesture_plugin = types.SimpleNamespace(
         get_tool=lambda: {"name": "head_gesture", "type": "actuator"},
+        HEAD_MOTION_ACTIONS=frozenset({"nod", "shake", "scan", "tilt", "reset"}),
         is_active=lambda: gesture_active[0],
         set_head_owner=lambda cb: owner_cb.__setitem__(0, cb),
     )
@@ -1305,3 +1309,74 @@ def test_session_stamp_barrier_rejects_commands_predating_start_resume_and_arm(m
     plugin._on_message(types.SimpleNamespace(data=json.dumps(post_resume)))
     assert len(published) == 2
     plugin.stop()
+
+
+def test_hold_still_brakes_on_stale_head_status_but_respects_estop(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [1500.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(dry_run=False, expected_hz=10.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
+
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.02, yaw=-0.03))
+    plugin._on_power_status(_power_msg())
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.4, -0.4])
+    assert len(published) == 1
+
+    # /head/status goes stale while a command left a lead target ahead of the
+    # actual angle -> the watchdog hold must still brake at the last known feedback.
+    now[0] += HS.STATUS_MAX_AGE_S + 0.5
+    plugin._hold()
+    assert len(published) == 2
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[2].pos == pytest.approx(0.02)
+    assert by_id[3].pos == pytest.approx(-0.03)
+    assert plugin._info()["last"]["verdict"] == "HOLD"
+    assert plugin._counts["blocked"] == 0
+    assert plugin._counts["publish_errors"] == 0
+
+    # An explicit e-stop still suppresses the hold.
+    plugin._on_power_status(_power_msg(estop=True))
+    plugin._moving_cmd = True
+    plugin._hold(source="pause")
+    assert len(published) == 2
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert plugin._counts["blocked"] == 1
+    assert plugin._counts["publish_errors"] == 0
+    plugin.stop()
+
+
+def test_safety_block_uses_blocked_counter_not_publish_errors(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [1600.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub = pub
+    # No power status yet -> blocked; this is not a publish failure.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert plugin._counts["blocked"] == 1
+    assert plugin._counts["publish_errors"] == 0
+
+
+def test_angular_acceleration_is_configurable_and_in_action_schema():
+    plugin = _make_plugin(dry_run=True)
+    tool = plugin.get_tool()
+    # configSchema fields are copied into the action schema (without form defaults)
+    assert "angular_acceleration" in tool["inputSchema"]["properties"]
+    assert "default" not in tool["inputSchema"]["properties"]["angular_acceleration"]
+    assert tool["configSchema"]["properties"]["angular_acceleration"]["default"] == pytest.approx(
+        HS.DEFAULT_ANGULAR_ACCEL)
+
+    res = plugin.dispatch("config", {"angular_acceleration": 6.0})
+    assert res["state"] == "idle"
+    step = res["control_interface"]["limits"]["max_delta_per_step"][0]
+    assert step == pytest.approx(6.0 / HS.DEFAULT_HZ)
+    assert plugin.dispatch("config", {"angular_acceleration": 0})["state"] == "error"
+    assert plugin.dispatch("config", {"angular_acceleration": "fast"})["state"] == "error"
