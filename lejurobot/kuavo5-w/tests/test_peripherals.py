@@ -239,16 +239,25 @@ class PeripheryTests(unittest.TestCase):
     def test_mount_requires_numeric_rigid_capture_transform_and_active_camera(self):
         packet = dict(schema='motus.camera_mount/1', parent_frame='base_link',
                       origin='ground_projected',
-                      child_frame='camera_head_color_optical_frame',stamp_ns=123,
+                      child_frame='camera_head_color_optical_frame', stamp_ns=123,
+                      epoch='mount-epoch-1', clock_id='host_realtime',
+                      stamp_source='measurement', mode='dynamic', length_unit='m',
+                      transform_direction='body_from_camera', version='kuavo_v63_model_v1',
                       status='available', matrix=[[1,0,0,.1],[0,1,0,0],[0,0,1,1.4],[0,0,0,1]])
         self.periphery._on_mount({'data':json.dumps(packet)})
         self.assertFalse(self.periphery._mount_pub.messages)
         self.periphery.dispatch('camera_depth','start')
         self.periphery._on_mount({'data':json.dumps(packet)})
         self.assertEqual(json.loads(self.periphery._mount_pub.messages[-1].data), packet)
-        declaration = self.periphery.dispatch('camera_depth','info')['camera_info'][0]['vendor']['body_mount']
+        vendor = self.periphery.dispatch('camera_depth','info')['camera_info'][0]['vendor']
+        declaration = vendor['body_mount']
+        self.assertEqual(vendor['clock_id'], 'host_realtime')
+        self.assertEqual(vendor['timestamp_semantics'], 'source_capture_mapped')
+        self.assertEqual(vendor['clock_reference'],
+                         {'domain_id': 'test', 'clock_id': 'host_realtime', 'timestamp_basis': 'host_realtime'})
         self.assertEqual(declaration['status'],'available')
         self.assertEqual(declaration['origin'],'ground_projected')
+        self.assertEqual(declaration['epoch'],'mount-epoch-1')
         self.assertFalse(declaration['accuracy_validated'])
         bad_origin = dict(packet, origin='pelvis')
         self.periphery._on_mount({'data':json.dumps(bad_origin)})

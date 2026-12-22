@@ -107,6 +107,7 @@ def battery_sample(message, now_ms):
 class Peripherals:
     def __init__(self, ros1, node, namespace, media_factory=None, camera_ensure=None, laser_mount=None):
         self.ros1, self.node = ros1, node
+        self._namespace = namespace
         self._lock = threading.RLock()
         self._closed = False
         self._camera_ensure = camera_ensure
@@ -271,10 +272,12 @@ class Peripherals:
 
     def _camera_declaration(self, card):
         entries = declare(card, self.topics[card], DEPTH_FORMAT if card == 'camera_depth' else 'image/jpeg',
-                       self._calibrations.get(card), self._dimensions.get(card), self._depth_aligned())
+                       self._calibrations.get(card), self._dimensions.get(card), self._depth_aligned(),
+                       namespace=self._namespace)
         if card == 'camera_depth':
             entries.extend(declare(card, self._legacy_depth_topic, DEPTH_FORMAT,
-                           self._calibrations.get(card), self._dimensions.get(card), self._depth_aligned()))
+                           self._calibrations.get(card), self._dimensions.get(card), self._depth_aligned(),
+                           namespace=self._namespace))
         if card in ('camera_head', 'camera_depth'):
             available = time.monotonic()-self._mount_at <= 1 and self._mount_status.get('status') == 'available'
             for entry in entries:

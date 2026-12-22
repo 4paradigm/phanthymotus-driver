@@ -79,7 +79,8 @@ def build_descriptor(footprint=None):
             'frame': 'base_link',
             'limits': {'lower': [-LINEAR_LIMIT, -LINEAR_LIMIT, 0., 0., 0., -ANGULAR_LIMIT],
                        'upper': [LINEAR_LIMIT, LINEAR_LIMIT, 0., 0., 0., ANGULAR_LIMIT],
-                       'max_delta_per_step': [.05, .05, 1e-6, 1e-6, 1e-6, .1]},
+                       'max_delta_per_step': [.05, .05, 1e-6, 1e-6, 1e-6, .1],
+                       'zero_immediate': True},
             'groups': [{'name': 'base', 'offset': 0, 'count': 6, 'unit': 'm/s', 'resource': 'base'}],
             'rate': {'expected_hz': 10., 'max_hz': 20., 'watchdog_ms': 300, 'max_obs_age_ms': 500},
             'force_torque': None}

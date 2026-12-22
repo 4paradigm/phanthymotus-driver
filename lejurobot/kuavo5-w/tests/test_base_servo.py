@@ -48,6 +48,7 @@ class BaseServoTests(unittest.TestCase):
     def test_descriptor_and_lifecycle_do_not_move_without_input(self):
         descriptor = parse_descriptor(build_descriptor())
         self.assertEqual(descriptor.mode, 'twist')
+        self.assertTrue(descriptor.zero_immediate)
         self.assertEqual(self.call('base_servo', 'start')['state'], 'error')
         result = self.start()
         self.assertEqual(result['state'], 'ready')

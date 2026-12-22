@@ -68,7 +68,7 @@ def registered_pair(color, depth, registration):
                 and all(abs(a - b) <= 1e-4 for a, b in zip(color['K'], depth['K'])))
 
 
-def declare(card, topic, fmt, info=None, dimensions=None, aligned=False):
+def declare(card, topic, fmt, info=None, dimensions=None, aligned=False, *, namespace=''):
     lens = 'camera_head' if card == 'camera_depth' and aligned else card
     width, height = dimensions or ((640, 480) if card in ('camera_head', 'camera_depth') else (None, None))
     if info and dimensions and (info['width'], info['height']) != dimensions:
@@ -84,8 +84,11 @@ def declare(card, topic, fmt, info=None, dimensions=None, aligned=False):
         vendor.update(aligned_to_rgb=aligned, unit='mm', invalid_value=0,
                       registration='Orbbec SDK software D2C' if aligned else 'unverified')
     if card in ('camera_head', 'camera_depth'):
-        vendor.update(mount='articulated_head', clock_id='orbbec_head_system_ros_header',
-                      timestamp_semantics='sdk_frame_system_timestamp',
+        domain_id = (namespace or '').strip('/') or 'kuavo5-w'
+        vendor.update(mount='articulated_head', clock_id='host_realtime',
+                      timestamp_semantics='source_capture_mapped',
+                      clock_reference={'domain_id': domain_id, 'clock_id': 'host_realtime',
+                                       'timestamp_basis': 'host_realtime'},
                       clock_mapping={'verified': False, 'uncertainty_ns': None},
                       registration='registered_rectified' if aligned else 'unverified',
                       body_mount_status='unavailable: no calibrated body-to-optical transform')
