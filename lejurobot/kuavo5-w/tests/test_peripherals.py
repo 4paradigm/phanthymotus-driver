@@ -226,10 +226,15 @@ class PeripheryTests(unittest.TestCase):
         self.assertEqual(self.periphery.dispatch('camera_depth', 'info')['state'], 'running')
 
     def test_depth_declares_legacy_navi_suffix_even_before_any_source_is_ready(self):
-        tool = next(t for t in self.periphery.tools() if t['name']=='camera_depth')
-        self.assertEqual(tool['topic_out'][0], {'topic':'/test/state/camera_head/visual_depth',
-                                               'format':'image/depth-zlib'})
-        self.assertEqual(tool['topic_out'][1]['format'], 'state/extrinsic')
+        tools = {t['name']: t for t in self.periphery.tools()}
+        tool = tools['camera_depth']
+        head_tool = tools['camera_head']
+        self.assertEqual(tool['topic_out'], [{'topic':'/test/state/camera_head/visual_depth',
+                                              'format':'image/depth-zlib'}])
+        self.assertEqual(head_tool['topic_out'], [{'topic':'/test/state/camera_head',
+                                                   'format':'image/jpeg'}])
+        self.assertTrue({o['topic'] for o in tool['topic_out']}.isdisjoint(
+            {o['topic'] for o in head_tool['topic_out']}))
         info = self.periphery.dispatch('camera_depth', 'info')
         self.assertEqual(info['state'], 'idle')
         self.assertEqual(info['topic_out'], tool['topic_out'])

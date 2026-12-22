@@ -482,9 +482,6 @@ class Peripherals:
             if card == 'laser_scan':
                 outputs.insert(0, {'topic': self._points_topic, 'format': 'sensor/pointcloud',
                                    'desc': '原始 laser 平面点云，z=0m'})
-            if card in ('camera_head', 'camera_depth'):
-                outputs.append({'topic': self._mount_topic, 'format': 'state/extrinsic',
-                                'desc': 'Capture-associated articulated body_from_camera; vendor model estimate'})
             tools.append({'name': card, 'type': 'sensor', 'multiInstance': False, 'description': descriptions[card],
                           'inputSchema': {'type': 'object', 'properties': {}}, 'topic_out': outputs})
         return tools
