@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RUA · 任务管理</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    color: #1a2c33;
+    background: #f4f7f8;
+    font: 15px/1.6 system-ui, -apple-system, sans-serif;
+  }
+  main {
+    width: min(620px, 92%);
+    margin: 9vh auto;
+  }
+  header, footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  header { margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 28px; letter-spacing: -0.5px; }
+  small, p { font-size: 14px; color: #566970; }
+  #state {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  #state::before {
+    content: "";
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #8a9ba1;
+  }
+  #state[data-state="running"]::before {
+    background: #0b846d;
+    box-shadow: 0 0 0 4px #d4eee6;
+  }
+  #state[data-state="error"]::before {
+    background: #b83a34;
+  }
+  form {
+    background: #fff;
+    border: 1px solid #dce4e6;
+    border-radius: 14px;
+    padding: 24px;
+  }
+  label, b { font-weight: 600; }
+  #current {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    margin: 6px 0 22px;
+    color: #1a2c33;
+  }
+  textarea {
+    display: block;
+    width: 100%;
+    padding: 12px;
+    margin: 8px 0 16px;
+    border: 1px solid #bdced2;
+    border-radius: 8px;
+    font: inherit;
+    resize: vertical;
+  }
+  button {
+    font: inherit;
+    font-weight: 600;
+    color: #fff;
+    background: #086b5d;
+    border: 0;
+    padding: 9px 18px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.45; cursor: default; }
+  #cancel { background: transparent; color: #9c3430; padding-left: 0; }
+  #error { color: #9c3430; margin: 12px 0 0; }
+  #error:empty { display: none; }
+</style>
+<main>
+  <header>
+    <div>
+      <small>LimX TRON2</small>
+      <h1>RUA 任务</h1>
+    </div>
+    <span id="state" role="status">连接中</span>
+  </header>
+  <form id="task-form">
+    <b>当前指令</b>
+    <p id="current">—</p>
+    <label for="instruction">新任务指令</label>
+    <textarea id="instruction" rows="4" required placeholder="输入新指令，提交后将开启新任务并替换当前任务"></textarea>
+    <footer>
+      <button id="cancel" type="button" disabled>取消任务</button>
+      <button type="submit">新建任务</button>
+    </footer>
+    <p id="error" role="alert"></p>
+  </form>
+  <p>本页与 Motus <code>rua</code> 卡片共享当前任务状态。当前为空壳版本，不调用模型或控制机器人。</p>
+</main>
+<script>
+  const form = document.querySelector('#task-form');
+  const stateEl = document.querySelector('#state');
+  const currentEl = document.querySelector('#current');
+  const inputEl = document.querySelector('#instruction');
+  const cancelBtn = document.querySelector('#cancel');
+  const errorEl = document.querySelector('#error');
+
+  function render(data) {
+    stateEl.dataset.state = data.state;
+    stateEl.textContent = data.state === 'running' ? '执行中' : '未执行';
+    currentEl.textContent = data.instruction || '暂无任务';
+    cancelBtn.disabled = data.state !== 'running';
+  }
+
+  async function callApi(path, body) {
+    try {
+      const options = body === undefined
+        ? {}
+        : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+      const res = await fetch('/api/' + path, options);
+      const data = await res.json();
+      if (!res.ok) {
+        errorEl.textContent = data.error || '请求失败';
+        return;
+      }
+      errorEl.textContent = '';
+      render(data);
+      if (path === 'run') inputEl.value = '';
+    } catch {
+      stateEl.dataset.state = 'error';
+      stateEl.textContent = '连接中断';
+      cancelBtn.disabled = true;
+    }
+  }
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    callApi('run', { instruction: inputEl.value });
+  });
+  cancelBtn.addEventListener('click', () => callApi('cancel', {}));
+
+  callApi('status');
+  setInterval(() => callApi('status'), 2000);
+</script>
+</html>
