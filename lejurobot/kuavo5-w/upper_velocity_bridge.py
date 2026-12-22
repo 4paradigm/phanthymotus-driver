@@ -142,21 +142,28 @@ class UpperVelocityBridge:
                 self.last_control = enabled
                 return
             if (self.last_control is False and enabled is True
-                    and not b.tracker._active and b._transition is None):
+                    and 'base' not in b.tracker._active and b._transition is None):
                 # An operator's explicit controller re-enable is a new action;
                 # this monitor never issues enable_control itself.
                 self.return_requested = self.external_resume = True
             connection = b.ros1.connection
             if connection != self.observed_connection:
-                self.observed_connection = connection
                 # Rebuild only an already enabled, unblocked session. Never
                 # enable after boot, operator pause or a failed control write.
                 if (enabled is True and not b.state.motion_blocked and connection[0]
                         and not b.spatial.unresolved() and not b.spatial.mapping_active()
-                        and not b.tracker._active and b._transition is None
                         and not self.return_requested):
-                    self.return_requested = True
-                    self.return_after = time.monotonic()
+                    if 'base' not in b.tracker._active and b._transition is None:
+                        self.observed_connection = connection
+                        self.return_requested = True
+                        self.return_after = time.monotonic()
+                    elif 'base' in b.tracker._active:
+                        # A base action owns the chassis; its completion calls request_return().
+                        self.observed_connection = connection
+                    # Otherwise only a transient non-base transition is in flight;
+                    # defer consuming observed_connection until it finishes.
+                else:
+                    self.observed_connection = connection
             self.last_control = enabled
             if (not self.return_requested or enabled is not True or b._closing
                     or b._transition is not None or 'base' in b.tracker._active

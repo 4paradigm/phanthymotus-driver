@@ -408,3 +408,33 @@ print(json.dumps({'state':'held'}),flush=True)
         bundle.start_motion.assert_not_called()
         self.assertEqual(bridge.owner(),'remote')
         self.assertFalse(bridge.return_requested)
+
+    def test_non_base_active_card_does_not_block_restart_or_external_enable_remote_return(self):
+        bundle,enabled=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
+        bundle._upper_route_key=None
+        bundle.tracker._active={'head':('h1','head_servo')}
+        bundle.start_motion=Mock(return_value=('id',None));bundle.tracker.finish=Mock()
+        bridge.consider_return();bridge.return_thread.join(1)
+        bundle.start_motion.assert_called_once()
+        self.assertEqual(bundle.start_motion.call_args.args[:2],('base','remote_control'))
+
+        # External operator re-enable while head_servo is active also restores remote.
+        bundle.start_motion.reset_mock();bundle.tracker.finish.reset_mock()
+        enabled[0]=False
+        bridge.consider_return()
+        enabled[0]=True
+        bridge.consider_return();bridge.return_thread.join(1)
+        bundle.start_motion.assert_called_once()
+
+    def test_transient_transition_at_connect_defers_remote_return_until_transition_ends(self):
+        bundle,_=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
+        bundle._upper_route_key=None
+        bundle._transition={'action':'prepare_motion','tool':'head_servo'}
+        bundle.start_motion=Mock(return_value=('id',None));bundle.tracker.finish=Mock()
+        bridge.consider_return()
+        bundle.start_motion.assert_not_called()
+        self.assertIsNone(bridge.observed_connection)
+        bundle._transition=None
+        bridge.consider_return();bridge.return_thread.join(1)
+        bundle.start_motion.assert_called_once()
+        self.assertEqual(bridge.observed_connection,bundle.ros1.connection)
