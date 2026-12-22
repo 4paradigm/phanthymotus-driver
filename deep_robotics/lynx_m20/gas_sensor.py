@@ -67,8 +67,6 @@ def decode_frame(raw: bytes) -> dict[str, float]:
             raise ValueError("nonfinite concentration")
         seen.add(name)
         result[name.lower()] = value
-    if seen != set(UNITS):
-        raise ValueError("missing required gas channel")
     return result
 
 
@@ -178,6 +176,8 @@ class GasSensorPlugin:
                     # Timeouts and ICMP port-unreachable while the relay restarts
                     # are transient; values go stale and the receiver re-registers
                     # on the same socket once the relay has been silent long enough.
+                    if self.cancel.is_set():
+                        break
                     if last_fresh and not self._telemetry()["fresh"]:
                         self._publish()
                         last_fresh = False
