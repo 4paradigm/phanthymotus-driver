@@ -1170,6 +1170,50 @@ def test_upper_body_and_arms_p2p_trajectory_and_head_arbitration(tmp_path: Path)
     clean_pt = env.p2p.dispatch("record_point", {"side": "left", "name": "elbow_mid"})
     assert "clamped_joints" not in clean_pt
 
+    # 5b. Playing from the straight-hanging overshoot rest pose (+15.87 deg) succeeds for both
+    #     point2point_teach and trajectory_teach (clamped start pose does not violate raw URDF limits).
+    env.set_arm_deg("left", near_stop_pose)
+    p2p_from_rest = env.p2p.dispatch(
+        "play", {"side": "left", "kind": "point", "name": "elbow_mid", "speed_pct": 80, "confirm": True}
+    )
+    aid_rest_p2p = p2p_from_rest["action_id"]
+    _wait_until(lambda: any(e[0] == aid_rest_p2p and e[1] == "completed" for e in env.acp_events), timeout_s=15.0)
+
+    env.controller.store.save_trajectory(
+        "left",
+        "from_rest_traj",
+        [(0.0, [0.0, 0.0, 0.0, -30.0, 0.0]), (1.0, [0.0, 0.0, 0.0, -60.0, 0.0])],
+    )
+    env.set_arm_deg("left", near_stop_pose)
+    traj_from_rest = env.traj.dispatch(
+        "play", {"side": "left", "name": "from_rest_traj", "timing": "path", "speed_pct": 80, "confirm": True}
+    )
+    aid_rest_traj = traj_from_rest["action_id"]
+    _wait_until(lambda: any(e[0] == aid_rest_traj and e[1] == "completed" for e in env.acp_events), timeout_s=15.0)
+
+    # 5c. Path playback whose computed duration exceeds TRAJECTORY_TIMEOUT_S is rejected pre-launch.
+    long_samples = [
+        (i * 1.0, [0.0, 0.0, 0.0, -10.0 if i % 2 == 0 else -100.0, 0.0])
+        for i in range(40)
+    ]
+    env.controller.store.save_trajectory("left", "very_long_wave", long_samples)
+    env.set_arm_deg("left", long_samples[0][1])
+    slow_path = env.traj.dispatch(
+        "play", {"side": "left", "name": "very_long_wave", "timing": "path", "speed_pct": 1, "confirm": True}
+    )
+    assert slow_path["state"] == "error" and slow_path["code"] == "invalid_argument" and "超时" in slow_path["error"]
+
+    # 5d. Zero-motion recording fails cleanly without leaving a stale row blocking the same name.
+    env.set_arm_deg("left", [0.0, 0.0, 0.0, -30.0, 0.0])
+    assert env.traj.dispatch("start_recording", {"side": "left", "name": "still_try", "confirm": True})["state"] == "recording"
+    _wait_until(lambda: env.traj.dispatch("status", {}).get("samples", 0) >= 3)
+    still_res = env.traj.dispatch("stop_recording", {})
+    assert still_res["state"] == "error" and still_res["code"] == "recording_failed"
+    assert env.controller.store.has_trajectory_name("left", "still_try") is False
+    # Reusing the exact same name immediately succeeds.
+    assert env.traj.dispatch("start_recording", {"side": "left", "name": "still_try", "confirm": True})["state"] == "recording"
+    assert env.traj.dispatch("stop_motion", {})["state"] == "stopped"
+
     env.controller.store.record("left", "way_out", [0.0, 0.0, 0.0, highs_deg[3] + 10.0, 0.0])
     bad_play = env.p2p.dispatch("play", {"side": "left", "kind": "point", "name": "way_out", "confirm": True})
     assert bad_play["code"] == "limit_exceeded" and "J16_ELBOW_PITCH_L" in bad_play["error"]

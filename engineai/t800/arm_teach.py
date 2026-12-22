@@ -194,6 +194,8 @@ class T800ArmTeachController:
     _MEASURED_CLAMP_TOL_DEG = 3.5
     # Burst 5 zero-weight release frames to guard against single-packet UDP/CycloneDDS drop.
     _RELEASE_FRAMES = 5
+    # 10 Hz cache window for slow-changing StatePlugin health snapshots during 100 Hz ticks.
+    _HEALTH_CACHE_TTL_SEC = 0.1
     _RATE_SLEW_PER_SEC = 2.0
 
     def __init__(
@@ -448,6 +450,8 @@ class T800ArmTeachController:
 
         self._latest_joints: _TelemetryFrame | None = None
         self._latest_imu: tuple[float, float, float] | None = None  # (stamp, roll, pitch)
+        self._health_cache_stamp: float | None = None
+        self._health_cache_side: str | None = None
 
         self._owner: str | None = None
         self._worker: threading.Thread | None = None
@@ -607,6 +611,8 @@ class T800ArmTeachController:
             self._cancel.set()
             self._resume_event.set()
             self._pause_event.set()
+            self._health_cache_stamp = None
+            self._health_cache_side = None
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=3.0)
         with self._lock:
@@ -768,7 +774,12 @@ class T800ArmTeachController:
             raise RuntimeError(f"机身倾角过大 (roll={roll:.3f}, pitch={pitch:.3f} rad)")
         return q_group, dq_group, torso_yaw, roll, pitch
 
-    def _check_ready(self, side: str) -> tuple[list[float], list[float], float, float, float]:
+    def _check_ready(
+        self,
+        side: str,
+        *,
+        force_state_check: bool = False,
+    ) -> tuple[list[float], list[float], float, float, float]:
         if self._release_failed:
             raise RuntimeError("上次覆盖释放失败，请先调用 stop_motion 确认释放后再试")
         if not self._started:
@@ -776,32 +787,47 @@ class T800ArmTeachController:
         if self._override_pub is None:
             raise RuntimeError("关节覆盖发布器未初始化")
         if self._state is not None:
-            motion, _available = self._state.current_motion()
-            if motion != "lower_body_balance":
-                raise RuntimeError(f"需要处于 lower_body_balance 模式（当前: {motion or 'unknown'}）")
-            if hasattr(self._state, "dispatch"):
-                motion_snap = self._state.dispatch("motion_state", {})
-                if motion_snap.get("stale", True):
-                    raise RuntimeError("运动状态反馈不可用或已过期")
-                # Best-effort battery health check: T800 /hardware/power_info pauses for 20-30 s
-                # during lower_body_balance, so stale BMS frames are tolerated while any fresh
-                # fault or disabled power state immediately fails closed.
-                battery = self._state.dispatch("battery", {})
-                if not battery.get("stale", True) and (
-                    not battery.get("enabled") or int(battery.get("error_code", 0) or 0) != 0
-                ):
-                    raise RuntimeError(f"电源未使能或存在错误码 {battery.get('error_code')}")
-                motor = self._state.dispatch("motor_health", {})
-                if motor.get("stale", True):
-                    raise RuntimeError("电机健康反馈不可用或已过期")
-                offline = motor.get("offline", [])
-                enabled = motor.get("enabled", [])
-                error_code = motor.get("error_code", [])
-                for idx in TEACH_INDICES[side]:
-                    if idx >= len(offline) or idx >= len(enabled) or idx >= len(error_code):
-                        raise RuntimeError("电机健康反馈维度不足")
-                    if offline[idx] or not enabled[idx] or int(error_code[idx]) != 0:
-                        raise RuntimeError(f"关节 J{idx} 电机离线、未使能或故障")
+            now = self._clock()
+            cache_valid = (
+                not force_state_check
+                and self._health_cache_side == side
+                and self._health_cache_stamp is not None
+                and 0.0 <= now - self._health_cache_stamp < self._HEALTH_CACHE_TTL_SEC
+            )
+            if not cache_valid:
+                try:
+                    motion, _available = self._state.current_motion()
+                    if motion != "lower_body_balance":
+                        raise RuntimeError(f"需要处于 lower_body_balance 模式（当前: {motion or 'unknown'}）")
+                    if hasattr(self._state, "dispatch"):
+                        motion_snap = self._state.dispatch("motion_state", {})
+                        if motion_snap.get("stale", True):
+                            raise RuntimeError("运动状态反馈不可用或已过期")
+                        # Best-effort battery health check: T800 /hardware/power_info pauses for 20-30 s
+                        # during lower_body_balance, so stale BMS frames are tolerated while any fresh
+                        # fault or disabled power state immediately fails closed.
+                        battery = self._state.dispatch("battery", {})
+                        if not battery.get("stale", True) and (
+                            not battery.get("enabled") or int(battery.get("error_code", 0) or 0) != 0
+                        ):
+                            raise RuntimeError(f"电源未使能或存在错误码 {battery.get('error_code')}")
+                        motor = self._state.dispatch("motor_health", {})
+                        if motor.get("stale", True):
+                            raise RuntimeError("电机健康反馈不可用或已过期")
+                        offline = motor.get("offline", [])
+                        enabled = motor.get("enabled", [])
+                        error_code = motor.get("error_code", [])
+                        for idx in TEACH_INDICES[side]:
+                            if idx >= len(offline) or idx >= len(enabled) or idx >= len(error_code):
+                                raise RuntimeError("电机健康反馈维度不足")
+                            if offline[idx] or not enabled[idx] or int(error_code[idx]) != 0:
+                                raise RuntimeError(f"关节 J{idx} 电机离线、未使能或故障")
+                    self._health_cache_stamp = now
+                    self._health_cache_side = side
+                except Exception:
+                    self._health_cache_stamp = None
+                    self._health_cache_side = None
+                    raise
         return self._read_control_feedback(side)
 
     def _publish_override(
@@ -905,7 +931,7 @@ class T800ArmTeachController:
             if self._paused:
                 return _error_reply("busy", "当前存在已暂停的回放，请先 resume 或 stop_motion")
             try:
-                self._check_ready(side)
+                self._check_ready(side, force_state_check=True)
             except (RuntimeError, ValueError, TypeError) as exc:
                 return _error_reply("not_ready", str(exc))
 
@@ -973,6 +999,8 @@ class T800ArmTeachController:
                     self._allowed_rates = ()
                     self._owner = None
                     self._active_side = None
+                    self._health_cache_stamp = None
+                    self._health_cache_side = None
                 self._release_head_owner()
                 self._pause_event.set()
                 ready_ev.set()
@@ -1120,7 +1148,11 @@ class T800ArmTeachController:
                 return {"state": "cancelled", "name": name, "complete": False, "samples": len(samples)}
             kept: list[tuple[float, list[float]]] = []
             worst_clamped: dict[str, dict] = {}
-            for t, q in trim_edges(samples):
+            try:
+                trimmed = trim_edges(samples)
+            except ValueError as exc:
+                return {"_empty_recording": str(exc)}
+            for t, q in trimmed:
                 clamped_q, clamped_items = self._clamp_measured_to_soft_limits(side, q)
                 kept.append((t, clamped_q))
                 for item in clamped_items:
@@ -1129,7 +1161,10 @@ class T800ArmTeachController:
                     prev = worst_clamped.get(jname)
                     if prev is None or overshoot > abs(prev["measured_deg"] - prev["clamped_deg"]):
                         worst_clamped[jname] = item
-            trace = Trajectory(kept, expected_dof=dof)
+            try:
+                trace = Trajectory(kept, expected_dof=dof)
+            except ValueError as exc:
+                return {"_empty_recording": str(exc)}
             return {"_kept": kept, "_trace": trace, "_clamped": list(worst_clamped.values())}
 
         if not record:
@@ -1155,6 +1190,18 @@ class T800ArmTeachController:
         if res.get("state") == "cancelled":
             self.store.mark_interrupted(side, name, "操作已中止")
             return res
+        if res.get("_empty_recording"):
+            try:
+                self.store.delete_trajectory(side, name)
+            except ValueError:
+                pass
+            return _error_reply(
+                "recording_failed",
+                str(res["_empty_recording"]),
+                name=name,
+                complete=False,
+                samples=len(samples),
+            )
         kept = res["_kept"]
         trace = res["_trace"]
         clamped = res.get("_clamped") or []
@@ -1196,7 +1243,12 @@ class T800ArmTeachController:
         )
 
     def _smooth_release_hold(self, side: str, end_pose_deg: Sequence[float]) -> bool:
-        """Cosine-fade override weight 1.0 -> 0.0 on normal completion to avoid snap-back."""
+        """Cosine-fade override weight 1.0 -> 0.0 on normal completion to avoid snap-back.
+
+        T800 firmware scales the override stiffness/torque contribution by ``weight``, so
+        fading ``weight`` from 1.0 to 0.0 smoothly hands joint effort back to the native
+        ``lower_body_balance`` controller (verified snap-free on Shanghai 008 US1 playback).
+        """
         ramp_sec = self._release_ramp_sec
         if ramp_sec <= 0.0:
             return not self._cancel.is_set()
@@ -1316,9 +1368,10 @@ class T800ArmTeachController:
             worst = [min(row["limit_margin_deg"][i] for row in checked["points"]) for i in range(group_dof(side))]
             detail = self._format_limit_violations(side, worst)
             raise ValueError(f"目标超出当前软限位{detail}，请预览并重新示教")
+        start_deg, _ = self._clamp_measured_to_soft_limits(side, snapshot["joints_deg"])
         waypoints = [item["joints_deg"] for item in points]
         traj = build_waypoint_trajectory(
-            snapshot["joints_deg"],
+            start_deg,
             waypoints,
             self._velocity_limits_by_group[side],
             speed_pct=speed_pct,
@@ -1332,13 +1385,32 @@ class T800ArmTeachController:
             res["action_id"] = action_id
         return res
 
+    def _estimate_approach_duration_s(
+        self,
+        side: str,
+        start_deg: Sequence[float],
+        target_deg: Sequence[float],
+        tol_deg: float,
+    ) -> float:
+        if distance(start_deg, target_deg) <= tol_deg:
+            return 0.0
+        approach_traj = build_waypoint_trajectory(
+            start_deg,
+            [target_deg],
+            self._velocity_limits_by_group[side],
+            speed_pct=self._return_speed_pct,
+            blend_deg=0.0,
+        )
+        return float(approach_traj.duration) + self._APPROACH_SETTLE_SEC
+
     def _approach_start(self, side: str, trace: Trajectory, report, name: str) -> bool:
         snapshot = self._snapshot_arm(side)
         tol = trace.tolerance(max_tol_deg=self._approach_tolerance_deg)
         if distance(snapshot["joints_deg"], trace.angles[0]) <= tol:
             return not self._cancel.is_set()
+        start_deg, _ = self._clamp_measured_to_soft_limits(side, snapshot["joints_deg"])
         approach_traj = build_waypoint_trajectory(
-            snapshot["joints_deg"],
+            start_deg,
             [trace.angles[0]],
             self._velocity_limits_by_group[side],
             speed_pct=self._return_speed_pct,
@@ -1394,7 +1466,7 @@ class T800ArmTeachController:
                 if not simplified:
                     self._publish_release(side)
                     return {"state": "completed", "name": name, "max_error_deg": 0.0}
-                start_now = self._snapshot_arm(side)["joints_deg"]
+                start_now, _ = self._clamp_measured_to_soft_limits(side, self._snapshot_arm(side)["joints_deg"])
                 path_traj = build_smooth_path_trajectory(
                     start_now,
                     simplified,
@@ -1575,6 +1647,23 @@ class T800ArmTeachController:
                 with self._lock:
                     self._status_by_owner["trajectory_teach"]["release_failed"] = True
 
+    def _interrupt_motion(self, owner: str) -> dict:
+        if self._interrupt_group is not None:
+            group_result = self._interrupt_group.interrupt()
+            own_out = group_result["outputs"].get(owner)
+            if own_out is not None:
+                out = dict(own_out)
+            elif group_result.get("state") == "already_interrupting":
+                out = {
+                    "state": "stopping" if self.motion_active(owner) else "idle",
+                    "already_interrupting": True,
+                }
+            else:
+                out = {"state": group_result["state"]}
+            out["interrupted_outputs"] = group_result["outputs"]
+            return out
+        return self.halt()
+
     # ── Card-Specific Dispatch Helpers ────────────────────────────────────────
 
     def p2p_dispatch(self, action: str, args: dict) -> dict:
@@ -1596,12 +1685,7 @@ class T800ArmTeachController:
         if action == "end_drag":
             return self._finish_drag("point2point_teach", "begin_drag", save=False)
         if action == "stop_motion":
-            if self._interrupt_group is not None:
-                group_result = self._interrupt_group.interrupt()
-                out = dict(group_result["outputs"].get("point2point_teach") or {"state": group_result["state"]})
-                out["interrupted_outputs"] = group_result["outputs"]
-                return out
-            return self.halt()
+            return self._interrupt_motion("point2point_teach")
 
         if action not in ("list", "begin_drag", "record_point", "save_sequence", "preview", "play", "delete"):
             return _error_reply("unknown_action", f"未知示教动作: {action}")
@@ -1692,6 +1776,20 @@ class T800ArmTeachController:
                 worst = [min(row["limit_margin_deg"][i] for row in checked["points"]) for i in range(group_dof(side))]
                 detail = self._format_limit_violations(side, worst)
                 raise ValueError(f"目标超出当前软限位{detail}，请预览并重新示教")
+            start_deg, _ = self._clamp_measured_to_soft_limits(side, snapshot["joints_deg"])
+            est_traj = build_waypoint_trajectory(
+                start_deg,
+                [item["joints_deg"] for item in points],
+                self._velocity_limits_by_group[side],
+                speed_pct=speed_pct,
+                blend_deg=blend_deg,
+            )
+            est_total_s = est_traj.duration + self._END_SETTLE_SEC + self._release_ramp_sec + 30.0
+            if est_total_s > POINT2POINT_TIMEOUT_S:
+                raise ValueError(
+                    f"当前 speed_pct={speed_pct:g}% 预计耗时 {est_total_s:.0f}s，"
+                    f"超过回放超时阈值 {POINT2POINT_TIMEOUT_S:.0f}s，请调高 speed_pct"
+                )
         except (TypeError, ValueError, RuntimeError) as exc:
             return _error_reply("limit_exceeded" if "软限位" in str(exc) else "invalid_argument", str(exc))
 
@@ -1725,12 +1823,7 @@ class T800ArmTeachController:
         if action == "stop_recording":
             return self._finish_drag("trajectory_teach", "start_recording", save=True)
         if action == "stop_motion":
-            if self._interrupt_group is not None:
-                group_result = self._interrupt_group.interrupt()
-                out = dict(group_result["outputs"].get("trajectory_teach") or {"state": group_result["state"]})
-                out["interrupted_outputs"] = group_result["outputs"]
-                return out
-            return self.halt()
+            return self._interrupt_motion("trajectory_teach")
         if action == "pause":
             with self._lock:
                 st = self._status_by_owner["trajectory_teach"]
@@ -1779,7 +1872,7 @@ class T800ArmTeachController:
                     return _error_reply("invalid_state", "当前没有可继续的暂停回放")
                 side = self._pause_checkpoint["side"]
                 try:
-                    self._check_ready(side)
+                    self._check_ready(side, force_state_check=True)
                 except (RuntimeError, ValueError, TypeError) as exc:
                     return _error_reply("not_ready", str(exc))
                 new_action_id = f"t800_trajectory_teach_{uuid4().hex[:12]}"
@@ -1862,8 +1955,9 @@ class T800ArmTeachController:
         try:
             speed_pct = _finite_number(args.get("speed_pct", 10.0), "speed_pct", minimum=1.0, maximum=100.0) if timing == "path" else 10.0
             v_limits = self._velocity_limits_by_group[side]
+            snapshot = self._snapshot_arm(side)
             trace = Trajectory(self.store.trajectory(side, name), expected_dof=group_dof(side))
-            preview = trace.preview(self._snapshot_arm(side), v_limits)
+            preview = trace.preview(snapshot, v_limits, approach_max_tol_deg=self._approach_tolerance_deg)
             if not preview["within_limits"]:
                 detail = self._format_limit_violations(side, preview["limit_margin_deg"])
                 raise ValueError(f"轨迹超出所选部位当前软限位{detail}，请预览并重新示教")
@@ -1871,8 +1965,28 @@ class T800ArmTeachController:
                 raise ValueError(
                     f"按 {rate} 倍速回放超出关节示教速度上限 {list(v_limits)}°/s"
                 )
+            if timing == "path":
+                start_deg, _ = self._clamp_measured_to_soft_limits(side, snapshot["joints_deg"])
+                approach_s = self._estimate_approach_duration_s(
+                    side,
+                    start_deg,
+                    trace.angles[0],
+                    trace.tolerance(max_tol_deg=self._approach_tolerance_deg),
+                )
+                simplified = trace.path()[1:]
+                path_s = (
+                    build_smooth_path_trajectory(trace.angles[0], simplified, v_limits, speed_pct=speed_pct).duration
+                    if simplified
+                    else 0.0
+                )
+                est_total_s = approach_s + path_s + self._END_SETTLE_SEC + self._release_ramp_sec + 30.0
+                if est_total_s > TRAJECTORY_TIMEOUT_S:
+                    raise ValueError(
+                        f"当前 speed_pct={speed_pct:g}% 预计耗时 {est_total_s:.0f}s，"
+                        f"超过回放超时阈值 {TRAJECTORY_TIMEOUT_S:.0f}s，请调高 speed_pct"
+                    )
         except (TypeError, ValueError, RuntimeError) as exc:
-            code = "limit_exceeded" if "限" in str(exc) else "invalid_argument"
+            code = "limit_exceeded" if ("软限位" in str(exc) or "速度上限" in str(exc)) else "invalid_argument"
             return _error_reply(code, str(exc))
 
         return self._launch(
