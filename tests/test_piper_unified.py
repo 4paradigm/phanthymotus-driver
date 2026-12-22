@@ -86,7 +86,7 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(tools['joints']['topic_out'][0]['format'], 'sensor/skeleton')
         self.assertEqual(tools['joints']['title'], 'Joints')
         self.assertEqual(tools['joints']['type'], 'sensor')
-        self.assertEqual(tools['eef_feedback']['topic_out'], [{'topic': '/piper_arm1/piper/state/eef_feedback', 'format': 'data/json'}])
+        self.assertEqual(tools['eef_feedback']['topic_out'], [{'format': 'data/json'}])
         self.assertFalse(any(t['format'] == 'data/json' for name, tool in tools.items() if name != 'eef_feedback' for t in tool.get('topic_out', [])))
         self.assertIn('tip-relative', arm['description'])
         self.assertIn('Every control action first exits', arm['description'])

@@ -32,17 +32,16 @@ def pose_sample(driver):
 
 
 class EndPoseStream:
-    def __init__(self, runtime, ros2, publisher_factory=None, *, side=None):
+    def __init__(self, runtime, ros2, publisher_factory=None, *, side=None, instance_id=None):
         self.runtime = runtime
         self.ros2 = ros2
         self.namespace = runtime.topic.rsplit('/', 1)[0].strip('/')
         self.side = side
         self.publisher_name = self.namespace + '/eef_feedback'
         topic = {'topic': f'/{self.namespace}/state/eef_feedback', 'format': 'data/json'}
-        if side is not None:
-            self.publisher_name += f'/{side}'
-            topic['topic'] += f'/{side}'
-            topic['description'] = f'{side.capitalize()} arm end-effector feedback'
+        if instance_id is not None:
+            self.publisher_name += f'/{instance_id}'
+            topic['topic'] = f'/{self.namespace}/{instance_id}/state/eef_feedback'
         self.topics = [topic]
         self.publisher_factory = publisher_factory or _RosPublisher
         self.lock = threading.RLock()
@@ -107,27 +106,20 @@ class EndPoseStream:
                 self.runtime.connection_lock.release()
 
 
-class ArmFeedback(ReadOnlyReceiver):
-    def __init__(self, runtime, ros2, *, side=None, owns_runtime=False):
-        super().__init__(runtime, EndPoseStream(runtime, ros2, side=side), auto_connect=True,
-                         reopen_runtime=True, protect_arm_control=not owns_runtime)
-        self.owns_runtime = owns_runtime
-
-    def stop(self):
-        try:
-            return super().stop()
-        finally:
-            if self.owns_runtime:
-                self.runtime.stop()
-
-
 class EefFeedback:
+    """One publisher per canvas instance, with shared CAN runtimes by side."""
+
     def __init__(self, runtime, ros2):
         self.lock = threading.RLock()
+        self.runtime = runtime
+        self.ros2 = ros2
+        self.instances = {}
+        self.default_side = None
+        self.closed = False
         config = runtime.config
         interfaces = config.get('eef_feedback_can_interfaces')
         if interfaces is None:
-            self.arms = {None: ArmFeedback(runtime, ros2)}
+            self.receivers = {None: runtime}
             return
         if (not isinstance(interfaces, dict) or set(interfaces) != {'left', 'right'}
                 or any(not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,15}', name)
@@ -138,69 +130,100 @@ class EefFeedback:
             raise ValueError('Dual-arm end-effector feedback requires SocketCAN')
 
         namespace = runtime.topic.rsplit('/piper/', 1)[0].strip('/')
-        self.arms = {}
+        self.receivers = {}
         for side in ('left', 'right'):
             interface = interfaces[side]
-            shared = interface == config.get('can_interface', 'can0')
-            receiver = runtime if shared else PiperRuntime(
+            self.receivers[side] = runtime if interface == config.get('can_interface', 'can0') else PiperRuntime(
                 {**config, 'can_interface': interface,
                  'data_dir': runtime.data_dir / 'eef_feedback' / interface},
-                namespace, driver_factory=runtime.factory)
-            self.arms[side] = ArmFeedback(receiver, ros2, side=side, owns_runtime=not shared)
-
-    def topics(self):
-        return [topic for arm in self.arms.values() for topic in arm.monitor.topics]
+                namespace, driver_factory=lambda can_name: runtime.factory(can_name))
 
     def get_tools(self):
         definition = tool(
             'eef_feedback', 'sensor',
-            'Measured SDK end-effector pose at up to 10 Hz per arm: base-frame position '
-            'in metres, unit XYZW quaternion and SDK feedback time in Unix seconds and milliseconds.',
+            'Measured SDK end-effector pose for one arm at up to 10 Hz.',
             {'type': 'object', 'properties': {}, 'additionalProperties': False},
-            topic_out=self.topics())
-        definition['title'] = 'End-effector feedback'
+            topic_out=[{'format': 'data/json'}])
+        definition.update(title='End-effector feedback', multiInstance=True)
+        if None not in self.receivers:
+            definition['configSchema'] = {
+                'type': 'object', 'required': ['arm'], 'properties': {
+                    'arm': {'type': 'string', 'title': 'Arm', 'scope': 'instance',
+                            'enum': ['left', 'right'], 'enumNames': ['Left', 'Right']},
+                }}
         return [definition]
 
     def start(self):
-        with self.lock:
-            try:
-                for arm in self.arms.values():
-                    arm.start()
-            except Exception:
-                self.stop()
-                raise
-            return self.info()
+        """Defer publication until Core starts a card instance."""
+
+    def _stop_instance(self, receiver):
+        receiver.stop()
+        runtime = receiver.runtime
+        if (runtime is not self.runtime and not any(
+                other.runtime is runtime and other.monitor.running
+                for other in self.instances.values())):
+            runtime.stop()
 
     def stop(self):
         with self.lock:
+            self.closed = True
             errors = []
-            for arm in self.arms.values():
+            for instance in self.instances.values():
                 try:
-                    arm.stop()
+                    self._stop_instance(instance)
                 except Exception as exc:
                     errors.append(exc)
             if errors:
                 raise errors[0]
-            return self.info()
 
-    def info(self):
-        with self.lock:
-            if None in self.arms:
-                return self.arms[None].info()
-            arms = {
-                side: {**arm.info(), 'can_interface': arm.runtime.config['can_interface']}
-                for side, arm in self.arms.items()
-            }
-            states = {arm['state'] for arm in arms.values()}
-            state = 'stopping' if 'stopping' in states else 'running' if 'running' in states else 'idle'
-            return {'state': state, 'read_only': True, 'publish_hz': 10,
-                    'publishing': any(arm['publishing'] for arm in arms.values()),
-                    'topic_out': self.topics(), 'arms': arms}
+    def _info(self, instance, instance_id):
+        return {**instance.info(), 'instance_id': instance_id,
+                'arm': instance.monitor.side, 'can_interface': instance.runtime.config.get('can_interface', 'can0')}
 
     def dispatch(self, action, args):
-        allowed = {'action', 'instance_id', '_tool_name'}
+        allowed = {'action', 'instance_id', '_tool_name', 'arm'}
         if args.get('input_topic') == '':
             allowed.add('input_topic')
-        if set(args) - allowed or action not in {'eef_feedback', 'start', 'stop', 'info'}:
+        if set(args) - allowed or action not in {'eef_feedback', 'config', 'start', 'stop', 'info'}:
             raise ValueError('End-effector feedback only supports read-only lifecycle operations.')
-        return getattr(self, 'info' if action == 'eef_feedback' else action)()
+        instance_id = args.get('instance_id', '')
+        if not isinstance(instance_id, str) or (instance_id and not re.fullmatch(
+                r'[A-Za-z_][A-Za-z0-9_-]{0,127}', instance_id)):
+            raise ValueError('Invalid instance_id')
+        topic_id = instance_id.replace('-', '_') or None
+        with self.lock:
+            if self.closed:
+                raise RuntimeError('Driver is shutting down')
+            if 'arm' in args and (not isinstance(args['arm'], str) or args['arm'] not in self.receivers):
+                raise ValueError('Select a configured left or right arm')
+            if action == 'config' and topic_id is None and None not in self.receivers:
+                self.default_side = args.get('arm', self.default_side)
+                return {'state': 'configured', 'read_only': True}
+            if topic_id is None and None not in self.receivers:
+                if action in {'info', 'eef_feedback'}:
+                    return {**self.get_tools()[0], 'state': 'idle', 'read_only': True}
+                raise ValueError('A valid instance_id is required for dual-arm feedback')
+            if any(key != instance_id and key.replace('-', '_') == topic_id for key in self.instances):
+                raise ValueError("instance_id collides with another card's DDS topic")
+            instance = self.instances.get(instance_id)
+            if action == 'stop' and instance is not None:
+                self._stop_instance(instance)
+                return self._info(instance, instance_id)
+            side = args.get('arm', instance.monitor.side if instance else self.default_side)
+            if action in {'info', 'eef_feedback', 'stop'} and instance is None:
+                stream = EndPoseStream(self.runtime, self.ros2, instance_id=topic_id)
+                return {**stream.info(), 'instance_id': instance_id, 'arm': side}
+            if action in {'config', 'start'}:
+                if side not in self.receivers:
+                    raise ValueError('Select left or right arm before starting')
+                if instance is None or instance.monitor.side != side:
+                    if instance is not None and (instance.monitor.running or instance.info()['connection_stopping']):
+                        raise ValueError('Stop this card before changing its arm')
+                    runtime = self.receivers[side]
+                    monitor = EndPoseStream(runtime, self.ros2, side=side, instance_id=topic_id)
+                    instance = ReadOnlyReceiver(runtime, monitor, auto_connect=True, reopen_runtime=True,
+                                                protect_arm_control=runtime is self.runtime)
+                    self.instances[instance_id] = instance
+                if action == 'start':
+                    instance.start()
+            return self._info(instance, instance_id)

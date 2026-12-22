@@ -20,11 +20,14 @@ class EefFeedbackTests(unittest.TestCase):
             runtime.stop()
             try:
                 feedback.start()
-                feedback.arms[None]._connection_thread.join(timeout=2)
+                self.assertIsNone(runtime.driver)
+                self.assertEqual(feedback.instances, {})
+                feedback.dispatch('start', {})
+                feedback.instances['']._connection_thread.join(timeout=2)
                 self.assertIsNotNone(runtime.driver)
                 self.assertIn('arm_control', runtime.stopped_cards)
                 self.assertEqual(joints.info()['state'], 'idle')
-                self.assertEqual(feedback.info()['topic_out'][0]['topic'],
+                self.assertEqual(feedback.dispatch('info', {})['topic_out'][0]['topic'],
                                  '/arm2/piper/state/eef_feedback')
                 self.assertEqual(runtime.driver.arm.calls, [])
             finally:
@@ -40,12 +43,13 @@ class EefFeedbackTests(unittest.TestCase):
             self.addCleanup(feedback.stop)
             runtime.factory = IntentDriver
             sdk = runtime.connected().arm
-            feedback.arms[None].monitor.ros2 = object()
-            feedback.arms[None].monitor.publisher_factory = Transport
+            feedback.dispatch('config', {})
+            feedback.instances[''].monitor.ros2 = object()
+            feedback.instances[''].monitor.publisher_factory = Transport
             bundle = DriverBundle(plugins)
             started = bundle.dispatch('eef_feedback', {'action': 'start'})
             self.assertEqual(started['state'], 'running')
-            transport = feedback.arms[None].monitor.transport
+            transport = feedback.instances[''].monitor.transport
             self.assertEqual(transport.period, .1)
             stamp = time.time()
             original = sdk.GetArmEndPoseMsgs
@@ -65,8 +69,8 @@ class EefFeedbackTests(unittest.TestCase):
             self.assertEqual(sample['position_m'], [.2, 0., .25])
             self.assertEqual(sample['timestamp'], stamp)
             self.assertEqual(sample['timestamp_ms'], int(stamp * 1000))
-            self.assertTrue(feedback.info()['read_only'])
-            self.assertGreaterEqual(feedback.info()['data_age_ms'], 0)
+            self.assertTrue(feedback.dispatch('info', {})['read_only'])
+            self.assertGreaterEqual(feedback.dispatch('info', {})['data_age_ms'], 0)
             self.assertEqual(sample['frame_id'], 'base_link')
             self.assertEqual(sample['reference'], 'sdk_end_pose')
             for actual, expected in zip(sample['orientation_xyzw'],
@@ -75,23 +79,23 @@ class EefFeedbackTests(unittest.TestCase):
             stamp = 0
             transport.callback()
             self.assertEqual(len(transport.messages), 1)
-            self.assertIn('stale', feedback.info()['publish_error'])
+            self.assertIn('stale', feedback.dispatch('info', {})['publish_error'])
             stamp = time.time()
             sdk.pose = (float('nan'), 0, 0, 0, 0, 0)
             transport.callback()
             self.assertEqual(len(transport.messages), 1)
-            self.assertIn('invalid', feedback.info()['publish_error'])
+            self.assertIn('invalid', feedback.dispatch('info', {})['publish_error'])
             sdk.pose = (0, 0, 0, 0, 0, 0)
             transport.callback()
             self.assertEqual(len(transport.messages), 2)
-            self.assertIsNone(feedback.info()['publish_error'])
+            self.assertIsNone(feedback.dispatch('info', {})['publish_error'])
             sdk.frame_lock = threading.Lock()
             sdk.frame_counts = {}
             sdk._arm_can = None
             sdk.frame_times = {0x2A2: stamp, 0x2A3: stamp}
             transport.callback()
             self.assertEqual(len(transport.messages), 2)
-            self.assertIn('stale', feedback.info()['publish_error'])
+            self.assertIn('stale', feedback.dispatch('info', {})['publish_error'])
             stamp = time.time()
             sdk.frame_times = {frame: stamp for frame in (0x2A2, 0x2A3, 0x2A4)}
             transport.callback()
@@ -108,7 +112,7 @@ class EefFeedbackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bundle.dispatch('eef_feedback', {'action': 'move'})
             bundle.dispatch('eef_feedback', {'action': 'start'})
-            self.assertIsNot(feedback.arms[None].monitor.transport, transport)
+            self.assertIsNot(feedback.instances[''].monitor.transport, transport)
 
     def test_dual_arm_publications_and_failures_are_independent(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -118,7 +122,14 @@ class EefFeedbackTests(unittest.TestCase):
             runtime, *_, feedback = plugins
             self.addCleanup(runtime.stop)
             self.addCleanup(feedback.stop)
-            left, right = (feedback.arms[side] for side in ('left', 'right'))
+            bundle = DriverBundle(plugins)
+
+            def call(action, arm, **args):
+                return bundle.dispatch('eef_feedback', {'action': action, 'instance_id': arm + '-card', **args})
+
+            bundle.dispatch('eef_feedback', {'action': 'config', 'instance_id': 'left-card', 'arm': 'left'})
+            bundle.dispatch('eef_feedback', {'action': 'config', 'instance_id': 'right-card', 'arm': 'right'})
+            left, right = (feedback.instances[side + '-card'] for side in ('left', 'right'))
             self.assertIs(right.runtime, runtime)
             self.assertNotEqual(left.runtime.data_dir, right.runtime.data_dir)
             right.runtime.factory = IntentDriver
@@ -135,12 +146,18 @@ class EefFeedbackTests(unittest.TestCase):
             for arm in (left, right):
                 arm.monitor.ros2 = object()
                 arm.monitor.publisher_factory = Transport
-            bundle = DriverBundle(plugins)
             definitions = [item for item in bundle.get_all_tools() if item['name'] == 'eef_feedback']
             self.assertEqual(len(definitions), 1)
-            self.assertEqual([item['topic'] for item in definitions[0]['topic_out']], [
-                '/dual/piper/state/eef_feedback/left', '/dual/piper/state/eef_feedback/right'])
-            bundle.dispatch('eef_feedback', {'action': 'start'})
+            self.assertTrue(definitions[0]['multiInstance'])
+            self.assertEqual(definitions[0]['topic_out'], [{'format': 'data/json'}])
+            self.assertEqual(definitions[0]['configSchema']['properties']['arm']['enum'], ['left', 'right'])
+            for side in ('left', 'right'):
+                self.assertEqual(call('start', side)['topic_out'], [{
+                    'topic': f'/dual/piper/{side}_card/state/eef_feedback', 'format': 'data/json'}])
+            with self.assertRaisesRegex(ValueError, 'Stop this card'):
+                bundle.dispatch('eef_feedback', {'action': 'config', 'instance_id': 'left-card', 'arm': 'right'})
+            with self.assertRaisesRegex(ValueError, 'collides'):
+                bundle.dispatch('eef_feedback', {'action': 'info', 'instance_id': 'left_card'})
             self.assertTrue(failed_to_open.wait(2))
             right._connection_thread.join(timeout=2)
             left_transport, right_transport = (arm.monitor.transport for arm in (left, right))
@@ -150,9 +167,9 @@ class EefFeedbackTests(unittest.TestCase):
             self.assertEqual(right_transport.messages[-1][1]['arm'], 'right')
             # The factory signals before the connection worker records the error.
             with left.runtime.connection_lock:
-                self.assertEqual(feedback.info()['arms']['left']['connection_error'],
+                self.assertEqual(call('info', 'left')['connection_error'],
                                  'The CAN connection is unavailable.')
-            self.assertIsNone(feedback.info()['arms']['right']['publish_error'])
+            self.assertIsNone(call('info', 'right')['publish_error'])
 
             left_can_available.set()
             left._connection_thread.join(timeout=4)
@@ -167,8 +184,8 @@ class EefFeedbackTests(unittest.TestCase):
             right_transport.callback()
             self.assertEqual(len(left_transport.messages), 1)
             self.assertEqual(len(right_transport.messages), 2)
-            self.assertIn('stale', feedback.info()['arms']['left']['publish_error'])
-            self.assertIsNone(feedback.info()['arms']['right']['publish_error'])
+            self.assertIn('stale', call('info', 'left')['publish_error'])
+            self.assertIsNone(call('info', 'right')['publish_error'])
 
             left_sdk.pose_frozen = False
             right_sdk.pose_frozen = True
@@ -176,23 +193,42 @@ class EefFeedbackTests(unittest.TestCase):
             right_transport.callback()
             self.assertEqual(len(left_transport.messages), 2)
             self.assertEqual(len(right_transport.messages), 2)
-            self.assertIn('stale', feedback.info()['arms']['right']['publish_error'])
-            self.assertIsNone(feedback.info()['arms']['left']['publish_error'])
+            self.assertIn('stale', call('info', 'right')['publish_error'])
+            self.assertIsNone(call('info', 'left')['publish_error'])
             self.assertEqual(left_sdk.calls, [])
             self.assertEqual(right_sdk.calls, [])
 
-            bundle.dispatch('eef_feedback', {'action': 'stop'})
+            duplicate = {'instance_id': 'second-left-card', 'arm': 'left'}
+            bundle.dispatch('eef_feedback', {'action': 'start', **duplicate})
+            call('stop', 'left')
+            self.assertIs(left.runtime.driver.arm, left_sdk)
+            self.assertEqual(call('info', 'right')['state'], 'running')
+            bundle.dispatch('eef_feedback', {'action': 'stop', **duplicate})
             self.assertIsNone(left.runtime.driver)
             self.assertIs(runtime.driver.arm, right_sdk)
+            call('stop', 'right')
             for transport in (left_transport, right_transport):
                 transport.callback()
                 self.assertEqual(len(transport.messages), 2)
                 self.assertEqual(transport.closed, 1)
 
-            bundle.dispatch('eef_feedback', {'action': 'start'})
+            call('start', 'left')
             left._connection_thread.join(timeout=2)
             self.assertIsNotNone(left.runtime.driver)
             self.assertNotIn('arm_control', left.runtime.stopped_cards)
+
+    def test_named_single_arm_card_uses_its_instance_topic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plugins = build_plugins({'data_dir': directory}, 'single', None)
+            runtime, *_, feedback = plugins
+            self.addCleanup(runtime.stop)
+            self.addCleanup(feedback.stop)
+            bundle = DriverBundle(plugins)
+            info = bundle.dispatch('eef_feedback', {'action': 'info', 'instance_id': 'pose-card'})
+            self.assertEqual(info['topic_out'], [{
+                'topic': '/single/piper/pose_card/state/eef_feedback', 'format': 'data/json'}])
+            self.assertEqual(info['state'], 'idle')
+            self.assertIsNone(runtime.driver)
 
     def test_dual_arm_config_rejects_duplicate_and_incomplete_maps(self):
         for mapping in ({'left': 'can_a', 'right': 'can_a'}, {'left': 'can_a'},

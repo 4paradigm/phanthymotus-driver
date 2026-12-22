@@ -65,10 +65,10 @@ clock shows up there instead of as a silently empty feed.
 Joints publishes the official PiPER chain at 10 Hz, with measured radians and
 stale-feedback freezing. `model` returns `{"urdf":"..."}`. Finger translation is
 not animated by the current Core; real opening width is available in Get status.
-End-effector feedback publishes at up to 10 Hz on
-`/<namespace>/piper/state/eef_feedback` (default `/agilex/piper/state/eef_feedback`),
-using ROS2 `std_msgs/msg/String` and the `data/json` format. Each message contains
-the measured SDK pose:
+End-effector feedback publishes the measured SDK pose at up to 10 Hz using
+ROS2 `std_msgs/msg/String` and the `data/json` format. Named instances publish
+on `/<namespace>/piper/<instance_id>/state/eef_feedback`. Legacy single-arm
+calls without an instance ID use `/<namespace>/piper/state/eef_feedback`.
 
 ```json
 {"timestamp": 1797858000.123, "timestamp_ms": 1797858000123, "frame_id": "base_link", "reference": "sdk_end_pose", "position_m": [0.2, 0.0, 0.25], "orientation_xyzw": [0.0, 0.0, 0.0, 1.0]}
@@ -100,18 +100,19 @@ eef_feedback_can_interfaces:
 `can_interface` selects the arm used by the existing Arm control and Joints
 cards. End-effector feedback shares that CAN receiver when its interface matches
 one side and opens independent read-only receivers for other configured sides.
-The deployment uses one Driver and one `eef_feedback` card. Its two output ports
-publish the same pose contract, with an additional `arm` field set to `left` or
-`right`, on:
+The deployment uses one driver and one `eef_feedback` instance per selected arm.
+To monitor both arms, add two cards and select **Left** on one and **Right**
+on the other. Each instance exposes one output at
+`/<namespace>/piper/<instance_id>/state/eef_feedback` (hyphens in the instance
+ID become underscores). The pose payload includes `arm: left` or `arm: right`.
+Configure the arm before starting the card. Stop the instance before changing
+its arm. Restarting the same instance retains its topic.
 
-- `/<namespace>/piper/state/eef_feedback/left`
-- `/<namespace>/piper/state/eef_feedback/right`
-
-Each side publishes at up to 10 Hz using its own feedback timestamp. Info
-reports each side's interface, timestamp, data age and errors under `arms`.
-A missing or stale side leaves the other output running. Consumers that require
-paired samples can match them by `timestamp_ms`. With
-`eef_feedback_can_interfaces: null`, the existing single-port behavior applies.
+Each side publishes at up to 10 Hz using its own feedback timestamp. Each
+instance's Info reports its arm, CAN interface, data age and errors. A missing
+or stale side leaves the other running. Consumers can pair samples by
+`timestamp_ms`. With `eef_feedback_can_interfaces: null`, instances use the
+single configured CAN interface and the arm selector is hidden.
 
 On camera publishes the existing JPEG topic when its configured live stream and
 camera permission are enabled. Optional photo capture/import remains available.
