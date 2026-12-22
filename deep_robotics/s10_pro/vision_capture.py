@@ -161,6 +161,8 @@ class _FrontFrames:
 
 
 class S10VisionCapturePlugin:
+    PREFIX = NAME
+
     def __init__(self, config, nodes, *, recorder=None, clock=time.monotonic, sleep=time.sleep):
         settings = dict((config or {}).get(NAME) or {})
         self._nodes = nodes
@@ -174,7 +176,7 @@ class S10VisionCapturePlugin:
                                     clock=clock, sleep=sleep)
         self._last_capture = None
         self._last_mic_probe = None
-        self._recorder = recorder or sa.RecordingSlot(NAME, failure_code="AV_RECORD_FAILED")
+        self._recorder = recorder or sa.RecordingSlot(self.PREFIX, failure_code="AV_RECORD_FAILED")
 
     # -- tool card --
 
@@ -290,7 +292,9 @@ class S10VisionCapturePlugin:
         bridge = self._bridge()
         collect_audio = False
         if session.include_audio:
-            probe = self._probe_mic(bridge)
+            probe = self._probe_mic(bridge, session.cancel_event)
+            if probe is None:
+                return sa.error("RECORD_CANCELLED", "Video recording was cancelled")
             self._last_mic_probe = probe
             collect_audio = probe["audio_state"] == "ok"
             audio_meta = {"audio_source": "mic" if collect_audio else "none",
@@ -318,8 +322,12 @@ class S10VisionCapturePlugin:
 
     # -- microphone --
 
-    def _probe_mic(self, bridge):
-        """Listen on the mic lane briefly; the mic card must already be capturing."""
+    def _probe_mic(self, bridge, cancel=None):
+        """Listen on the mic lane briefly; the mic card must already be capturing.
+
+        Returns None when *cancel* is set during the window, so a ``stop`` issued
+        right after admission is not delayed by the probe.
+        """
         chunks = []
 
         def listen(message):
@@ -329,6 +337,8 @@ class S10VisionCapturePlugin:
         try:
             deadline = self._clock() + self._mic_window_s
             while self._clock() < deadline:
+                if cancel is not None and cancel.is_set():
+                    return None
                 self._sleep(0.02)
         finally:
             bridge.remove_tap(AUDIO_LANE, listen)

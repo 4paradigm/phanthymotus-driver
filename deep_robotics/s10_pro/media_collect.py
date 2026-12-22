@@ -10,9 +10,9 @@ Deliberate fork. The repo has other copies of this recording core
 av_recording.py``) and none lives in ``common/``. Lifting one into ``common/``
 would change cards that are already merged and in use, so this card keeps its
 own copy and touches no other driver. Consequence: a fix to the shared loop in
-one copy does not reach the others; port it by hand. Differences from the A3
-copy are listed below; everything else (window rules, InputBuffer limits
-aside) is meant to match.
+one copy does not reach the others; port it by hand. Lifting the copies into
+``common/`` is tracked in #999. Differences from the A3 copy are listed below;
+everything else (window rules, InputBuffer limits aside) is meant to match.
 
 What differs from A3, and why:
 
@@ -217,14 +217,6 @@ class SampleClockAssembler:
         self.timeline = timeline
         self.clock_end_ns = None
         self.reanchors = 0
-
-    @property
-    def position(self):
-        return self.timeline.position
-
-    @property
-    def pending_duration_s(self):
-        return 0.0
 
     def mark_interrupted(self):
         self.timeline.mark_interrupted()

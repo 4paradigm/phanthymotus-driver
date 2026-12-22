@@ -11,9 +11,10 @@ publisher put in the header.
 The card supplies a :class:`RecordingHost`; this module never touches rclpy.
 
 Deliberate fork, like ``media_collect.py``: fixes to the A3 or G1 recorder do
-not reach this copy, and the reverse. The tap seam is also S10's own —
-``CoreBridge.add_tap`` / ``remove_tap`` cover video and audio, where A3's
-device exposes ``register_audio_tap`` for audio only.
+not reach this copy, and the reverse. Lifting the copies into ``common/`` is
+tracked in #999. The tap seam is also S10's own — ``CoreBridge.add_tap`` /
+``remove_tap`` cover video and audio, where A3's device exposes
+``register_audio_tap`` for audio only.
 """
 
 import shutil
@@ -32,14 +33,14 @@ from common import snapshot_archive as sa
 
 try:  # package import in the image; flat import in the offline tests
     from .media_collect import RATE, RecordingError, collect, looks_like_jpeg
+    from .vision_capture import AUDIO_LANE, LANE as VIDEO_LANE
 except ImportError:  # pragma: no cover - flat import for offline tests
     from media_collect import RATE, RecordingError, collect, looks_like_jpeg
+    from vision_capture import AUDIO_LANE, LANE as VIDEO_LANE
 
 ENCODE_TIMEOUT_S = 30
 MAX_QUEUE_ITEMS = 1024
 MAX_QUEUE_BYTES = 16 * 1024 * 1024
-VIDEO_LANE = "camera_front"
-AUDIO_LANE = "mic_audio"
 
 
 def ffmpeg_executable():
@@ -179,12 +180,14 @@ class RecordingHost:
 
 
 def _encode(session, spool_dir, frames, output_dir, audio_path=None):
-    """Encode the spooled frames into a hidden temp MP4; return ``(final, temp)``."""
+    """Encode the spooled frames into a hidden temp MP4.
+
+    Returns ``(final_path, temp_path, frames_encoded)``.
+    """
     if session.cancelled:
         raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
     session.set_state("encoding")
     listing, kept = prepare_frames(spool_dir, frames, session.duration_s)
-    session.frames_encoded = kept
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     path = output_dir / ("video_%s.mp4" % stamp)
     # The leading dot keeps list/delete away from a half-written file; the
@@ -209,7 +212,7 @@ def _encode(session, spool_dir, frames, output_dir, audio_path=None):
                 if process.returncode != 0 or not temp.exists() or not temp.stat().st_size:
                     errors.seek(0)
                     raise RecordingError("AV_ENCODE_FAILED", errors.read(4096).decode("utf-8", "replace"))
-                return path, temp
+                return path, temp, kept
 
 
 def record_av(host, session, *, collect_audio=True, audio_meta=None):
@@ -244,7 +247,7 @@ def record_av(host, session, *, collect_audio=True, audio_meta=None):
                 host.remove_tap(lane, callback)
             taps.clear()
             audio_path = (tmp / "audio.wav") if collect_audio else None
-            path, temp = _encode(session, tmp, result.frames, directory, audio_path)
+            path, temp, frames_encoded = _encode(session, tmp, result.frames, directory, audio_path)
             try:
                 sa.publish_file(temp, path)
             except FileExistsError:
@@ -256,7 +259,7 @@ def record_av(host, session, *, collect_audio=True, audio_meta=None):
                    "include_audio": bool(collect_audio), "video_timing": "vfr",
                    "timestamp_source": "bridge_publish_header", "camera": VIDEO_LANE,
                    "recorded_duration_s": session.duration_s,
-                   "frames": getattr(session, "frames_encoded", len(result.frames)),
+                   "frames": frames_encoded,
                    "video_width": result.video_width, "video_height": result.video_height,
                    "captured_at": datetime.now().astimezone().isoformat(timespec="seconds")}
         if collect_audio:

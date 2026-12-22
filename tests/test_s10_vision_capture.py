@@ -333,9 +333,12 @@ def test_sample_clock_keeps_bunched_arrivals_and_pads_real_gaps():
 class _Feeder:
     """Publish front frames at 15 fps and, optionally, mic PCM every 32 ms."""
 
-    def __init__(self, nodes, *, audio=True, frames=None, stop_video_after_s=None):
+    def __init__(self, nodes, *, audio=True, frames=None, stop_video_after_s=None,
+                 silent=False, audio_stops_after_s=None):
         self.nodes = nodes
         self.audio = audio
+        self.silent = silent
+        self.audio_stops_after_s = audio_stops_after_s
         self.frames = frames or [_jpeg()]
         self.stop_video_after_s = stop_video_after_s
         self.stop = threading.Event()
@@ -373,9 +376,13 @@ class _Feeder:
         # Schedule on absolute time like a sound card: wait(0.032) alone
         # oversleeps and would starve the take of samples.
         tone = struct.pack("<512h", *([800, -800] * 256))
+        if self.silent:
+            tone = bytes(len(tone))
         start = time.monotonic()
         sent = 0
         while not self.stop.is_set():
+            if self.audio_stops_after_s and time.monotonic() - start > self.audio_stops_after_s:
+                return
             due = start + (sent + 1) * 0.032
             delay = due - time.monotonic()
             if delay > 0 and self.stop.wait(delay):
@@ -462,6 +469,75 @@ def test_record_video_without_mic_capture_records_silent_video(tmp_path, monkeyp
 
 
 @needs_ffmpeg
+@needs_ffmpeg
+def test_silent_mic_records_video_and_reports_no_signal(tmp_path, monkeypatch):
+    _short(monkeypatch)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes)
+    with _Feeder(nodes, audio=True, silent=True, frames=[_real_jpeg(3)]):
+        admitted = plugin.dispatch("record_video", {})
+        plugin.response_sent(admitted["action_id"])
+        assert _wait(lambda: notified)
+    _, status, result = notified[0]
+    assert status == "completed", result
+    assert result["include_audio"] is False and result["audio_state"] == "no_signal"
+    assert _probe_streams(result["file_path"]) == (True, False)
+
+
+@needs_ffmpeg
+def test_mic_dying_mid_take_is_reported_as_interrupted(tmp_path, monkeypatch):
+    _short(monkeypatch, 3)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes)
+    with _Feeder(nodes, audio=True, audio_stops_after_s=1.0, frames=[_real_jpeg(4)]):
+        admitted = plugin.dispatch("record_video", {})
+        plugin.response_sent(admitted["action_id"])
+        assert _wait(lambda: notified)
+    _, status, result = notified[0]
+    assert status == "completed", result
+    assert result["include_audio"] is True and result["audio_state"] == "interrupted"
+    assert result["audio_gap_s"] > 0.5
+    assert _probe_streams(result["file_path"]) == (True, True)
+
+
+def test_plugin_exposes_the_tool_name_as_prefix(tmp_path):
+    plugin, _ = _plugin(tmp_path, FakeNodes())
+    assert S10VisionCapturePlugin.PREFIX == "vision_capture" == plugin.get_tool()["name"]
+    assert av_recording.VIDEO_LANE == LANE and av_recording.AUDIO_LANE == "mic_audio"
+
+
+def test_stop_during_the_mic_probe_cancels_cleanly(tmp_path, monkeypatch):
+    """A stop inside the probe window ends the take promptly, without a crash."""
+    _short(monkeypatch)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes, mic_window_s=2.0)
+    raw = []
+    original = plugin._record_av
+
+    def spy(session):
+        try:
+            result = original(session)
+        except Exception as exc:  # RecordingSlot would hide this as a cancel
+            raw.append(repr(exc))
+            raise
+        raw.append(result)
+        return result
+
+    plugin._record_av = spy
+    admitted = plugin.dispatch("record_video", {"include_audio": True})
+    plugin.response_sent(admitted["action_id"])
+    time.sleep(0.2)
+    started = time.monotonic()
+    assert plugin.dispatch("stop", {})["ok"]
+    assert _wait(lambda: notified, 5)
+    assert time.monotonic() - started < 1.5  # did not sit out the 2 s window
+    assert raw and isinstance(raw[0], dict), raw
+    assert raw[0]["code"] == "RECORD_CANCELLED"
+    _, status, result = notified[0]
+    assert status == "cancelled" and result["code"] == "RECORD_CANCELLED"
+    assert not nodes.owners and nodes.bridge._taps == {}
+
+
 def test_include_audio_false_skips_the_probe(tmp_path, monkeypatch):
     _short(monkeypatch)
     nodes = FakeNodes()
