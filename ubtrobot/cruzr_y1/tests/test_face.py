@@ -210,9 +210,9 @@ class FaceCardTests(FaceCase):
         card = self.card({'custom': ['zz_configured']})
         for expression in ('default', 'boot', 'zz_configured', 'zz_unknown', None):
             with self.subTest(expression=expression):
-                self.assertEqual('face_expression_not_deletable', card.dispatch('delete', {'expression': expression})['error'])
+                self.assertEqual('face_expression_not_deletable', card.dispatch('delete', {'target': expression})['error'])
         self.assertEqual([], FakeHelper.seen)
-        result = card.dispatch('delete', {'expression': 'zz_gone'})
+        result = card.dispatch('delete', {'target': 'zz_gone'})
         self.assertEqual(('completed', 'zz_gone'), (result['state'], result['deleted']))
         self.assertEqual(('DELETE', '/face/files/zz_gone', 'Bearer ' + TOKEN, b''), FakeHelper.seen[0])
         self.assertEqual(['zz_old'], card.registered())
@@ -222,7 +222,7 @@ class FaceCardTests(FaceCase):
         with open(self.registry, 'w') as handle:
             json.dump(['zz_gone'], handle)
         card = self.card(safety={'estop': True, 'fault': False})
-        result = card.dispatch('delete', {'expression': 'zz_gone'})
+        result = card.dispatch('delete', {'target': 'zz_gone'})
         self.assertEqual('completed', result['state'])
         self.assertEqual([], card.registered())
         self.assertNotIn('face.express', [method for method, _ in card.worker.calls])
@@ -232,13 +232,29 @@ class FaceCardTests(FaceCase):
             json.dump(['zz_x'], handle)
         card = self.card()
         FakeHelper.replies = {('DELETE', '/face/files/zz_x'): (409, {'ok': False, 'error': 'not_installed_by_helper'})}
-        self.assertEqual('face_helper_rejected:not_installed_by_helper', card.dispatch('delete', {'expression': 'zz_x'})['error'])
+        self.assertEqual('face_helper_rejected:not_installed_by_helper', card.dispatch('delete', {'target': 'zz_x'})['error'])
         self.assertEqual(['zz_x'], card.registered())
         with open(self.token, 'w') as handle:
             handle.write('short')
-        self.assertIn('face_helper_token_invalid', card.dispatch('delete', {'expression': 'zz_x'})['error'])
+        self.assertIn('face_helper_token_invalid', card.dispatch('delete', {'target': 'zz_x'})['error'])
         os.remove(self.token)
-        self.assertIn('face_helper_token_missing', card.dispatch('delete', {'expression': 'zz_x'})['error'])
+        self.assertIn('face_helper_token_missing', card.dispatch('delete', {'target': 'zz_x'})['error'])
+
+    def test_show_and_delete_render_dropdowns_from_the_current_lists(self):
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_old', 'zz_gone'], handle)
+        properties = self.card({'custom': ['zz_configured']}).get_tool()['inputSchema']['properties']
+        self.assertEqual(list(BUILTIN + ('zz_configured', 'zz_gone', 'zz_old')), properties['expression']['enum'])
+        self.assertEqual([{'const': 'default', 'title': '待机'}, {'const': 'task_normal', 'title': '任务进行中'}],
+                         properties['expression']['oneOf'][:2])
+        self.assertEqual(['zz_gone', 'zz_old'], properties['target']['enum'])
+
+    def test_delete_dropdown_says_so_when_nothing_can_be_deleted(self):
+        properties = self.card().get_tool()['inputSchema']['properties']
+        self.assertEqual(list(BUILTIN), properties['expression']['enum'])
+        self.assertEqual(['none'], properties['target']['enum'])
+        self.assertEqual('没有可删除的表情', properties['target']['oneOf'][0]['title'])
+        self.assertEqual('face_expression_not_deletable', self.card().dispatch('delete', {'target': 'none'})['error'])
 
     def test_custom_names_are_validated_when_the_card_is_built(self):
         self.assertEqual(BUILTIN + ('zz_demo', 'hello_2'), self.card({'custom': ['zz_demo', 'hello_2']}).allowed)

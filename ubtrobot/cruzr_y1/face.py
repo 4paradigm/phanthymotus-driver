@@ -12,6 +12,7 @@ import urllib.request
 from common.vendor_runtime import tool, action_schema
 
 BUILTIN = ('default', 'task_normal', 'task_paused', 'abnormal')
+LABELS = {'default': '待机', 'task_normal': '任务进行中', 'task_paused': '任务暂停', 'abnormal': '异常提醒'}
 # Boot, battery and safety screens are switched by the vendor itself; a card
 # must never show, overwrite or delete them.
 RESERVED = ('boot', 'charging', 'full_battery', 'low_battery', 'e_stop', 'fault')
@@ -123,7 +124,7 @@ class FacePlugin:
                 names = json.load(handle)
         except (OSError, ValueError):
             return []
-        return [name for name in names if isinstance(name, str) and NAME.fullmatch(name)] if isinstance(names, list) else []
+        return sorted(name for name in names if isinstance(name, str) and NAME.fullmatch(name)) if isinstance(names, list) else []
 
     def register(self, names):
         os.makedirs(os.path.dirname(self.registry_file), exist_ok=True)
@@ -135,21 +136,29 @@ class FacePlugin:
         return BUILTIN + self.configured + tuple(name for name in self.registered() if name not in self.configured)
 
     def get_tool(self):
+        expressions = list(self.allowed)
+        deletable = [name for name in self.registered() if name not in self.configured]
         schema = action_schema({
             'start': ([], '检查表情屏服务是否可用；不改变表情。'),
             'info': ([], '读取表情屏报告的状态，以及允许显示的表情列表。'),
             'list': ([], '列出当前所有表情：内置表情和已上传的自定义表情。'),
-            'show': (['expression'], '在头部表情屏上显示一个表情，直到被替换。只接受列表中的名称。'),
-            'upload': (['file', 'name'], '上传一个自定义表情动画，添加到表情屏并加入表情列表。文件必须是 H.264 编码的正方形 mp4，不超过 2 MB、10 秒；名称只含小写字母、数字和下划线。'),
-            'delete': (['expression'], '删除一个已上传的自定义表情，并从列表中去掉。内置表情不能删除。'),
+            'show': (['expression'], '从下拉列表中选择一个表情，在头部表情屏上显示，直到被替换。'),
+            'upload': (['file', 'name'], '上传一个自定义表情动画，添加到表情屏并加入表情列表。文件必须是 H.264 编码的正方形 mp4，不超过 2 MB、10 秒；名称只含小写字母、数字和下划线。上传后刷新画布，新的表情才会出现在下拉列表里。'),
+            'delete': (['target'], '从下拉列表中选择一个已上传的自定义表情并删除。内置表情不能删除。删除后刷新画布，下拉列表才会更新。'),
             'stop': ([], '关闭卡片；不改变表情。')},
-            {'expression': {'type': 'string', 'description': '表情名称，来自 list 的结果。'},
+            {'expression': {'type': 'string', 'enum': expressions,
+                            'oneOf': [{'const': name, 'title': LABELS.get(name, name)} for name in expressions],
+                            'description': '要显示的表情。'},
+             'target': {'type': 'string', 'enum': deletable or ['none'],
+                        'oneOf': [{'const': name, 'title': name} for name in deletable] or
+                                 [{'const': 'none', 'title': '没有可删除的表情'}],
+                        'description': '要删除的自定义表情。'},
              'file': {'type': 'string', 'format': 'file', 'accept': '.mp4', 'uploadTo': 'mcp',
                       'description': '要上传的动画文件，mp4 格式。'},
              'name': {'type': 'string', 'pattern': '^[a-z0-9_]{1,32}$',
                       'description': '上传后的表情名称，只含小写字母、数字和下划线，不能与已有表情重名。'}})
         schema.update({'x-resource': 'face', 'x-is-dangerous': False})
-        return tool('face', 'actuator', 'Y1 头部表情屏：列出、显示、上传和删除表情动画。急停或故障期间不更换表情。', schema)
+        return tool('face', 'actuator', 'Y1 头部表情屏：从下拉列表显示或删除表情，上传自定义表情动画。急停或故障期间不更换表情。', schema)
 
     def start(self):
         return self.dispatch('start', {})
@@ -207,8 +216,8 @@ class FacePlugin:
                 self.register(self.registered() + [name])
                 return {'state': 'completed', 'expression': name, **details}
             if action == 'delete':
-                expression = args.get('expression')
-                if not isinstance(expression, str) or expression not in self.registered():
+                expression = args.get('target')
+                if not isinstance(expression, str) or expression not in self.registered() or expression in self.configured:
                     raise ValueError('face_expression_not_deletable')
                 reply = helper('DELETE', expression)
                 if reply.get('ok') is not True:
