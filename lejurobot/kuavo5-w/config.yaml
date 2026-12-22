@@ -58,7 +58,7 @@ controlled_spatial:
   # Silence only factory ID-7 standby prompt; preserve alarms and speaker/TTS.
   standby_voice_enabled: false
 plugins:
-  base_servo: {enabled: true}
+  base_servo: {enabled: true, speed_preset: low, dry_run: false}
   base_drive: {enabled: true}
   controlled_spatial: {enabled: true}
   spatial_map: {enabled: true}

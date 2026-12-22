@@ -515,6 +515,8 @@ class DriverContractTests(unittest.TestCase):
         for tool in self.bundle.get_all_tools():
             if tool['name'] in ('mic', 'ext_mic'):
                 self.assertEqual(set(tool['configSchema']['properties']), {'device_index'})
+            elif tool['name'] == 'base_servo':
+                self.assertEqual(set(tool['configSchema']['properties']), {'speed_preset', 'dry_run'})
             else:
                 self.assertNotIn('configSchema', tool)
                 self.assertNotIn('config', tool['inputSchema'].get('properties', {}).get('action', {}).get('enum', []))

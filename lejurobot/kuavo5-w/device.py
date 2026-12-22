@@ -1266,7 +1266,7 @@ class KuavoBundle:
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
-        self.base_servo = BaseServo(self, ros2_node)
+        self.base_servo = BaseServo(self, ros2_node, (config.get('plugins') or {}).get('base_servo'))
         self.head_servo = HeadServo(self, ros2_node, (config.get('plugins') or {}).get('head_servo'))
         self.boot_remote = BootRemote(self, config.get('host_runtime', {}).get('remote_ready_on_first_boot', False))
         self.upper_bridge = UpperVelocityBridge(self)

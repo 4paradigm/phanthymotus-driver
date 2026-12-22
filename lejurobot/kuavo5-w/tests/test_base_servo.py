@@ -429,3 +429,42 @@ class BaseServoTests(unittest.TestCase):
                 self.assertIsNone(spatial._preparation)
                 self.assertFalse(spatial.unresolved())
             spatial.store.close()
+
+    def test_speed_presets_config_schema_and_dry_run(self):
+        from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT, SPEED_FRACTIONS
+        tool = self.servo.tool()
+        cfg_props = tool['configSchema']['properties']
+        self.assertEqual(cfg_props['speed_preset']['enum'], list(SPEED_FRACTIONS))
+        self.assertEqual(cfg_props['speed_preset']['default'], 'low')
+        self.assertIs(cfg_props['dry_run']['default'], False)
+        # Never copy form defaults into action inputSchema (PR #790 contract).
+        self.assertNotIn('default', tool['inputSchema']['properties']['speed_preset'])
+        self.assertNotIn('default', tool['inputSchema']['properties']['dry_run'])
+        self.assertNotIn('topic', tool['topic_in'][0])
+        # Switch speed preset via config action and verify descriptor limits update.
+        for name, frac in SPEED_FRACTIONS.items():
+            res = self.call('base_servo', 'config', speed_preset=name)
+            self.assertEqual(res['speed_preset'], name)
+            upper = res['control_interface']['limits']['upper']
+            self.assertAlmostEqual(upper[0], LINEAR_LIMIT * frac, places=5)
+            self.assertAlmostEqual(upper[5], ANGULAR_LIMIT * frac, places=5)
+        self.assertEqual(self.call('base_servo', 'config', speed_preset='turbo')['state'], 'error')
+        self.assertEqual(self.call('base_servo', 'config', dry_run='yes')['state'], 'error')
+        # dry_run counts/validates frames without publishing /cmd_vel or calling services.
+        with patch.dict(sys.modules, {'std_msgs.msg': fixtures.std}):
+            started = self.call('base_servo', 'start', input_topic='/actucore/navi/cmd',
+                                dry_run=True, speed_preset='low')
+        self.assertEqual(started['state'], 'ready')
+        self.assertTrue(started['dry_run'])
+        self.assertTrue(started['control_interface']['dry_run'])
+        self.send(values=(.2, 0., 0., 0., 0., .2))
+        self.assertTrue(wait_until(lambda: self.servo._dry_run_applied == 1))
+        self.assertFalse(self.ros.published)
+        self.assertFalse(self.ros.sent_services)
+        # Idempotent same-topic start can toggle dry_run off in place.
+        with patch.dict(sys.modules, {'std_msgs.msg': fixtures.std}):
+            live = self.call('base_servo', 'start', input_topic='/actucore/navi/cmd',
+                             dry_run=False, speed_preset='medium')
+        self.assertEqual(live['state'], 'ready')
+        self.assertFalse(live['dry_run'])
+        self.assertEqual(live['speed_preset'], 'medium')
