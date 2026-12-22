@@ -22,7 +22,7 @@ ENV PYTHONUNBUFFERED=1
 ENV RCUTILS_COLORIZED_OUTPUT=0
 
 COPY dds-local.xml /opt/phanthy-motus/dds-local.xml
-COPY deploy/android_worker.py deploy/install_android.sh deploy/service.yml deploy/usb_capture.c /deploy/
+COPY deploy/*.py deploy/*.sh deploy/*.c deploy/service.yml /deploy/
 COPY protocol/ /work/protocol/
 COPY resource/cruzr_y1.urdf /work/resource/cruzr_y1.urdf
 COPY resource/motion_presets.json /work/resource/motion_presets.json

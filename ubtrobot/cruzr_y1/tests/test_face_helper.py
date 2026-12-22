@@ -36,6 +36,8 @@ class FakeScreen:
         self.files = {name + '.mp4': hashlib.sha256(name.encode()).hexdigest() for name in BUILTINS}
         self.pushes = []
         self.corrupt = corrupt
+        self.offline = False    # every shell command fails
+        self.stubborn = False   # rm has no effect
 
     @staticmethod
     def result(code, text):
@@ -43,13 +45,16 @@ class FakeScreen:
 
     def adb(self, *args, timeout=30):
         command = args[0]
+        if command == 'shell' and self.offline:
+            return self.result(1, '')
         if command == 'shell' and args[1].startswith('ls '):
             return self.result(0, '\n'.join(sorted(self.files)))
         if command == 'shell' and args[1].startswith('sha256sum '):
             digest = self.files.get(args[1].split()[-1].rsplit('/', 1)[1])
             return self.result(0 if digest else 1, (digest or '') + '  screen')
         if command == 'shell' and args[1].startswith('rm -f '):
-            self.files.pop(args[1].split()[-1].rsplit('/', 1)[1], None)
+            if not self.stubborn:
+                self.files.pop(args[1].split()[-1].rsplit('/', 1)[1], None)
             return self.result(0, '')
         if command == 'push':
             self.pushes.append(args[2])
@@ -168,6 +173,33 @@ class HelperTests(HelperCase):
         self.assertIn('zz_keep.mp4', self.screen.files)
         self.assertEqual(['zz_keep'], self.installed())
 
+    def test_a_delete_the_screen_cannot_confirm_keeps_the_name_so_it_can_be_repeated(self):
+        # An unreadable screen is not the same as an absent file: reporting
+        # success here would strand the file on the screen for good.
+        self.call('PUT', 'zz_demo', b'mp4-bytes')
+        self.screen.offline = True
+        status, payload = self.call('DELETE', 'zz_demo')
+        self.assertEqual((502, 'screen_unavailable'), (status, payload['error']))
+        self.assertEqual(['zz_demo'], self.installed())
+        self.screen.offline = False
+        status, payload = self.call('DELETE', 'zz_demo')
+        self.assertEqual((200, 'zz_demo'), (status, payload['name']))
+        self.assertEqual([], self.installed())
+        self.assertNotIn('zz_demo.mp4', self.screen.files)
+
+    def test_a_delete_that_leaves_the_file_on_the_screen_is_reported_and_keeps_the_name(self):
+        self.call('PUT', 'zz_demo', b'mp4-bytes')
+        self.screen.stubborn = True
+        status, payload = self.call('DELETE', 'zz_demo')
+        self.assertEqual((502, 'screen_remove_failed'), (status, payload['error']))
+        self.assertEqual(['zz_demo'], self.installed())
+
+    def test_an_upload_the_screen_cannot_confirm_is_not_recorded(self):
+        self.screen.corrupt = self.screen.offline = True
+        status, payload = self.call('PUT', 'zz_demo', b'mp4-bytes')
+        self.assertEqual((502, 'screen_unavailable'), (status, payload['error']))
+        self.assertEqual([], self.installed())
+
     def test_a_file_that_does_not_arrive_intact_is_removed_again(self):
         self.screen.corrupt = True
         status, payload = self.call('PUT', 'zz_demo', b'mp4-bytes')
@@ -206,6 +238,20 @@ class HelperTests(HelperCase):
         self.assertTrue(line.isascii())
         self.assertNotIn('\x1b', line)
         self.assertLessEqual(len(line), 12 + 200)
+
+    def test_the_token_is_created_readable_by_its_owner_only(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        token = os.path.join(folder.name, 'token')
+        permissive = os.umask(0)
+        try:
+            with patch.object(self.helper, 'TOKEN_FILE', token):
+                self.helper.ensure_token()
+        finally:
+            os.umask(permissive)
+        self.assertEqual(0o600, os.stat(token).st_mode & 0o777)
+        with open(token) as handle:
+            self.assertEqual(64, len(handle.read()))
 
 
 if __name__ == '__main__':

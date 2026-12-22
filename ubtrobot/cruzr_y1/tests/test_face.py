@@ -1,5 +1,6 @@
 """Head expression screen card contracts against fakes; never touches the screen."""
 import base64
+import importlib.util
 import json
 import os
 import tempfile
@@ -314,6 +315,58 @@ class FaceCardTests(FaceCase):
         self.assertEqual(['completed'] * 6, results)
         self.assertEqual(['zz_%d' % index for index in range(6)], card.registered())
         self.assertEqual([], [name for name in os.listdir(os.path.dirname(self.registry)) if name.endswith('.tmp')])
+
+    def test_two_uploads_of_one_name_admit_one_and_two_deletes_of_one_name_remove_it_once(self):
+        path = self.uploaded(mp4())
+        card = self.card()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = sorted(pool.map(lambda _: card.dispatch('upload', {'file': path, 'name': 'zz_same'}).get('error') or 'completed',
+                                 range(2)))
+        self.assertEqual(['completed', 'face_name_already_used'], results)
+        self.assertEqual(1, [target for _, target, _, _ in FakeHelper.seen].count('/face/files/zz_same'))
+        self.assertEqual(['zz_same'], card.registered())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = sorted(pool.map(lambda _: card.dispatch('delete', {'target': 'zz_same'}).get('error') or 'completed',
+                                 range(2)))
+        self.assertEqual(['completed', 'face_expression_not_deletable'], results)
+        self.assertEqual([], card.registered())
+
+    def test_every_vendor_animation_is_protected_by_the_driver_and_by_the_helper_alike(self):
+        spec = importlib.util.spec_from_file_location(
+            'face_file_helper', Path(__file__).resolve().parent.parent / 'deploy' / 'face' / 'face_file_helper.py')
+        board = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(board)
+        self.assertEqual(set(board.BUILTIN), set(BUILTIN) | set(RESERVED))
+        path = self.uploaded(mp4())
+        for name in ('red', 'white', 'color', 'black'):
+            with self.subTest(name=name):
+                card = self.card()
+                self.assertTrue(card.dispatch('upload', {'file': path, 'name': name})['error'].startswith('face_name_invalid'))
+                with self.assertRaisesRegex(ValueError, 'face_custom_names_invalid'):
+                    self.card({'custom': [name]})
+        self.assertEqual([], FakeHelper.seen)
+
+    def test_a_failed_switch_after_the_file_is_on_the_screen_still_reports_the_file_operation_as_done(self):
+        # The upload or delete has already happened; an error here would make
+        # the caller repeat it and get a misleading refusal.
+        path = self.uploaded(mp4())
+        remote = worker()
+        answer = remote.call.side_effect
+
+        def call(method, **params):
+            if method == 'face.express':
+                raise RuntimeError('worker_unavailable')
+            return answer(method, **params)
+        remote.call.side_effect = call
+        card = FacePlugin({'registry_file': self.registry}, remote)
+        result = card.dispatch('upload', {'file': path, 'name': 'zz_demo'})
+        self.assertEqual(('completed', 'zz_demo', False), (result['state'], result['expression'], result['shown']))
+        self.assertEqual('face_show_failed:worker_unavailable', result['warning'])
+        self.assertEqual(['zz_demo'], card.registered())
+        result = card.dispatch('delete', {'target': 'zz_demo'})
+        self.assertEqual(('completed', 'zz_demo'), (result['state'], result['deleted']))
+        self.assertEqual('face_reset_failed:worker_unavailable', result['warning'])
+        self.assertEqual([], card.registered())
 
     def test_upload_refuses_files_outside_the_upload_directory_including_through_dotdot_and_symlinks(self):
         outside = os.path.join(os.path.dirname(UPLOAD_DIR), 'face-outside-%d.mp4' % os.getpid())

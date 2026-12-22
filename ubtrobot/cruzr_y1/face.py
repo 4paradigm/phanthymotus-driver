@@ -14,9 +14,12 @@ from common.vendor_runtime import tool, action_schema
 
 BUILTIN = ('default', 'task_normal', 'task_paused', 'abnormal')
 LABELS = {'default': '待机', 'task_normal': '任务进行中', 'task_paused': '任务暂停', 'abnormal': '异常提醒'}
-# Boot, battery and safety screens are switched by the vendor itself; a card
-# must never show, overwrite or delete them.
-RESERVED = ('boot', 'charging', 'full_battery', 'low_battery', 'e_stop', 'fault')
+# The other 13 animations the vendor ships on the screen: boot, battery and
+# safety screens plus plain colours. The vendor switches between them itself,
+# so a card must never show, overwrite or delete them. The helper on the
+# motion board refuses the same names; keep both lists alike.
+RESERVED = ('black', 'blue', 'boot', 'charging', 'color', 'e_stop', 'fault', 'full_battery', 'gray',
+            'green', 'low_battery', 'red', 'white')
 NAME = re.compile(r'[a-z0-9_]{1,32}')
 NAME_RULE = '名称只能由小写字母、数字和下划线组成，长度 1 到 32，且不能使用原厂保留的名称'
 MAX_BYTES = 2 * 1024 * 1024
@@ -151,16 +154,13 @@ class FacePlugin:
             return []
         return sorted(name for name in names if isinstance(name, str) and NAME.fullmatch(name)) if isinstance(names, list) else []
 
-    def register(self, add=(), remove=()):
-        """Change the list in one step; concurrent uploads must not drop a name."""
-        with self.lock:
-            names = [name for name in self.registered() if name not in remove]
-            names += [name for name in add if name not in names]
-            os.makedirs(os.path.dirname(self.registry_file), exist_ok=True)
-            temporary = self.registry_file + '.tmp'
-            with open(temporary, 'w') as handle:
-                json.dump(sorted(names), handle)
-            os.replace(temporary, self.registry_file)
+    def _write(self, names):
+        """Replace the list in one step, so a reader never sees it half written."""
+        os.makedirs(os.path.dirname(self.registry_file), exist_ok=True)
+        temporary = self.registry_file + '.tmp'
+        with open(temporary, 'w') as handle:
+            json.dump(sorted(names), handle)
+        os.replace(temporary, self.registry_file)
 
     @property
     def allowed(self):
@@ -211,6 +211,17 @@ class FacePlugin:
         if not any(source.get('available') for source in sources):
             raise RuntimeError('face_safety_status_unknown')
 
+    def _show(self, expression):
+        """Switch the screen. Returns (shown, failure); the failure is '' when a
+        vendor safety screen merely has to stay visible."""
+        try:
+            self._safety_clear()
+            self.worker.call('face.express', expression=expression)
+            return True, ''
+        except Exception as exc:
+            reason = str(exc)
+            return False, '' if reason in SAFETY_ERRORS else reason
+
     def dispatch(self, action, args):
         if action == 'stop':
             return {'state': 'idle'}
@@ -255,39 +266,38 @@ class FacePlugin:
                 except OSError:
                     raise ValueError('face_file_unreadable') from None
                 details = inspect_mp4(data)
-                reply = helper('PUT', name, data)
-                if reply.get('ok') is not True:
-                    raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
-                self.register(add=[name])
-                # Show the new expression right away, unless a vendor safety
-                # screen must stay visible or its state cannot be read.
-                shown = False
-                try:
-                    self._safety_clear()
-                    self.worker.call('face.express', expression=name)
-                    shown = True
-                except RuntimeError as exc:
-                    if str(exc) not in SAFETY_ERRORS:
-                        raise
-                return {'state': 'completed', 'expression': name, 'shown': shown, **details}
+                # One upload at a time: the name check, the transfer and the
+                # list update must not interleave with another call.
+                with self.lock:
+                    if name in self.allowed:
+                        raise ValueError('face_name_already_used')
+                    reply = helper('PUT', name, data)
+                    if reply.get('ok') is not True:
+                        raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
+                    self._write(self.registered() + [name])
+                # The file is on the screen now whatever happens next, so the
+                # action counts as done; a failed switch is only reported.
+                shown, failure = self._show(name)
+                result = {'state': 'completed', 'expression': name, 'shown': shown, **details}
+                if failure:
+                    result['warning'] = 'face_show_failed:' + failure
+                return result
             if action == 'delete':
                 expression = args.get('target')
-                if not isinstance(expression, str) or expression not in self.registered() or expression in self.configured:
-                    raise ValueError('face_expression_not_deletable')
-                reply = helper('DELETE', expression)
-                if reply.get('ok') is not True:
-                    raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
-                self.register(remove=[expression])
-                # Leave no reference to a file that no longer exists, unless a
-                # vendor safety screen must stay visible or its state cannot be
-                # read.
-                try:
-                    self._safety_clear()
-                    self.worker.call('face.express', expression='default')
-                except RuntimeError as exc:
-                    if str(exc) not in SAFETY_ERRORS:
-                        raise
-                return {'state': 'completed', 'deleted': expression}
+                with self.lock:
+                    if (not isinstance(expression, str) or expression not in self.registered()
+                            or expression in self.configured):
+                        raise ValueError('face_expression_not_deletable')
+                    reply = helper('DELETE', expression)
+                    if reply.get('ok') is not True:
+                        raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
+                    self._write([name for name in self.registered() if name != expression])
+                # Leave no reference to a file that no longer exists.
+                shown, failure = self._show('default')
+                result = {'state': 'completed', 'deleted': expression}
+                if failure:
+                    result['warning'] = 'face_reset_failed:' + failure
+                return result
             return {'state': 'error', 'error': 'unknown_action'}
         except Exception as exc:
             return {'state': 'error', 'error': str(exc)}

@@ -46,6 +46,19 @@ def screen_sha256(name):
     return text[0] if text and re.fullmatch(r'[0-9a-f]{64}', text[0]) else None
 
 
+def screen_files():
+    """Names of the mp4 files on the screen, or None when the screen cannot be read.
+
+    Only a listing that came back can say a file is absent; a failed adb call
+    must never pass for "not there"."""
+    result = adb('shell', 'ls ' + RESOURCE)
+    files = result.stdout.decode('utf-8', 'replace').split() if result.returncode == 0 else []
+    # The screen always holds the vendor's 17 animations, so an empty answer
+    # means the screen was not read.
+    names = sorted(f[:-4] for f in files if f.endswith('.mp4'))
+    return names or None
+
+
 def installed():
     try:
         with open(INSTALLED_FILE) as handle:
@@ -101,12 +114,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {'ok': False, 'error': 'unauthorized'})
         if self.path != '/face/files':
             return self.reply(404, {'ok': False, 'error': 'not_found'})
-        result = adb('shell', 'ls ' + RESOURCE)
-        files = result.stdout.decode('utf-8', 'replace').split() if result.returncode == 0 else None
+        files = screen_files()
         if files is None:
             return self.reply(503, {'ok': False, 'error': 'screen_unavailable'})
-        return self.reply(200, {'ok': True, 'files': sorted(f[:-4] for f in files if f.endswith('.mp4')),
-                                'installed': installed()})
+        return self.reply(200, {'ok': True, 'files': files, 'installed': installed()})
 
     def do_PUT(self):
         name = self.path.removeprefix('/face/files/')
@@ -138,8 +149,10 @@ class Handler(BaseHTTPRequestHandler):
         if pushed.returncode != 0:
             return self.reply(502, {'ok': False, 'error': 'screen_push_failed'})
         if screen_sha256(name) != digest:
+            # Take the file back off, then say whether the screen could be read.
             adb('shell', 'rm -f ' + screen_path(name))
-            return self.reply(502, {'ok': False, 'error': 'screen_verify_failed'})
+            error = 'screen_verify_failed' if screen_files() is not None else 'screen_unavailable'
+            return self.reply(502, {'ok': False, 'error': error})
         update_installed(add=name)
         return self.reply(200, {'ok': True, 'name': name, 'sha256': digest, 'bytes': length})
 
@@ -151,19 +164,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {'ok': False, 'error': 'invalid_name'})
         if name in BUILTIN or name not in installed():
             return self.reply(409, {'ok': False, 'error': 'not_installed_by_helper'})
-        removed = adb('shell', 'rm -f ' + screen_path(name))
-        if removed.returncode != 0 or screen_sha256(name) is not None:
+        adb('shell', 'rm -f ' + screen_path(name))
+        files = screen_files()
+        if files is None:
+            # Whether the file is gone is not known: keep the name so that the
+            # request can be repeated.
+            return self.reply(502, {'ok': False, 'error': 'screen_unavailable'})
+        if name in files:
             return self.reply(502, {'ok': False, 'error': 'screen_remove_failed'})
         update_installed(remove=name)
         return self.reply(200, {'ok': True, 'name': name})
 
 
+def ensure_token():
+    if not os.path.exists(TOKEN_FILE) or os.path.getsize(TOKEN_FILE) == 0:
+        # Created with its final mode, so it is never briefly readable by others.
+        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as handle:
+            handle.write(secrets.token_hex(32))
+    os.chmod(TOKEN_FILE, 0o600)
+
+
 def main():
     os.makedirs(STATE_DIR, exist_ok=True)
-    if not os.path.exists(TOKEN_FILE):
-        with open(TOKEN_FILE, 'w') as handle:
-            handle.write(secrets.token_hex(32))
-        os.chmod(TOKEN_FILE, 0o600)
+    ensure_token()
     ThreadingHTTPServer(('0.0.0.0', PORT), Handler).serve_forever()
 
 

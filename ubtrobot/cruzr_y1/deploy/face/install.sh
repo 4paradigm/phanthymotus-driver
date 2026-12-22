@@ -3,7 +3,7 @@
 # Run on the motion board as the maintenance user: sudo bash install.sh
 set -euo pipefail
 SERVICE=/etc/systemd/system/face-file-helper.service
-ACCOUNT="$(getent passwd 3rbadm | cut -d: -f6)"
+ACCOUNT="$(getent passwd 3rbadm | cut -d: -f6 || true)"
 if [ -z "$ACCOUNT" ]; then
     echo "account 3rbadm not found on this board" >&2
     exit 1
@@ -34,5 +34,5 @@ systemctl enable face-file-helper
 # Restart rather than `enable --now`: an upgrade must load the new file.
 systemctl restart face-file-helper
 sleep 1
-systemctl --no-pager status face-file-helper | head -5
+systemctl --no-pager status face-file-helper | head -5 || true
 echo "token file: $TARGET/token"

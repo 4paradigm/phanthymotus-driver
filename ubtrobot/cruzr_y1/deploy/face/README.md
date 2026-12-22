@@ -12,14 +12,18 @@ What it does:
   name in `~/face-helper/installed.json`.
 - `DELETE /face/files/<name>`: remove a file that this service installed.
 - `GET /face/files`: list the files on the screen and the installed names.
+  The driver does not call this; it is there for whoever maintains the robot
+  to check what is on the screen.
 
 What it will not do:
 
-- Accept a request without the token in `~/face-helper/token` (generated on
-  first start, mode 0600).
+- Accept a request without the token in `~/face-helper/token` (created on
+  first start with mode 0600).
 - Accept a name other than `[a-z0-9_]{1,32}` or a body over 2 MiB.
 - Overwrite or delete one of the vendor's 17 built-in animations, or delete a
   file it did not install itself.
+- Report a file as deleted when the screen could not be read to confirm it;
+  the name stays recorded so the request can be repeated.
 
 It runs as the unprivileged maintenance user, listens on port 18760, and only
 acts when called. It does not change any vendor program or configuration.
