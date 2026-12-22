@@ -69,14 +69,19 @@ plugins:
     max_vyaw_deg: 45.0
     # Maximum allowed duration for timed move() calls (seconds)
     max_move_duration_s: 15.0
+    # Safe bounded fallback if a caller omits duration (explicit duration<=0 still enables continuous move)
+    default_move_duration_s: 2.0
     # Soft-start linear velocity ramp duration (seconds; official manual: no sudden full-stick launch)
     move_ramp_s: 0.4
     # Publish rate while executing timed move() (Hz; rl_control timeout is 0.5s)
     cmd_publish_hz: 20.0
     # Mode switch safety thresholds
-    # 3x vendor ros_service.yaml cmd_vel_timeout (0.5 s); governs /hric/motion/status,
-    # /power/status e-stop freshness (~30 frames at 20 Hz), and leg telemetry staleness.
+    # 3x vendor ros_service.yaml cmd_vel_timeout (0.5 s); governs /hric/motion/status
+    # and /power/status e-stop freshness (~30 frames at 20 Hz).
     status_stale_s: 1.5
+    # Dedicated freshness bound for 400-500 Hz /body/status & /body/cmd_ctrl in the
+    # leg-actuation tracking gate (~200-250 missed frames; 3x tighter than status_stale_s).
+    leg_telemetry_stale_s: 0.5
     max_enter_loco_tilt_deg: 20.0
     enter_loco_timeout_s: 15.0
     # Post-transition zero-velocity settle hold before reporting enter_loco completed

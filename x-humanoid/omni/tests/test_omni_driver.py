@@ -1203,11 +1203,11 @@ def test_leg_actuation_gate_fails_closed_when_cmd_ctrl_or_body_missing_or_stale(
     assert r_loco_missing["cause"] == "telemetry_unavailable"
     assert backend.mode_calls == []
 
-    # 2) Stale /body/cmd_ctrl (> 1.5s old) -> MUST ALSO fail closed!
+    # 2) Stale /body/cmd_ctrl (0.8s > 0.5s leg_telemetry_stale_s, even though < 1.5s status_stale_s) -> MUST fail closed!
     hub.ingest_cmd_ctrl_dict(
         dict(FIXED_POSE_TARGET_BY_MOTOR_ID),
         kp_by_id=kp_active,
-        now_mono=time.monotonic() - 5.0,
+        now_mono=time.monotonic() - 0.8,
     )
     snap_stale_cmd = loco.dispatch("get_current_mode", {})
     assert snap_stale_cmd["actuation_healthy"] is False
@@ -1217,9 +1217,9 @@ def test_leg_actuation_gate_fails_closed_when_cmd_ctrl_or_body_missing_or_stale(
     assert "过期" in r_loco_stale_cmd["error"]
     assert backend.mode_calls == []
 
-    # 3) Fresh /body/cmd_ctrl but stale /body/status (> 1.5s old) -> MUST ALSO fail closed!
+    # 3) Fresh /body/cmd_ctrl but stale /body/status (0.8s > 0.5s leg_telemetry_stale_s) -> MUST ALSO fail closed!
     hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active, now_mono=time.monotonic())
-    hub._body_mono = time.monotonic() - 5.0
+    hub._body_mono = time.monotonic() - 0.8
     r_loco_stale_body = loco.dispatch("enter_loco", {})
     assert r_loco_stale_body["cause"] == "telemetry_unavailable"
     assert "/body/status" in r_loco_stale_body["error"]
@@ -1272,6 +1272,21 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     assert "[-0.4, 0.5]" in loco_tool["description"]
     assert "deg/s" in loco_tool["inputSchema"]["x-action-params"]["move"]["description"]
     assert loco_tool["inputSchema"]["properties"]["vyaw"]["maximum"] == 45.0
+    assert loco_tool["inputSchema"]["x-action-params"]["move"]["required"] == ["duration"]
+
+    # Omitting duration MUST default safely to bounded default_move_duration_s (NEVER unbounded walk!)
+    loco_short = LocoPlugin(
+        {"cmd_publish_hz": 50.0, "move_ramp_s": 0.0, "default_move_duration_s": 0.1},
+        "omni_test", hub, backend,
+        acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
+    )
+    omitted_r = loco_short.dispatch("move", {"vx": 0.2})
+    assert omitted_r["duration"] == pytest.approx(0.1)
+    assert "action_id" in omitted_r
+    assert _wait_for(lambda: len(notified) == 1, timeout=1.5)
+    assert notified[0][1] == "completed"
+    notified.clear()
+    backend.velocities.clear()
 
     # loco.move must preempt loco_servo, clamp vx to 0.5 & vyaw to 45 deg/s, convert vyaw to rad/s for backend, and fire ACP
     res = loco.dispatch("move", {"vx": 1.2, "vy": 0.0, "vyaw": 90.0, "duration": 0.12})

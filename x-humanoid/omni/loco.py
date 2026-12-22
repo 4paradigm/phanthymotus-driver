@@ -325,9 +325,13 @@ class LocoPlugin:
         else:
             self._max_vyaw_deg = 45.0
         self._max_move_duration_s = float(self._cfg.get("max_move_duration_s", 15.0))
+        self._default_move_duration_s = max(
+            0.1, min(self._max_move_duration_s, float(self._cfg.get("default_move_duration_s", 2.0)))
+        )
         self._move_ramp_s = max(0.0, float(self._cfg.get("move_ramp_s", 0.4)))
         self._cmd_publish_hz = max(5.0, float(self._cfg.get("cmd_publish_hz", 20.0)))
         self._status_stale_s = float(self._cfg.get("status_stale_s", 1.5))
+        self._leg_telemetry_stale_s = max(0.1, float(self._cfg.get("leg_telemetry_stale_s", 0.5)))
         self._max_enter_loco_tilt_deg = float(self._cfg.get("max_enter_loco_tilt_deg", 20.0))
         self._enter_loco_timeout_s = float(self._cfg.get("enter_loco_timeout_s", 15.0))
         self._enter_loco_settle_s = max(0.0, float(self._cfg.get("enter_loco_settle_s", 1.0)))
@@ -421,10 +425,12 @@ class LocoPlugin:
                     },
                     "duration": {
                         "type": "number",
+                        "default": self._default_move_duration_s,
                         "maximum": self._max_move_duration_s,
                         "description": (
-                            f"行走时长（秒），定时移动范围 (0, {self._max_move_duration_s}]（到期自动停步）；"
-                            "0 或负数表示持续行走直至调用 stop_move"
+                            f"行走时长（秒，必填），定时移动范围 (0, {self._max_move_duration_s}]（到期自动停步；"
+                            f"省略时安全回退为 {self._default_move_duration_s} s）；"
+                            "显式传入 0 或负数表示持续行走直至调用 stop_move"
                         ),
                     },
                 },
@@ -437,6 +443,7 @@ class LocoPlugin:
                 "x-action-params": {
                     "move": {
                         "params": ["vx", "vy", "vyaw", "duration"],
+                        "required": ["duration"],
                         "description": f"按指定速度行走（超限自动钳位）。{limits_text}。",
                     },
                     "stop_move": {
@@ -1212,8 +1219,8 @@ class LocoPlugin:
         """Fail-closed check that physical legs follow `/body/cmd_ctrl` in FIXEDPOSE.
 
         Returns None (or `(None, max_err)` when `return_error=True`) ONLY when BOTH
-        `/body/cmd_ctrl` and `/body/status` are fresh (`<= self._status_stale_s`), contain
-        primary leg joints (51, 54, 61, 64), and track within `_max_fixed_pose_tracking_err_rad`.
+        `/body/cmd_ctrl` and `/body/status` are fresh (`<= self._leg_telemetry_stale_s`),
+        contain primary leg joints (51, 54, 61, 64), and track within `_max_fixed_pose_tracking_err_rad`.
         Missing/stale telemetry fails closed with `cause="telemetry_unavailable"`.
         """
         def _ret(diag: dict[str, Any] | None, err_val: float | None = None):
@@ -1225,7 +1232,7 @@ class LocoPlugin:
             else (None, None)
         )
         body, body_age = self._hub.get_body()
-        stale_limit = self._status_stale_s
+        stale_limit = self._leg_telemetry_stale_s
         missing_parts: list[str] = []
         if cmd_ctrl is None:
             missing_parts.append("/body/cmd_ctrl 缺失")
@@ -1664,7 +1671,8 @@ class LocoPlugin:
                 vx = float(args.get("vx", 0.0))
                 vy = float(args.get("vy", 0.0))
                 vyaw_deg = float(args.get("vyaw", 0.0))
-                duration = float(args.get("duration", 0.0))
+                raw_dur = args.get("duration")
+                duration = self._default_move_duration_s if raw_dur is None else float(raw_dur)
             except (TypeError, ValueError):
                 return {"error": "Motion parameters must be numeric"}
             if not all(math.isfinite(v) for v in (vx, vy, vyaw_deg, duration)):
