@@ -394,3 +394,16 @@ class BaseServoTests(unittest.TestCase):
         self.assertAlmostEqual(driver.LINEAR_LIMIT,.8)
         self.assertAlmostEqual(driver.ANGULAR_LIMIT,1.)
         self.assertEqual(self.call('base_drive','move',vx=.8,vy=.8,duration=1)['state'],'error')
+
+    def test_start_stays_running_and_applies_when_upper_route_already_ready(self):
+        spatial = self.bundle.spatial
+        with patch.object(spatial, 'preserve_upper_route', return_value=True), \
+                patch.object(spatial, 'startup_status', return_value={'state': 'idle'}), \
+                patch.object(spatial, 'start_chassis', return_value={'state': 'ready', 'preparation_deferred': True}):
+            started = self.start()
+            self.assertEqual(started['state'], 'ready')
+            self.assertEqual(started['stream_state'], 'running')
+            self.assertFalse(self.servo._paused)
+            self.send(values=(.2, 0., 0., 0., 0., 0.))
+            self.assertTrue(wait_until(lambda: self.nonzero()))
+            self.assertEqual(self.servo._applied, 1)

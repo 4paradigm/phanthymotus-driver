@@ -174,7 +174,6 @@ class BaseServo:
                     defer_control = ('base' in self.bundle.tracker._active
                                      or self.bundle.spatial.mapping_active()
                                      or boot_pending
-                                     or self.bundle.spatial.preserve_upper_route()
                                      or (self.bundle.spatial.unresolved() and not joining_start))
                     self.bundle.state.require_motion_enabled()
                     self._sink = self._new_sink()
@@ -259,7 +258,8 @@ class BaseServo:
                     self.preempt()
                     continue
                 startup = self.bundle.spatial.startup_status()
-                if self._lease is None and startup['state'] != 'running':
+                if (self._lease is None and startup['state'] != 'running'
+                        and not self.bundle.spatial.preserve_upper_route()):
                     if startup['state'] == 'error':
                         self._error = startup.get('error')
                         self._paused = True

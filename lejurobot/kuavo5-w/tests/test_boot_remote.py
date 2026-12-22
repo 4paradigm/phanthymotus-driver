@@ -441,7 +441,7 @@ class BootRemoteTests(fixtures.unittest.TestCase):
         self.assertTrue(token['cancelled'].is_set())
         self.assertEqual(token.get('cancel_reason'), 'motion_requested')
 
-    def test_lifecycle_starts_preserve_ready_g12_and_servo_attaches_paused(self):
+    def test_lifecycle_starts_preserve_ready_g12_and_servo_attaches_ready_without_stealing_base(self):
         self.remote.attempt()
         before = list(self.client.calls), list(self.ros.sent_services)
         for name in ('base_drive', 'controlled_spatial'):
@@ -451,7 +451,8 @@ class BootRemoteTests(fixtures.unittest.TestCase):
         with patch.dict(sys.modules, {'std_msgs.msg': fixtures.std}):
             result = self.bundle.dispatch('base_servo', {'action': 'start', 'input_topic': '/actucore/navi/cmd'})
         self.assertEqual(result['state'], 'ready', result)
-        self.assertTrue(self.bundle.base_servo._paused)
+        self.assertFalse(self.bundle.base_servo._paused)
+        self.assertIsNone(self.bundle.base_servo._lease)
         self.assertEqual((self.client.calls, self.ros.sent_services), before)
 
     def test_cancel_before_boot_feedback_is_persisted_when_boot_arrives(self):
