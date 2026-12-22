@@ -1,0 +1,31 @@
+#!/bin/bash
+# Install the face-file helper on the Cruzr Y1 motion board.
+# Run on the motion board as the maintenance user: sudo bash install.sh
+set -euo pipefail
+SERVICE=/etc/systemd/system/face-file-helper.service
+TARGET="$(getent passwd 3rbadm | cut -d: -f6)/face-helper"
+install -d -o 3rbadm -g 3rbadm -m 700 "$TARGET"
+install -o 3rbadm -g 3rbadm -m 700 "$(dirname "$0")/face_file_helper.py" "$TARGET/face_file_helper.py"
+cat > "$SERVICE" <<UNIT
+[Unit]
+Description=Cruzr Y1 face-file helper (expression files for the head screen)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=3rbadm
+ExecStart=/usr/bin/python3 $TARGET/face_file_helper.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now face-file-helper
+sleep 1
+systemctl --no-pager status face-file-helper | head -5
+echo "token file: $TARGET/token"

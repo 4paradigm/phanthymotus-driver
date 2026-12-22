@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Copy expression files to and from the Cruzr Y1 head screen over adb.
+
+Runs on the motion board as an unprivileged user. It only touches files it
+installed itself under the screen's /oem/resource directory and never the
+vendor's built-in animations.
+"""
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SCREEN = 'f353c153b92a4e98'
+RESOURCE = '/oem/resource'
+BUILTIN = {'abnormal', 'black', 'blue', 'boot', 'charging', 'color', 'default', 'e_stop', 'fault',
+           'full_battery', 'gray', 'green', 'low_battery', 'red', 'task_normal', 'task_paused', 'white'}
+NAME = re.compile(r'[a-z0-9_]{1,32}\Z')
+MAX_BYTES = 2 * 1024 * 1024
+STATE_DIR = os.path.expanduser('~/face-helper')
+TOKEN_FILE = os.path.join(STATE_DIR, 'token')
+INSTALLED_FILE = os.path.join(STATE_DIR, 'installed.json')
+PORT = 18760
+
+
+def adb(*args, timeout=30):
+    return subprocess.run(['adb', '-s', SCREEN, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                          timeout=timeout)
+
+
+def screen_path(name):
+    return RESOURCE + '/' + name + '.mp4'
+
+
+def screen_sha256(name):
+    result = adb('shell', 'sha256sum ' + screen_path(name))
+    if result.returncode != 0:
+        return None
+    text = result.stdout.decode('utf-8', 'replace').strip().split()
+    return text[0] if text and re.fullmatch(r'[0-9a-f]{64}', text[0]) else None
+
+
+def installed():
+    try:
+        with open(INSTALLED_FILE) as handle:
+            names = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    return [name for name in names if isinstance(name, str)] if isinstance(names, list) else []
+
+
+def save_installed(names):
+    with open(INSTALLED_FILE, 'w') as handle:
+        json.dump(sorted(names), handle)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'face-file-helper/1.0'
+
+    def log_message(self, fmt, *args):
+        print('%s %s' % (self.address_string(), fmt % args), flush=True)
+
+    def reply(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authorized(self):
+        try:
+            with open(TOKEN_FILE) as handle:
+                token = handle.read().strip()
+        except OSError:
+            return False
+        return bool(token) and secrets.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + token)
+
+    def do_GET(self):
+        if not self.authorized():
+            return self.reply(401, {'ok': False, 'error': 'unauthorized'})
+        if self.path != '/face/files':
+            return self.reply(404, {'ok': False, 'error': 'not_found'})
+        result = adb('shell', 'ls ' + RESOURCE)
+        files = result.stdout.decode('utf-8', 'replace').split() if result.returncode == 0 else None
+        if files is None:
+            return self.reply(503, {'ok': False, 'error': 'screen_unavailable'})
+        return self.reply(200, {'ok': True, 'files': sorted(f[:-4] for f in files if f.endswith('.mp4')),
+                                'installed': installed()})
+
+    def do_PUT(self):
+        name = self.path.removeprefix('/face/files/')
+        if not self.authorized():
+            return self.reply(401, {'ok': False, 'error': 'unauthorized'})
+        if not self.path.startswith('/face/files/') or not NAME.fullmatch(name):
+            return self.reply(400, {'ok': False, 'error': 'invalid_name'})
+        if name in BUILTIN:
+            return self.reply(409, {'ok': False, 'error': 'reserved_name'})
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            length = -1
+        if length <= 0 or length > MAX_BYTES:
+            return self.reply(413, {'ok': False, 'error': 'invalid_size'})
+        data = self.rfile.read(length)
+        if len(data) != length:
+            return self.reply(400, {'ok': False, 'error': 'truncated_body'})
+        digest = hashlib.sha256(data).hexdigest()
+        os.makedirs(STATE_DIR, exist_ok=True)
+        temporary = os.path.join(STATE_DIR, '.incoming.mp4')
+        with open(temporary, 'wb') as handle:
+            handle.write(data)
+        pushed = adb('push', temporary, screen_path(name))
+        os.remove(temporary)
+        if pushed.returncode != 0:
+            return self.reply(502, {'ok': False, 'error': 'screen_push_failed'})
+        if screen_sha256(name) != digest:
+            adb('shell', 'rm -f ' + screen_path(name))
+            return self.reply(502, {'ok': False, 'error': 'screen_verify_failed'})
+        names = installed()
+        if name not in names:
+            names.append(name)
+            save_installed(names)
+        return self.reply(200, {'ok': True, 'name': name, 'sha256': digest, 'bytes': length})
+
+    def do_DELETE(self):
+        name = self.path.removeprefix('/face/files/')
+        if not self.authorized():
+            return self.reply(401, {'ok': False, 'error': 'unauthorized'})
+        if not self.path.startswith('/face/files/') or not NAME.fullmatch(name):
+            return self.reply(400, {'ok': False, 'error': 'invalid_name'})
+        if name in BUILTIN or name not in installed():
+            return self.reply(409, {'ok': False, 'error': 'not_installed_by_helper'})
+        removed = adb('shell', 'rm -f ' + screen_path(name))
+        if removed.returncode != 0 or screen_sha256(name) is not None:
+            return self.reply(502, {'ok': False, 'error': 'screen_remove_failed'})
+        save_installed([item for item in installed() if item != name])
+        return self.reply(200, {'ok': True, 'name': name})
+
+
+def main():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if not os.path.exists(TOKEN_FILE):
+        with open(TOKEN_FILE, 'w') as handle:
+            handle.write(secrets.token_hex(32))
+        os.chmod(TOKEN_FILE, 0o600)
+    ThreadingHTTPServer(('0.0.0.0', PORT), Handler).serve_forever()
+
+
+if __name__ == '__main__':
+    main()

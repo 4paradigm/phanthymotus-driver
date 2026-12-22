@@ -61,14 +61,32 @@ Dockerfile只增加该卡片源文件，协议增加约1.2KB的Servo/BinarySenso
 
 ### face — 头部表情屏
 
-`show(expression)`、start/info/stop。按名称让头部表情屏显示一段循环播放的动画，直到被替换。`expression` 只接受允许列表中的名称：内置的 default（待机）、task_normal（任务进行中）、task_paused（任务暂停）、abnormal（异常提醒），以及配置项 `plugins.face.custom` 中列出的自定义表情。该卡片不产生机械运动，不需要confirm_motion。
+`list()`、`show(expression)`、`upload(file,name)`、`delete(expression)`，以及 start/info/stop。按名称让头部表情屏显示一段循环播放的动画，直到被替换。该卡片不产生机械运动，不需要confirm_motion。
 
-- 实现方式：运控板硬件服务上的原厂接口 `rosanext.expression.grpc.Expresser`（Express、GetStatus、SubscribeStatus），设备ID为 `expresser_face`，地址固定为运控板 `192.168.1.112:3000`。运控板通过USB让表情屏播放 `/oem/resource/<名称>.mp4`。接口定义来自运控板硬件程序内嵌的 `rosanext/expression/grpc/expression.proto`，已加入协议文件。
-- 原厂接口不检查名称：任何字符串都会被接受，并加上 `.mp4` 发给表情屏（2026-12-22 实测：不存在的名称、带扩展名的名称、空名称都返回成功）。因此卡片在调用前先核对允许列表，名单外的名称在驱动内拒绝。
-- 开机、充电、电量、急停、故障等画面由原厂自动切换，卡片不提供这些名称；读取到急停或故障状态时拒绝更换表情，以免覆盖安全提示。
+- **列出**：`list` 和 `info` 返回当前所有表情：内置的 default（待机）、task_normal（任务进行中）、task_paused（任务暂停）、abnormal（异常提醒），配置项 `plugins.face.custom` 里的名称，以及通过本卡上传的自定义表情。上传的表情记录在外挂主机的 `/opt/phanthy-motus/data/cruzr_y1/face-custom.json`，重启后保留。画布的下拉框无法随上传更新，技能应先调用 `list` 再调用 `show`。
+- **显示**：`show` 只接受列表中的名称。开机、充电、电量、急停、故障等画面由原厂自动切换，卡片不提供这些名称；读取到急停或故障状态时拒绝更换表情，以免覆盖安全提示。
+- **上传**：`file` 是画布上传的 mp4 文件，`name` 是上传后的表情名称（小写字母、数字、下划线，1 到 32 个字符，不能与已有表情重名）。驱动在容器内检查文件：不超过 2 MB，只含一条 H.264 视频轨道，画面为正方形且边长不超过 848 像素，时长不超过 10 秒；检查通过后才发给运控板。文件必须位于驱动容器的上传目录内，其他路径一律拒绝。
+- **删除**：只能删除通过本卡上传的表情。内置表情、配置里的名称和原厂画面都不能删除。删除后列表随即更新；如果屏幕正显示被删除的表情，卡片会让它回到 default，急停或故障期间除外。
+
+实现方式：
+
+- **显示**：运控板硬件服务上的原厂接口 `rosanext.expression.grpc.Expresser`（Express、GetStatus、SubscribeStatus），设备ID为 `expresser_face`，地址固定为运控板 `192.168.1.112:3000`。运控板通过USB让表情屏播放 `/oem/resource/<名称>.mp4`。接口定义来自运控板硬件程序内嵌的 `rosanext/expression/grpc/expression.proto`，已加入协议文件。
+- **上传和删除**：表情屏接在运控板的 USB 上，原厂没有提供向它传文件的接口，所以由运控板上的一个小服务 `face-file-helper` 转送，源码和安装脚本在 `deploy/face/`。它以普通用户身份运行，监听 18760 端口，只接受带有口令的请求，只能向表情屏的素材目录添加或删除文件，并且只删除自己添加过的文件。驱动用保存在 `/opt/phanthy-motus/data/cruzr_y1/face-helper.token` 的口令访问它，口令由安装脚本在运控板上生成，不进入镜像。
+- 原厂接口不检查名称：任何字符串都会被接受，并加上 `.mp4` 发给表情屏（2026-12-22 实测：不存在的名称、带扩展名的名称、空名称都返回成功）。因此卡片在调用前先核对列表，名单外的名称在驱动内拒绝。
 - 原厂的 GetStatus 在显示表情后仍报告 `idle`（实测），不能用来确认显示结果；info 如实返回该值，卡片以 Express 是否返回成功作为依据。
-- 自定义表情：用 H.264 编码的正方形 mp4（现有素材为 480×480、30fps、2–5 秒），通过运控板用 `adb push` 放入表情屏的 `/oem/resource`，然后把不带扩展名的文件名加入 `plugins.face.custom`。表情屏升级会重写该分区，自定义文件需要重新添加；添加前应备份 `/oem`。
-- 实机状态（2026-12-22）：在container模式下实测，内置表情和自定义动画都能显示；rosa模式下的可用性、重启后自定义文件是否保留、急停时的自动切换尚未验证。
+
+安装 face-file-helper（一次性操作，由维护人员在运控板上执行）：
+
+```bash
+sudo bash install.sh        # 安装并启动服务，口令生成在 ~3rbadm/face-helper/token
+# 把口令文件复制到外挂主机的 /opt/phanthy-motus/data/cruzr_y1/face-helper.token，权限 0600
+sudo bash uninstall.sh      # 需要时卸载，不会删除表情屏上的文件
+```
+
+注意事项：
+
+- 自定义表情占用表情屏素材分区的空间，该分区剩余约 10 MB。运控板系统升级不会影响它，但表情屏自身的升级会重写素材分区，自定义文件需要重新添加；添加前应备份 `/oem`。
+- 实机状态（2026-12-22）：在container模式下实测，内置表情和自定义动画都能显示；rosa模式下的可用性、重启后自定义文件是否保留、急停时的自动切换尚未验证。上传和删除功能待真机验证。
 
 ### controlled_spatial — 与天轶对齐共有参数
 

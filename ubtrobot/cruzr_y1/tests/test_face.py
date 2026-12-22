@@ -1,19 +1,39 @@
-"""Head expression screen card contracts against fake firmware; never touches the screen."""
+"""Head expression screen card contracts against fakes; never touches the screen."""
 import base64
 import json
+import os
+import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from face import BUILTIN, FacePlugin, RESERVED
+import face
+from face import BUILTIN, FacePlugin, RESERVED, inspect_mp4
 from native_backend import NativeBackend
 
 SERVICE = 'rosanext.expression.grpc.Expresser'
+TOKEN = 'a1' * 32
+UPLOAD_DIR = tempfile.mkdtemp()
+
+
+def box(kind, payload):
+    return (len(payload) + 8).to_bytes(4, 'big') + kind + payload
+
+
+def mp4(width=480, height=480, timescale=30, frames=120, codec=b'avc1', tracks=1):
+    sample = box(codec, bytes(8) + bytes(16) + width.to_bytes(2, 'big') + height.to_bytes(2, 'big') + bytes(20))
+    stsd = box(b'stsd', bytes(4) + b'\x00\x00\x00\x01' + sample)
+    stbl = box(b'stbl', stsd)
+    minf = box(b'minf', stbl)
+    mdhd = box(b'mdhd', bytes(12) + timescale.to_bytes(4, 'big') + frames.to_bytes(4, 'big'))
+    trak = box(b'trak', box(b'mdia', mdhd + minf))
+    return box(b'ftyp', b'isom' + bytes(4)) + box(b'moov', trak * tracks) + box(b'mdat', bytes(16))
 
 
 def worker(safety=None):
-    result = Mock()
-    calls = []
+    result, calls = Mock(), []
 
     def call(method, **params):
         calls.append((method, params))
@@ -29,61 +49,212 @@ def worker(safety=None):
     return result
 
 
-class FaceCardTests(unittest.TestCase):
-    def test_show_rejects_names_outside_the_allowed_list_before_any_io(self):
-        for expression in ('boot', 'e_stop', 'fault', 'low_battery', 'zz_unknown', 'task_normal.mp4', '', None, 3, ['default']):
-            with self.subTest(expression=expression):
-                remote = worker()
-                result = FacePlugin({}, remote).dispatch('show', {'expression': expression})
-                self.assertEqual('error', result['state'])
-                self.assertEqual('expression_not_allowed', result['error'])
-                remote.call.assert_not_called()
+class FakeHelper(BaseHTTPRequestHandler):
+    replies = {}
+    seen = []
 
-    def test_builtin_and_custom_names_pass_through_with_the_bare_name(self):
-        for expression in BUILTIN + ('zz_demo',):
+    def log_message(self, *args):
+        pass
+
+    def answer(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_one(self):
+        length = int(self.headers.get('Content-Length', '0'))
+        body = self.rfile.read(length) if length else b''
+        self.seen.append((self.command, self.path, self.headers.get('Authorization'), body))
+        if self.headers.get('Authorization') != 'Bearer ' + TOKEN:
+            return self.answer(401, {'ok': False, 'error': 'unauthorized'})
+        outcome = self.replies.get((self.command, self.path), (200, {'ok': True, 'name': 'x'}))
+        self.answer(*outcome)
+
+    do_PUT = handle_one
+    do_DELETE = handle_one
+    do_GET = handle_one
+
+
+class FaceCase(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.registry = os.path.join(self.folder.name, 'face', 'custom.json')
+        os.makedirs(os.path.dirname(self.registry))
+        self.token = os.path.join(self.folder.name, 'face-helper.token')
+        with open(self.token, 'w') as handle:
+            handle.write(TOKEN + '\n')
+        FakeHelper.seen = []
+        FakeHelper.replies = {}
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), FakeHelper)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.patches = [patch.object(face, 'REGISTRY_FILE', self.registry), patch.object(face, 'TOKEN_FILE', self.token),
+                        patch.object(face, 'UPLOAD_DIR', UPLOAD_DIR),
+                        patch.object(face, 'HELPER_URL', 'http://127.0.0.1:%d' % self.server.server_address[1])]
+        for item in self.patches:
+            item.start()
+            self.addCleanup(item.stop)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.folder.cleanup)
+
+    def card(self, config=None, safety=None):
+        return FacePlugin({'registry_file': self.registry, **(config or {})}, worker(safety))
+
+    def uploaded(self, data):
+        path = os.path.join(UPLOAD_DIR, 'clip.mp4')
+        with open(path, 'wb') as handle:
+            handle.write(data)
+        return path
+
+
+class Mp4InspectionTests(unittest.TestCase):
+    def test_accepts_a_square_h264_clip_and_reports_its_shape(self):
+        details = inspect_mp4(mp4())
+        self.assertEqual((480, 480, 4.0), (details['width'], details['height'], details['duration_s']))
+        self.assertEqual(848, inspect_mp4(mp4(width=848, height=848))['width'])
+
+    def test_rejects_files_that_are_not_a_single_short_square_h264_track(self):
+        cases = {'not_mp4': b'RIFF' + bytes(64), 'no_moov': box(b'ftyp', b'isom'),
+                 'wide': mp4(width=640, height=480), 'tiny': mp4(width=8, height=8), 'huge': mp4(width=1024, height=1024),
+                 'long': mp4(frames=301), 'empty_track': mp4(frames=0), 'other_codec': mp4(codec=b'hev1'),
+                 'two_video_tracks': mp4(tracks=2), 'truncated': mp4()[:-40]}
+        for label, data in cases.items():
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                inspect_mp4(data)
+        with self.assertRaisesRegex(ValueError, 'face_file_size_invalid'):
+            inspect_mp4(b'')
+
+
+class FaceCardTests(FaceCase):
+    def test_list_info_and_start_report_builtin_configured_and_registered_expressions(self):
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_uploaded'], handle)
+        card = self.card({'custom': ['zz_configured']})
+        listed = card.dispatch('list', {})
+        self.assertEqual(('idle', list(BUILTIN + ('zz_configured', 'zz_uploaded'))), (listed['state'], listed['expressions']))
+        self.assertEqual(['zz_configured', 'zz_uploaded'], listed['custom'])
+        info = card.dispatch('info', {})
+        self.assertEqual(listed['expressions'], info['expressions'])
+        self.assertEqual(list(RESERVED), info['reserved'])
+        self.assertEqual(('ready', 'idle'), (card.dispatch('start', {})['state'], card.dispatch('start', {})['expressing']))
+        self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
+        self.assertEqual('error', card.dispatch('wave', {})['state'])
+        with open(self.registry, 'w') as handle:
+            handle.write('{"not": "a list"}')
+        self.assertEqual(list(BUILTIN + ('zz_configured',)), self.card({'custom': ['zz_configured']}).dispatch('list', {})['expressions'])
+
+    def test_show_rejects_names_outside_the_list_before_any_io(self):
+        for expression in ('boot', 'e_stop', 'zz_unknown', 'task_normal.mp4', '', None, 3, ['default']):
             with self.subTest(expression=expression):
                 remote = worker()
-                result = FacePlugin({'custom': ['zz_demo']}, remote).dispatch('show', {'expression': expression})
-                self.assertEqual(('completed', expression), (result['state'], result['expression']))
-                self.assertEqual([('estop.latest',), ('face.express',)], [(method,) for method, _ in remote.calls])
-                self.assertEqual({'expression': expression}, remote.calls[1][1])
+                result = self.card().dispatch('show', {'expression': expression})
+                self.assertEqual(('error', 'expression_not_allowed'), (result['state'], result['error']))
+                remote.call.assert_not_called()
 
     def test_show_refuses_while_an_estop_or_fault_screen_may_be_showing(self):
         for safety in ({'estop': True, 'fault': False}, {'estop': False, 'fault': True}):
-            with self.subTest(safety=safety):
-                remote = worker(safety)
-                result = FacePlugin({}, remote).dispatch('show', {'expression': 'task_normal'})
-                self.assertEqual(('error', 'face_safety_expression_active'), (result['state'], result['error']))
-                self.assertEqual(['estop.latest'], [method for method, _ in remote.calls])
+            remote = worker(safety)
+            result = FacePlugin({'registry_file': self.registry}, remote).dispatch('show', {'expression': 'task_normal'})
+            self.assertEqual(('error', 'face_safety_expression_active'), (result['state'], result['error']))
+            self.assertEqual(['estop.latest'], [method for method, _ in remote.calls])
         remote = worker(TimeoutError('safety status unavailable'))
-        result = FacePlugin({}, remote).dispatch('show', {'expression': 'task_normal'})
-        self.assertEqual('error', result['state'])
+        card = FacePlugin({'registry_file': self.registry}, remote)
+        self.assertEqual('error', card.dispatch('show', {'expression': 'default'})['state'])
         self.assertEqual(['estop.latest'], [method for method, _ in remote.calls])
-        remote = worker({'estop': None, 'fault': None, 'available': False})
-        self.assertEqual('completed', FacePlugin({}, remote).dispatch('show', {'expression': 'default'})['state'])
+        self.assertEqual('completed', self.card().dispatch('show', {'expression': 'default'})['state'])
 
-    def test_start_and_info_report_the_vendor_status_and_the_allowed_names(self):
-        remote = worker()
-        card = FacePlugin({'custom': ['zz_demo']}, remote)
-        self.assertEqual(('ready', 'idle'), (card.dispatch('start', {})['state'], card.dispatch('start', {})['expressing']))
-        info = card.dispatch('info', {})
-        self.assertEqual(('idle', 'idle'), (info['state'], info['expressing']))
-        self.assertEqual(list(BUILTIN + ('zz_demo',)), info['allowed'])
-        self.assertEqual(list(RESERVED), info['reserved'])
-        self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
-        self.assertEqual('error', card.dispatch('wave', {})['state'])
-        remote.call.side_effect = TimeoutError('screen unreachable')
-        self.assertIn('screen unreachable', FacePlugin({}, remote).dispatch('info', {})['error'])
+    def test_upload_checks_the_file_then_sends_it_to_the_helper_and_registers_it(self):
+        path = self.uploaded(mp4())
+        card = self.card()
+        result = card.dispatch('upload', {'file': path, 'name': 'zz_demo'})
+        self.assertEqual(('completed', 'zz_demo', 480), (result['state'], result['expression'], result['width']))
+        method, target, authorization, body = FakeHelper.seen[0]
+        self.assertEqual(('PUT', '/face/files/zz_demo', 'Bearer ' + TOKEN), (method, target, authorization))
+        self.assertEqual(mp4(), body)
+        self.assertEqual(['zz_demo'], card.registered())
+        self.assertIn('zz_demo', card.dispatch('list', {})['expressions'])
+        self.assertEqual('completed', card.dispatch('show', {'expression': 'zz_demo'})['state'])
+
+    def test_upload_rejects_bad_names_files_and_clips_without_calling_the_helper(self):
+        card, path = self.card(), self.uploaded(mp4())
+        cases = [({'file': path, 'name': 'e_stop'}, 'face_name_invalid'), ({'file': path, 'name': 'a-b'}, 'face_name_invalid'),
+                 ({'file': path, 'name': 'default'}, 'face_name_already_used'),
+                 ({'file': '/etc/passwd', 'name': 'zz_x'}, 'face_file_path_invalid'),
+                 ({'file': path + '.missing', 'name': 'zz_x'}, 'face_file_unreadable')]
+        for args, message in cases:
+            with self.subTest(args=args):
+                self.assertEqual(message, card.dispatch('upload', args)['error'])
+        for label, data in {'not_mp4': b'RIFF' + bytes(64), 'wide': mp4(width=640, height=480), 'long': mp4(frames=301)}.items():
+            with self.subTest(label=label):
+                self.assertEqual('error', card.dispatch('upload', {'file': self.uploaded(data), 'name': 'zz_x'})['state'])
+        self.assertEqual([], FakeHelper.seen)
+        self.assertEqual([], card.registered())
+
+    def test_upload_reports_helper_failures_and_keeps_the_list_unchanged(self):
+        path = self.uploaded(mp4())
+        for outcome, message in (((409, {'ok': False, 'error': 'reserved_name'}), 'face_helper_rejected:reserved_name'),
+                                 ((502, {'ok': False, 'error': 'screen_verify_failed'}), 'face_helper_rejected:screen_verify_failed'),
+                                 ((200, {'ok': False}), 'face_helper_rejected:None')):
+            with self.subTest(outcome=outcome):
+                FakeHelper.replies = {('PUT', '/face/files/zz_x'): outcome}
+                card = self.card()
+                result = card.dispatch('upload', {'file': path, 'name': 'zz_x'})
+                self.assertEqual(('error', message), (result['state'], result['error']))
+                self.assertEqual([], card.registered())
+
+    def test_delete_removes_only_registered_expressions(self):
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_old', 'zz_gone'], handle)
+        card = self.card({'custom': ['zz_configured']})
+        for expression in ('default', 'boot', 'zz_configured', 'zz_unknown', None):
+            with self.subTest(expression=expression):
+                self.assertEqual('face_expression_not_deletable', card.dispatch('delete', {'expression': expression})['error'])
+        self.assertEqual([], FakeHelper.seen)
+        result = card.dispatch('delete', {'expression': 'zz_gone'})
+        self.assertEqual(('completed', 'zz_gone'), (result['state'], result['deleted']))
+        self.assertEqual(('DELETE', '/face/files/zz_gone', 'Bearer ' + TOKEN, b''), FakeHelper.seen[0])
+        self.assertEqual(['zz_old'], card.registered())
+        self.assertEqual(('face.express', {'expression': 'default'}), card.worker.calls[-1])
+
+    def test_delete_keeps_a_vendor_safety_screen_and_still_updates_the_list(self):
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_gone'], handle)
+        card = self.card(safety={'estop': True, 'fault': False})
+        result = card.dispatch('delete', {'expression': 'zz_gone'})
+        self.assertEqual('completed', result['state'])
+        self.assertEqual([], card.registered())
+        self.assertNotIn('face.express', [method for method, _ in card.worker.calls])
+
+    def test_helper_errors_are_reported_without_a_stack_trace(self):
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_x'], handle)
+        card = self.card()
+        FakeHelper.replies = {('DELETE', '/face/files/zz_x'): (409, {'ok': False, 'error': 'not_installed_by_helper'})}
+        self.assertEqual('face_helper_rejected:not_installed_by_helper', card.dispatch('delete', {'expression': 'zz_x'})['error'])
+        self.assertEqual(['zz_x'], card.registered())
+        with open(self.token, 'w') as handle:
+            handle.write('short')
+        self.assertIn('face_helper_token_invalid', card.dispatch('delete', {'expression': 'zz_x'})['error'])
+        os.remove(self.token)
+        self.assertIn('face_helper_token_missing', card.dispatch('delete', {'expression': 'zz_x'})['error'])
 
     def test_custom_names_are_validated_when_the_card_is_built(self):
-        card = FacePlugin({'custom': ['zz_demo', 'hello_2']}, worker())
-        self.assertEqual(BUILTIN + ('zz_demo', 'hello_2'), card.allowed)
-        self.assertEqual(list(card.allowed), card.get_tool()['inputSchema']['properties']['expression']['enum'])
-        self.assertEqual('face', card.get_tool()['inputSchema']['x-resource'])
-        self.assertNotIn('confirm_motion', card.get_tool()['inputSchema']['properties'])
+        self.assertEqual(BUILTIN + ('zz_demo', 'hello_2'), self.card({'custom': ['zz_demo', 'hello_2']}).allowed)
+        schema = self.card().get_tool()
+        self.assertEqual('face', schema['name'])
+        self.assertEqual('face', schema['inputSchema']['x-resource'])
+        self.assertFalse(schema['inputSchema']['x-is-dangerous'])
+        upload = schema['inputSchema']['x-action-params']['upload']['params']
+        self.assertEqual(['file', 'name'], upload)
+        self.assertEqual(('file', 'mcp'), (schema['inputSchema']['properties']['file']['format'],
+                                         schema['inputSchema']['properties']['file']['uploadTo']))
+        for action in ('start', 'info', 'list', 'show', 'upload', 'delete', 'stop'):
+            self.assertNotIn('confirm_motion', schema['inputSchema']['x-action-params'][action]['params'])
         for custom in ('zz_demo', ['e_stop'], ['boot'], ['task_normal'], ['a-b'], ['Demo'], ['x.mp4'], [''], ['a', 'a'], [1], ['x' * 33]):
             with self.subTest(custom=custom), self.assertRaisesRegex(ValueError, 'face_custom_names_invalid'):
-                FacePlugin({'custom': custom}, worker())
+                self.card({'custom': custom})
 
 
 class FaceBackendTests(unittest.TestCase):
@@ -115,8 +286,20 @@ class FaceBackendTests(unittest.TestCase):
         pool.Add(descriptor_pb2.FileDescriptorProto.FromString(base64.b64decode(record)))
         service = pool.FindServiceByName(SERVICE)
         self.assertEqual({'Express', 'GetStatus', 'SubscribeStatus'}, set(service.methods_by_name))
-        request = service.methods_by_name['Express'].input_type
-        self.assertEqual({'device_id', 'what'}, {field.name for field in request.fields})
+        self.assertEqual({'device_id', 'what'}, {field.name for field in service.methods_by_name['Express'].input_type.fields})
+
+
+class UploadEndpointTests(unittest.TestCase):
+    def test_driver_accepts_file_uploads_before_json_rpc(self):
+        from common import file_intake
+        from common.vendor_runtime import make_handler
+        handler = make_handler(lambda: Mock(), 'ubtrobot-cruzr-y1-driver', 'ubtrobot-cruzr-y1')
+        instance = handler.__new__(handler)
+        instance.path, instance.rfile = '/file/upload', Mock()
+        with patch.object(file_intake, 'serve_upload', return_value=True) as serve, patch.object(handler, 'send_json') as send:
+            instance.do_POST()
+        serve.assert_called_once_with(instance)
+        send.assert_not_called()
 
 
 if __name__ == '__main__':

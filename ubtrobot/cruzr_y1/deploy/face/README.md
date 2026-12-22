@@ -1,0 +1,32 @@
+# face-file-helper
+
+A small service for the Cruzr Y1 motion board. The platform driver runs on the
+external host and cannot reach the head expression screen, which hangs off the
+motion board's USB; this service copies expression files to and from that
+screen over adb on the driver's behalf.
+
+What it does:
+
+- `PUT /face/files/<name>` with an mp4 body: push the file to the screen's
+  `/oem/resource/<name>.mp4`, verify its SHA-256 on the screen, and record the
+  name in `~/face-helper/installed.json`.
+- `DELETE /face/files/<name>`: remove a file that this service installed.
+- `GET /face/files`: list the files on the screen and the installed names.
+
+What it will not do:
+
+- Accept a request without the token in `~/face-helper/token` (generated on
+  first start, mode 0600).
+- Accept a name other than `[a-z0-9_]{1,32}` or a body over 2 MiB.
+- Overwrite or delete one of the vendor's 17 built-in animations, or delete a
+  file it did not install itself.
+
+It runs as the unprivileged maintenance user, listens on port 18760, and only
+acts when called. It does not change any vendor program or configuration.
+
+Install (once, on the motion board): `sudo bash install.sh`, then copy
+`~3rbadm/face-helper/token` to the external host as
+`/opt/phanthy-motus/data/cruzr_y1/face-helper.token` with mode 0600.
+
+Uninstall: `sudo bash uninstall.sh`. Files already on the screen are left in
+place.

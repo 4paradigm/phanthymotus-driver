@@ -289,6 +289,12 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
             self.end_headers()
 
         def do_POST(self):
+            try:
+                from common import file_intake as _file_intake
+            except ImportError:
+                _file_intake = None
+            if _file_intake is not None and _file_intake.serve_upload(self):
+                return
             if self.path != "/mcp":
                 self.send_json(404, {"error": "not found"})
                 return
