@@ -1,4 +1,4 @@
-"""Retiming measured arm paths on the Q1 MC interface, independent of PlayCustomMotion."""
+"""Retiming measured upper-body (waist + arm) paths on the Q1 MC interface, independent of PlayCustomMotion."""
 from collections import deque
 import json
 import math
@@ -12,7 +12,7 @@ from replay_tempo import REPLAY_BUDGET_S, ReplayTempo, validate_speed_scale
 UPPER = JOINT_NAMES[12:]
 UPPER_TOPIC = "/upper_body_joint_states"
 STAND_TOLERANCE = .05  # rad, retained as SDK stand reference constant
-# SDK custom-upper example stand pose, radians. Keep the waist at its live position.
+# SDK custom-upper example stand pose, radians (2 waist + 8 arm joints).
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
 CAPTURE_SECONDS = 30
 TRACKING_LIMIT = .25  # rad, hard stop for all ten joints (~5.0 N·m at kp=20)
@@ -26,6 +26,9 @@ FEEDBACK_TIMEOUT_NS = FEEDBACK_TIMEOUT_MS * 1_000_000
 CAPTURE_MAX_GAP_NS = 200_000_000
 TICK_TIMEOUT_NS = 100_000_000
 VELOCITY = 1.5  # Maximum retimed arm joint speed, rad/s
+WAIST_ROLL_VELOCITY = .5  # rad/s, conservative lateral balance cap for waist_roll_joint
+WAIST_YAW_VELOCITY = 1.0  # rad/s, torso rotation cap for waist_yaw_joint
+JOINT_VELOCITIES = (WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY) + (VELOCITY,) * 8
 DEFAULT_REPLAY_DIR = "/opt/phanthy-motus/data/q1_replays"
 NS = 1_000_000_000
 MAX_SOURCE_FUTURE_NS = int(STAMP_MAX_FUTURE * NS)
@@ -62,10 +65,17 @@ def valid_clip_name(name):
 def segment_caps(frames):
     """Local source-clock limits. Index i spans frames i-1 to i."""
     caps = [ReplayTempo.MAX_SCALE]
+    if not frames:
+        return caps
+    velocities = JOINT_VELOCITIES if len(frames[0][1]) == len(UPPER) else JOINT_VELOCITIES[2:]
     for (ta, a), (tb, b) in zip(frames, frames[1:]):
-        span = distance(a, b)
-        caps.append(min(ReplayTempo.MAX_SCALE, VELOCITY * (tb - ta) / (NS * span))
-                    if span else ReplayTempo.MAX_SCALE)
+        dt_s = (tb - ta) / NS
+        limit = ReplayTempo.MAX_SCALE
+        for x, y, vmax in zip(a, b, velocities, strict=True):
+            span = abs(y - x)
+            if span:
+                limit = min(limit, vmax * dt_s / span)
+        caps.append(limit)
     return caps
 
 
@@ -74,18 +84,23 @@ def _validate_frames(frames):
         raise ValueError("capture_too_short")
     normalized = []
     prev_t = None
+    width = None
     for row in frames:
         if not isinstance(row, (list, tuple)) or len(row) != 2:
             raise ValueError("invalid_replay_clip")
         t_ns, q = row
-        if type(t_ns) is not int or not isinstance(q, (list, tuple)) or len(q) != 8:
+        if type(t_ns) is not int or not isinstance(q, (list, tuple)) or len(q) not in (8, len(UPPER)):
+            raise ValueError("invalid_replay_clip")
+        if width is None:
+            width = len(q)
+        elif len(q) != width:
             raise ValueError("invalid_replay_clip")
         q_tuple = tuple(float(v) for v in q)
         if not all(map(math.isfinite, q_tuple)):
             raise ValueError("invalid_replay_clip")
         if prev_t is not None and t_ns <= prev_t:
             raise ValueError("invalid_replay_clip")
-        check_limits(UPPER[2:], q_tuple)
+        check_limits(UPPER if width == len(UPPER) else UPPER[2:], q_tuple)
         normalized.append((t_ns, q_tuple))
         prev_t = t_ns
     duration_ns = normalized[-1][0] - normalized[0][0]
@@ -106,6 +121,7 @@ class UpperReplay:
         self.storage_dir = Path(storage_dir) if storage_dir else None
         self.sample = self.tempo = self.capture = None
         self.frames = []
+        self.active_frames = []
         self.maximum = 2.
         self.clips = {}
         self.current_clip = None
@@ -154,10 +170,11 @@ class UpperReplay:
         try:
             self.storage_dir.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".json.tmp")
+            full = len(frames[0][1]) == len(UPPER)
             payload = {
-                "version": 1,
+                "version": 2 if full else 1,
                 "clip_name": name,
-                "joints": list(UPPER[2:]),
+                "joints": list(UPPER if full else UPPER[2:]),
                 "duration_s": frames[-1][0] / NS,
                 "max_speed_scale": maximum,
                 "frames": [[t, list(q)] for t, q in frames],
@@ -229,14 +246,14 @@ class UpperReplay:
             elapsed = stamp - self.capture[0][0]
             if elapsed >= CAPTURE_SECONDS * NS:
                 if elapsed == CAPTURE_SECONDS * NS:
-                    self.capture.append((stamp, pose[2:]))
+                    self.capture.append((stamp, pose))
                 try:
                     self.finish()
                     self.auto_finished = True
                 except ValueError as exc:
                     self.abort(str(exc))
                 return
-        self.capture.append((stamp, pose[2:]))
+        self.capture.append((stamp, pose))
 
     def abort(self, reason):
         self.tempo = self.capture = None
@@ -300,6 +317,7 @@ class UpperReplay:
         if self.current_clip == name:
             self.current_clip = None
             self.frames = []
+            self.active_frames = []
             if self.state == "ready":
                 self.state = "idle"
         return {
@@ -445,20 +463,23 @@ class UpperReplay:
                 self.check()
                 pose = self.feedback(now)
                 check_limits(UPPER, pose)
-                approach_ns = math.ceil(distance(pose[2:], frames[0][1]) * NS / .15)
-                caps = segment_caps(frames)
+                play_frames = (frames if len(frames[0][1]) == len(UPPER)
+                               else [(t, pose[:2] + q) for t, q in frames])
+                approach_ns = math.ceil(distance(pose, play_frames[0][1]) * NS / .15)
+                caps = segment_caps(play_frames)
                 required_s = approach_ns / NS + sum(
-                    (frames[i][0] - frames[i - 1][0]) / (NS * min(ReplayTempo.MIN_SCALE, caps[i]))
-                    for i in range(1, len(frames)))
+                    (play_frames[i][0] - play_frames[i - 1][0]) / (NS * min(ReplayTempo.MIN_SCALE, caps[i]))
+                    for i in range(1, len(play_frames)))
                 if required_s > REPLAY_BUDGET_S:
                     return {"error": "replay_duration_exceeded", "accepted": False,
                             "required_s": required_s, "budget_s": REPLAY_BUDGET_S,
                             "max_speed_scale": maximum}
                 self.frames, self.maximum, self.current_clip = frames, maximum, clip_name
+                self.active_frames = play_frames
                 self.reset_stats()
                 self.action_id = args.get("_action_id")
-                self.waist, self.last, self.index = pose[:2], now, 1
-                self.initial, self.approach_ns = pose[2:], approach_ns
+                self.last, self.index = now, 1
+                self.initial, self.approach_ns = pose, approach_ns
                 self.last_target = pose
                 self.auto_finished = False
                 self.requested, self.failure, self.state = scale, None, "playing"
@@ -491,19 +512,19 @@ class UpperReplay:
         advance = nominal - self.nominal
         self.nominal = nominal
         rate = advance / remaining
-        origin = self.waist + self.frames[0][1] if previous < self.start_ns else self.last_target
+        origin = self.active_frames[0][1] if previous < self.start_ns else self.last_target
         if distance(origin, pose) >= HOLD_ENTER:
             return
         while remaining > 0:
-            end, b = self.frames[self.index]
+            end, b = self.active_frames[self.index]
             speed = min(rate, self.caps[self.index])
             if speed <= 0:
                 break
-            start, a = self.frames[self.index - 1]
-            # Intersect the segment with each arm joint's tracking window.
+            start, a = self.active_frames[self.index - 1]
+            # Intersect the segment with each upper-body joint's tracking window.
             # A lagging stationary joint must not consume another joint's travel.
             fraction = 1.
-            for x, y, measured in zip(a, b, pose[2:], strict=True):
+            for x, y, measured in zip(a, b, pose, strict=True):
                 if y > measured + HOLD_ENTER and y > x:
                     fraction = min(fraction, (measured + HOLD_ENTER - x) / (y - x))
                 elif y < measured - HOLD_ENTER and y < x:
@@ -517,10 +538,10 @@ class UpperReplay:
                 self.cursor += remaining * speed
                 break
             self.cursor = end
-            if self.index == len(self.frames) - 1:
+            if self.index == len(self.active_frames) - 1:
                 break
             remaining -= cost
-            c = self.frames[self.index + 1][1]
+            c = self.active_frames[self.index + 1][1]
             self.index += 1
             # Emit the actual turning point, even when it falls between ticks.
             if any((y - x) * (z - y) < 0 for x, y, z in zip(a, b, c)):
@@ -580,13 +601,13 @@ class UpperReplay:
             pos = self.cursor
             approaching = self.path_anchor < self.start_ns
             if approaching:
-                a, b = self.initial, self.frames[0][1]
+                a, b = self.initial, self.active_frames[0][1]
                 fraction = 1 - (self.start_ns - self.path_anchor) / self.approach_ns
             else:
-                ta, a = self.frames[self.index - 1]
-                tb, b = self.frames[self.index]
+                ta, a = self.active_frames[self.index - 1]
+                tb, b = self.active_frames[self.index]
                 fraction = (pos - ta) / (tb - ta)
-            target = self.waist + tuple(x + (y - x) * fraction for x, y in zip(a, b))
+            target = tuple(x + (y - x) * fraction for x, y in zip(a, b))
             check_limits(UPPER, target)
             errors = [abs(x - y) for x, y in zip(target, pose, strict=True)]
             worst = max(range(len(errors)), key=errors.__getitem__)
@@ -608,7 +629,7 @@ class UpperReplay:
             # Keep sending the same validated target while path time is frozen.
             self.publish(target)
             self.last_target = target
-            if pos >= self.frames[-1][0] and self.hold_since is None:
+            if pos >= self.active_frames[-1][0] and self.hold_since is None:
                 self.tempo, self.state = None, "commands_sent"
         except Exception as exc:
             self.abort(str(exc))

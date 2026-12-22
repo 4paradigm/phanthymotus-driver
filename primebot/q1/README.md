@@ -595,14 +595,19 @@ transition, file import or robot-side save is performed.
 3. `action_recording.play_replay` requires `confirm=true`, defaults to 1x and accepts
    `speed_scale` from 0.5 to 2 and an optional `clip_name` to select a saved
    clip (or omit `clip_name` to replay the latest clip). The 100 Hz MC command
-   keeps both waist joints at their measured starting angles and interpolates
-   eight arm joints. Clips must last 1–30 s, stay within the SDK joint limits,
+   replays all ten upper-body joints (`waist_roll_joint`, `waist_yaw_joint` and
+   eight arm joints). Legacy v1 eight-joint JSON clips remain readable and hold
+   their measured starting waist pose. Note that the 22-DOF Q1 has no dedicated
+   head/neck motor joint; head yaw and tilt are driven by the two waist joints.
+   Clips must last 1–30 s, stay within the SDK joint limits,
    and pass feedback validation. At 30 s of sample time, capture automatically
    validates the last in-range frame and the preceding trajectory. Named clips
    are saved (check persisted), unnamed clips stay in memory. A late finish
    returns the result and can supply a missing name. During capture, info reports
    captured_s, remaining_s and captured_frames for this take only.
-   Playback limits each interval between samples separately to 1.5 rad/s.
+   Playback limits each interval between samples separately per joint:
+   `waist_roll_joint` at 0.5 rad/s, `waist_yaw_joint` at 1.0 rad/s and the
+   eight arm joints at 1.5 rad/s.
    A fast interval can play below 0.5x without slowing the whole clip.
    The driver emits recorded direction reversals before advancing further.
    It checks the sum of the limited intervals at the slowest preset plus
@@ -678,8 +683,10 @@ transition, file import or robot-side save is performed.
 The replay guards are provisional commissioning constraints. The nearest arm
 joint limit in the SDK table is right shoulder roll (0.0873 rad versus
 -0.22262 rad standing), leaving 0.30992 rad. The 0.30 rad window is a joint
-position check, not collision clearance. The trial velocity cap of 1.5 rad/s
-is below the SDK arm maximum of 22 rad/s. Approach is limited to 0.15 rad/s.
+position check, not collision clearance. The trial velocity caps are
+0.5 rad/s on `waist_roll_joint` (conservative lateral balance bound), 1.0 rad/s
+on `waist_yaw_joint` and 1.5 rad/s on the eight arm joints (below the SDK arm
+maximum of 22 rad/s). Approach across all ten joints is limited to 0.15 rad/s.
 With the Q1 SDK default pure-position PD gains (`stiffness=20.0`,
 `damping=3.0`, `velocity=0`), steady damping lag at joint speed `v` is at
 least `(kd/kp) * v = 0.15 * v` rad before feedback delay or gravity sag.

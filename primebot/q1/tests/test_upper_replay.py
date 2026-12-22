@@ -11,7 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from action_recording import ActionRecordingCard
 from playback_speed import PlaybackSpeedCard, ReplayController, SPEED_PRESETS
 from preset_postures import BODY
-from upper_replay import HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS, NS, STAND, TRACKING_LIMIT, UpperReplay
+from upper_replay import (HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS, NS, STAND, TRACKING_LIMIT,
+                          UPPER, WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY, UpperReplay)
 
 
 class ReplayTest(unittest.TestCase):
@@ -629,6 +630,107 @@ class ReplayTest(unittest.TestCase):
         self.replay.observe(self.now, self.commands[-1])
         self.replay.tick()
         self.assertEqual(self.replay.failure, "stale_joint_feedback")
+
+    def test_waist_yaw_and_roll_capture_replay_and_velocity_caps(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            commands = []
+            replay = UpperReplay(self.check, commands.append, lambda: self.now, storage_dir=tmp)
+            link = Mock()
+            link.request.side_effect = lambda kind, payload, timeout: replay.handle(*payload)
+            owner = ReplayController(link)
+            replay.observe(self.now, STAND)
+            self.assertEqual(owner.dispatch("capture", {"clip_name": "WaistTurn"})["state"], "capturing")
+            for i in range(101):
+                self.now += 20_000_000
+                frac = min(i, 100 - i) / 50.
+                pose = list(STAND)
+                pose[0] += .18 * frac
+                pose[1] += .60 * frac
+                pose[2] += .20 * frac
+                replay.observe(self.now, tuple(pose))
+            finished = owner.dispatch("finish", {})
+            self.assertEqual(finished["state"], "ready")
+            self.assertTrue(finished["persisted"])
+            saved = json.loads((Path(tmp) / "WaistTurn.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["version"], 2)
+            self.assertEqual(saved["joints"], list(UPPER))
+            self.assertEqual(len(saved["frames"][0][1]), 10)
+
+            reloaded = UpperReplay(self.check, commands.append, lambda: self.now, storage_dir=tmp)
+            reloaded.observe(self.now, STAND)
+            started = reloaded.handle("play", {"confirm": True, "clip_name": "WaistTurn", "speed_scale": 2.})
+            self.assertEqual(started["state"], "playing")
+            speed_changed = False
+            for step in range(400):
+                self.now += 10_000_000
+                reloaded.observe(self.now, commands[-1] if commands else STAND)
+                reloaded.tick()
+                if step == 80:
+                    reply = PlaybackSpeedCard(Mock(request=Mock(side_effect=lambda k, p, t: reloaded.handle(*p)))).dispatch(
+                        "preset", {"preset": "0.5x"})
+                    self.assertEqual(reply["state"], "playing")
+                    speed_changed = True
+                if not reloaded.playing:
+                    break
+            self.assertTrue(speed_changed)
+            self.assertEqual(reloaded.state, "commands_sent")
+            self.assertAlmostEqual(max(q[0] for q in commands), STAND[0] + .18, delta=.01)
+            self.assertAlmostEqual(max(q[1] for q in commands), STAND[1] + .60, delta=.01)
+            self.assertAlmostEqual(max(q[2] for q in commands), STAND[2] + .20, delta=.01)
+            self.assertLessEqual(max(abs(b[0] - a[0]) for a, b in zip([STAND] + commands, commands)),
+                                 WAIST_ROLL_VELOCITY * .01 + 1e-9)
+            self.assertLessEqual(max(abs(b[1] - a[1]) for a, b in zip([STAND] + commands, commands)),
+                                 WAIST_YAW_VELOCITY * .01 + 1e-9)
+
+    def test_waist_approach_aligns_smoothly_without_jump(self):
+        live = STAND[:1] + (STAND[1] + .30,) + STAND[2:]
+        self.now += 10_000_000
+        self.replay.observe(self.now, live)
+        started = self.play()
+        self.assertEqual(started["phase"], "approach")
+        self.now += 10_000_000
+        self.replay.observe(self.now, live)
+        self.replay.tick()
+        self.assertLessEqual(abs(self.commands[0][1] - live[1]), .0015 + 1e-9)
+        self.advance(500)
+        self.assertEqual(self.replay.state, "commands_sent")
+        self.assertEqual(self.commands[-1][:2], STAND[:2])
+        self.assertIsNone(self.replay.failure)
+
+    def test_legacy_8_joint_clip_loads_and_replays_holding_live_waist(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            frames = []
+            for i in range(101):
+                q = list(STAND[2:])
+                q[0] += min(i, 100 - i) * .004
+                frames.append([i * 20_000_000, q])
+            (Path(tmp) / "Legacy.json").write_text(
+                json.dumps({"version": 1, "clip_name": "Legacy", "joints": list(UPPER[2:]), "frames": frames}),
+                encoding="utf-8")
+            commands = []
+            reloaded = UpperReplay(self.check, commands.append, lambda: self.now, storage_dir=tmp)
+            live = (.08, -.35) + STAND[2:]
+            reloaded.observe(self.now, live)
+            started = reloaded.handle("play", {"confirm": True, "clip_name": "Legacy"})
+            self.assertEqual(started["state"], "playing")
+            for _ in range(250):
+                self.now += 10_000_000
+                reloaded.observe(self.now, commands[-1] if commands else live)
+                reloaded.tick()
+                if not reloaded.playing:
+                    break
+            self.assertEqual(reloaded.state, "commands_sent")
+            self.assertTrue(all(q[:2] == (.08, -.35) for q in commands))
+            self.assertAlmostEqual(max(q[2] for q in commands), STAND[2] + .20, delta=.01)
+
+    def test_waist_limit_violation_during_capture_is_rejected(self):
+        self.owner.dispatch("capture", {})
+        for _ in range(51):
+            self.now += 20_000_000
+            self.replay.observe(self.now, (.30,) + STAND[1:])
+        self.assertEqual(self.owner.dispatch("finish", {})["error"], "joint_limit:waist_roll_joint")
 
     def test_speed_transport_errors_are_machine_readable(self):
         link = Mock()
