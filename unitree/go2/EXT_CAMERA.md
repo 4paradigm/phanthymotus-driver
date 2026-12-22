@@ -153,13 +153,18 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
   as `camera_info_error`. The probe timeout is 5 s. For 5 s after failure,
   calls for the same USB path and serial reuse the error without blocking on
   another probe. The next `config` or `start` after that interval retries.
-  Capture can still start without calibration.
+  Capture can still start without calibration. The probe timeout and retry
+  interval are both estimates.
 
 ## Experimental camera mount (`body_mount`)
 
-Keep this disabled for navigation pending tilted-body verification. The
-single mount applies to every RealSense session, so use only the measured
-camera during validation. Do not enable it with multiple RealSense devices.
+Keep this disabled for navigation pending tilted-body verification.
+`realsense_mount` describes one camera. The driver counts the RealSense cameras
+it sees at startup and on every `config`/`start`. Once a second RealSense
+(including a replacement camera) has been seen, no mount is declared for any
+camera until the driver restarts. Running depth/infrared capture restarts without
+it, the reason is in `info().realsense_mount.error`, and a consumer such as `navi`
+must be rebound.
 
 `navi` drops floor pixels by height only when it knows where the camera is
 relative to the ground. Without that it stays in 2D camera mode, and on a
@@ -180,9 +185,10 @@ a dynamic, ground-projected `motus.camera_mount/1`:
   levelled by IMU roll/pitch and lifted by `body_height`. More than 100 ms
   between DDS receipt and frame capture in either direction, a `body_height`
   outside 0.10–0.60 m, or a missing feed yields `status: "unavailable"` with a
-  reason. Counts are in `info().body_mount`.
-  The limit is estimated. At 6 fps over USB 2, just one frame of buffering
-  (~167 ms) can exceed it even while state messages keep arriving.
+  reason. Counts are in `info().body_mount`. The 100 ms pairing limit and the
+  0.10–0.60 m height range are estimates, not measurements. At 6 fps over USB 2,
+  just one frame of buffering (~167 ms) can exceed the 100 ms limit even while
+  state messages keep arriving.
 - **Once a mount is declared, navi requires a matching usable sample.**
   It can wait or stop instead of switching to 2D. Repeated USB 2 queue
   delays or unmapped timestamps can keep it waiting. A measured mount requires

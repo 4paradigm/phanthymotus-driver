@@ -731,19 +731,41 @@ class ExtCameraPlugin:
         self._sessions = {}
         self._intrinsics = {}  # (usb_path, serial) -> (factory dict or error, retry deadline)
         self._probing = set()  # camera keys with a probe in flight
+        self._seen_realsense = set()
         self._available_devices = _enumerate_ext_cameras()
         # A measured RealSense mount enables the dynamic depth body_mount;
         # a malformed one is reported and treated as not measured.
-        self._mount = self._mount_error = None
+        self._mount = self._mount_error = self._mount_epoch = None
         try:
             self._mount = body_mount.parse_config((plugin_cfg or {}).get('realsense_mount'))
         except ValueError as exc:
             self._mount_error = str(exc)
             log.warning(f'[ext_camera] {exc}; depth body_mount disabled')
+        self._remember_realsense(self._available_devices)
         if self._mount:
             log.warning('[ext_camera] Experimental body_mount: IMU tilt signs are unverified on Go2. '
                         'Verify floor projection on this robot before navigating.')
-        self._mount_epoch = f'go2-ext-camera-{uuid.uuid4().hex[:12]}' if self._mount else None
+            self._mount_epoch = f'go2-ext-camera-{uuid.uuid4().hex[:12]}'
+
+    def _remember_realsense(self, devices):
+        # One measured mount cannot describe several cameras. Remember every camera
+        # seen so a later V4L2 scan that misses one cannot re-enable the mount.
+        identities = {
+            serial or device['usb_path']
+            for device in devices
+            if device.get('realsense') and device.get('usb_path')
+            for serial in [_usb_serial(device['usb_path'])]
+        }
+        self._seen_realsense.update(identities)
+        if self._mount and len(self._seen_realsense) > 1:
+            self._mount = self._mount_epoch = None
+            self._mount_error = (
+                'realsense_mount describes one camera, but several RealSense cameras were seen. '
+                'The mount is disabled; keep only the measured camera and restart the driver.'
+            )
+            log.warning('[ext_camera] %s', self._mount_error)
+            for session in self._sessions.values():
+                session.drop_mount()
 
     def get_tools(self) -> list:
         devices = [{"const": d["path"], "title": f"{d['name']} ({d['path']})"}
@@ -949,6 +971,7 @@ class ExtCameraPlugin:
                 return self._info(instance_id)
             if action not in ('config', 'start'):
                 return None
+            self._remember_realsense(devices)
             if any(key != instance_id and key.replace('-', '_') == instance_id.replace('-', '_')
                    for key in self._instance_configs):
                 raise ValueError('instance_id collides with an existing ROS topic')

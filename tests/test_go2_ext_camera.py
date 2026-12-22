@@ -174,6 +174,12 @@ class FakeStereo:
         self.usb_path = usb_path
         self.mount, self.network_iface = mount, network_iface
         self.routes = {}
+        self.drop_calls = 0
+
+    def drop_mount(self):
+        if self.mount is not None:
+            self.drop_calls += 1
+            self.mount = None
 
     def start(self, instance_id, channel):
         self.routes[instance_id] = channel
@@ -553,6 +559,86 @@ class BodyMountDeclarationTests(unittest.TestCase):
         self.assertNotIn('body_mount', decl['vendor'])
         self.assertFalse(result['realsense_mount']['configured'])
         self.assertIn('measured_on', result['realsense_mount']['error'])
+
+    def mounted_plugin(self, devices, serials):
+        ext._enumerate_ext_cameras.return_value = devices
+        ext._usb_serial.side_effect = lambda path: serials.get(path, '')
+        return ext.ExtCameraPlugin({'realsense_mount': MOUNT}, 'robot_a', None)
+
+    def test_two_realsense_cameras_at_construction_disable_mount_but_still_start(self):
+        devices = [
+            {**self.devices[0], 'path': '/dev/video4', 'usb_path': 'usb-a'},
+            {**self.devices[0], 'path': '/dev/video10', 'usb_path': 'usb-b'},
+        ]
+        with self.assertLogs(ext.log, level='WARNING') as logs:
+            plugin = self.mounted_plugin(devices, {'usb-a': 'serial-a', 'usb-b': 'serial-b'})
+        self.assertEqual(sum('several RealSense cameras' in entry for entry in logs.output), 1)
+        self.assertFalse(any('Experimental body_mount' in entry for entry in logs.output))
+        self.assertFalse(any(serial in entry for entry in logs.output for serial in ('serial-a', 'serial-b')))
+        for instance_id, path in (('card-a', '/dev/video4'), ('card-b', '/dev/video10')):
+            plugin.dispatch('start', {'instance_id': instance_id, 'device_path': path, 'channel': 'depth'})
+            decl = plugin.dispatch('info', {'instance_id': instance_id})['camera_info'][0]
+            self.assertNotIn('body_mount', decl['vendor'])
+            self.assertNotIn('timestamp_semantics', decl['vendor'])
+            self.assertIsNone(plugin._sessions[plugin._instance_configs[instance_id]['realsense_usb_path']].mount)
+            self.assertEqual(plugin._nodes[instance_id].session.info(instance_id, 'depth')['state'], 'running')
+        result = plugin.dispatch('info', {'instance_id': 'card-a'})
+        self.assertFalse(result['realsense_mount']['configured'])
+        self.assertIn('several RealSense cameras', result['realsense_mount']['error'])
+
+    def test_second_realsense_seen_before_failed_validation_drops_existing_session_mount(self):
+        first = {**self.devices[0], 'usb_path': 'usb-a'}
+        second = {**self.devices[0], 'path': '/dev/video10', 'usb_path': 'usb-b'}
+        plugin = self.mounted_plugin([first], {'usb-a': 'serial-a', 'usb-b': 'serial-b'})
+        plugin.dispatch('start', {'instance_id': 'card-a', 'device_path': first['path'], 'channel': 'depth'})
+        session = plugin._sessions['usb-a']
+        ext._enumerate_ext_cameras.return_value = [first, second]
+        with self.assertRaisesRegex(ValueError, 'unavailable'):
+            plugin.dispatch('config', {'instance_id': 'card-b', 'device_path': '/dev/missing', 'channel': 'depth'})
+        self.assertEqual(session.drop_calls, 1)
+        decl = plugin.dispatch('info', {'instance_id': 'card-a'})['camera_info'][0]
+        self.assertNotIn('body_mount', decl['vendor'])
+        self.assertNotIn('timestamp_semantics', decl['vendor'])
+
+    def test_mount_stays_disabled_after_second_camera_disappears(self):
+        first = {**self.devices[0], 'usb_path': 'usb-a'}
+        second = {**self.devices[0], 'path': '/dev/video10', 'usb_path': 'usb-b'}
+        plugin = self.mounted_plugin([first], {'usb-a': 'serial-a', 'usb-b': 'serial-b'})
+        ext._enumerate_ext_cameras.return_value = [first, second]
+        plugin.dispatch('config', {'instance_id': 'card-a', 'device_path': first['path'], 'channel': 'depth'})
+        self.assertIsNone(plugin._mount)
+        ext._enumerate_ext_cameras.return_value = [first]
+        plugin.dispatch('config', {'instance_id': 'card-a', 'device_path': first['path'], 'channel': 'depth'})
+        self.assertIsNone(plugin._mount)
+        self.assertFalse(plugin.dispatch('info', {'instance_id': 'card-a'})['realsense_mount']['configured'])
+
+    def test_same_serial_nodes_do_not_disable_mount(self):
+        same_camera = [
+            {**self.devices[0], 'path': '/dev/video4', 'usb_path': 'usb-a'},
+            {**self.devices[0], 'path': '/dev/video5', 'usb_path': 'usb-b'},
+        ]
+        plugin = self.mounted_plugin(same_camera, {'usb-a': 'serial-a', 'usb-b': 'serial-a'})
+        plugin.dispatch('config', {'instance_id': 'card-a', 'device_path': '/dev/video4', 'channel': 'depth'})
+        result = plugin.dispatch('info', {'instance_id': 'card-a'})
+        self.assertTrue(result['realsense_mount']['configured'])
+        self.assertIsNone(result['realsense_mount']['error'])
+
+    def test_one_realsense_and_an_ordinary_webcam_do_not_disable_mount(self):
+        plugin = self.mounted_plugin(self.devices, {'test-a': 'serial-a'})
+        plugin.dispatch('config', {'instance_id': 'card-a', 'device_path': '/dev/video4', 'channel': 'depth'})
+        result = plugin.dispatch('info', {'instance_id': 'card-a'})
+        self.assertTrue(result['realsense_mount']['configured'])
+        self.assertIsNone(result['realsense_mount']['error'])
+
+    def test_two_unreadable_serials_count_by_usb_path(self):
+        devices = [
+            {**self.devices[0], 'path': '/dev/video4', 'usb_path': 'usb-a'},
+            {**self.devices[0], 'path': '/dev/video10', 'usb_path': 'usb-b'},
+        ]
+        plugin = self.mounted_plugin(devices, {})
+        self.assertEqual(plugin._seen_realsense, {'usb-a', 'usb-b'})
+        plugin.dispatch('config', {'instance_id': 'card-a', 'device_path': '/dev/video4', 'channel': 'depth'})
+        self.assertFalse(plugin.dispatch('info', {'instance_id': 'card-a'})['realsense_mount']['configured'])
 
 
 if __name__ == '__main__':

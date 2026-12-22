@@ -389,6 +389,19 @@ class RealSenseSession:
                 q.close()
         self._queue = self._commands = None
 
+    def drop_mount(self):
+        """Restart a running capture without the mount so its stamps match the declaration."""
+        with self._lock:
+            if self.mount is None:
+                return
+            self.mount = None
+            if self._proc is None:
+                return
+            wanted = list(self._wanted.items())
+            self._close()
+            for instance_id, channel in wanted:
+                self.start(instance_id, channel)
+
     def start(self, instance_id, channel):
         with self._lock:
             self._drain()

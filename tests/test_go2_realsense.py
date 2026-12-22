@@ -83,6 +83,7 @@ class StatusQueue(queue.Queue):
 
 class FakeProcess:
     def __init__(self, *, target, args, **kwargs):
+        self.args = args
         self.quit = args[4]
         self.alive = False
         self.closed = False
@@ -176,6 +177,35 @@ class StereoLifecycleTests(unittest.TestCase):
         self.session.start('card-a', 'depth')
         self.now.return_value += 10.1
         self.assertEqual(self.session.info('card-a', 'depth')['state'], 'error')
+
+    def test_drop_mount_restarts_running_capture_without_mount_for_all_wanted(self):
+        self.session.mount = {'matrix': [[1]], 'epoch': 'mounted'}
+        self.session.start('card-a', 'depth')
+        self.session.start('card-b', 'infrared')
+        old = self.session._proc
+        self.session.drop_mount()
+        self.assertIsNone(self.session.mount)
+        self.assertTrue(old.closed)
+        self.assertIsNot(self.session._proc, old)
+        self.assertIsNone(self.session._proc.args[6])
+        self.assertEqual(self.session._proc.args[2], {'card-a': 'depth', 'card-b': 'infrared'})
+
+    def test_drop_mount_without_process_only_clears_mount(self):
+        self.session.mount = {'matrix': [[1]], 'epoch': 'mounted'}
+        self.session._wanted = {'card-a': 'depth'}
+        self.session.drop_mount()
+        self.assertIsNone(self.session.mount)
+        self.assertIsNone(self.session._proc)
+        self.assertEqual(self.session._wanted, {'card-a': 'depth'})
+
+    def test_drop_mount_without_mount_is_a_noop(self):
+        self.session._wanted = {'card-a': 'depth'}
+        with mock.patch.object(self.session, '_close') as close, \
+                mock.patch.object(self.session, 'start') as start:
+            self.session.drop_mount()
+        close.assert_not_called()
+        start.assert_not_called()
+        self.assertEqual(self.session._wanted, {'card-a': 'depth'})
 
 
 class StereoCaptureTests(unittest.TestCase):

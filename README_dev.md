@@ -1855,6 +1855,9 @@ In dry run, add `dry_run: true` to the `control_interface` returned by `start` a
 grants no permissions. `parse_descriptor` ignores it during validation. navi reads
 it and warns that commands are accepted and counted but the robot will not move.
 Only an operator may disable dry run, so keep that action out of `x-action-params`.
+The R1, G1, AS2W, Bumi, Tianyi 2.0 and Go2 cards report it.
+`deep_robotics/s10_pro` does not yet, so a missing key does not prove that a
+card is live.
 
 ### `footprint` — declare the space your robot occupies
 
