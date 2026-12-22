@@ -56,13 +56,10 @@ ARM_JOINT_DESCRIPTIONS = (
     'Wrist up/down',
 )
 
-DEFAULT_SPEED_DEG_S = 20.0
-DEFAULT_MAX_SPEED_DEG_S = 30.0
 DEFAULT_MAX_STEP_DEG = 30.0
-DEFAULT_MIN_DURATION_S = 1.0
-DEFAULT_MAX_DURATION_S = 20.0
 DEFAULT_HOLD_LIMIT_TOLERANCE_DEG = 0.5
 MOVE_COMPONENTS_ACTION = 'move_components_json'
+MOVE_TIMEOUT_MS = 35000
 
 
 def _rot_x(angle: float):
@@ -231,7 +228,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         'Y1 dual-arm joint angle control in degrees using symmetric coordinates '
         '(same value produces mirrored left/right motion). Supports single-arm, '
         'symmetric dual-arm, and 14-joint independent targets within URDF '
-        'limits, per-move step cap, and joint speed cap.'
+        'limits and a per-move step cap. The factory planner sets the motion speed.'
     )
     MOTION_ACTIONS = ('move', 'move_separate', 'home')
     PRESETS = FactoryMotionPlugin.PRESETS
@@ -239,19 +236,13 @@ class ArmControlPlugin(BuiltinSkillPlugin):
     def __init__(self, config, worker, gate, urdf, notify=None):
         cfg = dict(config or {})
         super().__init__(cfg, worker, self.NAME, 'Motion', gate=gate, notify=notify)
-        self.speed_deg_s = _finite_number(cfg.get('speed_deg_s', DEFAULT_SPEED_DEG_S), 'speed_deg_s')
-        self.max_speed_deg_s = _finite_number(cfg.get('max_speed_deg_s', DEFAULT_MAX_SPEED_DEG_S), 'max_speed_deg_s')
         self.max_step_deg = _finite_number(cfg.get('max_step_deg', DEFAULT_MAX_STEP_DEG), 'max_step_deg')
-        self.min_duration_s = _finite_number(cfg.get('min_duration_s', DEFAULT_MIN_DURATION_S), 'min_duration_s')
-        self.max_duration_s = _finite_number(cfg.get('max_duration_s', DEFAULT_MAX_DURATION_S), 'max_duration_s')
         self.hold_limit_tolerance_deg = _finite_number(
             cfg.get('hold_limit_tolerance_deg', DEFAULT_HOLD_LIMIT_TOLERANCE_DEG),
             'hold_limit_tolerance_deg',
         )
-        if self.speed_deg_s <= 0 or self.max_speed_deg_s <= 0 or self.max_step_deg <= 0:
-            raise ValueError('arm_control speed_deg_s, max_speed_deg_s and max_step_deg must be positive')
-        if self.min_duration_s <= 0 or self.max_duration_s < self.min_duration_s:
-            raise ValueError('arm_control duration bounds invalid')
+        if self.max_step_deg <= 0:
+            raise ValueError('arm_control max_step_deg must be positive')
         if self.hold_limit_tolerance_deg < 0:
             raise ValueError('arm_control hold_limit_tolerance_deg must not be negative')
 
@@ -414,36 +405,23 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             },
             **shared_fields,
             **separate_fields,
-            'duration_s': {
-                'type': 'number',
-                'title': 'Duration (s)',
-                'minimum': self.min_duration_s,
-                'maximum': self.max_duration_s,
-                'description': (
-                    f'Motion duration, s. Range [{self.min_duration_s:g}, {self.max_duration_s:g}]. '
-                    f'Defaults to {self.speed_deg_s:g} deg/s; lengthened to stay at or below {self.max_speed_deg_s:g} deg/s.'
-                ),
-            },
         }
         actions = {
             'start': ([], 'Subscribe to joint feedback and check URDF limit readiness.'),
             'info': ([], 'Read current joint angles (symmetric deg), limits, configuration, and latest workflow status.'),
-            'move': (['side', *shared_fields, 'duration_s'],
+            'move': (['side', *shared_fields],
                      'Move left, right, or mirrored both arms using symmetric target angles (deg); empty joints hold current angle.'),
-            'move_separate': ([*separate_fields, 'duration_s'],
+            'move_separate': (list(separate_fields),
                               'Move left and right arms independently using symmetric target angles (deg); empty joints hold current angle.'),
             'home': ([],
-                     'Move to the configured factory home preset; step and speed caps do not apply. Rejected if home_preset is not configured.'),
+                     'Move to the configured factory home preset; the step cap does not apply. Rejected if home_preset is not configured.'),
             'stop': ([], 'Stop the active arm workflow and release joint subscription.'),
             'cancel': ([], 'Cancel the active arm workflow.'),
             'action_status': ([], 'Query the active or latest arm workflow status.'),
         }
         schema = action_schema(actions, properties)
         _motion_schema(schema, self.MOTION_ACTIONS)
-        completion_timeout = max(
-            int(math.ceil(self.max_duration_s)) + 15,
-            FactoryMotionPlugin.PRESET_TIMEOUT_MS // 1000 + 30,
-        )
+        completion_timeout = FactoryMotionPlugin.PRESET_TIMEOUT_MS // 1000 + 30
         schema.update({
             'x-resource': ['arm_l', 'arm_r'],
             'x-is-dangerous': True,
@@ -529,31 +507,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                     f'above max_step_deg {self.max_step_deg:g}'
                 )
 
-    def _compute_duration(self, selected: list[tuple[tuple[str, ...], list[float]]], current: dict[str, float], requested_raw):
-        distance_rad = max(
-            abs(target - current[name])
-            for names, values in selected
-            for name, target in zip(names, values)
-        )
-        requested = None
-        if requested_raw is None:
-            est = max(self.min_duration_s, distance_rad / math.radians(self.speed_deg_s))
-            duration = min(self.max_duration_s, est)
-        else:
-            requested = duration = _finite_number(requested_raw, 'duration_s')
-            if not self.min_duration_s <= duration <= self.max_duration_s:
-                raise ValueError(f'duration_s must be in [{self.min_duration_s:g}, {self.max_duration_s:g}]')
-
-        min_safe = distance_rad / math.radians(self.max_speed_deg_s)
-        duration = max(duration, min_safe)
-        if duration > self.max_duration_s:
-            raise ValueError(
-                f'moving {math.degrees(distance_rad):.1f} deg at <= {self.max_speed_deg_s:g} deg/s '
-                f'needs {duration:.2f} s, exceeding max_duration_s {self.max_duration_s:g}'
-            )
-        return duration, requested
-
-    def _build_joint_instruction(self, side: str, targets: dict[str, list[float]], duration_s: float) -> dict:
+    def _build_joint_instruction(self, side: str, targets: dict[str, list[float]]) -> dict:
         if side == 'left':
             components = ['left_arm']
             goal = targets['left']
@@ -569,9 +523,10 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 'component_names': components,
                 'mode': 1,
                 'goals': [goal],
-                'durations': [duration_s],
+                # Required shape only: mode 1 re-plans timing and ignores this value on hardware.
+                'durations': [1.0],
             },
-            'completionTimeoutMs': int(math.ceil((duration_s + 15.0) * 1000)),
+            'completionTimeoutMs': MOVE_TIMEOUT_MS,
         }
 
     def _target_deg_from_targets(self, targets: dict[str, list[float]]) -> dict[str, float]:
@@ -630,7 +585,6 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             )
             current = self._read_current_joints(required)
             targets = {}
-            selected = []
             for arm_side, names in (('left', LEFT_ARM_JOINTS), ('right', RIGHT_ARM_JOINTS)):
                 if side not in (arm_side, 'both'):
                     continue
@@ -643,19 +597,13 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 validated = self._validate_arm_target(arm_side, names, raw_values, commanded)
                 self._check_max_step(arm_side, names, validated, current, commanded)
                 targets[arm_side] = validated
-                selected.append((names, validated))
 
-            duration, requested = self._compute_duration(selected, current, args.get('duration_s'))
-            instruction = self._build_joint_instruction(side, targets, duration)
+            instruction = self._build_joint_instruction(side, targets)
             meta = {
                 'action': 'move',
                 'side': side,
-                'duration_s': duration,
                 'target_deg': self._target_deg_from_targets(targets),
             }
-            if requested is not None and duration > requested:
-                meta['requested_duration_s'] = requested
-                meta['note'] = f'duration lengthened to keep every joint <= {self.max_speed_deg_s:g} deg/s'
             return instruction, meta
 
         # action == 'move_separate'
@@ -681,9 +629,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             left_val = self._validate_arm_target('left', LEFT_ARM_JOINTS, left_raw, left_cmd)
             self._check_max_step('left', LEFT_ARM_JOINTS, left_val, current, left_cmd)
             targets = {'left': left_val}
-            selected = [(LEFT_ARM_JOINTS, left_val)]
-            duration, requested = self._compute_duration(selected, current, args.get('duration_s'))
-            instruction = self._build_joint_instruction('left', targets, duration)
+            instruction = self._build_joint_instruction('left', targets)
             side_out = 'left'
         else:
             current = self._read_current_joints(ALL_ARM_JOINTS)
@@ -695,20 +641,14 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             self._check_max_step('left', LEFT_ARM_JOINTS, left_val, current, left_cmd)
             self._check_max_step('right', RIGHT_ARM_JOINTS, right_val, current, right_cmd)
             targets = {'left': left_val, 'right': right_val}
-            selected = [(LEFT_ARM_JOINTS, left_val), (RIGHT_ARM_JOINTS, right_val)]
-            duration, requested = self._compute_duration(selected, current, args.get('duration_s'))
-            instruction = self._build_joint_instruction('both', targets, duration)
+            instruction = self._build_joint_instruction('both', targets)
             side_out = 'both'
 
         meta = {
             'action': 'move_separate',
             'side': side_out,
-            'duration_s': duration,
             'target_deg': self._target_deg_from_targets(targets),
         }
-        if requested is not None and duration > requested:
-            meta['requested_duration_s'] = requested
-            meta['note'] = f'duration lengthened to keep every joint <= {self.max_speed_deg_s:g} deg/s'
         return instruction, meta
 
     def dispatch(self, action, args):
@@ -781,10 +721,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 'mirror_signs': list(self.mirror_signs) if self.mirror_signs is not None else None,
                 'joints_fresh': joints_fresh,
                 'current_deg': current_deg,
-                'speed_deg_s': self.speed_deg_s,
-                'max_speed_deg_s': self.max_speed_deg_s,
                 'max_step_deg': self.max_step_deg,
-                'max_duration_s': self.max_duration_s,
                 'home_preset': self.home_preset,
             }
             if self.urdf_error:

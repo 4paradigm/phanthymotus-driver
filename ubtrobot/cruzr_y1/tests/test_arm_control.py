@@ -193,7 +193,7 @@ class ArmControlTests(unittest.TestCase):
         self.assertEqual('boolean', confirm_prop['type'])
         self.assertNotIn('default', confirm_prop)
         self.assertNotIn('side', schema['x-action-params']['home']['params'])
-        self.assertIn('step and speed caps do not apply', schema['x-action-params']['home']['description'])
+        self.assertIn('the step cap does not apply', schema['x-action-params']['home']['description'])
         for act in ('move', 'move_separate', 'home'):
             self.assertIn('confirm_motion', schema['x-action-params'][act]['params'])
             self.assertIn('confirm_motion', schema['x-action-params'][act]['required'])
@@ -400,36 +400,17 @@ class ArmControlTests(unittest.TestCase):
         self.assertAlmostEqual(math.radians(20.0), sep_g14[6], places=6)
         self.assertAlmostEqual(math.radians(-20.0), sep_g14[13], places=6)
 
-    def test_speed_limit_stretches_duration_and_rejects_above_max_duration(self):
-        worker = FakeArmWorker()
-        card, worker, gate, events, done = self._make_card(
-            cfg={'speed_deg_s': 20.0, 'max_speed_deg_s': 30.0, 'min_duration_s': 1.0, 'max_duration_s': 5.0, 'max_step_deg': 180.0},
-            worker=worker,
-        )
-        res = card.dispatch('move', {
-            'side': 'left',
-            'shoulder_pitch': 90.0,
-            'duration_s': 1.5,
-            'confirm_motion': True,
-        })
+    def test_move_uses_factory_timing_and_exposes_no_duration(self):
+        card, worker, gate, events, done = self._make_card(worker=FakeArmWorker())
+        schema = card.get_tool()['inputSchema']
+        self.assertNotIn('duration_s', schema['properties'])
+        res = card.dispatch('move', {'side': 'left', 'wrist_pitch': 20.0, 'confirm_motion': True})
         self.assertEqual('running', res['state'])
-        self.assertAlmostEqual(3.0, res['duration_s'], places=4)
-        self.assertAlmostEqual(1.5, res['requested_duration_s'], places=4)
-        self.assertIn('note', res)
+        self.assertNotIn('duration_s', res)
         self.assertTrue(done.wait(3.0))
         inst = [p['instruction'] for m, p in worker.calls if m == 'skills.start'][-1]
-        self.assertAlmostEqual(3.0, inst['args']['durations'][0], places=4)
-
-        worker.calls.clear()
-        res_too_far = card.dispatch('move', {
-            'side': 'left',
-            'shoulder_pitch': 160.0,
-            'confirm_motion': True,
-        })
-        self.assertEqual('error', res_too_far['state'])
-        self.assertIn('max_duration_s', res_too_far['error'])
-        self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
-        self.assertIsNone(gate.owner)
+        self.assertEqual(1, inst['args']['mode'])
+        self.assertEqual([1.0], inst['args']['durations'])
 
     def test_confirmation_required_on_motion_actions_without_side_effects(self):
         missing = object()
@@ -583,7 +564,7 @@ class ArmControlTests(unittest.TestCase):
         self.assertEqual('error', res['state'])
         self.assertEqual([], worker.calls)
 
-    def test_move_separate_and_default_duration_and_hold_tolerance(self):
+    def test_move_separate_and_hold_tolerance(self):
         l_roll_hi = math.degrees(parse_arm_urdf(self.urdf_text)[0]['L_shoulder_roll_joint'][1])
         initial = {
             'L_shoulder_roll_joint': math.radians(l_roll_hi + 0.3),
@@ -604,7 +585,6 @@ class ArmControlTests(unittest.TestCase):
             'confirm_motion': True,
         })
         self.assertEqual('running', res['state'])
-        self.assertAlmostEqual(1.5, res['duration_s'], places=4)
         self.assertEqual(30.0, res['target_deg']['l_shoulder_pitch'])
         self.assertEqual(-35.0, res['target_deg']['r_elbow_roll'])
         self.assertTrue(done.wait(3.0))

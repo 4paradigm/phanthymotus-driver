@@ -28,19 +28,12 @@ plugins:
   arm_control:
     enabled: false
     # Conservative estimates, not hardware-measured thresholds.
-    # URDF joint velocity limits are 6.283-7.854 rad/s (~360-450 deg/s).
-    # Default speed and step caps are kept far below vendor limits because
-    # large-angle and long-duration moves have not been validated on hardware;
+    # The step cap is kept small because large-angle moves have not been
+    # validated on hardware and the factory planner sets the motion speed;
     # hold_limit_tolerance_deg is an estimated margin for stationary joints
     # reading slightly past a URDF limit. The worker's 1 s joint-feedback age
     # limit (factory_ros.py) is an estimate too.
-    # With default max_step_deg, max_duration_s only bounds user-provided
-    # duration_s; it constrains large-angle moves once max_step_deg is raised.
-    speed_deg_s: 20.0
-    max_speed_deg_s: 30.0
     max_step_deg: 30.0
-    min_duration_s: 1.0
-    max_duration_s: 20.0
     hold_limit_tolerance_deg: 0.5
     home_preset: avatar_downward
   joints:
