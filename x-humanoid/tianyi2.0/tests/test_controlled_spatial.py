@@ -327,7 +327,11 @@ def test_restore_yields_when_load_map_bumps_epoch_during_check(tmp_path):
     _seed_map(plugin, tmp_path, "OtherMap", _VALID_STCM)
     plugin._db.set_state("active_map", "F5_new")
 
-    slamtec.current_map_hook = lambda: plugin.dispatch("load_map", {"map_name": "OtherMap"})
+    def _on_first_map_read():
+        slamtec.current_map_hook = None
+        plugin.dispatch("load_map", {"map_name": "OtherMap"})
+
+    slamtec.current_map_hook = _on_first_map_read
 
     _run_restore(plugin)
 
@@ -469,6 +473,7 @@ def test_relocalize_done_on_timeout_boundary_succeeds_without_cancel(tmp_path, m
 
 def test_load_map_succeeded_high_quality_returns_loaded_and_inits_origin(tmp_path):
     slamtec = FakeSlamtecClient()
+    slamtec.current_map = (None, "no map")
     slamtec.pose = {"x": 0.01, "y": 0.06, "yaw": -0.09}
     slamtec.quality = {"raw": 62}
     slamtec.action_status_responses = [{"state": {"status": 4, "result": 0, "reason": ""}}]
@@ -526,6 +531,7 @@ def test_load_map_relocalize_unsuccessful_high_quality_returns_localizing(
     monkeypatch.setattr(cs, "_RELOCALIZE_TIMEOUT_S", 1.0)
 
     slamtec = FakeSlamtecClient()
+    slamtec.current_map = (None, "no map")
     slamtec.quality = {"raw": 60}
     slamtec.action_status_responses = [action_status]
 
@@ -555,6 +561,7 @@ def test_load_map_missing_file_returns_error_without_clear_map(tmp_path):
 
 def test_load_map_init_pose_failure_marks_active_map_for_unload(tmp_path):
     slamtec = FakeSlamtecClient()
+    slamtec.current_map = (None, "no map")
     slamtec.set_pose_init_result = {"error": "HTTP 500 init"}
     plugin = _make_plugin(tmp_path, slamtec)
     _seed_map(plugin, tmp_path, "F5_new")
@@ -566,6 +573,85 @@ def test_load_map_init_pose_failure_marks_active_map_for_unload(tmp_path):
 
     unload_res = plugin.dispatch("unload_map", {})
     assert unload_res == {"status": "unloaded", "map_name": "F5_new"}
+
+
+def test_load_map_same_map_localized_keeps_chassis_untouched(tmp_path):
+    slamtec = FakeSlamtecClient()
+    slamtec.current_map = (
+        _stcm_container(_STCM_SEMANTIC, _stcm_grid_layer(), extension=b"reencoded"),
+        None,
+    )
+    slamtec.quality = {"raw": 62}
+
+    plugin = _make_plugin(tmp_path, slamtec)
+    map_path = _seed_map(plugin, tmp_path, "F5_new", _VALID_STCM)
+    plugin._current_pose = {"x": 0.012, "y": 0.065, "yaw": -0.097}
+    assert plugin._active_map is None
+
+    res = plugin.dispatch("load_map", {"map_name": "F5_new"})
+
+    assert res["status"] == "already_loaded"
+    assert res["map_name"] == "F5_new"
+    assert res["map_path"] == str(map_path)
+    assert res["quality"] == 62
+    assert res["pose"] == {"x": 0.012, "y": 0.065, "yaw": -0.097}
+    assert plugin._active_map == "F5_new"
+    assert plugin._db.get_state("active_map") == "F5_new"
+
+    calls = set(slamtec.call_names())
+    forbidden = {
+        "clear_map",
+        "clear_lines",
+        "clear_rectangle_areas",
+        "clear_pois",
+        "upload_map",
+        "set_pose_init",
+        "recover_localization",
+        "cancel_current_action",
+    }
+    assert calls.isdisjoint(forbidden)
+
+
+@pytest.mark.parametrize(
+    ("quality", "current_map", "mapping_status"),
+    [
+        (cs._MIN_LOCALIZATION_QUALITY - 1, (_VALID_STCM, None), {"raw": False}),
+        (60, (b"garbage", None), {"raw": False}),
+        (60, (_VALID_STCM, None), {"raw": True}),
+    ],
+)
+def test_load_map_same_map_reloads_when_not_reusable(
+    tmp_path, quality, current_map, mapping_status
+):
+    slamtec = FakeSlamtecClient()
+    slamtec.quality = {"raw": quality}
+    slamtec.current_map = current_map
+    slamtec.mapping_status = mapping_status
+
+    plugin = _make_plugin(tmp_path, slamtec)
+    _seed_map(plugin, tmp_path, "F5_new", _VALID_STCM)
+
+    plugin.dispatch("load_map", {"map_name": "F5_new"})
+
+    calls = slamtec.call_names()
+    assert "clear_map" in calls
+    assert "upload_map" in calls
+    assert "set_pose_init" in calls
+
+
+def test_load_map_quality_at_threshold_keeps_map(tmp_path):
+    slamtec = FakeSlamtecClient()
+    slamtec.current_map = (_VALID_STCM, None)
+    slamtec.quality = {"raw": cs._MIN_LOCALIZATION_QUALITY}
+
+    plugin = _make_plugin(tmp_path, slamtec)
+    _seed_map(plugin, tmp_path, "F5_new", _VALID_STCM)
+
+    res = plugin.dispatch("load_map", {"map_name": "F5_new"})
+
+    assert res["status"] == "already_loaded"
+    assert res["quality"] == cs._MIN_LOCALIZATION_QUALITY
+    assert "upload_map" not in slamtec.call_names()
 
 
 # ── _poll_loop nav status guard & callbacks ──────────────────────────────────
