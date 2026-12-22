@@ -14,6 +14,14 @@ Only vx/vy/wz are declared. They are the axes this leg odometry is used for
 (walking and turning); vz, wx and wy are published as null until they have been
 measured against a known trajectory on the robot.
 
+Every sample is stamped with the time this driver received its newest reading,
+and the interface says so (``timing.stamp_source: received``), as
+tianyi2.0/loco_state.py does. navi ages a sample against its own clock; the
+robot's clock may run up to 2 s ahead of the host's, and navi drops a sample
+stamped after its own clock. The cost is that a reading delayed in transport
+looks as new as its arrival; the robot's own stamp is reported as
+``vendor.stamp_skew_ms`` so the clock offset stays observable.
+
 The node states its twist in the odometry frame, not in ``child_frame_id`` as
 nav_msgs/Odometry prescribes: passed on unchanged, a walk straight ahead did
 not read as forward motion (2026-12-18). So each reading's twist is rotated by
@@ -80,14 +88,13 @@ class LegOdometryStream:
             rate_hz = 0.0
         self.rate_hz = (rate_hz if math.isfinite(rate_hz) and 0 < rate_hz <= MAX_RATE_HZ
                         else DEFAULT_RATE_HZ)
-        # No `timing` is declared: which clock a sample quotes is decided per
-        # reading by resolve_stamp_ms, so one fixed stamp_source would be wrong
-        # for some of them.
+        # Stamped at receipt, as tianyi2.0/loco_state.py does, and declared so:
+        # navi requires the declaration's `timing` and drops one without it.
         self.interface = odom_format.build_interface(
             provides=list(DECLARED_AXES), rate_hz=self.rate_hz,
             # Legged dead reckoning: good for "how far since a moment ago",
             # useless as an absolute position.
-            pose_drift="unbounded")
+            pose_drift="unbounded", timing={"stamp_source": "received"})
         self._lock = threading.Lock()
         self._burst = []
         self._latest = None
@@ -127,11 +134,10 @@ class LegOdometryStream:
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
         body_vx = cos_yaw * vx + sin_yaw * vy
         body_vy = -sin_yaw * vx + cos_yaw * vy
-        # Quote the robot's stamp when it is a plausible wall clock close to
-        # ours, so a reading delayed in transport keeps its true age; otherwise
-        # publish the arrival time. Either way the provenance says which.
-        stamp_ms, provenance = odom_format.resolve_stamp_ms(
-            vendor_ms=source_stamp_ms, received_ms=int(time.time() * 1000))
+        # Stamp the reading's arrival: it is comparable with the consumer's
+        # clock, which the robot's own stamp is not guaranteed to be. Keep that
+        # stamp only to report how far the robot's clock sits from ours.
+        received_ms = int(time.time() * 1000)
         with self._lock:
             # Unmeasured axes stay None: zero would claim the robot measured no
             # vertical motion, roll rate or pitch rate.
@@ -141,7 +147,7 @@ class LegOdometryStream:
             self._latest = {"pose": (x, y, z), "yaw": yaw, "twist_odom": (vx, vy, wz),
                             "frame_id": frames[0],
                             "child_frame_id": frames[1],
-                            "stamp_ms": stamp_ms, "provenance": provenance}
+                            "stamp_ms": received_ms, "source_stamp_ms": source_stamp_ms}
         return True
 
     def sample(self):
@@ -170,7 +176,11 @@ class LegOdometryStream:
                     "samples": len(burst),
                     # The node's own twist, before it was rotated by `pose.yaw`.
                     "twist_odom": list(latest["twist_odom"]),
-                    **latest["provenance"]})
+                    "stamp_source": "received",
+                    # host clock minus robot clock, when the robot's stamp is a
+                    # wall clock at all; a boot-relative stamp has no offset.
+                    "stamp_skew_ms": (latest["stamp_ms"] - latest["source_stamp_ms"]
+                                      if latest["source_stamp_ms"] >= 1_000_000_000_000 else None)})
         with self._lock:
             self._last_sample = sample
             self._published_ms = int(time.time() * 1000)
@@ -183,11 +193,7 @@ class LegOdometryStream:
             return self._last_sample
 
     def stats(self):
-        """How many samples were published and how old the newest one is.
-
-        The age counts from the moment the sample was published here: `stamp_ms`
-        may quote a robot clock running ahead of the host's and would read negative.
-        """
+        """How many samples were published and how old the newest one is."""
         with self._lock:
             published, published_ms = self._published, self._published_ms
         return {"samples": published,

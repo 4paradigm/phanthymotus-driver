@@ -63,10 +63,11 @@ class TestDeclaration:
         assert interface.rate_hz == 10
         assert interface.pose_drift == "unbounded"
 
-    def test_interface_declares_no_fixed_stamp_source(self, stream):
-        # Which clock a sample quotes is decided per reading, so one declared
-        # stamp_source would be wrong for some samples.
-        assert "timing" not in stream.interface
+    def test_interface_declares_receipt_time_stamps(self, stream):
+        # Every sample is stamped when it arrives here, and the declaration says
+        # so: navi requires `timing` and drops a declaration without it.
+        assert stream.interface["timing"] == {"stamp_source": "received"}
+        assert odom_format.parse_interface(stream.interface).timing == {"stamp_source": "received"}
 
     @pytest.mark.parametrize("config, expected", [
         ({}, 10.0), ({"rate_hz": 0}, 10.0), ({"rate_hz": -5}, 10.0),
@@ -187,13 +188,17 @@ class TestSample:
         assert stream.stats()["samples"] == 1
 
     def test_sample_age_never_reads_negative_on_a_fast_robot_clock(self, stream, monkeypatch):
-        # Within 2 s of ours the sample quotes the robot's stamp, here 1.5 s
-        # ahead; ageing by that stamp would read a sample from the future.
+        # The robot's clock here runs 1.5 s ahead of ours. Ageing by that stamp
+        # would read a sample from the future; the receipt stamp does not.
         host_ms = WALL_CLOCK_MS
         monkeypatch.setattr(time, "time", lambda: host_ms / 1000)
         stream.collect(make_msg(stamp_ms=host_ms + 1500))
-        assert stream.sample()["vendor"]["stamp_source"] == "robot"
+        sample = stream.sample()
+        assert sample["stamp_ms"] == host_ms
+        assert sample["vendor"]["stamp_source"] == "received"
+        assert sample["vendor"]["stamp_skew_ms"] == -1500
         monkeypatch.setattr(time, "time", lambda: (host_ms + 400) / 1000)
+        assert odom_format.is_fresh(sample, host_ms + 400, max_age_ms=500)
         assert stream.stats()["last_sample_ago_ms"] == 400
 
     def test_vendor_names_the_source_and_the_pose_names_the_frames(self, stream):
@@ -231,54 +236,49 @@ class TestRejects:
 
 
 class TestStampResolution:
-    """stamp_ms follows common.odom.resolve_stamp_ms; the provenance is in vendor."""
+    """stamp_ms is the arrival time of the newest reading; the robot's own stamp
+    is only measured, as tianyi2.0/loco_state.py does."""
 
-    def test_synchronised_robot_stamp_is_quoted(self, stream):
+    def test_sample_is_stamped_at_receipt_not_with_the_robot_clock(self, stream):
         measured_ms = int(time.time() * 1000) - 20
+        before = int(time.time() * 1000)
         stream.collect(make_msg(stamp_ms=measured_ms))
+        after = int(time.time() * 1000)
         sample = stream.sample()
-        assert sample["stamp_ms"] == measured_ms
-        assert sample["vendor"]["stamp_source"] == "robot"
+        assert before <= sample["stamp_ms"] <= after
+        assert sample["stamp_ms"] != measured_ms
+        assert sample["vendor"]["stamp_source"] == "received"
         assert 0 <= sample["vendor"]["stamp_skew_ms"] < 5000
 
-    def test_every_millisecond_of_the_robot_stamp_survives(self, stream, monkeypatch):
-        # sec * 1e9 is near 1e18, past what a float holds exactly: each of
-        # these stamps came out 1 ms low through a float quotient.
-        monkeypatch.setattr(time, "time", lambda: 1_797_566_457.400)
-        for stamp_ms in (1_797_566_457_378, 1_797_566_457_386, 1_797_566_457_394):
-            stream.collect(make_msg(stamp_ms=stamp_ms))
-            sample = stream.sample()
-            assert sample["stamp_ms"] == stamp_ms
-            assert sample["vendor"]["stamp_source"] == "robot"
-
-    def test_delayed_reading_keeps_its_true_age(self, stream):
-        # Stamping at receipt would make a reading delayed in transport look new.
+    def test_delayed_reading_is_stamped_when_it_arrives(self, stream):
+        # The accepted cost of receipt time: a reading delayed in transport
+        # reads as new. It is still never read as old or from the future.
         measured_ms = int(time.time() * 1000) - 300
-        stream.collect(make_msg(stamp_ms=measured_ms))
-        assert int(time.time() * 1000) - stream.sample()["stamp_ms"] >= 300
-
-    def test_robot_clock_far_off_falls_back_to_receipt_time(self, stream):
         before = int(time.time() * 1000)
-        stream.collect(make_msg(stamp_ms=WALL_CLOCK_MS + 3_600_000))
+        stream.collect(make_msg(stamp_ms=measured_ms))
+        sample = stream.sample()
+        assert before <= sample["stamp_ms"]
+        assert sample["vendor"]["stamp_skew_ms"] >= 300
+
+    @pytest.mark.parametrize("robot_stamp_ms", [WALL_CLOCK_MS + 3_600_000, WALL_CLOCK_MS - 3_600_000])
+    def test_robot_clock_far_off_changes_nothing_but_the_reported_skew(self, stream, robot_stamp_ms):
+        before = int(time.time() * 1000)
+        stream.collect(make_msg(stamp_ms=robot_stamp_ms))
         after = int(time.time() * 1000)
         sample = stream.sample()
         assert before <= sample["stamp_ms"] <= after
         assert sample["vendor"]["stamp_source"] == "received"
-        assert "off ours" in sample["vendor"]["stamp_reason"]
-        assert isinstance(sample["vendor"]["stamp_skew_ms"], int)
+        assert sample["vendor"]["stamp_skew_ms"] == pytest.approx(
+            sample["stamp_ms"] - robot_stamp_ms, abs=1)
 
-    def test_boot_relative_robot_clock_falls_back_to_receipt_time(self, stream):
-        stream.collect(make_msg(stamp_ms=5000))
+    @pytest.mark.parametrize("robot_stamp_ms", [5000, 0])
+    def test_boot_relative_robot_stamp_reports_no_skew(self, stream, robot_stamp_ms):
+        # A stamp since power-on is not a wall clock; there is no offset to take.
+        stream.collect(make_msg(stamp_ms=robot_stamp_ms))
         vendor = stream.sample()["vendor"]
         assert vendor["stamp_source"] == "received"
-        assert "not a wall clock" in vendor["stamp_reason"]
-        assert isinstance(vendor["stamp_skew_ms"], int)
-
-    def test_missing_robot_stamp_falls_back_to_receipt_time(self, stream):
-        stream.collect(make_msg(stamp_ms=0))
-        vendor = stream.sample()["vendor"]
-        assert vendor["stamp_source"] == "received"
-        assert "not a wall clock" in vendor["stamp_reason"]
+        assert vendor["stamp_skew_ms"] is None
+        assert "stamp_reason" not in vendor
 
 
 class TestNaviContract:
@@ -297,14 +297,14 @@ class TestNaviContract:
             assert self.navi_axis(sample, axis) == pytest.approx(value)
         assert self.navi_axis(sample, "vz") is None
 
-    def test_interface_declares_no_timing_even_though_navi_rejects_it(self, stream):
-        # Which clock a sample quotes is decided per reading, so no stamp_source
-        # can be declared. navi does not treat `timing` as optional yet: its
-        # `_adopt_odom_interface` rejects a declaration without it and only then
-        # ages samples by its own receipt time, dropping the declaration and
-        # reporting a degradation (see the README). Declaring `robot` would be
-        # worse: a robot clock ahead of navi's gets its samples dropped.
-        assert "timing" not in stream.interface
+    def test_interface_declares_the_timing_navi_requires(self, stream):
+        # navi's `_adopt_odom_interface` does not treat `timing` as optional: a
+        # declaration without it is reported invalid and dropped with `provides`
+        # and `rate_hz`. Receipt time is what the samples carry, so declaring
+        # `received` is both true and accepted; `robot` would get samples from
+        # a robot clock ahead of navi's dropped.
+        assert stream.interface["timing"] == {"stamp_source": "received"}
+        assert odom_format.parse_interface(stream.interface).timing == {"stamp_source": "received"}
 
     def test_interface_declares_the_axes_navi_reads(self, stream):
         # navi's `interface_provides(info, name)`: the schema and the provides list.

@@ -177,34 +177,23 @@ which no reading arrives publishes nothing: silence rather than a sample with
 - `pose` is dead reckoning from wherever the node started (`pose_drift`:
   `unbounded`), in the node's own frame, named by `pose.frame_id`. It is not a
   map pose; `controlled_spatial` is the card for that.
-- `stamp_ms` follows `common.odom.resolve_stamp_ms`. The robot's own stamp is
-  quoted when it is a plausible wall clock within 2 s of the host's, so a
-  reading delayed in transport keeps its true age; otherwise the host receive
-  time is published. `vendor.stamp_source`, `vendor.stamp_reason` and
-  `vendor.stamp_skew_ms` say which one arrived. Because the source is decided
-  per reading, the interface declares no `timing`. **Known gap**: README_dev.md
-  makes `timing` optional, but navi's `_adopt_odom_interface` does not treat it
-  as optional. Given a declaration without `timing` it reports `odom_interface
-  的 schema/topic/timing 声明无效`, drops the declaration (with `provides` and
-  `rate_hz`) and ages samples by its own receipt time. Nothing sees this yet,
-  because agent-core does not forward `info()["odom_interface"]` to navi.
-  Declaring `stamp_source: robot` is not the fix: the robot's clock may run up
-  to 2 s ahead of the host, and navi drops a sample stamped after its own
-  clock. The fix belongs to phanthymotus: navi should accept a declaration
-  without `timing` as receipt-time semantics. **It must land before** the
-  agent-core change that forwards `info()["odom_interface"]` to navi, otherwise
-  the first deployment of that forwarding makes navi on an A3 report this
-  declaration invalid.
+- `stamp_ms` is the time this driver received the sample's newest reading, and
+  the interface declares `timing: {stamp_source: received}`, as
+  `tianyi2.0/loco_state.py` does. navi ages a sample against its own clock and
+  requires that declaration: it reports one without `timing` invalid and drops
+  it, `provides` and `rate_hz` included. The robot's own clock is not quoted:
+  on `a3-016` it can run ahead of the host's, and navi drops a sample stamped
+  after its own clock. The accepted cost is that a reading delayed in transport
+  reads as new. `vendor.stamp_skew_ms` (host clock minus robot clock, `null`
+  for a boot-relative stamp) keeps the offset observable.
 
 The subscription is shared with `loco`, which reads the same topic to confirm
 relative turns; it exists when either card is enabled.
 
 `info()` reports `samples` (published since the driver started),
-`last_sample_ago_ms` and `odom_measured`, the outcome of the robot test. The age
-counts from the moment this driver published the sample, not from `stamp_ms`,
-which may quote a robot clock ahead of the host's. A robot standing still still
-publishes leg odometry, so `samples` staying at 0 means the topic is not
-arriving.
+`last_sample_ago_ms` and `odom_measured`, the outcome of the robot test. A
+robot standing still still publishes leg odometry, so `samples` staying at 0
+means the topic is not arriving.
 
 ## Cameras: `ext_camera`
 
