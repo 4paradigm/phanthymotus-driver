@@ -16,6 +16,9 @@ from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT, SPEED_FRACTIONS
 
 DEFAULT_SPEED_PRESET = 'low'
 CONFIG_KEYS = ('speed_preset', 'dry_run')
+# Orbbec Gemini 335L software D2C registration introduces ~500 ms capture-to-publish
+# latency before VOP/navi; keep max_obs_age_ms above the measured ~700-800 ms pipeline.
+MAX_OBS_AGE_MS = 1000
 
 
 def _validated_speed_preset(value):
@@ -100,7 +103,7 @@ def build_descriptor(footprint=None, *, linear_limit=LINEAR_LIMIT, angular_limit
                        'max_delta_per_step': [.05, .05, 1e-6, 1e-6, 1e-6, .1],
                        'zero_immediate': True},
             'groups': [{'name': 'base', 'offset': 0, 'count': 6, 'unit': 'm/s', 'resource': 'base'}],
-            'rate': {'expected_hz': 10., 'max_hz': 20., 'watchdog_ms': 300, 'max_obs_age_ms': 500},
+            'rate': {'expected_hz': 10., 'max_hz': 20., 'watchdog_ms': 300, 'max_obs_age_ms': MAX_OBS_AGE_MS},
             'force_torque': None}
     if dry_run:
         descriptor['dry_run'] = True
@@ -429,7 +432,7 @@ class BaseServo:
         command = self._command
         now = time.time()*1000
         if (now-command['stamp_ms'] > min(command['ttl_ms'], 300)
-                or now-command.get('obs_stamp_ms', command['stamp_ms']) > 500):
+                or now-command.get('obs_stamp_ms', command['stamp_ms']) > MAX_OBS_AGE_MS):
             return False
         return True
 
