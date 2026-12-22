@@ -632,6 +632,8 @@ class MicPlugin:
                 self._starting_gen = start_gen
             else:
                 if self._running and self._frames_sent > 0:
+                    if release_xos_chat:
+                        self._explicit_owner = True
                     return
                 if self._running and not release_xos_chat:
                     return
@@ -656,7 +658,12 @@ class MicPlugin:
 
         try:
             if stale_proc is not None:
-                self._abort_spawned_proc(stale_proc, stop_remote=True)
+                self._terminate_process(stale_proc)
+                with self._spawn_lock:
+                    with self._lock:
+                        still_current = self._is_active_attempt(start_gen)
+                    if still_current:
+                        _stop_remote_mic_capture()
             if not self._acquire_xos_chat_lock(start_gen, self._CHAT_LOCK_TIMEOUT_S):
                 should_defer = False
                 with self._lock:
@@ -827,6 +834,10 @@ class MicPlugin:
                 self._retry_wakeup.wait(1.0)
                 with self._lock:
                     if not self._wanted or self._running:
+                        # Clear atomically with the exit decision so a concurrent
+                        # _pump() EOF cannot see this exiting worker as alive.
+                        if self._retry_thread is current:
+                            self._retry_thread = None
                         return
                     self._retry_wakeup.clear()
                 try:

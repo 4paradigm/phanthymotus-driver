@@ -820,3 +820,27 @@ def test_audio_play_resumes_mic_when_play_raises():
         except RuntimeError as exc:
             assert "boom" in str(exc)
     assert resumed == [True]
+
+
+def test_explicit_start_on_running_boot_mic_records_explicit_owner():
+    mic = _make_mic()
+    chat_state = {"on": False}
+    set_calls = []
+    with _mic_env(
+        mic,
+        _q5_xos_chat_is_on={"side_effect": lambda *_a, **_kw: (chat_state["on"], None)},
+        _q5_xos_chat_set={"side_effect": lambda _b, p, **_kw: set_calls.append(p) or (True, None)},
+    ) as m, patch.object(mic, "_schedule_retry"):
+        mic.start()
+        assert _wait_running(mic)["state"] == "running"
+        assert m["Popen"].call_count == 1
+        # Explicit start on active boot stream must NOT restart, yet records ownership.
+        res = mic.dispatch("start", {})
+        assert res["state"] == "running"
+        assert m["Popen"].call_count == 1
+        mic.pause_for_audio()
+        chat_state["on"] = True
+        mic.resume_after_audio()
+        assert _wait_running(mic)["state"] == "running"
+        assert set_calls == ["/robot/chat/quit_chat?lang=zh"]
+        assert m["Popen"].call_count == 2
