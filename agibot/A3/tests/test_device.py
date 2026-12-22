@@ -1974,6 +1974,30 @@ class CommandEncodingTests(unittest.TestCase):
         self.assertEqual(decoded.data.lateral_velocity, -0.5)
         self.assertAlmostEqual(decoded.data.angular_velocity, 0.5)  # 30 deg/s of a 60 deg/s limit
 
+    def test_waist_round_trip_through_aimdk_protobuf(self):
+        try:
+            from aimdk.protocol.motion_control.motion.mc_motion_channel_pb2 import MotionControlMoveWaistChannel as Waist
+        except ModuleNotFoundError as exc:
+            if exc.name != "aimdk":
+                raise
+            self.skipTest("install the A3 AimDK wheel to verify its wire format")
+
+        topic = next(t for t, name in self.nodes._PB_TOPIC_MESSAGES.items() if name == Waist.DESCRIPTOR.name)
+        self.nodes._pb = {"commands": {Waist.DESCRIPTOR.name: Waist}}
+        self.nodes._wrapper_lock = threading.Lock()
+        self.nodes.waist_pub = FakePublisher(FakeMsg, topic, 10)
+        self.nodes.rpc = types.SimpleNamespace(get_action=lambda: {"info": {"current_action": "MOTION"}})
+        waist = device.WaistControlPlugin(self.nodes)
+        waist.dispatch("set_position", {"pitch": 0.2, "yaw": -0.4, "height": -0.1})
+        waist.dispatch("reset", {})
+        move, reset = (Waist.FromString(b"".join(m.data)) for m in self.nodes.waist_pub.published)
+        self.assertEqual((move.waist_pitch, move.waist_yaw, move.waist_height), (0.2, -0.4, -0.1))
+        self.assertEqual((reset.waist_pitch, reset.waist_yaw, reset.waist_height), (0, 0, 0))
+        self.assertEqual((move.header.seq, reset.header.seq), (1, 2))
+        self.assertEqual(reset.header.control_source, 2)  # ControlSource_SAFE
+        self.assertEqual(reset.header.frame_id, "phanthymotus_a3")
+        self.assertGreater(reset.header.timestamp.ms_since_epoch, 0)
+
     def test_wrapper_carries_aimrt_context_and_humble_byte_sequence(self):
         with patch.object(self.nodes, "_encode_pb", return_value=b"\x00\x01\xff"):
             first = self.nodes._make_wrapper("loco", {})
@@ -3077,17 +3101,49 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(result["limits"]["vx"], [0.0, 1.0])
 
     def test_waist_control_publishes_wrapper(self):
-        waist = find_plugin(self.plugins, "waist_control")
-        waist.dispatch("send", {"pitch": 0.2, "height": -0.1})
-        (msg,) = self.nodes.waist_pub.published
-        payload = json.loads(b"".join(msg.data))
-        self.assertEqual(payload["waist_pitch"], 0.2)
-        self.assertEqual(payload["waist_height"], -0.1)
+        waist = self.plugins["waist_control"]
+        args = {"pitch": 0.2, "height": -0.1}
+        for action in ("start", "info", "stop"):
+            waist.dispatch(action, args)
+        sent = waist.dispatch("send", args)
+        reset = waist.dispatch("reset", args)
+        self.assertEqual(sent, {"state": "published", "waist_pitch": 0.2, "waist_yaw": 0, "waist_height": -0.1})
+        self.assertEqual(reset, {"state": "published", "waist_pitch": 0, "waist_yaw": 0, "waist_height": 0})
+        self.assertEqual(len(self.nodes.waist_pub.published), 2)
+        for msg, result in zip(self.nodes.waist_pub.published, (sent, reset)):
+            payload = json.loads(b"".join(msg.data))
+            self.assertEqual(payload.pop("header")["control_source"], "ControlSource_SAFE")
+            self.assertEqual(result, {"state": "published", **payload})
 
-    def test_waist_control_rejects_out_of_range(self):
-        waist = find_plugin(self.plugins, "waist_control")
-        with self.assertRaises(ValueError):
-            waist.dispatch("send", {"yaw": 2.0})
+    def test_waist_control_limits(self):
+        waist = self.plugins["waist_control"]
+        schema = waist.get_tool()["inputSchema"]
+        self.assertEqual(schema["x-action-params"]["reset"]["params"], [])
+        for key, low, high in (("pitch", math.radians(-28), math.radians(24)),
+                               ("yaw", -1.6, 1.6), ("height", -0.3, 0)):
+            limits = schema["properties"][key]
+            self.assertEqual((limits["minimum"], limits["maximum"]), (low, high))
+            for value in (low, high):
+                self.assertEqual(waist.dispatch("set_position", {key: value})[f"waist_{key}"], value)
+
+    def test_waist_control_rejects_invalid_targets(self):
+        for args in ({}, {"yaw": 2.0}, {"pitch": 0.43}, {"pitch": -0.5}, {"height": 0.1},
+                     {"height": -0.31}, {"pitch": True}, {"height": False}, {"yaw": math.nan},
+                     {"yaw": "NaN"}, {"height": -math.inf}, {"pitch": []}, {"yaw": None}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.plugins["waist_control"].dispatch("send", args)
+        self.assertEqual(self.nodes.waist_pub.published, [])
+
+    def test_waist_control_requires_motion_and_subscriber(self):
+        waist = self.plugins["waist_control"]
+        for mode, status in (("DAMPING", "RUNNING"), ("MOTION", "PREPARE"), ("UNKNOWN", "")):
+            self._set_mc_state(mode, status)
+            self.assertEqual(waist.dispatch("reset", {})["code"], "NOT_READY")
+        self._set_mc_state("MOTION")
+        self.nodes.waist_pub.matched_subscribers = 0
+        for action in ("set_position", "send", "reset"):
+            self.assertEqual(waist.dispatch(action, {"yaw": 0.3})["code"], "NOT_READY")
+        self.assertEqual(self.nodes.waist_pub.published, [])
 
     def test_face_play_and_cancel(self):
         # play / cancel go to MDU :52893 SkillPilotService (dev guide v3.3); the v3.2
