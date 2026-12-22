@@ -495,15 +495,30 @@ class ArmControlTests(unittest.TestCase):
                 self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
                 self.assertIsNone(gate.owner)
 
-    def test_motion_gate_busy_rejected(self):
+    def test_motion_gate_busy_and_active_action_rejected(self):
         worker, gate = FakeArmWorker(), MotionGate()
         gate.claim('cruzr_arm_gesture_other')
         card, worker, gate, _, _ = self._make_card(worker=worker, gate=gate)
         res = card.dispatch('move', {'side': 'left', 'shoulder_pitch': 10.0, 'confirm_motion': True})
         self.assertEqual('error', res['state'])
         self.assertIn('base_busy:cruzr_arm_gesture_other', res['error'])
-        self.assertEqual([], worker.calls)
+        self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
         self.assertEqual('cruzr_arm_gesture_other', gate.owner)
+
+        # Second move while a move is already active is rejected by BuiltinSkillPlugin.
+        worker2 = FakeArmWorker(hold_running=True)
+        card2, worker2, gate2, events2, done2 = self._make_card(worker=worker2)
+        first = card2.dispatch('move', {'side': 'left', 'shoulder_pitch': 10.0, 'confirm_motion': True})
+        self.assertEqual('running', first['state'])
+        self.assertTrue(worker2.started_event.wait(2.0))
+        second = card2.dispatch('move', {'side': 'left', 'shoulder_pitch': 15.0, 'confirm_motion': True})
+        self.assertEqual('error', second['state'])
+        self.assertIn('skill_action_active', second['error'])
+        self.assertEqual(1, sum(1 for m, _ in worker2.calls if m == 'skills.start'))
+        worker2.release_event.set()
+        self.assertTrue(done2.wait(3.0))
+        self.assertEqual('completed', events2[-1][1])
+        self.assertIsNone(gate2.owner)
 
     def test_stop_and_cancel_interrupt_active_workflow_without_confirmation(self):
         for stop_action in ('cancel', 'stop'):

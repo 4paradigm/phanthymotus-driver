@@ -2,7 +2,7 @@
 
 Reuses Y1's BuiltinSkillPlugin / native_skills.py Motion workflow runner,
 MotionGate, and confirm_motion contract. All joint limits and sagittal mirror
-signs are derived from the live URDF XML (fail closed when unavailable).
+signs are derived from the loaded URDF XML (fail closed when unavailable).
 
 Customer inputs, info.current_deg, and returned target_deg use symmetric
 coordinates in degrees: left arm matches raw URDF angles; right arm equals
@@ -234,7 +234,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
     DESCRIPTION = (
         'Y1 dual-arm joint angle control in degrees using symmetric coordinates '
         '(same value produces mirrored left/right motion). Supports single-arm, '
-        'symmetric dual-arm, and 14-joint independent targets within live URDF '
+        'symmetric dual-arm, and 14-joint independent targets within URDF '
         'limits, per-move step cap, and joint speed cap.'
     )
     MOTION_ACTIONS = ('move', 'move_separate', 'home')
@@ -595,14 +595,6 @@ class ArmControlPlugin(BuiltinSkillPlugin):
     def _plan_motion(self, action: str, args: dict) -> tuple[dict, dict]:
         if self.urdf_error or not self.limits_rad:
             raise RuntimeError('arm_urdf_limits_unavailable:' + (self.urdf_error or 'missing'))
-
-        with self.lock:
-            if self.active:
-                raise ValueError('skill_action_active')
-        if self.gate:
-            with self.gate.lock:
-                if self.gate.owner is not None:
-                    raise ValueError('base_busy:' + self.gate.owner)
 
         if action == 'home':
             if self.home_preset_error:
