@@ -187,12 +187,17 @@ on output 0. The table uses the default `s10_pro` namespace.
 ### Inspect the streams on the canvas
 
 1. Open the project with the `odom` card. **查看数据流** on the card opens
-   output 0. Check that `stamp_ms` advances as MotionInfo arrives.
+   output 0. Check that `stamp_ms` advances as MotionInfo arrives. Read
+   `vendor.stamp_source` on that message to see which clock supplied it.
 2. Open **监控** and find `/s10_pro/state/odometry`. If `ROS_NAMESPACE` is
    customized, use that namespace in place of `s10_pro`.
-3. Choose **最新** for the current values or **日志** to compare samples.
-   Check `pose_source` and `sample_timestamps_ms.pose` for LIO updates.
-   The first snapshot appears after the first MotionInfo message.
+3. Choose **最新** to inspect the current snapshot. Snapshots start with
+   the first MotionInfo message. Check `pose_source` to see which LIO
+   stream supplied the position.
+4. Switch to **日志** and compare consecutive snapshots. An advancing
+   `timestamp_ms` can reflect a new speed sample alone. Check
+   `sample_timestamps_ms.pose` and `sample_timestamps_ms.length` separately
+   to confirm that position and mileage have fresh samples.
 
 ### Which contract applies to each output?
 
@@ -264,11 +269,29 @@ timestamps observed in those snapshots. With MotionInfo at 20 Hz and no LIO,
 
 ### Compare mileage and displacement
 
-For a trip on level ground, record `length` in metres at the start and
-subtract it from the final reading. The total can include earlier trips.
-For example, starting at the segment origin with `length = 12.0`, a 1 m
-outbound leg and a 1 m return along the same path should give about
-`14.0` m total, `2.0` m travelled and `displacement.distance` near zero.
+In **监控 → 日志**, record `length`, `position` and
+`displacement.origin.stamp_ms` at each stop. Use samples with fresh pose
+and mileage and no `errors.length`. The total can include earlier trips.
+Subtract the starting `length` to measure the current trip.
+
+The table shows approximate readings for a 1 m outbound leg and a 1 m
+return on level ground, starting at the current LIO segment origin.
+
+| Stop | `length` (m) | Travel since start (m) | `displacement.distance` (m) |
+| --- | ---: | ---: | ---: |
+| Start | 12.0 | 0.0 | 0.0 |
+| Turnaround | 13.0 | 1.0 | 1.0 |
+| Back at start | 14.0 | 2.0 | 0.0 |
+
+Opening the monitor does not reset the segment origin. If the trip starts
+elsewhere in the same segment, compare the first and last `position`
+coordinates to check the return point. For horizontal error in metres,
+use `hypot(x_end - x_start, y_end - y_start)`.
+
+If `length` changes during a stop, log the change separately from each
+travel leg. Compare `motion_status` and the horizontal positions across
+the stop. The label alone cannot distinguish slight movement from LIO
+position noise.
 
 Check that `displacement.origin.stamp_ms` stays the same when comparing
 distances from the origin. If LIO stops, `errors.length` reports
