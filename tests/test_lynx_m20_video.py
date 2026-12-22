@@ -150,10 +150,21 @@ class VideoTests(unittest.TestCase):
         card = self.card()
         card.worker = Mock()
         card.worker.is_alive.return_value = True
-        card.video = Mock()
+        card.video = Mock(frames=0, overwritten=0)
         self.assertEqual("error", card.stop()["state"])
         card.video.close.assert_not_called()
-        self.assertLess(card.worker.join.call_args.args[0], 5)
+        self.assertLessEqual(card.worker.join.call_args.args[0], 3)
+        self.assertEqual("preview worker did not stop", card.info()["error"])
+
+    def test_failed_stop_info_keeps_decoder_error_visible(self):
+        card = self.card()
+        card.worker = Mock()
+        card.worker.is_alive.return_value = True
+        card.video = Mock(frames=0, overwritten=0)
+        card.stop()
+        info = card.info()
+        self.assertEqual("error", info["state"])
+        self.assertEqual("preview worker did not stop", info["error"])
 
     def test_preview_defaults_match_schema(self):
         card = self.card()
@@ -326,6 +337,8 @@ class VideoTests(unittest.TestCase):
                 self.assertEqual("idle", visible.stop()["state"])
                 self.assertIsNone(visible.worker)
                 self.assertIsNone(visible.video)
+                self.assertIsNone(visible.source)
+                self.assertIsNone(visible.dimensions)
                 visible.dispatch("start", {})
                 self.assertIsNot(worker, visible.worker)
             finally:

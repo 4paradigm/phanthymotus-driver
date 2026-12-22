@@ -1,12 +1,12 @@
 """Continuous preview for the visible-light camera."""
 
-import os
 import threading
 import time
 from array import array
 
 from common.vendor_runtime import action_schema, tool
 from deep_robotics.lynx_m20.hikvision_client import Client, positive_id, tls_settings
+from deep_robotics.lynx_m20.hikvision_config import camera_config
 from deep_robotics.lynx_m20.hikvision_video import (
     CAMERA_INPUTS,
     MAX_FRAME,
@@ -16,26 +16,6 @@ from deep_robotics.lynx_m20.hikvision_video import (
 )
 
 SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
-
-
-# Only these keys come from /opt/phanthy-motus/.env. Everything else keeps the
-# image config.yaml defaults, so image upgrades are never masked by a full YAML.
-ENV_FLAGS = {
-    "enabled": "M20_INSPECTION_CAMERA_ENABLED",
-    "allow_insecure_rtsp": "M20_HIKVISION_ALLOW_INSECURE_RTSP",
-}
-ENV_TLS_SERVER_NAME = "M20_HIKVISION_TLS_SERVER_NAME"
-
-
-def camera_config(config: dict) -> dict:
-    """Overlay the deployment switches; any flag value other than "true" fails closed."""
-    cfg = dict(config.get("inspection_camera") or {})
-    for key, name in ENV_FLAGS.items():
-        if (value := os.environ.get(name)) is not None:
-            cfg[key] = value.strip().lower() == "true"
-    if name := os.environ.get(ENV_TLS_SERVER_NAME, "").strip():
-        cfg["tls_server_name"] = name
-    return cfg
 
 
 def jpeg_dimensions(raw: bytes) -> tuple[int, int]:
@@ -77,6 +57,7 @@ def jpeg_dimensions(raw: bytes) -> tuple[int, int]:
 class Camera:
     PREFIX = "inspection_camera"
     MAX_RETRIES = 3
+    STOP_TIMEOUT_S = 2.5
 
     def __init__(self, nodes, namespace, name, cfg, client=None):
         self.nodes, self.name = nodes, name
@@ -160,6 +141,8 @@ class Camera:
             )
             if running:
                 state = "running"
+            elif self.video is not None or (self.worker is not None and self.worker.is_alive()):
+                state = "error"
             elif not self.cancel.is_set():
                 # A worker that exited without stop left a decoder it could not close.
                 state = "ready" if self.worker is None else "error"
@@ -342,23 +325,29 @@ class Camera:
             with self.lock:
                 worker, video = self.worker, self.video
             if worker and worker.is_alive():
-                worker.join(4)
+                worker.join(self.STOP_TIMEOUT_S)
                 if worker.is_alive():
-                    return {"state": "error", "error": "preview worker did not stop"}
+                    return self._stop_error("preview worker did not stop")
                 with self.lock:
                     if self.video is not None:
-                        return {"state": "error", "error": "RTSP decoder did not stop"}
+                        return self._stop_error("RTSP decoder did not stop")
             elif video is not None:
                 # A prior close failed. Retry only after the worker exited.
                 try:
                     video.close()
                 except (OSError, RuntimeError):
-                    return {"state": "error", "error": "RTSP decoder did not stop"}
+                    return self._stop_error("RTSP decoder did not stop")
             with self.lock:
                 self.worker = self.video = None
                 self.last = None
                 self.error = None
+                self.source = self.dimensions = None
             return self.info()
+
+    def _stop_error(self, message):
+        with self.lock:
+            self.error = message
+        return self.info()
 
     def _configure(self, args: dict) -> dict:
         changes = {key: args[key] for key in PREVIEW_SCHEMA if key in args}

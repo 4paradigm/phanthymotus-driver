@@ -48,6 +48,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
         self.assertIn("m20_model.py", dockerfile)
+        self.assertIn("hikvision_config.py", dockerfile)
         self.assertNotIn("*.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)

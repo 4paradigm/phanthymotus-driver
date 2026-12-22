@@ -13,6 +13,7 @@ from array import array
 
 from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
+from deep_robotics.lynx_m20.hikvision_config import camera_config
 from deep_robotics.lynx_m20.m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
 
 
@@ -891,13 +892,10 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
-        camera_cfg = dict(config.get("inspection_camera") or {})
-        if (value := os.environ.get("M20_INSPECTION_CAMERA_ENABLED")) is not None:
-            camera_cfg["enabled"] = value.strip().lower() == "true"
+        camera_cfg = camera_config(config)
         if nodes.is_pro and camera_cfg.get("enabled") is True:
-            from deep_robotics.lynx_m20.hikvision_camera import Camera, camera_config
+            from deep_robotics.lynx_m20.hikvision_camera import Camera
 
-            camera_cfg = camera_config(config)
             camera = Camera(nodes, namespace, Camera.PREFIX, camera_cfg)
             camera.prepare_core()
             plugins.append(camera)
