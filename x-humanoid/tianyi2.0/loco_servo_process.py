@@ -10,18 +10,21 @@ import sys
 from pathlib import Path
 
 
-from servo_ipc import (
-    MAX_RPC as _MAX_RPC,
-    install_child_logging as _install_child_logging_shared,
-    recv_exact as _recv_exact,
-    recv_packet as _recv_packet,
-    send_packet as _send_packet,
-    terminate_process_group as _terminate_process_group,
-)
-
-
 def _install_child_logging():
-    _install_child_logging_shared("loco-servo-worker", __file__)
+    # A fresh interpreter inherits file descriptors, not the parent's Python
+    # stream wrappers. Resolve common/ before importing any controller code.
+    # Sources are nested in the repository, but the image flattens this file
+    # to /work/. Walk existing parents instead of indexing past the root.
+    for source_root in Path(__file__).resolve().parents:
+        if (source_root / "common" / "logsafe.py").is_file():
+            if str(source_root) not in sys.path:
+                sys.path.insert(0, str(source_root))
+            break
+    try:
+        from common import logsafe
+        logsafe.install(check_fd=False)
+    except ImportError as exc:
+        sys.stderr.write(f"[loco-servo-worker] logsafe unavailable ({exc}); stdout unprotected\n")
 
 
 if __name__ == "__main__":
@@ -43,6 +46,18 @@ from loco_servo import (CONFIG_KEYS, LocoServoPlugin as _Core, TOGGLES,
                         _validated_min_vx, _validated_speed_preset)
 
 from slamtec_velocity import SlamtecVelocityBackend
+
+_WORKER_DIR = str(Path(__file__).resolve().parent)
+if _WORKER_DIR not in sys.path and (Path(_WORKER_DIR) / "servo_ipc.py").is_file():
+    sys.path.insert(0, _WORKER_DIR)
+
+from servo_ipc import (
+    MAX_RPC as _MAX_RPC,
+    recv_exact as _recv_exact,
+    recv_packet as _recv_packet,
+    send_packet as _send_packet,
+    terminate_process_group as _terminate_process_group,
+)
 
 _MAX_PACKET = 65536
 _UNCERTAIN_STOP_S = 1.5  # Includes the native firmware heartbeat timeout.

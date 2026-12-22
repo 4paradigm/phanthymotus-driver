@@ -17,6 +17,10 @@ import sys
 from pathlib import Path
 
 
+_WORKER_DIR = str(Path(__file__).resolve().parent)
+if _WORKER_DIR not in sys.path and (Path(_WORKER_DIR) / "servo_ipc.py").is_file():
+    sys.path.insert(0, _WORKER_DIR)
+
 from servo_ipc import (
     MAX_RPC as _MAX_RPC,
     install_child_logging as _install_child_logging_shared,
