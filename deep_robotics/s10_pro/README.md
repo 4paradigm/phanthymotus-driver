@@ -176,10 +176,27 @@ before taking the base, and the servo refuses to start while a navigation task o
 
 ## Odom outputs
 
-Output 0 stays at `/{namespace}/state/odom`. It publishes the measured body
-`vx`, `vy` and `wz` from each MotionInfo message, with the original timestamp
-policy, vendor fields and null pose. Existing consumers can keep their wiring.
-The `odom_interface` declaration describes only this velocity port.
+One `odom` card provides both streams. Keep existing navigation connections
+on output 0. The table uses the default `s10_pro` namespace.
+
+| Output | Topic | Format | What to read |
+| --- | --- | --- | --- |
+| 0 | `/s10_pro/state/odom` | `state/odom` | Measured body velocities `vx`, `vy`, `wz` in `twist`, the original timestamp and vendor fields. `pose` is null. |
+| 1 | `/s10_pro/state/odometry` | `data/json` | S10 measurements in the Tianyi `loco_state` layout, including velocity, motion status, body IMU, LIO pose, displacement, mileage and errors. |
+
+### Inspect the streams on the canvas
+
+1. Open the project with the `odom` card. **查看数据流** on the card opens
+   output 0. Check that `stamp_ms` advances as MotionInfo arrives.
+2. Open **监控** and find `/s10_pro/state/odometry`. If `ROS_NAMESPACE` is
+   customized, use that namespace in place of `s10_pro`.
+3. Choose **最新** for the current values or **日志** to compare samples.
+   Check `pose_source` and `sample_timestamps_ms.pose` for LIO updates.
+   The first snapshot appears after the first MotionInfo message.
+
+### Timing and availability
+
+The `odom_interface` declaration describes only output 0.
 `pose_drift: none` means output 0 carries no pose. LIO on output 1 can drift.
 The nominal MotionInfo stream is 20 Hz (50 ms median interval on the S10
 test unit). The 10 Hz acceleration settings apply to command generation.
@@ -189,12 +206,6 @@ recent velocity sample. It starts at `received` and may change on each frame.
 `resolve_stamp_ms` uses `robot` for an accepted robot clock and `received`
 for a missing or skewed stamp. Consumers should use each message's `stamp_ms`
 and `vendor.stamp_source` even if they cached the interface at startup.
-
-Output 1 at `/{namespace}/state/odometry` follows the Tianyi loco_state JSON
-layout. The driver waits for the first MotionInfo before publishing snapshots.
-The existing “查看数据流” button opens output 0. In “监控”, select the
-`state/odometry` stream and use “最新” or “日志” for the second output.
-Both streams belong to the same card. There is no extra action or control.
 
 The `info` action reports outputs in wire order, sample age, observed rates
 and errors. If the second publisher cannot start, only output 0 is listed.
@@ -223,8 +234,9 @@ timestamps observed in those snapshots. With MotionInfo at 20 Hz and no LIO,
 - `motion_status` is moving at a horizontal speed of at least 0.05 m/s
   or an absolute yaw rate of at least 0.02 rad/s. These thresholds apply
   only to the label. Missing speed yields unknown.
-- The only pose inputs are `/LIO_ODOM` and `/LIO_ODOM_HIGH_FREQUENCY`.
-  Both accept native `map` with an empty child, or `odom` or `lio_odom` with
+- The driver listens for existing `/LIO_ODOM` and `/LIO_ODOM_HIGH_FREQUENCY`
+  streams. It never calls `/LIO_ENABLE` or subscribes to `/ODOM` for this card.
+  Both LIO streams accept native `map` with an empty child, or `odom` or `lio_odom` with
   child `base_link`. The driver checks the native clock against MotionInfo.
   Snapshot timestamps use receipt time on the driver host. Map localization
   alone does not start the LIO reader. Without a fresh LIO pose, `position`,
@@ -233,6 +245,20 @@ timestamps observed in those snapshots. With MotionInfo at 20 Hz and no LIO,
   On a timeout the snapshot invalidates stale values and retains the last
   mileage with its original sample time and an error. The first port only
   publishes on MotionInfo.
+
+### Compare mileage and displacement
+
+For a trip on level ground, record `length` in metres at the start and
+subtract it from the final reading. The total can include earlier trips.
+For example, starting at the segment origin with `length = 12.0`, a 1 m
+outbound leg and a 1 m return along the same path should give about
+`14.0` m total, `2.0` m travelled and `displacement.distance` near zero.
+
+Check that `displacement.origin.stamp_ms` stays the same when comparing
+distances from the origin. If LIO stops, `errors.length` reports
+`stale_lio_mileage` for a cached total. Wait for that error to clear and
+start a new measurement. Travel during the gap is excluded.
+
 - `length` sums horizontal LIO steps of at least 2 cm from the last accepted
   point. Only one source contributes at a time. The driver checkpoints
   changes to `/opt/phanthy-motus/data/s10_pro/lio_mileage.json` once a second
