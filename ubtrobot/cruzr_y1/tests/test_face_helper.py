@@ -16,10 +16,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-SOURCE = Path(__file__).resolve().parent.parent / 'deploy' / 'face' / 'face_file_helper.py'
+SOURCE = Path(__file__).resolve().parent.parent / 'face_helper' / 'face_file_helper.py'
 TOKEN = 'f1' * 32
-BUILTINS = ('abnormal', 'black', 'blue', 'boot', 'charging', 'color', 'default', 'e_stop', 'fault', 'full_battery',
-            'gray', 'green', 'low_battery', 'red', 'task_normal', 'task_paused', 'white')
 
 
 def load_helper():
@@ -32,8 +30,8 @@ def load_helper():
 class FakeScreen:
     """Stands in for adb and for the screen's /oem/resource directory."""
 
-    def __init__(self, corrupt=False):
-        self.files = {name + '.mp4': hashlib.sha256(name.encode()).hexdigest() for name in BUILTINS}
+    def __init__(self, builtins, corrupt=False):
+        self.files = {name + '.mp4': hashlib.sha256(name.encode()).hexdigest() for name in builtins}
         self.pushes = []
         self.corrupt = corrupt
         self.offline = False    # every shell command fails
@@ -72,7 +70,7 @@ class HelperCase(unittest.TestCase):
         self.helper = load_helper()
         self.log = self.helper.Handler.log_message
         self.folder = tempfile.TemporaryDirectory()
-        self.screen = FakeScreen()
+        self.screen = FakeScreen(self.helper.BUILTIN)
         with open(os.path.join(self.folder.name, 'token'), 'w') as handle:
             handle.write(TOKEN + '\n')
         patches = [patch.object(self.helper, 'STATE_DIR', self.folder.name),
@@ -129,7 +127,7 @@ class HelperTests(HelperCase):
         self.assertEqual((401, 'unauthorized'), (status, payload['error']))
         status, payload = self.call('GET')
         self.assertEqual(200, status)
-        self.assertEqual(list(BUILTINS) + ['zz_demo'], payload['files'])
+        self.assertEqual(sorted(self.helper.BUILTIN) + ['zz_demo'], payload['files'])
         self.assertEqual(['zz_demo'], payload['installed'])
 
     def test_requests_without_the_token_are_refused_before_anything_is_touched(self):

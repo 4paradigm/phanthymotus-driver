@@ -333,7 +333,7 @@ class FaceCardTests(FaceCase):
 
     def test_every_vendor_animation_is_protected_by_the_driver_and_by_the_helper_alike(self):
         spec = importlib.util.spec_from_file_location(
-            'face_file_helper', Path(__file__).resolve().parent.parent / 'deploy' / 'face' / 'face_file_helper.py')
+            'face_file_helper', Path(__file__).resolve().parent.parent / 'face_helper' / 'face_file_helper.py')
         board = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(board)
         self.assertEqual(set(board.BUILTIN), set(BUILTIN) | set(RESERVED))

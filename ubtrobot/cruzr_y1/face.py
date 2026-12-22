@@ -2,7 +2,7 @@
 
 Animations are played by the head screen from its own /oem/resource directory.
 The screen hangs off the motion board's USB, so files reach it through a small
-helper service on the motion board (deploy/face/), not directly from here.
+helper service on the motion board (face_helper/), not directly from here.
 """
 import json
 import os
@@ -197,10 +197,10 @@ class FacePlugin:
         return {'state': 'idle'}
 
     def _safety_clear(self):
-        # The vendor shows e-stop, fault and low-battery screens itself; never
-        # cover them.  The arm sources of this robot never report, so the
-        # aggregate flags stay None: read every source, and refuse when none of
-        # them can be read.
+        # The vendor shows e-stop and fault screens itself; never cover them.
+        # The arm sources of this robot never report, so the aggregate flags
+        # stay None: read every source, and refuse when none of them can be
+        # read.
         safety = self.worker.call('estop.latest')
         safety = safety if isinstance(safety, dict) else {}
         sources = safety.get('sources')
@@ -239,8 +239,8 @@ class FacePlugin:
                 expression = args.get('expression')
                 if not isinstance(expression, str) or expression not in self.allowed:
                     raise ValueError('expression_not_allowed')
-                # The vendor shows e-stop, fault and low-battery screens itself;
-                # never cover them.
+                # The vendor shows its e-stop, fault and battery screens itself;
+                # this card can see e-stop and fault, never cover those.
                 self._safety_clear()
                 self.worker.call('face.express', expression=expression)
                 return {'state': 'completed', 'expression': expression}
