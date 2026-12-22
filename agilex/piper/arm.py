@@ -592,6 +592,8 @@ class PiperDriver:
 
     def command_gripper(self, width, torque=.5, *, require_enabled=True, require_permission=None):
         """Submit one non-blocking gripper target under the send lock for streaming loops."""
+        if isinstance(width, bool) or not isinstance(width, (int, float)) or not math.isfinite(width):
+            raise ValueError("夹爪开度必须是有限数值")
         from agilex.piper.monitor import fresh_gripper
         with self._send_lock:
             self._check_cancelled()

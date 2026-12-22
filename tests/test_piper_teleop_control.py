@@ -704,3 +704,15 @@ def test_hardware_step_clamp_syncs_target_without_windup(monkeypatch):
         assert drift < 1e-3
     finally:
         env.cleanup()
+
+
+def test_public_command_gripper_rejects_non_finite_and_bool(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.sdk.gripper_enabled = True
+        for bad_width in (float('nan'), float('inf'), True, '20'):
+            with pytest.raises(ValueError):
+                env.driver.command_gripper(bad_width)
+        assert [c for c in env.sdk.calls if c[0] == 'gripper'] == []
+    finally:
+        env.cleanup()
