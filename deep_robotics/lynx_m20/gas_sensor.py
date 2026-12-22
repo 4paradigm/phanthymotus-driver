@@ -247,6 +247,10 @@ class GasSensorPlugin:
                     sock.close()
                     return {"state": "error", "error": "gas start cancelled"}
                 self.worker = worker
+                start_result = self._info()
+                # Report accepted lifecycle start deterministically. The worker
+                # may fail immediately after this point and publish its error.
+                start_result["state"] = "running"
             worker.start()
         except (OSError, RuntimeError):
             with self.lock:
@@ -254,8 +258,7 @@ class GasSensorPlugin:
             if sock is not None:
                 sock.close()
             return {"state": "error", "error": "gas relay unavailable"}
-        with self.lock:
-            return self._info()
+        return start_result
 
     def stop(self):
         with self.lifecycle_lock:
