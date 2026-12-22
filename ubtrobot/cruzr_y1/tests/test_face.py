@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import face
-from face import BUILTIN, FacePlugin, RESERVED, inspect_mp4
+from face import BUILTIN, FacePlugin, inspect_mp4
 from native_backend import NativeBackend
 
 SERVICE = 'rosanext.expression.grpc.Expresser'
@@ -143,27 +143,40 @@ class Mp4InspectionTests(unittest.TestCase):
 
 
 class FaceCardTests(FaceCase):
-    def test_list_info_and_start_report_builtin_configured_and_registered_expressions(self):
+    def test_list_info_and_start_report_vendor_configured_and_uploaded_expressions(self):
         with open(self.registry, 'w') as handle:
             json.dump(['zz_uploaded'], handle)
         card = self.card({'custom': ['zz_configured']})
         info = card.dispatch('info', {})
         self.assertEqual(('idle', list(BUILTIN + ('zz_configured', 'zz_uploaded'))), (info['state'], info['expressions']))
-        self.assertEqual('unknown_action', card.dispatch('list', {})['error'])
-        self.assertEqual(list(RESERVED), info['reserved'])
+        listing = card.dispatch('list', {})['expressions']
+        self.assertEqual(1, len(card.worker.calls), 'list reads no hardware')
+        self.assertEqual(list(BUILTIN) + ['zz_configured', 'zz_uploaded'], [item['name'] for item in listing])
+        self.assertEqual({'name': 'default', 'meaning': 'standby', 'source': 'vendor'},
+                         next(item for item in listing if item['name'] == 'default'))
+        self.assertEqual(['config', 'uploaded'], [item['source'] for item in listing[-2:]])
         self.assertEqual(('ready', 'idle'), (card.dispatch('start', {})['state'], card.dispatch('start', {})['expressing']))
         self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
-        self.assertEqual('error', card.dispatch('wave', {})['state'])
+        self.assertEqual('unknown_action', card.dispatch('wave', {})['error'])
         with open(self.registry, 'w') as handle:
             handle.write('{"not": "a list"}')
         self.assertEqual(list(BUILTIN + ('zz_configured',)), self.card({'custom': ['zz_configured']}).dispatch('info', {})['expressions'])
 
+    def test_every_vendor_animation_can_be_shown_by_its_english_name(self):
+        remote = worker()
+        card = FacePlugin({'registry_file': self.registry}, remote)
+        for expression in BUILTIN:
+            with self.subTest(expression=expression):
+                self.assertEqual(('completed', expression), (lambda r: (r['state'], r['expression']))(card.dispatch('show', {'expression': expression})))
+        self.assertEqual([('face.express', {'expression': name}) for name in BUILTIN],
+                         [call for call in remote.calls if call[0] == 'face.express'])
+
     def test_show_rejects_names_outside_the_list_before_any_io(self):
-        for expression in ('boot', 'e_stop', 'zz_unknown', 'task_normal.mp4', '', None, 3, ['default']):
+        for expression in ('zz_unknown', 'task_normal.mp4', '', None, 3, ['default'], 'Default', 'red '):
             with self.subTest(expression=expression):
                 remote = worker()
                 result = self.card().dispatch('show', {'expression': expression})
-                self.assertEqual(('error', 'expression_not_allowed'), (result['state'], result['error']))
+                self.assertEqual(('error', 'expression_not_allowed:用 list 查询可以显示的名称'), (result['state'], result['error']))
                 remote.call.assert_not_called()
 
     def test_show_refuses_while_an_estop_or_fault_screen_may_be_showing(self):
@@ -205,7 +218,7 @@ class FaceCardTests(FaceCase):
 
     def test_upload_rejects_bad_names_files_and_clips_without_calling_the_helper(self):
         card, path = self.card(), self.uploaded(mp4())
-        cases = [({'file': path, 'name': 'e_stop'}, 'face_name_invalid'), ({'file': path, 'name': 'a-b'}, 'face_name_invalid'),
+        cases = [({'file': path, 'name': 'e_stop'}, 'face_name_already_used'), ({'file': path, 'name': 'a-b'}, 'face_name_invalid'),
                  ({'file': path, 'name': 'default'}, 'face_name_already_used'),
                  ({'file': '/etc/passwd', 'name': 'zz_x'}, 'face_file_path_invalid'),
                  ({'file': path + '.missing', 'name': 'zz_x'}, 'face_file_unreadable')]
@@ -266,21 +279,24 @@ class FaceCardTests(FaceCase):
         os.remove(self.token)
         self.assertIn('face_helper_token_missing', card.dispatch('delete', {'target': 'zz_x'})['error'])
 
-    def test_show_and_delete_render_dropdowns_from_the_current_lists(self):
+    def test_show_and_delete_take_a_typed_name_and_the_definition_names_the_vendor_expressions_in_english(self):
         with open(self.registry, 'w') as handle:
             json.dump(['zz_old', 'zz_gone'], handle)
         properties = self.card({'custom': ['zz_configured']}).get_tool()['inputSchema']['properties']
-        self.assertEqual(list(BUILTIN + ('zz_configured', 'zz_gone', 'zz_old')), properties['expression']['enum'])
-        self.assertEqual([{'const': 'default', 'title': '待机'}, {'const': 'task_normal', 'title': '任务进行中'}],
-                         properties['expression']['oneOf'][:2])
-        self.assertEqual(['zz_gone', 'zz_old'], properties['target']['enum'])
+        for parameter in ('expression', 'target'):
+            self.assertEqual(('string', '^[a-z0-9_]{1,32}$'), (properties[parameter]['type'], properties[parameter]['pattern']))
+            self.assertNotIn('enum', properties[parameter])
+            self.assertNotIn('oneOf', properties[parameter])
+        for name in BUILTIN:
+            self.assertIn(name, properties['expression']['description'])
 
-    def test_delete_dropdown_says_so_when_nothing_can_be_deleted(self):
-        properties = self.card().get_tool()['inputSchema']['properties']
-        self.assertEqual(list(BUILTIN), properties['expression']['enum'])
-        self.assertEqual(['none'], properties['target']['enum'])
-        self.assertEqual('没有可删除的表情', properties['target']['oneOf'][0]['title'])
-        self.assertEqual('face_expression_not_deletable', self.card().dispatch('delete', {'target': 'none'})['error'])
+    def test_a_typed_delete_name_must_be_an_uploaded_expression(self):
+        card = self.card()
+        self.assertEqual(list(BUILTIN), [item['name'] for item in card.dispatch('list', {})['expressions']])
+        for target in ('none', 'red', 'task_normal'):
+            with self.subTest(target=target):
+                self.assertEqual('face_expression_not_deletable', card.dispatch('delete', {'target': target})['error'])
+        self.assertEqual([], FakeHelper.seen)
 
     def test_upload_derives_the_name_from_the_file_when_none_is_given(self):
         path = self.uploaded(mp4())
@@ -334,17 +350,18 @@ class FaceCardTests(FaceCase):
         self.assertEqual(['completed', 'face_expression_not_deletable'], results)
         self.assertEqual([], card.registered())
 
-    def test_every_vendor_animation_is_protected_by_the_driver_and_by_the_helper_alike(self):
+    def test_every_vendor_animation_can_be_shown_but_never_replaced_or_deleted(self):
         spec = importlib.util.spec_from_file_location(
             'face_file_helper', Path(__file__).resolve().parent.parent / 'face_helper' / 'face_file_helper.py')
         board = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(board)
-        self.assertEqual(set(board.BUILTIN), set(BUILTIN) | set(RESERVED))
+        self.assertEqual(set(board.BUILTIN), set(BUILTIN))
         path = self.uploaded(mp4())
         for name in ('red', 'white', 'color', 'black'):
             with self.subTest(name=name):
                 card = self.card()
-                self.assertTrue(card.dispatch('upload', {'file': path, 'name': name})['error'].startswith('face_name_invalid'))
+                self.assertEqual('face_name_already_used', card.dispatch('upload', {'file': path, 'name': name})['error'])
+                self.assertEqual('face_expression_not_deletable', card.dispatch('delete', {'target': name})['error'])
                 with self.assertRaisesRegex(ValueError, 'face_custom_names_invalid'):
                     self.card({'custom': [name]})
         self.assertEqual([], FakeHelper.seen)

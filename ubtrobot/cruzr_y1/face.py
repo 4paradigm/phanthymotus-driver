@@ -1,4 +1,4 @@
-"""Head expression screen of Cruzr Y1: show, upload and delete expressions.
+"""Head expression screen of Cruzr Y1: list, show, upload and delete expressions.
 
 Animations are played by the head screen from its own /oem/resource directory.
 The screen hangs off the motion board's USB, so files reach it through a small
@@ -12,16 +12,18 @@ import urllib.error
 import urllib.request
 from common.vendor_runtime import tool, action_schema
 
-BUILTIN = ('default', 'task_normal', 'task_paused', 'abnormal')
-LABELS = {'default': '待机', 'task_normal': '任务进行中', 'task_paused': '任务暂停', 'abnormal': '异常提醒'}
-# The other 13 animations the vendor ships on the screen: boot, battery and
-# safety screens plus plain colours. The vendor switches between them itself,
-# so a card must never show, overwrite or delete them. The helper on the
-# motion board refuses the same names; keep both lists alike.
-RESERVED = ('black', 'blue', 'boot', 'charging', 'color', 'e_stop', 'fault', 'full_battery', 'gray',
-            'green', 'low_battery', 'red', 'white')
+# Every animation the vendor ships on the screen, by its English name. All of
+# them can be shown. None of them can be replaced or deleted: the helper on
+# the motion board refuses the same names, so keep both lists alike.
+BUILTIN = ('abnormal', 'black', 'blue', 'boot', 'charging', 'color', 'default', 'e_stop', 'fault',
+           'full_battery', 'gray', 'green', 'low_battery', 'red', 'task_normal', 'task_paused', 'white')
+MEANING = {'default': 'standby', 'task_normal': 'task in progress', 'task_paused': 'task paused',
+           'abnormal': 'attention needed', 'boot': 'starting up', 'charging': 'charging',
+           'full_battery': 'battery full', 'low_battery': 'battery low', 'e_stop': 'emergency stop',
+           'fault': 'fault', 'black': 'plain black', 'white': 'plain white', 'red': 'plain red',
+           'green': 'plain green', 'blue': 'plain blue', 'gray': 'plain gray', 'color': 'colour bars'}
 NAME = re.compile(r'[a-z0-9_]{1,32}')
-NAME_RULE = '名称只能由小写字母、数字和下划线组成，长度 1 到 32，且不能使用原厂保留的名称'
+NAME_RULE = '名称只能由小写字母、数字和下划线组成，长度 1 到 32，且不能与已有表情重名'
 MAX_BYTES = 2 * 1024 * 1024
 UPLOAD_DIR = os.environ.get('FILE_INTAKE_DIR', '/work/uploads')
 REGISTRY_FILE = os.environ.get('CRUZR_Y1_FACE_REGISTRY', '/opt/phanthy-motus/data/cruzr_y1/face-custom.json')
@@ -141,7 +143,7 @@ class FacePlugin:
         custom = config.get('custom', [])
         if not isinstance(custom, list) or any(not isinstance(name, str) or not NAME.fullmatch(name) for name in custom):
             raise ValueError('face_custom_names_invalid')
-        if any(name in RESERVED or name in BUILTIN for name in custom) or len(set(custom)) != len(custom):
+        if any(name in BUILTIN for name in custom) or len(set(custom)) != len(custom):
             raise ValueError('face_custom_names_invalid')
         self.configured = tuple(custom)
 
@@ -165,29 +167,33 @@ class FacePlugin:
     def allowed(self):
         return BUILTIN + self.configured + tuple(name for name in self.registered() if name not in self.configured)
 
+    def catalog(self):
+        """Every expression with its meaning and where it comes from."""
+        uploaded = [name for name in self.registered() if name not in self.configured]
+        return ([{'name': name, 'meaning': MEANING[name], 'source': 'vendor'} for name in BUILTIN]
+                + [{'name': name, 'meaning': '', 'source': 'config'} for name in self.configured]
+                + [{'name': name, 'meaning': '', 'source': 'uploaded'} for name in uploaded])
+
     def get_tool(self):
-        expressions = list(self.allowed)
-        deletable = [name for name in self.registered() if name not in self.configured]
         schema = action_schema({
             'start': ([], '检查表情屏服务是否可用；不改变表情。'),
-            'info': ([], '读取表情屏报告的状态，以及允许显示的表情列表。'),
-            'show': (['expression'], '从下拉列表中选择一个表情，在头部表情屏上显示，直到被替换。'),
+            'info': ([], '读取表情屏报告的状态，以及可以显示的表情名称。'),
+            'list': ([], '列出全部表情的名称、含义和来源。上传或删除之后重新运行一次即可看到变化。'),
+            'show': (['expression'], '输入一个表情名称，在头部表情屏上显示，直到被替换。名称用 list 查询。'),
             'upload': (['file', 'name'], '上传一个自定义表情动画，添加到表情屏并立即显示。文件必须是 H.264 编码的正方形 mp4，不超过 2 MB、10 秒。名称可以留空，留空时按文件名生成；名称只含小写字母、数字和下划线。'),
-            'delete': (['target'], '从下拉列表中选择一个已上传的自定义表情并删除。内置表情不能删除。删除后刷新画布，下拉列表才会更新。'),
+            'delete': (['target'], '输入一个已上传的自定义表情的名称并删除。原厂表情不能删除。'),
             'stop': ([], '关闭卡片；不改变表情。')},
-            {'expression': {'type': 'string', 'enum': expressions,
-                            'oneOf': [{'const': name, 'title': LABELS.get(name, name)} for name in expressions],
-                            'description': '要显示的表情。'},
-             'target': {'type': 'string', 'enum': deletable or ['none'],
-                        'oneOf': [{'const': name, 'title': name} for name in deletable] or
-                                 [{'const': 'none', 'title': '没有可删除的表情'}],
-                        'description': '要删除的自定义表情。'},
+            {'expression': {'type': 'string', 'pattern': '^[a-z0-9_]{1,32}$',
+                            'description': '要显示的表情名称。原厂表情：' + ', '.join(BUILTIN)
+                            + '。其他名称用 list 查询。'},
+             'target': {'type': 'string', 'pattern': '^[a-z0-9_]{1,32}$',
+                        'description': '要删除的自定义表情名称，只能是本卡上传的表情。名称用 list 查询。'},
              'file': {'type': 'string', 'format': 'file', 'accept': '.mp4', 'uploadTo': 'mcp',
                       'description': '要上传的动画文件，mp4 格式。'},
              'name': {'type': 'string', 'pattern': '^[a-z0-9_]{0,32}$',
                       'description': '上传后的表情名称，只含小写字母、数字和下划线，不能与已有表情重名。留空时按文件名生成。'}})
         schema.update({'x-resource': 'face', 'x-is-dangerous': False})
-        return tool('face', 'actuator', 'Y1 头部表情屏：从下拉列表显示或删除表情，上传自定义表情动画。急停或故障期间不更换表情。', schema)
+        return tool('face', 'actuator', 'Y1 头部表情屏：按名称显示或删除表情，上传自定义表情动画，用 list 查询名称。急停或故障期间不更换表情。', schema)
 
     def start(self):
         return self.dispatch('start', {})
@@ -222,6 +228,8 @@ class FacePlugin:
     def dispatch(self, action, args):
         if action == 'stop':
             return {'state': 'idle'}
+        if action == 'list':
+            return {'state': 'idle', 'expressions': self.catalog()}
         if action in ('start', 'info'):
             try:
                 expressing = self.worker.call('face.status').get('expressing')
@@ -229,13 +237,12 @@ class FacePlugin:
                 return {'state': 'error', 'error': str(exc)}
             if action == 'start':
                 return {'state': 'ready', 'expressing': expressing}
-            return {'state': 'idle', 'expressing': expressing, 'expressions': list(self.allowed),
-                    'reserved': list(RESERVED)}
+            return {'state': 'idle', 'expressing': expressing, 'expressions': list(self.allowed)}
         try:
             if action == 'show':
                 expression = args.get('expression')
                 if not isinstance(expression, str) or expression not in self.allowed:
-                    raise ValueError('expression_not_allowed')
+                    raise ValueError('expression_not_allowed:用 list 查询可以显示的名称')
                 # The vendor shows its e-stop, fault and battery screens itself;
                 # this card can see e-stop and fault, never cover those.
                 self._safety_clear()
@@ -251,8 +258,6 @@ class FacePlugin:
                     name = re.sub(r'[^a-z0-9]+', '_', os.path.basename(path).rsplit('.', 1)[0].lower()).strip('_')[:32]
                     if not name:
                         raise ValueError('face_name_invalid:' + NAME_RULE)
-                if name in RESERVED:
-                    raise ValueError('face_name_invalid:' + NAME_RULE)
                 if name in self.allowed:
                     raise ValueError('face_name_already_used')
                 if not isinstance(path, str) or not inside_upload_dir(path):
