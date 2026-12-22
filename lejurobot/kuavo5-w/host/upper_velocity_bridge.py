@@ -1,6 +1,6 @@
 """Leased replacement for the absent factory two-master wheel bridge.
 
-Executed as a versioned module on the chassis over SSH (/opt/phanthy-motus/kuavo5w-chassis).
+Executed as a versioned module on the chassis over SSH (/opt/phanthy-motus/kuavo5w-speaker).
 The MPC remains the velocity producer; this helper never switches modes, selects a mux
 input or enables motion.
 """

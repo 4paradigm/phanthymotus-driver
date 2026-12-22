@@ -1580,17 +1580,7 @@ class KuavoBundle:
                     'result', 'mpc_mode', target_mode)
                 preparation['mode_changed'] = mode != target_mode
             if channel == 'base' and not upper_velocity and chassis_mode != 'AUTO':
-                with self.spatial._native_lock:
-                    with self.tracker.lock:
-                        self._check_transition(token)
-                        self.spatial._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
-                        self.spatial._persist()
-                    self.spatial.ensure_auto_for_motion(token)
-                    with self.tracker.lock:
-                        self._check_transition(token)
-                        self.spatial._preparation = None
-                        self.spatial._persist()
-                preparation['chassis_mode_changed'] = True
+                self.spatial.verify_auto_for_motion(token)
             if channel == 'base' and upper_velocity and not route_ready:
                 # The upper enable flag does not select the independent
                 # chassis mux. Hold/cancel old paths and verify that selection

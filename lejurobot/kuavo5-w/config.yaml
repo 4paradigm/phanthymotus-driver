@@ -38,6 +38,9 @@ sensors:
   auto_start: [joints, imu, loco_state, battery, laser_scan, camera_left, camera_right, camera_head, camera_depth]
   # Only admit body-frame odometry; extend after verifying the robot's TF tree.
   odom_body_frames: [base_link, base_footprint]
+  # Optional verified 2D planar LiDAR mount override {x, y, yaw, source};
+  # when null (default), laser_scan reads /motus/kuavo5w/laser_mount from chassis TF.
+  laser_mount: null
   # SDK permits N*m or current. Set N*m only after verifying robot hardware output.
   # Until then normalized tau is null; vendor.joint_torque preserves the raw values.
   joint_torque_unit: null

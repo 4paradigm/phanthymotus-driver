@@ -225,9 +225,48 @@ class ControlledSpatialPlugin:
                 or (self._preparation is not None
                     and not is_native_release_preparation(self._preparation)))
 
-    def chassis_command_lock(self):
-        """Serialize native chassis commands with submit and cancel."""
-        return self._native_lock
+    def verify_auto_for_motion(self, token):
+        """Hold native lock and verify an idle, nonmapping AUTO chassis."""
+        with self._native_lock:
+            with self.bundle.tracker.lock:
+                self.bundle._check_transition(token)
+                self._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
+                self._persist()
+            self.ensure_auto_for_motion(token)
+            with self.bundle.tracker.lock:
+                self.bundle._check_transition(token)
+                self._preparation = None
+                self._persist()
+
+    def run_upper_handoff(self, token, *, persist_preparation=True):
+        """Hold native lock, verify AUTO, and run chassis upper_handoff RPC."""
+        with self._native_lock:
+            if persist_preparation:
+                with self.bundle.tracker.lock:
+                    self.bundle._check_transition(token)
+                    self._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
+                    self._persist()
+            self.ensure_auto_for_motion(token)
+            if persist_preparation:
+                with self.bundle.tracker.lock:
+                    self.bundle._check_transition(token)
+                    self._preparation = {'delivery_uncertain': True,
+                                         'operation': 'upper_handoff', 'stage': 'native_upper_handoff'}
+                    self._persist()
+            handoff = self.client.native('upper_handoff')
+            with self.bundle.tracker.lock:
+                self.bundle._check_transition(token)
+                if persist_preparation and handoff.get('delivery_uncertain') is False:
+                    self._preparation = {'delivery_uncertain': False,
+                                         'operation': 'upper_handoff', 'stage': handoff.get('stage'),
+                                         'error_code': handoff.get('error_code')}
+                    self._persist()
+                return handoff
+
+    def clear_preparation_locked(self):
+        """Caller holds tracker.lock: clear persisted chassis preparation."""
+        self._preparation = None
+        self._persist()
 
     def record_preparation_unresolved(self, stage):
         """Caller holds tracker.lock: mark base preparation unresolved when stop is unconfirmed."""

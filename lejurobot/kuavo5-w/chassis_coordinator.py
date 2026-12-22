@@ -106,38 +106,19 @@ class ChassisCoordinator:
     def execute_upper_handoff(self, token, upper_route_key, *, persist_preparation=True):
         """Shared guarded chassis upper_handoff used by start_motion and prewarm."""
         b = self.bundle
-        with b.spatial._native_lock:
+        handoff = b.spatial.run_upper_handoff(token, persist_preparation=persist_preparation)
+        with b.tracker.lock:
+            b._check_transition(token)
+            if (handoff.get('success') is not True or handoff.get('stationary') is not True
+                    or handoff.get('software_estop') is not False
+                    or handoff.get('velocity_source') != 'nav_mpc_move_base'):
+                stage = handoff.get('stage')
+                detail = '_at_' + stage if stage in KNOWN_HANDOFF_STAGES else ''
+                raise RuntimeError('upper_chassis_velocity_handoff_unconfirmed' + detail)
             if persist_preparation:
-                with b.tracker.lock:
-                    b._check_transition(token)
-                    b.spatial._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
-                    b.spatial._persist()
-            b.spatial.ensure_auto_for_motion(token)
-            if persist_preparation:
-                with b.tracker.lock:
-                    b._check_transition(token)
-                    b.spatial._preparation = {'delivery_uncertain': True,
-                        'operation': 'upper_handoff', 'stage': 'native_upper_handoff'}
-                    b.spatial._persist()
-            handoff = b.spatial.client.native('upper_handoff')
-            with b.tracker.lock:
-                b._check_transition(token)
-                if persist_preparation and handoff.get('delivery_uncertain') is False:
-                    b.spatial._preparation = {'delivery_uncertain': False,
-                        'operation': 'upper_handoff', 'stage': handoff.get('stage'),
-                        'error_code': handoff.get('error_code')}
-                    b.spatial._persist()
-                if (handoff.get('success') is not True or handoff.get('stationary') is not True
-                        or handoff.get('software_estop') is not False
-                        or handoff.get('velocity_source') != 'nav_mpc_move_base'):
-                    stage = handoff.get('stage')
-                    detail = '_at_' + stage if stage in KNOWN_HANDOFF_STAGES else ''
-                    raise RuntimeError('upper_chassis_velocity_handoff_unconfirmed' + detail)
-                if persist_preparation:
-                    b.spatial._preparation = None
-                    b.spatial._persist()
-                b._upper_route_key = upper_route_key
-                return handoff
+                b.spatial.clear_preparation_locked()
+            b._upper_route_key = upper_route_key
+            return handoff
 
     def prewarm_upper_route(self, request_epoch=None):
         """Pre-warm upper velocity bridge & chassis mux while base_servo is idle."""

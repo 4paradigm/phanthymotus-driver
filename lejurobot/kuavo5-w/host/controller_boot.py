@@ -27,7 +27,8 @@ def g12_neutral(message, owner):
     """Verified v63 H12-to-Joy mapping; triggers 2/5 are not stick axes."""
     header = getattr(message, '_connection_header', {}) or {}
     axes, buttons = getattr(message, 'axes', ()), getattr(message, 'buttons', ())
-    return (bool(owner) and header.get('callerid') == owner and header.get('latching') == '0'
+    return (isinstance(owner, str) and owner.startswith('/')
+            and header.get('callerid') == owner and header.get('latching') == '0'
             and len(axes) == 8 and len(buttons) == 11
             and all(type(v) in (int, float) and math.isfinite(v) and abs(v) <= 1.05 for v in axes)
             and all(abs(axes[i]) <= .03 for i in (0, 1, 3, 4, 6, 7))

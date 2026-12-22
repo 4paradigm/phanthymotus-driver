@@ -46,10 +46,14 @@ DEFAULT_MAX_WZ = 0.45
 MAX_WY_CEILING = 1.5
 MAX_WZ_CEILING = 2.0
 DEFAULT_ANGULAR_ACCEL = 1.2
-# Kuavo 5-W ControlDataManager::applyHeadVelDeltaCommands() runs in the 500Hz
-# WBC loop (dt=0.002s) but clamps dt up to dt_min=0.005s, amplifying /cmd_head_vel
-# by 2.5x. Scale by 1/2.5 (0.4) so physical head speed matches commanded rad/s.
+# Kuavo 5-W vendor WBC (kuavo-ros-opensource, humanoid_controllers/src/ControlDataManager.cpp,
+# ControlDataManager::applyHeadVelDeltaCommands) runs at 500Hz (dt=0.002s) but clamps
+# dt up to dt_min=0.005s, amplifying /cmd_head_vel by 2.5x. Scale by 1/2.5 (0.4) so
+# physical head speed matches commanded rad/s; also hard-clamp published deg/s below
+# independent of this scale factor.
 CMD_HEAD_VEL_SCALE = 0.4
+HARD_MAX_PITCH_DEG_S = math.degrees(MAX_WY_CEILING)
+HARD_MAX_YAW_DEG_S = math.degrees(MAX_WZ_CEILING)
 CARD_CONTROL_MODE = 3
 
 
@@ -436,8 +440,10 @@ class HeadServo:
             if self.bundle.ros1.connection != (True, generation):
                 raise ConnectionError('connection changed during head servo')
             measured = self._measured_head_deg()
-            yaw_deg_s = math.degrees(wz) * CMD_HEAD_VEL_SCALE
-            pitch_deg_s = math.degrees(wy) * CMD_HEAD_VEL_SCALE
+            yaw_deg_s = _clamp(math.degrees(wz) * CMD_HEAD_VEL_SCALE,
+                               -HARD_MAX_YAW_DEG_S, HARD_MAX_YAW_DEG_S)
+            pitch_deg_s = _clamp(math.degrees(wy) * CMD_HEAD_VEL_SCALE,
+                                 -HARD_MAX_PITCH_DEG_S, HARD_MAX_PITCH_DEG_S)
             if (measured[0] >= self._yaw_max_deg and yaw_deg_s > 0.0) or (
                     measured[0] <= self._yaw_min_deg and yaw_deg_s < 0.0):
                 yaw_deg_s = 0.0
