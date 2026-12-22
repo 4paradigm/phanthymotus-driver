@@ -514,10 +514,7 @@ def build_plugins(config, namespace, device):
                 enabled["head"], head_limits
             )
         except (ValueError, TypeError, RuntimeError):
-            raw_yaw_min = float(enabled["head"].get("yaw_min_deg", -90.0))
-            raw_yaw_max = float(enabled["head"].get("yaw_max_deg", 90.0))
-            raw_pitch_min = float(enabled["head"].get("pitch_min_deg", -86.0))
-            raw_pitch_max = float(enabled["head"].get("pitch_max_deg", 20.0))
+            raw_yaw_min, raw_yaw_max, raw_pitch_min, raw_pitch_max = -90.0, 90.0, -86.0, 20.0
         # Round inward to 0.1 deg so every advertised slider value stays inside the bundled URDF.
         yaw_min = math.ceil(raw_yaw_min * 10.0) / 10.0
         yaw_max = math.floor(raw_yaw_max * 10.0) / 10.0

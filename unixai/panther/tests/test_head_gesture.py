@@ -229,7 +229,12 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
         bundled_deg = _bundled_limits_deg()
         declared_timeout = contracts.head_gesture_completion_timeout_s(head_cfg, bundled_deg)
         worst = contracts.head_gesture_worst_case_duration_s(head_cfg, bundled_deg)
-        self.assertGreater(worst, 0.0)
+        # Exact 7-segment worst case for scan (cycles=3, amp=15 deg, hold=1.0 s,
+        # low=6 deg/s) from corner (-20.0 deg, -86.0 deg):
+        #   451 steps (22.55 s) to +15 + 5 x 158 steps (39.50 s) of 30 deg sweeps
+        #   + 6 x 1.0 s holds (6.00 s) + 79 steps (3.95 s) return to 0 = 72.00 s.
+        self.assertAlmostEqual(worst, 72.0, places=6)
+        self.assertEqual(declared_timeout, 87)
         self.assertLess(worst, declared_timeout)
 
         # Slower configured high_speed_deg_s must automatically stretch completion timeout.
@@ -998,6 +1003,10 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             }),
             ("non_overlapping_limits", {
                 "enabled": True, "yaw_min_deg": 90.0, "yaw_max_deg": 90.0,
+                "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0},
+            }),
+            ("non_numeric_yaw", {
+                "enabled": True, "yaw_min_deg": "bad",
                 "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0},
             }),
         )
