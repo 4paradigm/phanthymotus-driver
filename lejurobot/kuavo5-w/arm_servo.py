@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 import threading
 import time
 
@@ -24,6 +25,7 @@ ARM_JOINT_NAMES = tuple(
 )
 DOF = len(ARM_JOINT_NAMES)
 CARD_CONTROL_MODE = 3
+_LOCAL_URDF_PATH = Path(__file__).resolve().parent / 'resource' / 'kuavo5w_model.urdf'
 
 DEFAULT_EXPECTED_HZ = 20.0
 MAX_HZ = 50.0
@@ -54,11 +56,31 @@ def _qos_best_effort():
         return 1
 
 
+def _qos_latched():
+    """Standard ROS 2 latched QoS for URDF (/robot_description convention)."""
+    try:
+        from rclpy.qos import (
+            DurabilityPolicy,
+            HistoryPolicy,
+            QoSProfile,
+            ReliabilityPolicy,
+        )
+        return QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+    except Exception:
+        return 1
+
+
 def build_descriptor(
     bounds=None,
     *,
     expected_hz: float = DEFAULT_EXPECTED_HZ,
     max_speed_rad_s: float = DEFAULT_MAX_SPEED_RAD_S,
+    urdf_topic: str = '',
 ) -> dict:
     """Build a motus.control/1 descriptor for Kuavo 5-W 14-DoF dual arms."""
     if bounds and len(bounds) == DOF:
@@ -96,6 +118,7 @@ def build_descriptor(
         },
         'force_torque': None,
         'urdf_ref': 'model',
+        **({'urdf_topic': urdf_topic} if urdf_topic else {}),
     }
 
 
@@ -122,10 +145,13 @@ class ArmServo:
         self._max_speed = max_speed
         self._dry_run = dry_run
         self._state_topic = f'/{ns}/arm_servo/joint_state'
+        self._urdf_topic = f'/{ns}/arm_servo/urdf'
 
         self._lock = bundle.tracker.lock
         self._subscription = None
         self._state_publisher = None
+        self._urdf_publisher = None
+        self._urdf_published = False
         self._subscription_generation = 0
         self._thread = None
         self._closed = threading.Event()
@@ -190,12 +216,44 @@ class ArmServo:
         except (RuntimeError, ValueError):
             return None, False
 
+    def _read_urdf_xml(self) -> str:
+        urdf = getattr(self.bundle.sensors, '_urdf', None)
+        if isinstance(urdf, str) and urdf.strip():
+            return urdf
+        try:
+            if _LOCAL_URDF_PATH.is_file():
+                return _LOCAL_URDF_PATH.read_text(encoding='utf-8')
+        except OSError:
+            pass
+        return ''
+
+    def _ensure_urdf_published(self):
+        if self._urdf_published:
+            return
+        if not hasattr(self.node, 'create_publisher'):
+            return
+        urdf = self._read_urdf_xml()
+        if not urdf:
+            return
+        try:
+            from std_msgs.msg import String
+            if self._urdf_publisher is None:
+                self._urdf_publisher = self.node.create_publisher(
+                    String, self._urdf_topic, _qos_latched())
+            msg = String()
+            msg.data = urdf
+            self._urdf_publisher.publish(msg)
+            self._urdf_published = True
+        except Exception:
+            pass
+
     def _descriptor(self) -> dict:
         bounds, _ = self._verified_bounds()
         return build_descriptor(
             bounds,
             expected_hz=self._expected_hz,
             max_speed_rad_s=self._max_speed,
+            urdf_topic=self._urdf_topic,
         )
 
     def _new_sink(self):
@@ -209,6 +267,7 @@ class ArmServo:
 
     def info(self) -> dict:
         with self._lock:
+            self._ensure_urdf_published()
             bounds, verified = self._verified_bounds()
             state = (
                 'idle' if self._subscription is None
@@ -219,12 +278,14 @@ class ArmServo:
                 'state': state,
                 'input': self._topic,
                 'topic': self._state_topic,
+                'urdf_topic': self._urdf_topic,
                 'dry_run': self._dry_run,
                 'limits_verified': verified,
                 'control_interface': build_descriptor(
                     bounds,
                     expected_hz=self._expected_hz,
                     max_speed_rad_s=self._max_speed,
+                    urdf_topic=self._urdf_topic,
                 ),
                 'applied': self._applied,
                 'last': self._last,

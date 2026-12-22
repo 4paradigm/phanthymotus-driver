@@ -251,3 +251,17 @@ def test_unverified_bounds_fail_closed_in_live_mode(monkeypatch):
         assert bundle.ros1.published == []
     finally:
         servo.close()
+
+
+def test_info_exposes_urdf_topic_and_publishes_latched_urdf(monkeypatch):
+    _install_std_msgs(monkeypatch)
+    bundle = _FakeBundle(verified_bounds=True)
+    node = _FakeNode()
+    servo = ArmServo(bundle, node, namespace='kuavo')
+    info = servo.info()
+    assert info['urdf_topic'] == '/kuavo/arm_servo/urdf'
+    assert info['control_interface']['urdf_topic'] == '/kuavo/arm_servo/urdf'
+    urdf_pubs = [pub for topic, pub, _ in node.publishers if topic == '/kuavo/arm_servo/urdf']
+    assert len(urdf_pubs) == 1
+    assert len(urdf_pubs[0].messages) == 1
+    assert '<robot' in urdf_pubs[0].messages[0].data
