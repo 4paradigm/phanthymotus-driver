@@ -229,11 +229,13 @@ class PiperPlugin(PiperRuntime):
 
 def build_plugins(config, namespace, ros2):
     from agilex.piper.unified_control import UnifiedControlPlugin
+    from agilex.piper.trajectory_planner import TrajectoryPlannerPlugin, enabled as planner_enabled
     from agilex.piper.intent_monitor import add_intent_monitor
     from agilex.piper.camera_live import add_camera_live
     from agilex.piper.camera_depth import PiperCameraDepth
 
-    runtime = UnifiedControlPlugin(config, namespace, ros2)
+    runtime_class = TrajectoryPlannerPlugin if planner_enabled(config) else UnifiedControlPlugin
+    runtime = runtime_class(config, namespace, ros2)
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
     plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2)]
     three_view = config.get('three_view') or {}
