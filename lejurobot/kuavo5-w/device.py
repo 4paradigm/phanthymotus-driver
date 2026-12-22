@@ -26,6 +26,7 @@ from startup import StartupChecks
 from controlled_spatial import ControlledSpatialPlugin
 from spatial_map import SpatialMap
 from base_servo import BaseServo
+from arm_servo import ArmServo
 from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT, SPEED_FRACTIONS
 
 
@@ -1243,6 +1244,8 @@ class KuavoBundle:
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
         self.base_servo = BaseServo(self, ros2_node)
+        arm_servo_cfg = (config.get('plugins') or {}).get('arm_servo', {}) if isinstance(config.get('plugins'), dict) else {}
+        self.arm_servo = ArmServo(self, ros2_node, namespace=namespace, config=arm_servo_cfg)
         if "plugins" in config:
             plugin_config = dict(config['plugins'])
             if 'teleop_control' in plugin_config:
@@ -1258,7 +1261,7 @@ class KuavoBundle:
                 plugin_config.setdefault('spatial_map', {'enabled': True})
             self._enabled = {name for name, cfg in plugin_config.items() if cfg.get('enabled', True)}
         else:
-            self._enabled = {"base_drive", "base_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
+            self._enabled = {"base_drive", "base_servo", "arm_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
                              *SENSOR_CARDS, *PERIPHERAL_CARDS}
         aliases = {'loco': 'base_drive', 'camera_rgb': 'camera_left', 'camera_rgb_right': 'camera_right'}
         if self._teleop_loaded:
@@ -1655,6 +1658,7 @@ class KuavoBundle:
             if expected is not None and not self.tracker.current(*expected):
                 return {'state': 'idle'}  # An old worker cannot cancel a newer action.
             self.base_servo.mark_paused()
+            self.arm_servo.mark_paused()
             self._stop_epoch += 1
             interrupted = self._transition is not None
             unresolved = self._resume_unresolved()
@@ -1749,7 +1753,8 @@ class KuavoBundle:
                 + ([self.spatial_map.tool()] if 'spatial_map' in self._enabled else [])
                 + ([self.speaker.tool()] if 'speaker' in self._enabled else [])
                 + [t for t in self.microphones.tools() if t['name'] in self._enabled]
-                + ([self.base_servo.tool()] if 'base_servo' in self._enabled else []))
+                + ([self.base_servo.tool()] if 'base_servo' in self._enabled else [])
+                + ([self.arm_servo.tool()] if 'arm_servo' in self._enabled else []))
 
     def start_background(self):
         self.startup_checks.start()
@@ -1777,6 +1782,13 @@ class KuavoBundle:
                 return {'state': 'error', 'error': _safe_log(str(exc))}
         if name == 'base_servo':
             return self.base_servo.dispatch(action, args)
+        if name == 'arm' and action in ('set', 'zero', 'move_joints', 'set_pose'):
+            try:
+                self.arm_servo.preempt()
+            except Exception as exc:
+                return {'state': 'error', 'error': _safe_log(str(exc))}
+        if name == 'arm_servo':
+            return self.arm_servo.dispatch(action, args)
         if name in ('mic', 'ext_mic'):
             return self.microphones.dispatch(name, action, args)
         if name == 'speaker':
@@ -1838,6 +1850,7 @@ class KuavoBundle:
             if result.get("error"):
                 print(f"[shutdown] {_safe_log(result.get('error'))}", flush=True)
         self.base_servo.close()
+        self.arm_servo.close()
         # Every card's `stop` is its lifecycle marker: a no-op for the plain
         # actuators, real teardown for the ones that own a stream or a thread.
         for plugin in self.plugins:
