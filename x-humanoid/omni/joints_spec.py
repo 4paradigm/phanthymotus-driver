@@ -54,8 +54,6 @@ OMNI_JOINTS: tuple[JointSpec, ...] = (
 )
 
 MOTOR_ID_TO_SPEC: dict[int, JointSpec] = {j.motor_id: j for j in OMNI_JOINTS}
-JOINT_NAME_TO_SPEC: dict[str, JointSpec] = {j.name: j for j in OMNI_JOINTS}
-NUM_JOINTS = len(OMNI_JOINTS)
 
 
 # Authoritative FixedPose default joint targets by motor_id (from FixedPose.yaml / env-omni-ultra.yaml)
@@ -130,9 +128,6 @@ WALK_MODE_NAMES: dict[int, str] = {
 
 # Modes in which velocity commands on /hric/robot/cmd_vel are safe and balanced
 LOCO_BALANCED_MODES: frozenset[int] = frozenset({WalkMode.STAND, WalkMode.WALK})
-
-# Modes in which entering LOCOMODE via SetMotionMode(3) is allowed
-ENTER_LOCO_ALLOWED_MODES: frozenset[int] = frozenset({WalkMode.ZERO, WalkMode.RUN})
 
 # Transitional modes where mode switching must be refused
 TRANSITIONAL_MODES: frozenset[int] = frozenset({WalkMode.Z2S, WalkMode.S2W})

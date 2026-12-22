@@ -1065,8 +1065,8 @@ class LocoPlugin:
             while time.monotonic() < deadline and attempts < 8:
                 attempts += 1
                 sent = self._send_sbus_pulse(
-                    {"d": 1, "e": 0, "f": 0, "g": 0, "h": 0, "key_event_new": SbusKeyEvent.KEY_D_DOWN, "key_event_old": SbusKeyEvent.KEY_D_UP},
-                    {"d": -1, "e": 0, "f": 0, "g": 0, "h": 0, "key_event_new": SbusKeyEvent.KEY_D_UP, "key_event_old": SbusKeyEvent.KEY_D_DOWN},
+                    {"d": 1, "key_event_new": SbusKeyEvent.KEY_D_DOWN, "key_event_old": SbusKeyEvent.KEY_D_UP},
+                    {"d": -1, "key_event_new": SbusKeyEvent.KEY_D_UP, "key_event_old": SbusKeyEvent.KEY_D_DOWN},
                     hold_s=0.04,
                 )
                 if not sent:
@@ -1520,8 +1520,8 @@ class LocoPlugin:
             while attempts < max_attempts and not confirmed:
                 attempts += 1
                 sent = self._send_sbus_pulse(
-                    {"c": 1, "e": 0, "f": 0, "g": 0, "h": 0, "key_event_new": SbusKeyEvent.KEY_C_DOWN, "key_event_old": SbusKeyEvent.KEY_C_UP},
-                    {"c": -1, "e": 0, "f": 0, "g": 0, "h": 0, "key_event_new": SbusKeyEvent.KEY_C_UP, "key_event_old": SbusKeyEvent.KEY_C_DOWN},
+                    {"c": 1, "key_event_new": SbusKeyEvent.KEY_C_DOWN, "key_event_old": SbusKeyEvent.KEY_C_UP},
+                    {"c": -1, "key_event_new": SbusKeyEvent.KEY_C_UP, "key_event_old": SbusKeyEvent.KEY_C_DOWN},
                     hold_s=0.04,
                 )
                 if not sent:

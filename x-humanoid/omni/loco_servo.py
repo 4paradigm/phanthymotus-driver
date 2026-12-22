@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import math
 import threading
-import time
 from typing import Any
 
 from common.control import ControlSink, parse_descriptor
@@ -242,7 +241,7 @@ class OmniLocoServoPlugin:
                     "rotate_only": {"type": "boolean", "description": "Toggle rotate-only mode"},
                 },
                 "required": ["action"],
-                "x-resource": ["base"],
+                "x-resource": "base",
                 "x-hooks": {
                     "on_interrupt_motion": {"action": "pause"},
                     "on_interrupt_all": {"action": "pause"},
