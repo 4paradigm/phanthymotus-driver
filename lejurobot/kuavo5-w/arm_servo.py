@@ -18,7 +18,7 @@ from pathlib import Path
 import threading
 import time
 
-from common.control import ControlSink
+from common.control import ControlSink, LatchedUrdfPublisher
 
 ARM_JOINT_NAMES = tuple(
     f'zarm_{side}{i}_joint' for side in ('l', 'r') for i in range(1, 8)
@@ -51,25 +51,6 @@ def _qos_best_effort():
             history=HistoryPolicy.KEEP_LAST,
             depth=1,
             durability=DurabilityPolicy.VOLATILE,
-        )
-    except Exception:
-        return 1
-
-
-def _qos_latched():
-    """Standard ROS 2 latched QoS for URDF (/robot_description convention)."""
-    try:
-        from rclpy.qos import (
-            DurabilityPolicy,
-            HistoryPolicy,
-            QoSProfile,
-            ReliabilityPolicy,
-        )
-        return QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=1,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
     except Exception:
         return 1
@@ -150,8 +131,11 @@ class ArmServo:
         self._lock = bundle.tracker.lock
         self._subscription = None
         self._state_publisher = None
-        self._urdf_publisher = None
-        self._urdf_published = False
+        self._urdf_pub = LatchedUrdfPublisher(
+            self._urdf_topic,
+            urdf_path=_LOCAL_URDF_PATH,
+            urdf_getter=lambda: getattr(self.bundle.sensors, '_urdf', None),
+        )
         self._subscription_generation = 0
         self._thread = None
         self._closed = threading.Event()
@@ -216,36 +200,8 @@ class ArmServo:
         except (RuntimeError, ValueError):
             return None, False
 
-    def _read_urdf_xml(self) -> str:
-        urdf = getattr(self.bundle.sensors, '_urdf', None)
-        if isinstance(urdf, str) and urdf.strip():
-            return urdf
-        try:
-            if _LOCAL_URDF_PATH.is_file():
-                return _LOCAL_URDF_PATH.read_text(encoding='utf-8')
-        except OSError:
-            pass
-        return ''
-
     def _ensure_urdf_published(self):
-        if self._urdf_published:
-            return
-        if not hasattr(self.node, 'create_publisher'):
-            return
-        urdf = self._read_urdf_xml()
-        if not urdf:
-            return
-        try:
-            from std_msgs.msg import String
-            if self._urdf_publisher is None:
-                self._urdf_publisher = self.node.create_publisher(
-                    String, self._urdf_topic, _qos_latched())
-            msg = String()
-            msg.data = urdf
-            self._urdf_publisher.publish(msg)
-            self._urdf_published = True
-        except Exception:
-            pass
+        self._urdf_pub.ensure_published(self.node)
 
     def _descriptor(self) -> dict:
         bounds, _ = self._verified_bounds()
