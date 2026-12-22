@@ -235,9 +235,6 @@ class S10VisionCapturePlugin:
     def stop(self):
         return self._recorder.stop()
 
-    def shutdown(self):
-        self._recorder.stop()
-
     def response_sent(self, action_id):
         """MCP wrote the reply carrying *action_id*; RecordingSlot decides."""
         self._recorder.response_sent(action_id)

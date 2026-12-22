@@ -142,11 +142,13 @@ def prepare_frames(directory, frames, duration_s):
     return listing, len(kept)
 
 
-def encoder_command(listing, audio, output, duration_s, crf=20, executable="ffmpeg"):
+def encoder_command(listing, audio, output, duration_s, crf=18, executable="ffmpeg"):
     """Build the ffmpeg mux command; *audio* is None for a video-only take.
 
-    Ubuntu 22.04 ships ffmpeg 4.4, which predates ``-fps_mode``; ``-vsync vfr``
-    is its spelling.
+    Encoder settings match ``agibot/A3/av_recording.py`` (crf 18, millisecond
+    encoder time base, x264 VFR hint). The one spelling difference: Ubuntu 22.04
+    ships ffmpeg 4.4, which predates ``-fps_mode``, so ``-vsync vfr`` stands in;
+    A3 pins the imageio ffmpeg wheel, which rejects ``-vsync``.
     """
     command = [executable, "-nostdin", "-y", "-loglevel", "error",
                "-f", "concat", "-safe", "0", "-i", str(listing)]
@@ -154,8 +156,11 @@ def encoder_command(listing, audio, output, duration_s, crf=20, executable="ffmp
         command += ["-i", str(audio), "-map", "0:v:0", "-map", "1:a:0"]
     else:
         command += ["-map", "0:v:0"]
-    command += ["-vsync", "vfr", "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
-                "-threads", "2", "-pix_fmt", "yuv420p", "-video_track_timescale", "1000000"]
+    command += ["-vsync", "vfr", "-enc_time_base:v", "1:1000",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+                "-threads", "2",
+                "-x264-params", "fps=30/1:force-cfr=0",
+                "-pix_fmt", "yuv420p", "-video_track_timescale", "1000000"]
     if audio is not None:
         command += ["-c:a", "aac", "-b:a", "64k"]
     command += ["-t", str(duration_s), "-movflags", "+faststart", str(output)]
@@ -174,7 +179,7 @@ class RecordingHost:
     output_dir: Path
     add_tap: Callable[[str, Callable], None]
     remove_tap: Callable[[str, Callable], None]
-    acquire_camera: Optional[Callable[[], None]] = None
+    acquire_camera: Optional[Callable[[], Optional[bool]]] = None
     release_camera: Optional[Callable[[], None]] = None
     start_timeout_s: float = 5.0
 
@@ -231,7 +236,13 @@ def record_av(host, session, *, collect_audio=True, audio_meta=None):
         directory = host.output_dir / "videos"
         directory.mkdir(parents=True, exist_ok=True)
         if host.acquire_camera is not None:
-            host.acquire_camera()
+            # False: the lane has no RTSP URL or media_workers is off. Waiting
+            # start_timeout_s for a frame that cannot come would misreport a
+            # config error as a slow stream.
+            if host.acquire_camera() is False:
+                raise RecordingError(
+                    "CAMERA_UNAVAILABLE",
+                    f"前置相机 {VIDEO_LANE} 未配置 RTSP 流或媒体拉流未开启，无法录像")
             camera_held = True
         host.add_tap(VIDEO_LANE, on_video)
         taps.append((VIDEO_LANE, on_video))

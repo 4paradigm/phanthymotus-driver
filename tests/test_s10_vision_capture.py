@@ -231,8 +231,10 @@ def test_build_plugins_registers_the_card_and_marketplace_lists_it(monkeypatch):
 def test_dockerfile_installs_the_encoders():
     # Module copies are checked by tests/test_dockerfile_copies.py (import graph);
     # this pins the apt packages the recorder shells out to.
-    dockerfile = (DRIVER / "Dockerfile").read_text()
-    assert "ffmpeg" in dockerfile and "libx264" in dockerfile
+    lines = (DRIVER / "Dockerfile").read_text().splitlines()
+    gate = [line for line in lines if line.startswith("RUN ffmpeg") and "-encoders" in line]
+    assert len(gate) == 1
+    assert "' libx264 '" in gate[0] and "' aac '" in gate[0]
 
 
 # -- bridge taps -------------------------------------------------------------------
@@ -536,7 +538,6 @@ def test_record_video_without_mic_capture_records_silent_video(tmp_path, monkeyp
 
 
 @needs_ffmpeg
-@needs_ffmpeg
 def test_silent_mic_records_video_and_reports_no_signal(tmp_path, monkeypatch):
     _short(monkeypatch)
     nodes = FakeNodes()
@@ -650,6 +651,25 @@ def test_no_front_frames_fails_with_video_unavailable(tmp_path, monkeypatch):
     assert not nodes.owners
 
 
+def test_record_video_fails_fast_when_the_front_stream_is_unconfigured(tmp_path, monkeypatch):
+    """Same rule as the photo path: acquire_camera False is a config error."""
+    _short(monkeypatch)
+    nodes = FakeNodes()
+    nodes.acquire_camera = lambda lane, owner="card": False
+    released = []
+    nodes.release_camera = lambda lane, owner="card": released.append(owner)
+    plugin, notified = _plugin(tmp_path, nodes, frame_wait_s=5.0)
+    started = time.monotonic()
+    admitted = plugin.dispatch("record_video", {"include_audio": False})
+    plugin.response_sent(admitted["action_id"])
+    assert _wait(lambda: notified)
+    assert time.monotonic() - started < 2.0  # did not sit out frame_wait_s
+    _, status, result = notified[0]
+    assert status == "error" and result["code"] == "CAMERA_UNAVAILABLE"
+    assert "RTSP" in result["message"] and "camera_front" in result["message"]
+    assert released == []  # never held, so never released
+
+
 def test_stalled_camera_fails_with_video_interrupted(tmp_path, monkeypatch):
     _short(monkeypatch, 6)
     nodes = FakeNodes()
@@ -700,6 +720,10 @@ def test_input_buffer_rejects_stale_stamps():
 def test_encoder_command_uses_ffmpeg_4_spelling():
     command = av_recording.encoder_command(Path("frames.ffconcat"), None, Path("o.mp4"), 10)
     assert "-vsync" in command and "-fps_mode" not in command
+    # Same encoder settings as agibot/A3/av_recording.py.
+    assert command[command.index("-crf") + 1] == "18"
+    assert command[command.index("-enc_time_base:v") + 1] == "1:1000"
+    assert command[command.index("-x264-params") + 1] == "fps=30/1:force-cfr=0"
     assert command[command.index("-c:v") + 1] == "libx264"
     with_audio = av_recording.encoder_command(Path("f"), Path("a.wav"), Path("o.mp4"), 10)
     assert with_audio[with_audio.index("-c:a") + 1] == "aac"
