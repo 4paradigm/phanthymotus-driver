@@ -62,7 +62,7 @@ class ServoCompositionTests(unittest.TestCase):
 
     def test_tracking_error_blocks_next_move(self):
         self.session.step(self.feedback())
-        self.session.adapter.arm.feedback['position'][0] += .1
+        self.session.adapter.arm.feedback['position'][7] += .1
         self.now += .2
         count = len(self.session.adapter.arm.calls)
         self.assertEqual(self.session.step(self.feedback())['code'], 'TRACKING_ERROR')

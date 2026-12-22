@@ -36,6 +36,38 @@ class ArmCardProbe:
             raise ValueError("COMPLETE_14_JOINT_FEEDBACK_REQUIRED")
         return q
 
+    def command(self, joint=None, delta=0., duration_ms=200):
+        """Build a bounded target from fresh feedback without calling a card."""
+        if type(duration_ms) is not int or not 100 <= duration_ms <= 1000:
+            raise ValueError("DURATION_100_TO_1000_MS")
+        if isinstance(delta, bool) or not isinstance(delta, (int, float)) or not math.isfinite(delta):
+            raise ValueError("INVALID_JOINT_DELTA")
+        if joint is None and delta != 0:
+            raise ValueError("TEST_JOINT_REQUIRED")
+        if joint is not None and (joint not in RIGHT_ARM or not 0 < abs(delta) <= .01):
+            raise ValueError("RIGHT_ARM_DELTA_MAX_0_01_RAD")
+        current = self.current()
+        q = dict(current)
+        if joint is not None:
+            q[joint] += delta
+        return current, q, {"left": [q[n] for n in ARM_NAMES[:7]],
+                           "right": [q[n] for n in RIGHT_ARM], "duration_ms": duration_ms}
+
+    def preview(self, joint=None, delta=0., duration_ms=200):
+        with self.lock:
+            try:
+                current, target, command = self.command(joint, delta, duration_ms)
+                return {"ok": True, "state": "preview", "current_rad": current,
+                        "target_rad": target, "changed_joint": joint, "delta_rad": delta,
+                        "command": command, "hardware_commands_sent": 0,
+                        "hardware_execution_enabled": self.config.get("hardware_execution_enabled") is True,
+                        "arm_test_enabled": self.config.get("arm_test_enabled") is True,
+                        "physical_stop_confirmed": None, "motion_ready": False,
+                        "meaning": "read-only target preview; execute rereads feedback; no collision check"}
+            except (KeyError, TypeError, ValueError, OverflowError) as error:
+                return {"ok": False, "state": "preview_rejected", "code": str(error),
+                        "hardware_commands_sent": 0, "motion_ready": False}
+
     def run(self, action, confirm, joint=None, delta=0., duration_ms=200):
         with self.lock:
             if self.cancelled.is_set():
@@ -49,19 +81,18 @@ class ArmCardProbe:
                     raise ValueError("HANDOVER_CONFIRMATION_REQUIRED")
                 if self.last_attempt is not None and self.monotonic() - self.last_attempt < 5.:
                     return {**self.status(), "ok": False, "code": "RPC_RATE_LIMIT", "retry_after_s": 5. - (self.monotonic() - self.last_attempt)}
-                if type(duration_ms) is not int or not 100 <= duration_ms <= 1000:
-                    raise ValueError("DURATION_100_TO_1000_MS")
-                q = self.current()
-                if action == "arm_test_move":
-                    if joint not in RIGHT_ARM or isinstance(delta, bool) or not isinstance(delta, (int, float)) or not math.isfinite(delta) or not 0 < abs(delta) <= .01:
-                        raise ValueError("RIGHT_ARM_DELTA_MAX_0_01_RAD")
-                    q[joint] += delta
+                if action not in ("arm_test_hold", "arm_test_move"):
+                    raise ValueError("UNKNOWN_ARM_TEST_ACTION")
+                if action == "arm_test_move" and joint is None:
+                    raise ValueError("TEST_JOINT_REQUIRED")
+                if action == "arm_test_hold" and (joint is not None or delta != 0):
+                    raise ValueError("HOLD_DOES_NOT_ACCEPT_JOINT_DELTA")
+                current, q, command = self.command(joint, delta, duration_ms)
                 self.last_attempt = self.monotonic()
                 if self.cancelled.is_set():
                     return self.status()
                 self.owned = True
-                reply = self.arm.dispatch("send", {"left": [q[n] for n in ARM_NAMES[:7]],
-                    "right": [q[n] for n in RIGHT_ARM], "duration_ms": duration_ms})
+                reply = self.arm.dispatch("send", command)
                 if not isinstance(reply, dict) or reply.get("state") != "published" or reply.get("ok") is False:
                     raise ValueError("ARM_SEND_REJECTED")
                 self.result.update(ok=True, state="bounded_command_accepted", code=None,

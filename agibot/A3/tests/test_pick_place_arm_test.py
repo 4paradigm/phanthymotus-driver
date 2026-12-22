@@ -23,6 +23,32 @@ class ProbeTests(unittest.TestCase):
         self.probe=ArmCardProbe(self.arm,lambda:self.packet,self.config,lambda:self.now,lambda:self.mono)
     def run_probe(self, action='arm_test_hold', **kw):
         return self.probe.run(action,'SOFT_OBJECT_SUPERVISED',**kw)
+    def test_preview_works_with_hardware_disabled_and_never_dispatches(self):
+        from types import SimpleNamespace
+        card = PickPlacePlugin(nodes=SimpleNamespace(_joint_cache={"arm_state":self.packet}),
+                               arm_control=self.arm, clock=lambda:self.now)
+        result=card.dispatch("arm_test_preview",{"test_joint":"right_elbow_joint","delta_rad":.005})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["target_rad"]["right_elbow_joint"], .005)
+        self.assertEqual(result["command"]["left"], [0.]*7)
+        self.assertFalse(result["motion_ready"])
+        self.assertEqual(self.arm.calls, [])
+        self.assertIn("arm_test_preview",card.get_tool()["inputSchema"]["properties"]["action"]["enum"])
+
+    def test_preview_rejects_invalid_or_stale_target_without_dispatch(self):
+        for kwargs in ({"delta":.005}, {"joint":"left_elbow_joint","delta":.005},
+                       {"joint":"right_elbow_joint","delta":float('nan')}, {"duration_ms":True}):
+            self.assertFalse(self.probe.preview(**kwargs)["ok"])
+        self.now=101.
+        self.assertEqual(self.probe.preview()["code"],"ARM_FEEDBACK_STALE")
+        self.assertEqual(self.arm.calls, [])
+
+    def test_live_send_rebuilds_target_after_preview(self):
+        self.probe.preview("right_elbow_joint",.005)
+        self.packet["position"][10]=.1
+        self.assertTrue(self.run_probe("arm_test_move",joint="right_elbow_joint",delta=.005)["ok"])
+        self.assertAlmostEqual(self.arm.calls[0][1]["right"][3],.105)
+
     def test_hold_both_arms_and_no_repeated_rpc(self):
         self.assertTrue(self.run_probe()['ok'])
         self.assertEqual(self.arm.calls[0][1],{'left':[0.]*7,'right':[0.]*7,'duration_ms':200})

@@ -8,7 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
-from agibot.A3.pick_place.composed import ExistingCardExecutor, RIGHT_ARM
+from agibot.A3.pick_place.composed import ExistingCardExecutor, LEFT_ARM, RIGHT_ARM
 
 
 class FakeMode:
@@ -29,7 +29,9 @@ class FakeArm:
 
     def dispatch(self, action, args):
         self.calls.append((action, deepcopy(args)))
-        self.feedback["position"] = list(args["right"])
+        if action == "stop":
+            return {"state": "idle"}
+        self.feedback["position"] = list(args["left"]) + list(args["right"])
         return {"state": "published"}
 
 
@@ -58,7 +60,7 @@ def trajectory():
 
 class ExistingCardExecutorTests(unittest.TestCase):
     def setUp(self):
-        self.feedback = {"name": list(RIGHT_ARM), "position": [0.0] * 7}
+        self.feedback = {"name": list(LEFT_ARM + RIGHT_ARM), "position": [0.0] * 14}
         self.arm = FakeArm(self.feedback)
         self.hand = FakeHand()
         self.mode = FakeMode()
@@ -96,9 +98,52 @@ class ExistingCardExecutorTests(unittest.TestCase):
         cancel.set()
         result = self.executor().run(trajectory(), cancel)
         self.assertEqual(result["state"], "execution_cancelled")
-        self.assertEqual(self.arm.calls, [])
+        self.assertTrue(all(a == "stop" for a, _ in self.arm.calls))
         self.assertEqual(self.hand.calls, [])
         self.assertFalse(result["physical_stop_confirmed"])
+
+    def test_missing_left_feedback_never_calls_send(self):
+        self.feedback = {"name": list(RIGHT_ARM), "position": [0.] * 7}
+        with self.assertRaisesRegex(RuntimeError, "both arms"):
+            self.executor().run(trajectory(), threading.Event())
+        self.assertFalse(self.arm.calls)
+
+    def test_hold_failure_prevents_hand_command(self):
+        self.arm.dispatch = lambda action, args: {"state": "idle"} if action == "stop" else {"state": "rejected"}
+        result = self.executor().run(trajectory(), threading.Event())
+        self.assertEqual(result["state"], "execution_failed")
+        self.assertEqual(self.hand.calls, [])
+        self.assertTrue(result["software_stop_confirmed"])
+
+    def test_hand_window_waits_before_next_stage(self):
+        waits = []
+        executor = self.executor()
+        executor.wait = lambda cancel, seconds: waits.append(seconds) or cancel.is_set()
+        result = executor.run(trajectory(), threading.Event())
+        self.assertEqual(result["state"], "execution_completed")
+        self.assertGreaterEqual(sum(seconds >= .2 for seconds in waits), 3)
+        self.assertTrue(all(len(args["left"]) == len(args["right"]) == 7 for action,args in self.arm.calls if action == "send"))
+
+    def test_hand_rejection_stops_arm_and_blocks_following_stages(self):
+        self.hand.dispatch = lambda action, args: {"state": "rejected"}
+        result = self.executor().run(trajectory(), threading.Event())
+        self.assertEqual(result["state"], "execution_failed")
+        self.assertTrue(result["software_stop_confirmed"])
+        self.assertEqual([action for action, _ in self.arm.calls], ["send", "stop"])
+        self.assertIsNone(result["physical_stop_confirmed"])
+
+    def test_cancel_during_hand_window_stops_arm(self):
+        cancel = threading.Event()
+        executor = self.executor()
+        def wait(event, seconds):
+            event.set()
+            return True
+        executor.wait = wait
+        result = executor.run(trajectory(), cancel)
+        self.assertEqual(result["state"], "execution_cancelled")
+        self.assertTrue(result["software_stop_confirmed"])
+        self.assertEqual([action for action, _ in self.arm.calls], ["send", "stop"])
+        self.assertEqual(len(self.hand.calls), 1)
 
     def test_mode_and_measured_hand_profiles_gate_execution(self):
         with self.assertRaisesRegex(RuntimeError, "mc_mode"):

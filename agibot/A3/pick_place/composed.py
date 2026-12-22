@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 import math
-import threading
 import time
 
 
@@ -11,6 +10,7 @@ RIGHT_ARM = tuple(f"right_{part}_joint" for part in (
     "shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow",
     "wrist_roll", "wrist_pitch", "wrist_yaw",
 ))
+LEFT_ARM = tuple(name.replace("right_", "left_", 1) for name in RIGHT_ARM)
 
 
 def number(value, label):
@@ -50,19 +50,22 @@ class ExistingCardExecutor:
         if not isinstance(state, dict):
             raise RuntimeError("arm feedback is unavailable")
         names, positions = state.get("name", []), state.get("position", [])
-        if len(names) != len(positions):
-            raise RuntimeError("arm feedback name/position lengths differ")
+        if len(names) != len(positions) or len(names) != len(set(names)):
+            raise RuntimeError("arm feedback names are duplicate or lengths differ")
         values = {str(name): number(value, str(name)) for name, value in zip(names, positions)}
-        if any(name not in values for name in RIGHT_ARM):
-            raise RuntimeError("right arm feedback is incomplete")
-        return {name: values[name] for name in RIGHT_ARM}
+        if any(name not in values for name in LEFT_ARM + RIGHT_ARM):
+            raise RuntimeError("both arms feedback is incomplete")
+        return {name: values[name] for name in LEFT_ARM + RIGHT_ARM}
 
     @staticmethod
     def _target(frame):
         return {name: number(frame["q"][name], name) for name in RIGHT_ARM}
 
     def _arm_call(self, target, burst_ms, status):
+        measured = self._arm_feedback()
+        status["_arm_attempted"] = True
         result = self.arm.dispatch("send", {
+            "left": [measured[name] for name in LEFT_ARM],
             "right": [target[name] for name in RIGHT_ARM],
             "duration_ms": burst_ms,
         })
@@ -103,47 +106,26 @@ class ExistingCardExecutor:
 
     def _hand_call_while_holding(self, target, profile, hand_ms, hand_dwell,
                                  cancel, status, burst_ms):
-        """Keep arm_control publishing while hand_control performs its blocking send.
+        """Start an arm hold, then issue the hand command and wait its window.
 
-        Both calls still go through the existing cards.  The helper owns no
-        publisher and never sends a guessed release/stop command.
+        Existing cards acknowledge publication; hand publication is asynchronous.
+        Never advance to another stage before the requested window has elapsed.
         """
         hold_ms = max(burst_ms, hand_ms + math.ceil(hand_dwell * 1000))
-        arm_result = {}
-        hold_status = {"arm_calls": 0, "hardware_commands_sent": 0}
-
-        def hold_arm():
-            try:
-                self._arm_call(target, hold_ms, hold_status)
-            except Exception as error:  # surfaced on the owner thread below
-                arm_result["error"] = error
-
-        arm_thread = threading.Thread(target=hold_arm, daemon=True,
-                                      name="a3-pick-arm-hold")
-        arm_thread.start()
-        hand_error = None
-        try:
-            result = self.hand.dispatch("send", {
-                "right": profile, "hand_type": "O10Hand", "duration_ms": hand_ms,
-            })
-            if not isinstance(result, dict) or result.get("state") != "published" or result.get("ok") is False:
-                reason = result.get("reason", result.get("code", "hand_control rejected")) if isinstance(result, dict) else "invalid hand_control result"
-                raise RuntimeError(reason)
-            status["hand_calls"] += 1
-            status["hardware_commands_sent"] += 1
-        except Exception as error:
-            hand_error = error
-        # Never begin another stage while the bounded arm hold is still active.
-        arm_thread.join(hold_ms / 1000. + .5)
-        if arm_thread.is_alive():
-            raise RuntimeError("arm_control hold call did not finish in its bounded window")
-        status["arm_calls"] += hold_status["arm_calls"]
-        status["hardware_commands_sent"] += hold_status["hardware_commands_sent"]
-        if "error" in arm_result:
-            raise arm_result["error"]
-        if hand_error is not None:
-            raise hand_error
         if cancel.is_set():
+            raise InterruptedError("operator cancelled execution")
+        self._arm_call(target, hold_ms, status)
+        if cancel.is_set():
+            raise InterruptedError("operator cancelled execution")
+        result = self.hand.dispatch("send", {
+            "right": profile, "hand_type": "O10Hand", "duration_ms": hand_ms,
+        })
+        if not isinstance(result, dict) or result.get("state") != "published" or result.get("ok") is False:
+            reason = result.get("reason", result.get("code", "hand_control rejected")) if isinstance(result, dict) else "invalid hand_control result"
+            raise RuntimeError(reason)
+        status["hand_calls"] += 1
+        status["hardware_commands_sent"] += 1
+        if self.wait(cancel, hold_ms / 1000.):
             raise InterruptedError("operator cancelled execution")
         self._settle(target, cancel, status, burst_ms)
 
@@ -213,14 +195,24 @@ class ExistingCardExecutor:
                 if update:
                     update(deepcopy(status))
             status.update(state="execution_completed", result="execution_completed",
-                          phase="completed", control_state="released_to_damping",
+                          phase="completed", control_state="stream_window_elapsed",
                           resource_retained=False)
-        except InterruptedError as error:
-            status.update(ok=True, state="execution_cancelled", result="execution_cancelled",
-                          phase="cancelled", control_state="stream_stopped_damping_expected",
-                          reason=str(error), resource_retained=False)
         except Exception as error:
-            status.update(ok=False, state="execution_failed", result="execution_failed",
-                          control_state="stream_stopped_needs_operator", reason=str(error),
-                          resource_retained=False)
+            cancelled = isinstance(error, InterruptedError)
+            stopped = None
+            if status.get("_arm_attempted"):
+                try:
+                    stopped = self.arm.dispatch("stop", {})
+                    stopped = isinstance(stopped, dict) and stopped.get("state") == "idle"
+                except Exception:
+                    stopped = False
+            status.update(ok=cancelled and stopped is not False,
+                          state="execution_cancelled" if cancelled else "execution_failed",
+                          result="execution_cancelled" if cancelled else "execution_failed",
+                          phase="cancelled" if cancelled else status["phase"],
+                          control_state="no_command_sent" if stopped is None else ("software_stop_acknowledged" if stopped else "software_stop_unconfirmed"),
+                          software_stop_confirmed=stopped, reason=str(error),
+                          resource_retained=stopped is False)
+
+        status.pop("_arm_attempted", None)
         return deepcopy(status)

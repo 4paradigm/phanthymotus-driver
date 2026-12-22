@@ -2,7 +2,7 @@
 from copy import deepcopy
 import threading
 import numpy as np
-from .composed import ExistingCardExecutor, RIGHT_ARM
+from .composed import ExistingCardExecutor, LEFT_ARM, RIGHT_ARM
 from .visual_servo import VisualServo
 
 
@@ -15,7 +15,7 @@ class SimulatedCard:
         if self.kind == "mode":
             return {"current": "MOTION", "ready_for_motion": True}
         if self.kind == "arm":
-            self.feedback["position"] = list(args["right"])
+            self.feedback["position"] = list(args["left"]) + list(args["right"])
         return {"state": "published"}
 
 
@@ -54,7 +54,7 @@ class ServoCardSession:
 
     @classmethod
     def offline(cls, model, checker, initial, clock):
-        feedback = {"name": list(RIGHT_ARM), "position": [initial[n] for n in RIGHT_ARM]}
+        feedback = {"name": list(LEFT_ARM + RIGHT_ARM), "position": [initial[n] for n in LEFT_ARM + RIGHT_ARM]}
         arm, hand, mode = (SimulatedCard(kind, feedback) for kind in ("arm", "hand", "mode"))
         config = {"right_hand_open_profile": [0] * 10, "right_hand_soft_close_profile": [500] * 10,
                   "settle_tolerance_rad": .01, "settle_timeout_s": 1.}

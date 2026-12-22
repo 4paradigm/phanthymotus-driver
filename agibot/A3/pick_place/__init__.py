@@ -53,6 +53,7 @@ class PickPlacePlugin:
     def get_tool(self):
         actions = {
             "offline": (["operation"], "Recommended checked offline flow: prepare/step/status/cancel/reset; virtual time only"),
+            "arm_test_preview": ([], "Read-only current pose or optional right-joint delta preview; no commands"),
             "arm_test_hold": (["confirm"], "Supervised 200 ms current-pose send; physical motion interface"),
             "arm_test_move": (["confirm", "test_joint", "delta_rad"], "Supervised bounded right joint increment, max 0.01 rad"),
             "arm_test_status": ([], "Read empty-hand test receipt; not physical completion"),
@@ -115,6 +116,7 @@ class PickPlacePlugin:
         schema = action_schema(actions, properties)
         for action in ("arm_test_hold", "arm_test_move"):
             schema["x-action-params"][action]["params"].append("test_duration_ms")
+        schema["x-action-params"]["arm_test_preview"]["params"] += ["test_joint", "delta_rad", "test_duration_ms"]
         schema["x-action-params"]["stream_observe"]["params"].append("target_id")
         for preview_action in ("preview", "preview_cached"):
             schema["x-action-params"][preview_action]["params"] += ["target_id", "target_label"]
@@ -195,6 +197,8 @@ class PickPlacePlugin:
                     from .arm_test import ArmCardProbe
                     self.arm_test = ArmCardProbe(self.arm_control, lambda: self._joint_feedback("arm_state"),
                                                  self.config, self.clock)
+                if action == "arm_test_preview":
+                    return self.arm_test.preview(args.get("test_joint"), args.get("delta_rad", 0.), args.get("test_duration_ms", 200))
                 if action == "arm_test_stop":
                     return self.arm_test.stop()
                 if action == "arm_test_status":
