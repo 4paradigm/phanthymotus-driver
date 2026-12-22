@@ -418,7 +418,7 @@ class BaseServoTests(unittest.TestCase):
             spatial._restored = True
             spatial._preparation = {'delivery_uncertain': False, 'stage': 'upper_bridge_stop_unconfirmed'}
             spatial._persist()
-            self.assertTrue(spatial.bridge_stop_recoverable())
+            self.assertTrue(spatial.preparation_recoverable())
             with patch.object(spatial, 'start_chassis', side_effect=lambda: ControlledSpatialPlugin.start_chassis(spatial)), \
                     patch.object(spatial, 'startup_status', side_effect=lambda: ControlledSpatialPlugin.startup_status(spatial)):
                 started = self.start()

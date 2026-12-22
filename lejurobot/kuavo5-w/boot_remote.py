@@ -141,4 +141,7 @@ class BootRemote:
         self.thread.start()
 
     def close(self):
+        self.cancel('driver_shutdown')
         self.closed.set()
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(timeout=2)

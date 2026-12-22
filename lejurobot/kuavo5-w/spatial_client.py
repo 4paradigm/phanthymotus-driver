@@ -56,7 +56,7 @@ class JatenClient:
                    'master': target.get('master', 'http://127.0.0.1:11311'),
                    'upper_master': manager.settings.get('master', 'http://192.168.26.1:11311')}
         source = self._source
-        timeout = 45 if operation in ('prepare', 'remote_ready', 'upper_handoff', 'soft_stop') else 25 if operation == 'cancel' else 15
+        timeout = 45 if operation in ('prepare', 'upper_handoff', 'soft_stop') else 25 if operation == 'cancel' else 15
         if operation == 'relocalize':
             helper = (Path(__file__).parent / 'host/map_relocalize.py').read_text()
             # Load the same ROS libraries as the factory Cartographer process.
@@ -141,10 +141,6 @@ print(result.stdout, end='')
 
     def observe(self, required=None):
         return self._snapshot(required)[0]
-
-    def observe_remote_chassis(self):
-        """Read-only ROS fallback; G12 readiness does not need the map web UI."""
-        return self.native('remote_preflight')
 
     def _snapshot(self, required):
         fields = tuple(required or ('pose2d', 'agvState', 'state', 'localizationStatus'))

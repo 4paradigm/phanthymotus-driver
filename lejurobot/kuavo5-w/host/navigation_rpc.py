@@ -160,7 +160,7 @@ def remote_joy_neutral(message, owner):
             and all(type(v) is int and v == 0 for v in buttons))
 
 
-def try_idle_handoff(rospy, operation):
+def try_idle_handoff(rospy):
     """Reuse a healthy idle AUTO chassis without cycling software_estop."""
     from jaten_msgs.msg import MotionState, PathTrackState, RobotChassisState
     from nav_msgs.msg import Odometry
@@ -177,14 +177,11 @@ def try_idle_handoff(rospy, operation):
         return None
     epoch = stop_epoch()
     confirm_stationary(rospy, Odometry)
-    if operation in ('remote_ready', 'upper_handoff'):
-        guarded_navigation_release(epoch, lambda: select_navigation_source(rospy, 'nav_mpc_move_base'))
-    result = {'success': True, 'stationary': True, 'software_estop': False,
-              'old_task_cancelled': True, 'released': False,
-              'completion_basis': 'fresh_idle_tracker_and_stationary_odometry'}
-    if operation == 'upper_handoff':
-        result['velocity_source'] = 'nav_mpc_move_base'
-    return result
+    guarded_navigation_release(epoch, lambda: select_navigation_source(rospy, 'nav_mpc_move_base'))
+    return {'success': True, 'stationary': True, 'software_estop': False,
+            'old_task_cancelled': True, 'released': False,
+            'velocity_source': 'nav_mpc_move_base',
+            'completion_basis': 'fresh_idle_tracker_and_stationary_odometry'}
 
 
 def map_archive_read(operation, args, root=Path('/home/jt/jmap_config/jmaps')):
@@ -509,22 +506,6 @@ def main(request):
     from nav_msgs.msg import Odometry
     rospy.init_node('motus_navigation_rpc', anonymous=True, disable_signals=True,
                     disable_rosout=True, log_level=rospy.ERROR)
-    if request['operation'] == 'remote_preflight':
-        from jaten_msgs.msg import RobotChassisState
-        def read():
-            value = rospy.wait_for_message('/jaten_behavior_manager/robot_state', RobotChassisState, timeout=2.)
-            if (value.estop or value.bumper or value.driver_error or not value.driver_enable
-                    or value.manual_mode or value.mapping or value.is_moving):
-                raise RuntimeError('boot_remote_requires_healthy_idle_auto_chassis')
-            return value
-        read()
-        confirm_stationary(rospy, Odometry)
-        value = read()
-        return {'agvState': {'isMapping': value.mapping, 'runningMode': 'AUTO',
-                            'driverError': value.driver_error, 'estopButtonEvent': value.estop,
-                            'bumperEvent': value.bumper, 'isEnable': value.driver_enable},
-                'state': {'driving': value.is_moving},
-                'completion_basis': 'chassis_local_ros_health_and_fresh_stationary_odometry'}
     if request['operation'] == 'stationary':
         confirm_stationary(rospy, Odometry)
         return {'success': True, 'stationary': True, 'completion_basis': 'fresh_distinct_odometry'}
@@ -550,7 +531,7 @@ def main(request):
             raise RuntimeError('native_navigation_service_abi_mismatch')
     if operation == 'probe':
         return {'owner': owners[0][0], 'services': names}
-    if operation in ('prepare', 'remote_ready', 'upper_handoff', 'soft_stop'):
+    if operation in ('prepare', 'upper_handoff', 'soft_stop'):
         preparation_epoch = stop_epoch()
         from jaten_msgs.msg import RobotChassisState
         proxy = rospy.ServiceProxy(names['cancel'], types['cancel'])
@@ -584,9 +565,9 @@ def main(request):
                     'older_release_fenced': True}
         request['_preparation_stage'] = 'read_fault_state'
         healthy(state())
-        if operation in ('remote_ready', 'upper_handoff'):
+        if operation == 'upper_handoff':
             request['_preparation_stage'] = 'idle_handoff'
-            idle_result = try_idle_handoff(rospy, operation)
+            idle_result = try_idle_handoff(rospy)
             if idle_result is not None:
                 return idle_result
             request['_preparation_stage'] = 'hold_software_stop'
@@ -603,7 +584,7 @@ def main(request):
         healthy(current)
         released = bool(current.soft_estop)
         try:
-            if operation in ('remote_ready', 'upper_handoff'):
+            if operation == 'upper_handoff':
                 if current.manual_mode or current.mapping or not current.driver_enable:
                     raise RuntimeError('boot_remote_requires_healthy_auto_nonmapping')
                 select_navigation_source(rospy, 'nav_mpc_move_base')

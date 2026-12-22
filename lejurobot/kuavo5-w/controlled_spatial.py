@@ -249,10 +249,6 @@ class ControlledSpatialPlugin:
                 and isinstance(self._preparation, dict)
                 and self._preparation.get('delivery_uncertain') is False)
 
-    def bridge_stop_recoverable(self):
-        """Backwards-compatible alias for recoverable non-uncertain preparation states."""
-        return self.preparation_recoverable()
-
     def mapping_active(self):
         self._restore()
         return self.store.path.exists() and self.store.state('mapping') is not None
