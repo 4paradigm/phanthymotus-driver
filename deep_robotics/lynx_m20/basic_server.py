@@ -8,12 +8,19 @@ import struct
 import threading
 import time
 from datetime import datetime
+from typing import NamedTuple
 
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
 GPS_FIELDS = ("Latitude", "Longitude", "Speed", "Course", "FixQuality", "NumSatellites",
               "Altitude", "PDOP", "HDOP", "VDOP", "TotalMessages", "CurrentMessage", "VisibleSatellites")
+
+
+class GPSReport(NamedTuple):
+    received_at: float
+    data: dict
+    enabled: bool | None
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -114,11 +121,17 @@ class BasicServerClient:
             self.latest[key] = payload
             if key == "1002:5":
                 items = body.get("Items")
-                gps = items.get("GPS") if isinstance(items, dict) and not items.get("ErrorCode") else None
+                # A rejected status query is not a new telemetry sample.
+                if not isinstance(items, dict) or items.get("ErrorCode"):
+                    return
+                switches = items.get("DevEnable")
+                flag = switches.get("GPS") if isinstance(switches, dict) else None
+                enabled = bool(flag) if type(flag) is int and flag in (0, 1) else None
+                gps = items.get("GPS")
                 data = {k.lower(): gps[k] for k in GPS_FIELDS if k in gps} if isinstance(gps, dict) else {}
-                self._gps = (received_at, data) if data else None
+                self._gps = GPSReport(received_at, data, enabled) if data or enabled is not None else None
 
-    def gps_report(self):
+    def gps_report(self) -> GPSReport | None:
         with self._state_lock:
             return self._gps
 

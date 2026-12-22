@@ -32,7 +32,7 @@ def _state_json_value(value):
     return None if isinstance(value, float) and not math.isfinite(value) else value
 
 
-def _gps_frame(sample, source, age):
+def _gps_frame(sample, source, age, gps_enabled=None):
     status = "waiting_for_sample" if age is None else "received"
     if age is not None and age >= STREAM_STALE_AFTER_S:
         status = "stale"
@@ -41,15 +41,21 @@ def _gps_frame(sample, source, age):
     quality = data.get("fixquality")
     lat, lon = data.get("latitude"), data.get("longitude")
     fix = "unknown"
-    if type(quality) is int and quality == 0:
+    if gps_enabled is False:
+        fix = "disabled"
+    elif type(quality) is int and quality == 0:
         fix = "no_fix"
-    elif (type(quality) is int and quality > 0 and type(lat) in (int, float) and -90 <= lat <= 90
+    elif (type(quality) is int and quality > 0 and (source != GPS_NATIVE_SOURCE or quality == 1)
+          and type(lat) in (int, float) and -90 <= lat <= 90
           and type(lon) in (int, float) and -180 <= lon <= 180):
         fix = "reported"
     if fix != "reported":
         data = dict(data, latitude=None, longitude=None)
-    return {**sample, "data": data, "fix_status": fix, "data_status": status, "source": source,
-            "age_s": None if age is None else round(age, 3)}
+    frame = {**sample, "data": data, "gps_enabled": gps_enabled, "fix_status": fix,
+             "data_status": status, "source": source, "age_s": None if age is None else round(age, 3)}
+    if fix == "no_fix" and data.get("visiblesatellites") == 0:
+        frame["fix_reason"] = "no_visible_satellites"
+    return frame
 
 
 def _joint_frame(value):
@@ -329,7 +335,7 @@ class M20Nodes:
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
             elif as_json:
                 if key == "gps":
-                    value = _gps_frame(value, self.streams[key]["robot_topic"], 0.0)
+                    value = self.gps_frame()
                 self._publish_json(key, publisher, string_type, value)
             else:
                 publisher.publish(msg)
@@ -534,14 +540,18 @@ class M20Nodes:
             sample = self.values.get("gps", {})
             received = self._received_at.get("gps")
         source = self.streams["gps"]["robot_topic"]
+        report = self.native.gps_report()
         now = time.monotonic()
-        if received is None or now - received >= STREAM_STALE_AFTER_S:
-            report = self.native.gps_report()
-            if report and (received is None or report[0] > received):
-                received, gps = report
-                sample = {"data": _state_json_value(gps)}
-                source = GPS_NATIVE_SOURCE
-        return _gps_frame(sample, source, None if received is None else max(0, now - received))
+        enabled = report.enabled if report and now - report.received_at < STREAM_STALE_AFTER_S else None
+        dds = _gps_frame(sample, source, None if received is None else max(0, now - received), enabled)
+        if not report or dds["fix_status"] == "reported" or (received is not None and report.received_at <= received):
+            return dds
+        # The device can report a fix or switch off between two DDS frames.
+        native = _gps_frame({"data": _state_json_value(report.data)}, GPS_NATIVE_SOURCE,
+                            max(0, now - report.received_at), enabled)
+        if dds["data_status"] != "received" or native["fix_status"] in ("reported", "disabled"):
+            return native
+        return dds
 
     def snapshot(self):
         errors = self.core.errors()

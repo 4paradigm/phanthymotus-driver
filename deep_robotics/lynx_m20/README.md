@@ -45,8 +45,9 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
 - 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池和温度（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
 - `imu` 将 `/IMU` 的姿态、角速度和线加速度等字段以 `data/json` 发布到 `/<ns>/lynx_m20/imu`。
-- Standard 和 Pro 的 `gps` 共用一个 `data/json` 输出 `/<ns>/lynx_m20/gps`。优先转发 `topics.gps`（默认 `/GPS`）的 NavSat 数据，保留 `header` 和 `data`。未收到 DDS 样本或样本已满 3 秒时，每秒检查一次已有的 `basic_server` 报告，可使用更新的 `1002:5` 中的 `Items.GPS`，不额外发起查询。
-  `source` 和 `age_s` 表示来源和样本年龄。仅当样本未过期、`fixquality` 为正整数且经纬度在有效范围内时，`fix_status` 为 `reported`。无定位（`no_fix`）、等待样本、数据异常或过期（`unknown`）时，`data.latitude` 与 `data.longitude` 均为 `null`。
+- Standard 和 Pro 的 `gps` 共用一个 `data/json` 输出 `/<ns>/lynx_m20/gps`。优先使用 `topics.gps`（默认 `/GPS`）的 NavSat 数据。DDS 没有有效定位时，可使用更新的 `basic_server` 设备报告（`1002:5` 的 `Items.GPS`）。沿用每秒状态发布和 3 秒过期规则，不额外查询。`source` 和 `age_s` 表示定位数据的来源和接收后经过的秒数。
+  `gps_enabled` 只读，取自同一设备报告的 `Items.DevEnable.GPS`，1 为 `true`，0 为 `false`。开关缺失、值异常、原生报告过期或 TCP 断开时为 `null`。关闭时 `fix_status=disabled`，即使仍有坐标也不显示。
+  仅在 `fix_status=reported` 时输出经纬度，此时样本新鲜、坐标在有效范围内，且原生 `FixQuality=1` 或 DDS `fixquality` 为正整数。质量为 0 时显示 `no_fix`，可见卫星数也为 0 时附带 `fix_reason=no_visible_satellites`。等待样本、数据异常或过期时显示 `unknown`。
 - **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
