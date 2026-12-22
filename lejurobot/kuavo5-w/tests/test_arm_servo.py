@@ -143,6 +143,17 @@ def _install_std_msgs(monkeypatch):
     mod_pkg.msg = mod_msg
     monkeypatch.setitem(sys.modules, 'std_msgs', mod_pkg)
     monkeypatch.setitem(sys.modules, 'std_msgs.msg', mod_msg)
+
+    # Also stub rclpy.qos so LatchedUrdfPublisher.ensure_published works offline without ROS 2
+    rclpy_pkg = types.ModuleType('rclpy')
+    rclpy_qos = types.ModuleType('rclpy.qos')
+    rclpy_qos.DurabilityPolicy = types.SimpleNamespace(TRANSIENT_LOCAL='TRANSIENT_LOCAL', VOLATILE='VOLATILE')
+    rclpy_qos.HistoryPolicy = types.SimpleNamespace(KEEP_LAST='KEEP_LAST')
+    rclpy_qos.ReliabilityPolicy = types.SimpleNamespace(RELIABLE='RELIABLE', BEST_EFFORT='BEST_EFFORT')
+    rclpy_qos.QoSProfile = lambda **kw: types.SimpleNamespace(**kw)
+    rclpy_pkg.qos = rclpy_qos
+    monkeypatch.setitem(sys.modules, 'rclpy', rclpy_pkg)
+    monkeypatch.setitem(sys.modules, 'rclpy.qos', rclpy_qos)
     return _String
 
 
@@ -169,7 +180,7 @@ def test_descriptor_and_tool_contract():
     assert desc['dof'] == 14
     assert desc['joint_names'] == list(ARM_JOINT_NAMES)
     assert 'frame' not in desc
-    assert desc['urdf_ref'] == 'model'
+    assert 'urdf_ref' not in desc
     assert [g['name'] for g in desc['groups']] == ['arm_l', 'arm_r']
 
     servo = ArmServo(_FakeBundle(), _FakeNode(), namespace='kuavo')
@@ -245,19 +256,14 @@ def test_dry_run_skips_ros1_publish_and_lease(monkeypatch):
 
 
 def test_unverified_bounds_fail_closed_in_live_mode(monkeypatch):
-    _String = _install_std_msgs(monkeypatch)
+    _install_std_msgs(monkeypatch)
     bundle = _FakeBundle(verified_bounds=False)
     node = _FakeNode()
     servo = ArmServo(bundle, node, config={'dry_run': False, 'expected_hz': 20.0})
     try:
-        servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})
-        node.subscriptions[0].cb(_String(json.dumps(_cmd([0.02] * 14, seq=1))))
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline and servo.info()['state'] != 'paused':
-            time.sleep(0.02)
-        info = servo.info()
-        assert info['state'] == 'paused'
-        assert info['error'] is not None
+        res = servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})
+        assert res['state'] == 'error'
+        assert 'not verified' in res['error']
         assert bundle.ros1.published == []
     finally:
         servo.close()
@@ -469,5 +475,35 @@ def test_resume_refuses_during_control_transition(monkeypatch):
         res = servo.dispatch('resume', {})
         assert res['state'] == 'error'
         assert 'transition' in res['error'].lower()
+    finally:
+        servo.close()
+
+
+def test_stale_first_frame_after_slow_start_motion_holds_instead_of_publishing(monkeypatch):
+    """If start_motion blocks past the first command's TTL, _apply must hold instead of publishing stale target."""
+    _String = _install_std_msgs(monkeypatch)
+    bundle = _FakeBundle(verified_bounds=True)
+    orig_start_motion = bundle.start_motion
+
+    def _slow_start_motion(*args, **kwargs):
+        time.sleep(0.25)
+        return orig_start_motion(*args, **kwargs)
+
+    bundle.start_motion = _slow_start_motion
+    node = _FakeNode()
+    servo = ArmServo(bundle, node, config={'expected_hz': 20.0, 'max_speed_rad_s': 2.0})
+    try:
+        assert servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
+        # Short TTL (120 ms) that expires during the 250 ms start_motion enable wait
+        cmd = _cmd([0.05] * 14, seq=1)
+        cmd['ttl_ms'] = 120
+        node.subscriptions[0].cb(_String(json.dumps(cmd)))
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not bundle.tracker.finished:
+            time.sleep(0.02)
+        assert bundle.tracker.finished, 'expected stale post-enable frame to trigger _hold()'
+        # Must NOT have published the stale target (0.05 rad -> 2.86 deg); only 0.0 deg hold frames
+        for _, _, payload in bundle.ros1.published:
+            assert payload['position'][0] == pytest.approx(0.0, abs=1e-3)
     finally:
         servo.close()

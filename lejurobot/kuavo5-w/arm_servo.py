@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 
 from common.control import ControlSink, LatchedUrdfPublisher
 
@@ -104,7 +105,6 @@ def build_descriptor(
             'max_obs_age_ms': MAX_OBS_AGE_MS,
         },
         'force_torque': None,
-        'urdf_ref': 'model',
         **({'urdf_topic': urdf_topic} if urdf_topic else {}),
     }
 
@@ -155,6 +155,7 @@ class ArmServo:
         self._epoch = None
         self._session = 0
         self._command_session = 0
+        self._active_command = None
 
     def tool(self) -> dict:
         return {
@@ -304,6 +305,7 @@ class ArmServo:
                         return self._start_reply()
                     if not self._dry_run:
                         self.bundle.state.require_motion_enabled()
+                        self.bundle.sensors.joint_bounds('arm')
                     defer_control = 'arms' in self.bundle.tracker._active
                     self._sink = self._new_sink()
                     from std_msgs.msg import String
@@ -347,6 +349,7 @@ class ArmServo:
                         raise RuntimeError('control transition in progress; retry after it finishes')
                     if not self._dry_run:
                         self.bundle.state.require_motion_enabled()
+                        self.bundle.sensors.joint_bounds('arm')
                     self._sink = self._new_sink()
                     self._lease = None
                     self._latest = None
@@ -392,7 +395,11 @@ class ArmServo:
                         elif not self._dry_run:
                             raise RuntimeError('missing measured arm joint_positions for first-frame step clamp')
                     self._command_session = session
-                    outcome = sink.submit(command)
+                    self._active_command = command
+                    try:
+                        outcome = sink.submit(command)
+                    finally:
+                        self._active_command = None
                     with self._lock:
                         self._last = {'verdict': outcome.verdict.value, 'reason': outcome.reason}
                 with self._lock:
@@ -417,7 +424,26 @@ class ArmServo:
                 or self._command_session != self._session):
             raise InterruptedError('arm servo superseded by stop')
 
+    def _fresh(self) -> bool:
+        """Re-check active command TTL and obs age after a potentially slow start_motion enable wait."""
+        cmd = self._active_command
+        if not isinstance(cmd, dict):
+            return True
+        now_ms = int(time.time() * 1000)
+        try:
+            stamp_ms = int(cmd['stamp_ms'])
+            ttl_ms = int(cmd['ttl_ms'])
+            obs_ms = int(cmd['obs_stamp_ms'])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if stamp_ms + ttl_ms < now_ms:
+            return False
+        if (now_ms - obs_ms) > MAX_OBS_AGE_MS:
+            return False
+        return True
+
     def _publish_arm_deg(self, deg_values: list[float]):
+        # Vendor `/kuavo_arm_traj` expects names ['joint1'..'joint14'] (same convention as device.py:559).
         self.bundle.ros1.publish(
             '/kuavo_arm_traj',
             'sensor_msgs/JointState',
@@ -487,6 +513,9 @@ class ArmServo:
         with self._lock:
             self._current()
             self.bundle.state.require_motion((CARD_CONTROL_MODE,))
+            if not self._fresh():
+                self._hold()
+                return
             aid, _, generation, *_ = self._lease
             if not self.bundle.tracker.current('arms', aid):
                 raise InterruptedError('arm servo ownership was cancelled')

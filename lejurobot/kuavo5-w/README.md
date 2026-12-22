@@ -758,7 +758,7 @@ SDK 对 effort 单位同时允许 N·m 或 A，因此默认 tau=null、单位未
 默认仅接受 child_frame_id 为 base_link/base_footprint 的 odom；真机名称不同时先核实 TF/发布器，再配置 `sensors.odom_body_frames`。
 不将未经定位和漂移核实的 pose 提升为标准导航位姿。
 
-未将 `currentMpcTarget`、`optimizedState_mrt` 等期望量当作传感器；尚未实现 `motus.control/1` 连续控制入口。
+未将 `currentMpcTarget`、`optimizedState_mrt` 等期望量当作传感器；`base_servo`（`twist`）与 `arm_servo`（`joint_position`）为当前已实现的 `motus.control/1` 连续控制入口。
 未因通用 SDK 列出相机、电池、手爪、语音或双足步态，就假定该台 5-W 安装并开放了这些功能。
 
 ## 构建和部署

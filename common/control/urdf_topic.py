@@ -1,10 +1,10 @@
 """Latched ROS 2 URDF topic publisher for motus.control/1 servo drivers.
 
 Provides a standard, ROS-optional helper so any `joint_position` servo driver
-can advertise its URDF over a `TRANSIENT_LOCAL` ROS 2 `std_msgs/String` topic
-and declare `urdf_topic` inside its `motus.control/1` descriptor. Downstream
-generic processors such as ActuCore `ik` then fetch the robot model over DDS
-with zero per-robot path configuration.
+can advertise its verified runtime URDF over a `TRANSIENT_LOCAL` ROS 2
+`std_msgs/String` topic and declare `urdf_topic` inside its `motus.control/1`
+descriptor. Downstream generic processors such as ActuCore `ik` then fetch the
+robot model over DDS with zero per-robot path configuration.
 
 `rclpy` and `std_msgs` are imported lazily so `common.control` remains testable
 on machines without a ROS 2 installation. Because `common/control` is imported
@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from pathlib import Path
 from typing import Callable
 
 log = logging.getLogger(__name__)
@@ -23,36 +22,30 @@ log = logging.getLogger(__name__)
 
 def qos_latched():
     """Standard ROS 2 latched QoS profile for URDF (/robot_description convention)."""
-    try:
-        from rclpy.qos import (
-            DurabilityPolicy,
-            HistoryPolicy,
-            QoSProfile,
-            ReliabilityPolicy,
-        )
-        return QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=1,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
-        )
-    except Exception as exc:
-        log.warning("rclpy.qos unavailable for latched URDF publisher (%s); falling back to depth=1", exc)
-        return 1
+    from rclpy.qos import (
+        DurabilityPolicy,
+        HistoryPolicy,
+        QoSProfile,
+        ReliabilityPolicy,
+    )
+    return QoSProfile(
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=1,
+        durability=DurabilityPolicy.TRANSIENT_LOCAL,
+    )
 
 
 class LatchedUrdfPublisher:
-    """Publishes a robot's URDF XML once on a latched ROS 2 `std_msgs/String` topic."""
+    """Publishes a robot's verified runtime URDF XML on a latched ROS 2 `std_msgs/String` topic."""
 
     def __init__(
         self,
         topic: str,
         *,
-        urdf_path: str | Path | None = None,
-        urdf_getter: Callable[[], str | None] | None = None,
+        urdf_getter: Callable[[], str | None],
     ):
         self.topic = str(topic or "")
-        self._urdf_path = Path(urdf_path) if urdf_path is not None else None
         self._urdf_getter = urdf_getter
         self._publisher = None
         self._published = False
@@ -68,21 +61,14 @@ class LatchedUrdfPublisher:
         return self._last_error
 
     def read_urdf(self) -> str:
-        """Read URDF XML from the runtime getter first, falling back to `urdf_path`."""
-        if self._urdf_getter is not None:
-            try:
-                xml = self._urdf_getter()
-            except Exception:
-                xml = None
-            if isinstance(xml, str) and xml.strip():
-                return xml
-        if self._urdf_path is not None:
-            try:
-                if self._urdf_path.is_file():
-                    return self._urdf_path.read_text(encoding="utf-8")
-            except OSError:
-                pass
-        return ""
+        """Read URDF XML from the runtime getter."""
+        if self._urdf_getter is None:
+            return ""
+        try:
+            xml = self._urdf_getter()
+        except Exception:
+            return ""
+        return xml if isinstance(xml, str) and xml.strip() else ""
 
     def ensure_published(self, node) -> bool:
         """Publish the URDF XML on `node` when not yet published or when its content changes."""
