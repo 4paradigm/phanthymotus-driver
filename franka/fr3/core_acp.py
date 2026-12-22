@@ -40,9 +40,9 @@ def _core_tls_context(url):
             return context
         raise RuntimeError("AGENT_CORE_CA_CERT is required for remote Core callbacks")
     context = ssl.create_default_context(cafile=ca)
-    legacy_host = os.environ.get("FRANKA_CORE_LEGACY_TLS_HOST")
-    if loopback or (legacy_host and host.hostname == legacy_host):
-        # The legacy Core certificate is trusted by its mounted CA and has no SAN.
+    if loopback:
+        # Only literal loopback addresses and localhost use the local policy.
+        # Named Core endpoints must match the certificate even if mapped locally.
         context.check_hostname = False
     return context
 

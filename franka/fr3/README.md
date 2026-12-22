@@ -68,11 +68,12 @@ updating ACP delivery, check both implementations and run the FR3 callback
 and capture tests. Consolidation requires those guarantees for both cards
 and separate validation across drivers.
 
-The service maps `phanthy-motus` to loopback and explicitly sets
-`FRANKA_CORE_LEGACY_TLS_HOST` to that alias. This allows legacy Core
-certificates without a SAN while retaining verification against the mounted
-CA. Remote HTTPS endpoints require a CA and keep hostname verification
-unless the operator explicitly configures their legacy hostname.
+The default Core endpoint is `https://phanthy-motus:15678`. Both cards verify
+the certificate against the mounted CA and check the hostname even though
+the service maps `phanthy-motus` to loopback. Before deploying, verify that
+the certificate covers the configured hostname. If it does not, use a Core
+URL matching the certificate or provision a certificate with the correct
+DNS subject alternative name.
 
 ## PNP Teach
 
@@ -244,9 +245,10 @@ Speed must be supplied for each opening/grasp action (range 0.1–100 mm/s). Gra
 
 Motion calls return `state=running` and a unique `action_id`. On termination,
 the driver posts `completed`, `cancelled`, or `error` to `/api/acp/complete`
-using the same ID. Loopback callbacks (`localhost` and numeric loopback IPs)
-follow the Core example without TLS certificate verification. Remote HTTPS
-callbacks require `AGENT_CORE_CA_CERT` and retain certificate/hostname verification.
+using the same ID. Named HTTPS endpoints such as `phanthy-motus` require
+`AGENT_CORE_CA_CERT` and hostname verification. Only `localhost` and numeric
+loopback addresses skip hostname verification. They verify the certificate
+when a CA is configured and retain legacy compatibility without a CA.
 
 Motion cards have no monitor output and do not send extra `/api/event`
 notifications. Core handles the initial MCP response and the standard ACP

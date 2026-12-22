@@ -28,13 +28,14 @@ def route(instance):
 
 
 @pytest.fixture
-def capture(tmp_path):
+def capture(tmp_path, monkeypatch):
     camera = SimpleNamespace(
         rgb_sources=Mock(return_value={"wrist": route("wrist")}),
         configured_rgb_instances=Mock(return_value=["overhead", "wrist"]),
     )
     notify = Mock()
-    card = media.VisionCapturePlugin({"output_dir": str(tmp_path)}, None, camera, notify=notify)
+    monkeypatch.setattr(media.VisionCapturePlugin, "_notify_core", notify)
+    card = media.VisionCapturePlugin({"output_dir": str(tmp_path)}, None, camera)
     card.start()
     return card, camera, notify
 
@@ -288,7 +289,17 @@ def test_already_removed_temporary_file_preserves_published_video(capture, monke
 
 
 def test_immediate_error_waits_for_admission_and_runs_one_callback(capture, monkeypatch):
+    from common.snapshot_archive import CompletionGate
+
     card, _, notify = capture
+    wait = CompletionGate.wait
+    observed = []
+
+    def track_wait(gate, action_id, timeout):
+        observed.append((action_id, timeout))
+        return wait(gate, action_id, timeout)
+
+    monkeypatch.setattr(CompletionGate, "wait", track_wait)
     monkeypatch.setattr(card, "_encoder_available", lambda: True)
     monkeypatch.setattr(card, "_encode", Mock(side_effect=OSError("encoder failed")))
     result = card.dispatch("record_video", {"duration_s": 1})
@@ -298,6 +309,7 @@ def test_immediate_error_waits_for_admission_and_runs_one_callback(capture, monk
     assert card.dispatch("info", {})["last_recording"]["status"] == "error"
     notify.assert_not_called()
     assert wait_terminal(card, notify, result)[0] == "error"
+    assert observed == [(result["action_id"], 10.0)]
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"),

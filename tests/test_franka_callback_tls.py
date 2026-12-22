@@ -1,6 +1,7 @@
-"""Exercise real legacy HTTPS callbacks without Core or a robot."""
+"""Exercise named and loopback HTTPS callbacks without Core or a robot."""
 import json
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -15,8 +16,10 @@ from franka.fr3.core_acp import _core_tls_context
 from franka.fr3.vision_capture import VisionCapturePlugin
 
 
-def test_legacy_core_tls_for_acp_and_remote_verification(monkeypatch):
-    monkeypatch.delenv("FRANKA_CORE_LEGACY_TLS_HOST", raising=False)
+@pytest.mark.parametrize("cert_host", ["phanthy-motus", "other.example", None])
+def test_core_tls_for_acp_and_remote_verification(monkeypatch, cert_host):
+    # An old deployment variable must not opt a named endpoint out of verification.
+    monkeypatch.setenv("FRANKA_CORE_LEGACY_TLS_HOST", "phanthy-motus")
     if not shutil.which("openssl"):
         pytest.skip("openssl is required to generate the legacy Core certificate")
     received = []
@@ -35,9 +38,15 @@ def test_legacy_core_tls_for_acp_and_remote_verification(monkeypatch):
 
     with tempfile.TemporaryDirectory() as temporary:
         cert, key = (Path(temporary) / name for name in ("cert.pem", "key.pem"))
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                        "-keyout", str(key), "-out", str(cert), "-days", "1",
-                        "-subj", "/CN=phanthy-motus"], check=True, capture_output=True)
+        command = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                   "-keyout", str(key), "-out", str(cert), "-days", "1",
+                   "-subj", "/CN=legacy-core"]
+        if cert_host:
+            config = Path(temporary) / "openssl.cnf"
+            config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\n"
+                              f"[dn]\n[ext]\nsubjectAltName=DNS:{cert_host}\n")
+            command.extend(["-config", str(config)])
+        subprocess.run(command, check=True, capture_output=True)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -60,15 +69,27 @@ def test_legacy_core_tls_for_acp_and_remote_verification(monkeypatch):
                 for host in ("localhost", "127.0.0.1", "[::1]"):
                     local = _core_tls_context(f"https://{host}:15678")
                     assert not local.check_hostname and local.verify_mode == ssl.CERT_REQUIRED
-                legacy = _core_tls_context("https://phanthy-motus:15678")
-                assert legacy.check_hostname and legacy.verify_mode == ssl.CERT_REQUIRED
-                with mock.patch.dict("os.environ", {"FRANKA_CORE_LEGACY_TLS_HOST": "phanthy-motus"}):
-                    legacy = _core_tls_context("https://phanthy-motus:15678")
-                    assert not legacy.check_hostname and legacy.verify_mode == ssl.CERT_REQUIRED
+                named = _core_tls_context("https://phanthy-motus:15678")
+                assert named.check_hostname and named.verify_mode == ssl.CERT_REQUIRED
+                # Reproduce the service's extra_hosts mapping without external DNS.
+                address = socket.getaddrinfo("127.0.0.1", server.server_port, type=socket.SOCK_STREAM)
+                with mock.patch("socket.getaddrinfo", return_value=address), mock.patch("time.sleep"):
+                    monkeypatch.setenv("AGENT_CORE_URL", f"https://phanthy-motus:{server.server_port}")
+                    if cert_host == "phanthy-motus":
+                        plugin._post_completion("named-joint", "completed", {})
+                        assert VisionCapturePlugin._notify_core("named-capture", "completed", {})
+                    else:
+                        with pytest.raises(RuntimeError):
+                            plugin._post_completion("named-joint", "completed", {})
+                        assert not VisionCapturePlugin._notify_core("named-capture", "completed", {})
                 for host in ("core.example", "localhost.example", "172.16.0.2"):
                     remote = _core_tls_context(f"https://{host}:15678")
                     assert remote.check_hostname and remote.verify_mode == ssl.CERT_REQUIRED
-            assert [path for path, _ in received] == ["/api/acp/complete"] * 2
+            expected = ["tls-test", "capture-test"]
+            if cert_host == "phanthy-motus":
+                expected.extend(["named-joint", "named-capture"])
+            assert [body["action_id"] for _, body in received] == expected
+            assert all(path == "/api/acp/complete" for path, _ in received)
             assert received[0][1]["status"] == "completed"
         finally:
             server.shutdown()

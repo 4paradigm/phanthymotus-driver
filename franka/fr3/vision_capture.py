@@ -117,7 +117,7 @@ class Recording:
 class VisionCapturePlugin:
     PREFIX = "vision_capture"
 
-    def __init__(self, config, executor, camera, *, notify=None):
+    def __init__(self, config, executor, camera):
         self._executor = executor
         self._camera = camera
         self._output = Path(config.get("output_dir", DEFAULT_OUTPUT))
@@ -125,7 +125,6 @@ class VisionCapturePlugin:
         self._max_duration = max(1, min(30, int(config.get("max_duration_s", 30))))
         self._default_duration = min(5, self._max_duration)
         self._lock = threading.RLock()
-        self._notify = notify or self._notify_core
         self._recording = None
         self._last_recording = None
         self._enabled = False
@@ -307,7 +306,7 @@ class VisionCapturePlugin:
             # RecordingSlot.stop() targets its current action. A fresh slot per
             # take lets a delayed cancel finish without stopping a later take.
             slot = RecordingSlot(self.PREFIX, lock=self._lock, notify=self._deliver_terminal,
-                                 response_timeout_s=5, join_timeout_s=5)
+                                 join_timeout_s=5)
             admitted = slot.start(
                 lambda session: self._record(session, source, destination), duration_s=duration)
             if not admitted["ok"]:
@@ -390,7 +389,7 @@ class VisionCapturePlugin:
 
     def _deliver_terminal(self, action_id, status, result):
         try:
-            self._notify(action_id, status, result)
+            self._notify_core(action_id, status, result)
         except Exception:
             LOG.exception("ACP terminal delivery failed for %s", action_id)
         finally:
