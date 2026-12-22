@@ -324,6 +324,8 @@ class ControlledSpatialPlugin:
         agv = observation['agvState']
         if any(agv.get(k) is not False for k in ('estopButtonEvent', 'bumperEvent', 'driverError')):
             raise RuntimeError('chassis_hardware_stop_or_fault_is_active')
+        if agv.get('isEnable') is False:
+            raise RuntimeError('chassis_driver_disabled_press_reset')
 
     def preserve_upper_route(self):
         """Lifecycle attachment must not stop an already-ready G12/upper route."""

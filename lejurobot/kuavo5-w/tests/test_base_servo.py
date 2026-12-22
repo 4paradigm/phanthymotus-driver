@@ -468,3 +468,12 @@ class BaseServoTests(unittest.TestCase):
         self.assertEqual(live['state'], 'ready')
         self.assertFalse(live['dry_run'])
         self.assertEqual(live['speed_preset'], 'medium')
+
+    def test_chassis_driver_disabled_is_rejected_before_motion(self):
+        from controlled_spatial import ControlledSpatialPlugin
+        obs = {'agvState': {'estopButtonEvent': False, 'bumperEvent': False,
+                            'driverError': False, 'isEnable': False}}
+        with self.assertRaisesRegex(RuntimeError, 'chassis_driver_disabled_press_reset'):
+            ControlledSpatialPlugin._check_chassis_faults(obs)
+        obs['agvState']['isEnable'] = True
+        ControlledSpatialPlugin._check_chassis_faults(obs)
