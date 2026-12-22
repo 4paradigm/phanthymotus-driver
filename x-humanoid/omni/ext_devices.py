@@ -375,6 +375,7 @@ class ExtMicPlugin(_BaseExtDevicePlugin):
             from audio_msgs.msg import AudioChunk
             audio_chunk_cls = AudioChunk
 
+        proc: subprocess.Popen | None = None
         try:
             proc = subprocess.Popen(
                 [
@@ -415,11 +416,37 @@ class ExtMicPlugin(_BaseExtDevicePlugin):
                         inst["chunks"] += 1
                 data = proc.stdout.read(TARGET_PCM_BYTES)
                 if not data:
+                    if not stop_ev.is_set():
+                        inst["error"] = f"Audio stream ended unexpectedly on {device} (device disconnected?)"
                     break
                 buf += data
         except Exception as exc:
             inst["error"] = str(exc)
             ready_ev.set()
+        finally:
+            if proc is not None:
+                inst["proc"] = None
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=0.5)
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         raw_iid = args.get("instance_id")
@@ -445,11 +472,18 @@ class ExtMicPlugin(_BaseExtDevicePlugin):
                 inst = self._instances.get(instance_id)
                 saved = dict(self._instance_configs.get(instance_id) or {})
                 avail = list(self._available_devices)
+                active_ids = [
+                    iid for iid, item in self._instances.items()
+                    if item.get("thread") is None or item["thread"].is_alive()
+                ]
+            t = inst.get("thread") if inst else None
+            alive = inst is not None and (t is None or t.is_alive())
+            state = "running" if alive else ("error" if (inst is not None and inst.get("error")) else "idle")
             return {
-                "state": "running" if inst is not None else "idle",
+                "state": state,
                 "topic_out": [{"topic": topic, "format": "audio/pcm-16k"}],
                 "available_devices": avail,
-                "active_instances": list(self._instances.keys()),
+                "active_instances": active_ids,
                 "configured": saved,
                 "device": inst["device"] if inst else saved.get("device"),
                 "device_name": inst.get("device_name") if inst else saved.get("device_name", ""),
@@ -700,6 +734,7 @@ class ExtCameraPlugin(_BaseExtDevicePlugin):
 
             interval = 1.0 / max(1.0, min(30.0, float(inst["fps"])))
             frame = first_frame
+            consec_failures = 0
             while not stop_ev.is_set():
                 t0 = time.monotonic()
                 if frame is not None:
@@ -716,8 +751,15 @@ class ExtCameraPlugin(_BaseExtDevicePlugin):
                 if stop_ev.is_set():
                     break
                 ok, next_frame = cap.read()
-                frame = next_frame if ok and next_frame is not None else None
-                if frame is None:
+                if ok and next_frame is not None:
+                    frame = next_frame
+                    consec_failures = 0
+                else:
+                    frame = None
+                    consec_failures += 1
+                    if consec_failures >= 30 and not stop_ev.is_set():
+                        inst["error"] = f"Lost frames from {inst['device_path']} (device disconnected?)"
+                        break
                     stop_ev.wait(0.05)
         except Exception as exc:
             inst["error"] = str(exc)
@@ -762,11 +804,18 @@ class ExtCameraPlugin(_BaseExtDevicePlugin):
                 inst = self._instances.get(instance_id)
                 saved = dict(self._instance_configs.get(instance_id) or {})
                 avail = list(self._available_devices)
+                active_ids = [
+                    iid for iid, item in self._instances.items()
+                    if item.get("thread") is None or item["thread"].is_alive()
+                ]
+            t = inst.get("thread") if inst else None
+            alive = inst is not None and (t is None or t.is_alive())
+            state = "running" if alive else ("error" if (inst is not None and inst.get("error")) else "idle")
             return {
-                "state": "running" if inst is not None else "idle",
+                "state": state,
                 "topic_out": [{"topic": topic, "format": "image/jpeg"}],
                 "available_devices": avail,
-                "active_instances": list(self._instances.keys()),
+                "active_instances": active_ids,
                 "configured": saved,
                 "device_path": inst["device_path"] if inst else saved.get("device_path"),
                 "device_name": inst.get("device_name") if inst else saved.get("device_name", ""),

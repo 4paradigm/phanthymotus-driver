@@ -145,6 +145,7 @@ class SpeakerPlugin:
         self._idle_close_s = max(0.5, float(self._cfg.get("idle_close_s", 2.0)))
 
         self._lock = threading.RLock()
+        self._proc_lock = threading.Lock()
         self._state = "idle"
         self._input_topic: str | None = None
         self._node = None
@@ -200,8 +201,9 @@ class SpeakerPlugin:
         self._stop_session()
 
     def _close_proc(self, *, drain: bool = False) -> None:
-        proc = self._proc
-        self._proc = None
+        with self._proc_lock:
+            proc = self._proc
+            self._proc = None
         if proc is None:
             return
         try:
@@ -221,6 +223,7 @@ class SpeakerPlugin:
         except Exception:
             try:
                 proc.kill()
+                proc.wait(timeout=0.5)
             except Exception:
                 pass
 
@@ -233,8 +236,11 @@ class SpeakerPlugin:
         self._close_proc(drain=False)
 
     def _ensure_aplay(self) -> subprocess.Popen | None:
-        if self._proc is not None and self._proc.poll() is None:
-            return self._proc
+        with self._proc_lock:
+            if self._stop_event.is_set():
+                return None
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
 
         device, source = self._discover()
         with self._lock:
@@ -242,6 +248,8 @@ class SpeakerPlugin:
             self._active_source = source
         if not device:
             self._last_error = "No usable ALSA playback device detected"
+            return None
+        if self._stop_event.is_set():
             return None
 
         try:
@@ -257,13 +265,32 @@ class SpeakerPlugin:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            self._proc = proc
-            self._last_error = None
-            return proc
         except Exception as exc:
             self._last_error = f"aplay start failed on {device}: {exc}"
-            self._proc = None
             return None
+
+        stale_proc: subprocess.Popen | None = None
+        with self._proc_lock:
+            if self._stop_event.is_set():
+                stale_proc = proc
+                proc = None
+            else:
+                stale_proc = self._proc
+                self._proc = proc
+                self._last_error = None
+        if stale_proc is not None:
+            try:
+                if stale_proc.stdin:
+                    stale_proc.stdin.close()
+                stale_proc.terminate()
+                stale_proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    stale_proc.kill()
+                    stale_proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+        return proc
 
     def _worker_loop(self) -> None:
         last_chunk_mono = time.monotonic()
@@ -273,7 +300,9 @@ class SpeakerPlugin:
             except queue.Empty:
                 # Release ALSA device after idle gap so newly hot-plugged USB speakers
                 # are auto-discovered on the next utterance.
-                if self._proc is not None and (time.monotonic() - last_chunk_mono) >= self._idle_close_s:
+                with self._proc_lock:
+                    has_proc = self._proc is not None
+                if has_proc and (time.monotonic() - last_chunk_mono) >= self._idle_close_s:
                     self._close_proc(drain=True)
                 continue
             if chunk is None:
@@ -363,8 +392,10 @@ class SpeakerPlugin:
         except queue.Full:
             pass
         if self._worker is not None:
-            self._worker.join(timeout=1.0)
+            self._worker.join(timeout=1.5)
             self._worker = None
+        # Final sweep after worker exits so no in-flight _ensure_aplay() can leak an aplay process
+        self._close_proc(drain=False)
         if self._node is not None and self._ros2 is not None:
             try:
                 self._ros2.executor_core.remove_node(self._node)

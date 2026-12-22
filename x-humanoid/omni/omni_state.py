@@ -252,11 +252,21 @@ class OmniTelemetryHub:
 
     def add_motion_listener(self, cb) -> None:
         with self._lock:
-            self._motion_listeners.append(cb)
+            if cb not in self._motion_listeners:
+                self._motion_listeners.append(cb)
+
+    def remove_motion_listener(self, cb) -> None:
+        with self._lock:
+            self._motion_listeners = [x for x in self._motion_listeners if x != cb]
 
     def add_remote_listener(self, cb) -> None:
         with self._lock:
-            self._remote_listeners.append(cb)
+            if cb not in self._remote_listeners:
+                self._remote_listeners.append(cb)
+
+    def remove_remote_listener(self, cb) -> None:
+        with self._lock:
+            self._remote_listeners = [x for x in self._remote_listeners if x != cb]
 
     def start(self) -> None:
         with self._lock:
@@ -923,6 +933,7 @@ class StatePlugin:
             self._pub_thread.start()
 
     def stop(self) -> None:
+        self._hub.remove_remote_listener(self._on_remote_update)
         self._stop_event.set()
         if self._pub_thread is not None:
             self._pub_thread.join(timeout=2.0)
@@ -1180,7 +1191,7 @@ class StatePlugin:
             "little_voltage_v": little.get("voltage"),
             "little_current_a": little.get("current"),
             "little_soc_pct": little.get("soc_pct"),
-            "estop_active": bool(estop.get("active", False)),
+            "estop_active": estop["active"] if isinstance(estop.get("active"), bool) else None,
             "is_power_on": bool(power.get("is_power_on", False)),
             "age_s": round(age, 3) if age is not None else None,
         }
@@ -1196,7 +1207,7 @@ class StatePlugin:
         mos_vals = [float(v) for v in mos.values() if v is not None]
         return {
             "is_power_on": bool(power.get("is_power_on", False)),
-            "estop_active": bool(estop.get("active", False)),
+            "estop_active": estop["active"] if isinstance(estop.get("active"), bool) else None,
             "is_estop": bool(estop.get("is_estop", False)),
             "is_remote_estop": bool(estop.get("is_remote_estop", False)),
             "estop_sta": int(estop.get("estop_sta", 0)),
@@ -1361,6 +1372,7 @@ class LocoStatePlugin:
         self._hub.add_motion_listener(self._on_motion_sample)
 
     def stop(self) -> None:
+        self._hub.remove_motion_listener(self._on_motion_sample)
         if self._node is not None and self._ros2 is not None:
             try:
                 self._ros2.executor_core.remove_node(self._node)
@@ -1541,6 +1553,7 @@ class LidarPlugin:
         self._pub_count: int = 0
         self._drop_count: int = 0
         self._active_source: str | None = None
+        self._active: bool = True
 
     def get_tool(self) -> dict:
         return {
@@ -1557,6 +1570,7 @@ class LidarPlugin:
         }
 
     def start(self) -> None:
+        self._active = True
         if self._ros2 is None or self._pub_node is not None:
             return
         from rclpy.node import Node
@@ -1583,6 +1597,7 @@ class LidarPlugin:
         self._worker.start()
 
     def stop(self) -> None:
+        self._active = False
         self._stop_event.set()
         try:
             self._queue.put_nowait(None)
@@ -1613,6 +1628,8 @@ class LidarPlugin:
         self._rx_count += 1
         self._last_rx_mono = now
         self._active_source = source_topic
+        if not self._active:
+            return
         if now - self._last_pub_mono < self._interval:
             return
         self._last_pub_mono = now
@@ -1622,7 +1639,16 @@ class LidarPlugin:
         try:
             self._queue.put_nowait((point_step, total_points, raw))
         except queue.Full:
-            self._drop_count += 1
+            # Drop stale frame in favor of latest point cloud
+            try:
+                self._queue.get_nowait()
+                self._drop_count += 1
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait((point_step, total_points, raw))
+            except queue.Full:
+                self._drop_count += 1
 
     def _worker_loop(self) -> None:
         from std_msgs.msg import UInt8MultiArray
@@ -1633,28 +1659,42 @@ class LidarPlugin:
                 continue
             if item is None:
                 break
-            point_step, total_points, raw = item
-            out_step, out_points, payload = _pack_pointcloud_xyz(point_step, total_points, raw)
-            header = struct.pack("<II", out_step, out_points)
-            buf = bytearray(8 + len(payload))
-            buf[:8] = header
-            buf[8:] = payload
-            ros_msg = UInt8MultiArray()
-            ros_msg.data = _array.array("B", buf)
-            if self._pub is not None:
-                self._pub.publish(ros_msg)
-                self._pub_count += 1
+            if not self._active:
+                continue
+            try:
+                point_step, total_points, raw = item
+                out_step, out_points, payload = _pack_pointcloud_xyz(point_step, total_points, raw)
+                header = struct.pack("<II", out_step, out_points)
+                buf = bytearray(8 + len(payload))
+                buf[:8] = header
+                buf[8:] = payload
+                ros_msg = UInt8MultiArray()
+                ros_msg.data = _array.array("B", buf)
+                pub = self._pub
+                if pub is not None:
+                    pub.publish(ros_msg)
+                    self._pub_count += 1
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    print(f"[lidar] publish error: {exc}", flush=True)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
+            self._active = True
             return {"state": "running"}
         if action == "stop":
+            self._active = False
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
             return {"state": "idle"}
         if action == "info":
             now = time.monotonic()
             age = round(now - self._last_rx_mono, 3) if self._rx_count else None
             return {
-                "state": "running",
+                "state": "running" if self._active else "idle",
                 "topic_out": [{"topic": self._cloud_topic, "format": "sensor/pointcloud"}],
                 "input_topics": self._input_topics,
                 "active_source": self._active_source,
@@ -1662,6 +1702,6 @@ class LidarPlugin:
                 "published": self._pub_count,
                 "dropped": self._drop_count,
                 "age_s": age,
-                "available": age is not None and age < 2.0,
+                "available": self._active and age is not None and age < 2.0,
             }
         return None

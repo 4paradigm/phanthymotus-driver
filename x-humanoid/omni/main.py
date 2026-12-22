@@ -279,7 +279,22 @@ def make_handler():
                 self._send(404, json.dumps({"error": "Not found"}))
                 return
 
-            length = int(self.headers.get("Content-Length", 0))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except (TypeError, ValueError):
+                length = -1
+            if length < 0:
+                self._send(400, json.dumps({
+                    "jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32700, "message": "Invalid Content-Length"},
+                }))
+                return
+            if length > 1_048_576:
+                self._send(413, json.dumps({
+                    "jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32600, "message": "Request body too large"},
+                }))
+                return
             raw = self.rfile.read(length)
             try:
                 rpc = json.loads(raw)

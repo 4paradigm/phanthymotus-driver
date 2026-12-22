@@ -366,37 +366,37 @@ class CameraPlugin:
                 return
             self._running = True
 
-        if self._ros2 is not None and self._sub_node is None:
-            from rclpy.callback_groups import ReentrantCallbackGroup
-            from rclpy.node import Node
-            from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-            from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+            if self._ros2 is not None and self._sub_node is None:
+                from rclpy.callback_groups import ReentrantCallbackGroup
+                from rclpy.node import Node
+                from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+                from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 
-            qos = QoSProfile(
-                reliability=ReliabilityPolicy.BEST_EFFORT,
-                history=HistoryPolicy.KEEP_LAST,
-                depth=1,
-                durability=DurabilityPolicy.VOLATILE,
-            )
-            self._sub_node = Node("omni_camera_sub", context=self._ros2.ctx_robot)
-            self._pub_node = Node("omni_camera_pub", context=self._ros2.ctx_core)
-            cb_group = ReentrantCallbackGroup()
+                qos = QoSProfile(
+                    reliability=ReliabilityPolicy.BEST_EFFORT,
+                    history=HistoryPolicy.KEEP_LAST,
+                    depth=1,
+                    durability=DurabilityPolicy.VOLATILE,
+                )
+                self._sub_node = Node("omni_camera_sub", context=self._ros2.ctx_robot)
+                self._pub_node = Node("omni_camera_pub", context=self._ros2.ctx_core)
+                cb_group = ReentrantCallbackGroup()
 
-            self._rgb_pub = self._pub_node.create_publisher(CompressedImage, self._rgb_out_topic, qos)
-            self._depth_pub = self._pub_node.create_publisher(CompressedImage, self._depth_out_topic, qos)
+                self._rgb_pub = self._pub_node.create_publisher(CompressedImage, self._rgb_out_topic, qos)
+                self._depth_pub = self._pub_node.create_publisher(CompressedImage, self._depth_out_topic, qos)
 
-            self._sub_node.create_subscription(Image, self._rgb_in_topic, self._on_rgb_msg, qos, callback_group=cb_group)
-            self._sub_node.create_subscription(CameraInfo, self._rgb_info_topic, self._on_rgb_info_msg, qos, callback_group=cb_group)
-            self._sub_node.create_subscription(Image, self._depth_in_topic, self._on_depth_msg, qos, callback_group=cb_group)
-            self._sub_node.create_subscription(CameraInfo, self._depth_info_topic, self._on_depth_info_msg, qos, callback_group=cb_group)
+                self._sub_node.create_subscription(Image, self._rgb_in_topic, self._on_rgb_msg, qos, callback_group=cb_group)
+                self._sub_node.create_subscription(CameraInfo, self._rgb_info_topic, self._on_rgb_info_msg, qos, callback_group=cb_group)
+                self._sub_node.create_subscription(Image, self._depth_in_topic, self._on_depth_msg, qos, callback_group=cb_group)
+                self._sub_node.create_subscription(CameraInfo, self._depth_info_topic, self._on_depth_info_msg, qos, callback_group=cb_group)
 
-            self._ros2.executor_robot.add_node(self._sub_node)
-            self._ros2.executor_core.add_node(self._pub_node)
+                self._ros2.executor_robot.add_node(self._sub_node)
+                self._ros2.executor_core.add_node(self._pub_node)
 
-        self._rgb_worker = threading.Thread(target=self._rgb_loop, daemon=True, name="omni_cam_rgb")
-        self._depth_worker = threading.Thread(target=self._depth_loop, daemon=True, name="omni_cam_depth")
-        self._rgb_worker.start()
-        self._depth_worker.start()
+            self._rgb_worker = threading.Thread(target=self._rgb_loop, daemon=True, name="omni_cam_rgb")
+            self._depth_worker = threading.Thread(target=self._depth_loop, daemon=True, name="omni_cam_depth")
+            self._rgb_worker.start()
+            self._depth_worker.start()
 
     def stop(self) -> None:
         with self._lock:
@@ -419,6 +419,9 @@ class CameraPlugin:
             if self._sub_node is not None:
                 try:
                     self._ros2.executor_robot.remove_node(self._sub_node)
+                except Exception:
+                    pass
+                try:
                     self._sub_node.destroy_node()
                 except Exception:
                     pass
@@ -426,6 +429,9 @@ class CameraPlugin:
             if self._pub_node is not None:
                 try:
                     self._ros2.executor_core.remove_node(self._pub_node)
+                except Exception:
+                    pass
+                try:
                     self._pub_node.destroy_node()
                 except Exception:
                     pass
@@ -727,6 +733,12 @@ class CameraPlugin:
             with self._lock:
                 self._active_streams.discard(tool_name)
                 should_stop_all = not self._active_streams
+            if tool_name == "camera_rgb":
+                with self._rgb_cond:
+                    self._pending_rgb = None
+            elif tool_name == "camera_depth":
+                with self._depth_cond:
+                    self._pending_depth = None
             if should_stop_all:
                 self.stop()
             return {"state": "idle"}

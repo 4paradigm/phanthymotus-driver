@@ -1646,6 +1646,23 @@ def test_ext_mic_config_mode_detect_and_hub_warning(monkeypatch):
     assert fail_mic["state"] == "idle" and "no such device" in fail_mic["error"]
     assert plugin.dispatch("info", {"instance_id": "mic-bad"})["state"] == "idle"
 
+    # Mid-stream unplug (thread exits with error after opening) -> info MUST report error, NEVER running
+    unplug_ev = threading.Event()
+    def _unplug_mic_loop(inst):
+        inst["opened"] = True
+        inst["ready"].set()
+        unplug_ev.wait(timeout=1.0)
+        inst["error"] = "Audio stream ended unexpectedly on plughw:1,0"
+    monkeypatch.setattr(plugin, "_capture_loop", _unplug_mic_loop)
+    ok_r = plugin.dispatch("start", {"instance_id": "mic-drop", "device": "plughw:1,0"})
+    assert ok_r["state"] == "running"
+    unplug_ev.set()
+    assert _wait_for(lambda: plugin.dispatch("info", {"instance_id": "mic-drop"})["state"] == "error", timeout=1.0)
+    drop_info = plugin.dispatch("info", {"instance_id": "mic-drop"})
+    assert "mic-drop" not in drop_info["active_instances"]
+    assert "ended unexpectedly" in drop_info["error"]
+    plugin.dispatch("stop", {"instance_id": "mic-drop"})
+
 
 # ── 6d. One-Click Host Service Bootstrap (`host_services.py`) ───────────────
 
@@ -1868,6 +1885,72 @@ def test_lidar_pack_pointcloud_xyz_compacts_26b_and_filters_zero_nan():
     assert math.isclose(x2, -2.0, abs_tol=1e-6)
     assert math.isclose(y2, 3.5, abs_tol=1e-6)
     assert math.isclose(z2, 0.1, abs_tol=1e-6)
+
+    # LidarPlugin stop/start pauses queuing/publishing and reflects state honestly in info()
+    import types
+    from omni_state import LidarPlugin
+    lidar = LidarPlugin({"hz": 10.0}, "omni_test", ros2=None)
+    assert lidar.dispatch("info", {})["state"] == "running"
+    assert lidar.dispatch("stop", {})["state"] == "idle"
+    assert lidar.dispatch("info", {})["state"] == "idle"
+    fake_msg = types.SimpleNamespace(point_step=26, width=4, height=1, data=raw)
+    lidar._on_cloud(fake_msg, "/livox/lidar")
+    assert lidar._queue.empty()  # paused -> does not enqueue
+    assert lidar.dispatch("start", {})["state"] == "running"
+    lidar._last_pub_mono = 0.0
+    lidar._on_cloud(fake_msg, "/livox/lidar")
+    assert not lidar._queue.empty()
+
+
+def test_hardening_listeners_estop_payloads_and_http_content_length(monkeypatch):
+    """Covers listener dedup/removal, honest None estop_active in sensor cards, and HTTP Content-Length guards."""
+    hub = OmniTelemetryHub(ros2=None)
+    state = StatePlugin({}, "omni_test", None, hub)
+    # Missing estop.active -> battery & power_board report None (never falsely False)
+    hub.ingest_power_dict({"is_power_on": True, "master_battery": {"voltage": 48.0}, "bus": {"voltage": 48.0}})
+    assert state.build_battery_payload()["estop_active"] is None
+    assert state.build_power_board_payload()["estop_active"] is None
+
+    # Listener deduplication & cleanup across start/stop cycles
+    state.start()
+    state.start()
+    assert len(hub._remote_listeners) == 1
+    state.stop()
+    assert len(hub._remote_listeners) == 0
+
+    loco_state = LocoStatePlugin({"hz": 10.0}, "omni_test", None, hub)
+    loco_state.start()
+    loco_state.start()
+    assert len(hub._motion_listeners) == 1
+    loco_state.stop()
+    assert len(hub._motion_listeners) == 0
+
+    # MCP HTTP server rejects invalid / oversized Content-Length cleanly with 400 / 413
+    import http.client
+    cfg = yaml.safe_load((OMNI_DIR / "config.yaml").read_text(encoding="utf-8"))
+    bundle = omni_main.OmniDeviceBundle(cfg, "omni_test", ros2=None, hub=hub, motion_backend=FakeMotionBackend())
+    monkeypatch.setattr(omni_main, "_bundle", bundle)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), omni_main.make_handler())
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/mcp", body=b"", headers={"Content-Length": "abc"})
+        r_bad = conn.getresponse()
+        assert r_bad.status == 400
+        r_bad.read()
+        conn.close()
+
+        conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn2.request("POST", "/mcp", body=b"", headers={"Content-Length": str(2 * 1024 * 1024)})
+        r_big = conn2.getresponse()
+        assert r_big.status == 413
+        r_big.read()
+        conn2.close()
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 # ── 7. Bundle, driver.yaml <-> config.yaml Sync & MCP HTTP Server ────────────

@@ -1013,14 +1013,14 @@ class LocoPlugin:
                     time.sleep(0.02)
 
             final = self._snapshot()
-            return {
-                **final,
-                "error": (
+            return self._reply(
+                final,
+                error=(
                     f"发送 E+F+A 权限切换脉冲 {attempts} 次后仍未确认切到 {target_label}（当前 {final['authority']}）。"
                     "请检查 rl_control.service 是否正常接收 /sbus_data/event，或直接使用物理遥控器 E下+F下+A。"
                 ),
-                "next_action": "检查 rl_control.service 日志或使用物理遥控器 E下+F下+A",
-            }
+                next_action="检查 rl_control.service 日志或使用物理遥控器 E下+F下+A",
+            )
         finally:
             self._fsm_active = None
             self._fsm_busy.release()
@@ -1079,7 +1079,7 @@ class LocoPlugin:
                     if estop_err is not None:
                         result["error"] = f"回零过程中触发急停保护：{estop_err}"
                         return
-                    if snap["fsm_state"] == FSM_FIXED_POSE or snap["walk_mode"] == WalkMode.ZERO:
+                    if snap["fsm_state"] == FSM_FIXED_POSE:
                         confirmed = True
                         break
                     if snap["fsm_state"] == FSM_TRANSITIONAL:
@@ -1098,15 +1098,15 @@ class LocoPlugin:
                     if estop_err2 is not None:
                         result["error"] = f"回零斜坡期间触发急停：{estop_err2}"
                         return
-                    if s2["fsm_state"] == FSM_FIXED_POSE or s2["walk_mode"] == WalkMode.ZERO:
+                    if s2["fsm_state"] == FSM_FIXED_POSE:
                         confirmed = True
-                    if s2["fsm_state"] == FSM_PASSIVE and s2["fsm_state_source"] == "motion_status" and confirmed:
+                    if s2["fsm_state"] == FSM_PASSIVE and confirmed:
                         result["error"] = "回零期间机器人退回了 PASSIVE，请检查硬件/遥控器 C 键。"
                         return
                     time.sleep(min(0.1, max(0.01, ramp_end - time.monotonic())))
 
             final = self._snapshot()
-            if final["fsm_state"] == FSM_FIXED_POSE or final["walk_mode"] == WalkMode.ZERO:
+            if final["fsm_state"] == FSM_FIXED_POSE:
                 confirmed = True
 
             # NEVER fabricate tracked FSM_FIXED_POSE when telemetry never confirmed the transition!
