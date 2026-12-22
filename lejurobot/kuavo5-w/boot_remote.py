@@ -12,7 +12,7 @@ from spatial_client import NavigationStateUnavailable
 
 
 class BootRemote:
-    WINDOW_S = 60.
+    WINDOW_S = 180.
 
     def __init__(self, bundle, enabled=False):
         if type(enabled) is not bool:
@@ -95,8 +95,12 @@ class BootRemote:
             proposed = now + self.WINDOW_S - age
             self.deadline = proposed if self.deadline is None else min(self.deadline, proposed)
             within_window = now <= self.deadline
-        blocked = (b._transition is not None or b.tracker._active
-                   or b.spatial.boot_handoff_blocked() or b.spatial.mapping_active())
+        spatial_blocked = (
+            b.spatial.mapping_active()
+            or (b.spatial.boot_handoff_blocked()
+                and not getattr(b.spatial, 'preparation_recoverable', lambda: False)())
+        )
+        blocked = ('base' in b.tracker._active or spatial_blocked)
         return boot, identity, within_window, blocked, None
 
     def attempt(self):
@@ -109,6 +113,10 @@ class BootRemote:
             if done is not None:
                 return done
             if within_window and not (blocked or self.cancelled or self.closed.is_set()):
+                if b._transition is not None:
+                    self.status = {'state': 'waiting', 'stage': 'waiting_for_transition',
+                                   'motion_target_sent': False}
+                    return False
                 stage = self._readiness(boot)
                 if stage:
                     self.status = {'state': 'waiting', 'stage': stage, 'motion_target_sent': False}
@@ -128,11 +136,15 @@ class BootRemote:
                 boot, identity, within_window, blocked, done = self._eval_locked(b)
                 if done is not None:
                     return done
+                if within_window and not (blocked or self.cancelled or self.closed.is_set()) and b._transition is not None:
+                    self.status = {'state': 'waiting', 'stage': 'waiting_for_transition',
+                                   'motion_target_sent': False}
+                    return False
             if not b.spatial.store.claim_boot_remote(identity):
                 self.status = {'state': 'skipped', 'reason': 'boot_permit_already_consumed'}
                 return True
             if (self.cancelled or self.closed.is_set() or not within_window or boot['age_s'] > 1.
-                    or blocked):
+                    or blocked or b._transition is not None):
                 self.status = {'state': 'skipped', 'reason': 'boot_window_expired_or_control_already_used'}
                 return True
             if b.state.confirmed_enable() is not False:

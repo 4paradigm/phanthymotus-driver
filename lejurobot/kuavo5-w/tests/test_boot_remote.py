@@ -98,7 +98,7 @@ class BootRemoteTests(unittest.TestCase):
         store2 = SpatialStore(Path(self.tmp.name) / 'state2.db')
         self.addCleanup(store2.close)
         bundle2, boot2 = _make_bundle(store2, enabled=False)
-        boot2['ready_age_s'] = 120.0
+        boot2['ready_age_s'] = BootRemote.WINDOW_S + 20.0
         br2 = BootRemote(bundle2, enabled=True)
         self.assertTrue(br2.attempt())
         self.assertEqual(br2.info()['state'], 'skipped')
@@ -137,6 +137,25 @@ class BootRemoteTests(unittest.TestCase):
         self.assertEqual(br.info()['state'], 'ready')
         bundle.chassis.enable_remote_for_boot.assert_called_once_with()
         self.assertEqual(observe.call_count, 2)
+
+    def test_waits_through_transient_transition_and_slow_chassis_boot(self):
+        bundle, boot = _make_bundle(self.store, enabled=False)
+        boot['ready_age_s'] = 90.0
+        bundle._transition = {'action': 'prepare_chassis'}
+        bundle.tracker._active = {'head': ('h1', 'head_servo')}
+        bundle.spatial.boot_handoff_blocked = lambda: True
+        bundle.spatial.preparation_recoverable = lambda: True
+        br = BootRemote(bundle, enabled=True)
+
+        self.assertFalse(br.attempt())
+        self.assertEqual(br.info()['state'], 'waiting')
+        self.assertEqual(br.info()['stage'], 'waiting_for_transition')
+        bundle.chassis.enable_remote_for_boot.assert_not_called()
+
+        bundle._transition = None
+        self.assertTrue(br.attempt())
+        self.assertEqual(br.info()['state'], 'ready')
+        bundle.chassis.enable_remote_for_boot.assert_called_once_with()
 
 
 if __name__ == '__main__':
