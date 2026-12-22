@@ -48,15 +48,15 @@ The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the work
 
 They are fitted to the traces of the robot moves of 2026-12-21 (`release.261222.7f2f2f6`) together with the start detection below, and reproduce the localization travel of the 1 m/s, 0.2 m/s and 90°/s moves within 5 %:
 
-| Move | Localization | Tape / protractor |
+| Move | Localization | Tape / by eye |
 |---|---|---|
 | 1 m/s × 1 s forward | 92.2 cm | 91 cm |
 | 1 m/s × 1 s left | 117.5 cm | 118 cm |
 | 0.2 m/s × 5 s forward | 104.8 cm | 103 cm |
-| 90°/s × 1 s left | 86.9° | 95° |
+| 90°/s × 1 s left | 86.9° | about 95° |
 | 90°/s × 1 s right | 81.2° | not measured |
 
-`backward` and `right` have no run of their own and take the opposite direction's values. The default `error` entries are 3 cm at 0.2 m/s forward, where the base overshoots its speed at first, and 8.5° at 90°/s for both turns: the protractor read 95° and 135° where localization reported 86.9° and 126.1°. Which of the two is right is not settled; if localization is, set the turns' `error` to `[]`. Until then `error` in the result of a turn, which is localization's, shows about −8.5° when the protractor reads the requested angle.
+`backward` and `right` have no run of their own and take the opposite direction's values. The only default `error` entry is 3 cm at 0.2 m/s forward, where the base overshoots its speed at first. Turns are calibrated to localization; the angles in the table's last column were judged by eye.
 
 **Measured error.** `error: [[speed, error], ...]` per direction holds what was measured on the floor at a commanded speed: measured minus requested travel, in m or degrees, positive when the base went too far. It is taken off the travel before the time is computed: interpolated between speeds, proportional to the speed below the first point, constant above the last, and never more than half the travel. If a repeat still shows an error, add it to the entry.
 
@@ -92,7 +92,7 @@ Terminal ACP results and `info.last_move` include:
 - the container log has one `trace <source> time:progress …` line per pose source and move (20 Hz at most, first and last 8 s; seconds since the first command, metres or degrees along the move), written after the base has been released;
 - `settled` (still within 3 mm / 0.3° for 0.4 s, at most 6 s), `expected_peak_speed`, `peak_speed` and `coast` along the move (m, m/s or degrees, degrees/s), `commands_sent`, `max_command_gap_s`, `stop_confirmed`.
 
-An external tape or protractor measurement remains the acceptance reference.
+A tape measurement remains the acceptance reference for travel; judge angles by localization or an instrument, not by eye.
 
 ## Chassis prerequisites
 

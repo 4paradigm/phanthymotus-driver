@@ -43,11 +43,10 @@ MOVE_MAX_DURATION_S = MOVE_COMPLETION_TIMEOUT_S - 2 * STOP_GRACE_S - OVERHEAD_S 
 # 2026-12-21 (1 m/s x 1 s forward and left, 90 deg/s x 1 s both ways, 0.2 m/s x 5 s, 2-10 deg/s x 1 s).
 # error = [[speed, error], ...]: measured minus requested travel (m or deg) at a commanded speed,
 # ascending; it is compensated. Forward: 0.2 m/s overshoots its speed at first and gains 3 cm.
-# Turns: the protractor read 8 to 9 deg more than localization in both turns measured that day.
 # Backward takes the forward values, right the left ones.
 _STRAIGHT = {"scale": 1.0, "accel": 0.365, "decel": 1.35, "lag_s": 0.32, "error": [[0.2, 0.03], [1.0, 0.0]]}
 _LATERAL = {"scale": 1.0, "accel": 0.36, "decel": 1.35, "lag_s": 0.35, "error": []}
-_TURN = {"scale": 1.08, "accel": 50.0, "decel": 380.0, "lag_s": 0.42, "error": [[90.0, 8.5]]}
+_TURN = {"scale": 1.08, "accel": 50.0, "decel": 380.0, "lag_s": 0.42, "error": []}
 CALIBRATION = {"forward": _STRAIGHT, "backward": _STRAIGHT, "left": _LATERAL, "right": _LATERAL,
                "turn_left": _TURN, "turn_right": _TURN}
 CALIBRATION_ENV = "HELIOS_BASE_DRIVE_CALIBRATION"
