@@ -44,6 +44,7 @@ JUMP_INTERVALS_S = 0.3  # pose jump limit widened by this much travel at the com
 SETTLE_M, SETTLE_RAD = 0.003, math.radians(0.3)
 SETTLE_WINDOW_S, SETTLE_LIMIT_S = 0.4, 6.0  # 3 m/s coasts several seconds
 TRACE_PERIOD_S, TRACE_SAMPLES = 0.05, 160  # logged for calibration: first and last 8 s of a move
+TRACE_LINE_BYTES = 3500  # split longer traces: common.logsafe cuts a record at about 4 KB
 
 # axis, unit direction (linear) or sign (angular), calibration direction, command time from the
 # start, the highest speed the base should reach, the cruise speed and the ramp (SI, radians).
@@ -252,14 +253,23 @@ class OpenLoop:
             (head if len(head) < TRACE_SAMPLES else tail).append((at, self._progress(relative(origin, sample[:3]))))
 
     def trace_lines(self):
-        """One "time:progress" line per source, in s since the first command and m or degrees."""
+        """"time:progress" lines per source, in s since the first command and m or degrees."""
         scale = 1.0 if self.plan.axis == "linear" else math.degrees(1)
-        lines = [f"trace {source} " + " ".join(f"{t:.2f}:{p * scale:.3f}" for t, p in [*head, *tail])
-                 for source, (head, tail) in self.trace.items()]
+        traces = {source: [f"{t:.2f}:{p * scale:.3f}" for t, p in [*head, *tail]]
+                  for source, (head, tail) in self.trace.items()}
         if self.seen:
-            lines.append("trace exceptions " + " ".join(
-                f"{t:.2f}:{level}:" + ",".join(f"{m}/{c}" for m, c in sorted(codes))
-                for t, level, codes in self.seen))
+            traces["exceptions"] = [
+                f"{t:.2f}:{level}:" + (",".join(f"{m}/{c}" for m, c in sorted(codes)) or "none")
+                for t, level, codes in self.seen]
+        lines = []
+        for source, entries in traces.items():
+            line = f"trace {source}"
+            for entry in entries:
+                if len(line) + 1 + len(entry) > TRACE_LINE_BYTES:  # ASCII only
+                    lines.append(line)
+                    line = f"trace {source}"
+                line += " " + entry
+            lines.append(line)
         return lines
 
     def _step(self, at, progress):

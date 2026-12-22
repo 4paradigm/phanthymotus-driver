@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from common import logsafe
 from rokae.helios import base_drive_worker as bd
 from rokae.helios import relative_move_worker as shared
 from rokae.helios.chassis_move import CALIBRATION, MOVE_MAX_DURATION_S, HeliosChassisMove
@@ -346,6 +347,31 @@ def test_the_trace_of_a_long_move_is_bounded():
     head, tail = loop.trace["odometry"]
     assert (len(head), len(tail)) == (bd.TRACE_SAMPLES, bd.TRACE_SAMPLES)
     assert head[0][0] < 0.1 and tail[-1][0] > 59
+
+
+@pytest.mark.parametrize("move", [dict(vx=1.0, duration=300), dict(vyaw=90, duration=300)], ids=str)
+def test_a_long_trace_reaches_the_log_uncut(move):
+    # common.logsafe cuts a longer record without failing, and the braking is at its end.
+    sim, state = Sim(), {}
+
+    def codes():  # an exception that keeps toggling makes a long line too
+        state["n"] = state.get("n", 0) + 1
+        return 0, {(116, 1), (122, 2), (2, 7)} if state["n"] // 20 % 2 else set()
+
+    loop = bd.OpenLoop(sim.feedback, sim.send, lambda waking=False: None, threading.Event(), move.get("vx", 0), 0,
+                       move.get("vyaw", 0), move["duration"], BASE, clock=lambda: sim.now, sleep=sim.sleep,
+                       codes=codes)
+    loop.run(1000)
+    lines = [f"[base_drive pid=4194304] {line}" for line in loop.trace_lines()]
+    assert max(len(line.encode()) for line in lines) <= logsafe.MAX_LINE_BYTES
+    entries = {}
+    for line in lines:
+        entries.setdefault(line.split()[3], []).extend(line.split()[4:])
+    head, tail = loop.trace["odometry"]
+    assert len(entries["odometry"]) == len(head) + len(tail) == 2 * bd.TRACE_SAMPLES
+    assert float(entries["odometry"][-1].split(":")[0]) == pytest.approx(tail[-1][0], abs=0.01)
+    assert len(entries["exceptions"]) == len(loop.seen) > 100
+    assert {entry.split(":", 1)[1] for entry in entries["exceptions"]} == {"0:none", "0:2/7,116/1,122/2"}
 
 
 def test_the_log_names_the_exceptions_during_the_move_and_the_end_of_settling():
