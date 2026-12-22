@@ -16,7 +16,7 @@
 | `arm_control` | actuator | move自定义目标、reset复位并自动校验；ACP完成通知 | 无 |
 | `move_head` | actuator | 俯仰-60～45°（上正）、偏航-88～88°（自身左正）绝对目标；ACP确认到位 | 无 |
 | `head_visual_follow` | actuator | 平滑人物跟随；不跟随模式含暂停与头部复位；ACP会话跟踪 | 左侧输入 `/limx_tron2/camera/objects`（data/json） |
-| `rua` | actuator | `run`/`status`/`cancel` 管理单个最新任务，与独立子进程 Web（`0.0.0.0:15795`）共享状态 | 无 |
+| `rua` | actuator | `run`/`status`/`cancel` 管理当前任务，与独立子进程 Web（`0.0.0.0:15795`，含模型/操控/RUA/Harness/工具与 `/mcp`/采集六模块）共享状态 | 无 |
 | `model` | resource | 随DACH/WF/SF构型选择官方URDF，供平台自动加载 | 无 |
 
 夹爪卡片说明见 [夹爪卡片使用说明](GRIPPER.md)。只填写side（left/right）、opening_mm（0至85mm）、speed、force；没有action/close/recover选项。驱动按底层值=毫米数×94/85名义换算，0mm闭合。非法输入在占用任务和发送前拒绝，两侧独立管理；合法指令仍保留未到位或断连保护。

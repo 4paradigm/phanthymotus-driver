@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 import sys
 import time
@@ -13,12 +14,13 @@ from . import HOST, PORT
 LOG = logging.getLogger('tron2.rua')
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 
-STARTUP_TIMEOUT = 10.0
+STARTUP_TIMEOUT = 15.0
 STARTUP_POLL = 0.15
 HEALTH_INTERVAL = 2.0
+HEALTH_TIMEOUT = 2.0
 MAX_HEALTH_FAILURES = 2
-REQUEST_TIMEOUT = 3.0
-STOP_TIMEOUT = 3.0
+REQUEST_TIMEOUT = 8.0
+STOP_TIMEOUT = 5.0
 RESTART_DELAY = 2.0
 
 
@@ -27,11 +29,13 @@ class Runtime:
 
     def __init__(self, host=HOST, port=PORT, *,
                  health_interval=HEALTH_INTERVAL,
-                 restart_delay=RESTART_DELAY):
+                 restart_delay=RESTART_DELAY,
+                 env=None):
         self.host = host
         self.port = port
         self.health_interval = health_interval
         self.restart_delay = restart_delay
+        self._env = env
         self._base_url = f'http://127.0.0.1:{port}'
         self._session = None
         self._process = None
@@ -106,11 +110,13 @@ class Runtime:
                 self._session = None
 
     async def _run_once(self):
+        env = {**os.environ, **self._env} if self._env else None
         process = await asyncio.create_subprocess_exec(
             sys.executable, '-m', 'rua',
             '--host', self.host,
             '--port', str(self.port),
             cwd=str(PACKAGE_ROOT),
+            env=env,
         )
         self._process = process
         exited = asyncio.create_task(process.wait())
@@ -130,7 +136,10 @@ class Runtime:
 
     async def _probe(self, expected_pid):
         try:
-            async with self._session.get(self._base_url + '/api/health') as response:
+            async with self._session.get(
+                self._base_url + '/api/health',
+                timeout=aiohttp.ClientTimeout(total=HEALTH_TIMEOUT),
+            ) as response:
                 if response.status != 200:
                     return False
                 data = await response.json()
@@ -188,7 +197,7 @@ class Runtime:
             ) as response:
                 data = await response.json()
                 if response.status >= 400:
-                    raise ValueError(data.get('error', f'RUA HTTP {response.status}'))
+                    raise ValueError(data.get('error') or data.get('detail') or f'RUA HTTP {response.status}')
                 return data
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise ValueError('RUA 服务暂时不可用') from exc

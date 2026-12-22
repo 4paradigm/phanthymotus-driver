@@ -1,0 +1,14 @@
+*{box-sizing:border-box}
+body{margin:0;color:#182637;background:#f5f7fa;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+header{background:#122135;color:white}
+.bar,main{width:min(1256px,94%);margin-inline:auto}
+.bar,.brand,nav,nav a{display:flex;align-items:center}
+.bar{height:65px;gap:35px}
+.brand{font-weight:750;font-size:21px;gap:10px;letter-spacing:.6px}
+nav{height:100%;overflow-x:auto;gap:24px}
+nav a{padding:3px 5px 0;color:#c2cfdf;text-decoration:none;border-bottom:3px solid transparent;height:100%;white-space:nowrap;font-weight:550}
+nav a[aria-current]{color:#fff;border-color:#56ddc1}
+.stage{margin-left:auto;color:#b9c9dd;border:1px solid #425165;border-radius:5px;padding:2px 9px;font:12px monospace}
+#notice{text-align:center;margin-top:4em}
+main{padding:34px 0 56px}
+@media(max-width:680px){.bar,main{width:92%}main{padding-top:22px}.bar{height:57px;gap:25px}}

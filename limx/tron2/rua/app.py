@@ -1,62 +1,54 @@
-"""Standalone RUA Web application (minimal shell)."""
+"""Composition root for the standalone RUA subprocess.
+
+Only explicitly installed modules receive routes and Web tabs.
+Every cross-module link is wired here via dependency injection.
+"""
+
+from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Optional
 
-from aiohttp import web
-
-
-class TaskService:
-    """In-memory single-conversation state owned by the RUA subprocess."""
-
-    def __init__(self):
-        self.instruction = ''
-
-    def status(self):
-        return {
-            'state': 'running' if self.instruction else 'idle',
-            'instruction': self.instruction,
-        }
-
-    def run(self, instruction):
-        text = instruction.strip() if isinstance(instruction, str) else ''
-        if not text:
-            raise ValueError('请填写任务指令')
-        self.instruction = text
-        return self.status()
-
-    def cancel(self):
-        self.instruction = ''
-        return self.status()
+from .core.module import create_shell
+from .motus_bridge import create_motus_router
+from .modules.agent import Agent
+from .modules.harness import Harness
+from .modules.models import ModelService, Store, install as install_models
+from .modules.recorder import Recorder
+from .modules.robot import AppConfig, Robot
+from .modules.robot.actions import create_actions
+from .modules.tools import Tools
 
 
-def create_app(service=None):
-    service = service or TaskService()
-    app = web.Application()
+def default_data_dir() -> Path:
+    raw = os.environ.get('TRON2_RUA_DATA_DIR') or os.environ.get('RUA_DATA_DIR')
+    if raw:
+        return Path(raw)
+    return Path(__file__).resolve().parent / 'data'
 
-    async def index(_request):
-        return web.FileResponse(Path(__file__).with_name('index.html'))
 
-    async def health(_request):
-        return web.json_response({'ready': True, 'pid': os.getpid()})
+def create_app(data_dir: Optional[Path] = None, *, robot_config: Optional[AppConfig] = None):
+    root = Path(data_dir) if data_dir is not None else default_data_dir()
+    root.mkdir(parents=True, exist_ok=True)
 
-    async def status(_request):
-        return web.json_response(service.status())
+    models = ModelService(Store(root / 'models'))
+    robot = Robot(robot_config or AppConfig.from_env(), root / 'robot')
+    actions = create_actions(robot)
+    recorder = Recorder(root / 'recorder', robot.controller, robot.bridge)
+    actions.set_transfer_recorder(recorder.upper)
+    harness = Harness(root / 'harness', models, actions)
+    agent = Agent(root / 'agent', harness.snapshot, models, robot.controller, actions)
+    tools = Tools(actions, robot.controller)
 
-    async def run(request):
-        try:
-            body = await request.json()
-            data = service.run(body.get('instruction'))
-        except (ValueError, AttributeError) as exc:
-            return web.json_response({'error': str(exc)}, status=400)
-        return web.json_response(data)
-
-    async def cancel(_request):
-        return web.json_response(service.cancel())
-
-    app.router.add_get('/', index)
-    app.router.add_get('/api/health', health)
-    app.router.add_get('/api/status', status)
-    app.router.add_post('/api/run', run)
-    app.router.add_post('/api/cancel', cancel)
+    app = create_shell([
+        install_models(root / 'models', models),
+        robot.module(),
+        agent.module(),
+        harness.module(),
+        tools.module(),
+        recorder.module(),
+    ])
+    app.include_router(create_motus_router(agent.runtime))
+    app.add_api_route('/mcp', tools.rpc, methods=['POST'])
     return app

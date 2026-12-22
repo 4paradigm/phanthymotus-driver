@@ -1,0 +1,128 @@
+<div class="heading">
+  <h1>模型接入</h1>
+  <button class="primary" id="add"><i data-icon="plus"></i>添加模型</button>
+</div>
+<div class="layout">
+  <aside>
+    <div class="subhead"><h2>模型列表 <span id="count"></span></h2>
+      <button class="icon" title="刷新列表" aria-label="刷新列表" id="refresh"><i data-icon="refresh"></i></button>
+    </div>
+    <div id="list"></div>
+  </aside>
+  <div id="empty" hidden>还没有模型配置。点击「添加模型」开始。</div>
+  <div class="panel" hidden>
+    <section class="summary">
+      <div class="row first">
+        <div class="row"><span class="symbol" id="mark"></span>
+          <div><div class="name"><h2 id="title"></h2><span class="tag" id="current">默认</span></div><code id="model"></code></div>
+        </div>
+        <div class="row actions">
+          <button id="test"><i data-icon="pulse"></i><span>测试连接</span></button>
+          <button id="default">设为默认</button>
+          <button id="edit"><i data-icon="edit"></i>编辑</button>
+          <button id="delete" class="icon" title="删除模型" aria-label="删除模型"><i data-icon="trash"></i></button>
+        </div>
+      </div>
+      <dl>
+        <div><dt>接口协议</dt><dd id="protocol"></dd></div>
+        <div><dt>推理等级</dt><dd id="effort"></dd></div>
+        <div><dt>本次输出上限</dt><dd id="tokens"></dd></div>
+        <div><dt>请求超时</dt><dd id="timeout"></dd></div>
+      </dl>
+      <p class="muted" id="extraSettings" hidden></p>
+      <div class="capabilities">
+        <div class="subhead"><h3>模型能力</h3><div class="row"><span class="muted" id="capStatus" role="status"></span>
+          <button class="icon" id="fetchCaps" aria-label="刷新模型能力" title="刷新模型能力"><i data-icon="refresh"></i></button></div></div>
+        <div id="capSummary"></div>
+      </div>
+    </section>
+    <section class="play">
+      <div class="subhead"><h2>模型试调</h2><span class="muted">单次请求 · 不保留对话</span></div>
+      <div class="composer">
+        <textarea id="prompt" aria-label="输入提示词" maxlength="16000" placeholder="输入提示词，或添加一张图片进行多模态测试…"></textarea>
+        <div id="attachment" hidden><img alt="图片预览"><span></span><button id="remove" class="icon" aria-label="移除图片"><i data-icon="x"></i></button></div>
+        <div class="row">
+          <input hidden type="file" id="file" accept="image/jpeg,image/png,image/webp">
+          <button class="link" id="attach"><i data-icon="image"></i>添加图片</button>
+          <div class="row"><kbd>⌘ / Ctrl + Enter</kbd>
+            <button class="primary" id="send"><i data-icon="send"></i><span>发送</span></button>
+          </div>
+        </div>
+      </div>
+      <div class="response" aria-live="polite">
+        <div class="subhead"><h3>响应结果</h3><span id="metrics"></span></div>
+        <div id="answer" class="muted">等待请求</div>
+      </div>
+    </section>
+  </div>
+</div>
+<p role="status" id="toast" hidden></p>
+<dialog id="editor">
+  <form autocomplete="off">
+    <div class="subhead"><h2 id="editTitle"></h2><button type="button" class="icon cancel" aria-label="关闭"><i data-icon="x"></i></button></div>
+    <div class="form-content">
+      <div class="split connection">
+        <label>配置名称<input name="name" maxlength="256" required placeholder="例如  桌面操作 · 快速推理"></label>
+        <label>Base URL<input name="base_url" type="url" required maxlength="1024" placeholder="https://api.example.com" spellcheck="false"></label>
+        <div class="combo">
+          <div class="field-heading">
+            <label for="modelInput">Model Name</label>
+            <button id="discover" class="link" type="button"><i data-icon="refresh"></i><span id="discoverLabel">获取模型</span></button>
+          </div>
+          <div class="input-row">
+            <input id="modelInput" name="model" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="choices" maxlength="256" required spellcheck="false" placeholder="搜索模型或手动输入 ID">
+            <button type="button" id="showModels" class="icon" title="选择模型" aria-label="选择模型"><i data-icon="down"></i></button>
+          </div>
+          <div id="choices" role="listbox" aria-label="网关模型" hidden></div>
+        </div>
+        <label>API Key<input name="api_key" type="password" autocomplete="new-password" maxlength="1024" placeholder="输入网关密钥" required></label>
+        <span class="muted" id="catalogStatus" role="status"></span>
+      </div>
+      <div class="split">
+        <div class="choice">
+          <div class="field-heading"><label for="protocolInput">接口协议</label><button type="button" class="link" id="autoProtocol">自动选择</button></div>
+          <div class="protocol-field"><span id="providerIcon" class="symbol"></span>
+            <select name="protocol" id="protocolInput" required>
+              <option value="" disabled>请选择协议</option>
+              <option value="responses">OpenAI Responses</option>
+              <option value="messages">Anthropic Messages</option>
+            </select>
+          </div>
+          <small id="protocolHint"></small>
+        </div>
+        <label>推理等级<select name="effort"></select><small id="effortHint"></small></label>
+        <div class="choice">
+          <div class="field-heading"><label for="limitInput">最大输出 Token</label><button type="button" class="link" id="useLimit" hidden>使用上限</button></div>
+          <input name="max_tokens" id="limitInput" type="number" min="32" max="256000" value="32000" required>
+        </div>
+        <label>请求超时（秒）<input name="timeout_s" type="number" min="5" max="3600" value="600" required></label>
+      </div>
+      <p id="limitHint" class="warning" hidden></p>
+      <div id="editCaps" class="capabilities" hidden></div>
+      <details id="advanced">
+        <summary>高级参数<span class="muted" id="advancedSummary"></span></summary>
+        <div class="split">
+          <label data-for="responses">回答详略<select name="verbosity">
+            <option value="">跟随模型</option><option value="low">简洁 · low</option><option value="medium">适中 · medium</option><option value="high">详细 · high</option>
+          </select></label>
+          <label data-for="responses">图像细节<select name="image_detail">
+            <option value="">跟随模型</option><option value="auto">自动 · auto</option><option value="low">低 · low</option><option value="high">高 · high</option><option value="original">原始 · original</option>
+          </select></label>
+          <label data-for="messages">思考模式<select name="thinking"></select></label>
+          <label id="budgetRow" hidden>思考预算 Token<input name="budget_tokens" type="number" min="1024" value="4096" required></label>
+          <label>服务等级<select name="service_tier"></select></label>
+          <label>采样方式<select name="sampler"></select></label>
+          <label id="valueRow" hidden>采样值<input name="value" type="number" min="0" max="1" step="any" placeholder="0 – 1"></label>
+        </div>
+        <label>系统提示词<textarea name="system_prompt" rows="3" maxlength="16000" placeholder="可选，随模型请求发送"></textarea></label>
+      </details>
+    </div>
+    <div role="alert" class="error" id="formError"></div>
+    <footer><button type="button" class="cancel">取消</button><button class="primary">保存配置</button></footer>
+  </form>
+</dialog>
+<dialog id="confirm">
+  <h2 id="confirmTitle"></h2>
+  <p id="description"></p>
+  <footer><button class="cancel">取消</button><button id="destroy">确认删除</button></footer>
+</dialog>
