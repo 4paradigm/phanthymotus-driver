@@ -94,8 +94,8 @@ class _FrontFrames:
     """FrameSource over ``S10Nodes.front_camera_frame()``.
 
     ``take_frame`` holds the front lane while it waits, so a photo works with
-    no canvas preview open. Only a frame published after the wait began, or a
-    fresh frame of the current undistortion generation, is accepted.
+    no canvas preview open. A frame is accepted when it is at most
+    ``max_age_s`` old and was made under the current undistortion generation.
     """
 
     def __init__(self, nodes, max_age_s, wait_s, clock=time.monotonic, sleep=time.sleep):
@@ -104,7 +104,6 @@ class _FrontFrames:
         self._wait_s = float(wait_s)
         self._clock = clock
         self._sleep = sleep
-        self.last_frame = None
 
     def _generation(self):
         controller = getattr(self._nodes, "camera_undistortion", None)
@@ -133,14 +132,19 @@ class _FrontFrames:
         owner = _owner_token()
         try:
             if acquire is not None:
-                acquire(LANE, owner)
+                # S10Nodes.acquire_camera returns False for a lane with no
+                # RTSP URL or with media_workers off; waiting frame_wait_s for
+                # a frame that can never come would misreport a config error
+                # as a slow stream.
+                if acquire(LANE, owner) is False:
+                    raise sa.FrameUnavailable(
+                        f"前置相机 {LANE} 未配置 RTSP 流或媒体拉流未开启，无法获取画面")
                 held = True
             deadline = self._clock() + self._wait_s
             while True:
                 current = self._current()
                 if current is not None:
                     data, age = current
-                    self.last_frame = data
                     return sa.Frame(data, age)
                 if self._clock() >= deadline:
                     raise sa.FrameUnavailable(
@@ -158,6 +162,32 @@ class _FrontFrames:
         if current is not None:
             info["frame_age_s"] = round(current[1], 2)
         return info
+
+
+class _OneShotFrames:
+    """FrameSource for one photo: wraps one take from the real source and
+    keeps the frame handed out on this per-call object.
+
+    ``save_photo`` calls ``take_frame`` only after its name checks pass, so a
+    rejected name still never touches the camera; holding the frame per call
+    (not on the shared ``_FrontFrames``) keeps a concurrent photo from
+    changing the dimensions reported for this file.
+    """
+
+    def __init__(self, source):
+        self._source = source
+        self.frame = None
+        self._taken = False
+
+    def take_frame(self):
+        if self._taken:
+            raise sa.FrameUnavailable("frame already consumed")
+        self._taken = True
+        self.frame = self._source.take_frame()
+        return self.frame
+
+    def frame_info(self):
+        return self._source.frame_info()
 
 
 class S10VisionCapturePlugin:
@@ -234,10 +264,11 @@ class S10VisionCapturePlugin:
     # -- photos --
 
     def _capture_photo(self, args):
-        result = sa.save_photo(self._source, self._output_dir, args.get("image_name"),
+        source = _OneShotFrames(self._source)
+        result = sa.save_photo(source, self._output_dir, args.get("image_name"),
                                photo_name=args.get("photo_name"), auto_prefix=AUTO_PREFIX)
         if result.get("ok"):
-            dims = jpeg_dimensions(self._source.last_frame)
+            dims = jpeg_dimensions(source.frame.data)
             if dims:
                 result["image_width"], result["image_height"] = dims
             result["camera"] = LANE

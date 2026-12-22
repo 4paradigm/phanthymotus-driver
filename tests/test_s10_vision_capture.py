@@ -32,7 +32,7 @@ from common import snapshot_archive as sa  # noqa: E402
 from deep_robotics.s10_pro import av_recording, media_collect  # noqa: E402
 from deep_robotics.s10_pro.domain_bridge import CoreBridge  # noqa: E402
 from deep_robotics.s10_pro.vision_capture import (  # noqa: E402
-    ACTIONS, LANE, OWNER, S10VisionCapturePlugin)
+    ACTIONS, PROPERTIES, LANE, OWNER, S10VisionCapturePlugin)
 
 
 def _ours(owner):
@@ -100,14 +100,16 @@ class FakeNodes:
     def acquire_camera(self, lane, owner="card"):
         self.events.append(("acquire", lane, owner))
         self.owners.add((lane, owner))
+        return True
 
     def release_camera(self, lane, owner="card"):
         self.events.append(("release", lane, owner))
         if (lane, owner) not in self.owners:
-            return
+            return False
         self.owners.discard((lane, owner))
         if not self.camera_active(lane):
             self.pull_stops += 1
+        return True
 
     def camera_active(self, lane):
         return any(item[0] == lane for item in self.owners)
@@ -152,13 +154,40 @@ def test_tool_schema_and_dispatch_come_from_one_table(tmp_path):
     assert schema["x-completion"] == {"actions": ["record_video"], "timeout": 55}
     for spec in schema["x-action-params"].values():
         assert set(spec["params"]) <= set(schema["properties"])
+    assert plugin.dispatch("start", {}) == {"ok": True, "state": "ready"}
 
 
-def test_action_names_match_the_a3_card():
+def _a3_contract():
+    """ACTIONS and PROPERTIES of the A3 card, read as literals (no ROS import)."""
+    import ast
+    tree = ast.parse((ROOT / "agibot" / "A3" / "vision_capture.py").read_text())
+    tables = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id in ("ACTIONS", "PROPERTIES")):
+            if node.targets[0].id == "PROPERTIES":
+                # "action" carries a computed enum; the rest are literals.
+                node.value.keys, node.value.values = zip(*[
+                    (k, v) for k, v in zip(node.value.keys, node.value.values)
+                    if k.value != "action"])
+            tables[node.targets[0].id] = ast.literal_eval(node.value)
+    return tables["ACTIONS"], tables["PROPERTIES"]
+
+
+def test_action_contract_matches_the_a3_card():
     """A skill calls every robot's vision_capture the same way."""
-    a3 = (ROOT / "agibot" / "A3" / "vision_capture.py").read_text()
-    for action in ACTIONS:
-        assert f'"{action}"' in a3
+    a3_actions, a3_properties = _a3_contract()
+    assert list(ACTIONS) == list(a3_actions)
+    for action, spec in ACTIONS.items():
+        assert spec["params"] == a3_actions[action]["params"], action
+        assert spec["handler"] == a3_actions[action]["handler"], action
+    for name, schema in PROPERTIES.items():
+        if name == "action":
+            continue
+        a3 = a3_properties[name]
+        assert (schema["type"], schema.get("default"), schema.get("deprecated")) == \
+            (a3["type"], a3.get("default"), a3.get("deprecated")), name
 
 
 def test_dispatch_rejects_unknown_actions_and_arguments(tmp_path):
@@ -199,11 +228,11 @@ def test_build_plugins_registers_the_card_and_marketplace_lists_it(monkeypatch):
     assert "vision_capture" not in names_of(device.build_plugins(config))
 
 
-def test_dockerfile_ships_the_card_modules():
+def test_dockerfile_installs_the_encoders():
+    # Module copies are checked by tests/test_dockerfile_copies.py (import graph);
+    # this pins the apt packages the recorder shells out to.
     dockerfile = (DRIVER / "Dockerfile").read_text()
-    for name in ("vision_capture.py", "av_recording.py", "media_collect.py"):
-        assert name in dockerfile
-    assert "libx264" in dockerfile
+    assert "ffmpeg" in dockerfile and "libx264" in dockerfile
 
 
 # -- bridge taps -------------------------------------------------------------------
@@ -278,6 +307,44 @@ def test_capture_photo_without_ros_runtime_is_a_structured_error(tmp_path):
     assert plugin.dispatch("capture_photo", {})["code"] == "CAMERA_UNAVAILABLE"
     assert plugin.dispatch("record_video", {})["code"] == "CAMERA_UNAVAILABLE"
     assert plugin.dispatch("info", {})["ok"]
+
+
+def test_capture_photo_fails_fast_when_the_front_stream_is_unconfigured(tmp_path):
+    """acquire_camera returning False is a config error, not a slow stream."""
+    nodes = FakeNodes()
+    nodes.acquire_camera = lambda lane, owner="card": False
+    nodes.set_frame(_jpeg())  # even a cached frame must not be used
+    plugin, _ = _plugin(tmp_path, nodes, frame_wait_s=5.0)
+    started = time.monotonic()
+    result = plugin.dispatch("capture_photo", {})
+    assert time.monotonic() - started < 1.0  # did not sit out frame_wait_s
+    assert result["code"] == "CAMERA_UNAVAILABLE"
+    assert "RTSP" in result["message"] and "camera_front" in result["message"]
+    assert not nodes.owners and nodes.events == []
+    assert plugin.dispatch("info", {})["last_capture"]["status"] == "error"
+
+
+def test_photo_dimensions_come_from_the_saved_frame(tmp_path, monkeypatch):
+    """A concurrent capture must not change the size reported for this file."""
+    nodes = FakeNodes()
+    small, big = _jpeg(320, 180), _jpeg(640, 360)
+    nodes.set_frame(small)
+    plugin, _ = _plugin(tmp_path, nodes)
+    original = sa.save_photo
+
+    def racing_save(source, output_dir, image_name=None, **kwargs):
+        result = original(source, output_dir, image_name, **kwargs)
+        if image_name == "first":
+            # Another photo finishes between this save and its reply.
+            nodes.set_frame(big)
+            plugin.dispatch("capture_photo", {"image_name": "second"})
+        return result
+
+    monkeypatch.setattr(sa, "save_photo", racing_save)
+    first = plugin.dispatch("capture_photo", {"image_name": "first"})
+    assert first["ok"], first
+    assert (first["image_width"], first["image_height"]) == (320, 180)
+    assert Path(first["file_path"]).read_bytes() == small
 
 
 def test_list_delete_and_info(tmp_path):

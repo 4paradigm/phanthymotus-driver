@@ -16,8 +16,9 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Users today: agibot/A3 only. With a single adapter the seam is still hypothetical;
-it becomes real when a second driver's card adopts it.
+Several drivers' cards use this module (grep for ``snapshot_archive``). The
+``vision_capture`` recording core is still copied per driver; lifting it in
+beside this module is tracked in #999.
 """
 
 from __future__ import annotations
