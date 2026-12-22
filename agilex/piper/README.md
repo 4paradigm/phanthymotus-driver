@@ -243,7 +243,10 @@ Configure an `ext_camera` card for the fixed overhead camera and select its
 RGB channel. Connect the card's `image/jpeg` output to `scene_inspect`.
 Scene Inspect subscribes to the topic Core supplies through that canvas link. Start the canvas and call `inspect` to read one recent
 frame. The tool returns a timestamp, image dimensions and detected red,
-yellow, green and blue blocks. Each object ID is scoped to that observation.
+yellow, green and blue blocks. Each object ID is scoped to that observation. Decision Core can call
+`resolve_object` with the selected ID to retrieve its structured result
+without emitting a second text message. Inspect again after the scene
+changes. IDs from a previous inspection or camera session are rejected.
 The text summary is published once per inspection on
 `/<namespace>/piper/scene_inspect/text` (ROS2 `std_msgs/msg/String`,
 canvas format `text/plain`) for diagnostics or a compatible Decision Core

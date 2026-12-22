@@ -1,4 +1,5 @@
 """Read-only inspection of coloured tabletop blocks from a bound RGB camera."""
+from copy import deepcopy
 import threading
 import time
 from uuid import uuid4
@@ -77,11 +78,14 @@ class SceneInspect:
         self.transport = None
         self.source = None
         self.frame = None
+        self.observation = None
         self.generation = 0
 
     def get_tools(self):
         schema = action_schema({'inspect': ([], 'Inspect the latest overhead RGB frame.'),
-                                'info': ([], 'Read source and stream status.')}, {})
+                                'resolve_object': (['object_id'], 'Read a target from the latest inspection.'),
+                                'info': ([], 'Read source and stream status.')},
+                               {'object_id': {'type': 'string', 'description': 'ID returned by inspect.'}})
         return [tool('scene_inspect', 'processor',
                      'Inspect red, yellow, green and blue blocks in an overhead RGB image.',
                      schema, topic_in=[{'format': 'image/jpeg'}], topic_out=self.topics)]
@@ -116,7 +120,7 @@ class SceneInspect:
         with self.lock:
             self.generation += 1
             transport, self.transport = self.transport, None
-            self.source = self.frame = None
+            self.source = self.frame = self.observation = None
             if transport is not None:
                 transport.close()
             return self.info()
@@ -148,16 +152,35 @@ class SceneInspect:
             x, y = item['center_px']
             lines.append(f'{COLOR_NAMES[item["color"]]}方块 {item["object_id"]}，中心像素 ({x:.1f}, {y:.1f})')
         text = '顶视相机观察：' + ('；'.join(lines) if lines else '未检测到四色方块。')
+        result = {'observation_id': observation_id, 'timestamp_ms': stamp or None,
+                  'image_size_px': [image.shape[1], image.shape[0]], 'objects': objects, 'text': text}
         with self.lock:
             if generation != self.generation or self.transport is None:
                 raise RuntimeError('Camera binding changed during inspection.')
             self.transport.publish(text)
-        return {'observation_id': observation_id, 'timestamp_ms': stamp or None,
-                'image_size_px': [image.shape[1], image.shape[0]], 'objects': objects, 'text': text}
+            self.observation = deepcopy(result)
+        return result
+
+    def resolve_object(self, object_id):
+        with self.lock:
+            observation = self.observation
+            if observation is not None:
+                for item in observation['objects']:
+                    if item['object_id'] == object_id:
+                        return deepcopy({
+                            'observation_id': observation['observation_id'],
+                            'timestamp_ms': observation['timestamp_ms'],
+                            'image_size_px': observation['image_size_px'],
+                            'input_topic': self.source,
+                            'object': item,
+                        })
+        raise ValueError('Unknown object_id for the latest observation. Run inspect and choose an object again.')
 
     def dispatch(self, action, args):
         if action == 'start':
             return self._bind(args.get('input_topic'))
+        if action == 'resolve_object':
+            return self.resolve_object(args.get('object_id'))
         if action in {'stop', 'info', 'inspect'}:
             return getattr(self, action)()
         raise ValueError('Unsupported Scene Inspect action.')

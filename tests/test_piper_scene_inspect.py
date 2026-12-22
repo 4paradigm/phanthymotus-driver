@@ -54,6 +54,15 @@ class SceneInspectTests(unittest.TestCase):
         self.assertEqual(len({entry['object_id'] for entry in result['objects']}), 4)
         self.assertEqual(transport.messages, [result['text']])
         self.assertIn('黄色方块', result['text'])
+        red = next(item for item in result['objects'] if item['color'] == 'red')
+        args = {'action': 'resolve_object', 'object_id': red['object_id']}
+        target = bundle.dispatch('scene_inspect', args)
+        self.assertEqual(target['object'], red)
+        self.assertEqual(target['input_topic'], source)
+        self.assertEqual(transport.messages, [result['text']])
+        bundle.dispatch('scene_inspect', {'action': 'inspect'})
+        with self.assertRaisesRegex(ValueError, 'Unknown object_id'):
+            bundle.dispatch('scene_inspect', args)
 
         bundle.dispatch('scene_inspect', {'action': 'stop'})
         self.assertTrue(transport.closed)
