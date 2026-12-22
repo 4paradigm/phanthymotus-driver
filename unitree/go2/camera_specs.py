@@ -96,9 +96,7 @@ def declaration(*, topic: str, format: str, channel: str, namespace: str, width=
                                  'timestamp_basis': 'host_realtime'},
                 timestamp_semantics='source_capture_mapped',
                 timestamp_source='realsense_global_time')
-            if channel == 'infrared':
-                vendor['timestamp_fallback'] = 'host_processing'
-            else:
+            if channel == 'depth':
                 vendor['body_mount'] = body_mount.declaration(
                     topic=f'{topic}/body_mount', frame_id=frame_id, epoch=mount_epoch)
     else:

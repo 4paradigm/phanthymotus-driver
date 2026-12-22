@@ -283,11 +283,9 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
                 stamp_ns = capture_ns(rs, frame)
                 if stamp_ns is not None:
                     source = "source_capture_mapped"
-                elif stream == "depth":
-                    # Never present processing time as the depth measurement time.
-                    stamp_ns, source = 0, "unavailable"
                 else:
-                    stamp_ns, source = time.time_ns(), "host_processing"
+                    # Never present processing time as capture time.
+                    stamp_ns, source = 0, "unavailable"
                 status["timestamps"][stream] = {
                     "domain": str(frame.get_frame_timestamp_domain()),
                     "source": source,

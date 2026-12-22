@@ -145,10 +145,9 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
   options untouched. Only a valid measured mount requests `global_time_enabled`
   when supported. Only SDK `GLOBAL_TIME` qualifies as mapped camera time for
   both streams (`source_capture_mapped`). `SYSTEM_TIME` alone does not establish
-  capture time. If mapping fails, mounted depth leaves
-  the stamp unset (zero) and marks the mount `unavailable`. Mounted IR falls
-  back to host processing time (`host_processing`). `info().last_timestamp`
-  reports each stream's domain and source, or null before its first frame.
+  capture time. Both streams still publish frames with an unset (zero) stamp
+  when mapping fails. `info().last_timestamp` reports each stream's domain and
+  source (`unavailable` for an unmapped frame), or null before its first frame.
 - A plain USB camera, an RGB size without SDK intrinsics, or a failed probe is
   declared with `K: null`, `source: unknown`; a probe failure is also reported
   as `camera_info_error`. The probe timeout is 5 s. For 5 s after failure,
@@ -193,9 +192,9 @@ a dynamic, ground-projected `motus.camera_mount/1`:
   set `realsense_mount` to `null`, restart the driver and rebind navi.
 - With a measured mount, depth and left infrared both declare
   `timestamp_semantics: source_capture_mapped` and a `clock_reference`.
-  If infrared capture time cannot be mapped, its header uses host processing
-  time (`host_processing`), as reported by `info().last_timestamp`; mounted
-  depth remains unavailable for that frame. Check the matching mount status.
+  Both streams leave the stamp unset (zero) when capture time cannot be mapped.
+  A zero depth stamp marks the matching mount sample `unavailable`.
+  For a zero image stamp, `vop` omits `image_stamp` and still runs detection.
 - Enabling `realsense_mount` for navigation requires checking on the robot first
   that the floor projects to about 0 m with the body level and tilted in both
   pitch and roll. On 2026-12-21, pitch was verified on one Go2, but roll was

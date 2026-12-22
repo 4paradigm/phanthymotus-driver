@@ -1,4 +1,4 @@
-"""Go2 loco_servo settings: validation, config and the JSON-RPC error adapter.
+"""Go2 loco_servo settings: validation and config.
 
 Run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_go2_loco_servo_settings.py -q
 """
@@ -101,11 +101,3 @@ def test_config_is_offered_with_its_parameters():
     assert "config" in schema["properties"]["action"]["enum"]
     assert "speed_preset" in schema["x-action-params"]["config"]["params"]
     assert "speed_preset" in schema["properties"]
-
-
-def test_the_adapter_turns_a_rejected_config_into_an_error():
-    adapter = loco_servo.ConfigErrorAdapter(card())
-    with pytest.raises(ValueError):
-        adapter.dispatch("config", {"speed_preset": "turbo", "_tool_name": "loco_servo"})
-    assert adapter.dispatch("config", {"speed_preset": "slow"})["ok"] is True
-    assert adapter.get_tool()["name"] == "loco_servo"

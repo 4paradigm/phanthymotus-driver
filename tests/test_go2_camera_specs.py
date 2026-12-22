@@ -107,8 +107,10 @@ class DeclarationTests(unittest.TestCase):
                 self.assertEqual(vendor['clock_id'], camera_specs.body_mount.CLOCK_ID)
                 self.assertEqual(vendor['clock_reference']['clock_id'], 'host_realtime')
                 self.assertEqual(vendor['timestamp_semantics'], 'source_capture_mapped')
+                self.assertEqual(vendor['timestamp_source'], 'realsense_global_time')
+                self.assertEqual({key for key in vendor if key.startswith('timestamp_')},
+                                 {'timestamp_semantics', 'timestamp_source'})
                 if channel == 'infrared':
-                    self.assertEqual(vendor['timestamp_fallback'], 'host_processing')
                     self.assertNotIn('body_mount', vendor)
 
 

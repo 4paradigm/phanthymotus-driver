@@ -111,25 +111,6 @@ def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ, settings=None):
     }
 
 
-class ConfigErrorAdapter:
-    """Turn a rejected config action into ValueError, so MCP returns a JSON-RPC
-    error, as ``deep_robotics/s10_pro/main.py`` does for its loco_servo."""
-
-    def __init__(self, plugin):
-        self._plugin = plugin
-
-    def __getattr__(self, name):
-        return getattr(self._plugin, name)
-
-    def dispatch(self, action, args):
-        result = self._plugin.dispatch(action, args)
-        if (action == "config" and isinstance(result, dict)
-                and (result.get("ok") is False or result.get("state") == "error")):
-            tool_name = args.get("_tool_name", "tool") if isinstance(args, dict) else "tool"
-            raise ValueError(result.get("message") or f"{tool_name} configuration failed")
-        return result
-
-
 class LocoServoPlugin:
     PREFIX = "loco_servo"
 
@@ -449,6 +430,8 @@ class LocoServoPlugin:
         sink, refused = self._sink, self._refused
         outcome = sink.submit(command)
         if self._sink is sink:
+            # submit() writes _last_values after _apply() returns, undoing any
+            # rebase by _hold() inside _apply(). Restore the actual output here.
             sink.rebase(self._last_output)
         self._last = {"verdict": outcome.verdict.name if self._refused == refused else "REFUSED",
                       "reason": outcome.reason, "output": list(self._last_output),

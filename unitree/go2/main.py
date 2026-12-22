@@ -100,7 +100,8 @@ class Go2DeviceBundle:
             # Stream-shaped twin of loco, for navi and other policies. Built
             # here because it shares loco's RpcProxy and arbitrates with it.
             if plugins_cfg.get("loco_servo", {}).get("enabled", False):
-                from loco_servo import ConfigErrorAdapter, LocoServoPlugin
+                from common.config_errors import ConfigErrorAdapter
+                from loco_servo import LocoServoPlugin
                 # Rejected settings come back as JSON-RPC errors, as on S10 Pro.
                 self._plugins.append(ConfigErrorAdapter(LocoServoPlugin(
                     plugins_cfg["loco_servo"], namespace, executor, rpc_proxy,

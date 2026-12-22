@@ -301,11 +301,16 @@ class StereoCaptureTests(unittest.TestCase):
                 self.assertEqual(self.info['last_timestamp'], {'domain': 'ros', 'source': 'ros_now'})
                 self.assertIsNone(self.info['body_mount'])
 
-    def test_mounted_infrared_uses_sdk_capture_time(self):
-        self.capture([(.1, 'infrared')], channel='infrared', mounted=True)
-        stamp = self.published[0][1].header.stamp
-        self.assertEqual((stamp.sec, stamp.nanosec), (1, 234_500_000))
-        self.assertEqual(self.info['last_timestamp']['source'], 'source_capture_mapped')
+    def test_mounted_infrared_publishes_with_mapped_or_zero_stamp(self):
+        for domain, expected, source in [('global', (1, 234_500_000), 'source_capture_mapped'),
+                                         ('hardware', (0, 0), 'unavailable'),
+                                         ('system', (0, 0), 'unavailable')]:
+            with self.subTest(domain=domain):
+                self.capture([(.1, 'infrared')], channel='infrared', mounted=True, domain=domain)
+                self.assertEqual(len(self.published), 1)
+                stamp = self.published[0][1].header.stamp
+                self.assertEqual((stamp.sec, stamp.nanosec), expected)
+                self.assertEqual(self.info['last_timestamp'], {'domain': domain, 'source': source})
 
     def test_mount_precedes_depth_with_equal_stamp_and_both_publishers_are_removed(self):
         self.capture([(.1, 'depth'), (.4, 'depth')], mounted=True)
