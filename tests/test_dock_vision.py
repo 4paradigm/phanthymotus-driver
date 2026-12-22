@@ -187,9 +187,14 @@ def test_filter_requires_agreeing_frames():
     assert filt.update(good)["stable"] is False          # 1 frame
     filt.update(good)
     assert filt.update(good)["stable"] is True           # 3 agreeing frames
-    # A wildly different detection makes the window disagree -> not stable.
+    # One outlier frame is absorbed by the robust (MAD) check ...
     jump = dict(good, apex_y=0.05)
-    assert filt.update(jump)["stable"] is False
+    assert filt.update(jump)["stable"] is True
+    # ... but a window that genuinely disagrees is not stable.
+    filt3 = dv.FeatureFilter()
+    for y in (-0.10, 0.0, -0.10, 0.0, -0.05):
+        out = filt3.update(dict(good, apex_y=y))
+    assert out["stable"] is False
     # Mostly invalid frames -> not stable.
     filt2 = dv.FeatureFilter()
     for f in (good, bad, bad, good, bad):
@@ -223,3 +228,15 @@ def test_v_found_in_heavy_clutter():
     assert f["valid"]
     assert abs(f["apex_x"] - (-1.0)) < 0.02
     assert abs(f["apex_y"]) < 0.015
+
+
+def test_filter_stays_stable_while_base_moves():
+    """On-robot regression: strafing moves the apex ~5 mm/frame; the old
+    max-min gate (15 mm) rejected every window and the dock went blind."""
+    filt = dv.FeatureFilter()
+    out = None
+    for k in range(10):
+        out = filt.update({"valid": True, "apex_x": -0.8,
+                           "apex_y": -0.09 + 0.005 * k, "bis": 96.0 - 0.4 * k})
+    assert out["stable"] is True
+    assert abs(out["apex_y"] - (-0.09 + 0.005 * 7)) < 0.006   # median lags 2 frames

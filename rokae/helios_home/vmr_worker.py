@@ -65,6 +65,13 @@ def _task_error(result, label):
     return None
 
 
+def _atomic_json(path, payload):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(payload, fh)
+    os.replace(tmp, path)
+
+
 def _jsonable(value, depth=0):
     if depth > 4:
         return str(value)
@@ -97,7 +104,7 @@ _VSLOT_OPTS = (
     "bad_duration_s", "commit_m", "seat_wait_s", "stall_s", "stall_min_progress_m",
     "pre_align", "align_timeout_s", "align_hold_s", "align_min_lateral_speed",
     "align_min_yaw_rate", "diverge_lat_m", "diverge_ang_deg", "require_vision",
-    "vision_wait_s", "seat_apex_x", "seat_overtravel_m",
+    "vision_wait_s", "seat_apex_x", "seat_overtravel_m", "cmd_cap_factor",
 )
 _VSLOT_BOOL = ("align", "pre_align", "require_vision")
 
@@ -645,7 +652,7 @@ class Worker:
                           diverge_lat_m=0.015, diverge_ang_deg=3.0,
                           require_vision=False, vision_wait_s=1.5,
                           seat_apex_x=None, seat_overtravel_m=0.02,
-                          odom_disagree_m=0.10):
+                          odom_disagree_m=0.10, cmd_cap_factor=2.0):
         """Final-metre dock into the V block: align, insert, seat, retry.
 
         Position is tracked ABSOLUTELY along the docking axis for the whole
@@ -697,6 +704,10 @@ class Worker:
                 open(trace_path, "w").close()
             except OSError:
                 pass
+        try:
+            os.remove(trace_path + ".last")
+        except OSError:
+            pass
 
         # Sanity-clamp safety params.
         max_distance = max(0.05, min(float(max_distance), 1.0))
@@ -712,11 +723,13 @@ class Worker:
         max_attempts = max(1, min(int(max_attempts), 5))
         backoff_m = max(0.0, min(float(backoff_m), 0.4))
         commit_m = max(0.0, float(commit_m))
+        cmd_cap_factor = max(1.0, min(float(cmd_cap_factor), 3.0))
         seat_apex_x = float(seat_apex_x) if _finite(seat_apex_x) else None
 
         # ---- absolute position along the docking axis --------------------
         track = {"s_cmd": 0.0, "vx_rev": 0.0, "last": time.monotonic(),
-                 "odom0": self._odom_pose(), "odom_ok": None, "s": 0.0}
+                 "odom0": self._odom_pose(), "odom_ok": None, "s": 0.0,
+                 "odom_last": None, "odom_changed": time.monotonic()}
         track["odom_ok"] = track["odom0"] is not None
 
         def s_odom():
@@ -725,6 +738,14 @@ class Worker:
                 return None
             cur = self._odom_pose()
             if cur is None:
+                return None
+            now = time.monotonic()
+            if cur != track["odom_last"]:
+                track["odom_last"], track["odom_changed"] = cur, now
+            elif track["vx_rev"] != 0.0 and now - track["odom_changed"] > 1.0:
+                # Bit-identical pose for >1 s while commanding motion: the
+                # localization stream is frozen, not the base.  Stop trusting.
+                track["odom_ok"] = False
                 return None
             dx, dy = cur[0] - o0[0], cur[1] - o0[1]
             # Reverse = along -heading at start.
@@ -780,6 +801,27 @@ class Worker:
             except (OSError, ValueError):
                 pass
 
+        def trace_blind(remaining, attempt):
+            """Record WHY vision was not used (the first on-robot failure
+            left no trace at all because only usable frames were logged)."""
+            now = time.monotonic()
+            if now - last_trace[0] < 0.2:
+                return
+            last_trace[0] = now
+            raw = self._dock_vision_raw() or {}
+            sample = {"at": attempt, "ph": "blind",
+                      "stable": raw.get("stable"), "stale": raw.get("stale"),
+                      "reject": raw.get("reject"), "vf": raw.get("valid_frames"),
+                      "y_mad": raw.get("y_mad"), "ay": raw.get("apex_y"),
+                      "err": raw.get("error"),
+                      "s": round(track["s"], 3), "rem": round(remaining, 3)}
+            align_trace.append(sample)
+            try:
+                with open(trace_path, "a") as tf:
+                    tf.write(json.dumps(sample) + "\n")
+            except (OSError, ValueError):
+                pass
+
         def remaining_now(feats):
             """Distance still allowed toward the post (hard cap), and the
             distance used for speed/alignment decisions.
@@ -788,8 +830,17 @@ class Worker:
             reverse (reverse minus back-off) over the whole manoeuvre, so
             neither a frozen/jumping pose nor a retry can extend the cap.
             """
-            rem = min(max_distance - track["s"],
-                      max_distance + 0.03 - track["s_cmd"])
+            # The chassis does not execute the full commanded reverse speed
+            # near the dock (its own obstacle slow-down treats the pile as an
+            # obstacle): on-robot the base moved 0.23 m for 0.46 m commanded,
+            # so a 1:1 command bound stopped it ~30 cm short.  Localization is
+            # the primary measure; the command bound only catches a frozen or
+            # lost pose, scaled by ``cmd_cap_factor``.
+            if track["odom_ok"]:
+                cmd_cap = max_distance * cmd_cap_factor
+            else:
+                cmd_cap = max_distance + 0.03
+            rem = min(max_distance - track["s"], cmd_cap - track["s_cmd"])
             gov = rem
             if seat_apex_x is not None and feats is not None:
                 vis = seat_apex_x - feats["apex_x"]
@@ -837,6 +888,7 @@ class Worker:
                     in_window = gov <= align_from_m
 
                     if align and in_window and feats is None:
+                        trace_blind(gov, attempts)
                         if vision_missing_since is None:
                             vision_missing_since = time.monotonic()
                         waited = time.monotonic() - vision_missing_since
@@ -999,6 +1051,13 @@ class Worker:
                   "duration_s": round(time.monotonic() - started, 2)}
         if align_trace:
             result["align_trace"] = align_trace[-150:]
+        summary = {k: result[k] for k in ("state", "reason", "attempts", "distance_m",
+                                          "commanded_m", "position_source",
+                                          "duration_s", "history")}
+        try:
+            _atomic_json(trace_path + ".last", summary)
+        except (OSError, ValueError):
+            pass
         return result
 
     async def _vslot_align_phase(self, job, deadline, send, errors, trace, attempt,

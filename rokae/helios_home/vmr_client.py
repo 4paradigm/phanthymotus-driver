@@ -110,8 +110,10 @@ class VmrClient:
             with self._lock:
                 if self._process is not process:
                     return
-            if process.poll() is not None:
-                self._fail_all("VMR worker exited unexpectedly")
+            code = process.poll()
+            if code is not None:
+                print(f"[home] VMR worker exited unexpectedly (code {code})", flush=True)
+                self._fail_all(f"VMR worker exited unexpectedly (code {code})")
                 return
             time.sleep(0.2)
 

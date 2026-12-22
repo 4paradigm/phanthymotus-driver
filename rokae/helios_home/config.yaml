@@ -71,6 +71,7 @@ vslot_abort_ang_tol_deg: 3.0  # 入桩中角度偏差持续超此值 → 本次�
 vslot_bad_duration_s: 0.5     # 偏差持续多久才判失败（秒）
 vslot_commit_m: 0.06          # 最后这段已进 V 槽，不再因偏差中止
 vslot_seat_wait_s: 1.5        # 到上限后等 charge_arrive 的时间（秒），防止慢信号导致反复顶桩
+vslot_cmd_cap_factor: 2.0     # 定位正常时，指令累计倒车上限 = 上限×此值（底盘近桩会自动减速，实测只走一半）
 vslot_stall_s: 2.0            # 发倒车指令但定位不动超过此时间 → 判卡住（人/障碍）
 # 掉桩自动回充：成功充电后被人推离桩、静止一段时间，自动重新回桩（会主动运动，默认关）
 auto_redock: false

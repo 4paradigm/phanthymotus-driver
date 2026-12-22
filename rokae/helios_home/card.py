@@ -112,6 +112,7 @@ class HomeCard:
             "seat_apex_x": (float(config["vslot_seat_apex_x"])
                             if config.get("vslot_seat_apex_x") is not None else None),
             "seat_overtravel_m": float(config.get("vslot_seat_overtravel_m", 0.02)),
+            "cmd_cap_factor": float(config.get("vslot_cmd_cap_factor", 2.0)),
         }
         # Auto re-dock after the base is knocked / pushed off a dock it had
         # successfully docked on.  Opt-in: it starts motion without a new
@@ -313,6 +314,7 @@ class HomeCard:
             except Exception as exc:
                 self._available = False
                 self._start_error = str(exc) or type(exc).__name__
+                print(f"[home] VMR worker restart failed: {self._start_error}", flush=True)
                 raise RuntimeError(self._start_error) from exc
 
     def _clear_stale_job_locked(self):
@@ -584,6 +586,7 @@ class HomeCard:
             # and do not post a terminal completion that would hide motion.
             print(f"[home] {job['action_id']} stop pending; job kept for retry", flush=True)
             return
+        self._log_dock_result(job, status, result)
         if job.get("internal"):
             with self._lock:
                 if self._job is job:
@@ -719,6 +722,31 @@ class HomeCard:
             except Exception as exc:
                 return {"state": "cancelling", "error": str(exc) or type(exc).__name__}
         return {"state": "cancelling", "action_id": job["action_id"]}
+
+    def _log_dock_result(self, job, status, result):
+        """One container-log line per dock so on-robot failures are diagnosable."""
+        try:
+            coarse = (result or {}).get("coarse_dock") if isinstance(result, dict) else None
+            if coarse is None and job.get("kind") != "undock":
+                # A failed charge task drops the dock result; the worker also
+                # leaves its summary next to the trace file.
+                path = str(getattr(self.client, "vision_state_path",
+                                   "/tmp/helios-dock-vision.json")) + ".trace.last"
+                try:
+                    with open(path) as fh:
+                        coarse = json.load(fh)
+                except (OSError, ValueError):
+                    coarse = None
+            brief = {"status": status, "error": (result or {}).get("error")
+                     if isinstance(result, dict) else None}
+            if isinstance(coarse, dict):
+                brief.update({k: coarse.get(k) for k in (
+                    "state", "reason", "attempts", "distance_m", "commanded_m",
+                    "position_source", "history")})
+            print(f"[home] dock {job.get('action_id')} " + json.dumps(
+                brief, ensure_ascii=False, default=str), flush=True)
+        except Exception:
+            pass
 
     # ---- auto re-dock after human intervention --------------------------
     def _redock_arm_locked(self, job):

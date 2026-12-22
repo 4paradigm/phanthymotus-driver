@@ -73,8 +73,13 @@ MIN_OPENING_X = 0.5    # V must open toward the base (+x), cos of max tilt
 # enough recent frames are valid and they agree with each other.
 WIN_LEN = 5
 MIN_VALID_IN_WIN = 3
-MAX_APEX_Y_SPREAD = 0.015
-MAX_BIS_SPREAD = 2.0
+# Agreement is judged by the median absolute deviation, NOT max-min: while the
+# base strafes/turns the true apex moves 1-3 cm across a 5-frame window, and a
+# max-min gate (first on-robot run: 15 mm) rejected every frame during motion,
+# so the dock fell back to a blind straight reverse.  MAD tolerates that drift
+# and single outliers but still rejects windows that genuinely disagree.
+MAX_APEX_Y_MAD = 0.008
+MAX_BIS_MAD = 1.0
 
 # On-robot aligned references (12-frame medians).
 APEX_Y_REF = -0.046
@@ -377,11 +382,11 @@ class FeatureFilter:
     """
 
     def __init__(self, win_len=WIN_LEN, min_valid=MIN_VALID_IN_WIN,
-                 max_y_spread=MAX_APEX_Y_SPREAD, max_bis_spread=MAX_BIS_SPREAD):
+                 max_y_mad=MAX_APEX_Y_MAD, max_bis_mad=MAX_BIS_MAD):
         self.win_len = int(win_len)
         self.min_valid = int(min_valid)
-        self.max_y_spread = float(max_y_spread)
-        self.max_bis_spread = float(max_bis_spread)
+        self.max_y_mad = float(max_y_mad)
+        self.max_bis_mad = float(max_bis_mad)
         self.win = []   # (valid, apex_x, apex_y, bis)
 
     def update(self, feats):
@@ -399,15 +404,20 @@ class FeatureFilter:
                     "reject": feats.get("reject")}
         ys = [w[2] for w in good]
         bs = [w[3] for w in good]
+        my, mb = _median(ys), _median(bs)
+        y_mad = _median([abs(v - my) for v in ys])
+        b_mad = _median([abs(v - mb) for v in bs])
         stable = (len(good) >= self.min_valid
-                  and max(ys) - min(ys) <= self.max_y_spread
-                  and max(bs) - min(bs) <= self.max_bis_spread)
+                  and y_mad <= self.max_y_mad
+                  and b_mad <= self.max_bis_mad)
         return {"apex_x": _median([w[1] for w in good]),
-                "apex_y": _median(ys),
-                "bis": _median(bs),
+                "apex_y": my,
+                "bis": mb,
                 "valid_frames": len(good),
                 "y_spread": round(max(ys) - min(ys), 4),
                 "bis_spread": round(max(bs) - min(bs), 2),
+                "y_mad": round(y_mad, 4),
+                "bis_mad": round(b_mad, 2),
                 "stable": bool(stable),
                 "reject": None if valid else feats.get("reject")}
 

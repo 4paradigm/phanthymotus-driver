@@ -1332,7 +1332,7 @@ class SimBase:
 
     def __init__(self, x=1.35, y=0.0, yaw=0.0, seat_x=0.75, y_ref=-0.046,
                  angle_ref=92.8, blocked=False, seat_tol=0.012, odom=True,
-                 frozen_odom=False, arrive_delay=0.0):
+                 frozen_odom=False, arrive_delay=0.0, speed_scale=1.0):
         import time as _t
         self._t = _t
         self.x, self.y, self.yaw = x, y, yaw
@@ -1343,6 +1343,7 @@ class SimBase:
         self.odom = odom
         self.frozen = (x, y, yaw) if frozen_odom else None
         self.arrive_delay = arrive_delay
+        self.speed_scale = speed_scale
         self.cmd = (0.0, 0.0, 0.0)
         self.last = _t.monotonic()
         self.min_x = x
@@ -1356,6 +1357,7 @@ class SimBase:
         now = self._t.monotonic()
         dt, self.last = now - self.last, now
         vx, vy, wz = self.cmd
+        vx *= self.speed_scale      # chassis obstacle slow-down near the pile
         if self.blocked:
             vx = vy = wz = 0.0
         c, s = _m.cos(self.yaw), _m.sin(self.yaw)
@@ -1438,6 +1440,16 @@ def _run_dock(sim, timeout=20.0, vision=True, **kw):
     w = _sim_worker(sim, vision)
     job = {"cancel": threading.Event()}
     return asyncio.run(w._vslot_dock(job, timeout, **opts))
+
+
+def test_vslot_docks_when_chassis_executes_half_the_commanded_speed():
+    """On-robot regression: near the pile the chassis ran ~50% of the
+    commanded reverse; a 1:1 command bound stopped it ~30 cm short."""
+    sim = SimBase(speed_scale=0.5)
+    start_x = sim.x
+    r = _run_dock(sim)
+    assert r["docked"] is True, r
+    assert start_x - sim.min_x <= 0.6 + 0.02
 
 
 def test_vslot_aligned_start_docks_first_attempt():
