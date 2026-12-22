@@ -167,6 +167,7 @@ def _run_child():
         with plugin.lock:
             return {
                 "running": bool(plugin.running),
+                "error": plugin.error,
                 "client_epochs": dict(plugin.client_epochs),
                 "outputs": plugin._outputs(),
                 "declarations": plugin._declarations(),
@@ -243,6 +244,7 @@ class RgbdCameraProcessProxy:
         self._ready = threading.Event()
         self._snapshot = {
             "running": False,
+            "error": None,
             "client_epochs": {},
             "outputs": [],
             "declarations": [],
@@ -292,6 +294,11 @@ class RgbdCameraProcessProxy:
     def running(self):
         with self.lock:
             return bool(self._snapshot.get("running", False))
+
+    @property
+    def error(self):
+        with self.lock:
+            return self._snapshot.get("error")
 
     @property
     def client_epochs(self):

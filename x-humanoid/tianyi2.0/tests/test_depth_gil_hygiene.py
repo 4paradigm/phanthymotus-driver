@@ -910,3 +910,11 @@ def test_rgbd_camera_process_pipe_joint_source_and_wiring():
     assert "rgbd_camera_process.py" in dockerfile
     main_src = (ROOT / "main.py").read_text(encoding="utf-8")
     assert "RgbdCameraProcessProxy" in main_src
+
+    # Verify RgbdCameraProcessProxy exposes every attribute RgbdInputCard.dispatch reads.
+    proxy = mod.RgbdCameraProcessProxy.__new__(mod.RgbdCameraProcessProxy)
+    proxy.lock = threading.RLock()
+    proxy._snapshot = {"running": False, "error": None, "client_epochs": {}}
+    assert proxy.running is False
+    assert proxy.error is None
+    assert proxy.client_epochs == {}
