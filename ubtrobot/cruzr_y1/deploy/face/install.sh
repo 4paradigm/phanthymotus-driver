@@ -30,7 +30,9 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
-systemctl enable --now face-file-helper
+systemctl enable face-file-helper
+# Restart rather than `enable --now`: an upgrade must load the new file.
+systemctl restart face-file-helper
 sleep 1
 systemctl --no-pager status face-file-helper | head -5
 echo "token file: $TARGET/token"
