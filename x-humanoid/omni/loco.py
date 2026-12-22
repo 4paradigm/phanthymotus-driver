@@ -265,14 +265,15 @@ class LocoPlugin:
         "run", "run_mode", "fixed_pose", "zero",
     }
 
-    # Leg actuation diagnostic thresholds:
+    # Leg actuation diagnostic thresholds (measured on omni-87, 2026-12-22):
     # - _MIN_LEG_VOLTAGE_V (35.0 V): hardware basis from Omni's TA300 Robot 13S-16S charger
     #   output floor (35 V) and 13S LiPo cutoff (13 * 2.7 V = 35.1 V; nominal pack verified
     #   42.9..54.6 V across 34 omni-87 rosbags).
-    # - _OBSTRUCTION_CURRENT_A (2.0 A) / _OBSTRUCTION_TORQUE_NM (5.0 Nm): initial estimates
-    #   well above omni-87's measured unactuated 0-cmd baseline (<= 0.04 A / <= 0.10 Nm during
-    #   body_control cmd_ctrl timeout) to distinguish obstructed active joints from severed
-    #   /body/cmd_ctrl; refine against measured values during the on-robot trial.
+    # - _OBSTRUCTION_CURRENT_A (2.0 A) / _OBSTRUCTION_TORQUE_NM (5.0 Nm): cleanly above
+    #   omni-87's unactuated 0-cmd baseline (<= 0.04 A / <= 0.10 Nm) and PASSIVE idle
+    #   (0.3..1.1 A / 0.6..2.6 Nm), and well below actuated FixedPose holding
+    #   (7.5..10.0 A / 10.7..14.3 Nm) to distinguish mechanically obstructed active legs
+    #   from severed /body/cmd_ctrl.
     _MIN_LEG_VOLTAGE_V = 35.0
     _OBSTRUCTION_CURRENT_A = 2.0
     _OBSTRUCTION_TORQUE_NM = 5.0
@@ -340,9 +341,10 @@ class LocoPlugin:
         self._max_enter_loco_tilt_deg = float(self._cfg.get("max_enter_loco_tilt_deg", 20.0))
         self._enter_loco_timeout_s = float(self._cfg.get("enter_loco_timeout_s", 15.0))
         self._enter_loco_settle_s = max(0.0, float(self._cfg.get("enter_loco_settle_s", 1.0)))
-        self._fixed_pose_ramp_s = max(0.0, float(self._cfg.get("fixed_pose_ramp_s", 2.0)))
+        self._fixed_pose_ramp_s = max(0.0, float(self._cfg.get("fixed_pose_ramp_s", 2.5)))
+        self._fixed_pose_settle_s = max(0.0, float(self._cfg.get("fixed_pose_settle_s", 2.0)))
         self._max_fixed_pose_tracking_err_rad = max(
-            0.05, float(self._cfg.get("max_fixed_pose_tracking_error_rad", 0.35))
+            0.05, float(self._cfg.get("max_fixed_pose_tracking_error_rad", 0.25))
         )
         self._sbus_pulse_timeout_s = max(0.2, float(self._cfg.get("sbus_pulse_timeout_s", 2.0)))
 
@@ -610,16 +612,14 @@ class LocoPlugin:
         else:
             desc = walk_mode_description(walk_mode)
 
-        actuation_diag = (
-            self._diagnose_leg_actuation()
-            if (fsm_state == FSM_FIXED_POSE and not self._fsm_busy.locked())
-            else None
-        )
+        actuation_checked = fsm_state == FSM_FIXED_POSE and not self._fsm_busy.locked()
+        actuation_diag = self._diagnose_leg_actuation() if actuation_checked else None
         snap = {
             "fsm_state": fsm_state,
             "authority": authority,
             "balanced": balanced,
-            "actuation_healthy": actuation_diag is None,
+            # None ("not checked") outside FIXEDPOSE so callers never read an unchecked state as healthy.
+            "actuation_healthy": (actuation_diag is None) if actuation_checked else None,
             "posture": posture.get("posture"),
             "tilt_deg": posture.get("tilt_deg"),
             "upright": bool(posture.get("upright", False)),
@@ -920,7 +920,14 @@ class LocoPlugin:
             min(self._move_ramp_s, duration * 0.5) if duration > 0.0 else self._move_ramp_s
         )
         status = "completed"
-        detail: dict[str, Any] = {"vx": vx, "vy": vy, "vyaw": vyaw, "duration": duration}
+        detail: dict[str, Any] = {
+            "vx": vx,
+            "vy": vy,
+            "vyaw": round(math.degrees(vyaw), 2),
+            "vyaw_unit": "deg/s",
+            "vyaw_rad_s": round(vyaw, 4),
+            "duration": duration,
+        }
 
         try:
             while not cancel.is_set():
@@ -1067,7 +1074,10 @@ class LocoPlugin:
             "status": "executing",
             "mode": "enter_fixed_pose",
             "action_id": action_id,
-            "note": "已下发 D 键回零站立脉冲，正在等待 2 秒回零斜坡完成，请保持扶机/吊架安全。",
+            "note": (
+                f"已下发 D 键回零站立脉冲，正在等待约 {self._fixed_pose_ramp_s:.1f} 秒回零斜坡完成，"
+                "请保持扶机/吊架安全。"
+            ),
         }
 
     def _run_enter_fixed_pose_worker(self, action_id: str) -> None:
@@ -1111,7 +1121,7 @@ class LocoPlugin:
                 if confirmed or ramp_started:
                     break
 
-            # Hold through FixedPose 2.0s interpolation ramp while watching safety & confirmation
+            # Hold through FixedPose interpolation ramp while watching safety & confirmation
             if (confirmed or ramp_started) and self._fixed_pose_ramp_s > 0.0:
                 ramp_end = time.monotonic() + self._fixed_pose_ramp_s
                 while time.monotonic() < ramp_end:
@@ -1129,6 +1139,28 @@ class LocoPlugin:
                         result["error"] = "回零期间机器人退回了 PASSIVE，请检查硬件/遥控器 C 键。"
                         return
                     time.sleep(min(0.1, max(0.01, ramp_end - time.monotonic())))
+
+            # Post-ramp settle poll: omni-87's real D-key ramp takes ~2.3-2.5s before
+            # key_ids converge within <= 0.005 rad of FixedPose target; poll briefly so
+            # slight ramp jitter never triggers a false "transitional" error.
+            if ramp_started and not confirmed and self._fixed_pose_settle_s > 0.0:
+                settle_end = time.monotonic() + self._fixed_pose_settle_s
+                while time.monotonic() < settle_end:
+                    s3 = self._snapshot()
+                    if s3["env_stopped_latched"]:
+                        result["error"] = "回零收敛期间已触发 emergency_stop 锁死，中止操作。"
+                        return
+                    estop_err3 = self._estop_gate_error(s3)
+                    if estop_err3 is not None:
+                        result["error"] = f"回零收敛期间触发急停：{estop_err3}"
+                        return
+                    if s3["fsm_state"] == FSM_FIXED_POSE:
+                        confirmed = True
+                        break
+                    if s3["fsm_state"] == FSM_PASSIVE:
+                        result["error"] = "回零收敛期间机器人退回了 PASSIVE，请检查硬件/遥控器 C 键。"
+                        return
+                    time.sleep(min(0.05, max(0.01, settle_end - time.monotonic())))
 
             final = self._snapshot()
             if final["fsm_state"] == FSM_FIXED_POSE:
@@ -1379,9 +1411,9 @@ class LocoPlugin:
             }, max_err)
 
         solution = (
-            "请在确保机器人安全放稳/有人扶机的前提下，按以下任一方案恢复后再重新回零："
+            "请在确保机器人已有人扶机/吊架托稳或安全退回 PASSIVE 放平的前提下，按以下任一方案恢复后再重新回零："
             "① 整机重启机器人（推荐：开机后驱动容器会自动按正确顺序设置 root:nvidia 0660 FastDDS SHM/信号量权限并拉起 body_control 和 rl_control）；"
-            "② 宿主机 SSH 执行：sudo systemctl stop rl_control.service && sudo systemctl restart body_control.service，"
+            "② 确认已扶稳/放平后，宿主机 SSH 执行：sudo systemctl stop rl_control.service && sudo systemctl restart body_control.service，"
             "随后重启驱动容器（或手动执行 sudo chgrp nvidia /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* && "
             "sudo chmod 0660 /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* && sudo systemctl start rl_control.service）。"
         )
@@ -1437,7 +1469,9 @@ class LocoPlugin:
         if not present:
             return False
         err_default = max(abs(cmd_ctrl[mid] - FIXED_POSE_TARGET_BY_MOTOR_ID[mid]) for mid in present)
-        return err_default > 0.03
+        # Measured on omni-87 (1,956 standing LOCOMODE samples): key |cmd - default| >= 0.0283 rad
+        # vs 0.0000 rad in FixedPose; 0.015 rad sits cleanly between them.
+        return err_default > 0.015
 
     def _run_enter_loco_worker(self, action_id: str, start_fsm: str, start_walk_mode: int) -> None:
         status = "error"
@@ -1653,6 +1687,9 @@ class LocoPlugin:
             #    dashboard ⚙) and idempotent same-password replays, but once a password is active,
             #    require matching `current_password` to rotate it — so protection does not rely
             #    solely on Agent Core's `_trace_id` injection.
+            # Cross-repo provenance: Agent Core stamps `_trace_id` on every LLM tool call
+            # (agent-core/src/event/llm.py:3081, re-attached at mcp_client.py:1057-1059),
+            # whereas dashboard ⚙ saves and reconnect restores omit it.
             if args.get("_trace_id") or args.get("mode"):
                 return {
                     "error": (

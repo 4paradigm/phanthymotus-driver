@@ -64,8 +64,8 @@ COPY common/ /work/common/
 COPY *.py config.yaml driver.yaml /work/
 COPY deploy/ /deploy/
 
-# Loopback-only MCP endpoint (main.py binds 127.0.0.1:15752 under network_mode: host)
-EXPOSE 15752
+# Loopback-only MCP endpoint (main.py binds 127.0.0.1:15753 under network_mode: host)
+EXPOSE 15753
 
 # /ros_ws/install provides audio_msgs from ros-base (deploy/ros-base/Dockerfile);
 # /omni_ws/install provides Omni vendor messages compiled in the builder stage.

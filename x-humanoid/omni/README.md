@@ -2,7 +2,7 @@
 
 Phanthy Motus hardware driver bundle for the **X-humanoid Omni** (天骄 / `omni-ultra`, 21-DOF bipedal humanoid on NVIDIA Jetson Thor AGX).
 
-- MCP endpoint: `http://localhost:15752/mcp`
+- MCP endpoint: `http://localhost:15753/mcp`
 - Robot-side ROS 2 stack: Domain `0` (`127.0.0.1`, FastDDS)
 - Agent Core ROS 2 bus: Domain `42` (`127.0.0.1`, FastDDS, `/opt/phanthy-motus/dds-local.xml`)
 
@@ -51,9 +51,25 @@ Verified against Omni's onboard `rl_control` (`deploy_omni_sim_real/main.py` + `
   - `G right + C`: force-exit host control program (emergency only)
   - `E down + A`: `RUN_MODE` (manual operator only; never exposed to Agent)
 
-## Testing
+## Testing & On-Robot Verification (`omni-87`)
 
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest x-humanoid/omni/tests -q
 ./scripts/check_service_yml.py x-humanoid/omni
 ```
+
+### Real-Machine Motion & Telemetry Record (`omni-87`, `2026-12-22 20:11–20:17 CST`)
+
+Recorded on `omni-87` (Jetson Thor AGX, image `x-humanoid/omni:release.261222.69eb88b`, host rosbag `rosbag2_2026_12_22-19_57_33`, `rl_control.service` & `phanthy-motus-agent-core-1` logs):
+
+- **Image size**: multi-stage runtime image `1.27 GB` vs `ros-base:latest` `1.11 GB` (**+160 MB** for `alsa-utils`, `v4l-utils`, `dbus`, `libglib2.0-0`, `opencv-python-headless`, and compiled vendor messages; down `100 MB` from single-stage `1.37 GB`).
+- **`enter_fixed_pose` (`D` pulse, `20:11:25.278`)**: `cmd_ctrl` ramped from `key|cmd-def|=0.6274 rad` to `0.0000 rad` at `20:11:27.79` (~2.3–2.5 s; calibrated `fixed_pose_ramp_s: 2.5` + `fixed_pose_settle_s: 2.0`). Actuated steady-state leg tracking error measured **`0.0791 rad`** (lying) and **`0.0661–0.1354 rad`** (upright) at `7.5–10.0 A / 10.7–14.3 Nm`, cleanly separated from previously observed severed-SHM limp error (`0.60–0.65 rad` at `<= 0.04 A / <= 0.10 Nm`) and `PASSIVE` idle (`0.3–1.1 A / 0.6–2.6 Nm`), calibrating `max_fixed_pose_tracking_error_rad: 0.25`.
+- **`enable_auto` (`E+F+A` pulse, `20:11:45.320`)**: transitioned `MANUAL → AUTO`.
+- **`enter_loco` (`SetMotionMode(3)`, `20:12:21.224`)**: `rl_control.service` accepted `walk_mode_request=3` (`success=true, error_code=0`), ACP `omni_fsm_99f56e0e` completed at `20:12:22.401`. Across 1,956 quiet-standing `LOCOMODE` samples (`20:14:00–20:17:15`), `key|cmd-def|` stayed in **`[0.0283, 0.1046] rad`** and `key|cmd-q|` stayed in **`[0.0203, 0.0947] rad`**, calibrating the `0.015 rad` `LOCOMODE` divergence threshold (`>= 10x` separation from `PASSIVE` `<= 0.0004 rad`).
+- **`loco.move` (4 timed moves, all completed with `POST /api/acp/complete 200 OK`)**:
+  - `20:13:03.96 → 20:13:05.04` (`omni_move_2b6b3504`): `vyaw=+45 deg/s, duration=1.0 s` → yaw `+11.6° → +35.6°` (**+24.0° CCW**, peak `+37.4°/s`, `31.4 A / 48.7 Nm`).
+  - `20:13:12.98 → 20:13:14.05` (`omni_move_3940f793`): `vyaw=-45 deg/s, duration=1.0 s` → yaw `+35.8° → +13.3°` (**-22.5° CW**, `24.8 A / 38.4 Nm`).
+  - `20:13:33.86 → 20:13:35.96` (`omni_move_ff3f58ed`): `vyaw=-45 deg/s, duration=2.0 s` → yaw `+13.3° → -56.8°` (**-70.1° CW**, peak `-46.2°/s`, `37.6 A / 58.2 Nm`).
+  - `20:13:49.22 → 20:13:51.32` (`omni_move_03ae7473`): `vx=+0.1 m/s, duration=2.0 s` → forward stepping (`26.6 A / 41.2 Nm`) followed by clean zero-velocity balanced stand.
+- **`return_passive` (`C` pulse, `20:17:16.946`)**: immediately dropped balance back to `PASSIVE` (`|cmd-q|=0.0004 rad`, `Imax=0.4 A`).
+- **Remaining gated items**: physical e-stop pressed-state polarity (`is_estop` / `is_remote_estop` / `estop_sta` released state verified `False, False, 0`; pressed state still to be sampled) and `loco_servo` live streaming (kept behind `dry_run: true` until per-axis launch deadband is measured).

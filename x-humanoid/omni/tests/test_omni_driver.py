@@ -2134,3 +2134,234 @@ def test_mcp_http_server_initialize_list_call_and_upload(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_actuation_healthy_null_outside_fixed_pose_and_checked_in_fixed_pose():
+    """actuation_healthy MUST be None (not checked) outside FIXEDPOSE, and True/False inside FIXEDPOSE."""
+    hub = OmniTelemetryHub(ros2=None)
+    backend = FakeMotionBackend()
+    loco = LocoPlugin({}, "omni_test", hub, backend)
+
+    # 1) PASSIVE -> not checked (None, never falsely True)
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=False)
+    assert loco.dispatch("get_motion_state", {})["actuation_healthy"] is None
+
+    # 2) LOCOMODE without any /body/cmd_ctrl -> not checked (None, never falsely True)
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
+    assert loco.dispatch("get_motion_state", {})["actuation_healthy"] is None
+
+    # 3) FIXEDPOSE with healthy tracking -> True
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False)
+    assert loco.dispatch("get_motion_state", {})["actuation_healthy"] is True
+
+    # 4) FIXEDPOSE with unactuated limp knee (0.60 rad err > 0.25 rad) -> False
+    _seed_hub(hub, walk_mode=WalkMode.ZERO, is_console=False)
+    body, _ = hub.get_body()
+    body["motors_by_id"][54]["q"] = -0.04
+    hub.ingest_body_dict(body)
+    assert loco.dispatch("get_motion_state", {})["actuation_healthy"] is False
+
+
+def test_loco_move_acp_callback_reports_vyaw_in_deg_s():
+    """ACP completion payload MUST report vyaw in deg/s (matching the immediate move response)."""
+    hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
+    backend = FakeMotionBackend()
+    notified = []
+    loco = LocoPlugin(
+        {"cmd_publish_hz": 50.0, "move_ramp_s": 0.0},
+        "omni_test",
+        hub,
+        backend,
+        acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
+    )
+    res = loco.dispatch("move", {"vx": 0.0, "vy": 0.0, "vyaw": 45.0, "duration": 0.06})
+    assert res["vyaw"] == pytest.approx(45.0)
+    assert res["vyaw_unit"] == "deg/s"
+    assert _wait_for(lambda: len(notified) == 1, timeout=2.0)
+    aid, status, detail, tool = notified[0]
+    assert aid == res["action_id"]
+    assert status == "completed"
+    assert tool == "loco"
+    assert detail["vyaw"] == pytest.approx(45.0)
+    assert detail["vyaw_unit"] == "deg/s"
+    assert detail["vyaw_rad_s"] == pytest.approx(math.radians(45.0), abs=1e-3)
+
+
+def test_enter_fixed_pose_post_ramp_settle_confirms_slow_ramp():
+    """Reproduces omni-87 (ramp ~2.3-2.5s): if FIXEDPOSE finishes slightly after fixed_pose_ramp_s, settle poll confirms."""
+    hub = OmniTelemetryHub(ros2=None)
+    op_pwd = "settle-pwd"
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=False)
+    # Seed passive mirrored cmd_ctrl matching actual limp joint angles (|cmd - q| == 0, |cmd - default| > 0.005)
+    body, _ = hub.get_body()
+    limp_pos = {mid: 0.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+    for mid, val in limp_pos.items():
+        if mid in body["motors_by_id"]:
+            body["motors_by_id"][mid]["q"] = val
+    hub.ingest_body_dict(body)
+    hub.ingest_cmd_ctrl_dict(limp_pos, kp_by_id={mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID})
+
+    def _on_sbus(cmd: dict):
+        if cmd.get("key_event_new") == SbusKeyEvent.KEY_D_DOWN:
+            # Immediately enter transitional mid-ramp pose (like omni-87 at t=0.1s..2.3s)
+            mid_ramp = dict(FIXED_POSE_TARGET_BY_MOTOR_ID)
+            mid_ramp[54] = FIXED_POSE_TARGET_BY_MOTOR_ID[54] - 0.15
+            hub.ingest_cmd_ctrl_dict(mid_ramp, kp_by_id={mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID})
+            # Converge to exact FixedPose AFTER fixed_pose_ramp_s=0.05s (at t=0.14s, within fixed_pose_settle_s=0.6s)
+            def _finish_ramp():
+                b_now, _ = hub.get_body()
+                for mid, val in FIXED_POSE_TARGET_BY_MOTOR_ID.items():
+                    if mid in b_now["motors_by_id"]:
+                        b_now["motors_by_id"][mid]["q"] = val
+                hub.ingest_body_dict(b_now)
+                hub.ingest_cmd_ctrl_dict(
+                    dict(FIXED_POSE_TARGET_BY_MOTOR_ID),
+                    kp_by_id={mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID},
+                )
+                hub.ingest_cmd_ctrl_dict(
+                    dict(FIXED_POSE_TARGET_BY_MOTOR_ID),
+                    kp_by_id={mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID},
+                )
+            threading.Timer(0.14, _finish_ramp).start()
+        return True
+
+    backend = FakeMotionBackend(on_sbus=_on_sbus)
+    notified = []
+    loco = LocoPlugin(
+        {
+            "mode_switch_password": op_pwd,
+            "fixed_pose_ramp_s": 0.05,
+            "fixed_pose_settle_s": 0.6,
+        },
+        "omni_test",
+        hub,
+        backend,
+        acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
+    )
+    r = loco.dispatch("enter_fixed_pose", {"password": op_pwd})
+    assert r["status"] == "executing"
+    assert _wait_for(lambda: len(notified) == 1, timeout=2.0)
+    _, status, detail, _ = notified[0]
+    assert status == "completed"
+    assert detail["fsm_state"] == FSM_FIXED_POSE
+    assert detail["confirmed_by_telemetry"] is True
+
+
+def test_resolve_fsm_state_standing_and_moving_loco_mode_omni87_samples():
+    """Verify resolve_fsm_state stays FSM_LOCO_MODE for both quiet-standing and moving LOCOMODE samples from omni-87."""
+    hub = OmniTelemetryHub(ros2=None)
+    # 1) Quiet standing LOCOMODE sample from omni-87 (20:14:47: key|cmd-def|=0.0283..0.038, key|cmd-q|=0.0203..0.052)
+    quiet_q = dict(FIXED_POSE_TARGET_BY_MOTOR_ID)
+    quiet_q.update({51: -0.2959, 54: 0.5951, 61: -0.2132, 64: 0.5719, 14: -0.6790, 24: -0.6733})
+    quiet_cmd = dict(FIXED_POSE_TARGET_BY_MOTOR_ID)
+    quiet_cmd.update({51: -0.2620, 54: 0.5302, 61: -0.2400, 64: 0.5302, 14: -0.6801, 24: -0.6897})
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=True)
+    body, _ = hub.get_body()
+    for mid, val in quiet_q.items():
+        if mid in body["motors_by_id"]:
+            body["motors_by_id"][mid]["q"] = val
+    hub.ingest_body_dict(body)
+    hub.set_tracked_fsm_state(FSM_LOCO_MODE)
+    hub.ingest_cmd_ctrl_dict(quiet_cmd, kp_by_id={mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID})
+    fsm, src = hub.resolve_fsm_state()
+    assert fsm == FSM_LOCO_MODE
+    assert src == "tracked+cmd_ctrl"
+
+    # 2) Moving / turning LOCOMODE sample from omni-87 (20:13:35: large dynamic cmd_ctrl swing)
+    move_cmd = dict(FIXED_POSE_TARGET_BY_MOTOR_ID)
+    move_cmd.update({51: -0.58, 54: 1.05, 61: -0.10, 64: 0.30, 14: -0.72, 24: -0.68})
+    hub.ingest_cmd_ctrl_dict(move_cmd, kp_by_id={mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID})
+    fsm2, src2 = hub.resolve_fsm_state()
+    assert fsm2 == FSM_LOCO_MODE
+    assert src2 == "tracked+cmd_ctrl"
+
+
+def test_loco_servo_resume_refuses_when_hardware_admission_fails_after_handover():
+    """After pause_for_handover(), resume MUST fail closed if authority or estop is no longer valid."""
+    now_ms = 1_750_000_000_000
+    hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
+    backend = FakeMotionBackend()
+    loco = LocoPlugin({}, "omni_test", hub, backend)
+    servo = OmniLocoServoPlugin(
+        {"dry_run": False, "expected_hz": 10.0},
+        "omni_test",
+        None,
+        hub,
+        backend,
+        can_start=loco.is_base_available,
+        clock=lambda: now_ms,
+        wall_clock=lambda: now_ms,
+    )
+    assert servo.dispatch("start", {"input_topic": "/nav/cmd_vel", "dry_run": False})["state"] == "running"
+    assert servo.pause_for_handover("loco.move") is True
+    assert servo.dispatch("info", {})["state"] == "paused"
+
+    # Authority drops back to MANUAL while paused -> resume MUST refuse and stay paused
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
+    r_man = servo.dispatch("resume", {})
+    assert "error" in r_man and "manual_mode_only" in r_man["error"]
+    assert servo.dispatch("info", {})["state"] == "paused"
+
+    # Authority restored to AUTO, but e-stop active -> resume MUST still refuse
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True, estop=True)
+    r_est = servo.dispatch("resume", {})
+    assert "error" in r_est and "estop_active" in r_est["error"]
+    assert servo.dispatch("info", {})["state"] == "paused"
+
+    # Safe state restored -> resume succeeds
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True, estop=False)
+    r_ok = servo.dispatch("resume", {})
+    assert r_ok["state"] == "running"
+    servo.stop()
+
+
+def test_grant_fastdds_shm_group_skips_symlinks_and_non_root_owners(tmp_path, monkeypatch):
+    """Security boundary: _grant_fastdds_shm_group MUST reject symlinks (O_NOFOLLOW) and skip non-root files."""
+    import host_services as hs
+    import stat as _stat
+    import types
+
+    real_target = tmp_path / "victim_outside_glob"
+    real_target.write_bytes(b"keep")
+    symlink_path = tmp_path / "fastrtps_symlink"
+    symlink_path.symlink_to(real_target)
+
+    non_root_file = tmp_path / "fastrtps_nonroot"
+    non_root_file.write_bytes(b"user-owned")
+
+    root_file = tmp_path / "fastrtps_root_owned"
+    root_file.write_bytes(b"root-owned")
+
+    # Track which paths' fds received fchown/fchmod; simulate root_file having uid=0, non_root_file uid=1000
+    fd_to_path: dict[int, str] = {}
+    orig_open = hs.os.open
+    def _tracking_open(path, flags):
+        fd = orig_open(path, flags)
+        fd_to_path[fd] = str(path)
+        return fd
+
+    orig_fstat = hs.os.fstat
+    def _fake_fstat(fd):
+        st = orig_fstat(fd)
+        p = fd_to_path.get(fd, "")
+        if p == str(root_file):
+            return types.SimpleNamespace(st_mode=st.st_mode, st_uid=0, st_gid=0)
+        return types.SimpleNamespace(st_mode=st.st_mode, st_uid=1000, st_gid=1000)
+
+    touched_chown: list[tuple[str, int, int]] = []
+    touched_chmod: list[tuple[str, int]] = []
+    monkeypatch.setattr(hs.os, "open", _tracking_open)
+    monkeypatch.setattr(hs.os, "fstat", _fake_fstat)
+    monkeypatch.setattr(hs.os, "fchown", lambda fd, uid, gid: touched_chown.append((fd_to_path[fd], uid, gid)))
+    monkeypatch.setattr(hs.os, "fchmod", lambda fd, mode: touched_chmod.append((fd_to_path[fd], mode)))
+
+    adjusted = hs._grant_fastdds_shm_group(shm_dir=str(tmp_path), target_gid=1000)
+    assert adjusted == 1
+    assert touched_chown == [(str(root_file), -1, 1000)]
+    assert touched_chmod == [(str(root_file), 0o660)]
+    # Symlink target must never have been opened/modified
+    assert all(str(real_target) not in item[0] and str(symlink_path) not in item[0] for item in touched_chown)
+    assert all(str(non_root_file) not in item[0] for item in touched_chown)
+    assert _stat.S_ISLNK(hs.os.lstat(symlink_path).st_mode)

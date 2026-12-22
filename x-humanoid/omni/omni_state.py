@@ -771,14 +771,17 @@ class OmniTelemetryHub:
                 if kp_vals and max(kp_vals) <= 1e-3:
                     return FSM_PASSIVE, "cmd_ctrl_kp_zero"
                 # 2) Verified live on omni-87: active omni_rl_sdk PassiveMode keeps real.kp
-                #    (200/150/20/50) while mirroring actual joint q (|pos - q| <= 0.00002 rad) so
-                #    spring torque kp*(pos-q) == 0. Checked BEFORE tracked/FixedPose loose match so
-                #    a passive robot resting near FixedPose (or returning from LOCO via C) is
-                #    never misclassified as active FIXEDPOSE/LOCOMODE.
+                #    (200/150/20/50) while mirroring actual joint q (|pos - q| <= 0.0004 rad) so
+                #    spring torque kp*(pos-q) == 0. Measured across 1,956 quiet-standing LOCOMODE
+                #    samples on omni-87 (20:14:00..20:17:15): key |pos - q| stayed in [0.0203, 0.0947] rad
+                #    (>= 10x above 0.002 rad), so balanced LOCOMODE never false-triggers PASSIVE.
                 if err_actual is not None and err_actual <= 0.002 and err_default > 0.005:
                     return FSM_PASSIVE, "cmd_ctrl_passive"
                 # 3) Tracked LOCO_MODE / RUN_MODE once policy output diverges from static FixedPose.
-                if tracked in (FSM_LOCO_MODE, FSM_RUN_MODE) and (err_default > 0.03 or cmd_delta > 0.005):
+                #    Measured on omni-87 (1,956 quiet-standing LOCOMODE samples): key |cmd - default|
+                #    stayed in [0.0283, 0.1046] rad (vs 0.0000 rad in FixedPose); 0.015 rad cleanly
+                #    separates FixedPose (<= 0.005) from balanced LOCOMODE (>= 0.0283).
+                if tracked in (FSM_LOCO_MODE, FSM_RUN_MODE) and (err_default > 0.015 or cmd_delta > 0.005):
                     return tracked, "tracked+cmd_ctrl"
                 # 4) Constant command matching all 6 exact FixedPose targets (<= 0.005 rad) -> FIXEDPOSE
                 #    (works even after actual q has converged to FIXED_POSE_TARGET_BY_MOTOR_ID).

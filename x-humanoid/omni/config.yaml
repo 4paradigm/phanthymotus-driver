@@ -1,4 +1,4 @@
-mcp_port: 15752
+mcp_port: 15753
 ros_namespace: ""   # Leave empty to auto-use sanitized hostname
 name: "X-humanoid Omni Bundle"
 
@@ -86,10 +86,15 @@ plugins:
     enter_loco_timeout_s: 15.0
     # Post-transition zero-velocity settle hold before reporting enter_loco completed
     enter_loco_settle_s: 1.0
-    # Initial estimate (~20 deg) separating omni-87's observed unactuated limp-leg error
-    # (0.60 rad: knee target +0.5585 vs limp -0.04) from actuated FixedPose holding;
-    # tighten to measured standing error during the on-robot FixedPose trial.
-    max_fixed_pose_tracking_error_rad: 0.35
+    # FixedPose D-key interpolation ramp & post-ramp settle wait (measured on omni-87:
+    # D pulse 20:11:25.28 -> cmd_ctrl reached FixedPose target at 20:11:27.79, ~2.3-2.5s)
+    fixed_pose_ramp_s: 2.5
+    fixed_pose_settle_s: 2.0
+    # Measured on omni-87 (2026-12-22 rosbag2_2026_12_22-19_57_33):
+    # - Actuated FixedPose max leg tracking error: 0.0791 rad (lying) / 0.0661-0.1354 rad (upright)
+    # - Unactuated / severed-SHM limp error: 0.60-0.65 rad (knee target +0.5585 vs limp -0.04)
+    # 0.25 rad (~14.3 deg) sits ~1.85x above healthy upright and ~2.4x below limp failure.
+    max_fixed_pose_tracking_error_rad: 0.25
     service_call_timeout_s: 3.0
 
   loco_servo:

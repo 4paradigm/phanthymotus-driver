@@ -407,7 +407,7 @@ def main() -> None:
 
     cfg = _load_config()
     namespace = _resolve_namespace(cfg)
-    mcp_port = int(cfg.get("mcp_port", 15752))
+    mcp_port = int(cfg.get("mcp_port", 15753))
     robot_domain_id = int(cfg.get("robot_domain_id", 0))
     core_domain_id = int(cfg.get("core_domain_id", 42))
 

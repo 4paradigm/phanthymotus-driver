@@ -418,8 +418,9 @@ def ensure_host_services(
         warn = (
             f"adjusted {total_adjusted} stale root-owned FastDDS SHM/sem file(s) to 0660 while "
             f"{', '.join(preexisting)} already running; if joints do not actuate in FIXEDPOSE, "
-            "reboot the robot or run 'sudo systemctl stop rl_control.service && "
-            "sudo systemctl restart body_control.service' and restart the driver container."
+            "first ensure the robot is supported or safely returned to PASSIVE, then reboot the robot "
+            "or run 'sudo systemctl stop rl_control.service && sudo systemctl restart body_control.service' "
+            "and restart the driver container."
         )
         print(f"[host_services] WARNING: {warn}", flush=True)
         out["shm_warning"] = warn
