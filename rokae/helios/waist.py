@@ -244,15 +244,23 @@ class HeliosWaist:
     def status(self):
         if self.control is None:
             return {"state": "unavailable", "reason": "iNex motion backend is not configured"}
-        sample, snap, owner, limits = self.control.probe(PART)
-        if snap["estop"] or snap["system_state"] == 3 or snap["planner_state"] == 4:
-            state = "fault"
-        elif snap["planner_state"] in (1, 2) or snap["global_active"]:
+        try:
+            sample, snap, owner, limits = self.control.probe(PART)
+        except Exception as exc:  # noqa: BLE001 - a probe timeout/unreachable HMI must not raise out of dispatch
+            return {"state": "unavailable", "reason": f"iNex status unavailable: {type(exc).__name__}"}
+        # Use the session's authoritative state classifier rather than re-deriving
+        # it from raw snapshot fields. The old local rules disagreed with sample()
+        # (e.g. system_state 0/4 read as ready while every motion would refuse),
+        # so the dashboard could show ready while motion was impossible.
+        if sample.state == "fault":
+            # An unpowered body is a fault in the shared classifier; keep the
+            # waist-specific, less alarming label for that one case. Use the
+            # structured snapshot flag, not the wording of not_ready.
+            state = "unpowered" if not snap["powered"] else "fault"
+        elif sample.state == "running":
             state = "running"
-        elif not snap["powered"]:
-            state = "unpowered"
         else:
-            state = "not_ready" if sample.not_ready else "ready"
+            state = "ready"
         with self._lock:
             active = self._job["action"] if self._job is not None else None
             accepting = self._accepting

@@ -21,8 +21,8 @@ HOME = (-65.0, 130.0, -65.0, 0.0)
 LIMITS = ((-70, 5), (-90, 140), (-90, 90), (-180, 90))
 
 
-def feedback(angles, state="idle", speed=0.0, motion_id=None):
-    return Feedback(1, time.monotonic(), tuple(angles), (speed,) * 4, state, motion_id)
+def feedback(angles, state="idle", speed=0.0, motion_id=None, not_ready=None):
+    return Feedback(1, time.monotonic(), tuple(angles), (speed,) * 4, state, motion_id, not_ready)
 
 
 class FakeControl:
@@ -70,6 +70,15 @@ class FakeControl:
     def power(self, side, on):
         self.calls.append(("power", on))
         return feedback(self.angles)
+
+    def probe(self, side, sample=None, error=None):
+        if error is not None:
+            raise error
+        sample = sample if sample is not None else feedback(self.angles)
+        snap = {"powered": True, "system_state": 1, "planner_state": 0,
+                "global_active": 0, "estop": 0, "robot_mode": 3}
+        owner = {"held": False, "mine": False, "owner_name": None, "owner_remote": None}
+        return sample, snap, owner, LIMITS
 
 
 @pytest.fixture
@@ -370,6 +379,34 @@ def test_worker_switches_body_power_group_and_rejects_arm_targets():
     assert (service, request, reply) == ("robot/power_on", struct.pack("<ii", 0, 3), {"result": {}})
     _, reply = worker('["load", [[1, 2, 3, 4, 5, 6, 7], 0.1]]', bytes(8))
     assert "four axes" in reply["error"]
+
+
+@pytest.mark.parametrize("sample_state,powered,not_ready,expected", [
+    ("fault", False, "body is not powered (powered_mask=0)", "unpowered"),
+    ("fault", True, "system is not READY (state=4)", "fault"),
+    ("fault", True, "emergency stop is active (1)", "fault"),
+    ("running", True, None, "running"),
+    ("idle", True, None, "ready"),
+    ("paused", True, None, "ready"),
+])
+def test_status_state_follows_session_classifier(rig, sample_state, powered, not_ready, expected):
+    # system_state=1 in every case, so the old local classifier (which only
+    # looked at raw snapshot fields) would misreport the fault cases as ready.
+    # The authoritative sample.state must win; an unpowered body is the one
+    # fault that keeps the waist-specific "unpowered" label.
+    sample = feedback(HOME, state=sample_state, not_ready=not_ready)
+    rig.control.probe = lambda side: (sample, {"powered": powered, "system_state": 1,
+                                                "planner_state": 0, "global_active": 0,
+                                                "estop": 0, "robot_mode": 3},
+                                       {"held": False}, LIMITS)
+    assert rig.card.dispatch("status", {})["state"] == expected
+
+
+def test_status_probe_failure_is_unavailable_not_an_exception(rig):
+    rig.control.probe = lambda side: (_ for _ in ()).throw(TimeoutError("probe timeout"))
+    result = rig.card.dispatch("status", {})
+    assert result["state"] == "unavailable"
+    assert "TimeoutError" in result["reason"]
 
 
 def test_plan_status_decodes_the_body_slot():
