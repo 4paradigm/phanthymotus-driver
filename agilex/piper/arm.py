@@ -569,6 +569,31 @@ class PiperDriver:
         return self._wait_confirmation(lambda s: s.control_mode == state.control_mode and teaching_stopped(s),
                                        sent_at, "已停止示教活动；未接管电脑控制。")
 
+    def servo_gripper_state(self):
+        from agilex.piper.intent_motion import checked_state
+
+        checked_state(self, ready=True)
+        grip = self.get_gripper()
+        if not grip.enabled or grip.error_code:
+            raise RuntimeError("PiPER gripper must be enabled and free of faults")
+        return grip
+
+    def servo_gripper(self, width_mm, torque_nm):
+        """Send one target, or hold the fresh measured width when given None."""
+        with self._send_lock:
+            grip = self.servo_gripper_state()
+            width = grip.width_mm if width_mm is None else width_mm
+            raw_width, raw_torque = self._gripper_target(width, torque_nm)
+            self.arm.GripperCtrl(raw_width, raw_torque, 1, 0)
+            return grip
+
+    def _gripper_target(self, width, torque):
+        low, high = self.gripper_range()
+        if (not math.isfinite(width) or not low <= width <= high
+                or not math.isfinite(torque) or not 0 < torque <= 1):
+            raise ValueError("夹爪开度或力矩超过限位")
+        return round(width * 1000), round(torque * 1000)
+
     def _gripper_command(self, width, torque, enabled=True):
         from agilex.piper.control import ready_to_move
         with self._send_lock:
@@ -577,12 +602,9 @@ class PiperDriver:
             grip = self.get_gripper()
             if grip.error_code:
                 raise RuntimeError("夹爪有故障，请先检查")
-            low, high = self.gripper_range()
-            if (not math.isfinite(width) or not low <= width <= high
-                    or not math.isfinite(torque) or not 0 < torque <= 1):
-                raise ValueError("夹爪开度或力矩超过限位")
+            raw_width, raw_torque = self._gripper_target(width, torque)
             self._check_cancelled()
-            self.arm.GripperCtrl(round(width*1000), round(torque*1000), 1 if enabled else 0, 0)
+            self.arm.GripperCtrl(raw_width, raw_torque, 1 if enabled else 0, 0)
 
     def hold_gripper(self, torque=.5):
         grip = self.get_gripper()

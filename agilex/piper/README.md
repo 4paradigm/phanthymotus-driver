@@ -186,3 +186,25 @@ behavior, firmware limits and hardware acceptance remain documented in
 Earlier ten-card menus, Set position and Parameters instructions are preserved
 in [LEGACY_OPERATIONS.md](LEGACY_OPERATIONS.md). They are not the current public
 interface. Existing legacy code and its regression coverage are retained.
+
+## 夹爪连续伺服 `gripper_servo`
+
+这张 Actuator 卡片在 Agent Core DDS domain 上接收 `control/joint`，与
+`arm_control` 共用 PiPER CAN 连接。可以在六轴运动期间独立调整夹爪。
+启动前需要部署侧开启 `PIPER_MOTION_ENABLED=1`，设备已处于 CAN 控制模式，
+六轴与夹爪均已使能，且反馈正常。启动时只读取硬件状态并订阅指令主题。
+
+- 用 `start` 连接上游的 `input_topic`。用 `info` 读取控制描述符和最近一次反馈。
+  启动后的开度范围取 SDK 与 `gripper_limits_mm` 配置的交集。
+- 每条消息使用 `std_msgs/msg/String` 携带 JSON，遵循 `motus.control/1`。
+  `mode` 为 `joint_position`，`dof` 为 1，`values` 包含绝对开度（米），
+  例如 `[0.025]` 表示 25 mm。设置 `source`、递增的 `seq`、Unix 毫秒
+  `stamp_ms` 和 `obs_stamp_ms`，以及至多 300 ms 的 `ttl_ms`。
+  指令最多以 20 Hz 发送到 SDK，使用 `intent_control.gripper_torque_nm` 配置的力矩上限，
+  默认 0.5 N·m。
+- 从 `/<namespace>/piper/gripper_servo/feedback` 读取 `data/json`。
+  `feedback` 内含 SDK 实测的 `width_mm`、`effort_nm`、`enabled`、
+  `error_code` 和 Unix 秒 `feedback_time`。反馈同时包含卡片状态和错误。
+- 指令租约到期或调用 `stop` 时，驱动尝试用新鲜的实测开度覆盖最后一个目标来保持夹爪。
+  租约到期后可接受新的有效指令，硬件故障需要处理后重新启动卡片。
+  使用 `arm_control.set_gripper_opening` 前先停止连续伺服。
