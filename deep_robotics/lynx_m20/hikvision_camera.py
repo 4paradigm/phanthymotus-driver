@@ -44,6 +44,7 @@ def jpeg_dimensions(raw):
 
 
 class Camera:
+    PREFIX = "inspection_camera"
     MAX_RETRIES = 3
     PREVIEW_SCHEMA = {
         "target_fps": {"type": "integer", "minimum": 1, "maximum": 30, "default": 25},
@@ -134,11 +135,27 @@ class Camera:
                     "buffer_capacity": 1, "max_queue_age_s": self.max_queue_age,
                     "mean_publish_s": self.publish_seconds / self.count if self.count else None,
                     "max_publish_s": self.max_publish_seconds,
+                    "camera_info": [self._camera_info()],
                     "topic_out": self.get_tool()["topic_out"]}
 
     def _channel_for_info(self, key):
         value = self.cfg.get(key)
         return value if type(value) is int else None
+
+    def _camera_info(self):
+        from common.camera_info import build
+        width = self.cfg.get("preview_width", self.PREVIEW_SCHEMA["preview_width"]["default"])
+        height = self.cfg.get("preview_height", self.PREVIEW_SCHEMA["preview_height"]["default"])
+        return build(
+            topic=self.topic,
+            id=f"deep-robotics/lynx-m20/{self.name}",
+            format="image/jpeg",
+            width=width,
+            height=height,
+            source="unknown",
+            pipeline=[self.name],
+            vendor={"note": "HIKMICRO visible-light RTSP preview"},
+        )
 
     def _publish(self, frame, captured, source):
         dimensions = jpeg_dimensions(frame)
@@ -170,8 +187,18 @@ class Camera:
                 with self.lock:
                     if self.cancel.is_set():
                         break
-                    video = Video(self.cfg, self.client.credentials())
-                    self.video = video
+                    cfg = dict(self.cfg)
+                # Credential file I/O and child-process creation must not hold
+                # the state lock. stop() can therefore cancel a slow open.
+                video = Video(cfg, self.client.credentials())
+                with self.lock:
+                    cancelled = self.cancel.is_set()
+                    if not cancelled:
+                        self.video = video
+                if cancelled:
+                    video.close()
+                    video = None
+                    break
                 while not self.cancel.is_set():
                     sample = video.next_frame()
                     if sample is not None:
@@ -195,7 +222,8 @@ class Camera:
                     with self.lock:
                         self.decoded += video.frames
                         self.dropped += video.overwritten
-                        self.video = None
+                        if self.video is video:
+                            self.video = None
             if self.cancel.is_set():
                 break
             if failures >= self.MAX_RETRIES and self.cfg.get("jpeg_fallback") is True:
@@ -264,15 +292,16 @@ class Camera:
             with self.lock:
                 self.worker = self.video = None
                 self.last = None
+                self.error = None
             return self.info()
 
     def _configure(self, args):
         changes = {key: args[key] for key in self.PREVIEW_SCHEMA if key in args}
         candidate = {**self.cfg, **changes}
         try:
-            video_settings(candidate)
-        except (ValueError, KeyError, TypeError):
-            return {"state": "error", "error": "invalid preview configuration"}
+            video_settings(candidate, require_transport=False)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError("invalid preview configuration") from exc
         if candidate != self.cfg:
             running = self.info()["state"] == "running"
             if running:
@@ -301,4 +330,6 @@ class Camera:
                 return self._configure(args)
             if action == "stop":
                 return self.stop()
-        return None
+            if action in (self.name, self.PREFIX):
+                return self.info()
+            raise ValueError(f"Unsupported {self.name} action: {action}")
