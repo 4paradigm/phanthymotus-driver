@@ -180,12 +180,18 @@ controller/host/chassis分别报告checking/ready/blocked及错误，不传输�
 开机状态超过3秒未更新会阻止运动。新运动动作在参数/限位通过后自动恢复，不恢复旧目标；
 相机、音频或基础遥测的start/info不会触发enable=true。
 
+默认开启的 `host_runtime.remote_ready_on_first_boot: true` 仅在上述开机初始化并确认暂停完成后，
+等待底盘 WebSocket 反馈与已核验的回中 G12 摇杆就绪（180 秒窗口内），通过持久化的一次性主机/控制器开机许可
+执行**单次** H12 遥控交还（启用 BaseArm 并接通底盘速度桥，不发送运动目标）。容器重启、软件停止或人工接管后
+均不重放；如需开机后保持暂停由人工手动使能，可将该项设为 `false`。
+
 ### 数据桥接、相机和人工排障
 
 上下位机kuavo_msgs可能同名但MD5不同；自动部署会从实际控制器导出生成的Python msg/srv，
 仅供bridge/rosapi进程优先加载，不覆盖厂商工作区。消息映射变化时重载bridge，不重启控制器。
 本地固定助手每5秒检查基础bridge/电池服务；头部RGB/深度卡缺帧时分别请求固定的head/depth操作，
 不接受任意unit或命令。wrapper将旧版rosbridge绑定到loopback，设置TCP_NODELAY/2MB缓冲；不改系统ROS包。
+底盘遥测子进程（`battery_relay.py`）仅在自身进程内将厂商局域网主机名（默认 `m485-73`，可通过环境变量 `KUAVO_BATTERY_CHASSIS_HOSTNAME` 覆盖）解析到底盘 IP，不修改宿主机 DNS。
 
 默认自动输出joints/imu/loco_state/battery/laser_scan及四路图像；运行中的相机卡缺帧约每5秒重试，
 未运行的头部卡不启动相机。speaker.start同时唤醒底盘服务检查。首次安装尚未完成时卡可能返回starting/error，

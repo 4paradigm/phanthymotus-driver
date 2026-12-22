@@ -305,7 +305,7 @@ class Peripherals:
         scan_data = self._data.get('laser_scan') if isinstance(self._data.get('laser_scan'), dict) else {}
         frame_id = scan_data.get('frame_id') or 'laser'
         if frame_id in ('base_link', 'base_footprint'):
-            mount_to_base = {'x': 0.0, 'y': 0.0, 'yaw': 0.0, 'source': 'chassis_sdk'}
+            mount_to_base = None
         elif self._configured_laser_mount is not None:
             mount_to_base = dict(self._configured_laser_mount)
         elif (time.monotonic() - self._laser_mount_at <= 10.0
@@ -318,9 +318,10 @@ class Peripherals:
             'schema': 'motus.scan/1',
             'points_topic': self._points_topic,
             'frame_id': frame_id,
-            'mount_to_base': mount_to_base,
             'rate_hz': 5.0,
         }
+        if mount_to_base is not None:
+            declaration['mount_to_base'] = mount_to_base
         if isinstance(self._footprint, dict) and all(
                 number(self._footprint.get(k)) and float(self._footprint[k]) > 0.0
                 for k in ('front', 'rear', 'half_width')):

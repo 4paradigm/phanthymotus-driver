@@ -26,6 +26,8 @@ import time
 
 from common.control import ControlSink
 
+# Hard limits match Kuavo 5-W v63 HeadPlugin bounds (yaw ±30°, pitch ±25°);
+# soft defaults leave a 2-3° braking margin inside the mechanical/firmware stops.
 HARD_YAW_MIN_DEG = -30.0
 HARD_YAW_MAX_DEG = 30.0
 HARD_PITCH_MIN_DEG = -25.0
@@ -38,7 +40,11 @@ DEFAULT_PITCH_MAX_DEG = 22.0
 
 DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
+# 5x the 10Hz period avoids tracking stutter on perception jitter; head aim is
+# non-locomotion and stops cleanly on zero_head().
 WATCHDOG_MS = 500
+# Inherited from base_servo (Orbbec D2C ~500ms lag -> 670-788ms end-to-end);
+# stale head aim is non-collision-critical.
 MAX_OBS_AGE_MS = 1000
 
 DEFAULT_MAX_WY = 0.35
@@ -49,11 +55,11 @@ DEFAULT_ANGULAR_ACCEL = 1.2
 # Kuavo 5-W vendor WBC (kuavo-ros-opensource, humanoid_controllers/src/ControlDataManager.cpp,
 # ControlDataManager::applyHeadVelDeltaCommands) runs at 500Hz (dt=0.002s) but clamps
 # dt up to dt_min=0.005s, amplifying /cmd_head_vel by 2.5x. Scale by 1/2.5 (0.4) so
-# physical head speed matches commanded rad/s; also hard-clamp published deg/s below
-# independent of this scale factor.
+# physical head speed matches commanded rad/s; also hard-clamp published deg/s
+# to 40/50 deg/s independent of this scale factor.
 CMD_HEAD_VEL_SCALE = 0.4
-HARD_MAX_PITCH_DEG_S = math.degrees(MAX_WY_CEILING)
-HARD_MAX_YAW_DEG_S = math.degrees(MAX_WZ_CEILING)
+HARD_MAX_PITCH_DEG_S = 40.0
+HARD_MAX_YAW_DEG_S = 50.0
 CARD_CONTROL_MODE = 3
 
 
@@ -429,48 +435,51 @@ class HeadServo:
             )
             with self._lock:
                 self._lease = lease
+        stale = False
         with self._lock:
             if not self._fresh():
-                self._hold()
-                return
-            aid, _, generation, *_ = self._lease
-            if not self.bundle.tracker.current('head', aid):
-                raise InterruptedError('head servo ownership was cancelled')
-            self.bundle.state.require_motion((CARD_CONTROL_MODE,))
-            if self.bundle.ros1.connection != (True, generation):
-                raise ConnectionError('connection changed during head servo')
-            measured = self._measured_head_deg()
-            yaw_deg_s = _clamp(math.degrees(wz) * CMD_HEAD_VEL_SCALE,
-                               -HARD_MAX_YAW_DEG_S, HARD_MAX_YAW_DEG_S)
-            pitch_deg_s = _clamp(math.degrees(wy) * CMD_HEAD_VEL_SCALE,
-                                 -HARD_MAX_PITCH_DEG_S, HARD_MAX_PITCH_DEG_S)
-            if (measured[0] >= self._yaw_max_deg and yaw_deg_s > 0.0) or (
-                    measured[0] <= self._yaw_min_deg and yaw_deg_s < 0.0):
-                yaw_deg_s = 0.0
-            if (measured[1] >= self._pitch_max_deg and pitch_deg_s > 0.0) or (
-                    measured[1] <= self._pitch_min_deg and pitch_deg_s < 0.0):
-                pitch_deg_s = 0.0
-            if abs(yaw_deg_s) < 1e-6 and abs(pitch_deg_s) < 1e-6:
-                if self._moving:
-                    self.bundle.zero_head()
-                    self._moving = False
+                stale = True
+            else:
+                aid, _, generation, *_ = self._lease
+                if not self.bundle.tracker.current('head', aid):
+                    raise InterruptedError('head servo ownership was cancelled')
+                self.bundle.state.require_motion((CARD_CONTROL_MODE,))
+                if self.bundle.ros1.connection != (True, generation):
+                    raise ConnectionError('connection changed during head servo')
+                measured = self._measured_head_deg()
+                yaw_deg_s = _clamp(math.degrees(wz) * CMD_HEAD_VEL_SCALE,
+                                   -HARD_MAX_YAW_DEG_S, HARD_MAX_YAW_DEG_S)
+                pitch_deg_s = _clamp(math.degrees(wy) * CMD_HEAD_VEL_SCALE,
+                                     -HARD_MAX_PITCH_DEG_S, HARD_MAX_PITCH_DEG_S)
+                if (measured[0] >= self._yaw_max_deg and yaw_deg_s > 0.0) or (
+                        measured[0] <= self._yaw_min_deg and yaw_deg_s < 0.0):
+                    yaw_deg_s = 0.0
+                if (measured[1] >= self._pitch_max_deg and pitch_deg_s > 0.0) or (
+                        measured[1] <= self._pitch_min_deg and pitch_deg_s < 0.0):
+                    pitch_deg_s = 0.0
+                if abs(yaw_deg_s) < 1e-6 and abs(pitch_deg_s) < 1e-6:
+                    if self._moving:
+                        self.bundle.zero_head()
+                        self._moving = False
+                    self._target_deg = [
+                        _clamp(measured[0], self._yaw_min_deg, self._yaw_max_deg),
+                        _clamp(measured[1], self._pitch_min_deg, self._pitch_max_deg),
+                    ]
+                    self._applied += 1
+                    return
                 self._target_deg = [
                     _clamp(measured[0], self._yaw_min_deg, self._yaw_max_deg),
                     _clamp(measured[1], self._pitch_min_deg, self._pitch_max_deg),
                 ]
+                self.bundle.ros1.publish(
+                    '/cmd_head_vel',
+                    'kuavo_msgs/robotHeadMotionData',
+                    {'joint_data': [yaw_deg_s, pitch_deg_s]},
+                )
+                self._moving = True
                 self._applied += 1
-                return
-            self._target_deg = [
-                _clamp(measured[0], self._yaw_min_deg, self._yaw_max_deg),
-                _clamp(measured[1], self._pitch_min_deg, self._pitch_max_deg),
-            ]
-            self.bundle.ros1.publish(
-                '/cmd_head_vel',
-                'kuavo_msgs/robotHeadMotionData',
-                {'joint_data': [yaw_deg_s, pitch_deg_s]},
-            )
-            self._moving = True
-            self._applied += 1
+        if stale:
+            self._hold()
 
     def _hold(self):
         with self._lock:
