@@ -4897,9 +4897,12 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(charging.dispatch("state", {}), {"state": "unknown"})
         self.assertEqual(self.transport.calls, [])
 
-    def _charging_status(self, state):
+    def _charging_status(self, state, *, battery=None):
+        status = {"auto_charging": f"AutoChargingState_{state}"}
+        if battery is not None:
+            status["battery"] = battery
         with self.nodes.lock:
-            self.nodes.values["skill_status"] = {"auto_charging": f"AutoChargingState_{state}"}
+            self.nodes.values["skill_status"] = status
             self.nodes._skill_status_received_at = time.monotonic()
 
     def test_auto_charging_start(self):
@@ -5172,6 +5175,101 @@ class RpcDispatchTests(unittest.TestCase):
         with self.assertRaisesRegex(device.RpcError, "busy"):
             charging.dispatch("charge_start", {})
 
+    def test_auto_charging_schema_and_descriptions(self):
+        charging_tool = find_plugin(self.plugins, "auto_charging").get_tool()
+        schema = charging_tool["inputSchema"]
+        self.assertTrue(schema["x-is-dangerous"])
+        self.assertEqual(schema["properties"]["confirm"]["type"], "boolean")
+        self.assertNotIn("confirm", schema.get("required", []))
+        self.assertEqual(schema["x-action-params"]["charge_stop"]["params"], ["confirm"])
+        for other in ("charge_start", "reset", "state"):
+            self.assertEqual(schema["x-action-params"][other]["params"], [])
+        self.assertEqual(schema["x-hooks"], {"on_interrupt_motion": {"action": "interrupt_charge"}})
+        self.assertNotIn("charge_stop", schema["x-action-params"]["reset"]["description"])
+        self.assertNotIn("先 charge_stop", charging_tool["description"])
+
+        mc_schema = find_plugin(self.plugins, "mc_mode").get_tool()["inputSchema"]
+        self.assertNotIn("x-is-dangerous", mc_schema)
+        self.assertNotIn("confirm", mc_schema["properties"])
+        lie_desc = mc_schema["x-action-params"]["lie_down"]["description"]
+        self.assertIn("PASSIVE", lie_desc)
+        self.assertIn("charge_start", lie_desc)
+        self.assertIn("MOTION", lie_desc)
+
+    def test_charge_stop_requires_strict_bool_confirm_when_charging(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        self._charging_status("Charging")
+        for args in ({}, {"confirm": False}, {"confirm": "true"}, {"confirm": 1}):
+            with self.subTest(args=args):
+                result = charging.dispatch("charge_stop", args)
+                self.assertEqual(result["state"], "rejected")
+                self.assertEqual(result["code"], "INVALID_ARGUMENT")
+        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+
+        with patch.object(charging, "_track", return_value="auto_charging_confirmed"):
+            allowed = charging.dispatch("charge_stop", {"confirm": True})
+        self.assertEqual(allowed["action_id"], "auto_charging_confirmed")
+        calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
+        self.assertEqual([body["command"] for _, body in calls], ["AutoChargingCommand_STOP"])
+
+    def test_charge_stop_confirmation_follows_battery_enum_and_freshness(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        self._charging_status("Idle", battery="BatteryState_DualBattery_Charging")
+        rejected = charging.dispatch("charge_stop", {})
+        self.assertEqual(rejected["state"], "rejected")
+        self.assertEqual(rejected["code"], "INVALID_ARGUMENT")
+        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+
+        with patch.object(charging, "_track", return_value="auto_charging_ok"):
+            allowed = charging.dispatch("charge_stop", {"confirm": True})
+        self.assertEqual(allowed["action_id"], "auto_charging_ok")
+
+        # NotCharging, Navigating, and stale (>5 s) states do not require confirm.
+        cases = [
+            ("not_charging", lambda: self._charging_status("Idle", battery="BatteryState_DualBattery_NotCharging_Normal")),
+            ("navigating", lambda: self._charging_status("Navigating")),
+            ("stale_charging", lambda: (self._charging_status("Charging", battery="BatteryState_DualBattery_Charging"),
+                                        setattr(self.nodes, "_skill_status_received_at", self.nodes._skill_status_received_at - 6))),
+        ]
+        for label, setup in cases:
+            with self.subTest(case=label):
+                self.transport.calls.clear()
+                setup()
+                with patch.object(charging, "_track", return_value=f"act_{label}"):
+                    res = charging.dispatch("charge_stop", {})
+                self.assertEqual(res["action_id"], f"act_{label}")
+                calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
+                self.assertEqual([body["command"] for _, body in calls], ["AutoChargingCommand_STOP"])
+
+    def test_charge_stop_not_blocked_during_charge_start_or_hooks_while_charging(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        self._charging_status("Charging", battery="BatteryState_DualBattery_Charging")
+
+        # Idle interrupt_charge and lifecycle stop never require confirm.
+        self.assertEqual(charging.dispatch("interrupt_charge", {}), {"state": "idle"})
+        self.assertEqual(charging.dispatch("stop", {}), {"state": "idle"})
+        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+
+        # Active charge_start (_pending) allows charge_stop / interrupt_charge / stop without confirm.
+        charging._pending = device._ChargingAction("act_start", "charge_start", 0.0, time.monotonic() + 60)
+        res = charging.dispatch("charge_stop", {})
+        self.assertEqual(res, {"header": {"code": "0"}})
+        self.assertEqual([body["command"] for _, body in self.transport.calls_to("SkillPilotService", "AutoCharging")],
+                         ["AutoChargingCommand_STOP"])
+        self.assertEqual(charging.dispatch("interrupt_charge", {}), {"state": "stopping"})
+        self.assertEqual(charging.dispatch("stop", {}), {"state": "stopping"})
+        charging._pending = None
+
+        # In-flight charge_start (_starting) defers stop without requiring confirm.
+        charging._starting = True
+        try:
+            deferred = charging.dispatch("charge_stop", {})
+            self.assertEqual(deferred["state"], "stopping")
+            self.assertTrue(charging._stop_requested)
+        finally:
+            charging._starting = False
+            charging._stop_requested = False
+
     # -- model resource --
 
     def test_model_returns_urdf(self):
@@ -5314,11 +5412,236 @@ class MirrorStreamTests(unittest.TestCase):
         self.assertEqual(payload["name"], ["left_shoulder_pitch_joint"])
         self.assertEqual(self.nodes.snapshot("arm_state")["position"], [0.1])
 
-    def test_battery_and_estop_cached_state_republish_is_limited_to_1hz(self):
+    def test_battery_and_estop_latest_sample_publish_is_limited_to_1hz(self):
         timers = self.nodes.robot.timers
         slow_state_timer = next(timer for timer in timers
-                                if timer.callback == self.nodes._republish_slow_states)
+                                if timer.callback == self.nodes._publish_slow_states)
         self.assertEqual(slow_state_timer.period, 1.0)
+
+    def _build_nodes_with_fake_pb(self):
+        class FakePbChannel:
+            def __init__(self):
+                self.payload = b""
+
+            def ParseFromString(self, data):
+                self.payload = bytes(data)
+
+        bms_pb2 = types.SimpleNamespace(BmsStateChannel=FakePbChannel)
+        state_pb2 = types.SimpleNamespace(EmergencyStateChannel=FakePbChannel)
+        bms_mod = types.ModuleType("aimdk.protocol.hal.bms")
+        bms_mod.hal_bms_channel_pb2 = bms_pb2
+        state_mod = types.ModuleType("aimdk.protocol.hal.state")
+        state_mod.hal_state_channel_pb2 = state_pb2
+        fake_modules = {
+            "aimdk": types.ModuleType("aimdk"),
+            "aimdk.protocol": types.ModuleType("aimdk.protocol"),
+            "aimdk.protocol.hal": types.ModuleType("aimdk.protocol.hal"),
+            "aimdk.protocol.hal.bms": bms_mod,
+            "aimdk.protocol.hal.bms.hal_bms_channel_pb2": bms_pb2,
+            "aimdk.protocol.hal.state": state_mod,
+            "aimdk.protocol.hal.state.hal_state_channel_pb2": state_pb2,
+        }
+        with patch.dict(sys.modules, fake_modules):
+            plugins, _ = build_bundle_plugins(self.config)
+        return plugins, next(iter(plugins.values())).nodes
+
+    def test_battery_and_estop_subscriptions_use_distinct_robot_callback_groups(self):
+        plugins, nodes = self._build_nodes_with_fake_pb()
+        bms_topic = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
+        estop_topic = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
+        robot_topics = {topic for topic, _ in nodes.robot.subscriptions}
+        self.assertIn(bms_topic, robot_topics)
+        self.assertIn(estop_topic, robot_topics)
+        bms_group = nodes.robot.callback_groups[bms_topic]
+        estop_group = nodes.robot.callback_groups[estop_topic]
+        self.assertIsNotNone(bms_group)
+        self.assertIsNotNone(estop_group)
+        self.assertIsNot(bms_group, estop_group)
+        self.assertIsNot(bms_group, nodes._joint_callback_group)
+        self.assertIsNot(estop_group, nodes._joint_callback_group)
+        battery_desc = find_plugin(plugins, "battery").get_tool()["description"]
+        self.assertIn("pack{i}_current_a", battery_desc)
+        self.assertIn("silent", battery_desc)
+
+    def test_slow_state_timer_publishes_only_latest_and_stays_silent_without_new_messages(self):
+        bms_topic = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
+        estop_topic = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
+        with patch.object(device.A3Nodes, "_decode_bms", side_effect=lambda msg: {"seq": msg.data}) as decode_bms, \
+                patch.object(device.A3Nodes, "_decode_emergency", side_effect=lambda msg: {"estop": msg.data}) as decode_estop:
+            _, nodes = self._build_nodes_with_fake_pb()
+            bms_cb = dict(nodes.robot.subscriptions)[bms_topic]
+            estop_cb = dict(nodes.robot.subscriptions)[estop_topic]
+            bms_pub = nodes.core.publishers["/test_ns/battery"]
+            estop_pub = nodes.core.publishers["/test_ns/estop"]
+
+            for seq in (1, 2, 3):
+                bms_cb(types.SimpleNamespace(data=seq))
+                estop_cb(types.SimpleNamespace(data=seq * 10))
+            # Callbacks only buffer latest raw messages; no decoding or publishing yet.
+            self.assertEqual(bms_pub.published, [])
+            self.assertEqual(estop_pub.published, [])
+            self.assertEqual(decode_bms.call_count, 0)
+            self.assertEqual(decode_estop.call_count, 0)
+
+            nodes._publish_slow_states()
+            self.assertEqual(len(bms_pub.published), 1)
+            self.assertEqual(len(estop_pub.published), 1)
+            self.assertEqual(json.loads(bms_pub.published[0].data), {"seq": 3})
+            self.assertEqual(json.loads(estop_pub.published[0].data), {"estop": 30})
+            self.assertNotIn("battery", nodes.values)
+            self.assertNotIn("estop", nodes.values)
+
+            # Second tick with no new messages must publish nothing for either key.
+            nodes._publish_slow_states()
+            self.assertEqual(len(bms_pub.published), 1)
+            self.assertEqual(len(estop_pub.published), 1)
+
+    def test_slow_state_decode_exception_in_one_key_does_not_block_the_other(self):
+        topics = {
+            "battery": "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel",
+            "estop": "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel",
+        }
+        decoders = {"battery": "_decode_bms", "estop": "_decode_emergency"}
+        for failing, healthy in (("battery", "estop"), ("estop", "battery")):
+            with self.subTest(failing=failing):
+                with patch.object(device.A3Nodes, decoders[failing], side_effect=RuntimeError(f"corrupt {failing}")), \
+                        patch.object(device.A3Nodes, decoders[healthy], return_value={"ok": healthy}):
+                    _, nodes = self._build_nodes_with_fake_pb()
+                    subs = dict(nodes.robot.subscriptions)
+                    subs[topics[failing]](types.SimpleNamespace(data=b"bad"))
+                    subs[topics[healthy]](types.SimpleNamespace(data=b"good"))
+                    nodes._publish_slow_states()
+                self.assertEqual(nodes.core.publishers[f"/test_ns/{failing}"].published, [])
+                self.assertEqual(nodes._stream_errors.get(failing), 1)
+                healthy_pub = nodes.core.publishers[f"/test_ns/{healthy}"]
+                self.assertEqual(len(healthy_pub.published), 1)
+                self.assertEqual(json.loads(healthy_pub.published[0].data), {"ok": healthy})
+
+    def test_decode_bms_outputs_explicit_fields_and_filters_vendor_internals(self):
+        _, nodes = self._build_nodes_with_fake_pb()
+        wrapper = types.SimpleNamespace(data=b"raw")
+
+        # a) Normal alternating dual-pack charging with vendor FAILED slow-start flag.
+        alternating = {
+            "header": {"timestamp": {"seconds": "1766322600"}},
+            "bms_datas": [
+                {
+                    "voltage": 61530.0, "current": -28.0, "charge": 63.0, "temperature": 285.0,
+                    "charger_state": "ChargerConnected",
+                    "battery_slow_start_recharge_state": "BatterySlowStartRechargeState_FAILED",
+                    "charger_output_state": "BatteryFullState_NORMAL",
+                },
+                {
+                    "voltage": 66030.0, "current": 2368.0, "charge": 97.0, "temperature": 310.0,
+                    "charger_state": "ChargerConnected",
+                    "power_supply_status": "PowerSupplyStatus_CHARGING",
+                    "abnormal_state": "PowerAbnormalStatus_NORMAL",
+                },
+            ],
+        }
+        with patch.object(nodes, "_protobuf_json", return_value=alternating):
+            out = nodes._decode_bms(wrapper)
+        self.assertEqual(out, {
+            "sample_time_s": 1766322600,
+            "charger_connected": True,
+            "charging": True,
+            "pack0_soc_percent": 63.0,
+            "pack0_voltage_v": 61.53,
+            "pack0_current_a": -0.028,
+            "pack0_temperature_c": 28.5,
+            "pack1_soc_percent": 97.0,
+            "pack1_voltage_v": 66.03,
+            "pack1_current_a": 2.368,
+            "pack1_temperature_c": 31.0,
+        })
+        self.assertIsInstance(out["sample_time_s"], int)
+        serialized = json.dumps(out)
+        self.assertNotIn("fault", serialized)
+        self.assertNotIn("FAILED", serialized)
+        self.assertNotIn("ABNORMAL", serialized)
+
+        # b) Unplugged discharging with omitted charger_state and vendor ABNORMAL output state.
+        discharging = {
+            "header": {"timestamp": {"seconds": "1766322700"}},
+            "bms_datas": [{
+                "voltage": 60000.0, "current": -3464.0, "charge": 60.0, "temperature": 270.0,
+                "charger_output_state": "ChargerOutputState_ABNORMAL",
+            }],
+        }
+        with patch.object(nodes, "_protobuf_json", return_value=discharging):
+            out = nodes._decode_bms(wrapper)
+        self.assertFalse(out["charger_connected"])
+        self.assertFalse(out["charging"])
+        self.assertEqual(out["pack0_current_a"], -3.464)
+        self.assertNotIn("pack0_fault", out)
+        self.assertNotIn("ABNORMAL", json.dumps(out))
+
+        # c) Omitted proto3 zero fields default to 0.
+        with patch.object(nodes, "_protobuf_json", return_value={"bms_datas": [{}]}):
+            out = nodes._decode_bms(wrapper)
+        self.assertEqual(out, {
+            "sample_time_s": 0,
+            "charger_connected": False,
+            "charging": False,
+            "pack0_soc_percent": 0,
+            "pack0_voltage_v": 0.0,
+            "pack0_current_a": 0.0,
+            "pack0_temperature_c": 0.0,
+        })
+
+        # d) Non-normal abnormal_state emits pack{i}_fault verbatim.
+        faulted = {
+            "bms_datas": [
+                {"abnormal_state": "PowerAbnormalStatus_NORMAL"},
+                {"abnormal_state": "PowerAbnormalStatus_OVERVOLTAGE"},
+            ],
+        }
+        with patch.object(nodes, "_protobuf_json", return_value=faulted):
+            out = nodes._decode_bms(wrapper)
+        self.assertNotIn("pack0_fault", out)
+        self.assertEqual(out["pack1_fault"], "PowerAbnormalStatus_OVERVOLTAGE")
+
+    def test_decode_bms_round_trips_through_aimdk_protobuf(self):
+        try:
+            from aimdk.protocol.hal.bms.hal_bms_channel_pb2 import BmsStateChannel
+        except ModuleNotFoundError as exc:
+            if exc.name != "aimdk":
+                raise
+            self.skipTest("install the A3 AimDK wheel to verify its BMS wire format")
+        from google.protobuf.json_format import ParseDict
+
+        channel = ParseDict({
+            "header": {"timestamp": {"seconds": 1766322600}},
+            "bms_datas": [
+                {
+                    "voltage": 61530, "current": -28, "charge": 63, "temperature": 285,
+                    "charger_state": "ChargerConnected",
+                    "power_supply_status": "PowerSupplyStatus_IDEL",
+                    "abnormal_state": "PowerAbnormalStatus_NORMAL",
+                },
+                {
+                    "voltage": 66030, "current": 2368, "charge": 97, "temperature": 310,
+                    "charger_state": "ChargerConnected",
+                    "power_supply_status": "PowerSupplyStatus_CHARGING",
+                    "abnormal_state": "PowerAbnormalStatus_NORMAL",
+                },
+            ],
+        }, BmsStateChannel())
+        self.nodes._pb = {"bms": BmsStateChannel}
+        decoded = self.nodes._decode_bms(types.SimpleNamespace(data=channel.SerializeToString()))
+        self.assertEqual(decoded, {
+            "sample_time_s": 1766322600,
+            "charger_connected": True,
+            "charging": True,
+            "pack0_soc_percent": 63.0,
+            "pack0_voltage_v": 61.53,
+            "pack0_current_a": -0.028,
+            "pack0_temperature_c": 28.5,
+            "pack1_soc_percent": 97.0,
+            "pack1_voltage_v": 66.03,
+            "pack1_current_a": 2.368,
+            "pack1_temperature_c": 31.0,
+        })
 
     def test_imu_snapshots_merge(self):
         for topic, key in (("/ros2/body_drive/pelvis_imu/data", "imu_pelvis"),

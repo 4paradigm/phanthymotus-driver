@@ -122,7 +122,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
 | PncService@ADU:53176 | ActionGetState | `controlled_spatial` navigation completion polling | |
 | PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`stop_nav`) | |
-| SkillPilotService@MDU:52893 | AutoCharging | `auto_charging` | START/STOP/RESET; trigger AGENT=1. START requires an idle or finished SkillPilot state. ACP holds `base` during docking and stopping. |
+| SkillPilotService@MDU:52893 | AutoCharging | `auto_charging` | START/STOP/RESET; trigger AGENT=1. START requires MOTION posture and a fresh Idle/Finished SkillPilot state; `charge_stop` requires boolean `confirm=true` when fresh `SkillPilotState` reports charging (`AutoChargingState_Charging` or a charging `battery` enum) unless a `charge_start` on this card is in progress; RESET clears Failed back to Idle. ACP holds `base` during docking and stopping. |
 
 ### ROS 2 topics (robot domain 232, BEST_EFFORT QoS)
 
@@ -147,10 +147,10 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 
 ### Protobuf-carrier streams (need `a3_aimdk` wheel to decode)
 
-| Topic | pb type | Driver tool |
-|---|---|---|
-| `/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel` | BmsStateChannel | `battery` |
-| `/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel` | EmergencyStateChannel | `estop` |
+| Topic | pb type | Driver tool | Notes |
+|---|---|---|---|
+| `/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel` | BmsStateChannel | `battery` | ~100 Hz on robot; dedicated `MutuallyExclusiveCallbackGroup` on `robot` node; latest raw sample decoded at 1 Hz (nothing published while silent) into `sample_time_s`, `charger_connected`, `charging`, per-pack `pack{i}_soc_percent`/`pack{i}_voltage_v`/`pack{i}_current_a`/`pack{i}_temperature_c`, and optional `pack{i}_fault`. |
+| `/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel` | EmergencyStateChannel | `estop` | ~100 Hz on robot; dedicated `MutuallyExclusiveCallbackGroup` on `robot` node; latest raw sample decoded via `_protobuf_flat_json` and published at 1 Hz (nothing published while silent). |
 
 ### MQTT skill state
 
