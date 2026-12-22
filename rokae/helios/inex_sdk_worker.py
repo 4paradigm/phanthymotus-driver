@@ -13,8 +13,23 @@ from common import logsafe
 from .inex_sdk_rpc import InexSdkRpc
 
 
+#: Body iNex power group (the four-axis waist); arms are not powered from here.
+BODY_POWER_GROUP = 3
+
+
+def waypoint_entry(wire, side, target):
+    """One joint waypoint: six body slots, six unused slots, seven arm slots, blend."""
+    if side == "body":
+        if len(target) != 4:
+            raise ValueError("body target must have four axes")
+        return struct.pack(wire.FMT_JOINT_WP_ENTRY, *target, *([0.0] * 15), 0.0)
+    if len(target) != 7:
+        raise ValueError("arm target must have seven axes")
+    return struct.pack(wire.FMT_JOINT_WP_ENTRY, *([0.0] * 12), *target, 0.0)
+
+
 def serve(client, wire, side, requests, reply):
-    part = InexSdkRpc._arm_part(side)
+    part = InexSdkRpc.part_id(side)
     rpc = InexSdkRpc(client, wire)
     if client.connect(timeout_ms=2000) != 0:
         raise RuntimeError("native iNex SDK could not connect")
@@ -26,10 +41,13 @@ def serve(client, wire, side, requests, reply):
                 client.spin_once()
                 if action == "load":
                     target, scale = args
-                    entry = struct.pack(wire.FMT_JOINT_WP_ENTRY, *([0.0] * 12), *target, 0.0)
+                    entry = waypoint_entry(wire, side, target)
                     data = (struct.pack("<II", part, 1) + entry + bytes(len(entry) * (wire.PLAN_MAX_WAYPOINTS - 1))
                             + struct.pack("<d", scale))
                     rpc.load_waypoints(data, timeout_ms=2000)
+                    result = {}
+                elif action == "power" and side == "body":
+                    rpc.power(bool(args[0]), BODY_POWER_GROUP)
                     result = {}
                 elif action in ("start", "halt", "resume"):
                     methods = {"start": rpc.start_waypoints, "halt": rpc.halt, "resume": rpc.resume_waypoints}

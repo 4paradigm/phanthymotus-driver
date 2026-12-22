@@ -93,6 +93,40 @@ def finite(value):
         return False
 
 
+def completion_context():
+    """TLS context trusting the mounted Agent Core certificate for ACP callbacks."""
+    ca = os.environ.get("AGENT_CORE_CA_CERT")
+    if not ca:
+        raise RuntimeError("AGENT_CORE_CA_CERT is required for motion completion callbacks")
+    context = ssl.create_default_context(cafile=ca)
+    # Agent Core's self-signed certificate has no SAN. Trust the mounted certificate.
+    context.check_hostname = False
+    return context
+
+
+def post_completion(tool_name, action_id, status, result, context):
+    """POST one ACP completion and require Agent Core to acknowledge this action_id."""
+    if context is None:
+        raise RuntimeError("AGENT_CORE_CA_CERT is required for completion callbacks")
+    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    if not url.startswith("https://"):
+        raise ValueError("Agent Core completion URL must use HTTPS")
+    payload = {"action_id": action_id, "status": status, "result": result, "tool": tool_name, "ts": time.time()}
+    request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json"}, method="POST")
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=5, context=context) as response:
+                acknowledgement = json.load(response)
+            if acknowledgement.get("ok") is not True or acknowledgement.get("action_id") != action_id:
+                raise RuntimeError("Agent Core did not acknowledge this action_id")
+            return
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(0.2)
+
+
 def requested_axes(action, args):
     fields = ANGLES if action == "move_j" else OFFSETS
     # The canvas retains populated inputs when a different action hides them.
@@ -273,13 +307,7 @@ class HeliosJointMove:
         if self.control is None:
             raise RuntimeError("Helios iNex joint-motion adapter is not configured")
         try:
-            ca = os.environ.get("AGENT_CORE_CA_CERT")
-            if not ca and self.notify is None:
-                raise RuntimeError("AGENT_CORE_CA_CERT is required for motion completion callbacks")
-            context = None if self.notify is not None else ssl.create_default_context(cafile=ca)
-            if context is not None:
-                # Agent Core's self-signed certificate has no SAN. Trust the mounted certificate.
-                context.check_hostname = False
+            context = None if self.notify is not None else completion_context()
         except (OSError, RuntimeError):
             if action != "stop_motion":
                 raise
@@ -551,22 +579,4 @@ class HeliosJointMove:
         if self.notify is not None:
             self.notify(action_id, status, result)
             return
-        if context is None:
-            raise RuntimeError("AGENT_CORE_CA_CERT is required for completion callbacks")
-        url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-        if not url.startswith("https://"):
-            raise ValueError("Agent Core completion URL must use HTTPS")
-        payload = {"action_id": action_id, "status": status, "result": result, "tool": TOOL_NAME, "ts": time.time()}
-        request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
-                          headers={"Content-Type": "application/json"}, method="POST")
-        for attempt in range(3):
-            try:
-                with urlopen(request, timeout=5, context=context) as response:
-                    acknowledgement = json.load(response)
-                if acknowledgement.get("ok") is not True or acknowledgement.get("action_id") != action_id:
-                    raise RuntimeError("Agent Core did not acknowledge this action_id")
-                return
-            except Exception:
-                if attempt == 2:
-                    raise
-                time.sleep(0.2)
+        post_completion(TOOL_NAME, action_id, status, result, context)

@@ -1,4 +1,4 @@
-"""Helios single-arm waypoint backend over the iNex HMI control session."""
+"""Helios single-part waypoint backend (one arm or the body) over the iNex HMI control session."""
 
 from __future__ import annotations
 
@@ -21,7 +21,17 @@ from .feedback import GROUPS, validate_url
 from .joint_move import Feedback, MotionNotSubmitted, STATIONARY_SPEED_DEG_S, finite
 
 
-PARTS = {"left": 1, "right": 2}
+PARTS = {"body": 0, "left": 1, "right": 2}
+#: Per part: joint/state group, plan/status group, axis count, powered_mask bit.
+#: "body" is the four-axis waist: leg lift j1..j3 and waist yaw j4.
+LAYOUT = {
+    "left": ("left_arm", "left_arm", 7, 0),
+    "right": ("right_arm", "right_arm", 7, 1),
+    "body": ("waist", "body", 4, 2),
+}
+#: iNex robot modes that accept body motion: WholeBody(3) or BodyOnly(4).
+BODY_ROBOT_MODES = (3, 4)
+POWER_TIMEOUT_S = 12.0
 #: Host artefacts the native motion backend needs, mounted read-only by
 #: `deploy/service.yml`. Both are optional at deployment: a host without them
 #: brings up every other card and `arm_control` says which one is missing,
@@ -41,9 +51,9 @@ def _integer(value, name):
     return value
 
 
-def _vector(values):
-    if not isinstance(values, list) or len(values) != 7 or not all(map(finite, values)):
-        raise RuntimeError("invalid iNex seven-axis data")
+def _vector(values, axes=7):
+    if not isinstance(values, list) or len(values) != axes or not all(map(finite, values)):
+        raise RuntimeError(f"invalid iNex {axes}-axis data")
     return values
 
 
@@ -67,8 +77,10 @@ def missing_motion_artifacts():
 
 class InexSession:
     def __init__(self, side):
+        self.side = side
         self.part = PARTS[side]
-        self.group = side + "_arm"
+        self.group, self.plan_group, self.axes, self.power_bit = LAYOUT[side]
+        self.snapshot = None
         self.socket = None
         self.client = None
         self.lock = asyncio.Lock()
@@ -154,17 +166,22 @@ class InexSession:
             await self._confirm_lease()
         return result
 
-    async def open(self, url):
+    async def open(self, url, *, acquire=True, ready=True):
+        """Subscribe, then take the lease. ready=False allows an unpowered body (power_on)."""
         self.client = aiohttp.ClientSession()
         self.socket = await asyncio.wait_for(self.client.ws_connect(url, max_msg_size=256 * 1024), 3)
         await self.socket.send_json({"jsonrpc": "2.0", "method": "subscribe", "params": list(TOPICS)})
-        await self.ready_feedback(lease=False)
-        reply = await self.rpc("session/acquire", {"name": "Motus Helios Joint Move", "force": False}, lease=False)
+        if not acquire:
+            return
+        await (self.ready_feedback(lease=False) if ready else self.sample())
+        name = "Motus Helios Waist" if self.side == "body" else "Motus Helios Joint Move"
+        reply = await self.rpc("session/acquire", {"name": name, "force": False}, lease=False)
         if reply.get("mine") is not True:
             raise RuntimeError("iNex control is already owned")
         self.owned = True
         self.lease_renewed_at = time.monotonic()
-        await self.ready_feedback()
+        if ready:
+            await self.ready_feedback()
         self.keepalive = asyncio.create_task(self.heartbeat())
 
     async def close(self):
@@ -226,7 +243,7 @@ class InexSession:
             if method == JOINT:
                 self.sequence += 1
             if method == PLAN and self.phase == "running":
-                plan = data.get(self.group, {})
+                plan = data.get(self.plan_group, {})
                 if isinstance(plan, dict) and plan.get("plan_mode") == 3 and plan.get("planner_state") == 1:
                     self.observed_running = True
         return msg
@@ -267,16 +284,19 @@ class InexSession:
             await self.receive(deadline)
         stamp = min(self.messages[topic][0] for topic in TOPICS)
         sys, plan, estop, joints = (self.messages[topic][1] for topic in TOPICS)
-        selected = plan.get(self.group)
+        selected = plan.get(self.plan_group)
         if not isinstance(selected, dict):
-            raise RuntimeError("missing selected-arm planner feedback")
+            raise RuntimeError(f"missing {self.plan_group} planner feedback")
         planner = _integer(selected.get("planner_state"), "planner state")
         system = _integer(sys.get("state"), "system state")
         active = _integer(plan.get("global_active"), "global activity")
-        powered = _integer(sys.get("powered_mask"), "powered mask") & (1 << (self.part - 1))
+        powered = bool(_integer(sys.get("powered_mask"), "powered mask") & (1 << self.power_bit))
         emergency = _integer(estop.get("estop_active"), "emergency stop")
-        angles, speeds = (tuple(map(math.degrees, _vector(joints.get(key, {}).get(self.group))))
+        robot_mode = _integer(sys.get("robot_mode"), "robot mode") if self.side == "body" else None
+        angles, speeds = (tuple(map(math.degrees, _vector(joints.get(key, {}).get(self.group), self.axes)))
                           for key in ("pos", "vel"))
+        self.snapshot = {"powered": powered, "system_state": system, "planner_state": planner,
+                         "global_active": active, "estop": emergency, "robot_mode": robot_mode}
         if emergency or not powered or planner == 4 or system not in (1, 2):
             state = "fault"
         elif planner in (1, 2) or active or system == 2:
@@ -290,11 +310,13 @@ class InexSession:
         if emergency:
             reasons.append(f"emergency stop is active ({emergency})")
         if not powered:
-            reasons.append(f"selected {self.group} is not powered (powered_mask={sys['powered_mask']})")
+            reasons.append(f"{self.group} is not powered (powered_mask={sys['powered_mask']})")
         if system != 1:
             reasons.append(f"system is not READY (state={system})")
         if active or planner not in (0, 3):
-            reasons.append(f"planner is not idle (global_active={active}, {self.group}.planner_state={planner})")
+            reasons.append(f"planner is not idle (global_active={active}, {self.plan_group}.planner_state={planner})")
+        if robot_mode is not None and robot_mode not in BODY_ROBOT_MODES:
+            reasons.append(f"robot_mode={robot_mode} does not allow body motion; use WholeBody(3) or BodyOnly(4)")
         return Feedback(self.sequence, stamp, angles, speeds, state, task, "; ".join(reasons) or None)
 
     async def ready_feedback(self, *, lease=True):
@@ -362,12 +384,37 @@ class InexSession:
         await self._confirm_lease()
         return await self.feedback()
 
-    async def soft_limits(self, target_side=None):
-        part = self.part if target_side is None else PARTS[target_side]
-        result = await self.rpc("robot/get_soft_limits", {"part": part})
-        if _integer(result.get("n"), "soft limit axis count") != 7:
+    async def soft_limits(self, target_side=None, *, lease=True):
+        side = self.side if target_side is None else target_side
+        axes = LAYOUT[side][2]
+        result = await self.rpc("robot/get_soft_limits", {"part": PARTS[side]}, lease=lease)
+        if _integer(result.get("n"), "soft limit axis count") != axes:
             raise RuntimeError("invalid iNex soft limit count")
-        return tuple(zip(_vector(result.get("q_min_deg")), _vector(result.get("q_max_deg"))))
+        return tuple(zip(_vector(result.get("q_min_deg"), axes), _vector(result.get("q_max_deg"), axes)))
+
+    async def power(self, on):
+        """Switch body power and wait until feedback confirms it. Never moves a joint."""
+        if self.side != "body" or self.native is None:
+            raise RuntimeError("power control needs the native iNex SDK and the body part")
+        sample = await self.feedback()
+        state = self.snapshot
+        if (state["estop"] or state["system_state"] not in ((0, 1) if on else (1,))
+                or state["robot_mode"] not in BODY_ROBOT_MODES
+                or state["planner_state"] not in (0, 3) or state["global_active"]
+                or max(map(abs, sample.velocities_deg_s)) > STATIONARY_SPEED_DEG_S):
+            raise RuntimeError("body power changes need a fault-free, idle, stationary controller in "
+                               f"WholeBody/BodyOnly mode ({sample.not_ready or 'not idle'})")
+        await self._native_command("power", (int(bool(on)),))
+        deadline = time.monotonic() + POWER_TIMEOUT_S
+        while True:
+            if time.monotonic() - self.lease_renewed_at >= LEASE_HEARTBEAT_S:
+                await self.renew_lease()
+            sample = await self.feedback()
+            if self.snapshot["powered"] is bool(on):
+                return sample
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"body power {'on' if on else 'off'} not confirmed within {POWER_TIMEOUT_S:g} s")
+            await asyncio.sleep(0.1)
 
     async def move(self, target, velocity, cancel=None):
         try:
@@ -453,28 +500,36 @@ class InexSession:
 
 
 class InexJointController:
-    """Synchronous JointController API, with an event loop for the held lease."""
+    """Synchronous JointController API, with an event loop for the held lease.
+
+    One instance serves every motion card in the process (arm_control and
+    waist). It holds at most one iNex session, so the arm and the body never
+    compete for the HMI lease from inside this driver: a second acquire is
+    refused with the part that currently owns it.
+    """
 
     def __init__(self, url):
         self.url = validate_url(url)
         self.native = os.environ.get("HELIOS_INEX_NATIVE_MOTION", "1") == "1"
         self._session = self._loop = self._thread = self._side = None
+        self._owner = threading.Lock()
 
     def motion_artifacts(self):
         """Host artefacts this backend is missing; empty when motion can run."""
         return [] if not self.native else missing_motion_artifacts()
 
-    def acquire(self, side):
-        if self._session is not None:
-            raise RuntimeError("iNex session already in use")
+    def acquire(self, side, *, ready=True):
+        with self._owner:
+            if self._side is not None:
+                raise RuntimeError(f"iNex session already in use by {self._side}")
+            self._side = side
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="helios-inex", daemon=True)
         self._thread.start()
-        self._side = side
 
         async def open_session():
             self._session = InexSession(side)
-            await self._session.open(self.url)
+            await self._session.open(self.url, ready=ready)
             if self.native:
                 async with self._session.lock:
                     await self._session.open_native(self.url, side)
@@ -518,6 +573,34 @@ class InexJointController:
     def soft_limits(self, side, target_side=None):
         return self._call(side, "soft_limits", target_side)
 
+    def power(self, side, on):
+        return self._call(side, "power", on, timeout=POWER_TIMEOUT_S + 6)
+
+    def probe(self, side):
+        """Read-only snapshot without the lease: feedback, lease owner, soft limits.
+
+        Runs a short-lived WebSocket on the caller's thread; it never starts the
+        SDK worker and never touches a held session.
+        """
+        async def read():
+            session = InexSession(side)
+            try:
+                await session.open(self.url, acquire=False)
+                sample = await session.sample()
+                owner = await session.rpc("session/status", {}, lease=False)
+                try:
+                    limits = await session.soft_limits(lease=False)
+                except Exception:                                   # noqa: BLE001
+                    limits = None
+                return sample, dict(session.snapshot), owner, limits
+            finally:
+                await session.close()
+
+        async def bounded():
+            return await asyncio.wait_for(read(), 5)
+
+        return asyncio.run(bounded())
+
     def move(self, side, target, velocity, cancel=None):
         return self._call(side, "move", target, velocity, cancel, timeout=18)
 
@@ -532,7 +615,7 @@ class InexJointController:
 
     def release(self, side):
         if side != self._side:
-            raise RuntimeError("cannot release a different iNex arm session")
+            raise RuntimeError("cannot release a different iNex session")
         try:
             if self._session is not None:
                 self._wait(self._session.close(), 10)
