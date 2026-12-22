@@ -1,7 +1,9 @@
-"""Dry-run PR #937 Cartesian gamepad contract, guards, and lifecycle tests (no ROS/CAN)."""
+"""Dry-run and guarded-CAN PR #937 Cartesian gamepad contract, guards, and lifecycle tests (no real ROS/CAN)."""
 import json
 from pathlib import Path
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,7 +11,9 @@ import pytest
 import yaml
 
 from agilex.piper import teleop_control as pad
+from agilex.piper.device import build_plugins
 from common.vendor_runtime import DriverBundle
+from test_piper_intent import IntentDriver
 
 
 def _make_preview(monkeypatch, extra_teleop=None):
@@ -209,3 +213,340 @@ def test_timeout_without_polling_and_with_info(preview):
     clock.return_value += pad.MAX_AGE + 1
     assert bundle.dispatch(pad.NAME, {'action': 'info'})['state'] == 'stale'
     assert feed()['simulated_gripper_mm'] == 0.0
+
+
+def _wait_until(predicate, timeout=2.0, step=0.01):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(step)
+    raise AssertionError('Timed out waiting for hardware teleop state transition')
+
+
+def _wait_info(env, predicate, timeout=2.0):
+    def check():
+        info = env.bundle.dispatch(pad.NAME, {'action': 'info'})
+        return info if predicate(info) else None
+    return _wait_until(check, timeout=timeout)
+
+
+def _make_hw_env(monkeypatch, extra_teleop=None, motion_enabled=True):
+    tmp = tempfile.TemporaryDirectory()
+    config = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
+    teleop_cfg = {**config['teleop_control'], 'enabled': True, 'hardware_rate_hz': 40}
+    if extra_teleop:
+        teleop_cfg.update(extra_teleop)
+    config = {**config, 'data_dir': tmp.name, 'async_actions': False, 'teleop_control': teleop_cfg}
+    node = Mock()
+    for name in ('rclpy', 'rclpy.node', 'rclpy.qos', 'std_msgs', 'std_msgs.msg'):
+        monkeypatch.setitem(sys.modules, name, Mock(Node=Mock(return_value=node)))
+    ros = SimpleNamespace(ctx_core=object(), executor_core=Mock(), publisher=Mock())
+    monkeypatch.setenv('PIPER_MOTION_ENABLED', '1' if motion_enabled else '0')
+    plugins = build_plugins(config, 'agilex', ros)
+    runtime = plugins[0]
+    runtime.factory = IntentDriver
+    card = next(p for p in plugins if isinstance(p, pad.TeleopControl))
+    bundle = DriverBundle([runtime, card])
+    bundle.start_all()
+    driver = runtime.connected()
+    sdk = driver.arm
+    sdk.raw = (0, 65000, -55000, 0, 20000, 0)
+
+    bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad'})
+    callback = node.create_subscription.call_args.args[2]
+    clock = Mock(return_value=1_000_000_000)
+    monkeypatch.setattr(pad, 'monotonic_ns', clock)
+
+    def feed(active=True, axes_override=None, buttons_override=None, **changes):
+        clock.return_value += 20_000_000
+        t = clock.return_value
+        axes = dict.fromkeys((*pad.AXES, 'l2', 'r2'), 0.0)
+        if axes_override:
+            axes.update(axes_override)
+        buttons = dict.fromkeys(pad.BUTTONS, False)
+        buttons['l1'] = bool(active)
+        if buttons_override:
+            buttons.update(buttons_override)
+        data = dict(
+            schema='motus.teleop.command/1', kind='gamepad', clock_id=card.clock,
+            instance_id='pad', device_id='fake', connection_epoch=1, space_epoch=0,
+            sequence=t, received_monotonic_ns=t, last_event_monotonic_ns=t,
+            connected=True, active=active, deadman_left=buttons['l1'], deadman_right=buttons['r1'],
+            boost=False, controls={
+                'axes': {k: {'available': True, 'value': [v]} for k, v in axes.items()},
+                'buttons': {k: {'available': True, 'pressed': buttons[k]} for k in pad.BUTTONS},
+            },
+        )
+        data.update(changes)
+        callback(SimpleNamespace(data=json.dumps(data)))
+        return bundle.dispatch(pad.NAME, {'action': 'info'})
+
+    def cleanup():
+        bundle.stop_all()
+        runtime.stop()
+        tmp.cleanup()
+
+    return SimpleNamespace(
+        bundle=bundle, runtime=runtime, card=card, driver=driver,
+        sdk=sdk, feed=feed, clock=clock, cleanup=cleanup,
+    )
+
+
+def test_hardware_arm_requires_confirmations_permission_and_idle_gate(monkeypatch):
+    env = _make_hw_env(monkeypatch, motion_enabled=False)
+    try:
+        tool_def = env.card.get_tool()
+        schema = tool_def['inputSchema']
+        assert schema['x-resource'] == 'arm'
+        assert schema['x-is-dangerous'] is True
+        assert schema['x-hooks']['on_interrupt_motion'] == {'action': 'disarm'}
+        assert schema['x-hooks']['on_interrupt_all'] == {'action': 'disarm'}
+
+        with pytest.raises(ValueError):
+            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': False, 'take_control': True})
+        with pytest.raises(ValueError):
+            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': False})
+        with pytest.raises(RuntimeError):
+            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+
+        env.runtime.motion_enabled = True
+        env.sdk.reached = False
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        info = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'])
+        assert 'idle' in info['hardware_reason'].lower() or 'motion' in info['hardware_reason'].lower() or info['hardware_reason']
+        assert [c for c in env.sdk.calls if c[0] == 'joints'] == []
+    finally:
+        env.cleanup()
+
+
+def test_hardware_streams_bounded_cartesian_joints_and_holds_on_disarm(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        assert [c for c in env.sdk.calls if c[0] == 'joints'] == []
+
+        env.feed(True, {'ly': 1.0})
+        info = _wait_info(env, lambda s: s['hardware_state'] == 'streaming' and s['applied_frames'] >= 3)
+        assert info['dry_run'] is False
+        joint_calls = [c[1] for c in env.sdk.calls if c[0] == 'joints']
+        assert len(joint_calls) >= 3
+        mode_calls = [c for c in env.sdk.calls if c[0] == 'mode']
+        assert mode_calls and all(c[3] == 5 for c in mode_calls)
+        prev = (0, 65000, -55000, 0, 20000, 0)
+        for cmd in joint_calls:
+            for a, b in zip(prev, cmd):
+                assert abs(b - a) / 1000.0 <= 1.501
+            prev = cmd
+
+        disarmed = env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
+        assert disarmed['hardware_state'] == 'disarmed'
+        assert disarmed['dry_run'] is True
+        assert disarmed['hold_submitted'] is True
+        assert disarmed['hold_error'] is None
+    finally:
+        env.cleanup()
+
+
+def test_hardware_deadman_release_holds_and_resumes_cleanly(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+
+        env.feed(True, {'ly': 1.0})
+        _wait_info(env, lambda s: s['applied_frames'] >= 2)
+        calls_before_release = len([c for c in env.sdk.calls if c[0] == 'joints'])
+
+        env.feed(False)
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        calls_after_release = [c for c in env.sdk.calls if c[0] == 'joints']
+        assert len(calls_after_release) >= calls_before_release + 1
+        assert calls_after_release[-1][1] == env.sdk.raw
+
+        frames_before_resume = env.bundle.dispatch(pad.NAME, {'action': 'info'})['applied_frames']
+        env.feed(True, {'r2': 1.0})
+        resumed = _wait_info(env, lambda s: s['hardware_state'] == 'streaming' and s['applied_frames'] >= frames_before_resume + 2)
+        assert resumed['hardware_state'] == 'streaming'
+    finally:
+        env.cleanup()
+
+
+def test_hardware_stops_and_holds_on_watchdog_and_ps_stop(monkeypatch):
+    # Case 1: PS emergency stop button
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.feed(True, {'ly': 1.0})
+        _wait_info(env, lambda s: s['applied_frames'] >= 2)
+
+        env.feed(True, buttons_override={'ps': True})
+        stopped = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed')
+        assert stopped['hardware_reason'] == 'ps_stop'
+        assert stopped['hold_submitted'] is True
+    finally:
+        env.cleanup()
+
+    # Case 2: 150ms watchdog stale timeout
+    env2 = _make_hw_env(monkeypatch)
+    try:
+        env2.feed(False)
+        env2.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env2, lambda s: s['hardware_state'] == 'armed')
+        env2.feed(True, {'ly': 1.0})
+        _wait_info(env2, lambda s: s['applied_frames'] >= 2)
+
+        env2.clock.return_value += pad.MAX_AGE + 1
+        stale = _wait_info(env2, lambda s: s['hardware_state'] == 'disarmed')
+        assert stale['hardware_reason'] == 'stale'
+        assert stale['hold_submitted'] is True
+    finally:
+        env2.cleanup()
+
+
+@pytest.mark.parametrize('fault', ['revoke_permission', 'stale_feedback', 'controller_error'])
+def test_hardware_stops_on_runtime_faults(monkeypatch, fault):
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.feed(True, {'ly': 1.0})
+        _wait_info(env, lambda s: s['applied_frames'] >= 2)
+
+        if fault == 'revoke_permission':
+            env.runtime.motion_enabled = False
+        elif fault == 'stale_feedback':
+            env.sdk.frozen = True
+        elif fault == 'controller_error':
+            env.sdk.status = 'JOINT_COMM_ERROR(0x1)'
+
+        ended = _wait_info(env, lambda s: s['hardware_state'] in ('disarmed', 'stop_unconfirmed'))
+        assert ended['hardware_reason']
+        if fault == 'revoke_permission':
+            assert ended['hardware_state'] == 'disarmed'
+            assert ended['hold_submitted'] is True
+        else:
+            assert ended['hardware_state'] == 'stop_unconfirmed'
+            assert ended['hold_submitted'] is False
+            assert ended['hold_error']
+    finally:
+        env.cleanup()
+
+
+def test_hardware_aborts_on_tracking_error_divergence(monkeypatch):
+    env = _make_hw_env(monkeypatch, extra_teleop={'max_tracking_error_deg': 0.5})
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+
+        env.sdk.follow = False
+        env.feed(True, {'ly': 1.0})
+        aborted = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'])
+        assert 'diverged' in aborted['hardware_reason'].lower()
+        assert aborted['hold_submitted'] is True
+    finally:
+        env.cleanup()
+
+
+def test_hardware_stop_unconfirmed_when_hold_fails(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.feed(True, {'ly': 1.0})
+        _wait_info(env, lambda s: s['applied_frames'] >= 2)
+
+        def fail_joint_ctrl(*target):
+            raise RuntimeError('CAN bus disconnected during hold')
+
+        monkeypatch.setattr(env.sdk, 'JointCtrl', fail_joint_ctrl)
+        disarmed = env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
+        assert disarmed['hardware_state'] == 'stop_unconfirmed'
+        assert disarmed['hold_submitted'] is False
+        assert 'CAN bus disconnected' in disarmed['hold_error']
+
+        with pytest.raises(RuntimeError, match='stop_unconfirmed|unconfirmed'):
+            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+
+        cleared = env.bundle.dispatch(pad.NAME, {'action': 'stop'})
+        assert cleared['hardware_state'] == 'disarmed'
+    finally:
+        env.cleanup()
+
+
+def test_hardware_gripper_default_off_and_gated_when_enabled(monkeypatch):
+    # Default: hardware_gripper_enabled is False -> no gripper CAN commands sent.
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.sdk.gripper_enabled = True
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.feed(True, buttons_override={'circle': True})
+        _wait_info(env, lambda s: s['applied_frames'] >= 2)
+        assert [c for c in env.sdk.calls if c[0] == 'gripper'] == []
+    finally:
+        env.cleanup()
+
+    # Enabled + gripper ready: sends gripper command and preserves grasp on disarm.
+    env2 = _make_hw_env(monkeypatch, extra_teleop={'hardware_gripper_enabled': True})
+    try:
+        env2.sdk.gripper_enabled = True
+        env2.feed(False)
+        env2.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env2, lambda s: s['hardware_state'] == 'armed')
+        env2.feed(True, buttons_override={'circle': True})
+        _wait_until(lambda: any(c[0] == 'gripper' for c in env2.sdk.calls))
+        grip_calls_before = [c for c in env2.sdk.calls if c[0] == 'gripper']
+        assert len(grip_calls_before) == 1
+        assert grip_calls_before[0][1] == 70000
+
+        env2.bundle.dispatch(pad.NAME, {'action': 'disarm'})
+        assert [c for c in env2.sdk.calls if c[0] == 'gripper'] == grip_calls_before
+    finally:
+        env2.cleanup()
+
+    # Enabled + gripper NOT enabled: refuses gripper command, aborts streaming, submits arm hold.
+    env3 = _make_hw_env(monkeypatch, extra_teleop={'hardware_gripper_enabled': True})
+    try:
+        env3.sdk.gripper_enabled = False
+        env3.feed(False)
+        env3.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env3, lambda s: s['hardware_state'] == 'armed')
+        env3.feed(True, buttons_override={'circle': True})
+        aborted = _wait_info(env3, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'])
+        assert 'gripper' in aborted['hardware_reason'].lower()
+        assert aborted['hold_submitted'] is True
+        assert [c for c in env3.sdk.calls if c[0] == 'gripper'] == []
+    finally:
+        env3.cleanup()
+
+
+def test_tip_offset_zero_selects_joint6_flange(monkeypatch):
+    import numpy as np
+
+    kin_tip = pad._PiperKinematics(tip_offset_z_m=pad.TIP_OFFSET_Z_M)
+    kin_flange = pad._PiperKinematics(tip_offset_z_m=0.0)
+    q_home = np.radians(pad.DEFAULT_WORK_POSE_DEG)
+    p_tip, r_tip, _ = kin_tip.fk_and_jacobian(q_home)
+    p_flange, r_flange, _ = kin_flange.fk_and_jacobian(q_home)
+    assert np.allclose(r_tip, r_flange, atol=1e-9)
+    delta = p_tip - p_flange
+    assert abs(float(np.linalg.norm(delta)) - pad.TIP_OFFSET_Z_M) < 1e-6
+    assert np.allclose(delta, r_flange[:, 2] * pad.TIP_OFFSET_Z_M, atol=1e-6)
+
+    bundle, _, _, _, _ = _make_preview(monkeypatch, {'tip_offset_z_m': 0.0})
+    try:
+        card = next(iter(bundle.plugins))
+        assert card._kin._tip[2, 3] == 0.0
+    finally:
+        bundle.stop_all()

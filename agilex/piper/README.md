@@ -1,29 +1,37 @@
 # PiPER arm control and monitoring
 
-### Gamepad preview (opt-in, dry run only)
+### Gamepad teleoperation (opt-in, dry-run by default)
 
 Enable `teleop_control.enabled: true` with the shipped joint limits. Connect one
-same-host #937 `data/teleop-gamepad` source to **Teleop Control (Dry Run)**.
-Start with the connected input topic, release L1/R1 once, then hold the
-configured deadman (`deadman_side`: `any` default, or `left`/`right` for
-dual-arm routing) to preview Cartesian end-effector control using pure-NumPy
-damped least-squares IK over `resource/upstream/piper_description.urdf`:
+same-host #937 `data/teleop-gamepad` source to **Teleop Control**.
+`start` binds the topic in **dry-run preview** without opening CAN or sending
+motion commands. Release L1/R1 once, then hold the configured deadman
+(`deadman_side`: `any` default, or `left`/`right` for dual-arm routing) to drive
+Cartesian end-effector motion via pure-NumPy damped least-squares CLIK over
+`resource/upstream/piper_description.urdf` (`tip_offset_z_m: 0.1358` gripper tip
+default; set `0.0` for the Joint 6 flange):
 - `LY` / `-LX`: base-frame X / Y translation; `R2` / `L2`: +Z / -Z translation
 - `D-Pad X` / `RY` / `RX`: Roll / Pitch / Yaw angular velocity
-- `Circle` / `Square` / `Cross`: open / close / toggle simulated gripper; `Triangle`: toggle boost
+- `Circle` / `Square` / `Cross`: open / close / toggle gripper; `Triangle`: toggle boost
 - `PS`: immediate freeze (`ps_stop`)
 
-`info` reports simulated joint angles, Cartesian pose (`mm`, `deg`), active
-workspace/singularity guards, manipulability (`sigma_min`), gripper opening,
-slew-limited twist, and input age, not measured feedback. Optional `teleop_control.workspace`
+Explicit `arm(workspace_clear=true, take_control=true)` engages guarded 20 Hz
+CAN joint streaming on the shared `PiperRuntime` (same CAN handle, `operation`
+mutex, `motion_enabled` permission gate, `checked_state(ready=True)`, and
+`send_target` with `max_hardware_step_deg: 1.5`, `max_tracking_error_deg: 5.0`,
+and `speed_percent: 5`). `hardware_gripper_enabled` defaults to `false` so
+initial real-arm trials stay six-axis only. Releasing the deadman, 150 ms input
+timeout, PS stop, permission revocation, stale feedback (>0.5 s), tracking
+divergence, `disarm`, or `stop` submits a measured-pose hold (`hold=True`)
+retaining motor torque; a failed hold enters `stop_unconfirmed` and blocks
+re-arming until inspected and cleared via `stop`.
+
+`info` reports joints, Cartesian pose (`mm`, `deg`), active workspace/singularity
+guards, `limited_joints`, `manipulability`, `hardware_state`, `hold_submitted`,
+gripper opening, slew-limited twist, and input age. Optional `teleop_control.workspace`
 defaults (`z_min_m: 0.05`, `r_min_m: 0.15`, `r_max_m: 0.54`, `joint_margin_deg: 2.0`)
-provide conservative URDF-derived software pre-guards; physical desk clearance
-and site safety limits still require field calibration. Release freezes the
-preview. After stale (>150 ms), disconnected, PS or invalid input, release the
-deadman before re-engaging. Stop/start to bind a different device or connection
-epoch. Stop removes the subscription. No CAN access, motion commands, or control
-output, even with motion permission. This is not a physical controller,
-simulator, or emergency stop.
+are conservative URDF-derived software pre-guards; real-hardware workspace bounds
+and physical acceptance still require supervised on-robot verification.
 
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).
