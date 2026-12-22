@@ -314,4 +314,16 @@ def test_control_grasp_ros_bridge_and_state_grasp_ack(ros_stubs, monkeypatch):
     assert len(plugin._state_pub.sent) == 1
     wire = json.loads(plugin._state_pub.sent[-1].data)
     assert wire["req_id"] == "g_req1" and wire["status"] == "done"
+
+    # Duplicate `req_id` retry (e.g. if `state/grasp` packet was lost) replays cached ack
+    # WITHOUT double-executing hardware!
+    with plugin._state_lock:
+        plugin._last_req_id = "g_req1"
+        plugin._last_ack = dict(ack)
+    dup_msg = _FakeString()
+    dup_msg.data = json.dumps({"schema": "motus.grasp/1", "req_id": "g_req1", "op": "prepare_grasp", "handoff": handoff})
+    plugin._on_grasp_cmd_msg(dup_msg)
+    assert executed == ["prepare_grasp"]  # NOT executed a second time!
+    assert len(plugin._state_pub.sent) == 2
+    assert json.loads(plugin._state_pub.sent[-1].data)["req_id"] == "g_req1"
     plugin.stop()

@@ -487,6 +487,8 @@ class TianyiEefGraspPlugin:
         self._started = False
         self._start_error = ""
         self._last_req_id = ""
+        self._in_flight_req_id = ""
+        self._last_ack: dict | None = None
 
     def get_tool(self) -> dict:
         return {
@@ -663,9 +665,9 @@ class TianyiEefGraspPlugin:
                 from std_msgs.msg import String
 
                 qos = QoSProfile(
-                    reliability=ReliabilityPolicy.BEST_EFFORT,
+                    reliability=ReliabilityPolicy.RELIABLE,
                     history=HistoryPolicy.KEEP_LAST,
-                    depth=5,
+                    depth=10,
                 )
                 core_node = Node("tianyi2_eef_grasp_core", context=ctx_core)
                 state_pub = core_node.create_publisher(String, self._state_topic, qos)
@@ -736,9 +738,16 @@ class TianyiEefGraspPlugin:
         if op not in ("prepare_grasp", "grasp", "hold", "release"):
             return
         with self._state_lock:
-            if req_id and req_id == self._last_req_id:
+            if req_id and req_id == self._in_flight_req_id:
                 return
+            if req_id and req_id == self._last_req_id:
+                cached_ack = dict(self._last_ack) if isinstance(self._last_ack, dict) else None
+                if cached_ack is not None:
+                    self._publish_grasp_state(cached_ack)
+                return
+            self._in_flight_req_id = req_id
             self._last_req_id = req_id
+            self._last_ack = None
 
         # Run in a daemon thread so ROS spin callback never blocks on stage_delay_s / feedback_wait_s
         threading.Thread(
@@ -774,6 +783,11 @@ class TianyiEefGraspPlugin:
             "error": str((res or {}).get("error") or "") if is_err else "",
             "stamp_ms": int(time.time() * 1000),
         }
+        with self._state_lock:
+            if self._in_flight_req_id == req_id:
+                self._in_flight_req_id = ""
+            if self._last_req_id == req_id:
+                self._last_ack = dict(ack)
         self._publish_grasp_state(ack)
         return ack
 
@@ -782,6 +796,8 @@ class TianyiEefGraspPlugin:
             with self._state_lock:
                 self._holding_sides.clear()
                 self._last_req_id = ""
+                self._in_flight_req_id = ""
+                self._last_ack = None
             self._teardown_core_node_locked()
             node = self._pub_node
             self._pub_node = None
