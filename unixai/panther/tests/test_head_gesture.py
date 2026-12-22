@@ -361,6 +361,15 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
         self.assertFalse(sentinel_stop.is_set())
         self.assertEqual(device._head_active["action_id"], "keep-me")
 
+        # Missing live URDF limits must raise RuntimeError (-32603 not-ready),
+        # not ValueError (-32602 invalid params), matching head info.
+        device_no_urdf, _ = _make_device()
+        device_no_urdf._joint_limits = {}
+        with self.assertRaisesRegex(RuntimeError, "live URDF limits are required for:"):
+            device_no_urdf.head({"action": "look", "yaw_deg": 0.0, "pitch_deg": 0.0})
+        with self.assertRaisesRegex(RuntimeError, "live URDF limits are required for:"):
+            device_no_urdf.head_gesture({"action": "nod"})
+
     def test_rejects_out_of_limit_starting_pose_without_publishing_or_disrupting_active_motion(self):
         for case, current_deg, live_limits_deg in (
             ("exceeds_configured_yaw", (100.0, 0.0), {"joint_head0": (-120.0, 120.0), "joint_head1": (-86.0, 20.0)}),
@@ -987,6 +996,26 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
                 tool = gesture.get_tool()
                 self.assertEqual(tool["inputSchema"]["x-completion"]["timeout"], 120)
                 self.assertEqual(tool["inputSchema"]["properties"]["shake_amplitude_deg"]["default"], 15.0)
+
+    def test_late_response_sent_after_gate_timeout_is_clean_noop(self):
+        device, _ = _make_device(
+            head_cfg={"high_speed_deg_s": 500.0, "publish_rate_hz": 500.0}
+        )
+        done = threading.Event()
+        completions = []
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "HEAD_GESTURE_RESPONSE_BARRIER_S", 0.05
+        ), patch.object(
+            device_module,
+            "_notify_completion",
+            side_effect=lambda *a: (completions.append(a), done.set()),
+        ):
+            started = device.head_gesture({"action": "reset"})
+            self.assertTrue(done.wait(2.0))
+            self.assertEqual(completions[0][1], "completed")
+            # Late response_sent after wait() timed out must not raise or resurrect the entry.
+            device.head_gesture_response_sent(started["action_id"])
+            self.assertNotIn(str(started["action_id"]), device._head_gesture_gate._events)
 
 
 if __name__ == "__main__":

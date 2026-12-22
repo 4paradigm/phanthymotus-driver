@@ -53,7 +53,7 @@ from contracts import (
     validate_joint_target,
 )
 from common.odom import build_sample, mean_twist, resolve_stamp_ms
-from common.snapshot_archive import CompletionGate
+from common.snapshot_archive import AdmittedAction, CompletionGate
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
 from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
 from panther_media import VisionCapture
@@ -66,13 +66,6 @@ HEAD_GESTURE_RESPONSE_BARRIER_S = 5.0
 # future is still in flight or errors; 3.5 s gives >2 full poll cycles of slack
 # at 20 Hz without blocking the motion loop while still failing closed on stall.
 HEAD_GESTURE_CONTROLLER_CACHE_MAX_AGE_S = 3.5
-
-
-class AdmittedHeadGestureAction(str):
-    """Marked head_gesture action_id released by vendor_runtime after the HTTP reply write."""
-
-    __slots__ = ()
-    response_mark = "head_gesture_admitted"
 
 
 def _notify_completion(action_id, status: str, result: dict, tool: str) -> None:
@@ -1710,6 +1703,10 @@ class PantherDevice:
         current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
         with self._lock:
             live_limits = dict(self._joint_limits)
+        # Raise RuntimeError (-32603 not-ready), not ValueError (-32602 invalid params), matching _head_info.
+        missing = [name for name in HEAD_JOINTS if name not in live_limits]
+        if missing:
+            raise RuntimeError("live URDF limits are required for: " + ", ".join(missing))
         urdf_limits = intersect_joint_limits(HEAD_JOINTS, self._model_joint_limits, live_limits)
         plugins_cfg = self._cfg.get("plugins", {})
         cfg = dict(plugins_cfg.get("head", {}))
@@ -1830,7 +1827,7 @@ class PantherDevice:
             _notify_completion(active["action_id"], status, result, "head")
 
     def head_gesture_response_sent(self, action_id) -> None:
-        if isinstance(action_id, AdmittedHeadGestureAction):
+        if isinstance(action_id, AdmittedAction):
             self._head_gesture_gate.release(str(action_id))
 
     def _start_head_worker(self, active: dict, target, args: tuple, name: str) -> None:
@@ -1934,7 +1931,7 @@ class PantherDevice:
             raise
         response = {
             "state": "queued",
-            "action_id": AdmittedHeadGestureAction(action_id),
+            "action_id": AdmittedAction(action_id),
             "action": action,
             "speed": speed_name,
             "speed_deg_s": speed_deg_s,

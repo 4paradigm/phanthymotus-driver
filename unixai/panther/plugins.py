@@ -548,10 +548,14 @@ def build_plugins(config, namespace, device):
             bounds = head_gesture_amplitude_bounds_deg(head_cfg, head_limits)
             speeds = head_gesture_speeds_deg_s(head_cfg)
             timeout_s = head_gesture_completion_timeout_s(head_cfg, head_limits)
-        except (ValueError, TypeError, RuntimeError):
+        except (ValueError, TypeError, RuntimeError) as exc:
             # Fall back to safe static hints so a misconfigured head block never
             # prevents the rest of the bundle from registering; dispatch still
             # validates config, bundled URDF, and live URDF strictly.
+            print(
+                f"[head_gesture] invalid head config ({exc}); using fallback schema hints",
+                flush=True,
+            )
             bounds = {
                 "nod": (HEAD_GESTURE_NOD_MIN_DEG, HEAD_GESTURE_NOD_MAX_DEG, HEAD_GESTURE_NOD_DEFAULT_DEG),
                 "shake": (HEAD_GESTURE_SHAKE_MIN_DEG, HEAD_GESTURE_SHAKE_MAX_DEG, HEAD_GESTURE_SHAKE_DEFAULT_DEG),
