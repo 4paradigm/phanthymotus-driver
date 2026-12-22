@@ -13,6 +13,7 @@ from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, car
                                        end_pose, JOG_SPEED_PERCENT)
 from agilex.piper.intent_teaching import exit_teaching_and_hold
 from agilex.piper.path_capability import path_capability, adapter_serial
+from agilex.piper.gripper_servo import GRIPPER_SERVO, GripperServo
 from agilex.piper.completion import ActionCompletions, run_async
 from agilex.piper.user_motion import (vector, target_pose, joint_target, execute_target,
                                      tcp_transform, Transform, failure_feedback, require_controller_idle)
@@ -38,6 +39,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.gripper_servo = GripperServo(self)
         self.completions = ActionCompletions(self)
 
     def run_async(self, name, action, args):
@@ -47,6 +49,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
         return self.completions.send(action_id, status, result, name)
 
     def stop(self):
+        self.gripper_servo.stop()
         super().stop()
         self.completions.wait()
 
@@ -165,7 +168,13 @@ class UnifiedControlPlugin(IntentControlPlugin):
                               + 'Read feedback returns one fresh gripper sample (opening, signed torque) without control commands; '
                               + 'use it to check a grasp after Set gripper. '
                               + 'Keep the workspace clear; a numeric target may still be unreachable.')
+        tools.append(self.gripper_servo.get_tool())
         return tools
+
+    def dispatch(self, action, args):
+        if args.get("_tool_name") == GRIPPER_SERVO:
+            return self.gripper_servo.dispatch(action, args)
+        return super().dispatch(action, args)
 
     def _args(self, name, action, args):
         if name != CONTROL:
@@ -272,6 +281,8 @@ class UnifiedControlPlugin(IntentControlPlugin):
                         request={k: v for k, v in args.items() if k not in {'_tool_name', 'instance_id'}})
             try:
                 self._audit('request')
+                if action == 'set_gripper_opening' and self.gripper_servo.node is not None:
+                    raise RuntimeError('Stop gripper_servo before setting the gripper opening manually')
                 noop = (action == 'move' and not any((*args['translation_mm'], *args['rotation_deg']))
                         or action == 'set_joints' and args['joint_mode'] == 'relative' and not any(args['joints_deg']))
                 if noop:
@@ -406,6 +417,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                 raise RuntimeError(public_error(exc)) from exc
 
     def stop_motion(self):
+        self.gripper_servo.stop()
         result = super().stop_motion()
         if result['operation_stopping']:
             return result
