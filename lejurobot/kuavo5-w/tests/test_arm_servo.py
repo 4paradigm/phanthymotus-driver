@@ -65,10 +65,17 @@ class _FakeState:
     def __init__(self):
         self.motion_send_uncertain = False
         self.motion_blocked = False
+        self.live_motion_error = None
 
     def require_motion_enabled(self):
         if self.motion_blocked:
             raise RuntimeError('motion is disabled')
+
+    def require_motion(self, allowed_modes):
+        if self.motion_blocked:
+            raise RuntimeError('motion is disabled')
+        if self.live_motion_error:
+            raise RuntimeError(self.live_motion_error)
 
 
 class _FakeBundle:
@@ -426,3 +433,41 @@ def test_unverified_runtime_urdf_is_not_published(monkeypatch):
     info = servo.info()
     assert info['urdf_published'] is False
     assert [t for t, _, _ in node.publishers if t == '/kuavo/arm_servo/urdf'] == []
+
+
+def test_apply_refuses_when_require_motion_fails(monkeypatch):
+    """If live control_enabled/MPC mode drops mid-stream, _apply must fail closed and pause."""
+    _String = _install_std_msgs(monkeypatch)
+    bundle = _FakeBundle(verified_bounds=True)
+    node = _FakeNode()
+    servo = ArmServo(bundle, node, config={'expected_hz': 20.0})
+    try:
+        assert servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
+        # Drop live control state mid-stream
+        bundle.state.live_motion_error = 'control_enabled dropped to False'
+        node.subscriptions[0].cb(_String(json.dumps(_cmd([0.02] * 14, seq=1))))
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and servo.info()['state'] != 'paused':
+            time.sleep(0.02)
+        info = servo.info()
+        assert info['state'] == 'paused'
+        assert 'control_enabled' in (info['error'] or '')
+        assert bundle.ros1.published == []
+    finally:
+        servo.close()
+
+
+def test_resume_refuses_during_control_transition(monkeypatch):
+    _install_std_msgs(monkeypatch)
+    bundle = _FakeBundle(verified_bounds=True)
+    node = _FakeNode()
+    servo = ArmServo(bundle, node, config={'expected_hz': 20.0})
+    try:
+        assert servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
+        servo.dispatch('pause', {})
+        bundle._transition = 'preparing_mode_3'
+        res = servo.dispatch('resume', {})
+        assert res['state'] == 'error'
+        assert 'transition' in res['error'].lower()
+    finally:
+        servo.close()

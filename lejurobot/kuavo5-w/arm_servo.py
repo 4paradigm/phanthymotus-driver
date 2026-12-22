@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import math
 import threading
-import time
 
 from common.control import ControlSink, LatchedUrdfPublisher
 
@@ -344,6 +343,8 @@ class ArmServo:
                         raise RuntimeError('start with input_topic first')
                     if 'arms' in self.bundle.tracker._active:
                         raise RuntimeError('arms are busy; stop the current action first')
+                    if getattr(self.bundle, '_transition', None) is not None:
+                        raise RuntimeError('control transition in progress; retry after it finishes')
                     if not self._dry_run:
                         self.bundle.state.require_motion_enabled()
                     self._sink = self._new_sink()
@@ -430,7 +431,10 @@ class ArmServo:
         )
 
     def _hold_current_pose(self):
-        measured = self._measured_arm_rad()
+        try:
+            measured = self._measured_arm_rad()
+        except Exception:
+            return
         if measured is None:
             return
         deg_values = [math.degrees(v) for v in measured]
@@ -458,12 +462,21 @@ class ArmServo:
                     f'arm joint {ARM_JOINT_NAMES[i]}={val:.4f} rad out of verified bounds [{lo:.4f}, {hi:.4f}]'
                 )
 
+        # Re-validate live control state on every frame so external disable / mode drop stops streaming immediately.
+        self.bundle.state.require_motion((CARD_CONTROL_MODE,))
+
         if self._lease is None:
+            # Read measured pose BEFORE start_motion so a stale sensor read fails cleanly
+            # instead of throwing inside _publish_motion_locked (which latches motion_send_uncertain).
+            measured = self._measured_arm_rad()
+            if measured is None:
+                raise RuntimeError('missing measured arm joint_positions before acquiring arms lease')
+            hold_deg = [math.degrees(v) for v in measured]
             lease = self.bundle.start_motion(
                 'arms',
                 self.PREFIX,
                 (CARD_CONTROL_MODE,),
-                self._hold_current_pose,
+                lambda: self._publish_arm_deg(hold_deg),
                 self._current,
                 request_epoch=self._epoch,
                 notify=False,
@@ -473,6 +486,7 @@ class ArmServo:
 
         with self._lock:
             self._current()
+            self.bundle.state.require_motion((CARD_CONTROL_MODE,))
             aid, _, generation, *_ = self._lease
             if not self.bundle.tracker.current('arms', aid):
                 raise InterruptedError('arm servo ownership was cancelled')

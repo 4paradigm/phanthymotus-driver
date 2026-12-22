@@ -1554,7 +1554,7 @@ class KuavoBundle:
                     'transition_owner': transition.get('tool', 'shared_control') if transition else None,
                     'transition_age_s': max(0., time.monotonic() - transition['started_at'])
                                         if transition and 'started_at' in transition else None,
-                    'stop_move_scope': 'whole_body', 'servo_pause_scope': 'base_servo_only'}
+                    'stop_move_scope': 'whole_body', 'servo_pause_scope': 'base_and_arm_servo'}
 
     def wait_mode_feedback(self, token, after):
         deadline = time.monotonic() + CONTROL_TIMEOUT_S

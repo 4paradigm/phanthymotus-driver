@@ -36,7 +36,8 @@ def qos_latched():
             depth=1,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
-    except Exception:
+    except Exception as exc:
+        log.warning("rclpy.qos unavailable for latched URDF publisher (%s); falling back to depth=1", exc)
         return 1
 
 

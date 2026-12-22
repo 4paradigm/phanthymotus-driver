@@ -39,7 +39,7 @@ from .descriptor import (
     parse_descriptor,
 )
 from .sink import ControlSink, Outcome, Verdict
-from .urdf_topic import LatchedUrdfPublisher, qos_latched
+from .urdf_topic import LatchedUrdfPublisher
 
 __all__ = [
     "SCHEMA",
@@ -53,5 +53,4 @@ __all__ = [
     "Outcome",
     "Verdict",
     "LatchedUrdfPublisher",
-    "qos_latched",
 ]

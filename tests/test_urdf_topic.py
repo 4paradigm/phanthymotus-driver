@@ -5,7 +5,8 @@ from __future__ import annotations
 import sys
 import types
 
-from common.control import LatchedUrdfPublisher, qos_latched
+from common.control import LatchedUrdfPublisher
+from common.control.urdf_topic import qos_latched
 
 
 class _FakeString:

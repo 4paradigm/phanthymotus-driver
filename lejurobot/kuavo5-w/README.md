@@ -318,7 +318,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 
 `base_servo` 是轮式底盘连续伺服卡。在画布将 ActuCore navi 的 `control/velocity` 输出连接到它；Agent Core 在 start 传入 `input_topic`，并从返回值读取 `control_interface` 描述符。相机/深度连接对应传感器，里程计连接 `loco_state` 的 odom 流。
 
-`arm_servo` 是 14-DoF 双臂连续伺服卡（`motus.control/1` `joint_position`，弧度输入）：在画布上将 `joints`（`sensor/skeleton`）连入 ActuCore `ik`，再将 `ik` 的 `control/joint` 连入 `arm_servo`；`arm_servo` 在 `/<ns>/arm_servo/urdf` 上以 `TRANSIENT_LOCAL` QoS 发布完整双臂 URDF（`info()` 返回 `urdf_topic` 与 `urdf_published`）。支持 `dry_run`（只校验不发 ROS1）；非 `dry_run` 下须 `limits_verified=true`（实测关节限位校验通过）才允许发令。显式 `arm` 动作会抢占并暂停 `arm_servo` 流，待 `arm` 动作结束后须显式 `resume` 才能恢复接收。
+`arm_servo` 是 14-DoF 双臂连续伺服卡（`motus.control/1` `joint_position`，弧度输入，采用原始 URDF 关节正方向，与 `arm.set` 对 1/4/7 轴取反的卡片方向约定不同）：在画布上将 `joints`（`sensor/skeleton`）连入 ActuCore `ik`，再将 `ik` 的 `control/joint` 连入 `arm_servo`；`arm_servo` 在 `/<ns>/arm_servo/urdf` 上以 `TRANSIENT_LOCAL` QoS 发布通过校验的实时双臂 URDF（`info()` 返回 `urdf_topic` 与 `urdf_published`）。支持 `dry_run`（只校验不发 ROS1）；非 `dry_run` 下须 `limits_verified=true`（实测关节限位校验通过）才允许发令。显式 `arm` 动作会抢占并暂停 `arm_servo` 流，待 `arm` 动作结束后须显式 `resume` 才能恢复接收。
 
 视觉导航接线：`camera_head → vop → navi`（检测结果）、`camera_depth → navi`（米制深度）、`loco_state` 的 `state/odom → navi`，最后 `navi → base_servo`。需要预览叠加时，也可将 `camera_head` 的图像直接连入 navi。**不要把底盘 camera_left/right 的检测框与头部 camera_depth 混用**；它们来自不同镜头，像素位置不对应。底盘RGB如需视觉深度，应从同一路RGB生成 visual_depth。头部相机可转动，当前 navi 不补偿头部姿态，因此导航前须让头部朝正前，导航期间保持不动。
 
