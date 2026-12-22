@@ -304,13 +304,32 @@ class FacePlugin:
                     if (not isinstance(expression, str) or expression not in self.registered()
                             or expression in self.configured):
                         raise ValueError('face_expression_not_deletable')
-                    reply = helper('DELETE', expression)
-                    if reply.get('ok') is not True:
-                        raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
-                    self._write([name for name in self.registered() if name != expression])
-                # Leave no reference to a file that no longer exists.
+                    gone_earlier = False
+                    try:
+                        reply = helper('DELETE', expression)
+                    except RuntimeError as exc:
+                        # The helper no longer knows the name. When the file is
+                        # not on the screen either, it was removed before, for
+                        # example by a delete whose list update then failed:
+                        # forget it instead of refusing forever.
+                        if str(exc) != 'face_helper_rejected:not_installed_by_helper':
+                            raise
+                        if expression in (helper('GET', '').get('files') or []):
+                            raise RuntimeError('face_file_on_screen_but_not_tracked_by_helper') from None
+                        gone_earlier = True
+                    else:
+                        if reply.get('ok') is not True:
+                            raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
+                    try:
+                        self._write([name for name in self.registered() if name != expression])
+                    except OSError:
+                        raise RuntimeError('face_registry_write_failed:file_removed') from None
+                # The card cannot tell what the screen is showing, so it always
+                # returns it to the standby expression after a delete.
                 shown, reason = self._show('default')
                 result = {'state': 'completed', 'deleted': expression}
+                if gone_earlier:
+                    result['note'] = 'file_was_already_off_the_screen'
                 if reason:
                     result['warning'] = 'face_default_not_shown:' + reason
                 return result

@@ -69,8 +69,20 @@ def installed():
 
 
 def save_installed(names):
-    with open(INSTALLED_FILE, 'w') as handle:
-        json.dump(sorted(names), handle)
+    """Write the list in one step: a power cut must not leave it empty or partial."""
+    fd, temporary = tempfile.mkstemp(dir=STATE_DIR, prefix='.installed-', suffix='.json')
+    try:
+        with os.fdopen(fd, 'w') as handle:
+            json.dump(sorted(names), handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, INSTALLED_FILE)
+    except BaseException:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def update_installed(add=None, remove=None):

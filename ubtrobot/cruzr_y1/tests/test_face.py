@@ -272,12 +272,41 @@ class FaceCardTests(FaceCase):
         self.assertEqual([], card.registered())
         self.assertNotIn('face.express', [method for method, _ in card.worker.calls])
 
+    def test_a_name_the_helper_no_longer_knows_is_forgotten_only_when_the_file_is_gone(self):
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_gone', 'zz_stranded'], handle)
+        FakeHelper.replies = {('DELETE', '/face/files/zz_gone'): (409, {'ok': False, 'error': 'not_installed_by_helper'}),
+                              ('DELETE', '/face/files/zz_stranded'): (409, {'ok': False, 'error': 'not_installed_by_helper'}),
+                              ('GET', '/face/files'): (200, {'ok': True, 'files': ['default', 'zz_stranded'], 'installed': []})}
+        card = self.card()
+        result = card.dispatch('delete', {'target': 'zz_stranded'})
+        self.assertEqual(('error', 'face_file_on_screen_but_not_tracked_by_helper'), (result['state'], result['error']))
+        result = card.dispatch('delete', {'target': 'zz_gone'})
+        self.assertEqual(('completed', 'zz_gone', 'file_was_already_off_the_screen'),
+                         (result['state'], result['deleted'], result['note']))
+        self.assertEqual(['zz_stranded'], card.registered())
+
+    def test_a_delete_whose_list_update_fails_can_be_repeated(self):
+        # The file is already off the screen; refusing the retry forever would
+        # leave an entry that advertises a file that does not exist.
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_gone'], handle)
+        card = self.card()
+        with patch.object(FacePlugin, '_write', side_effect=OSError('disk full')):
+            result = card.dispatch('delete', {'target': 'zz_gone'})
+        self.assertEqual(('error', 'face_registry_write_failed:file_removed'), (result['state'], result['error']))
+        self.assertEqual(['zz_gone'], card.registered())
+        FakeHelper.replies = {('DELETE', '/face/files/zz_gone'): (409, {'ok': False, 'error': 'not_installed_by_helper'}),
+                              ('GET', '/face/files'): (200, {'ok': True, 'files': ['default'], 'installed': []})}
+        self.assertEqual('completed', card.dispatch('delete', {'target': 'zz_gone'})['state'])
+        self.assertEqual([], card.registered())
+
     def test_helper_errors_are_reported_without_a_stack_trace(self):
         with open(self.registry, 'w') as handle:
             json.dump(['zz_x'], handle)
         card = self.card()
-        FakeHelper.replies = {('DELETE', '/face/files/zz_x'): (409, {'ok': False, 'error': 'not_installed_by_helper'})}
-        self.assertEqual('face_helper_rejected:not_installed_by_helper', card.dispatch('delete', {'target': 'zz_x'})['error'])
+        FakeHelper.replies = {('DELETE', '/face/files/zz_x'): (503, {'ok': False, 'error': 'screen_unavailable'})}
+        self.assertEqual('face_helper_rejected:screen_unavailable', card.dispatch('delete', {'target': 'zz_x'})['error'])
         self.assertEqual(['zz_x'], card.registered())
         with open(self.token, 'w') as handle:
             handle.write('short')

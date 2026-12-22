@@ -225,6 +225,14 @@ class HelperTests(HelperCase):
         self.assertEqual(['zz_%d' % index for index in range(6)], self.installed())
         self.assertEqual(hashlib.sha256(b'clip-3').hexdigest(), self.screen.files['zz_3.mp4'])
 
+    def test_a_power_cut_while_the_record_is_saved_cannot_leave_it_empty(self):
+        self.call('PUT', 'zz_kept', b'keep')
+        with patch.object(self.helper.json, 'dump', side_effect=OSError('power cut')):
+            with self.assertRaises(OSError):
+                self.helper.save_installed(['zz_kept', 'zz_new'])
+        self.assertEqual(['zz_kept'], self.installed())
+        self.assertEqual([], [name for name in os.listdir(self.folder.name) if name.startswith('.installed-')])
+
     def test_log_lines_stay_ascii_and_short_whatever_the_client_sends(self):
         instance = self.helper.Handler.__new__(self.helper.Handler)
         instance.client_address = ('127.0.0.1', 4321)
