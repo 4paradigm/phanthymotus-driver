@@ -459,7 +459,9 @@ class DriverContractTests(unittest.TestCase):
                 continue
             schema = tool["inputSchema"]
             actions = set(schema["properties"]["action"]["enum"])
-            if 'x-workbench' in schema:
+            if name == 'head_servo':
+                self.assertEqual(actions - {'start', 'stop', 'config'}, set(schema['x-action-params']))
+            elif 'x-workbench' in schema:
                 self.assertEqual(actions, set(schema['x-workbench']['actions']))
                 self.assertLessEqual(set(schema['x-action-params']), actions)
             else:
@@ -484,6 +486,8 @@ class DriverContractTests(unittest.TestCase):
         for tool in self.bundle.get_all_tools():
             if tool['name'] in ('mic', 'ext_mic'):
                 self.assertEqual(set(tool['configSchema']['properties']), {'device_index'})
+            elif tool['name'] == 'head_servo':
+                self.assertEqual(set(tool['configSchema']['properties']), {'dry_run'})
             else:
                 self.assertNotIn('configSchema', tool)
                 self.assertNotIn('config', tool['inputSchema'].get('properties', {}).get('action', {}).get('enum', []))

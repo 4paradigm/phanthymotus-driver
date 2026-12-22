@@ -53,6 +53,7 @@ controlled_spatial:
   standby_voice_enabled: false
 plugins:
   base_servo: {enabled: true}
+  head_servo: {enabled: true}  # Always starts in dry-run unless armed by the canvas.
   base_drive: {enabled: true}
   controlled_spatial: {enabled: true}
   spatial_map: {enabled: true}
