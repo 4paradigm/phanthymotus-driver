@@ -58,8 +58,9 @@ plugins:
     sbus_topic: "/sbus_data/event"
     # Operator confirmation password for protected switch_mode actions
     # (enable_auto, disable_auto, enter_fixed_pose, return_passive).
-    # Intentionally blank in repo — provision out-of-band via OMNI_MODE_SWITCH_PASSWORD
-    # env var (or local host override); when unset, protected switches fail closed.
+    # Intentionally blank in repo (no hardcoded default) — set directly in the
+    # dashboard switch_mode ⚙ tool-level settings (or OMNI_MODE_SWITCH_PASSWORD env);
+    # when unset, protected switches fail closed.
     mode_switch_password: ""
     # Conservative Agent operating limits (vendor LocoMode.yaml max is [-0.5, 1.0], ±0.5, ±1.0 rad/s)
     max_vx_forward: 0.6

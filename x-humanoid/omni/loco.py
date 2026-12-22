@@ -460,21 +460,13 @@ class LocoPlugin:
             "configSchema": {
                 "type": "object",
                 "properties": {
-                    "current_password": {
+                    "password": {
                         "type": "string",
-                        "title": "当前密码",
-                        "description": "修改受保护模式切换密码时必填，须与当前生效密码一致。",
-                        "format": "password",
-                        "x-sensitive": True,
-                        "scope": "shared",
-                    },
-                    "new_password": {
-                        "type": "string",
-                        "title": "新密码",
+                        "title": "操作员确认密码",
                         "description": (
                             "受保护模式切换（enable_auto / disable_auto / enter_fixed_pose / return_passive）"
-                            "的新操作员确认密码；初始密码须通过宿主机环境变量 OMNI_MODE_SWITCH_PASSWORD "
-                            "或本地部署配置预置。"
+                            "所需的操作员安全确认密码（未配置时锁定受保护切换；可在此工具级设置中直接填写，"
+                            "或通过环境变量 OMNI_MODE_SWITCH_PASSWORD 预置）。"
                         ),
                         "format": "password",
                         "x-sensitive": True,
@@ -674,8 +666,8 @@ class LocoPlugin:
         if not self._mode_switch_password:
             return (
                 f"模式切换 '{mode}' 已锁定：尚未配置操作员安全密码（Fail-Closed）。"
-                "请由运维人员在宿主机部署环境中设置环境变量 OMNI_MODE_SWITCH_PASSWORD"
-                "（或在本地 config.yaml 中配置 plugins.loco.mode_switch_password）并重启驱动容器。"
+                "请由现场操作员在画布 switch_mode 卡片的 ⚙ 工具级设置中配置密码"
+                "（或通过宿主机环境变量 OMNI_MODE_SWITCH_PASSWORD 预置）后再重试。"
             )
         pwd = str(args.get("password") or "")
         if not pwd:
@@ -1541,26 +1533,23 @@ class LocoPlugin:
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "config":
-            requested_new = args.get("new_password")
-            if requested_new is None and "password" in args:
-                requested_new = args.get("password")
-            if requested_new is not None:
-                if not self._mode_switch_password:
-                    return {
-                        "error": (
-                            "拒绝通过 MCP config 首次设置密码：操作员密码必须通过宿主机环境变量 "
-                            "OMNI_MODE_SWITCH_PASSWORD 或本地部署配置预置。"
-                        ),
-                    }
-                current_pwd = str(args.get("current_password") or "")
-                if not current_pwd or not hmac.compare_digest(current_pwd, self._mode_switch_password):
-                    return {
-                        "error": "修改密码被拒绝：必须提供正确的 current_password 验证当前操作员身份。",
-                    }
-                new_pwd = str(requested_new).strip()
-                if not new_pwd:
-                    return {"error": "新密码不能为空。"}
-                self._mode_switch_password = new_pwd
+            # Agent Core's dashboard ⚙ tool-config modal (`PUT /api/canvas/tool-config/...`
+            # and `_restore_saved_configs`) pushes `action="config"` without `_trace_id`.
+            # Every LLM tool call from Agent Core (`event/llm.py`) carries `_trace_id`
+            # (and `config` is also excluded from `x-action-params`). Hard-reject any
+            # LLM-traced attempt to mutate the operator password.
+            if args.get("_trace_id"):
+                return {
+                    "error": (
+                        "禁止通过大模型工具调用修改操作员安全密码；"
+                        "请由操作员在画布 switch_mode 卡片 ⚙ 工具级设置中配置。"
+                    ),
+                }
+            tool_name = args.get("_tool_name")
+            if "password" in args and args["password"] is not None:
+                if tool_name not in (None, "switch_mode"):
+                    return {"error": f"Tool '{tool_name}' does not accept password configuration."}
+                self._mode_switch_password = str(args["password"]).strip()
             return {"status": "configured"}
         if action == "start":
             return {"state": "ready"}

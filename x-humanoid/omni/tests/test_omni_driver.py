@@ -617,20 +617,23 @@ def test_emergency_stop_is_unconditional_and_sync_while_stop_move_never_calls_st
 
 
 def test_switch_mode_password_protection_and_config_update(monkeypatch):
-    """Password must never leak in tools/list, fails closed when unset, and cannot be re-keyed without current_password."""
+    """Password must never leak in tools/list, fails closed when unset, allows dashboard ⚙ config, and blocks LLM _trace_id config."""
     monkeypatch.delenv("OMNI_MODE_SWITCH_PASSWORD", raising=False)
     hub = OmniTelemetryHub(ros2=None)
     _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=False)
 
-    # 1) Unconfigured password fails closed AND refuses unauthenticated MCP config bootstrap
+    # 1) Unconfigured password fails closed AND blocks LLM-traced config calls (_trace_id)
     backend_empty = FakeMotionBackend()
     loco_empty = LocoPlugin({}, "omni_test", hub, backend_empty)
     raw_empty_schema = json.dumps(loco_empty.get_tools()[1], ensure_ascii=False)
     assert "123456" not in raw_empty_schema
-    assert "default" not in loco_empty.get_tools()[1]["configSchema"]["properties"]["new_password"]
+    pwd_schema = loco_empty.get_tools()[1]["configSchema"]["properties"]["password"]
+    assert pwd_schema["format"] == "password"
+    assert pwd_schema["x-sensitive"] is True
+    assert pwd_schema["scope"] == "shared"
+    assert "default" not in pwd_schema
     assert "error" in loco_empty.dispatch("switch_mode", {"mode": "enter_fixed_pose", "password": "123456"})
-    assert "error" in loco_empty.dispatch("config", {"password": "x"})
-    assert "error" in loco_empty.dispatch("config", {"new_password": "x"})
+    assert "error" in loco_empty.dispatch("config", {"password": "x", "_trace_id": "llm-turn-1", "_tool_name": "switch_mode"})
     assert "error" in loco_empty.dispatch("switch_mode", {"mode": "enter_fixed_pose", "password": "x"})
     assert backend_empty.sbus_cmds == []
     # Unknown action returns explicit error dict rather than None
@@ -639,29 +642,28 @@ def test_switch_mode_password_protection_and_config_update(monkeypatch):
     # emergency_stop NEVER requires password even when password is unset
     assert "warning" in loco_empty.dispatch("switch_mode", {"mode": "emergency_stop"})
 
-    # 2) Provisioned password (out-of-band via config / env) is NEVER leaked in full serialized switch_mode schema
+    # 2) Dashboard ⚙ tool-level config (no _trace_id) configures password without SSH & NEVER leaks it in tools/list
     hub = OmniTelemetryHub(ros2=None)
     _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=False)
     secret = "site-ops-9942"
+
     def _on_c(cmd: dict):
         if cmd.get("key_event_new") == SbusKeyEvent.KEY_C_DOWN:
             _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=False)
         return True
 
     backend = FakeMotionBackend(on_sbus=_on_c)
-    loco = LocoPlugin({"mode_switch_password": secret}, "omni_test", hub, backend)
+    loco = LocoPlugin({}, "omni_test", hub, backend)
+    assert loco.dispatch("config", {"password": secret, "_tool_name": "switch_mode"}) == {"status": "configured"}
+    # Password config on `loco` tool itself is rejected
+    assert "error" in loco.dispatch("config", {"password": "bad", "_tool_name": "loco"})
 
     switch_tool = loco.get_tools()[1]
     assert switch_tool["name"] == "switch_mode"
     serialized_tool = json.dumps(switch_tool, ensure_ascii=False)
     assert secret not in serialized_tool
     assert "123456" not in serialized_tool
-    for field_name in ("current_password", "new_password"):
-        f_cfg = switch_tool["configSchema"]["properties"][field_name]
-        assert f_cfg["format"] == "password"
-        assert f_cfg["x-sensitive"] is True
-        assert f_cfg["scope"] == "shared"
-        assert "default" not in f_cfg
+    assert "config" not in switch_tool["inputSchema"]["x-action-params"]
 
     # All 4 protected modes refuse missing or wrong password without emitting any SBUS frame
     for mode in ("enter_fixed_pose", "enable_auto", "disable_auto", "return_passive"):
@@ -671,14 +673,12 @@ def test_switch_mode_password_protection_and_config_update(monkeypatch):
         assert "error" in r_wrong and r_wrong.get("requires_password") is True
     assert backend.sbus_cmds == []
 
-    # Unauthenticated MCP config call CANNOT overwrite password without matching current_password
-    assert "error" in loco.dispatch("config", {"password": "hacked"})
-    assert "error" in loco.dispatch("config", {"new_password": "hacked"})
-    assert "error" in loco.dispatch("config", {"current_password": "wrong", "new_password": "hacked"})
+    # LLM-traced config call CANNOT overwrite configured password
+    assert "error" in loco.dispatch("config", {"password": "hacked", "_trace_id": "llm-turn-2", "_tool_name": "switch_mode"})
     assert "error" in loco.dispatch("switch_mode", {"mode": "enter_fixed_pose", "password": "hacked"})
 
-    # Rotation succeeds ONLY with matching current_password
-    assert loco.dispatch("config", {"current_password": secret, "new_password": "ops-2026"}) == {"status": "configured"}
+    # Dashboard ⚙ update rotates password directly (zero SSH) without leaking new password
+    assert loco.dispatch("config", {"password": "ops-2026", "_tool_name": "switch_mode"}) == {"status": "configured"}
     assert "ops-2026" not in json.dumps(loco.get_tools()[1], ensure_ascii=False)
     r_old = loco.dispatch("switch_mode", {"mode": "enter_fixed_pose", "password": secret})
     assert "error" in r_old and r_old.get("requires_password") is True
@@ -696,7 +696,6 @@ def test_switch_mode_password_protection_and_config_update(monkeypatch):
     loco_env = LocoPlugin({}, "omni_test", hub, FakeMotionBackend())
     assert "env-secret-77" not in json.dumps(loco_env.get_tools()[1], ensure_ascii=False)
     assert "error" in loco_env.dispatch("switch_mode", {"mode": "enable_auto", "password": "wrong"})
-    # With correct env password, it passes the password gate (refused only by PASSIVE FSM rule, not password)
     r_env_ok = loco_env.dispatch("switch_mode", {"mode": "enable_auto", "password": "env-secret-77"})
     assert r_env_ok.get("requires_password") is not True
 
