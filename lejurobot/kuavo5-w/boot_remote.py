@@ -8,6 +8,8 @@ import threading
 import time
 from uuid import UUID
 
+from spatial_client import NavigationStateUnavailable
+
 
 class BootRemote:
     WINDOW_S = 60.
@@ -72,38 +74,60 @@ class BootRemote:
             return 'waiting_for_verified_neutral_g12'
         return None
 
+    def _eval_locked(self, b):
+        connection = b.ros1.connection
+        if self.connection is None and connection[0]:
+            self.connection = connection
+        elif self.connection is not None and connection != self.connection:
+            self.status = {'state': 'skipped', 'reason': 'control_connection_changed_no_automatic_retry'}
+            return None, None, False, False, True
+        boot = b.state.snapshot()['controller_boot']
+        identity = self.permit(boot)
+        if identity is None:
+            if boot and boot.get('state') in ('complete', 'failed'):
+                self.status = {'state': 'skipped', 'reason': 'fresh_boot_permit_unavailable'}
+                return None, None, False, False, True
+            return None, None, False, False, False
+        age = boot.get('ready_age_s')
+        now = time.monotonic()
+        within_window = type(age) in (int, float) and 0 <= age <= self.WINDOW_S
+        if within_window:
+            proposed = now + self.WINDOW_S - age
+            self.deadline = proposed if self.deadline is None else min(self.deadline, proposed)
+            within_window = now <= self.deadline
+        blocked = (b._transition is not None or b.tracker._active
+                   or b.spatial.boot_handoff_blocked() or b.spatial.mapping_active())
+        return boot, identity, within_window, blocked, None
+
     def attempt(self):
         b = self.bundle
+        client = None
         with b.tracker.lock:
             if not self.enabled or not self.enrolled:
                 return True
-            connection = b.ros1.connection
-            if self.connection is None and connection[0]:
-                self.connection = connection
-            elif self.connection is not None and connection != self.connection:
-                self.status = {'state': 'skipped', 'reason': 'control_connection_changed_no_automatic_retry'}
-                return True
-            boot = b.state.snapshot()['controller_boot']
-            identity = self.permit(boot)
-            if identity is None:
-                if boot and boot.get('state') in ('complete', 'failed'):
-                    self.status = {'state': 'skipped', 'reason': 'fresh_boot_permit_unavailable'}
-                    return True
-                return False
-            age = boot.get('ready_age_s')
-            now = time.monotonic()
-            within_window = type(age) in (int, float) and 0 <= age <= self.WINDOW_S
-            if within_window:
-                proposed = now + self.WINDOW_S - age
-                self.deadline = proposed if self.deadline is None else min(self.deadline, proposed)
-                within_window = now <= self.deadline
-            blocked = (b._transition is not None or b.tracker._active
-                       or b.spatial.boot_handoff_blocked() or b.spatial.mapping_active())
+            boot, identity, within_window, blocked, done = self._eval_locked(b)
+            if done is not None:
+                return done
             if within_window and not (blocked or self.cancelled or self.closed.is_set()):
                 stage = self._readiness(boot)
                 if stage:
                     self.status = {'state': 'waiting', 'stage': stage, 'motion_target_sent': False}
                     return False
+                client = getattr(b.spatial, 'client', None)
+        if client is not None:
+            try:
+                client.observe(required=('agvState', 'state'))
+            except NavigationStateUnavailable:
+                with b.tracker.lock:
+                    if not (self.cancelled or self.closed.is_set()):
+                        self.status = {'state': 'waiting', 'stage': 'waiting_for_chassis_feedback',
+                                       'motion_target_sent': False}
+                return False
+        with b.tracker.lock:
+            if client is not None:
+                boot, identity, within_window, blocked, done = self._eval_locked(b)
+                if done is not None:
+                    return done
             if not b.spatial.store.claim_boot_remote(identity):
                 self.status = {'state': 'skipped', 'reason': 'boot_permit_already_consumed'}
                 return True

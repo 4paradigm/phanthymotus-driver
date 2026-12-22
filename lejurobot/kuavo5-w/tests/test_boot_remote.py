@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 
 from boot_remote import BootRemote
 from controlled_spatial import SpatialStore
+from spatial_client import NavigationStateUnavailable
 
 
 def _make_bundle(store, *, enabled=False, boot=None, blocked=False, mapping=False):
@@ -117,6 +118,25 @@ class BootRemoteTests(unittest.TestCase):
         self.assertEqual(br.info()['state'], 'error')
         self.assertIn('chassis_driver_disabled_press_reset', br.info()['error'])
         self.assertIs(br.info()['automatic_retry'], False)
+
+    def test_waits_for_chassis_websocket_before_claiming_boot_permit(self):
+        bundle, _ = _make_bundle(self.store, enabled=False)
+        observe = Mock(side_effect=[
+            NavigationStateUnavailable(('agvState', 'state'), 'connection'),
+            {'agvState': {}, 'state': {}},
+        ])
+        bundle.spatial.client = types.SimpleNamespace(observe=observe)
+        br = BootRemote(bundle, enabled=True)
+
+        self.assertFalse(br.attempt())
+        self.assertEqual(br.info()['state'], 'waiting')
+        self.assertEqual(br.info()['stage'], 'waiting_for_chassis_feedback')
+        bundle.chassis.enable_remote_for_boot.assert_not_called()
+
+        self.assertTrue(br.attempt())
+        self.assertEqual(br.info()['state'], 'ready')
+        bundle.chassis.enable_remote_for_boot.assert_called_once_with()
+        self.assertEqual(observe.call_count, 2)
 
 
 if __name__ == '__main__':
