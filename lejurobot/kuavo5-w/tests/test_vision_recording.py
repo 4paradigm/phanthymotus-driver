@@ -1,5 +1,6 @@
 """Recording admission, ACP delivery and real ffmpeg checks without ROS hardware."""
 import os
+import stat
 import sys
 import types
 import struct
@@ -184,6 +185,8 @@ class RecordingTests(unittest.TestCase):
             aid = self.admit(300)
             self.bundle.action_response_sent(aid)
             self.assertTrue(wait_until(lambda: len(list(self.videos.iterdir())) == 2))
+        partial = next(path for path in self.videos.iterdir() if path.name.startswith('.recording-'))
+        self.assertEqual(stat.S_IMODE(partial.stat().st_mode), 0o600)
         self.assertEqual(self.call('info')['active_recording']['action_id'], aid)
         self.assertEqual(self.call('record_video')['code'], 'RECORD_IN_PROGRESS')
         self.assertEqual([f['filename'] for f in self.call('list')['files']], [older.name])
@@ -253,12 +256,20 @@ class RecordingTests(unittest.TestCase):
     @unittest.skipUnless(vision.ffmpeg_executable(), 'needs ffmpeg with libx264')
     def test_real_encoder_and_decode(self):
         image = self.image()
+        publish = vision.archive.publish_file
+
+        def publish_readable_clip(temporary, destination):
+            self.assertEqual(stat.S_IMODE(os.stat(temporary).st_mode), 0o644)
+            publish(temporary, destination)
+
         with patch.object(self.bundle.peripherals, 'rgb_frame',
-                          side_effect=lambda card: (True, (time.monotonic(), image))):
+                          side_effect=lambda card: (True, (time.monotonic(), image))), \
+                patch.object(vision.archive, 'publish_file', publish_readable_clip):
             aid = self.admit()
             self.bundle.action_response_sent(aid)
             result = self.event(aid, 'completed')
         path = self.videos / result['filename']
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
         self.assertEqual(result['channel_reply_path'], f'/channel/kuavo5w/videos/{path.name}')
         self.assertEqual(result['size'], path.stat().st_size)
         self.assertEqual(self.call('info')['last_recording']['result'], result)
@@ -269,6 +280,22 @@ class RecordingTests(unittest.TestCase):
             '-f', 'framemd5', 'pipe:1'], timeout=5)
         self.assertEqual(len([line for line in decoded.splitlines() if not line.startswith(b'#')]), vision.FPS)
         self.assertEqual(self.call('delete', name=path.name)['state'], 'deleted')
+        self.assertFalse(list(self.videos.iterdir()))
+
+    @patch.object(vision, 'ffmpeg_executable', return_value='/fake/ffmpeg')
+    def test_permission_failure_does_not_publish_or_leave_a_partial_clip(self, _):
+        def encode(session, source, output, limit, executable):
+            Path(output).write_bytes(b'finished clip')
+
+        with patch.object(vision, '_encode', encode), \
+                patch.object(vision.os, 'fchmod', side_effect=PermissionError('test chmod failure')), \
+                patch.object(vision.archive, 'publish_file') as publish:
+            aid = self.admit()
+            self.bundle.action_response_sent(aid)
+            result = self.event(aid, 'error')
+            self.assertEqual(result['code'], 'RECORD_FAILED')
+            self.assertIn('test chmod failure', result['message'])
+            publish.assert_not_called()
         self.assertFalse(list(self.videos.iterdir()))
 
     @unittest.skipUnless(vision.ffmpeg_executable(), 'needs ffmpeg with libx264')

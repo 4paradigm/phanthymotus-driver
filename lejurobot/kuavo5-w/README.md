@@ -283,6 +283,7 @@ ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完
 `photos/` 和 `videos/`。拍摄结果的 `file_path` 是机器人路径，`channel_reply_path`
 是 Agent Core 可读取的路径，例如 `/work/resource/vision_capture/kuavo5w/photos/desk_01.jpg`。
 在同一台 Agent Core 上使用 `channel_reply` 发送媒体时选后者。
+编码期间的临时 MP4 使用 `0600` 权限，编码完成后在发布前设为 `0644`，供其他用户身份的渠道进程读取。
 保留 `kuavo5w` 子目录是为了继续读取此前部署已经保存的照片和录像，避免升级后旧文件从列表中消失。
 库瓦索适配器使用共用模块原有的 `build_channel_path(path, output_dir)`，
 以 `vision_capture/` 为挂载根映射文件，相对路径中保留 `kuavo5w/`。

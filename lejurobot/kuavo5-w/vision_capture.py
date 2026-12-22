@@ -310,6 +310,9 @@ class VisionCapturePlugin:
                 return archive.error('RECORD_FAILED', 'FFmpeg 生成的 MP4 为空')
             if size > limit:
                 return archive.error('RECORD_FAILED', f'MP4 大小 {size} 字节超过上限 {limit} 字节')
+            # The final hard link shares this inode. Allow channel readers to
+            # read a finished clip while keeping the in-progress file private.
+            os.fchmod(tmp.fileno(), 0o644)
             os.fsync(tmp.fileno())
             archive.publish_file(tmp.name, path)
             session.set_final_output(path)
