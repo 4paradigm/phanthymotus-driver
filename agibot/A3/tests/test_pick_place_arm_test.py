@@ -60,7 +60,10 @@ class ProbeTests(unittest.TestCase):
         self.assertTrue(self.run_probe('arm_test_move',joint='right_elbow_joint',delta=.005)['ok'])
         self.assertEqual(self.arm.calls[0][1]['right'][3],.005)
         self.setUp()
-        self.assertFalse(self.run_probe('arm_test_move',joint='right_elbow_joint',delta=.02)['ok'])
+        self.assertTrue(self.run_probe('arm_test_move',joint='right_elbow_joint',delta=.1)['ok'])
+        self.assertEqual(self.arm.calls[0][1]['right'][3], .1)
+        self.setUp()
+        self.assertFalse(self.run_probe('arm_test_move',joint='right_elbow_joint',delta=.101)['ok'])
         self.assertFalse(self.arm.calls)
     def test_missing_and_stale_reject_before_send(self):
         self.now=101.

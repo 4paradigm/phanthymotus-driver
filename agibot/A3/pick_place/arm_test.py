@@ -44,8 +44,8 @@ class ArmCardProbe:
             raise ValueError("INVALID_JOINT_DELTA")
         if joint is None and delta != 0:
             raise ValueError("TEST_JOINT_REQUIRED")
-        if joint is not None and (joint not in RIGHT_ARM or not 0 < abs(delta) <= .01):
-            raise ValueError("RIGHT_ARM_DELTA_MAX_0_01_RAD")
+        if joint is not None and (joint not in RIGHT_ARM or not 0 < abs(delta) <= .1):
+            raise ValueError("RIGHT_ARM_DELTA_MAX_0_1_RAD")
         current = self.current()
         q = dict(current)
         if joint is not None:

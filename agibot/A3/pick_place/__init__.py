@@ -55,7 +55,7 @@ class PickPlacePlugin:
             "offline": (["operation"], "Recommended checked offline flow: prepare/step/status/cancel/reset; virtual time only"),
             "arm_test_preview": ([], "Read-only current pose or optional right-joint delta preview; no commands"),
             "arm_test_hold": (["confirm"], "Supervised 200 ms current-pose send; physical motion interface"),
-            "arm_test_move": (["confirm", "test_joint", "delta_rad"], "Supervised bounded right joint increment, max 0.01 rad"),
+            "arm_test_move": (["confirm", "test_joint", "delta_rad"], "Supervised bounded right joint increment, max 0.1 rad"),
             "arm_test_status": ([], "Read empty-hand test receipt; not physical completion"),
             "arm_test_stop": ([], "Stop the stream owned by this card"),
             "arm_test_reset": ([], "Reset stopped test state without motion"),
@@ -99,7 +99,7 @@ class PickPlacePlugin:
         properties["test_duration_ms"] = {"type": "integer", "minimum": 100, "maximum": 1000, "default": 200}
         properties["test_joint"] = {"type": "string", "enum": ["right_" + name + "_joint" for name in (
             "shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll", "wrist_pitch", "wrist_yaw")]}
-        properties["delta_rad"] = {"type": "number", "minimum": -.01, "maximum": .01}
+        properties["delta_rad"] = {"type": "number", "minimum": -.1, "maximum": .1}
         properties["confirm"] = {"type": "string", "enum": ["SOFT_OBJECT_SUPERVISED"],
                                  "description": "现场监护、软轻物体、急停可用的显式确认"}
         properties.update(operation={"type": "string", "enum": ["prepare", "step", "status", "cancel", "reset"]}, sample_id={"type": "string"}, ticks={"type": "integer", "minimum": 1, "maximum": 100, "default": 1})
