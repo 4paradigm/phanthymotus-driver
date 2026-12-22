@@ -12,8 +12,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from action_recording import ActionRecordingCard
 from common.vendor_runtime import DriverBundle
 from playback_speed import PlaybackSpeedCard, ReplayController
-from upper_replay import STAND, UPPER, attach_replay
+from upper_replay import UPPER, attach_replay
 from vendor_link import LinkSession
+
+# SDK custom-upper example stand pose, radians (2 waist + 8 arm joints).
+STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
 
 
 def stamp(t):

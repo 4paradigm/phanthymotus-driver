@@ -79,7 +79,7 @@ class ActionRecordingCard:
         self._motion_link = motion_link
         self._replay = replay
         if self._replay is not None:
-            self._replay._notify = lambda *args, **kwargs: self._notify(*args, **kwargs)
+            self._replay.set_notifier(lambda *args, **kwargs: self._notify(*args, **kwargs))
         self._lock = Lock()
         self._operation = Lock()
         self._shutdown = Event()

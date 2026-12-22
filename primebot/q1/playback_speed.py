@@ -69,6 +69,7 @@ class PlaybackSpeedCard:
 
 REPLAY_TIMEOUT_S = REPLAY_BUDGET_S + 15
 REPLAY_POLL_S = .1
+LINK_LOST_POLLS = 50  # ~5 s of consecutive initializing/unavailable replies before failing early
 
 
 class UpperReplayAction(str):
@@ -91,9 +92,11 @@ class ReplayController:
     """Internal replay controller embedded in ActionRecordingCard (no standalone card)."""
     _notify = staticmethod(acp_notify)
 
-    def __init__(self, link, *, notify_prefix='action_recording'):
+    def __init__(self, link, *, notify_prefix='action_recording', notify=None):
         self.link = link
         self.notify_prefix = notify_prefix
+        if notify is not None:
+            self._notify = notify
         self._lock = threading.Lock()
         self._active = None
         # Leave room for the final stop RPC and ACP before Core's deadline.
@@ -102,6 +105,10 @@ class ReplayController:
         # and 0.5 + 1 s retry backoff, rounded up to whole seconds.
         self._timeout = REPLAY_TIMEOUT_S - 13
         self._poll = REPLAY_POLL_S
+        self._link_lost_polls = LINK_LOST_POLLS
+
+    def set_notifier(self, notify):
+        self._notify = notify
 
     def is_pending(self):
         with self._lock:
@@ -210,13 +217,16 @@ class ReplayController:
         # Replay commands finish in the vendor child, so poll its read-only
         # status. Never equate the last published command with physical rest.
         deadline = time.monotonic() + self._timeout
+        link_lost = 0
         while time.monotonic() < deadline:
             try:
                 sample = self.link.request('replay', ('info', {}), 1)
             except Exception:
                 sample = None
-            if run.stop_reply is not None:
-                sample = {**run.stop_reply, 'state': run.stop_reply['replay_state']}
+            with self._lock:
+                stop_reply = run.stop_reply
+            if stop_reply is not None:
+                sample = {**stop_reply, 'state': stop_reply['replay_state']}
             state = sample.get('state') if isinstance(sample, dict) else None
             if state == 'commands_sent':
                 self._complete_replay(run, 'completed', {
@@ -244,6 +254,14 @@ class ReplayController:
                 return
             # A timeout, invalid response or cancelled *query* says nothing
             # about the publisher. Only retry reads, never the motion itself.
+            if isinstance(sample, dict) and (state == 'initializing' or sample.get('error') == 'replay_unavailable'):
+                link_lost += 1
+                if link_lost >= self._link_lost_polls:
+                    self.stop()
+                    self._complete_replay(run, 'error', self._unknown('replay_link_lost'), timed_out=True)
+                    return
+            else:
+                link_lost = 0
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break

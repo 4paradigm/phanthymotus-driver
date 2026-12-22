@@ -292,7 +292,9 @@ class PresetController:
             failure = self._issue("set_mode", step)
             if failure:
                 return failure
-            self._wait_replay_mode(step, origin)
+            self._wait_mode(step, origin, normalize_mode=True, allow_unready_target=True,
+                            interrupt_message="运控进入其他模式，取消后续切换",
+                            timeout_message="未确认目标模式就绪；不自动重试")
             origin = step
         return {"state": "ready", "accepted": True,
                 "mode": MODE_NAMES[target], "mode_value": target,
@@ -300,30 +302,21 @@ class PresetController:
                 "execution_confirmed": True,
                 "message": f"已切换至 {MODE_NAMES[target]} 模式并确认就绪"}
 
-    def _wait_replay_mode(self, target, original):
+    def _wait_mode(self, target, original, *, normalize_mode=False, allow_unready_target=False,
+                   interrupt_message="运控进入其他模式，取消后续动作",
+                   timeout_message="未确认目标模式就绪，未发送后续动作；不自动重试"):
         t = self.transport
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
             t.pause(.5)
             info = t.query()
-            value = _mode_id(info)
-            if value == target and info["status"] == 100 and (info["switch_ready"] or target == 1014):
+            value = _mode_id(info) if normalize_mode else info["value"]
+            ready = info["switch_ready"] or (allow_unready_target and target == 1014)
+            if value == target and info["status"] == 100 and ready:
                 return
             if value not in {original, target}:
-                raise ValueError("运控进入其他模式，取消后续切换")
-        raise TimeoutError("未确认目标模式就绪；不自动重试")
-
-    def _wait_mode(self, target, original):
-        t = self.transport
-        deadline = time.monotonic() + 6
-        while time.monotonic() < deadline:
-            t.pause(.5)
-            info = t.query()
-            if info["value"] == target and info["status"] == 100 and info["switch_ready"]:
-                return
-            if info["value"] not in {original, target}:
-                raise ValueError("运控进入其他模式，取消后续动作")
-        raise TimeoutError("未确认目标模式就绪，未发送后续动作；不自动重试")
+                raise ValueError(interrupt_message)
+        raise TimeoutError(timeout_message)
 
     @staticmethod
     def _accepted(action, response):

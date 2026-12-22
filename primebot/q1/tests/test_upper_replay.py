@@ -12,8 +12,11 @@ from action_recording import ActionRecordingCard
 from playback_speed import PlaybackSpeedCard, ReplayController, SPEED_PRESETS
 from preset_postures import BODY
 from upper_replay import (APPROACH_VELOCITY, FEEDBACK_LIMIT_MARGIN, HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS,
-                          LIMITS, MAX_CLIP_FILE_BYTES, NS, STAND, TRACKING_LIMIT, UPPER,
+                          LIMITS, MAX_CLIP_FILE_BYTES, NS, TRACKING_LIMIT, UPPER,
                           WAIST_ROLL_TRACKING_LIMIT, WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY, UpperReplay)
+
+# SDK custom-upper example stand pose, radians (2 waist + 8 arm joints).
+STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
 
 
 class ReplayTest(unittest.TestCase):
@@ -850,7 +853,7 @@ class ReplayTest(unittest.TestCase):
         self.advance(2)
         self.assertFalse(self.commands)
 
-    def test_g1_clock_parity(self):
+    def test_replay_tempo_clock_consistency(self):
         import playback_speed
         from replay_tempo import ReplayTempo
         self.assertIs(playback_speed.ReplayTempo, ReplayTempo)
@@ -1029,7 +1032,12 @@ class ReplayCompletionTest(unittest.TestCase):
     def test_unconfirmed_timeout_stop_blocks_new_run_until_confirmed(self):
         card, link, events, done = self.make_card(lambda: {"state": "unknown"}, timeout=.01)
         original = link.request
-        link.request = lambda k, p, t: {"state": "unknown"} if p[0] == "stop" else original(k, p, t)
+
+        def request(kind, payload, timeout):
+            result = original(kind, payload, timeout)
+            return {"state": "unknown"} if payload[0] == "stop" else result
+
+        link.request = request
         reply = card.dispatch("play", {"confirm": True})
         card.response_sent(reply["action_id"])
         self.wait(done)
@@ -1052,3 +1060,23 @@ class ReplayCompletionTest(unittest.TestCase):
         self.assertEqual(args[2]["error"], "completion_timeout")
         self.assertFalse(args[2]["execution_confirmed"])
         self.assertIn("stop", link.calls)
+
+    def test_persistent_link_loss_aborts_watcher_before_full_timeout(self):
+        card, link, events, done = self.make_card(lambda: {"state": "initializing"}, timeout=5)
+        original = link.request
+
+        def request(kind, payload, timeout):
+            result = original(kind, payload, timeout)
+            return {"state": "unknown"} if payload[0] == "stop" else result
+
+        link.request = request
+        card._link_lost_polls = 3
+        reply = card.dispatch("play", {"confirm": True})
+        card.response_sent(reply["action_id"])
+        self.wait(done)
+        args = events[0][0]
+        self.assertEqual(args[1], "error")
+        self.assertEqual(args[2]["error"], "replay_link_lost")
+        self.assertFalse(args[2]["execution_confirmed"])
+        self.assertIn("stop", link.calls)
+        self.assertTrue(card.is_unconfirmed())

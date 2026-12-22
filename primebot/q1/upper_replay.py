@@ -11,8 +11,6 @@ from replay_tempo import REPLAY_BUDGET_S, ReplayTempo, validate_speed_scale
 
 UPPER = JOINT_NAMES[12:]
 UPPER_TOPIC = "/upper_body_joint_states"
-# SDK custom-upper example stand pose, radians (2 waist + 8 arm joints).
-STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
 CAPTURE_SECONDS = 30
 TRACKING_LIMIT = .25  # rad, hard stop for waist_yaw + arm joints (~5.0 N·m at kp=20)
 WAIST_ROLL_TRACKING_LIMIT = .30  # rad, hard stop for gravity-loaded waist_roll_joint
