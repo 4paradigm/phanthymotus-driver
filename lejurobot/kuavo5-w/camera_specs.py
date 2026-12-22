@@ -96,7 +96,10 @@ def declare(card, topic, fmt, info=None, dimensions=None, aligned=False, *, name
                                      'method': 'orbbec_sdk_enable_sync_host_time'},
                       registration='registered_rectified' if aligned else 'unverified',
                       body_mount_status='unavailable: no calibrated body-to-optical transform')
-        vendor['navigation_requirement'] = 'Head forward and stationary; navi does not compensate head motion.'
+        vendor['navigation_requirement'] = (
+            'Dynamic body_mount (motus.camera_mount/1) tracks head joints; '
+            'consumers without dynamic mount compensation must keep the head forward and stationary.'
+        )
     ident = 'lejurobot/kuavo5-w/' + lens
     return [build(topic=topic, id=ident, format=fmt, pipeline=[ident, card],
                   vendor=vendor, **fields)]

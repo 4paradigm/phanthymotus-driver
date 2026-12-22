@@ -299,8 +299,10 @@ def bridge_chassis(request, observer, velocities, statuses, stopping,
     from nav_msgs.msg import Odometry
     from jaten_msgs.msg import RobotChassisState
     from leju_mobile_base_msgs.msg import BaseCmdVelStatus
+    observer_logging_handlers()
     rospy.init_node('motus_upper_velocity_bridge', anonymous=True, disable_signals=True,
                     disable_rosout=True, log_level=rospy.ERROR)
+    observer_logging_handlers()
     publisher = rospy.Publisher('/move_base/base_cmd_vel', Twist, queue_size=1, latch=False)
     latest, lock = [None], threading.Lock()
     def feedback(message):
