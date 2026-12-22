@@ -343,12 +343,28 @@ class TianyiDeviceBundle:
         if any(plugins_cfg.get(name, {}).get("enabled", False) for name in ("camera", "camera_depth", "imu")):
             from device import CameraPlugin
             from rgbd_camera import RgbdCameraPlugin, RgbdInputCard
-            rgbd_source = RgbdCameraPlugin(
-                {"imu_enabled": plugins_cfg.get("imu", {}).get("enabled", False),
-                 "capture_tf_wait_ms": plugins_cfg.get("camera_depth", {}).get("capture_tf_wait_ms", 40),
-                 "hz": plugins_cfg.get("camera_depth", {}).get("hz", 8)}, namespace, ros2,
-                clock_step_fn=CameraPlugin._orbbec_host_clock_step_ns,
-                restart_camera_fn=CameraPlugin._restart_orbbec_service)
+            rgbd_cfg = {
+                "imu_enabled": plugins_cfg.get("imu", {}).get("enabled", False),
+                "capture_tf_wait_ms": plugins_cfg.get("camera_depth", {}).get("capture_tf_wait_ms", 40),
+                "hz": plugins_cfg.get("camera_depth", {}).get("hz", 8),
+            }
+            use_bridge = bool(cfg.get("domain_bridge", {}).get("enabled", False))
+            if use_bridge and os.environ.get("TIANYI_RGBD_IN_PROCESS", "").strip() not in ("1", "true", "yes"):
+                try:
+                    from rgbd_camera_process import RgbdCameraProcessProxy
+                    rgbd_source = RgbdCameraProcessProxy(rgbd_cfg, namespace, enable_bridge=True)
+                    print("[bundle] RgbdCameraPlugin isolated in dedicated subprocess", flush=True)
+                except Exception as exc:
+                    print(f"[bundle] WARNING: RgbdCameraProcessProxy failed ({exc}); falling back to in-process", flush=True)
+                    rgbd_source = RgbdCameraPlugin(
+                        rgbd_cfg, namespace, ros2,
+                        clock_step_fn=CameraPlugin._orbbec_host_clock_step_ns,
+                        restart_camera_fn=CameraPlugin._restart_orbbec_service)
+            else:
+                rgbd_source = RgbdCameraPlugin(
+                    rgbd_cfg, namespace, ros2,
+                    clock_step_fn=CameraPlugin._orbbec_host_clock_step_ns,
+                    restart_camera_fn=CameraPlugin._restart_orbbec_service)
 
         state_plugin = None
         if plugins_cfg.get("state", {}).get("enabled", False):

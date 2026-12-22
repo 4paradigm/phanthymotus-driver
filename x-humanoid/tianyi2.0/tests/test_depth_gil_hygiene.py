@@ -891,3 +891,22 @@ def test_rgbd_worker_does_not_drop_validated_depth_behind_slow_color_publish():
     assert published_topics == [("body_mount", stamp), ("color", stamp), ("depth", stamp)]
     assert plugin.image_streams["depth"]["forwarded"] == 1
     assert plugin.last_depth_timing["capture_ns"] == stamp
+
+
+def test_rgbd_camera_process_pipe_joint_source_and_wiring():
+    mod = _load("tianyi_rgbd_proc", "rgbd_camera_process.py")
+    src = mod._PipeJointSource()
+    assert src.sample_motor_positions("head", 1_000_000_000) == (None, None)
+
+    src.update(1_000_000_000, {"head": {"1": 0.1, "2": -0.2}, "waist": {"31": 0.0}})
+    src.update(1_050_000_000, {"head": {"1": 0.3, "2": -0.4}})
+    pos, ts = src.sample_motor_positions("head", 1_045_000_000)
+    assert ts == 1_050_000_000
+    assert pos == {1: 0.3, 2: -0.4}
+    # Stale query (> 500 ms away) returns (None, None).
+    assert src.sample_motor_positions("head", 2_000_000_000) == (None, None)
+
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "rgbd_camera_process.py" in dockerfile
+    main_src = (ROOT / "main.py").read_text(encoding="utf-8")
+    assert "RgbdCameraProcessProxy" in main_src
