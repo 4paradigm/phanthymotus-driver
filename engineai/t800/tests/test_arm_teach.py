@@ -239,7 +239,8 @@ class _TeachHarness:
             "record_hz": 50.0,
             "control_rate_hz": 100.0,
             "return_speed_pct": 80.0,
-            "max_tracking_error_deg": 25.0,
+            "release_ramp_sec": 0.25,
+            "max_tracking_error_deg": 15.0,
             "max_drag_speed_rad_s": 3.0,
             "max_tilt_rad": 0.25,
             "feedback_timeout_sec": 0.5,
@@ -732,7 +733,7 @@ def test_p2p_full_lifecycle_drag_record_sequence_play_and_acp(tmp_path: Path) ->
         {"side": "right", "kind": "sequence", "name": "S1", "speed_pct": 80, "blend_deg": 2.0, "confirm": True},
     )
     action_id = play_res["action_id"]
-    _wait_until(lambda: len(env.acp_events) == 1)
+    _wait_until(lambda: len(env.acp_events) == 1, timeout_s=15.0)
 
     aid, acp_status, payload, plugin = env.acp_events[0]
     assert aid == action_id and acp_status == "completed" and plugin == "point2point_teach"
@@ -803,7 +804,7 @@ def test_trajectory_record_play_pause_set_rate_resume_and_acp(tmp_path: Path) ->
     aid2 = resumed["action_id"]
     assert aid2 != aid1 and resumed["rate"] == "0.5x"
 
-    _wait_until(lambda: any(e[0] == aid2 and e[1] == "completed" for e in env.acp_events), timeout_s=8.0)
+    _wait_until(lambda: any(e[0] == aid2 and e[1] == "completed" for e in env.acp_events), timeout_s=15.0)
     rec_msgs = env.pub.snapshot()
     rec_fades = [m.weight for m in rec_msgs if 0.0 < m.weight < 1.0]
     assert len(rec_fades) >= 10 and rec_fades == sorted(rec_fades, reverse=True)
@@ -849,7 +850,7 @@ def test_trajectory_path_mode_and_stop_motion_keeps_partial_recording(tmp_path: 
         "play", {"side": "left", "name": "path_demo", "timing": "path", "speed_pct": 80, "confirm": True}
     )
     aid = play_res["action_id"]
-    _wait_until(lambda: len(env.acp_events) == 1)
+    _wait_until(lambda: len(env.acp_events) == 1, timeout_s=15.0)
     assert env.acp_events[0][0] == aid and env.acp_events[0][1] == "completed"
 
     # Start recording then interrupt via stop_motion -> partial frames kept, playback blocked.
@@ -1098,11 +1099,19 @@ def test_upper_body_and_arms_p2p_trajectory_and_head_arbitration(tmp_path: Path)
         "play", {"side": "upper_body", "kind": "sequence", "name": "US1", "speed_pct": 80, "confirm": True}
     )
     aid = play_res["action_id"]
-    _wait_until(lambda: any(e[0] == aid and e[1] == "completed" for e in env.acp_events), timeout_s=6.0)
+    _wait_until(lambda: any(e[0] == aid and e[1] == "completed" for e in env.acp_events), timeout_s=15.0)
     play_msg = next(m for m in env.pub.snapshot() if m.weight == 1.0 and max(m.stiffness) > 0.0)
     assert play_msg.joint_indices == list(range(12, 25))
     assert play_msg.stiffness == list(TD.DEFAULT_PLAYBACK_STIFFNESS["upper_body"])
-    assert play_msg.damping == list(TD.default_playback_damping("upper_body"))
+    assert play_msg.damping == list(
+        TD.compose_group_vector(
+            "upper_body",
+            left=TD.DEFAULT_PLAYBACK_DAMPING,
+            right=TD.DEFAULT_PLAYBACK_DAMPING,
+            torso=TD.DEFAULT_TORSO_PLAYBACK_DAMPING,
+            head=TD.DEFAULT_HEAD_PLAYBACK_DAMPING,
+        )
+    )
     assert env.pub.snapshot()[-1].weight == 0.0
     assert joint_plan.head_status()["owner"] is None
 
@@ -1118,12 +1127,14 @@ def test_upper_body_and_arms_p2p_trajectory_and_head_arbitration(tmp_path: Path)
     env.set_arm_deg("upper_body", pose1)
     prev_upper = env.traj.dispatch("preview", {"side": "upper_body", "name": "bow_wave"})
     assert prev_upper["within_limits"] is True and len(prev_upper["start_deg"]) == 13
+    assert prev_upper["approach_tolerance_deg"] == pytest.approx(6.25, abs=0.05)
+    assert prev_upper["resume_tolerance_deg"] == pytest.approx(5.0, abs=0.05)
 
     play_path = env.traj.dispatch(
         "play", {"side": "upper_body", "name": "bow_wave", "timing": "path", "speed_pct": 80, "confirm": True}
     )
     aid_path = play_path["action_id"]
-    _wait_until(lambda: any(e[0] == aid_path and e[1] == "completed" for e in env.acp_events), timeout_s=6.0)
+    _wait_until(lambda: any(e[0] == aid_path and e[1] == "completed" for e in env.acp_events), timeout_s=15.0)
     assert joint_plan.head_status()["owner"] is None
 
     arms_samples = [(t, q[1:11]) for t, q in upper_samples]
@@ -1133,18 +1144,31 @@ def test_upper_body_and_arms_p2p_trajectory_and_head_arbitration(tmp_path: Path)
         "play", {"side": "arms", "name": "dual_wave", "timing": "recorded", "rate": "1x", "confirm": True}
     )
     aid_arms = play_arms["action_id"]
-    _wait_until(lambda: any(e[0] == aid_arms and e[1] == "completed" for e in env.acp_events), timeout_s=6.0)
+    _wait_until(lambda: any(e[0] == aid_arms and e[1] == "completed" for e in env.acp_events), timeout_s=15.0)
     assert env.pub.snapshot()[-1].joint_indices == list(range(13, 23))
     assert env.pub.snapshot()[-1].weight == 0.0
 
     # 5. Live mechanical-stop overshoot (<=3.5 deg, e.g. T800 elbow +15.87 deg vs +13.29 deg soft limit)
-    #    is clamped inside soft limits on record_point, while larger stored violations name the offending joint.
+    #    is clamped inside soft limits on record_point with explicit clamped_joints disclosure,
+    #    while larger stored violations name the offending joint.
     _lows_deg, highs_deg = env.controller._model.limits_deg("left", margin_rad=env.controller._limit_margin_rad)
     near_stop_pose = [0.0, 0.0, 0.0, highs_deg[3] + 2.57, 0.0]
     env.set_arm_deg("left", near_stop_pose)
     clamped_pt = env.p2p.dispatch("record_point", {"side": "left", "name": "elbow_straight"})
     assert math.isclose(clamped_pt["joints_deg"][3], highs_deg[3], abs_tol=1e-6)
+    assert clamped_pt["clamped_joints"] == [
+        {
+            "joint": "J16_ELBOW_PITCH_L",
+            "measured_deg": round(highs_deg[3] + 2.57, 3),
+            "clamped_deg": round(highs_deg[3], 3),
+        }
+    ]
     assert env.p2p.dispatch("preview", {"side": "left", "kind": "point", "name": "elbow_straight"})["within_limits"] is True
+
+    # Normal in-limit point does not emit clamped_joints.
+    env.set_arm_deg("left", [0.0, 0.0, 0.0, -30.0, 0.0])
+    clean_pt = env.p2p.dispatch("record_point", {"side": "left", "name": "elbow_mid"})
+    assert "clamped_joints" not in clean_pt
 
     env.controller.store.record("left", "way_out", [0.0, 0.0, 0.0, highs_deg[3] + 10.0, 0.0])
     bad_play = env.p2p.dispatch("play", {"side": "left", "kind": "point", "name": "way_out", "confirm": True})

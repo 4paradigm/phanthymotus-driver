@@ -128,16 +128,6 @@ def compose_group_vector(
     return tuple(float(v) for v in (torso, *left, *right, *head))
 
 
-def default_drag_damping(side: str) -> tuple[float, ...]:
-    return compose_group_vector(
-        side,
-        left=DEFAULT_DRAG_DAMPING,
-        right=DEFAULT_DRAG_DAMPING,
-        torso=DEFAULT_TORSO_DRAG_DAMPING,
-        head=DEFAULT_HEAD_DRAG_DAMPING,
-    )
-
-
 def default_max_gravity_torque(side: str) -> tuple[float, ...]:
     return compose_group_vector(
         side,
@@ -145,30 +135,6 @@ def default_max_gravity_torque(side: str) -> tuple[float, ...]:
         right=DEFAULT_MAX_GRAVITY_TORQUE_NM,
         torso=DEFAULT_TORSO_MAX_GRAVITY_TORQUE_NM,
         head=DEFAULT_HEAD_MAX_GRAVITY_TORQUE_NM,
-    )
-
-
-def default_playback_stiffness(side: str) -> tuple[float, ...]:
-    return DEFAULT_PLAYBACK_STIFFNESS[validate_side(side)]
-
-
-def default_playback_damping(side: str) -> tuple[float, ...]:
-    return compose_group_vector(
-        side,
-        left=DEFAULT_PLAYBACK_DAMPING,
-        right=DEFAULT_PLAYBACK_DAMPING,
-        torso=DEFAULT_TORSO_PLAYBACK_DAMPING,
-        head=DEFAULT_HEAD_PLAYBACK_DAMPING,
-    )
-
-
-def default_velocity_limits_deg_s(side: str) -> tuple[float, ...]:
-    return compose_group_vector(
-        side,
-        left=DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S,
-        right=DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S,
-        torso=DEFAULT_TORSO_VELOCITY_LIMIT_DEG_S,
-        head=DEFAULT_HEAD_VELOCITY_LIMIT_DEG_S,
     )
 
 

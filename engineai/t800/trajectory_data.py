@@ -192,7 +192,7 @@ class Trajectory:
         _pos, vel = _eval_pchip(self.times, self.angles, self._slopes, t)
         return vel
 
-    def tolerance(self, *, max_tol_deg: float = 8.0) -> float:
+    def tolerance(self, *, max_tol_deg: float = 5.0) -> float:
         excursion = max(distance(self.angles[0], q) for q in self.angles)
         return max(0.2, min(float(max_tol_deg), excursion / 4.0))
 
@@ -233,6 +233,8 @@ class Trajectory:
         self,
         snapshot: dict,
         velocity_limits_deg_s: Sequence[float] | None = None,
+        *,
+        approach_max_tol_deg: float = 5.0,
     ) -> dict:
         summary = self.summary()
         measured = [float(v) for v in snapshot["joints_deg"]]
@@ -253,6 +255,8 @@ class Trajectory:
             "allowed_rates": list(self.allowed_rates(velocity_limits_deg_s)),
             "limit_margin_deg": [round(v, 3) for v in margin],
             "within_limits": min(margin) >= 0.0,
+            "approach_tolerance_deg": round(self.tolerance(max_tol_deg=approach_max_tol_deg), 3),
+            "resume_tolerance_deg": round(self.tolerance(), 3),
         }
 
     def path(self) -> list[list[float]]:

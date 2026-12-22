@@ -181,13 +181,18 @@ class T800ArmTeachController:
     _RAMP_SEC = 0.5
     _RELEASE_RAMP_SEC = 1.2
     _END_SETTLE_SEC = 0.2
-    # [measured] Extended settle before checking approach arrival so low-stiffness (kp=15)
+    # [estimated] Extended settle before checking approach arrival so low-stiffness (kp=15)
     # T800 shoulder/elbow yaw joints finish settling against planetary-gear stiction.
     _APPROACH_SETTLE_SEC = 0.4
+    # [measured] Approach arrival tolerance cap for low-stiffness (kp=15) T800 yaw joints
+    # (Shanghai 008 T800 d5 approach stalled > 5.0 deg due to planetary-gear stiction).
+    # Resume drift checks remain capped at Trajectory.tolerance()'s strict 5.0 deg default.
+    _APPROACH_TOLERANCE_DEG = 8.0
     # [measured] Shanghai 008 T800 straight-down mechanical elbow stops sit at +15.87 deg
     # (2.57 deg above URDF soft limit +13.29 deg); clamp tiny mechanical-stop overshoots
-    # during live capture back inside URDF soft limits while rejecting larger violations.
+    # during live capture back inside URDF soft limits and report clamped_joints explicitly.
     _MEASURED_CLAMP_TOL_DEG = 3.5
+    # Burst 5 zero-weight release frames to guard against single-packet UDP/CycloneDDS drop.
     _RELEASE_FRAMES = 5
     _RATE_SLEW_PER_SEC = 2.0
 
@@ -245,8 +250,14 @@ class T800ArmTeachController:
             minimum=0.0,
             maximum=3.0,
         )
+        self._approach_tolerance_deg = _finite_number(
+            teach_cfg.get("approach_tolerance_deg", self._APPROACH_TOLERANCE_DEG),
+            "arm_teach.approach_tolerance_deg",
+            minimum=0.2,
+            maximum=15.0,
+        )
         self._max_tracking_error_deg = _finite_number(
-            teach_cfg.get("max_tracking_error_deg", 25.0),
+            teach_cfg.get("max_tracking_error_deg", 15.0),
             "arm_teach.max_tracking_error_deg",
             minimum=2.0,
             maximum=90.0,
@@ -441,7 +452,6 @@ class T800ArmTeachController:
         self._owner: str | None = None
         self._worker: threading.Thread | None = None
         self._cancel = threading.Event()
-        self._ready_event = threading.Event()
         self._graceful_stop = False
         self._save_recording = False
         self._release_failed = False
@@ -680,18 +690,29 @@ class T800ArmTeachController:
             "max_deg": highs_deg,
         }
 
-    def _clamp_measured_to_soft_limits(self, side: str, angles_deg: Sequence[float]) -> list[float]:
+    def _clamp_measured_to_soft_limits(self, side: str, angles_deg: Sequence[float]) -> tuple[list[float], list[dict]]:
         lows_deg, highs_deg = self._model.limits_deg(side, margin_rad=self._limit_margin_rad)
+        names = TEACH_JOINT_NAMES[side]
         tol = self._MEASURED_CLAMP_TOL_DEG
         out: list[float] = []
-        for val, lo, hi in zip(angles_deg, lows_deg, highs_deg):
-            q = float(val)
-            if lo - tol <= q < lo:
+        clamped: list[dict] = []
+        for name, val, lo, hi in zip(names, angles_deg, lows_deg, highs_deg):
+            raw = float(val)
+            q = raw
+            if lo - tol <= raw < lo:
                 q = lo
-            elif hi < q <= hi + tol:
+            elif hi < raw <= hi + tol:
                 q = hi
+            if q != raw:
+                clamped.append(
+                    {
+                        "joint": name,
+                        "measured_deg": round(raw, 3),
+                        "clamped_deg": round(q, 3),
+                    }
+                )
             out.append(q)
-        return out
+        return out, clamped
 
     @staticmethod
     def _format_limit_violations(side: str, margins_deg: Sequence[float]) -> str:
@@ -762,6 +783,9 @@ class T800ArmTeachController:
                 motion_snap = self._state.dispatch("motion_state", {})
                 if motion_snap.get("stale", True):
                     raise RuntimeError("运动状态反馈不可用或已过期")
+                # Best-effort battery health check: T800 /hardware/power_info pauses for 20-30 s
+                # during lower_body_balance, so stale BMS frames are tolerated while any fresh
+                # fault or disabled power state immediately fails closed.
                 battery = self._state.dispatch("battery", {})
                 if not battery.get("stale", True) and (
                     not battery.get("enabled") or int(battery.get("error_code", 0) or 0) != 0
@@ -906,7 +930,6 @@ class T800ArmTeachController:
             self._pause_checkpoint = None
             self._resume_event = threading.Event()
             self._resume_payload = None
-            self._ready_event = ready_ev
 
             action_id = f"t800_{owner}_{uuid4().hex[:12]}" if async_action else None
             base_status = {"state": "starting", "operation": operation, "side": side, **(meta or {})}
@@ -1095,12 +1118,19 @@ class T800ArmTeachController:
                 return {"state": "drag_ended" if self._graceful_stop else "cancelled"}
             if not self._save_recording:
                 return {"state": "cancelled", "name": name, "complete": False, "samples": len(samples)}
-            kept = [
-                (t, self._clamp_measured_to_soft_limits(side, q))
-                for t, q in trim_edges(samples)
-            ]
+            kept: list[tuple[float, list[float]]] = []
+            worst_clamped: dict[str, dict] = {}
+            for t, q in trim_edges(samples):
+                clamped_q, clamped_items = self._clamp_measured_to_soft_limits(side, q)
+                kept.append((t, clamped_q))
+                for item in clamped_items:
+                    jname = item["joint"]
+                    overshoot = abs(item["measured_deg"] - item["clamped_deg"])
+                    prev = worst_clamped.get(jname)
+                    if prev is None or overshoot > abs(prev["measured_deg"] - prev["clamped_deg"]):
+                        worst_clamped[jname] = item
             trace = Trajectory(kept, expected_dof=dof)
-            return {"_kept": kept, "_trace": trace}
+            return {"_kept": kept, "_trace": trace, "_clamped": list(worst_clamped.values())}
 
         if not record:
             out = run_loop()
@@ -1127,8 +1157,12 @@ class T800ArmTeachController:
             return res
         kept = res["_kept"]
         trace = res["_trace"]
+        clamped = res.get("_clamped") or []
         self.store.save_trajectory(side, name, kept, finish_recording=True)
-        return {"state": "saved", "name": name, **trace.summary()}
+        out = {"state": "saved", "name": name, **trace.summary()}
+        if clamped:
+            out["clamped_joints"] = clamped
+        return out
 
     # ── Playback & Pause/Resume Implementation ────────────────────────────────
 
@@ -1300,7 +1334,7 @@ class T800ArmTeachController:
 
     def _approach_start(self, side: str, trace: Trajectory, report, name: str) -> bool:
         snapshot = self._snapshot_arm(side)
-        tol = trace.tolerance()
+        tol = trace.tolerance(max_tol_deg=self._approach_tolerance_deg)
         if distance(snapshot["joints_deg"], trace.angles[0]) <= tol:
             return not self._cancel.is_set()
         approach_traj = build_waypoint_trajectory(
@@ -1608,11 +1642,14 @@ class T800ArmTeachController:
                         return _error_reply("busy", "只能在观察或所选部位拖动期间记录点位")
                 session_marker = self._worker
             try:
-                angles_deg = self._clamp_measured_to_soft_limits(side, self._snapshot_arm(side)["joints_deg"])
+                angles_deg, clamped = self._clamp_measured_to_soft_limits(side, self._snapshot_arm(side)["joints_deg"])
                 with self._lock:
                     if session_marker is not self._worker or (self._worker is not None and self._cancel.is_set()):
                         return _error_reply("busy", "取样期间示教会话发生变化，请重新记录")
-                return self.store.record(side, name, angles_deg)
+                saved = self.store.record(side, name, angles_deg)
+                if clamped:
+                    saved["clamped_joints"] = clamped
+                return saved
             except (TypeError, ValueError, RuntimeError) as exc:
                 return _error_reply("record_failed", str(exc))
 
@@ -1803,7 +1840,15 @@ class T800ArmTeachController:
                 return {"side": side, "name": name, **partial}
             try:
                 trace = Trajectory(self.store.trajectory(side, name), expected_dof=group_dof(side))
-                return {"side": side, "name": name, **trace.preview(self._snapshot_arm(side), self._velocity_limits_by_group[side])}
+                return {
+                    "side": side,
+                    "name": name,
+                    **trace.preview(
+                        self._snapshot_arm(side),
+                        self._velocity_limits_by_group[side],
+                        approach_max_tol_deg=self._approach_tolerance_deg,
+                    ),
+                }
             except (ValueError, RuntimeError) as exc:
                 return _error_reply("preview_failed", str(exc))
 
@@ -1905,7 +1950,7 @@ class Point2PointTeachPlugin:
             "save_sequence": (["side", "name", "point_names"], "按给定点名顺序保存序列，同名序列更新"),
             "preview": (["side", "kind", "name"], "查看各点目标、相对当前角度差和软限位余量"),
             "play": (["side", "kind", "name", "speed_pct", "blend_deg", "confirm"], "一次回放一个点或整个序列"),
-            "stop_motion": ([], "停止本卡的回放或立即结束拖动"),
+            "stop_motion": ([], "触发设备级运动中断，立即结束拖动/回放并同步停止其他运行中的运动输出"),
             "delete": (["side", "kind", "name"], "删除点位或序列"),
         }
         schema = action_schema(
@@ -1944,7 +1989,7 @@ class Point2PointTeachPlugin:
             "name": self.PREFIX,
             "type": "actuator",
             "multiInstance": False,
-            "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动点位示教、实测点位记录、预览与有序回放。",
+            "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动点位示教、实测点位记录、预览与有序回放（运动/电机/关节/IMU 严格 fail-closed，电源遥测新鲜时校验）。",
             "inputSchema": schema,
         }
 
@@ -2002,7 +2047,7 @@ class TrajectoryTeachPlugin:
             "pause": ([], "按录制节奏回放时减速悬停在轨迹上，保留续播位置"),
             "resume": (["confirm"], "核对关节仍在暂停位置，从该处继续按录制节奏播放"),
             "set_rate": (["rate", "confirm"], "调整播放中或暂停中的节奏倍率"),
-            "stop_motion": ([], "中止录制或回放，已采样的数据保留为不完整录制"),
+            "stop_motion": ([], "触发设备级运动中断，中止录制或回放（已采样数据保留为不完整录制）并同步停止其他运行中的运动输出"),
             "delete": (["side", "name"], "删除所选部位的指定轨迹"),
         }
         schema = action_schema(
@@ -2057,7 +2102,7 @@ class TrajectoryTeachPlugin:
             "name": self.PREFIX,
             "type": "actuator",
             "multiInstance": False,
-            "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动轨迹录制、预览、自动回起点与可暂停调速回放。",
+            "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动轨迹录制、预览、自动回起点与可暂停调速回放（运动/电机/关节/IMU 严格 fail-closed，电源遥测新鲜时校验）。",
             "inputSchema": schema,
         }
 

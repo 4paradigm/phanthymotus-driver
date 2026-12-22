@@ -316,9 +316,9 @@ Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环�
 
 ### 前置条件与拖动原理
 
-- 机器人必须处于 `lower_body_balance` 状态，电源健康（有新鲜遥测时校验）、所选部位全部电机在线无故障、关节与 IMU 反馈新鲜、机身横滚/俯仰倾角 `< 0.25 rad`；选择 `upper_body` 时还会通过 `joint_plan` 头部锁与 `head` / `gesture` / `joint_plan` 互斥，且两卡活动期间 `head_servo` 统一按 `motion_active()` 拒绝抢占。
-- 进入拖动时，驱动以 100 Hz 向 `/motion/joint_override_command` 下发 `kp=0`、阻尼（双臂/头 `kd=3.0`、腰 `kd=5.0`）与基于实测位姿和 IMU 倾角实时计算的前馈重力矩 `feed_forward_torque = scale * tau_g(q)`（默认 `scale=0.90`，距硬限位 `0.10 rad` 内外向力矩清零，逐轴上限：腰 `6 N·m`、双臂 `[18, 18, 8, 8, 4] N·m`、头 `[4, 2] N·m`）。
-- 回放时对齐官方 `motion_recorder` 上半身增益（腰 `kp=200, kd=3`；左臂 `[30, 30, 15, 30, 15], kd=1`；右臂 `[40, 40, 20, 40, 20], kd=1`；头 `[100, 100], kd=3`）并叠加重力前馈；正常回放结束默认执行 `1.2 s` 余弦平滑权重淡出交权（`release_ramp_sec`），紧急 `stop_motion` 或故障保护立即发 `weight=0.0` 释放。
+- 机器人必须处于 `lower_body_balance` 状态，所选部位全部电机在线无故障、关节与 IMU 反馈新鲜、机身横滚/俯仰倾角 `< 0.25 rad`（上述 4 项均严格 fail-closed）；电源检查（`/hardware/power_info`）为 best-effort——因实测 T800 在 `lower_body_balance` 下 BMS 话题会周期性停更 20–30 s，仅在遥测新鲜时拦截欠使能或故障码，避免误中断。选择 `upper_body` 时还会通过 `joint_plan` 头部锁与 `head` / `gesture` / `joint_plan` 互斥，且两卡活动期间 `head_servo` 统一按 `motion_active()` 拒绝抢占。
+- 进入拖动时，驱动以 100 Hz 向 `/motion/joint_override_command` 下发 `kp=0`、阻尼（双臂/头 `kd=3.0`、腰 `kd=5.0`）与基于实测位姿和 IMU 倾角实时计算的前馈重力矩 `feed_forward_torque = scale * tau_g(q)`（默认 `scale=0.90`，距硬限位 `0.10 rad` 内外向力矩清零，逐轴上限：腰 `6 N·m`、双臂 `[18, 18, 8, 8, 4] N·m`、头 `[4, 2] N·m`）。在线采点（`record_point`）与结束录轨（`stop_recording`）时，若实机机械限位轻微越过 URDF 软限位（`≤ 3.5°`，如上海 008 直臂自然下垂肘部实测 `+15.87°` vs 软限位 `+13.29°`），驱动会将其钳回软限位并在返回结果中通过 `clamped_joints` 显式披露原实测角与钳位角；超出 `3.5°` 的越限仍原样拒绝。
+- 回放时对齐官方 `motion_recorder` 上半身增益（腰 `kp=200, kd=3`；左臂 `[30, 30, 15, 30, 15], kd=1`；右臂 `[40, 40, 20, 40, 20], kd=1`；头 `[100, 100], kd=3`）并叠加重力前馈；正常回放结束默认执行 `1.2 s` 余弦平滑权重淡出交权（`release_ramp_sec`），`stop_motion` 触发设备级运动中断（同步停止同机其他运行中的运动输出）并连续发送 5 帧 `weight=0.0` 覆盖释放以防单包 DDS 丢失。
 - 关键安全参数与来源（`config.yaml` 中 `plugins.arm_teach` 可覆盖）：
 
 | 参数 | 默认值 | 来源 | 说明 |
@@ -327,14 +327,15 @@ Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环�
 | `control_rate_hz` | `100.0` | 官方基线 | 对齐 `motion_recorder.playback_rate_hz` 与 `control.override_rate_hz` |
 | `record_hz` | `50.0` | 工程估计 | 20 ms 采样周期，满足 C1 PCHIP 平滑插值 |
 | `return_speed_pct` | `15.0` | 工程估计 | 自动回起点的低速比例 |
-| `release_ramp_sec` | `1.2` | 实测标定 | 正常回放结束余弦权重淡出时长，消除交权回弹 |
-| `max_tracking_error_deg` | `25.0` | 工程估计 | 卡死保护阈值（约实测终点误差 `4.4–4.8°` 的 5 倍，留足加减速动态滞后裕量） |
+| `approach_tolerance_deg` | `8.0` | 实测标定 | 自动回起点到位容差上限（上海 008 `d5` 实测 `kp=15` 的 `J15_SHOULDER_YAW_L` 静摩擦死区 `> 5°`），`preview` 会透出本次生效值；`resume` 暂停防漂移校验仍维持严格 `≤ 5.0°` |
+| `release_ramp_sec` | `1.2` | 工程估计 | 正常回放结束余弦权重淡出时长，已在 008 号 `US1` 验证消除交权回弹 |
+| `max_tracking_error_deg` | `15.0` | 工程估计 | 卡死/受阻中止阈值（约 008 号 6 轮实测最大误差 `1.27°–4.41°` 的 3.4 倍、约 `kp=15` 静摩擦 `~6°` 的 2.5 倍） |
 | `max_drag_speed_rad_s` | `3.0` | 工程估计 | 手掰拖动超速保护（约 `172°/s`，远低于 URDF `23–35 rad/s` 电机上限） |
 | `max_tilt_rad` | `0.25` | 工程估计 | 示教站立倾角保护（约 `14.3°`，严于整机告警 `tilt_warning_rad=0.45`） |
 | `soft_limit_margin_rad` / `limit_margin_rad` | `0.10` / `0.03` | 工程估计 | 拖动近限外向力矩清零余量（`5.7°`）/ 回放软限位校验余量（`1.7°`） |
-| `feedback_timeout_sec` | `0.50` | 实测标定 | 500 Hz 关节状态看门狗超时，容忍瞬时调度抖动且 `<0.5 s` 失败关闭 |
-| `imu_timeout_sec` | `1.0` | 实测标定 | 对齐 `ros.source_timeout_sec`，支持 `StatePlugin` 公开 `imu` 兜底 |
-| `torso_drag_damping` / `head_drag_damping` | `5.0` / `[3.0, 3.0]` | 实测 / 基线 | 19 kg 腰部偏高粘滞防晃；头部对齐 `head_servo` 阻尼 `3.0` |
+| `feedback_timeout_sec` | `0.50` | 工程估计 | 500 Hz 关节状态看门狗超时，容忍瞬时调度抖动且 `< 0.5 s` 失败关闭 |
+| `imu_timeout_sec` | `1.0` | 官方基线 | 对齐 `ros.source_timeout_sec`（`1.0 s`），支持 `StatePlugin` 公开 `imu` 兜底 |
+| `torso_drag_damping` / `head_drag_damping` | `5.0` / `[3.0, 3.0]` | 工程估计 / 基线 | 19 kg 腰部偏高粘滞防晃；头部对齐 `head_servo` 阻尼 `3.0` |
 
 ### 点位示教 `point2point_teach`
 
