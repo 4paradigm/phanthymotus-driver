@@ -56,7 +56,9 @@ RIGHT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 1.0, 0.0, 0.0, 0.0)
 
 INSPIRE_FINGER_LENGTH_M = 0.085
 INSPIRE_FINGERTIP_OVERHANG_M = 0.0455
-INSPIRE_ENVELOPE_RADIUS_M = 0.085
+# Radial capsule radius across palm/fingers (~9 cm diameter; 10 cm length is already
+# represented by the palm_link -> tcp_offset capsule segment).
+INSPIRE_ENVELOPE_RADIUS_M = 0.045
 INSPIRE_DEFAULT_STANDOFF_M = 0.12
 INSPIRE_DEFAULT_INSERT_M = 0.10
 INSPIRE_DEFAULT_RETREAT_M = 0.14
@@ -136,13 +138,16 @@ def normalize_side(side: str | None, *, handoff: dict | None = None) -> str:
     """Resolve `left` / `right` / `both` from explicit side or `armnavi` handoff arm."""
     if side:
         low = str(side).strip().lower()
-        if low in ("left", "l", "arm_l", "left_arm", "左", "左手"):
+        if low in ("", "auto"):
+            low = ""
+        elif low in ("left", "l", "arm_l", "left_arm", "左", "左手"):
             return "left"
-        if low in ("right", "r", "arm_r", "right_arm", "右", "右手"):
+        elif low in ("right", "r", "arm_r", "right_arm", "右", "右手"):
             return "right"
-        if low == "both":
+        elif low == "both":
             return "both"
-        raise ValueError(f"side must be left, right, or both, got {side!r}")
+        else:
+            raise ValueError(f"side must be auto, left, right, or both, got {side!r}")
     if isinstance(handoff, dict):
         arm = str(handoff.get("arm") or "").strip().lower()
         if arm in ("arm_l", "left", "left_arm", "l"):
@@ -459,8 +464,9 @@ class TianyiEefGraspPlugin:
                     },
                     "side": {
                         "type": "string",
-                        "enum": ["left", "right", "both"],
-                        "description": "控制哪只手（传入 handoff 时可自动从 handoff.arm 推导）",
+                        "enum": ["auto", "left", "right", "both"],
+                        "default": "auto",
+                        "description": "控制哪只手：auto（默认，传入 handoff 时自动从 handoff.arm 推导，否则右手）或 left / right / both",
                     },
                     "grasp_type": {
                         "type": "string",

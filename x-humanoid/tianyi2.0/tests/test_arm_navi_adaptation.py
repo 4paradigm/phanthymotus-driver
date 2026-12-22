@@ -668,3 +668,167 @@ def test_closed_loop_tianyi_urdf_armnavi_ik_arm_servo_and_eef_grasp(
 
     eef_grasp.stop()
     arm_servo.stop()
+
+
+@pytest.mark.skipif(
+    not (PHANTHYMOTUS_ROOT / "actucore" / "plugins" / "armnavi" / "plugin.py").is_file(),
+    reason="Sibling phanthymotus checkout not present",
+)
+@pytest.mark.parametrize("expected_arm,expected_side,target_torso", [
+    ("arm_r", "right", [0.42, -0.18, -0.05]),
+    ("arm_l", "left", [0.42, +0.18, -0.05]),
+])
+def test_live_resting_posture_auto_arm_pixel_bbox_and_jitter_headroom(
+    monkeypatch, expected_arm, expected_side, target_torso
+):
+    """Hardware-fidelity regression test starting from Tianyi 2.0's actual straight-down
+    resting joint posture (`reach_ratio = 0.999`), with:
+    - pixel-only VOP `bbox` (no `bbox_norm`)
+    - canvas defaults `arm='auto'` and `approach_mode='auto'`
+    - 30/36 ms OS timer jitter against `arm_servo`'s 0.5 rad/s `ControlSink`
+    - `eef_grasp` `side='auto'` auto-deriving the hand from `handoff.arm`
+    """
+    stubs = _make_ros_stubs()
+    for k, v in stubs.items():
+        monkeypatch.setitem(sys.modules, k, v)
+    monkeypatch.syspath_prepend(str(TIANYI_DIR))
+    monkeypatch.syspath_prepend(str(PHANTHYMOTUS_ROOT / "actucore"))
+
+    arm_servo_mod = _load_tianyi_module("tianyi_live_rest_arm_servo", "arm_servo.py", extra_stubs=stubs)
+    from plugins.armnavi import ArmNaviPlugin  # noqa: E402
+    from plugins.armnavi.geometry import invert_transform, quat_to_matrix  # noqa: E402
+    from plugins.ik import IKPlugin  # noqa: E402
+
+    # Measured live Tianyi 2.0 resting joint state (arm_r reach_ratio=0.999)
+    sim_q = [0.2422, 0.0, 0.0, -0.2553, 0.0, 0.3277, -0.0035, 0.0, 0.0821, 0.0, -0.0771, 0.0, 0.1154, 0.0058]
+    urdf_xml = URDF_PATH.read_text(encoding="utf-8")
+
+    sim_ms = [1_700_000_000_000]
+    monkeypatch.setattr(time, "time", lambda: sim_ms[0] / 1000.0)
+
+    ros2 = SimpleNamespace(
+        ctx_core=object(),
+        ctx_tianyi=object(),
+        executor_core=SimpleNamespace(add_node=lambda n: None, remove_node=lambda n: None),
+        executor_tianyi=SimpleNamespace(add_node=lambda n: None, remove_node=lambda n: None),
+    )
+    eef_grasp = eef_grasp_mod.TianyiEefGraspPlugin({"stage_delay_s": 0.0, "feedback_wait_s": 0.0}, "tianyi", ros2)
+    eef_grasp.start()
+    eef_profile = eef_grasp.dispatch("info", {})["eef_profile"]
+    assert eef_profile["envelope_radius_m"] == pytest.approx(0.045)
+
+    arm_servo = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "expected_hz": 30.0}, "tianyi", ros2)
+    servo_desc = arm_servo.dispatch("info", {})["control_interface"]
+    arm_servo.dispatch("start", {"input_topic": "/actucore/ik/cmd"})
+    arm_pub = arm_servo._arm_pub
+    arm_servo._sink._clock = lambda: sim_ms[0]
+
+    ik = IKPlugin({"rate_hz": 30.0}, executor=None)
+    assert ik.dispatch("ik", {
+        "action": "start",
+        "control_interface": servo_desc,
+        "urdf_xml": urdf_xml,
+        "eef_profile": eef_profile,
+        "input_topics": ["/nvidia_desktop/joints", "/actucore/armnavi/cmd"],
+    })["state"] == "running"
+    ik_desc = ik.dispatch("ik", {"action": "info"})["control_interface"]
+
+    hbm_src = hbm_mod.HeadBodyMountSource(
+        None, None, "/tianyi/camera/head/depth/body_mount",
+        body_frame="base_link", torso_topic="/tianyi/camera/head/depth/torso_mount",
+    )
+    t_ns = sim_ms[0] * 1_000_000
+    hbm_src._on_motors(hbm_src._head, _motor_msg(t_ns, {1: 0.0, 2: 0.2, 3: 0.0}), stamp_ns=t_ns)
+    torso_pkt = hbm_src.compute_torso_packet(t_ns, "ob_camera_head_color_optical_frame")
+    T_torso_cam = np.asarray(torso_pkt["matrix"], dtype=np.float64)
+    fx = fy = 605.0
+    cx, cy = 320.0, 240.0
+
+    armnavi = ArmNaviPlugin({"rate_hz": 15.0}, executor=None)
+    armnavi._acp_notify_async = lambda *a, **k: None
+    assert armnavi.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": ik_desc,
+        "eef_profile": eef_profile,
+        "input_topics": ["/perception/vop/objects", "/tianyi/camera/head/depth/visual_depth", "/actucore/ik/eef_pose"],
+        "camera_info": {
+            "/perception/vop/objects": {"schema": "motus.camera/1", "topic": "/perception/vop/objects", "id": "tianyi/head", "width": 640, "height": 480, "source": "inherited"},
+            "/tianyi/camera/head/depth/visual_depth": {
+                "schema": "motus.camera/1", "topic": "/tianyi/camera/head/depth/visual_depth", "id": "tianyi/head",
+                "format": "image/depth-zlib", "width": 640, "height": 480, "distortion_model": "pinhole",
+                "K": [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0], "source": "derived-from-K",
+                "vendor": {"body_mount": hbm_src.declaration("ob_camera_head_color_optical_frame"), "mounts": [hbm_src.declaration("ob_camera_head_color_optical_frame"), hbm_src.torso_declaration("ob_camera_head_color_optical_frame")]},
+            },
+        },
+    })["state"] == "running"
+    armnavi._on_mount_msg(SimpleNamespace(data=json.dumps(torso_pkt)))
+
+    p_target = np.array(target_torso, dtype=np.float64)
+    T_cam_torso = invert_transform(T_torso_cam)
+    p_cam = T_cam_torso[:3, :3] @ p_target + T_cam_torso[:3, 3]
+    u_px = fx * (p_cam[0] / p_cam[2]) + cx
+    v_px = fy * (p_cam[1] / p_cam[2]) + cy
+    depth_mm = np.full((480, 640), int(round(p_cam[2] * 1000.0)), dtype="<u2")
+    depth_msg = SimpleNamespace(format="16UC1; compressedDepth zlib", data=zlib.compress(depth_mm.tobytes(), 1))
+    vop_payload = {"objects": [{"name": "cup", "confidence": 0.92, "bbox": [u_px - 22.0, v_px - 32.0, u_px + 22.0, v_px + 32.0]}]}
+
+    def _push_fk():
+        now_ms = sim_ms[0]
+        ik._on_json_input(SimpleNamespace(data=json.dumps({
+            "joints": [{"name": jn, "q": qv} for jn, qv in zip(arm_servo_mod.ARM_JOINT_NAMES, sim_q)],
+            "timestamp_ms": now_ms,
+        })))
+        arms_fk = {
+            an: {
+                "frame": s.base_link, "tip_link": s.tip_link,
+                "pose": list(s.forward(sim_q[ik._arm_slices[an]["offset"]:ik._arm_slices[an]["offset"] + 7])),
+                "stamp_ms": now_ms,
+            }
+            for an, s in ik._solvers.items()
+        }
+        armnavi._on_json_msg(SimpleNamespace(data=json.dumps({
+            "arm": ik._default_arm, "frame": "torso_link",
+            "pose": arms_fk[ik._default_arm]["pose"], "arms": arms_fk, "stamp_ms": now_ms,
+        })))
+
+    _push_fk()
+    assert armnavi.dispatch("armnavi", {
+        "action": "approach", "target": "cup", "arm": "auto", "approach_mode": "auto",
+    })["state"] == "running"
+
+    dec = None
+    for step in range(220):
+        if step % 3 == 0:
+            armnavi._on_depth_msg(depth_msg)
+            armnavi._on_json_msg(SimpleNamespace(data=json.dumps(vop_payload)))
+        _push_fk()
+        eef_cmd, dec = armnavi.next_command(dt=1.0 / 15.0)
+        if eef_cmd is not None:
+            ik._on_json_input(SimpleNamespace(data=json.dumps(eef_cmd)))
+        for sub_dt in (30, 36):
+            sim_ms[0] += sub_dt
+            _push_fk()
+            joint_cmd = ik.next_command()
+            if joint_cmd is None:
+                continue
+            prev_n = len(arm_pub.messages)
+            arm_servo._on_message(SimpleNamespace(data=json.dumps(joint_cmd)))
+            assert len(arm_pub.messages) == prev_n + 1, f"ControlSink rejected: {arm_servo._last_outcome}"
+            sim_q[:] = [c.pos for c in arm_pub.messages[-1].cmds]
+        if dec.status in ("arrived", "failed"):
+            break
+
+    assert dec is not None and dec.status == "arrived", f"failed: {dec.reason if dec else 'none'}"
+    handoff = armnavi._state.last_handoff.to_dict()
+    assert handoff["arm"] == expected_arm
+    R_palm = quat_to_matrix(handoff["flange_pose_base"][3:7])
+    thumb_vec = R_palm[:, 1] if expected_arm == "arm_l" else -R_palm[:, 1]
+    assert thumb_vec[2] > 0.98
+
+    # Canvas default side='auto' auto-derives the correct hand from handoff
+    prep = eef_grasp.dispatch("prepare_grasp", {"side": "auto", "handoff": handoff})
+    assert prep["side"] == expected_side
+
+    eef_grasp.stop()
+    arm_servo.stop()
+
