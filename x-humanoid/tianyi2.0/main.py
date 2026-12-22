@@ -525,7 +525,7 @@ class TianyiDeviceBundle:
         self._head_command_lock = _threading.RLock()
         self._head_servo = None
         if plugins_cfg.get("head_servo", {}).get("enabled", False):
-            from head_servo import HeadServoPlugin
+            from head_servo_process import HeadServoPlugin
             self._head_servo = HeadServoPlugin(
                 plugins_cfg["head_servo"], namespace, ros2,
                 conflict=self._head_motion_problem)

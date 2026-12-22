@@ -349,6 +349,8 @@ def test_stop_destroys_only_subscription_and_keeps_persistent_nodes():
 
 def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
     _install_fake_bodyctrl(monkeypatch)
+    monkeypatch.setattr(sys.modules["bodyctrl_msgs.msg"], "MotorStatusMsg", object, raising=False)
+    monkeypatch.setattr(sys.modules["bodyctrl_msgs.msg"], "PowerBoardKeyStatus", object, raising=False)
     created_nodes = []
     added_core = []
     added_tianyi = []
@@ -1380,3 +1382,259 @@ def test_angular_acceleration_is_configurable_and_in_action_schema():
     assert step == pytest.approx(6.0 / HS.DEFAULT_HZ)
     assert plugin.dispatch("config", {"angular_acceleration": 0})["state"] == "error"
     assert plugin.dispatch("config", {"angular_acceleration": "fast"})["state"] == "error"
+
+
+# ── Process-isolated worker facade (`head_servo_process.py`) ─────────────────
+
+
+def _load_process_module():
+    import head_servo_process as HSP
+    return HSP
+
+
+def _make_fake_process_facade(monkeypatch, *, config=None, conflict=None):
+    """Build a `head_servo_process.HeadServoPlugin` backed by an in-thread `_child`."""
+    import socket
+    import threading
+    HSP = _load_process_module()
+    _install_fake_bodyctrl(monkeypatch)
+    monkeypatch.setattr(sys.modules["bodyctrl_msgs.msg"], "MotorStatusMsg", object, raising=False)
+    monkeypatch.setattr(sys.modules["bodyctrl_msgs.msg"], "PowerBoardKeyStatus", object, raising=False)
+
+    class _FakeExec:
+        def __init__(self):
+            self.nodes = []
+            self.shut_down = False
+
+        def add_node(self, node):
+            self.nodes.append(node)
+
+        def shutdown(self):
+            self.shut_down = True
+
+    class _FakeChildROS2:
+        def __init__(self):
+            self.ctx_tianyi = object()
+            self.ctx_core = object()
+            self.executor_tianyi = _FakeExec()
+            self.executor_core = _FakeExec()
+            self.shut_down = False
+
+        def shutdown(self):
+            self.shut_down = True
+            self.executor_tianyi.shutdown()
+            self.executor_core.shutdown()
+
+    class _FakeSub:
+        def __init__(self):
+            self.destroyed = False
+
+        def destroy(self):
+            self.destroyed = True
+
+    class _FakeNode:
+        def __init__(self, name, context=None):
+            self.name = name
+            self.context = context
+            self.destroyed = False
+
+        def create_publisher(self, *_a, **_kw):
+            return types.SimpleNamespace(publish=lambda _m: None)
+
+        def create_subscription(self, *_a, **_kw):
+            return _FakeSub()
+
+        def destroy_subscription(self, sub):
+            sub.destroy()
+            return True
+
+        def destroy_node(self):
+            self.destroyed = True
+
+    class _FakeQoS:
+        def __init__(self, **_kw):
+            pass
+
+    fake_rclpy = types.ModuleType("rclpy")
+    fake_rclpy_node = types.ModuleType("rclpy.node")
+    fake_rclpy_node.Node = _FakeNode
+    fake_rclpy_qos = types.ModuleType("rclpy.qos")
+    fake_rclpy_qos.QoSProfile = _FakeQoS
+    fake_rclpy_qos.DurabilityPolicy = types.SimpleNamespace(VOLATILE=0)
+    fake_rclpy_qos.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=0)
+    fake_rclpy_qos.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=0, RELIABLE=1)
+    fake_std_msgs = types.ModuleType("std_msgs")
+    fake_std_msgs_msg = types.ModuleType("std_msgs.msg")
+    fake_std_msgs_msg.String = object
+    monkeypatch.setitem(sys.modules, "rclpy", fake_rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.node", fake_rclpy_node)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", fake_rclpy_qos)
+    monkeypatch.setitem(sys.modules, "std_msgs", fake_std_msgs)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", fake_std_msgs_msg)
+
+    spawned = []
+
+    class _ThreadProcess:
+        def __init__(self, thread):
+            self._thread = thread
+            self.pid = 424242
+
+        def poll(self):
+            return None if self._thread.is_alive() else 0
+
+        def wait(self, timeout=None):
+            self._thread.join(timeout=timeout)
+            if self._thread.is_alive():
+                raise TimeoutError("child thread still alive")
+            return 0
+
+        def kill(self):
+            pass
+
+    facade = HSP.HeadServoPlugin(
+        config or {"dry_run": True},
+        "nvidia_desktop",
+        ros2=None,
+        conflict=conflict,
+    )
+
+    def _fake_spawn():
+        parent_sock, child_sock = socket.socketpair()
+        parent_sock.settimeout(3.0)
+        child_fd = child_sock.detach()
+        ros_holder = []
+
+        def _factory():
+            r = _FakeChildROS2()
+            ros_holder.append(r)
+            return r
+
+        t = threading.Thread(
+            target=HSP._child,
+            args=(child_fd,),
+            kwargs={"ros2_factory": _factory},
+            daemon=True,
+        )
+        t.start()
+        proc = _ThreadProcess(t)
+        spawned.append((proc, ros_holder))
+        facade._session = "test-session"
+        facade._process = proc
+        facade._control_socket = parent_sock
+        facade._rpc("init", config=facade._config, namespace=facade._namespace)
+
+    monkeypatch.setattr(facade, "_spawn", _fake_spawn)
+    return HSP, facade, spawned
+
+
+def test_process_facade_idle_validation_and_conflict_avoid_spawning(monkeypatch):
+    _, facade, spawned = _make_fake_process_facade(
+        monkeypatch,
+        conflict=lambda: "head_gesture active",
+    )
+    assert facade.PREFIX == "head_servo"
+    assert facade.get_tool()["name"] == "head_servo"
+    assert facade.dispatch("unknown_verb", {}) is None
+    assert facade.reserves_head() is False
+
+    # Bad topic / config rejected locally without spawning a worker.
+    assert facade.dispatch("start", {})["state"] == "error"
+    assert facade.dispatch("start", {"input_topic": "relative/topic"})["state"] == "error"
+    assert facade.dispatch("config", {"max_wy": -1})["state"] == "error"
+    # Conflict also blocks start before spawning.
+    res = facade.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})
+    assert res["state"] == "error"
+    assert "head_gesture" in res["error"]
+    assert spawned == []
+
+    # Valid idle config persists locally without spawning.
+    cfg_res = facade.dispatch("config", {"max_wz": 0.8, "dry_run": False})
+    assert cfg_res["state"] == "idle"
+    assert cfg_res["dry_run"] is False
+    assert facade._config["max_wz"] == pytest.approx(0.8)
+    assert spawned == []
+
+
+def test_process_worker_full_lifecycle_reservation_and_clean_shutdown(monkeypatch):
+    conflict_msg = [""]
+    _, facade, spawned = _make_fake_process_facade(
+        monkeypatch,
+        conflict=lambda: conflict_msg[0],
+    )
+
+    started = facade.dispatch("start", {"input_topic": TEST_INPUT_TOPIC, "max_wz": 0.9})
+    assert started["state"] == "running"
+    assert started["worker"]["mode"] == "process_worker"
+    assert started["worker"]["alive"] is True
+    assert facade.reserves_head() is True
+    assert len(spawned) == 1
+
+    # Rejected topic change while running must NOT drop head reservation.
+    bad_start = facade.dispatch("start", {"input_topic": "/other/topic"})
+    assert bad_start["state"] == "error"
+    assert facade.reserves_head() is True
+
+    # Live config updates worker and syncs local config for future restarts.
+    cfg = facade.dispatch("config", {"max_lead_deg": 5.0})
+    assert cfg["state"] == "running"
+    assert cfg["limits_deg"]["max_lead"] == pytest.approx(5.0)
+    assert facade._config["max_lead_deg"] == pytest.approx(5.0)
+
+    # Pause releases reservation; conflict blocks resume; clearing conflict allows resume.
+    paused = facade.dispatch("pause", {})
+    assert paused["state"] == "paused"
+    assert facade.reserves_head() is False
+
+    conflict_msg[0] = "head_gesture active"
+    blocked_resume = facade.dispatch("resume", {})
+    assert blocked_resume["state"] == "error"
+    assert facade.reserves_head() is False
+
+    conflict_msg[0] = ""
+    resumed = facade.dispatch("resume", {})
+    assert resumed["state"] == "running"
+    assert facade.reserves_head() is True
+
+    # Stop shuts down worker cleanly and destroys child ROS runtime.
+    stopped = facade.stop()
+    assert stopped == {"state": "idle"}
+    assert facade.reserves_head() is False
+    assert spawned[0][1][0].shut_down is True
+
+
+def test_process_worker_crash_faults_and_recovers_on_stop(monkeypatch):
+    _, facade, spawned = _make_fake_process_facade(monkeypatch)
+    assert facade.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
+    assert facade.reserves_head() is True
+
+    # Simulate unexpected worker exit by closing control socket and marking process exited.
+    facade._control_socket.close()
+    monkeypatch.setattr(facade._process, "poll", lambda: 1)
+    monkeypatch.setattr(facade, "_terminate_group", lambda: None)
+
+    info = facade.dispatch("info", {})
+    assert info["state"] == "error"
+    assert "error" not in info  # info() never sets top-level "error"
+    assert info["last_error"]
+    assert info["worker"]["alive"] is False
+    assert facade.reserves_head() is False
+
+    # Non-info action surfaces top-level error while faulted.
+    paused = facade.dispatch("pause", {})
+    assert paused["state"] == "error"
+    assert paused["error"]
+
+    # stop() clears fault and allows a fresh start.
+    assert facade.stop() == {"state": "idle"}
+    restarted = facade.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})
+    assert restarted["state"] == "running"
+    assert len(spawned) == 2
+    assert facade.stop() == {"state": "idle"}
+
+
+def test_process_facade_wired_in_main_and_dockerfile():
+    driver_dir = Path(__file__).resolve().parents[1]
+    main_text = (driver_dir / "main.py").read_text(encoding="utf-8")
+    dockerfile_text = (driver_dir / "Dockerfile").read_text(encoding="utf-8")
+    assert "from head_servo_process import HeadServoPlugin" in main_text
+    assert "head_servo_process.py" in dockerfile_text
