@@ -189,12 +189,43 @@ class DriverContractTests(unittest.TestCase):
         self.ros, self.node = FakeRos1(), FakeNode()
         self.bundle = driver.KuavoBundle({'sensors': {'joint_limits': fixture_joint_limits(self.ros)}},
                                          "test_robot", self.ros, self.node)
+        self.upper_bridge_patch = patch.object(self.bundle.upper_bridge, 'ensure')
+        self.upper_bridge_patch.start()
+        self.addCleanup(self.upper_bridge_patch.stop)
+        self.remote_ready_patch = patch.object(self.bundle.upper_bridge, 'wait_remote_ready',
+                                                side_effect=lambda check: check())
+        self.remote_ready_patch.start()
+        self.addCleanup(self.remote_ready_patch.stop)
+        self.spatial_temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.spatial_temp.cleanup)
+        from controlled_spatial import SpatialStore
+        self.bundle.spatial.store = SpatialStore(self.spatial_temp.name + '/state.db')
         self.bundle.sensors.discover()
         self.ros.raw()
         self.ros.emit("/enable_control_state", True)
         self.ros.emit("/mobile_manipulator/lb_mpc_control_mode", 3)
         self.bundle.state.verify_enable()
         self.ros.emit('/enable_vel_control_state', True)
+        # Most command tests start with a preverified upper/chassis route.
+        # Handoff tests explicitly invalidate it before exercising selection.
+        self.bundle._upper_route_key = (self.bundle._stop_epoch, self.ros.connection)
+        # Generic card tests assume a healthy AUTO chassis; ownership tests
+        # exercise the real mode transition against explicit chassis feedback.
+        self.base_mode_patch = patch.object(self.bundle.spatial, 'motion_chassis_mode', return_value='AUTO')
+        self.base_mode_patch.start()
+        self.addCleanup(self.base_mode_patch.stop)
+        self.auto_mode_patch = patch.object(self.bundle.spatial, 'ensure_auto_for_motion')
+        self.auto_mode_patch.start()
+        self.addCleanup(self.auto_mode_patch.stop)
+        original_native = self.bundle.spatial.client.native
+        def native(operation, **args):
+            if operation == 'upper_handoff':
+                return {'success': True, 'stationary': True, 'software_estop': False,
+                        'velocity_source': 'nav_mpc_move_base', 'delivery_uncertain': False}
+            return original_native(operation, **args)
+        self.upper_handoff_patch = patch.object(self.bundle.spatial.client, 'native', side_effect=native)
+        self.upper_handoff_patch.start()
+        self.addCleanup(self.upper_handoff_patch.stop)
 
     def tearDown(self):
         self.bundle.close()

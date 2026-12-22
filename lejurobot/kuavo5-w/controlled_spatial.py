@@ -15,6 +15,11 @@ from map_storage import MapArchive, migrate_database, safe_name
 NAV_SPEED_MIN, NAV_SPEED_MAX, NAV_SPEED_DEFAULT = .05, .5, .15
 
 
+def is_native_release_preparation(preparation):
+    return bool(preparation and (preparation.get('owner') == 'boot_remote_ready'
+                                or preparation.get('operation') == 'upper_handoff'))
+
+
 def text(value, field):
     if (not isinstance(value, str) or not value.strip() or len(value) > 80
             or any(ord(c) < 32 for c in value) or any(c in value for c in '/\\')):
@@ -57,6 +62,12 @@ class SpatialStore:
                 return json.loads(row[0]) if row else None
             db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, json.dumps(value)))
             db.commit()
+
+    def claim_boot_remote(self, boot_id):
+        """Cross-process one-shot claim, durable before any startup control write."""
+        with self.lock, self.db() as db:
+            return db.execute('INSERT OR IGNORE INTO state VALUES (?,?)',
+                ('boot_remote:' + boot_id, json.dumps({'consumed': True}))).rowcount == 1
 
     def tags(self, identity):
         with self.lock:
@@ -165,6 +176,7 @@ class ControlledSpatialPlugin:
         self._map_pending = None
         self._workers = set()
         self._map_deadline = float('inf')
+        self.base_preparation_required = False
 
     def get_tool(self):
         props = {'action': {'type': 'string', 'enum': list(self.ACTIONS)},
@@ -201,10 +213,67 @@ class ControlledSpatialPlugin:
         self.store.state('pending', {'navigation': self._task, 'uncertain': self._uncertain,
                                     'map_transition': self._map_pending, 'chassis_preparation': self._preparation})
 
+    def preparation_failed(self, exc):
+        self.store.state('last_preparation_failure', {
+            'at': time.time(), 'error_type': type(exc).__name__,
+            'error': str(exc)[:180].encode('unicode_escape').decode('ascii'),
+            'preparation': self._preparation})
+
+    def boot_navigation_state(self):
+        """Snapshot the pending navigation fields under the tracker lock."""
+        self._restore()
+        return self._task, self._uncertain
+
+    def boot_handoff_blocked(self):
+        self._restore()
+        return (self._map_pending is not None
+                or (self._preparation is not None
+                    and not is_native_release_preparation(self._preparation)))
+
+    def recoverable_map_operation(self):
+        return False
+
+    def reconcile_map_at_boot(self):
+        return False
+
+    def chassis_command_lock(self):
+        """Serialize native chassis commands with submit and cancel."""
+        return self._native_lock
+
+    def pending_preparation(self):
+        self._restore()
+        return self._preparation
+
+    def record_boot_hold(self, boot_id, previous_preparation):
+        """Record the fresh hold after the caller has fenced old releases."""
+        if self._preparation != previous_preparation:
+            raise RuntimeError('boot_remote_guard_changed')
+        self._task = None
+        self._uncertain = False
+        self._preparation = {'delivery_uncertain': True, 'owner': 'boot_remote_ready',
+                             'boot_id': boot_id}
+        self._persist()
+
+    def finish_boot_handoff(self):
+        self._preparation = None
+        self._persist()
+        self.base_preparation_required = False
+
+    def record_preparation_unresolved(self, stage):
+        """Caller holds tracker.lock: mark base preparation unresolved when stop is unconfirmed."""
+        self.base_preparation_required = True
+        if self._preparation is None:
+            self._preparation = {'delivery_uncertain': False, 'stage': stage}
+            self._persist()
+
     def unresolved(self):
         self._restore()
         return (self._uncertain or self._task is not None or self._map_pending is not None
                 or self._preparation is not None)
+
+    def mapping_active(self):
+        self._restore()
+        return self.store.path.exists() and self.store.state('mapping') is not None
 
     def chassis_start_in_progress(self):
         """Caller holds tracker.lock: a live shared start can be joined, not owned.
@@ -247,15 +316,72 @@ class ControlledSpatialPlugin:
         if any(agv.get(k) is not False for k in ('estopButtonEvent', 'bumperEvent', 'driverError')):
             raise RuntimeError('chassis_hardware_stop_or_fault_is_active')
 
+    def preserve_upper_route(self):
+        """Lifecycle attachment must not stop an already-ready G12/upper route."""
+        state = self.bundle.state
+        snapshot = getattr(state, 'snapshot', None)
+        boot = snapshot().get('controller_boot') if callable(snapshot) else None
+        if not boot or boot.get('state') != 'complete' or boot['age_s'] > 3.:
+            return False
+        try:
+            enabled = state.confirmed_enable()
+        except RuntimeError:
+            return False
+        mode, seen = state.read('mpc_mode')
+        return (enabled is True and mode == 3 and time.monotonic() - seen <= 2.
+                and state.read('upper_velocity_enabled')[0] is True)
+
+    def boot_remote_pending(self):
+        remote = getattr(self.bundle, 'boot_remote', None)
+        return (remote is not None and remote.enabled and not remote.cancelled
+                and remote.status['state'] in ('waiting', 'preparing'))
+
+    def motion_chassis_mode(self):
+        """Read the actual chassis mode for each new base execution."""
+        observation = self.client.observe(required=('agvState', 'state'))
+        self._check_chassis_faults(observation)
+        agv = observation['agvState']
+        if agv.get('isMapping') is not False:
+            raise RuntimeError('factory_mapping_owns_chassis_finish_mapping_first')
+        mode = agv.get('runningMode')
+        if mode not in ('AUTO', 'MANUAL'):
+            raise RuntimeError('chassis_mode_unknown_before_motion')
+        return mode
+
+    def ensure_auto_for_motion(self, token, timeout=8., observation=None):
+        """Verify an idle, nonmapping AUTO chassis before upper/native handoff."""
+        with self.bundle.tracker.lock:
+            self._restore()
+            self.bundle._check_transition(token)
+        sample = observation if observation is not None else self.client.observe(required=('agvState', 'state'))
+        agv = sample['agvState']
+        if agv.get('isMapping') is not False or sample['state'].get('driving') is not False:
+            raise RuntimeError('chassis_must_be_idle_nonmapping_before_auto')
+        self._check_chassis_faults(sample)
+        mode = agv.get('runningMode')
+        if mode == 'AUTO':
+            return
+        raise RuntimeError('chassis_mode_not_auto_before_motion')
+
     def start_chassis(self):
         """Share one background preflight across both base cards and a stop epoch."""
         if not self.bundle.ros1.connection[0]:
             return {'state': 'error', 'error': 'control_connection_is_disconnected'}
         with self.bundle.tracker.lock:
+            if self.boot_remote_pending():
+                return {'state': 'ready', 'preparation_deferred': True,
+                        'message': 'First-boot remote preparation is pending; card startup will not take chassis control.'}
+            if self.mapping_active():
+                return {'state': 'ready', 'preparation_deferred': True,
+                        'message': 'Manual mapping owns the chassis; startup will not change its mode or enable state.'}
             active = self.bundle.tracker._active.get('base')
             if active is not None:
                 return {'state': 'running', 'active_base_controller': active[1],
                         'message': 'Base control is already reserved; keeping its current controller.'}
+            if not self.unresolved() and self.preserve_upper_route():
+                return {'state': 'ready', 'preparation_deferred': True,
+                        'active_base_controller': 'existing_upper_control',
+                        'message': 'Upper control is already enabled; startup preserves the current remote-control route.'}
         key = (self.bundle._stop_epoch, self.bundle.ros1.connection)
         with self._startup_guard:
             if self._startup_thread and self._startup_thread.is_alive():
@@ -397,6 +523,7 @@ class ControlledSpatialPlugin:
                 self.bundle._check_transition(token)
                 self._preparation = None
                 self._persist()
+                self.base_preparation_required = False
                 self.bundle.state.motion_blocked = was_blocked
             return {**result, 'completion_basis': 'old_task_cancelled_and_fresh_stationary_release_feedback'}
         except Exception:

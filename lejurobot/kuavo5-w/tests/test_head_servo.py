@@ -147,6 +147,30 @@ class HeadServoTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             HeadServo(self.bundle, self.node, {'dry_run': 'yes'})
 
+    def test_legacy_plugins_config_defaults_head_servo_on_with_head(self):
+        enabled_bundle = fixtures.driver.KuavoBundle({'plugins': {'head': {'enabled': True}}},
+                                                     'test_robot', self.ros, self.node)
+        try:
+            self.assertIn('head_servo', [t['name'] for t in enabled_bundle.get_all_tools()])
+        finally:
+            enabled_bundle.close()
+
+        disabled_bundle = fixtures.driver.KuavoBundle(
+            {'plugins': {'head': {'enabled': True}, 'head_servo': {'enabled': False}}},
+            'test_robot', self.ros, self.node)
+        try:
+            self.assertNotIn('head_servo', [t['name'] for t in disabled_bundle.get_all_tools()])
+            self.assertIsNone(disabled_bundle.dispatch('head_servo', {'action': 'info'}))
+        finally:
+            disabled_bundle.close()
+
+        no_head_bundle = fixtures.driver.KuavoBundle({'plugins': {'head': {'enabled': False}}},
+                                                     'test_robot', self.ros, self.node)
+        try:
+            self.assertNotIn('head_servo', [t['name'] for t in no_head_bundle.get_all_tools()])
+        finally:
+            no_head_bundle.close()
+
 
 if __name__ == '__main__':
     unittest.main()

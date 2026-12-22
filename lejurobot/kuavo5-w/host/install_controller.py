@@ -64,8 +64,9 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     ROOT.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(Path(__file__).with_name('controller_boot.py'), ROOT / 'controller_boot.py')
-    (ROOT / 'controller_boot.py').chmod(0o644)
+    for name in ('controller_boot.py', 'logsafe.py'):
+        shutil.copyfile(Path(__file__).with_name(name), ROOT / name)
+        (ROOT / name).chmod(0o644)
     Path('/etc/systemd/system/' + UNIT).write_text(unit)
     subprocess.run(['systemctl', 'daemon-reload'], check=True)
     subprocess.run(['systemctl', 'enable', UNIT], check=True)
