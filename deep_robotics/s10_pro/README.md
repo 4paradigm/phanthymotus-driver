@@ -17,7 +17,7 @@ charging and navigation.
 | Odom | `/MOTION_INFO` (`drdds/msg/MotionInfo`) | `state/odom` with measured body `vx`, `vy`, and `wz`; no fabricated pose |
 | `mic` | AOS ALSA capture device, local or SSH-forwarded | `/{namespace}/mic/audio`, `audio/pcm-16k` (`audio_msgs/msg/AudioChunk`), for the Perception ASR card |
 | `speaker` | connected `audio/pcm-16k` input topic | plays TTS PCM on the AOS ALSA playback device, locally or over SSH |
-| `vision_capture` | The rectified `camera_front` stream and, when the `mic` card is capturing, the `mic_audio` stream | JPEG photos and fixed 10 s H.264 (+AAC) videos under `/opt/phanthy-motus/data/vision_capture/{photos,videos}` |
+| `vision_capture` (off by default) | The rectified `camera_front` stream and, when the `mic` card is capturing, the `mic_audio` stream | JPEG photos and fixed 10 s H.264 (+AAC) videos under `/opt/phanthy-motus/data/vision_capture/{photos,videos}` |
 
 The microphone captures mono S16LE at 16 kHz in 32 ms frames and publishes
 independently of ASR. It starts with the driver bundle and can also be
@@ -251,8 +251,9 @@ recorder places chunks on a sample clock anchored to that stamp and pads any
 gap over 250 ms with silence.
 
 Files go to `output_dir` (`/opt/phanthy-motus/data/vision_capture` by default),
-which `deploy/service.yml` mounts from the host. Set `vision_capture.enabled:
-false` in `config.yaml` to remove the card. `frame_wait_s` (5 s) bounds how
+which `deploy/service.yml` mounts from the host. The card is off by default
+(`vision_capture.enabled: false`) and not listed in `driver.yaml` until the
+thresholds below are measured on the robot; set `enabled: true` to register it. `frame_wait_s` (5 s) bounds how
 long a capture waits for the first frame when no preview is running; it is an
 estimate until measured on the robot.
 

@@ -85,7 +85,10 @@ vision_capture:
   # Photos (JPEG) and fixed 10 s videos (H.264, AAC when the mic card is
   # capturing) of the front camera, from the same rectified 640x360 stream the
   # camera_front card publishes. Files go to photos/ and videos/ below.
-  enabled: true
+  # Off by default until the robot run measures the thresholds below (SSH mic
+  # stamp jitter against the 250 ms re-anchor, cold-start frame wait). Like the
+  # other default-off cards it is not listed in driver.yaml.
+  enabled: false
   output_dir: /opt/phanthy-motus/data/vision_capture
   # Refuse a cached frame older than this: an archive must not pass a stalled
   # stream off as the current picture.

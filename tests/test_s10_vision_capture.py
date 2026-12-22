@@ -200,7 +200,7 @@ def test_dispatch_rejects_unknown_actions_and_arguments(tmp_path):
     assert plugin.dispatch("list", {"_tool_name": "vision_capture", "instance_id": "a"})["ok"]
 
 
-def test_build_plugins_registers_the_card_and_marketplace_lists_it(monkeypatch):
+def test_card_is_off_by_default_and_registers_when_enabled(monkeypatch):
     monkeypatch.syspath_prepend(str(DRIVER))
     import importlib.util
     import tempfile
@@ -219,13 +219,16 @@ def test_build_plugins_registers_the_card_and_marketplace_lists_it(monkeypatch):
         return [tool["name"] for p in plugins
                 for tool in (p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()])]
 
-    names = names_of(device.build_plugins(config))
-    assert names.count("vision_capture") == 1
-    cards = {card["name"] for card in yaml.safe_load((DRIVER / "driver.yaml").read_text())["cards"]}
-    assert "vision_capture" in cards
-
-    config["vision_capture"]["enabled"] = False
+    # Off by default until measured on the robot, and (like other default-off
+    # cards) not listed in driver.yaml, so the canvas never shows a card that
+    # is not registered.
+    assert config["vision_capture"]["enabled"] is False
     assert "vision_capture" not in names_of(device.build_plugins(config))
+    cards = {card["name"] for card in yaml.safe_load((DRIVER / "driver.yaml").read_text())["cards"]}
+    assert "vision_capture" not in cards
+
+    config["vision_capture"]["enabled"] = True
+    assert names_of(device.build_plugins(config)).count("vision_capture") == 1
 
 
 def test_dockerfile_installs_the_encoders():
