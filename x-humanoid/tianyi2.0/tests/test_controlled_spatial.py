@@ -471,6 +471,18 @@ def test_relocalize_done_on_timeout_boundary_succeeds_without_cancel(tmp_path, m
     assert "cancel_current_action" not in slamtec.call_names()
 
 
+@pytest.mark.parametrize("recover_result", [{"error": "HTTP 500"}, {}])
+def test_relocalize_request_error_or_missing_action_id(tmp_path, recover_result):
+    slamtec = FakeSlamtecClient()
+    slamtec.recover_localization_result = recover_result
+    plugin = _make_plugin(tmp_path, slamtec)
+
+    res = plugin._relocalize()
+
+    assert res["outcome"] == "error"
+    assert "cancel_current_action" not in slamtec.call_names()
+
+
 def test_load_map_succeeded_high_quality_returns_loaded_and_inits_origin(tmp_path):
     slamtec = FakeSlamtecClient()
     slamtec.current_map = (None, "no map")
@@ -595,6 +607,7 @@ def test_load_map_same_map_localized_keeps_chassis_untouched(tmp_path):
     assert res["map_path"] == str(map_path)
     assert res["quality"] == 62
     assert res["pose"] == {"x": 0.012, "y": 0.065, "yaw": -0.097}
+    assert res["relocalization"] == "skipped"
     assert plugin._active_map == "F5_new"
     assert plugin._db.get_state("active_map") == "F5_new"
 
@@ -652,6 +665,31 @@ def test_load_map_quality_at_threshold_keeps_map(tmp_path):
     assert res["status"] == "already_loaded"
     assert res["quality"] == cs._MIN_LOCALIZATION_QUALITY
     assert "upload_map" not in slamtec.call_names()
+
+
+@pytest.mark.parametrize("quality", [{"error": "timeout"}, {}])
+def test_load_map_quality_unreadable_returns_error_without_touching_chassis(tmp_path, quality):
+    slamtec = FakeSlamtecClient()
+    slamtec.current_map = (_VALID_STCM, None)
+    slamtec.quality = quality
+
+    plugin = _make_plugin(tmp_path, slamtec)
+    _seed_map(plugin, tmp_path, "F5_new", _VALID_STCM)
+    assert plugin._active_map is None
+
+    res = plugin.dispatch("load_map", {"map_name": "F5_new"})
+
+    assert "error" in res
+    calls = set(slamtec.call_names())
+    forbidden = {
+        "clear_map",
+        "upload_map",
+        "set_pose_init",
+        "recover_localization",
+        "cancel_current_action",
+    }
+    assert calls.isdisjoint(forbidden)
+    assert plugin._active_map is None
 
 
 # ── _poll_loop nav status guard & callbacks ──────────────────────────────────
@@ -776,6 +814,22 @@ def test_navigate_to_tag_no_active_map_and_low_quality(tmp_path):
     }
     assert plugin.dispatch("navigate_to_tag", {"tag_name": "diantikou"}) == expected_low_q
     assert plugin.dispatch("navigate_to_pose", {"x": 1.0, "y": 2.0}) == expected_low_q
+
+
+def test_navigation_refused_when_quality_unreadable(tmp_path):
+    slamtec = FakeSlamtecClient()
+    slamtec.quality = {"error": "timeout"}
+    plugin = _make_plugin(tmp_path, slamtec)
+    plugin._set_active_map("F5_new")
+    plugin._db.add_poi("diantikou", -2.576, -12.510, 0.0, "F5_new")
+
+    expected = {
+        "error": "Localization quality below navigation threshold",
+        "quality": None,
+        "threshold": 30,
+    }
+    assert plugin.dispatch("navigate_to_tag", {"tag_name": "diantikou"}) == expected
+    assert plugin.dispatch("navigate_to_pose", {"x": 1.0, "y": 2.0}) == expected
 
 # ── _action_outcome ──────────────────────────────────────────────────────────
 

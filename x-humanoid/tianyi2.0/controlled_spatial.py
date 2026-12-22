@@ -643,20 +643,20 @@ class ControlledSpatialPlugin:
         with self._lock:
             return dict(self._current_pose) if self._current_pose else None
 
-    def _get_localization_quality(self) -> int:
-        """Get current localization quality from chassis (0-100)."""
+    def _get_localization_quality(self) -> int | None:
+        """Get current localization quality from chassis (0-100), or None if it cannot be read."""
         quality = self._slamtec.get_localization_quality()
         # API returns raw integer (IntegerResponse), but _get() wraps non-dict as {"raw": value}
         if isinstance(quality, dict):
             if "error" in quality:
-                return 0
+                return None
             q = quality.get("raw", quality)
         else:
             q = quality
         try:
             q = int(q)
         except (TypeError, ValueError):
-            q = 0
+            return None
         return q
 
     def _set_active_map(self, name: str | None) -> None:
@@ -1011,8 +1011,13 @@ class ControlledSpatialPlugin:
 
             # Re-uploading a map the chassis already holds would reset its pose to the origin.
             q = self._get_localization_quality()
-            if (q >= _MIN_LOCALIZATION_QUALITY
-                    and self._chassis_map_mismatch(map_name, map_info) is None):
+            if q is None:
+                return {"error": "Localization quality unavailable; map not loaded"}
+            if q < _MIN_LOCALIZATION_QUALITY:
+                reason = f"quality {q} < {_MIN_LOCALIZATION_QUALITY}"
+            else:
+                reason = self._chassis_map_mismatch(map_name, map_info)
+            if reason is None:
                 self._set_active_map(map_name)
                 return {
                     "status": "already_loaded",
@@ -1020,7 +1025,9 @@ class ControlledSpatialPlugin:
                     "map_path": map_path,
                     "quality": q,
                     "pose": self._get_pose(),
+                    "relocalization": "skipped",
                 }
+            print(f"[ControlledSpatial] load_map {map_name!r}: full reload ({reason})")
 
             # Cancel any running navigation before loading a new map
             if self._nav_active:
@@ -1054,7 +1061,7 @@ class ControlledSpatialPlugin:
             self._map_status = "localizing"
             relocalization = self._relocalize()
             q = self._get_localization_quality()
-            if q < _MIN_LOCALIZATION_QUALITY:
+            if q is None or q < _MIN_LOCALIZATION_QUALITY:
                 status = "loaded_poor"
             elif relocalization.get("outcome") == "succeeded":
                 status = "loaded"
@@ -1086,7 +1093,7 @@ class ControlledSpatialPlugin:
 
             # Check localization quality before navigating
             q = self._get_localization_quality()
-            if q < _MIN_LOCALIZATION_QUALITY:
+            if q is None or q < _MIN_LOCALIZATION_QUALITY:
                 return {"error": "Localization quality below navigation threshold",
                         "quality": q, "threshold": _MIN_LOCALIZATION_QUALITY}
             if q < 50:
@@ -1166,7 +1173,7 @@ class ControlledSpatialPlugin:
 
             # Check localization quality before navigating
             q = self._get_localization_quality()
-            if q < _MIN_LOCALIZATION_QUALITY:
+            if q is None or q < _MIN_LOCALIZATION_QUALITY:
                 return {"error": "Localization quality below navigation threshold",
                         "quality": q, "threshold": _MIN_LOCALIZATION_QUALITY}
             if q < 50:

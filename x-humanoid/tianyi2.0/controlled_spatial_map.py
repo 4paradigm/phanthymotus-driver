@@ -394,7 +394,6 @@ class ControlledSpatialMapPlugin:
                     return {"error": "cannot select another map while recording"}
                 self._selected = name
                 self._load_saved_map(found)
-            self._db.set_state("active_map", name)
             self._publish(force=True)
             return self._info("selected")
         if action == "set_3d_recording":
