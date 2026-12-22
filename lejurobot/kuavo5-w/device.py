@@ -1681,16 +1681,17 @@ class KuavoBundle:
         (which would otherwise trigger navi's 3s stall timeout). Never enables
         motors or publishes nonzero velocity.
         """
-        if not self.spatial.base_preparation_required:
-            return
         with self.tracker.lock:
             if (self._closing or self._transition is not None
+                    or self.state.motion_blocked
                     or 'base' in self.tracker._active
                     or self.spatial.mapping_active()
                     or self.spatial.unresolved()
                     or self.spatial.boot_remote_pending()):
                 return
             if request_epoch is not None and request_epoch != self._stop_epoch:
+                return
+            if time.monotonic() < getattr(self, '_prewarm_retry_at', 0.0):
                 return
             key = (self._stop_epoch, self.ros1.connection)
             bridge_ready = self.upper_bridge.info().get('state') == 'ready'
@@ -1713,9 +1714,12 @@ class KuavoBundle:
                                 and handoff.get('software_estop') is False
                                 and handoff.get('velocity_source') == 'nav_mpc_move_base'):
                             self._upper_route_key = key
+            self._prewarm_error = None
+            self._prewarm_retry_at = 0.0
         except Exception as exc:
             # Best-effort pre-warm; start_motion() still enforces full guarded path.
             self._prewarm_error = f'{type(exc).__name__}: {exc}'[:200]
+            self._prewarm_retry_at = time.monotonic() + 5.0
             print(f'[base_servo] prewarm skipped: {self._prewarm_error}', flush=True)
         finally:
             self._end_control(token)

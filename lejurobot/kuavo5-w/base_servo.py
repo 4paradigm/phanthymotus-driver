@@ -266,9 +266,6 @@ class BaseServo:
                         stop_aid = self._apply_config_locked(args)
                     else:
                         stop_aid = self._apply_config_locked(args)
-                if self._subscription is not None and topic == self._topic and stop_aid is not None:
-                    self._finish_stopped_lease(stop_aid)
-                    return self._start_reply()
                 if stop_aid is not None:
                     self._finish_stopped_lease(stop_aid)
                 with self._lock:
@@ -388,8 +385,8 @@ class BaseServo:
                 session = self._session
                 need_prewarm = (
                     not dry_run and command is None and self._lease is None
-                    and startup['state'] == 'running'
-                    and self.bundle.spatial.base_preparation_required
+                    and (startup['state'] == 'running' or self.bundle.spatial.preserve_upper_route())
+                    and time.monotonic() >= getattr(self.bundle, '_prewarm_retry_at', 0.0)
                     and (self.bundle._upper_route_key != (self.bundle._stop_epoch, self.bundle.ros1.connection)
                          or self.bundle.upper_bridge.info().get('state') != 'ready')
                 )

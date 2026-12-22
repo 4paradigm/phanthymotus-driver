@@ -204,7 +204,6 @@ class Peripherals:
         except (KeyError, ValueError, TypeError):
             with self._lock:
                 self._mount_status, self._mount_at = {}, 0.
-        self._chassis_scan_at = float('-inf')
 
     def _on_laser_mount(self, message):
         try:

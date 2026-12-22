@@ -247,6 +247,7 @@ class PeripheryTests(unittest.TestCase):
         direct_msg = {'header': {'frame_id': 'other_laser'}, 'angle_min': -1.0, 'angle_increment': 0.5,
                       'range_min': 0.1, 'range_max': 10.0, 'ranges': [4.0, 5.0, 6.0]}
         self.periphery._on_scan(relay_msg, source='chassis_relay')
+        self.periphery._on_mount({'data': '{}'})
         self.periphery._on_scan(direct_msg, source='direct')
         snap = self.periphery.snapshot('laser_scan')
         self.assertTrue(snap['valid'])
