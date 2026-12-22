@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 
 def positive_id(v: int) -> int:
     if type(v) is not int or not 1 <= v <= 65535:
-        raise ValueError("explicit positive channel/rule ID required")
+        raise ValueError("explicit positive channel ID required")
     return v
 
 

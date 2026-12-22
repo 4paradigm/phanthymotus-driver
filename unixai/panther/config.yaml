@@ -155,6 +155,14 @@ plugins:
   # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
   # has been measured on Panther hardware.
   servo: {enabled: false}
+  teleop_control:
+    enabled: true
+    # Default to shadow mode until Panther live teleop measurements/approval are recorded.
+    mode: "shadow"
+    position_scale: 0.7
+    rate_hz: 50.0
+    max_joint_speed_deg_s: 45.0
+    enable_gripper: true
 
   controlled_spatial:
     enabled: true

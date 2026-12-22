@@ -109,7 +109,10 @@ visible-light RTSP channel 102 as one `image/jpeg` output on
 `/<ns>/lynx_m20/inspection_camera`. Actions are `start`, `info`, `stop` and
 `config`; no snapshot action or output is exposed. `preview_width` /
 `preview_height` bound the output without cropping or upscaling, `target_fps`
-caps the rate. Defaults are 704 × 576 at up to 25 fps. Core can update these
+caps the rate using monotonic arrival time even when stream timestamps are missing.
+The ready flag requires a frame in the last 3 seconds (an operational threshold).
+Stop waits up to 4 seconds for the worker to release the decoder and reports a
+failure if the worker remains alive. Defaults are 704 × 576 at up to 25 fps. Core can update these
 and `jpeg_quality` (MJPEG quantizer 1–31, default 5, lower is higher quality)
 through `config`. `jpeg_fallback` is off
 by default. When enabled it reports a degraded state. Camera metadata uses the

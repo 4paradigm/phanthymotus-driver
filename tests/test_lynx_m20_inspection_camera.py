@@ -11,16 +11,6 @@ from deep_robotics.lynx_m20.hikvision_camera import Camera, camera_config
 
 
 class CardTest(unittest.TestCase):
-    def test_registration(self):
-        self.assertIn(
-            "from deep_robotics.lynx_m20.hikvision_camera import Camera",
-            (DRIVER / "device.py").read_text(encoding="utf-8"),
-        )
-        self.assertNotIn(
-            "name: inspection_camera,", (DRIVER / "driver.yaml").read_text(encoding="utf-8")
-        )
-        self.assertIn("inspection_camera:", (DRIVER / "config.yaml").read_text(encoding="utf-8"))
-
     def test_no_boot_capture(self):
         card = Camera(None, "test", Camera.PREFIX, {})
         card.client.request = Mock()

@@ -275,20 +275,28 @@ class VideoTests(unittest.TestCase):
         for plane in frame.planes:
             plane.update(bytes([128]) * plane.buffer_size)
         frame.pts, frame.time_base = 0, Fraction(1, 25)
-        source.decode.return_value = [frame]
+        # The middle frame has no PTS, but all three arrive in one output interval.
+        missing = av.VideoFrame(64, 48, "yuv420p")
+        source.decode.return_value = [frame, missing, frame, frame]
         output = io.BytesIO()
         level = av.logging.get_level()
         self.addCleanup(av.logging.set_level, level)
         with (
             patch("av.open") as connect,
+            patch("deep_robotics.lynx_m20.hikvision_video.time") as clock,
             patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(manifest.encode()))),
             patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
         ):
+            clock.monotonic_ns.side_effect = [0, 0, 1_000_000, 2_000_000, 40_000_000]
             connect.return_value.__enter__.return_value = source
             decode()
-        data = output.getvalue()
-        self.assertEqual(len(data) - 4, struct.unpack("!I", data[:4])[0])
-        self.assertEqual((64, 48), jpeg_dimensions(data[4:]))
+        output.seek(0)
+        for _ in range(2):
+            (size,) = struct.unpack("!I", output.read(4))
+            data = output.read(size)
+            self.assertEqual(len(data), size)
+            self.assertEqual((64, 48), jpeg_dimensions(data))
+        self.assertEqual(b"", output.read())
 
     def test_latest_frame_slot_is_bounded(self):
         process = Mock()

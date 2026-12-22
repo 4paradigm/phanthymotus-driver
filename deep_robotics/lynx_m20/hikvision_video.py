@@ -13,7 +13,7 @@ from urllib.parse import quote
 from deep_robotics.lynx_m20.hikvision_client import positive_id
 
 MAX_FRAME = 8 * 1024 * 1024
-# Physical input behind each card's channel family. Thermal can extend this map.
+# Physical input behind each card's channel family.
 CAMERA_INPUTS = {"inspection_camera": 1}
 
 
@@ -198,13 +198,14 @@ def decode() -> None:
         stream = source.streams.video[0]
         stream.codec_context.thread_count = 2
         encoder = None
-        last_bucket = None
+        origin_ns = time.monotonic_ns()
+        last_bucket = -1
         count = 0
         for frame in source.decode(stream):
-            # Rate limiting discards excess frames and never repeats one.
-            stamp = frame.time if frame.time is not None else time.monotonic()
-            bucket = int((stamp + 0.002) * settings["target_fps"])
-            if last_bucket is not None and bucket == last_bucket:
+            # PTS can disappear or reset. Only arrival time controls output cadence.
+            elapsed_ns = time.monotonic_ns() - origin_ns
+            bucket = elapsed_ns * settings["target_fps"] // 1_000_000_000
+            if bucket == last_bucket:
                 continue
             last_bucket = bucket
             ratio = min(
