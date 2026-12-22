@@ -11,6 +11,7 @@ from common.vendor_runtime import DriverBundle
 
 class Transport:
     def __init__(self, ros2, source, output, callback):
+        self.source = source
         self.callback = callback
         self.messages = []
         self.closed = False
@@ -30,8 +31,10 @@ class SceneInspectTests(unittest.TestCase):
         definition, = bundle.get_all_tools()
         self.assertEqual(definition['topic_in'], [{'format': 'image/jpeg'}])
         self.assertEqual(definition['topic_out'][0]['format'], 'text/plain')
-        bundle.dispatch('scene_inspect', {'action': 'start', 'input_topic': '/overhead/rgb'})
+        source = '/arm/ext_camera/overhead/rgb'
+        bundle.dispatch('scene_inspect', {'action': 'start', 'input_topic': source})
         transport = card.transport
+        self.assertEqual(transport.source, source)
         with self.assertRaisesRegex(RuntimeError, 'No recent'):
             bundle.dispatch('scene_inspect', {'action': 'inspect'})
 

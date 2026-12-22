@@ -239,8 +239,9 @@ interface. Existing legacy code and its regression coverage are retained.
 
 ## Four-colour scene inspection
 
-Connect the fixed overhead RGB camera's `image/jpeg` output to
-`scene_inspect`. Start the canvas and call `inspect` to read one recent
+Configure an `ext_camera` card for the fixed overhead camera and select its
+RGB channel. Connect the card's `image/jpeg` output to `scene_inspect`.
+Scene Inspect subscribes to the topic Core supplies through that canvas link. Start the canvas and call `inspect` to read one recent
 frame. The tool returns a timestamp, image dimensions and detected red,
 yellow, green and blue blocks. Each object ID is scoped to that observation.
 The text summary is published once per inspection on
