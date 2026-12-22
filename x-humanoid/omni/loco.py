@@ -1410,7 +1410,7 @@ class LocoPlugin:
         if not hasattr(self._hub, "get_cmd_ctrl"):
             return False
         cmd_ctrl, age = self._hub.get_cmd_ctrl()
-        if cmd_ctrl is None or age is None or age > 1.0:
+        if cmd_ctrl is None or age is None or age > self._leg_telemetry_stale_s:
             return False
         key_ids = (51, 54, 61, 64)
         present = [mid for mid in key_ids if mid in cmd_ctrl and mid in FIXED_POSE_TARGET_BY_MOTOR_ID]
@@ -1633,24 +1633,25 @@ class LocoPlugin:
                     ),
                 }
             tool_name = args.get("_tool_name")
-            if "password" in args and args["password"] is not None:
-                if tool_name not in (None, "switch_mode"):
-                    return {"error": f"Tool '{tool_name}' does not accept password configuration."}
-                new_pwd = str(args["password"]).strip()
-                if not self._mode_switch_password:
-                    self._mode_switch_password = new_pwd
-                elif hmac.compare_digest(new_pwd, self._mode_switch_password):
-                    pass
-                else:
-                    cur = str(args.get("current_password") or "").strip()
-                    if not cur or not hmac.compare_digest(cur, self._mode_switch_password):
-                        return {
-                            "error": (
-                                "安全密码已生效，修改已有密码需提供匹配的 current_password"
-                                "（或在画布 switch_mode ⚙ 中保存新密码后重启驱动容器生效）。"
-                            ),
-                        }
-                    self._mode_switch_password = new_pwd
+            if "password" not in args or args["password"] is None:
+                return {"status": "unchanged", "note": "No password provided"}
+            if tool_name not in (None, "switch_mode"):
+                return {"error": f"Tool '{tool_name}' does not accept password configuration."}
+            new_pwd = str(args["password"]).strip()
+            if not self._mode_switch_password:
+                self._mode_switch_password = new_pwd
+            elif hmac.compare_digest(new_pwd, self._mode_switch_password):
+                pass
+            else:
+                cur = str(args.get("current_password") or "").strip()
+                if not cur or not hmac.compare_digest(cur, self._mode_switch_password):
+                    return {
+                        "error": (
+                            "安全密码已生效，修改已有密码需提供匹配的 current_password"
+                            "（或在画布 switch_mode ⚙ 中保存新密码后重启驱动容器生效）。"
+                        ),
+                    }
+                self._mode_switch_password = new_pwd
             return {"status": "configured"}
         if action == "start":
             return {"state": "ready"}

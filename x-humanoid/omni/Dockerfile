@@ -67,4 +67,6 @@ COPY deploy/ /deploy/
 # Loopback-only MCP endpoint (main.py binds 127.0.0.1:15752 under network_mode: host)
 EXPOSE 15752
 
+# /ros_ws/install provides audio_msgs from ros-base (deploy/ros-base/Dockerfile);
+# /omni_ws/install provides Omni vendor messages compiled in the builder stage.
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && [ -f /ros_ws/install/setup.bash ] && source /ros_ws/install/setup.bash || true; source /omni_ws/install/setup.bash && python3 /work/main.py"]

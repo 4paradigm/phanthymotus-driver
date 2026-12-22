@@ -731,6 +731,8 @@ def test_switch_mode_password_protection_and_config_update(monkeypatch):
     backend = FakeMotionBackend(on_sbus=_on_c)
     loco = LocoPlugin({}, "omni_test", hub, backend)
     assert loco.dispatch("config", {"password": secret, "_tool_name": "switch_mode"}) == {"status": "configured"}
+    # config call with no password key MUST report unchanged (never falsely configured)
+    assert loco.dispatch("config", {"_tool_name": "switch_mode"})["status"] == "unchanged"
     # Password config on `loco` tool itself is rejected
     assert "error" in loco.dispatch("config", {"password": "bad", "_tool_name": "loco"})
 
@@ -1918,6 +1920,10 @@ def test_lidar_pack_pointcloud_xyz_compacts_26b_and_filters_zero_nan():
     assert math.isclose(x2, -2.0, abs_tol=1e-6)
     assert math.isclose(y2, 3.5, abs_tol=1e-6)
     assert math.isclose(z2, 0.1, abs_tol=1e-6)
+
+    # Non-buffer/malformed input triggering exception inside packing MUST drop as (12, 0, b""),
+    # never returning a non-12B point_step layout that violates sensor/pointcloud.
+    assert _pack_pointcloud_xyz(26, 4, [0] * 104) == (12, 0, b"")  # type: ignore[arg-type]
 
     # LidarPlugin stop/start pauses queuing/publishing and reflects state honestly in info()
     import types

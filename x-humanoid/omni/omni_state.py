@@ -1431,6 +1431,7 @@ class LocoStatePlugin:
 
         with self._lock:
             self._burst.append(row)
+            # First sample after startup or a telemetry gap publishes immediately and resets _last_pub_mono.
             if self._last_pub_mono > 0.0 and (now - self._last_pub_mono) < self._interval:
                 return
             self._last_pub_mono = now
@@ -1565,7 +1566,8 @@ def _pack_pointcloud_xyz(
             valid = valid[:max_points]
         return 12, int(valid.shape[0]), valid.tobytes()
     except Exception:
-        return point_step, n, raw[: n * point_step]
+        # Drop malformed frame rather than emitting a non-12B layout that violates sensor/pointcloud.
+        return 12, 0, b""
 
 
 class LidarPlugin:

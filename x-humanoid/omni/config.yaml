@@ -112,8 +112,8 @@ plugins:
     vx_accel: 0.8
     vy_accel: 0.5
     wz_accel: 1.5
-    # Standstill deadband floor: verified in active LocoMode.yaml (cmd_deadzone: 0.05,
-    # gait.stand_cmd_threshold: 0.05); confirm physical launch threshold during walk trial.
+    # Initial deadband estimate lifted from active LocoMode.yaml (cmd_deadzone: 0.05,
+    # gait.stand_cmd_threshold: 0.05); measure physical per-axis launch floor during walk trial.
     min_vx: 0.05
     min_vy: 0.05
     min_wz: 0.05
