@@ -1,19 +1,21 @@
 """ActuCore motus.control/1 head angular-velocity sink for Kuavo 5-W (DDS domain 42).
 
 Consumes `control/head_velocity` (`motus.control/1` `twist`) commands from
-ActuCore `navi` and integrates `(wy, wz)` into bounded absolute head angles on
-ROS 1 `/robot_head_motion_data`:
+ActuCore `navi` and forwards bounded `(wy, wz)` angular velocities directly to
+ROS 1 `/cmd_head_vel` (integrated continuously by the lower-computer WBC loop,
+scaled by `CMD_HEAD_VEL_SCALE = 0.4` to compensate the 500 Hz `dt_min=0.005s`
+clamp in `ControlDataManager::applyHeadVelDeltaCommands`):
 
 - `wy` (index 4): head pitch angular velocity, rad/s, down-positive
-  (matches Kuavo `/robot_head_motion_data` `joint_data[1]` and `q[19]`).
+  (matches Kuavo `joint_data[1]` and `q[19]`).
 - `wz` (index 5): head yaw angular velocity, rad/s, left-positive
-  (matches Kuavo `/robot_head_motion_data` `joint_data[0]` and `q[18]`).
+  (matches Kuavo `joint_data[0]` and `q[18]`).
 - `vx`, `vy`, `vz`, `wx` are pinned to `[0, 0]` so `navi` treats this sink as a
   rotation-only head actuator.
 
 The ROS 2 callback only retains the latest frame. A dedicated worker owns all
-control transitions, rechecks freshness, bounds target lead against measured
-`q[18:20]`, and enforces v63 hardware limits.
+control transitions, rechecks freshness after lease acquisition, and clamps
+outward velocity at configured v63 soft limits against measured `q[18:20]`.
 """
 from __future__ import annotations
 
@@ -48,7 +50,6 @@ DEFAULT_ANGULAR_ACCEL = 1.2
 # WBC loop (dt=0.002s) but clamps dt up to dt_min=0.005s, amplifying /cmd_head_vel
 # by 2.5x. Scale by 1/2.5 (0.4) so physical head speed matches commanded rad/s.
 CMD_HEAD_VEL_SCALE = 0.4
-DEFAULT_MAX_LEAD_DEG = 8.0
 CARD_CONTROL_MODE = 3
 
 
@@ -140,7 +141,6 @@ class HeadServo:
             cfg.get('pitch_min_deg', DEFAULT_PITCH_MIN_DEG),
             cfg.get('pitch_max_deg', DEFAULT_PITCH_MAX_DEG),
             HARD_PITCH_MIN_DEG, HARD_PITCH_MAX_DEG, 'pitch')
-        self._max_lead_deg = _positive(cfg.get('max_lead_deg', DEFAULT_MAX_LEAD_DEG), 'max_lead_deg', 25.0)
         dry_run = cfg.get('dry_run', False)
         if not isinstance(dry_run, bool):
             raise ValueError('head_servo.dry_run must be a boolean')
@@ -227,7 +227,6 @@ class HeadServo:
                 'limits_deg': {
                     'yaw': [self._yaw_min_deg, self._yaw_max_deg],
                     'pitch': [self._pitch_min_deg, self._pitch_max_deg],
-                    'max_lead_deg': self._max_lead_deg,
                 },
                 'control_interface': self._descriptor(),
                 'applied': self._applied,
@@ -353,12 +352,14 @@ class HeadServo:
                     with self._lock:
                         self._last = {'verdict': outcome.verdict.value, 'reason': outcome.reason}
                 with self._lock:
-                    if self._sink is sink and not self._paused:
-                        sink.tick()
-                        if self._lease is not None:
-                            self.bundle.state.require_motion((CARD_CONTROL_MODE,))
-                            if self.bundle.ros1.connection != (True, self._lease[2]):
-                                raise ConnectionError('connection changed during head servo')
+                    should_tick = self._sink is sink and not self._paused
+                if should_tick:
+                    sink.tick()
+                with self._lock:
+                    if self._sink is sink and not self._paused and self._lease is not None:
+                        self.bundle.state.require_motion((CARD_CONTROL_MODE,))
+                        if self.bundle.ros1.connection != (True, self._lease[2]):
+                            raise ConnectionError('connection changed during head servo')
             except Exception as exc:
                 with self._lock:
                     if self._session == session:
@@ -376,6 +377,8 @@ class HeadServo:
             raise InterruptedError('head servo superseded by stop')
 
     def _fresh(self):
+        # Recheck freshness after start_motion() lease acquisition, which may
+        # block across ROS 1 enable/mode transitions before _apply() publishes.
         self._current()
         command = self._command
         now = time.time() * 1000.0
@@ -465,15 +468,19 @@ class HeadServo:
             self._applied += 1
 
     def _hold(self):
-        self._target_deg = None
-        self._last_apply_at = None
-        self._moving = False
-        if self._lease is not None:
-            aid = self._lease[0]
-            if self.bundle.tracker.current('head', aid):
-                self.bundle.zero_head()
-                self.bundle.tracker.finish('head', aid, self.PREFIX, 'cancelled', {'reason': 'servo_hold'})
+        with self._lock:
+            self._target_deg = None
+            self._last_apply_at = None
+            self._moving = False
+            lease = self._lease
             self._lease = None
+            aid = lease[0] if lease is not None else None
+            need_zero = aid is not None and self.bundle.tracker.current('head', aid)
+        if need_zero:
+            self.bundle.zero_head()
+            with self._lock:
+                if self.bundle.tracker.current('head', aid):
+                    self.bundle.tracker.finish('head', aid, self.PREFIX, 'cancelled', {'reason': 'servo_hold'})
 
     def mark_paused(self):
         # Called by bundle.pause while holding tracker.lock; no IO here.
@@ -487,15 +494,23 @@ class HeadServo:
     def preempt(self):
         with self._lock:
             self.mark_paused()
-            aid = self._lease[0] if self._lease else None
+            lease = self._lease
+            self._lease = None
+            aid = lease[0] if lease is not None else None
             token = self.bundle._transition
             pending = token if token is not None and token.get('tool') == self.PREFIX else None
+            need_zero = aid is not None and self.bundle.tracker.current('head', aid)
+        failed = False
+        if need_zero:
             try:
-                self._hold()
-                failed = False
+                self.bundle.zero_head()
+                with self._lock:
+                    if self.bundle.tracker.current('head', aid):
+                        self.bundle.tracker.finish('head', aid, self.PREFIX, 'cancelled', {'reason': 'servo_hold'})
             except Exception:
-                self.bundle.state.motion_send_uncertain = True
-                self.bundle.state.motion_blocked = True
+                with self._lock:
+                    self.bundle.state.motion_send_uncertain = True
+                    self.bundle.state.motion_blocked = True
                 failed = True
         if pending is not None:
             result = self.bundle.pause('head_servo_preparation_stopped', expected_transition=pending)

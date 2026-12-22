@@ -1713,8 +1713,10 @@ class KuavoBundle:
                                 and handoff.get('software_estop') is False
                                 and handoff.get('velocity_source') == 'nav_mpc_move_base'):
                             self._upper_route_key = key
-        except Exception:
-            pass  # Best-effort pre-warm; start_motion() still enforces full guarded path.
+        except Exception as exc:
+            # Best-effort pre-warm; start_motion() still enforces full guarded path.
+            self._prewarm_error = f'{type(exc).__name__}: {exc}'[:200]
+            print(f'[base_servo] prewarm skipped: {self._prewarm_error}', flush=True)
         finally:
             self._end_control(token)
 

@@ -85,11 +85,15 @@ def declare(card, topic, fmt, info=None, dimensions=None, aligned=False, *, name
                       registration='Orbbec SDK software D2C' if aligned else 'unverified')
     if card in ('camera_head', 'camera_depth'):
         domain_id = (namespace or '').strip('/') or 'kuavo5-w'
+        # head_camera.launch enables Orbbec SDK enable_sync_host_time:=true, which
+        # maps device capture timestamps into Jetson host_realtime; verified=False
+        # honestly reflects that sub-ms cross-device uncertainty is unbenchmarked.
         vendor.update(mount='articulated_head', clock_id='host_realtime',
                       timestamp_semantics='source_capture_mapped',
                       clock_reference={'domain_id': domain_id, 'clock_id': 'host_realtime',
                                        'timestamp_basis': 'host_realtime'},
-                      clock_mapping={'verified': False, 'uncertainty_ns': None},
+                      clock_mapping={'verified': False, 'uncertainty_ns': None,
+                                     'method': 'orbbec_sdk_enable_sync_host_time'},
                       registration='registered_rectified' if aligned else 'unverified',
                       body_mount_status='unavailable: no calibrated body-to-optical transform')
         vendor['navigation_requirement'] = 'Head forward and stationary; navi does not compensate head motion.'

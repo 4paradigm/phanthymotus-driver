@@ -179,8 +179,9 @@ class BaseServo:
         )
 
     def _apply_config_locked(self, args):
+        """Validate and apply config under self._lock; returns aid needing zero outside lock."""
         if not isinstance(args, dict):
-            return False
+            return None
         new_preset = self._speed_preset
         new_linear = self._linear_limit
         new_angular = self._angular_limit
@@ -192,13 +193,26 @@ class BaseServo:
         if 'dry_run' in args and args['dry_run'] is not None:
             new_dry_run = _validated_dry_run(args['dry_run'])
             changed = changed or new_dry_run != self._dry_run
+        stop_aid = None
         if changed:
-            self._hold()
+            if self._lease is not None:
+                aid = self._lease[0]
+                if self.bundle.tracker.current('base', aid):
+                    stop_aid = aid
+                self._lease = None
             self._speed_preset, self._linear_limit, self._angular_limit = new_preset, new_linear, new_angular
             self._dry_run = new_dry_run
             if self._sink is not None:
                 self._sink.reconfigure(self._descriptor())
-        return changed
+        return stop_aid
+
+    def _finish_stopped_lease(self, aid):
+        if aid is None:
+            return
+        self.bundle.twist('/cmd_vel')
+        with self._lock:
+            if self.bundle.tracker.current('base', aid):
+                self.bundle.tracker.finish('base', aid, self.PREFIX, 'cancelled', {'reason': 'servo_hold'})
 
     def info(self):
         with self._lock:
@@ -235,21 +249,35 @@ class BaseServo:
                 return self.info()
             if action == 'config':
                 with self._lock:
-                    self._apply_config_locked(args)
+                    stop_aid = self._apply_config_locked(args)
+                self._finish_stopped_lease(stop_aid)
                 return self.info()
             if action == 'start':
                 topic = args.get('input_topic') or (args.get('input_topics') or [''])[0]
                 if not isinstance(topic, str) or not topic.strip():
                     raise ValueError('Connect a control/velocity source: input_topic is required')
+                stop_aid = None
                 with self._lock:
                     if self._closed.is_set():
                         raise RuntimeError('driver is shutting down')
                     if self._subscription is not None:
                         if topic != self._topic:
                             raise RuntimeError('stop before changing input_topic')
-                        self._apply_config_locked(args)
+                        stop_aid = self._apply_config_locked(args)
+                    else:
+                        stop_aid = self._apply_config_locked(args)
+                if self._subscription is not None and topic == self._topic and stop_aid is not None:
+                    self._finish_stopped_lease(stop_aid)
+                    return self._start_reply()
+                if stop_aid is not None:
+                    self._finish_stopped_lease(stop_aid)
+                with self._lock:
+                    if self._closed.is_set():
+                        raise RuntimeError('driver is shutting down')
+                    if self._subscription is not None:
+                        if topic != self._topic:
+                            raise RuntimeError('stop before changing input_topic')
                         return self._start_reply()
-                    self._apply_config_locked(args)
                     dry_run = self._dry_run
                     joining_start = self.bundle.spatial.chassis_start_in_progress()
                     boot_pending = self.bundle.spatial.boot_remote_pending()

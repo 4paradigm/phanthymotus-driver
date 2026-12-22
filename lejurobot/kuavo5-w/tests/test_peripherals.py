@@ -241,6 +241,18 @@ class PeripheryTests(unittest.TestCase):
         self.assertEqual([d['topic'] for d in info['camera_info']],
                          ['/test/state/camera_head/visual_depth','/test/state/camera_depth'])
 
+    def test_chassis_scan_relay_suppresses_direct_scan_interleaving(self):
+        relay_msg = {'header': {'frame_id': 'laser'}, 'angle_min': -1.0, 'angle_increment': 0.5,
+                     'range_min': 0.1, 'range_max': 10.0, 'ranges': [1.0, 2.0, 3.0]}
+        direct_msg = {'header': {'frame_id': 'other_laser'}, 'angle_min': -1.0, 'angle_increment': 0.5,
+                      'range_min': 0.1, 'range_max': 10.0, 'ranges': [4.0, 5.0, 6.0]}
+        self.periphery._on_scan(relay_msg, source='chassis_relay')
+        self.periphery._on_scan(direct_msg, source='direct')
+        snap = self.periphery.snapshot('laser_scan')
+        self.assertTrue(snap['valid'])
+        self.assertEqual(snap['frame_id'], 'laser')
+        self.assertEqual(snap['ranges'], [1.0, 2.0, 3.0])
+
     def test_mount_requires_numeric_rigid_capture_transform_and_active_camera(self):
         packet = dict(schema='motus.camera_mount/1', parent_frame='base_link',
                       origin='ground_projected',

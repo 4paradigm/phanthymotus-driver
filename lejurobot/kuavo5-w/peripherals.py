@@ -118,6 +118,7 @@ class Peripherals:
         self._images, self._last_image_publish = {}, {}
         self._calibrations, self._dimensions = {}, {}
         self._mount_status, self._mount_at = {}, 0.
+        self._chassis_scan_at = float('-inf')
         self._mount_topic = f'/{namespace}/state/camera_head/body_mount'
         self._mount_pub = node.create_publisher(String, self._mount_topic, latest_qos())
         self._depth_registration, self._footprint = None, None
@@ -144,8 +145,10 @@ class Peripherals:
         self._image_pubs = {card: node.create_publisher(CompressedImage, self.topics[card], latest_qos()) for card in CAMERAS}
         self._legacy_depth_pub = node.create_publisher(CompressedImage, self._legacy_depth_topic, latest_qos())
         ros1.subscribe('/motus/kuavo5w/battery', 'std_msgs/String', self._on_battery)
-        ros1.subscribe('/motus/kuavo5w/chassis/scan', 'sensor_msgs/LaserScan', self._on_scan, throttle_ms=200)
-        ros1.subscribe('/scan', 'sensor_msgs/LaserScan', self._on_scan, throttle_ms=200)
+        ros1.subscribe('/motus/kuavo5w/chassis/scan', 'sensor_msgs/LaserScan',
+                       lambda msg: self._on_scan(msg, source='chassis_relay'), throttle_ms=200)
+        ros1.subscribe('/scan', 'sensor_msgs/LaserScan',
+                       lambda msg: self._on_scan(msg, source='direct'), throttle_ms=200)
         ros1.subscribe('/motus/kuavo5w/body_mount', 'std_msgs/String', self._on_mount)
         ros1.subscribe('/motus/kuavo5w/laser_mount', 'std_msgs/String', self._on_laser_mount)
         for card, topic in INFO_TOPICS.items():
@@ -201,6 +204,7 @@ class Peripherals:
         except (KeyError, ValueError, TypeError):
             with self._lock:
                 self._mount_status, self._mount_at = {}, 0.
+        self._chassis_scan_at = float('-inf')
 
     def _on_laser_mount(self, message):
         try:
@@ -344,6 +348,7 @@ class Peripherals:
             self._data.clear()
             self._seen.clear()
             self._mount_status, self._mount_at = {}, 0.
+            self._chassis_scan_at = float('-inf')
             self._laser_mount_status, self._laser_mount_at = {}, 0.
             self._images.clear()
             self._last_image_publish.clear()
@@ -370,9 +375,14 @@ class Peripherals:
             except (ValueError, TypeError):
                 self._data.pop('battery', None)
 
-    def _on_scan(self, message):
+    def _on_scan(self, message, source='direct'):
         with self._lock:
             if not self._session():
+                return
+            now = time.monotonic()
+            # Prefer the authoritative chassis relay; ignore direct /scan while
+            # the relay is fresh so dual sources never interleave frames/frame_ids.
+            if source == 'direct' and now - self._chassis_scan_at <= 2.0:
                 return
             try:
                 ranges = message['ranges']
@@ -389,7 +399,9 @@ class Peripherals:
                 self._data['laser_scan'] = {'valid': True, 'frame_id': header.get('frame_id', '')[:256],
                     **dict(zip(('angle_min', 'angle_increment', 'range_min', 'range_max'), fields)),
                     'ranges': clean, 'units': {'range': 'm', 'angle': 'rad'}}
-                self._seen['laser_scan'] = time.monotonic()
+                self._seen['laser_scan'] = now
+                if source == 'chassis_relay':
+                    self._chassis_scan_at = now
             except (KeyError, TypeError, ValueError):
                 self._data.pop('laser_scan', None)
 
