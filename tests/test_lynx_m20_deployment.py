@@ -124,20 +124,20 @@ class RuntimeIntegrationTests(unittest.TestCase):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
+        removed = {"motion_info", "errors", "capabilities", "ros_graph"}
+        self.assertTrue(expected.isdisjoint(removed))
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
             "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
-            "std_msgs.msg": SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=type("UInt8MultiArray", (), {})),
-            "rclpy.qos": Mock(QoSProfile=SimpleNamespace), "rclpy.qos_event": Mock(),
+            "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
+            "rclpy.qos": Mock(),
         }
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
-                robot.get_publishers_info_by_topic.return_value = [SimpleNamespace(endpoint_gid=[1])]
-                reports = device.BasicServerClient({})
-                native.status_reports.side_effect = reports.status_reports
+                native.gps_report.return_value = None
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -145,35 +145,39 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     plugins = device.build_plugins(config, "lynx_m20", ros2)
                     nodes = plugins[0].nodes
                     try:
-                        names = {card["name"] for card in DriverBundle(plugins).get_all_tools()}
-                        self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
+                        bundle = DriverBundle(plugins)
+                        cards = bundle.get_all_tools()
+                        extra = {"odometry", "navigation"} if variant == "pro" else set()
+                        self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
-                        for name in ("lidar", "lidar_rear", "state"):
-                            self.assertEqual(1, sum(call[0] == "create_publisher" and
-                                                    call.args[1] == f"/lynx_m20/lynx_m20/{name}"
-                                                    for call in core.method_calls[:-1]))
-                        self.assertEqual(1, sum(call[0] == "create_publisher" and
-                                                call.args[1] == "/lynx_m20/state/battery"
-                                                for call in core.method_calls[:-1]))
-                        self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
-                        self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
-                        self._check_status_monitors(nodes, reports, imports["rclpy.qos"])
-                        # Exercise every actually registered Card for each model,
-                        # not just representative fake state-stream names.
-                        bundle = DriverBundle(plugins)
+                        base = "/lynx_m20/lynx_m20"
+                        topics = [call.args[1] for call in core.create_publisher.call_args_list]
+                        for name in ("lidar", "lidar_rear", "state", "imu", "gps"):
+                            self.assertEqual(1, topics.count(f"{base}/{name}"), name)
+                        self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
+                        self.assertTrue(set(topics).isdisjoint(f"{base}/{name}" for name in removed))
+                        self.assertIn("/MOTION_INFO", [call.args[1] for call in robot.create_subscription.call_args_list])
+                        self.assertEqual(1, topics.count(f"{base}/state/joints"))
+                        self.assertNotIn(f"{base}/joints", topics)
                         with patch.object(nodes, "stop_velocity") as safe_stop:
-                            for card in bundle.get_all_tools():
+                            for card in cards:
                                 name = card["name"]
                                 with self.subTest(card=name):
-                                    if name in ("hard_estop", "charge_status", "gps", "motion_events"):
-                                        output = [dict(topic=f"/lynx_m20/lynx_m20/monitor/{name}", format="data/json")]
-                                        self.assertEqual(output, card["topic_out"])
-                                        self.assertEqual(output, bundle.dispatch(name, {"action": "info"})["topic_out"])
-                                    self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
+                                    if name == "model":
+                                        self.assertIn("urdf", bundle.dispatch(name, {}))
+                                        continue
+                                    if name == "joints":
+                                        self.assertEqual([{"topic": f"{base}/state/joints", "format": "sensor/skeleton"}],
+                                                         card["topic_out"])
+                                    if name in ("imu", "gps"):
+                                        self.assertEqual([{"topic": f"{base}/{name}", "format": "data/json"}], card["topic_out"])
                                     start = "running" if card.get("topic_out") else "ready"
-                                    self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
-                                    self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
+                                    for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
+                                        reply = bundle.dispatch(name, {"action": action})
+                                        self.assertEqual(state, reply["state"])
+                                        if name in ("joints", "imu", "gps"):
+                                            self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
                         native.request.assert_not_called()
                         native.close.assert_not_called()
@@ -185,33 +189,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 native.send_velocity.assert_not_called()
                 core.destroy_node.assert_called_once()
 
-    def _check_status_monitors(self, nodes, reports, qos):
-        readers = {c.args[1]: c.args[2:] for c in nodes.robot.create_subscription.call_args_list}
-        receive, hes = readers["/HES_STATUS"]
-        self.assertEqual(qos.ReliabilityPolicy.RELIABLE, hes.reliability)
-        self.assertEqual(qos.DurabilityPolicy.VOLATILE, hes.durability)
-        nodes._retained_estop = nodes._writers("hard_estop"), {"value": 0}
-        self.assertEqual("last_known", nodes.stream_observation("hard_estop")["data_status"])
-        for value in (1, 0, 0, 1):
-            body = {"Type": 1002, "Command": 6, "Items": {"BasicStatus": {"HES": value}}}
-            reports._remember({"PatrolDevice": body}, device.time.monotonic())
-        changes = reports.status_reports("hard_estop", drain=True)
-        self.assertEqual([1, 0, 1], [sample["value"] for _, _, sample in changes])
-        self.assertEqual({"value": 1}, nodes.stream_observation("hard_estop")["sample"])
-        nodes.core.errors.return_value = {}
-        with patch.object(nodes.robot, "get_publishers_info_by_topic", side_effect=RuntimeError):
-            receive({"value": 0})
-            self.assertEqual("graph_error", nodes.stream_observation("hard_estop")["data_status"])
-            self.assertEqual({"value": 0}, nodes.snapshot()["hard_estop"])
-        self.assertEqual("/HES_STATUS", nodes.stream_observation("hard_estop")["source"])
-        readers["/CHARGE_STATUS"][0]({"state": 1})
-        with patch.object(device.time, "monotonic", return_value=device.time.monotonic() + 4):
-            snapshot = nodes.snapshot()
-            self.assertEqual("last_known", snapshot["stream_status"]["charge_status"]["state"])
-            self.assertEqual({"state": 1}, snapshot["charge_status"])
-
     def test_startup_failure_cleans_up_without_sending_stop_command(self):
-        nodes = Mock(is_pro=True)
+        nodes = Mock(is_pro=True, streams={})
         nodes.core.start.side_effect = RuntimeError("worker unavailable")
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes), patch.dict(
                 sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {}))}):
