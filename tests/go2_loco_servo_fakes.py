@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 
 AGILE = 100
 DAMPING = 1001
+STAND_LOCK = 1002
 
 
 def load_loco_servo():
@@ -42,7 +43,8 @@ def device_classes(*names):
     body = [n for n in tree.body
             if (isinstance(n, ast.ClassDef) and n.name in names)
             or (isinstance(n, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id in ("_GO2_STATE_CODES", "_GO2_MOVABLE_FSM", "POSTURE_MAX_AGE_S")
+                isinstance(t, ast.Name) and t.id in ("_GO2_STATE_CODES", "_GO2_MOVABLE_FSM",
+                                                     "_GO2_LOCKED_FSM", "POSTURE_MAX_AGE_S")
                 for t in n.targets))]
     ns = {"threading": threading, "math": math, "time": time}
     exec(compile(ast.Module(body=body, type_ignores=[]), "device.py", "exec"), ns)
@@ -74,7 +76,7 @@ class FakeProxy:
 
 
 class FakeState:
-    """loco_state's standing_problem(), driven by an FSM code and age."""
+    """loco_state's posture checks, driven by an FSM code and age."""
 
     def __init__(self, code=AGILE, age=0.05):
         self.code = code
@@ -85,6 +87,9 @@ class FakeState:
 
     def standing_problem(self):
         return self._plugin.standing_problem()
+
+    def legs_locked(self):
+        return self._plugin.legs_locked()
 
 
 class FakeLoco:

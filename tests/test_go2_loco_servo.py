@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import threading
 import time
 
 import pytest
 
-from go2_loco_servo_fakes import (DAMPING, FakeLoco, FakeProxy, FakeState, Msg, card, command,
-                                  device_classes, loco_servo, send, started)
+from go2_loco_servo_fakes import (AGILE, DAMPING, STAND_LOCK, FakeLoco, FakeProxy, FakeState,
+                                  Msg, card, command, device_classes, loco_servo, send, started)
 from common.control import parse_descriptor
 
 STEP = 0.3 / 10          # default linear_acceleration / expected_hz
@@ -330,13 +331,127 @@ def test_starting_does_not_depend_on_posture():
         "start", {"input_topic": "/t"})["state"] == "ready"
 
 
-def test_a_command_is_refused_and_held_while_the_dog_is_not_standing():
+@pytest.mark.parametrize("code,age,locked", [
+    (DAMPING, 0, True), (STAND_LOCK, 0.5, True), (AGILE, 0.05, False),
+    (2016, 0.05, False), (None, 0.05, False), (9999, 0.05, False),
+    (STAND_LOCK, 0.501, False), (DAMPING, -0.01, False),
+])
+def test_legs_locked_requires_a_fresh_lock_code(code, age, locked):
+    assert FakeState(code=code, age=age).legs_locked() is locked
+
+
+@pytest.mark.parametrize("code,stops", [(2016, 1), (DAMPING, 0), (STAND_LOCK, 0)])
+def test_posture_refusal_stops_once_unless_legs_are_locked(code, stops):
     proxy = FakeProxy()
-    c = started(proxy=proxy, state=FakeState(code=DAMPING))
+    c = started(proxy=proxy, state=FakeState(code=code))
+    for seq in range(1, 4):
+        send(c, [0.02, 0, 0, 0, 0, 0], seq=seq)
+    info = c.dispatch("info", {})
+    assert proxy.moves == [] and proxy.stops == stops
+    assert info["refused"] == 3
+    assert info["last_command"]["verdict"] == "REFUSED"
+    assert str(code) in info["last_command"]["reason"]
+    assert "balance_stand" in info["last_command"]["reason"]
+
+
+@pytest.mark.parametrize("code", [DAMPING, STAND_LOCK])
+def test_pause_watchdog_and_stop_owe_no_stop_if_never_driven(code):
+    proxy = FakeProxy()
+    state = FakeState(code=code)
+    c = started(proxy=proxy, state=state)
+    assert c.dispatch("pause", {})["state"] == "paused"
+    assert c.dispatch("resume", {})["state"] == "running"
+    now = c._barrier_ms + 1
+    c._sink._clock = c._sink._wall_clock = lambda: now
+    c._on_message(Msg(command([0.] * 6, stamp_ms=now)))
+    now += loco_servo.WATCHDOG_MS + 1
+    c._tick()
+    assert c._sink.holding
+    assert c.dispatch("stop", {})["state"] == "idle"
+    assert proxy.moves == [] and proxy.stops == 0
+    state.code = AGILE
+    c._tick()
+    assert proxy.stops == 0
+
+
+@pytest.mark.parametrize("code", [DAMPING, STAND_LOCK])
+def test_driving_then_locked_defers_one_stop_until_walkable_even_while_paused(code):
+    proxy = FakeProxy()
+    state = FakeState()
+    c = started(proxy=proxy, state=state)
     send(c, [0.02, 0, 0, 0, 0, 0])
-    send(c, [0.02, 0, 0, 0, 0, 0], seq=2)
-    assert proxy.moves == [] and proxy.stops == 2
+    state.code = code
+    for seq in (2, 3):
+        send(c, [0.02, 0, 0, 0, 0, 0], seq=seq)
     assert c.dispatch("info", {})["refused"] == 2
+    assert c.dispatch("pause", {})["state"] == "paused"
+    c._tick()
+    assert len(proxy.moves) == 1 and proxy.stops == 0
+    state.code = AGILE
+    c._tick()
+    assert proxy.stops == 1
+    c._tick()
+    assert proxy.stops == 1
+
+
+def test_deferred_stop_survives_switching_to_dry_run_and_watchdog_resumes():
+    proxy = FakeProxy()
+    state = FakeState()
+    c = started(proxy=proxy, state=state)
+    now = c._barrier_ms + 1
+    c._sink._clock = c._sink._wall_clock = lambda: now
+    send(c, [0.02, 0, 0, 0, 0, 0], stamp_ms=now)
+    state.code = STAND_LOCK
+    send(c, [0.02, 0, 0, 0, 0, 0], seq=2, stamp_ms=now)
+    assert c.dispatch("config", {"dry_run": True})["ok"]
+    assert len(proxy.moves) == 1 and proxy.stops == 0
+    state.code = AGILE
+    c._tick()
+    assert proxy.stops == 1 and not c._sink.holding
+    now += loco_servo.WATCHDOG_MS + 1
+    c._tick()
+    assert proxy.stops == 1 and c._sink.holding
+
+
+def test_a_new_move_after_unlock_cancels_the_deferred_stop():
+    proxy = FakeProxy()
+    state = FakeState()
+    c = started(proxy=proxy, state=state)
+    send(c, [0.02, 0, 0, 0, 0, 0])
+    state.code = STAND_LOCK
+    send(c, [0.02, 0, 0, 0, 0, 0], seq=2)
+    state.code = AGILE
+    send(c, [0.5, 0, 0, 0, 0, 0], seq=3)
+    assert proxy.moves == [(0.02, 0., 0.), (STEP, 0., 0.)]
+    c._tick()
+    assert proxy.stops == 0
+
+
+@pytest.mark.parametrize("stop_ret", [0, 3104])
+def test_an_unconfirmed_stop_waits_for_unlock_before_retrying(stop_ret):
+    proxy = FakeProxy(stop_ret=3104)
+    state = FakeState()
+    c = started(proxy=proxy, state=state)
+    assert c.dispatch("pause", {})["state"] == "error"
+    assert proxy.stops == 1 and c.dispatch("info", {})["stop_pending"]
+    state.code = STAND_LOCK
+    c._tick()
+    info = c.dispatch("info", {})
+    assert proxy.stops == 1 and not info["stop_pending"] and info["stop_error"] is None
+    state.code = AGILE
+    proxy.stop_ret = stop_ret
+    c._tick()
+    assert proxy.stops == 2
+    assert c.dispatch("info", {})["stop_pending"] is (stop_ret != 0)
+    c._tick()
+    assert proxy.stops == (3 if stop_ret else 2)
+
+
+def test_a_stale_lock_does_not_suppress_stop_on_pause():
+    proxy = FakeProxy()
+    c = started(proxy=proxy, state=FakeState(code=STAND_LOCK, age=0.501))
+    assert c.dispatch("pause", {})["state"] == "paused"
+    assert proxy.stops == 1
 
 
 @pytest.mark.parametrize("code", [2016, 2017, 9999])
@@ -352,18 +467,53 @@ def test_posture_must_be_fresh_within_the_servo_watchdog():
 def test_no_state_source_refuses_rather_than_assuming_standing():
     c = loco_servo.LocoServoPlugin({"dry_run": False}, "go2", object(), FakeProxy())
     assert c._standing_problem()
+    assert not c._legs_locked()
 
 
 def test_require_standing_off_skips_the_check():
     proxy = FakeProxy()
-    c = started(proxy=proxy, state=FakeState(code=DAMPING), require_standing=False)
+    c = started(proxy=proxy, state=FakeState(code=STAND_LOCK), require_standing=False)
     send(c, [0.02, 0, 0, 0, 0, 0])
     assert proxy.moves == [(0.02, 0.0, 0.0)]
+    assert c.dispatch("pause", {})["state"] == "paused"
+    assert proxy.stops == 1
+
+
+def test_posture_refusal_stretches_hold_once_and_restarts_after_recovery():
+    proxy = FakeProxy()
+    state = FakeState()
+    c = started(proxy=proxy, state=state)
+    send(c, [0.5, 0, 0, 0, 0, 0], seq=1)
+    state.code = 2016
+    send(c, [0.5, 0, 0, 0, 0, 0], seq=2)
+    send(c, [0.5, 0, 0, 0, 0, 0], seq=3)
+    assert len(proxy.moves) == 1 and proxy.stops == 1
+    state.code = 100
+    send(c, [0.5, 0, 0, 0, 0, 0], seq=4)
+    assert len(proxy.moves) == 2
+    state.code = 2016
+    send(c, [0.5, 0, 0, 0, 0, 0], seq=5)
+    send(c, [0.5, 0, 0, 0, 0, 0], seq=6)
+    assert len(proxy.moves) == 2 and proxy.stops == 2
+
+
+def test_first_refusal_stop_failure_pauses_and_retries_without_move():
+    proxy = FakeProxy(stop_ret=3104)
+    c = started(proxy=proxy, state=FakeState(code=2016))
+    send(c, [0.02, 0, 0, 0, 0, 0])
+    info = c.dispatch("info", {})
+    assert proxy.moves == [] and proxy.stops == 1
+    assert info["state"] == "paused" and info["stop_pending"]
+    proxy.stop_ret = 0
+    c._tick()
+    info = c.dispatch("info", {})
+    assert proxy.moves == [] and proxy.stops == 2
+    assert not info["stop_pending"]
 
 
 def test_after_a_refused_stretch_the_stream_ramps_up_from_zero():
     proxy = FakeProxy()
-    state = FakeState(code=DAMPING)
+    state = FakeState(code=2016)
     c = started(proxy=proxy, state=state)
     for seq in range(1, 4):
         send(c, [0.5, 0, 0, 0, 0, 0], seq=seq)
@@ -507,6 +657,98 @@ def test_loco_reports_a_continuous_move_as_moving():
     assert plugin.is_moving() is True
     plugin.dispatch("stop_move", {})
     assert plugin.is_moving() is False
+
+
+def test_timed_stop_failure_latches_movement_and_blocks_servo_start():
+    proxy = FakeProxy(stop_ret=3104)
+    plugin = _device_loco()({}, "go2", None, proxy)
+    c = card(proxy=proxy, loco=plugin)
+    result = plugin.dispatch("move", {"vx": 0.1, "duration": 0.01})
+    assert result["ret"] == 0 and proxy.stops == 1
+    assert plugin.is_moving()
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "error"
+    proxy.stop_ret = 0
+    assert plugin.dispatch("stop_move", {})["ret"] == 0
+    assert not plugin.is_moving()
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "ready"
+
+
+def _start_continuous_move(plugin, move_started):
+    before = set(threading.enumerate())
+    plugin.dispatch("move", {"vx": 0.1, "duration": -1})
+    assert move_started.wait(1)
+    return next(thread for thread in threading.enumerate()
+                if thread.name == "go2_loco_continuous_move" and thread not in before)
+
+
+def test_continuous_stop_failure_latches_and_blocks_servo_start():
+    proxy = FakeProxy(stop_ret=3104)
+    move_started = threading.Event()
+    original_move = proxy.Move
+
+    def mark_move(vx, vy, vyaw):
+        move_started.set()
+        return original_move(vx, vy, vyaw)
+
+    proxy.Move = mark_move
+    plugin = _device_loco()({}, "go2", None, proxy)
+    c = card(proxy=proxy, loco=plugin)
+    worker = _start_continuous_move(plugin, move_started)
+    assert plugin.dispatch("stop_move", {})["ret"] == 3104
+    worker.join(timeout=1)
+    assert not worker.is_alive()
+    assert proxy.stops == 1 and plugin.is_moving()
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "error"
+    proxy.stop_ret = 0
+    assert plugin.dispatch("stop_move", {})["ret"] == 0
+    assert not plugin.is_moving()
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "ready"
+
+
+def test_continuous_stop_failure_latches_after_thread_failure():
+    proxy = FakeProxy(stop_ret=3104)
+    move_started = threading.Event()
+    release_failure = threading.Event()
+
+    def fail_move(_vx, _vy, _vyaw):
+        move_started.set()
+        release_failure.wait(timeout=1)
+        return 3104
+
+    proxy.Move = fail_move
+    plugin = _device_loco()({}, "go2", None, proxy)
+    c = card(proxy=proxy, loco=plugin)
+    worker = _start_continuous_move(plugin, move_started)
+    release_failure.set()
+    worker.join(timeout=1)
+    assert not worker.is_alive()
+    assert proxy.stops == 1 and plugin.is_moving()
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "error"
+    proxy.stop_ret = 0
+    assert plugin.dispatch("stop_move", {})["ret"] == 0
+    assert not plugin.is_moving()
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "ready"
+
+
+def test_damp_during_continuous_move_still_reports_moving():
+    proxy = FakeProxy()
+    move_started = threading.Event()
+    original_move = proxy.Move
+
+    def mark_move(vx, vy, vyaw, timeout=15.0):
+        move_started.set()
+        return original_move(vx, vy, vyaw, timeout=timeout)
+
+    proxy.Move = mark_move
+    proxy.Damp = lambda: 0
+    plugin = _device_loco()({}, "go2", None, proxy)
+    worker = _start_continuous_move(plugin, move_started)
+    assert plugin.dispatch("damp", {})["ret"] == 0
+    assert plugin.is_moving()
+    assert plugin.dispatch("stop_move", {})["ret"] == 0
+    worker.join(timeout=1)
+    assert not worker.is_alive()
+    assert not plugin.is_moving()
 
 
 @pytest.mark.parametrize("axis", ["vx", "vy", "vyaw"])

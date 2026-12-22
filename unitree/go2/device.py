@@ -537,6 +537,10 @@ class LocoStatePlugin:
             return None, float("inf")
         return node.last_fsm, time.monotonic() - node.last_fsm_at
 
+    def legs_locked(self, max_age_s=POSTURE_MAX_AGE_S):
+        code, age = self.latest_fsm()
+        return code in _GO2_LOCKED_FSM and 0 <= age <= max_age_s
+
     def standing_problem(self, max_age_s=POSTURE_MAX_AGE_S):
         """Return why the dog is not known to be freshly standing, or None."""
         code, age = self.latest_fsm()
@@ -547,7 +551,7 @@ class LocoStatePlugin:
         if code not in _GO2_MOVABLE_FSM:
             name = _GO2_STATE_CODES.get(code, "unknown")
             return (f"机器狗当前状态码 {code}（{name}），不是站立/行走状态，拒绝速度命令。"
-                    "请先用 loco 的 stand_up / balance_stand 让它站起来")
+                    "趴着时先用 loco 的 stand_up 站起来，再用 balance_stand 解除锁定")
         return None
 
     def start(self) -> None:
@@ -579,6 +583,9 @@ _GO2_STATE_CODES = {
 # FSM codes in which a Move is a walk. Anything else, including cross_step,
 # upright and any code this table does not know, refuses loco_servo commands.
 _GO2_MOVABLE_FSM = frozenset({100, 1013, 1015, 1016, 1017, 2007, 2010})
+# In the 2026-12-22 robot test, StopMove released stand lock (1002 -> 100).
+# We include damping (1001) as a precaution because its response was not measured.
+_GO2_LOCKED_FSM = frozenset({1001, 1002})
 
 
 class LocoPlugin:
@@ -607,7 +614,6 @@ class LocoPlugin:
         self._continuous_move_lock = threading.Lock()
         self._continuous_move_stop: threading.Event | None = None
         self._servo = None
-        self._timed_moving = False
         self._latched_moving = False
         # Motion commands in flight; loco_servo will not start or resume meanwhile.
         self._claims_lock = threading.Lock()
@@ -622,7 +628,7 @@ class LocoPlugin:
             continuous = self._continuous_move_stop is not None
         with self._claims_lock:
             claimed = self._claims > 0
-        return continuous or self._timed_moving or self._latched_moving or claimed
+        return continuous or self._latched_moving or claimed
 
     def get_tools(self) -> list:
         return [self._loco_tool(), self._switch_gait_tool(), self._gesture_tool(), self._acrobatics_tool()]
@@ -701,7 +707,7 @@ class LocoPlugin:
                     "trot_run":          {"params": [],       "description": "Regular running mode — max 3.7m/s (⚠️ DANGEROUS, no terrain adaptation)"},
                     "static_walk":       {"params": [],       "description": "Regular walking mode — elegant but no terrain adaptation"},
                     "economic_gait":     {"params": [],       "description": "Economy/battery-saving mode — ~4h on single battery"},
-                    "switch_avoid_mode": {"params": [],       "description": "Disable front/rear obstacle dodging when joystick not pushed (in avoid mode)"},
+                    "switch_avoid_mode": {"params": [],       "description": "Disable front/rear obstacle dodging when joystick not pushed (in avoid mode, pauses loco_servo)"},
                 },
             },
         }
@@ -774,12 +780,15 @@ class LocoPlugin:
     def stop(self) -> None:
         self._stop_move()
 
-    def _stop_move(self) -> int:
-        self._stop_continuous_move()
+    def _stop_move_rpc(self) -> int:
         ret = self._proxy.StopMove()
         if ret == 0:
             self._latched_moving = False
         return ret
+
+    def _stop_move(self) -> int:
+        self._stop_continuous_move()
+        return self._stop_move_rpc()
 
     def _stop_continuous_move(self) -> bool:
         with self._continuous_move_lock:
@@ -796,7 +805,7 @@ class LocoPlugin:
         stop_event = threading.Event()
         with self._continuous_move_lock:
             self._continuous_move_stop = stop_event
-            self._latched_moving = False
+            self._latched_moving = True
 
         def run() -> None:
             failed = False
@@ -808,7 +817,7 @@ class LocoPlugin:
                     stop_event.wait(0.1)
             finally:
                 if failed:
-                    self._proxy.StopMove()
+                    self._stop_move_rpc()
                 with self._continuous_move_lock:
                     if self._continuous_move_stop is stop_event:
                         self._continuous_move_stop = None
@@ -848,7 +857,7 @@ class LocoPlugin:
             duration = args.get("duration")
             if duration is None:
                 if self._stop_continuous_move():
-                    self._proxy.StopMove()
+                    self._stop_move_rpc()
                 ret = self._proxy.Move(vx, vy, vyaw_rps)
                 if ret == 0:
                     self._latched_moving = any((vx, vy, vyaw_rps))
@@ -864,13 +873,12 @@ class LocoPlugin:
                 return self._start_continuous_move(vx, vy, vyaw_rps, vyaw_dps)
 
             if self._stop_continuous_move():
-                self._proxy.StopMove()
+                self._stop_move_rpc()
             ret = self._proxy.Move(vx, vy, vyaw_rps)
             if ret != 0:
                 return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
 
-            self._timed_moving = True
-            self._latched_moving = False
+            self._latched_moving = True
             try:
                 deadline = time.monotonic() + duration
                 while time.monotonic() < deadline:
@@ -880,8 +888,7 @@ class LocoPlugin:
                         if ret != 0:
                             return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
             finally:
-                self._timed_moving = False
-                self._proxy.StopMove()
+                self._stop_move_rpc()
             return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
         elif action == "stop_move":
             ret = self._stop_move()

@@ -121,7 +121,7 @@ class LocoServoPlugin:
         self._executor = executor
         self._proxy = proxy
         self.motion = loco_plugin
-        # Anything with ``standing_problem() -> str | None``: loco_state here.
+        # loco_state supplies standing_problem() and legs_locked().
         self._state = state_source
         self._expected_hz = float(config.get("expected_hz", DEFAULT_EXPECTED_HZ))
         if not 0 < self._expected_hz <= MAX_HZ:
@@ -145,12 +145,14 @@ class LocoServoPlugin:
         self._last_output = [0.] * 6
         self._dry_run_commands = 0
         self._last = None
+        self._last_refusal_reason = None
         self._applied = 0
         self._refused = 0
         self._posture_refused = 0
         self._sdk_errors = 0
         self._last_ret = 0
         self._stop_pending = False
+        self._stop_deferred = False  # A stop was due while the legs were locked.
         self._stop_error = None
         if loco_plugin is not None:
             loco_plugin.attach_servo(self)
@@ -181,7 +183,7 @@ class LocoServoPlugin:
                     # agent-core makes each entry callable by the model. Keep start and config
                     # on the canvas because both accept dry_run and only an operator may disable it.
                     "x-action-params": {
-                        "pause": {"params": [], "description": "停车并暂停执行"},
+                        "pause": {"params": [], "description": "暂停执行并停车，姿态检查确认阻尼或站立锁定时不发 StopMove"},
                         "resume": {"params": [], "description": "继续执行"}}, "x-resource": "base",
                     "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                                 "on_interrupt_all": {"action": "pause"}}},
@@ -259,7 +261,7 @@ class LocoServoPlugin:
                 self._settings, self._dry_run = candidate, candidate["dry_run"]
                 self._descriptor_raw, self._descriptor = raw, parsed
                 if self._sink is not None:
-                    # Same twist layout; the confirmed hold rebased velocity.
+                    # Same twist layout. The hold rebased velocity.
                     self._sink.reconfigure(parsed)
                 self._barrier_ms = int(time.time() * 1000)
                 state = "paused" if self._paused else "running" if self._running else "idle"
@@ -287,6 +289,11 @@ class LocoServoPlugin:
         if self._state is None:
             return "没有运动状态来源（loco_state 未启用），无法确认机器狗站着"
         return self._state.standing_problem()
+
+    def _legs_locked(self):
+        if not self._settings["require_standing"] or self._state is None:
+            return False
+        return self._state.legs_locked()
 
     def _start(self, args):
         with self.chassis_lifecycle:
@@ -316,6 +323,7 @@ class LocoServoPlugin:
                 self._applied = self._refused = self._posture_refused = 0
                 self._sdk_errors = self._dry_run_commands = 0
                 self._last_ret, self._last = 0, None
+                self._last_refusal_reason = None
                 try:
                     self._open(topic)
                 except Exception as exc:                      # noqa: BLE001
@@ -384,7 +392,7 @@ class LocoServoPlugin:
         try:
             node.create_subscription(String, topic, self._on_message, 1)
             # The watchdog needs its own clock when messages stop. Retry an
-            # unconfirmed StopMove once per tick, each attempt bounded by 0.5 s.
+            # unconfirmed StopMove once per tick (0.5 s timeout) unless locked.
             ticker = node.create_timer(TICK_S, self._tick)
             self._executor.add_node(node)
         except Exception:
@@ -434,13 +442,14 @@ class LocoServoPlugin:
             # submit() writes _last_values after _apply() returns, undoing any
             # rebase by _hold() inside _apply(). Restore the actual output here.
             sink.rebase(self._last_output)
-        self._last = {"verdict": outcome.verdict.name if self._refused == refused else "REFUSED",
-                      "reason": outcome.reason, "output": list(self._last_output),
-                      "dry_run": self._dry_run}
+        refused_now = self._refused != refused
+        self._last = {"verdict": outcome.verdict.name if not refused_now else "REFUSED",
+                      "reason": self._last_refusal_reason if refused_now else outcome.reason,
+                      "output": list(self._last_output), "dry_run": self._dry_run}
 
     def _tick(self):
         with self._lock:
-            if self._stop_pending:
+            if self._stop_pending or (self._stop_deferred and self._standing_problem() is None):
                 self._hold()
             elif self._running and not self._paused and self._sink:
                 self._sink.tick()
@@ -451,12 +460,16 @@ class LocoServoPlugin:
         if problem:
             self._refused += 1
             self._posture_refused += 1
+            self._last_refusal_reason = problem
             if self._posture_refused == 1 or self._posture_refused % 100 == 0:
                 print(f"[loco_servo] 拒绝速度命令（第 {self._posture_refused} 条）：{problem}",
                       flush=True)
-            self._hold()
+            # Commands are arriving, so the silence watchdog must not escalate.
+            if self._posture_refused == 1 or any(self._last_output):
+                self._hold()
             return
         self._posture_refused = 0
+        self._last_refusal_reason = None
         if self._dry_run:
             self._last_output = values
             self._applied += 1
@@ -470,6 +483,7 @@ class LocoServoPlugin:
         else:
             reason = f"Move returned {ret}"
         if ret == 0:
+            self._stop_deferred = False
             self._last_output = values
             self._applied += 1
             return
@@ -494,7 +508,11 @@ class LocoServoPlugin:
         if self._paused and not self._stop_pending and self._other_chassis_owner():
             # A paused stream no longer owns the chassis; leave loco's move be.
             return True
-        if not self._dry_run or self._stop_pending:
+        stop_due = not self._dry_run or self._stop_pending or self._stop_deferred
+        if stop_due and self._legs_locked():
+            if self._stop_pending or any(self._last_output):
+                self._stop_deferred = True
+        elif stop_due:
             try:
                 ret = self._proxy.StopMove(timeout=STOP_TIMEOUT_S)
             except Exception as exc:                          # noqa: BLE001
@@ -508,6 +526,7 @@ class LocoServoPlugin:
                 if first:
                     print(f"[loco_servo] {err}; retrying until confirmed", flush=True)
                 return False
+            self._stop_deferred = False
         self._stop_pending, self._stop_error = False, None
         self._last_output = [0.] * 6
         if self._sink is not None:
