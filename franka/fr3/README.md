@@ -10,6 +10,7 @@ external RealSense cameras over USB. It registers with Agent Core as
 | `model` | Resource | FR3 URDF used by the skeleton renderer |
 | `joint_control` | Actuator | Absolute joint targets, single-axis jog, and controlled stop |
 | `gripper` | Actuator | Franka Hand opening, grasp, calibration, and stop |
+| `teleop_control` | Actuator | Unified 1 kHz Cartesian-velocity teleop (currently PS5 DualSense `data/teleop-gamepad` + Franka Hand) |
 | `ext_camera` | Sensor | RGB, depth, or left near-infrared from a selected RealSense |
 
 ## PNP Teach
@@ -159,6 +160,19 @@ margin and rejects trajectories exceeding the 120 s motion budget. Joint
 limits do not model obstacles in the workcell.
 
 `joint_states` publishes joint feedback for monitoring.
+
+## Teleop Control (`teleop_control`)
+
+`teleop_control` is FR3's unified teleoperation actuator card. It currently consumes the unified `motus.teleop.command/1` gamepad modality (`kind: "gamepad"`, `format: "data/teleop-gamepad"`, topic `/teleop/gamepad`, `BEST_EFFORT + KEEP_LAST(1) + VOLATILE`) from `sony/dualsense` (`teleop_device`) and drives single-arm or dual-arm FR3 + Franka Hand at 1 kHz using `libfranka` `CartesianVelocities` under the shared single-owner `RobotSession` motion lock. Future VR (`data/teleop-cmd`) teleop will extend this same card.
+
+- **Deadman & arm routing**: hold `L1` (`deadman_left`) for left arm, `R1` (`deadman_right`) for right arm (in single-arm mode either `L1` or `R1` engages). Releasing deadman or missing packets for > 150 ms ramps velocity smoothly to zero and exits control cleanly via `franka::MotionFinished`.
+- **Axes (base frame)**: `ly` -> `+vx`, `lx` -> `-vy`, `(r2 - l2)` -> `+vz/-vz`; `dpad_x` -> `wx` (roll), `ry` -> `wy` (pitch), `rx` -> `wz` (yaw).
+- **Safety threshold basis** *(initial conservative estimates pending FR3 real-hardware validation)*:
+  - **150 ms watchdog**: 7.5 missed frames at the 50 Hz DualSense publish rate.
+  - **Speed limits**: default `0.08 m/s` linear and `0.35 rad/s` angular (desktop fine positioning); hold `boost` (`L3`/`R3`) or press `triangle` to toggle up to `0.18 m/s` / `0.65 rad/s` (coarse repositioning), hard-clamped strictly below the native C++ `0.25 m/s` and `0.80 rad/s` ceilings (ISO/TS 15066 low-speed human-proximity ceiling).
+  - **Slew-rate limits**: `0.8 m/s²` linear and `2.5 rad/s²` angular (<= 320 ms smooth ramp-down from max velocity without triggering libfranka reflexes).
+- **Franka Hand**: rising edge of `cross` toggles open/close (`circle` open, `square` close) asynchronously without stalling the velocity feed. Completed grasps preserve holding force across teleop stop/re-arm cycles; active gripper worker threads are joined cleanly before session release.
+- **Emergency stop**: pressing `ps` immediately stops all active arms and latches an abort state until `start` is called again.
 
 ## Franka Hand
 

@@ -1,0 +1,14 @@
+id: sony-dualsense-driver
+name: Sony DualSense PS5 Controller
+category: driver
+hardware_provider: sony
+hardware_model: dualsense
+image_name: sony-dualsense
+port: 15752
+mcp_port: 15752
+mcp_url: "http://localhost:15752/mcp"
+description: "Universal Sony DualSense (PS5) teleop input driver publishing motus.teleop.command/1 (data/teleop-gamepad) over ROS2."
+build_context_extras:
+  - ../../common
+cards:
+  - { name: teleop_device, type: sensor }

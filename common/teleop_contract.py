@@ -10,7 +10,9 @@ from __future__ import annotations
 import copy
 import json
 import math
+from pathlib import Path
 import re
+import socket
 
 COMMAND_SCHEMA = "motus.teleop.command/1"
 FEEDBACK_SCHEMA = "motus.teleop.feedback/1"
@@ -18,11 +20,31 @@ COMMAND_FORMAT = "data/teleop-cmd"
 FEEDBACK_FORMAT = "data/teleop-state"
 COMMAND_TOPIC = "/teleop/command"
 STATE_TOPIC = "/teleop/state"
+GAMEPAD_KIND = "gamepad"
+GAMEPAD_FORMAT = "data/teleop-gamepad"
+GAMEPAD_TOPIC = "/teleop/gamepad"
 TRACKING_FRAME = "tracking_x_forward_y_left_z_up"
 MAX_INPUT_AGE_NS = 300_000_000
+# 150 ms = 7.5 missed frames at the 50 Hz DualSense publish rate (initial
+# conservative estimate pending FR3 real-hardware validation).
+MAX_GAMEPAD_AGE_NS = 150_000_000
 MAX_OPERATION_AGE_NS = 5_000_000_000
 MAX_FEEDBACK_AGE_NS = 1_000_000_000
 MAX_WIRE_BYTES = 65_536
+GAMEPAD_AXES = ("lx", "ly", "rx", "ry", "l2", "r2", "dpad_x", "dpad_y")
+GAMEPAD_BUTTONS = (
+    "cross",
+    "circle",
+    "triangle",
+    "square",
+    "l1",
+    "r1",
+    "l3",
+    "r3",
+    "options",
+    "create",
+    "ps",
+)
 ACTIONS = frozenset({"begin", "finish", "stop", "calibrate"})
 TERMINAL_RECEIPTS = frozenset({"completed", "failed"})
 _TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -256,4 +278,108 @@ def validate_feedback(value, *, instance_id, clock_id, now_ns,
             raise ValueError("invalid_receipt")
         if receipt.get("error") is not None:
             _text(receipt["error"], "receipt_error", maximum=1024)
+    return copy.deepcopy(value)
+
+
+def host_clock_id():
+    """Return a stable host boot clock identifier shared by same-host drivers."""
+    boot_id = Path("/proc/sys/kernel/random/boot_id")
+    try:
+        text = boot_id.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    except OSError:
+        pass
+    return f"host-{socket.gethostname() or 'local'}"
+
+
+def build_gamepad_input(
+    *,
+    instance_id,
+    device_id,
+    clock_id,
+    sequence,
+    connection_epoch,
+    received_monotonic_ns,
+    last_event_monotonic_ns,
+    connected,
+    active,
+    deadman_left,
+    deadman_right,
+    boost,
+    axes,
+    buttons,
+    space_epoch=0,
+):
+    """Build a `motus.teleop.command/1` (`kind: "gamepad"`) payload."""
+    if not isinstance(axes, dict) or not isinstance(buttons, dict):
+        raise ValueError("invalid_gamepad_controls")
+    controls = {
+        "axes": {
+            name: {"available": True, "value": [float(_number(axes.get(name), f"axis_{name}", lower=-1, upper=1))]}
+            for name in GAMEPAD_AXES
+        },
+        "buttons": {
+            name: {"available": True, "pressed": buttons.get(name)}
+            for name in GAMEPAD_BUTTONS
+        },
+    }
+    return {
+        "schema": COMMAND_SCHEMA,
+        "kind": GAMEPAD_KIND,
+        "instance_id": instance_id,
+        "device_id": device_id,
+        "clock_id": clock_id,
+        "sequence": sequence,
+        "connection_epoch": connection_epoch,
+        "space_epoch": space_epoch,
+        "received_monotonic_ns": received_monotonic_ns,
+        "last_event_monotonic_ns": last_event_monotonic_ns,
+        "connected": connected,
+        "active": active,
+        "deadman_left": deadman_left,
+        "deadman_right": deadman_right,
+        "boost": boost,
+        "controls": controls,
+    }
+
+
+def validate_gamepad_input(value, *, clock_id, now_ns, instance_id=None,
+                           max_age_ns=MAX_GAMEPAD_AGE_NS):
+    """Validate a `motus.teleop.command/1` (`kind: "gamepad"`) frame."""
+    _wire(value)
+    if value.get("schema") != COMMAND_SCHEMA or value.get("kind") != GAMEPAD_KIND:
+        raise ValueError("invalid_gamepad_schema")
+    if (instance_id is not None
+            and canonical_instance(value.get("instance_id")) != canonical_instance(instance_id)):
+        raise ValueError("input_binding_mismatch")
+    _identity(value, clock_id=clock_id)
+    _integer(value.get("last_event_monotonic_ns"), "last_event_monotonic_ns")
+    _fresh(value["received_monotonic_ns"], now_ns, max_age_ns)
+    for flag in ("connected", "active", "deadman_left", "deadman_right", "boost"):
+        if type(value.get(flag)) is not bool:
+            raise ValueError("invalid_" + flag)
+    controls = validate_controls(value.get("controls"))
+    axes = controls.get("axes", {})
+    buttons = controls.get("buttons", {})
+    if set(axes.keys()) != set(GAMEPAD_AXES):
+        raise ValueError("invalid_gamepad_axes")
+    for name in GAMEPAD_AXES:
+        entry = axes[name]
+        if entry["available"] is not True:
+            raise ValueError("invalid_gamepad_axes")
+        vec = entry["value"]
+        if len(vec) != 1:
+            raise ValueError("invalid_gamepad_axes")
+        val = vec[0]
+        if name in ("l2", "r2") and not 0.0 <= val <= 1.0:
+            raise ValueError("invalid_trigger_range")
+        if name in ("dpad_x", "dpad_y") and val not in (-1, 0, 1):
+            raise ValueError("invalid_dpad_value")
+    if set(buttons.keys()) != set(GAMEPAD_BUTTONS):
+        raise ValueError("invalid_gamepad_buttons")
+    for name in GAMEPAD_BUTTONS:
+        entry = buttons[name]
+        if entry["available"] is not True or type(entry.get("pressed")) is not bool:
+            raise ValueError("invalid_gamepad_buttons")
     return copy.deepcopy(value)
