@@ -322,6 +322,23 @@ def compute_twist(axes, *, boost_active, linear_speed=DEFAULT_LIN_SPEED,
     )
 
 
+def _cfg_num(cfg, key, default, low, high, *, integer=False):
+    value = cfg.get(key, default)
+    if (type(value) is bool or not isinstance(value, (int, float))
+            or not math.isfinite(value) or (integer and type(value) is not int)):
+        raise ValueError(f'{key} must be a finite {"integer" if integer else "number"}')
+    if not low <= value <= high:
+        raise ValueError(f'{key} must be in [{low}, {high}]')
+    return int(value) if integer else float(value)
+
+
+def _cfg_bool(cfg, key, default=False):
+    value = cfg.get(key, default)
+    if type(value) is not bool:
+        raise ValueError(f'{key} must be a boolean')
+    return value
+
+
 class TeleopControl:
     def __init__(self, ros2, config, runtime=None):
         self.ros = ros2
@@ -334,28 +351,32 @@ class TeleopControl:
         self.bounds = config.get('joint_limits_deg')
         self.grip = config.get('gripper_limits_mm', [0, 70])
         cfg = config.get('teleop_control') or {}
+        if not isinstance(cfg, dict):
+            raise ValueError('teleop_control config must be a mapping')
         side = str(cfg.get('deadman_side', 'any')).strip().lower()
         if side not in ('any', 'left', 'right'):
             raise ValueError("deadman_side must be 'any', 'left', or 'right'")
         self.deadman_side = side
-        self.tip_offset_z_m = float(cfg.get('tip_offset_z_m', TIP_OFFSET_Z_M))
-        self.lin_speed = min(MAX_LIN_SPEED, max(0.01, float(cfg.get('linear_speed_m_s', DEFAULT_LIN_SPEED))))
-        self.ang_speed = min(MAX_ANG_SPEED, max(0.05, float(cfg.get('angular_speed_rad_s', DEFAULT_ANG_SPEED))))
-        self.boost_lin = min(MAX_LIN_SPEED, max(self.lin_speed, float(cfg.get('boost_linear_m_s', DEFAULT_BOOST_LIN))))
-        self.boost_ang = min(MAX_ANG_SPEED, max(self.ang_speed, float(cfg.get('boost_angular_rad_s', DEFAULT_BOOST_ANG))))
-        self.lin_accel = max(0.05, float(cfg.get('max_linear_accel_m_s2', DEFAULT_LIN_ACCEL)))
-        self.ang_accel = max(0.2, float(cfg.get('max_angular_accel_rad_s2', DEFAULT_ANG_ACCEL)))
-        self.hardware_rate_hz = min(50.0, max(5.0, float(cfg.get('hardware_rate_hz', DEFAULT_HW_RATE_HZ))))
-        self.speed_percent = int(min(10, max(1, int(cfg.get('speed_percent', DEFAULT_SPEED_PERCENT)))))
-        self.max_hw_step_deg = min(5.0, max(0.1, float(cfg.get('max_hardware_step_deg', DEFAULT_MAX_HW_STEP_DEG))))
-        self.max_tracking_err_deg = max(0.5, float(cfg.get('max_tracking_error_deg', DEFAULT_MAX_TRACKING_ERR_DEG)))
-        self.hardware_gripper_enabled = bool(cfg.get('hardware_gripper_enabled', False))
-        self.gripper_torque_nm = min(1.0, max(0.05, float(cfg.get('gripper_torque_nm', DEFAULT_GRIPPER_TORQUE_NM))))
+        self.tip_offset_z_m = _cfg_num(cfg, 'tip_offset_z_m', TIP_OFFSET_Z_M, 0.0, 0.30)
+        self.lin_speed = _cfg_num(cfg, 'linear_speed_m_s', DEFAULT_LIN_SPEED, 0.01, MAX_LIN_SPEED)
+        self.ang_speed = _cfg_num(cfg, 'angular_speed_rad_s', DEFAULT_ANG_SPEED, 0.05, MAX_ANG_SPEED)
+        self.boost_lin = _cfg_num(cfg, 'boost_linear_m_s', DEFAULT_BOOST_LIN, self.lin_speed, MAX_LIN_SPEED)
+        self.boost_ang = _cfg_num(cfg, 'boost_angular_rad_s', DEFAULT_BOOST_ANG, self.ang_speed, MAX_ANG_SPEED)
+        self.lin_accel = _cfg_num(cfg, 'max_linear_accel_m_s2', DEFAULT_LIN_ACCEL, 0.05, 5.0)
+        self.ang_accel = _cfg_num(cfg, 'max_angular_accel_rad_s2', DEFAULT_ANG_ACCEL, 0.2, 10.0)
+        self.hardware_rate_hz = _cfg_num(cfg, 'hardware_rate_hz', DEFAULT_HW_RATE_HZ, 5.0, 50.0)
+        self.speed_percent = _cfg_num(cfg, 'speed_percent', DEFAULT_SPEED_PERCENT, 1, 10, integer=True)
+        self.max_hw_step_deg = _cfg_num(cfg, 'max_hardware_step_deg', DEFAULT_MAX_HW_STEP_DEG, 0.1, 5.0)
+        self.max_tracking_err_deg = _cfg_num(cfg, 'max_tracking_error_deg', DEFAULT_MAX_TRACKING_ERR_DEG, 0.5, 20.0)
+        self.hardware_gripper_enabled = _cfg_bool(cfg, 'hardware_gripper_enabled', False)
+        self.gripper_torque_nm = _cfg_num(cfg, 'gripper_torque_nm', DEFAULT_GRIPPER_TORQUE_NM, 0.05, 1.0)
         ws = cfg.get('workspace') or {}
-        self.z_min_m = float(ws.get('z_min_m', DEFAULT_Z_MIN_M))
-        self.r_min_m = max(0.0, float(ws.get('r_min_m', DEFAULT_R_MIN_M)))
-        self.r_max_m = max(self.r_min_m + 0.05, float(ws.get('r_max_m', DEFAULT_R_MAX_M)))
-        self.joint_margin_deg = max(0.0, float(ws.get('joint_margin_deg', DEFAULT_JOINT_MARGIN_DEG)))
+        if not isinstance(ws, dict):
+            raise ValueError('teleop_control.workspace must be a mapping')
+        self.z_min_m = _cfg_num(ws, 'z_min_m', DEFAULT_Z_MIN_M, -0.2, 0.5)
+        self.r_min_m = _cfg_num(ws, 'r_min_m', DEFAULT_R_MIN_M, 0.0, 0.4)
+        self.r_max_m = _cfg_num(ws, 'r_max_m', DEFAULT_R_MAX_M, self.r_min_m + 0.05, 0.70)
+        self.joint_margin_deg = _cfg_num(ws, 'joint_margin_deg', DEFAULT_JOINT_MARGIN_DEG, 0.0, 20.0)
         self._kin = _PiperKinematics(tip_offset_z_m=self.tip_offset_z_m) if self.bounds else None
         if self.bounds:
             self._lo_rad, self._hi_rad = _soft_bounds_rad(self.bounds, self.joint_margin_deg)
@@ -421,6 +442,7 @@ class TeleopControl:
                              'description': 'Confirm exclusive operator control of the arm'},
         })
         schema.update({
+            'additionalProperties': False,
             'x-resource': 'arm',
             'x-is-dangerous': True,
             'x-hooks': {h: {'action': 'disarm'} for h in ('on_interrupt_motion', 'on_interrupt_all')},
@@ -480,7 +502,11 @@ class TeleopControl:
                 if self._hw_thread is not None and self._hw_thread.is_alive():
                     raise RuntimeError('Hardware teleoperation is already active.')
             self.runtime.require_motion_permission()
+            if self.runtime.gate.locked():
+                raise RuntimeError(f'Arm is currently busy with {self.runtime.active_card or "another operation"}.')
             with self.lock:
+                if self.state == 'preview':
+                    self._block('release_required')
                 self._hw_cancel.clear()
                 self._hw_state = 'arming'
                 self._hw_reason = None
@@ -657,11 +683,13 @@ class TeleopControl:
             driver._gripper_command(target_width, self.gripper_torque_nm)
 
     def stop(self):
+        with self.lock:
+            was_unconfirmed = self._hw_state == 'stop_unconfirmed'
         self.disarm()
         with self.lock:
             node, self.node = self.node, None
             self._reset(reset_gripper=False)
-            if self._hw_thread is None or not self._hw_thread.is_alive():
+            if was_unconfirmed and (self._hw_thread is None or not self._hw_thread.is_alive()):
                 self._hw_state = 'disarmed'
                 self._hw_hold_error = None
         if node is not None:
@@ -818,7 +846,9 @@ class TeleopControl:
     def dispatch(self, action, args):
         if action == 'stop':
             self.stop()
-            return {'state': 'idle', 'dry_run': True, 'hardware_state': self._hw_state}
+            with self.lock:
+                return {'state': 'idle', 'dry_run': True, 'hardware_state': self._hw_state,
+                        'hold_error': self._hw_hold_error}
         if action == 'arm':
             return self._arm(args)
         if action == 'disarm':

@@ -5,7 +5,7 @@ can_interface: can0
 data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
 teleop_control:
-  enabled: false  # Gamepad preview only; no hardware output.
+  enabled: false  # Opt-in gamepad teleop (dry-run by default; explicit arm required for CAN motion).
 # Deployment may narrow these limits; SDK limits always apply as well.
 joint_limits_deg:
   - [-150, 150]

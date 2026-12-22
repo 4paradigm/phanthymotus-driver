@@ -299,6 +299,7 @@ def test_hardware_arm_requires_confirmations_permission_and_idle_gate(monkeypatc
     try:
         tool_def = env.card.get_tool()
         schema = tool_def['inputSchema']
+        assert schema['additionalProperties'] is False
         assert schema['x-resource'] == 'arm'
         assert schema['x-is-dangerous'] is True
         assert schema['x-hooks']['on_interrupt_motion'] == {'action': 'disarm'}
@@ -550,3 +551,77 @@ def test_tip_offset_zero_selects_joint6_flange(monkeypatch):
         assert card._kin._tip[2, 3] == 0.0
     finally:
         bundle.stop_all()
+
+
+def test_hardware_stop_during_active_motion_preserves_stop_unconfirmed(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.feed(True, {'ly': 1.0})
+        _wait_info(env, lambda s: s['applied_frames'] >= 2)
+
+        def fail_joint_ctrl(*target):
+            raise RuntimeError('CAN bus lost during stop')
+
+        monkeypatch.setattr(env.sdk, 'JointCtrl', fail_joint_ctrl)
+        stopped = env.bundle.dispatch(pad.NAME, {'action': 'stop'})
+        assert stopped['hardware_state'] == 'stop_unconfirmed'
+        assert 'CAN bus lost' in stopped['hold_error']
+
+        env.bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad'})
+        with pytest.raises(RuntimeError, match='stop_unconfirmed|unconfirmed'):
+            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+
+        cleared = env.bundle.dispatch(pad.NAME, {'action': 'stop'})
+        assert cleared['hardware_state'] == 'disarmed'
+        assert cleared['hold_error'] is None
+    finally:
+        env.cleanup()
+
+
+def test_hardware_arm_requires_deadman_release_if_already_held_and_rejects_busy_gate(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        # Busy runtime gate must reject arm synchronously.
+        with env.runtime.operation('arm_control', 'move'):
+            with pytest.raises(RuntimeError, match='busy'):
+                env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+
+        # Enter active dry-run preview with deadman held, then arm.
+        env.feed(False)
+        assert env.feed(True, {'ly': 1.0})['state'] == 'preview'
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        armed = _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        assert armed['state'] == 'release_required'
+
+        # Continuing to hold deadman without releasing must NOT move hardware.
+        env.feed(True, {'ly': 1.0})
+        time.sleep(0.08)
+        assert [c for c in env.sdk.calls if c[0] == 'joints'] == []
+
+        # Releasing once then pressing deadman resumes streaming cleanly.
+        assert env.feed(False)['state'] == 'ready'
+        env.feed(True, {'ly': 1.0})
+        streamed = _wait_info(env, lambda s: s['hardware_state'] == 'streaming' and s['applied_frames'] >= 2)
+        assert streamed['applied_frames'] >= 2
+    finally:
+        env.cleanup()
+
+
+@pytest.mark.parametrize('bad_cfg', [
+    {'hardware_gripper_enabled': 'false'},
+    {'tip_offset_z_m': -0.05},
+    {'tip_offset_z_m': 0.5},
+    {'linear_speed_m_s': float('nan')},
+    {'linear_speed_m_s': True},
+    {'speed_percent': True},
+    {'speed_percent': 2.5},
+    {'workspace': {'z_min_m': float('inf')}},
+])
+def test_invalid_teleop_config_rejected(bad_cfg):
+    config = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
+    config = {**config, 'teleop_control': {**config['teleop_control'], **bad_cfg}}
+    with pytest.raises(ValueError):
+        pad.TeleopControl(SimpleNamespace(ctx_core=object(), executor_core=Mock()), config)
