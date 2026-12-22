@@ -1714,8 +1714,15 @@ class KuavoBundle:
                                 and handoff.get('software_estop') is False
                                 and handoff.get('velocity_source') == 'nav_mpc_move_base'):
                             self._upper_route_key = key
-            self._prewarm_error = None
-            self._prewarm_retry_at = 0.0
+            with self.tracker.lock:
+                ready = (self._upper_route_key == key
+                         and self.upper_bridge.info().get('state') == 'ready')
+            if ready:
+                self._prewarm_error = None
+                self._prewarm_retry_at = 0.0
+            else:
+                self._prewarm_error = 'upper_handoff_unconfirmed'
+                self._prewarm_retry_at = time.monotonic() + 5.0
         except Exception as exc:
             # Best-effort pre-warm; start_motion() still enforces full guarded path.
             self._prewarm_error = f'{type(exc).__name__}: {exc}'[:200]
