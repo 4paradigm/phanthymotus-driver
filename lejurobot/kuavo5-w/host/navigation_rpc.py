@@ -690,7 +690,7 @@ if __name__ == '__main__':
     except Exception as exc:
         # A completed rejection/feedback failure can be stopped and retried.
         # A ROS transport failure may leave the controller service executing.
-        if isinstance(request, dict) and request.get('operation') in ('prepare', 'remote_ready', 'upper_handoff'):
+        if isinstance(request, dict) and request.get('operation') in ('prepare', 'upper_handoff'):
             result = {'success': False, 'stage': request.get('_preparation_stage', 'validate_runtime'),
                       'error_code': rpc_error_code(exc),
                       'delivery_uncertain': bool(

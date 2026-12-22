@@ -1,7 +1,7 @@
 """Single-source-of-truth chassis control coordinator for Kuavo 5-W.
 
-Consolidates mode derivation, upper-velocity handoff, idle prewarm, explicit
-operator remote enable, and H12 remote return decisions that were previously
+Consolidates mode derivation, upper-velocity handoff, idle prewarm, first-boot
+remote handoff, and H12 remote return decisions that were previously
 scattered across device.py, controlled_spatial.py, upper_velocity_bridge.py,
 boot_remote.py, and base_servo.py.
 """

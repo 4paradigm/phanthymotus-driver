@@ -1,7 +1,6 @@
 """Driver-leased upper-to-chassis velocity bridge for Kuavo 5-W."""
 import json
 import os
-from pathlib import Path
 import select
 import threading
 import time
