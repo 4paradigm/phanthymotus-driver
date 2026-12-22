@@ -1764,7 +1764,7 @@ def build_plugins(config, namespace=None, ros2=None):
                         FrontDepthPlugin(config, namespace or "", nodes)])
     # Outside the pro gate on purpose: camera_rtsp and the four camera cards
     # exist on both variants, and this card only archives the front lane.
-    if (config.get("vision_capture") or {}).get("enabled", True):
+    if (config.get("vision_capture") or {}).get("enabled", False):
         from deep_robotics.s10_pro.vision_capture import S10VisionCapturePlugin
         plugins.append(S10VisionCapturePlugin(config, nodes))
     return plugins

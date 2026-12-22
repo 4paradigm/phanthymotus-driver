@@ -99,8 +99,9 @@ class CoreBridge:
             try:
                 tap(message)
             except Exception as exc:
-                count = self._tap_failures.get(lane, 0) + 1
-                self._tap_failures[lane] = count
+                with self._taps_lock:
+                    count = self._tap_failures.get(lane, 0) + 1
+                    self._tap_failures[lane] = count
                 if _should_log_failure(count):
                     print(f"[dds-bridge] tap failed lane={lane} count={count}: {exc!r}", flush=True)
 

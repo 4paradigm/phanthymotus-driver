@@ -85,6 +85,11 @@ PROPERTIES = {
 }
 
 
+def unconfigured_lane_message(what):
+    """Why acquire_camera returned False, for the photo and the recording path."""
+    return f"前置相机 {LANE} 未配置 RTSP 流或媒体拉流未开启，无法{what}"
+
+
 def _owner_token():
     """A camera owner name unique to one photo or one recording."""
     return f"{OWNER}:{uuid4().hex[:12]}"
@@ -137,8 +142,7 @@ class _FrontFrames:
                 # a frame that can never come would misreport a config error
                 # as a slow stream.
                 if acquire(LANE, owner) is False:
-                    raise sa.FrameUnavailable(
-                        f"前置相机 {LANE} 未配置 RTSP 流或媒体拉流未开启，无法获取画面")
+                    raise sa.FrameUnavailable(unconfigured_lane_message("获取画面"))
                 held = True
             deadline = self._clock() + self._wait_s
             while True:
@@ -177,16 +181,13 @@ class _OneShotFrames:
     def __init__(self, source):
         self._source = source
         self.frame = None
-        self._taken = False
 
     def take_frame(self):
-        if self._taken:
-            raise sa.FrameUnavailable("frame already consumed")
-        self._taken = True
         self.frame = self._source.take_frame()
         return self.frame
 
     def frame_info(self):
+        # Required by sa.FrameSource; save_photo itself only calls take_frame.
         return self._source.frame_info()
 
 

@@ -33,10 +33,10 @@ from common import snapshot_archive as sa
 
 try:  # package import in the image; flat import in the offline tests
     from .media_collect import RATE, RecordingError, collect, looks_like_jpeg
-    from .vision_capture import AUDIO_LANE, LANE as VIDEO_LANE
+    from .vision_capture import AUDIO_LANE, LANE as VIDEO_LANE, unconfigured_lane_message
 except ImportError:  # pragma: no cover - flat import for offline tests
     from media_collect import RATE, RecordingError, collect, looks_like_jpeg
-    from vision_capture import AUDIO_LANE, LANE as VIDEO_LANE
+    from vision_capture import AUDIO_LANE, LANE as VIDEO_LANE, unconfigured_lane_message
 
 ENCODE_TIMEOUT_S = 30
 MAX_QUEUE_ITEMS = 1024
@@ -51,17 +51,16 @@ def ffmpeg_executable():
 class InputBuffer:
     """Bounded queue between the bridge taps and the collector thread."""
 
-    def __init__(self, clock_ns=time.time_ns):
+    def __init__(self):
         self.condition = threading.Condition()
         self.items = deque()
         self.bytes = 0
         self.error = None
         self.closed = False
-        self._clock_ns = clock_ns
 
     def put(self, kind, stamp_ns, data):
         received = time.monotonic()
-        age = (self._clock_ns() - stamp_ns) / 1e9
+        age = (time.time_ns() - stamp_ns) / 1e9
         with self.condition:
             if self.closed or self.error:
                 return
@@ -240,9 +239,7 @@ def record_av(host, session, *, collect_audio=True, audio_meta=None):
             # start_timeout_s for a frame that cannot come would misreport a
             # config error as a slow stream.
             if host.acquire_camera() is False:
-                raise RecordingError(
-                    "CAMERA_UNAVAILABLE",
-                    f"前置相机 {VIDEO_LANE} 未配置 RTSP 流或媒体拉流未开启，无法录像")
+                raise RecordingError("CAMERA_UNAVAILABLE", unconfigured_lane_message("录像"))
             camera_held = True
         host.add_tap(VIDEO_LANE, on_video)
         taps.append((VIDEO_LANE, on_video))

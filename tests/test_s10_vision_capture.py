@@ -230,6 +230,11 @@ def test_card_is_off_by_default_and_registers_when_enabled(monkeypatch):
     config["vision_capture"]["enabled"] = True
     assert names_of(device.build_plugins(config)).count("vision_capture") == 1
 
+    # The code default fails closed too: an older or hand-kept config with no
+    # vision_capture block must not register the card.
+    del config["vision_capture"]
+    assert "vision_capture" not in names_of(device.build_plugins(config))
+
 
 def test_dockerfile_installs_the_encoders():
     # Module copies are checked by tests/test_dockerfile_copies.py (import graph);
