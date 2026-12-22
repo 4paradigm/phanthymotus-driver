@@ -81,6 +81,11 @@ def ros_stubs(monkeypatch):
     rclpy_qos.QoSProfile = _FakeQoS
     rclpy_qos.ReliabilityPolicy = _FakePolicy
     rclpy_qos.HistoryPolicy = _FakePolicy
+    rclpy_publisher = types.ModuleType("rclpy.publisher")
+    rclpy_publisher.Publisher = object
+    rclpy_serialization = types.ModuleType("rclpy.serialization")
+    rclpy_serialization.serialize_message = lambda m: b""
+    rclpy_serialization.deserialize_message = lambda b, t: t()
     sensor_msgs = types.ModuleType("sensor_msgs")
     sensor_msgs_msg = types.ModuleType("sensor_msgs.msg")
     sensor_msgs_msg.JointState = _FakeJointState
@@ -90,6 +95,8 @@ def ros_stubs(monkeypatch):
         "rclpy": rclpy,
         "rclpy.node": rclpy_node,
         "rclpy.qos": rclpy_qos,
+        "rclpy.publisher": rclpy_publisher,
+        "rclpy.serialization": rclpy_serialization,
         "sensor_msgs": sensor_msgs,
         "sensor_msgs.msg": sensor_msgs_msg,
     }.items():

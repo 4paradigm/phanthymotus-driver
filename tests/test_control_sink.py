@@ -721,16 +721,26 @@ def test_velocity_limit_tolerates_single_burst_jitter_when_opted_in_only():
     clock.advance(14)
     pos += 0.014
     assert sink.submit(message(clock, [pos, 0.0], seq=23)).verdict is Verdict.APPLIED
+    # Repeating 33/50/16 ms nominal-30 Hz jitter pattern at 0.85x speed -> ACCEPTED
+    seq_n = 23
+    for dt_ms in (33, 50, 16, 33, 50, 17, 33):
+        clock.advance(dt_ms)
+        seq_n += 1
+        pos += 0.014
+        assert sink.submit(message(clock, [pos, 0.0], seq=seq_n)).verdict is Verdict.APPLIED
 
     # Buggy upstream blasts +0.014 rad every 10 ms -> sustained 1.4 rad/s MUST be rejected!
-    clock.advance(10)
-    pos += 0.014
-    sink.submit(message(clock, [pos, 0.0], seq=24))
-    clock.advance(10)
-    pos += 0.014
-    burst_over = sink.submit(message(clock, [pos, 0.0], seq=25))
-    assert burst_over.verdict is Verdict.REJECTED
-    assert "would move at" in burst_over.reason
+    rejected = False
+    for _ in range(4):
+        clock.advance(10)
+        seq_n += 1
+        pos += 0.014
+        out = sink.submit(message(clock, [pos, 0.0], seq=seq_n))
+        if out.verdict is Verdict.REJECTED:
+            assert "would move at" in out.reason
+            rejected = True
+            break
+    assert rejected is True
 
 
 # ── 7. force-torque abort ────────────────────────────────────────────────────

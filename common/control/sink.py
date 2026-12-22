@@ -744,20 +744,20 @@ class ControlSink:
             # Transport jitter (e.g. cross-container socket bridge) can deliver two
             # consecutive nominal-rate frames closer than `1 / expected_hz`. Checking
             # immediate delta against `nom_dt` catches single huge jumps immediately,
-            # while checking total displacement against the most recent sample at least
-            # `nom_dt` old (or oldest sample if all are younger) rejects sustained
-            # overspeed bursts on the very next frame.
+            # while checking total displacement over a ~2.5-tick (~80-100 ms) window
+            # tolerates isolated 50/16 ms jitter pairs while rejecting sustained overspeed.
             checks: list[tuple[tuple[float, ...], float]] = [(self._last_values, nom_dt)]
+            window_s = max(0.08, 2.5 * nom_dt)
             anchor = None
             for ts_h, vals_h in reversed(self._apply_history):
                 span_s = (now - ts_h) / 1000.0
-                if span_s >= nom_dt:
+                if span_s >= window_s:
                     anchor = (vals_h, span_s)
                     break
             if anchor is None and self._apply_history:
                 ts_0, vals_0 = self._apply_history[0]
                 if ts_0 < self._last_apply_ms:
-                    anchor = (vals_0, max((now - ts_0) / 1000.0, nom_dt))
+                    anchor = (vals_0, max((now - ts_0) / 1000.0, window_s))
             if anchor is not None:
                 checks.append(anchor)
         else:

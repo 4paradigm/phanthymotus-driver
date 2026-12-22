@@ -104,7 +104,9 @@ def build_descriptor(
     lower, upper = _arm_limits_rad()
     max_vel = [float(arm_speed)] * DOF
     period = 1.0 / float(expected_hz)
-    max_delta = [round(v * period, 6) for v in max_vel]
+    # Floor (never round up) to 6 decimals so `max_delta / period <= max_vel` holds strictly
+    # when ControlSink._clamp_step clamps to max_delta_per_step.
+    max_delta = [math.floor(v * period * 1_000_000.0) / 1_000_000.0 for v in max_vel]
 
     raw = {
         "control_interface": "motus.control/1",
