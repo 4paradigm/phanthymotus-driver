@@ -759,11 +759,7 @@ def make_handler():
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        reply = {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
-                        # Let tools opt into MCP error reporting without changing other cards.
-                        if isinstance(result, dict) and result.get("isError") is True:
-                            reply["isError"] = True
-                        ok(reply)
+                        ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

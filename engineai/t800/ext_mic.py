@@ -15,11 +15,11 @@ from dataclasses import dataclass, field
 _FORMAT = "audio/pcm-16k"
 _FRAME_BYTES = 1024  # 512 mono samples, S16_LE
 _FRAME_NS = 32_000_000
-_PROBE_SEC = 1.5
+_PROBE_SEC = 1.5  # Estimated startup discovery budget, independent of the list cache.
 _LIST_TIMEOUT_SEC = 0.6
 _LIST_TTL_SEC = 3.0
 _MUTE_SEC = 0.6  # Three restore calls plus pipe teardown share the 4.5 s stop join.
-_FIRST_FRAME_SEC = 3.0
+_FIRST_FRAME_SEC = 3.0  # Estimated limit for both startup and gaps between complete frames.
 
 
 def _usb_inputs(text: str) -> dict[str, dict]:
@@ -106,12 +106,14 @@ def _frames(audio, events, source_id: int, cancel: threading.Event):
 @contextmanager
 def _output(ros2, suffix, topic):
     from audio_msgs.msg import AudioChunk
-    from device import _BEST_EFFORT
     from rclpy.node import Node
+    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
     node = Node(f"t800_ext_mic_{suffix}", context=ros2.ctx_core)
     try:
-        publisher = node.create_publisher(AudioChunk, topic, _BEST_EFFORT)
+        qos = QoSProfile(depth=3, history=HistoryPolicy.KEEP_LAST,
+                         reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE)
+        publisher = node.create_publisher(AudioChunk, topic, qos)
 
         def publish(frame):
             msg = AudioChunk()
@@ -132,6 +134,7 @@ def _output(ros2, suffix, topic):
 class _Capture:
     device: str
     auto_unmute: bool = False
+    pending_restart: bool = False
     restore_error: str = ""
     cancel: threading.Event = field(default_factory=threading.Event)
     ready: threading.Event = field(default_factory=threading.Event)
@@ -143,7 +146,7 @@ class _Capture:
 
 
 def _error(message):
-    return {"state": "error", "error": message, "message": message, "isError": True}
+    return {"state": "error", "error": message, "message": message}
 
 
 class ExtMicPlugin:
@@ -211,13 +214,13 @@ class ExtMicPlugin:
             },
             "configSchema": {"type": "object", "properties": {
                 "device_index": {
-                    "type": "string", "scope": "instance", "description": "T800 USB 音频输入",
+                    "type": "string", "scope": "instance", "description": "T800 USB 音频输入，运行中更改后下次启动生效。",
                     "oneOf": options or [{"const": "", "title": "未检测到 USB 麦克风"}],
                 },
                 "auto_unmute": {
                     "type": "boolean", "scope": "instance", "default": False,
                     "title": "启动时自动解除静音",
-                    "description": "临时解除所选麦克风的系统静音，停止后恢复。其他使用该音源的程序也能听到声音。",
+                    "description": "下次启动时临时解除所选麦克风的系统静音，停止后恢复。其他使用该音源的程序也能听到声音。",
                 },
             }},
             "topic_in": [], "topic_out": [{"format": _FORMAT, "desc": "外接麦克风音频"}],
@@ -248,6 +251,7 @@ class ExtMicPlugin:
                 "available_devices": list(self._devices.values()),
                 "device_index": cap.device if cap else self._selection.get(key, self._selection.get("", "")),
                 "auto_unmute": cap.auto_unmute if cap else self._auto_unmute.get(key, False),
+                "pending_restart": bool(cap and cap.pending_restart),
                 "chunks_published": cap.chunks if cap else 0,
                 "age_sec": time.monotonic() - cap.last_frame if cap and cap.last_frame else None,
                 "active_instances": [k for k, c in self._captures.items() if c.thread.is_alive()],
@@ -259,7 +263,7 @@ class ExtMicPlugin:
                 result["error"] = cap.error
             return result
 
-    def _muted(self, cap, source_id):
+    def _mute_state(self, cap, source_id):
         # The same USB device name can be reused after a disconnect.
         devices = _discover(timeout=_MUTE_SEC)
         with self._lock:
@@ -274,9 +278,9 @@ class ExtMicPlugin:
 
     def _restore_mute(self, cap, source_id):
         try:
-            if not self._muted(cap, source_id):
+            if not self._mute_state(cap, source_id):
                 _pactl("set-source-mute", str(source_id), "1")
-                if not self._muted(cap, source_id):
+                if not self._mute_state(cap, source_id):
                     raise RuntimeError("source is still unmuted")
         except Exception as exc:
             cap.restore_error = f"Could not restore USB microphone mute: {exc}"
@@ -303,7 +307,9 @@ class ExtMicPlugin:
                        for c in self._captures.values()):
                     raise RuntimeError("USB microphone is in use by another ext_mic instance")
                 cap.claimed = True
-                self._selection[key] = cap.device
+                # A config save may have overtaken the startup probe.
+                if not cap.pending_restart:
+                    self._selection[key] = cap.device
             with ExitStack() as stack:
                 events = stack.enter_context(_pipe(["pactl", "subscribe"]))
                 if cap.cancel.is_set():
@@ -314,11 +320,11 @@ class ExtMicPlugin:
                 ]))
                 publish = stack.enter_context(_output(self._ros, key.replace("-", "_"), self._topic(key)))
                 source_id = devices[cap.device]["source_id"]
-                if cap.auto_unmute and self._muted(cap, source_id) and not cap.cancel.is_set():
+                if cap.auto_unmute and self._mute_state(cap, source_id) and not cap.cancel.is_set():
                     # A timed-out command may already have taken effect.
                     stack.callback(self._restore_mute, cap, source_id)
                     _pactl("set-source-mute", str(source_id), "0")
-                    if self._muted(cap, source_id):
+                    if self._mute_state(cap, source_id):
                         raise RuntimeError("USB microphone is still muted")
                 for frame in _frames(audio, events, source_id, cap.cancel):
                     if cap.cancel.is_set():
@@ -365,19 +371,24 @@ class ExtMicPlugin:
             elif action in ("config", "start"):
                 if self._closed:
                     return _error("ext_mic is shutting down")
-                auto_unmute = args.get("auto_unmute", False if action == "config" else None)
-                if active and ((device and device != cap.device) or
-                               (auto_unmute is not None and auto_unmute != cap.auto_unmute)):
-                    # The core sends config and start separately. A JSON-RPC error
-                    # prevents it from starting the previously selected device.
-                    raise ValueError("Stop this instance before changing the microphone or auto_unmute")
                 if action == "config":
+                    # Save for the next start. The live capture owns its input and mute restoration.
+                    auto_unmute = args.get("auto_unmute", False)
                     if "device_index" in args:
                         self._selection[key] = device
+                    elif active and not cap.pending_restart:
+                        self._selection[key] = cap.device
                     self._auto_unmute[key] = auto_unmute
-                    if not active:
+                    if active:
+                        cap.pending_restart = (self._selection[key], auto_unmute) != (cap.device, cap.auto_unmute)
+                    else:
                         self._captures.pop(key, None)
-                    return {"configured": True, "instance_id": instance}
+                    return {"configured": True, "instance_id": instance,
+                            "pending_restart": bool(active and cap.pending_restart)}
+                auto_unmute = args.get("auto_unmute")
+                if active and ((device and device != cap.device) or
+                               (auto_unmute is not None and auto_unmute != cap.auto_unmute)):
+                    raise ValueError("Stop this instance before changing the microphone or auto_unmute")
                 if not active:
                     if any(other != key and c.thread.is_alive() and self._topic(other) == self._topic(key)
                            for other, c in self._captures.items()):
