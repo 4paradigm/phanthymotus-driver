@@ -11,6 +11,9 @@ from uuid import uuid4
 
 from common.snapshot_archive import CompletionGate, acp_notify
 from common.vendor_runtime import action_schema, tool
+from deep_robotics.lynx_m20.relative_motion import (
+    EmergencyStop, FeedbackError, read_motion, require_motion_source,
+)
 from deep_robotics.lynx_m20.relative_pose import (
     goal_items, parse_offset, parse_pose, pose_error, require_localized, target_pose,
 )
@@ -106,6 +109,9 @@ class RelativeLoco:
         self._other_writes = 0
         self._last_write = 0.0
         self._uncertain = False
+        self._stop_generation = None
+        self._motion_stamp = None
+        self._emergency = threading.Event()
         self._last = {"state": "idle"}
 
     def get_tool(self):
@@ -224,46 +230,47 @@ class RelativeLoco:
             raise ValueError("硬急停反馈缺失或过期，请查 /HES_STATUS 和原厂 1002/6 的 HES")
         for values in sources.values():
             if not values or any(type(code) is not int or code != 0 for code in values):
-                raise ValueError("硬急停触发或状态未知，请现场核查")
+                raise EmergencyStop("硬急停触发或状态未知，请现场核查")
         return "、".join(sources)
 
-    def _check_motion(self, stationary=False, *, after=0.0, require_rl=True):
-        self._check_estop()
-        with self.nodes.lock:
-            motion_at = self.nodes._received_at.get("motion_info")
-            if motion_at is None or not 0 <= time.monotonic() - motion_at < 1.0:
-                raise ValueError("motion_info 无新鲜反馈，请查 /MOTION_INFO")
-            if motion_at <= after:
-                raise ValueError("缺少动作后的新运动反馈")
-            info = self.nodes.values.get("motion_info")
-            motion = info.get("data") if isinstance(info, dict) else None
-        if not isinstance(motion, dict):
-            raise ValueError("无法识别底盘反馈")
-        state = motion.get("motion_state")
-        code = state.get("state") if isinstance(state, dict) else None
-        if type(code) is not int or code not in (0, 1, 2, 3, 4, 17):
-            raise ValueError("运动状态未知")
-        if require_rl and code != 17:
-            raise ValueError(f"当前运动状态 {code}，请确认已站稳并进入可移动状态 17")
-        if stationary:
-            for key in ("vel_x", "vel_y", "vel_yaw"):
-                speed = motion.get(key)
-                if type(speed) not in (float, int) or not abs(speed) <= 0.01:
-                    raise ValueError("底盘尚未静止或速度未知")
+    def _stop_counters(self):
+        return (getattr(self.nodes, "_motion_stop_generation", 0),
+                getattr(self.nodes.native, "estop_generation", 0))
+
+    def _emergency_seen(self):
+        return self._emergency.is_set() or (
+            self._stop_generation is not None and self._stop_generation != self._stop_counters())
+
+    def _check_motion(self, stationary=False, *, after=0.0, require_rl=True, ros=False):
+        try:
+            self._check_estop()
+            sample = read_motion(self.nodes, stationary=stationary, after=after, require_rl=require_rl, ros=ros)
+            if self._stop_generation is not None and self._emergency_seen():
+                raise EmergencyStop("任务期间收到急停反馈，等待现场确认")
+            return sample
+        except EmergencyStop:
+            if self._stop_generation is not None:
+                self._emergency.set()
+            raise
 
     def _verify_stopped(self, *, samples=1):
         # Never reuse the stationary sample taken before a goal or cancel.
         after = time.monotonic()
         until = after + 0.8
+        previous = None
+        ros = samples > 1
         while time.monotonic() < until:
             with self.nodes.lock:
                 received = self.nodes._received_at.get("motion_info", 0)
-            if received > after:
-                self._check_motion(stationary=True, after=after, require_rl=False)
-                samples -= 1
-                if not samples:
-                    return
-                after = received
+            if received > after and (previous is None or received > previous.received_at):
+                require_motion_source(self.nodes)
+                sample = self._check_motion(stationary=True, require_rl=False, ros=ros)
+                sample.check_stamp(self._motion_stamp)
+                if sample.sampled_at > after and (previous is None or sample.newer_than(previous)):
+                    samples -= 1
+                    if not samples:
+                        return
+                    previous = sample
             time.sleep(0.02)
         raise ValueError("缺少动作后的新运动反馈")
 
@@ -292,21 +299,26 @@ class RelativeLoco:
         try:
             if ros:
                 with self._lock:
-                    self._check_admission_locked()
-                pose = RosRelative(self).prepare()
+                    initial, _ = self._check_admission_locked(ros=True)
+                controller = RosRelative(self)
+                controller.motion_stamp = initial.source_ns
+                pose = controller.prepare()
                 # A different card can take the chassis during ROS discovery.
                 with self._lock:
-                    self._check_admission_locked()
+                    sample, battery = self._check_admission_locked(ros=True)
+                sample.check_stamp(controller.motion_stamp)
                 return {"message": "ROS 2 检查通过，未发速度。移动无绕障，请现场确认路径安全。",
-                        "state": "ok", "transport": "ros2", "command_sent": False, "pose": pose}
+                        "state": "ok", "transport": "ros2", "command_sent": False,
+                        "pose": pose, "motion_feedback": sample.report(), "battery_feedback": battery}
             pose, source = self._pose()
             return {"message": f"Location=0 定位正常（{source}）。仅检查定位，未发目标。",
                     "state": "ok", "goal_sent": False, "source": source, "pose": pose}
         except (OSError, ValueError) as exc:
             error = str(exc) or type(exc).__name__
             if ros:
+                details = {"motion_feedback": exc.report} if isinstance(exc, FeedbackError) else {}
                 return {"message": f"ROS 2 检查失败。{error}。未发速度。",
-                        "state": "error", "transport": "ros2", "command_sent": False, "error": error}
+                        "state": "error", "transport": "ros2", "command_sent": False, "error": error, **details}
             return {"message": f"定位检查失败。{error}。未发目标。",
                     "state": "error", "goal_sent": False, "error": error}
         finally:
@@ -324,13 +336,19 @@ class RelativeLoco:
             if not self._uncertain:
                 return {"message": "本卡无运行任务，未发送取消，请现场核实停稳。", "state": "idle"}
             previous = self._last
+            generation = self._stop_counters()
+        require_motion_source(self.nodes)
+        current = self._check_motion(require_rl=False, ros=previous.get("transport") == "ros2")
+        current.check_stamp(self._motion_stamp)
         if self._status()[0] not in ("idle", "cancelled", "completed"):
             raise ValueError("原厂导航尚未结束")
         self._verify_stopped(samples=2 if previous.get("transport") == "ros2" else 1)
         with self._lock:
-            if previous is not self._last or self._worker or self._other_writes:
+            if (previous is not self._last or self._worker or self._other_writes
+                    or generation != self._stop_counters()):
                 raise ValueError("底盘状态已改变，请重新复核")
             self._uncertain = False
+            self._emergency.clear()
         return {"message": "导航已结束，底盘静止反馈通过，本卡已解除联锁。",
                 "state": "idle", "stop_verified": True, "stop_unconfirmed": False}
 
@@ -371,7 +389,21 @@ class RelativeLoco:
             RosRelative.validate_offset(offset)
         return self._admit(offset, action == "ros2")
 
-    def _check_admission_locked(self):
+    def _check_power(self, *, cached_only=False):
+        # Local motion policy uses the project's low-charge warning level.
+        # It never gates cancellation, zero writes or stop reconciliation.
+        read = getattr(self.nodes, "battery_feedback", None)
+        if not callable(read):
+            raise ValueError("无法核实电量，请检查 battery.enabled 和电池订阅")
+        battery = read(cached_only=True) if cached_only else read()
+        lower = battery.get("min_soc_percent") if isinstance(battery, dict) else None
+        if type(lower) is not int or not 0 <= lower <= 100:
+            raise ValueError("电量反馈无效")
+        if lower <= 20:
+            raise ValueError(f"{battery['topic']} 最低电量 {lower}%，相对移动要求两槽均高于 20%")
+        return battery
+
+    def _check_admission_locked(self, *, ros):
         """Same chassis checks for read-only ROS preflight and actual admission."""
         if self._closed or self._worker or self._other_writes:
             raise ValueError("底盘忙或驱动已关闭")
@@ -382,13 +414,18 @@ class RelativeLoco:
                 raise ValueError("驱动正在停止或速度流占用底盘")
         if getattr(self.nodes, "_stand_transition", None) is not None:
             raise ValueError("正在切换站立状态")
-        self._check_motion(stationary=True, after=self._last_write)
+        sample = self._check_motion(stationary=True, after=self._last_write, ros=ros)
+        return sample, self._check_power()
 
     def _admit(self, offset, ros):
         with self._lock:
             if self._checking:
                 raise ValueError("底盘忙，正在检查定位或 ROS 2")
-            self._check_admission_locked()
+            generation = self._stop_counters()
+            sample, _ = self._check_admission_locked(ros=ros)
+            self._motion_stamp = sample.source_ns
+            self._stop_generation = generation
+            self._emergency.clear()
             self._cancel.clear()
             action_id = _Admission("relativeloco_" + uuid4().hex)
             self._gate.open(action_id)
@@ -403,17 +440,19 @@ class RelativeLoco:
                 self._worker.start()
             except Exception:
                 self._worker = None
+                self._stop_generation = None
                 self._gate.close(action_id)
                 self._last = {"state": "error", "error": "任务线程启动失败"}
                 raise
             return {"message": _progress(self._last), "state": "queued", "action_id": action_id}
 
-    def _guard(self, deadline, stationary=False):
+    def _guard(self, deadline, stationary=False, *, ros=False):
         if self._cancel.is_set():
             raise ValueError("收到取消请求")
+        self._check_power()
         if time.monotonic() >= deadline:
             raise TimeoutError("相对移动超时")
-        self._check_motion(stationary)
+        return self._check_motion(stationary, ros=ros)
 
     def _await_goal(self, result, deadline):
         # 1007/1 can refer to a previous goal. Only a matching 1003/1
@@ -467,7 +506,10 @@ class RelativeLoco:
             self._guard(deadline)
             actual, _ = self._pose()
             self._guard(deadline)
-            self._check_motion(stationary=True, after=after)
+            require_motion_source(self.nodes)
+            sample = self._check_motion(stationary=True, after=after)
+            sample.check_stamp(self._motion_stamp)
+            self._motion_stamp = sample.source_ns
             error = pose_error(actual, result["target"])
             result.update(actual=actual, **error)
             if error["distance_m"] <= eps_m and error["yaw_error_deg"] <= eps_deg:
@@ -539,10 +581,19 @@ class RelativeLoco:
             with self._lock:
                 if self._failed_response == action_id:
                     raise ValueError("受理回执写入失败")
-            self._guard(deadline, stationary=True)
+            initial = self._guard(deadline, stationary=True, ros=ros)
+            initial.check_stamp(self._motion_stamp)
+            self._motion_stamp = initial.source_ns
             if ros:
-                RosRelative(self).run(result, offset, deadline, stage)
+                controller = RosRelative(self)
+                controller.motion_stamp = self._motion_stamp
+                try:
+                    controller.run(result, offset, deadline, stage)
+                finally:
+                    # Retain the last source clock for error cleanup and later stop verification.
+                    self._motion_stamp = controller.motion_stamp
                 return
+            require_motion_source(self.nodes)
             stage("navigation_status")
             state, _ = self._status()
             if state == "running":
@@ -562,6 +613,8 @@ class RelativeLoco:
                 with self._lock:
                     if self._closed or self._cancel.is_set():
                         raise ValueError("已取消，未下发目标")
+                    if self._emergency_seen():
+                        raise EmergencyStop("下发目标前收到急停反馈，等待现场确认")
                     if time.monotonic() >= send_by:
                         raise TimeoutError("起点已过期，未下发目标")
                     result.update(needs_cancel=True, goal_sent=None, stop_unconfirmed=True)
@@ -570,7 +623,8 @@ class RelativeLoco:
                     result["goal_sent"] = self._last["goal_sent"] = True
 
             def before_send():
-                self._guard(send_by, stationary=True)
+                require_motion_source(self.nodes)
+                self._guard(send_by, stationary=True).check_stamp(self._motion_stamp)
                 return write_goal()
 
             sent = self.nodes.native.submit_navigation_goal(goal_items(target), before_send=before_send)
@@ -585,7 +639,10 @@ class RelativeLoco:
         except Exception as exc:
             result.update(error=str(exc) or type(exc).__name__,
                           state="cancelled" if self._cancel.is_set() else "error")
-            if ros and result.get("command_sent") is True and result.get("zero_frames") == 3:
+            if isinstance(exc, FeedbackError):
+                result["motion_feedback"] = exc.report
+            if (ros and result.get("command_sent") is True and result.get("zero_frames") == 3
+                    and not result.get("publish_uncertain") and not self._emergency_seen()):
                 try:
                     self._verify_stopped(samples=2)
                     result["stop_unconfirmed"] = False
@@ -598,6 +655,12 @@ class RelativeLoco:
         finally:
             result.pop("needs_cancel", None)
             with self._lock:
+                if self._emergency_seen():
+                    result.update(state="error", stop_unconfirmed=True, arrival_verified=False)
+                    if "急停" not in result.get("error", ""):
+                        result["error"] = "任务期间收到急停反馈，等待现场确认" + (
+                            "，" + result["error"] if result.get("error") else "")
+                self._stop_generation = None
                 self._uncertain = result.get("stop_unconfirmed", False)
                 self._last = result
                 self._worker = None

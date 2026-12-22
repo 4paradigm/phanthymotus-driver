@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -203,3 +204,97 @@ def test_mcp_lifecycle_waits_for_new_data_and_recovers_after_timeout(stream):
     robot.create_subscription.assert_called_once()
     robot.create_timer.assert_called_once()
     core.destroy_node.assert_not_called()
+
+
+def test_control_feedback_uses_idle_subscription_and_expires_independently(stream):
+    plugin, core, robot, now = stream
+    robot.count_publishers.return_value = 1
+    with pytest.raises(ValueError, match="无电量"):
+        plugin.motion_feedback()
+    receive = robot.create_subscription.call_args.args[2]
+    receive(SimpleNamespace(data=[pack(level=75), pack(level=21)]))
+    with patch.object(plugin, "_lock", None):  # Reading cannot wait for Canvas publication.
+        assert plugin.motion_feedback() == {"topic": "/BATTERY_DATA", "min_soc_percent": 21, "age_ms": 0}
+    now[0] = 3.9
+    assert plugin.motion_feedback()["min_soc_percent"] == 21
+    now[0] = 4.
+    with pytest.raises(ValueError, match="过期"):
+        plugin.motion_feedback()
+    now[0] = 5.
+    receive(SimpleNamespace(data=[pack(level=0), pack(level=99)]))
+    assert plugin.motion_feedback()["min_soc_percent"] == 0
+    plugin.stop()
+    with pytest.raises(ValueError, match="无电量"):
+        plugin.motion_feedback()
+    assert robot.create_subscription.call_count == 1
+    core.create_publisher.return_value.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("bad", [[], [pack()], [empty_slot(), pack()],
+                                 [pack(), pack(level=True)], [pack(), pack(), pack()]])
+def test_power_requires_both_verified_slots(stream, bad):
+    plugin, _, robot, _ = stream
+    robot.count_publishers.return_value = 1
+    receive = robot.create_subscription.call_args.args[2]
+    receive(SimpleNamespace(data=[pack(), pack()]))
+    receive(SimpleNamespace(data=bad))
+    with pytest.raises(ValueError, match="双槽"):
+        plugin.motion_feedback()
+
+
+@pytest.mark.parametrize("stamp", [None, 0, 6, 7])
+def test_power_rejects_missing_repeated_or_older_source_stamps(stream, stamp):
+    plugin, _, robot, now = stream
+    robot.count_publishers.return_value = 1
+    receive = robot.create_subscription.call_args.args[2]
+
+    def update(sec):
+        header = SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=0)) if sec is not None else None
+        receive(SimpleNamespace(data=[pack(), pack()], header=header))
+
+    update(7)  # Source epoch need not be the wall clock.
+    assert plugin.motion_feedback()["min_soc_percent"] == 56
+    now[0] += 1.
+    update(stamp)
+    with pytest.raises(ValueError, match="源时间"):
+        plugin.motion_feedback()
+    update(8)
+    assert plugin.motion_feedback()["min_soc_percent"] == 56
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_power_disallows_missing_or_ambiguous_bms_publisher(stream, count):
+    plugin, _, robot, _ = stream
+    robot.count_publishers.return_value = count
+    robot.create_subscription.call_args.args[2](SimpleNamespace(data=[pack(), pack()]))
+    with pytest.raises(ValueError, match="电量来源"):
+        plugin.motion_feedback()
+    robot.count_publishers.return_value = 1
+    with pytest.raises(ValueError, match="电量"):
+        plugin.motion_feedback()
+    plugin._receive(SimpleNamespace(data=[pack(level=10), pack()]))
+    assert plugin.motion_feedback()["min_soc_percent"] == 10
+
+
+@pytest.mark.parametrize("configured,elapsed", [(.7, .71), (9., 3.01), (3., -.01)])
+def test_control_battery_uses_stricter_freshness_and_configured_topic(stream, configured, elapsed):
+    _, core, robot, now = stream
+    robot.count_publishers.return_value = 1
+    plugin = M20BatteryPlugin(SimpleNamespace(core=core, robot=robot),
+                              {"topics": {"battery": "/test/bms"}, "battery": {"stale_after_s": configured}},
+                              "test", monotonic=lambda: now[0])
+    plugin._receive(SimpleNamespace(data=[pack(), pack()]))
+    assert plugin.motion_feedback()["topic"] == "/test/bms"
+    robot.count_publishers.assert_called_with("/test/bms")
+    now[0] += elapsed
+    with pytest.raises(ValueError, match="时间"):
+        plugin.motion_feedback()
+
+
+def test_control_discards_sample_collected_during_source_conflict(stream):
+    plugin, _, robot, _ = stream
+    robot.count_publishers.return_value = 2
+    plugin._receive(SimpleNamespace(data=[pack(), pack()]))
+    robot.count_publishers.return_value = 1
+    with pytest.raises(ValueError, match="电量"):
+        plugin.motion_feedback()

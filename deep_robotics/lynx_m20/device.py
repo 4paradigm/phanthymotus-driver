@@ -104,12 +104,14 @@ class M20Nodes:
         self._header_lock = threading.Lock()
         self.values = {}
         self._received_at = {}
+        self._motion_stop_generation = 0
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
         self._motion_condition = threading.Condition(threading.Lock())
         self._motion_command = None
         self.relativeloco = None
+        self.battery_feedback = None
         self._stand_transition = None
         self._motion_shutdown = False
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
@@ -173,6 +175,14 @@ class M20Nodes:
     def _record_stream(self, key, value, received_at):
         value = _state_json_value(value)
         with self.lock:
+            # The control loop can miss a short emergency followed by idle.
+            # Only observe the subscriber event; do not issue a mode command.
+            if key in ("motion_info", "hard_estop") and isinstance(value, dict):
+                data = value.get("data")
+                state = data.get("motion_state") if isinstance(data, dict) else None
+                if ((key == "motion_info" and isinstance(state, dict) and state.get("state") == 2)
+                        or (key == "hard_estop" and (value.get("value") == 1 or data == 1))):
+                    self._motion_stop_generation = getattr(self, "_motion_stop_generation", 0) + 1
             self.values[key] = value
             if received_at is not None:
                 self._received_at[key] = received_at
@@ -900,6 +910,7 @@ def build_plugins(config, namespace, ros2):
 
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
+            nodes.battery_feedback = battery.motion_feedback
             plugins.append(battery)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)

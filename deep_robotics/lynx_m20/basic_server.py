@@ -120,6 +120,7 @@ class BasicServerClient:
         self._thread = None
         self.latest = {}
         self._estop = (None, {})
+        self._estop_generation = 0
         self._usage_mode = (None, None)
         self.last_error = None
 
@@ -239,6 +240,9 @@ class BasicServerClient:
             errors = [part.get("ErrorCode", 0) for part in parts]
             modes = [part["ControlUsageMode"] for part in parts if "ControlUsageMode" in part]
             hes = [part["HES"] for part in parts if "HES" in part]
+            # A following clear report must not erase a pulse between control ticks.
+            if any(type(code) is int and code == 1 for code in hes):
+                self._estop_generation += 1
             if (all(type(code) is int and code == 0 for code in errors)
                     and all(part.get("ErrorMessage", "Success") == "Success" for part in parts)
                     and all(type(mode) is int and mode in (0, 1, 2) and mode == modes[0] for mode in modes)
@@ -267,6 +271,11 @@ class BasicServerClient:
     def latest_estop(self):
         with self._state_lock:
             return self._estop
+
+    @property
+    def estop_generation(self):
+        with self._state_lock:
+            return self._estop_generation
 
     def request(
         self, message_type: int, command: int, items: dict | None = None,
