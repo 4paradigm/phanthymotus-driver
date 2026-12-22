@@ -15,6 +15,7 @@ All cards are defined in [driver.yaml](driver.yaml) and controlled via [config.y
 | Motion & Mode | `loco`, `switch_mode`, `loco_servo` | Agent-ready bipedal velocity control (`vyaw` in deg/s, fail-closed e-stop/AUTO/LOCOMODE gates, `x-hooks` `on_interrupt_motion`/`on_interrupt_all` → `stop_move`), safe mode switch, `motus.control/1` twist servo (`dry_run: true` default) |
 | Robot State | `model`, `joints`, `imu`, `posture`, `battery`, `motors`, `power_board`, `remote_event`, `loco_state` | 21-DOF URDF + `sensor/skeleton`, IMU/posture, battery (BMS SOC + 13S empirical voltage SOC fallback for non-BMS racing packs)/estop/power board, motor temperatures/faults, RC events, `motus.odom/1` (`state/odom`) |
 | LiDAR & External Peripherals | `lidar_cloud`, `ext_mic`, `ext_camera` | Livox Mid-360s point cloud passthrough; multiInstance `ext_mic` & `ext_camera` with selectable device interface, resolution/pixel_format/fps settings, per-instance `config` caching, and `x-options-action: detect` hot-plug refresh |
+| Optional Peripherals (`enabled: false` by default) | `camera_rgb`, `camera_depth`, `speaker` | Shipped disabled in `config.yaml` (hidden on Canvas) because racing-edition `omni-87` has no physical chest RealSense D455 or built-in speaker; enable `plugins.camera.enabled: true` (bridges host `realsense_camera.service` to `image/jpeg`, 640×480 `image/depth-zlib`, and `motus.camera/1` `camera_info`) or `plugins.speaker.enabled: true` (auto-discovers external USB ALSA speaker for `audio/pcm-16k`) on equipped units |
 
 ## Mode Switching & Safety Boundaries
 

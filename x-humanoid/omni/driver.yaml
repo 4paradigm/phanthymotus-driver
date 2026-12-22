@@ -9,7 +9,10 @@ mcp_url: "http://localhost:15753/mcp"
 description: "X-humanoid Omni (天骄 / Omni-Ultra 21DOF) — 运动控制(loco/switch_mode/loco_servo) + 21关节骨架与URDF + IMU/姿态/电池/电机/电源板/遥控器状态 + Livox雷达点云 + 可配置外接麦克风/摄像头"
 build_context_extras:
   - ../../common
-# Cards this bundle exposes, kept in sync with config.yaml's `plugins.*.enabled`.
+# Cards this bundle exposes by default, kept in sync with config.yaml's `plugins.*.enabled`.
+# Optional peripheral cards (`camera_rgb`, `camera_depth`, `speaker`) are shipped disabled
+# by default (`enabled: false` in config.yaml) and hidden from Canvas until enabled on
+# hardware equipped with a chest RealSense D455 or an external USB speaker.
 cards:
   - { name: model,          type: resource }
   - { name: joints,         type: sensor }

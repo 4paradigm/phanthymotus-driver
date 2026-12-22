@@ -37,7 +37,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 WORKDIR /work
 
-# Runtime-only OS utilities (arecord for ext_mic, v4l2-ctl for ext_camera, dbus-send, OpenCV glib dep).
+# Runtime-only OS utilities (aplay/arecord, v4l2-ctl, dbus-send, OpenCV glib dep).
 # pip3, pyyaml, and numpy are already provided by ros-base.
 RUN (apt-get -o Acquire::AllowInsecureRepositories=true update && \
      apt-get install -y --no-install-recommends --allow-unauthenticated \

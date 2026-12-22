@@ -27,7 +27,8 @@ from typing import Any
 import numpy as np
 
 
-_HUB_MARKERS = ("controller hub", "usb2 controller hub", "0424:724a")
+from audio_devices import _is_hub_audio_line
+
 TARGET_PCM_BYTES = 1024  # 512 int16 samples @ 16 kHz mono (ASR VAD minimum)
 _FOURCC_PRIORITY = ("MJPG", "H264", "YUYV")
 _DEFAULT_RESOLUTIONS = ("640x480", "1280x720", "1920x1080")
@@ -40,7 +41,7 @@ def _sanitize_instance_id(instance_id: str) -> str:
 
 def _is_hub_digital_audio(desc: str) -> bool:
     low = (desc or "").lower()
-    return any(m in low for m in _HUB_MARKERS) or ("usb2" in low and "hub" in low)
+    return _is_hub_audio_line(low) or ("usb2" in low and "hub" in low)
 
 
 def enumerate_ext_mics() -> list[dict[str, Any]]:

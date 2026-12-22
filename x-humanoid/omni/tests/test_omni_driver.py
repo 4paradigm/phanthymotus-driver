@@ -24,8 +24,10 @@ for p in (str(OMNI_DIR), str(REPO_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from common import camera_info as common_camera_info
 from common.control import parse_descriptor
 from common.odom import axis as odom_axis, parse_interface
+from camera import CameraPlugin, DEPTH_TARGET_H, DEPTH_TARGET_W, encode_depth_to_zlib_640x480
 import ext_devices
 import host_services
 from joints_spec import (
@@ -618,6 +620,45 @@ def test_motion_backend_publishes_twist_stamped_matching_libcommunication():
             sys.modules.pop("geometry_msgs.msg", None)
         else:
             sys.modules["geometry_msgs.msg"] = orig_geom_msg
+
+
+def test_speaker_auto_discovers_usb_speaker_skipping_hub_and_has_no_config_schema():
+    from audio_devices import SpeakerPlugin, _select_playback_device_from_output
+
+    omni_aplay_l_no_ext = (
+        "**** List of PLAYBACK Hardware Devices ****\n"
+        "card 0: Hub [USB2 Controller Hub], device 0: USB Audio [USB Audio]\n"
+        "card 1: HDA [NVIDIA Jetson Thor AGX HDA], device 3: HDMI 0 [HDMI 0]\n"
+        "card 2: APE [NVIDIA Jetson Thor AGX APE], device 0: fe.admaif@9610000.ADMAIF1 (*) []\n"
+    )
+    omni_aplay_l_with_ext = (
+        omni_aplay_l_no_ext
+        + "card 3: UACDemoV10 [UACDemoV1.0], device 0: USB Audio [USB Audio]\n"
+    )
+    aplay_cap_l = "null\n    Discard\ndefault\n    Tegra APE Soundcard\npipewire\n    PipeWire\n"
+
+    # When a real USB speaker is plugged in, MUST skip Hub/HDA/APE and pick plughw:3,0
+    dev, src = _select_playback_device_from_output(omni_aplay_l_with_ext, aplay_cap_l)
+    assert dev == "plughw:3,0"
+    assert src == "external_usb"
+
+    # When only Hub + Tegra HDA/APE exist, falls back to software route rather than hub stub
+    dev2, src2 = _select_playback_device_from_output(omni_aplay_l_no_ext, aplay_cap_l)
+    assert dev2 == "pipewire"
+    assert src2 == "alsa_pipewire"
+
+    # Speaker card must NOT expose manual configSchema
+    sp = SpeakerPlugin({}, "omni_test", ros2=None, discover_fn=lambda: ("plughw:3,0", "external_usb"))
+    tool = sp.get_tool()
+    assert "configSchema" not in tool
+    assert tool["inputSchema"]["x-resource"] == "mouth"
+    assert tool["inputSchema"]["x-hooks"] == {
+        "on_interrupt_speak": {"action": "clear"},
+        "on_interrupt_all": {"action": "clear"},
+    }
+    info = sp.dispatch("info", {})
+    assert info["alsa_device"] == "plughw:3,0"
+    assert info["device_source"] == "external_usb"
 
 
 def test_emergency_stop_is_unconditional_and_sync_while_stop_move_never_calls_stop_mode():
@@ -1404,7 +1445,99 @@ def test_loco_servo_descriptor_dry_run_and_live_gates():
     assert backend.velocities[-1] == (0.0, 0.0, 0.0)
 
 
-# ── 6. External Peripherals (`ext_camera` & `ext_mic` Config + Detect) ───────
+# ── 6. Optional Built-in Camera (`camera_rgb`, `camera_depth`) ───────────────
+
+def test_camera_depth_zlib_resize_and_camera_info_contract():
+    import zlib
+    import numpy as np
+
+    # 848x480 16UC1 (Omni RealSense D455 default) -> 640x480 uint16-LE zlib
+    src = np.full((480, 848), 1500, dtype="<u2")
+    src[0, 0] = 2345
+    res = encode_depth_to_zlib_640x480(src.tobytes(), 848, 480, "16UC1")
+    assert res is not None
+    payload, resized = res
+    assert resized is True
+    raw = zlib.decompress(payload)
+    assert len(raw) == DEPTH_TARGET_W * DEPTH_TARGET_H * 2
+    out = np.frombuffer(raw, dtype="<u2").reshape(DEPTH_TARGET_H, DEPTH_TARGET_W)
+    assert int(out[0, 0]) == 2345
+    assert int(out[240, 320]) == 1500
+
+    # 32FC1 meters -> uint16 mm
+    f32 = np.full((480, 640), 1.25, dtype="<f4")
+    res_f = encode_depth_to_zlib_640x480(f32.tobytes(), 640, 480, "32FC1")
+    assert res_f is not None
+    out_f = np.frombuffer(zlib.decompress(res_f[0]), dtype="<u2").reshape(480, 640)
+    assert int(out_f[100, 100]) == 1250
+
+    # CameraPlugin camera_info starts honest/unknown, then rescales K from 848x480 -> 640x480
+    published_depth: list[bytes] = []
+    cam = CameraPlugin({"depth_hz": 30.0}, "omni_test", None, on_depth_publish=published_depth.append)
+    info_before = cam.dispatch("info", {"_tool_name": "camera_depth"})
+    assert info_before["available"] is False
+    parsed_before = common_camera_info.parse(info_before["camera_info"][0])
+    assert parsed_before.source == "unknown"
+    assert parsed_before.K is None
+    assert parsed_before.half_fov_rad is None
+
+    # Ingest 848x480 RealSense CameraInfo
+    k_848 = [424.0, 0.0, 424.0, 0.0, 424.0, 240.0, 0.0, 0.0, 1.0]
+    assert cam.ingest_camera_info("depth", 848, 480, k_848, [0.0] * 5) is True
+    info_after = cam.dispatch("info", {"_tool_name": "camera_depth"})
+    parsed_after = common_camera_info.parse(info_after["camera_info"][0])
+    assert parsed_after.source == "derived-from-K"
+    assert parsed_after.width == 640 and parsed_after.height == 480
+    # fx scaled by 640/848
+    assert parsed_after.K[0] == pytest.approx(424.0 * 640.0 / 848.0)
+    assert parsed_after.K[4] == pytest.approx(424.0)
+    assert parsed_after.half_fov_rad == pytest.approx(math.atan(1.0))
+
+    # End-to-end worker delivery
+    cam.start()
+    try:
+        cam.ingest_depth_frame(src.tobytes(), 848, 480, "16UC1")
+        assert _wait_for(lambda: len(published_depth) == 1, timeout=2.0)
+        assert cam.dispatch("info", {"_tool_name": "camera_depth"})["available"] is True
+    finally:
+        cam.stop()
+
+
+def test_camera_rgb_ingest_and_camera_info():
+    published_rgb: list[bytes] = []
+    cam = CameraPlugin({"rgb_hz": 30.0}, "omni_test", None, on_rgb_publish=published_rgb.append)
+
+    info_before = cam.dispatch("info", {"_tool_name": "camera_rgb"})
+    assert info_before["available"] is False
+    parsed_before = common_camera_info.parse(info_before["camera_info"][0])
+    assert parsed_before.source == "unknown"
+
+    k_640 = [600.0, 0.0, 320.0, 0.0, 600.0, 240.0, 0.0, 0.0, 1.0]
+    assert cam.ingest_camera_info("color", 640, 480, k_640, [0.0] * 5) is True
+
+    cam.start()
+    try:
+        fake_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00testjpeg\xff\xd9"
+        cam.ingest_jpeg_bytes(fake_jpg, width=640, height=480)
+        assert published_rgb == [fake_jpg]
+        info_after = cam.dispatch("info", {"_tool_name": "camera_rgb"})
+        assert info_after["state"] == "running"
+        assert info_after["available"] is True
+        parsed_after = common_camera_info.parse(info_after["camera_info"][0])
+        assert parsed_after.source == "derived-from-K"
+        assert parsed_after.width == 640 and parsed_after.height == 480
+
+        # Stopping camera_rgb transitions its info to idle; stopping both stops workers
+        assert cam.dispatch("stop", {"_tool_name": "camera_rgb"})["state"] == "idle"
+        assert cam.dispatch("info", {"_tool_name": "camera_rgb"})["state"] == "idle"
+        assert cam.dispatch("info", {"_tool_name": "camera_depth"})["state"] == "running"
+        assert cam.dispatch("stop", {"_tool_name": "camera_depth"})["state"] == "idle"
+        assert cam.is_running() is False
+    finally:
+        cam.stop()
+
+
+# ── 6b. External Peripherals (`ext_camera` & `ext_mic` Config + Detect) ──────
 
 def test_ext_camera_config_mode_detect_and_start_merge(monkeypatch):
     fake_cams_initial = []
@@ -1952,6 +2085,19 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
         assert isinstance(info, dict), f"{name}.info returned {type(info)}"
         stop_r = bundle.dispatch(name, {"action": "stop"})
         assert isinstance(stop_r, dict) and stop_r.get("state") == "idle"
+
+    # Opting in optional peripherals (`camera` + `speaker`) in config.yaml cleanly loads them
+    import copy
+    cfg_opt = copy.deepcopy(cfg)
+    cfg_opt["plugins"]["camera"]["enabled"] = True
+    cfg_opt["plugins"]["speaker"]["enabled"] = True
+    bundle_opt = omni_main.OmniDeviceBundle(cfg_opt, "omni_test", ros2=None, hub=hub, motion_backend=backend)
+    opt_tools = {t["name"]: t for t in bundle_opt.get_all_tools()}
+    assert len(opt_tools) == 18
+    assert {"camera_rgb", "camera_depth", "speaker"} <= set(opt_tools)
+    assert opt_tools["camera_rgb"]["inputSchema"]["properties"] == {}
+    assert opt_tools["camera_depth"]["inputSchema"]["properties"] == {}
+    assert opt_tools["speaker"]["inputSchema"]["x-resource"] == "mouth"
 
 
 def test_mcp_http_server_initialize_list_call_and_upload(tmp_path, monkeypatch):

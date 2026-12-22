@@ -137,10 +137,20 @@ class OmniDeviceBundle:
             self._plugins.append(loco_servo_plugin)
             print("[bundle] OmniLocoServoPlugin loaded (dry_run default)", flush=True)
 
+        if plugins_cfg.get("speaker", {}).get("enabled", False):
+            from audio_devices import SpeakerPlugin
+            self._plugins.append(SpeakerPlugin(plugins_cfg["speaker"], namespace, ros2))
+            print("[bundle] SpeakerPlugin loaded", flush=True)
+
         if plugins_cfg.get("lidar", {}).get("enabled", True):
             from omni_state import LidarPlugin
             self._plugins.append(LidarPlugin(plugins_cfg["lidar"], namespace, ros2))
             print("[bundle] LidarPlugin loaded", flush=True)
+
+        if plugins_cfg.get("camera", {}).get("enabled", False):
+            from camera import CameraPlugin
+            self._plugins.append(CameraPlugin(plugins_cfg["camera"], namespace, ros2))
+            print("[bundle] CameraPlugin (camera_rgb + camera_depth) loaded", flush=True)
 
         if plugins_cfg.get("ext_mic", {}).get("enabled", True):
             from ext_devices import ExtMicPlugin

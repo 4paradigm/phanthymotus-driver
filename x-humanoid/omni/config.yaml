@@ -129,6 +129,13 @@ plugins:
     footprint_height: 1.40
     footprint_source: "estimate"
 
+  # Optional external USB speaker (disabled by default: Omni-Ultra racing edition
+  # has no built-in physical speaker; flip to true when an external USB speaker is attached).
+  speaker:
+    enabled: false
+    sample_rate: 16000
+    channels: 1
+
   lidar:
     enabled: true
     # Livox Mid-360s ROS2 topic when livox_mid360s.service is running
@@ -136,6 +143,21 @@ plugins:
       - "/lidar_points"
       - "/livox/lidar"
     hz: 10.0
+
+  # Optional built-in RealSense D455 bridge (disabled by default: host ships
+  # realsense_camera.service for optional chest D455 units, but omni-87 has no
+  # physical RealSense attached; flip to true on machines equipped with D455).
+  camera:
+    enabled: false
+    # Omni host realsense_camera.service topics on domain 0 (D455)
+    color_topic: "/camera/camera/color/image_raw"
+    color_info_topic: "/camera/camera/color/camera_info"
+    depth_topic: "/camera/camera/depth/image_rect_raw"
+    depth_info_topic: "/camera/camera/depth/camera_info"
+    rgb_hz: 15.0
+    depth_hz: 15.0
+    jpeg_quality: 80
+    stale_timeout_s: 3.0
 
   ext_mic:
     enabled: true
