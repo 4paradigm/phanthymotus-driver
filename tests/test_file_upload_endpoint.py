@@ -13,10 +13,12 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import runpy
 import sys
 import threading
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -74,12 +76,20 @@ def server(tmp_path, monkeypatch):
             self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rpc.get('id'),
                                         'result': {'ok': True}}))
 
-    httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    yield f'http://127.0.0.1:{httpd.server_address[1]}', tmp_path / 'uploads'
-    httpd.shutdown()
-    httpd.server_close()
+    with _serve(Handler) as base:
+        yield base, tmp_path / 'uploads'
+
+
+@contextmanager
+def _serve(handler):
+    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{httpd.server_port}'
+        finally:
+            httpd.shutdown()
+            thread.join()
 
 
 def post(url, body, content_type, token=TOKEN):
@@ -222,9 +232,17 @@ def test_concurrent_uploads_do_not_collide(server):
 
 HTTP_BUNDLES = {p for p in ROOT.glob('*/*/main.py')
                 if 'def do_POST' in p.read_text(encoding='utf-8')}
-# test_pico_lifecycle.py verifies that PICO's loopback MCP port rejects uploads.
 MCP_ONLY = ROOT / 'pico/4ultra/main.py'
 BUNDLES = sorted(HTTP_BUNDLES - {MCP_ONLY})
+
+
+def test_pico_mcp_port_rejects_uploads(monkeypatch):
+    # Exercise the real route without starting the VR transport or pairing service.
+    monkeypatch.syspath_prepend(str(MCP_ONLY.parent))
+    make_handler = runpy.run_path(str(MCP_ONLY))['make_handler']
+    with _serve(make_handler(None)) as base:
+        status, _ = post(f'{base}/file/upload', b'', 'application/octet-stream')
+        assert status == 404
 
 
 def test_every_http_bundle_is_wired():
