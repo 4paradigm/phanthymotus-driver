@@ -25,7 +25,11 @@ import threading
 from typing import Type, Any
 from rclpy.node import Node
 from rclpy.publisher import Publisher
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+try:
+    from rclpy.qos import DurabilityPolicy
+except ImportError:  # minimal test stubs may omit DurabilityPolicy
+    DurabilityPolicy = None
 from rclpy.serialization import deserialize_message, serialize_message
 
 
@@ -34,24 +38,25 @@ def _qos_metadata(qos) -> dict:
     if isinstance(qos, int):
         return {
             "reliability": "best_effort",
-            "durability": "volatile",
             "depth": max(1, qos),
         }
     reliability = getattr(qos, "reliability", ReliabilityPolicy.BEST_EFFORT)
-    durability = getattr(qos, "durability", DurabilityPolicy.VOLATILE)
-    return {
+    durability = getattr(qos, "durability", None)
+    is_transient_local = (
+        (DurabilityPolicy is not None and durability == DurabilityPolicy.TRANSIENT_LOCAL)
+        or str(durability or "").lower().endswith("transient_local")
+    )
+    meta = {
         "reliability": (
             "reliable"
             if reliability == ReliabilityPolicy.RELIABLE
             else "best_effort"
         ),
-        "durability": (
-            "transient_local"
-            if durability == DurabilityPolicy.TRANSIENT_LOCAL
-            else "volatile"
-        ),
         "depth": max(1, int(getattr(qos, "depth", 1) or 1)),
     }
+    if is_transient_local:
+        meta["durability"] = "transient_local"
+    return meta
 
 
 class BridgedPublisher:

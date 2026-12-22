@@ -594,10 +594,15 @@ class WristCameraPlugin:
         if self._bindings.get(instance_id) != device_id:
             self._release(instance_id)
         if existing is None:
-            existing = self._sessions[device_id] = WristCameraSession(
-                self._namespace, device, profiles, self._quality,
-                extrinsics_by_side=self._extrinsics_by_side,
-            )
+            if self._extrinsics_by_side:
+                existing = self._sessions[device_id] = WristCameraSession(
+                    self._namespace, device, profiles, self._quality,
+                    extrinsics_by_side=self._extrinsics_by_side,
+                )
+            else:
+                existing = self._sessions[device_id] = WristCameraSession(
+                    self._namespace, device, profiles, self._quality,
+                )
         existing.add(instance_id, cfg['side'])
         self._bindings[instance_id] = device_id
         self._errors.pop(instance_id, None)

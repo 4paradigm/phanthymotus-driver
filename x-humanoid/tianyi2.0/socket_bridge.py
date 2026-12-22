@@ -61,11 +61,16 @@ BEST_EFFORT_QOS = QoSProfile(
 )
 
 
-LATCHED_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.RELIABLE,
-    history=HistoryPolicy.KEEP_LAST,
-    depth=1,
-    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+_TRANSIENT_LOCAL = getattr(DurabilityPolicy, "TRANSIENT_LOCAL", None)
+LATCHED_QOS = (
+    QoSProfile(
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=1,
+        durability=_TRANSIENT_LOCAL,
+    )
+    if _TRANSIENT_LOCAL is not None
+    else RELIABLE_QOS
 )
 
 
