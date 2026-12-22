@@ -271,14 +271,17 @@ class ControlledSpatialPlugin:
         return (self._uncertain or self._task is not None or self._map_pending is not None
                 or self._preparation is not None)
 
-    def bridge_stop_recoverable(self):
-        """True when the only unresolved state is a stale unconfirmed upper-bridge stop."""
+    def preparation_recoverable(self):
+        """True when the only unresolved state is a confirmed-not-uncertain preparation fault."""
         self._restore()
         return (not self._uncertain and self._task is None and self._map_pending is None
                 and not self.mapping_active()
                 and isinstance(self._preparation, dict)
-                and self._preparation.get('delivery_uncertain') is False
-                and self._preparation.get('stage') == 'upper_bridge_stop_unconfirmed')
+                and self._preparation.get('delivery_uncertain') is False)
+
+    def bridge_stop_recoverable(self):
+        """Backwards-compatible alias for recoverable non-uncertain preparation states."""
+        return self.preparation_recoverable()
 
     def mapping_active(self):
         self._restore()
@@ -493,7 +496,7 @@ class ControlledSpatialPlugin:
         token = None
         try:
             self._restore()
-            if self.unresolved() and not self.bridge_stop_recoverable():
+            if self.unresolved() and not self.preparation_recoverable():
                 raise RuntimeError('previous_chassis_operation_unresolved_stop_first')
             if not self.bundle.ros1.connection[0]:
                 raise RuntimeError('control_connection_is_disconnected')

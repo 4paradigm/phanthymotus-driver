@@ -1595,39 +1595,9 @@ class KuavoBundle:
                 with self.tracker.lock:
                     self._check_transition(token)
                     self.twist('/cmd_vel')
-                with self.spatial._native_lock:
-                    with self.tracker.lock:
-                        self._check_transition(token)
-                        self.spatial._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
-                        self.spatial._persist()
-                    self.spatial.ensure_auto_for_motion(token)
-                    velocity, _ = self.state.read('upper_velocity_enabled')
-                    with self.tracker.lock:
-                        self._check_transition(token)
-                        self.spatial._preparation = {'delivery_uncertain': True,
-                            'operation': 'upper_handoff', 'stage': 'native_upper_handoff'}
-                        self.spatial._persist()
-                    handoff = self.spatial.client.native('upper_handoff')
-                    with self.tracker.lock:
-                        self._check_transition(token)
-                        if handoff.get('delivery_uncertain') is False:
-                            self.spatial._preparation = {'delivery_uncertain': False,
-                                'operation': 'upper_handoff', 'stage': handoff.get('stage'),
-                                'error_code': handoff.get('error_code')}
-                            self.spatial._persist()
-                        if (handoff.get('success') is not True or handoff.get('stationary') is not True
-                                or handoff.get('software_estop') is not False
-                                or handoff.get('velocity_source') != 'nav_mpc_move_base'):
-                            stage = handoff.get('stage')
-                            detail = '_at_' + stage if stage in {
-                                'read_fault_state', 'idle_handoff', 'hold_software_stop', 'cancel_old_task',
-                                'pause_old_tracker', 'confirm_cancel_stationary', 'release_software_stop',
-                                'confirm_release_state', 'confirm_release_stationary', 'validate_runtime'} else ''
-                            raise RuntimeError('upper_chassis_velocity_handoff_unconfirmed' + detail)
-                        self.spatial._preparation = None
-                        self.spatial._persist()
-                        self._upper_route_key = upper_route_key
-                        preparation['chassis_velocity_source'] = handoff['velocity_source']
+                handoff = self._execute_upper_handoff(token, upper_route_key, persist_preparation=True)
+                velocity, _ = self.state.read('upper_velocity_enabled')
+                preparation['chassis_velocity_source'] = handoff['velocity_source']
             if channel == 'base' and upper_velocity and velocity is not True:
                 self.confirm_control(token, '/enable_vel_control', 'std_srvs/SetBool',
                     {'data': True}, 'success', 'upper_velocity_enabled', True)
@@ -1674,6 +1644,46 @@ class KuavoBundle:
         finally:
             self._end_control(token)
 
+    def _execute_upper_handoff(self, token, upper_route_key, *, persist_preparation=True):
+        """Shared guarded chassis upper_handoff used by start_motion and prewarm."""
+        known_stages = {
+            'read_fault_state', 'idle_handoff', 'hold_software_stop', 'cancel_old_task',
+            'pause_old_tracker', 'confirm_cancel_stationary', 'release_software_stop',
+            'confirm_release_state', 'confirm_release_stationary', 'validate_runtime',
+        }
+        with self.spatial._native_lock:
+            if persist_preparation:
+                with self.tracker.lock:
+                    self._check_transition(token)
+                    self.spatial._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
+                    self.spatial._persist()
+            self.spatial.ensure_auto_for_motion(token)
+            if persist_preparation:
+                with self.tracker.lock:
+                    self._check_transition(token)
+                    self.spatial._preparation = {'delivery_uncertain': True,
+                        'operation': 'upper_handoff', 'stage': 'native_upper_handoff'}
+                    self.spatial._persist()
+            handoff = self.spatial.client.native('upper_handoff')
+            with self.tracker.lock:
+                self._check_transition(token)
+                if persist_preparation and handoff.get('delivery_uncertain') is False:
+                    self.spatial._preparation = {'delivery_uncertain': False,
+                        'operation': 'upper_handoff', 'stage': handoff.get('stage'),
+                        'error_code': handoff.get('error_code')}
+                    self.spatial._persist()
+                if (handoff.get('success') is not True or handoff.get('stationary') is not True
+                        or handoff.get('software_estop') is not False
+                        or handoff.get('velocity_source') != 'nav_mpc_move_base'):
+                    stage = handoff.get('stage')
+                    detail = '_at_' + stage if stage in known_stages else ''
+                    raise RuntimeError('upper_chassis_velocity_handoff_unconfirmed' + detail)
+                if persist_preparation:
+                    self.spatial._preparation = None
+                    self.spatial._persist()
+                self._upper_route_key = upper_route_key
+                return handoff
+
     def prewarm_upper_route(self, request_epoch=None):
         """Pre-warm upper velocity bridge & chassis mux while base_servo is idle.
 
@@ -1705,15 +1715,7 @@ class KuavoBundle:
                 self._check_transition(token)
                 need_handoff = self._upper_route_key != key
             if need_handoff:
-                with self.spatial._native_lock:
-                    self.spatial.ensure_auto_for_motion(token)
-                    handoff = self.spatial.client.native('upper_handoff')
-                    with self.tracker.lock:
-                        self._check_transition(token)
-                        if (handoff.get('success') is True and handoff.get('stationary') is True
-                                and handoff.get('software_estop') is False
-                                and handoff.get('velocity_source') == 'nav_mpc_move_base'):
-                            self._upper_route_key = key
+                self._execute_upper_handoff(token, key, persist_preparation=False)
             with self.tracker.lock:
                 ready = (self._upper_route_key == key
                          and self.upper_bridge.info().get('state') == 'ready')
@@ -1730,6 +1732,33 @@ class KuavoBundle:
             print(f'[base_servo] prewarm skipped: {self._prewarm_error}', flush=True)
         finally:
             self._end_control(token)
+
+    def enable_remote(self):
+        """Explicit operator action: enable BaseArm, arm velocity bridge, hand back to H12 remote.
+
+        Never called automatically on restart/pause; requires explicit operator invocation
+        and never publishes nonzero velocity.
+        """
+        with self.tracker.lock:
+            self.state.require_motion_enabled()
+            self.sensors.require_profile()
+            if self.spatial.mapping_active():
+                raise RuntimeError('manual_mapping_owns_chassis_finish_mapping_first')
+            if self.spatial.unresolved() and not self.spatial.preparation_recoverable():
+                raise RuntimeError(self.spatial.motion_block_reason())
+            need_prepare = self.spatial.preparation_recoverable()
+            epoch = self._stop_epoch
+            self.boot_remote.cancel('operator_enable_remote')
+        if need_prepare:
+            self.spatial.prepare_chassis(request_epoch=epoch)
+        self.upper_bridge.ensure()
+        lease = self.start_motion('base', 'remote_control', (3,), lambda: None,
+                                  request_epoch=epoch, notify=False)
+        with self.tracker.lock:
+            if self.tracker.current('base', lease[0]):
+                self.tracker.finish('base', lease[0], 'remote_control', 'cancelled',
+                                    {'reason': 'operator_enable_remote'})
+        return {'state': 'ready', 'control_ownership': self.control_ownership()}
 
     def prepare_mapping_velocity(self, request_epoch):
         """Restore the factory remote's MPC route without enabling motors."""
@@ -1758,6 +1787,33 @@ class KuavoBundle:
         if velocity is not (tool != 'controlled_spatial'):
             raise RuntimeError('base velocity ownership changed; stop and prepare the requested base controller')
 
+    def _remote_block_reason_locked(self, enabled, velocity, bridge, owners, transition):
+        """Caller holds tracker.lock: single concise reason why H12 remote is not ready, or None."""
+        if self.spatial.boot_remote_pending():
+            return 'boot_remote_pending'
+        if self.spatial.mapping_active():
+            return 'mapping_active'
+        if self.spatial.unresolved():
+            return ('recoverable_chassis_preparation' if self.spatial.preparation_recoverable()
+                    else 'unresolved_chassis_operation_call_stop_nav')
+        if 'base' in owners:
+            return f"base_action_active:{owners['base']}"
+        if transition is not None:
+            return f"transition_in_progress:{transition['action']}"
+        if enabled is not True:
+            return 'control_disabled_call_enable_remote'
+        if self.state.motion_blocked:
+            return 'motion_blocked_call_enable_remote'
+        if velocity is not True:
+            return 'upper_velocity_disabled'
+        if self._upper_route_key != (self._stop_epoch, self.ros1.connection):
+            return 'upper_route_not_established'
+        if bridge.get('state') != 'ready':
+            return f"bridge_not_ready:{bridge.get('state', 'unknown')}"
+        if bridge.get('remote_state') != 'ready':
+            return f"remote_state:{bridge.get('remote_state', 'unavailable')}"
+        return None
+
     def control_ownership(self):
         """Read-only policy/feedback view; never prepare or switch a controller."""
         with self.tracker.lock:
@@ -1771,11 +1827,14 @@ class KuavoBundle:
             source, source_at = self.state.read('base_velocity_source')
             owners = {channel: active[1] for channel, active in self.tracker._active.items()}
             transition = self._transition
+            bridge = self.upper_bridge.info()
+            remote_block_reason = self._remote_block_reason_locked(enabled, velocity, bridge, owners, transition)
             return {'mode_policy': 'BaseArm', 'required_mode': CARD_CONTROL_MODE,
                     'boot_remote': self.boot_remote.info(),
                     'measured_mode': mode, 'control_enabled': enabled,
                     'motion_blocked': self.state.motion_blocked,
-                    'upper_velocity_bridge': self.upper_bridge.info(),
+                    'upper_velocity_bridge': bridge,
+                    'remote_block_reason': remote_block_reason,
                     'base_velocity_route': ('upper_mpc' if velocity is True else
                                             'native_navigation' if velocity is False else 'unknown'),
                     'observed_chassis_velocity_source': source,
