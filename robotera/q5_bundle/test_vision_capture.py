@@ -123,7 +123,7 @@ class VisionCaptureTests(unittest.TestCase):
 
 
 class MediaManagementTests(unittest.TestCase):
-    """list/delete keep the persistent capture directory from growing forever."""
+    """list/delete delegate to common.snapshot_archive and keep its contract."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -134,87 +134,81 @@ class MediaManagementTests(unittest.TestCase):
         (self.dir / "photos").mkdir()
         (self.dir / "videos").mkdir()
 
-    def _write(self, sub, name, size=10, age_days=0):
+    def _write(self, sub, name, size=10):
         path = self.dir / sub / name
         path.write_bytes(b"x" * size)
-        if age_days:
-            stamp = time.time() - age_days * 86400
-            os.utime(path, (stamp, stamp))
         return path
 
-    def test_list_returns_newest_first_with_usage(self):
-        self._write("photos", "IMG_old.jpg", age_days=2)
-        self._write("videos", "video_new.mp4")
+    def test_list_returns_newest_first_with_channel_reply_path(self):
+        old = self._write("photos", "IMG_old.jpg", size=10)
+        new = self._write("videos", "video_new.mp4", size=20)
+        os.utime(old, (1_700_000_000, 1_700_000_000))
         result = self.plugin.dispatch("list", {})
         self.assertTrue(result["ok"])
-        self.assertEqual(result["total"], 2)
-        self.assertEqual([f["name"] for f in result["files"]],
+        self.assertEqual(result["state"], "listed")
+        self.assertEqual([f["filename"] for f in result["files"]],
                          ["video_new.mp4", "IMG_old.jpg"])
-        self.assertEqual({f["kind"] for f in result["files"]}, {"photo", "video"})
-        self.assertIsNotNone(result["usage"])
+        first = result["files"][0]
+        self.assertEqual(first["size"], 20)
+        self.assertEqual(first["mime"], "video/mp4")
+        self.assertTrue(first["path"].endswith("videos/video_new.mp4"))
+        # Agent Core only opens this form: the data dir is mounted at /work/resource.
+        self.assertTrue(first["channel_reply_path"].endswith("videos/video_new.mp4"))
+        self.assertIn("/work/resource", first["channel_reply_path"])
 
-    def test_list_filters_and_truncates_but_reports_total(self):
-        for index in range(3):
-            self._write("photos", f"IMG_{index}.jpg", age_days=index)
-        result = self.plugin.dispatch("list", {"kind": "photo", "limit": 1})
-        self.assertEqual(len(result["files"]), 1)
-        self.assertEqual(result["total"], 3)
-        self.assertEqual(result["files"][0]["name"], "IMG_0.jpg")
-        self.assertEqual(self.plugin.dispatch("list", {"kind": "video"})["total"], 0)
+    def test_list_skips_hidden_temp_files_and_foreign_suffixes(self):
+        self._write("photos", "IMG_ok.jpg")
+        self._write("photos", ".IMG_partial.jpg")
+        self._write("photos", "notes.txt")
+        self._write("videos", "video_ok.mp4")
+        result = self.plugin.dispatch("list", {})
+        self.assertEqual(sorted(f["filename"] for f in result["files"]),
+                         ["IMG_ok.jpg", "video_ok.mp4"])
 
-    def test_list_rejects_unknown_kind(self):
-        result = self.plugin.dispatch("list", {"kind": "audio"})
+    def test_list_without_any_capture_returns_empty_list(self):
+        empty = Path(self._tmp.name) / "nothing_here"
+        plugin = vision_capture.Plugin({"output_dir": str(empty)}, "", None, _Client(_Worker()))
+        result = plugin.dispatch("list", {})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["files"], [])
+
+    def test_delete_by_name_removes_the_file(self):
+        path = self._write("videos", "video_a.mp4", size=20)
+        result = self.plugin.dispatch("delete", {"name": "video_a.mp4"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["state"], "deleted")
+        self.assertEqual(result["filename"], "video_a.mp4")
+        self.assertFalse(path.exists())
+
+    def test_delete_missing_file_reports_not_found(self):
+        result = self.plugin.dispatch("delete", {"name": "video_missing.mp4"})
         self.assertFalse(result["ok"])
-        self.assertEqual(result["code"], "INVALID_KIND")
+        self.assertEqual(result["code"], "NOT_FOUND")
 
-    def test_delete_rejects_path_traversal_and_unknown_suffix(self):
+    def test_delete_rejects_traversal_and_unknown_suffix(self):
         keep = self._write("photos", "IMG_keep.jpg")
         outside = self.dir / "outside.jpg"
         outside.write_bytes(b"keep me")
-        for name in ("../outside.jpg", str(outside), "photos/IMG_keep.jpg", "IMG_keep.exe"):
+        for name in ("../outside.jpg", str(outside), "photos/IMG_keep.jpg", "IMG_keep.exe", ""):
             result = self.plugin.dispatch("delete", {"name": name})
             self.assertFalse(result["ok"], name)
-            self.assertEqual(result["code"], "INVALID_NAME", name)
+            self.assertEqual(result["code"], "INVALID_ARGUMENT", name)
         self.assertTrue(keep.exists())
         self.assertTrue(outside.exists())
 
-    def test_delete_by_name_frees_space_and_leaves_other_kind_alone(self):
-        photo = self._write("photos", "IMG_a.jpg", size=10)
-        video = self._write("videos", "video_a.mp4", size=20)
-        result = self.plugin.dispatch("delete", {"name": "video_a.mp4"})
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["deleted"], ["video_a.mp4"])
-        self.assertEqual(result["freed_bytes"], 20)
-        self.assertFalse(video.exists())
-        self.assertTrue(photo.exists())
-
-    def test_delete_older_than_days_only_removes_old_files(self):
-        old = self._write("videos", "video_old.mp4", age_days=30)
-        fresh = self._write("photos", "IMG_fresh.jpg")
-        result = self.plugin.dispatch("delete", {"older_than_days": 7})
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["deleted"], ["video_old.mp4"])
-        self.assertFalse(old.exists())
-        self.assertTrue(fresh.exists())
-
-    def test_delete_without_selector_deletes_nothing(self):
-        photo = self._write("photos", "IMG_b.jpg")
-        video = self._write("videos", "video_b.mp4")
-        for args in ({}, {"older_than_days": 0}):
-            result = self.plugin.dispatch("delete", args)
-            self.assertFalse(result["ok"])
-            self.assertEqual(result["code"], "INVALID_ARGS")
-        self.assertTrue(photo.exists())
-        self.assertTrue(video.exists())
+    def test_list_hides_the_in_progress_recording(self):
+        self._write("videos", "video_done.mp4")
+        live = self._write("videos", "video_live.mp4")
+        self.plugin._active_recording = {"path": str(live), "action_id": "x"}
+        result = self.plugin.dispatch("list", {})
+        self.assertEqual([f["filename"] for f in result["files"]], ["video_done.mp4"])
 
     def test_delete_skips_the_file_being_recorded(self):
         video = self._write("videos", "video_live.mp4")
         self.plugin._active_recording = {"path": str(video), "action_id": "x"}
         result = self.plugin.dispatch("delete", {"name": "video_live.mp4"})
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["deleted"], [])
-        self.assertEqual(result["skipped"], [{"name": "video_live.mp4",
-                                              "reason": "recording_in_progress"}])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "RESOURCE_BUSY")
         self.assertTrue(video.exists())
 
 

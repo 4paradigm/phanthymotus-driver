@@ -4,23 +4,16 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-import re
-import shutil
 import subprocess
 import threading
 import time
 
+from common import snapshot_archive as sa
 from q5_acp import notify as _acp_notify
 
 
 CARD = "vision_capture"
 _FIRST_FRAME_TIMEOUT_S = 5.0
-# Sub-directory per media kind.  Fixed here so a tool argument can never point
-# a listing or a deletion outside the two directories this card owns.
-_MEDIA_DIRS = {"photo": "photos", "video": "videos"}
-_SUFFIX_KIND = {".jpg": "photo", ".jpeg": "photo", ".png": "photo", ".mp4": "video"}
-_SAFE_NAME = re.compile(r"^[^/\\]+\.(jpg|jpeg|png|mp4)$", re.IGNORECASE)
-_LIST_LIMIT_MAX = 200
 
 
 class Plugin:
@@ -44,22 +37,15 @@ class Plugin:
                            "enum": ["start", "capture_photo", "record_video", "list", "delete", "info", "stop"]},
                 "duration_s": {"type": "integer", "minimum": 1, "maximum": 30, "default": 5,
                                "description": "默认值为5秒（可填写1–30秒）"},
-                "kind": {"type": "string", "enum": ["all", "photo", "video"], "default": "all",
-                         "description": "list 时按类型过滤，默认 all"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50,
-                          "description": "list 最多返回多少条，默认 50"},
                 "name": {"type": "string",
                          "description": "delete 时填完整文件名，如 IMG_20261221_101500_123456.jpg 或 video_20261221_101500_123456.mp4"},
-                "older_than_days": {"type": "integer", "minimum": 1,
-                                    "description": "delete 时按天数批量清理：早于该天数的文件被删除"},
             }, "required": ["action"], "additionalProperties": False,
                 "x-action-params": {
                     "start": {"params": [], "description": "检查相机 worker 是否就绪。"},
                     "capture_photo": {"params": [], "description": "拍摄并保存一张当前 RGB 照片。"},
                     "record_video": {"params": ["duration_s"], "description": "录制并保存 1–30 秒 RGB 视频，默认 5 秒。"},
-                    "list": {"params": ["kind", "limit"], "description": "列出已保存的照片/视频与磁盘占用。"},
-                    "delete": {"params": ["name", "older_than_days"],
-                               "description": "删除指定文件，或清理早于 N 天的文件；不支持清空全部。"},
+                    "list": {"params": [], "description": "列出已保存的照片和视频，新的在前；每项带 path 与 channel_reply_path。"},
+                    "delete": {"params": ["name"], "description": "按完整文件名删除照片或视频。"},
                     "info": {"params": [], "description": "查看保存目录与相机状态。"},
                     "stop": {"params": [], "description": "停止卡片。"},
                 },
@@ -104,107 +90,33 @@ class Plugin:
                 "max_duration_s": self._max_duration_s, "latest_frame_age_s": age,
                 "source": "q5_camera_worker", "active_recording": active}
 
-    def _media_dirs(self):
-        return {kind: self._output_dir / sub for kind, sub in _MEDIA_DIRS.items()}
-
-    def _usage(self):
-        try:
-            usage = shutil.disk_usage(self._output_dir)
-        except OSError:
-            # A missing output directory is normal before the first capture;
-            # report null rather than failing the whole listing.
-            return None
-        return {"total_bytes": usage.total, "used_bytes": usage.used, "free_bytes": usage.free}
-
-    def _list_media(self, args):
-        kind = str(args.get("kind") or "all")
-        if kind not in ("all", *_MEDIA_DIRS):
-            return {"ok": False, "code": "INVALID_KIND",
-                    "message": f"kind must be one of all/{'/'.join(_MEDIA_DIRS)}"}
-        try:
-            limit = int(args.get("limit") or 50)
-        except (TypeError, ValueError):
-            return {"ok": False, "code": "INVALID_LIMIT", "message": "limit must be an integer"}
-        limit = max(1, min(_LIST_LIMIT_MAX, limit))
-
-        dirs = {k: d for k, d in self._media_dirs().items() if kind in ("all", k)}
-        files, total = [], 0
-        for media_kind, directory in dirs.items():
-            if not directory.is_dir():
-                continue
-            for path in directory.iterdir():
-                if not path.is_file():
-                    continue
-                total += 1
-                stat = path.stat()
-                files.append({"name": path.name, "kind": media_kind, "bytes": stat.st_size,
-                              "modified_at_ms": int(stat.st_mtime * 1000)})
-        files.sort(key=lambda item: item["modified_at_ms"], reverse=True)
-        return {"ok": True, "total": total, "limit": limit,
-                "dirs": {k: str(d) for k, d in self._media_dirs().items()},
-                "usage": self._usage(), "files": files[:limit]}
-
     def _recording_path(self):
         with self._recording_lock:
             active = self._active_recording
             return active.get("path") if active else None
 
+    def _list_media(self, args):
+        # Delegate to the shared archive so this card keeps one shape with the
+        # other vision_capture cards: filename, path, channel_reply_path, size,
+        # mime.  Only channel_reply_path is openable from Agent Core, which
+        # mounts the data directory at /work/resource.
+        del args
+        result = sa.list_all(self._output_dir)
+        # A recording is written straight to its final name, so it would
+        # otherwise be listed as a normal entry while still incomplete; a
+        # caller could then try to open or delete half a file.
+        recording = self._recording_path()
+        if recording and result.get("ok"):
+            active = Path(recording).name
+            result["files"] = [f for f in result.get("files", []) if f.get("filename") != active]
+        return result
+
     def _delete_media(self, args):
         name = args.get("name")
-        days = args.get("older_than_days")
-        if name and days is not None:
-            return {"ok": False, "code": "INVALID_ARGS",
-                    "message": "name 与 older_than_days 只能给一个"}
-        if not name and days is None:
-            return {"ok": False, "code": "INVALID_ARGS",
-                    "message": "必须提供 name 或 older_than_days(>=1)；不支持清空全部"}
-
-        dirs = self._media_dirs()
         recording = self._recording_path()
-
-        if name:
-            name = str(name)
-            if not _SAFE_NAME.match(name):
-                return {"ok": False, "code": "INVALID_NAME",
-                        "message": "文件名不合法（不接受路径分隔符、.. 或未知扩展名）"}
-            kind = _SUFFIX_KIND.get(Path(name).suffix.lower())
-            if kind is None:
-                return {"ok": False, "code": "INVALID_NAME", "message": "文件名不合法"}
-            targets = [dirs[kind] / name]
-        else:
-            try:
-                days = int(days)
-            except (TypeError, ValueError):
-                return {"ok": False, "code": "INVALID_ARGS", "message": "older_than_days must be an integer"}
-            if days < 1:
-                return {"ok": False, "code": "INVALID_ARGS",
-                        "message": "older_than_days 必须 >= 1；不支持清空全部"}
-            cutoff = time.time() - days * 86400
-            targets = [path for directory in dirs.values() if directory.is_dir()
-                       for path in directory.iterdir()
-                       if path.is_file() and path.stat().st_mtime < cutoff]
-
-        deleted, skipped, freed = [], [], 0
-        for path in targets:
-            if not path.exists():
-                skipped.append({"name": path.name, "reason": "not_found"})
-                continue
-            resolved = path.resolve()
-            if resolved.parent != path.parent.resolve():
-                skipped.append({"name": path.name, "reason": "outside_media_dir"})
-                continue
-            if recording and str(resolved) == str(Path(recording).resolve()):
-                skipped.append({"name": path.name, "reason": "recording_in_progress"})
-                continue
-            size = resolved.stat().st_size
-            try:
-                resolved.unlink()
-            except OSError as exc:
-                skipped.append({"name": path.name, "reason": f"unlink_failed: {exc}"})
-                continue
-            deleted.append(path.name)
-            freed += size
-        return {"ok": True, "deleted": deleted, "freed_bytes": freed, "skipped": skipped}
+        if recording and isinstance(name, str) and Path(name).name == Path(recording).name:
+            return sa.error("RESOURCE_BUSY", f"media file is being written: {name}")
+        return sa.delete_by_ext(self._output_dir, name)
 
     def _frame(self, after_sequence=None, timeout_s=_FIRST_FRAME_TIMEOUT_S):
         if not self._camera_ready():
