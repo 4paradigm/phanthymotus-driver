@@ -209,15 +209,26 @@ def test_concurrent_uploads_do_not_collide(server):
 
 # ── every bundle is wired, and wired correctly ───────────────────────────────
 
-BUNDLES = sorted(p for p in ROOT.glob('*/*/main.py')
-                 if 'def do_POST' in p.read_text(encoding='utf-8'))
+# PICO is a local-only input device with a JSON-RPC-only endpoint.
+PICO = ROOT / 'pico/4ultra/main.py'
+RUNTIME = ROOT / 'common/vendor_runtime.py'
+DIRECT = sorted(p for p in ROOT.glob('*/*/main.py')
+                if 'def do_POST' in p.read_text(encoding='utf-8'))
+BUNDLES = [p for p in DIRECT if p != PICO] + [RUNTIME]
 
 
 def test_every_http_bundle_is_wired():
-    assert len(BUNDLES) == 15, f'找到 {len(BUNDLES)} 份有 do_POST 的 main.py'
-    missing = [str(p.relative_to(ROOT)) for p in BUNDLES
-               if 'file_intake.serve_upload(self)' not in p.read_text(encoding='utf-8')]
-    assert not missing, f'未接入 /file/upload：{missing}'
+    import ast
+
+    assert PICO in DIRECT
+    assert len(DIRECT) == 17, [str(p.relative_to(ROOT)) for p in DIRECT]
+    for path in BUNDLES:
+        calls = [node for node in ast.walk(_handler_ast(path))
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                 and node.func.attr == 'serve_upload']
+        assert len(calls) == 1, path
+        assert [ast.unparse(arg) for arg in calls[0].args] == ['self'], path
+        assert all(kw.arg == 'max_bytes' for kw in calls[0].keywords), path
 
 
 @pytest.mark.parametrize('bundle', BUNDLES, ids=lambda p: str(p.parent.relative_to(ROOT)))

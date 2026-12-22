@@ -17,6 +17,7 @@ required for discovery.
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
 - Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
+- Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
@@ -481,6 +482,122 @@ The canvas uses short English semantic fields (`shoulder_rot`, `shoulder_abd`,
 Independent-arm fields add an `l_` or `r_` prefix. Their compact descriptions
 put the degree range first so narrow cards show the safety limit. The old
 `j0_deg`/`la0_deg`/`ra0_deg`-style keys remain accepted as hidden API aliases.
+
+## PICO teleoperation and trajectory teaching
+
+Connect `teleop_device` to `teleop_control` in Canvas. Connect the paired PICO
+app before starting the project. Shadow is the default. After checking shadow,
+stop the project and select `live` in the `teleop_control` gear before recording
+or replay. The Canvas form exposes the same trajectory actions as G1.
+
+1. In a live project, lower both sets of arms, release both grips, then hold
+   left `X` and right `A` for one second to calibrate.
+2. Select `record_start`, then squeeze both grips to demonstrate the motion.
+   Each gripper keeps its current state on engagement or resume. Move the
+   corresponding trigger by at least 0.03 of its normalized range after
+   engagement to send the first command. Untouched sides send no command.
+   Releasing either grip adds a pause. Use `record_stop` to save the trajectory.
+3. Release both grips and hold left `Y` and right `B` for one second to hand
+   back control. `recordings` lists saved files. Use `inspect` for the timeline
+   and `start_difference` to compare the current pose with the first target.
+4. Select `play` and verify the filename. Check that the arms and grippers
+   have a clear path, including the approach to the starting pose. Only after
+   operator approval for this run, set `confirm` to `true` and execute.
+   Each `play` call requires the literal boolean `true`. Missing or invalid
+   confirmation returns `replay_confirmation_required` before loading the clip.
+   The robot approaches the first target at up to 0.1 rad/s per joint, then
+   follows the recorded targets and pauses. A speed limit can lengthen a segment.
+   Query `action_status` with the returned ID, or stop the project to cancel.
+
+Clips persist in `/opt/phanthy-motus/data/panther/recordings` within the existing
+data mount. They contain the sent targets for all 16 arm joints, available
+measured positions, and enabled gripper commands. Playback uses the live and
+bundled joint limit intersection and rejects an active PICO session. Completion
+reports that the command sequence finished and the Driver released its arm and
+gripper reservations. Physical tracking accuracy is assessed on the robot.
+
+### Panther teaching workbench
+
+The same Driver registers `panther_teaching` alongside `teleop_control`. Connect
+PICO to the latter and the teaching card to the decision core. Both cards
+share a single controller. No additional port or service is needed.
+
+1. Open the teaching card's `ui` action. Check devices and use the existing
+   live teleop calibration. Opening the workbench never activates an arm.
+2. Create a draft, record a demonstration and finish it. Finish clears the
+   mapping and releases the lease. Calibrate again before recording another
+   clip. Alternatively load an existing complete recording.
+3. Inspect the start difference and preview the trial. Verify the approach
+   path, grippers and workspace before confirming. Shadow cannot execute.
+4. After the matching action reports completion, check the physical outcome.
+   Confirm the effect and supply a name and conditions. Core installs the
+   returned Skill. The driver stores the asset under the sibling `skills/`
+   directory. Keep the original recording and asset together.
+5. For each invocation, preview the asset, obtain operator confirmation and
+   run using the one-use preview ID within 60 seconds. Check the matching
+   completion event or `info.last_run`. Stop routes to the original controller.
+
+The canvas and teaching workbench use Chinese labels. Use **导出动作包**
+with a saved skill's `asset_id` to write a `.motus-skill` file on the device.
+Use **导入动作包** to upload a package for a matching Panther Pro. Import
+does not move the robot. Open **录制技能** to inspect the imported draft,
+confirm a local trial and verify the result before enabling the skill. An
+identical locally verified asset can be reused. G1 trajectories are incompatible.
+
+Playback remains fixed-trajectory with manual confirmation for each run.
+
+### Replay guards
+
+Stop teleoperation before changing position scale or mode. Finish recording
+before changing gripper enablement. Both teaching and teleoperation cards
+are registered by the same `teleop_control.enabled` setting.
+
+The following defaults are engineering estimates, not measured Panther
+hardware limits. Validate tracking and stopping on the target hardware.
+
+- 45 deg/s caps joint commands. The 20 ms smoothing constant corresponds
+  to one nominal 50 Hz cycle. The initial approach uses at most 0.1 rad/s
+  with a 120 s timeout to separate slow positioning from normal playback.
+- The 200 ms watchdog bounds gaps between checks. The 50 ms integration
+  cap limits a late command to 2.25 degrees at the default speed.
+- If any joint trails its last command by more than 0.05 rad, pause
+  command advancement. This allowance is slightly above one maximum step
+  at the default speed. Require 0.01 rad at the start and end to check
+  settling. A continuous violation for 0.5 s (25 nominal cycles) aborts
+  replay with `replay_tracking_timeout` and releases control. This checks
+  position tracking and does not detect contact or measure joint torque.
+  The timeout abort and release have only been verified offline with simulated
+  feedback. They have not been exercised on physical Panther hardware.
+
+### Teleop timing
+
+In shadow and live mode the IK position tolerance is 0.4 mm. Each tick blends
+the solution toward the new goal from the last accepted joint target (20 ms
+time constant), then enforces speed and joint limits. A reversing joint takes
+a reduced first step toward its new target without coasting. A late tick gets no
+extra catch-up travel. Grip release, tracking loss and stale input bypass
+smoothing. Recording captures the emitted targets. Playback linearly subdivides
+consecutive active targets up to 300 ms apart at the configured cadence
+(capped at 200 Hz). It preserves recorded endpoints and gripper events, never
+interpolates through a hold or initial wait, and stretches speed-limited moves
+rather than catching up. Old recordings retain any original tracking error.
+
+Use `info.timing` during or after a run. Each p95 and maximum uses up to
+512 recent samples. Rates describe those windows, not instantaneous activity.
+Session counters reset at the next successful input session start.
+
+- `source_gap` and `receive_gap` measure spacing of the same admitted frames on
+  the headset clock and the host receiver clock, respectively. They do not
+  measure one-way Wi-Fi latency. Skipped sequences include normal coalescing.
+- `input_gap` and `input_age` measure admission spacing and time from host
+  receipt to admission. `control_gap` measures time between control ticks.
+- `ik_cost` covers both arms. `output_gap` measures consecutive active target
+  updates (simulated in shadow), including repeats, excluding pauses.
+- `control_overrun_count` counts cycles that exhausted their time budget.
+  `pause_counts` counts transitions out of active tracking into hold by reason.
+- Compare `reused_input_ticks` (same sequence) with `unchanged_target_ticks`
+  (all 16 targets unchanged) over `active_ticks`. These counts can overlap.
+  Stationary hands also produce identical targets.
 
 ## Deliberately deferred
 
