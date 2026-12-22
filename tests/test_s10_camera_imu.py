@@ -95,7 +95,16 @@ def test_order_full_rate_and_preview_rate(pro_bundle, monkeypatch):
     nodes._imu_unavailable()
     assert len(nodes.publishers["imu_camera"].messages) == 200
     nodes.robot.subscriptions["/IMU"](sample(3_000_000, "base_link"))
+    assert len(nodes.publishers["imu_camera"].messages) == 200
+    assert nodes.camera_imu.status()["reason"] == "duplicate_or_reordered_stamp"
+    assert last(nodes, "imu")["nanosec"] == 3_000_000
+    assert last(nodes, "imu_state")["timestamp_ms"] == 3
+    now += 5_000_000
+    next_stamp = packets[-1]["stamp_ns"] + 5_000_000
+    nodes.robot.subscriptions["/IMU"](sample(next_stamp, "base_link"))
     p = last(nodes, "imu_camera")
+    assert len(nodes.publishers["imu_camera"].messages) == 201
+    assert p["stamp_ns"] == next_stamp
     assert p["epoch"] != packets[0]["epoch"]
     assert p["gyro_frame_id"] == "base_link"
 
@@ -171,7 +180,8 @@ def test_unknown_frame_is_reported_and_does_not_block_recovery(pro_bundle):
     assert last(nodes, "imu_camera")["gyro_frame_id"] == "s10_pro_imu_flu_model"
 
 
-def test_discontinuity_and_recovery(pro_bundle):
+@pytest.mark.parametrize("late_by_ns", [0, 100_000_000])
+def test_discontinuity_and_recovery(pro_bundle, late_by_ns):
     stream = pro_bundle.nodes.camera_imu
     t = 500_000_000
     p = stream.sample(sample(), STAMP, t)
@@ -179,8 +189,16 @@ def test_discontinuity_and_recovery(pro_bundle):
         assert stream.sample(sample(), STAMP + delta, t + 5_000_000) is None
     q = stream.sample(sample(), STAMP + 10_000_000, t + 10_000_000)
     assert p["epoch"] == q["epoch"]
-    assert stream.sample(sample(), q["stamp_ns"], t + 600_000_000) is None
-    r = stream.sample(sample(), STAMP + 610_000_000, t + 610_000_000)
+    # After 600 ms of silence, a delayed sample must not reset the clock baseline.
+    late_stamp = q["stamp_ns"] - late_by_ns
+    assert stream.sample(sample(late_stamp), late_stamp, t + 610_000_000) is None
+    status = stream.status()
+    assert status["reason"] == "duplicate_or_reordered_stamp"
+    assert status["epoch"] == q["epoch"]
+    assert status["publication_attempts"] == 2 and status["rejected_samples"] == 4
+    next_stamp = q["stamp_ns"] + 5_000_000
+    r = stream.sample(sample(next_stamp), next_stamp, t + 615_000_000)
+    assert r["stamp_ns"] == next_stamp
     assert r["epoch"] != p["epoch"]
 
 

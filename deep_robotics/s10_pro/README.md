@@ -270,8 +270,13 @@ The preview still uses index 1. Opening IMU does not acquire a video stream.
 Both vectors use the same original ROS timestamp in nanoseconds.
 `clock_id=s10_pro_imu_ros_header` identifies the sensor time domain.
 Keep it separate from RGB publication times and LiDAR-derived depth time.
-The driver compares source and arrival intervals, rejects duplicate,
-reordered or invalid samples and starts a new epoch after a gap over 500 ms.
+The driver compares source and arrival intervals. Within a driver instance,
+measurement timestamps must strictly increase, including after an outage.
+Duplicate and older samples report `duplicate_or_reordered_stamp` and leave
+the epoch and delay baseline unchanged. After a gap over 500 ms, the first
+valid newer sample starts a new epoch. If the source clock resets backwards,
+this output resumes when it passes the last accepted timestamp or when the
+driver is reinitialized.
 The 1,000 ppm drift limit is a design tolerance. A gradual increase in
 latency of up to 1 ms per second can be absorbed by the delay baseline.
 This guard never modifies the source time. The info response

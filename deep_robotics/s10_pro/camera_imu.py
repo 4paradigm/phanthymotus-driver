@@ -95,18 +95,17 @@ class CameraImu:
             accel = imu_vector(values, "linear_acceleration")
             if gyro is None or accel is None:
                 return self._reject("invalid_six_axis_sample")
+            # A timeout allows a new delay baseline only for a newer measurement.
+            if self._stamp is not None and stamp_ns <= self._stamp:
+                return self._reject("duplicate_or_reordered_stamp")
             # Compare elapsed times without mixing absolute robot and board clocks.
             offset = now_ns - stamp_ns
-            if stamp_ns == self._stamp:
-                return self._reject("duplicate_or_reordered_stamp")
             if self._received is None or now_ns - self._received > TIMEOUT_NS:
                 if self._received is not None:
                     self._epoch = uuid4().hex
                 self._offset = offset
             else:
                 gap = stamp_ns - self._stamp
-                if gap <= 0:
-                    return self._reject("duplicate_or_reordered_stamp")
                 if not -FUTURE_NS <= offset - self._offset <= TIMEOUT_NS:
                     return self._reject("capture_clock_discontinuity")
                 if frame != self._frame or gap > TIMEOUT_NS:
