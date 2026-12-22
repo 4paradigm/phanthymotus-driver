@@ -447,7 +447,11 @@ class VideoTests(unittest.TestCase):
                 image = SimpleNamespace(CompressedImage=type("CompressedImage", (), {}))
                 with (
                     patch.object(device, "M20Nodes", return_value=nodes),
-                    patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True),
+                    patch.dict(
+                        os.environ,
+                        {"M20_MODEL_VARIANT": "pro", "M20_GAS_SENSOR_ENABLED": "false"},
+                        clear=True,
+                    ),
                     patch.dict(sys.modules, {"sensor_msgs.msg": image}),
                 ):
                     plugins = device.build_plugins(cfg, "test", Mock())

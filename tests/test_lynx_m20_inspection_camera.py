@@ -76,7 +76,11 @@ class CardTest(unittest.TestCase):
             with (
                 self.subTest(variant=variant, env=env),
                 patch.object(device, "M20Nodes", return_value=nodes),
-                patch.dict(os.environ, {"M20_MODEL_VARIANT": variant, **env}, clear=True),
+                patch.dict(
+                    os.environ,
+                    {"M20_MODEL_VARIANT": variant, "M20_GAS_SENSOR_ENABLED": "false", **env},
+                    clear=True,
+                ),
                 patch.dict(
                     sys.modules,
                     {"sensor_msgs.msg": N(CompressedImage=type("CompressedImage", (), {}))},
