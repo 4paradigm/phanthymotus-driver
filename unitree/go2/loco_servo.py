@@ -157,6 +157,7 @@ class LocoServoPlugin:
         self._ticker = None
         self._running = False
         self._paused = False
+        self._disarm_message = None
         self._topic = ""
         self._dry_run = self._settings["dry_run"]
         self._barrier_ms = 0
@@ -228,8 +229,7 @@ class LocoServoPlugin:
                 return self._halt(True)
         if action == "info":
             with self._lock:
-                state = "paused" if self._paused else "running" if self._running else "idle"
-                return {"state": state, "input": self._topic,
+                return {**self._status(), "input": self._topic,
                         **self._settings, "dry_run": self._dry_run,
                         "vx_limit": self._descriptor_raw["limits"]["upper"][0],
                         "applied": self._applied, "refused": self._refused,
@@ -239,6 +239,11 @@ class LocoServoPlugin:
                         "stop_pending": self._stop_pending, "stop_error": self._stop_error,
                         "control_interface": self._interface()}
         return None
+
+    def _status(self):
+        if self._disarm_message:
+            return {"state": "error", "message": self._disarm_message}
+        return {"state": "paused" if self._paused else "running" if self._running else "idle"}
 
     def _interface(self):
         # dry_run rides along so navi can say its commands are being swallowed.
@@ -307,7 +312,7 @@ class LocoServoPlugin:
                 return {"state": "error", "message": "loco_servo 已在运行"}
             if self._node is not None:
                 # A stream disarmed by a failed send: tear it down first.
-                stopped = self._stop()
+                stopped = self._stop(restarting=True)
                 if stopped["state"] == "error":
                     return stopped
             topic = str(args.get("input_topic") or "").strip()
@@ -336,16 +341,21 @@ class LocoServoPlugin:
                     return {"state": "error", "message": f"启动 control/velocity 订阅失败: {exc}"}
                 self._barrier_ms = int(time.time() * 1000)
                 self._running, self._paused = True, False
+                self._disarm_message = None
                 self._topic = topic
         print(f"[loco_servo] streaming from {topic} (dry_run={self._dry_run})", flush=True)
         return {"state": "ready", "input": topic, "control_interface": self._interface()}
 
-    def _stop(self):
+    def _stop(self, *, restarting=False):
         with self._lock:
             if (self._running or self._stop_pending) and not self._hold():
                 self._paused = True
+                if self._disarm_message:
+                    return {"state": "error", "message": f"{self._stop_error}，仍在重试停车。{self._disarm_message}"}
                 return {"state": "error", "message": "StopMove unconfirmed; stream remains paused"}
             self._running = self._paused = False
+            if not restarting:
+                self._disarm_message = None
             self._sink = None
             self._topic = ""
             node, ticker = self._node, self._ticker
@@ -356,7 +366,7 @@ class LocoServoPlugin:
     def _halt(self, paused):
         with self.chassis_lifecycle, self._lock:
             if not self._running:
-                return {"state": "idle"}
+                return self._status()
             if not paused:
                 owner = self._other_chassis_owner()
                 if owner:
@@ -387,6 +397,7 @@ class LocoServoPlugin:
         from rclpy.node import Node
         from std_msgs.msg import String
 
+        # With MultiThreadedExecutor, an RPC wait blocks only this node's default mutually exclusive group.
         node = Node(f"go2_loco_servo_{abs(hash(topic)) % 100000}")
         try:
             node.create_subscription(String, topic, self._on_message, 1)
@@ -484,14 +495,15 @@ class LocoServoPlugin:
         print(f"[loco_servo] SDK 拒绝了速度命令，已停车并断开指令流：{reason}", flush=True)
         # A failed send cannot satisfy ControlSink's watchdog. Hold the chassis
         # and disarm the stream before another non-zero command.
-        self._disarm()
+        self._disarm(reason)
         raise RuntimeError(reason)
 
-    def _disarm(self):
+    def _disarm(self, reason):
         with self._lock:
             if not self._paused or self._stop_pending:
                 self._hold()
             self._running, self._paused = False, True
+            self._disarm_message = f"指令流已断开（{reason}），请重新调用 start"
             self._sink = None
 
     def _hold(self, *_args):

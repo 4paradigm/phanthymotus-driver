@@ -165,17 +165,61 @@ def test_a_move_timeout_stops_the_chassis_and_disarms_the_stream():
     send(c, [0.02, 0, 0, 0, 0, 0], seq=2)
     info = c.dispatch("info", {})
     assert info["sdk_errors"] == 1 and info["last_ret"] == 3104
-    assert info["state"] == "paused" and proxy.stops == 1
+    assert info["state"] == "error" and proxy.stops == 1
+    assert "Move returned 3104" in info["message"] and "start" in info["message"]
     assert len(proxy.moves) == 1
+
+
+@pytest.mark.parametrize("stop_ret", [0, 3104])
+def test_pause_and_resume_preserve_the_disarm_error_without_sending(stop_ret):
+    proxy = FakeProxy(move_ret=RuntimeError("offline"), stop_ret=stop_ret)
+    c = started(proxy=proxy)
+    send(c, [0.02, 0, 0, 0, 0, 0])
+    info = c.dispatch("info", {})
+    assert info["state"] == "error"
+    assert "Move RPC failed: offline" in info["message"] and "start" in info["message"]
+    for action in ("resume", "pause"):
+        assert c.dispatch(action, {}) == {"state": "error", "message": info["message"]}
+    send(c, [0.02, 0, 0, 0, 0, 0], seq=2)
+    assert len(proxy.moves) == 1 and proxy.stops == 1
+    assert c.dispatch("info", {}) == info
+
+
+def test_disarm_error_survives_stop_retries_until_an_explicit_stop():
+    proxy = FakeProxy(move_ret=3104, stop_ret=42)
+    c = started(proxy=proxy)
+    send(c, [0.02, 0, 0, 0, 0, 0])
+    stopped = c.dispatch("stop", {})
+    assert stopped["state"] == "error" and "StopMove returned 42" in stopped["message"]
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "error"
+    info = c.dispatch("info", {})
+    assert info["state"] == "error" and "Move returned 3104" in info["message"]
+    assert info["stop_pending"] and info["stop_error"] == "StopMove returned 42"
+    proxy.stop_ret = 0
+    c._tick()
+    assert proxy.stop_timeouts == [0.5] * 4
+    retried = c.dispatch("info", {})
+    assert not retried["stop_pending"] and retried["stop_error"] is None
+    assert retried["state"] == "error" and retried["message"] == info["message"]
+    assert c.dispatch("stop", {}) == {"state": "idle"}
+    stopped = c.dispatch("info", {})
+    assert stopped["state"] == "idle" and "message" not in stopped
+    assert c.dispatch("resume", {}) == {"state": "idle"}
 
 
 def test_a_disarmed_stream_starts_again_cleanly():
     proxy = FakeProxy(move_ret=3104)
     c = started(proxy=proxy)
     send(c, [0.02, 0, 0, 0, 0, 0])
+    assert c.dispatch("start", {})["state"] == "error"
+    assert "Move returned 3104" in c.dispatch("info", {})["message"]
     proxy.move_ret = 0
     assert c.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "ready"
-    assert c.dispatch("info", {})["sdk_errors"] == 0
+    info = c.dispatch("info", {})
+    assert info["state"] == "running" and "message" not in info
+    assert info["sdk_errors"] == 0
+    send(c, [0.02, 0, 0, 0, 0, 0])
+    assert len(proxy.moves) == 2
 
 
 def test_resume_after_pause_ramps_up_from_zero():
@@ -496,6 +540,25 @@ def test_only_stops_and_timed_moves_release_a_raw_move(action, args, moving):
     assert plugin.is_moving() is True
     plugin.dispatch(action, args)
     assert plugin.is_moving() is moving
+
+
+def test_a_disarmed_servo_reports_the_error_without_stopping_a_loco_move():
+    proxy = FakeProxy(move_ret=3104, stop_ret=3104)
+    plugin = _device_loco()({}, "go2", None, proxy)
+    c = started(proxy=proxy, loco=plugin)
+    send(c, [0.02, 0, 0, 0, 0, 0])
+    assert plugin.dispatch("move", {"vx": 0.1})["code"] == "STOP_UNCONFIRMED"
+    proxy.move_ret = proxy.stop_ret = 0
+    plugin.dispatch("move", {"vx": 0.1})
+    assert plugin.is_moving()
+    stops = proxy.stops
+    c._tick()
+    info = c.dispatch("info", {})
+    assert info["state"] == "error" and not info["stop_pending"]
+    for action in ("pause", "resume"):
+        assert c.dispatch(action, {}) == {"state": "error", "message": info["message"]}
+    assert c.dispatch("stop", {}) == {"state": "idle"}
+    assert proxy.stops == stops and plugin.is_moving()
 
 
 def test_a_raw_loco_move_blocks_servo_start_and_resume():

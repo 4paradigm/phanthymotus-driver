@@ -411,11 +411,10 @@ def main():
     # every spawned subprocess silently lost stdout. SDK prints are now gated at
     # source (UNITREE_RPC_DEBUG), so no redirection is needed.
 
-    # RPC Proxy — runs SportClient + ObstaclesAvoidClient + VuiClient + VideoClient + MotionSwitcherClient
-    # in a subprocess to avoid GIL contention.
+    # Isolate sport from slow RPCs and both workers from driver GIL contention.
     rpc_iface = iface if dds_ok else network_iface
     rpc_proxy = RpcProxy(network_iface=rpc_iface)
-    print("[bundle] RpcProxy subprocess started (sport, obstacles_avoid, vui, video, motion_switcher)")
+    print("[bundle] RpcProxy workers started (sport and all other clients separately)")
 
     # ROS2
     rclpy.init()
