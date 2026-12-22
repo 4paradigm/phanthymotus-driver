@@ -207,7 +207,12 @@ class MicrophoneTests(unittest.TestCase):
             process=subprocess.Popen([sys.executable,'-u','-c',script],stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
             try:
-                self.assertTrue(wait(pidfile.is_file))
+                # Keep startup alive until the recorder has published a PID.
+                def recorder_ready():
+                    process.stdin.write(b'h')
+                    process.stdin.flush()
+                    return pidfile.is_file() and pidfile.read_text().strip().isdigit()
+                self.assertTrue(wait(recorder_ready))
                 if close_input:process.stdin.close()
                 process.wait(3)
                 with self.assertRaises(ProcessLookupError):
