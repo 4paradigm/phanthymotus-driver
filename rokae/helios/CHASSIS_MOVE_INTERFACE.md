@@ -42,21 +42,24 @@ The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the work
 
 | Direction | `scale` | `accel` | `decel` | `lag_s` |
 |---|---|---|---|---|
-| `forward`, `backward` | 1.0 | 0.365 m/s² | 1.35 m/s² | 0.32 |
-| `left`, `right` | 1.0 | 0.36 m/s² | 1.35 m/s² | 0.35 |
-| `turn_left`, `turn_right` | 1.08 | 50°/s² | 380°/s² | 0.42 |
+| `forward`, `backward`, `left`, `right` | 1.0 | 0.29 m/s² | 1.35 m/s² | 0.42 |
+| `turn_left`, `turn_right` | 1.115 | 55°/s² | 110°/s² | 0.18 |
 
-They are fitted to the traces of the robot moves of 2026-12-21 (`release.261222.7f2f2f6`) together with the start detection below, and reproduce the localization travel of the 1 m/s, 0.2 m/s and 90°/s moves within 5 %:
+They are fitted to the traces of 41 robot moves of 2026-12-21 (`release.261222.7f2f2f6` and `77b88b2`) together with the start detection below; the braking curves give the 1.35 m/s². The remaining differences per speed are the default `error` entries: −1 cm at 0.2 m/s, 3 cm at 0.5 m/s, and at 90 and 180°/s 1.4° and 17° left, −1.7° and −4° right.
 
-| Move | Localization | Tape / by eye |
+End points of the same moves, replayed with the command times of this calibration (localization):
+
+| Move | Runs | End point |
 |---|---|---|
-| 1 m/s × 1 s forward | 92.2 cm | 91 cm |
-| 1 m/s × 1 s left | 117.5 cm | 118 cm |
-| 0.2 m/s × 5 s forward | 104.8 cm | 103 cm |
-| 90°/s × 1 s left | 86.9° | about 95° |
-| 90°/s × 1 s right | 81.2° | not measured |
+| 0.2 m/s × 5 s forward, backward | 5 | 99–100 cm |
+| 0.5 m/s × 2 s forward, backward | 2 | 100 cm |
+| 1 m/s × 1 s forward, backward, right | 11 | 97–102 cm |
+| 1 m/s × 1 s left | 3 | 92, 99, 106 cm |
+| 30°/s × 3 s both ways | 4 | 88–92° |
+| 90°/s × 1 s both ways | 10 | 87–92° |
+| 180°/s × 2 s both ways | 2 | 359–360° |
 
-`backward` and `right` have no run of their own and take the opposite direction's values. The only default `error` entry is 3 cm at 0.2 m/s forward, where the base overshoots its speed at first. Turns are calibrated to localization; the angles in the table's last column were judged by eye.
+These runs are also the ones the calibration was fitted to, so new runs will scatter a little more. Two further left moves braked at once after the zero command, rolled back 8 cm and ended at 59 and 74 cm; the cause is unknown and they are left out of the fit. Not covered: 1 m/s held at full speed (the one 3 m run was cut short while braking), sideways at 0.2 and 0.5 m/s (taken from forward and backward) and anything above 1 m/s. The 180°/s travel comes from wheel odometry × 1.08, its ratio to localization at 30 and 90°/s, because localization drops out at that rate.
 
 **Measured error.** `error: [[speed, error], ...]` per direction holds what was measured on the floor at a commanded speed: measured minus requested travel, in m or degrees, positive when the base went too far. It is taken off the travel before the time is computed: interpolated between speeds, proportional to the speed below the first point, constant above the last, and never more than half the travel. If a repeat still shows an error, add it to the entry.
 
@@ -68,9 +71,9 @@ HELIOS_BASE_DRIVE_CALIBRATION='{"forward":{"error":[[1.0,0.08]]},"turn_left":{"e
 
 **Combined moves.** The axis with more tolerance units to cover (3 cm, 1.5°) selects the direction, and its command time applies to the whole twist. The other axis is not compensated.
 
-**When the clock starts.** The base wakes its motors and steers its wheels first (up to 2.7 s on the robot) and discards the command meanwhile. The clock starts when the base starts to follow the command. That moment is read back from the ramp: once the base has moved 10 cm or 10° (less for short or slow moves), every odometry step so far (1 cm, about 1.7°) is dated back to standstill with the calibrated ramp, and the median is the start. Steps followed by a pause of 0.4 s, or going backwards, are the wheels steering and are dropped. Earlier versions used a fixed 1.5° threshold, then a speed threshold; the traces show that the latter dated the start 0 to 0.4 s late, differently each time, which caused most of the scatter between runs. Wheel odometry is used here (40 Hz, quiet at rest), localization if there is none. If no motion is seen within 5 s the clock starts anyway (`grace`); without any feedback it starts at once (`no_feedback`).
+**When the clock starts.** The base wakes its motors and steers its wheels first (up to 2.7 s on the robot) and discards the command meanwhile. The clock starts when the base starts to follow the command. That moment is read back from the ramp: once the base has moved 30 cm or 30° (less for short or slow moves), every odometry step so far (1 cm, about 1.7°) is dated back to standstill with the calibrated ramp, and the median is the start. Steps followed by a pause of 0.4 s, or going backwards, are the wheels steering and are dropped. Earlier versions used a fixed 1.5° threshold, then a speed threshold; the traces show that the latter dated the start 0 to 0.4 s late, differently each time, which caused most of the scatter between runs. Dating from the first 10 cm, where the wheels still steer, made moves of a base that was still awake 7 cm shorter than those after a rest. Wheel odometry is used here (40 Hz, quiet at rest), localization if there is none. If no motion is seen within 5 s the clock starts anyway (`grace`); without any feedback it starts at once (`no_feedback`).
 
-**Accuracy.** An open-loop move cannot correct a base that behaves differently from run to run. In simulation with the odometry steps and random wake-up times of the robot, 20 runs of 1 m/s × 1 s end within 98–101 cm and of 90°/s × 1 s within 88.5–91°, but 10 % less acceleration (battery, floor, load) shortens 1 m/s × 1 s by 12 cm and 90°/s × 1 s by 10°. Slower moves are much less sensitive: 0.2 m/s × 5 s changes by 1 cm. Use `loco_relative_move` when the endpoint matters.
+**Accuracy.** An open-loop move cannot correct a base that behaves differently from run to run. Predicting each recorded move from all the others misses by up to 3 cm and 4° (left moves up to 9 cm, 180°/s more). 10 % less acceleration (battery, floor, load) shortens 1 m/s × 1 s by about 12 cm and 90°/s × 1 s by about 12°. Slower moves are much less sensitive: 0.2 m/s × 5 s changes by 1 cm. Use `loco_relative_move` when the endpoint matters.
 
 ### Calibration procedure
 
@@ -89,8 +92,9 @@ Terminal ACP results and `info.last_move` include:
 - `stop_reason`: `time_elapsed`, `cancelled`, `chassis_exception …`, `timeout`, `speed_command_failed`, `speed control not acquired`, `stop_unconfirmed`;
 - `requested_duration_s`, `applied_duration_s` (from the first motion), `published_duration_s` (including the wake-up), `start_delay_s`, `start_reason` (`moving`, `grace`, `no_feedback`), `calibration` (the direction used);
 - `target`, `moved` and `error` (`forward_m`, `left_m`, `yaw_deg` in the starting body frame) with `pose_source`: localization when healthy, otherwise wheel odometry, which reads turns in place 7 to 11 % short;
-- the container log has one `trace <source> time:progress …` line per pose source and move (20 Hz at most, first and last 8 s; seconds since the first command, metres or degrees along the move), written after the base has been released;
-- `settled` (still within 3 mm / 0.3° for 0.4 s, at most 6 s), `expected_peak_speed`, `peak_speed` and `coast` along the move (m, m/s or degrees, degrees/s), `commands_sent`, `max_command_gap_s`, `stop_confirmed`.
+- the container log has one `trace <source> time:progress …` line per pose source and move (20 Hz at most, first and last 8 s; seconds since the first command, metres or degrees along the move), written after the base has been released, and one `trace exceptions time:level:codes …` line with every change of the chassis exceptions;
+- `settled` (still within 3 mm / 0.3° for 0.4 s, at most 6 s) and `settle_end` (`still`, `timeout`, `stopped`, `speed_command_failed`, `no_pose`): unless it is `still`, `moved` was taken before the base stood still;
+- `expected_peak_speed`, `peak_speed` and `coast` along the move (m, m/s or degrees, degrees/s), `commands_sent`, `max_command_gap_s`, `stop_confirmed`.
 
 A tape measurement remains the acceptance reference for travel; judge angles by localization or an instrument, not by eye.
 

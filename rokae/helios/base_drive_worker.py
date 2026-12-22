@@ -28,8 +28,11 @@ log = shared.log
 # 1.7 deg) dates it once by the calibrated ramp, and the median counts. The robot's ramp repeats
 # within a few hundredths of a second; a speed threshold dated the start up to 0.4 s late and was
 # behind most of the scatter between runs.
-START_PROGRESS = {"linear": 0.1, "angular": math.radians(10)}  # dated when this far, at most
-START_SHARE = 0.4  # or at this share of the progress expected when the speed is zeroed
+# Dated from this much of the ramp: the wheels still steer during the first 10 cm, which dates a
+# base that was already awake about 0.1 s early.
+START_PROGRESS = {"linear": 0.3, "angular": math.radians(30)}
+START_RAMP_S = 1.5  # or from this long at most, for a slow move
+START_SHARE = 0.5  # or from this share of the progress expected when the speed is zeroed
 START_STEP = {"linear": 0.005, "angular": math.radians(0.5)}  # smaller changes are no step
 START_PAUSE_S = 0.4  # standing still this long after a step: that was the wheels steering
 START_GRACE_S = 5.0  # no start seen: the clock starts anyway
@@ -120,7 +123,8 @@ def relative(origin, pose):
 class OpenLoop:
 
     def __init__(self, feedback, send, blocked, stop, vx, vy, vyaw_deg, duration, calibration,
-                 clock=time.monotonic, sleep=time.sleep):
+                 clock=time.monotonic, sleep=time.sleep, codes=lambda: None):
+        self.codes = codes  # chassis exceptions (level, codes), for the log
         self.feedback, self.send, self.blocked, self.stop = feedback, send, blocked, stop
         self.clock, self.sleep, self.period = clock, sleep, 1.0 / RATE_HZ
         self.twist = (float(vx), float(vy), math.radians(float(vyaw_deg)))
@@ -141,7 +145,8 @@ class OpenLoop:
         self.zero_progress = None
         self.trace = {}  # source: (first samples, last samples) of (s since the first command, progress)
         self.first = None
-        self.settled = False
+        self.seen = []  # (s since the first command, level, codes) at every change
+        self.settle_end = None  # why settling ended; only "still" makes moved the final pose
         self.stats = {"commands_sent": 0, "max_command_gap_s": 0.0}
 
     def run(self, deadline):
@@ -229,7 +234,11 @@ class OpenLoop:
         return None
 
     def _record(self):
-        """Keep the progress of every source for the log; never used to end or steer the move."""
+        """Keep the progress of every source and the exceptions for the log; never used to end or
+        steer the move."""
+        state = self.codes()
+        if state and (not self.seen or self.seen[-1][1:] != tuple(state)):
+            self.seen.append((self.clock() - self.first, *state))
         for source, origin in self.origins.items():
             with self.feedback.lock:
                 sample = self.feedback.poses.get(source)
@@ -245,8 +254,13 @@ class OpenLoop:
     def trace_lines(self):
         """One "time:progress" line per source, in s since the first command and m or degrees."""
         scale = 1.0 if self.plan.axis == "linear" else math.degrees(1)
-        return [f"trace {source} " + " ".join(f"{t:.2f}:{p * scale:.3f}" for t, p in [*head, *tail])
-                for source, (head, tail) in self.trace.items()]
+        lines = [f"trace {source} " + " ".join(f"{t:.2f}:{p * scale:.3f}" for t, p in [*head, *tail])
+                 for source, (head, tail) in self.trace.items()]
+        if self.seen:
+            lines.append("trace exceptions " + " ".join(
+                f"{t:.2f}:{level}:" + ",".join(f"{m}/{c}" for m, c in sorted(codes))
+                for t, level, codes in self.seen))
+        return lines
 
     def _step(self, at, progress):
         """Collect the odometry steps along the move; standing still in between starts over."""
@@ -268,7 +282,8 @@ class OpenLoop:
     def _started(self, now, first):
         """When the base started to follow the command, or None while it has not."""
         p = self.plan
-        enough = min(START_PROGRESS[p.axis], START_SHARE * ramp_progress(p.command_s, p.speed, p.accel))
+        enough = min(START_PROGRESS[p.axis], ramp_progress(START_RAMP_S, p.speed, p.accel),
+                     START_SHARE * ramp_progress(p.command_s, p.speed, p.accel))
         if self.steps and self.steps[-1][1] - self.baseline >= enough:
             self.start_reason = "moving"
             # The first steps are the least certain ones: a small error in progress is a long time.
@@ -296,7 +311,14 @@ class OpenLoop:
         since = self.clock()
         anchor = anchor_at = None
         while self.clock() - since < SETTLE_LIMIT_S:
-            if self.stop.is_set() or not self.send(0.0, 0.0, 0.0) or not self._measure():
+            if self.stop.is_set():
+                self.settle_end = "stopped"
+                return
+            if not self.send(0.0, 0.0, 0.0):
+                self.settle_end = "speed_command_failed"
+                return
+            if not self._measure():
+                self.settle_end = "no_pose"
                 return
             self._record()
             now, d = self.clock(), self.moved
@@ -304,9 +326,14 @@ class OpenLoop:
                     or abs(d[2] - anchor[2]) > SETTLE_RAD:
                 anchor, anchor_at = d, now
             elif now - anchor_at >= SETTLE_WINDOW_S:
-                self.settled = True
+                self.settle_end = "still"
                 return
             self.sleep(self.period)
+        self.settle_end = "timeout"
+
+    @property
+    def settled(self):
+        return self.settle_end == "still"
 
     def result(self, reason):
         def frame(v):
@@ -327,7 +354,7 @@ class OpenLoop:
                 "pose_source": self.source,
                 "target": frame(p.target), "moved": frame(self.moved),
                 "error": self.moved and frame([m - t for m, t in zip(self.moved, p.target)]),
-                "settled": self.settled,
+                "settled": self.settled, "settle_end": self.settle_end,
                 # Along the move, in m (/s) or degrees (/s): the data for calibration.
                 "expected_peak_speed": unit(p.peak), "peak_speed": unit(self.peak),
                 "coast": coast,
@@ -341,7 +368,7 @@ def main(host, port, vx, vy, vyaw_deg, duration_s, calibration, timeout_s, resul
 
     def motion(feedback, exceptions, send, stop, deadline):
         loop = OpenLoop(feedback, send, exceptions.blocked, stop, vx, vy, vyaw_deg, duration_s,
-                        json.loads(calibration))
+                        json.loads(calibration), codes=lambda: exceptions.state[:2])
         log(f"start vx={vx} vy={vy} vyaw={vyaw_deg} duration={duration_s} "
             f"applied={loop.plan.command_s:.3f} calibration={loop.plan.direction} "
             f"budget={deadline - time.monotonic():.1f}s")

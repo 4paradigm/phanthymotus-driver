@@ -131,27 +131,57 @@ def test_command_time_is_the_duration_for_an_ideal_base():
     assert bd.command_time(2.0, 0.5, 1e6, 1e6, 0.0)[0] == pytest.approx(4.0, abs=1e-3)
 
 
-# Moves of 2026-12-21 (release.261222.7f2f2f6): (vx, vy, vyaw, duration), time from the first command
-# to zero, travel measured by localization, odometry steps (s since the first command, m or degrees).
+# Moves of 2026-12-21 (release.261222.7f2f2f6 and 77b88b2), after a rest and right after another
+# move: (vx, vy, vyaw, duration), time from the first command to zero, travel measured by
+# localization, odometry steps (s since the first command, m or degrees) until the start is dated.
 ROBOT_MOVES = [
-    ((1.0, 0.0, 0.0, 1.0), 3.277, 0.9221, [
-       (-0.01, 0), (1.86, 0.008), (1.94, 0.018), (2.01, 0.027), (2.08, 0.037), (2.14, 0.048), (2.21, 0.068),
-       (2.26, 0.077), (2.34, 0.098), (2.41, 0.132), (2.51, 0.165), (2.56, 0.184), (2.64, 0.215),
-       (2.71, 0.247), (2.79, 0.282), (2.84, 0.305), (2.89, 0.329), (2.96, 0.373)]),
-    ((0.0, 1.0, 0.0, 1.0), 3.646, 1.1753, [
-       (-0, 0), (1.97, 0.008), (2.1, 0.017), (2.15, 0.028), (2.22, 0.037), (2.3, 0.057), (2.37, 0.079),
-       (2.45, 0.101), (2.5, 0.122), (2.57, 0.142), (2.65, 0.176), (2.72, 0.198), (2.77, 0.228),
-       (2.85, 0.25), (2.9, 0.272), (2.98, 0.307)]),
-    ((0.0, 0.0, 90.0, 1.0), 3.478, 86.87, [
-       (-0, 0), (1.22, 0.1), (1.52, -0.06), (2.24, 1.5), (2.42, 3.17), (2.57, 4.86), (2.65, 6.55),
-       (2.73, 8.29), (2.8, 10.04), (2.87, 13.66), (2.92, 15.38), (3, 17.13)]),
+    ((1.0, 0.0, 0.0, 1.0), 3.471, 0.9837, [
+       (0, 0), (2, 0.008), (2.08, 0.017), (2.14, 0.027), (2.2, 0.037), (2.25, 0.047), (2.33, 0.07), (2.4, 0.09),
+       (2.48, 0.11), (2.55, 0.142), (2.62, 0.175), (2.68, 0.193), (2.73, 0.212), (2.81, 0.241), (2.86, 0.262),
+       (2.91, 0.287)]),
     ((0.0, 0.0, -90.0, 1.0), 3.473, 81.24, [
-       (-0.01, -0), (0.97, -0.05), (1.34, 0.33), (2.09, 0.88), (2.42, 2.42), (2.52, 4.09), (2.69, 5.85),
-       (2.74, 7.48), (2.79, 9.15), (2.87, 10.92), (2.92, 12.61), (2.99, 15.96)]),
-    ((0.2, 0.0, 0.0, 5.0), 6.538, 1.048, [
-       (-0.02, 0), (1.7, 0.001), (1.9, 0.011), (1.97, 0.021), (2.1, 0.041), (2.17, 0.052), (2.22, 0.062),
-       (2.3, 0.082), (2.35, 0.103), (2.42, 0.123), (2.47, 0.133), (2.55, 0.154), (2.62, 0.175),
-       (2.68, 0.195), (2.75, 0.205), (2.8, 0.227), (2.87, 0.237), (2.95, 0.257)]),
+       (0, -0), (2.09, 0.9), (2.42, 2.4), (2.52, 4.1), (2.69, 5.8), (2.74, 7.5), (2.79, 9.2), (2.87, 10.9),
+       (2.92, 12.6), (2.99, 16), (3.04, 17.7), (3.12, 21.2), (3.19, 24.5)]),
+    ((-1.0, 0.0, 0.0, 1.0), 1.963, 0.9405, [
+       (0, 0), (0.41, 0.01), (0.53, 0.019), (0.61, 0.029), (0.68, 0.039), (0.73, 0.051), (0.81, 0.061), (0.88,
+       0.081), (0.93, 0.091), (1.01, 0.121), (1.08, 0.142), (1.13, 0.162), (1.21, 0.184), (1.28, 0.218), (1.33,
+       0.239), (1.41, 0.268), (1.48, 0.3)]),
+    ((0.0, 1.0, 0.0, 1.0), 3.646, 1.1753, [
+       (-0, 0), (1.97, 0.008), (2.1, 0.017), (2.15, 0.028), (2.22, 0.037), (2.3, 0.057), (2.37, 0.079), (2.45,
+       0.101), (2.5, 0.122), (2.57, 0.142), (2.65, 0.176), (2.72, 0.198), (2.77, 0.228), (2.85, 0.25), (2.9,
+       0.272), (2.98, 0.307)]),
+    ((0.0, -1.0, 0.0, 1.0), 1.911, 0.8977, [
+       (0, -0), (0.39, 0.009), (0.49, 0.019), (0.57, 0.028), (0.64, 0.038), (0.72, 0.049), (0.79, 0.069), (0.84,
+       0.079), (0.89, 0.09), (0.97, 0.111), (1.02, 0.132), (1.09, 0.152), (1.17, 0.184), (1.22, 0.204), (1.27,
+       0.214), (1.34, 0.251), (1.39, 0.272), (1.45, 0.293)]),
+    ((0.2, 0.0, 0.0, 5.0), 6.372, 1.0082, [
+       (0, 0), (1.92, 0.006), (1.99, 0.016), (2.12, 0.036), (2.17, 0.047), (2.24, 0.057), (2.29, 0.078), (2.34,
+       0.088), (2.42, 0.109), (2.47, 0.13), (2.52, 0.141), (2.59, 0.162), (2.66, 0.183), (2.72, 0.199), (2.77,
+       0.209), (2.84, 0.23), (2.89, 0.239)]),
+    ((-0.2, 0.0, 0.0, 5.0), 4.899, 0.9901, [
+       (0, 0), (0.26, 0.005), (0.44, 0.015), (0.6, 0.036), (0.74, 0.056), (0.81, 0.066), (0.89, 0.087), (0.95,
+       0.107), (1.01, 0.119), (1.06, 0.139), (1.11, 0.149), (1.18, 0.169), (1.23, 0.179), (1.3, 0.2), (1.38,
+       0.221), (1.43, 0.23), (1.5, 0.24)]),
+    ((0.5, 0.0, 0.0, 2.0), 2.346, 1.042, [
+       (0, 0), (0.42, 0.01), (0.56, 0.019), (0.62, 0.03), (0.68, 0.04), (0.75, 0.05), (0.82, 0.07), (0.9,
+       0.092), (0.95, 0.101), (1, 0.112), (1.07, 0.139), (1.15, 0.171), (1.22, 0.192), (1.3, 0.228), (1.35,
+       0.245), (1.43, 0.276), (1.5, 0.307)]),
+    ((0.0, 0.0, 90.0, 1.0), 3.402, 92.21, [
+       (0, 0), (1.37, -0.6), (1.59, -0), (2.27, 1.5), (2.39, 3.2), (2.51, 4.9), (2.57, 6.6), (2.62, 8.3), (2.67,
+       10), (2.72, 11.6), (2.79, 13.3), (2.84, 15.2), (2.92, 18.7), (2.97, 20.5), (3.04, 24.1)]),
+    ((0.0, 0.0, -90.0, 1.0), 1.434, 92.28, [
+       (-0, -0), (0.42, 1.8), (0.48, 3.6), (0.55, 5.4), (0.6, 7.1), (0.67, 8.8), (0.72, 10.6), (0.77, 12.3),
+       (0.82, 13.9), (0.87, 17.6), (0.96, 21.1), (1.03, 23.7)]),
+    ((0.0, 0.0, 30.0, 3.0), 4.739, 89.12, [
+       (0, 0), (2.23, 1.3), (2.42, 2.9), (2.53, 4.5), (2.6, 6.2), (2.68, 8), (2.73, 9.6), (2.78, 11.3), (2.85,
+       12.9), (2.93, 16.4), (2.98, 18.1), (3.05, 19.8), (3.1, 21.6), (3.15, 23.5), (3.23, 27), (3.28, 28.7),
+       (3.35, 30.5)]),
+    ((0.0, 0.0, 30.0, 3.0), 2.785, 87.44, [
+       (-0, 0), (0.4, 1.7), (0.53, 3.5), (0.65, 5.2), (0.73, 8.8), (0.85, 12.2), (0.93, 14), (0.98, 15.8),
+       (1.05, 19.5), (1.1, 21.1), (1.18, 24.8), (1.23, 26.5), (1.3, 28.2), (1.38, 30.1)]),
+    ((0.0, 0.0, -30.0, 3.0), 4.806, 88.88, [
+       (0, -0), (2.3, 1.4), (2.48, 3.1), (2.6, 4.8), (2.73, 6.5), (2.8, 9.9), (2.9, 11.6), (2.98, 15), (3.05,
+       16.7), (3.1, 18.5), (3.15, 20.2), (3.2, 22.1), (3.28, 25.6), (3.35, 27.4), (3.43, 30.9)]),
 ]
 
 
@@ -172,10 +202,10 @@ def replayed(move):
     raise AssertionError("no start found")
 
 
-@pytest.mark.parametrize("move", ROBOT_MOVES, ids=lambda move: str(move[0]))
+@pytest.mark.parametrize("move", ROBOT_MOVES, ids=lambda move: f"{move[0]}-{move[1]}")
 def test_the_base_model_reproduces_the_robot_moves(move):
-    # Dated by the speed threshold used until then, the starts of the left move and of the turns
-    # were 0.2 to 0.35 s late, those of the straight moves up to 0.05 s.
+    # One model covers both: dated from the first 10 cm, moves of a base that was still awake
+    # came out 7 cm shorter than those after a rest.
     command_s, plan = replayed(move)
     c = BASE[plan.direction]
     speed = math.hypot(*move[0][:2]) or abs(move[0][2])
@@ -210,7 +240,9 @@ def test_a_calibrated_base_covers_speed_times_duration(move):
     assert (status, result["stop_reason"], result["start_reason"]) == ("completed", "time_elapsed", "moving")
     assert 1.9 < result["start_delay_s"] < 2.6 and result["settled"]
     turn = move.get("vyaw", 0) * move["duration"]
-    assert abs(yaw - wiggle - turn) < max(2.5, 0.02 * abs(turn))
+    # Dating the start on odometry that reads 7 % short adds up to 3 % here; the calibration of the
+    # robot includes it.
+    assert abs(yaw - wiggle - turn) < max(2.5, 0.035 * abs(turn))
     if not move.get("vyaw"):
         assert math.hypot(x, y) == pytest.approx(
             abs(move.get("vx", 0) + move.get("vy", 0)) * move["duration"], abs=0.03)
@@ -249,7 +281,7 @@ def test_entering_the_measured_error_compensates_it(move, direction, axis, speed
     sign = -1 if direction in ("right", "turn_right", "backward") else 1
     before = sign * Sim(calibration=base).run(**move)[1]["error"][axis]
     after = sign * Sim(calibration=base).run(**move, calibration=with_error(direction, [[speed, before]]))[1]["error"][axis]
-    assert abs(before) > (3 if axis == "yaw_deg" else 0.02)
+    assert abs(before) > (3 if axis == "yaw_deg" else 0.015)
     assert abs(after) < 0.2 * abs(before)
 
 
@@ -297,6 +329,40 @@ def test_the_trace_of_a_long_move_is_bounded():
     head, tail = loop.trace["odometry"]
     assert (len(head), len(tail)) == (bd.TRACE_SAMPLES, bd.TRACE_SAMPLES)
     assert head[0][0] < 0.1 and tail[-1][0] > 59
+
+
+def test_the_log_names_the_exceptions_during_the_move_and_the_end_of_settling():
+    sim = Sim(wake_s=1.0)
+    loop = bd.OpenLoop(sim.feedback, sim.send, lambda waking=False: None, threading.Event(), 0.5, 0, 0, 2, BASE,
+                       clock=lambda: sim.now, sleep=sim.sleep,
+                       codes=lambda: (1, {(122, 2), (2, 2)}) if 2 < sim.now < 3 else (0, {(2, 7)}))
+    _, result = loop.run(1000)
+    line = next(line for line in loop.trace_lines() if line.startswith("trace exceptions "))
+    assert [entry.split(":", 1)[1] for entry in line.split()[2:]] == ["0:2/7", "1:2/2,122/2", "0:2/7"]
+    assert (result["settled"], result["settle_end"]) == (True, "still")
+
+
+@pytest.mark.parametrize("cause", ["stopped", "speed_command_failed"])
+def test_settling_that_is_cut_short_says_why(cause):
+    # The pose reported then is taken while the base still brakes.
+    sim, stop = Sim(), threading.Event()
+
+    def send(*twist):
+        if not any(twist):
+            if cause == "speed_command_failed":
+                return False
+            stop.set()
+        return sim.send(*twist)
+    loop = bd.OpenLoop(sim.feedback, send, lambda waking=False: None, stop, 1.0, 0, 0, 1, BASE,
+                       clock=lambda: sim.now, sleep=sim.sleep)
+    result = loop.run(1000)[1]
+    assert (result["settled"], result["settle_end"]) == (False, cause)
+
+
+def test_the_start_of_a_very_slow_move_is_seen_within_the_grace_time():
+    result = Sim(wake_s=2.2).run(vx=0.05, duration=20)[1]
+    assert result["start_reason"] == "moving"
+    assert result["error"]["forward_m"] == pytest.approx(0, abs=0.02)
 
 
 def test_steering_while_waking_does_not_start_the_clock():

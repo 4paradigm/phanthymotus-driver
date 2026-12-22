@@ -39,16 +39,18 @@ OVERHEAD_S = 40.0
 MOVE_MAX_DURATION_S = MOVE_COMPLETION_TIMEOUT_S - 2 * STOP_GRACE_S - OVERHEAD_S - 15.0
 
 # Per direction: scale = actual / commanded cruise speed, accel and decel in m/s^2 or deg/s^2,
-# lag_s = delay from the zero command to braking, fitted together to the localization traces of
-# 2026-12-21 (1 m/s x 1 s forward and left, 90 deg/s x 1 s both ways, 0.2 m/s x 5 s, 2-10 deg/s x 1 s).
+# lag_s = delay from the zero command to braking, fitted together to 41 moves traced on
+# 2026-12-21 (0.2, 0.5 and 1 m/s to about 1 m; 2 to 10, 30, 90 and 180 deg/s), judged by localization.
 # error = [[speed, error], ...]: measured minus requested travel (m or deg) at a commanded speed,
-# ascending; it is compensated. Forward: 0.2 m/s overshoots its speed at first and gains 3 cm.
-# Backward takes the forward values, right the left ones.
-_STRAIGHT = {"scale": 1.0, "accel": 0.365, "decel": 1.35, "lag_s": 0.32, "error": [[0.2, 0.03], [1.0, 0.0]]}
-_LATERAL = {"scale": 1.0, "accel": 0.36, "decel": 1.35, "lag_s": 0.35, "error": []}
-_TURN = {"scale": 1.08, "accel": 50.0, "decel": 380.0, "lag_s": 0.42, "error": []}
-CALIBRATION = {"forward": _STRAIGHT, "backward": _STRAIGHT, "left": _LATERAL, "right": _LATERAL,
-               "turn_left": _TURN, "turn_right": _TURN}
+# ascending; it is compensated. 180 deg/s was read from odometry x 1.08, the ratio to localization
+# at 30 and 90 deg/s. The braking curves give the 1.35 m/s^2. Not covered yet: 1 m/s held at full speed, 0.2 and 0.5 m/s sideways (taken
+# from forward and backward), anything faster than 1 m/s.
+_TRANSLATE = {"scale": 1.0, "accel": 0.29, "decel": 1.35, "lag_s": 0.42,
+              "error": [[0.2, -0.01], [0.5, 0.03], [1.0, 0.0]]}
+_TURN = {"scale": 1.115, "accel": 55.0, "decel": 110.0, "lag_s": 0.18}
+CALIBRATION = {**{direction: _TRANSLATE for direction in ("forward", "backward", "left", "right")},
+               "turn_left": {**_TURN, "error": [[30.0, 0.0], [90.0, 1.4], [180.0, 17.0]]},
+               "turn_right": {**_TURN, "error": [[30.0, 0.0], [90.0, -1.7], [180.0, -4.0]]}}
 CALIBRATION_ENV = "HELIOS_BASE_DRIVE_CALIBRATION"
 SCALE_BOUNDS = (0.5, 2.0)
 LAG_MAX_S = 1.5
