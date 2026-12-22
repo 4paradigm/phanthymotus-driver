@@ -25,6 +25,7 @@ class Navigator:
         self.submitted = threading.Event()
         self.sent = []
         self.status = 0
+        self.location = {"Location": 0}
         self.pose = {"Location": 0, "PosX": 1., "PosY": 2., "PosZ": .4, "Yaw": math.pi / 2}
         self.final = {"Location": 0, "PosX": .5, "PosY": 3., "PosZ": .4, "Yaw": math.pi}
         self.calls = []
@@ -43,7 +44,10 @@ class Navigator:
         if not self.frozen:
             self.nodes._received_at["motion_info"] = time.monotonic()
         if (kind, command) == (1007, 1):
-            return packet(kind, command, Status=self.status, ErrorCode=0, Value=0)
+            in_flight = self.sent and self.feedback["reply_state"] == "pending" and (1004, 1) not in self.calls
+            return packet(kind, command, Status=3 if in_flight else self.status, ErrorCode=0, Value=0)
+        if (kind, command) == (2002, 1):
+            return packet(kind, command, **self.location)
         if (kind, command) == (1007, 2):
             return packet(kind, command, **(self.final if self.sent else self.pose))
         if (kind, command) == (1004, 1):
@@ -52,8 +56,8 @@ class Navigator:
 
     def submit_navigation_goal(self, items, *, before_send):
         self.pre_send()
-        before_send()
-        self.sent.append(items)
+        with before_send():
+            self.sent.append(items)
         self.submitted.set()
         return {"state": "submitted", "request_id": 8}
 
@@ -99,7 +103,7 @@ def rig(monkeypatch):
         return str(action_id)
 
     def terminal():
-        assert notified.wait(2), call("status")
+        assert notified.wait(5), call("status")
         [(action_id, status, result, name)] = reports
         assert name == "relativeloco" and status == result["state"]
         assert action_id == result["action_id"] == call("status")["action_id"]
@@ -128,22 +132,24 @@ def test_registration_and_lifecycle(enabled):
     tools = [t for t in bundle.get_all_tools() if t["name"] == "relativeloco"]
     assert len(tools) == int(enabled is not False)
     if tools:
-        assert tools[0]["inputSchema"]["x-completion"]["actions"] == ["run"]
+        assert tools[0]["inputSchema"]["x-completion"]["actions"] == ["ros2", "run"]
         for action in ("info", "start", "stop", "status", "cancel"):
             bundle.dispatch("relativeloco", {"action": action})
         nodes.native.request.assert_not_called()
         nodes.native.submit_navigation_goal.assert_not_called()
     dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
-    assert "relative_pose.py" in dockerfile and "relativeloco.py" in dockerfile
+    assert "relative_pose.py" in dockerfile and "relativeloco.py" in dockerfile and "relative_ros.py" in dockerfile
 
 
-def test_two_canvas_choices_and_no_legacy_movement(rig):
+def test_canvas_choices_and_no_legacy_movement(rig):
     schema = rig.card.get_tool()["inputSchema"]
     assert schema["x-is-dangerous"] is True
     props = schema["properties"]
     assert set(props) == {"action", "x_m", "y_m", "yaw_deg"}
-    assert props["action"]["enum"] == ["run", "cancel"]
-    assert [o["title"] for o in props["action"]["oneOf"]] == ["run", "stop"]
+    assert props["action"]["enum"] == ["ros2", "cancel", "status", "check_ros2", "run", "check"]
+    assert [o["title"] for o in props["action"]["oneOf"]] == [
+        "ROS 2 移动（无绕障）", "stop", "查状态（不动作）", "检查 ROS 2（不动作）",
+        "run（原厂导航）", "检查定位（不动作）"]
     assert schema["x-action-params"]["cancel"]["params"] == []
     for action in ("move", "preview", "run"):
         with pytest.raises(ValueError):
@@ -256,8 +262,8 @@ def test_cancel_during_last_feedback_read_prevents_write(rig):
 
 def test_send_failure_without_id_keeps_interlock_no_global_cancel(rig):
     def fail(items, before_send):
-        before_send()
-        raise BrokenPipeError()
+        with before_send():
+            raise BrokenPipeError()
     rig.native.submit_navigation_goal = fail
     rig.move()
     result = rig.terminal()
@@ -397,7 +403,7 @@ def test_stop_while_waiting_for_response_hook(rig):
 
 
 def test_terminal_reply_during_cancel_queue_suppresses_global_write(rig):
-    rig.native.feedback["reply_state"] = "pending"
+    rig.native.feedback.update(reply_state="pending", active_confirmed=True)
     request = rig.native.request
 
     def late_reply(kind, command, **kwargs):
@@ -445,7 +451,7 @@ def periodic_feedback(rig):
 @pytest.mark.parametrize("card, action", [("navigation", "cancel"), ("motion", "stopmotion"),
                                           ("relativeloco", "cancel"), ("relativeloco", "stop")])
 def test_cancel_has_one_owner_and_requires_a_new_stationary_sample(rig, card, action):
-    rig.native.feedback["reply_state"] = "pending"
+    rig.native.feedback.update(reply_state="pending", active_confirmed=True)
     rig.move()
     assert rig.native.submitted.wait(1)
     for tool, command in (("motion", "axis"), ("navigation", "goal"), ("charging", "stop_charging"),
@@ -462,7 +468,7 @@ def test_cancel_has_one_owner_and_requires_a_new_stationary_sample(rig, card, ac
 
 
 def test_uncertain_cancel_latches_until_new_idle_feedback(rig):
-    rig.native.feedback["reply_state"] = "pending"
+    rig.native.feedback.update(reply_state="pending", active_confirmed=True)
     rig.move()
     assert rig.native.submitted.wait(1)
     rig.call("cancel")
@@ -482,7 +488,7 @@ def test_uncertain_cancel_latches_until_new_idle_feedback(rig):
 
 def test_timeout_never_resubmits_goal(rig):
     rig.card.TIMEOUT = .05
-    rig.native.feedback["reply_state"] = "pending"
+    rig.native.feedback.update(reply_state="pending", active_confirmed=True)
     rig.native.ack = 1
     rig.move()
     result = rig.terminal()
@@ -491,7 +497,7 @@ def test_timeout_never_resubmits_goal(rig):
 
 
 def test_stop_during_navigation_and_no_restart(rig):
-    rig.native.feedback["reply_state"] = "pending"
+    rig.native.feedback.update(reply_state="pending", active_confirmed=True)
     rig.move()
     assert rig.native.submitted.wait(1)
     worker = periodic_feedback(rig)
@@ -524,3 +530,302 @@ def test_stop_invalidates_stand_even_when_feedback_is_already_in_flight(rig, act
         release.set()
     threads[0].join(1)
     assert not threads[0].is_alive() and sent == expected
+
+
+def test_failed_mcp_admission_write_blocks_all_native_requests(rig):
+    reply = rig.call("run", x_m=-.1)
+    rig.bundle.action_response_failed(reply["action_id"])
+    result = rig.terminal()
+    assert result["state"] == "error" and result["stage"] == "admission"
+    assert result["goal_sent"] is False
+    assert not rig.native.sent and not rig.native.calls
+
+
+def test_read_only_check_no_residual_action_and_preserves_last_result(rig):
+    rig.native.pose["Location"] = 1
+    rig.move(x_m=-.1, y_m=0, yaw_deg=0)
+    result = rig.terminal()
+    assert result["stage"] == "origin" and result["goal_sent"] is False
+    assert "Location=1" in result["error"]
+    rig.native.pose["Location"] = 0
+    seen = len(rig.native.calls)
+    check = rig.call("check", x_m=-.1, y_m=0, yaw_deg=0)
+    assert check["state"] == "ok" and check["source"] == "1007/2"
+    assert not check["goal_sent"]
+    status = rig.call("status", x_m=-.1)
+    assert status["action_id"] == result["action_id"] and next(iter(status)) == "message"
+    assert "未发目标" in status["message"] and "Location=1" in status["message"]
+    assert rig.call("info")["description"].startswith(status["message"])
+    assert rig.native.calls[seen:] == [(1007, 2)] and not rig.native.sent
+
+
+@pytest.mark.parametrize("bad", [1, -1, "0", False, 0.0, None])
+def test_explicit_bad_location_never_replaced(rig, bad):
+    rig.native.pose["Location"] = bad
+    result = rig.call("check")
+    assert result["state"] == "error" and "Location" in result["message"]
+    rig.move()
+    assert rig.terminal()["goal_sent"] is False
+    assert (2002, 1) not in rig.native.calls and not rig.native.sent
+
+
+@pytest.mark.parametrize("location", [{}, {"Location": 1}, {"Location": False},
+                                       {"Location": 0, "ErrorCode": 0xE00A}])
+def test_separate_location_query_must_succeed(rig, location):
+    del rig.native.pose["Location"]
+    rig.native.location = location
+    rig.move()
+    result = rig.terminal()
+    assert result["stage"] == "origin" and "2002/1" in result["error"]
+    assert rig.native.calls == [(1007, 1), (1007, 2), (2002, 1)] and not rig.native.sent
+
+
+def test_missing_location_only_and_fresh_separate_status_for_backward_target(rig):
+    del rig.native.pose["Location"]
+    rig.native.final = dict(rig.native.pose, PosY=1.9)
+    rig.move(x_m=-.1, y_m=0, yaw_deg=0)
+    result = rig.terminal()
+    assert result["location_source"] == "1007/2 + 2002/1" and result["arrival_verified"]
+    assert len(rig.native.sent) == 1 and rig.native.sent[0]["PosY"] == pytest.approx(1.9)
+    assert rig.native.calls == [(1007, 1)] + [(1007, 2), (2002, 1)] * 4
+
+
+@pytest.mark.parametrize("items,reason", [({}, "缺少"), ({"ErrorCode": 0xE00A}, "0xE00A"),
+                                          ({"PosX": 0, "PosY": 0, "PosZ": 0}, "Yaw")])
+def test_partial_or_error_only_frame_is_not_repaired(rig, items, reason):
+    rig.native.pose = items
+    rig.move()
+    assert reason in rig.terminal()["error"]
+    assert (2002, 1) not in rig.native.calls and not rig.native.sent
+
+
+def test_location_lost_after_write_does_not_hide_failure_or_issue_stray_cancel(rig):
+    rig.native.final["Location"] = 1
+    rig.move()
+    result = rig.terminal()
+    assert result["stage"] == "navigating" and result["goal_sent"] is True
+    message = rig.call("status")["message"]
+    assert "Location=1" in message and "停稳未确认" in message
+    assert (1004, 1) not in rig.native.calls
+
+
+def test_pending_without_progress_does_not_own_a_global_navigation_task(rig):
+    rig.native.feedback = {"reply_state": "pending", "request_id": 8}
+    rig.move()
+    assert rig.native.submitted.wait(1)
+    rig.call("cancel")
+    result = rig.terminal()
+    assert result["state"] == "error" and result["stop_unconfirmed"]
+    assert "未发全局取消" in result["cancel_error"]
+    assert (1004, 1) not in rig.native.calls
+
+
+def test_error_code_without_value_preserved(rig):
+    rig.native.feedback["reply"] = packet(1003, 1, ErrorCode=0xA341)
+    rig.move()
+    result = rig.terminal()
+    assert "0xA341" in result["error"] and result["goal_sent"] is True
+    assert (1004, 1) not in rig.native.calls
+
+
+def test_late_progress_has_one_extra_read_and_only_one_cancel_write(rig):
+    rig.native.feedback = {"reply_state": "pending", "request_id": 8}
+    native_request = rig.native.request
+    observations = []
+
+    def request(kind, command, **kwargs):
+        if (kind, command) == (1007, 1) and rig.native.sent and (1004, 1) not in rig.native.calls:
+            observations.append(command)
+            if len(observations) == 2:
+                rig.native.feedback["active_confirmed"] = True
+        return native_request(kind, command, **kwargs)
+
+    rig.native.request = request
+    rig.move()
+    assert rig.native.submitted.wait(1)
+    worker = periodic_feedback(rig)
+    rig.call("cancel")
+    result = rig.terminal()
+    worker.join(1)
+    assert result["state"] == "cancelled" and not result["stop_unconfirmed"]
+    assert len(observations) == 2 and rig.native.calls.count((1004, 1)) == 1
+
+
+def test_simultaneous_rejection_and_lost_fix_both_visible(rig):
+    rig.native.feedback["reply"] = packet(1003, 1, ErrorCode=0xA341)
+    rig.native.final["Location"] = 1
+    rig.move()
+    result = rig.terminal()
+    assert "0xA341" in result["error"] and "Location=1" in result["error"]
+    assert (1004, 1) not in rig.native.calls and result["stop_unconfirmed"]
+
+
+@pytest.fixture
+def ros(rig):
+    n, vendor = rig.nodes, rig.native
+    n.nav_cmd_pub = Mock()
+    n.nav_cmd_pub.get_subscription_count.return_value = 1
+    n.robot = SimpleNamespace(count_publishers=lambda topic: int(topic == "/NAV_CMD"))
+    vendor.latest_usage_mode = lambda: (time.monotonic(), 1)
+    vendor.location["ObsState"] = 0.
+    motion = n.values["motion_info"]["data"]
+    motion["gait_state"] = {"gait": 0x3002}
+    frames, stop, started = [], threading.Event(), threading.Event()
+    options = SimpleNamespace(freeze=False, no_motion=False, jump=False, raise_publish=False)
+
+    def publish(velocity):
+        frames.append(velocity)
+        started.set()
+        if options.raise_publish and any(velocity):
+            raise RuntimeError("ROS 2 publish failed")
+
+    def sample():
+        x = yaw = 0.
+        while not stop.is_set():
+            vx, vy, omega = frames[-1] if frames else (0., 0., 0.)
+            x += vx * .02
+            yaw += omega * .02
+            t = time.monotonic()
+            with n.lock:
+                n._received_at.update(motion_info=t, hard_estop=t)
+                if not options.no_motion:
+                    motion.update(vel_x=vx, vel_y=vy, vel_yaw=omega)
+                if not options.freeze:
+                    n._received_at["odometry"] = t
+                    sec, nsec = divmod(time.time_ns(), 10**9)
+                    n.values["odometry"] = {
+                        "header": {"frame_id": "map", "stamp": {
+                            "sec": sec, "nanosec": nsec}},
+                        "child_frame_id": "",
+                        "pose": {"pose": {
+                            "position": {"x": x + int(options.jump), "y": 0, "z": 0},
+                            "orientation": {"x": 0, "y": 0, "z": math.sin(yaw/2), "w": math.cos(yaw/2)}}}}
+            stop.wait(.02)
+
+    n._publish_nav_cmd = publish
+    thread = threading.Thread(target=sample, daemon=True)
+    thread.start()
+
+    def run(**args):
+        reply = rig.call("ros2", **({"x_m": -.1} | args))
+        rig.bundle.action_response_sent(reply["action_id"])
+        return reply
+
+    try:
+        yield SimpleNamespace(**vars(rig), run=run, options=options, frames=frames, started=started)
+    finally:
+        stop.set()
+        thread.join(1)
+        assert not vendor.sent
+        assert set(vendor.calls) <= {(1007, 1), (2002, 1)}
+
+
+@pytest.mark.parametrize("fault", ["lost", "occupied", "unknown_obs", "no_reader", "other_writer",
+                                   "wrong_mode", "old_mode", "wrong_gait", "charging"])
+def test_ros_preflight_and_actual_move_both_block_unsafe_conditions(ros, fault):
+    if fault == "lost":
+        ros.native.location["Location"] = 1
+    elif fault == "occupied":
+        ros.native.status = 3
+    elif fault == "unknown_obs":
+        ros.native.location["ObsState"] = False
+    elif fault == "no_reader":
+        ros.nodes.nav_cmd_pub.get_subscription_count.return_value = 0
+    elif fault == "other_writer":
+        ros.nodes.robot.count_publishers = lambda topic: 2
+    elif fault == "wrong_mode":
+        ros.native.latest_usage_mode = lambda: (time.monotonic(), 0)
+    elif fault == "old_mode":
+        ros.native.latest_usage_mode = lambda: (time.monotonic() - 5, 1)
+    elif fault == "wrong_gait":
+        ros.nodes.values["motion_info"]["data"]["gait_state"]["gait"] = 0x1001
+    else:
+        ros.nodes.values["charge_status"] = {"state": 1, "error_code": 0}
+        ros.nodes._received_at["charge_status"] = time.monotonic()
+    assert ros.call("check_ros2", x_m=-.1)["state"] == "error"
+    ros.run()
+    result = ros.terminal()
+    assert result["state"] == "error" and not result["command_sent"] and not ros.frames
+
+
+def test_ros_feedback_move_no_native_goal(ros):
+    assert ros.call("check_ros2", x_m=-.1)["state"] == "ok"
+    assert not ros.frames
+    ros.run()
+    result = ros.terminal()
+    assert result["arrival_verified"] and result["command_sent"] and not result["goal_sent"]
+    assert result["target"]["x_m"] == pytest.approx(-.1)
+    assert result["distance_m"] <= .015
+    assert all(-.1 <= vx < 0 and vy == wz == 0 for vx, vy, wz in ros.frames[:-3])
+    assert ros.frames[-3:] == [(0., 0., 0.)] * 3
+
+
+@pytest.mark.parametrize("fault", ["cancel", "lost", "estop", "freeze", "jump", "no_motion", "write"])
+def test_ros_all_exits_send_zero_and_never_resume(ros, fault):
+    ros.options.raise_publish = fault == "write"
+    ros.options.no_motion = fault == "no_motion"
+    ros.run()
+    assert ros.started.wait(1)
+    if fault == "cancel":
+        assert ros.call("cancel")["state"] == "cancelling"
+    elif fault == "lost":
+        ros.native.location["Location"] = 1
+    elif fault == "estop":
+        ros.nodes.values["hard_estop"]["value"] = 1
+    elif fault in ("freeze", "jump"):
+        setattr(ros.options, fault, True)
+    result = ros.terminal()
+    assert not result["arrival_verified"]
+    assert result["state"] == ("cancelled" if fault == "cancel" else "error")
+    assert ros.frames[-3:] == [(0., 0., 0.)] * 3
+    if fault == "write":
+        assert result["command_sent"] is None and result["stop_unconfirmed"]
+    if fault == "lost":
+        assert "Location=1" in result["error"]
+
+
+@pytest.mark.parametrize("fault", ["soft_estop", "hard_estop"])
+def test_ros_graph_read_can_never_mask_a_new_stop(ros, fault):
+    checks = 0
+
+    def discover(topic):
+        nonlocal checks
+        if topic == "/NAV_CMD":
+            checks += 1
+            if checks == 3:  # after two stationary observations, before the first write
+                if fault == "soft_estop":
+                    ros.nodes.values["motion_info"]["data"]["motion_state"]["state"] = 2
+                else:
+                    ros.nodes.values["hard_estop"]["value"] = 1
+            return 1
+        return 0
+
+    ros.nodes.robot.count_publishers = discover
+    ros.run()
+    result = ros.terminal()
+    assert checks == 3 and result["state"] == "error" and not ros.frames
+
+
+def test_ros_old_source_timestamp_with_recent_receipt(ros):
+    ros.options.freeze = True
+    time.sleep(.06)
+    with ros.nodes.lock:
+        ros.nodes.values["odometry"]["header"]["stamp"]["sec"] -= 5
+        ros.nodes._received_at["odometry"] = time.monotonic()
+    result = ros.call("check_ros2")
+    assert result["state"] == "error" and "源时间" in result["message"] and not ros.frames
+
+
+def test_residual_speed_is_not_stationary(rig):
+    rig.nodes.values["motion_info"]["data"]["vel_x"] = .043
+    with pytest.raises(ValueError, match="尚未静止"):
+        rig.call("ros2", x_m=.1)
+    assert not rig.native.calls
+
+
+def test_ros_cancel_during_admission_has_no_side_effect(ros):
+    response = ros.call("ros2", x_m=-.1)
+    ros.call("cancel")
+    ros.bundle.action_response_sent(response["action_id"])
+    assert ros.terminal()["state"] == "cancelled"
+    assert not ros.native.calls and not ros.frames

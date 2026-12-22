@@ -3,6 +3,7 @@
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
 import pytest
@@ -12,6 +13,273 @@ from deep_robotics.lynx_m20 import basic_server as protocol
 
 def client(timeout=1.5):
     return protocol.BasicServerClient({"basic_server": {"host": "127.0.0.1", "timeout": timeout}})
+
+
+@pytest.mark.parametrize("kind, fields", [
+    ((1007, 1), {"Value": 0, "Status": 0, "ErrorCode": 0}),
+    ((1007, 2), {"Location": 0, "PosX": 1.2, "PosY": -0.4, "PosZ": 0, "Yaw": 0.8}),
+    ((2002, 1), {"Location": 1, "ObsState": 0}),
+])
+@pytest.mark.parametrize("split", [False, True])
+def test_navigation_queries_wait_for_matching_data_after_ack(kind, fields, split):
+    native = client()
+    native._tcp = wire = Mock()
+    first = (protocol.encode_frame(1, *kind, {"ErrorCode": 0, "ErrorMessage": "Success"})
+             + protocol.encode_frame(1, *kind, {"ErrorCode": 0})
+             + protocol.encode_frame(2, *kind, {"ErrorCode": 0xE00A})
+             + protocol.encode_frame(1, 1002, 6, {"HES": 1}))
+    second = protocol.encode_frame(1, *kind, fields)
+    wire.recv.side_effect = [first + second[:8], second[8:]] if split else [first + second]
+    assert native.request(*kind)["PatrolDevice"]["Items"] == fields
+    assert native.latest_estop()[1]["PatrolDevice"]["Items"]["HES"] == 1
+    wire.sendall.assert_called_once()
+
+
+@pytest.mark.parametrize("bad", [
+    {"ErrorCode": 0xE003}, {"ErrorCode": False}, {"ErrorCode": "0"},
+    {"ErrorCode": 0, "ErrorMessage": "Failure"}, {"ErrorCode": 0, "Yaw": 0}, {},
+])
+def test_query_does_not_skip_a_rejection_or_malformed_data(bad):
+    native = client()
+    native._tcp = wire = Mock()
+    wire.recv.return_value = (protocol.encode_frame(1, 1007, 2, {"ErrorCode": 0})
+                              + protocol.encode_frame(1, 1007, 2, bad))
+    assert native.request(1007, 2)["PatrolDevice"]["Items"] == bad
+    wire.recv.assert_called_once()
+
+
+@pytest.mark.parametrize("rejection_first", [True, False])
+def test_query_rejection_takes_precedence_in_the_same_read(rejection_first):
+    native = client()
+    native._tcp = wire = Mock()
+    good = protocol.encode_frame(1, 2002, 1, {"Location": 0})
+    bad = protocol.encode_frame(1, 2002, 1, {"ErrorCode": 0xE00A})
+    wire.recv.return_value = bad + good if rejection_first else good + bad
+    assert native.request(2002, 1)["PatrolDevice"]["Items"] == {"ErrorCode": 0xE00A}
+
+
+@pytest.mark.parametrize("kind, first, second", [
+    ((1007, 2), {"Location": 0}, {"Location": 1}),
+    ((2002, 1), {"Location": 0}, {"Location": False}),
+    ((1007, 1), {"Value": 0, "Status": 3, "ErrorCode": 0},
+     {"Value": 0, "Status": 4, "ErrorCode": 0x2302}),
+])
+def test_conflicting_business_frames_for_the_same_query_fail_closed(kind, first, second):
+    native = client()
+    native._tcp = wire = Mock()
+    wire.recv.side_effect = [protocol.encode_frame(1, *kind, first) + protocol.encode_frame(1, *kind, second)]
+    with pytest.raises(ValueError, match="同编号"):
+        native.request(*kind)
+    wire.sendall.assert_called_once()
+
+
+@pytest.mark.parametrize("socket_timeout", [True, False])
+def test_query_ack_alone_cannot_extend_deadline_or_trigger_replay(socket_timeout):
+    native = client(timeout=0.5)
+    native._tcp = wire = Mock()
+    ack = protocol.encode_frame(1, 1007, 2, {"ErrorCode": 0, "ErrorMessage": "Success"})
+    wire.recv.side_effect = [ack, TimeoutError() if socket_timeout else ack]
+    with patch.object(protocol, "time") as clock, pytest.raises(TimeoutError, match="1007/2.*仅收到受理确认"):
+        clock.monotonic.side_effect = [10.0, 10.0, 10.3, 10.6]
+        native.request(1007, 2)
+    assert wire.recv.call_count == 2
+    assert wire.settimeout.call_args.args[0] == pytest.approx(0.2)
+    wire.sendall.assert_called_once()
+
+
+@pytest.mark.parametrize("kind", [(100, 100), (1004, 1), (1003, 1), (2002, 2), (1007, 3)])
+def test_other_commands_still_accept_immediate_ack(kind):
+    native = client()
+    native._tcp = wire = Mock()
+    ack = {"ErrorCode": 0, "ErrorMessage": "Success"}
+    wire.recv.side_effect = [protocol.encode_frame(1, *kind, ack)]
+    assert native.request(*kind)["PatrolDevice"]["Items"] == ack
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_write_context_is_entered_after_last_shutdown_check_and_covers_sendall(cancel):
+    native = client()
+    native._tcp = wire = Mock()
+    events = []
+
+    @contextmanager
+    def commit():
+        events.append("enter")
+        if cancel:
+            raise ValueError("cancelled")
+        yield
+        events.append("leave")
+
+    def before_send():
+        events.append("guard")
+        return commit()
+
+    def check():
+        events.append("check")
+        return False
+
+    native._stop.is_set = check
+    wire.sendall.side_effect = lambda frame: events.append("write")
+    if cancel:
+        with pytest.raises(ValueError, match="cancelled"):
+            native.submit_navigation_goal({"Value": 0}, before_send=before_send)
+        wire.sendall.assert_not_called()
+        assert native.navigation_goal_feedback() is None
+    else:
+        native.submit_navigation_goal({"Value": 0}, before_send=before_send)
+    assert events == ["check", "guard", "check", "enter"] + ([] if cancel else ["write", "leave"])
+
+
+@pytest.mark.parametrize("status", [2, 3])
+def test_only_matching_progress_confirms_active_until_terminal_or_disconnect(status):
+    native = client()
+    native._tcp = wire = Mock()
+    goal = native.submit_navigation_goal({"Value": 0})["request_id"]
+    fields = {"Value": 0, "Status": status, "ErrorCode": 0}
+    assert not native.navigation_goal_feedback().get("active_confirmed")
+    wire.recv.side_effect = [
+        protocol.encode_frame(goal + 5, 1003, 1, fields) + protocol.encode_frame(goal + 1, 1007, 1, fields),
+        protocol.encode_frame(goal, 1003, 1, fields) + protocol.encode_frame(goal + 2, 100, 100),
+        protocol.encode_frame(goal + 3, 100, 100)
+        + protocol.encode_frame(goal, 1003, 1, {"Status": 4, "Value": 0, "ErrorCode": 0x2300}),
+    ]
+    native.request(1007, 1)
+    assert not native.navigation_goal_feedback().get("active_confirmed")
+    native.request(100, 100)
+    assert native.navigation_goal_feedback()["active_confirmed"] is True
+    native.request(100, 100)
+    assert native.navigation_goal_feedback()["reply_state"] == "received"
+    assert not native.navigation_goal_feedback().get("active_confirmed")
+    another = native.submit_navigation_goal({"Value": 0})["request_id"]
+    wire.recv.side_effect = [protocol.encode_frame(another, 1003, 1, fields)
+                             + protocol.encode_frame(another + 1, 100, 100)]
+    native.request(100, 100)
+    assert native.navigation_goal_feedback()["active_confirmed"] is True
+    native.close()
+    assert not native.navigation_goal_feedback().get("active_confirmed")
+
+
+@pytest.mark.parametrize("bad", [
+    {"ErrorCode": 0}, {"ErrorCode": 0xA341}, {"Status": 3, "ErrorCode": 0},
+    {"Value": 0, "Status": 3, "ErrorCode": False}, {"Value": 0, "ErrorCode": 0, "Status": 0},
+    {"Value": 0, "Status": 3.0, "ErrorCode": 0}, {"Value": False, "Status": 3, "ErrorCode": 0},
+    {"Value": 1, "Status": 3, "ErrorCode": 0},
+])
+def test_ambiguous_progress_or_rejection_cannot_preserve_confirmation(bad):
+    native = client()
+    native._tcp = wire = Mock()
+    goal = native.submit_navigation_goal({"Value": 0})["request_id"]
+    wire.recv.side_effect = [
+        protocol.encode_frame(goal, 1003, 1, {"Value": 0, "Status": 2, "ErrorCode": 0})
+        + protocol.encode_frame(goal + 1, 100, 100),
+        protocol.encode_frame(goal, 1003, 1, bad) + protocol.encode_frame(goal + 2, 100, 100),
+    ]
+    native.request(100, 100)
+    assert native.navigation_goal_feedback()["active_confirmed"] is True
+    native.request(100, 100)
+    assert not native.navigation_goal_feedback().get("active_confirmed")
+
+
+@pytest.mark.parametrize("intervening", [
+    {"Value": 0, "Status": 0, "ErrorCode": 0},
+    {"Value": 0, "Status": 4, "ErrorCode": 0x2300},
+    {"Value": 1, "Status": 3, "ErrorCode": 0},
+    {"Value": False, "Status": 3, "ErrorCode": 0},
+    {"Value": 0, "Status": 3.0, "ErrorCode": 0},
+    {"Value": 0, "Status": 3, "ErrorCode": False},
+    {"Status": 3, "ErrorCode": 0},
+    {"ErrorCode": 0xE00A}, {},
+])
+def test_global_status_can_revoke_but_never_restore_goal_ownership(intervening):
+    native = client()
+    native._tcp = wire = Mock()
+    goal = native.submit_navigation_goal({"Value": 0})["request_id"]
+    running = {"Value": 0, "Status": 3, "ErrorCode": 0}
+    wire.recv.side_effect = [
+        protocol.encode_frame(goal, 1003, 1, running)
+        + protocol.encode_frame(goal + 1, 1007, 1, {"ErrorCode": 0, "ErrorMessage": "Success"})
+        + protocol.encode_frame(goal + 1, 1007, 1, dict(running, Status=2)),
+        protocol.encode_frame(goal + 2, 1007, 1, intervening),
+        protocol.encode_frame(goal + 3, 1007, 1, running),
+    ]
+    native.request(1007, 1)
+    assert native.navigation_goal_feedback()["active_confirmed"] is True
+    native.request(1007, 1)
+    assert not native.navigation_goal_feedback().get("active_confirmed")
+    native.request(1007, 1)
+    feedback = native.navigation_goal_feedback()
+    assert feedback["reply_state"] == "pending" and not feedback.get("active_confirmed")
+
+
+@pytest.mark.parametrize("mode", [0, 1, 2])
+def test_mode_only_report_does_not_invent_clear_or_refresh_estop(mode):
+    native = client()
+    partial = protocol.decode_frame(protocol.encode_frame(0, 1002, 6, {"ControlUsageMode": mode}))[1]
+    native._remember(partial)
+    assert native.latest_estop() == (None, {})
+    for fields in ({"HES": 0}, {"HES": 1}, {"HES": False}):
+        native._remember(protocol.decode_frame(protocol.encode_frame(0, 1002, 6, fields))[1])
+        sample = native.latest_estop()
+        native._remember(partial)
+        assert native.latest_estop() == sample
+
+
+@pytest.mark.parametrize("mode", [0, 1, 2])
+@pytest.mark.parametrize("nested", [False, True])
+def test_mode_from_heartbeat_has_an_independent_clock_and_expires_on_disconnect(mode, nested):
+    native = client()
+    native._tcp = wire = Mock()
+    assert native.latest_usage_mode() == (None, None)
+    fields = {"ControlUsageMode": mode}
+    update = {"BasicStatus": fields} if nested else fields
+    wire.recv.side_effect = [
+        protocol.encode_frame(0, 1002, 6, {"HES": 1}) + protocol.encode_frame(1, 100, 100),
+        protocol.encode_frame(2, 100, 100) + protocol.encode_frame(0, 1002, 6, update),
+        protocol.encode_frame(0, 1002, 6, {"BasicStatus": {"HES": 0, "Gait": 12290}})
+        + protocol.encode_frame(3, 100, 100),
+        b"",
+    ]
+    with patch.object(protocol.time, "monotonic", return_value=10.0) as clock:
+        native.request(100, 100)
+        veto = native.latest_estop()
+        assert veto[0] == 10.0
+        clock.return_value = 11.0
+        native.request(100, 100)
+        assert native.latest_usage_mode() == (11.0, mode)
+        assert native.latest_estop() == veto
+        clock.return_value = 13.0
+        native.request(100, 100)
+        assert native.latest_usage_mode() == (11.0, mode)
+        assert native.latest_estop()[0] == 13.0
+    with pytest.raises(ConnectionError):
+        native.request(100, 100)
+    assert native.latest_usage_mode() == (None, None)
+
+
+@pytest.mark.parametrize("bad", [
+    {"ControlUsageMode": True}, {"ControlUsageMode": "1"}, {"ControlUsageMode": 1.0},
+    {"ControlUsageMode": -1}, {"ControlUsageMode": 3}, {"BasicStatus": {"ControlUsageMode": None}},
+    {"ControlUsageMode": 1, "BasicStatus": {"ControlUsageMode": 0}},
+    {"ControlUsageMode": 1, "BasicStatus": {"ControlUsageMode": True}},
+    {"ControlUsageMode": 1, "BasicStatus": []}, {"ErrorCode": 1}, {"ErrorCode": False},
+    {"ErrorCode": 1, "ControlUsageMode": 1},
+    {"BasicStatus": {"ErrorCode": 1, "ControlUsageMode": 1}},
+])
+def test_bad_mode_cannot_reuse_previous_navigation_mode(bad):
+    native = client()
+
+    def push(items):
+        native._remember(protocol.decode_frame(protocol.encode_frame(0, 1002, 6, items))[1])
+
+    push({"ControlUsageMode": 1, "BasicStatus": {"ControlUsageMode": 1, "HES": 0}})
+    assert native.latest_usage_mode()[1] == 1
+    push(bad)
+    assert native.latest_usage_mode() == (None, None)
+    push({"BasicStatus": {"HES": 1}})
+    assert native.latest_usage_mode() == (None, None)
+    push({"BasicStatus": {"ControlUsageMode": 2, "HES": 1}})
+    assert native.latest_usage_mode()[1] == 2
+    assert native.latest_estop()[1]["PatrolDevice"]["Items"]["BasicStatus"]["HES"] == 1
 
 
 def test_cancel_can_use_the_same_connection_before_the_goal_replies():
@@ -232,6 +500,8 @@ def test_basic_report_preserves_hes_for_guard_and_expires_on_disconnect(fields):
 
 
 @pytest.mark.parametrize("bad", [{}, {"HES": False}, {"BasicStatus": {"HES": "0"}},
+                                  {"ControlUsageMode": False}, {"ControlUsageMode": 3},
+                                  {"ControlUsageMode": 1, "HES": "0"}, {"ControlUsageMode": 1, "ErrorCode": 1},
                                   {"HES": 0, "ErrorCode": 57347}, {"BasicStatus": []}])
 def test_invalid_basic_report_cannot_reuse_a_previously_clear_hes(bad):
     native = client()

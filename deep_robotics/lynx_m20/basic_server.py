@@ -8,13 +8,33 @@ import struct
 import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
 
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
 NAVIGATION_GOAL = (1003, 1)
+NAVIGATION_QUERIES = {(1007, 1), (1007, 2), (2002, 1)}
+WriteGuard = Callable[[], AbstractContextManager | None]
+
+
+def _query_receipt(items) -> int | None:
+    # Only the basic_server receipt envelope is separate from business
+    # data. Never skip malformed fields or an explicit lost fix.
+    if (isinstance(items, dict) and items.keys() <= {"ErrorCode", "ErrorMessage"}
+            and type(items.get("ErrorCode")) is int):
+        if items["ErrorCode"] != 0 or items.get("ErrorMessage", "Success") == "Success":
+            return items["ErrorCode"]
+    return None
+
+
+def _running_target(items, target_value) -> bool:
+    return (isinstance(items, dict)
+            and type(items.get("ErrorCode")) is int and items["ErrorCode"] == 0
+            and type(items.get("Status")) is int and items["Status"] in (2, 3)
+            and type(items.get("Value")) is int and type(target_value) is int
+            and items["Value"] == target_value)
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -98,6 +118,7 @@ class BasicServerClient:
         self._thread = None
         self.latest = {}
         self._estop = (None, {})
+        self._usage_mode = (None, None)
         self.last_error = None
 
     def _next_id(self, reserved: set[int] | None = None) -> int:
@@ -131,18 +152,20 @@ class BasicServerClient:
                     (self.host, self.tcp_port), timeout=self.timeout
                 )
             self._tcp.settimeout(self.timeout)
-            if before_send is not None:
-                before_send()
+            guard = before_send() if before_send is not None else None
             if self._stop.is_set():
                 raise ConnectionError("basic_server TCP client is closed")
-            self._tcp.sendall(frame)
+            # A caller may serialize cancellation with the final write,
+            # without holding its lock across connect or the reply.
+            with guard if guard is not None else nullcontext():
+                self._tcp.sendall(frame)
         except OSError:
             # A failed write can leave a partial frame in the stream.
             self._disconnect_tcp_locked()
             raise
 
     def submit_navigation_goal(
-        self, items: dict, *, before_send: Callable[[], None] | None = None
+        self, items: dict, *, before_send: WriteGuard | None = None
     ) -> dict:
         """Send once. A fast guard may raise ValueError under the TCP lock before writing."""
         if not self.enabled:
@@ -175,17 +198,57 @@ class BasicServerClient:
         with self._state_lock:
             self.latest[f"{kind[0]}:{kind[1]}"] = payload
             if kind == (1002, 6):
+                self._remember_usage_mode(items)
                 self._remember_estop(items, payload)
-            elif kind == NAVIGATION_GOAL and message_id in self._pending_goal_ids:
-                # An acknowledgement or progress frame can precede completion in the same read.
-                code = items.get("ErrorCode") if isinstance(items, dict) else None
-                status = items.get("Status") if isinstance(items, dict) else None
-                if type(code) is int and (code != 0 or (type(status) is int and status == 4)):
-                    self._pending_goal_ids.remove(message_id)
-                    goal = self._last_goal
-                    if goal and goal["request_id"] == message_id and goal["reply_state"] == "pending":
-                        goal.update(reply_state="received", reply=payload)
+            elif kind == NAVIGATION_GOAL:
+                self._remember_goal(message_id, items, payload)
+            elif kind == (1007, 1) and _query_receipt(items) != 0:
+                # A global report can invalidate ownership, never establish
+                # it. A later task may reuse the same default point number.
+                goal = self._last_goal
+                if goal and not _running_target(items, goal["target_value"]):
+                    goal.pop("active_confirmed", None)
         return body
+
+    def _remember_goal(self, message_id, items, payload):
+        # Caller holds _state_lock. A send, generic ACK or global status
+        # cannot establish ownership of the robot's active navigation task.
+        code = items.get("ErrorCode") if isinstance(items, dict) else None
+        status = items.get("Status") if isinstance(items, dict) else None
+        terminal = type(code) is int and (code != 0 or (type(status) is int and status == 4))
+        goal = self._last_goal
+        if goal and goal["reply_state"] == "pending":
+            goal.pop("active_confirmed", None)
+        if message_id not in self._pending_goal_ids:
+            return
+        if terminal:
+            self._pending_goal_ids.remove(message_id)
+        if not goal or goal["request_id"] != message_id or goal["reply_state"] != "pending":
+            return
+        if terminal:
+            goal.update(reply_state="received", reply=payload)
+        elif _running_target(items, goal["target_value"]):
+            goal["active_confirmed"] = True
+
+    def _remember_usage_mode(self, items):
+        # Partial 1002/6 pushes carry different fields at different rates.
+        # Only an explicit, unambiguous mode gets a new receipt timestamp.
+        if isinstance(items, dict) and isinstance(items.get("BasicStatus", {}), dict):
+            parts = (items, items.get("BasicStatus", {}))
+            errors = [part["ErrorCode"] for part in parts if "ErrorCode" in part]
+            modes = [part["ControlUsageMode"] for part in parts if "ControlUsageMode" in part]
+            if all(type(code) is int and code == 0 for code in errors):
+                if not modes:
+                    return
+                if all(type(mode) is int and mode in (0, 1, 2) and mode == modes[0] for mode in modes):
+                    self._usage_mode = (time.monotonic(), modes[0])
+                    return
+        self._usage_mode = (None, None)
+
+    def latest_usage_mode(self) -> tuple[float | None, int | None]:
+        """Return monotonic receipt time and ControlUsageMode (1 = navigation)."""
+        with self._state_lock:
+            return self._usage_mode
 
     def _remember_estop(self, items, payload):
         # Caller holds _state_lock. Preserve both HES layouts for conflict checks.
@@ -200,6 +263,10 @@ class BasicServerClient:
                 # Partial status must neither clear a veto nor refresh an old sample.
                 if not values and any(type(part.get("Gait")) is int for part in (items, basic)):
                     return
+                report = basic if items.keys() == {"BasicStatus"} else items
+                mode = report.get("ControlUsageMode")
+                if report.keys() == {"ControlUsageMode"} and type(mode) is int and mode in (0, 1, 2):
+                    return
         self.latest.pop("1002:6", None)
         self._estop = (None, {"state": "invalid"})
 
@@ -209,7 +276,7 @@ class BasicServerClient:
 
     def request(
         self, message_type: int, command: int, items: dict | None = None,
-        *, before_send: Callable[[], None] | None = None,
+        *, before_send: WriteGuard | None = None,
     ) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
@@ -221,23 +288,39 @@ class BasicServerClient:
             message_id = self._next_id(reserved)
             self._send_tcp_locked(encode_frame(message_id, *request_kind, items), before_send)
             deadline = time.monotonic() + self.timeout
+            query = request_kind in NAVIGATION_QUERIES
+            saw_ack = False
             try:
                 while (remaining := deadline - time.monotonic()) > 0:
                     self._tcp.settimeout(remaining)
                     data = self._tcp.recv(65536)
                     if not data:
                         raise ConnectionError("basic_server TCP connection closed")
-                    response = None
+                    response = rejection = None
                     for received_id, payload in self._decoder.feed(data):
                         body = self._remember(payload, received_id)
                         kind = body.get("Type"), body.get("Command")
-                        if response is None and received_id == message_id and kind == request_kind:
+                        if received_id != message_id or kind != request_kind:
+                            continue
+                        if query:
+                            receipt = _query_receipt(body.get("Items"))
+                            if receipt == 0:
+                                saw_ack = True
+                                continue
+                            if receipt is not None:
+                                rejection = payload
+                                continue
+                            if response is not None:
+                                raise ValueError(f"{message_type}/{command} 同编号返回多份业务数据")
+                        if response is None:
                             response = payload
                     # A goal result may follow the synchronous reply in this same read.
+                    if rejection is not None:
+                        return rejection
                     if response is not None:
                         return response
                 raise TimeoutError("basic_server TCP 响应超时")
-            except TimeoutError:
+            except TimeoutError as exc:
                 # Other requests may time out while the connection can still
                 # deliver a goal result. Heartbeat timeout triggers reconnection.
                 if request_kind == (100, 100):
@@ -245,6 +328,10 @@ class BasicServerClient:
                 elif request_kind == NAVIGATION_GOAL:
                     # A legacy synchronous goal can still reply after timeout.
                     self._pending_goal_ids.add(message_id)
+                if saw_ack:
+                    raise TimeoutError(
+                        f"{message_type}/{command} 仅收到受理确认，等待同编号业务数据超时"
+                    ) from exc
                 raise
             except (OSError, ValueError, RecursionError):
                 self._disconnect_tcp_locked()
@@ -287,8 +374,10 @@ class BasicServerClient:
             tcp, self._tcp = self._tcp, None
             self.latest.pop("1002:6", None)
             self._estop = (None, {})
+            self._usage_mode = (None, None)
             if self._last_goal is not None and self._last_goal["reply_state"] == "pending":
                 self._last_goal["reply_state"] = "connection_lost"
+                self._last_goal.pop("active_confirmed", None)
         if tcp is not None:
             try:
                 tcp.close()

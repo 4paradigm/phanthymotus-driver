@@ -8,7 +8,9 @@ from deep_robotics.lynx_m20.relative_pose import (
     goal_items,
     parse_offset,
     parse_pose,
+    parse_ros_odom,
     pose_error,
+    ros_velocity,
     target_pose,
 )
 
@@ -106,3 +108,98 @@ def test_invalid_objects_and_overflow_report_value_errors():
         target_pose(POSE, (1, 2))
     with pytest.raises(ValueError):
         pose_error(dict(POSE, x_m=3e38), dict(POSE, x_m=-3e38))
+
+
+def odom():
+    return {
+        "header": {"frame_id": "map", "stamp": {"sec": 1_700_000_000, "nanosec": 15}},
+        "child_frame_id": "",
+        "pose": {"pose": {"position": {"x": 4, "y": -3, "z": .25},
+                          "orientation": {"x": 0, "y": 0, "z": math.sqrt(.5), "w": math.sqrt(.5)}}},
+    }
+
+
+@pytest.mark.parametrize("child", ["", "base_link"])
+def test_ros_odom_map_heading_and_integer_timestamp(child):
+    msg = odom()
+    msg["child_frame_id"] = child
+    pose, stamp_ns = parse_ros_odom(msg)
+    assert pose == pytest.approx(POSE)
+    assert type(stamp_ns) is int and stamp_ns == 1_700_000_000_000_000_015
+    msg["header"]["stamp"]["nanosec"] += 1
+    assert parse_ros_odom(msg)[1] == stamp_ns + 1
+
+
+@pytest.mark.parametrize("sec,nsec", [(None, 0), (1, False), (True, 1), ("1", 2), (1., 2), (1, 2.),
+                                      (-1, 0), (0, 0), (1, -1), (1, 10**9), (2**31, 1)])
+def test_ros_odom_rejects_bad_stamp(sec, nsec):
+    msg = odom()
+    msg["header"]["stamp"] = {"sec": sec, "nanosec": nsec}
+    with pytest.raises(ValueError, match="stamp"):
+        parse_ros_odom(msg)
+
+
+@pytest.mark.parametrize("path,value", [
+    ("header", False), ("header.frame_id", "odom"), ("child_frame_id", "lidar"),
+    ("pose", []), ("pose.pose.position", None), ("pose.pose.position.x", "1"),
+    ("pose.pose.position.y", math.nan), ("pose.pose.position.z", False),
+    ("pose.pose.orientation.w", math.inf), ("pose.pose.orientation.z", 0),
+    ("pose.pose.orientation", dict(x=0, y=0, z=0, w=0)),
+    ("pose.pose.orientation", dict(x=0, y=math.sqrt(.5), z=0, w=math.sqrt(.5))),
+])
+def test_ros_odom_fails_closed_on_wrong_frame_invalid_or_missing_fields(path, value):
+    msg = odom()
+    node = msg
+    *keys, leaf = path.split(".")
+    for key in keys:
+        node = node[key]
+    node[leaf] = value
+    with pytest.raises(ValueError):
+        parse_ros_odom(msg)
+    del node[leaf]
+    with pytest.raises(ValueError):
+        parse_ros_odom(msg)
+
+
+TOL = {"position_tolerance": .01, "yaw_tolerance_deg": 1.0}
+
+
+@pytest.mark.parametrize("offset,expected", [
+    ((-.1, 0, 0), (-.1, 0, 0)), ((0, .05, 90), (0, .05, 0)), ((0, -.03, 45), (0, -.03, 0)),
+    ((1.8, 2.4, -90), (.06, .08, 0)),
+])
+def test_ros_velocity_in_body_frame_and_translation_first(offset, expected):
+    start, _ = parse_ros_odom(odom())
+    target = target_pose(start, offset)
+    velocity = ros_velocity(start, target, **TOL)
+    assert velocity == pytest.approx(expected)
+    assert all(type(v) is float for v in velocity)
+    assert math.hypot(*velocity[:2]) <= .1
+    assert ros_velocity(target, target, **TOL) == (0., 0., 0.)
+
+
+def test_ros_velocity_uses_current_heading_and_inclusive_tolerances():
+    actual = dict(POSE, x_m=0., y_m=0., yaw_rad=0.)
+    goal = dict(actual, x_m=.01, yaw_rad=math.radians(1))
+    assert ros_velocity(actual, goal, **TOL) == (0., 0., 0.)
+    goal.update(x_m=.025, yaw_rad=math.pi)
+    assert ros_velocity(actual, goal, **TOL) == pytest.approx((.025, 0., 0.))
+    actual["yaw_rad"] = math.pi / 2
+    assert ros_velocity(actual, goal, **TOL) == pytest.approx((0., -.025, 0.))
+
+
+@pytest.mark.parametrize("current,goal,turn", [(179, -179, math.radians(2)), (-179, 179, math.radians(-2)),
+                                               (0, 90, .2), (0, -90, -.2)])
+def test_ros_velocity_turns_by_shortest_arc_with_yaw_limit(current, goal, turn):
+    actual = dict(POSE, yaw_rad=math.radians(current))
+    target = dict(POSE, yaw_rad=math.radians(goal))
+    command = ros_velocity(actual, target, **TOL)
+    assert command == pytest.approx((0., 0., turn))
+    assert abs(command[2]) <= .2
+
+
+@pytest.mark.parametrize("bad", [None, True, "0", math.inf, math.nan, -1])
+def test_ros_velocity_rejects_bad_tolerances(bad):
+    for key in TOL:
+        with pytest.raises(ValueError):
+            ros_velocity(POSE, POSE, **{**TOL, key: bad})

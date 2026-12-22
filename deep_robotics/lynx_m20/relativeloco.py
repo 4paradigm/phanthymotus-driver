@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -11,12 +12,14 @@ from uuid import uuid4
 from common.snapshot_archive import CompletionGate, acp_notify
 from common.vendor_runtime import action_schema, tool
 from deep_robotics.lynx_m20.relative_pose import (
-    goal_items, parse_offset, parse_pose, pose_error, target_pose,
+    goal_items, parse_offset, parse_pose, pose_error, require_localized, target_pose,
 )
+from deep_robotics.lynx_m20.relative_ros import RosRelative
 
 
 class _Admission(str):
     __slots__ = ()
+    require_response_write = True
     response_mark = "relativeloco_admitted"
 
 
@@ -31,6 +34,11 @@ def _items(reply, kind, command):
 
 
 def _task(items):
+    code = items.get("ErrorCode")
+    if type(code) is int and code not in (0, 0x2300, 0x2302):
+        if code == 0xA341:
+            raise ValueError("原厂导航已有其他任务 0xA341")
+        raise ValueError(f"原厂导航异常 0x{code:04X}")
     if any(type(items.get(k)) is not int for k in ("Status", "ErrorCode", "Value")):
         raise ValueError("导航回执缺少有效的状态、错误码或目标编号")
     status, code = items["Status"], items["ErrorCode"]
@@ -47,20 +55,36 @@ def _task(items):
     raise ValueError(f"导航状态 {status}，禁止继续")
 
 
+_STAGES = {
+    "ros_check": "ROS 2 检查", "ros_control": "ROS 2 控制",
+    "admission": "受理回执", "navigation_status": "导航状态 1007/1",
+    "origin": "起点定位 1007/2", "submit": "目标下发 1003/1",
+    "navigating": "导航中", "verify": "终点复核",
+}
+
+
 def _progress(snapshot):
     if snapshot["state"] == "cancelling":
         return "正在取消，尚未确认停稳，请查状态并现场核实。"
-    if snapshot.get("stop_unconfirmed"):
-        return "停稳未确认，禁止重发。现场确认停稳后用 stop 复核。"
+    if snapshot["state"] == "error":
+        sent = {True: "目标已写出", False: "未发目标", None: "写入不明"}[snapshot.get("goal_sent")]
+        if snapshot.get("transport") == "ros2":
+            sent = {True: "已发速度", False: "未发速度", None: "发布不明"}[snapshot["command_sent"]]
+        stage = _STAGES.get(snapshot.get("stage"), "任务")
+        warning = "停稳未确认！禁止重发，请现场核实。" if snapshot.get("stop_unconfirmed") else ""
+        return f"{stage}，{sent}。{warning}{snapshot['error']}。"
     if snapshot["state"] == "completed":
         return (f"到达反馈已通过，位置误差 {snapshot['distance_m']:.3f} 米，"
                 f"朝向误差 {snapshot['yaw_error_deg']:.1f}°。请现场核对。")
-    if snapshot["state"] == "error":
-        return f"任务失败，{snapshot['error']}。请核对现场，勿直接重发。"
+    if snapshot["state"] == "navigating" and snapshot.get("transport") == "ros2":
+        if snapshot["stage"] == "verify":
+            return "已发零速，正在核验终点和停稳情况。"
+        return "ROS 2 速度控制中，停止请选 stop 并执行。"
     return {
-        "idle": "本卡无任务。run 会请求实际移动。",
-        "queued": "已受理，勿重复执行。点 ⓘ 查结果，停止请选 stop 并执行。",
-        "navigating": "导航中，勿重复执行。需要中止请选 stop 并执行。",
+        "idle": "本卡无任务。ROS 2 移动和 run 均会请求真机移动。",
+        "queued": "已受理，勿重复执行。选「查状态」执行或点 ⓘ 看结果。停止请选 stop 执行。",
+        "navigating": "目标已写出，正在核验终点。" if snapshot.get("stage") == "verify"
+                      else "导航中，勿重复执行。需要中止请选 stop 并执行。",
         "cancelled": "任务已取消，请现场核实停稳。",
     }[snapshot["state"]]
 
@@ -74,6 +98,8 @@ class RelativeLoco:
         self.nodes = nodes
         self._lock = threading.Lock()
         self._gate = CompletionGate()
+        self._failed_response = None
+        self._checking = False
         self._worker = None
         self._cancel = threading.Event()
         self._closed = False
@@ -85,8 +111,12 @@ class RelativeLoco:
     def get_tool(self):
         # Core hides lifecycle stop from the action menu. Expose our own cancel as stop.
         schema = action_schema({
-            "run": (["x_m", "y_m", "yaw_deg"], "执行一次真机相对移动"),
+            "ros2": (["x_m", "y_m", "yaw_deg"], "ROS 2 低速相对移动，不规划绕障"),
             "cancel": ([], "取消本卡任务，现场确认停稳后可再次执行以复核"),
+            "status": ([], "查看最近一次任务，不发设备指令"),
+            "check_ros2": ([], "只读检查 ROS 2 和定位条件，不发布控制"),
+            "run": (["x_m", "y_m", "yaw_deg"], "原厂自主导航相对移动"),
+            "check": ([], "只读查询当前地图定位，不移动、不重置定位"),
         }, {
             "x_m": {"type": "number", "minimum": -3, "maximum": 3,
                     "description": "前进为正，后方为负（米）。留空为 0"},
@@ -96,14 +126,18 @@ class RelativeLoco:
                         "description": "左转为正，右转为负（度）。留空保持原朝向"},
         })
         schema["properties"]["action"].update(
-            description="run 立即请求真机移动，stop 请求停止",
-            oneOf=[{"const": "run", "title": "run"}, {"const": "cancel", "title": "stop"}],
+            description="ros2 和 run 请求真机移动，stop 请求停止。检查和查状态不移动",
+            oneOf=[{"const": "ros2", "title": "ROS 2 移动（无绕障）"}, {"const": "cancel", "title": "stop"},
+                   {"const": "status", "title": "查状态（不动作）"},
+                   {"const": "check_ros2", "title": "检查 ROS 2（不动作）"},
+                   {"const": "run", "title": "run（原厂导航）"},
+                   {"const": "check", "title": "检查定位（不动作）"}],
         )
-        schema["x-completion"] = {"actions": ["run"], "timeout": 120}
+        schema["x-completion"] = {"actions": ["ros2", "run"], "timeout": 120}
         schema["x-is-dangerous"] = True
         schema["x-resource"] = "base"
         return tool(self.PREFIX, "actuator", "山猫 M20 Pro 相对移动。前、左位移和最终偏航均相对起始机体。"
-                    "仅限已定位平地，run 请求真机移动，stop 请求停止。", schema)
+                    "仅限已定位平地。ros2 直接发速度，无绕障。run 走原厂导航，stop 请求停止。", schema)
 
     def start(self):
         pass
@@ -118,6 +152,13 @@ class RelativeLoco:
 
     def response_sent(self, action_id):
         if isinstance(action_id, _Admission):
+            self._gate.release(action_id)
+
+    def response_failed(self, action_id):
+        if isinstance(action_id, _Admission):
+            with self._lock:
+                if self._last.get("action_id") == action_id:
+                    self._failed_response = action_id
             self._gate.release(action_id)
 
     @contextmanager
@@ -207,21 +248,65 @@ class RelativeLoco:
         if stationary:
             for key in ("vel_x", "vel_y", "vel_yaw"):
                 speed = motion.get(key)
-                if type(speed) not in (float, int) or not abs(speed) <= 0.05:
+                if type(speed) not in (float, int) or not abs(speed) <= 0.01:
                     raise ValueError("底盘尚未静止或速度未知")
 
-    def _verify_stopped(self):
+    def _verify_stopped(self, *, samples=1):
         # Never reuse the stationary sample taken before a goal or cancel.
         after = time.monotonic()
-        while time.monotonic() - after < 0.8:
+        until = after + 0.8
+        while time.monotonic() < until:
             with self.nodes.lock:
-                if self.nodes._received_at.get("motion_info", 0) > after:
-                    break
+                received = self.nodes._received_at.get("motion_info", 0)
+            if received > after:
+                self._check_motion(stationary=True, after=after, require_rl=False)
+                samples -= 1
+                if not samples:
+                    return
+                after = received
             time.sleep(0.02)
-        self._check_motion(stationary=True, after=after, require_rl=False)
+        raise ValueError("缺少动作后的新运动反馈")
 
     def _pose(self):
-        return parse_pose(_items(self.nodes.native.request(1007, 2), 1007, 2))
+        started = time.monotonic()
+        items = _items(self.nodes.native.request(1007, 2), 1007, 2)
+        pose = parse_pose(items, query_location=lambda: _items(
+            self.nodes.native.request(2002, 1), 2002, 1))
+        if time.monotonic() - started >= 1.0:
+            raise TimeoutError("定位回包超过 1 秒，位姿已过期")
+        return pose, "1007/2" if "Location" in items else "1007/2 + 2002/1"
+
+    def _check_location_status(self):
+        items = _items(self.nodes.native.request(2002, 1), 2002, 1)
+        require_localized(items)
+        obs = items.get("ObsState")
+        if type(obs) not in (float, int) or obs != 0:
+            raise ValueError("2002/1 ObsState 有障碍或状态未知，不发速度")
+
+    def _check_location(self, *, ros=False):
+        # This action must neither contend with a running goal nor replace its result.
+        with self._lock:
+            if self._worker or self._checking or self._closed:
+                raise ValueError("任务进行中或驱动已关闭，请选「查状态」")
+            self._checking = True
+        try:
+            if ros:
+                pose = RosRelative(self).prepare()
+                return {"message": "ROS 2 检查通过，未发速度。移动无绕障，请现场确认路径安全。",
+                        "state": "ok", "transport": "ros2", "command_sent": False, "pose": pose}
+            pose, source = self._pose()
+            return {"message": f"Location=0 定位正常（{source}）。仅检查定位，未发目标。",
+                    "state": "ok", "goal_sent": False, "source": source, "pose": pose}
+        except (OSError, ValueError) as exc:
+            error = str(exc) or type(exc).__name__
+            if ros:
+                return {"message": f"ROS 2 检查失败。{error}。未发速度。",
+                        "state": "error", "transport": "ros2", "command_sent": False, "error": error}
+            return {"message": f"定位检查失败。{error}。未发目标。",
+                    "state": "error", "goal_sent": False, "error": error}
+        finally:
+            with self._lock:
+                self._checking = False
 
     def _status(self):
         items = _items(self.nodes.native.request(1007, 1), 1007, 1)
@@ -236,7 +321,7 @@ class RelativeLoco:
             previous = self._last
         if self._status()[0] not in ("idle", "cancelled", "completed"):
             raise ValueError("原厂导航尚未结束")
-        self._verify_stopped()
+        self._verify_stopped(samples=2 if previous.get("transport") == "ros2" else 1)
         with self._lock:
             if previous is not self._last or self._worker or self._other_writes:
                 raise ValueError("底盘状态已改变，请重新复核")
@@ -257,7 +342,7 @@ class RelativeLoco:
             except ValueError as exc:
                 estop = str(exc)
             return {"state": "ready", "pro": self.nodes.is_pro, "last": snapshot,
-                    "description": f"山猫相对移动。{model}，{service}。{estop}。{snapshot['message']}"}
+                    "description": f"{snapshot['message']} {model}，{service}。{estop}。"}
         if action in ("stop", "cancel"):
             result = self.cancel()
             if action == "stop":
@@ -265,21 +350,23 @@ class RelativeLoco:
             if result.get("stop_unconfirmed") and result["state"] == "idle":
                 return self._verify_idle()
             return result
-        if action != "run":
-            raise ValueError("请选择 run 或 stop")
+        if action not in ("run", "check", "ros2", "check_ros2"):
+            raise ValueError("请选择 ros2、run、stop、查状态或检查")
         if not self.nodes.is_pro or not self.nodes.native.enabled:
             raise ValueError("仅支持已启用原厂导航的山猫 M20 Pro，请核对部署型号和 basic_server")
+        if action in ("check", "check_ros2"):
+            return self._check_location(ros=action == "check_ros2")
         extra = {k for k in args if not k.startswith("_")} - {"x_m", "y_m", "yaw_deg"}
         if extra:
             raise ValueError(f"未知相对位姿参数 {sorted(extra)}")
         offset = parse_offset(args)
         if not any(offset):
             raise ValueError("位移和偏航均为零，请填写本次要移动的距离或转角")
-        return self._admit(offset)
+        return self._admit(offset, action == "ros2")
 
-    def _admit(self, offset):
+    def _admit(self, offset, ros):
         with self._lock:
-            if self._closed or self._worker or self._other_writes or self._uncertain:
+            if self._closed or self._worker or self._checking or self._other_writes or self._uncertain:
                 raise ValueError("底盘忙、已关闭或停止未确认")
             with self.nodes._motion_condition:
                 if self.nodes._motion_shutdown or self.nodes._motion_command is not None:
@@ -290,8 +377,12 @@ class RelativeLoco:
             self._cancel.clear()
             action_id = _Admission("relativeloco_" + uuid4().hex)
             self._gate.open(action_id)
-            self._last = {"state": "queued", "action_id": str(action_id)}
-            self._worker = threading.Thread(target=self._run, args=(action_id, offset),
+            self._failed_response = None
+            self._last = {"state": "queued", "stage": "admission", "goal_sent": False,
+                          "action_id": str(action_id)}
+            if ros:
+                self._last.update(transport="ros2", command_sent=False)
+            self._worker = threading.Thread(target=self._run, args=(action_id, offset, ros),
                                             name="m20-relativeloco", daemon=True)
             try:
                 self._worker.start()
@@ -314,7 +405,19 @@ class RelativeLoco:
         # terminal response can advance this action to pose verification.
         while not self._cancel.wait(self.POLL):
             self._guard(deadline)
-            self._pose()  # Fail closed on loss of map localization.
+            try:
+                self._pose()
+            except (OSError, ValueError) as exc:
+                # The same TCP read can carry a rejection as well as a lost fix.
+                feedback = self.nodes.native.navigation_goal_feedback()
+                if (feedback and feedback.get("request_id") == result["request_id"]
+                        and feedback.get("reply_state") == "received"):
+                    items = _items(feedback["reply"], 1003, 1)
+                    code = items.get("ErrorCode")
+                    if type(code) is int and code not in (0, 0x2300, 0x2302):
+                        result["needs_cancel"] = False
+                        raise ValueError(f"原厂导航拒绝 0x{code:04X}，{exc}") from exc
+                raise
             feedback = self.nodes.native.navigation_goal_feedback()
             if not feedback or feedback["request_id"] != result["request_id"]:
                 raise ValueError("导航请求编号不匹配")
@@ -323,13 +426,12 @@ class RelativeLoco:
             if feedback["reply_state"] != "received":
                 raise ValueError("已失去原厂导航连接")
             items = _items(feedback["reply"], 1003, 1)
-            if type(items.get("Value")) is not int or items["Value"] != 0:
-                raise ValueError("导航任务点编号不匹配")
             # A rejection for a busy navigator must never cancel the other owner's task.
             if items.get("ErrorCode") == 0xA341:
                 result["needs_cancel"] = False
-                raise ValueError("原厂导航已有其他任务")
             state = _task(items)
+            if items["Value"] != 0:
+                raise ValueError("导航任务点编号不匹配")
             if state in ("completed", "cancelled"):
                 result["needs_cancel"] = False
             if state != "completed":
@@ -348,7 +450,7 @@ class RelativeLoco:
             after = time.monotonic()
             self._cancel.wait(self.POLL)
             self._guard(deadline)
-            actual = self._pose()
+            actual, _ = self._pose()
             self._guard(deadline)
             self._check_motion(stationary=True, after=after)
             error = pose_error(actual, result["target"])
@@ -369,11 +471,27 @@ class RelativeLoco:
             feedback = self.nodes.native.navigation_goal_feedback()
             if ("request_id" not in result or not feedback
                     or feedback.get("request_id") != result["request_id"]
-                    or feedback.get("reply_state") != "pending"):
+                    or feedback.get("reply_state") != "pending"
+                    or feedback.get("active_confirmed") is not True):
                 raise ValueError("无法确认仍是本卡的活动目标，未发全局取消，请现场核实")
 
         try:
-            # The heartbeat may process a late terminal reply while cancel waits for TCP.
+            if "request_id" not in result:
+                raise ValueError("写入结果未知，未发全局取消")
+            # Drain a queued rejection before deciding. The global status and
+            # default point 0 alone cannot identify the owner of an active goal.
+            for attempt in range(2):
+                state, value = self._status()
+                if state != "running" or value != 0:
+                    raise ValueError("未确认原厂仍在执行本卡目标，未发全局取消")
+                feedback = self.nodes.native.navigation_goal_feedback()
+                if (not feedback or feedback.get("request_id") != result["request_id"]
+                        or feedback.get("reply_state") != "pending" or feedback.get("active_confirmed")):
+                    break
+                # A matching progress frame can follow the global status.
+                # Allow one more bounded read, never retry a cancel write.
+                if attempt == 0:
+                    time.sleep(0.05)
             still_owned()
             reply = _items(self.nodes.native.request(1004, 1, before_send=still_owned), 1004, 1)
             code = reply.get("ErrorCode")
@@ -388,43 +506,76 @@ class RelativeLoco:
         except Exception as exc:
             result["cancel_error"] = str(exc)
 
-    def _run(self, action_id, offset):
-        result = {"action_id": str(action_id), "arrival_verified": False}
+    def _run(self, action_id, offset, ros):
+        result = {"action_id": str(action_id), "arrival_verified": False,
+                  "stage": "admission", "goal_sent": False}
+        if ros:
+            result.update(transport="ros2", command_sent=False)
         deadline = time.monotonic() + self.TIMEOUT
+
+        def stage(name):
+            result["stage"] = name
+            with self._lock:
+                self._last.update({k: v for k, v in result.items() if k != "needs_cancel"})
+
         try:
             if not self._gate.wait(action_id, timeout=3):
-                raise ValueError("未收到调用响应完成通知，未下发目标")
+                raise ValueError("未收到调用响应完成通知")
+            with self._lock:
+                if self._failed_response == action_id:
+                    raise ValueError("受理回执写入失败")
             self._guard(deadline, stationary=True)
+            if ros:
+                RosRelative(self).run(result, offset, deadline, stage)
+                return
+            stage("navigation_status")
             state, _ = self._status()
             if state == "running":
                 raise ValueError("原厂导航正在执行其他任务")
             self._guard(deadline, stationary=True)
+            stage("origin")
             send_by = min(deadline, time.monotonic() + 1.0)
-            start = self._pose()
+            start, source = self._pose()
             target = target_pose(start, offset)
-            result.update(start=start, target=target)
+            result.update(start=start, target=target, location_source=source)
+            stage("submit")
 
-            def before_send():
-                self._guard(send_by, stationary=True)
-                # A stop can arrive while the feedback checks wait on a lock.
+            @contextmanager
+            def write_goal():
+                # Serialize only the final commit and sendall with cancel().
+                # No feedback acquisition or waiting for a reply under this lock.
                 with self._lock:
                     if self._closed or self._cancel.is_set():
                         raise ValueError("已取消，未下发目标")
                     if time.monotonic() >= send_by:
                         raise TimeoutError("起点已过期，未下发目标")
-                    result.update(needs_cancel=True, stop_unconfirmed=True)
+                    result.update(needs_cancel=True, goal_sent=None, stop_unconfirmed=True)
+                    self._last["goal_sent"] = None
+                    yield
+                    result["goal_sent"] = self._last["goal_sent"] = True
+
+            def before_send():
+                self._guard(send_by, stationary=True)
+                return write_goal()
 
             sent = self.nodes.native.submit_navigation_goal(goal_items(target), before_send=before_send)
             if sent.get("state") != "submitted":
                 raise ValueError("原厂导航不可用")
-            result["request_id"] = sent["request_id"]
-            with self._lock:
-                self._last.update(state="navigating", start=start, target=target, request_id=sent["request_id"])
+            result.update(state="navigating", request_id=sent["request_id"])
+            stage("navigating")
             self._await_goal(result, deadline)
+            stage("verify")
             self._verify_target(result, deadline, offset)
             result.update(state="completed", arrival_verified=True, stop_unconfirmed=False)
         except Exception as exc:
-            result.update(error=str(exc), state="cancelled" if self._cancel.is_set() else "error")
+            result.update(error=str(exc) or type(exc).__name__,
+                          state="cancelled" if self._cancel.is_set() else "error")
+            if ros and result.get("command_sent") is True and result.get("zero_frames") == 3:
+                try:
+                    self._verify_stopped(samples=2)
+                    result["stop_unconfirmed"] = False
+                except Exception as stop_error:
+                    result["cancel_error"] = str(stop_error)
             if result.get("needs_cancel"):
                 self._abort(result)
             if result.get("stop_unconfirmed"):
@@ -435,4 +586,9 @@ class RelativeLoco:
                 self._uncertain = result.get("stop_unconfirmed", False)
                 self._last = result
                 self._worker = None
+            if result["state"] == "error":
+                logging.getLogger(__name__).warning(
+                    "relativeloco %s stage=%s goal_sent=%s command_sent=%s request_id=%s error=%s cancel_error=%s",
+                    action_id, result["stage"], result["goal_sent"], result.get("command_sent"), result.get("request_id"),
+                    result.get("error"), result.get("cancel_error"))
             acp_notify(str(action_id), result["state"], result, self.PREFIX)
