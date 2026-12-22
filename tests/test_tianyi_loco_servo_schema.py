@@ -42,7 +42,7 @@ def test_settings_advertised_by_config_action_reach_runtime_configuration(setup)
     plugin = start(setup)
     payload = {"dry_run": True, "rotate_only": True, "require_standing": False,
                "speed_preset": "fast",
-               "min_vx": .02, "linear_acceleration": .4, "angular_acceleration": 1.5,
+               "min_vx": .02, "min_wz": .1, "linear_acceleration": .4, "angular_acceleration": 1.5,
                "wz_limit": .6}
     schema = plugin.get_tool()["inputSchema"]
     assert set(payload) == set(schema["x-action-params"]["config"]["params"])

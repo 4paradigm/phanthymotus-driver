@@ -147,8 +147,13 @@ def _stub_ros():
         def __init__(self):
             self.cmds = []
 
+    class MotorStatusMsg:
+        def __init__(self):
+            self.status = []
+
     body.msg.SetMotorPosition = SetMotorPosition
     body.msg.CmdSetMotorPosition = CmdSetMotorPosition
+    body.msg.MotorStatusMsg = MotorStatusMsg
     sys.modules.update({"bodyctrl_msgs": body, "bodyctrl_msgs.msg": body.msg})
     return Node
 
@@ -303,19 +308,18 @@ def test_no_completion_is_declared():
     assert "x-completion" not in make_plugin().get_tool()["inputSchema"]
 
 
-def test_both_interrupt_hooks_stop_it():
+def test_both_interrupt_hooks_pause_it():
     hooks = make_plugin().get_tool()["inputSchema"]["x-hooks"]
-    assert hooks["on_interrupt_all"]["action"] == "stop"
-    assert hooks["on_interrupt_motion"]["action"] == "stop"
+    assert hooks["on_interrupt_all"]["action"] == "pause"
+    assert hooks["on_interrupt_motion"]["action"] == "pause"
 
 
 # ── refusals ─────────────────────────────────────────────────────────────────
 
-def test_start_requires_explicit_confirmation():
-    result = make_plugin().dispatch("start", {"input_topic": "/x",
-                                              "confirm_motion": False})
-    assert result["state"] == "error"
-    assert "confirm_motion" in result["message"]
+def test_start_starts_when_input_topic_is_provided():
+    result = make_plugin().dispatch("start", {"input_topic": "/x"})
+    assert result["state"] == "running"
+    assert result["input"] == "/x"
 
 
 def test_start_refuses_without_an_input_topic():
@@ -403,7 +407,7 @@ def test_an_out_of_range_shoulder_never_reaches_the_robot():
     plugin = wired_plugin()
     clock = [1_000_000]
     sink = ControlSink(servo_mod.build_descriptor(), plugin._apply,
-                       clock=lambda: clock[0])
+                       clock=lambda: clock[0], wall_clock=lambda: clock[0])
 
     beyond = math.radians(ArmPlugin._LEFT_POSE_LIMITS[1][1] + 10)
     values = [0.0] * 26
@@ -419,7 +423,7 @@ def test_a_finger_beyond_full_closure_is_rejected():
     plugin = wired_plugin()
     clock = [1_000_000]
     sink = ControlSink(servo_mod.build_descriptor(), plugin._apply,
-                       clock=lambda: clock[0])
+                       clock=lambda: clock[0], wall_clock=lambda: clock[0])
 
     values = [0.0] * 26
     values[14] = 1.5                                 # closure only runs 0..1
@@ -432,7 +436,7 @@ def test_a_valid_command_reaches_every_publisher():
     plugin = wired_plugin()
     clock = [1_000_000]
     sink = ControlSink(servo_mod.build_descriptor(), plugin._apply,
-                       clock=lambda: clock[0])
+                       clock=lambda: clock[0], wall_clock=lambda: clock[0])
 
     outcome = sink.submit(_message([0.0] * 14 + [0.2] * 12, clock[0]))
 
