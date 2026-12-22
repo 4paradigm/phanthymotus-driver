@@ -340,6 +340,8 @@ class HeadServo:
                 if self._epoch != self.bundle._stop_epoch:
                     self.preempt()
                     continue
+                if self._lease is None and self.bundle.spatial.chassis_start_in_progress():
+                    continue
                 command, self._latest = self._latest, None
                 sink = self._sink
                 session = self._session

@@ -179,6 +179,21 @@ class HeadServoTests(unittest.TestCase):
         finally:
             no_head_bundle.close()
 
+    def test_waits_for_background_chassis_start_instead_of_pausing(self):
+        self.start()
+        self.ros.raw()
+        in_progress = [True]
+        with patch.object(self.bundle.spatial, 'chassis_start_in_progress', side_effect=lambda: in_progress[0]):
+            self.send(values=(0.0, 0.0, 0.0, 0.0, 0.2, 0.3))
+            time.sleep(0.15)
+            self.assertEqual(self.call('head_servo', 'info')['state'], 'running')
+            self.assertEqual(self.servo._applied, 0)
+            in_progress[0] = False
+            self.ros.raw()
+            self.send(values=(0.0, 0.0, 0.0, 0.0, 0.2, 0.3))
+            self.assertTrue(wait_until(lambda: self.servo._applied == 1))
+            self.assertEqual(self.call('head_servo', 'info')['state'], 'running')
+
 
 if __name__ == '__main__':
     unittest.main()
