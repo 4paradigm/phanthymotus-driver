@@ -24,6 +24,11 @@ MEANING = {'default': 'standby', 'task_normal': 'task in progress', 'task_paused
            'full_battery': 'battery full', 'low_battery': 'battery low', 'e_stop': 'emergency stop',
            'fault': 'fault', 'black': 'plain black', 'white': 'plain white', 'red': 'plain red',
            'green': 'plain green', 'blue': 'plain blue', 'gray': 'plain gray', 'color': 'colour bars'}
+# The vendor's safety screens. They stay reserved, like every vendor
+# animation, but the card does not show them: an emergency-stop picture on the
+# head screen has to mean that the robot really is in e-stop.
+NOT_SHOWABLE = ('e_stop', 'fault')
+SHOWABLE = tuple(name for name in BUILTIN if name not in NOT_SHOWABLE)
 NAME = re.compile(r'[a-z0-9_]{1,32}')
 NAME_RULE = '名称只能由小写字母、数字和下划线组成，长度 1 到 32，且不能与已有表情重名'
 MAX_BYTES = 2 * 1024 * 1024
@@ -185,12 +190,12 @@ class FacePlugin:
 
     @property
     def allowed(self):
-        return BUILTIN + self.configured + tuple(name for name in self.registered() if name not in self.configured)
+        return SHOWABLE + self.configured + tuple(name for name in self.registered() if name not in self.configured)
 
     def catalog(self):
         """Every expression with its meaning and where it comes from."""
         uploaded = [name for name in self.registered() if name not in self.configured]
-        return ([{'name': name, 'meaning': MEANING[name], 'source': 'vendor'} for name in BUILTIN]
+        return ([{'name': name, 'meaning': MEANING[name], 'source': 'vendor'} for name in SHOWABLE]
                 + [{'name': name, 'meaning': '', 'source': 'config'} for name in self.configured]
                 + [{'name': name, 'meaning': '', 'source': 'uploaded'} for name in uploaded])
 
@@ -204,7 +209,7 @@ class FacePlugin:
             'delete': (['target'], '输入一个已上传的自定义表情的名称并删除。原厂表情不能删除。'),
             'stop': ([], '关闭卡片；不改变表情。')},
             {'expression': {'type': 'string', 'pattern': '^[a-z0-9_]{1,32}$',
-                            'description': '要显示的表情名称。原厂表情：' + ', '.join(BUILTIN)
+                            'description': '要显示的表情名称。原厂表情：' + ', '.join(SHOWABLE)
                             + '。其他名称用 list 查询。'},
              'target': {'type': 'string', 'pattern': '^[a-z0-9_]{1,32}$',
                         'description': '要删除的自定义表情名称，只能是本卡上传的表情。名称用 list 查询。'},
@@ -260,10 +265,12 @@ class FacePlugin:
                 return {'state': 'error', 'error': str(exc)}
             if action == 'start':
                 return {'state': 'ready', 'expressing': expressing}
-            return {'state': 'idle', 'expressing': expressing, 'expressions': list(self.allowed)}
+            return {'state': 'idle', 'expressing': expressing, 'expressions': self.catalog()}
         try:
             if action == 'show':
                 expression = args.get('expression')
+                if isinstance(expression, str) and expression in NOT_SHOWABLE:
+                    raise ValueError('expression_not_showable:急停和故障画面由原厂自动切换，不能手动显示')
                 if not isinstance(expression, str) or expression not in self.allowed:
                     raise ValueError('expression_not_allowed:用 list 查询可以显示的名称')
                 # The vendor shows its e-stop, fault and battery screens itself;
@@ -281,7 +288,7 @@ class FacePlugin:
                     name = re.sub(r'[^a-z0-9]+', '_', os.path.basename(path).rsplit('.', 1)[0].lower()).strip('_')[:32]
                     if not name:
                         raise ValueError('face_name_invalid:' + NAME_RULE)
-                if name in self.allowed:
+                if name in BUILTIN or name in self.allowed:
                     raise ValueError('face_name_already_used')
                 if not isinstance(path, str) or not inside_upload_dir(path):
                     raise ValueError('face_file_path_invalid')
@@ -294,7 +301,7 @@ class FacePlugin:
                 # One upload at a time: the name check, the transfer and the
                 # list update must not interleave with another call.
                 with self.lock:
-                    if name in self.allowed:
+                    if name in BUILTIN or name in self.allowed:
                         raise ValueError('face_name_already_used')
                     reply = helper('PUT', name, data)
                     if reply.get('ok') is not True:
