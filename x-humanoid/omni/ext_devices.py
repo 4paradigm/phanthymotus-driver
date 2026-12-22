@@ -8,9 +8,8 @@ Follows the unitree/g1, unitree/r1, and README_dev.md `x-options-action` contrac
   * `ext_camera` (multiInstance=True): selectable V4L2 UVC device (`device_path`
     oneOf + `x-options-action: "detect"`), `resolution`, `pixel_format` (FourCC),
     `fps`, and optional `include_gmsl` toggle (default False, excluding inactive Tegra
-    `cam_gmsl` VI nodes and Intel RealSense nodes owned by built-in `camera_rgb`/
-    `camera_depth`), per-instance `config` caching merged in `start`, publishing
-    `sensor_msgs/CompressedImage` (`image/jpeg`).
+    `cam_gmsl` VI placeholder nodes), per-instance `config` caching merged in `start`,
+    publishing `sensor_msgs/CompressedImage` (`image/jpeg`).
   * Canvas `instance_id` hyphens are sanitized (`-` -> `_`) before embedding in
     ROS 2 topic names.
 """
@@ -89,9 +88,8 @@ def _resolution_sort_key(res: str) -> tuple[int, int]:
 def enumerate_ext_cameras(*, include_gmsl: bool = False) -> list[dict[str, Any]]:
     """Enumerate external USB/UVC V4L2 capture cameras.
 
-    Always excludes Intel RealSense nodes (owned by built-in `camera_rgb`/
-    `camera_depth`) and non-capture metadata nodes. Excludes Tegra `cam_gmsl`
-    static VI nodes unless `include_gmsl=True`.
+    Excludes non-capture metadata nodes and inactive Tegra `cam_gmsl` static VI
+    nodes unless `include_gmsl=True`.
     """
     devices: list[dict[str, Any]] = []
     for path in sorted(glob.glob("/dev/video*")):
@@ -106,8 +104,6 @@ def enumerate_ext_cameras(*, include_gmsl: bool = False) -> list[dict[str, Any]]
         except Exception:
             continue
         low = info.lower()
-        if "realsense" in low or "intel(r) realsense" in low:
-            continue
         is_gmsl = "tegra-video" in low or "cam_gmsl" in low
         if is_gmsl and not include_gmsl:
             continue
@@ -568,7 +564,7 @@ class ExtCameraPlugin(_BaseExtDevicePlugin):
         else:
             dev_options = [{"const": "", "title": "无可用外接摄像头"}]
             help_text = (
-                "未检测到外接 USB/UVC 摄像头（已默认过滤未接入的 Tegra GMSL 占位节点与 RealSense）；"
+                "未检测到外接 USB/UVC 摄像头（已默认过滤未接入的 Tegra GMSL 占位节点）；"
                 "请插入 USB 摄像头后点击「检测」刷新。"
                 if not include_gmsl
                 else "未检测到任何 V4L2 视频采集设备。"

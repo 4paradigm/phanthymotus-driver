@@ -24,10 +24,8 @@ for p in (str(OMNI_DIR), str(REPO_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from common import camera_info as common_camera_info
 from common.control import parse_descriptor
 from common.odom import axis as odom_axis, parse_interface
-from camera import CameraPlugin, DEPTH_TARGET_H, DEPTH_TARGET_W, encode_depth_to_zlib_640x480
 import ext_devices
 import host_services
 from joints_spec import (
@@ -1406,99 +1404,7 @@ def test_loco_servo_descriptor_dry_run_and_live_gates():
     assert backend.velocities[-1] == (0.0, 0.0, 0.0)
 
 
-# ── 6. Built-in Camera (`camera_rgb`, `camera_depth`) ────────────────────────
-
-def test_camera_depth_zlib_resize_and_camera_info_contract():
-    import zlib
-    import numpy as np
-
-    # 848x480 16UC1 (Omni RealSense D455 default) -> 640x480 uint16-LE zlib
-    src = np.full((480, 848), 1500, dtype="<u2")
-    src[0, 0] = 2345
-    res = encode_depth_to_zlib_640x480(src.tobytes(), 848, 480, "16UC1")
-    assert res is not None
-    payload, resized = res
-    assert resized is True
-    raw = zlib.decompress(payload)
-    assert len(raw) == DEPTH_TARGET_W * DEPTH_TARGET_H * 2
-    out = np.frombuffer(raw, dtype="<u2").reshape(DEPTH_TARGET_H, DEPTH_TARGET_W)
-    assert int(out[0, 0]) == 2345
-    assert int(out[240, 320]) == 1500
-
-    # 32FC1 meters -> uint16 mm
-    f32 = np.full((480, 640), 1.25, dtype="<f4")
-    res_f = encode_depth_to_zlib_640x480(f32.tobytes(), 640, 480, "32FC1")
-    assert res_f is not None
-    out_f = np.frombuffer(zlib.decompress(res_f[0]), dtype="<u2").reshape(480, 640)
-    assert int(out_f[100, 100]) == 1250
-
-    # CameraPlugin camera_info starts honest/unknown, then rescales K from 848x480 -> 640x480
-    published_depth: list[bytes] = []
-    cam = CameraPlugin({"depth_hz": 30.0}, "omni_test", None, on_depth_publish=published_depth.append)
-    info_before = cam.dispatch("info", {"_tool_name": "camera_depth"})
-    assert info_before["available"] is False
-    parsed_before = common_camera_info.parse(info_before["camera_info"][0])
-    assert parsed_before.source == "unknown"
-    assert parsed_before.K is None
-    assert parsed_before.half_fov_rad is None
-
-    # Ingest 848x480 RealSense CameraInfo
-    k_848 = [424.0, 0.0, 424.0, 0.0, 424.0, 240.0, 0.0, 0.0, 1.0]
-    assert cam.ingest_camera_info("depth", 848, 480, k_848, [0.0] * 5) is True
-    info_after = cam.dispatch("info", {"_tool_name": "camera_depth"})
-    parsed_after = common_camera_info.parse(info_after["camera_info"][0])
-    assert parsed_after.source == "derived-from-K"
-    assert parsed_after.width == 640 and parsed_after.height == 480
-    # fx scaled by 640/848
-    assert parsed_after.K[0] == pytest.approx(424.0 * 640.0 / 848.0)
-    assert parsed_after.K[4] == pytest.approx(424.0)
-    assert parsed_after.half_fov_rad == pytest.approx(math.atan(1.0))
-
-    # End-to-end worker delivery
-    cam.start()
-    try:
-        cam.ingest_depth_frame(src.tobytes(), 848, 480, "16UC1")
-        assert _wait_for(lambda: len(published_depth) == 1, timeout=2.0)
-        assert cam.dispatch("info", {"_tool_name": "camera_depth"})["available"] is True
-    finally:
-        cam.stop()
-
-
-def test_camera_rgb_ingest_and_camera_info():
-    published_rgb: list[bytes] = []
-    cam = CameraPlugin({"rgb_hz": 30.0}, "omni_test", None, on_rgb_publish=published_rgb.append)
-
-    info_before = cam.dispatch("info", {"_tool_name": "camera_rgb"})
-    assert info_before["available"] is False
-    parsed_before = common_camera_info.parse(info_before["camera_info"][0])
-    assert parsed_before.source == "unknown"
-
-    k_640 = [600.0, 0.0, 320.0, 0.0, 600.0, 240.0, 0.0, 0.0, 1.0]
-    assert cam.ingest_camera_info("color", 640, 480, k_640, [0.0] * 5) is True
-
-    cam.start()
-    try:
-        fake_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00testjpeg\xff\xd9"
-        cam.ingest_jpeg_bytes(fake_jpg, width=640, height=480)
-        assert published_rgb == [fake_jpg]
-        info_after = cam.dispatch("info", {"_tool_name": "camera_rgb"})
-        assert info_after["state"] == "running"
-        assert info_after["available"] is True
-        parsed_after = common_camera_info.parse(info_after["camera_info"][0])
-        assert parsed_after.source == "derived-from-K"
-        assert parsed_after.width == 640 and parsed_after.height == 480
-
-        # Stopping camera_rgb transitions its info to idle; stopping both stops workers
-        assert cam.dispatch("stop", {"_tool_name": "camera_rgb"})["state"] == "idle"
-        assert cam.dispatch("info", {"_tool_name": "camera_rgb"})["state"] == "idle"
-        assert cam.dispatch("info", {"_tool_name": "camera_depth"})["state"] == "running"
-        assert cam.dispatch("stop", {"_tool_name": "camera_depth"})["state"] == "idle"
-        assert cam.is_running() is False
-    finally:
-        cam.stop()
-
-
-# ── 6c. External Peripherals (`ext_camera` & `ext_mic` Config + Detect) ──────
+# ── 6. External Peripherals (`ext_camera` & `ext_mic` Config + Detect) ───────
 
 def test_ext_camera_config_mode_detect_and_start_merge(monkeypatch):
     fake_cams_initial = []
@@ -2020,8 +1926,8 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
     tool_map = {t["name"]: t["type"] for t in tools}
     yaml_map = {c["name"]: c["type"] for c in driver_meta["cards"]}
     assert tool_map == yaml_map
-    assert len(tool_map) == 17
-    assert {"light", "speaker", "smart_motion"}.isdisjoint(tool_map)
+    assert len(tool_map) == 15
+    assert {"light", "speaker", "smart_motion", "camera_rgb", "camera_depth"}.isdisjoint(tool_map)
 
     # Every sensor card must keep inputSchema.properties empty so Canvas never renders an Execute action
     for t in tools:
@@ -2078,7 +1984,7 @@ def test_mcp_http_server_initialize_list_call_and_upload(tmp_path, monkeypatch):
         listed = rpc("tools/list")
         names = {tool["name"] for tool in listed["result"]["tools"]}
         assert {"model", "joints", "loco", "switch_mode", "loco_servo", "ext_mic", "ext_camera"} <= names
-        assert {"light", "speaker", "smart_motion"}.isdisjoint(names)
+        assert {"light", "speaker", "smart_motion", "camera_rgb", "camera_depth"}.isdisjoint(names)
 
         call = rpc("tools/call", {"name": "switch_mode", "arguments": {"mode": "get_current_mode"}})
         payload = json.loads(call["result"]["content"][0]["text"])

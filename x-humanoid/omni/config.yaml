@@ -137,18 +137,6 @@ plugins:
       - "/livox/lidar"
     hz: 10.0
 
-  camera:
-    enabled: true
-    # Omni host realsense_camera.service topics on domain 0 (D455)
-    color_topic: "/camera/camera/color/image_raw"
-    color_info_topic: "/camera/camera/color/camera_info"
-    depth_topic: "/camera/camera/depth/image_rect_raw"
-    depth_info_topic: "/camera/camera/depth/camera_info"
-    rgb_hz: 15.0
-    depth_hz: 15.0
-    jpeg_quality: 80
-    stale_timeout_s: 3.0
-
   ext_mic:
     enabled: true
 

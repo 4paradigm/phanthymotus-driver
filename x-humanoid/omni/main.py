@@ -142,11 +142,6 @@ class OmniDeviceBundle:
             self._plugins.append(LidarPlugin(plugins_cfg["lidar"], namespace, ros2))
             print("[bundle] LidarPlugin loaded", flush=True)
 
-        if plugins_cfg.get("camera", {}).get("enabled", True):
-            from camera import CameraPlugin
-            self._plugins.append(CameraPlugin(plugins_cfg["camera"], namespace, ros2))
-            print("[bundle] CameraPlugin (camera_rgb + camera_depth) loaded", flush=True)
-
         if plugins_cfg.get("ext_mic", {}).get("enabled", True):
             from ext_devices import ExtMicPlugin
             self._plugins.append(ExtMicPlugin(plugins_cfg["ext_mic"], namespace, ros2))
