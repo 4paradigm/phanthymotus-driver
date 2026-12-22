@@ -798,8 +798,15 @@ class OmniTelemetryHub:
         power, age = self.get_power()
         if power is None or age is None:
             return None, {"available": False, "reason": "no_power_status"}
-        estop = power.get("estop") or {}
-        return bool(estop.get("active", False)), {
+        estop = power.get("estop")
+        if not isinstance(estop, dict) or not isinstance(estop.get("active"), bool):
+            return None, {
+                "available": False,
+                "stale": age > max_age_s,
+                "age_s": round(age, 3),
+                "reason": "estop_field_missing",
+            }
+        return estop["active"], {
             "available": True,
             "stale": age > max_age_s,
             "age_s": round(age, 3),

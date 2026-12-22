@@ -493,6 +493,41 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
     assert r_servo_stale["reason"] == "estop_status_stale"
     assert all(v == (0.0, 0.0, 0.0) for v in backend.velocities)
 
+    # 3) Fresh /power/status WITHOUT estop field (or estop.active missing/None) -> MUST fail closed
+    for malformed_power in (
+        {"is_power_on": True},
+        {"estop": {}, "is_power_on": True},
+        {"estop": {"active": None}, "is_power_on": True},
+    ):
+        hub.ingest_power_dict(malformed_power, now_mono=time.monotonic())
+        active_val, detail = hub.is_estop_active()
+        assert active_val is None
+        assert detail["available"] is False
+        assert detail["reason"] == "estop_field_missing"
+
+        r_move_missing_field = loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
+        assert "error" in r_move_missing_field and "estop" in r_move_missing_field["error"]
+        r_servo_missing_field = servo.submit_command(dict(cmd, seq=3))
+        assert r_servo_missing_field["verdict"] == "BLOCKED"
+        assert r_servo_missing_field["reason"] == "estop_status_unavailable"
+        assert all(v == (0.0, 0.0, 0.0) for v in backend.velocities)
+
+        hub.ingest_motion_dict({
+            "vendor_stamp_ms": now_ms, "received_ms": now_ms,
+            "walk_mode": WalkMode.ZERO, "is_console_control": True,
+            "is_swing_arm": False, "error_code": 0,
+            "vx": 0.0, "vy": 0.0, "vz": 0.0, "wx": 0.0, "wy": 0.0, "wz": 0.0,
+        })
+        r_enter_missing_field = loco.dispatch("enter_loco", {})
+        assert "error" in r_enter_missing_field and "estop" in r_enter_missing_field["error"]
+        assert backend.mode_calls == []
+        hub.ingest_motion_dict({
+            "vendor_stamp_ms": now_ms, "received_ms": now_ms,
+            "walk_mode": WalkMode.STAND, "is_console_control": True,
+            "is_swing_arm": False, "error_code": 0,
+            "vx": 0.0, "vy": 0.0, "vz": 0.0, "wx": 0.0, "wy": 0.0, "wz": 0.0,
+        })
+
 
 def test_loco_has_no_dry_run_and_executes_when_safe():
     hub = OmniTelemetryHub(ros2=None)
@@ -1652,7 +1687,7 @@ def test_host_services_bootstrap_is_idempotent_and_respects_live_telemetry(tmp_p
     assert disabled["enabled"] is False
 
 
-def test_host_services_warns_when_stale_sem_relaxed_while_rl_control_already_running(tmp_path, monkeypatch):
+def test_host_services_warns_when_stale_sem_relaxed_while_rl_control_already_running(tmp_path, monkeypatch, capsys):
     """Host service bootstrap enforces ALLOWED_HOST_UNITS allowlist, grants group-scoped 0660 (never 0666),
     and emits shm_warning when stale root-owned sem.fastrtps_* is adjusted while services are already running."""
     import os
@@ -1709,6 +1744,8 @@ def test_host_services_warns_when_stale_sem_relaxed_while_rl_control_already_run
     assert "shm_warning" in res
     assert "0660" in res["shm_warning"]
     assert "systemctl stop rl_control.service" in res["shm_warning"]
+    captured_out = capsys.readouterr().out
+    assert "sem.fastrtps_port7004_mutex" in captured_out
 
 
 def test_remote_event_prefers_sbus_and_does_not_flicker_against_body_status(tmp_path):

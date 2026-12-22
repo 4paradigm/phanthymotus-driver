@@ -231,9 +231,9 @@ def _grant_fastdds_shm_group(
         and the vendor `nvidia` group while keeping `other` bits at `0` (never world-writable).
     """
     gid = _resolve_shm_group_gid(shm_dir, target_gid)
-    changed = 0
+    touched: list[str] = []
     for pattern in ("fastrtps_*", "sem.fastrtps_*"):
-        for path in glob.glob(os.path.join(shm_dir, pattern)):
+        for path in sorted(glob.glob(os.path.join(shm_dir, pattern))):
             try:
                 st = os.stat(path)
                 if st.st_uid != owner_uid:
@@ -246,15 +246,19 @@ def _grant_fastdds_shm_group(
                     chown_fn(path, -1, gid)
                 if needs_mode:
                     os.chmod(path, 0o660)
-                changed += 1
+                touched.append(os.path.basename(path))
             except OSError:
                 pass
-    if changed:
+    if touched:
+        preview = ", ".join(touched[:12])
+        if len(touched) > 12:
+            preview += f", ... (+{len(touched) - 12} more)"
         print(
-            f"[host_services] set group-rw (0660, gid={gid}) on {changed} root-owned FastDDS SHM/sem file(s) in {shm_dir}",
+            f"[host_services] set group-rw (0660, gid={gid}) on {len(touched)} "
+            f"root-owned FastDDS SHM/sem file(s) in {shm_dir}: {preview}",
             flush=True,
         )
-    return changed
+    return len(touched)
 
 
 def ensure_host_services(

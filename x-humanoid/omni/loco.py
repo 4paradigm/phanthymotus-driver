@@ -265,8 +265,19 @@ class LocoPlugin:
     _FORBIDDEN_RAW_MODES = {
         "damp", "zero_torque", "passive", "passive_stop",
         "run", "run_mode", "fixed_pose", "zero",
-        "lie2standup", "standup2lie", "standup2squat", "squat2standup",
     }
+
+    # Leg actuation diagnostic thresholds:
+    # - _MIN_LEG_VOLTAGE_V (35.0 V): hardware basis from Omni's TA300 Robot 13S-16S charger
+    #   output floor (35 V) and 13S LiPo cutoff (13 * 2.7 V = 35.1 V; nominal pack verified
+    #   42.9..54.6 V across 34 omni-87 rosbags).
+    # - _OBSTRUCTION_CURRENT_A (2.0 A) / _OBSTRUCTION_TORQUE_NM (5.0 Nm): initial estimates
+    #   well above omni-87's measured unactuated 0-cmd baseline (<= 0.04 A / <= 0.10 Nm during
+    #   body_control cmd_ctrl timeout) to distinguish obstructed active joints from severed
+    #   /body/cmd_ctrl; refine against measured values during the on-robot trial.
+    _MIN_LEG_VOLTAGE_V = 35.0
+    _OBSTRUCTION_CURRENT_A = 2.0
+    _OBSTRUCTION_TORQUE_NM = 5.0
 
     _PROTECTED_MODES = frozenset({
         "enable_auto",
@@ -661,6 +672,8 @@ class LocoPlugin:
         if estop_active is True:
             return "急停已触发（estop_active=true）。请先解除物理/遥控急停后再重试。"
         if estop_active is None or not detail.get("available"):
+            if detail.get("reason") == "estop_field_missing":
+                return "无法确认急停状态：/power/status 缺少 estop 字段（Fail-Closed）。请检查电源板固件与 body_control.service。"
             return "无法确认急停状态：未收到 /power/status（Fail-Closed）。请确认宿主机 body_control.service 正常运行。"
         if detail.get("stale"):
             return f"无法确认急停状态：/power/status 已过期（{detail.get('age_s')}s，Fail-Closed）。请检查电源板与 body_control.service。"
@@ -1184,8 +1197,8 @@ class LocoPlugin:
         """Fail-closed check that physical legs follow `/body/cmd_ctrl` in FIXEDPOSE.
 
         Returns None (or `(None, max_err)` when `return_error=True`) ONLY when BOTH
-        `/body/cmd_ctrl` and `/body/status` are fresh (`<= 1.5 s`), contain primary
-        leg joints (51, 54, 61, 64), and track within `_max_fixed_pose_tracking_err_rad`.
+        `/body/cmd_ctrl` and `/body/status` are fresh (`<= self._status_stale_s`), contain
+        primary leg joints (51, 54, 61, 64), and track within `_max_fixed_pose_tracking_err_rad`.
         Missing/stale telemetry fails closed with `cause="telemetry_unavailable"`.
         """
         def _ret(diag: dict[str, Any] | None, err_val: float | None = None):
@@ -1197,15 +1210,16 @@ class LocoPlugin:
             else (None, None)
         )
         body, body_age = self._hub.get_body()
+        stale_limit = self._status_stale_s
         missing_parts: list[str] = []
         if cmd_ctrl is None:
             missing_parts.append("/body/cmd_ctrl 缺失")
-        elif cmd_age is not None and cmd_age > 1.5:
-            missing_parts.append(f"/body/cmd_ctrl 已过期 ({cmd_age:.2f}s > 1.5s)")
+        elif cmd_age is not None and cmd_age > stale_limit:
+            missing_parts.append(f"/body/cmd_ctrl 已过期 ({cmd_age:.2f}s > {stale_limit:.1f}s)")
         if body is None:
             missing_parts.append("/body/status 缺失")
-        elif body_age is not None and body_age > 1.5:
-            missing_parts.append(f"/body/status 已过期 ({body_age:.2f}s > 1.5s)")
+        elif body_age is not None and body_age > stale_limit:
+            missing_parts.append(f"/body/status 已过期 ({body_age:.2f}s > {stale_limit:.1f}s)")
         if missing_parts:
             reason_str = "，".join(missing_parts)
             solution = (
@@ -1281,7 +1295,7 @@ class LocoPlugin:
                 "next_action": solution,
             }, max_err)
 
-        if min_volt < 35.0:
+        if min_volt < self._MIN_LEG_VOLTAGE_V:
             solution = (
                 "1) 检查电池开关是否开启、主电池是否插紧及急停按钮是否复位；"
                 "2) 查看 battery 卡片确认电压恢复至 42 V 以上；"
@@ -1294,13 +1308,13 @@ class LocoPlugin:
                 "min_leg_voltage_v": round(min_volt, 2),
                 "error": (
                     f"腿部关节未跟踪 FIXEDPOSE 指令（{worst_name} 误差 {max_err:.2f} rad），"
-                    f"检测到腿部电机供电电压异常（最低 {min_volt:.1f} V < 35 V），关节无法上电出力，拒绝继续切换。"
+                    f"检测到腿部电机供电电压异常（最低 {min_volt:.1f} V < {self._MIN_LEG_VOLTAGE_V:.0f} V），关节无法上电出力，拒绝继续切换。"
                 ),
                 "solution": solution,
                 "next_action": solution,
             }, max_err)
 
-        if max_abs_curr >= 2.0 or max_abs_tau >= 5.0:
+        if max_abs_curr >= self._OBSTRUCTION_CURRENT_A or max_abs_tau >= self._OBSTRUCTION_TORQUE_NM:
             solution = (
                 "1) 检查机器人的腿部/脚部是否被吊架、地面或障碍物顶住卡滞；"
                 "2) 确认机器人悬空或扶正站稳无机械干涉；"

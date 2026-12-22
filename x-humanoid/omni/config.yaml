@@ -74,13 +74,15 @@ plugins:
     # Publish rate while executing timed move() (Hz; rl_control timeout is 0.5s)
     cmd_publish_hz: 20.0
     # Mode switch safety thresholds
+    # 3x vendor ros_service.yaml cmd_vel_timeout (0.5 s); also used for leg telemetry staleness
     status_stale_s: 1.5
     max_enter_loco_tilt_deg: 20.0
     enter_loco_timeout_s: 15.0
     # Post-transition zero-velocity settle hold before reporting enter_loco completed
     enter_loco_settle_s: 1.0
-    # Max allowable leg joint tracking error (rad) after FixedPose ramp (~20 deg);
-    # detects severed /body/cmd_ctrl -> body_control SHM link or motor faults/power loss
+    # Initial estimate (~20 deg) separating omni-87's observed unactuated limp-leg error
+    # (0.60 rad: knee target +0.5585 vs limp -0.04) from actuated FixedPose holding;
+    # tighten to measured standing error during the on-robot FixedPose trial.
     max_fixed_pose_tracking_error_rad: 0.35
     service_call_timeout_s: 3.0
 
