@@ -23,6 +23,7 @@ import glob
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -232,23 +233,40 @@ def _grant_fastdds_shm_group(
     """
     gid = _resolve_shm_group_gid(shm_dir, target_gid)
     touched: list[str] = []
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     for pattern in ("fastrtps_*", "sem.fastrtps_*"):
         for path in sorted(glob.glob(os.path.join(shm_dir, pattern))):
+            fd = -1
             try:
-                st = os.stat(path)
-                if st.st_uid != owner_uid:
+                # Open with O_NOFOLLOW and operate strictly on the opened fd (fstat/fchown/fchmod)
+                # so symlinks or TOCTOU swaps in host /dev/shm can never be followed.
+                fd = os.open(path, open_flags)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != owner_uid:
                     continue
                 needs_gid = st.st_gid != gid
                 needs_mode = (st.st_mode & 0o777) != 0o660
                 if not needs_gid and not needs_mode:
                     continue
                 if needs_gid:
-                    chown_fn(path, -1, gid)
+                    if chown_fn is os.chown and hasattr(os, "fchown"):
+                        os.fchown(fd, -1, gid)
+                    else:
+                        chown_fn(path, -1, gid)
                 if needs_mode:
-                    os.chmod(path, 0o660)
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, 0o660)
+                    else:
+                        os.chmod(path, 0o660)
                 touched.append(os.path.basename(path))
             except OSError:
                 pass
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
     if touched:
         preview = ", ".join(touched[:12])
         if len(touched) > 12:

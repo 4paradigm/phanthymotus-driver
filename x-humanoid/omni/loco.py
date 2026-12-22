@@ -310,11 +310,16 @@ class LocoPlugin:
         self._acp_notify = acp_notify or _acp_notify
 
         # Provision operator confirmation password out-of-band via OMNI_MODE_SWITCH_PASSWORD
-        # env var or host config.yaml (never hardcoded in repo, never echoed in tool schemas).
-        # Empty password fails closed for all protected mode transitions.
-        env_pwd = os.environ.get("OMNI_MODE_SWITCH_PASSWORD", "")
-        cfg_pwd = str(self._cfg.get("mode_switch_password") or "")
-        self._mode_switch_password = str(env_pwd or cfg_pwd).strip()
+        # env var, host config.yaml, or dashboard ⚙ settings (never hardcoded in repo, never
+        # echoed in tool schemas). Reject unexpanded compose placeholders like `${...}` and
+        # fail closed when empty.
+        env_pwd = os.environ.get("OMNI_MODE_SWITCH_PASSWORD", "").strip()
+        if env_pwd.startswith("${") and env_pwd.endswith("}"):
+            env_pwd = ""
+        cfg_pwd = str(self._cfg.get("mode_switch_password") or "").strip()
+        if cfg_pwd.startswith("${") and cfg_pwd.endswith("}"):
+            cfg_pwd = ""
+        self._mode_switch_password = env_pwd or cfg_pwd
         self._max_vx_fwd = float(self._cfg.get("max_vx_forward", 0.6))
         self._max_vx_bwd = float(self._cfg.get("max_vx_backward", 0.4))
         self._max_vy = float(self._cfg.get("max_vy", 0.3))

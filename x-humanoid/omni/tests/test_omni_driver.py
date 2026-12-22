@@ -778,6 +778,14 @@ def test_switch_mode_password_protection_and_config_update(monkeypatch):
     assert r_ok.get("recoverable") is True
     assert any(cmd.get("key_event_new") == SbusKeyEvent.KEY_C_DOWN for cmd in backend.sbus_cmds)
 
+    # Unexpanded compose placeholder `${OMNI_MODE_SWITCH_PASSWORD:-}` MUST be ignored (fail closed!)
+    monkeypatch.setenv("OMNI_MODE_SWITCH_PASSWORD", "${OMNI_MODE_SWITCH_PASSWORD:-}")
+    loco_placeholder = LocoPlugin({}, "omni_test", hub, FakeMotionBackend())
+    r_placeholder = loco_placeholder.dispatch(
+        "switch_mode", {"mode": "enable_auto", "password": "${OMNI_MODE_SWITCH_PASSWORD:-}"}
+    )
+    assert "error" in r_placeholder and "尚未配置" in r_placeholder["error"]
+
     # OMNI_MODE_SWITCH_PASSWORD env var also provisions password out-of-band
     monkeypatch.setenv("OMNI_MODE_SWITCH_PASSWORD", "env-secret-77")
     loco_env = LocoPlugin({}, "omni_test", hub, FakeMotionBackend())
@@ -1775,6 +1783,12 @@ def test_host_services_warns_when_stale_sem_relaxed_while_rl_control_already_run
     sem_file = fake_shm / "sem.fastrtps_port7004_mutex"
     sem_file.write_bytes(b"sem")
     sem_file.chmod(0o644)
+    # Plant a symlink named fastrtps_evil pointing outside — O_NOFOLLOW MUST refuse to follow it!
+    outside_target = tmp_path / "outside_secret"
+    outside_target.write_bytes(b"secret")
+    outside_target.chmod(0o600)
+    evil_link = fake_shm / "fastrtps_evil_symlink"
+    evil_link.symlink_to(outside_target)
 
     hub = OmniTelemetryHub(ros2=None)
     hub.ingest_body_dict({"motors_by_id": {}, "imu": {}, "remote_control": None})
@@ -1817,6 +1831,9 @@ def test_host_services_warns_when_stale_sem_relaxed_while_rl_control_already_run
     # SHM file MUST be group-scoped 0660 (NEVER world-writable 0666!) with gid=1000
     assert (sem_file.stat().st_mode & 0o777) == 0o660
     assert any(gid == 1000 and path.endswith("sem.fastrtps_port7004_mutex") for path, _u, gid in chowned)
+    # Symlink target MUST remain completely untouched (0600, never chowned or chmodded!)
+    assert (outside_target.stat().st_mode & 0o777) == 0o600
+    assert all("fastrtps_evil_symlink" not in path and "outside_secret" not in path for path, _u, _g in chowned)
     assert res["results"]["rl_control.service"]["action"] == "skipped"
     assert "shm_warning" in res
     assert "0660" in res["shm_warning"]

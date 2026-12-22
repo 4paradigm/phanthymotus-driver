@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 
 _HUB_MARKERS = ("controller hub", "usb2 controller hub", "0424:724a")
+# Skip Jetson internal APE/Tegra/HDA and HDMI/DP audio sinks (including monitors reporting NVIDIA HDA)
 _INTERNAL_SKIP_MARKERS = ("ape", "tegra", "hda", "hdmi", "nvidia")
 
 
