@@ -21,6 +21,7 @@ def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
         {"angle": 0.0, "distance": 2.0, "valid": True},
         {"angle": math.pi / 2, "distance": 1.5, "valid": True},
         {"angle": 0.5, "distance": 1.0, "valid": False},
+        {"angle": 0.25, "distance": 1.0},  # missing valid key must fail closed
     ])
     step, count = struct.unpack_from("<II", packed, 0)
     assert (step, count) == (12, 2)
@@ -154,3 +155,20 @@ def test_laser_scan_poll_loop_counts_and_recovers_from_errors(monkeypatch):
     assert info["publish_errors"] == 2
     assert info["last_error"] == ""
     assert len(published) >= 1
+
+    # Missing publisher must surface an error rather than silently succeeding.
+    unpub_done = threading.Event()
+    unpub_slamtec = types.SimpleNamespace(
+        get_laser_scan=lambda: (
+            unpub_done.set()
+            or {"laser_points": [{"angle": 0.0, "distance": 1.0, "valid": True}]}
+        )
+    )
+    unpub_plugin = DEV.LaserScanPlugin({"poll_hz": 20.0}, "nvidia_desktop", _Ros2(), unpub_slamtec)
+    unpub_plugin._points_pub = None
+    unpub_plugin.start()
+    assert unpub_done.wait(timeout=2.0)
+    unpub_plugin.stop()
+    unpub_info = unpub_plugin.dispatch("info", {})
+    assert unpub_info["publish_errors"] >= 1
+    assert "unavailable" in unpub_info["last_error"]

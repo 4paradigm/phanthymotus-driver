@@ -8187,7 +8187,7 @@ class LaserScanPlugin:
         myaw = float(self._mount.get("yaw", 0.0) or 0.0)
         chunks = []
         for p in laser_points or ():
-            if not isinstance(p, dict) or p.get("valid") is False:
+            if not isinstance(p, dict) or not p.get("valid"):
                 continue
             ang = p.get("angle")
             dist = p.get("distance")
@@ -8223,6 +8223,12 @@ class LaserScanPlugin:
                         if self._last_error:
                             print("[LaserScanPlugin] scan publish recovered", flush=True)
                             self._last_error = ""
+                    else:
+                        err = "pointcloud publisher unavailable"
+                        self._publish_errors += 1
+                        if err != self._last_error:
+                            self._last_error = err
+                            print(f"[LaserScanPlugin] {err}", flush=True)
                 elif isinstance(data, dict) and "error" in data:
                     err = str(data["error"])
                     self._publish_errors += 1

@@ -224,7 +224,13 @@ class HeadServoPlugin:
 
     def reserves_head(self) -> bool:
         with self._state_lock:
-            return self._reserves_head and not self._fault and not self._stopping
+            return (
+                self._reserves_head
+                and not self._fault
+                and not self._stopping
+                and self._process is not None
+                and self._process.poll() is None
+            )
 
     def _sync_config_from_model(self) -> None:
         self._config.update({

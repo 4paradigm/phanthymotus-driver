@@ -1650,6 +1650,8 @@ def test_process_worker_crash_faults_and_recovers_on_stop(monkeypatch):
     facade._control_socket.close()
     monkeypatch.setattr(facade._process, "poll", lambda: 1)
     monkeypatch.setattr(facade, "_terminate_group", lambda: None)
+    # Head reservation must release immediately before any follow-up RPC runs.
+    assert facade.reserves_head() is False
 
     info = facade.dispatch("info", {})
     assert info["state"] == "error"
