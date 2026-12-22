@@ -707,6 +707,19 @@ FAKE_SDK = {
 }
 
 
+SDK_PYTHON = "/opt/sdk-python/bin/python3.12"  # what the card launches the worker with
+
+
+def worker_python():
+    """Run the worker on the interpreter it ships with. In the driver image pytest itself runs on
+    the ROS Python 3.10, which rejects the worker's -P option (added in 3.11) and exits at once."""
+    if os.access(SDK_PYTHON, os.X_OK):
+        return SDK_PYTHON
+    if sys.version_info < (3, 11):
+        pytest.skip(f"the worker needs {SDK_PYTHON} or Python >= 3.11 (-P)")
+    return sys.executable
+
+
 def test_worker_process_runs_the_move_and_reports_on_the_pipe(tmp_path):
     lib = tmp_path / "lib"
     lib.mkdir()
@@ -717,7 +730,7 @@ def test_worker_process_runs_the_move_and_reports_on_the_pipe(tmp_path):
     read_fd, write_fd = os.pipe()
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
     proc = subprocess.run(
-        [sys.executable, "-P", str(DRIVER / "base_drive_worker.py"), "127.0.0.1", "9003",
+        [worker_python(), "-P", str(DRIVER / "base_drive_worker.py"), "127.0.0.1", "9003",
          "0.2", "0", "0", "1", json.dumps(calibration), "30", str(write_fd)],
         env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
     os.close(write_fd)
