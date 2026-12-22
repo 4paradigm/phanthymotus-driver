@@ -18,7 +18,7 @@ from pathlib import Path
 
 from basic_server import BasicServerClient, _protocol_int
 from common.vendor_runtime import action_schema, tool
-from camera_imu import CameraImu
+from camera_imu import CameraImu, imu_preview
 from domain_bridge import CoreBridge
 from media_workers import MediaWorkers, encode_pointcloud
 from undistortion import CameraUndistortion
@@ -165,7 +165,7 @@ class S10Nodes:
         prefix = f"/{namespace}/" if namespace else "/"
         base = prefix
         self.topics = {
-            "imu": {"topic": base + "imu", "format": "data/json"},
+            "imu": {"topic": base + "state/imu", "format": "data/json"},
             # The camera_ prefix is reserved for internal video lanes.
             "imu_camera": {"name": "camera_imu", "topic": base + "camera/rgbd/imu",
                            "format": "sensor/imu",
@@ -242,6 +242,9 @@ class S10Nodes:
         self.body_height_m = None
         self.body_height_received_at = None
         self._imu_samples = deque(maxlen=250)
+        self._imu_preview_last = -math.inf
+        self._imu_notice_enabled = True
+        self._imu_notice_due = None
         imu_topic = topics.get("imu", "/IMU")
         self._source_topics = {
             "imu": imu_topic,
@@ -292,6 +295,7 @@ class S10Nodes:
         print(f"[ros2] media subscriptions ready: lidar_topics={len(self._media_topic_subscriptions)} "
               "camera_transport=rtsp", flush=True)
         if hasattr(self.robot, "create_timer"):
+            self._imu_status_timer = self.robot.create_timer(0.5, self._imu_unavailable)
             self._media_discovery_timer = self.robot.create_timer(2.0, self._scan_media_topics)
         if self.media_workers is None:
             raise ValueError("media_workers must be enabled for RTSP camera streams")
@@ -478,33 +482,49 @@ class S10Nodes:
         self._record_stream("imu", "received")
         from common.vendor_runtime import jsonable
         values = jsonable(msg)
-        # Keep the dashboard state card flat, matching the Unitree drivers.
-        payload = {}
-        for group in ("orientation", "angular_velocity", "linear_acceleration"):
-            value = values.get(group, {}) if isinstance(values, dict) else {}
-            if isinstance(value, dict):
-                for axis in ("x", "y", "z", "w"):
-                    if axis in value:
-                        payload[f"{group}_{axis}"] = value[axis]
-        header = values.get("header", {}) if isinstance(values, dict) else {}
-        stamp = header.get("stamp", {}) if isinstance(header, dict) else {}
+        header = values.get("header") if isinstance(values, dict) else None
+        stamp = header.get("stamp") if isinstance(header, dict) else None
         source_stamp_ns = None
         if isinstance(stamp, dict):
             sec, nanosec = stamp.get("sec"), stamp.get("nanosec")
-            if type(sec) is int and type(nanosec) is int and 0 <= nanosec < 1_000_000_000:
-                payload.update(sec=sec, nanosec=nanosec)
-                if sec > 0 or nanosec > 0:
-                    source_stamp_ns = sec * 1_000_000_000 + nanosec
-        for key, value in (values.items() if isinstance(values, dict) else ()):
-            if key not in {"header", "orientation", "angular_velocity", "linear_acceleration"}:
-                payload[key] = value
-        attitude = _imu_roll_pitch(payload)
-        if attitude is not None:
-            with self._motion_lock:
-                self._imu_samples.append((source_stamp_ns, time.monotonic(), attitude[0], attitude[1]))
-        self._publish_json("imu", payload)
+            if type(sec) is int and type(nanosec) is int and sec >= 0 and 0 <= nanosec < 1_000_000_000:
+                source_stamp_ns = sec * 1_000_000_000 + nanosec or None
+
+        # Front-depth pose and the algorithm stream need every input, including
+        # those arriving between dashboard updates. Keep orientation internal.
+        pose = {}
+        for group in ("orientation", "linear_acceleration"):
+            vector = values.get(group) if isinstance(values, dict) else None
+            if isinstance(vector, dict):
+                for axis in "xyzw":
+                    if axis in vector:
+                        pose[f"{group}_{axis}"] = vector[axis]
+        attitude = _imu_roll_pitch(pose)
+        now = time.monotonic()
+        with self._motion_lock:
+            if attitude is not None:
+                self._imu_samples.append((source_stamp_ns, now, *attitude))
+            if self._imu_notice_enabled:
+                self._imu_notice_due = now + 0.5
         if "imu_camera" in self.publishers:
             self._forward_camera_imu(values, source_stamp_ns)
+        if now - self._imu_preview_last >= 1.0 / 30.0:
+            self._imu_preview_last = now
+            self._publish_json("imu", imu_preview(values, source_stamp_ns))
+
+    def set_imu_notices(self, enabled):
+        # The shared subscription continues to serve passive monitors and depth.
+        with self._motion_lock:
+            self._imu_notice_enabled = enabled
+            self._imu_notice_due = time.monotonic() + 0.5 if enabled else None
+
+    def _imu_unavailable(self):
+        # Replace stale readings with a single unavailable notice per outage.
+        with self._motion_lock:
+            if self._imu_notice_due is None or time.monotonic() < self._imu_notice_due:
+                return
+            self._imu_notice_due = None
+        self._publish_json("imu", imu_preview(None, None))
 
     def _forward_camera_imu(self, values, source_stamp_ns):
         # Keep failures on this FIFO independent of the shared body subscription.
@@ -984,7 +1004,7 @@ class S10StatePlugin:
             self.camera_undistortion = CameraUndistortion(CAMERA_LANES)
 
     def _imu_outputs(self):
-        # Canvas connections resolve by index. Keep the original flat output first.
+        # Canvas connections resolve by index. Keep the JSON preview first.
         topics = self.nodes.topics if self.nodes else {}
         return [topics[key] for key in ("imu", "imu_camera") if key in topics]
 
@@ -1007,7 +1027,7 @@ class S10StatePlugin:
                                      "source_codec": "h264"}}}, **optics)
     def get_tools(self):
         cards = {
-            "imu": "山猫 S10 本体 IMU · 原始数据与六轴算法输入（为视觉惯性里程计开发预留）",
+            "imu": "山猫 S10 本体 IMU · 线加速度与角速度预览，六轴算法口为视觉惯性里程计开发预留",
             "joints": "山猫 S10 16 个轮足关节角度（原生协议 10Hz）",
             "joint_state": "山猫 S10 轮足关节位置、速度、力矩和温度（原生协议 10Hz）",
             "loco_state": "山猫 S10 运动状态、步态、模式和速度（原生协议 10Hz）",
@@ -1074,12 +1094,16 @@ class S10StatePlugin:
             return result
         if action == "start":
             self.native.start()
+            if name == "imu" and hasattr(self.nodes, "set_imu_notices"):
+                self.nodes.set_imu_notices(True)
             if name in CAMERA_MOUNTS and self.nodes and hasattr(self.nodes, "acquire_camera"):
                 self.nodes.acquire_camera(name, "card")
             return self._topic_result(name, "running")
         if action == "stop":
             # The TCP client is shared by every S10 card and is closed only
             # when the driver bundle itself shuts down.
+            if name == "imu" and hasattr(self.nodes, "set_imu_notices"):
+                self.nodes.set_imu_notices(False)
             if name in CAMERA_MOUNTS and self.nodes and hasattr(self.nodes, "release_camera"):
                 self.nodes.release_camera(name, "card")
             return self._topic_result(name, "idle")

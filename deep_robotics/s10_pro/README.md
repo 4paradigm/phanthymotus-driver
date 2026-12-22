@@ -12,7 +12,7 @@ charging and navigation.
 | Cameras | AOS RTSP streams on `10.21.33.103:8554` | Four JPEG streams on the existing `camera_front`, `camera_rear`, `camera_left`, and `camera_right` topics |
 | `camera_front_depth` | Front RGB, `/LIDAR/POINTS` and automatically loaded robot-specific calibration | One completed front-view depth stream on `/{namespace}/camera_front/depth`, `image/depth-zlib`, 640x480 uint16 millimetres |
 | LiDAR | 22 historical/live PointCloud2 candidates; `/ACCUMULATED_POINTS_MAP` remains the map source | Split `lidar_cloud` and `lidar_map` `sensor/pointcloud` streams with bounded latest-frame workers; only one fresh cloud source is active at a time |
-| IMU | `/IMU` (`sensor_msgs/msg/Imu`) | Original flat JSON and a `motus.imu/1` six-axis stream for future visual-inertial odometry |
+| IMU | `/IMU` (`sensor_msgs/msg/Imu`) | Tianyi-style JSON preview and a `motus.imu/1` six-axis stream for future visual-inertial odometry |
 | `loco_servo` | `control/velocity` (`motus.control/1`, twist) | bounded continuous velocity commands to the native S10 TCP controller; dry-run by default |
 | Odom | `/MOTION_INFO` (`drdds/msg/MotionInfo`) | `state/odom` with measured body `vx`, `vy`, and `wz`; no fabricated pose |
 | `mic` | AOS ALSA capture device, local or SSH-forwarded | `/{namespace}/mic/audio`, `audio/pcm-16k` (`audio_msgs/msg/AudioChunk`), for the Perception ASR card |
@@ -63,7 +63,7 @@ The skeleton represents posture and does not track global translation.
 Battery values retain the vendor message units: voltage is 10 mV and current
 is signed 10 mA; `soc` is percent. Missing SOH/cell voltages and IMU temperature
 are null/empty, not invented measurements. Missing or invalid IMU source time
-is `header.stamp: null`. Point coordinates remain in the input LiDAR frame;
+prevents an algorithm packet. Point coordinates remain in the input LiDAR frame;
 there is no mounting transform, temporal accumulation or object recognition.
 Joint latency and LiDAR coordinate refinements remain separate local work.
 
@@ -178,7 +178,7 @@ before taking the base, and the servo refuses to start while a navigation task o
 
 The shared MCP server binds all host interfaces on port 15745. `ROS_NAMESPACE` defaults to
 `s10_pro`; output topics follow `/<namespace>/<stream>` (for example
-`/s10_pro/imu`).
+`/s10_pro/state/imu`).
 Four sensor calls use empty arguments. Start/stop/status/config lifecycle calls
 remain supported by the shared MCP bundle; stopping a card releases only its
 own subscription lease. Data is published only while the relevant input is
@@ -232,22 +232,42 @@ Both outputs share a single body `/IMU` subscription and carry JSON in
 
 | Index | Topic | Format | Purpose |
 | --- | --- | --- | --- |
-| 0 | `/{namespace}/imu` | `data/json` | Original flat sample, latest-only queue |
+| 0 | `/{namespace}/state/imu` | `data/json` | Latest measurements for the dashboard, up to 30 Hz |
 | 1 | `/{namespace}/camera/rgbd/imu` | `sensor/imu` | `camera_imu`, reserved for future visual-inertial odometry (VIO) development |
 
-**查看数据流** opens the original output at index 0. Its timestamp, orientation,
-covariance fields and existing connections are preserved. On Agent Core versions
-without a dedicated IMU renderer, **监控** shows at most the first 120 characters
-of each algorithm message. Subscribe to the second topic as a ROS 2 String
-to inspect the full JSON. No VIO consumer or dashboard changes ship here.
+**查看数据流** opens the first output. In **监控**, select **最新** or **日志**
+on `…/state/imu`. The preview follows Tianyi's IMU card. A complete reading
+has four fields, in this order.
+
+```json
+{"available":true,"timestamp_ms":1793343577638,"linear_acceleration":{"x":0.0,"y":0.0,"z":9.8},"angular_velocity":{"x":0.1,"y":0.2,"z":0.3}}
+```
+
+The preview reports acceleration in m/s² and angular velocity in rad/s. It
+omits a missing or invalid vector. If neither group is usable it publishes
+`available=false` with a reason. A half-second timer reports a missing stream
+once after at least 500 ms without input. The preview uses receipt time in
+milliseconds if source time is invalid. The algorithm stream always requires
+measurement time.
+
+**Migration.** The first port keeps index 0 and changes topic and JSON shape.
+It replaces the former flat `/{namespace}/imu` output. Update direct subscribers
+and check any saved canvas connections that still reference that path.
+Orientation and covariance are absent from the preview. The depth pose cache
+still receives the original full-rate measurements. For the complete vendor
+message, use the body `/IMU` source. The native TCP read actions are unchanged.
+
+On Agent Core versions without a dedicated IMU renderer, **监控** shows at most
+the first 120 characters of each algorithm message. Subscribe to the second
+topic as a ROS 2 String to inspect the full JSON. No VIO consumer or dashboard
+changes ship here.
 
 ### Six-axis algorithm output
 
 The driver sends a `motus.imu/1` packet for each valid body IMU measurement.
 The first 19 fields follow the [Tianyi development branch's algorithm packet
 with both translations](https://github.com/4paradigm/phanthymotus-driver/blob/73e58c92129416aacef0100e37a9948e13f2a369/x-humanoid/tianyi2.0/rgbd_camera.py#L758-L770).
-Tianyi's separate `state/imu` JSON preview uses a different schema. The S10
-uses its own source, frame names, clock and mount model. It appends
+The S10 uses its own source, frame names, clock and mount model. It appends
 `clock_mapping` with `verified: false` and `uncertainty_ns: null`. No joint
 calibration has been verified, so the packet omits `calibration_id`.
 
@@ -289,7 +309,7 @@ It also accepts `base_link` and `body` as forward/left/up. A change between
 accepted frames starts a new epoch. Any other frame stops that sample at
 the second output with `unsupported_input_frame`. Inspect the received name
 in `info.imu_status.input_frame_id`. The driver does not infer a transform
-for an unknown frame. The original output continues.
+for an unknown frame. The preview continues.
 
 The default front mount uses the [S10 manual](https://developer.deeprobotics.cn/docs/s10/guide/hardware/mechanics/)
 for positions in the body frame. The stock front optical

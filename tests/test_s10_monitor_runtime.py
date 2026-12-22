@@ -80,6 +80,7 @@ def test_newest_record_replaces_pending_backlog():
 def test_monitor_card_stop_keeps_the_shared_pro_streams_live(pro_bundle, monkeypatch):
     bundle, nodes = pro_bundle.bundle, pro_bundle.nodes
     monkeypatch.setattr(pro_bundle.device.time, 'time', lambda: 1000.)
+    monkeypatch.setattr(pro_bundle.device.time, 'monotonic', lambda: 20.)
     for name in ('battery', 'imu'):
         assert bundle.dispatch(name, {'action': 'start'})['state'] == 'running'
     nodes.robot.subscriptions['/BATTERY_DATA']({'data': [{'battery_level': 80}]})
@@ -87,6 +88,7 @@ def test_monitor_card_stop_keeps_the_shared_pro_streams_live(pro_bundle, monkeyp
     assert nodes.stream_status()['battery']['last_published'] == 1000.
 
     monkeypatch.setattr(pro_bundle.device.time, 'time', lambda: 1060.)
+    monkeypatch.setattr(pro_bundle.device.time, 'monotonic', lambda: 80.)
     assert bundle.dispatch('battery', {'action': 'stop'})['state'] == 'idle'
     nodes.robot.subscriptions['/IMU']({'linear_acceleration': {'z': 9.7}})
     status = nodes.stream_status()

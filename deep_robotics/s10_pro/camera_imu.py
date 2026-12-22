@@ -47,6 +47,20 @@ def imu_vector(msg, key):
     return None
 
 
+def imu_preview(values, stamp_ns):
+    """Tianyi state/imu layout. A missing group never inherits the previous value."""
+    state = {"available": False, "timestamp_ms": (
+        stamp_ns // 1_000_000 if stamp_ns is not None else int(time.time() * 1000))}
+    for name in ("linear_acceleration", "angular_velocity"):
+        vector = imu_vector(values, name)
+        if vector is not None:
+            state[name] = dict(zip("xyz", vector))
+            state["available"] = True
+    if not state["available"]:
+        state.update(source=None, reason="waiting_for_upstream_imu" if values is None else "invalid_upstream_imu")
+    return state
+
+
 class CameraImu:
 
     def __init__(self, source, camera_m):
