@@ -288,12 +288,17 @@ class DualDomainROS2:
     def start_spin(self):
         """Start spinning both executors in background threads."""
         def _spin(executor, name):
-            try:
-                while rclpy.ok(context=executor.context):
+            while rclpy.ok(context=executor.context):
+                try:
                     executor.spin_once(timeout_sec=0.1)
-            except Exception:
-                pass
-            print(f"[ros2] {name} spin exited")
+                except Exception as exc:
+                    if not rclpy.ok(context=executor.context):
+                        break
+                    # Transient InvalidHandle when a card tears down its ROS node
+                    # during stop() must never permanently kill the domain spin thread.
+                    print(f"[ros2] {name} spin_once error (continuing): {exc}", flush=True)
+                    time.sleep(0.02)
+            print(f"[ros2] {name} spin exited", flush=True)
 
         t1 = threading.Thread(target=_spin, args=(self.executor_tianyi, "domain0"), daemon=True)
         t2 = threading.Thread(target=_spin, args=(self.executor_core, "domain42"), daemon=True)

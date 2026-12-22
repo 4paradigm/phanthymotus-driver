@@ -772,6 +772,6 @@ def test_safety_blocked_commands_do_not_advance_sink_baseline(ros_stubs):
     m_live.data = json.dumps(_control_msg([0.5] + [0.0] * 13, seq=6))
     on_msg(m_live)
     assert len(arm_pub.sent) == 1
-    assert arm_pub.sent[0].cmds[0].pos < 0.02
+    assert arm_pub.sent[0].cmds[0].pos <= 0.0201
     assert plugin.dispatch("info", {})["last_outcome"]["verdict"] == Verdict.CLAMPED.value
     plugin.stop()

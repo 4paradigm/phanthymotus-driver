@@ -849,8 +849,12 @@ def test_live_resting_posture_auto_arm_pixel_bbox_and_jitter_headroom(
         "action": "approach", "target": "cup", "arm": "auto", "approach_mode": "auto",
     })["state"] == "running"
 
+    assert ik._ttl_ms >= 150 and ik._ttl_ms < 200
     dec = None
-    for step in range(220):
+    saw_pre_lift = False
+    table_edge_x = target_torso[0] - 0.14
+    table_top_z = target_torso[2] - 0.05
+    for step in range(240):
         if step % 3 == 0:
             # Refresh dynamic torso_mount packet at camera rate (15 Hz on live robot)
             t_cur_ns = sim_ms[0] * 1_000_000
@@ -860,21 +864,33 @@ def test_live_resting_posture_auto_arm_pixel_bbox_and_jitter_headroom(
             armnavi._on_json_msg(SimpleNamespace(data=json.dumps(vop_payload)))
         _push_fk()
         eef_cmd, dec = armnavi.next_command(dt=1.0 / 15.0)
+        if dec.status == "transit" and "抬臂" in dec.reason:
+            saw_pre_lift = True
         if eef_cmd is not None:
             ik._on_json_input(SimpleNamespace(data=json.dumps(eef_cmd)))
-        for sub_dt in (30, 36):
+        # Simulate real cross-container socket-bridge burst jitter (16 ms + 50 ms)
+        for sub_dt in (16, 50):
             sim_ms[0] += sub_dt
             _push_fk()
             joint_cmd = ik.next_command()
             if joint_cmd is None:
                 continue
+            # Also simulate 75 ms cross-container DDS + bridge transport delay
+            joint_cmd["stamp_ms"] = sim_ms[0] - 75
             prev_n = len(arm_pub.messages)
             arm_servo._on_message(SimpleNamespace(data=json.dumps(joint_cmd)))
             assert len(arm_pub.messages) == prev_n + 1, f"ControlSink rejected: {arm_servo._last_outcome}"
             sim_q[:] = [c.pos for c in arm_pub.messages[-1].cmds]
+            sl = ik._arm_slices[expected_arm]
+            flange_now = ik._solvers[expected_arm].forward(sim_q[sl["offset"]:sl["offset"] + 7])
+            if flange_now[2] < table_top_z:
+                assert flange_now[0] < table_edge_x, (
+                    f"arm penetrated under table edge at step={step}: flange={flange_now[:3]}"
+                )
         if dec.status in ("arrived", "failed"):
             break
 
+    assert saw_pre_lift is True, "humanoid arm starting below tabletop must enter lateral pre-lift stage"
     assert dec is not None and dec.status == "arrived", f"failed: {dec.reason if dec else 'none'}"
     handoff = armnavi._state.last_handoff.to_dict()
     assert handoff["arm"] == expected_arm

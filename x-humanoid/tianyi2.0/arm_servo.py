@@ -102,11 +102,8 @@ def build_descriptor(
     """Build and validate Tianyi 2.0's 14-DoF arms-only `motus.control/1` descriptor."""
     lower, upper = _arm_limits_rad()
     max_vel = [float(arm_speed)] * DOF
-    # Size max_delta_per_step from MAX_HZ (floored to 1e-6) so step-clamped frames
-    # never violate max_velocity under integer-ms timer jitter (e.g. 33 ms at 30 Hz)
-    # or up to MAX_HZ (50 Hz).
-    step_period = 1.0 / float(max(MAX_HZ, expected_hz))
-    max_delta = [math.floor((v * step_period) * 1e6) / 1e6 for v in max_vel]
+    period = 1.0 / float(expected_hz)
+    max_delta = [round(v * period, 6) for v in max_vel]
 
     raw = {
         "control_interface": "motus.control/1",
@@ -153,6 +150,24 @@ def build_descriptor(
         raw["urdf_topic"] = str(urdf_topic)
     parse_descriptor(raw)
     return raw
+
+
+def _build_sink_descriptor(descriptor_raw: dict, *, arm_speed: float):
+    """Build the ControlSink descriptor with burst-arrival velocity headroom.
+
+    Upstream `ik` plans against `descriptor_raw`'s exact `arm_speed` (and the motor
+    controller's `cmd.spd` is strictly capped at `arm_speed`), while cross-container
+    socket-bridge bursts can deliver two valid 30 Hz frames ~14-20 ms apart. Giving
+    ControlSink's instantaneous velocity check 2x headroom (capped at hardware max
+    1.5 rad/s) prevents false rejections on bridged bursts while `max_delta_per_step`
+    and `cmd.spd` enforce the physical speed limit.
+    """
+    sink_raw = dict(descriptor_raw)
+    limits = dict(descriptor_raw["limits"])
+    burst_vel = min(ARM_SPEED_RANGE[1], max(float(arm_speed) * 2.0, float(arm_speed) + 0.35))
+    limits["max_velocity"] = [round(burst_vel, 6)] * DOF
+    sink_raw["limits"] = limits
+    return parse_descriptor(sink_raw)
 
 
 class TianyiArmServoPlugin:
@@ -203,7 +218,7 @@ class TianyiArmServoPlugin:
             arm_speed=self._arm_speed,
             urdf_topic=self._urdf_topic,
         )
-        self._descriptor = parse_descriptor(self._descriptor_raw)
+        self._descriptor = _build_sink_descriptor(self._descriptor_raw, arm_speed=self._arm_speed)
 
         self._lock = threading.RLock()
         self._sink_lock = threading.RLock()
@@ -452,7 +467,7 @@ class TianyiArmServoPlugin:
                     arm_speed=new_speed,
                     urdf_topic=self._urdf_topic,
                 )
-                new_desc = parse_descriptor(new_desc_raw)
+                new_desc = _build_sink_descriptor(new_desc_raw, arm_speed=new_speed)
                 if sink is not None:
                     sink.reconfigure(new_desc)
 
@@ -538,7 +553,7 @@ class TianyiArmServoPlugin:
                         arm_speed=self._arm_speed,
                         urdf_topic=self._urdf_topic,
                     )
-                    self._descriptor = parse_descriptor(self._descriptor_raw)
+                    self._descriptor = _build_sink_descriptor(self._descriptor_raw, arm_speed=self._arm_speed)
 
                 self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold)
                 measured = self._fresh_measured_arm_pose()
