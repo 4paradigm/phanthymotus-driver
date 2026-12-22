@@ -14,7 +14,7 @@ import unittest
 from io import BytesIO
 from multiprocessing import Pipe
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import patch
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -118,7 +118,7 @@ class DdsLinkTest(unittest.TestCase):
         from rclpy.qos import qos_profile_sensor_data
         from aimdk_msgs.msg import TtsStatus
         from aimdk_msgs.srv import PlayTts
-        from tts import BEGIN, DOMAIN, END, PLAYING, TtsSession
+        from tts import DOMAIN, TtsSession
 
         rclpy.init(domain_id=93)
         firmware = rclpy.create_node("q1_fake_tts")
@@ -127,8 +127,7 @@ class DdsLinkTest(unittest.TestCase):
         executor.add_node(firmware)
         executor.add_node(driver)
         replies = []
-        with patch("tts._HookSender") as hook_sender:
-            session = TtsSession(driver, replies.append)
+        session = TtsSession(driver, replies.append)
 
         def play(request, response):
             response.tts_resp.is_success = True
@@ -152,21 +151,11 @@ class DdsLinkTest(unittest.TestCase):
                                "_completion": writer}), time.monotonic() + 4)
                 wait(lambda: bool(replies))
                 self.assertTrue(replies[-1][2]["accepted"])
-                hook_sender.return_value.fire.assert_not_called()
                 result = TtsStatus(domain=DOMAIN, trace_id="test")
-                result.tts_status.value = BEGIN
-                status.publish(result)
-                wait(lambda: hook_sender.return_value.fire.call_count == 1)
-                result.tts_status.value = PLAYING
-                status.publish(result)
-                result.tts_status.value = END
+                result.tts_status.value = 4
                 status.publish(result)
                 wait(reader.poll)
                 self.assertEqual(reader.recv()["state"], "completed")
-                self.assertEqual(hook_sender.return_value.fire.call_args_list, [
-                    call("on_speaking", {"q1_native_trace": "test"}),
-                    call("on_idle", {"after_speech": True, "q1_native_trace": "test"}),
-                ])
         finally:
             session.close()
             executor.shutdown()
@@ -306,7 +295,10 @@ class DdsLinkTest(unittest.TestCase):
     def test_screen_media_uses_shared_playemotion_and_fetchable_png(self):
         import rclpy
         from ament_index_python.packages import get_package_share_directory
+        from aimdk_msgs.msg import TtsStatus
         from aimdk_msgs.srv import PlayEmotion
+        from rclpy.qos import qos_profile_sensor_data
+        from tts import DOMAIN, BEGIN, PLAYING, END
         from PIL import Image
         from expression import ExpressionCard, SERVICE
         from screen_media import ScreenMediaCard
@@ -336,6 +328,19 @@ class DdsLinkTest(unittest.TestCase):
                     return response
 
                 node.create_service(PlayEmotion, SERVICE, play)
+                publisher = node.create_publisher(TtsStatus, "/interaction/tts_status", qos_profile_sensor_data)
+
+                def publish(trace, value):
+                    msg = TtsStatus(domain=DOMAIN, trace_id="q1-tts-" + trace * 32)
+                    msg.tts_status.value = value
+                    publisher.publish(msg)
+
+                def wait(predicate, message):
+                    timeout = time.monotonic() + 12
+                    while not predicate():
+                        self.assertLess(time.monotonic(), timeout, message)
+                        time.sleep(.05)
+
                 stopping = threading.Event()
 
                 def spin():
@@ -343,15 +348,27 @@ class DdsLinkTest(unittest.TestCase):
                         rclpy.spin_once(node, timeout_sec=.05)
 
                 spinner = threading.Thread(target=spin)
-                screen = ExpressionCard(93, {"effects": {"on_speaking": {"emotion": "speaking", "repeat": 0}}})
-                media = ScreenMediaCard(screen, {"image_host": "127.0.0.1", "image_port": 0})
+                screen = ExpressionCard(93)
+                config = {"image_host": "127.0.0.1", "image_port": 0,
+                          "effects": {"on_speaking": {"emotion": "speaking", "repeat": 0}}}
+                media = ScreenMediaCard.from_config(93, config, screen.lock)
                 spinner.start()
                 try:
                     screen.start()
-                    deadline = time.monotonic() + 12
-                    while not media.dispatch("info", {}).get("service_ready"):
-                        self.assertLess(time.monotonic(), deadline, "PlayEmotion DDS discovery timed out")
-                        time.sleep(.1)
+                    media.start()
+                    wait(lambda: screen.dispatch("info", {}).get("service_ready"), "expression discovery")
+                    wait(lambda: media.dispatch("info", {}).get("service_ready"), "screen_media discovery")
+                    wait(publisher.get_subscription_count, "native speech discovery")
+
+                    # The bundle loads every plugin. That alone must never opt in.
+                    screen.dispatch("start", {})
+                    publish("a", BEGIN)
+                    time.sleep(.4)
+                    # Leave this utterance unterminated across the start boundary.
+                    self.assertFalse(media.dispatch("info", {})["speech_effect"]["active"])
+                    self.assertEqual(calls, [])
+                    self.assertEqual(media.dispatch("start", {})["state"], "ready")
+                    publish("a", PLAYING)
                     self.assertTrue(screen.dispatch("play", {"emotion": "happy"})["accepted"])
                     self.assertTrue(media.dispatch("play_video", {"path": "/fixture.mp4", "loop_count": 3})["accepted"])
                     self.assertTrue(media.dispatch("draw", {"drawing": "[]"})["accepted"])
@@ -365,12 +382,13 @@ class DdsLinkTest(unittest.TestCase):
                     self.assertEqual(status["action"], "reset")
                     self.assertIsNone(status["playback_completed"])
 
-                    self.assertTrue(screen.dispatch("effect", {"hook_id": "on_speaking",
-                                                               "q1_native_trace": "fixture"})["accepted"])
+                    # The unchanged TTS card need not post any Core hooks.
+                    publish("b", BEGIN)
+                    wait(lambda: len(calls) >= 5, "native speaking event missed")
                     self.assertEqual(calls[-1], ("emotion", [3027], [], 0, 0))
-                    self.assertEqual(screen.dispatch("effect", {"hook_id": "on_idle"})["state"], "skipped")
-                    self.assertEqual(screen.dispatch("effect", {"hook_id": "on_idle", "after_speech": True,
-                                                               "q1_native_trace": "fixture"})["state"], "scheduled")
+                    publish("b", PLAYING)
+                    self.assertEqual(media.dispatch("effect", {"hook_id": "on_idle"})["state"], "skipped")
+                    publish("b", END)
                     release_deadline = time.monotonic() + 4
                     while True:
                         release = media.dispatch("info", {})
@@ -384,7 +402,13 @@ class DdsLinkTest(unittest.TestCase):
 
                     # Exercise the opt-in path on that same live DDS worker.
                     # Stub the codec and transfer so this fixture cannot contact a board.
-                    legacy = ScreenMediaCard(screen, {"mode": "mp4"})
+                    self.assertEqual(media.dispatch("stop", {})["state"], "idle")
+                    publish("c", BEGIN)
+                    time.sleep(.4)
+                    publish("c", END)
+                    self.assertEqual(len(calls), 6, "a stopped screen_media must not respond to speech")
+
+                    legacy = ScreenMediaCard(media.screen, {"mode": "mp4"})
                     path = "/home/user/motus_screen/fixture.mp4"
                     try:
                         with patch("screen_media.encode_mp4", return_value=b"fixture"), \
@@ -395,7 +419,7 @@ class DdsLinkTest(unittest.TestCase):
                         last = legacy.dispatch("info", {})["last_request"]
                         self.assertEqual((last["action"], last["request_id"]), ("draw", reply["request_id"]))
                     finally:
-                        legacy.stop()
+                        legacy.transfer.stop()
                 finally:
                     media.stop()
                     screen.stop()

@@ -30,6 +30,17 @@ class DeployContract(unittest.TestCase):
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
 
+    def test_speaking_effect_is_opt_in_on_screen_media_only(self):
+        import yaml
+        for fragment in ("config.yaml", "deploy/config.jetson.yaml"):
+            with self.subTest(fragment=fragment):
+                config = yaml.safe_load((HERE / fragment).read_text(encoding="utf-8"))
+                self.assertNotIn("expression", config)
+                screen = config["screen_media"]
+                self.assertEqual(screen["effects"]["on_speaking"], {"emotion": "", "e_path": "", "repeat": 0})
+                self.assertEqual(screen["idle_e_path"], "")
+                self.assertIs(screen["idle_hold"], False)
+
     def test_deployments_pass_optional_screen_overrides(self):
         import yaml
         for fragment in ("service.yml", "compose.jetson.yaml"):
@@ -79,7 +90,7 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / 'Dockerfile').read_text().replace('\\\n', ' ')
         copy_lines = ' '.join(line for line in dockerfile.splitlines() if line.startswith('COPY '))
         for module in ('main.py', 'deploy/jetson_main.py', 'speech_face.py',
-                       'expression.py', 'screen_media.py', 'screen_media.html',
+                       'expression.py', 'screen_player.py', 'screen_speech.py', 'screen_media.py', 'screen_media.html',
                        'screen_video.py', 'screen_transfer.py', 'screen_fetch.py', 'tts.py'):
             self.assertIn(module, copy_lines.split())
         import_check = next(line for line in dockerfile.splitlines()
@@ -88,7 +99,8 @@ class DeployContract(unittest.TestCase):
                       '/q1_ws/install/setup.bash', 'cd /work/primebot/q1'):
             self.assertIn(setup, import_check)
         self.assertIn('/usr/bin/python3 -B -c', import_check)
-        self.assertIn('import main, jetson_main, speech_face, expression, screen_media, tts', import_check)
+        self.assertIn('import main, jetson_main, speech_face, expression, screen_player, screen_speech, '
+                      'screen_media, tts', import_check)
 
     def test_direct_python_sees_the_ros_overlays_without_sourcing(self):
         dockerfile = (HERE / 'Dockerfile').read_text()

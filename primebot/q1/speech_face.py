@@ -1,7 +1,8 @@
-"""Speaking subset of A3 FaceArbiter (PR #716), on Q1's shared screen lock."""
+"""The screen_media card's speaking subset of A3 FaceArbiter (PR #716)."""
 import threading
 import time
 from collections import deque
+from types import SimpleNamespace
 
 
 def _start_timer(delay, callback):
@@ -28,7 +29,7 @@ class SpeakingArbiter:
     HOOK_REPLY_TIMEOUT_SEC = 1.0
 
     def __init__(self, lock, closed, send, speaking_request, idle_request, *,
-                 clock=time.monotonic, schedule=_start_timer):
+                 clock=time.monotonic, schedule=_start_timer, active_since=None):
         self.lock = lock
         self.closed = closed
         self.send = send
@@ -40,6 +41,7 @@ class SpeakingArbiter:
         self._deferred_lock = threading.Lock()
         self._deferred_thread = None
         self._stop_result = None
+        self._active_since = active_since if active_since is not None else SimpleNamespace(value=0.0)
         self.speech_seq = 0
         self.pending_release = None
         self.speaking = False
@@ -49,18 +51,35 @@ class SpeakingArbiter:
         self.manual_until = 0.0
         self.last_speaking = None
 
-    def on_hook(self, hook, args):
+    def start_canvas(self):
+        # All cards are loaded at bundle boot. Only a canvas start opts this
+        # card in. Use the same lock as stop and event admission.
+        with self._deferred_lock:
+            if self.closed.is_set():
+                return {"state": "error", "request_sent": False}
+            if self._stop_result is not None and self._stop_result["speech_stop_pending"]:
+                return dict(self._stop_result)
+            self._stop_result = None
+            if not self._active_since.value:
+                self._active_since.value = time.monotonic()
+        return {"state": "ready", "request_sent": False}
+
+    def on_hook(self, hook, args, *, received_at=None):
         if hook not in self.HOOKS:
             raise ValueError(f"未知屏幕状态钩子: {hook}")
         trace = args.get("q1_native_trace")
         if trace is not None and (not isinstance(trace, str) or not 1 <= len(trace) <= 128):
             raise ValueError("q1_native_trace 须为 1 至 128 字符的字符串")
         after_speech = args.get("after_speech") is True
-        return self._run_or_defer(lambda: self._apply_hook(hook, trace, after_speech))
+        stamp = time.monotonic() if received_at is None else received_at
+        return self._run_or_defer(lambda: self._apply_hook(hook, trace, after_speech), event_stamp=stamp)
 
-    def _run_or_defer(self, callback, *, canvas_stop=False):
+    def _run_or_defer(self, callback, *, canvas_stop=False, event_stamp=None):
         """Run on the free screen lock, or preserve hook order outside Core's HTTP thread."""
         with self._deferred_lock:
+            # A queued DDS event from the previous canvas cannot start a new loop.
+            if event_stamp is not None and (not self._active_since.value or event_stamp < self._active_since.value):
+                return {"state": "skipped", "request_sent": False}
             if self.closed.is_set():
                 if canvas_stop:
                     return {"state": "error", "speech_stop_pending": False, "request_sent": False}
@@ -68,6 +87,7 @@ class SpeakingArbiter:
             if self._stop_result is not None and self._stop_result["speech_stop_pending"]:
                 return dict(self._stop_result) if canvas_stop else {"state": "skipped", "request_sent": False}
             if canvas_stop:
+                self._active_since.value = 0.0
                 self._stop_result = {"state": "stopping", "speech_stop_pending": True,
                                      "request_sent": False, "accepted": None, "playback_completed": None}
                 # Stop supersedes queued speech effects. It releases the active
@@ -80,7 +100,7 @@ class SpeakingArbiter:
                     try:
                         thread.start()
                     except RuntimeError as exc:
-                        print(f"[expression] hook worker failed to start: {type(exc).__name__}", flush=True)
+                        print(f"[screen_media] hook worker failed to start: {type(exc).__name__}", flush=True)
                         if canvas_stop:
                             self._deferred.pop()
                             self._stop_result = {"state": "error", "speech_stop_pending": False,
@@ -108,7 +128,7 @@ class SpeakingArbiter:
                 try:
                     callback()
                 except Exception as exc:
-                    print(f"[expression] deferred hook failed: {type(exc).__name__}", flush=True)
+                    print(f"[screen_media] deferred hook failed: {type(exc).__name__}", flush=True)
 
     def _apply_hook(self, hook, trace, after_speech):
         """Caller owns the shared screen lock."""
@@ -209,7 +229,7 @@ class SpeakingArbiter:
         try:
             release = self._stop_effect(reply_timeout)
         except Exception as exc:
-            print(f"[expression] canvas stop failed: {type(exc).__name__}", flush=True)
+            print(f"[screen_media] canvas stop failed: {type(exc).__name__}", flush=True)
             release = {"state": "error", "request_sent": None, "accepted": None}
         state = release.get("state")
         if release.get("accepted") is True or state == "skipped":
@@ -250,5 +270,6 @@ class SpeakingArbiter:
 
     def info(self):
         """Caller holds the shared screen lock."""
-        return {"enabled": True, "speaking": self.speaking, "showing": self.showing,
+        return {"enabled": True, "active": bool(self._active_since.value),
+                "speaking": self.speaking, "showing": self.showing,
                 "speech_seq": self.speech_seq, "native_speech": self.native_trace is not None}

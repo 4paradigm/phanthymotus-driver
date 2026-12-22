@@ -13,7 +13,8 @@ for path in (Q1_DIR, REPO_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from expression import EMOTIONS, STOP_REPLY_TIMEOUT, ExpressionCard, playback_spec
+from expression import EMOTIONS, ExpressionCard
+from screen_player import STOP_REPLY_TIMEOUT, playback_spec
 from screen_media import ScreenMediaCard
 
 
@@ -27,24 +28,28 @@ UNKNOWN = {"state": "unknown", "accepted": None, "request_sent": None,
 
 
 class ScreenFixture:
-    def __init__(self, config):
-        keys = ("Q1_SPEAKING_EMOTION", "Q1_SPEAKING_E_PATH", "Q1_SPEAKING_REPEAT",
+    def __init__(self, config, *, active):
+        keys = ("Q1_SCREEN_MODE", "Q1_SPEAKING_EMOTION", "Q1_SPEAKING_E_PATH", "Q1_SPEAKING_REPEAT",
                 "Q1_SPEAKING_IDLE_E_PATH", "Q1_SPEAKING_IDLE_HOLD")
         with patch.dict(os.environ, {key: "" for key in keys}):
-            self.card = ExpressionCard(93, config)
-        self.media = ScreenMediaCard(self.card, {})
+            self.expression = ExpressionCard(93)
+            self.media = ScreenMediaCard.from_config(93, config, self.expression.lock)
+        self.player = self.media.screen
         self.playbacks = []
         self.responses = deque()
         self.timers = []
         self.now = 100.0
-        self.card._request = Mock(side_effect=self.transport)
-        if self.card.speech_effect is not None:
-            self.card.speech_effect.clock = lambda: self.now
-            self.card.speech_effect.schedule = lambda delay, run: self.timers.append((delay, run))
+        self.player._request = Mock(side_effect=self.transport)
+        if self.player.speech_effect is not None:
+            self.player.speech_effect.clock = lambda: self.now
+            self.player.speech_effect.schedule = lambda delay, run: self.timers.append((delay, run))
+
+        if active:
+            self.media.dispatch("start", {})
 
     def close(self):
         self.media.stop()
-        self.card.stop()
+        self.expression.stop()
 
     def transport(self, action, args, *, reply_timeout=None):
         if action == "info":
@@ -56,7 +61,7 @@ class ScreenFixture:
         args = {"hook_id": "on_speaking"}
         if trace is not None:
             args["q1_native_trace"] = trace
-        return self.card.dispatch("effect", args)
+        return self.media.dispatch("effect", args)
 
     def idle(self, trace=None, after_speech=None):
         args = {"hook_id": "on_idle"}
@@ -64,7 +69,7 @@ class ScreenFixture:
             args["q1_native_trace"] = trace
         if after_speech is not None:
             args["after_speech"] = after_speech
-        return self.card.dispatch("effect", args)
+        return self.media.dispatch("effect", args)
 
     def run_timers(self):
         timers, self.timers = self.timers, []
@@ -72,20 +77,20 @@ class ScreenFixture:
             run()
 
     def wait_deferred(self):
-        worker = self.card.speech_effect._deferred_thread
+        worker = self.player.speech_effect._deferred_thread
         if worker is not None:
             worker.join(timeout=2)
             assert not worker.is_alive()
-        with self.card.lock:
+        with self.player.lock:
             pass
 
     def info(self):
-        return self.card.dispatch("info", {})["speech_effect"]
+        return self.media.dispatch("info", {})["speech_effect"]
 
 
 class SpeechFaceTest(unittest.TestCase):
-    def fixture(self, config=BUILTIN):
-        fixture = ScreenFixture(config)
+    def fixture(self, config=BUILTIN, *, active=True):
+        fixture = ScreenFixture(config, active=active)
         self.addCleanup(fixture.close)
         return fixture
 
@@ -104,7 +109,12 @@ class SpeechFaceTest(unittest.TestCase):
 
     def test_hooks_are_internal_and_require_configuration(self):
         enabled = self.fixture()
-        schema = enabled.card.get_tool()["inputSchema"]
+        schema = enabled.media.get_tool()["inputSchema"]
+        self.assertNotIn("x-hooks", enabled.expression.get_tool()["inputSchema"])
+        self.assertIsNone(enabled.expression.dispatch("effect", {"hook_id": "on_speaking"}))
+        for internal in ("start", "stop"):
+            self.assertIn(internal, schema["properties"]["action"]["enum"])
+            self.assertNotIn(internal, schema["x-action-params"])
         self.assertNotIn("effect", schema["properties"]["action"]["enum"])
         self.assertNotIn("effect", schema["x-action-params"])
         self.assertNotIn("x-completion", schema)
@@ -117,15 +127,67 @@ class SpeechFaceTest(unittest.TestCase):
         for config in (None, {}, {"effects": {"on_speaking": {"e_path": "", "emotion": ""}}}):
             with self.subTest(config=config):
                 disabled = self.fixture(config)
-                schema = disabled.card.get_tool()["inputSchema"]
+                schema = disabled.media.get_tool()["inputSchema"]
                 self.assertNotIn("x-hooks", schema)
                 self.assertFalse(disabled.info()["enabled"])
-                disabled.card._request.reset_mock()
+                self.assertFalse(disabled.info()["active"])
+                self.assertIsNone(disabled.player.events)
+                disabled.player._request.reset_mock()
                 disabled.start()
                 disabled.idle(after_speech=True)
-                disabled.card.dispatch("start", {})
-                disabled.card.dispatch("stop", {})
-                disabled.card._request.assert_not_called()
+                disabled.media.dispatch("start", {})
+                disabled.media.dispatch("stop", {})
+                disabled.player._request.assert_not_called()
+
+    def test_only_an_active_screen_media_card_handles_speech(self):
+        f = self.fixture(active=False)
+        f.expression.dispatch("start", {})
+        self.assertTrue(f.info()["enabled"])
+        self.assertFalse(f.info()["active"])
+        self.assertEqual(f.start()["state"], "skipped")
+        self.assertEqual(f.start("before-start")["state"], "skipped")
+        self.assertFalse(f.playbacks)
+
+        f.expression.dispatch("stop", {})
+        f.media.dispatch("start", {})
+        self.assertTrue(f.info()["active"])
+        self.assertTrue(f.start("active")["accepted"])
+        last = f.media.dispatch("info", {})["last_request"]
+        self.assertEqual((last["card"], last["action"]), ("screen_media", "on_speaking"))
+        f.idle("active", True)
+        f.media.dispatch("stop", {})
+        self.assertFalse(f.info()["active"])
+        self.assertEqual(f.start()["state"], "skipped")
+        self.assertEqual(f.start("after-stop")["state"], "skipped")
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[0], "speaking", 0)
+        self.assert_emotion(f.playbacks[1], "calm", 1)
+
+        f.now += 1.0
+        f.media.dispatch("start", {})
+        self.assertTrue(f.start()["accepted"])
+        self.assertEqual(len(f.playbacks), 3)
+
+    def test_native_listener_discards_events_queued_before_current_canvas(self):
+        f = self.fixture()
+        f.media.dispatch("stop", {})
+        with patch("speech_face.time.monotonic", return_value=100.0):
+            f.media.dispatch("start", {})
+        # The worker delivered an old utterance, then a fresh utterance.
+        # A stale event must not take the first playback or arm a release.
+        with patch.object(f.player.events, "get", side_effect=[
+            (98.0, "on_speaking", "old"), (99.0, "on_idle", "old"),
+            (101.0, "on_speaking", "new"), (102.0, "on_idle", "new"), EOFError(),
+        ]):
+            f.player._listen()
+        self.assertEqual(f.info()["speech_seq"], 2)  # Canvas stop and the new utterance.
+        self.assertEqual(f.player.speech_effect.native_trace, "new")
+        self.assertEqual(len(f.timers), 1)
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[0], "speaking", 0)
+        self.assert_emotion(f.playbacks[1], "calm", 1)
 
     def test_builtin_speaking_deduplicates_and_releases_once_after_grace(self):
         f = self.fixture()
@@ -166,8 +228,7 @@ class SpeechFaceTest(unittest.TestCase):
 
     def test_reordered_native_terminal_prevents_late_speaking_request(self):
         f = self.fixture()
-        # An idle hook can overtake an earlier speaking hook if its HTTP call
-        # timed out while Core was still waiting for the screen lock.
+        # The native terminal may be observed before its matching start.
         self.assertEqual(f.idle("old", True)["state"], "skipped")
         self.assertEqual(f.start("old")["state"], "skipped")
         self.assertFalse(f.info()["speaking"])
@@ -187,7 +248,7 @@ class SpeechFaceTest(unittest.TestCase):
 
     def test_recent_native_terminals_are_bounded_and_deduplicated(self):
         f = self.fixture()
-        arbiter = f.card.speech_effect
+        arbiter = f.player.speech_effect
         for i in range(arbiter.RECENT_TERMINALS + 1):
             trace = f"finished-{i}"
             f.idle(trace, True)
@@ -268,7 +329,7 @@ class SpeechFaceTest(unittest.TestCase):
             return {"path": "/opt/drawing.png"}
 
         def manual():
-            results["manual"] = f.card.submit("show_image", {}, "screen_media",
+            results["manual"] = f.player.submit("show_image", {}, "screen_media",
                                                requested_action="draw", prepare=prepare)
 
         def hook():
@@ -302,25 +363,25 @@ class SpeechFaceTest(unittest.TestCase):
     def test_hook_and_delayed_release_use_short_transport_reply_budget(self):
         f = self.fixture()
         self.assertTrue(f.start("first")["accepted"])
-        f.card._request.assert_called_with("play_effect", {"emotion": "speaking", "loop_count": 0},
+        f.player._request.assert_called_with("play_effect", {"emotion": "speaking", "loop_count": 0},
                                            reply_timeout=1.0)
         f.idle("first", True)
         f.run_timers()
-        f.card._request.assert_called_with("reset", {}, reply_timeout=1.0)
+        f.player._request.assert_called_with("reset", {}, reply_timeout=1.0)
 
     def test_terminal_is_deferred_while_screen_lock_is_busy(self):
         for trace in (None, "native"):
             with self.subTest(trace=trace):
                 f = self.fixture()
                 f.start(trace)
-                f.card.lock.acquire()
+                f.player.lock.acquire()
                 try:
                     result = self.call_without_waiting(lambda: f.idle(trace, True if trace else None))
                     self.assertEqual(result, {"state": "scheduled", "request_sent": False})
                     self.assertEqual(len(f.playbacks), 1)
                     self.assertFalse(f.timers)
                 finally:
-                    f.card.lock.release()
+                    f.player.lock.release()
                 f.wait_deferred()
                 self.assertEqual(len(f.timers), 1)
                 self.assertEqual(f.timers[0][0], 0.3)
@@ -333,14 +394,14 @@ class SpeechFaceTest(unittest.TestCase):
         f = self.fixture()
         f.start("first")
         f.idle("first", True)
-        f.card.lock.acquire()
+        f.player.lock.acquire()
         try:
             self.assertEqual(self.call_without_waiting(lambda: f.start("second"))["state"], "scheduled")
             # The timer fires after the new hook arrived during the same busy interval.
             # Both must drain in arrival order, so the old release becomes stale.
             self.call_without_waiting(f.run_timers)
         finally:
-            f.card.lock.release()
+            f.player.lock.release()
         f.wait_deferred()
         self.assertEqual(len(f.playbacks), 1)
         self.assertTrue(f.info()["speaking"])
@@ -466,8 +527,9 @@ class SpeechFaceTest(unittest.TestCase):
 
     def test_reset_releases_manual_protection_and_stop_only_clears_auto_screen(self):
         f = self.fixture()
-        f.card.dispatch("play", {"emotion": "happy"})
-        f.card.dispatch("stop", {})
+        f.media.dispatch("show_image", {"path": "/opt/demo.png"})
+        f.media.dispatch("stop", {})
+        f.media.dispatch("start", {})
         self.assertEqual(len(f.playbacks), 1)
         f.now += 1.0
         f.start()
@@ -477,8 +539,8 @@ class SpeechFaceTest(unittest.TestCase):
         self.assertEqual(len(f.playbacks), 3)
         self.assert_emotion(f.playbacks[-1], "speaking", 0)
         f.idle()
-        self.assertEqual(f.card.dispatch("stop", {})["state"], "idle")
-        f.card._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
+        self.assertEqual(f.media.dispatch("stop", {})["state"], "idle")
+        f.player._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
         f.run_timers()
         self.assertEqual(len(f.playbacks), 4)
         self.assert_emotion(f.playbacks[-1], "calm", 1)
@@ -487,7 +549,7 @@ class SpeechFaceTest(unittest.TestCase):
         f = self.fixture({"effects": {"on_speaking": {"e_path": "/opt/face/speaking.mp4", "repeat": 0}},
                           "idle_e_path": "/opt/face/idle.mp4", "idle_hold": True})
         # Configuration alone must not start screen playback.
-        f.card.dispatch("start", {})
+        f.media.dispatch("start", {})
         self.assertFalse(f.playbacks)
         f.start()
         f.idle()
@@ -502,45 +564,45 @@ class SpeechFaceTest(unittest.TestCase):
         f = self.fixture()
         f.start()
         f.idle()
-        f.card.stop()
-        f.card._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
+        f.media.stop()
+        f.player._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
         self.assertEqual(len(f.playbacks), 2)
         self.assert_emotion(f.playbacks[-1], "calm", 1)
-        f.card._request.reset_mock()
+        f.player._request.reset_mock()
         f.run_timers()
         f.start()
         f.idle()
-        f.card._request.assert_not_called()
+        f.player._request.assert_not_called()
 
     def test_busy_shutdown_does_not_wait_for_manual_screen_request(self):
         f = self.fixture()
         f.start()
-        f.card.lock.acquire()
-        shutdown_thread = threading.Thread(target=f.card.stop, daemon=True)
+        f.player.lock.acquire()
+        shutdown_thread = threading.Thread(target=f.media.stop, daemon=True)
         try:
             self.assertEqual(self.call_without_waiting(f.idle)["state"], "scheduled")
             shutdown_thread.start()
             shutdown_thread.join(2)
             self.assertFalse(shutdown_thread.is_alive())
-            self.assertTrue(f.card.closed.is_set())
+            self.assertTrue(f.player.closed.is_set())
         finally:
-            f.card.lock.release()
+            f.player.lock.release()
             shutdown_thread.join(2)
         f.wait_deferred()
         self.assertEqual(len(f.playbacks), 1)
         self.assertEqual(f.start()["state"], "skipped")
-        self.assertIsNone(f.card.speech_effect._deferred_thread)
+        self.assertIsNone(f.player.speech_effect._deferred_thread)
 
     def test_busy_canvas_stop_is_deferred_and_core_info_polls_completion(self):
         f = self.fixture()
-        arbiter = f.card.speech_effect
+        arbiter = f.player.speech_effect
         f.start("native")
         f.idle("native", True)
         sequence = arbiter.speech_seq
         pending = arbiter.pending_release
         result = {}
-        stop_thread = threading.Thread(target=lambda: result.update(f.card.dispatch("stop", {})), daemon=True)
-        f.card.lock.acquire()
+        stop_thread = threading.Thread(target=lambda: result.update(f.media.dispatch("stop", {})), daemon=True)
+        f.player.lock.acquire()
         try:
             stop_thread.start()
             stop_thread.join(2)
@@ -548,28 +610,28 @@ class SpeechFaceTest(unittest.TestCase):
             self.assertEqual(result["state"], "stopping")
             self.assertIs(result["speech_stop_pending"], True)
             self.assertIs(result["request_sent"], False)
-            self.assertFalse(f.card.closed.is_set())
+            self.assertFalse(f.player.closed.is_set())
             self.assertEqual(arbiter.speech_seq, sequence)
             self.assertEqual(arbiter.pending_release, pending)
             self.assertEqual(arbiter.native_trace, "native")
             self.assertEqual(arbiter.showing, "on_speaking")
             self.assertEqual(len(f.playbacks), 1)
-            requests = f.card._request.call_count
-            info = self.call_without_waiting(lambda: f.card.dispatch("info", {}))
+            requests = f.player._request.call_count
+            info = self.call_without_waiting(lambda: f.media.dispatch("info", {}))
             self.assertEqual(info["state"], "stopping")
             self.assertIs(info["speech_stop_pending"], True)
-            self.assertEqual(f.card._request.call_count, requests)
-            self.assertEqual(self.call_without_waiting(lambda: f.card.dispatch("stop", {}))["state"], "stopping")
+            self.assertEqual(f.player._request.call_count, requests)
+            self.assertEqual(self.call_without_waiting(lambda: f.media.dispatch("stop", {}))["state"], "stopping")
             self.assertEqual(self.call_without_waiting(lambda: f.start("new"))["state"], "skipped")
         finally:
-            f.card.lock.release()
+            f.player.lock.release()
             stop_thread.join(2)
         f.wait_deferred()
-        info = f.card.dispatch("info", {})
+        info = f.media.dispatch("info", {})
         self.assertEqual(info["state"], "idle")
         self.assertIs(info["speech_stop_pending"], False)
         self.assertIs(info["speech_release"]["accepted"], True)
-        f.card._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
+        f.player._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
         f.run_timers()
         self.assertEqual(len(f.playbacks), 2)
         self.assert_emotion(f.playbacks[-1], "calm", 1)
@@ -577,15 +639,15 @@ class SpeechFaceTest(unittest.TestCase):
     def test_deferred_canvas_stop_preserves_manual_screen(self):
         f = self.fixture()
         f.start()
-        self.assertTrue(f.card.dispatch("play", {"emotion": "happy"})["accepted"])
-        f.card.lock.acquire()
+        self.assertTrue(f.media.dispatch("show_image", {"path": "/opt/demo.png"})["accepted"])
+        f.player.lock.acquire()
         try:
-            self.assertEqual(self.call_without_waiting(lambda: f.card.dispatch("stop", {}))["state"], "stopping")
+            self.assertEqual(self.call_without_waiting(lambda: f.media.dispatch("stop", {}))["state"], "stopping")
         finally:
-            f.card.lock.release()
+            f.player.lock.release()
         f.wait_deferred()
         self.assertEqual(len(f.playbacks), 2)
-        info = f.card.dispatch("info", {})
+        info = f.media.dispatch("info", {})
         self.assertEqual(info["state"], "idle")
         self.assertEqual(info["speech_effect"]["showing"], "manual")
         self.assertEqual(info["speech_release"]["state"], "skipped")
@@ -597,35 +659,35 @@ class SpeechFaceTest(unittest.TestCase):
                 f = self.fixture()
                 f.start()
                 f.responses.append(response)
-                f.card.lock.acquire()
+                f.player.lock.acquire()
                 try:
-                    stop = self.call_without_waiting(lambda: f.card.dispatch("stop", {}))
+                    stop = self.call_without_waiting(lambda: f.media.dispatch("stop", {}))
                     self.assertEqual(stop["state"], "stopping")
                 finally:
-                    f.card.lock.release()
+                    f.player.lock.release()
                 f.wait_deferred()
-                info = f.card.dispatch("info", {})
+                info = f.media.dispatch("info", {})
                 self.assertEqual(info["state"], expected)
                 self.assertIs(info["speech_stop_pending"], False)
                 self.assertEqual(info["speech_effect"]["showing"], "on_speaking")
                 self.assertEqual(info["speech_release"], response)
                 # A confirmed manual reset can recover the screen and clear the old result.
                 self.assertTrue(f.media.dispatch("reset", {})["accepted"])
-                self.assertEqual(f.card.dispatch("info", {})["state"], "ready")
+                self.assertEqual(f.media.dispatch("info", {})["state"], "ready")
 
         f = self.fixture()
         f.start()
         f.responses.append(UNKNOWN)
-        self.assertEqual(f.card.dispatch("stop", {})["state"], "unknown")
+        self.assertEqual(f.media.dispatch("stop", {})["state"], "unknown")
         # Retrying explicitly still knows the previous automatic loop may be active.
-        self.assertEqual(f.card.dispatch("stop", {})["state"], "idle")
+        self.assertEqual(f.media.dispatch("stop", {})["state"], "idle")
         self.assert_emotion(f.playbacks[-1], "calm", 1)
-        self.assertEqual(f.card.dispatch("start", {})["state"], "ready")
-        self.assertEqual(f.card.dispatch("info", {})["state"], "ready")
+        self.assertEqual(f.media.dispatch("start", {})["state"], "ready")
+        self.assertEqual(f.media.dispatch("info", {})["state"], "ready")
 
     def test_stop_schema_declares_core_pending_and_failed_states(self):
         f = self.fixture()
-        rule = f.card.get_tool()["inputSchema"]["x-stop"]
+        rule = f.media.get_tool()["inputSchema"]["x-stop"]
         self.assertIn("stopping", rule["pending_states"])
         self.assertIs(rule["pending_flags"]["speech_stop_pending"], True)
         self.assertEqual(set(rule["failed_states"]), {"unknown", "rejected"})
@@ -645,22 +707,22 @@ class SpeechFaceTest(unittest.TestCase):
         for spec in bad_effects:
             with self.subTest(spec=spec):
                 f = self.fixture({"effects": {"on_speaking": spec}})
-                self.assertNotIn("x-hooks", f.card.get_tool()["inputSchema"])
+                self.assertNotIn("x-hooks", f.media.get_tool()["inputSchema"])
                 info = f.info()
                 self.assertFalse(info["enabled"])
                 self.assertTrue(info["config_error"])
                 f.start()
                 f.idle()
                 self.assertFalse(f.playbacks)
-                f.card.dispatch("play", {"emotion": "happy"})
+                f.media.dispatch("show_image", {"path": "/opt/demo.png"})
                 self.assertEqual(len(f.playbacks), 1)
-                self.assert_emotion(f.playbacks[0], "happy", 1)
+                self.assertEqual(f.playbacks[0]["file_paths"], ["/opt/demo.png"])
 
         for idle in ({"idle_hold": True}, {"idle_hold": 1}, {"idle_e_path": "idle.mp4"}):
             with self.subTest(idle=idle):
                 f = self.fixture({**BUILTIN, **idle})
                 self.assertTrue(f.info()["config_error"])
-                self.assertNotIn("x-hooks", f.card.get_tool()["inputSchema"])
+                self.assertNotIn("x-hooks", f.media.get_tool()["inputSchema"])
 
 
 if __name__ == "__main__":

@@ -33,7 +33,8 @@ COPY common/ common/
 COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
 COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py acp.py action_recording.py recording_robot.py \
      vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py tts.py \
-     joints.py joints_reader.py skeleton_model.py expression.py speech_face.py screen_media.py screen_media.html \
+     joints.py joints_reader.py skeleton_model.py expression.py speech_face.py screen_speech.py \
+     screen_player.py screen_media.py screen_media.html \
      screen_video.py screen_transfer.py screen_fetch.py vision_capture.py config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -B -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
@@ -72,7 +73,7 @@ PY
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 # Import both entry points from their deployed directory to catch missing COPY files.
 # The guarded __main__ bodies are not executed, so this requires no robot or DDS traffic.
-RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && cd /work/primebot/q1 && /usr/bin/python3 -B -c "from audio_msgs.msg import AudioChunk; import main, jetson_main, speech_face, expression, screen_media, tts"'
+RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && cd /work/primebot/q1 && /usr/bin/python3 -B -c "from audio_msgs.msg import AudioChunk; import main, jetson_main, speech_face, expression, screen_player, screen_speech, screen_media, tts"'
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
     && /usr/bin/python3 -B -c "from primebot.q1 import camera_rgb, camera_relay"

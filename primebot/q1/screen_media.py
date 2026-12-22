@@ -16,10 +16,12 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
 
 if __package__:
     from .screen_fetch import fetch_picture
+    from .screen_player import ScreenPlayer
     from .screen_transfer import ScreenTransfer
     from .screen_video import FPS, encode_mp4
 else:
     from screen_fetch import fetch_picture
+    from screen_player import ScreenPlayer
     from screen_transfer import ScreenTransfer
     from screen_video import FPS, encode_mp4
 
@@ -363,6 +365,10 @@ class ScreenMediaCard:
 
     PREFIX = "screen_media"
 
+    @classmethod
+    def from_config(cls, domain, config, lock):
+        return cls(ScreenPlayer(domain, config, lock=lock), config)
+
     def __init__(self, screen, config):
         config = {} if config is None else config
         self.screen = screen
@@ -375,7 +381,7 @@ class ScreenMediaCard:
         from common.vendor_runtime import action_schema, tool
 
         actions = {
-            "info": ([], "查询共享屏幕服务与最近一次请求"),
+            "info": ([], "查询屏幕服务、说话联动与本卡最近一次请求"),
             "show_image": (["path"], "显示 Q1 本机图片或 HTTP(S) 图片"),
             "play_video": (["path", "loop_count"], "播放 Q1 本机 MP4"),
             "show_text": (["text", "font_size", "color", "background"], "渲染并显示文字"),
@@ -383,7 +389,8 @@ class ScreenMediaCard:
             "show_drawing": (["image_base64", "background"], "接收已绘制的 PNG/JPEG/WEBP/BMP 图片 Base64"),
             "reset": ([], "请求恢复平静表情"),
             "ui": ([], "打开临时手绘工作台"),
-            "stop": ([], "画布停止；保留当前屏幕内容，临时 PNG 图片服务继续运行至驱动关闭"),
+            "start": ([], "画布启动时启用已配置的说话联动"),
+            "stop": ([], "画布停止时关闭说话联动，保留手动显示内容"),
         }
         schema = action_schema(actions, {
             "path": {"type": "string", "description": "Q1 本机绝对路径；图片可使用 HTTP(S) URL"},
@@ -418,18 +425,26 @@ class ScreenMediaCard:
         schema["x-workbench"] = {"protocol": PROTOCOL, "kind": "screen-drawing",
                                  "title": "Q1 临时画板", "entry": "ui",
                                  "actions": ["info", "draw", "show_drawing", "reset", "stop"]}
-        for internal in ("ui", "stop"):
+        for internal in ("ui", "start", "stop"):
             schema["x-action-params"].pop(internal)
         for action, key in (("show_image", "path"), ("play_video", "path"), ("show_text", "text"),
                             ("draw", "drawing"), ("show_drawing", "image_base64")):
             schema["x-action-params"][action]["required"] = [key]
         schema["x-action-params"]["info"]["readOnly"] = True
-        return tool(self.PREFIX, "actuator", "Q1 屏幕图片、视频、文字、绘图及恢复表情；回执仅确认请求受理。", schema)
+        description = "Q1 屏幕图片、视频、文字、绘图及恢复表情。回执仅确认请求受理。"
+        if self.screen.speech_effect is not None:
+            schema["x-hooks"] = {hook: {"action": "effect", "params": {"hook_id": hook}}
+                                 for hook in self.screen.speech_effect.HOOKS}
+            schema["x-stop"] = {"pending_states": ["stopping"], "pending_flags": {"speech_stop_pending": True},
+                                "failed_states": ["unknown", "rejected"]}
+            description += "画布启动后联动说话表情。"
+        return tool(self.PREFIX, "actuator", description, schema)
 
     def start(self):
-        pass
+        self.screen.start()
 
     def stop(self):
+        self.screen.stop()
         self.images.stop()
         if self.transfer:
             self.transfer.stop()
@@ -469,8 +484,8 @@ class ScreenMediaCard:
         return {"path": remote, "loop_count": 1}
 
     def dispatch(self, action, args):
-        if action in ("start", "stop"):
-            return {"state": "ready" if action == "start" else "idle", "request_sent": False}
+        if action in ("start", "stop", "effect"):
+            return self.screen.dispatch(action, args)
         if action == "ui":
             html = Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")
             return {"protocol": PROTOCOL, "html": html.replace("__Q1_SCREEN_MODE__", "mp4" if self.transfer else "image")}

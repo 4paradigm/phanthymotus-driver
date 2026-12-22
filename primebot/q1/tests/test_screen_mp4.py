@@ -18,7 +18,7 @@ for path in (Q1, Q1.parents[1]):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from expression import ExpressionCard, playback_spec
+from screen_player import ScreenPlayer, playback_spec
 import screen_media as media
 import screen_transfer as transfer
 
@@ -36,13 +36,11 @@ SERVER = os.getenv("Q1_TEST_SFTP_SERVER")
 class ScreenMp4Tests(unittest.TestCase):
     def setUp(self):
         env = patch.dict(os.environ, Q1_SCREEN_MODE="mp4", Q1_SCREEN_IMAGE_ORIGINS="",
-                         Q1_ROBOT_IP="192.0.2.1", Q1_SCREEN_SFTP_USER="screen")
+                         Q1_ROBOT_IP="192.0.2.1", Q1_SCREEN_SFTP_USER="screen",
+                         Q1_SPEAKING_EMOTION="", Q1_SPEAKING_E_PATH="")
         env.start()
         self.addCleanup(env.stop)
-        screen = self.screen = ExpressionCard.__new__(ExpressionCard)
-        screen.lock = threading.Lock()
-        screen.closed = threading.Event()
-        screen.last_request = screen.speech_effect = screen.speech_error = None
+        screen = self.screen = ScreenPlayer(93)
         screen._request = Mock(return_value={"accepted": True, "state": "accepted",
                                              "request_sent": True, "playback_completed": None})
         self.card = media.ScreenMediaCard(screen, {"mode": "image", "font_path": FONT})

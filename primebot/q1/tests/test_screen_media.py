@@ -10,7 +10,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
@@ -23,8 +23,9 @@ for path in (Q1, ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from expression import ExpressionCard, expression_worker, playback_spec, interpret_response
+from expression import ExpressionCard
 from screen_media import FONT_PATH, ScreenMediaCard, TemporaryImages, render_drawing, render_image, render_text
+from screen_player import ScreenPlayer, interpret_response, playback_spec, screen_worker
 
 FONT = next((str(p) for p in (Path(FONT_PATH), Path("C:/Windows/Fonts/msyh.ttc")) if p.exists()),
             "DejaVuSans.ttf")
@@ -39,19 +40,18 @@ class ScreenMediaTests(unittest.TestCase):
         environment = patch.dict(os.environ)
         environment.start()
         self.addCleanup(environment.stop)
-        for name in ("Q1_ROBOT_IP", "Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT", "Q1_SCREEN_MODE"):
+        for name in ("Q1_ROBOT_IP", "Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT", "Q1_SCREEN_MODE",
+                     "Q1_SPEAKING_EMOTION", "Q1_SPEAKING_E_PATH"):
             os.environ.pop(name, None)
-        self.screen = ExpressionCard.__new__(ExpressionCard)
-        self.screen.lock = threading.Lock()
-        self.screen.closed = threading.Event()
-        self.screen.last_request = None
-        self.screen.speech_effect = None
-        self.screen.speech_error = None
+        self.expression = ExpressionCard(93)
+        self.addCleanup(self.expression.stop)
+        self.expression._request = Mock(return_value={"state": "accepted", "accepted": True})
+        config = {"image_host": "127.0.0.1", "image_port": 0, "font_path": FONT}
+        self.media = ScreenMediaCard.from_config(93, config, self.expression.lock)
+        self.addCleanup(self.media.stop)
+        self.screen = self.media.screen
         self.screen._request = Mock(return_value={"state": "accepted", "accepted": True,
                                                   "request_sent": True, "playback_completed": None})
-        self.media = ScreenMediaCard(self.screen, {"image_host": "127.0.0.1", "image_port": 0,
-                                                   "font_path": FONT})
-        self.addCleanup(self.media.stop)
 
     def test_image_file_video_and_reset_specs(self):
         for path in ("/opt/image.PNG", "https://example.test/image.png?rev=2", "http://example.test/image"):
@@ -149,31 +149,36 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertEqual(error.exception.code,404)
         self.assertEqual(self.media.dispatch("info", {})["last_request"]["action"],"show_text")
 
-    def test_screen_cards_share_busy_state_and_record_last_request(self):
-        self.screen.lock.acquire()
-        try:
-            for result in (self.media.dispatch("reset", {}),
-                           self.screen.dispatch("play", {"emotion":"happy"}),
-                           self.media.dispatch("draw", {"drawing":"[]"}),
-                           self.screen.dispatch("info", {}), self.media.dispatch("info", {})):
+    def test_screen_cards_share_lock_but_keep_independent_request_histories(self):
+        self.assertIs(self.screen.lock, self.expression.lock)
+        with self.expression.lock:
+            for result in (self.media.dispatch("reset", {}), self.media.dispatch("draw", {"drawing":"[]"}),
+                           self.media.dispatch("info", {})):
                 self.assertEqual(result["state"], "busy")
                 self.assertIs(result["busy"], True)
                 self.assertIs(result["request_sent"], False)
             self.assertIsNone(self.media.images.server)
-        finally:
-            self.screen.lock.release()
         self.screen._request.assert_not_called()
-        self.media.dispatch("play_video", {"path":"/opt/demo.mp4", "loop_count":3})
-        self.assertEqual(self.media.dispatch("info", {})["last_request"]["card"], "screen_media")
-        self.screen.dispatch("play", {"emotion":"happy"})
-        self.assertEqual(self.media.dispatch("info", {})["last_request"]["card"], "expression")
+
+        def while_media_is_preparing(_):
+            result = self.expression.dispatch("play", {"emotion": "happy"})
+            self.assertEqual(result["state"], "busy")
+            self.assertIs(result["request_sent"], False)
+            return "http://fixture.invalid/drawing.png"
+
+        self.media.images.publish = while_media_is_preparing
+        self.assertTrue(self.media.dispatch("draw", {"drawing": "[]"})["accepted"])
+        self.expression._request.assert_not_called()
+        self.assertTrue(self.expression.dispatch("play", {"emotion": "happy"})["accepted"])
+        self.expression._request.assert_called_once_with("play", {"emotion": "happy"})
+        last = self.media.dispatch("info", {})["last_request"]
+        self.assertEqual((last["card"], last["action"]), ("screen_media", "draw"))
         self.media.dispatch("reset", {})
         self.screen._request.assert_called_with("reset", {})
         self.assertIsNone(self.media.dispatch("info", {})["playback_completed"])
 
-    def test_both_cards_share_the_same_neutral_info_snapshot(self):
+    def test_media_info_is_read_only_and_independent_of_expression(self):
         media_info = self.media.dispatch("info", {})
-        self.assertEqual(self.screen.dispatch("info", {}), media_info)
         self.assertFalse(media_info["busy"])
         self.assertIsNone(media_info["last_request"])
         self.assertIsNone(media_info["playback_completed"])
@@ -182,9 +187,10 @@ class ScreenMediaTests(unittest.TestCase):
         self.media.dispatch("play_video", {"path": "/opt/demo.mp4", "loop_count": 3})
         last_request = self.screen.last_request.copy()
         self.screen._request.reset_mock()
-        self.assertEqual(self.screen.dispatch("info", {}), self.media.dispatch("info", {}))
+        self.assertEqual(self.media.dispatch("info", {})["last_request"], last_request)
         self.assertEqual(self.screen.last_request, last_request)
-        self.assertEqual([entry.args[0] for entry in self.screen._request.call_args_list], ["info", "info"])
+        self.screen._request.assert_called_once_with("info", {})
+        self.expression._request.assert_not_called()
 
     def test_admission_vs_playback_completion(self):
         spec = playback_spec("play_video", {"path":"/opt/demo.mp4","loop_count":3})
@@ -196,7 +202,7 @@ class ScreenMediaTests(unittest.TestCase):
 
     def test_card_registration_and_workbench_contract(self):
         from common.vendor_runtime import DriverBundle, make_handler
-        bundle = DriverBundle([self.screen, self.media])
+        bundle = DriverBundle([self.expression, self.media])
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(lambda: bundle, "fixture", "fixture"))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -237,7 +243,7 @@ class ScreenMediaTests(unittest.TestCase):
         spec_args = {"path": path, "loop_count": 3}
         command = {"id": 123, "action": action, "spec": playback_spec(action, spec_args)}
         stopping = threading.Event()
-        channel = Mock()
+        channel = MagicMock()
         channel.poll.return_value = True
         channel.recv.return_value = command
         channel.send.side_effect = lambda response: stopping.set()
@@ -248,12 +254,11 @@ class ScreenMediaTests(unittest.TestCase):
         node = Mock()
         node.create_client.return_value = client
         fake_rclpy = Mock()
-        fake_rclpy.create_node.return_value = node
         play_emotion = NS(Request=lambda:request)
         with patch.dict(sys.modules, {"rclpy":fake_rclpy,
-                                     "sdk_network":NS(configure_robot_dds=lambda:nullcontext()),
+                                     "sdk_network":NS(vendor_node=lambda *args, **kwargs: nullcontext(node)),
                                      "aimdk_msgs.srv":NS(PlayEmotion=play_emotion)}):
-            expression_worker(93,channel,stopping)
+            screen_worker(93, channel, stopping, None)
         return request, channel.send.call_args.args[0], client
 
     def test_worker_populates_vendor_request(self):
@@ -288,7 +293,7 @@ class ScreenMediaTests(unittest.TestCase):
     def test_worker_timeout_is_unknown_and_not_retried(self):
         future = Mock()
         future.done.return_value = False
-        with patch("expression.CALL_TIMEOUT", 0):
+        with patch("screen_player.CALL_TIMEOUT", 0):
             request, response, client = self.run_worker(future)
         self.assertEqual(response["state"], "unknown")
         self.assertIsNone(response["accepted"])
@@ -300,16 +305,15 @@ class ScreenMediaTests(unittest.TestCase):
 
     def test_transport_sends_only_sdk_fields_and_correlates_response(self):
         screen = self.screen
-        screen.counter = 0
-        screen.worker = NS(is_alive=lambda: True)
-        screen.channel = Mock()
-        screen.channel.poll.return_value = True
-        screen.channel.recv.return_value = {"state": "accepted", "id": 1}
-        screen._request = ExpressionCard._request.__get__(screen)
         args = {"path": "/opt/demo.png", "image_base64": "x" * 100000}
-        result = self.media.dispatch("show_image", args)
-        screen.channel.send.assert_called_once_with({"id": 1, "action": "show_image",
-                                                     "spec": playback_spec("show_image", args)})
+        with patch.object(screen.worker, "is_alive", return_value=True), \
+                patch.object(screen, "channel") as channel:
+            channel.poll.return_value = True
+            channel.recv.return_value = {"state": "accepted", "id": 1}
+            screen._request = ScreenPlayer._request.__get__(screen)
+            result = self.media.dispatch("show_image", args)
+            channel.send.assert_called_once_with({"id": 1, "action": "show_image",
+                                                  "spec": playback_spec("show_image", args)})
         self.assertEqual(result["request_id"], 1)
         self.assertEqual(screen.last_request["request_id"], 1)
 

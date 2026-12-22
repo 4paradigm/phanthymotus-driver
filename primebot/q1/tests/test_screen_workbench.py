@@ -20,7 +20,8 @@ HOST = """
       if (data.args.action==='reset') {
         const last_request = {card:'screen_media',action:'draw',state:'rejected',
           request_id:66,response_code:5,response_status:2,response_reason:38,message:'Fixture rejection'};
-        channel.port1.postMessage({id:data.id, result:{last_request}});
+        const speech_effect = {enabled:true, active:true, showing:'on_speaking'};
+        channel.port1.postMessage({id:data.id, result:{last_request,speech_effect}});
         return;
       }
       channel.port1.postMessage({id:data.id, result:{message:JSON.stringify(data.args)}});
@@ -99,7 +100,7 @@ CHECK = """
   check(draw.duration_sec===(expected?7:undefined) && draw.animate===(expected?true:undefined), 'draw args');
   $('reset').click();
   while ($('info').disabled) await new Promise(resolve => setTimeout(resolve, 20));
-  for (const text of ['Fixture rejection','#66','code=5','status=2','reason=38']) {
+  for (const text of ['Fixture rejection','#66','code=5','status=2','reason=38','正在显示说话动画']) {
     check($('status').textContent.includes(text), 'missing reply details');
   }
   document.title = 'PASS';

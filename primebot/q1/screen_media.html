@@ -270,6 +270,12 @@
       const result = await call(action,args);
       const last = result.last_request;
       $('status').textContent = result.message || result.state || '已返回';
+      const speech = result.speech_effect;
+      if (speech) {
+        const state = speech.config_error || (!speech.enabled ? '未配置' : !speech.active ? '画布未启动'
+          : speech.showing === 'on_speaking' ? '正在显示说话动画' : speech.speaking ? '正在说话，保留当前画面' : '已开启，等待说话');
+        $('status').textContent += '\n说话联动 · ' + state;
+      }
       if (last) {
         $('status').textContent += '\n最近请求 ' + last.card + ' / ' + last.action + ' / ' + last.state;
         if (last.message) $('status').textContent += '\n' + last.message;
