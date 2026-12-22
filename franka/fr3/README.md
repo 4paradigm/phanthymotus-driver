@@ -31,12 +31,21 @@ status or check `info.last_recording` before using the file. Only one video
 can record at a time. `cancel` aborts that recording and `stop` also disables
 the capture card. A photo can be taken from the same source during recording.
 
+The photo and video `captured_at` values use the ROS publication timestamp of
+the first saved RGB frame. The camera stream has no hardware shutter timestamp.
+Recording stops with an error if the input stalls for 0.5 seconds, equivalent
+to three frame periods at the slowest supported RGB rate of 6 Hz. This limit
+also applies when the video encoder samples fewer frames per second.
+
 The service puts completed files in the persistent
-`/opt/phanthy-motus/data/vision_capture/franka/fr3` directory. The channel
-path in completed results points to the corresponding Core data mount. Set
-`PHANTHY_CHANNEL_OUTPUT_DIR` if that mount differs from `/work/resource`.
-A custom output directory outside the data mount returns only the local
-`file_path` for both photos and videos, without a `channel_reply_path`.
+`/opt/phanthy-motus/data/vision_capture/franka/fr3` directory. Core sees the
+archive root `/opt/phanthy-motus/data/vision_capture` at
+`/work/resource/vision_capture`. Set `PHANTHY_CHANNEL_OUTPUT_DIR` to that
+absolute archive path in Core if it differs. For example, an override of
+`/mnt/archive` maps a photo to `/mnt/archive/franka/fr3/photos/<name>.jpg`.
+Both media types keep their local `file_path`. A directory outside the
+archive root has no known channel mapping, so the driver omits
+`channel_reply_path`.
 
 Completed files persist across driver restarts until an operator removes them.
 Monitor free space on the host data volume, especially during repeated video
@@ -50,6 +59,14 @@ libraries do not supply the ffprobe CLI, and the encoder-only wheel used by
 A3 also lacks ffprobe. The earlier ARM64 image comparison measured about
 99 MiB of additional compressed dependencies. FR3 keeps ffprobe so it can
 verify the published file’s codec, dimensions, frame count and duration.
+
+The FR3 driver maintainers own `core_acp.py` for both `joint_control` and
+`vision_capture`. This adapter preserves the arm callback's strict JSON,
+mounted-CA verification and action ID acknowledgement. The shared
+`common.snapshot_archive.acp_notify` lacks the first two options. When
+updating ACP delivery, check both implementations and run the FR3 callback
+and capture tests. Consolidation requires those guarantees for both cards
+and separate validation across drivers.
 
 The service maps `phanthy-motus` to loopback and explicitly sets
 `FRANKA_CORE_LEGACY_TLS_HOST` to that alias. This allows legacy Core

@@ -1,6 +1,7 @@
 """FR3 media behavior without opening any robot or USB camera connection."""
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import shutil
@@ -17,10 +18,13 @@ from franka.fr3 import capture_encoder, core_acp
 from franka.fr3 import vision_capture as media
 
 
+FRAME_STAMP_NS = 1_700_000_000_123_999_999
+
+
 def route(instance):
     return {"name": instance, "topic": f"/franka/ext_camera/{instance}/rgb",
             "frame_id": f"{instance}_optical", "binding": object(),
-            "fps": 15, "last_frame_age_s": 0}
+            "last_frame_age_s": 0}
 
 
 @pytest.fixture
@@ -68,13 +72,14 @@ def install_frames(card, data, monkeypatch, *, stall=False, entered=None):
                     self.check()
                     if time.monotonic() >= deadline:
                         return None
-                return after + 1, time.monotonic(), data
+                return (after + 1 if after else FRAME_STAMP_NS), time.monotonic(), data
         yield Frames()
     monkeypatch.setattr(card, "_subscribe", subscribe)
 
 
-def wait_terminal(card, notify, result):
-    card.response_sent(result["action_id"])
+def wait_terminal(card, notify, result, *, acknowledged=False):
+    if not acknowledged:
+        card.response_sent(result["action_id"])
     end = time.monotonic() + 8
     while card.dispatch("info", {})["active_recording"] and time.monotonic() < end:
         time.sleep(0.01)
@@ -111,6 +116,8 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     photo = card.dispatch("capture_photo", {"external_instance_id": "wrist"})
     assert photo["ok"] and photo["source"]["external_instance_id"] == "wrist"
     assert photo["state"] == "captured"
+    assert datetime.fromisoformat(photo["captured_at"]).astimezone(timezone.utc) == datetime(
+        2023, 11, 14, 22, 13, 20, 123000, tzinfo=timezone.utc)
     assert photo["filename"] == Path(photo["file_path"]).name
     assert photo["mime"] == "image/jpeg" and photo["size"] == len(jpeg)
     assert "channel_reply_path" not in photo  # The fixture writes outside the Core data mount.
@@ -145,12 +152,12 @@ def test_info_distinguishes_camera_availability_from_selection(capture):
 
 def test_photo_uses_only_the_core_mount_mapping(capture, jpeg, monkeypatch, tmp_path):
     card, _, _ = capture
-    monkeypatch.setattr(media, "DATA_ROOT", tmp_path)
+    monkeypatch.setattr(media, "ARCHIVE_ROOT", tmp_path / "vision_capture")
     monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/core")
     card._output = tmp_path / "vision_capture/franka/fr3"
     install_frames(card, jpeg, monkeypatch)
     photo = card.dispatch("capture_photo", {})
-    assert photo["channel_reply_path"] == f"/core/vision_capture/franka/fr3/photos/{photo['filename']}"
+    assert photo["channel_reply_path"] == f"/core/franka/fr3/photos/{photo['filename']}"
 
 
 def test_bad_jpeg_and_rebinding_leave_no_photo(capture, jpeg, monkeypatch, tmp_path):
@@ -176,7 +183,7 @@ def test_frame_mailbox_rejects_old_wrong_and_invalid_frames():
     current = [10_000_000_000]
     node = SimpleNamespace(get_clock=lambda: SimpleNamespace(
         now=lambda: SimpleNamespace(nanoseconds=current[0])))
-    source = media.Source("wrist", "wrist", "/wrist/rgb", "wrist_optical", 1, 15)
+    source = media.Source("wrist", "wrist", "/wrist/rgb", "wrist_optical", 1)
     mailbox = media.JpegFrames(node, source, threading.Event(), lambda: None)
 
     def message(seconds, identity, data, fmt="bgr8; jpeg compressed bgr8"):
@@ -308,13 +315,61 @@ def test_real_h264_output(capture, jpeg, monkeypatch, fps, duration):
     assert path.stat().st_size > 0
     assert "channel_reply_path" not in payload
     assert payload["recorded_duration_s"] == duration
+    assert datetime.fromisoformat(payload["captured_at"]).astimezone(timezone.utc) == datetime(
+        2023, 11, 14, 22, 13, 20, 123000, tzinfo=timezone.utc)
     assert not list(path.parent.glob(".*"))
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
                     reason="FFmpeg suite unavailable")
-def test_stalled_rgb_fails_without_publishing(capture, jpeg, monkeypatch, tmp_path):
+def test_photo_during_same_source_recording(capture, jpeg, monkeypatch):
     card, _, notify = capture
+    entered = threading.Event()
+    install_frames(card, jpeg, monkeypatch, entered=entered)
+    take = card.dispatch("record_video", {"duration_s": 2})
+    card.response_sent(take["action_id"])
+    assert entered.wait(2)
+    photo = card.dispatch("capture_photo", {"external_instance_id": "wrist"})
+    assert photo["ok"] and photo["source"] == take["source"]
+    assert Path(photo["file_path"]).read_bytes() == jpeg
+    assert card.dispatch("info", {})["active_recording"]["action_id"] == take["action_id"]
+    status, payload = wait_terminal(card, notify, take, acknowledged=True)
+    assert status == "completed", payload
+    assert Path(payload["file_path"]).stat().st_size > 0
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
+                    reason="FFmpeg suite unavailable")
+def test_stop_after_real_encode_prevents_publication(capture, jpeg, monkeypatch, tmp_path):
+    card, _, notify = capture
+    install_frames(card, jpeg, monkeypatch)
+    encoded = threading.Event()
+    encode = card._encode
+    publish = Mock(wraps=media.publish_file)
+
+    def wait_for_stop(session, source, temporary):
+        result = encode(session, source, temporary)
+        encoded.set()
+        assert session.cancel_event.wait(5)
+        return result
+
+    monkeypatch.setattr(card, "_encode", wait_for_stop)
+    monkeypatch.setattr(media, "publish_file", publish)
+    take = card.dispatch("record_video", {"duration_s": 1})
+    card.response_sent(take["action_id"])
+    assert encoded.wait(8)
+    assert card.stop()["state"] == "idle"
+    assert wait_terminal(card, notify, take, acknowledged=True)[0] == "cancelled"
+    publish.assert_not_called()
+    assert not list(tmp_path.rglob("*.mp4"))
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
+                    reason="FFmpeg suite unavailable")
+@pytest.mark.parametrize("fps", [1, 15])
+def test_stalled_rgb_fails_without_publishing(capture, jpeg, monkeypatch, tmp_path, fps):
+    card, _, notify = capture
+    card._fps = fps
     install_frames(card, jpeg, monkeypatch, stall=True)
     result = card.dispatch("record_video", {"duration_s": 1})
     status, payload = wait_terminal(card, notify, result)
@@ -336,7 +391,7 @@ def test_cancel_running_encoder_removes_partial_file(capture, jpeg, monkeypatch,
         time.sleep(0.02)
     assert list(tmp_path.rglob(".*.mp4"))
     assert card.dispatch("cancel", {})["state"] == "idle"
-    assert wait_terminal(card, notify, result)[0] == "cancelled"
+    assert wait_terminal(card, notify, result, acknowledged=True)[0] == "cancelled"
     assert not list(tmp_path.rglob("*.mp4"))
 
 
@@ -435,18 +490,31 @@ def test_stop_disables_capture_while_the_photo_drains(capture):
     assert card.dispatch("info", {})["state"] == "idle"
 
 
-@pytest.mark.parametrize("root", [None, "/custom/core-data"])
+def test_channel_mapping_requires_an_absolute_archive_location(monkeypatch):
+    source = media.Source("wrist", "RGB", "/rgb", "wrist_optical", object())
+    path = media.DEFAULT_OUTPUT / "photos/test.jpg"
+    for invalid in ("", "relative/archive"):
+        monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", invalid)
+        result = media.VisionCapturePlugin._media(path, source, "photo", "test")
+        assert "channel_reply_path" not in result
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/core/archive")
+    for outside in (media.ARCHIVE_ROOT / "../test.jpg", media.ARCHIVE_ROOT.parent / "test.jpg"):
+        result = media.VisionCapturePlugin._media(outside, source, "photo", "test")
+        assert "channel_reply_path" not in result
+
+
+@pytest.mark.parametrize("root", [None, "/work/resource/vision_capture", "/custom/archive"])
 def test_media_path_resolves_to_the_core_data_mount(monkeypatch, root):
     monkeypatch.delenv("PHANTHY_CHANNEL_OUTPUT_DIR", raising=False)
     if root is not None:
         monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", root)
-    expected_root = root or "/work/resource"
-    source = media.Source("wrist", "RGB", "/rgb", "wrist_optical", object(), 15)
+    expected_root = root or "/work/resource/vision_capture"
+    source = media.Source("wrist", "RGB", "/rgb", "wrist_optical", object())
     for folder, name, kind in (("photos", "test.jpg", "photo"), ("videos", "test.mp4", "video")):
         path = media.DEFAULT_OUTPUT / folder / name
         result = media.VisionCapturePlugin._media(path, source, kind, "test")
         assert result["file_path"] == str(path)
-        assert result["channel_reply_path"] == f"{expected_root}/vision_capture/franka/fr3/{folder}/{name}"
+        assert result["channel_reply_path"] == f"{expected_root}/franka/fr3/{folder}/{name}"
 
 
 @pytest.mark.parametrize("invalid", [

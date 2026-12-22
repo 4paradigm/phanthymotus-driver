@@ -11,27 +11,25 @@ import threading
 import time
 from uuid import uuid4
 
-from common.snapshot_archive import RecordingSlot, error, publish_file
+from common.snapshot_archive import RecordingSlot, build_channel_path, error, publish_file
 from common.vendor_runtime import action_schema, tool
 from franka.fr3.capture_encoder import encode_mjpeg_h264
 from franka.fr3.core_acp import post_completion
 
 LOG = logging.getLogger(__name__)
-DATA_ROOT = Path("/opt/phanthy-motus/data")
-DEFAULT_OUTPUT = DATA_ROOT / "vision_capture/franka/fr3"
+ARCHIVE_ROOT = Path("/opt/phanthy-motus/data/vision_capture")
+DEFAULT_OUTPUT = ARCHIVE_ROOT / "franka/fr3"
 FIRST_FRAME_S = 5.0
 MAX_FRAME_AGE_S = 3.0
+# Three frame periods at the slowest supported RGB rate (6 Hz), independent of output fps.
+STALL_TIMEOUT_S = 0.5
 
 
-def _channel_path(path):
-    if path.is_relative_to(DATA_ROOT):
-        root = Path(os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR") or "/work/resource")
-        return str(root / path.relative_to(DATA_ROOT))
-    return None
-
-
-def timestamp():
-    return datetime.now().astimezone().isoformat(timespec="milliseconds")
+def _frame_timestamp(stamp_ns):
+    # The FR3 RGB header carries the ROS publication time, not a hardware clock.
+    seconds, nanos = divmod(stamp_ns, 1_000_000_000)
+    captured = datetime.fromtimestamp(seconds).replace(microsecond=nanos // 1000)
+    return captured.astimezone().isoformat(timespec="milliseconds")
 
 
 @dataclass(frozen=True)
@@ -41,7 +39,6 @@ class Source:
     topic: str
     frame_id: str
     binding: object
-    fps: int | None
 
     def public(self):
         # The optical frame encodes the physical camera serial.
@@ -188,7 +185,7 @@ class VisionCapturePlugin:
     @staticmethod
     def _source(instance, route):
         return Source(instance, route["name"], route["topic"], route["frame_id"],
-                      route["binding"], route["fps"])
+                      route["binding"])
 
     def _check_source(self, source):
         route = self._camera.rgb_sources().get(source.instance)
@@ -225,9 +222,10 @@ class VisionCapturePlugin:
     def _media(path, source, kind, captured_at):
         result = {"ok": True, "file_path": str(path), "media_type": kind,
                   "source": source.public(), "captured_at": captured_at}
-        reply_path = _channel_path(path)
-        if reply_path is not None:
-            result["channel_reply_path"] = reply_path
+        if path.is_relative_to(ARCHIVE_ROOT) and ".." not in path.parts:
+            reply_path = build_channel_path(path, ARCHIVE_ROOT)
+            if Path(reply_path).is_absolute():
+                result["channel_reply_path"] = reply_path
         return result
 
     def _capture_photo(self, args):
@@ -260,8 +258,8 @@ class VisionCapturePlugin:
         frame = frames.next(0, time.monotonic() + FIRST_FRAME_S)
         if frame is None:
             return error("CAPTURE_FAILED", "No fresh RGB JPEG received after the request")
-        _, received, data = frame
-        captured_at = timestamp()
+        stamp_ns, received, data = frame
+        captured_at = _frame_timestamp(stamp_ns)
         if cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
             return error("CAPTURE_FAILED", "Invalid JPEG from selected RGB camera")
         age = round(max(0.0, time.monotonic() - received), 2)
@@ -314,7 +312,7 @@ class VisionCapturePlugin:
                 lambda session: self._record(session, source, destination), duration_s=duration)
             if not admitted["ok"]:
                 return admitted
-            queued_at = timestamp()
+            queued_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
             self._recording = Recording(slot, source, str(admitted["action_id"]), duration, queued_at)
         return {**admitted, "state": "recording", "media_type": "video",
                 "requested_duration_s": duration, "source": source.public(),
@@ -353,25 +351,25 @@ class VisionCapturePlugin:
             frame = frames.next(0, time.monotonic() + FIRST_FRAME_S)
             if frame is None:
                 raise RuntimeError("No fresh RGB JPEG available for recording")
-            captured_at = timestamp()
-            images = self._recording_frames(frames, frame, session, source)
+            captured_at = _frame_timestamp(frame[0])
+            images = self._recording_frames(frames, frame, session)
             duration, written = encode_mjpeg_h264(session, temporary, self._fps, images)
         return {"captured_at": captured_at, "duration_s": duration, "frames": written}
 
-    def _recording_frames(self, frames, frame, session, source):
+    def _recording_frames(self, frames, frame, session):
         started = time.monotonic()
         deadline = started + session.duration_s
-        max_gap = min(MAX_FRAME_AGE_S, max(0.5, 3 / (source.fps or self._fps)))
         yield frame[2]
         next_write = started + 1 / self._fps
         # Monitor the input at the camera's rate, even for a low output fps.
         while time.monotonic() < deadline:
-            next_frame = frames.next(frame[0], min(deadline, frame[1] + max_gap), max_gap)
+            frame_deadline = min(deadline, frame[1] + STALL_TIMEOUT_S)
+            next_frame = frames.next(frame[0], frame_deadline, STALL_TIMEOUT_S)
             if next_frame is None:
                 if time.monotonic() < deadline:
                     raise RuntimeError("RGB stream stalled before recording ended")
                 break
-            if next_frame[1] - frame[1] >= max_gap:
+            if next_frame[1] - frame[1] >= STALL_TIMEOUT_S:
                 raise RuntimeError("RGB stream stalled during recording")
             frame = next_frame
             now = time.monotonic()
@@ -379,7 +377,7 @@ class VisionCapturePlugin:
                 yield frame[2]
                 next_write = started + (int((now - started) * self._fps) + 1) / self._fps
         frames.check()
-        if deadline - frame[1] >= max_gap:
+        if deadline - frame[1] >= STALL_TIMEOUT_S:
             raise RuntimeError("RGB stream stalled before recording ended")
 
     @staticmethod

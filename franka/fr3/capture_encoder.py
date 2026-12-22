@@ -116,7 +116,7 @@ def encode_mjpeg_h264(session, path, fps, frames):
         finally:
             terminate_process(process)
             session.set_process(None)
-    duration = _probe_silent_h264(path, session.duration_s, fps)
     with path.open("rb+") as stream:
         os.fsync(stream.fileno())
+    duration = _probe_silent_h264(path, session.duration_s, fps)
     return duration, count

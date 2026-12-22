@@ -154,7 +154,6 @@ class ExtCameraPlugin:
                     # The discovery token also moves on no-op config calls.
                     # An actual route change replaces this node.
                     "binding": node,
-                    "fps": status.get("fps"),
                     "last_frame_age_s": status.get("last_frame_age_s"),
                 }
             return sources

@@ -1,4 +1,9 @@
-"""Agent Core completion transport shared by FR3 cards."""
+"""FR3 driver maintainers own this adapter for joint_control and vision_capture.
+
+Keep the original arm callback's strict JSON and mounted-CA checks. The shared
+snapshot_archive.acp_notify cannot express both policies. Review changes to
+that helper here until it supports these constraints across drivers.
+"""
 
 import json
 import logging
