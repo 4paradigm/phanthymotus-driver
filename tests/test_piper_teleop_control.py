@@ -349,11 +349,11 @@ def test_hardware_streams_bounded_cartesian_joints_and_holds_on_disarm(monkeypat
         joint_calls = [c[1] for c in env.sdk.calls if c[0] == 'joints']
         assert len(joint_calls) >= 3
         mode_calls = [c for c in env.sdk.calls if c[0] == 'mode']
-        assert mode_calls and all(c[3] == 5 for c in mode_calls)
+        assert mode_calls and all(c[3] == pad.DEFAULT_SPEED_PERCENT for c in mode_calls)
         prev = (0, 65000, -55000, 0, 20000, 0)
         for cmd in joint_calls:
             for a, b in zip(prev, cmd):
-                assert abs(b - a) / 1000.0 <= 1.501
+                assert abs(b - a) / 1000.0 <= pad.DEFAULT_MAX_HW_STEP_DEG + 0.001
             prev = cmd
 
         disarmed = env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
@@ -716,5 +716,50 @@ def test_public_command_gripper_rejects_non_finite_and_bool(monkeypatch):
             with pytest.raises(ValueError):
                 env.driver.command_gripper(bad_width)
         assert [c for c in env.sdk.calls if c[0] == 'gripper'] == []
+    finally:
+        env.cleanup()
+
+
+def test_hardware_bounded_lead_prevents_false_diverge_on_lagging_arm(monkeypatch):
+    env = _make_hw_env(monkeypatch, extra_teleop={'max_lead_deg': 1.0, 'max_tracking_error_deg': 3.5})
+    try:
+        # Simulate realistic firmware lag: each JointCtrl moves 40% toward target.
+        def lagging_joint_ctrl(*target):
+            env.sdk.calls.append(('joints', target))
+            env.sdk.raw = tuple(round(cur + 0.4 * (tgt - cur)) for cur, tgt in zip(env.sdk.raw, target))
+
+        monkeypatch.setattr(env.sdk, 'JointCtrl', lagging_joint_ctrl)
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+
+        env.feed(True, {'ly': 1.0})
+        info = _wait_info(env, lambda s: s['hardware_state'] == 'streaming' and s['applied_frames'] >= 15)
+        assert info['hardware_state'] == 'streaming'
+        assert info['max_tracking_error_seen_deg'] <= 1.05
+        assert any(e['event'] == 'armed' for e in info['recent_events'])
+        assert any(e['event'] == 'streaming_start' for e in info['recent_events'])
+
+        disarmed = env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
+        assert disarmed['hardware_state'] == 'disarmed'
+        assert disarmed['hold_submitted'] is True
+    finally:
+        env.cleanup()
+
+
+def test_hardware_stall_watchdog_aborts_frozen_arm_under_bounded_lead(monkeypatch):
+    env = _make_hw_env(monkeypatch, extra_teleop={'max_lead_deg': 1.5, 'max_tracking_error_deg': 3.5})
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+
+        env.sdk.follow = False
+        env.feed(True, {'ly': 1.0})
+        aborted = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'], timeout=3.0)
+        assert 'stalled' in aborted['hardware_reason'].lower()
+        assert 'diverged' in aborted['hardware_reason'].lower()
+        assert aborted['hold_submitted'] is True
+        assert any(e['event'] == 'diverged' for e in aborted['recent_events'])
     finally:
         env.cleanup()

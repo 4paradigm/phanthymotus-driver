@@ -4,6 +4,7 @@ Defaults to dry-run preview without opening CAN or sending motion commands.
 Explicit `arm` shares the single PiperRuntime CAN handle, operation mutex,
 motion permission gate, measured feedback freshness checks, and measured hold.
 """
+from collections import deque
 import json
 import math
 from pathlib import Path
@@ -47,15 +48,22 @@ DEFAULT_R_MAX_M = 0.54
 DEFAULT_JOINT_MARGIN_DEG = 2.0
 SINGULARITY_SIGMA_MIN = 0.035
 
-# Hardware execution defaults (active only after explicit `arm`, pending on-robot calibration):
-# - 20 Hz * 1.5 deg/tick caps per-joint command slew at <=30 deg/s
-# - max_tracking_error_deg = 3.0 deg (2 ticks of 1.5 deg step) allows 20 Hz CAN servo lag,
-#   distinct from user_motion.py's stationary 0.5 deg arrival check; verify lag on hardware.
+# Hardware execution defaults (active only after explicit `arm`).
+# Calibrated on Shanghai PiPER #018 (`can_a`, Jetson Orin NX, 2026-12-22):
+# - speed_percent=5 crawled (~5 deg/s) and hit 3.0 deg tracking error after 7 ticks;
+# - speed_percent=10 with 0.6 deg/tick ran 390 ticks (~19.5 s) before open-loop lag tripped 3.0 deg;
+# - speed_percent=15 with bounded lead (1.5 deg) and 0.8 deg/tick keeps firmware responsive while
+#   software linear/angular speeds and slew limits govern actual end-effector pace.
 DEFAULT_HW_RATE_HZ = 20.0
-DEFAULT_SPEED_PERCENT = 5
-DEFAULT_MAX_HW_STEP_DEG = 1.5
-DEFAULT_MAX_TRACKING_ERR_DEG = 3.0
+DEFAULT_SPEED_PERCENT = 15
+MAX_SPEED_PERCENT = 30
+DEFAULT_MAX_HW_STEP_DEG = 0.8
+DEFAULT_MAX_LEAD_DEG = 1.5
+DEFAULT_MAX_TRACKING_ERR_DEG = 3.5
+STALL_PROGRESS_DEG = 0.15
+STALL_TIMEOUT_S = 0.45
 DEFAULT_GRIPPER_TORQUE_NM = 0.5
+RECENT_EVENTS_MAXLEN = 30
 
 DAMPING = 0.025              # Base DLS damping; increases adaptively near singularities
 MAX_STEP_RAD = 0.05          # Direction-preserving per-step joint clamp (~2.86 deg)
@@ -373,8 +381,9 @@ class TeleopControl:
         self.lin_accel = _cfg_num(cfg, 'max_linear_accel_m_s2', DEFAULT_LIN_ACCEL, 0.05, 5.0)
         self.ang_accel = _cfg_num(cfg, 'max_angular_accel_rad_s2', DEFAULT_ANG_ACCEL, 0.2, 10.0)
         self.hardware_rate_hz = _cfg_num(cfg, 'hardware_rate_hz', DEFAULT_HW_RATE_HZ, 5.0, 50.0)
-        self.speed_percent = _cfg_num(cfg, 'speed_percent', DEFAULT_SPEED_PERCENT, 1, 10, integer=True)
+        self.speed_percent = _cfg_num(cfg, 'speed_percent', DEFAULT_SPEED_PERCENT, 1, MAX_SPEED_PERCENT, integer=True)
         self.max_hw_step_deg = _cfg_num(cfg, 'max_hardware_step_deg', DEFAULT_MAX_HW_STEP_DEG, 0.1, 5.0)
+        self.max_lead_deg = _cfg_num(cfg, 'max_lead_deg', DEFAULT_MAX_LEAD_DEG, 0.2, 5.0)
         self.max_tracking_err_deg = _cfg_num(cfg, 'max_tracking_error_deg', DEFAULT_MAX_TRACKING_ERR_DEG, 0.5, 20.0)
         self.hardware_gripper_enabled = _cfg_bool(cfg, 'hardware_gripper_enabled', False)
         self.gripper_torque_nm = _cfg_num(cfg, 'gripper_torque_nm', DEFAULT_GRIPPER_TORQUE_NM, 0.05, 1.0)
@@ -398,9 +407,20 @@ class TeleopControl:
         self._hw_hold_submitted = False
         self._hw_hold_error = None
         self._hw_applied = 0
+        self._hw_tracking_err_deg = 0.0
+        self._hw_max_tracking_err_deg = 0.0
         self._hw_target_twist = (0.0,) * 6
         self._hw_pending_gripper = None
+        self._events = deque(maxlen=RECENT_EVENTS_MAXLEN)
         self._reset(reset_gripper=True)
+
+    def _record_event(self, kind, detail=None):
+        entry = {'ts_ms': int(time.time() * 1000), 'event': kind}
+        if detail is not None:
+            entry['detail'] = str(detail)[:200]
+        self._events.append(entry)
+        suffix = f' {entry["detail"]}' if 'detail' in entry else ''
+        print(f'[teleop_control] {kind}{suffix}', flush=True)
 
     def _home_joints_deg(self):
         return [min(hi, max(lo, home)) for (lo, hi), home in zip(self.bounds or (), DEFAULT_WORK_POSE_DEG)]
@@ -522,8 +542,15 @@ class TeleopControl:
                 self._hw_hold_submitted = False
                 self._hw_hold_error = None
                 self._hw_applied = 0
+                self._hw_tracking_err_deg = 0.0
+                self._hw_max_tracking_err_deg = 0.0
                 self._hw_pending_gripper = None
                 self._hw_target_twist = (0.0,) * 6
+                self._record_event(
+                    'arm_requested',
+                    f'speed={self.speed_percent}% step={self.max_hw_step_deg}deg '
+                    f'lead={self.max_lead_deg}deg max_err={self.max_tracking_err_deg}deg',
+                )
             thread = threading.Thread(target=self._hw_run, name='piper_teleop_hw', daemon=True)
             self._hw_thread = thread
             thread.start()
@@ -551,6 +578,8 @@ class TeleopControl:
                 terminal = self._hw_stream(driver, initial, checked_state, send_target)
         except Exception as exc:
             terminal = {'state': 'disarmed', 'reason': str(exc), 'hold_submitted': False, 'hold_error': None}
+            with self.lock:
+                self._record_event('hw_fault', str(exc))
         with self.lock:
             self._hw_state = terminal['state']
             self._hw_reason = terminal['reason']
@@ -572,10 +601,15 @@ class TeleopControl:
             self._sync_target()
             self.twist = (0.0,) * 6
             self._hw_state = 'armed'
+            self._record_event('armed', f'joints={[round(v, 2) for v in initial.joints_deg]}')
 
         attempted = False
         needs_release_hold = False
         last_target = None
+        progress_joints = None
+        progress_at = None
+        last_log_at = 0.0
+        last_guards_logged = ()
         reason = 'disarmed'
 
         def mark_attempted():
@@ -611,11 +645,29 @@ class TeleopControl:
                             self.joints = list(measured.joints_deg)
                             self._sync_target()
                             self.twist = (0.0,) * 6
+                            self._record_event('streaming_start', f'joints={[round(v, 2) for v in measured.joints_deg]}')
                         last_target = tuple(round(float(v), 3) for v in measured.joints_deg)
+                        progress_joints = tuple(measured.joints_deg)
+                        progress_at = tick_start
                     else:
-                        if any(abs(t - m) > self.max_tracking_err_deg
-                               for t, m in zip(last_target, measured.joints_deg)):
-                            raise RuntimeError('Measured joints diverged from teleop tracking target.')
+                        errs = [abs(t - m) for t, m in zip(last_target, measured.joints_deg)]
+                        max_err = max(errs)
+                        max_idx = errs.index(max_err)
+                        with self.lock:
+                            self._hw_tracking_err_deg = max_err
+                            if max_err > self._hw_max_tracking_err_deg:
+                                self._hw_max_tracking_err_deg = max_err
+                        if max_err > self.max_tracking_err_deg:
+                            detail = (f'J{max_idx + 1} target={last_target[max_idx]:.2f} '
+                                      f'measured={measured.joints_deg[max_idx]:.2f} err={max_err:.2f}deg')
+                            with self.lock:
+                                self._record_event('diverged', detail)
+                            raise RuntimeError(f'Measured joints diverged from teleop tracking target ({detail}).')
+                        if progress_joints is None or any(
+                                abs(m - p) >= STALL_PROGRESS_DEG
+                                for m, p in zip(measured.joints_deg, progress_joints)):
+                            progress_joints = tuple(measured.joints_deg)
+                            progress_at = tick_start
 
                     with self.lock:
                         slewed = _slew_twist(self.twist, target_twist, period, self.lin_accel, self.ang_accel)
@@ -626,8 +678,18 @@ class TeleopControl:
                         )
                         q_deg = [float(v) for v in np.degrees(q_next)]
                         clamped = tuple(
-                            round(min(h_hi, max(h_lo, max(prev - self.max_hw_step_deg, min(prev + self.max_hw_step_deg, q)))), 3)
-                            for q, prev, h_lo, h_hi in zip(q_deg, last_target, hard_lo, hard_hi)
+                            round(
+                                min(
+                                    h_hi,
+                                    max(
+                                        h_lo,
+                                        max(m - self.max_lead_deg, min(m + self.max_lead_deg,
+                                            max(prev - self.max_hw_step_deg, min(prev + self.max_hw_step_deg, q)))),
+                                    ),
+                                ),
+                                3,
+                            )
+                            for q, prev, m, h_lo, h_hi in zip(q_deg, last_target, measured.joints_deg, hard_lo, hard_hi)
                         )
                         if any(abs(c - q) > 1e-3 for c, q in zip(clamped, q_deg)):
                             pos, rot, _ = self._kin.fk_and_jacobian(np.radians(clamped))
@@ -639,6 +701,23 @@ class TeleopControl:
                         self.manipulability = sigma_min
                         self.joints = list(clamped)
                         self.pose = [round(float(v) * 1000.0, 2) for v in pos] + [round(v, 2) for v in _mat_to_rpy_deg(rot)]
+                        guards_key = (tuple(guards), tuple(limited))
+                        if guards_key != last_guards_logged:
+                            last_guards_logged = guards_key
+                            if guards:
+                                self._record_event('guards', f'guards={guards} limited={limited}')
+
+                    lead_errs = [abs(c - m) for c, m in zip(clamped, measured.joints_deg)]
+                    max_lead_err = max(lead_errs)
+                    if (progress_at is not None
+                            and max_lead_err >= min(self.max_lead_deg * 0.7, 0.5)
+                            and (tick_start - progress_at) >= STALL_TIMEOUT_S):
+                        idx = lead_errs.index(max_lead_err)
+                        detail = (f'stalled J{idx + 1} target={clamped[idx]:.2f} '
+                                  f'measured={measured.joints_deg[idx]:.2f} err={max_lead_err:.2f}deg')
+                        with self.lock:
+                            self._record_event('diverged', detail)
+                        raise RuntimeError(f'Measured joints diverged from teleop tracking target ({detail}).')
 
                     if clamped != last_target:
                         send_target(driver, clamped, self.speed_percent, 'joints', self._check_hw_active,
@@ -648,6 +727,15 @@ class TeleopControl:
                         with self.lock:
                             self._hw_applied += 1
                             self._hw_state = 'streaming'
+                            if tick_start - last_log_at >= 1.0:
+                                last_log_at = tick_start
+                                self._record_event(
+                                    'stream',
+                                    f'frames={self._hw_applied} joints={[round(v, 1) for v in measured.joints_deg]} '
+                                    f'pose={[round(v, 1) for v in self.pose[:3]]} '
+                                    f'err={self._hw_tracking_err_deg:.2f}deg max_err={self._hw_max_tracking_err_deg:.2f}deg '
+                                    f'guards={guards}',
+                                )
                     else:
                         with self.lock:
                             self._hw_state = 'streaming'
@@ -657,18 +745,26 @@ class TeleopControl:
                             pending_grip, self.gripper_torque_nm,
                             require_enabled=True, require_permission=self._check_hw_active,
                         )
+                        with self.lock:
+                            self._record_event('gripper_cmd', f'width_mm={pending_grip:.1f}')
                 else:
                     if needs_release_hold:
                         send_target(driver, measured.joints_deg, self.speed_percent, 'joints',
                                     self._check_hw_active, hold=True)
                         needs_release_hold = False
+                        with self.lock:
+                            self._record_event('release_hold', f'joints={[round(v, 2) for v in measured.joints_deg]}')
                     last_target = None
+                    progress_joints = None
+                    progress_at = None
+                    last_guards_logged = ()
                     with self.lock:
                         self.joints = list(measured.joints_deg)
                         self._sync_target()
                         self.twist = (0.0,) * 6
                         self.guards = []
                         self.limited_joints = []
+                        self._hw_tracking_err_deg = 0.0
                         self._hw_state = 'armed'
 
                 remaining = period - (time.monotonic() - tick_start)
@@ -679,6 +775,10 @@ class TeleopControl:
 
         with self.lock:
             self._hw_state = 'disarming'
+            self._record_event(
+                'disarming',
+                f'reason={reason} frames={self._hw_applied} max_err={self._hw_max_tracking_err_deg:.2f}deg',
+            )
         if attempted:
             def require_hold_owner():
                 if self.runtime.active_card != NAME or self.runtime.driver is not driver:
@@ -687,7 +787,11 @@ class TeleopControl:
             try:
                 hold_pose = checked_state(driver, ready=True).joints_deg
                 send_target(driver, hold_pose, self.speed_percent, 'joints', require_hold_owner, hold=True)
+                with self.lock:
+                    self._record_event('hold_ok', f'joints={[round(v, 2) for v in hold_pose]}')
             except Exception as exc:
+                with self.lock:
+                    self._record_event('hold_failed', str(exc))
                 return {'state': 'stop_unconfirmed', 'reason': reason, 'hold_submitted': False, 'hold_error': str(exc)}
         return {'state': 'disarmed', 'reason': reason, 'hold_submitted': attempted, 'hold_error': None}
 
@@ -708,6 +812,7 @@ class TeleopControl:
                 node.destroy_node()
 
     def _block(self, reason, *, error=None):
+        prev_state = self.input_state
         self.input_state = reason
         self.input_error = None if error is None else str(error)[:160]
         self.released = False
@@ -719,6 +824,8 @@ class TeleopControl:
         self._sync_target()
         if reason == 'ps_stop':
             self.boost_toggled = False
+        if reason in FATAL_INPUT_STATES or (reason == 'stale' and prev_state != 'stale'):
+            self._record_event(f'input_{reason}', self.input_error)
 
     def _deadman_held(self, frame):
         if self.deadman_side == 'left':
@@ -840,6 +947,8 @@ class TeleopControl:
                 'hardware_state': self._hw_state,
                 'hardware_reason': self._hw_reason,
                 'applied_frames': self._hw_applied,
+                'tracking_error_deg': round(self._hw_tracking_err_deg, 3),
+                'max_tracking_error_seen_deg': round(self._hw_max_tracking_err_deg, 3),
                 'hold_submitted': self._hw_hold_submitted,
                 'hold_error': self._hw_hold_error,
                 'mode': 'cartesian',
@@ -858,6 +967,7 @@ class TeleopControl:
                 'simulated_joints_deg': self.joints.copy(),
                 'simulated_pose_mm_deg': self.pose.copy(),
                 'simulated_gripper_mm': self.width,
+                'recent_events': list(self._events),
             }
 
     def dispatch(self, action, args):
