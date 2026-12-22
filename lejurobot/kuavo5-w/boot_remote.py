@@ -116,7 +116,7 @@ class BootRemote:
                 return True
             self.status = {'state': 'preparing', 'message': 'Preparing G12 remote control; no motion target is sent.'}
         try:
-            b.chassis.enable_remote(from_boot=True)
+            b.chassis.enable_remote_for_boot()
             with b.tracker.lock:
                 self.status = {'state': 'ready', 'controller': 'g12_upper_mpc', 'motion_target_sent': False}
         except Exception as exc:

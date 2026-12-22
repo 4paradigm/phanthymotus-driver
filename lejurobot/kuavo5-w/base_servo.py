@@ -146,15 +146,13 @@ class BaseServo:
                                 'ActuCore navi速度流经上位机MPC执行，保持BaseArm；支持速度档位与dry_run空跑，与其他底盘动作互斥。'),
                 'topic_in': [{'format': 'control/velocity', 'desc': '6维机身速度[vx,vy,vz,wx,wy,wz]；m/s、rad/s'}],
                 'inputSchema': {'type': 'object', 'required': ['action'],
-                    'properties': {'action': {'type': 'string', 'enum': ['start', 'stop', 'pause', 'resume', 'config', 'enable_remote', 'info']},
+                    'properties': {'action': {'type': 'string', 'enum': ['start', 'stop', 'pause', 'resume', 'config', 'info']},
                                    'input_topic': {'type': 'string'}},
                     'x-resource': 'base', 'x-is-dangerous': True,
                     'x-action-params': {'pause': {'params': [], 'description': '暂停速度流并发零速'},
                                         'resume': {'params': [], 'description': '恢复接收新的速度指令'},
                                         'config': {'params': list(CONFIG_KEYS),
-                                                   'description': '更新速度档位与空跑模式；切换前先停车'},
-                                        'enable_remote': {'params': [],
-                                                          'description': '显式使能下位机并建立底盘速度桥，将控制权交回 H12 遥控器；不发非零速度'}},
+                                                   'description': '更新速度档位与空跑模式；切换前先停车'}},
                     'x-hooks': {'on_interrupt_motion': {'action': 'pause'},
                                 'on_interrupt_all': {'action': 'pause'}}},
                 'configSchema': {'type': 'object', 'properties': {
@@ -249,8 +247,6 @@ class BaseServo:
         try:
             if action == 'info':
                 return self.info()
-            if action == 'enable_remote':
-                return self.bundle.enable_remote()
             if action == 'config':
                 with self._lock:
                     stop_aid = self._apply_config_locked(args)

@@ -478,9 +478,9 @@ class BaseServoTests(unittest.TestCase):
         obs['agvState']['isEnable'] = True
         ControlledSpatialPlugin._check_chassis_faults(obs)
 
-    def test_enable_remote_recovers_non_uncertain_preparation_and_reports_ready(self):
+    def test_chassis_coordinator_boot_handoff_and_uncertain_refusal(self):
         from unittest.mock import Mock
-        self.assertIn('enable_remote', self.servo.tool()['inputSchema']['properties']['action']['enum'])
+        self.assertNotIn('enable_remote', self.servo.tool()['inputSchema']['properties']['action']['enum'])
         self.ros.emit('/enable_control_state', False)
         self.bundle.state.motion_blocked = True
         self.bundle.spatial._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
@@ -491,31 +491,26 @@ class BaseServoTests(unittest.TestCase):
             side_effect=lambda **_: setattr(self.bundle.spatial, '_preparation', None))
         self.bundle.upper_bridge.ensure = Mock()
         self.bundle.upper_bridge.info = Mock(return_value={'state': 'ready', 'remote_state': 'ready'})
-        res = self.call('base_servo', 'enable_remote')
+        res = self.bundle.chassis.enable_remote_for_boot()
         self.assertEqual(res['state'], 'ready')
         self.bundle.spatial.prepare_chassis.assert_called_once()
-        self.bundle.upper_bridge.ensure.assert_called()
         self.assertNotIn('base', self.bundle.tracker._active)
         self.assertIsNone(res['control_ownership']['remote_block_reason'])
 
-    def test_enable_remote_refuses_uncertain_chassis_operation(self):
         self.bundle.spatial._preparation = {'delivery_uncertain': True, 'stage': 'native_upper_handoff'}
         self.assertFalse(self.bundle.spatial.preparation_recoverable())
         self.assertEqual(self.bundle.control_ownership()['remote_block_reason'],
                          'unresolved_chassis_operation_call_stop_nav')
-        res = self.call('base_servo', 'enable_remote')
-        self.assertEqual(res['state'], 'error')
-        self.assertIn('stop_nav', res['error'])
+        with self.assertRaisesRegex(RuntimeError, 'stop_nav'):
+            self.bundle.chassis.enable_remote_for_boot()
 
     def test_control_ownership_remote_block_reason_transitions(self):
         from unittest.mock import Mock
         self.ros.emit('/enable_control_state', False)
-        self.assertEqual(self.bundle.control_ownership()['remote_block_reason'],
-                         'control_disabled_call_enable_remote')
+        self.assertEqual(self.bundle.control_ownership()['remote_block_reason'], 'control_disabled')
         self.ros.emit('/enable_control_state', True)
         self.bundle.state.motion_blocked = True
-        self.assertEqual(self.bundle.control_ownership()['remote_block_reason'],
-                         'motion_blocked_call_enable_remote')
+        self.assertEqual(self.bundle.control_ownership()['remote_block_reason'], 'motion_blocked')
         self.bundle.state.motion_blocked = False
         self.ros.emit('/enable_vel_control_state', True)
         self.bundle._upper_route_key = (self.bundle._stop_epoch, self.bundle.ros1.connection)

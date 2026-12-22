@@ -44,7 +44,7 @@ def _make_bundle(store, *, enabled=False, boot=None, blocked=False, mapping=Fals
             boot_handoff_blocked=lambda: blocked,
             mapping_active=lambda: mapping,
         ),
-        chassis=types.SimpleNamespace(enable_remote=Mock(return_value={'state': 'ready'})),
+        chassis=types.SimpleNamespace(enable_remote_for_boot=Mock(return_value={'state': 'ready'})),
         _transition=None,
     )
     return bundle, boot_data
@@ -66,7 +66,7 @@ class BootRemoteTests(unittest.TestCase):
         br = BootRemote(bundle, enabled=False)
         self.assertEqual(br.info()['state'], 'disabled')
         self.assertTrue(br.attempt())
-        bundle.chassis.enable_remote.assert_not_called()
+        bundle.chassis.enable_remote_for_boot.assert_not_called()
         with self.assertRaises(ValueError):
             BootRemote(bundle, enabled='yes')
 
@@ -76,15 +76,15 @@ class BootRemoteTests(unittest.TestCase):
         self.assertTrue(first.enrolled)
         self.assertTrue(first.attempt())
         self.assertEqual(first.info()['state'], 'ready')
-        bundle.chassis.enable_remote.assert_called_once_with(from_boot=True)
+        bundle.chassis.enable_remote_for_boot.assert_called_once_with()
 
         # Simulated container restart on the same host boot must skip without enabling.
-        bundle.chassis.enable_remote.reset_mock()
+        bundle.chassis.enable_remote_for_boot.reset_mock()
         second = BootRemote(bundle, enabled=True)
         self.assertFalse(second.enrolled)
         self.assertEqual(second.info()['reason'], 'driver_already_started_this_host_boot')
         self.assertTrue(second.attempt())
-        bundle.chassis.enable_remote.assert_not_called()
+        bundle.chassis.enable_remote_for_boot.assert_not_called()
 
     def test_skips_if_controller_already_enabled_or_window_expired(self):
         bundle, _ = _make_bundle(self.store, enabled=True)
@@ -92,7 +92,7 @@ class BootRemoteTests(unittest.TestCase):
         self.assertTrue(br.attempt())
         self.assertEqual(br.info()['state'], 'skipped')
         self.assertEqual(br.info()['reason'], 'boot_remote_requires_confirmed_initial_pause')
-        bundle.chassis.enable_remote.assert_not_called()
+        bundle.chassis.enable_remote_for_boot.assert_not_called()
 
         store2 = SpatialStore(Path(self.tmp.name) / 'state2.db')
         self.addCleanup(store2.close)
@@ -101,7 +101,7 @@ class BootRemoteTests(unittest.TestCase):
         br2 = BootRemote(bundle2, enabled=True)
         self.assertTrue(br2.attempt())
         self.assertEqual(br2.info()['state'], 'skipped')
-        bundle2.chassis.enable_remote.assert_not_called()
+        bundle2.chassis.enable_remote_for_boot.assert_not_called()
 
     def test_waits_for_neutral_g12_and_reports_error_without_retry(self):
         bundle, boot = _make_bundle(self.store, enabled=False)
@@ -109,10 +109,10 @@ class BootRemoteTests(unittest.TestCase):
         br = BootRemote(bundle, enabled=True)
         self.assertFalse(br.attempt())
         self.assertEqual(br.info()['stage'], 'waiting_for_verified_neutral_g12')
-        bundle.chassis.enable_remote.assert_not_called()
+        bundle.chassis.enable_remote_for_boot.assert_not_called()
 
         boot['g12_neutral'] = True
-        bundle.chassis.enable_remote.side_effect = RuntimeError('chassis_driver_disabled_press_reset')
+        bundle.chassis.enable_remote_for_boot.side_effect = RuntimeError('chassis_driver_disabled_press_reset')
         self.assertTrue(br.attempt())
         self.assertEqual(br.info()['state'], 'error')
         self.assertIn('chassis_driver_disabled_press_reset', br.info()['error'])

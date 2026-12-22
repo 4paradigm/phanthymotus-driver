@@ -60,9 +60,9 @@ class ChassisCoordinator:
         if transition is not None:
             return ChassisMode.PAUSED, f"transition_in_progress:{transition['action']}"
         if enabled is not True:
-            return ChassisMode.PAUSED, 'control_disabled_call_enable_remote'
+            return ChassisMode.PAUSED, 'control_disabled'
         if b.state.motion_blocked:
-            return ChassisMode.PAUSED, 'motion_blocked_call_enable_remote'
+            return ChassisMode.PAUSED, 'motion_blocked'
         if velocity is not True:
             return ChassisMode.PAUSED, 'upper_velocity_disabled'
         if b._upper_route_key != self.route_key():
@@ -181,8 +181,8 @@ class ChassisCoordinator:
         finally:
             b._end_control(token)
 
-    def enable_remote(self, *, from_boot=False):
-        """Enable BaseArm, arm velocity bridge, and hand chassis control to H12 remote."""
+    def enable_remote_for_boot(self):
+        """Internal first-boot handoff: enable BaseArm, arm velocity bridge, hand back to H12."""
         b = self.bundle
         with b.tracker.lock:
             b.state.require_motion_enabled()
@@ -193,16 +193,13 @@ class ChassisCoordinator:
                 raise RuntimeError(b.spatial.motion_block_reason())
             need_prepare = b.spatial.preparation_recoverable()
             epoch = b._stop_epoch
-            if not from_boot:
-                b.boot_remote.cancel('operator_enable_remote')
         if need_prepare:
             b.spatial.prepare_chassis(request_epoch=epoch)
         b.upper_bridge.ensure()
-        tool = 'boot_remote_ready' if from_boot else 'remote_control'
-        lease = b.start_motion('base', tool, (3,), lambda: None,
+        lease = b.start_motion('base', 'boot_remote_ready', (3,), lambda: None,
                                request_epoch=epoch, notify=False)
         with b.tracker.lock:
             if b.tracker.current('base', lease[0]):
-                b.tracker.finish('base', lease[0], tool, 'cancelled',
-                                 {'reason': 'boot_remote_ready' if from_boot else 'operator_enable_remote'})
+                b.tracker.finish('base', lease[0], 'boot_remote_ready', 'cancelled',
+                                 {'reason': 'boot_remote_ready'})
         return {'state': 'ready', 'control_ownership': b.control_ownership()}

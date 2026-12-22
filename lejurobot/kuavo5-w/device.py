@@ -1650,9 +1650,6 @@ class KuavoBundle:
     def prewarm_upper_route(self, request_epoch=None):
         return self.chassis.prewarm_upper_route(request_epoch=request_epoch)
 
-    def enable_remote(self):
-        return self.chassis.enable_remote()
-
     def prepare_mapping_velocity(self, request_epoch):
         """Restore the factory remote's MPC route without enabling motors."""
         with self.tracker.lock:
