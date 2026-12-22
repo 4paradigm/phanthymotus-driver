@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from action_recording import ActionRecordingCard
 from playback_speed import PlaybackSpeedCard, ReplayController, SPEED_PRESETS
 from preset_postures import BODY
-from upper_replay import NS, STAND, UpperReplay
+from upper_replay import HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS, NS, STAND, TRACKING_LIMIT, UpperReplay
 
 
 class ReplayTest(unittest.TestCase):
@@ -268,7 +268,7 @@ class ReplayTest(unittest.TestCase):
 
     def test_timing_gap(self):
         self.play()
-        self.now += 50_000_000
+        self.now += 110_000_000
         self.replay.tick()
         self.assertEqual(self.replay.failure, "command_timing_fault")
         self.assertFalse(self.commands)
@@ -300,7 +300,7 @@ class ReplayTest(unittest.TestCase):
         self.assertLess(min(scales), 1.)
         self.assertEqual(positions, sorted(positions))
         self.assertEqual(positions[-1], 4.)
-        self.assertLess(self.replay.max_tracking_rad, .10)
+        self.assertLess(self.replay.max_tracking_rad, TRACKING_LIMIT)
         arm = [q[2] - STAND[2] for q in self.commands]
         # A constant target during catch-up is not a direction reversal.
         moving = [angle for angle, _ in groupby(arm)]
@@ -338,7 +338,7 @@ class ReplayTest(unittest.TestCase):
         self.now += 20_000_000
         self.replay.observe(self.now, pose(26.66))
         self.play()
-        for i in range(200):
+        for i in range(300):
             self.now += 10_000_000
             measured = self.commands[-1] if self.commands else pose(26.66)
             self.replay.observe(self.now, pose(min(63.83, math.degrees(measured[3]))))
@@ -358,7 +358,7 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(self.replay.info()["position_s"], frozen)
         self.advance(1)
         self.assertTrue(self.replay.info()["tracking_hold"])
-        self.advance(300)
+        self.advance(350)
         self.assertEqual(self.replay.state, "commands_sent")
         self.assertAlmostEqual(max(math.degrees(q[3]) for q in self.commands), 83.87)
         self.assertAlmostEqual(math.degrees(self.commands[-1][3]), 65.63)
@@ -366,7 +366,7 @@ class ReplayTest(unittest.TestCase):
 
     def test_stalled_arm_still_trips_and_speed_card_preserves_fault(self):
         self.play()
-        for _ in range(200):
+        for _ in range(500):
             self.now += 10_000_000
             self.replay.observe(self.now, STAND)
             self.replay.tick()
@@ -377,8 +377,8 @@ class ReplayTest(unittest.TestCase):
             reply = self.speed.dispatch(action, args)
             self.assertEqual(reply["code"], "tracking_hold_timeout")
             self.assertEqual(reply["tracking_joint"], "left_shoulder_pitch_joint")
-            self.assertLess(reply["tracking_rad"], .10)
-            self.assertEqual(reply["hold_ms"], 500)
+            self.assertLess(reply["tracking_rad"], TRACKING_LIMIT)
+            self.assertEqual(reply["hold_ms"], HOLD_TIMEOUT_NS / 1_000_000)
             trace = reply["tracking_history"]
             self.assertEqual(trace["joint"], reply["tracking_joint"])
             self.assertLessEqual(len(trace["rows"]), 100)
@@ -400,18 +400,18 @@ class ReplayTest(unittest.TestCase):
         self.play()
         self.advance(5)
         last = self.commands[-1]
-        self.now += 30_000_000
-        # A full 30 ms step formerly added .045 rad, tripping at .100328.
-        measured = last[:3] + (last[3] - .055328,) + last[4:]
+        self.now += 60_000_000
+        # A full 60 ms step formerly added .090 rad, tripping at .255328.
+        measured = last[:3] + (last[3] - .165328,) + last[4:]
         self.replay.observe(self.now, measured)
         self.replay.tick()
         info = self.replay.info()
         self.assertEqual(info["state"], "playing")
         self.assertTrue(info["tracking_hold"])
-        self.assertAlmostEqual(info["tracking_rad"], .08)
-        self.assertAlmostEqual(info["prior_error_rad"], .055328)
+        self.assertAlmostEqual(info["tracking_rad"], HOLD_ENTER)
+        self.assertAlmostEqual(info["prior_error_rad"], .165328)
         self.assertAlmostEqual(info["previous_target_rad"], last[3])
-        self.assertAlmostEqual(self.commands[-1][3] - measured[3], .08)
+        self.assertAlmostEqual(self.commands[-1][3] - measured[3], HOLD_ENTER)
         self.advance(220)
         self.assertEqual(self.replay.state, "commands_sent")
         self.assertAlmostEqual(self.commands[-1][3], STAND[3] + .6)
@@ -421,7 +421,7 @@ class ReplayTest(unittest.TestCase):
         self.advance(3)
         last = self.commands[-1]
         self.now += 10_000_000
-        self.replay.observe(self.now, last[:2] + (last[2] + .101,) + last[3:])
+        self.replay.observe(self.now, last[:2] + (last[2] + TRACKING_LIMIT + .001,) + last[3:])
         self.replay.tick()
         self.assertEqual(self.replay.failure, "tracking_error")
         self.assertEqual(len(self.commands), 3)
@@ -429,7 +429,7 @@ class ReplayTest(unittest.TestCase):
     def test_stationary_roll_lag_does_not_clip_pitch_travel(self):
         self.play()
         self.now += 10_000_000
-        self.replay.observe(self.now, STAND[:3] + (STAND[3] - .0799,) + STAND[4:])
+        self.replay.observe(self.now, STAND[:3] + (STAND[3] - (HOLD_ENTER - .0001),) + STAND[4:])
         self.replay.tick()
         self.assertAlmostEqual(self.commands[-1][2], STAND[2] + .002)
         self.assertFalse(self.replay.info()["tracking_hold"])
@@ -439,7 +439,7 @@ class ReplayTest(unittest.TestCase):
         self.advance(110)
         last = self.commands[-1]
         self.now += 10_000_000
-        self.replay.observe(self.now, last[:2] + (last[2] + .079,) + last[3:])
+        self.replay.observe(self.now, last[:2] + (last[2] + (HOLD_ENTER - .001),) + last[3:])
         self.replay.tick()
         self.assertAlmostEqual(self.commands[-1][2], last[2] - .001)
         self.assertTrue(self.replay.info()["tracking_hold"])
@@ -447,7 +447,7 @@ class ReplayTest(unittest.TestCase):
     def enter_hold(self):
         self.play()
         self.now += 10_000_000
-        self.replay.observe(self.now, STAND[:3] + (STAND[3] - .085,) + STAND[4:])
+        self.replay.observe(self.now, STAND[:3] + (STAND[3] - (HOLD_ENTER + .005),) + STAND[4:])
         self.replay.tick()
         self.assertTrue(self.replay.info()["tracking_hold"])
 
@@ -461,7 +461,7 @@ class ReplayTest(unittest.TestCase):
 
     def test_hold_cannot_mask_stale_feedback(self):
         self.enter_hold()
-        for _ in range(11):
+        for _ in range(21):
             self.now += 10_000_000
             self.replay.tick()
         self.assertEqual(self.replay.failure, "stale_joint_feedback")
@@ -469,13 +469,14 @@ class ReplayTest(unittest.TestCase):
     def test_hold_cannot_mask_hard_tracking_loss(self):
         self.enter_hold()
         self.now += 10_000_000
-        self.replay.observe(self.now, STAND[:3] + (STAND[3] - .100328,) + STAND[4:])
+        hard_err = TRACKING_LIMIT + .000328
+        self.replay.observe(self.now, STAND[:3] + (STAND[3] - hard_err,) + STAND[4:])
         self.replay.tick()
         self.assertEqual(self.replay.failure, "tracking_error")
         self.assertEqual(len(self.commands), 1)
         trace = self.replay.info()["tracking_history"]
         self.assertEqual(trace["joint"], "left_shoulder_roll_joint")
-        self.assertAlmostEqual(trace["rows"][-1][3], .100328)
+        self.assertAlmostEqual(trace["rows"][-1][3], hard_err)
 
     def test_same_feedback_cannot_release_hold_twice(self):
         self.enter_hold()
@@ -555,7 +556,7 @@ class ReplayTest(unittest.TestCase):
     def test_diagnostics_and_gap_between_callbacks(self):
         self.play()
         self.advance(2)
-        self.now += 101_000_000
+        self.now += 201_000_000
         self.replay.observe(self.now, STAND)
         self.replay.tick()
         self.assertEqual(len(self.commands), 2)
@@ -563,9 +564,71 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(info["error"], "stale_joint_feedback")
         stats = info["diagnostics"]
         self.assertEqual(stats["feedback_gap_bins_ms"], [2, 0, 0, 0, 1])
-        self.assertEqual(stats["max_feedback_gap_ms"], 101)
+        self.assertEqual(stats["max_feedback_gap_ms"], 201)
         self.assertEqual(stats["max_tick_ms"], 10)
         self.assertGreater(stats["max_tracking_rad"], 0)
+
+    def test_steady_gravity_sag_never_freezes_or_stalls(self):
+        self.play()
+        min_scale = 1.
+        for _ in range(250):
+            self.now += 10_000_000
+            ref = self.commands[-1] if self.commands else STAND
+            self.replay.observe(self.now, ref[:2] + (ref[2] - .07,) + ref[3:])
+            self.replay.tick()
+            info = self.replay.info()
+            self.assertFalse(info["tracking_hold"])
+            min_scale = min(min_scale, info["tracking_scale"])
+            if not self.replay.playing:
+                break
+        self.assertEqual(self.replay.state, "commands_sent")
+        self.assertEqual(self.replay.hold_count, 0)
+        self.assertEqual(min_scale, 1.)
+
+    def test_pd_damping_lag_slows_smoothly_without_entering_hold(self):
+        self.play()
+        scales = []
+        for _ in range(500):
+            self.now += 10_000_000
+            ref = self.commands[-1] if self.commands else STAND
+            self.replay.observe(self.now, ref[:2] + (ref[2] - .14,) + ref[3:])
+            self.replay.tick()
+            info = self.replay.info()
+            self.assertFalse(info["tracking_hold"])
+            scales.append(info["tracking_scale"])
+            if not self.replay.playing:
+                break
+        self.assertEqual(self.replay.state, "commands_sent")
+        self.assertEqual(self.replay.hold_count, 0)
+        self.assertLess(min(scales), 1.)
+
+    def test_tick_jitter_and_feedback_gap_within_relaxed_bounds_succeed(self):
+        self.play()
+        self.advance(2)
+        self.now += 80_000_000
+        self.replay.observe(self.now, self.commands[-1])
+        self.replay.tick()
+        self.assertEqual(self.replay.state, "playing")
+        self.assertIsNone(self.replay.failure)
+        for _ in range(15):
+            self.now += 10_000_000
+            self.replay.tick()
+        self.assertEqual(self.replay.state, "playing")
+        self.assertIsNone(self.replay.failure)
+        self.now += 10_000_000
+        self.replay.observe(self.now, self.commands[-1])
+        self.now += 101_000_000
+        self.replay.tick()
+        self.assertEqual(self.replay.failure, "command_timing_fault")
+
+        self.now += 10_000_000
+        self.replay.observe(self.now, STAND)
+        self.play()
+        self.advance(1)
+        self.now += 201_000_000
+        self.replay.observe(self.now, self.commands[-1])
+        self.replay.tick()
+        self.assertEqual(self.replay.failure, "stale_joint_feedback")
 
     def test_speed_transport_errors_are_machine_readable(self):
         link = Mock()

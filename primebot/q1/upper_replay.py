@@ -15,12 +15,16 @@ STAND_TOLERANCE = .05  # rad, retained as SDK stand reference constant
 # SDK custom-upper example stand pose, radians. Keep the waist at its live position.
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
 CAPTURE_SECONDS = 30
-TRACKING_LIMIT = .10  # rad, hard stop for all ten joints
-SLOW_START = .035
-SLOW_FULL = .075
-HOLD_ENTER = .080
-HOLD_RELEASE = .055
-HOLD_TIMEOUT_NS = 500_000_000
+TRACKING_LIMIT = .25  # rad, hard stop for all ten joints (~5.0 N·m at kp=20)
+SLOW_START = .09
+SLOW_FULL = .17
+HOLD_ENTER = .18
+HOLD_RELEASE = .12
+HOLD_TIMEOUT_NS = 1_000_000_000
+FEEDBACK_TIMEOUT_MS = 200
+FEEDBACK_TIMEOUT_NS = FEEDBACK_TIMEOUT_MS * 1_000_000
+CAPTURE_MAX_GAP_NS = 200_000_000
+TICK_TIMEOUT_NS = 100_000_000
 VELOCITY = 1.5  # Maximum retimed arm joint speed, rad/s
 DEFAULT_REPLAY_DIR = "/opt/phanthy-motus/data/q1_replays"
 NS = 1_000_000_000
@@ -208,7 +212,7 @@ class UpperReplay:
             gap_ms = (stamp - self.sample[0]) / 1_000_000
             self.max_gap_ms = max(self.max_gap_ms, gap_ms)
             self.gaps[sum(gap_ms > edge for edge in (10, 20, 40, 100))] += 1
-            if gap_ms > 100:
+            if gap_ms > FEEDBACK_TIMEOUT_MS:
                 self.abort("stale_joint_feedback")
         self.sample = stamp, pose
         if self.capture is None:
@@ -219,7 +223,7 @@ class UpperReplay:
             gap = stamp - self.capture[-1][0]
             if gap < 20_000_000:
                 return
-            if gap > 100_000_000:
+            if gap > CAPTURE_MAX_GAP_NS:
                 self.abort("capture_gap_or_timeout")
                 return
             elapsed = stamp - self.capture[0][0]
@@ -306,7 +310,7 @@ class UpperReplay:
         }
 
     def feedback(self, now):
-        if not self.sample or not 0 <= now - self.sample[0] <= 100_000_000:
+        if not self.sample or not 0 <= now - self.sample[0] <= FEEDBACK_TIMEOUT_NS:
             raise ValueError("stale_joint_feedback")
         return self.sample[1]
 
@@ -544,7 +548,7 @@ class UpperReplay:
                 self.pace = 0.
                 return
         lag = min(1., max(0., (tracking - SLOW_START) / (SLOW_FULL - SLOW_START)))
-        self.pace = min(1. - .75 * lag, self.pace + dt)
+        self.pace = min(1. - .75 * lag, self.pace + 2. * dt)
 
     def tick(self):
         try:
@@ -556,7 +560,7 @@ class UpperReplay:
             self.check()
             pose = self.feedback(now)
             self.max_tick_ms = max(self.max_tick_ms, (now - self.last) / 1_000_000)
-            if not 0 < now - self.last <= 40_000_000:
+            if not 0 < now - self.last <= TICK_TIMEOUT_NS:
                 raise ValueError("command_timing_fault")
             if now - self.started_ns > REPLAY_BUDGET_S * NS:
                 raise ValueError("replay_duration_exceeded")
@@ -591,6 +595,7 @@ class UpperReplay:
             self.progress = dict(phase="approach" if approaching else "trajectory",
                                  position_s=pos / NS, elapsed_s=(now - self.started_ns) / NS,
                                  tracking_joint=UPPER[worst], tracking_rad=tracking,
+                                 tracking_limit_rad=TRACKING_LIMIT,
                                  target_rad=target[worst], measured_rad=pose[worst],
                                  previous_target_rad=self.last_target[worst], prior_error_rad=prior_error,
                                  feedback_age_ms=(now - self.sample[0]) / 1e6)

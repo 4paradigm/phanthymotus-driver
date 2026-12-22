@@ -568,7 +568,7 @@ transition, file import or robot-side save is performed.
    clip.
 2. Hardware output defaults off (`upper_replay_enabled: false`). Commission
    the [Q1 custom upper interface](https://github.com/PrimebotTech/primebot-q1-sdk/blob/bd4899a5851ec0614db4daca36850bc8d792313e/docs/zh/接口说明.md)
-   and verify clock behaviour (local feedback age 0–100 ms, capture gaps at most 100 ms),
+   and verify clock behaviour (local feedback age 0–200 ms, capture gaps at most 200 ms),
    exclusive command ownership, mode, stop behavior and
    the robot-specific motion envelope before enabling. An operator must keep
    the robot in stable BIPED_CUSTOM_UPPER with no other controller publishing.
@@ -612,15 +612,16 @@ transition, file import or robot-side save is performed.
    Alignment to the first frame is limited to 0.15 rad/s. Speed requests
    during alignment take effect on the trajectory. Recorded, loaded and
    commanded positions must satisfy the SDK joint limits.
-   Tracking error above 0.035 rad progressively slows the path clock to
-   25% at 0.075 rad. Before advancing, the driver compares feedback with
+   Tracking error above 0.09 rad progressively slows the path clock to
+   25% at 0.17 rad. Before advancing, the driver compares feedback with
    the last published target. Each arm segment is clipped in time at the
-   first joint reaching its tracking window. It preserves the path and
-   discards unused time. At 0.080 rad the driver freezes path time and repeats
+   first joint reaching its tracking window (`0.18 rad`). It preserves the path and
+   discards unused time. At 0.18 rad the driver freezes path time and repeats
    the validated target. It resumes gradually after two distinct feedback
-   samples at or below 0.055 rad on every joint. Speed requests during the
-   hold affect subsequent playback only. A hold reaching 500 ms aborts with
-   tracking_hold_timeout. Above 0.10 rad the driver aborts immediately.
+   samples at or below 0.12 rad on every joint. Speed requests during the
+   hold affect subsequent playback only. A hold reaching 1000 ms aborts with
+   tracking_hold_timeout. Above 0.25 rad the driver aborts immediately.
+   Command timer ticks must stay within 100 ms.
    Stop, feedback, mode, timing and total duration checks remain active.
    These settings are experimental and require hardware validation.
 4. While playing, use `motion_speed_control` with
@@ -671,18 +672,26 @@ transition, file import or robot-side save is performed.
    every sample look stale. Obviously future, corrupt and out-of-order source
    samples cannot advance the source watermark. Read-only capture can skip
    one isolated invalid or unordered sample. A second consecutive reject,
-   a stale local sample or a source gap over 100 ms still aborts capture.
+   a stale local sample or a source gap over 200 ms still aborts capture.
    Invalid poses and non-increasing source stamps abort active playback.
 
 The replay guards are provisional commissioning constraints. The nearest arm
 joint limit in the SDK table is right shoulder roll (0.0873 rad versus
 -0.22262 rad standing), leaving 0.30992 rad. The 0.30 rad window is a joint
-position check, not collision clearance. The trial velocity cap of 0.5 rad/s
-is below the SDK arm maximum of 22 rad/s. Approach is limited to 30% of the
-trial cap. A 40 ms command gap is four nominal cycles, or up to 0.02 rad of
-reference motion. The 100 ms freshness and 0.10 rad tracking gates are
-engineering assumptions, not measured stopping bounds. Validate tracking,
-stop and mode loss under supervision before considering merge.
+position check, not collision clearance. The trial velocity cap of 1.5 rad/s
+is below the SDK arm maximum of 22 rad/s. Approach is limited to 0.15 rad/s.
+With the Q1 SDK default pure-position PD gains (`stiffness=20.0`,
+`damping=3.0`, `velocity=0`), steady damping lag at joint speed `v` is at
+least `(kd/kp) * v = 0.15 * v` rad before feedback delay or gravity sag.
+Accordingly, slow-down spans `0.09–0.17 rad`, path-time hold engages at
+`0.18 rad` (clipped directly at `HOLD_ENTER` so a true stall still trips
+`tracking_hold_timeout` after `1000 ms`) and releases after two samples at
+or below `0.12 rad`. The `0.25 rad` hard tracking limit corresponds to at
+most `5.0 N·m` of static PD torque (`kp * err`), well below the `22.0 N·m`
+rated arm limit. The `100 ms` tick watchdog and `200 ms` feedback freshness
+gate absorb occasional single-thread container jitter and dropped packets
+while still halting promptly on loss of control or feedback. Validate
+tracking, stop and mode loss under supervision before considering merge.
 
 For commissioning, record `action_recording.info.replay.diagnostics` separately after
 capture and after play. Each operation resets these counters. The five

@@ -234,7 +234,8 @@ class ReplayController:
                     message = (f"回放未完成。等待关节跟上超时，当前最大偏差关节为 {sample.get('tracking_joint')}。"
                                "已停止发送指令，请现场确认机身状态。")
                 elif sample.get('error') == 'tracking_error' and sample.get('tracking_joint'):
-                    message = (f"回放未完成。{sample['tracking_joint']} 跟踪误差超过 0.10 rad，"
+                    limit = sample.get('tracking_limit_rad', 0.25)
+                    message = (f"回放未完成。{sample['tracking_joint']} 跟踪误差超过 {limit:.2f} rad，"
                                "已停止发送指令，请现场确认机身状态。")
                 self._complete_replay(run, 'error', {
                     **sample, 'error': sample.get('error') or 'replay_failed',

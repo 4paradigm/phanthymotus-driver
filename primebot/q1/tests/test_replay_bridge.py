@@ -202,8 +202,8 @@ class ReplayBridgeTest(unittest.TestCase):
         self.call("capture")
         self.now += 20_000_000
         self.feed(STAND)
-        self.now += 90_000_000
-        self.feed(STAND, source_ns=self.now - 90_000_000)
+        self.now += 190_000_000
+        self.feed(STAND, source_ns=self.now - 190_000_000)
         self.now += 11_000_000
         self.tick()
         self.assertEqual(self.call("info")["error"], "stale_joint_feedback")
