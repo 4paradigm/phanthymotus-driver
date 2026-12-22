@@ -49,7 +49,4 @@ inspection_camera:
   rtsp_channel_id: 102
   rtsp_port: 554
   allow_insecure_rtsp: false
-  target_fps: 25
-  preview_width: 704
-  preview_height: 576
-  jpeg_fallback: false
+  # Preview and JPEG fallback defaults come from the card config schema.

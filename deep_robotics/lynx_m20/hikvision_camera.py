@@ -6,10 +6,15 @@ import time
 from array import array
 
 from common.vendor_runtime import action_schema, tool
-from deep_robotics.lynx_m20.hikvision_client import Client, positive_id
-from deep_robotics.lynx_m20.hikvision_video import CAMERA_INPUTS, Video, video_settings
+from deep_robotics.lynx_m20.hikvision_client import Client, positive_id, tls_settings
+from deep_robotics.lynx_m20.hikvision_video import (
+    CAMERA_INPUTS,
+    MAX_FRAME,
+    PREVIEW_SCHEMA,
+    Video,
+    video_settings,
+)
 
-MAX_FRAME = 8 * 1024 * 1024
 SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
 
 
@@ -72,12 +77,6 @@ def jpeg_dimensions(raw: bytes) -> tuple[int, int]:
 class Camera:
     PREFIX = "inspection_camera"
     MAX_RETRIES = 3
-    PREVIEW_SCHEMA = {
-        "target_fps": {"type": "integer", "minimum": 1, "maximum": 30, "default": 25},
-        "preview_width": {"type": "integer", "minimum": 2, "maximum": 2688, "default": 704},
-        "preview_height": {"type": "integer", "minimum": 2, "maximum": 1520, "default": 576},
-        "jpeg_fallback": {"type": "boolean", "default": False},
-    }
 
     def __init__(self, nodes, namespace, name, cfg, client=None):
         self.nodes, self.name = nodes, name
@@ -109,13 +108,13 @@ class Camera:
                     "start": ([], "Start continuous video preview"),
                     "stop": ([], "Stop preview"),
                     "info": ([], "Query frame status"),
-                    "config": (list(self.PREVIEW_SCHEMA), "Configure preview"),
+                    "config": (list(PREVIEW_SCHEMA), "Configure preview"),
                 },
-                self.PREVIEW_SCHEMA,
+                PREVIEW_SCHEMA,
             ),
             topic_out=[{"topic": self.topic, "format": "image/jpeg"}],
         )
-        definition["configSchema"] = {"type": "object", "properties": self.PREVIEW_SCHEMA}
+        definition["configSchema"] = {"type": "object", "properties": PREVIEW_SCHEMA}
         return definition
 
     def prepare_core(self):
@@ -246,13 +245,9 @@ class Camera:
                 # the state lock. stop() can therefore cancel a slow open.
                 video = Video(cfg, self.client.credentials())
                 with self.lock:
-                    cancelled = self.cancel.is_set()
-                    if not cancelled:
-                        self.video = video
-                if cancelled:
-                    video.close()
-                    video = None
-                    break
+                    # Retain ownership even if stop raced with a slow open.
+                    # The finally block closes it or preserves it for a retry.
+                    self.video = video
                 while not self.cancel.is_set():
                     sample = video.next_frame()
                     if sample is not None:
@@ -308,14 +303,22 @@ class Camera:
         stopped = self.stop()
         if stopped["state"] == "error":
             return stopped
+        if self.cfg.get("allow_insecure_rtsp") is not True:
+            return {"state": "error", "error": "RTSP not authorized"}
+        reason = "invalid preview settings"
         try:
-            if self.cfg.get("jpeg_fallback") is True:
-                positive_id(self.cfg.get("snapshot_channel_id"))
             video_settings(self.cfg)
+            if self.cfg.get("jpeg_fallback") is True:
+                channel = positive_id(self.cfg.get("snapshot_channel_id"))
+                if CAMERA_INPUTS.get(self.name) != channel // 100:
+                    return {"state": "error", "error": "invalid fallback channel"}
+                if self.cfg.get("scheme", "https") == "https":
+                    reason = "invalid fallback TLS settings"
+                    tls_settings(self.cfg)
+            reason = "camera credentials unavailable"
             self.client.credentials()
-
         except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError):
-            return {"state": "error", "error": "preview source unavailable"}
+            return {"state": "error", "error": reason}
         with self.lock:
             self.cancel.clear()
             self.count = self.retries = 0
@@ -334,18 +337,23 @@ class Camera:
     def stop(self):
         with self.lifecycle_lock:
             self.cancel.set()
+            # The live worker closes its own decoder in finally. Do not stack
+            # process/reader waits on top of the Core stop deadline.
             with self.lock:
-                video = self.video
-            if video:
+                worker, video = self.worker, self.video
+            if worker and worker.is_alive():
+                worker.join(4)
+                if worker.is_alive():
+                    return {"state": "error", "error": "preview worker did not stop"}
+                with self.lock:
+                    if self.video is not None:
+                        return {"state": "error", "error": "RTSP decoder did not stop"}
+            elif video is not None:
+                # A prior close failed. Retry only after the worker exited.
                 try:
                     video.close()
                 except (OSError, RuntimeError):
                     return {"state": "error", "error": "RTSP decoder did not stop"}
-            worker = self.worker
-            if worker:
-                worker.join(4)
-                if worker.is_alive():
-                    return {"state": "error", "error": "preview worker did not stop"}
             with self.lock:
                 self.worker = self.video = None
                 self.last = None
@@ -353,7 +361,7 @@ class Camera:
             return self.info()
 
     def _configure(self, args: dict) -> dict:
-        changes = {key: args[key] for key in self.PREVIEW_SCHEMA if key in args}
+        changes = {key: args[key] for key in PREVIEW_SCHEMA if key in args}
         candidate = {**self.cfg, **changes}
         try:
             video_settings(candidate, require_transport=False)
@@ -373,8 +381,7 @@ class Camera:
         return {
             "state": "configured",
             "config": {
-                key: self.cfg.get(key, schema["default"])
-                for key, schema in self.PREVIEW_SCHEMA.items()
+                key: self.cfg.get(key, schema["default"]) for key, schema in PREVIEW_SCHEMA.items()
             },
         }
 

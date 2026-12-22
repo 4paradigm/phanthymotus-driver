@@ -16,7 +16,8 @@ RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -
     rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py basic_server.py domain_bridge.py battery.py battery_plugin.py config.yaml driver.yaml fastdds-robot.xml.in hikvision_client.py hikvision_camera.py hikvision_video.py /work/deep_robotics/lynx_m20/
+COPY *.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/
+COPY resource/ /work/deep_robotics/lynx_m20/resource/
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
 EXPOSE 15716

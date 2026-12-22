@@ -141,8 +141,11 @@ class Client:
         handlers.append(urllib.request.HTTPDigestAuthHandler(mgr))
         opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(base + path, headers=headers)
-        with opener.open(req, timeout=timeout) as response:
-            raw = response.read(max_bytes + 1)
-            if len(raw) > max_bytes:
-                raise ValueError("response too large")
-            return raw
+        try:
+            with opener.open(req, timeout=timeout) as response:
+                raw = response.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise ValueError("response too large")
+                return raw
+        except http.client.HTTPException:
+            raise OSError("invalid camera HTTP response") from None

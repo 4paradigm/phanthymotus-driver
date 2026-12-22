@@ -17,23 +17,28 @@ MAX_FRAME = 8 * 1024 * 1024
 CAMERA_INPUTS = {"inspection_camera": 1}
 
 
+PREVIEW_SCHEMA = {
+    "target_fps": {"type": "integer", "minimum": 1, "maximum": 30, "default": 25},
+    "preview_width": {"type": "integer", "minimum": 2, "maximum": 2688, "default": 704},
+    "preview_height": {"type": "integer", "minimum": 2, "maximum": 1520, "default": 576},
+    "jpeg_quality": {"type": "integer", "minimum": 1, "maximum": 31, "default": 5},
+    "jpeg_fallback": {"type": "boolean", "default": False},
+}
+
+
 def video_settings(cfg: dict, *, require_transport: bool = True) -> tuple[dict, str, int, int]:
     if require_transport and cfg.get("allow_insecure_rtsp") is not True:
         raise ValueError("plaintext RTSP requires explicit allow_insecure_rtsp approval")
     settings = {}
-    for key, default, maximum in (
-        ("preview_width", 704, 2688),
-        ("preview_height", 576, 1520),
-        ("target_fps", 25, 30),
-        ("jpeg_quality", 5, 31),
-    ):
-        value = cfg.get(key, default)
-        minimum = 2 if key in ("preview_width", "preview_height") else 1
-        if type(value) is not int or not minimum <= value <= maximum:
+    for key, rule in PREVIEW_SCHEMA.items():
+        value = cfg.get(key, rule["default"])
+        if rule["type"] == "boolean":
+            if type(value) is not bool:
+                raise ValueError("invalid JPEG fallback setting")
+            continue
+        if type(value) is not int or not rule["minimum"] <= value <= rule["maximum"]:
             raise ValueError("invalid video setting")
         settings[key] = value
-    if type(cfg.get("jpeg_fallback", False)) is not bool:
-        raise ValueError("invalid JPEG fallback setting")
     host = str(ipaddress.IPv4Address(cfg["host"]))
     port = cfg.get("rtsp_port", 554)
     if type(port) is not int or not 1 <= port <= 65535:
@@ -75,7 +80,12 @@ class Video:
             bufsize=0,
         )
         try:
-            self.process.stdin.write(manifest.encode("utf-8"))
+            remaining = memoryview(manifest.encode("utf-8"))
+            while remaining:
+                sent = self.process.stdin.write(remaining)
+                if not sent:
+                    raise OSError("decoder input closed")
+                remaining = remaining[sent:]
             self.process.stdin.close()
             self.reader = threading.Thread(
                 target=self._read, daemon=True, name=f"hikvision-video-{channel}"
@@ -148,7 +158,10 @@ class Video:
                         self.process.kill()
                     except ProcessLookupError:
                         pass
-                    self.process.wait(timeout=1)
+                    try:
+                        self.process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        raise RuntimeError("RTSP decoder did not stop") from None
             reader = getattr(self, "reader", None)
             if reader and reader.ident is not None:
                 reader.join(timeout=1)
@@ -167,7 +180,7 @@ def decode() -> None:
     import av
 
     av.logging.set_level(av.logging.PANIC)
-    data = json.loads(sys.stdin.buffer.read(16385))
+    data = json.loads(sys.stdin.buffer.read())
     settings = data["settings"]
     user, password = (quote(value, safe="") for value in data["credentials"])
     url = f"rtsp://{user}:{password}@{data['host']}:{data['port']}/Streaming/Channels/{data['channel']}"

@@ -16,6 +16,27 @@ from deep_robotics.lynx_m20.hikvision_client import (
 
 
 class HikvisionClientTests(unittest.TestCase):
+    def test_http_protocol_errors_become_recoverable_io_errors(self):
+        import http.client
+
+        client = Client({"host": "127.0.0.1", "scheme": "http", "allow_plain_http": True})
+        for stage, exc in [
+            ("open", http.client.BadStatusLine("private detail")),
+            ("read", http.client.IncompleteRead(b"private detail")),
+        ]:
+            with (
+                self.subTest(stage=stage),
+                patch.object(client, "credentials", return_value=("u", "p")),
+                patch("urllib.request.build_opener") as build,
+            ):
+                opened = build.return_value.open
+                if stage == "open":
+                    opened.side_effect = exc
+                else:
+                    opened.return_value.__enter__.return_value.read.side_effect = exc
+                with self.assertRaisesRegex(OSError, "invalid camera HTTP response"):
+                    client.request("/ISAPI/test")
+
     def test_shared_secret_loader_is_bounded_and_rejects_invalid_pairs(self):
         cfg = {"credential_file": "/run/secrets/hikvision/m20_hikvision.json"}
         for body in (b"x" * 8193, b"[]", b'{"username":"demo","password":""}', b'{"invalid":'):

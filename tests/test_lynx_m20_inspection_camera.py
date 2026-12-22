@@ -19,7 +19,6 @@ class CardTest(unittest.TestCase):
         self.assertNotIn(
             "name: inspection_camera,", (DRIVER / "driver.yaml").read_text(encoding="utf-8")
         )
-        self.assertIn("hikvision_camera.py", (DRIVER / "Dockerfile").read_text(encoding="utf-8"))
         self.assertIn("inspection_camera:", (DRIVER / "config.yaml").read_text(encoding="utf-8"))
 
     def test_no_boot_capture(self):
@@ -83,7 +82,7 @@ class CardTest(unittest.TestCase):
             ("standard", {"M20_INSPECTION_CAMERA_ENABLED": "true"}, False),
         ]:
             core = Mock()
-            nodes = N(core=core, is_pro=variant == "pro", robot=Mock(), close=Mock())
+            nodes = N(core=core, streams={}, is_pro=variant == "pro", robot=Mock(), close=Mock())
             with (
                 self.subTest(variant=variant, env=env),
                 patch.object(device, "M20Nodes", return_value=nodes),

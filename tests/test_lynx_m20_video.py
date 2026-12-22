@@ -129,6 +129,43 @@ class VideoTests(unittest.TestCase):
         self.assertIsNotNone(spawn.call_args.kwargs["stderr"])
         self.assertEqual(["-m", "deep_robotics.lynx_m20.hikvision_video"], command[-2:])
 
+    def test_start_diagnostics_are_bounded(self):
+        for changes, reason in [
+            ({"allow_insecure_rtsp": False}, "RTSP not authorized"),
+            ({"rtsp_channel_id": 201}, "invalid preview settings"),
+            (
+                {"jpeg_fallback": True, "tls_server_name": "bad/name"},
+                "invalid fallback TLS settings",
+            ),
+        ]:
+            card = self.card()
+            card.cfg.update(changes)
+            self.assertEqual(reason, card.dispatch("start", {})["error"])
+            card.client.credentials.assert_not_called()
+        card = self.card()
+        card.client.credentials.side_effect = FileNotFoundError("private detail")
+        self.assertEqual("camera credentials unavailable", card.dispatch("start", {})["error"])
+
+    def test_stop_waits_only_for_worker_while_it_owns_decoder(self):
+        card = self.card()
+        card.worker = Mock()
+        card.worker.is_alive.return_value = True
+        card.video = Mock()
+        self.assertEqual("error", card.stop()["state"])
+        card.video.close.assert_not_called()
+        self.assertLess(card.worker.join.call_args.args[0], 5)
+
+    def test_preview_defaults_match_schema(self):
+        card = self.card()
+        fields = card.get_tool()["configSchema"]["properties"]
+        settings, *_ = video_settings(config())
+        self.assertEqual(fields["jpeg_quality"]["default"], settings["jpeg_quality"])
+        for key in settings:
+            self.assertEqual(fields[key]["default"], settings[key])
+        with self.assertRaises(ValueError):
+            card.dispatch("config", {"jpeg_quality": 32})
+        self.assertEqual(7, card.dispatch("config", {"jpeg_quality": 7})["config"]["jpeg_quality"])
+
     def test_camera_info_tracks_published_size(self):
         from common.camera_info import parse
 
@@ -167,6 +204,36 @@ class VideoTests(unittest.TestCase):
                 self.assertEqual(payload, video.next_frame()[0])
                 video.close()
 
+    def test_stop_during_open_retains_failed_close_for_retry(self):
+        card = self.card()
+        opening = threading.Event()
+        release = threading.Event()
+
+        class Slow(Stream):
+            attempts = 0
+
+            def __init__(self, *args):
+                super().__init__()
+                opening.set()
+                release.wait(2)
+
+            def close(self):
+                Slow.attempts += 1
+                if Slow.attempts == 1:
+                    raise RuntimeError("stuck")
+                super().close()
+
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video", Slow):
+            card.dispatch("start", {})
+            self.assertTrue(opening.wait(1))
+            card.cancel.set()
+            release.set()
+            card.worker.join(1)
+            self.assertEqual(1, Slow.attempts)
+            self.assertIsNotNone(card.video)
+            self.assertEqual("idle", card.stop()["state"])
+            self.assertEqual(2, Slow.attempts)
+
     def test_close_releases_pipes_on_join_timeout(self):
         video = Video.__new__(Video)
         video.closed = threading.Event()
@@ -199,7 +266,7 @@ class VideoTests(unittest.TestCase):
                 host=host,
                 port=port,
                 channel=channel,
-                credentials=["user", "password"],
+                credentials=["user", "气" * 3000],
             )
         )
         source = Mock()
@@ -260,6 +327,7 @@ class VideoTests(unittest.TestCase):
     def test_reconnect_and_explicit_degraded_fallback(self):
         card = self.card()
         card.cfg["jpeg_fallback"] = True
+        card.client.request.side_effect = [OSError("truncated"), JPEG]
         published = []
 
         def publish(frame, captured, source):
@@ -363,7 +431,7 @@ class VideoTests(unittest.TestCase):
             with self.subTest(enabled=enabled):
                 core = Mock()
                 nodes = SimpleNamespace(
-                    core=core, core_bridge=core, is_pro=True, robot=Mock(), close=Mock()
+                    core=core, core_bridge=core, streams={}, is_pro=True, robot=Mock(), close=Mock()
                 )
                 cfg = {**defaults, "gas_sensor": {"enabled": False}}
                 cfg["battery"] = {"enabled": False}
@@ -391,7 +459,7 @@ class VideoTests(unittest.TestCase):
         cfg["inspection_camera"]["enabled"] = True
         core = Mock()
         nodes = SimpleNamespace(
-            core=core, core_bridge=core, is_pro=False, robot=Mock(), close=Mock()
+            core=core, core_bridge=core, streams={}, is_pro=False, robot=Mock(), close=Mock()
         )
         with (
             patch.object(device, "M20Nodes", return_value=nodes),
