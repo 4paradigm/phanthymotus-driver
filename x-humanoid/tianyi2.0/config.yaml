@@ -42,11 +42,11 @@ plugins:
     enabled: true
   camera_depth:
     enabled: true
-    # Optional same-frame transform delivery wait. Cap at 150 ms.
-    capture_tf_wait_ms: 40
+    # Optional same-frame transform delivery wait. Keep low when FK fallback is active.
+    capture_tf_wait_ms: 10
     # The sole calibrated depth output serves display, VO and Point Cloud.
     # Limit the shared stream by capture time and keep only the newest pair.
-    hz: 8
+    hz: 12
   camera_pointcloud:
     enabled: true
     native_max_bytes: 20000000
