@@ -265,7 +265,7 @@ class OmniLocoServoPlugin:
         self._stop_session()
 
     def pause_for_handover(self, reason: str = "handover") -> bool:
-        """Called by LocoPlugin / SmartMotionPlugin to yield chassis ownership."""
+        """Called by LocoPlugin to yield chassis ownership."""
         with self._lock:
             if self._state != "running":
                 return False

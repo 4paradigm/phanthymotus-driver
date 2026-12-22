@@ -44,8 +44,7 @@ from joints_spec import (
     WalkMode,
     walk_mode_description,
 )
-from light import LightPlugin
-from loco import LocoPlugin, SmartMotionPlugin
+from loco import LocoPlugin
 from loco_servo import OmniLocoServoPlugin, build_descriptor
 import main as omni_main
 from omni_state import LocoStatePlugin, OmniTelemetryHub, StatePlugin, classify_posture, estimate_13s_soc_pct
@@ -621,40 +620,6 @@ def test_motion_backend_publishes_twist_stamped_matching_libcommunication():
             sys.modules.pop("geometry_msgs.msg", None)
         else:
             sys.modules["geometry_msgs.msg"] = orig_geom_msg
-
-
-def test_speaker_auto_discovers_usb_speaker_skipping_hub_and_has_no_config_schema():
-    from audio_devices import SpeakerPlugin, _select_playback_device_from_output
-
-    omni_aplay_l_no_ext = (
-        "**** List of PLAYBACK Hardware Devices ****\n"
-        "card 0: Hub [USB2 Controller Hub], device 0: USB Audio [USB Audio]\n"
-        "card 1: HDA [NVIDIA Jetson Thor AGX HDA], device 3: HDMI 0 [HDMI 0]\n"
-        "card 2: APE [NVIDIA Jetson Thor AGX APE], device 0: fe.admaif@9610000.ADMAIF1 (*) []\n"
-    )
-    omni_aplay_l_with_ext = (
-        omni_aplay_l_no_ext
-        + "card 3: UACDemoV10 [UACDemoV1.0], device 0: USB Audio [USB Audio]\n"
-    )
-    aplay_cap_l = "null\n    Discard\ndefault\n    Tegra APE Soundcard\npipewire\n    PipeWire\n"
-
-    # When a real USB speaker is plugged in, MUST skip Hub/HDA/APE and pick plughw:3,0
-    dev, src = _select_playback_device_from_output(omni_aplay_l_with_ext, aplay_cap_l)
-    assert dev == "plughw:3,0"
-    assert src == "external_usb"
-
-    # When only Hub + Tegra HDA/APE exist, falls back to software route rather than hub stub
-    dev2, src2 = _select_playback_device_from_output(omni_aplay_l_no_ext, aplay_cap_l)
-    assert dev2 == "pipewire"
-    assert src2 == "alsa_pipewire"
-
-    # Speaker card must NOT expose manual configSchema
-    sp = SpeakerPlugin({}, "omni_test", ros2=None, discover_fn=lambda: ("plughw:3,0", "external_usb"))
-    tool = sp.get_tool()
-    assert "configSchema" not in tool
-    info = sp.dispatch("info", {})
-    assert info["alsa_device"] == "plughw:3,0"
-    assert info["device_source"] == "external_usb"
 
 
 def test_emergency_stop_is_unconditional_and_sync_while_stop_move_never_calls_stop_mode():
@@ -1258,7 +1223,7 @@ def test_continuous_move_omits_action_id_and_stops_cleanly_without_acp_hang():
     assert notified == []
 
 
-# ── 4. loco Timed Move, Arbitration & SmartMotion ────────────────────────────
+# ── 4. loco Timed Move, Arbitration & Interrupt Hooks ────────────────────────
 
 def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     hub = OmniTelemetryHub(ros2=None)
@@ -1333,19 +1298,25 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     assert backend.mode_calls == []
 
 
-def test_smart_motion_interrupt_stops_safely_without_emergency_latch():
+def test_loco_stop_move_interrupt_hooks_pause_servo_without_emergency_latch():
     hub = OmniTelemetryHub(ros2=None)
     _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
     backend = FakeMotionBackend()
     loco = LocoPlugin({}, "omni_test", hub, backend)
     servo = OmniLocoServoPlugin({"dry_run": True}, "omni_test", None, hub, backend)
     loco.set_loco_servo(servo)
-    sm = SmartMotionPlugin("omni_test", loco_plugin=loco, loco_servo_plugin=servo)
+
+    loco_tool = next(t for t in loco.get_tools() if t["name"] == "loco")
+    assert loco_tool["inputSchema"]["x-hooks"] == {
+        "on_interrupt_motion": {"action": "stop_move"},
+        "on_interrupt_all": {"action": "stop_move"},
+    }
 
     servo.dispatch("start", {"input_topic": "/test/cmd"})
-    out = sm.dispatch("interrupt_motion", {})
-    assert out["loco_servo"] is True
-    assert out["loco"]["stopped"] is True
+    out = loco.dispatch("stop_move", {})
+    assert out["preempted_loco_servo"] is True
+    assert out["stopped"] is True
+    assert backend.velocities[-1] == (0.0, 0.0, 0.0)
     assert backend.mode_calls == []
 
 
@@ -1435,39 +1406,7 @@ def test_loco_servo_descriptor_dry_run_and_live_gates():
     assert backend.velocities[-1] == (0.0, 0.0, 0.0)
 
 
-# ── 6. Light Plugin ──────────────────────────────────────────────────────────
-
-def test_light_plugin_emits_power_ctrl_and_exits_on_duration():
-    emitted: list[int] = []
-    light = LightPlugin({"default_duration_s": 0.05}, "omni_test", None, publisher=emitted.append)
-
-    # 1) Timed warning expires and emits matching exit command (17 -> 18)
-    res = light.dispatch("warning", {"duration": 0.05})
-    assert res["cmd"] == 17
-    assert emitted == [17]
-    assert _wait_for(lambda: emitted == [17, 18], timeout=1.0)
-
-    # 2) duration=-1 latches without emitting exit command
-    emitted.clear()
-    light.dispatch("running", {"duration": -1})
-    assert emitted == [14]
-    time.sleep(0.08)
-    assert emitted == [14]
-
-    # 3) Switching from running -> error emits previous exit code (15) before error (9)
-    light.dispatch("error", {"duration": 0.5})
-    assert emitted == [14, 15, 9]
-
-    # 4) stop cancels pending timer so exit code (10) is NOT emitted, and info reports idle
-    light.dispatch("stop", {})
-    assert light.dispatch("info", {})["state"] == "idle"
-    time.sleep(0.1)
-    assert emitted == [14, 15, 9]
-    assert light.dispatch("start", {})["state"] == "ready"
-    assert light.dispatch("info", {})["state"] == "ready"
-
-
-# ── 6b. Built-in Camera (`camera_rgb`, `camera_depth`) ───────────────────────
+# ── 6. Built-in Camera (`camera_rgb`, `camera_depth`) ────────────────────────
 
 def test_camera_depth_zlib_resize_and_camera_info_contract():
     import zlib
@@ -1584,6 +1523,8 @@ def test_ext_camera_config_mode_detect_and_start_merge(monkeypatch):
 
     plugin = ext_devices.ExtCameraPlugin({}, "omni_test", ros2=None)
     tool = plugin.get_tool()
+    # Pure sensor card: inputSchema must NOT list detect/actions (otherwise Canvas shows Execute)
+    assert tool["inputSchema"] == {"type": "object", "properties": {}}
     props = tool["configSchema"]["properties"]
     assert props["device_path"]["x-options-action"] == "detect"
     assert {"device_path", "device_name", "resolution", "pixel_format", "fps", "include_gmsl"} <= set(props)
@@ -1651,6 +1592,8 @@ def test_ext_mic_config_mode_detect_and_hub_warning(monkeypatch):
 
     plugin = ext_devices.ExtMicPlugin({}, "omni_test", ros2=None)
     tool = plugin.get_tool()
+    # Pure sensor card: inputSchema must NOT list detect/actions (otherwise Canvas shows Execute)
+    assert tool["inputSchema"] == {"type": "object", "properties": {}}
     assert tool["configSchema"]["properties"]["device"]["x-options-action"] == "detect"
 
     det_hub = plugin.dispatch("detect", {"instance_id": "mic-1"})
@@ -2077,10 +2020,19 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
     tool_map = {t["name"]: t["type"] for t in tools}
     yaml_map = {c["name"]: c["type"] for c in driver_meta["cards"]}
     assert tool_map == yaml_map
+    assert len(tool_map) == 17
+    assert {"light", "speaker", "smart_motion"}.isdisjoint(tool_map)
+
+    # Every sensor card must keep inputSchema.properties empty so Canvas never renders an Execute action
+    for t in tools:
+        if t["type"] == "sensor":
+            assert t.get("inputSchema", {}).get("properties", {}) == {}, (
+                f"sensor {t['name']} exposes inputSchema properties: {t.get('inputSchema')}"
+            )
 
     # Every actuator must have explicit x-resource EXCEPT switch_mode (whole-body global mutex)
     for t in tools:
-        if t["type"] == "actuator" and t["name"] not in ("switch_mode", "smart_motion"):
+        if t["type"] == "actuator" and t["name"] != "switch_mode":
             assert "x-resource" in t["inputSchema"], f"{t['name']} missing x-resource"
 
     # Every tool handles start/stop/info cleanly and returns plain dicts (never pre-wrapped MCP arrays)
@@ -2125,7 +2077,8 @@ def test_mcp_http_server_initialize_list_call_and_upload(tmp_path, monkeypatch):
 
         listed = rpc("tools/list")
         names = {tool["name"] for tool in listed["result"]["tools"]}
-        assert {"model", "joints", "loco", "switch_mode", "loco_servo", "light", "smart_motion"} <= names
+        assert {"model", "joints", "loco", "switch_mode", "loco_servo", "ext_mic", "ext_camera"} <= names
+        assert {"light", "speaker", "smart_motion"}.isdisjoint(names)
 
         call = rpc("tools/call", {"name": "switch_mode", "arguments": {"mode": "get_current_mode"}})
         payload = json.loads(call["result"]["content"][0]["text"])

@@ -1,4 +1,4 @@
-"""Locomotion, password-protected mode switching, and unified interrupt plugins for X-humanoid Omni.
+"""Locomotion and password-protected mode switching plugins for X-humanoid Omni.
 
 Safety & capability boundaries verified against Omni's real rl_control runtime
 (deploy_omni_sim_real/main.py + PassiveMode.py + FixedPose.py + LocoMode.py +
@@ -447,6 +447,10 @@ class LocoPlugin:
                     "timeout": int(self._max_move_duration_s) + 15,
                 },
                 "x-resource": "base",
+                "x-hooks": {
+                    "on_interrupt_motion": {"action": "stop_move"},
+                    "on_interrupt_all": {"action": "stop_move"},
+                },
                 "x-action-params": {
                     "move": {
                         "params": ["vx", "vy", "vyaw", "duration"],
@@ -477,9 +481,9 @@ class LocoPlugin:
                 "Omni 安全状态机切换标准流程："
                 "PASSIVE(零力矩, MANUAL) --[enter_fixed_pose, 需密码]--> FIXEDPOSE(站立回零) "
                 "--[enable_auto, 需密码]--> AUTO 权限 --[enter_loco, 需直立]--> LOCOMODE(平衡行走)。\n"
-                "日常停步用 loco.stop_move（或在运动中优先调用 smart_motion.interrupt_motion 免 barrier 立即打断）；"
+                "日常停步用 loco.stop_move（已注册 on_interrupt_motion 钩子，运动中可免 barrier 立即打断）；"
                 "可恢复退回保护态用 return_passive（需密码）；"
-                "紧急制动用 emergency_stop（驱动侧免密同步下发、单向锁死需重启 rl_control；注意：经大模型调用时受全身 ACP barrier 约束，实时停机请先 interrupt_motion 或使用遥控器 C 键/物理急停）。"
+                "紧急制动用 emergency_stop（驱动侧免密同步下发、单向锁死需重启 rl_control；注意：经大模型调用时受全身 ACP barrier 约束，实时停机请先 loco.stop_move 或使用遥控器 C 键/物理急停）。"
             ),
             "configSchema": {
                 "type": "object",
@@ -520,9 +524,9 @@ class LocoPlugin:
                 # all 21 joints and must remain exclusive against every other actuator.
                 # Note on ACP barrier: because switch_mode is undeclared (whole-body exclusive),
                 # LLM-originated calls to switch_mode(mode="emergency_stop") still wait behind
-                # pending async actions (e.g. a timed loco.move or speak). To interrupt an in-flight
-                # move immediately, call smart_motion(action="interrupt_motion") first (exempt from
-                # the barrier via x-hooks: on_interrupt_motion) or use physical RC C / physical e-stop.
+                # pending async actions (e.g. a timed loco.move). To interrupt an in-flight
+                # move immediately, call loco(action="stop_move") first (exempt from the barrier
+                # via x-hooks: on_interrupt_motion) or use physical RC C / physical e-stop.
                 # No "actions" filter because parameter is named "mode" (same reason as R1):
                 # only enter_fixed_pose and enter_loco return an action_id.
                 "x-completion": {
@@ -559,7 +563,7 @@ class LocoPlugin:
                     },
                     "emergency_stop": {
                         "params": [],
-                        "description": "紧急阻尼锁死（驱动侧免密无前置校验、单向锁死需重启 rl_control；经 LLM 调用时受全身 ACP barrier 约束，有在途定时运动请先 smart_motion.interrupt_motion 或直接用遥控器 C/物理急停）",
+                        "description": "紧急阻尼锁死（驱动侧免密无前置校验、单向锁死需重启 rl_control；经 LLM 调用时受全身 ACP barrier 约束，有在途定时运动请先 loco.stop_move 或直接用遥控器 C/物理急停）",
                     },
                 },
             },
@@ -1658,7 +1662,7 @@ class LocoPlugin:
     # ── MCP dispatch ─────────────────────────────────────────────────────────
 
     def get_info_snapshot(self) -> dict:
-        """Explicit state accessor (also used by SmartMotionPlugin)."""
+        """Explicit state accessor."""
         snap = self._snapshot()
         with self._move_lock:
             snap["moving"] = self._move_active
@@ -2006,107 +2010,3 @@ class LocoPlugin:
         self._pause_loco_servo("switch_mode.enter_loco")
         self._cancel_active_move(send_zero=True, notify_cancelled=True)
         return self._launch_enter_loco(fsm, int(snap["walk_mode"]))
-
-
-# ── SmartMotionPlugin (unified interrupt hooks) ──────────────────────────────
-
-class SmartMotionPlugin:
-    """Unified interrupt card coordinating loco, loco_servo, and speaker.
-
-    Always performs a *safe balanced stop* (zero velocity + pause streaming + stop audio)
-    and NEVER invokes irreversible emergency_stop damping.
-    """
-
-    PREFIX = "smart_motion"
-    STOP_PRIORITY = 0
-
-    def __init__(
-        self,
-        namespace: str,
-        *,
-        loco_plugin: LocoPlugin | None = None,
-        loco_servo_plugin: Any = None,
-        speaker_plugin: Any = None,
-    ):
-        self._namespace = namespace
-        self._loco = loco_plugin
-        self._loco_servo = loco_servo_plugin
-        self._speaker = speaker_plugin
-
-    def get_tool(self) -> dict:
-        return {
-            "name": "smart_motion",
-            "type": "actuator",
-            "multiInstance": False,
-            "description": "Omni 统一打断控制 — 安全停止行走、暂停速度伺服、停止播报（不触发不可逆急停阻尼）",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["interrupt_motion", "interrupt_speak", "interrupt_all", "status"],
-                        "description": "Action to perform",
-                    },
-                },
-                "required": ["action"],
-                # Deliberately no x-resource (matches G1 & R1): interrupt_motion / interrupt_speak /
-                # interrupt_all are already barrier-exempt via x-hooks: on_interrupt_* (Agent Core
-                # hooks.is_interrupt_binding), while omitting x-resource prevents hooks.notify_resources
-                # from cross-cancelling mouth on on_interrupt_motion or base on on_interrupt_speak.
-                "x-action-params": {
-                    "interrupt_motion": {"params": [], "description": "安全停止当前行走并暂停 loco_servo"},
-                    "interrupt_speak":  {"params": [], "description": "打断当前扬声器播报"},
-                    "interrupt_all":    {"params": [], "description": "同时打断运动和播报"},
-                    "status":           {"params": [], "description": "查询当前运动状态"},
-                },
-                "x-hooks": {
-                    "on_interrupt_motion": {"action": "interrupt_motion"},
-                    "on_interrupt_speak":  {"action": "interrupt_speak"},
-                    "on_interrupt_all":    {"action": "interrupt_all"},
-                },
-            },
-        }
-
-    def start(self) -> None:
-        pass
-
-    def stop(self) -> None:
-        pass
-
-    def dispatch(self, action: str, args: dict) -> dict | None:
-        if action == "start":
-            return {"state": "ready"}
-        if action == "stop":
-            return {"state": "idle"}
-        if action == "info" or action == "status":
-            return {
-                "state": "ready",
-                "namespace": self._namespace,
-                "motion": self._loco.get_info_snapshot() if self._loco else None,
-            }
-        if action == "interrupt_motion":
-            return self._interrupt_motion()
-        if action == "interrupt_speak":
-            return self._interrupt_speak()
-        if action == "interrupt_all":
-            return {
-                "motion": self._interrupt_motion(),
-                "speak": self._interrupt_speak(),
-            }
-        return None
-
-    def _interrupt_motion(self) -> dict:
-        out: dict[str, Any] = {}
-        if self._loco_servo is not None:
-            try:
-                out["loco_servo"] = self._loco_servo.pause_for_handover("smart_motion.interrupt")
-            except Exception as exc:
-                out["loco_servo_error"] = str(exc)
-        if self._loco is not None:
-            out["loco"] = self._loco.stop_walking()
-        return out
-
-    def _interrupt_speak(self) -> dict:
-        if self._speaker is not None:
-            return self._speaker.clear_playback()
-        return {"cleared": False, "reason": "no speaker plugin"}

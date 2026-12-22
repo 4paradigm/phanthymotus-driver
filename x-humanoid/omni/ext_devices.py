@@ -28,8 +28,7 @@ from typing import Any
 import numpy as np
 
 
-from audio_devices import _is_hub_audio_line
-
+_HUB_MARKERS = ("controller hub", "usb2 controller hub", "0424:724a")
 TARGET_PCM_BYTES = 1024  # 512 int16 samples @ 16 kHz mono (ASR VAD minimum)
 _FOURCC_PRIORITY = ("MJPG", "H264", "YUYV")
 _DEFAULT_RESOLUTIONS = ("640x480", "1280x720", "1920x1080")
@@ -42,7 +41,7 @@ def _sanitize_instance_id(instance_id: str) -> str:
 
 def _is_hub_digital_audio(desc: str) -> bool:
     low = (desc or "").lower()
-    return _is_hub_audio_line(low) or ("usb2" in low and "hub" in low)
+    return any(m in low for m in _HUB_MARKERS) or ("usb2" in low and "hub" in low)
 
 
 def enumerate_ext_mics() -> list[dict[str, Any]]:
@@ -331,16 +330,10 @@ class ExtMicPlugin(_BaseExtDevicePlugin):
             "type": "sensor",
             "multiInstance": True,
             "description": "外接 USB 麦克风音频流（支持可选接口与热插拔检测，16kHz mono PCM，每包 ≥1024B，兼容 Perception ASR）",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["start", "stop", "info", "detect"],
-                        "description": "start / stop / info / detect（刷新外接音频设备列表）",
-                    },
-                },
-            },
+            # 'detect' is dispatched internally via configSchema's x-options-action
+            # (settings dialog "检测" button) and intentionally omitted from inputSchema
+            # so Canvas renders ext_mic as a pure sensor card without an Execute dropdown.
+            "inputSchema": {"type": "object", "properties": {}},
             "configSchema": {
                 "type": "object",
                 "properties": {
@@ -609,16 +602,10 @@ class ExtCameraPlugin(_BaseExtDevicePlugin):
             "type": "sensor",
             "multiInstance": True,
             "description": "外接 USB/UVC 摄像头多实例图像流（支持接口/分辨率/像素格式/帧率设置与热插拔检测，输出 image/jpeg）",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["start", "stop", "info", "detect"],
-                        "description": "start / stop / info / detect（刷新外接摄像头列表）",
-                    },
-                },
-            },
+            # 'detect' is dispatched internally via configSchema's x-options-action
+            # (settings dialog "检测" button) and intentionally omitted from inputSchema
+            # so Canvas renders ext_camera as a pure sensor card without an Execute dropdown.
+            "inputSchema": {"type": "object", "properties": {}},
             "configSchema": {
                 "type": "object",
                 "properties": {

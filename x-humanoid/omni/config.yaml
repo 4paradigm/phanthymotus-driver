@@ -129,19 +129,6 @@ plugins:
     footprint_height: 1.40
     footprint_source: "estimate"
 
-  smart_motion:
-    enabled: true
-
-  light:
-    enabled: true
-    topic: "/power/ctrl"
-    default_duration_s: 5.0
-
-  speaker:
-    enabled: true
-    sample_rate: 16000
-    channels: 1
-
   lidar:
     enabled: true
     # Livox Mid-360s ROS2 topic when livox_mid360s.service is running

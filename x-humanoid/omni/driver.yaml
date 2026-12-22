@@ -6,7 +6,7 @@ hardware_model: "omni"
 image_name: omni
 port: 15753
 mcp_url: "http://localhost:15753/mcp"
-description: "X-humanoid Omni (天骄 / Omni-Ultra 21DOF) — 运动控制(loco/switch_mode/loco_servo) + 统一打断(smart_motion) + 电源板状态灯(light) + 21关节骨架与URDF + IMU/姿态/电池/电机/电源板/遥控器状态 + 本体RealSense RGB/深度(camera_rgb/camera_depth) + Livox雷达点云 + 可配置外接麦克风/摄像头/扬声器"
+description: "X-humanoid Omni (天骄 / Omni-Ultra 21DOF) — 运动控制(loco/switch_mode/loco_servo) + 21关节骨架与URDF + IMU/姿态/电池/电机/电源板/遥控器状态 + 本体RealSense RGB/深度(camera_rgb/camera_depth) + Livox雷达点云 + 可配置外接麦克风/摄像头"
 build_context_extras:
   - ../../common
 # Cards this bundle exposes, kept in sync with config.yaml's `plugins.*.enabled`.
@@ -23,9 +23,6 @@ cards:
   - { name: loco,           type: actuator }
   - { name: switch_mode,    type: actuator }
   - { name: loco_servo,     type: actuator }
-  - { name: smart_motion,   type: actuator }
-  - { name: light,          type: actuator }
-  - { name: speaker,        type: actuator }
   - { name: lidar_cloud,    type: sensor }
   - { name: camera_rgb,     type: sensor }
   - { name: camera_depth,   type: sensor }

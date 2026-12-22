@@ -137,18 +137,6 @@ class OmniDeviceBundle:
             self._plugins.append(loco_servo_plugin)
             print("[bundle] OmniLocoServoPlugin loaded (dry_run default)", flush=True)
 
-        if plugins_cfg.get("light", {}).get("enabled", True):
-            from light import LightPlugin
-            self._plugins.append(LightPlugin(plugins_cfg["light"], namespace, ros2))
-            print("[bundle] LightPlugin loaded", flush=True)
-
-        speaker_plugin = None
-        if plugins_cfg.get("speaker", {}).get("enabled", True):
-            from audio_devices import SpeakerPlugin
-            speaker_plugin = SpeakerPlugin(plugins_cfg["speaker"], namespace, ros2)
-            self._plugins.append(speaker_plugin)
-            print("[bundle] SpeakerPlugin loaded", flush=True)
-
         if plugins_cfg.get("lidar", {}).get("enabled", True):
             from omni_state import LidarPlugin
             self._plugins.append(LidarPlugin(plugins_cfg["lidar"], namespace, ros2))
@@ -168,17 +156,6 @@ class OmniDeviceBundle:
             from ext_devices import ExtCameraPlugin
             self._plugins.append(ExtCameraPlugin(plugins_cfg["ext_camera"], namespace, ros2))
             print("[bundle] ExtCameraPlugin loaded (multiInstance)", flush=True)
-
-        # SmartMotion placed last so it receives references to loco, loco_servo, speaker
-        if plugins_cfg.get("smart_motion", {}).get("enabled", True):
-            from loco import SmartMotionPlugin
-            self._plugins.append(SmartMotionPlugin(
-                namespace,
-                loco_plugin=loco_plugin,
-                loco_servo_plugin=loco_servo_plugin,
-                speaker_plugin=speaker_plugin,
-            ))
-            print("[bundle] SmartMotionPlugin loaded", flush=True)
 
         # Static tool-name -> (plugin, tool_type) index so dispatch() is O(1)
         # without rebuilding tool schema dicts on every call.
