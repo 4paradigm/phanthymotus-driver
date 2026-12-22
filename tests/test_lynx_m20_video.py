@@ -58,7 +58,8 @@ class VideoTests(unittest.TestCase):
                          definition["topic_out"])
         self.assertNotIn("snapshot", definition["inputSchema"]["properties"]["action"]["enum"])
         card.client.request = Mock()
-        self.assertIsNone(card.dispatch("snapshot", {}))
+        with self.assertRaises(ValueError):
+            card.dispatch("snapshot", {})
         card.client.request.assert_not_called()
 
     def card(self):
@@ -116,7 +117,7 @@ class VideoTests(unittest.TestCase):
         self.assertNotIn("rtsp://", " ".join(command))
         self.assertEqual("p@ss'word", json.loads(manifest[0])["credentials"][1])
         self.assertIsNotNone(spawn.call_args.kwargs["stderr"])
-        self.assertEqual("--decode", command[-1])
+        self.assertTrue(command[-1].endswith("hikvision_video.py"))
 
     def test_latest_frame_slot_is_bounded(self):
         process = Mock()
