@@ -14,7 +14,6 @@ build_context_extras:
 # Pro also registers odometry (raw pose) and navigation.
 cards:
   - { name: state,                 type: sensor }
-  - { name: motion_info,           type: sensor }
   - { name: odom,                  type: sensor }
   - { name: imu,                   type: sensor }
   - { name: lidar,                 type: sensor }
@@ -23,14 +22,12 @@ cards:
   - { name: charge_status,         type: sensor }
   - { name: gps,                   type: sensor }
   - { name: joints,                type: sensor }
+  - { name: model,                 type: resource }
   - { name: camera_front,          type: sensor }
   - { name: camera_rear,           type: sensor }
   - { name: native_motion_status,  type: sensor }
   - { name: native_device_status,  type: sensor }
   - { name: native_basic_status,   type: sensor }
-  - { name: errors,                type: sensor }
-  - { name: capabilities,          type: sensor }
-  - { name: ros_graph,             type: sensor }
   - { name: motion_events,         type: sensor }
   - { name: motion,                type: actuator }
   - { name: charging,              type: actuator }

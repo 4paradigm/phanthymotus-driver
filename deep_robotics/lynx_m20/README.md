@@ -27,7 +27,7 @@ Standard 和 Pro 的雷达卡都以 `sensor/pointcloud` 发布，每帧最多 10
 
 M20 Pro 需要在 **GOS** 的雷达驱动配置 `/opt/robot/share/node_driver/config/config.yaml` 中启用 `send_separately: true`。确认 `rsdriver.service` 已加载该配置，前雷达 `lidar` 订阅 `/LIDAR/POINTS`，后雷达 `lidar_rear` 订阅 `/LIDAR/POINTS2`。合流时无法可靠区分两颗雷达，驱动不会把一路数据复制到两张卡上。
 
-`state` 每秒推送一次。连续 3 秒没有有效新帧时雷达标记为 `stale`，源时钟回退后需观察到新时间戳继续递增才恢复。独立 `motion_info` 保留厂商的 `payload` 字段，聚合摘要仅省略零载荷。非有限浮点值统一显示为 `null`。
+`state` 每秒推送一次。连续 3 秒没有有效新帧时雷达标记为 `stale`，源时钟回退后需观察到新时间戳继续递增才恢复。`/MOTION_INFO` 由聚合状态、运动反馈和 `odom` 共用一个内部订阅，不注册独立的 `motion_info` 卡。聚合摘要省略零载荷。非有限浮点值统一显示为 `null`。
 
 若 `stream_status` 报告 `publish_error`，可查询 `state.publish_errors` 定位失败的话题。单路发布成功后自动清除该路错误。Core 发布进程异常退出时驱动停止并由 Compose 的 `restart: always` 重启。
 
@@ -43,13 +43,16 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
-- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
+- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池和温度（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
+- `imu` 将 `/IMU` 的姿态、角速度和线加速度等字段以 `data/json` 发布到 `/<ns>/lynx_m20/imu`。
+- **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
+- 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
 - 三张原生状态卡只读心跳缓存的 `1002/4`、`1002/5`、`1002/6` 原协议报文，无独立输出端口。满 3 秒后查询返回 `stale`。聚合快照 `state.basic_server.reports` 保留最后一次有效报文，`stale_reports` 列出过期的上报键。错误或全空上报立即清除对应报文，并记入 `report_errors`。单次响应超时保留缓存，连续两次超时或 TCP 断开时清空缓存，下一次请求重连并等待新上报。
 - 前后相机默认启用，可通过 `config.yaml` 的 `camera_front.enabled` 和 `camera_rear.enabled` 分别关闭。禁用后不注册该卡及其发布器。启用的相机在卡片启动时才拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。编码上限为 30 FPS，低帧率输入不补帧。等首帧时返回 `loading`，重复启动不延长等待时间。断流后自动重连。停止时工作线程尚未退出会返回 `state=stopping` 和 `stream_state=stopping`。
 - 相机 `info` 在启动前即可返回 `motus.camera/1` 声明。视场角未标定，`half_fov_rad` 为 `null`，`source` 为 `unknown`。`info.power_on` 表示电源状态，缺少有效上报时为 `null`。
 - **Standard 和 Pro** 均提供 `odom` 速度卡，复用 `/MOTION_INFO` 订阅（[官方标称 20 Hz](https://developer.deeprobotics.cn/docs/m20/guide/communication/ros2-dds/)），按 10 Hz 输出 `/<ns>/lynx_m20/state/odom`（`motus.odom/1`）。每 100 ms 对前向、侧向速度（m/s）和偏航角速度（rad/s）分别取均值，未测轴为 `null`，空窗口不发消息。`vendor.samples` 记录有效帧数。速度流独立于 `/ODOM`，状态见 `state.stream_status.odom`。
 - 速度流使用窗口内最后一条有效帧的时间。机器人时间超出偏差范围、晚于接收时间或缺失时，回退到该帧的接收时间。`vendor.stamp_source` 在每个样本中记录实际采用的 `robot` 或 `received` 来源。由于来源可能逐帧回退，`info.odom_interface` 不声明固定的 `timing.stamp_source`。
-- **仅 Pro** 注册原始位姿卡 `odometry` 和导航卡 `navigation`。`odometry` 将本体 `/ODOM` 转发到 Core 域 42 的 `/<ns>/lynx_m20/odometry`（`data/odometry`），状态见 `state.stream_status.odometry`。仅 Pro 的速度样本附带 `vendor.localization`。定位上报异常时，`report_state` 标明原因，定位码和置信度置空，速度照常发布。
+- **仅 Pro** 注册原始位姿卡 `odometry` 和导航卡 `navigation`。后者支持定位初始化、单点导航、取消和状态查询。`odometry` 将本体 `/ODOM` 转发到 Core 域 42 的 `/<ns>/lynx_m20/odometry`（`data/odometry`），状态见 `state.stream_status.odometry`。仅 Pro 的速度样本附带 `vendor.localization`。定位上报异常时，`report_state` 标明原因，定位码和置信度置空，速度照常发布。
 
 ### 原生状态与 ROS 数据来源
 
@@ -89,7 +92,9 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 在 M20 Pro 上使用提交 `78cb6635` 的驱动，通过 Agent Core 监控 WebSocket 只读采样 10 秒，前后雷达各收到 101 帧，每帧 10,000 个有效点，状态收到 11 帧。统计可能包含连接时的缓存帧。该结果仅覆盖当时的传感器数据流，后续退出和故障恢复修改需单独验证。
 
-当前合并版本尚待真机回归，Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+已在静止的 M20 Pro 实机上只读订阅 `/JOINTS_DATA` 和 `/IMU`。采集到的关节数据已在开发机回放，验证每帧能转换为完整的 16 关节骨架数据。另用官方 [SDK 编码公式](https://github.com/DeepRoboticsLab/sdk_deploy/blob/aebe93a7db39ecfec01af40ba269b8456b733d94/src/M20_sdk_deploy/interface/robot/simulation/mujoco_simulation_ros2.py) 和 [URDF](https://github.com/DeepRoboticsLab/deep_robotics_model/blob/d87167d022441480821c5b952781b51ff7521b4c/M20/urdf/M20.urdf) 离线核对了关节顺序、轴方向和零点偏移。
+
+当前合并版本尚待真机回归，骨架与实机动态同步、Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
 ## Battery
 

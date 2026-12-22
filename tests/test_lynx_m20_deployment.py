@@ -69,6 +69,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual("local", svc["logging"]["driver"])
         dockerfile = (DRIVER / "Dockerfile").read_text()
         self.assertIn("domain_bridge.py", dockerfile)
+        self.assertIn("m20_model.py", dockerfile)
+        self.assertIn("COPY resource/ /work/deep_robotics/lynx_m20/resource/", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
         self.assertIn("odom.py", dockerfile)
@@ -144,13 +146,15 @@ class DeploymentTests(unittest.TestCase):
 
 
 class RuntimeIntegrationTests(unittest.TestCase):
-    def test_factory_retains_manifest_and_pro_capabilities(self):
+    def test_factory_matches_manifest_and_variant_topics(self):
         from common.odom import parse_interface
         from common.vendor_runtime import DriverBundle
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
+        removed = {"motion_info", "errors", "capabilities", "ros_graph"}
+        self.assertTrue(expected.isdisjoint(removed))
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
@@ -179,10 +183,6 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation"} if variant == "pro" else set()
                         self.assertCountEqual((expected | extra) - {disabled}, [card["name"] for card in cards])
-                        capabilities = bundle.dispatch("capabilities", {})
-                        self.assertIn("odom", capabilities["standard"])
-                        self.assertCountEqual(extra | {"localization"} if variant == "pro" else set(),
-                                              capabilities["pro_only_enabled"])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         base = "/lynx_m20/lynx_m20"
@@ -195,7 +195,19 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertNotIn("odom", nodes.streams)
                         self.assertIn("odom", nodes.derived_streams)
                         self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
-                        self.assertEqual(f"{base}/motion_info", nodes.streams["motion_info"]["topic"])
+                        self.assertTrue(set(topics).isdisjoint(f"{base}/{name}" for name in removed))
+                        self.assertIsNone(nodes.streams["motion_info"]["topic"])
+                        self.assertNotIn(f"{base}/joints", topics)
+                        self.assertIn("urdf", bundle.dispatch("model", {}))
+                        by_name = {card["name"]: card for card in cards}
+                        for name, path, fmt in (("joints", "state/joints", "sensor/skeleton"), ("imu", "imu", "data/json")):
+                            topic = f"{base}/{path}"
+                            self.assertEqual(1, topics.count(topic))
+                            self.assertEqual([{"topic": topic, "format": fmt}], by_name[name]["topic_out"])
+                            for action, state in (("info", "ready"), ("start", "running"), ("stop", "idle")):
+                                reply = bundle.dispatch(name, {"action": action})
+                                self.assertEqual(state, reply["state"])
+                                self.assertEqual(by_name[name]["topic_out"], reply["topic_out"])
                         port = {"topic": f"{base}/state/odom", "format": "state/odom"}
                         subscriptions = [call.args[1] for call in robot.create_subscription.call_args_list]
                         self.assertEqual(1, subscriptions.count("/MOTION_INFO"))
@@ -227,7 +239,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 core.destroy_node.assert_called_once()
 
     def test_startup_failure_cleans_up_without_sending_stop_command(self):
-        nodes = Mock(is_pro=True, streams={"motion_info": {"robot_topic": "/MOTION_INFO"}})
+        nodes = Mock(is_pro=True, streams={"motion_info": {"robot_topic": "/MOTION_INFO", "topic": None}},
+                     derived_streams={})
         nodes.core.start.side_effect = RuntimeError("worker unavailable")
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes), patch.dict(
                 sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {})),

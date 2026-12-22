@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import struct
 import sys
@@ -166,7 +167,7 @@ class LynxM20ContractTests(unittest.TestCase):
         class FakeStateNodes:
             state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
             streams = {
-                "motion_info": {"robot_topic": "/MOTION_INFO", "topic": "/host/lynx_m20/motion_info", "format": "data/json"},
+                "joints": {"robot_topic": "/JOINTS_DATA", "topic": "/host/lynx_m20/state/joints", "format": "sensor/skeleton"},
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
                 "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
             }
@@ -177,7 +178,7 @@ class LynxM20ContractTests(unittest.TestCase):
             for definition in plugin.get_tools()
             if "topic_out" in definition
         }
-        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud"}
+        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "sensor/skeleton"}
 
         for topic_out in static_topics.values():
             for output in topic_out:
@@ -276,6 +277,35 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertNotIn('("imu", Imu, "/IMU", "data/imu"', source)
         self.assertIn('("imu", Imu, "/IMU", "data/json"', source)
         self.assertIn("core_msg_type = String if as_json else msg_type", source)
+
+    def test_joint_mapping_matches_urdf_and_sdk_angles(self):
+        import xml.etree.ElementTree as ET
+
+        urdf = m20.M20StatePlugin(SimpleNamespace(streams={})).dispatch("model", {"_tool_name": "model"})["urdf"]
+        names = [joint.get("name") for joint in ET.fromstring(urdf).findall("joint")]
+        encoded = (20, -290, 48, 370, -19, -69, 313, 380, -18, 292, -46, 390, 17, 67, -315, 400)
+        angles = (-5, -61, 112, 370, 6, -62, 113, -380, -7, 63, -114, 390, 8, 64, -115, -400)
+        raw = [{"name": list(str(i).encode().ljust(4, b"\0")), "data_id": 15 - i, "position": math.radians(q)}
+               for i, q in enumerate(encoded)]
+        blank = [dict(row, name=[32] * 4, data_id=0) for row in raw]
+        zero_based = [dict(row, data_id=i) for i, row in enumerate(blank)]
+        one_based = [dict(row, data_id=i) for i, row in enumerate(blank, 1)]
+        for rows in (raw[::-1], blank, zero_based[::-1], one_based[::-1]):
+            frame = m20._joint_frame({"data": {"joints_data": rows}})
+            self.assertEqual(16, frame["joint_count"])
+            self.assertEqual(names, [joint["name"] for joint in frame["joints"]])
+            for joint, angle in zip(frame["joints"], angles):
+                self.assertAlmostEqual(angle, math.degrees(joint["q"]))
+        for rows in (blank[:-1], one_based[:-1] + [one_based[-2]], [raw[0], *blank[1:]]):
+            joints = m20._joint_frame({"data": {"joints_data": rows}})["joints"]
+            self.assertTrue(all(j["q"] is None for j in joints[1:]))
+
+    def test_joint_names_take_priority_over_motor_ids(self):
+        rows = [{"name": list(b"FLWH"), "position": 4}, {"name": "fr_wh_joint", "position": 2},
+                {"name": [256], "data_id": 11, "position": 6}, {"name": "HR_WHEEL_JOINT", "position": 8},
+                {"data_id": 3, "position": 42}]
+        joints = m20._joint_frame({"data": {"joints_data": rows}})["joints"]
+        self.assertEqual([4, -2, None, -8], [joint["q"] for joint in joints[3::4]])
 
     def test_motion_events_separate_request_acceptance_from_feedback(self):
         nodes = FakeNodes()
@@ -407,6 +437,8 @@ class LynxM20ContractTests(unittest.TestCase):
                    m20.M20ProNavigationPlugin(nodes)]
         bundle = DriverBundle(plugins)
         for definition in bundle.get_all_tools():
+            if definition["type"] == "resource":
+                continue
             name = definition["name"]
             with self.subTest(card=name):
                 nodes.reset_mock()
@@ -535,42 +567,68 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             status = self.nodes.lidar_status("lidar")
             self.assertEqual(("invalid", 1.0), (status["state"], status["age_s"]))
 
-    def test_motion_json_keeps_payload_and_normalizes_nonfinite_values(self):
-        pub = Mock()
+    def test_joint_stream_recovers_from_invalid_frames(self):
+        nodes = self.nodes
+        nodes._joint_drops = 0
+        nodes._joint_invalid = False
+        nodes.streams["joints"] = dict(topic="/skeleton", robot_topic="/JOINTS_DATA")
+        skeleton = Mock()
+        receive = nodes._callback("joints", skeleton, string_type=SimpleNamespace)
+        with patch("builtins.print") as log:
+            receive({})
+            receive({"data": {"joints_data": [{"data_id": 3, "position": 1}]}})
+            log.assert_called_once()
+        skeleton.publish.assert_not_called()
+        self.assertEqual("invalid", nodes.snapshot()["stream_status"]["joints"]["state"])
+        for position in (0.3, 0.4):
+            knee = {"name": "2", "position": position, "velocity": 0.5, "torque": -0.25, "motion_temp": 34}
+            msg = {"data": {"joints_data": [knee, {"name": "1", "position": "bad"}]}}
+            receive(msg)
+            self.assertEqual(msg, nodes.values["joints"])
+            joints = json.loads(skeleton.publish.call_args.args[0].data)["joints"]
+            self.assertIsNone(joints[1]["q"])
+            self.assertAlmostEqual(math.radians(160) - position, joints[2]["q"])
+            self.assertEqual((-0.5, 0.25, 34), (joints[2]["dq"], joints[2]["tau"], joints[2]["temperature"]))
+        skeleton.publish.side_effect = RuntimeError()
+        receive(msg)
+        skeleton.publish.side_effect = None
+        self.assertEqual("publish_error", nodes.snapshot()["stream_status"]["joints"]["state"])
+        receive(msg)
+        self.assertEqual("fresh", nodes.snapshot()["stream_status"]["joints"]["state"])
+        status = nodes._stream_status("joints", time.monotonic(), {"/skeleton": "failed"})
+        self.assertEqual("publish_error", status["state"])
+
+    def test_state_omits_zero_payload_and_normalizes_nonfinite_values(self):
         self.nodes.odom = None
         self.nodes._last_motion_state = self.nodes._last_gait = None
-        receive = self.nodes._callback("motion_info", pub, as_json=True, string_type=SimpleNamespace)
+        receive = self.nodes._callback("motion_info", None)
         for load in (0.0, 6.25):
             receive({"data": {"payload": load, "vel_x": float("nan")}})
-            wire = json.loads(pub.publish.call_args.args[0].data)
-            self.assertEqual({"payload": load, "vel_x": None}, wire["data"])
             cached = self.nodes.snapshot()["motion_info"]["data"]
             self.assertIsNone(cached["vel_x"])
             self.assertEqual(load or None, cached.get("payload"))
+            self.assertEqual(load, self.nodes.values["motion_info"]["data"]["payload"])
 
     def _attach_odom(self, *, is_pro=False):
         nodes = self.nodes
         nodes.is_pro = is_pro
-        nodes.derived_streams = {}
-        nodes.streams["motion_info"] = {"topic": "/core/motion_info", "robot_topic": "/MOTION_INFO"}
+        nodes.streams["motion_info"] = {"topic": None, "robot_topic": "/MOTION_INFO"}
         nodes.core.create_publisher = Mock()
         with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}):
             nodes.odom = m20.M20OdomPlugin(nodes, "core")
         period, flush = nodes.robot.create_timer.call_args.args
         self.assertEqual(0.1, period)
-        return flush
+        return nodes._callback("motion_info", None), flush
 
     def test_standard_odom_averages_valid_axes_without_localization(self):
-        nodes, source = self.nodes, Mock()
+        nodes = self.nodes
         nodes.native.localization = Mock()
-        flush = self._attach_odom()
-        receive = nodes._callback("motion_info", source, as_json=True, string_type=SimpleNamespace)
+        receive, flush = self._attach_odom()
         receive({"data": {"vel_x": True, "vel_y": float("nan")}})
         flush()
         nodes.odom.publisher.publish.assert_not_called()
         receive({"data": {"vel_x": 1, "vel_y": -2, "vel_yaw": False}})
         receive({"data": {"vel_x": 3, "vel_y": float("inf"), "vel_yaw": 0}})
-        self.assertEqual(3, source.publish.call_count)
         nodes.odom.publisher.publish.assert_not_called()
         flush()
         flush()
@@ -587,15 +645,13 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         from common.odom import is_fresh
 
         nodes = self.nodes
-        flush = self._attach_odom()
-        source = Mock()
-        receive = nodes._callback("motion_info", source, as_json=True, string_type=SimpleNamespace)
+        receive, flush = self._attach_odom()
         now = 1_800_000_000_000
         for sec, offset, origin in ((0, 0, "received"), (5, 0, "received"),
                                     (1_799_999_999, -1000, "robot"), (1_800_000_001, 0, "received")):
             with patch.object(time, "time_ns", return_value=now * 1_000_000) as clock:
-                source.publish.side_effect = lambda _: setattr(clock, "return_value", (now + 4500) * 1_000_000)
                 receive({"header": {"stamp": {"sec": sec}}, "data": {"vel_x": 0}})
+                clock.return_value = (now + 4500) * 1_000_000
                 flush()
             sample = nodes.values["odom"]
             self.assertEqual((now + offset, origin), (sample["stamp_ms"], sample["vendor"]["stamp_source"]))
@@ -606,31 +662,32 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
                 self.assertEqual(-1000, sample["vendor"]["stamp_skew_ms"])
                 self.assertTrue(sample["vendor"]["stamp_reason"])
 
-    def test_motion_and_odom_publish_failures_are_independent(self):
-        nodes, source = self.nodes, Mock()
-        flush = self._attach_odom()
+    def test_odom_publish_failure_preserves_motion_feedback_and_recovers(self):
+        nodes = self.nodes
+        receive, flush = self._attach_odom()
         nodes.publish_motion_event = Mock()
         nodes._last_motion_state = None
-        receive = nodes._callback("motion_info", source, as_json=True, string_type=SimpleNamespace)
-        source.publish.side_effect = [RuntimeError("queue failed"), None]
-        nodes.odom.publisher.publish.side_effect = [None, RuntimeError("queue failed")]
+        nodes.odom.publisher.publish.side_effect = [None, RuntimeError("queue failed"), None]
         receive({"data": {"vel_x": 0.25, "motion_state": {"state": 4}}})
         flush()
-        self.assertEqual("queue failed", nodes.snapshot()["stream_status"]["motion_info"]["error"])
-        self.assertEqual(0.25, nodes.values["motion_info"]["data"]["vel_x"])
-        self.assertEqual(0.25, nodes.values["odom"]["twist"][0])
         receive({"data": {"vel_x": 0, "motion_state": {"state": 0}}})
         flush()
         status = nodes.snapshot()["stream_status"]
         self.assertEqual("fresh", status["motion_info"]["state"])
         self.assertEqual("publish_error", status["odom"]["state"])
+        self.assertEqual("queue failed", status["odom"]["error"])
+        self.assertEqual(0, nodes.values["motion_info"]["data"]["vel_x"])
+        self.assertEqual(0.25, nodes.values["odom"]["twist"][0])
         self.assertEqual(2, nodes.publish_motion_event.call_count)
+        receive({"data": {"vel_x": 0}})
+        flush()
+        self.assertEqual("fresh", nodes.snapshot()["stream_status"]["odom"]["state"])
+        self.assertEqual(0, nodes.values["odom"]["twist"][0])
 
     def test_bad_localization_never_interrupts_motion_odometry(self):
         nodes = self.nodes
-        flush = self._attach_odom(is_pro=True)
+        receive, flush = self._attach_odom(is_pro=True)
         nodes.streams["odometry"] = {"robot_topic": "/ODOM", "topic": "/core/odometry", "format": "data/odometry"}
-        receive = nodes._callback("motion_info", Mock(), as_json=True, string_type=SimpleNamespace)
         valid = {"LocationStatus": {"Location": 1, "Confidence": 0.0}}
         nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 7, "Items": valid}})
         receive({"data": {"vel_x": 0}})
