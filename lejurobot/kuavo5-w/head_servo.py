@@ -1,4 +1,10 @@
-"""Kuavo 5-W: bounded head twist -> absolute ROS1 yaw/pitch targets."""
+"""Kuavo 5-W (classic v63, 20 joints): bounded head twist -> absolute ROS1 targets.
+
+Verified public profile: kuavo_msgs/robotHeadMotionData is [yaw, pitch] in
+degrees; /sensors_data_raw joint_q[18:20] is the same order in radians.
+URDF zhead_1_joint is +Z (yaw positive left), zhead_2_joint is +Y (positive
+pitch points the face down).  MaxA/MaxB are different hardware profiles.
+"""
 import json
 import math
 import re
@@ -11,13 +17,17 @@ from common.control import ControlSink
 HZ = 15
 WATCHDOG_MS = 300
 MAX_AGE = .15
-SOFT_DEG = (20., 15.)  # yaw, raw pitch; commissioning values, not motor ratings
+# v63 kuavo.json min/max_joint_position_limits gives yaw [-30, 30] and raw pitch
+# [-25, 25] degrees.  SOURCE bounds the generated position target; HARD bounds
+# the actual feedback.  These are commissioning guards, not motor ratings.
+SOURCE_DEG = (30., 25.)
+SOFT_DEG = (20., 15.)
 LEAD_DEG = 2.
 
 
 def build_descriptor():
     return {'control_interface': 'motus.control/1', 'mode': 'twist', 'dof': 6,
-            'joint_names': ['vx', 'vy', 'vz', 'wx', 'wy', 'wz'], 'frame': 'head_link',
+            'joint_names': ['vx', 'vy', 'vz', 'wx', 'wy', 'wz'], 'frame': 'zhead_1_link',
             'units': {'linear': 'm/s', 'angular': 'rad/s', 'time': 's'},
             'limits': {'lower': [0., 0., 0., 0., -.15, -.2],
                        'upper': [0., 0., 0., 0., .15, .2], 'zero_immediate': True,
@@ -40,11 +50,16 @@ class HeadServo:
         self.latest = self.target = self.previous = None
         self.last_error = self.last = None
         self.applied = 0
+        self.actual = None
+        self.actual_age = None
+        self.counts = {name: 0 for name in (
+            'received', 'accepted', 'rejected', 'dropped', 'blocked',
+            'published', 'holds', 'publish_errors')}
 
     def tool(self):
         dry = {'type': 'boolean', 'default': True, 'description': '空跑：只计算目标，不发头部指令'}
         return {'name': 'head_servo', 'type': 'actuator', 'multiInstance': False,
-                'description': '乐聚头部跟随。yaw ±20°、pitch ±15°；默认空跑，断流按反馈保持。手动摆头前先暂停。',
+                'description': '乐聚 Kuavo 5-W v63 头部跟随。yaw ±20°、原始pitch ±15°；默认空跑（可在软件暂停时验证目标），真机输出要求控制器已使能。手动摆头前先暂停。',
                 'topic_in': [{'format': 'control/head_velocity', 'desc': 'wy 低头为正，wz 左转为正，rad/s'}],
                 'configSchema': {'type': 'object', 'properties': {'dry_run': dry}},
                 'inputSchema': {'type': 'object', 'required': ['action'],
@@ -65,7 +80,9 @@ class HeadServo:
                     'dry_run': self.dry_run, 'owner': 'head_servo' if self.reserved() else None,
                     'topic_in': [{'topic': self.topic, 'format': 'control/head_velocity'}] if self.topic else [],
                     'control_interface': build_descriptor(), 'target_deg': self.target,
-                    'applied': self.applied, 'last': self.last, 'last_error': self.last_error,
+                    'actual_deg': self.actual, 'feedback_age_s': self.actual_age,
+                    'applied': self.applied, 'counts': dict(self.counts),
+                    'last': self.last, 'last_error': self.last_error,
                     'hold_unconfirmed': self.paused and self.moving}
 
     def _session(self, dry):
@@ -74,7 +91,19 @@ class HeadServo:
         if 'head' in self.bundle.tracker._active or self.bundle._transition is not None:
             raise RuntimeError('head or control preparation busy')
         if not dry:
-            self._ready()
+            try:
+                self._ready()
+            except Exception as exc:
+                raise RuntimeError(
+                    'live head_servo requires confirmed enabled BaseArm control '
+                    'and fresh feedback; prepare/enable with an existing motion '
+                    f'action first, or use dry_run=true ({exc})') from exc
+        else:
+            # Dry-run reads feedback and computes targets but never publishes or
+            # enables.  It must therefore remain usable in the normal software
+            # pause state (the previous unconditional _ready() made the default
+            # dry-run unusable there and reserved head against manual centring).
+            self._feedback_ready()
         self.connection = self.bundle.ros1.connection
         self.sink = ControlSink(build_descriptor(), self._apply, on_watchdog=self._hold,
                                 on_abort=self._hold, hold_on_command_expiry=True,
@@ -159,18 +188,35 @@ class HeadServo:
         try:
             frame = json.loads(msg.data)
         except (ValueError, RecursionError):
+            with self.lock:
+                self.counts['received'] += 1
+                self.counts['rejected'] += 1
+                self.last_error = 'invalid JSON frame'
             return
         with self.lock:
+            if self.subscription is not None and generation == self.generation:
+                self.counts['received'] += 1
             if not self.paused and generation == self.generation and isinstance(frame, dict):
                 self.latest = frame
+            elif not isinstance(frame, dict):
+                self.counts['rejected'] += 1
+                self.last_error = 'control frame must be a JSON object'
 
     def _feedback(self):
         q, captured, _ = self.bundle.sensors.joint_positions()
-        if len(q) != 20 or not 0 <= time.monotonic() - captured <= MAX_AGE:
+        age = time.monotonic() - captured
+        if len(q) != 20 or not 0 <= age <= MAX_AGE:
             raise RuntimeError('missing or stale head feedback')
         actual = [math.degrees(v) for v in q[18:20]]
-        if not all(abs(v) <= limit for v, limit in zip(actual, (30., 25.))):
+        if not all(math.isfinite(v) and abs(v) <= limit for v, limit in zip(actual, SOURCE_DEG)):
             raise RuntimeError('invalid head feedback')
+        self.actual, self.actual_age = actual, age
+        return actual
+
+    def _feedback_ready(self):
+        actual = self._feedback()
+        if any(abs(v) > limit for v, limit in zip(actual, SOFT_DEG)):
+            raise RuntimeError('head outside servo limits; centre with head first')
         return actual
 
     def _ready(self):
@@ -178,20 +224,18 @@ class HeadServo:
         if reason:
             raise RuntimeError(reason)
         self.bundle.state.require_motion((3,))
-        actual = self._feedback()
-        if any(abs(v) > limit for v, limit in zip(actual, SOFT_DEG)):
-            raise RuntimeError('head outside servo limits; centre with head first')
-        return actual
+        return self._feedback_ready()
 
     def _publish(self, angles):
         if self.bundle.ros1.connection != self.connection:
             raise ConnectionError('head connection changed')
         self.bundle.ros1.publish('/robot_head_motion_data', 'kuavo_msgs/robotHeadMotionData',
                                  {'joint_data': angles})
+        self.counts['published'] += 1
 
     def _apply(self, values, _gripper=None):
         if not any(values):
-            self._hold()
+            self._hold('zero')
             return
         now = time.monotonic()
         dt = 1/HZ if self.previous is None else min(now - self.previous, .1)
@@ -208,23 +252,27 @@ class HeadServo:
         self.target = target
         self.applied += 1
 
-    def _hold(self):
+    def _hold(self, source='expiry/watchdog'):
         if self.moving:
             self.bundle.zero_head()
             self.bundle.state.require_motion((3,))
             self._publish(self._feedback())
             self.moving = False
+            self.counts['holds'] += 1
+            self.last = {'verdict': 'HOLD', 'reason': source}
         self.previous = self.target = None
         self.sink.rebase([0.] * 6)
 
-    def interrupt(self):
+    def interrupt(self, source='interrupt'):
         # Called under tracker.lock, including whole-body stop and shutdown.
         self.paused, self.latest = True, None
         if self.sink is not None:
             try:
-                self._hold()
+                self._hold(source)
             except Exception as exc:
                 self.last_error = 'head hold unconfirmed: ' + str(exc)[:250]
+                self.last = {'verdict': 'ERROR', 'reason': self.last_error}
+                self.counts['publish_errors'] += 1
                 return self.last_error
 
     def _run(self):
@@ -238,15 +286,32 @@ class HeadServo:
                     if self.moving or frame is not None:
                         if not self.dry_run and self.bundle.ros1.connection != self.connection:
                             raise ConnectionError('restart after connection change')
-                        self.actual = self._ready()
+                        # Read-only dry-run must work while motion is paused;
+                        # only real output requires enabled BaseArm control.
+                        actual = self._feedback_ready() if self.dry_run else self._ready()
+                        self.actual = actual
                     if frame is not None:
                         result = self.sink.submit(frame)
-                        self.last = {'verdict': result.verdict.value, 'reason': result.reason}
-                        self.last_error = None
+                        if result.applied:
+                            self.counts['accepted'] += 1
+                            # An explicit zero is executed as a feedback-anchored
+                            # hold by _apply; keep that HOLD verdict visible.
+                            if any(result.values) or self.last is None or self.last.get('verdict') != 'HOLD':
+                                self.last = {'verdict': result.verdict.value, 'reason': result.reason}
+                            self.last_error = None
+                        else:
+                            if result.verdict.value == 'dropped':
+                                self.counts['dropped'] += 1
+                            else:
+                                self.counts['rejected'] += 1
+                            self.last = {'verdict': result.verdict.value, 'reason': result.reason}
+                            self.last_error = f'{result.verdict.value}: {result.reason or "rejected"}'
                 except Exception as exc:
                     self.last_error = str(exc)[:300]
+                    self.last = {'verdict': 'ERROR', 'reason': self.last_error}
+                    self.counts['blocked'] += 1
                     if not self.dry_run:
-                        self.interrupt()
+                        self.interrupt('fault')
 
     def close(self):
         self.closed.set()
