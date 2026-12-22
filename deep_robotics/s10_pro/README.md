@@ -12,7 +12,7 @@ charging and navigation.
 | Cameras | AOS RTSP streams on `10.21.33.103:8554` | Four JPEG streams on the existing `camera_front`, `camera_rear`, `camera_left`, and `camera_right` topics |
 | `camera_front_depth` | Front RGB, `/LIDAR/POINTS` and automatically loaded robot-specific calibration | One completed front-view depth stream on `/{namespace}/camera_front/depth`, `image/depth-zlib`, 640x480 uint16 millimetres |
 | LiDAR | 22 historical/live PointCloud2 candidates; `/ACCUMULATED_POINTS_MAP` remains the map source | Split `lidar_cloud` and `lidar_map` `sensor/pointcloud` streams with bounded latest-frame workers; only one fresh cloud source is active at a time |
-| IMU | `/IMU` (`sensor_msgs/msg/Imu`) | Original flat JSON and a Tianyi-compatible `sensor/imu` six-axis stream |
+| IMU | `/IMU` (`sensor_msgs/msg/Imu`) | Original flat JSON and a `motus.imu/1` six-axis stream for future visual-inertial odometry |
 | `loco_servo` | `control/velocity` (`motus.control/1`, twist) | bounded continuous velocity commands to the native S10 TCP controller; dry-run by default |
 | Odom | `/MOTION_INFO` (`drdds/msg/MotionInfo`) | `state/odom` with measured body `vx`, `vy`, and `wz`; no fabricated pose |
 | `mic` | AOS ALSA capture device, local or SSH-forwarded | `/{namespace}/mic/audio`, `audio/pcm-16k` (`audio_msgs/msg/AudioChunk`), for the Perception ASR card |
@@ -233,25 +233,37 @@ Both outputs share a single body `/IMU` subscription and carry JSON in
 | Index | Topic | Format | Purpose |
 | --- | --- | --- | --- |
 | 0 | `/{namespace}/imu` | `data/json` | Original flat sample, latest-only queue |
-| 1 | `/{namespace}/camera/rgbd/imu` | `sensor/imu` | Named `camera_imu` output, one packet per valid sample |
+| 1 | `/{namespace}/camera/rgbd/imu` | `sensor/imu` | `camera_imu`, reserved for future visual-inertial odometry (VIO) development |
 
 **查看数据流** opens the original output at index 0. Its timestamp, orientation,
-covariance fields and existing connections are preserved. To see the second
-output, open **监控** and find `…/rgbd/imu` with the **IMU** label.
+covariance fields and existing connections are preserved. On Agent Core versions
+without a dedicated IMU renderer, **监控** shows at most the first 120 characters
+of each algorithm message. Subscribe to the second topic as a ROS 2 String
+to inspect the full JSON. No VIO consumer or dashboard changes ship here.
 
-### Camera IMU output
+### Six-axis algorithm output
 
-The driver sends a Tianyi 2.0 `motus.imu/1` packet for each valid six-axis
-measurement. A separate 40-entry nonblocking FIFO preserves order during
+The driver sends a `motus.imu/1` packet for each valid body IMU measurement.
+The first 19 fields follow the [Tianyi development branch's algorithm packet
+with both translations](https://github.com/4paradigm/phanthymotus-driver/blob/73e58c92129416aacef0100e37a9948e13f2a369/x-humanoid/tianyi2.0/rgbd_camera.py#L758-L770).
+Tianyi's separate `state/imu` JSON preview uses a different schema. The S10
+uses its own source, frame names, clock and mount model. It appends
+`clock_mapping` with `verified: false` and `uncertainty_ns: null`. No joint
+calibration has been verified, so the packet omits `calibration_id`.
+
+A separate 40-entry nonblocking FIFO preserves order during
 short stalls. Both the angular velocity (rad/s) and the linear acceleration
 (m/s²) must be complete and finite. Per [ROS 2 sensor_msgs/Imu](https://github.com/ros2/common_interfaces/blob/humble/sensor_msgs/msg/Imu.msg),
 a zero covariance matrix means unknown uncertainty. A first element of
 `-1` in either vector's covariance marks it unavailable and prevents a
 six-axis packet. Orientation covariance has no effect on the two vectors.
 
-Both vectors use the same original ROS timestamp in nanoseconds.
+Both vectors come from one message and use its original ROS timestamp in nanoseconds.
 `clock_id=s10_pro_imu_ros_header` identifies the sensor time domain.
-Keep it separate from RGB publication times and LiDAR-derived depth time.
+The RTSP path timestamps the RGB image at publication. The mapping between
+image capture time and IMU source time remains unverified. Keep both separate
+from LiDAR-derived depth time. The `info` response reports this in
+`imu_status.clock_mapping` and keeps `imu_status.fusion.state` at `unavailable`.
 The driver compares source and arrival intervals. Within a driver instance,
 measurement timestamps must strictly increase, including after an outage.
 Duplicate and older samples report `duplicate_or_reordered_stamp` and leave
@@ -263,8 +275,10 @@ The 1,000 ppm drift limit is a design tolerance. A gradual increase in
 latency of up to 1 ms per second can be absorbed by the delay baseline.
 This guard never modifies the source time. The info response
 reports the current `imu_status.epoch`, input rejections (`rejected_samples`),
-valid packet attempts (`publication_attempts`) and local bridge failures
-(`bridge_failures`). For this FIFO, `published` counts successful enqueues.
+valid packet attempts (`publication_attempts`) and separate `sample_failures`,
+`encoding_failures` and `bridge_failures` counters. Unexpected exceptions log
+their stage and type at most once per stage every 10 seconds.
+For this FIFO, `published` counts successful enqueues.
 A downstream subscriber must check actual reception independently.
 Inspect `imu_status.fusion` on the info response before using motion with images.
 

@@ -169,7 +169,7 @@ class S10Nodes:
             # The camera_ prefix is reserved for internal video lanes.
             "imu_camera": {"name": "camera_imu", "topic": base + "camera/rgbd/imu",
                            "format": "sensor/imu",
-                           "description": "相机 IMU（里程计输入）"},
+                           "desc": "机身 IMU 六轴数据，供后续视觉惯性里程计开发使用"},
             "joints": {"topic": base + "joints", "format": "sensor/skeleton"},
             "joint_state": {"topic": base + "joint_state", "format": "data/json"},
             "loco_state": {"topic": base + "loco_state", "format": "data/json"},
@@ -242,9 +242,10 @@ class S10Nodes:
         self.body_height_m = None
         self.body_height_received_at = None
         self._imu_samples = deque(maxlen=250)
+        imu_topic = topics.get("imu", "/IMU")
         self._source_topics = {
-            "imu": topics.get("imu", "/IMU"),
-            "imu_camera": topics.get("imu", "/IMU"),
+            "imu": imu_topic,
+            "imu_camera": imu_topic,
             "joints": topics.get("joints", "/JOINTS_DATA_10HZ"),
             "joint_state": topics.get("joints", "/JOINTS_DATA_10HZ"),
             "battery": topics.get("battery", "/BATTERY_DATA"),
@@ -254,10 +255,10 @@ class S10Nodes:
             "lidar_map": topics.get("lidar_map", "/ACCUMULATED_POINTS_MAP"),
         }
         self._source_topics.update(self._rtsp_sources)
-        self.camera_imu = CameraImu(self._source_topics["imu_camera"], CAMERA_MOUNTS["camera_front"])
+        self.camera_imu = CameraImu(imu_topic, CAMERA_MOUNTS["camera_front"])
         if "imu_camera" not in self.publishers:
-            self.camera_imu.publication_failed()
-        self.robot.create_subscription(Imu, topics.get("imu", "/IMU"), self._forward_imu, stream_qos)
+            self.camera_imu.record_failure("bridge")
+        self.robot.create_subscription(Imu, imu_topic, self._forward_imu, stream_qos)
         self.robot.create_subscription(JointsData, topics.get("joints", "/JOINTS_DATA_10HZ"), self._forward_joints, stream_qos)
         self.robot.create_subscription(BatteryData, topics.get("battery", "/BATTERY_DATA"), self._forward_battery, stream_qos)
         self.robot.create_subscription(MotionInfo, topics.get("motion_info", "/MOTION_INFO"), self._forward_loco_state, stream_qos)
@@ -470,11 +471,7 @@ class S10Nodes:
         from std_msgs.msg import String
         message = String()
         message.data = self.json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
-        accepted = self.publishers[key].publish(message)
-        if key == "imu_camera" and accepted is False:
-            self.camera_imu.publication_failed()
-            self._record_stream(key, "dropped")
-            return
+        self.publishers[key].publish(message)
         self._record_stream(key, "published")
 
     def _forward_imu(self, msg):
@@ -506,18 +503,33 @@ class S10Nodes:
             with self._motion_lock:
                 self._imu_samples.append((source_stamp_ns, time.monotonic(), attitude[0], attitude[1]))
         self._publish_json("imu", payload)
-        # Share the raw subscription, with independent validation and FIFO delivery.
         if "imu_camera" in self.publishers:
-            try:
-                self._record_stream("imu_camera", "received")
-                packet = self.camera_imu.sample(values, source_stamp_ns, time.monotonic_ns())
-                if packet is not None:
-                    self._publish_json("imu_camera", packet)
-                else:
-                    self._record_stream("imu_camera", "dropped")
-            except Exception:
-                self.camera_imu.publication_failed()
+            self._forward_camera_imu(values, source_stamp_ns)
+
+    def _forward_camera_imu(self, values, source_stamp_ns):
+        # Keep failures on this FIFO independent of the shared body subscription.
+        from std_msgs.msg import String
+        self._record_stream("imu_camera", "received")
+        stage = "sample"
+        try:
+            packet = self.camera_imu.sample(values, source_stamp_ns, time.monotonic_ns())
+            if packet is None:
                 self._record_stream("imu_camera", "dropped")
+                return
+            stage = "encoding"
+            message = String()
+            message.data = self.json.dumps(packet, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            stage = "bridge"
+            accepted = self.publishers["imu_camera"].publish(message)
+        except Exception as error:
+            self.camera_imu.record_failure(stage, error)
+            self._record_stream("imu_camera", "dropped")
+            return
+        if accepted is False:
+            self.camera_imu.record_failure("bridge")
+            self._record_stream("imu_camera", "dropped")
+            return
+        self._record_stream("imu_camera", "published")
 
     def body_pose_sample(self, source_stamp_ns=None, max_age_s=1.0):
         """Return latest ground-relative body height and IMU roll/pitch, or None if stale."""
@@ -995,7 +1007,7 @@ class S10StatePlugin:
                                      "source_codec": "h264"}}}, **optics)
     def get_tools(self):
         cards = {
-            "imu": "山猫 S10 本体 IMU · 原始数据与天轶 2.0 格式的六轴数据流",
+            "imu": "山猫 S10 本体 IMU · 原始数据与六轴算法输入（为视觉惯性里程计开发预留）",
             "joints": "山猫 S10 16 个轮足关节角度（原生协议 10Hz）",
             "joint_state": "山猫 S10 轮足关节位置、速度、力矩和温度（原生协议 10Hz）",
             "loco_state": "山猫 S10 运动状态、步态、模式和速度（原生协议 10Hz）",

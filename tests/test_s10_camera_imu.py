@@ -5,6 +5,7 @@ import pytest
 
 from test_s10_monitor_runtime import pro_bundle, pro_entrypoint, pro_rpc, s10_ros
 
+# Complete packet (including both translations) in Tianyi PR #519, 73e58c92.
 TIANYI_FIELDS = """schema source_id epoch stamp_ns accel_stamp_ns stamp_source clock_id
 camera_frame_id gyro_frame_id accel_frame_id camera_from_gyro camera_from_accel
 rotation_source units angular_velocity linear_acceleration camera_from_gyro_translation
@@ -56,7 +57,9 @@ def test_camera_imu_full_packet(pro_bundle):
     assert waiting["input_frame_id"] is None
     nodes.robot.subscriptions["/IMU"](sample())
     packet = last(nodes, "imu_camera")
-    assert list(packet) == TIANYI_FIELDS
+    assert list(packet) == [*TIANYI_FIELDS, "clock_mapping"]
+    assert packet["clock_mapping"] == {"verified": False, "uncertainty_ns": None}
+    assert "calibration_id" not in packet
     assert packet["schema"] == "motus.imu/1"
     assert packet["stamp_ns"] == packet["accel_stamp_ns"] == STAMP
     assert packet["stamp_source"] == "measurement" and packet["source_id"] == "/IMU"
@@ -75,8 +78,32 @@ def test_camera_imu_full_packet(pro_bundle):
     result = bundle.dispatch("imu", {"action": "info"})
     assert result["imu_status"]["input_frame_id"] == ""
     assert result["imu_status"]["state"] == "available"
+    assert result["imu_status"]["clock_mapping"] == packet["clock_mapping"]
     assert result["imu_status"]["fusion"]["state"] == "unavailable"
     assert "imu_status" not in bundle.dispatch("odom", {"action": "info"})
+
+
+def test_wire_packet_matches_spatial_telemetry_contract(pro_bundle):
+    # Same numeric checks as kuavo5-w/spatial_telemetry.imu_packet, also in
+    # single-driver test images where no other vendor's files are installed.
+    nodes = pro_bundle.nodes
+    nodes.robot.subscriptions["/IMU"](sample())
+    packet = last(nodes, "imu_camera")
+    for key in ("stamp_ns", "accel_stamp_ns"):
+        assert type(packet[key]) is int and packet[key] > 0
+    for sensor, vector in (("gyro", "angular_velocity"), ("accel", "linear_acceleration")):
+        matrix = packet["camera_from_" + sensor]
+        assert len(matrix) == 3
+        for xyz in [packet[vector], packet["camera_from_" + sensor + "_translation"], *matrix]:
+            assert isinstance(xyz, list) and len(xyz) == 3
+            assert all(type(x) in (int, float) and math.isfinite(x) for x in xyz)
+        for i, row in enumerate(matrix):
+            for j, other in enumerate(matrix):
+                dot = sum(x * y for x, y in zip(row, other))
+                assert dot == pytest.approx(int(i == j), abs=1e-4)
+        (a, b, c), (d, e, f), (g, h, i) = matrix
+        det = a * (e*i - f*h) - b * (d*i - f*g) + c * (d*h - e*g)
+        assert det == pytest.approx(1., abs=1e-4)
 
 
 def test_full_rate_imu_order_and_outage_recovery(pro_bundle, monkeypatch):
@@ -196,17 +223,46 @@ def test_discontinuity_and_recovery(pro_bundle, late_by_ns):
     assert r["epoch"] != p["epoch"]
 
 
-def test_failure_isolation(pro_bundle, monkeypatch):
+@pytest.mark.parametrize("stage", ["sample", "encoding", "bridge"])
+def test_failure_isolation(pro_bundle, monkeypatch, capsys, stage):
     nodes = pro_bundle.nodes
+
     def fail(*args):
-        raise RuntimeError("injected bridge error")
-    monkeypatch.setattr(nodes.publishers["imu_camera"], "publish", fail)
-    nodes.robot.subscriptions["/IMU"](sample())
+        raise RuntimeError("injected error")
+
+    now = 0.
+    monkeypatch.setattr(pro_bundle.device.time, "monotonic", lambda: now)
+    monkeypatch.setattr(pro_bundle.device.time, "monotonic_ns", lambda: int(now * 1e9))
+    receive = nodes.robot.subscriptions["/IMU"]
+    with monkeypatch.context() as patch:
+        if stage == "bridge":
+            patch.setattr(nodes.publishers["imu_camera"], "publish", fail)
+        elif stage == "sample":
+            patch.setattr(nodes.camera_imu, "sample", fail)
+        else:
+            patch.setattr(nodes.camera_imu, "sample", lambda *args: {"invalid": math.nan})
+        for i in range(3):
+            now = i * .005
+            receive(sample(STAMP + i * 5_000_000))
+        error_type = "ValueError" if stage == "encoding" else "RuntimeError"
+        log = f"camera IMU {stage} failed: {error_type}"
+        assert capsys.readouterr().out.count(log) == 1
+        now = 10.
+        receive(sample(STAMP + 10_000_000_000))
+        assert capsys.readouterr().out.count(log) == 1
     nodes.robot.subscriptions["/MOTION_INFO"](speed())
+    assert len(nodes.publishers["imu"].messages) == 4
     assert last(nodes, "imu")["linear_acceleration_z"] == 9.8
     assert last(nodes, "odom")["twist"][0] == -.2
-    assert nodes.stream_status()["imu_camera"]["dropped"] == 1
-    assert nodes.camera_imu.status()["reason"] == "imu_bridge_error"
+    assert nodes.stream_status()["imu_camera"]["dropped"] == 4
+    status = nodes.camera_imu.status()
+    assert status["reason"] == f"imu_{stage}_error"
+    for key in ("sample", "encoding", "bridge"):
+        assert status[key + "_failures"] == (4 if key == stage else 0)
+    now += .005
+    receive(sample(STAMP + 10_005_000_000))
+    assert last(nodes, "imu_camera")["stamp_ns"] == STAMP + 10_005_000_000
+    assert nodes.camera_imu.status()["state"] == "available"
 
 
 def test_http_imu_port_order_and_info_diagnostics(pro_rpc):
@@ -221,7 +277,7 @@ def test_http_imu_port_order_and_info_diagnostics(pro_rpc):
     assert data["topic_out"][0]["topic"] == "/test/imu"
     assert data["topic_out"][1]["topic"] == "/test/camera/rgbd/imu"
     assert info["topic_out"][1]["name"] == "camera_imu"
-    assert info["topic_out"][1]["description"] == "相机 IMU（里程计输入）"
+    assert info["topic_out"][1]["desc"] == "机身 IMU 六轴数据，供后续视觉惯性里程计开发使用"
 
 
 def test_fifo_full_and_serialization_failure_are_not_publications(pro_bundle, monkeypatch):
@@ -336,7 +392,7 @@ def test_raw_and_camera_indices_survive_start_stop(pro_bundle):
     callbacks = dict(nodes.robot.subscriptions)
     expected = [{"topic": "/test/imu", "format": "data/json"},
                 {"name": "camera_imu", "topic": "/test/camera/rgbd/imu",
-                 "format": "sensor/imu", "description": "相机 IMU（里程计输入）"}]
+                 "format": "sensor/imu", "desc": "机身 IMU 六轴数据，供后续视觉惯性里程计开发使用"}]
     for action in ("info", "start", "stop", "info"):
         result = bundle.dispatch("imu", {"action": action})
         assert result["topic_out"] == expected

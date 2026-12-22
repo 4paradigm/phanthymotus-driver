@@ -25,7 +25,7 @@ def test_pro_catalog_preserves_the_four_monitor_tools_and_ports(pro_bundle):
         expected = [{"topic": f"/test/{name}", "format": format_}]
         if name == "imu":
             expected.append({"name": "camera_imu", "topic": "/test/camera/rgbd/imu",
-                             "format": "sensor/imu", "description": "相机 IMU（里程计输入）"})
+                             "format": "sensor/imu", "desc": "机身 IMU 六轴数据，供后续视觉惯性里程计开发使用"})
         assert tools[name]["topic_out"] == expected
     assert tools["model"]["type"] == "resource"
     assert tools["joint_state"]["topic_out"] == [{"topic": "/test/joint_state", "format": "data/json"}]
