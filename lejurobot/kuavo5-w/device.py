@@ -1259,6 +1259,9 @@ class KuavoBundle:
             if ('controlled_spatial' in plugin_config
                     and plugin_config['controlled_spatial'].get('enabled', True)):
                 plugin_config.setdefault('spatial_map', {'enabled': True})
+            if ('arm' in plugin_config
+                    and plugin_config['arm'].get('enabled', True)):
+                plugin_config.setdefault('arm_servo', {'enabled': True})
             self._enabled = {name for name, cfg in plugin_config.items() if cfg.get('enabled', True)}
         else:
             self._enabled = {"base_drive", "base_servo", "arm_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
