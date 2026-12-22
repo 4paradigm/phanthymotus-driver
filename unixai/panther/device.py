@@ -62,9 +62,11 @@ from spatial_inputs import odom_pose, stamp_ns
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
 HEAD_GESTURE_RESPONSE_BARRIER_S = 5.0
-# _poll_controllers runs on a 1.0 s timer and skips ticks when a prior poll
-# future is still in flight or errors; 3.5 s gives >2 full poll cycles of slack
-# at 20 Hz without blocking the motion loop while still failing closed on stall.
+# Deliberate trade-off over a tighter ~2.2 s bound: _poll_controllers runs on a
+# 1.0 s timer and skips ticks when a prior future is still in flight or errors,
+# so one slow list_controllers round trip plus a skipped tick eats ~2 s.
+# 3.5 s tolerates 2 missed polls so a healthy 20 Hz gesture does not abort,
+# while an inactive controller ignores setpoints and still fails closed <= 3.5 s.
 HEAD_GESTURE_CONTROLLER_CACHE_MAX_AGE_S = 3.5
 
 
@@ -1910,7 +1912,6 @@ class PantherDevice:
         action_id = f"panther_head_gesture_{uuid4().hex[:12]}"
         active = {
             "action_id": action_id,
-            "tool": "head_gesture",
             "action": action,
             "speed": speed_name,
             "speed_deg_s": speed_deg_s,

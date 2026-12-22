@@ -251,8 +251,10 @@ def plan_head_gesture(
     home_yaw_deg, home_pitch_deg = head_home_pose_deg(head_cfg)
     raw_speed = args.get("speed")
     if action == "reset":
-        # Match `head home`: ignore any caller-supplied speed (including the
-        # schema's top-level default) and always execute reset at low speed.
+        # Ignore any caller-supplied speed (including the schema's top-level
+        # default) and always run reset at the gesture `low` tier (0.3x
+        # high_speed_deg_s = 6 deg/s on shipped config, gentler than head home's
+        # low_speed_deg_s = 10 deg/s).
         speed_name = "low"
     else:
         speed_name = HEAD_GESTURE_SPEED_DEFAULT if raw_speed is None else str(raw_speed)

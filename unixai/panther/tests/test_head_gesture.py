@@ -70,6 +70,7 @@ def _make_device(
 ):
     device = object.__new__(device_module.PantherDevice)
     cfg = {
+        "enabled": True,
         "yaw_min_deg": -90.0,
         "yaw_max_deg": 90.0,
         "pitch_min_deg": -86.0,
@@ -154,8 +155,8 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
         tools = {tool["name"]: tool for tool in bundle.get_all_tools()}
         self.assertIn("head_gesture", tools)
         head_yaw_prop = tools["head"]["inputSchema"]["properties"]["yaw_deg"]
-        self.assertGreaterEqual(head_yaw_prop["minimum"], -20.0)
-        self.assertLessEqual(head_yaw_prop["maximum"], 84.9)
+        self.assertEqual(head_yaw_prop["minimum"], -19.9)
+        self.assertEqual(head_yaw_prop["maximum"], 84.9)
 
         tool = tools["head_gesture"]
         encoded = json.dumps(tool, allow_nan=False)
@@ -204,6 +205,23 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
             schema["x-completion"]["actions"],
             ["nod", "shake", "scan", "reset"],
         )
+
+    def test_head_gesture_skipped_when_head_disabled(self):
+        class FakeDevice:
+            topics = {}
+
+            def schema_joint_limits_deg(self):
+                return _bundled_limits_deg()
+
+            def __getattr__(self, _name):
+                return lambda *_args, **_kwargs: None
+
+        built = plugins.build_plugins(
+            {"plugins": {"head": {"enabled": False}, "head_gesture": {"enabled": True}}},
+            "test",
+            FakeDevice(),
+        )
+        self.assertNotIn("head_gesture", {p.name for p in built})
 
     def test_worst_case_duration_fits_declared_completion_timeout(self):
         cfg = _real_config()

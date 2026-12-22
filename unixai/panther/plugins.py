@@ -541,7 +541,12 @@ def build_plugins(config, namespace, device):
             {"actions": ["look", "home"], "timeout": 30}, True,
         )
         plugins.append(ActuatorPlugin(device, "head", "Panther head pan/tilt control using live URDF limits", schema, device.head))
-    if on("head_gesture"):
+    if on("head_gesture") and not on("head"):
+        print(
+            "[head_gesture] plugins.head is disabled; skipping head_gesture registration",
+            flush=True,
+        )
+    if on("head") and on("head_gesture"):
         head_cfg = {**enabled.get("head", {}), **enabled.get("head_gesture", {})}
         head_limits = device.schema_joint_limits_deg() or {}
         try:
