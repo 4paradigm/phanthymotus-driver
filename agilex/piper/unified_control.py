@@ -8,6 +8,7 @@ from dataclasses import asdict
 import time
 
 from common.vendor_runtime import action_schema
+from agilex.piper import write_eight
 from agilex.piper.intent_control import CONTROL, IntentControlPlugin, public_error
 from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, cartesian_start_check,
                                        end_pose, JOG_SPEED_PERCENT)
@@ -165,7 +166,12 @@ class UnifiedControlPlugin(IntentControlPlugin):
                               + 'Read feedback returns one fresh gripper sample (opening, signed torque) without control commands; '
                               + 'use it to check a grasp after Set gripper. '
                               + 'Keep the workspace clear; a numeric target may still be unreachable.')
-        return tools
+        return [*tools, write_eight.definition()]
+
+    def dispatch(self, action, args):
+        if args.get('_tool_name') == write_eight.NAME:
+            return write_eight.dispatch(self, action, args)
+        return super().dispatch(action, args)
 
     def _args(self, name, action, args):
         if name != CONTROL:
@@ -227,6 +233,8 @@ class UnifiedControlPlugin(IntentControlPlugin):
         return result
 
     def dispatch_sync(self, action, args):
+        if args.get('_tool_name') == write_eight.NAME and action == 'write':
+            return write_eight.draw(self)
         if args.get('_tool_name', CONTROL) == CONTROL:
             if action == 'get_status':
                 return super().dispatch_sync('info', args)
@@ -405,7 +413,15 @@ class UnifiedControlPlugin(IntentControlPlugin):
                 self._terminal_audit()
                 raise RuntimeError(public_error(exc)) from exc
 
-    def stop_motion(self):
+    def stop_motion(self, *, write_only=False):
+        with self.lifecycle:
+            if self.active_card == write_eight.NAME:
+                self.cancel.set()
+                if self.driver is not None:
+                    self.driver.cancel_motion()
+                return {'state': 'stopping', 'operation_stopping': True, 'motor_torque_released': False}
+            if write_only:
+                return {'state': 'idle', 'operation_stopping': False}
         result = super().stop_motion()
         if result['operation_stopping']:
             return result

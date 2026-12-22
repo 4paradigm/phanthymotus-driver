@@ -69,10 +69,86 @@ class UnifiedTests(unittest.TestCase):
     def targets(self, kind='end_pose'):
         return [call[1] for call in self.sdk.calls if call[0] == kind]
 
+    def write(self, action='write', **args):
+        return self.bundle.dispatch('piper_write_eight', {'action': action, **args})
+
+    @patch('agilex.piper.write_eight.execute_target', side_effect=fast_execute)
+    def test_write_closed_vertical_eight(self, execute):
+        origin = self.sdk.pose
+        self.assertEqual(self.write('start')['state'], 'ready')
+        result = self.write(text='移动一个8字')
+        self.assertEqual(result['state'], 'completed')
+        points = self.targets()
+        self.assertEqual(len(points), 32)
+        self.assertEqual(points[15], origin)
+        self.assertEqual(points[-1], origin)
+        self.assertTrue(all(p[0] == origin[0] and p[3:] == origin[3:] for p in points))
+        for loop, sign in [(points[:15], 1), (points[16:-1], -1)]:
+            self.assertTrue(all((p[2] - origin[2]) * sign > 0 for p in loop))
+            self.assertEqual(max(abs(p[2] - origin[2]) for p in loop), 20000)
+            self.assertEqual({min(p[1] for p in loop), max(p[1] for p in loop)}, {-10000, 10000})
+
+    def test_write_rejects_other_text_and_unready_arm(self):
+        for args in [{}, {'text': 8}, {'text': '不要移动一个8字'}, {'text': '移动一个8字', 'speed': 99}]:
+            with self.assertRaises(ValueError):
+                self.write(**args)
+        self.runtime.motion_enabled = False
+        with self.assertRaises(RuntimeError):
+            self.write(text='移动一个8字')
+        self.runtime.motion_enabled = True
+        self.sdk.enabled = (False,) * 6
+        with self.assertRaises(RuntimeError):
+            self.write(text='移动一个8字')
+        self.assertEqual(self.sdk.calls, [])
+
+    def test_canvas_only_simulation_exposes_no_hardware_cards_or_sdk_calls(self):
+        from agilex.piper.write_eight import SimulationPlugin
+        with patch.dict('os.environ', {'PIPER_WRITE_EIGHT_SIMULATION': '1'}):
+            plugins = build_plugins({}, 'simulation', None)
+        self.assertEqual(len(plugins), 1)
+        sim = plugins[0]
+        self.assertIsInstance(sim, SimulationPlugin)
+        self.assertEqual([tool['name'] for tool in sim.get_tools()], ['piper_write_eight'])
+        result = sim.dispatch('write', {'text': '移动一个8字'})
+        self.assertTrue(result['simulated'])
+        self.assertFalse(result['executed'])
+        self.assertEqual(len(result['trajectory_mm_deg']), 32)
+        self.assertEqual(result['trajectory_mm_deg'][-1], [0, 0, 0, 0, 0, 0])
+        with self.assertRaises(ValueError):
+            sim.dispatch('write', {'text': '不要移动一个8字'})
+        self.assertEqual(self.sdk.calls, [])
+
+    def test_write_async_stop_and_exclusive_arm(self):
+        self.runtime.config['async_actions'] = True
+        entered, release = threading.Event(), threading.Event()
+
+        def segment(*args, **kwargs):
+            result = fast_execute(*args, **kwargs)
+            entered.set()
+            release.wait(3)
+            return result
+
+        with patch('agilex.piper.write_eight.execute_target', side_effect=segment):
+            result = self.write(text='移动一个8字')
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(result['state'], 'running')
+                with self.assertRaises(RuntimeError):
+                    self.call('reset')
+                self.assertTrue(self.write('stop_motion')['operation_stopping'])
+            finally:
+                release.set()
+                self.runtime.completions.wait(4)
+        self.assertEqual(len(self.targets()), 1)
+        record = self.write('info')['last_action']
+        self.assertEqual(record['action_id'], result['action_id'])
+        self.assertEqual(record['status'], 'cancelled')
+
     def test_three_card_schema_topics_and_legacy_request_rejection(self):
         self.config['camera'] = {'live': {'enabled': True}}
         tools = {t['name']: t for t in self.bundle.get_all_tools()}
-        self.assertEqual(set(tools), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth'})
+        self.assertEqual(set(tools), {'arm_control', 'piper_write_eight', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth'})
+        self.assertEqual(tools.pop('piper_write_eight')['title'], '你来写')
         arm = tools['arm_control']
         self.assertEqual(arm['title'], 'Arm control')
         schema = arm['inputSchema']
