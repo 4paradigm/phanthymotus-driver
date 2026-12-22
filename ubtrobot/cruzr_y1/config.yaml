@@ -27,12 +27,15 @@ plugins:
     enabled: true
   arm_control:
     enabled: false
+    # Conservative estimates, not hardware-measured thresholds.
+    # URDF joint velocity limits are 6.283-7.854 rad/s (~360-450 deg/s).
+    # With default max_step_deg, max_duration_s only bounds user-provided
+    # duration_s; it constrains large-angle moves once max_step_deg is raised.
     speed_deg_s: 20.0
     max_speed_deg_s: 30.0
     max_step_deg: 30.0
     min_duration_s: 1.0
     max_duration_s: 20.0
-    max_joint_age_s: 1.0
     hold_limit_tolerance_deg: 0.5
     home_preset: avatar_downward
   joints:

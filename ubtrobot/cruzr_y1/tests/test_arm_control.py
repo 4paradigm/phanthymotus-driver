@@ -151,6 +151,7 @@ class ArmControlTests(unittest.TestCase):
         self.assertIn('arm_control', config['plugins'])
         self.assertIs(False, config['plugins']['arm_control']['enabled'])
         self.assertEqual(30.0, config['plugins']['arm_control']['max_step_deg'])
+        self.assertNotIn('max_joint_age_s', config['plugins']['arm_control'])
         self.assertIs(ArmControlPlugin.PRESETS, FactoryMotionPlugin.PRESETS)
         self.assertNotIn('arm_control', [c['name'] for c in manifest['cards']])
         self.assertNotIn('arm_control', [p.get_tool()['name'] for p in build_plugins(config, 'test', None)])
@@ -191,6 +192,8 @@ class ArmControlTests(unittest.TestCase):
         confirm_prop = schema['properties']['confirm_motion']
         self.assertEqual('boolean', confirm_prop['type'])
         self.assertNotIn('default', confirm_prop)
+        self.assertNotIn('side', schema['x-action-params']['home']['params'])
+        self.assertIn('step and speed caps do not apply', schema['x-action-params']['home']['description'])
         for act in ('move', 'move_separate', 'home'):
             self.assertIn('confirm_motion', schema['x-action-params'][act]['params'])
             self.assertIn('confirm_motion', schema['x-action-params'][act]['required'])
@@ -453,17 +456,20 @@ class ArmControlTests(unittest.TestCase):
                     thread_cls.assert_not_called()
                     self.assertIsNone(gate.owner)
 
-    def test_stale_or_missing_joint_feedback_rejected_and_info_current_deg_is_none(self):
+    def test_stale_or_missing_joint_feedback_rejected_and_subscription_enforces_max_age(self):
+        from factory_ros import Subscription
+
+        sub = Subscription('ws://127.0.0.1:0', [], lambda msg: msg)
+        self.assertEqual(1, sub.max_age)
+        sub.latest = {'states': [{'joint_id': n, 'position': 0.0} for n in ALL_ARM_JOINTS]}
+        sub.received = time.monotonic() - sub.max_age - 0.5
+        with self.assertRaisesRegex(RuntimeError, 'factory_source_stale'):
+            sub.snapshot()
+
         cases = (
-            ('stale_receive_age', {'states': [{'joint_id': n, 'position': 0.0} for n in ALL_ARM_JOINTS],
-                                   'transport': {'receive_age_s': 2.5}}),
-            ('stale_receipt_stamp', {'states': [{'joint_id': n, 'position': 0.0} for n in ALL_ARM_JOINTS],
-                                     'timing': {'receipt_stamp_ns': time.time_ns() - 5_000_000_000}}),
-            ('missing_freshness', {'states': [{'joint_id': n, 'position': 0.0} for n in ALL_ARM_JOINTS]}),
-            ('source_stale', {'source_state': 'stale', 'states': [], 'transport': {'receive_age_s': 0.05}}),
-            ('missing_joint', {'states': [{'joint_id': n, 'position': 0.0} for n in LEFT_ARM_JOINTS[:-1]],
-                               'transport': {'receive_age_s': 0.05}}),
-            ('worker_error', WorkerError('factory_source_stale')),
+            ('worker_stale', WorkerError('factory_source_stale')),
+            ('missing_joint', {'states': [{'joint_id': n, 'position': 0.0} for n in LEFT_ARM_JOINTS[:-1]]}),
+            ('missing_states', {'states': None}),
         )
         for label, override in cases:
             with self.subTest(case=label):
@@ -479,8 +485,13 @@ class ArmControlTests(unittest.TestCase):
                 self.assertIsNone(info['current_deg'])
                 self.assertTrue(info.get('joints_error'))
 
-                res = card.dispatch('move', {'side': 'left', 'shoulder_pitch': 10.0, 'confirm_motion': True})
-                self.assertEqual('error', res['state'])
+                for action, payload in (
+                    ('move', {'side': 'left', 'shoulder_pitch': 10.0, 'confirm_motion': True}),
+                    ('move_separate', {'l_shoulder_pitch': 10.0, 'confirm_motion': True}),
+                    ('home', {'confirm_motion': True}),
+                ):
+                    res = card.dispatch(action, payload)
+                    self.assertEqual('error', res['state'])
                 self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
                 self.assertIsNone(gate.owner)
 
@@ -517,8 +528,10 @@ class ArmControlTests(unittest.TestCase):
         self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
         self.assertEqual({'state': 'idle'}, card.dispatch('cancel', {}))
 
-    def test_home_unconfigured_rejected_and_configured_preset_or_pose_works(self):
+    def test_home_unconfigured_rejected_preset_ignores_side_and_matches_gesture_timeout(self):
         card_none, worker_none, gate_none, _, _ = self._make_card(cfg={})
+        self.assertIs(False, card_none.dispatch('start', {})['home_configured'])
+        worker_none.calls.clear()
         res_none = card_none.dispatch('home', {'confirm_motion': True})
         self.assertEqual('error', res_none['state'])
         self.assertIn('arm_control_home_not_configured', res_none['error'])
@@ -543,20 +556,11 @@ class ArmControlTests(unittest.TestCase):
         self.assertEqual('avatar/avatar_downward', inst['actionId'])
         self.assertIsNone(gate_preset.owner)
 
-        # home_pose_deg uses raw URDF angles; returned target_deg is in symmetric coords.
-        pose = {name: 0.0 for name in ALL_ARM_JOINTS}
-        pose['R_shoulder_pitch_joint'] = -20.0
-        card_pose, worker_pose, gate_pose, events_pose, done_pose = self._make_card(cfg={'home_pose_deg': pose})
-        res_pose = card_pose.dispatch('home', {'side': 'right', 'confirm_motion': True})
-        self.assertEqual('running', res_pose['state'])
-        self.assertEqual(20.0, res_pose['target_deg']['r_shoulder_pitch'])
-        self.assertTrue(done_pose.wait(3.0))
-        self.assertEqual('completed', events_pose[-1][1])
-        pose_inst = [p['instruction'] for m, p in worker_pose.calls if m == 'skills.start'][-1]
-        self.assertEqual('move_components_json', pose_inst['actionId'])
-        self.assertEqual(['right_arm'], pose_inst['args']['component_names'])
-        self.assertAlmostEqual(math.radians(-20.0), pose_inst['args']['goals'][0][0], places=6)
-        self.assertIsNone(gate_pose.owner)
+        # Same preset uses the same completionTimeoutMs as arm_gesture and fits within x-completion.timeout.
+        gesture_inst = FactoryMotionPlugin({}, Mock(), MotionGate())._instruction({'preset_id': 'avatar_downward'})
+        self.assertEqual(gesture_inst['completionTimeoutMs'], inst['completionTimeoutMs'])
+        completion_timeout_s = card_preset.get_tool()['inputSchema']['x-completion']['timeout']
+        self.assertGreater(completion_timeout_s, inst['completionTimeoutMs'] / 1000.0)
 
     def test_internal_execute_action_rejected(self):
         card, worker, _, _, _ = self._make_card()
@@ -675,16 +679,6 @@ class ArmControlTests(unittest.TestCase):
         res_sep = card.dispatch('move_separate', {'r_elbow_roll': -31.0, 'confirm_motion': True})
         self.assertEqual('error', res_sep['state'])
         self.assertIn('r_elbow_roll: target -31.0 deg needs a 31.0 deg step, above max_step_deg 30', res_sep['error'])
-
-        # home_pose_deg exceeding max_step_deg is rejected with URDF joint name.
-        pose = {name: 0.0 for name in ALL_ARM_JOINTS}
-        pose['L_elbow_roll_joint'] = -45.0
-        card_hp, _, gate_hp, _, _ = self._make_card(cfg={'home_pose_deg': pose})
-        res_hp = card_hp.dispatch('home', {'side': 'left', 'confirm_motion': True})
-        self.assertEqual('error', res_hp['state'])
-        self.assertIn('L_elbow_roll_joint', res_hp['error'])
-        self.assertIn('45.0', res_hp['error'])
-        self.assertIsNone(gate_hp.owner)
 
         # home_preset is exempt from max_step_deg.
         worker_far = FakeArmWorker({'L_shoulder_pitch_joint': math.radians(90.0)})

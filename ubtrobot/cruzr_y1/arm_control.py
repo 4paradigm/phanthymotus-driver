@@ -7,13 +7,11 @@ signs are derived from the live URDF XML (fail closed when unavailable).
 Customer inputs, info.current_deg, and returned target_deg use symmetric
 coordinates in degrees: left arm matches raw URDF angles; right arm equals
 raw URDF angle * mirror_signs[i] so identical numbers produce mirrored motion.
-Config home_pose_deg uses raw URDF angles keyed by URDF joint names.
 """
 from __future__ import annotations
 
 import math
 from pathlib import Path
-import time
 import xml.etree.ElementTree as ET
 
 from cards import BuiltinSkillPlugin, FactoryMotionPlugin
@@ -65,10 +63,8 @@ DEFAULT_MAX_SPEED_DEG_S = 30.0
 DEFAULT_MAX_STEP_DEG = 30.0
 DEFAULT_MIN_DURATION_S = 1.0
 DEFAULT_MAX_DURATION_S = 20.0
-DEFAULT_MAX_JOINT_AGE_S = 1.0
 DEFAULT_HOLD_LIMIT_TOLERANCE_DEG = 0.5
 MOVE_COMPONENTS_ACTION = 'move_components_json'
-HOME_PRESET_TIMEOUT_MS = 60000
 
 _USE_DEFAULT_URDF = object()
 
@@ -252,7 +248,6 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         self.max_step_deg = _finite_number(cfg.get('max_step_deg', DEFAULT_MAX_STEP_DEG), 'max_step_deg')
         self.min_duration_s = _finite_number(cfg.get('min_duration_s', DEFAULT_MIN_DURATION_S), 'min_duration_s')
         self.max_duration_s = _finite_number(cfg.get('max_duration_s', DEFAULT_MAX_DURATION_S), 'max_duration_s')
-        self.max_joint_age_s = _finite_number(cfg.get('max_joint_age_s', DEFAULT_MAX_JOINT_AGE_S), 'max_joint_age_s')
         self.hold_limit_tolerance_deg = _finite_number(
             cfg.get('hold_limit_tolerance_deg', DEFAULT_HOLD_LIMIT_TOLERANCE_DEG),
             'hold_limit_tolerance_deg',
@@ -261,13 +256,10 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             raise ValueError('arm_control speed_deg_s, max_speed_deg_s and max_step_deg must be positive')
         if self.min_duration_s <= 0 or self.max_duration_s < self.min_duration_s:
             raise ValueError('arm_control duration bounds invalid')
-        if self.max_joint_age_s <= 0:
-            raise ValueError('arm_control max_joint_age_s must be positive')
         if self.hold_limit_tolerance_deg < 0:
             raise ValueError('arm_control hold_limit_tolerance_deg must not be negative')
 
         self._joints_subscribed = False
-        self.home_pose_deg = self._parse_home_pose(cfg.get('home_pose_deg'))
         self.home_preset, self.home_preset_error = self._parse_home_preset(cfg.get('home_preset'))
 
         self.limits_rad: dict[str, tuple[float, float]] = {}
@@ -279,19 +271,6 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             self.limits_rad, self.mirror_signs, self.mirror_error = parse_arm_urdf(source)
         except (OSError, ValueError, KeyError, ET.ParseError) as exc:
             self.urdf_error = str(exc)
-
-    @staticmethod
-    def _parse_home_pose(raw):
-        if raw is None:
-            return None
-        if not isinstance(raw, dict) or not raw:
-            raise ValueError('home_pose_deg must be a non-empty mapping of joint names to degrees')
-        parsed = {}
-        for name, value in raw.items():
-            if name not in ALL_ARM_JOINTS:
-                raise ValueError(f'home_pose_deg_unknown_joint:{name}')
-            parsed[name] = _finite_number(value, f'home_pose_deg.{name}')
-        return parsed
 
     @classmethod
     def _parse_home_preset(cls, raw):
@@ -458,15 +437,18 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                      'Move left, right, or mirrored both arms using symmetric target angles (deg); empty joints hold current angle.'),
             'move_separate': ([*separate_fields, 'duration_s'],
                               'Move left and right arms independently using symmetric target angles (deg); empty joints hold current angle.'),
-            'home': (['side'] if self.home_pose_deg is not None else [],
-                     'Move to the configured home posture; rejected if home is not configured.'),
+            'home': ([],
+                     'Move to the configured factory home preset; step and speed caps do not apply. Rejected if home_preset is not configured.'),
             'stop': ([], 'Stop the active arm workflow and release joint subscription.'),
             'cancel': ([], 'Cancel the active arm workflow.'),
             'action_status': ([], 'Query the active or latest arm workflow status.'),
         }
         schema = action_schema(actions, properties)
         _motion_schema(schema, self.MOTION_ACTIONS)
-        completion_timeout = max(int(math.ceil(self.max_duration_s)) + 15, HOME_PRESET_TIMEOUT_MS // 1000 + 15)
+        completion_timeout = max(
+            int(math.ceil(self.max_duration_s)) + 15,
+            FactoryMotionPlugin.PRESET_TIMEOUT_MS // 1000 + 30,
+        )
         schema.update({
             'x-resource': ['arm_l', 'arm_r'],
             'x-is-dangerous': True,
@@ -479,26 +461,6 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         raw = self.worker.call('joints.latest')
         if not isinstance(raw, dict):
             raise RuntimeError('joints_feedback_invalid')
-        source_state = raw.get('source_state')
-        if source_state in ('loading', 'stale', 'error', 'unavailable'):
-            raise RuntimeError(f'joints_feedback_{source_state}')
-
-        age_s = None
-        transport = raw.get('transport')
-        if isinstance(transport, dict) and transport.get('receive_age_s') is not None:
-            age_s = _finite_number(transport['receive_age_s'], 'transport.receive_age_s')
-        elif raw.get('age_s') is not None:
-            age_s = _finite_number(raw['age_s'], 'age_s')
-        else:
-            timing = raw.get('timing')
-            receipt_ns = timing.get('receipt_stamp_ns') if isinstance(timing, dict) else None
-            if type(receipt_ns) is int and receipt_ns > 0:
-                age_s = (time.time_ns() - receipt_ns) / 1_000_000_000.0
-        if age_s is None:
-            raise RuntimeError('joints_feedback_freshness_unknown')
-        if age_s < -1.0 or age_s > self.max_joint_age_s:
-            raise RuntimeError(f'joints_feedback_stale: age={age_s:.3f}s > {self.max_joint_age_s:g}s')
-
         states = raw.get('states')
         if not isinstance(states, list):
             raise RuntimeError('joints_feedback_states_missing')
@@ -522,23 +484,16 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         names: tuple[str, ...],
         values: list[float],
         commanded: set[str],
-        *,
-        use_symmetric_labels: bool = True,
     ) -> list[float]:
         hold_tol = math.radians(self.hold_limit_tolerance_deg)
         prefix = 'l' if arm_side == 'left' else 'r'
         out: list[float] = []
         for idx, (name, value) in enumerate(zip(names, values)):
             low, high = self.limits_rad[name]
-            if use_symmetric_labels:
-                label = f'{prefix}_{ARM_JOINT_FIELDS[idx]}'
-                sign = 1.0 if arm_side == 'left' else self._arm_sign('right', idx)
-                disp_lo, disp_hi = sorted((math.degrees(low) * sign, math.degrees(high) * sign))
-                disp_val = math.degrees(value) * sign
-            else:
-                label = name
-                disp_lo, disp_hi = math.degrees(low), math.degrees(high)
-                disp_val = math.degrees(value)
+            label = f'{prefix}_{ARM_JOINT_FIELDS[idx]}'
+            sign = 1.0 if arm_side == 'left' else self._arm_sign('right', idx)
+            disp_lo, disp_hi = sorted((math.degrees(low) * sign, math.degrees(high) * sign))
+            disp_val = math.degrees(value) * sign
 
             if name not in commanded and not low <= value <= high:
                 distance = low - value if value < low else value - high
@@ -564,8 +519,6 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         values: list[float],
         current: dict[str, float],
         commanded: set[str],
-        *,
-        use_symmetric_labels: bool = True,
     ) -> None:
         prefix = 'l' if arm_side == 'left' else 'r'
         for idx, (name, value) in enumerate(zip(names, values)):
@@ -573,13 +526,9 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 continue
             step_deg = abs(math.degrees(value - current[name]))
             if step_deg > self.max_step_deg + 1e-9:
-                if use_symmetric_labels:
-                    label = f'{prefix}_{ARM_JOINT_FIELDS[idx]}'
-                    sign = 1.0 if arm_side == 'left' else self._arm_sign('right', idx)
-                    target_deg = math.degrees(value) * sign
-                else:
-                    label = name
-                    target_deg = math.degrees(value)
+                label = f'{prefix}_{ARM_JOINT_FIELDS[idx]}'
+                sign = 1.0 if arm_side == 'left' else self._arm_sign('right', idx)
+                target_deg = math.degrees(value) * sign
                 raise ValueError(
                     f'{label}: target {target_deg:.1f} deg needs a {step_deg:.1f} deg step, '
                     f'above max_step_deg {self.max_step_deg:g}'
@@ -656,51 +605,6 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                     raise ValueError('base_busy:' + self.gate.owner)
 
         if action == 'home':
-            if self.home_pose_deg is not None:
-                side = args.get('side', 'both')
-                if side not in ('left', 'right', 'both'):
-                    raise ValueError('side must be left, right, or both')
-                if side in ('right', 'both') and self.mirror_signs is None:
-                    raise ValueError('arm_mirror_unavailable:' + (self.mirror_error or 'unknown'))
-                required = (
-                    LEFT_ARM_JOINTS if side == 'left'
-                    else RIGHT_ARM_JOINTS if side == 'right'
-                    else ALL_ARM_JOINTS
-                )
-                current = self._read_current_joints(required)
-                targets: dict[str, list[float]] = {}
-                selected: list[tuple[tuple[str, ...], list[float]]] = []
-                for arm_side, names in (('left', LEFT_ARM_JOINTS), ('right', RIGHT_ARM_JOINTS)):
-                    if side not in (arm_side, 'both'):
-                        continue
-                    commanded = {n for n in names if n in self.home_pose_deg}
-                    if not commanded:
-                        raise ValueError(f'home_pose_deg_missing_{arm_side}_joints')
-                    raw_values = [
-                        math.radians(self.home_pose_deg[n]) if n in commanded else current[n]
-                        for n in names
-                    ]
-                    validated = self._validate_arm_target(
-                        arm_side, names, raw_values, commanded, use_symmetric_labels=False
-                    )
-                    self._check_max_step(
-                        arm_side, names, validated, current, commanded, use_symmetric_labels=False
-                    )
-                    targets[arm_side] = validated
-                    selected.append((names, validated))
-                duration, requested = self._compute_duration(selected, current, args.get('duration_s'))
-                instruction = self._build_joint_instruction(side, targets, duration)
-                meta = {
-                    'action': 'home',
-                    'side': side,
-                    'duration_s': duration,
-                    'target_deg': self._target_deg_from_targets(targets),
-                }
-                if requested is not None and duration > requested:
-                    meta['requested_duration_s'] = requested
-                    meta['note'] = f'duration lengthened to keep every joint <= {self.max_speed_deg_s:g} deg/s'
-                return instruction, meta
-
             if self.home_preset_error:
                 raise ValueError(self.home_preset_error)
             if not self.home_preset:
@@ -709,7 +613,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             instruction = {
                 'actionId': 'avatar/' + self.home_preset,
                 'args': {},
-                'completionTimeoutMs': HOME_PRESET_TIMEOUT_MS,
+                'completionTimeoutMs': FactoryMotionPlugin.PRESET_TIMEOUT_MS,
             }
             return instruction, {
                 'action': 'home',
@@ -859,7 +763,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 'state': 'ready',
                 'limits_loaded': True,
                 'mirror_supported': self.mirror_signs is not None,
-                'home_configured': bool(self.home_pose_deg or self.home_preset),
+                'home_configured': bool(self.home_preset),
                 'joints_ready': joints_ready,
             }
             if joints_error:
@@ -893,7 +797,6 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 'max_speed_deg_s': self.max_speed_deg_s,
                 'max_step_deg': self.max_step_deg,
                 'max_duration_s': self.max_duration_s,
-                'home_mode': ('pose' if self.home_pose_deg else 'preset' if self.home_preset else 'unconfigured'),
                 'home_preset': self.home_preset,
             }
             if self.urdf_error:
