@@ -8,7 +8,7 @@ import time
 
 from bootstrap import load_secrets
 
-REMOTE_BRIDGE_SCRIPT = '/opt/phanthy-motus/kuavo5w-chassis/upper_velocity_bridge.py'
+REMOTE_BRIDGE_SCRIPT = '/opt/phanthy-motus/kuavo5w-speaker/upper_velocity_bridge.py'
 
 
 class BridgeStream:

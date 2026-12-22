@@ -65,7 +65,7 @@ class BridgeGateTests(unittest.TestCase):
         self.assertNotIn('exec(compile', bridge_source)
         self.assertNotIn('NAVIGATION_SOURCE', bridge_source)
         self.assertNotIn('LOGSAFE_SOURCE', bridge_source)
-        self.assertEqual(REMOTE_BRIDGE_SCRIPT, '/opt/phanthy-motus/kuavo5w-chassis/upper_velocity_bridge.py')
+        self.assertEqual(REMOTE_BRIDGE_SCRIPT, '/opt/phanthy-motus/kuavo5w-speaker/upper_velocity_bridge.py')
         for name in ('receive', 'dispatch_proxy', 'run_bridge', 'upper_observer', 'UpperInputGate'):
             self.assertTrue(callable(getattr(remote, name, None)), name)
 

@@ -25,7 +25,9 @@ ROOTS = {'host': Path('/opt/phanthy-motus/kuavo5w-host'),
          'chassis': Path('/opt/phanthy-motus/kuavo5w-speaker')}
 OWNED = {'host': ('rosbridge_loopback.py', 'rosbridge.launch', 'runtime_manager.py',
                  'battery_relay.py', 'logsafe.py', 'head_camera.launch', 'head_jpeg.py', 'head_depth.py', 'rgbd_geometry.py', 'head_imu.py', 'head_rgbd.py', 'body_mount.py'),
-         'controller': ('controller_boot.py', 'logsafe.py'), 'chassis': ('speaker_relay.py',)}
+         'controller': ('controller_boot.py', 'logsafe.py'),
+         'chassis': ('speaker_relay.py', 'navigation_rpc.py', 'upper_velocity_bridge.py',
+                     'upper_input_gate.py', 'logsafe.py')}
 UNIT_DIR = Path('/etc/systemd/system')
 CONTROLLER_RUNTIME = Path('/run/kuavo5w-controller')
 

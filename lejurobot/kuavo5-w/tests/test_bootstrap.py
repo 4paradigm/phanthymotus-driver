@@ -397,8 +397,9 @@ class RemoteTests(unittest.TestCase):
             def execute(command, **kwargs):
                 if command[0] == 'python3':
                     roots['chassis'].mkdir(exist_ok=True)
-                    source = Path(command[1]).with_name('speaker_relay.py')
-                    (roots['chassis'] / 'speaker_relay.py').write_bytes(source.read_bytes())
+                    for name in remote.OWNED['chassis']:
+                        source = Path(command[1]).with_name(name)
+                        (roots['chassis'] / name).write_bytes(source.read_bytes())
                     (units / 'kuavo5w-speaker.service').write_text('generated-unit')
                 return types.SimpleNamespace(stdout=b'loaded\n' if command[:3] == ['systemctl', 'show', 'jaten.service'] else b'active\n', returncode=0)
             with patch.dict(remote.ROOTS, roots), patch.object(remote, 'UNIT_DIR', units), \

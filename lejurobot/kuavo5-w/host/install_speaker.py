@@ -42,13 +42,11 @@ def main():
         parser.error('ROS Noetic and paplay/pactl must already be installed')
     root = Path('/opt/phanthy-motus/kuavo5w-speaker')
     root.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(Path(__file__).with_name('speaker_relay.py'), root / 'speaker_relay.py')
-    chassis_root = Path('/opt/phanthy-motus/kuavo5w-chassis')
-    chassis_root.mkdir(parents=True, exist_ok=True)
-    for module in ('navigation_rpc.py', 'upper_velocity_bridge.py', 'upper_input_gate.py', 'logsafe.py'):
+    for module in ('speaker_relay.py', 'navigation_rpc.py', 'upper_velocity_bridge.py',
+                   'upper_input_gate.py', 'logsafe.py'):
         src = Path(__file__).with_name(module)
         if src.is_file():
-            shutil.copyfile(src, chassis_root / module)
+            shutil.copyfile(src, root / module)
     unit = f'''[Unit]
 Description=Kuavo 5-W chassis PCM speaker (no motor access)
 Wants=network-online.target user@{user.pw_uid}.service
