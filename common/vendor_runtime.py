@@ -253,7 +253,8 @@ class DriverBundle:
                       flush=True)
 
 
-def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, driver_id: str):
+def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, driver_id: str,
+                 accept_uploads: bool = False):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             msg = fmt % args
@@ -289,12 +290,12 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
             self.end_headers()
 
         def do_POST(self):
-            try:
-                from common import file_intake as _file_intake
-            except ImportError:
-                _file_intake = None
-            if _file_intake is not None and _file_intake.serve_upload(self):
-                return
+            # Off unless the driver asks: a driver without a file parameter
+            # has no consumer for an upload and should not accept one.
+            if accept_uploads:
+                from common import file_intake
+                if file_intake.serve_upload(self):
+                    return
             if self.path != "/mcp":
                 self.send_json(404, {"error": "not found"})
                 return
@@ -357,18 +358,6 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
     return Handler
 
 
-_ANNOUNCEMENTS: dict = {}
-
-
-def announce_now(driver_id: str) -> None:
-    """Ask Agent Core to re-read a driver's tool schemas immediately."""
-    announce = _ANNOUNCEMENTS.get(driver_id)
-    if announce is None and len(_ANNOUNCEMENTS) == 1:
-        announce = next(iter(_ANNOUNCEMENTS.values()))
-    if announce is not None:
-        announce()
-
-
 def start_registration(
     port: int,
     config: dict,
@@ -390,18 +379,6 @@ def start_registration(
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
-
-    def announce_now():
-        # Re-announce at once so Agent Core re-reads the tool schemas; a card
-        # whose definitions changed does not have to wait for the next beat.
-        try:
-            request = urllib.request.Request(f"{url}/api/mcp", data=payload, headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(request, timeout=3, context=context):
-                pass
-        except Exception:
-            pass
-
-    _ANNOUNCEMENTS[driver_id] = announce_now
 
     def loop():
         announced = False
@@ -444,6 +421,7 @@ def run_driver(
     build_plugins: Callable[[dict, str, DualDomainROS2], Iterable[Any]],
     *,
     listen_host: str = "",
+    accept_uploads: bool = False,
     config: dict | None = None,
 ) -> None:
     # Every driver routed through this helper gets the atomic line writer, so a
@@ -475,7 +453,8 @@ def run_driver(
             raise DriverStopping("Driver is stopping")
         return bundle
 
-    server = ThreadingHTTPServer((listen_host, port), make_handler(active_bundle, server_name, driver_id))
+    server = ThreadingHTTPServer((listen_host, port),
+                                 make_handler(active_bundle, server_name, driver_id, accept_uploads=accept_uploads))
 
     def shutdown(signum=None, _frame=None):
         # One-shot gate. A second signal can interrupt the first handler on the main thread.

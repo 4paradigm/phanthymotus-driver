@@ -222,6 +222,10 @@ def test_every_http_bundle_is_wired():
 
 @pytest.mark.parametrize('bundle', BUNDLES, ids=lambda p: str(p.parent.relative_to(ROOT)))
 def test_the_glue_precedes_the_body_read_and_any_path_check(bundle):
+    _assert_glue_first(_handler_ast(bundle), bundle)
+
+
+def _assert_glue_first(handler, path):
     """Order is the whole correctness condition.
 
     After `rfile.read(length)` the stream is consumed and the upload gets an
@@ -235,7 +239,6 @@ def test_the_glue_precedes_the_body_read_and_any_path_check(bundle):
     """
     import ast
 
-    handler = _handler_ast(bundle)
     glue_line = min(
         node.lineno for node in ast.walk(handler)
         if isinstance(node, ast.Attribute) and node.attr == 'serve_upload')
@@ -244,7 +247,7 @@ def test_the_glue_precedes_the_body_read_and_any_path_check(bundle):
              if isinstance(node, ast.Attribute) and node.attr == 'read'
              and isinstance(node.value, ast.Attribute) and node.value.attr == 'rfile']
     if reads:
-        assert glue_line < min(reads), '读取请求体出现在 serve_upload 之前'
+        assert glue_line < min(reads), f'{path}: 读取请求体出现在 serve_upload 之前'
 
     # Any comparison involving `self.path`, however the bundle spells it.
     path_checks = []
@@ -255,7 +258,7 @@ def test_the_glue_precedes_the_body_read_and_any_path_check(bundle):
                for sub in ast.walk(node)):
             path_checks.append(node.lineno)
     if path_checks:
-        assert glue_line < min(path_checks), '路径检查出现在 serve_upload 之前'
+        assert glue_line < min(path_checks), f'{path}: 路径检查出现在 serve_upload 之前'
 
 
 def _handler_ast(path):
@@ -269,6 +272,10 @@ def _handler_ast(path):
 
 @pytest.mark.parametrize('bundle', BUNDLES, ids=lambda p: str(p.parent.relative_to(ROOT)))
 def test_the_glue_is_self_contained(bundle):
+    _assert_glue_self_contained(_handler_ast(bundle), bundle)
+
+
+def _assert_glue_self_contained(handler, path):
     """The glue must bind its own name, not reach for a module global.
 
     Several tests in this suite lift a bundle's `make_handler` out of `main.py`
@@ -280,7 +287,6 @@ def test_the_glue_is_self_contained(bundle):
     """
     import ast
 
-    handler = _handler_ast(bundle)
     imported = {alias.asname or alias.name.split('.')[0]
                 for node in ast.walk(handler)
                 if isinstance(node, (ast.Import, ast.ImportFrom))
@@ -288,5 +294,49 @@ def test_the_glue_is_self_contained(bundle):
     used = {node.value.id for node in ast.walk(handler)
             if isinstance(node, ast.Attribute) and node.attr == 'serve_upload'
             and isinstance(node.value, ast.Name)}
-    assert used, f'{bundle} 未接入 /file/upload'
-    assert used <= imported, f'{bundle}: {used - imported} 不是 do_POST 内部导入的'
+    assert used, f'{path} 未接入 /file/upload'
+    assert used <= imported, f'{path}: {used - imported} 不是 do_POST 内部导入的'
+
+
+# ── the shared runtime handler: uploads only where a driver asks ────────────
+# `common/vendor_runtime.make_handler` is the MCP handler of several drivers
+# that declare no file parameter.  The endpoint must stay closed for them.
+
+RUNTIME = ROOT / 'common' / 'vendor_runtime.py'
+
+
+def runtime_server(accept_uploads):
+    from common.vendor_runtime import make_handler
+    httpd = ThreadingHTTPServer(('127.0.0.1', 0),
+                                make_handler(lambda: None, 'bundle', 'bundle-driver',
+                                             accept_uploads=accept_uploads))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+@pytest.mark.parametrize('accept_uploads', [True, False], ids=['asked', 'not-asked'])
+def test_the_shared_runtime_handler_serves_uploads_only_when_the_driver_asked(tmp_path, monkeypatch,
+                                                                             accept_uploads):
+    monkeypatch.setenv('ACCESS_TOKEN', TOKEN)
+    monkeypatch.setattr(file_intake, 'DEFAULT_BASE_DIR', str(tmp_path / 'uploads'))
+    httpd = runtime_server(accept_uploads)
+    try:
+        status, payload = post(f'http://127.0.0.1:{httpd.server_address[1]}/file/upload',
+                               *multipart({}, 'a.bin', b'hello'))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    if accept_uploads:
+        assert status == 200, payload
+        assert pathlib.Path(payload['path']).read_bytes() == b'hello'
+    else:
+        assert status == 404, payload
+        assert not (tmp_path / 'uploads').exists(), '未打开的驱动不该留下上传的文件'
+
+
+def test_the_shared_runtime_glue_precedes_the_body_read_and_any_path_check():
+    _assert_glue_first(_handler_ast(RUNTIME), RUNTIME)
+
+
+def test_the_shared_runtime_glue_is_self_contained():
+    _assert_glue_self_contained(_handler_ast(RUNTIME), RUNTIME)

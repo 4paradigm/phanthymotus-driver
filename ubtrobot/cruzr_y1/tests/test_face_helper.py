@@ -1,0 +1,212 @@
+"""The motion-board file helper against a simulated screen; no hardware, no adb."""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+SOURCE = Path(__file__).resolve().parent.parent / 'deploy' / 'face' / 'face_file_helper.py'
+TOKEN = 'f1' * 32
+BUILTINS = ('abnormal', 'black', 'blue', 'boot', 'charging', 'color', 'default', 'e_stop', 'fault', 'full_battery',
+            'gray', 'green', 'low_battery', 'red', 'task_normal', 'task_paused', 'white')
+
+
+def load_helper():
+    spec = importlib.util.spec_from_file_location('face_file_helper', SOURCE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class FakeScreen:
+    """Stands in for adb and for the screen's /oem/resource directory."""
+
+    def __init__(self, corrupt=False):
+        self.files = {name + '.mp4': hashlib.sha256(name.encode()).hexdigest() for name in BUILTINS}
+        self.pushes = []
+        self.corrupt = corrupt
+
+    @staticmethod
+    def result(code, text):
+        return subprocess.CompletedProcess((), code, text.encode(), b'')
+
+    def adb(self, *args, timeout=30):
+        command = args[0]
+        if command == 'shell' and args[1].startswith('ls '):
+            return self.result(0, '\n'.join(sorted(self.files)))
+        if command == 'shell' and args[1].startswith('sha256sum '):
+            digest = self.files.get(args[1].split()[-1].rsplit('/', 1)[1])
+            return self.result(0 if digest else 1, (digest or '') + '  screen')
+        if command == 'shell' and args[1].startswith('rm -f '):
+            self.files.pop(args[1].split()[-1].rsplit('/', 1)[1], None)
+            return self.result(0, '')
+        if command == 'push':
+            self.pushes.append(args[2])
+            with open(args[1], 'rb') as handle:
+                data = handle.read()
+            if self.corrupt:
+                data = data[:-1]
+            self.files[args[2].rsplit('/', 1)[1]] = hashlib.sha256(data).hexdigest()
+            return self.result(0, '')
+        raise AssertionError(args)
+
+
+class HelperCase(unittest.TestCase):
+    def setUp(self):
+        self.helper = load_helper()
+        self.log = self.helper.Handler.log_message
+        self.folder = tempfile.TemporaryDirectory()
+        self.screen = FakeScreen()
+        with open(os.path.join(self.folder.name, 'token'), 'w') as handle:
+            handle.write(TOKEN + '\n')
+        patches = [patch.object(self.helper, 'STATE_DIR', self.folder.name),
+                   patch.object(self.helper, 'TOKEN_FILE', os.path.join(self.folder.name, 'token')),
+                   patch.object(self.helper, 'INSTALLED_FILE', os.path.join(self.folder.name, 'installed.json')),
+                   patch.object(self.helper, 'adb', self.screen.adb),
+                   patch.object(self.helper.Handler, 'timeout', 1),
+                   patch.object(self.helper.Handler, 'log_message', lambda *args: None)]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), self.helper.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.folder.cleanup)
+        self.url = 'http://127.0.0.1:%d/face/files' % self.server.server_address[1]
+
+    def call(self, method, name='', body=b'', token=TOKEN):
+        request = urllib.request.Request(self.url + ('/' + name if name else ''), data=body, method=method)
+        if token:
+            request.add_header('Authorization', 'Bearer ' + token)
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read())
+
+    def installed(self):
+        return self.helper.installed()
+
+    def raw_put(self, declared, sent=b''):
+        """One PUT over a bare socket, with a Content-Length of the test's choosing."""
+        with socket.create_connection(self.server.server_address, timeout=10) as client:
+            head = ('PUT /face/files/zz_demo HTTP/1.1\r\nHost: localhost\r\n'
+                    'Authorization: Bearer %s\r\nContent-Length: %d\r\n\r\n' % (TOKEN, declared)).encode()
+            client.sendall(head + sent)
+            return client.recv(4096)
+
+
+class HelperTests(HelperCase):
+    def test_an_upload_is_pushed_to_the_screen_verified_and_recorded(self):
+        status, payload = self.call('PUT', 'zz_demo', b'mp4-bytes')
+        self.assertEqual((200, True, 'zz_demo'), (status, payload['ok'], payload['name']))
+        self.assertEqual((hashlib.sha256(b'mp4-bytes').hexdigest(), 9), (payload['sha256'], payload['bytes']))
+        self.assertEqual(hashlib.sha256(b'mp4-bytes').hexdigest(), self.screen.files['zz_demo.mp4'])
+        self.assertEqual(['zz_demo'], self.installed())
+        self.assertEqual(['/oem/resource/zz_demo.mp4'], self.screen.pushes)
+        self.assertEqual([], [name for name in os.listdir(self.folder.name) if name.startswith('.incoming')])
+
+    def test_the_listing_names_the_files_on_the_screen_and_what_the_helper_installed(self):
+        self.call('PUT', 'zz_demo', b'mp4-bytes')
+        status, payload = self.call('GET', token=TOKEN + 'wrong')
+        self.assertEqual((401, 'unauthorized'), (status, payload['error']))
+        status, payload = self.call('GET')
+        self.assertEqual(200, status)
+        self.assertEqual(list(BUILTINS) + ['zz_demo'], payload['files'])
+        self.assertEqual(['zz_demo'], payload['installed'])
+
+    def test_requests_without_the_token_are_refused_before_anything_is_touched(self):
+        for method, name in (('PUT', 'zz_demo'), ('DELETE', 'default'), ('GET', '')):
+            for token in ('', 'Bearer ' + TOKEN, TOKEN + '0'):
+                with self.subTest(method=method, token=token):
+                    status, payload = self.call(method, name, b'mp4-bytes', token=token)
+                    self.assertEqual((401, 'unauthorized'), (status, payload['error']))
+        self.assertEqual([], self.screen.pushes)
+        self.assertEqual([], self.installed())
+        self.assertNotIn('zz_demo.mp4', self.screen.files)
+
+    def test_names_outside_the_rule_and_empty_or_large_bodies_are_refused(self):
+        for name in ('Bad-Name', 'a' * 33, 'a.mp4', 'a/b'):
+            with self.subTest(name=name):
+                status, payload = self.call('PUT', name, b'mp4-bytes')
+                self.assertEqual((400, 'invalid_name'), (status, payload['error']))
+        status, payload = self.call('PUT', 'zz_demo', b'')
+        self.assertEqual((413, 'invalid_size'), (status, payload['error']))
+        # Refused on the declared length alone, before the body is read.
+        self.assertIn(b'413', self.raw_put(2 * 1024 * 1024 + 1))
+        self.assertEqual([], self.screen.pushes)
+
+    def test_the_vendor_animations_cannot_be_overwritten_or_deleted(self):
+        status, payload = self.call('PUT', 'e_stop', b'mp4-bytes')
+        self.assertEqual((409, 'reserved_name'), (status, payload['error']))
+        for name in ('default', 'boot', 'zz_never_uploaded'):
+            with self.subTest(name=name):
+                status, payload = self.call('DELETE', name)
+                self.assertEqual((409, 'not_installed_by_helper'), (status, payload['error']))
+        self.assertEqual(17, len(self.screen.files))
+        self.assertNotIn('e_stop.mp4', self.screen.pushes)
+        self.assertEqual([], self.installed())
+
+    def test_delete_removes_only_a_file_the_helper_installed(self):
+        self.call('PUT', 'zz_keep', b'keep')
+        self.call('PUT', 'zz_gone', b'gone')
+        status, payload = self.call('DELETE', 'zz_gone')
+        self.assertEqual((200, 'zz_gone'), (status, payload['name']))
+        self.assertNotIn('zz_gone.mp4', self.screen.files)
+        self.assertIn('zz_keep.mp4', self.screen.files)
+        self.assertEqual(['zz_keep'], self.installed())
+
+    def test_a_file_that_does_not_arrive_intact_is_removed_again(self):
+        self.screen.corrupt = True
+        status, payload = self.call('PUT', 'zz_demo', b'mp4-bytes')
+        self.assertEqual((502, 'screen_verify_failed'), (status, payload['error']))
+        self.assertNotIn('zz_demo.mp4', self.screen.files)
+        self.assertEqual([], self.installed())
+
+    def test_a_body_shorter_than_its_declared_length_is_refused_and_no_thread_is_kept(self):
+        self.assertIn(b'400', self.raw_put(100, b'abc'))
+        self.assertEqual([], self.screen.pushes)
+        self.assertEqual([], self.installed())
+
+    def test_uploads_at_the_same_time_each_keep_their_own_file_and_name(self):
+        results = []
+
+        def upload(index):
+            results.append(self.call('PUT', 'zz_%d' % index, b'clip-%d' % index)[0])
+
+        threads = [threading.Thread(target=upload, args=(index,)) for index in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertEqual([200] * 6, results)
+        self.assertEqual(['zz_%d' % index for index in range(6)], self.installed())
+        self.assertEqual(hashlib.sha256(b'clip-3').hexdigest(), self.screen.files['zz_3.mp4'])
+
+    def test_log_lines_stay_ascii_and_short_whatever_the_client_sends(self):
+        instance = self.helper.Handler.__new__(self.helper.Handler)
+        instance.client_address = ('127.0.0.1', 4321)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.log(instance, '"%s" %s %s', '/face/files/\x1b[31m\xff' + 'x' * 500, 200, 'Done')
+        line = output.getvalue().strip()
+        self.assertTrue(line.startswith('127.0.0.1 '))
+        self.assertTrue(line.isascii())
+        self.assertNotIn('\x1b', line)
+        self.assertLessEqual(len(line), 12 + 200)
+
+
+if __name__ == '__main__':
+    unittest.main()

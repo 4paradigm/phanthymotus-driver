@@ -24,6 +24,11 @@ What it will not do:
 It runs as the unprivileged maintenance user, listens on port 18760, and only
 acts when called. It does not change any vendor program or configuration.
 
+The token is sent as a plaintext bearer header over the robot's internal
+network, the same protection the vendor's own services on that network rely on.
+Each request has its own temporary file and a 30 s limit, so two uploads at
+once do not interfere and a stalled client does not hold a server thread.
+
 Install (once, on the motion board): `sudo bash install.sh`, then copy
 `~3rbadm/face-helper/token` to the external host as
 `/opt/phanthy-motus/data/cruzr_y1/face-helper.token` with mode 0600.

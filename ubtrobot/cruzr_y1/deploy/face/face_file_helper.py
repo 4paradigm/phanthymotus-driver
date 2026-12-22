@@ -10,7 +10,10 @@ import json
 import os
 import re
 import secrets
+import socket
 import subprocess
+import tempfile
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCREEN = 'f353c153b92a4e98'
@@ -23,6 +26,7 @@ STATE_DIR = os.path.expanduser('~/face-helper')
 TOKEN_FILE = os.path.join(STATE_DIR, 'token')
 INSTALLED_FILE = os.path.join(STATE_DIR, 'installed.json')
 PORT = 18760
+LOCK = threading.Lock()
 
 
 def adb(*args, timeout=30):
@@ -56,11 +60,25 @@ def save_installed(names):
         json.dump(sorted(names), handle)
 
 
+def update_installed(add=None, remove=None):
+    """Record what this service installed; concurrent requests must not lose a name."""
+    with LOCK:
+        names = [name for name in installed() if name != remove]
+        if add and add not in names:
+            names.append(add)
+        save_installed(names)
+        return names
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'face-file-helper/1.0'
+    # A stalled client must not hold a server thread.
+    timeout = 30
 
     def log_message(self, fmt, *args):
-        print('%s %s' % (self.address_string(), fmt % args), flush=True)
+        # The request line comes from the client: keep it ASCII-safe and short.
+        safe = (fmt % args).encode('unicode_escape').decode('ascii')[:200]
+        print('%s %s' % (self.address_string(), safe), flush=True)
 
     def reply(self, status, payload):
         body = json.dumps(payload).encode()
@@ -104,25 +122,25 @@ class Handler(BaseHTTPRequestHandler):
             length = -1
         if length <= 0 or length > MAX_BYTES:
             return self.reply(413, {'ok': False, 'error': 'invalid_size'})
-        data = self.rfile.read(length)
+        try:
+            data = self.rfile.read(length)
+        except (TimeoutError, socket.timeout):
+            data = b''
         if len(data) != length:
             return self.reply(400, {'ok': False, 'error': 'truncated_body'})
         digest = hashlib.sha256(data).hexdigest()
         os.makedirs(STATE_DIR, exist_ok=True)
-        temporary = os.path.join(STATE_DIR, '.incoming.mp4')
-        with open(temporary, 'wb') as handle:
+        # One file per request: two uploads at once must not overwrite each other.
+        with tempfile.NamedTemporaryFile(dir=STATE_DIR, prefix='.incoming-', suffix='.mp4') as handle:
             handle.write(data)
-        pushed = adb('push', temporary, screen_path(name))
-        os.remove(temporary)
+            handle.flush()
+            pushed = adb('push', handle.name, screen_path(name))
         if pushed.returncode != 0:
             return self.reply(502, {'ok': False, 'error': 'screen_push_failed'})
         if screen_sha256(name) != digest:
             adb('shell', 'rm -f ' + screen_path(name))
             return self.reply(502, {'ok': False, 'error': 'screen_verify_failed'})
-        names = installed()
-        if name not in names:
-            names.append(name)
-            save_installed(names)
+        update_installed(add=name)
         return self.reply(200, {'ok': True, 'name': name, 'sha256': digest, 'bytes': length})
 
     def do_DELETE(self):
@@ -136,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
         removed = adb('shell', 'rm -f ' + screen_path(name))
         if removed.returncode != 0 or screen_sha256(name) is not None:
             return self.reply(502, {'ok': False, 'error': 'screen_remove_failed'})
-        save_installed([item for item in installed() if item != name])
+        update_installed(remove=name)
         return self.reply(200, {'ok': True, 'name': name})
 
 

@@ -1,4 +1,4 @@
-"""Head expression screen of Cruzr Y1: show, list, upload and delete expressions.
+"""Head expression screen of Cruzr Y1: show, upload and delete expressions.
 
 Animations are played by the head screen from its own /oem/resource directory.
 The screen hangs off the motion board's USB, so files reach it through a small
@@ -7,9 +7,9 @@ helper service on the motion board (deploy/face/), not directly from here.
 import json
 import os
 import re
+import threading
 import urllib.error
 import urllib.request
-from common import vendor_runtime
 from common.vendor_runtime import tool, action_schema
 
 BUILTIN = ('default', 'task_normal', 'task_paused', 'abnormal')
@@ -25,6 +25,10 @@ REGISTRY_FILE = os.environ.get('CRUZR_Y1_FACE_REGISTRY', '/opt/phanthy-motus/dat
 TOKEN_FILE = os.environ.get('CRUZR_Y1_FACE_HELPER_TOKEN_FILE',
                             '/opt/phanthy-motus/data/cruzr_y1/face-helper.token')
 HELPER_URL = os.environ.get('CRUZR_Y1_FACE_HELPER_URL', 'http://192.168.1.112:18760')
+# Below the 60 s an actuator tool call may take, so a slow transfer is reported
+# as a failure instead of completing after Agent Core has given up on the call.
+HELPER_TIMEOUT = 30
+SAFETY_ERRORS = ('face_safety_expression_active', 'face_safety_status_unknown')
 
 
 def inspect_mp4(data):
@@ -64,20 +68,20 @@ def inspect_mp4(data):
         header = table = None
         for kind, start, end in boxes(*media):
             if kind == b'mdhd':
-                header = start
+                header, header_end = start, end
             if kind == b'minf':
                 table = next(((s, e) for k, s, e in boxes(start, end) if k == b'stbl'), None)
         if header is None or table is None:
             continue
-        if data[header] == 0:
-            scale, length = (int.from_bytes(data[header + a:header + b], 'big') for a, b in ((12, 16), (16, 20)))
-        elif data[header] == 1:
-            scale, length = (int.from_bytes(data[header + a:header + b], 'big') for a, b in ((20, 24), (24, 32)))
-        else:
+        fields = {0: ((12, 16), (16, 20)), 1: ((20, 24), (24, 32))}.get(data[header])
+        if fields is None:
             continue
+        if header + fields[1][1] > header_end:
+            raise ValueError('face_file_not_mp4')
+        scale, length = (int.from_bytes(data[header + a:header + b], 'big') for a, b in fields)
         entries = [entry for kind, start, end in boxes(*table) if kind == b'stsd' for entry in boxes(start + 8, end)]
-        for kind, start, _ in entries:
-            if kind == b'avc1':
+        for kind, start, end in entries:
+            if kind == b'avc1' and start + 28 <= end:
                 visual.append((int.from_bytes(data[start + 24:start + 26], 'big'),
                                int.from_bytes(data[start + 26:start + 28], 'big'), length / scale if scale else 0))
     if len(visual) != 1 or len(tracks) > 2:
@@ -90,6 +94,15 @@ def inspect_mp4(data):
     return {'width': width, 'height': height, 'duration_s': round(seconds, 3), 'bytes': len(data)}
 
 
+def inside_upload_dir(path):
+    """True when the file, after resolving symlinks and '..', is inside the upload directory."""
+    root = os.path.realpath(UPLOAD_DIR)
+    try:
+        return os.path.commonpath((root, os.path.realpath(path))) == root
+    except ValueError:
+        return False
+
+
 def helper(method, name, body=None):
     if not os.path.isfile(TOKEN_FILE):
         raise RuntimeError('face_helper_token_missing')
@@ -98,21 +111,30 @@ def helper(method, name, body=None):
     if not re.fullmatch(r'[0-9a-f]{64}', token):
         raise RuntimeError('face_helper_token_invalid')
     request = urllib.request.Request(HELPER_URL + '/face/files' + ('/' + name if name else ''), data=body,
-                                     method=method, headers={'Authorization': 'Bearer ' + token,
-                                                             'Content-Type': 'application/octet-stream'})
+                                      method=method, headers={'Authorization': 'Bearer ' + token,
+                                                              'Content-Type': 'application/octet-stream'})
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return json.loads(response.read(64 * 1024))
+        with urllib.request.urlopen(request, timeout=HELPER_TIMEOUT) as response:
+            raw = response.read(64 * 1024)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError('face_helper_rejected:' + json.loads(exc.read(64 * 1024) or b'{}').get('error', exc.code)) from None
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+        try:
+            code = json.loads(exc.read(64 * 1024) or b'{}').get('error')
+        except (ValueError, AttributeError):
+            code = None
+        raise RuntimeError('face_helper_rejected:' + str(code or 'http_' + str(exc.code))) from None
+    except (urllib.error.URLError, OSError) as exc:
         raise RuntimeError('face_helper_unreachable:' + type(exc).__name__) from None
+    try:
+        reply = json.loads(raw or b'{}')
+    except ValueError:
+        reply = None
+    return reply if isinstance(reply, dict) else {}
 
 
 class FacePlugin:
-    def __init__(self, config, worker, driver_id='ubtrobot-cruzr-y1-driver'):
+    def __init__(self, config, worker):
         self.worker = worker
-        self.driver_id = driver_id
+        self.lock = threading.Lock()
         self.registry_file = config.get('registry_file') or REGISTRY_FILE
         custom = config.get('custom', [])
         if not isinstance(custom, list) or any(not isinstance(name, str) or not NAME.fullmatch(name) for name in custom):
@@ -129,10 +151,16 @@ class FacePlugin:
             return []
         return sorted(name for name in names if isinstance(name, str) and NAME.fullmatch(name)) if isinstance(names, list) else []
 
-    def register(self, names):
-        os.makedirs(os.path.dirname(self.registry_file), exist_ok=True)
-        with open(self.registry_file, 'w') as handle:
-            json.dump(sorted(names), handle)
+    def register(self, add=(), remove=()):
+        """Change the list in one step; concurrent uploads must not drop a name."""
+        with self.lock:
+            names = [name for name in self.registered() if name not in remove]
+            names += [name for name in add if name not in names]
+            os.makedirs(os.path.dirname(self.registry_file), exist_ok=True)
+            temporary = self.registry_file + '.tmp'
+            with open(temporary, 'w') as handle:
+                json.dump(sorted(names), handle)
+            os.replace(temporary, self.registry_file)
 
     @property
     def allowed(self):
@@ -168,14 +196,20 @@ class FacePlugin:
     def stop(self):
         return {'state': 'idle'}
 
-    def _announce(self):
-        # The dropdowns are built from the tool definition, so ask for a refresh.
-        vendor_runtime.announce_now(self.driver_id)
-
     def _safety_clear(self):
+        # The vendor shows e-stop, fault and low-battery screens itself; never
+        # cover them.  The arm sources of this robot never report, so the
+        # aggregate flags stay None: read every source, and refuse when none of
+        # them can be read.
         safety = self.worker.call('estop.latest')
-        if safety.get('estop') is True or safety.get('fault') is True:
+        safety = safety if isinstance(safety, dict) else {}
+        sources = safety.get('sources')
+        sources = [source for source in sources.values() if isinstance(source, dict)] if isinstance(sources, dict) else []
+        active = any(source.get('estop') is True or source.get('fault') is True for source in sources)
+        if active or safety.get('estop') is True or safety.get('fault') is True:
             raise RuntimeError('face_safety_expression_active')
+        if not any(source.get('available') for source in sources):
+            raise RuntimeError('face_safety_status_unknown')
 
     def dispatch(self, action, args):
         if action == 'stop':
@@ -213,7 +247,7 @@ class FacePlugin:
                     raise ValueError('face_name_invalid:' + NAME_RULE)
                 if name in self.allowed:
                     raise ValueError('face_name_already_used')
-                if not isinstance(path, str) or not path.startswith(UPLOAD_DIR.rstrip(os.sep) + os.sep):
+                if not isinstance(path, str) or not inside_upload_dir(path):
                     raise ValueError('face_file_path_invalid')
                 try:
                     with open(path, 'rb') as handle:
@@ -224,17 +258,16 @@ class FacePlugin:
                 reply = helper('PUT', name, data)
                 if reply.get('ok') is not True:
                     raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
-                self.register(self.registered() + [name])
-                self._announce()
+                self.register(add=[name])
                 # Show the new expression right away, unless a vendor safety
-                # screen must stay visible.
+                # screen must stay visible or its state cannot be read.
                 shown = False
                 try:
                     self._safety_clear()
                     self.worker.call('face.express', expression=name)
                     shown = True
                 except RuntimeError as exc:
-                    if str(exc) != 'face_safety_expression_active':
+                    if str(exc) not in SAFETY_ERRORS:
                         raise
                 return {'state': 'completed', 'expression': name, 'shown': shown, **details}
             if action == 'delete':
@@ -244,15 +277,15 @@ class FacePlugin:
                 reply = helper('DELETE', expression)
                 if reply.get('ok') is not True:
                     raise RuntimeError('face_helper_rejected:' + str(reply.get('error')))
-                self.register([name for name in self.registered() if name != expression])
-                self._announce()
+                self.register(remove=[expression])
                 # Leave no reference to a file that no longer exists, unless a
-                # vendor safety screen must stay visible.
+                # vendor safety screen must stay visible or its state cannot be
+                # read.
                 try:
                     self._safety_clear()
                     self.worker.call('face.express', expression='default')
                 except RuntimeError as exc:
-                    if str(exc) != 'face_safety_expression_active':
+                    if str(exc) not in SAFETY_ERRORS:
                         raise
                 return {'state': 'completed', 'deleted': expression}
             return {'state': 'error', 'error': 'unknown_action'}

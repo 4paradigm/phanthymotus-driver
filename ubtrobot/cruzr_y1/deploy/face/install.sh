@@ -3,7 +3,12 @@
 # Run on the motion board as the maintenance user: sudo bash install.sh
 set -euo pipefail
 SERVICE=/etc/systemd/system/face-file-helper.service
-TARGET="$(getent passwd 3rbadm | cut -d: -f6)/face-helper"
+ACCOUNT="$(getent passwd 3rbadm | cut -d: -f6)"
+if [ -z "$ACCOUNT" ]; then
+    echo "account 3rbadm not found on this board" >&2
+    exit 1
+fi
+TARGET="$ACCOUNT/face-helper"
 install -d -o 3rbadm -g 3rbadm -m 700 "$TARGET"
 install -o 3rbadm -g 3rbadm -m 700 "$(dirname "$0")/face_file_helper.py" "$TARGET/face_file_helper.py"
 cat > "$SERVICE" <<UNIT

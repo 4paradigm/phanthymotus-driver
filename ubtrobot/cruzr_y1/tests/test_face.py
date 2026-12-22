@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -16,6 +17,15 @@ from native_backend import NativeBackend
 SERVICE = 'rosanext.expression.grpc.Expresser'
 TOKEN = 'a1' * 32
 UPLOAD_DIR = tempfile.mkdtemp()
+# What estop.latest returns on this robot: the arm sources never report, so
+# the aggregate flags are None while the system source can be read.
+CLEAR = {'estop': None, 'fault': None, 'available': False, 'any_source_available': True,
+         'sources': {'system': {'available': True, 'estop': False, 'fault': False},
+                     'left_arm': {'available': False, 'estop': None, 'fault': None}}}
+
+
+def source(**flags):
+    return {'estop': None, 'fault': None, 'available': False, 'sources': {'system': {'available': True, **flags}}}
 
 
 def box(kind, payload):
@@ -42,7 +52,7 @@ def worker(safety=None):
         if method == 'estop.latest':
             if isinstance(safety, Exception):
                 raise safety
-            return {'estop': None, 'fault': None} if safety is None else safety
+            return CLEAR if safety is None else safety
         return {'accepted': True}
     result.call.side_effect = call
     result.calls = calls
@@ -57,7 +67,7 @@ class FakeHelper(BaseHTTPRequestHandler):
         pass
 
     def answer(self, status, payload):
-        body = json.dumps(payload).encode()
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
@@ -123,6 +133,10 @@ class Mp4InspectionTests(unittest.TestCase):
         for label, data in cases.items():
             with self.subTest(label=label), self.assertRaises(ValueError):
                 inspect_mp4(data)
+        short_header = mp4()
+        position = short_header.index(b'mdhd') + 4
+        with self.assertRaisesRegex(ValueError, 'face_file_not_mp4'):
+            inspect_mp4(short_header[:position] + b'\x01' + short_header[position + 1:])
         with self.assertRaisesRegex(ValueError, 'face_file_size_invalid'):
             inspect_mp4(b'')
 
@@ -152,11 +166,23 @@ class FaceCardTests(FaceCase):
                 remote.call.assert_not_called()
 
     def test_show_refuses_while_an_estop_or_fault_screen_may_be_showing(self):
-        for safety in ({'estop': True, 'fault': False}, {'estop': False, 'fault': True}):
+        for safety in (source(estop=True), source(fault=True), {'estop': True, 'fault': False}):
             remote = worker(safety)
             result = FacePlugin({'registry_file': self.registry}, remote).dispatch('show', {'expression': 'task_normal'})
             self.assertEqual(('error', 'face_safety_expression_active'), (result['state'], result['error']))
             self.assertEqual(['estop.latest'], [method for method, _ in remote.calls])
+
+    def test_show_refuses_when_no_safety_source_can_be_read(self):
+        # The steady state of this robot: the aggregate flags are None because
+        # the arms never report.  With no readable source at all the card must
+        # not guess that the screen is free.
+        for safety in ({'estop': None, 'fault': None}, {'sources': {}}, 'idle',
+                       {'sources': {'left_arm': {'available': False, 'estop': None, 'fault': None}}}):
+            with self.subTest(safety=safety):
+                remote = worker(safety)
+                result = FacePlugin({'registry_file': self.registry}, remote).dispatch('show', {'expression': 'task_normal'})
+                self.assertEqual(('error', 'face_safety_status_unknown'), (result['state'], result['error']))
+                self.assertEqual(['estop.latest'], [method for method, _ in remote.calls])
         remote = worker(TimeoutError('safety status unavailable'))
         card = FacePlugin({'registry_file': self.registry}, remote)
         self.assertEqual('error', card.dispatch('show', {'expression': 'default'})['state'])
@@ -220,7 +246,7 @@ class FaceCardTests(FaceCase):
     def test_delete_keeps_a_vendor_safety_screen_and_still_updates_the_list(self):
         with open(self.registry, 'w') as handle:
             json.dump(['zz_gone'], handle)
-        card = self.card(safety={'estop': True, 'fault': False})
+        card = self.card(safety=source(estop=True))
         result = card.dispatch('delete', {'target': 'zz_gone'})
         self.assertEqual('completed', result['state'])
         self.assertEqual([], card.registered())
@@ -266,26 +292,68 @@ class FaceCardTests(FaceCase):
         self.assertEqual('my_clip_2', result['expression'])
         self.assertIn('face_name_invalid', card.dispatch('upload', {'file': path, 'name': 'Bad-Name'})['error'])
 
-    def test_upload_does_not_show_the_new_expression_during_an_estop(self):
+    def test_upload_and_delete_do_not_touch_the_screen_while_a_safety_source_is_active_or_unreadable(self):
         path = self.uploaded(mp4())
-        card = self.card(safety={'estop': True, 'fault': False})
-        result = card.dispatch('upload', {'file': path, 'name': 'zz_demo'})
-        self.assertEqual(('completed', False), (result['state'], result['shown']))
-        self.assertEqual(['zz_demo'], card.registered())
-        self.assertNotIn('face.express', [method for method, _ in card.worker.calls])
+        for safety in (source(estop=True), {'sources': {}}, {'estop': None, 'fault': None}):
+            with self.subTest(safety=safety):
+                card = self.card(safety=safety)
+                result = card.dispatch('upload', {'file': path, 'name': 'zz_demo'})
+                self.assertEqual(('completed', False), (result['state'], result['shown']))
+                self.assertEqual(['zz_demo'], card.registered())
+                with open(self.registry, 'w') as handle:
+                    json.dump(['zz_demo'], handle)
+                self.assertEqual('completed', card.dispatch('delete', {'target': 'zz_demo'})['state'])
+                self.assertEqual([], card.registered())
+                self.assertEqual([], [method for method, _ in card.worker.calls if method == 'face.express'])
 
-    def test_upload_and_delete_ask_agent_core_to_reread_the_tool_definitions(self):
-        with patch.dict(face.vendor_runtime._ANNOUNCEMENTS, {'ubtrobot-cruzr-y1-driver': Mock()}) as registrations:
-            path = self.uploaded(mp4())
-            card = self.card()
-            card.dispatch('upload', {'file': path, 'name': 'zz_demo'})
-            registrations['ubtrobot-cruzr-y1-driver'].assert_called_once()
-            with open(self.registry, 'w') as handle:
-                json.dump(['zz_gone'], handle)
-            card.dispatch('delete', {'target': 'zz_gone'})
-            self.assertEqual(2, registrations['ubtrobot-cruzr-y1-driver'].call_count)
-            card.dispatch('upload', {'file': path, 'name': 'default'})
-            self.assertEqual(2, registrations['ubtrobot-cruzr-y1-driver'].call_count)
+    def test_concurrent_uploads_keep_every_name(self):
+        path = self.uploaded(mp4())
+        card = self.card()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda index: card.dispatch('upload', {'file': path, 'name': 'zz_%d' % index})['state'], range(6)))
+        self.assertEqual(['completed'] * 6, results)
+        self.assertEqual(['zz_%d' % index for index in range(6)], card.registered())
+        self.assertEqual([], [name for name in os.listdir(os.path.dirname(self.registry)) if name.endswith('.tmp')])
+
+    def test_upload_refuses_files_outside_the_upload_directory_including_through_dotdot_and_symlinks(self):
+        outside = os.path.join(os.path.dirname(UPLOAD_DIR), 'face-outside-%d.mp4' % os.getpid())
+        with open(outside, 'wb') as handle:
+            handle.write(mp4())
+        self.addCleanup(os.remove, outside)
+        link = os.path.join(UPLOAD_DIR, 'linked.mp4')
+        try:
+            os.symlink(outside, link)
+        except OSError:
+            link = None
+        card = self.card()
+        for path in [os.path.join(UPLOAD_DIR, '..', os.path.basename(outside))] + ([link] if link else []):
+            with self.subTest(path=path):
+                result = card.dispatch('upload', {'file': path, 'name': 'zz_x'})
+                self.assertEqual(('error', 'face_file_path_invalid'), (result['state'], result['error']))
+        self.assertEqual([], FakeHelper.seen)
+        self.assertEqual([], card.registered())
+
+    def test_helper_replies_without_a_json_error_are_reported_as_a_code(self):
+        path = self.uploaded(mp4())
+        cases = [((503, b'<html>Busy</html>'), 'face_helper_rejected:http_503'),
+                 ((409, b'{"ok": false}'), 'face_helper_rejected:http_409'),
+                 ((200, b'not json'), 'face_helper_rejected:None'),
+                 ((200, b'[1, 2]'), 'face_helper_rejected:None')]
+        for outcome, message in cases:
+            with self.subTest(outcome=outcome):
+                FakeHelper.replies = {('PUT', '/face/files/zz_x'): outcome}
+                card = self.card()
+                result = card.dispatch('upload', {'file': path, 'name': 'zz_x'})
+                self.assertEqual(('error', message), (result['state'], result['error']))
+                self.assertEqual([], card.registered())
+
+    def test_the_helper_call_ends_before_the_tool_call_budget_runs_out(self):
+        with patch.object(face.urllib.request, 'urlopen') as opened:
+            opened.return_value.__enter__.return_value.read.return_value = b'{"ok": true}'
+            self.assertEqual({'ok': True}, face.helper('DELETE', 'zz_x'))
+        self.assertEqual(face.HELPER_TIMEOUT, opened.call_args.kwargs['timeout'])
+        # An actuator tool call gives up after 60 s; the helper must answer first.
+        self.assertTrue(0 < face.HELPER_TIMEOUT < 60)
 
     def test_custom_names_are_validated_when_the_card_is_built(self):
         self.assertEqual(BUILTIN + ('zz_demo', 'hello_2'), self.card({'custom': ['zz_demo', 'hello_2']}).allowed)
@@ -337,16 +405,28 @@ class FaceBackendTests(unittest.TestCase):
 
 
 class UploadEndpointTests(unittest.TestCase):
-    def test_driver_accepts_file_uploads_before_json_rpc(self):
-        from common import file_intake
+    def handler(self, **options):
         from common.vendor_runtime import make_handler
-        handler = make_handler(lambda: Mock(), 'ubtrobot-cruzr-y1-driver', 'ubtrobot-cruzr-y1')
+        handler = make_handler(lambda: Mock(), 'ubtrobot-cruzr-y1-driver', 'ubtrobot-cruzr-y1', **options)
         instance = handler.__new__(handler)
         instance.path, instance.rfile = '/file/upload', Mock()
+        return handler, instance
+
+    def test_this_driver_accepts_file_uploads_before_json_rpc(self):
+        from common import file_intake
+        handler, instance = self.handler(accept_uploads=True)
         with patch.object(file_intake, 'serve_upload', return_value=True) as serve, patch.object(handler, 'send_json') as send:
             instance.do_POST()
         serve.assert_called_once_with(instance)
         send.assert_not_called()
+
+    def test_a_driver_that_did_not_ask_for_uploads_still_refuses_them(self):
+        from common import file_intake
+        handler, instance = self.handler()
+        with patch.object(file_intake, 'serve_upload', return_value=True) as serve, patch.object(handler, 'send_json') as send:
+            instance.do_POST()
+        serve.assert_not_called()
+        send.assert_called_once_with(404, {'error': 'not found'})
 
 
 if __name__ == '__main__':
