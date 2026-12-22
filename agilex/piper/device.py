@@ -241,4 +241,8 @@ def build_plugins(config, namespace, ros2):
         from agilex.piper.three_view_card import ThreeViewLive
 
         plugins.append(ThreeViewLive(namespace, ros2, three_view))
+    if (config.get('teleop_control') or {}).get('enabled') is True:
+        from agilex.piper.teleop_control import TeleopControl
+
+        plugins.append(TeleopControl(ros2, config))
     return plugins

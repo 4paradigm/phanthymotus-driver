@@ -4,6 +4,8 @@ ros_namespace: ""
 can_interface: can0
 data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
+teleop_control:
+  enabled: false  # Gamepad preview only; no hardware output.
 # Deployment may narrow these limits; SDK limits always apply as well.
 joint_limits_deg:
   - [-150, 150]

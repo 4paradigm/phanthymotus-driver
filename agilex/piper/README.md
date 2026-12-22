@@ -1,5 +1,30 @@
 # PiPER arm control and monitoring
 
+### Gamepad preview (opt-in, dry run only)
+
+Enable `teleop_control.enabled: true` with the shipped joint limits. Connect one
+same-host #937 `data/teleop-gamepad` source to **Teleop Control (Dry Run)**.
+Start with the connected input topic, release L1/R1 once, then hold the
+configured deadman (`deadman_side`: `any` default, or `left`/`right` for
+dual-arm routing) to preview Cartesian end-effector control using pure-NumPy
+damped least-squares IK over `resource/upstream/piper_description.urdf`:
+- `LY` / `-LX`: base-frame X / Y translation; `R2` / `L2`: +Z / -Z translation
+- `D-Pad X` / `RY` / `RX`: Roll / Pitch / Yaw angular velocity
+- `Circle` / `Square` / `Cross`: open / close / toggle simulated gripper; `Triangle`: toggle boost
+- `PS`: immediate freeze (`ps_stop`)
+
+`info` reports simulated joint angles, Cartesian pose (`mm`, `deg`), active
+workspace/singularity guards, manipulability (`sigma_min`), gripper opening,
+slew-limited twist, and input age, not measured feedback. Optional `teleop_control.workspace`
+defaults (`z_min_m: 0.05`, `r_min_m: 0.15`, `r_max_m: 0.54`, `joint_margin_deg: 2.0`)
+provide conservative URDF-derived software pre-guards; physical desk clearance
+and site safety limits still require field calibration. Release freezes the
+preview. After stale (>150 ms), disconnected, PS or invalid input, release the
+deadman before re-engaging. Stop/start to bind a different device or connection
+epoch. Stop removes the subscription. No CAN access, motion commands, or control
+output, even with motion permission. This is not a physical controller,
+simulator, or emergency stop.
+
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).
 The three sensors are read-only. They share the existing driver lifecycle and
