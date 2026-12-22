@@ -14,7 +14,7 @@ charging and navigation.
 | LiDAR | 22 historical/live PointCloud2 candidates; `/ACCUMULATED_POINTS_MAP` remains the map source | Split `lidar_cloud` and `lidar_map` `sensor/pointcloud` streams with bounded latest-frame workers; only one fresh cloud source is active at a time |
 | IMU | `/IMU` (`sensor_msgs/msg/Imu`) | source `header.stamp`, quaternion (w,x,y,z), angular velocity, linear acceleration, Euler angles (radians), temperature |
 | `loco_servo` | `control/velocity` (`motus.control/1`, twist) | bounded continuous velocity commands to the native S10 TCP controller; dry-run by default |
-| Odom | `/MOTION_INFO`, optional local odometry and the existing body IMU feed | `state/odom` with measured body velocities, followed by a `data/json` motion snapshot |
+| Odom | `/MOTION_INFO`, optional LIO and the existing body IMU feed | `state/odom` with measured body velocities, followed by a `data/json` motion snapshot |
 | `mic` | AOS ALSA capture device, local or SSH-forwarded | `/{namespace}/mic/audio`, `audio/pcm-16k` (`audio_msgs/msg/AudioChunk`), for the Perception ASR card |
 | `speaker` | connected `audio/pcm-16k` input topic | plays TTS PCM on the AOS ALSA playback device, locally or over SSH |
 
@@ -179,14 +179,16 @@ before taking the base, and the servo refuses to start while a navigation task o
 Output 0 stays at `/{namespace}/state/odom`. It publishes the measured body
 `vx`, `vy` and `wz` from each MotionInfo message, with the original timestamp
 policy, vendor fields and null pose. Existing consumers can keep their wiring.
-The `odom_interface` declaration describes this velocity-only port. Its
-`pose_drift: none` makes no accuracy guarantee for the LIO pose on output 1.
+The `odom_interface` declaration describes only this velocity port.
+`pose_drift: none` means output 0 carries no pose. LIO on output 1 can drift.
 The nominal MotionInfo stream is 20 Hz (50 ms median interval on the S10
 test unit). The 10 Hz acceleration settings apply to command generation.
-`timing.stamp_source` reports the last published sample's
-`vendor.stamp_source`. It defaults to `received` and becomes `robot` when
-`resolve_stamp_ms` accepts the robot clock. Missing or skewed stamps fall
-back to receipt time. Each sample carries its own provenance.
+
+`info.odom_interface.timing.stamp_source` is a live observation of the most
+recent velocity sample. It starts at `received` and may change on each frame.
+`resolve_stamp_ms` uses `robot` for an accepted robot clock and `received`
+for a missing or skewed stamp. Consumers should use each message's `stamp_ms`
+and `vendor.stamp_source` even if they cached the interface at startup.
 
 Output 1 at `/{namespace}/state/odometry` follows the Tianyi loco_state JSON
 layout. The driver waits for the first MotionInfo before publishing snapshots.
@@ -206,9 +208,13 @@ waiting for it. An output failure takes precedence and sets `error`.
 Without a valid pose the original velocity port continues to run and the
 JSON snapshot has `available: false`. The second stream's diagnostics list
 the MotionInfo trigger and its publisher count separately from the active
-`pose_source`, its publisher count and any `pose_reason`. A pose from
-`/ODOM` adds `+odom` to `source`. Cached LIO mileage keeps its original
-timestamp and carries `errors.length` when stale.
+`pose_source`, its publisher count and any `pose_reason`. Cached LIO mileage
+keeps its original timestamp and carries `errors.length` when stale.
+
+`info.sampling.pose_speed_hz` counts MotionInfo-triggered snapshots in the
+last two seconds. `pose_hz`, `imu_hz` and `length_hz` count distinct sample
+timestamps observed in those snapshots. With MotionInfo at 20 Hz and no LIO,
+`pose_speed_hz` can be 20 while `pose_hz` and `length_hz` are both zero.
 
 - `available` requires fresh position, attitude and measured velocity.
   Position and RPY come from two consecutive valid odometry samples.
@@ -217,11 +223,12 @@ timestamp and carries `errors.length` when stale.
 - `motion_status` is moving at a horizontal speed of at least 0.05 m/s
   or an absolute yaw rate of at least 0.02 rad/s. These thresholds apply
   only to the label. Missing speed yields unknown.
-- `/LIO_ODOM` and `/LIO_ODOM_HIGH_FREQUENCY` accept the native `map` frame
-  with an empty child. Local `odom` or `lio_odom` with child `base_link` is
-  supported on those topics and on `/ODOM`. The latter never contributes
-  to mileage. The native clock is checked against MotionInfo. Snapshot
-  timestamps use receipt time on the driver host.
+- The only pose inputs are `/LIO_ODOM` and `/LIO_ODOM_HIGH_FREQUENCY`.
+  Both accept native `map` with an empty child, or `odom` or `lio_odom` with
+  child `base_link`. The driver checks the native clock against MotionInfo.
+  Snapshot timestamps use receipt time on the driver host. Map localization
+  alone does not start the LIO reader. Without a fresh LIO pose, `position`,
+  `rpy` and `displacement` are null and velocity keeps updating.
 - Pose and speed expire after 500 ms. The body IMU expires after 250 ms.
   On a timeout the snapshot invalidates stale values and retains the last
   mileage with its original sample time and an error. The first port only

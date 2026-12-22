@@ -32,14 +32,9 @@ def _chassis_imu(payload, state):
 
 
 def _source(pose_source, length):
-    source = "s10_motion_info"
-    if pose_source == "/ODOM":
-        source += "+odom"
-    elif pose_source and length is None:
-        source += "+lio_pose"
     if length is not None:
-        source += "+lio_xy_estimate"
-    return source
+        return "s10_motion_info+lio_xy_estimate"
+    return "s10_motion_info+lio_pose" if pose_source else "s10_motion_info"
 
 
 def _motion_snapshot(twist, received_ms, imu_sample, now, pose=None, reason=None, storage_error=None):
@@ -239,6 +234,7 @@ class OdomTelemetry:
                 "pose_source": view["pose_source"],
                 "available": view["available"], "samples": self._samples,
                 "last_sample_ago_ms": age, "errors": view["errors"],
+                # Keep the existing key for MotionInfo snapshots, even without LIO.
                 "sampling": {"transport": "ros2", "pose_speed_hz": rate(0),
                              "pose_hz": rate(1), "imu_hz": rate(2), "length_hz": rate(3)},
             }

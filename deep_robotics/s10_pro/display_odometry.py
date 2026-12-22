@@ -1,4 +1,4 @@
-"""Optional S10 odometry for the display stream only. No map or control calls."""
+"""Read the two optional S10 LIO streams for display and mileage."""
 import json
 import math
 import os
@@ -11,7 +11,6 @@ from pathlib import Path
 # Observed on S10, not guaranteed by the public SDK. Never subscribe to the
 # driver output or infer the frame from the name of an incoming topic.
 LIO_TOPICS = ("/LIO_ODOM", "/LIO_ODOM_HIGH_FREQUENCY")
-CANDIDATES = (*LIO_TOPICS, "/ODOM")
 MIN_STEP_M = 0.02
 MILEAGE_PATH = "/opt/phanthy-motus/data/s10_pro/lio_mileage.json"
 MAX_AGE_S = 0.5
@@ -46,12 +45,17 @@ class _Sample:
     wall_ms: int
 
 
-def _sample(key, msg, now, wall, robot_now):
+def _lio_topics(graph):
+    # Use the same allowlist for lazy startup and subsequent DDS discovery.
+    return {topic for topic, types in graph if topic in LIO_TOPICS
+            and set(types) == {"nav_msgs/msg/Odometry"}}
+
+
+def _sample(msg, now, wall, robot_now):
     frame = msg.header.frame_id.lstrip("/")
     child = msg.child_frame_id.lstrip("/")
-    # LIO 1.0.19: both LIO topics use map + an empty child. The localization
-    # stream /ODOM uses those same labels and must never qualify this way.
-    native = key in LIO_TOPICS and frame == "map" and msg.child_frame_id == ""
+    # Both native LIO 1.0.19 streams use map with an empty child frame.
+    native = frame == "map" and msg.child_frame_id == ""
     if not native and (frame not in ("odom", "lio_odom") or child != "base_link"):
         raise ValueError("unexpected_odometry_frame")
     sec, ns = msg.header.stamp.sec, msg.header.stamp.nanosec
@@ -191,7 +195,7 @@ class DisplayOdometry:
 
     def observe(self, node, graph, qos):
         """Start lazily, and never put a 200 Hz LIO reader on the sensor executor."""
-        if not any(k in CANDIDATES and "nav_msgs/msg/Odometry" in types for k, types in graph):
+        if not _lio_topics(graph):
             return
         with self._lock:
             if self._stop.is_set() or (self._thread and self._thread.is_alive()):
@@ -255,7 +259,7 @@ class DisplayOdometry:
                 now = time.monotonic()
                 if now >= next_scan:
                     self.discover(node, node.get_topic_names_and_types(), qos)
-                    if store is None and any(k in self._publishers for k in LIO_TOPICS):
+                    if store is None and self._publishers:
                         store = _MileageFile()
                         self._checkpoint(store, load=True)
                     next_scan = now + (1. if self._publishers else .25)
@@ -289,9 +293,8 @@ class DisplayOdometry:
 
     def discover(self, node, graph, qos):
         """Select one publisher per optional candidate on the private reader."""
-        candidates = {key for key, types in graph if key in CANDIDATES
-                      and set(types) == {"nav_msgs/msg/Odometry"}}
-        for key in CANDIDATES:
+        candidates = _lio_topics(graph)
+        for key in LIO_TOPICS:
             if key not in candidates and key not in self._publishers:
                 continue
             try:
@@ -319,8 +322,7 @@ class DisplayOdometry:
 
     def _invalidate(self, key, reason):
         old, _ = self._latest.pop(key, (None, None))
-        if (self._active == key and key in LIO_TOPICS and old is not None
-                and reason == "stale_odometry_pose"):
+        if self._active == key and old is not None and reason == "stale_odometry_pose":
             self._resume = (key, self._publishers.get(key), old, self._origin)
         elif self._resume and self._resume[0] == key:
             if old is not None or reason != "waiting_for_continuous_odometry":
@@ -332,8 +334,6 @@ class DisplayOdometry:
         self._reason = reason
 
     def _accumulate(self, key, old, sample):
-        if key not in LIO_TOPICS:
-            return
         if key != self._meter_key:
             if self._meter_key is not None:
                 active = self._latest[self._meter_key][0]
@@ -388,7 +388,7 @@ class DisplayOdometry:
                 # the high-rate stream without throttling original callbacks.
                 if key == "/LIO_ODOM_HIGH_FREQUENCY" and old and now - old.arrival < 0.02:
                     return
-                sample = _sample(key, msg, now, time.time(), self._robot_now(now))
+                sample = _sample(msg, now, time.time(), self._robot_now(now))
                 if old is not None and old.stamp_ns == sample.stamp_ns:
                     return  # A repeated frame never renews freshness.
                 if old is None or not _continuous(old, sample):
@@ -409,7 +409,7 @@ class DisplayOdometry:
             robot_now = self._robot_now(now)
             wall = time.time()
             ready = {}
-            for key in CANDIDATES:
+            for key in LIO_TOPICS:
                 sample, first = self._latest.get(key, (None, None))
                 if sample is None:
                     continue

@@ -31,7 +31,6 @@ def speed():
 
 LIO = "/LIO_ODOM"
 FAST = "/LIO_ODOM_HIGH_FREQUENCY"
-ODOM = "/ODOM"
 TYPE = "nav_msgs/msg/Odometry"
 
 
@@ -47,7 +46,7 @@ def pose(ms, xyz=(0., 0., 0.), yaw=0., frame="odom", child="base_link"):
 def rig(pro_bundle, monkeypatch):
     nodes = pro_bundle.nodes
     node = nodes.robot
-    headers = {LIO: [TYPE], FAST: [TYPE], ODOM: [TYPE],
+    headers = {LIO: [TYPE], FAST: [TYPE], "/ODOM": [TYPE],
                "/map_pose": [TYPE], "/s10_pro/state/odom": [TYPE]}
     pubs = {name: [NS(endpoint_gid=[i])] for i, name in enumerate(headers)}
     monkeypatch.setitem(sys.modules, "nav_msgs.msg", NS(Odometry=object))
@@ -59,7 +58,7 @@ def rig(pro_bundle, monkeypatch):
     def scan():
         nodes._display_pose.discover(reader, list(headers.items()), nodes._sensor_qos)
     scan()
-    assert set(reader.subscriptions) == {LIO, FAST, ODOM}
+    assert set(reader.subscriptions) == {LIO, FAST}
     handles = dict(reader.subscriptions)
     scan()
     assert handles == reader.subscriptions
@@ -84,7 +83,30 @@ def rig(pro_bundle, monkeypatch):
     return NS(nodes=nodes, bundle=pro_bundle.bundle, pubs=pubs, scan=scan, reader=reader, send=send, graph=headers)
 
 
-@pytest.mark.parametrize("topic", [LIO, FAST, ODOM])
+def test_map_localization_alone_does_not_start_a_reader(pro_bundle, monkeypatch):
+    nodes = pro_bundle.nodes
+    reader = nodes._display_pose
+    graph = [("/ODOM", [TYPE])]
+    # Reject the topic before any worker, publisher lookup or DDS subscription.
+    def unexpected(*args, **kwargs):
+        pytest.fail("map localization must not be used for display odometry")
+
+    monkeypatch.setattr("display_odometry.threading", NS(Thread=unexpected))
+    node = NS(context=object(), get_publishers_info_by_topic=unexpected,
+              create_subscription=unexpected)
+    reader.observe(node, graph, nodes._sensor_qos)
+    reader.discover(node, graph, nodes._sensor_qos)
+    assert not reader._handles and not reader._publishers
+    assert reader._thread is None
+    nodes.robot.subscriptions["/MOTION_INFO"](speed())
+    assert last(nodes, "odom")["twist"] == [-.2, .07, None, None, None, -.03]
+    snapshot = last(nodes, "odom_state")
+    assert snapshot["position"] is snapshot["length"] is snapshot["pose_source"] is None
+    assert snapshot["source"] == "s10_motion_info" and not snapshot["available"]
+    assert odom_info(pro_bundle)["state"] == "running"
+
+
+@pytest.mark.parametrize("topic", [LIO, FAST])
 def test_measured_pose_and_displacement_follow_tianyi(rig, topic):
     a = rig.send(0, pose(0, (1., 2., 0.), 3.1), topic, inertial=True)
     assert a["position"] is a["rpy"] is a["pose_source"] is None
@@ -96,16 +118,10 @@ def test_measured_pose_and_displacement_follow_tianyi(rig, topic):
     assert b["pose_source"] == topic and b["frame_id"] == "odom"
     assert b["rpy"] == pytest.approx([0., 0., -3.1])
     assert b["imu"]["euler_angle"][2] == pytest.approx(math.pi/2)
-    if topic == ODOM:
-        assert b["source"] == "s10_motion_info+odom"
-        assert b["length"] is None and b["unavailable_fields"] == ["mode", "body_height"]
-        assert b["errors"] == {"length": "missing_or_invalid_total_odometry"}
-        assert "length" not in b["sample_timestamps_ms"]
-    else:
-        assert b["length"] == pytest.approx(.5)
-        assert b["errors"] == {} and "length" not in b["unavailable_fields"]
-        assert b["source"] == "s10_motion_info+lio_xy_estimate"
-        assert b["sample_timestamps_ms"]["length"] == b["sample_timestamps_ms"]["pose"]
+    assert b["length"] == pytest.approx(.5)
+    assert b["errors"] == {} and "length" not in b["unavailable_fields"]
+    assert b["source"] == "s10_motion_info+lio_xy_estimate"
+    assert b["sample_timestamps_ms"]["length"] == b["sample_timestamps_ms"]["pose"]
     displacement = b["displacement"]
     assert set(displacement) == {"stamp_ms", "frame_id", "origin", "translation", "distance", "yaw"}
     assert displacement["origin"]["position"] == dict(x=1., y=2., z=0.)
@@ -116,7 +132,7 @@ def test_measured_pose_and_displacement_follow_tianyi(rig, topic):
     assert displacement["yaw"] == pytest.approx(2*math.pi-6.2)
     c = rig.send(200, pose(200, (1., 2., 0.), 3.1), topic)
     assert c["displacement"]["distance"] == 0.
-    assert c["length"] == (None if topic == ODOM else pytest.approx(1.))
+    assert c["length"] == pytest.approx(1.)
     d = rig.send(210, motion={"data": {"vel_x": 0.}})
     assert not d["available"] and d["position"] == c["position"] and "speed" in d["errors"]
 
@@ -285,9 +301,13 @@ def test_two_lio_topics_do_not_double_count_or_bridge_offsets(rig):
     rig.scan()
     q = rig.send(610, pose(610, (100.6, 0., 0.)), FAST)
     assert q["length"] == pytest.approx(.6) and q["pose_source"] == FAST
-    rig.send(650, pose(650, (10., 0., 0.)), ODOM)
-    q = rig.send(750, pose(750, (10.2, 0., 0.)), ODOM)
+    rig.pubs[FAST] = []
+    rig.scan()
+    q = rig.send(750)
+    assert "/ODOM" not in rig.reader.subscriptions
+    assert q["position"] is q["pose_source"] is None
     assert q["length"] == pytest.approx(.6)
+    assert q["errors"]["length"] == "stale_lio_mileage"
 
 
 def test_mileage_file_restart_lock_and_corruption(rig, monkeypatch, tmp_path):
@@ -458,7 +478,6 @@ def test_native_frame_uses_motion_clock_and_board_display_time(rig, topic, offse
 
 
 @pytest.mark.parametrize("topic,frame,child", [
-    (ODOM, "map", ""), (ODOM, "map", "base_link"),
     (LIO, "map", "base_link"), (LIO, "map", "lidar"), (FAST, "map", "/"),
     (LIO, "odom", ""), (FAST, "camera_init", "")])
 def test_native_exception_does_not_admit_other_frames(rig, topic, frame, child):
@@ -510,13 +529,12 @@ def test_native_clock_reset_reanchors_without_adding_the_gap(rig):
     assert lost["errors"]["length"] == "stale_lio_mileage"
 
 
-def test_native_lio_wins_over_map_localization_and_never_counts_both_rates(rig):
+def test_native_lio_never_counts_both_rates(rig):
     rig.send(0, motion=stamped_speed(149000))
     for i in range(1, 8):
         t = 100*i
         rig.send(t, native_pose(149000+t, .1*i), LIO, motion=stamped_speed(149000+t))
-        rig.send(t+5, native_pose(149005+t, 20.+.1*i), FAST, motion=stamped_speed(149005+t))
-        q = rig.send(t+10, native_pose(149010+t, 90.+.1*i), ODOM, motion=stamped_speed(149010+t))
+        q = rig.send(t+5, native_pose(149005+t, 20.+.1*i), FAST, motion=stamped_speed(149005+t))
     assert q["pose_source"] == LIO and q["length"] == pytest.approx(.6)
     assert q["position"][0] == pytest.approx(.7)
     assert q["displacement"]["distance"] == pytest.approx(.6)
@@ -583,12 +601,12 @@ def test_velocity_health_is_independent_of_optional_pose(rig):
     status = rig.nodes.stream_status()["odom_state"]
     assert status["motion_source"] == "/MOTION_INFO"
     assert status["pose_source"] is None and status["pose_reason"] == q["errors"]["pose"]
-    rig.send(50, pose(50), ODOM)
-    rig.send(100, pose(100), ODOM)
+    rig.send(50, pose(50), LIO)
+    rig.send(100, pose(100), LIO)
     info = odom_info(rig)
     assert info["state"] == "running" and info["pose_available"] and info["available"]
     status = rig.nodes.stream_status()["odom_state"]
-    assert status["pose_source"] == ODOM and status["pose_reason"] is None
+    assert status["pose_source"] == LIO and status["pose_reason"] is None
     assert status["motion_publishers"] == 2 and status["pose_publishers"] == 1
     rig.send(750)
     info = odom_info(rig)
@@ -605,6 +623,19 @@ def test_invalid_speed_does_not_imply_a_pose_failure(rig):
     assert info["state"] == "waiting" and not info["velocity_available"]
     assert not info["available"] and info["pose_available"]
     assert info["errors"]["speed"] == "missing_or_invalid_measured_speed"
+
+
+@pytest.mark.parametrize("with_pose", [False, True])
+def test_motion_snapshot_rate_is_independent_of_pose_updates(rig, with_pose):
+    for ms in range(0, 551, 50):
+        sample = pose(ms) if with_pose and ms % 100 == 0 else None
+        rig.send(ms, sample)
+    rates = odom_info(rig)["sampling"]
+    assert rates["pose_speed_hz"] == 20.
+    assert rates["pose_hz"] == (10. if with_pose else 0.)
+    assert rates["length_hz"] == rates["pose_hz"]
+    assert len(rig.nodes.publishers["odom"].messages) == 12
+    assert len(rig.nodes.publishers["odom_state"].messages) == 12
 
 
 def test_snapshot_lifecycle_and_health(rig, monkeypatch):
@@ -727,6 +758,7 @@ def test_odom_interface_tracks_the_original_velocity_clock(rig):
         interface = parse_interface(odom_info(rig)["odom_interface"])
         assert interface.timing == {"stamp_source": source}
         assert port["vendor"]["stamp_source"] == source
+        assert port["stamp_ms"] == 1795000000000 + ms
         assert port["pose"] is None
 
 
