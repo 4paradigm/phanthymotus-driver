@@ -645,8 +645,12 @@ The Agent Core Web Dashboard automatically selects a renderer based on the `form
 | `sensor/pointcloud` | 3D Point cloud | `hint === 'sensor/pointcloud'` |
 | `sensor/mapping` | 2D Occupancy map | `hint === 'sensor/mapping'` |
 | `state/odom` | Text / KV panel | `motus.odom/1` — see "Robot Odometry" |
+| `state/eef` | Text / KV panel | `motus.eef_state/1` — live end-effector pose feedback from `ik` |
+| `state/grasp` | Text / KV panel | `motus.grasp/1` — grasp acknowledgement / alignment feedback from hand/gripper drivers |
 | `control/velocity` | Text / KV panel | `motus.control/1` `twist` — see "Continuous Control" |
 | `control/joint` | Text / KV panel | `motus.control/1` joint modes |
+| `control/eef` | Text / KV panel | `motus.control/1` `eef_pose` (e.g. `armnavi -> ik` or VLA EEF mode) |
+| `control/grasp` | Text / KV panel | `motus.grasp/1` grasp commands (e.g. `armnavi -> eef_grasp`) |
 | (no hint) | Activity stream | Fallback when no format specified |
 
 The last three carry a declared schema rather than free-form JSON, and the port
@@ -1698,6 +1702,12 @@ have a protection it does not have.
 的全部区别：后者把一个机器人到不了的躯干姿态挂进链里，每一拍的手臂解都差同样
 一点，没有一处报错，看起来像标定问题。
 
+#### Optional IK & End-Effector Extensions (`urdf_topic`, `groups[].tip_link`, `motus.grasp/1`)
+
+- **`urdf_topic`** (optional string in the `motus.control/1` descriptor): ROS 2 topic carrying the robot's URDF XML on `std_msgs/String` with `RELIABLE` + `TRANSIENT_LOCAL` QoS (`common.control.LatchedUrdfPublisher`). Allows generic processors such as ActuCore `ik` to fetch kinematics over DDS with zero per-robot file paths.
+- **`groups[].tip_link`** (optional string on arm groups): exact URDF link name for that arm's flange/palm (e.g. `left_palm_link`, `right_palm_link`) paired with the descriptor's `frame` (e.g. `torso_link`), so `ik` resolves the exact active kinematic chain.
+- **`motus.grasp/1`** (`control/grasp` input, `state/grasp` output): optional lightweight JSON wire protocol between visual manipulation cards (e.g. `armnavi`) and hand/gripper drivers (e.g. `eef_grasp`). Commands carry `{"schema": "motus.grasp/1", "req_id", "op": "prepare_grasp"|"grasp"|"hold"|"release", "side", "grasp_type", "force_level", "object_width_m", "handoff", "stamp_ms"}`; state replies echo `req_id` with `status: "done"|"error"`, `held`, `grasp_status`, and optional `align_and_insert` parameters. Hand drivers also declare `motus.eef_profile/1` in `info()["eef_profile"]` so Agent Core forwards TCP geometry and envelope radius to `armnavi` / `ik` on canvas start.
+
 ### Message
 
 ```python
@@ -2437,7 +2447,6 @@ usually a tape measure and some trigonometry.
    "source": "measured",
    "measured_on": "r1_sz, 2026-09-23",
    "pipeline": ["unitree/r1/camera_main"],
-   "extrinsics": null,
    "vendor": {"note": "约 102 度全视场（超广角）"}}
 ]
 ```

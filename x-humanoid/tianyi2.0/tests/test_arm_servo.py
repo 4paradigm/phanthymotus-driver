@@ -830,3 +830,123 @@ def test_hold_brakes_on_stale_power_status_but_blocks_on_estop_and_unpub_apply(r
     assert plugin.dispatch("info", {})["applied"] == 0
     plugin._arm_pub = saved_pub
     plugin.stop()
+
+
+def test_eef_grasp_protects_servo_and_arm_gesture_even_when_arm_servo_disabled(monkeypatch, ros_stubs):
+    """Rollback (`arm_servo.enabled: false`) must NOT disable eef_grasp -> servo/arm_gesture arbitration."""
+    import threading
+
+    if "cv2" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "cv2", types.ModuleType("cv2"))
+    ext_stub = types.ModuleType("ext_devices")
+    ext_stub.DEFAULT_SENDER_PATH = ""
+    ext_stub.DEFAULT_SENDER_PORT = 0
+    ext_stub.probe_remote_host = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "ext_devices", ext_stub)
+    if "mcp" not in sys.modules:
+        mcp_mod = types.ModuleType("mcp")
+        mcp_server = types.ModuleType("mcp.server")
+        mcp_fast = types.ModuleType("mcp.server.fastmcp")
+        mcp_fast.FastMCP = object
+        monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
+        monkeypatch.setitem(sys.modules, "mcp.server", mcp_server)
+        monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", mcp_fast)
+    rclpy_ctx_mod = types.ModuleType("rclpy.context")
+    rclpy_ctx_mod.Context = object
+    monkeypatch.setitem(sys.modules, "rclpy.context", rclpy_ctx_mod)
+    sys.modules["rclpy"].Context = object
+    exec_mod = types.ModuleType("rclpy.executors")
+    exec_mod.MultiThreadedExecutor = object
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+    bridge_stub = types.ModuleType("bridge_integration")
+    bridge_stub.enable = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "bridge_integration", bridge_stub)
+    slam_stub = types.ModuleType("slamtec_client")
+    slam_stub.SlamtecClient = object
+    monkeypatch.setitem(sys.modules, "slamtec_client", slam_stub)
+    for mod_name in ("fastapi", "uvicorn", "starlette", "starlette.applications", "starlette.routing", "starlette.responses"):
+        if mod_name not in sys.modules:
+            m = types.ModuleType(mod_name)
+            m.FastAPI = object
+            m.Starlette = object
+            m.Route = object
+            m.JSONResponse = object
+            monkeypatch.setitem(sys.modules, mod_name, m)
+
+    main_spec = importlib.util.spec_from_file_location(
+        "tianyi_main_disabled_arm_servo", TIANYI_DIR / "main.py"
+    )
+    main_mod = importlib.util.module_from_spec(main_spec)
+    main_spec.loader.exec_module(main_mod)
+
+    eef_spec = importlib.util.spec_from_file_location(
+        "tianyi_eef_disabled_arm_servo", TIANYI_DIR / "eef_grasp.py"
+    )
+    eef_mod = importlib.util.module_from_spec(eef_spec)
+    eef_spec.loader.exec_module(eef_mod)
+
+    ros2 = _fake_ros2()
+    bundle = object.__new__(main_mod.TianyiDeviceBundle)
+    bundle._arm = device_mod.ArmPlugin({}, "tianyi", ros2)
+    bundle._arm_gesture = device_mod.ArmGesturePlugin({}, "tianyi", ros2)
+    bundle._arm_owner = ""
+    bundle._arm_command_lock = threading.RLock()
+    bundle._arm_servo = None  # rollback: arm_servo disabled!
+    bundle._servo = SimpleNamespace(dispatch=lambda a, kw: {"state": "running"})
+    bundle._eef_grasp = eef_mod.TianyiEefGraspPlugin(
+        {"stage_delay_s": 0.0, "feedback_wait_s": 0.0, "standoff_m": "bad_value"}, "tianyi", ros2
+    )
+    bundle._hand = device_mod.HandPlugin({}, "tianyi", ros2)
+    bundle._hand_command_lock = threading.RLock()
+    bundle._loco_servo = None
+    bundle._plugins = [bundle._arm, bundle._arm_gesture, bundle._hand, bundle._eef_grasp]
+    bundle._started_plugins = set(bundle._plugins)
+
+    # Malformed standoff_m config must NOT raise from info()
+    info = bundle._eef_grasp.dispatch("info", {})
+    assert info["state"] == "ready"
+    assert info["eef_profile"]["source"] == "estimated"
+    assert info["eef_profile"]["standoff_m"] == pytest.approx(eef_mod.INSPIRE_DEFAULT_STANDOFF_M)
+
+    # Hold on left only: servo.start/resume and arm_gesture.reset must be blocked even with arm_servo=None
+    bundle._eef_grasp._holding_sides.add("left")
+    blk_servo = bundle.dispatch("servo", {"action": "start", "input_topic": "/actucore/vla/cmd"})
+    assert blk_servo["state"] == "error" and blk_servo["owner"] == "eef_grasp"
+    blk_resume = bundle.dispatch("servo", {"action": "resume"})
+    assert blk_resume["state"] == "error" and blk_resume["owner"] == "eef_grasp"
+    blk_gest = bundle.dispatch("arm_gesture", {"action": "reset", "side": "left"})
+    assert blk_gest["state"] == "error" and blk_gest["owner"] == "eef_grasp"
+
+    # release(side="auto") with only "left" held must release "left" (not hardcoded "right")!
+    bundle._eef_grasp.start()
+    rel = bundle._eef_grasp.dispatch("release", {"side": "auto"})
+    assert rel["released"] is True and rel["side"] == "left"
+    assert bundle._eef_grasp.held_sides() == []
+    bundle._eef_grasp.stop()
+
+
+def test_latched_urdf_publisher_republishes_when_stale(ros_stubs):
+    """LatchedUrdfPublisher.republish_if_stale refreshes the latch after interval_s."""
+    from common.control.urdf_topic import LatchedUrdfPublisher
+
+    node = _FakeNode("urdf_refresh_test")
+    pub = LatchedUrdfPublisher("/tianyi/arm_servo/urdf", urdf_getter=lambda: "<robot name='t'/>")
+    assert pub.republish_if_stale(node, interval_s=5.0) is True
+    assert len(node.publishers[0].sent) == 1
+    # Within interval -> no redundant publish
+    assert pub.republish_if_stale(node, interval_s=5.0) is True
+    assert len(node.publishers[0].sent) == 1
+    # After interval -> republishes on existing publisher
+    pub._last_publish_mono -= 6.0
+    assert pub.republish_if_stale(node, interval_s=5.0) is True
+    assert len(node.publishers[0].sent) == 2
+
+
+def test_arm_servo_descriptor_matches_enforced_sink_max_velocity(ros_stubs):
+    """ControlSink enforces the exact max_velocity declared in build_descriptor()."""
+    ros2 = _fake_ros2()
+    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "dry_run": True}, "tianyi", ros2)
+    declared = plugin.dispatch("info", {})["control_interface"]["limits"]["max_velocity"]
+    assert declared == [0.5] * 14
+    assert list(plugin._descriptor.max_velocity) == declared
+    plugin.stop()

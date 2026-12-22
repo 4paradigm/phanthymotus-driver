@@ -5,10 +5,11 @@ Why a dedicated `arm_servo` card alongside the existing 26-DoF `servo` card:
   finger channels) that claims `x-resource: ["arm_l", "arm_r", "hand_l", "hand_r"]`
   and writes `/inspire_hand/ctrl/*` on every tick, uses shortened non-URDF joint
   names, and declares `frame: "base_link"`.
-- `arm_servo` follows the same pattern as `lejurobot/kuavo5-w/arm_servo.py`:
+- `arm_servo` separates arm continuous control from whole-upper-body VLA:
   * **14-DoF arms only** (`x-resource: ["arm_l", "arm_r"]`) — never claims or
-    writes `hand_l` / `hand_r`, so `HandPlugin` stays completely free to pre-shape,
-    grasp, hold, and release while `armnavi -> ik -> arm_servo` controls the arms.
+    writes `hand_l` / `hand_r`, so `eef_grasp` / `HandPlugin` stay completely free
+    to pre-shape, grasp, hold, and release while `armnavi -> ik -> arm_servo` controls
+    the arms.
   * **Exact URDF joint names** (`left_shoulder_pitch_joint..right_wrist_roll_joint`),
     matching `resource/tianyi2_model.urdf` and `StatePlugin` (`joints` card).
   * **`frame: "torso_link"`** and explicit per-arm `tip_link` (`left_palm_link`,
@@ -20,7 +21,7 @@ Why a dedicated `arm_servo` card alongside the existing 26-DoF `servo` card:
     and publishes `/arm/cmd_pos` (`CmdSetMotorPosition`, rad) on domain 0
     (`ctx_tianyi`), gated by `common.control.ControlSink` + optional `dry_run`.
   * **Reuses `joints` card (`sensor/skeleton`)** for real-time joint feedback,
-    avoiding canvas cycles (matching Kuavo 5-W `arm_servo`).
+    avoiding canvas cycles.
 """
 
 from __future__ import annotations
@@ -152,24 +153,6 @@ def build_descriptor(
     return raw
 
 
-def _build_sink_descriptor(descriptor_raw: dict, *, arm_speed: float):
-    """Build the ControlSink descriptor with burst-arrival velocity headroom.
-
-    Upstream `ik` plans against `descriptor_raw`'s exact `arm_speed` (and the motor
-    controller's `cmd.spd` is strictly capped at `arm_speed`), while cross-container
-    socket-bridge bursts can deliver two valid 30 Hz frames ~14-20 ms apart. Giving
-    ControlSink's instantaneous velocity check 2x headroom (capped at hardware max
-    1.5 rad/s) prevents false rejections on bridged bursts while `max_delta_per_step`
-    and `cmd.spd` enforce the physical speed limit.
-    """
-    sink_raw = dict(descriptor_raw)
-    limits = dict(descriptor_raw["limits"])
-    burst_vel = min(ARM_SPEED_RANGE[1], max(float(arm_speed) * 2.0, float(arm_speed) + 0.35))
-    limits["max_velocity"] = [round(burst_vel, 6)] * DOF
-    sink_raw["limits"] = limits
-    return parse_descriptor(sink_raw)
-
-
 class TianyiArmServoPlugin:
     """14-DoF dual-arm streaming control card for ActuCore `ik` + `armnavi`.
 
@@ -218,7 +201,7 @@ class TianyiArmServoPlugin:
             arm_speed=self._arm_speed,
             urdf_topic=self._urdf_topic,
         )
-        self._descriptor = _build_sink_descriptor(self._descriptor_raw, arm_speed=self._arm_speed)
+        self._descriptor = parse_descriptor(self._descriptor_raw)
 
         self._lock = threading.RLock()
         self._sink_lock = threading.RLock()
@@ -368,14 +351,10 @@ class TianyiArmServoPlugin:
                 pass
 
     def _ensure_urdf_published(self) -> bool:
-        """Lazily create a persistent domain-42 node and publish latched URDF once."""
-        if self._urdf_pub.published:
-            return True
+        """Lazily create a persistent domain-42 node and publish (or refresh) latched URDF."""
         if self._ros2 is None or getattr(self._ros2, "ctx_core", None) is None:
             return False
         with self._lock:
-            if self._urdf_pub.published:
-                return True
             if self._urdf_node is None:
                 try:
                     from rclpy.node import Node
@@ -386,7 +365,7 @@ class TianyiArmServoPlugin:
                     self._urdf_node = node
                 except Exception:
                     return False
-            return self._urdf_pub.ensure_published(self._urdf_node)
+            return self._urdf_pub.republish_if_stale(self._urdf_node, interval_s=5.0)
 
     def reserves_arms(self) -> bool:
         """True while actively subscribed and unpaused (blocks discrete arm/arm_gesture races)."""
@@ -467,7 +446,7 @@ class TianyiArmServoPlugin:
                     arm_speed=new_speed,
                     urdf_topic=self._urdf_topic,
                 )
-                new_desc = _build_sink_descriptor(new_desc_raw, arm_speed=new_speed)
+                new_desc = parse_descriptor(new_desc_raw)
                 if sink is not None:
                     sink.reconfigure(new_desc)
 
@@ -815,7 +794,7 @@ class TianyiArmServoPlugin:
                 # On cold-start first live frame (once /arm/status has arrived), rebase
                 # ControlSink onto the physical measured arm joints so the very first
                 # command is step-clamped against reality.
-                if sink._last_values is None:
+                if not sink.has_baseline:
                     measured = self._fresh_measured_arm_pose()
                     if measured is None:
                         msg = "等待完整的 14-DoF 双臂实测关节角（/arm/status），拒绝无基线首帧下发"

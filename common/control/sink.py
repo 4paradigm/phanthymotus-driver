@@ -236,9 +236,12 @@ class ControlSink:
         self._require_live_lease = require_live_lease
 
         # Last command actually applied — the baseline for step clamping and
-        # for the velocity check.
+        # for the velocity check. `_apply_history` keeps recent `(now_ms, values)`
+        # samples so velocity checking can absorb single-frame transport jitter
+        # bursts against `expected_hz` without allowing sustained overspeed.
         self._last_values: tuple[float, ...] | None = None
         self._last_apply_ms: int | None = None
+        self._apply_history: list[tuple[int, tuple[float, ...]]] = []
         self._command_expires_ms: float | None = None
         # Highest-priority source seen recently, and the last seq per source.
         self._holder: str | None = None
@@ -299,6 +302,14 @@ class ControlSink:
 
         self._last_values = values
         self._last_apply_ms = now
+        self._apply_history.append((now, values))
+        expected_hz = self.descriptor.expected_hz
+        keep_ms = max(200, int(4000.0 / expected_hz)) if expected_hz > 0 else 200
+        cutoff = now - keep_ms
+        while len(self._apply_history) > 16 or (
+            len(self._apply_history) > 2 and self._apply_history[0][0] < cutoff
+        ):
+            self._apply_history.pop(0)
         self._command_expires_ms = expires_at_ms if hold_on_expiry else None
         self._active = True
         self._holding = False
@@ -407,6 +418,7 @@ class ControlSink:
         if not all(_finite_number(value) for value in actual_values):
             raise ValueError("baseline values must be finite numbers")
         self._last_values = tuple(float(value) for value in actual_values)
+        self._apply_history.clear()
 
     def reconfigure(self, descriptor) -> None:
         """Update limits/rate without clearing admission or execution state.
@@ -434,6 +446,7 @@ class ControlSink:
         """
         self._last_values = None
         self._last_apply_ms = None
+        self._apply_history.clear()
         self._command_expires_ms = None
         self._holder = None
         self._holder_priority = 0
@@ -458,6 +471,11 @@ class ControlSink:
     @property
     def holding(self) -> bool:
         return self._holding
+
+    @property
+    def has_baseline(self) -> bool:
+        """Whether a slew/velocity baseline has been established via apply or rebase."""
+        return self._last_values is not None
 
     def stats(self) -> dict:
         return {
@@ -715,30 +733,56 @@ class ControlSink:
         max_velocity = self.descriptor.max_velocity
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
             return None
-        dt = (now - self._last_apply_ms) / 1000.0
-        if dt <= 0:
+        wall_dt = (now - self._last_apply_ms) / 1000.0
+        if wall_dt <= 0:
             return None
-        for i, (value, previous) in enumerate(zip(values, self._last_values)):
-            if i in self._advisory_indices or i in self._quat_component_indices:
-                continue             # 不执行的维；四元数的角速度在下面单独算
-            speed = abs(value - previous) / dt
-            if speed > max_velocity[i]:
-                return Outcome(
-                    Verdict.REJECTED,
-                    f"{self.descriptor.joint_names[i]} would move at {speed:.3f} "
-                    f"(limit {max_velocity[i]})",
-                )
-        # Angular speed per orientation, in rad/s, against the limit declared
-        # at the `qx` slot — the same convention as the step clamp above.
-        for offset in self._eef_quat_offsets:
-            span = slice(offset, offset + 4)
-            speed = rotation.angle_between(self._last_values[span], values[span]) / dt
-            if speed > max_velocity[offset]:
-                return Outcome(
-                    Verdict.REJECTED,
-                    f"{self.descriptor.joint_names[offset]} would rotate at "
-                    f"{speed:.3f} rad/s (limit {max_velocity[offset]})",
-                )
+        expected_hz = self.descriptor.expected_hz
+        nom_dt = (1.0 / expected_hz) if expected_hz and expected_hz > 0 else 0.0
+        if nom_dt > 0.0 and wall_dt < nom_dt:
+            # Transport jitter (e.g. cross-container socket bridge) can deliver two
+            # consecutive nominal-rate frames closer than `1 / expected_hz`. Checking
+            # immediate delta against `nom_dt` catches single huge jumps immediately,
+            # while checking total displacement against the most recent sample at least
+            # `nom_dt` old (or oldest sample if all are younger) rejects sustained
+            # overspeed bursts on the very next frame.
+            checks: list[tuple[tuple[float, ...], float]] = [(self._last_values, nom_dt)]
+            anchor = None
+            for ts_h, vals_h in reversed(self._apply_history):
+                span_s = (now - ts_h) / 1000.0
+                if span_s >= nom_dt:
+                    anchor = (vals_h, span_s)
+                    break
+            if anchor is None and self._apply_history:
+                ts_0, vals_0 = self._apply_history[0]
+                if ts_0 < self._last_apply_ms:
+                    anchor = (vals_0, max((now - ts_0) / 1000.0, nom_dt))
+            if anchor is not None:
+                checks.append(anchor)
+        else:
+            checks = [(self._last_values, wall_dt)]
+
+        for ref_values, dt in checks:
+            for i, (value, previous) in enumerate(zip(values, ref_values)):
+                if i in self._advisory_indices or i in self._quat_component_indices:
+                    continue             # 不执行的维；四元数的角速度在下面单独算
+                speed = abs(value - previous) / dt
+                if speed > max_velocity[i]:
+                    return Outcome(
+                        Verdict.REJECTED,
+                        f"{self.descriptor.joint_names[i]} would move at {speed:.3f} "
+                        f"(limit {max_velocity[i]})",
+                    )
+            # Angular speed per orientation, in rad/s, against the limit declared
+            # at the `qx` slot — the same convention as the step clamp above.
+            for offset in self._eef_quat_offsets:
+                span = slice(offset, offset + 4)
+                speed = rotation.angle_between(ref_values[span], values[span]) / dt
+                if speed > max_velocity[offset]:
+                    return Outcome(
+                        Verdict.REJECTED,
+                        f"{self.descriptor.joint_names[offset]} would rotate at "
+                        f"{speed:.3f} rad/s (limit {max_velocity[offset]})",
+                    )
         return None
 
     # ── helpers ──────────────────────────────────────────────────────────────

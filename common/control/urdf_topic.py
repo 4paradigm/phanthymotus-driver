@@ -13,6 +13,7 @@ on machines without a ROS 2 installation.
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -58,6 +59,7 @@ class LatchedUrdfPublisher:
         self._urdf_getter = urdf_getter
         self._publisher = None
         self._published = False
+        self._last_publish_mono = 0.0
 
     @property
     def published(self) -> bool:
@@ -67,6 +69,7 @@ class LatchedUrdfPublisher:
         """Clear latched publisher state after the owning ROS node is destroyed."""
         self._publisher = None
         self._published = False
+        self._last_publish_mono = 0.0
 
     def read_urdf(self) -> str:
         """Read URDF XML from the runtime getter first, falling back to `urdf_path`."""
@@ -85,9 +88,13 @@ class LatchedUrdfPublisher:
                 pass
         return ""
 
-    def ensure_published(self, node) -> bool:
-        """Idempotently publish the URDF XML on `node` once. Returns True if published."""
-        if self._published:
+    def ensure_published(self, node, *, force: bool = False) -> bool:
+        """Idempotently publish the URDF XML on `node`. Returns True if published.
+
+        Pass `force=True` to republish on the existing publisher (e.g. after a
+        transport/bridge restart so late-joining subscribers receive the latch).
+        """
+        if self._published and not force:
             return True
         if not self.topic or node is None or not hasattr(node, "create_publisher"):
             return False
@@ -108,7 +115,16 @@ class LatchedUrdfPublisher:
                 )
                 return False
             self._published = True
+            self._last_publish_mono = time.monotonic()
             return True
         except Exception as exc:
             log.warning("LatchedUrdfPublisher failed on %s: %s", self.topic, exc)
             return False
+
+    def republish_if_stale(self, node, *, interval_s: float = 5.0) -> bool:
+        """Publish initially, or refresh the latch if `interval_s` elapsed since last publish."""
+        if not self._published:
+            return self.ensure_published(node, force=False)
+        if interval_s > 0.0 and (time.monotonic() - self._last_publish_mono) >= interval_s:
+            return self.ensure_published(node, force=True)
+        return True

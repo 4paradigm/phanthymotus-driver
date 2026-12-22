@@ -288,15 +288,22 @@ class DualDomainROS2:
     def start_spin(self):
         """Start spinning both executors in background threads."""
         def _spin(executor, name):
+            err_count = 0
             while rclpy.ok(context=executor.context):
                 try:
                     executor.spin_once(timeout_sec=0.1)
+                    err_count = 0
                 except Exception as exc:
                     if not rclpy.ok(context=executor.context):
                         break
+                    err_count += 1
                     # Transient InvalidHandle when a card tears down its ROS node
                     # during stop() must never permanently kill the domain spin thread.
-                    print(f"[ros2] {name} spin_once error (continuing): {exc}", flush=True)
+                    if err_count == 1 or err_count % 100 == 0:
+                        print(
+                            f"[ros2] {name} spin_once error #{err_count} (continuing): {exc}",
+                            flush=True,
+                        )
                     time.sleep(0.02)
             print(f"[ros2] {name} spin exited", flush=True)
 
@@ -445,8 +452,7 @@ class TianyiDeviceBundle:
             self._plugins.append(self._eef_grasp)
             print("[bundle] TianyiEefGraspPlugin loaded")
 
-        import threading as _arm_threading
-        self._hand_command_lock = _arm_threading.RLock()
+        self._hand_command_lock = threading.RLock()
 
         self._servo = None
         if plugins_cfg.get("servo", {}).get("enabled", False):
@@ -458,7 +464,7 @@ class TianyiDeviceBundle:
             self._plugins.append(self._servo)
             print("[bundle] TianyiServoPlugin loaded")
 
-        self._arm_command_lock = _arm_threading.RLock()
+        self._arm_command_lock = threading.RLock()
         self._arm_owner = ""
         self._arm_servo = None
         if plugins_cfg.get("arm_servo", {}).get("enabled", False):
@@ -650,6 +656,20 @@ class TianyiDeviceBundle:
         }
         arm_motion_action = action in arm_motions.get(tool_name, set())
         arm_release_action = action in arm_releases.get(tool_name, set())
+        # Protect eef_grasp held objects even when arm_servo is disabled (rollback mode):
+        # 26-DoF servo writes /inspire_hand/ctrl/* on every tick, and arm_gesture opens palms.
+        if self._eef_grasp is not None and (
+            (tool_name == "servo" and action in ("start", "resume"))
+            or (tool_name == "arm_gesture" and arm_motion_action)
+        ):
+            side = "both" if tool_name == "servo" else str(args.get("side") or "both")
+            hand_problem = self._hand_motion_problem(side)
+            if hand_problem:
+                return {
+                    "state": "error",
+                    "owner": "eef_grasp",
+                    "error": f"{hand_problem} (blocked {tool_name}.{action})",
+                }
         if arm_servo is not None and (
                 (tool_name == "arm_servo" and action != "info")
                 or (tool_name == "servo" and action in ("start", "resume"))
@@ -665,12 +685,6 @@ class TianyiDeviceBundle:
                             f"pause/stop arm_servo before servo.{action}"
                         ),
                     }
-                if tool_name == "servo" and self._hand_motion_problem("both"):
-                    return {
-                        "state": "error",
-                        "owner": "eef_grasp",
-                        "error": f"{self._hand_motion_problem('both')} (blocked servo.{action})",
-                    }
                 if arm_motion_action and arm_servo.reserves_arms():
                     return {
                         "state": "error",
@@ -680,16 +694,6 @@ class TianyiDeviceBundle:
                             f"pause/stop arm_servo before {tool_name}.{action}"
                         ),
                     }
-                if tool_name == "arm_gesture" and arm_motion_action:
-                    # arm_gesture opens the palms before/after gestures; block while eef_grasp holds.
-                    side = str(args.get("side") or "both")
-                    hand_problem = self._hand_motion_problem(side)
-                    if hand_problem:
-                        return {
-                            "state": "error",
-                            "owner": "eef_grasp",
-                            "error": f"{hand_problem} (blocked arm_gesture.{action})",
-                        }
                 result = self._dispatch(tool_name, args)
                 ok = isinstance(result, dict) and not result.get("error") and result.get("state") != "error"
                 code = result.get("code") if isinstance(result, dict) else None

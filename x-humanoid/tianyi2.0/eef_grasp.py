@@ -48,16 +48,16 @@ FORCE_LEVELS = ("gentle", "medium", "firm")
 #   left_palm_link  -> TCP: R = diag(-1, +1, -1) = R_y(pi), quat = [0, 1, 0, 0]
 #   right_palm_link -> TCP: R = diag(+1, -1, -1) = R_x(pi), quat = [1, 0, 0, 0]
 #
-# Functional grasp pocket sits 3.0 cm in front of the palm (+X_palm) and 9.5 cm
-# distal along the fingers (-Z_palm), leaving ~4.55 cm fingertip overhang past TCP.
+# Functional grasp pocket (estimated from Inspire RH56 palm/finger kinematics, pending
+# caliper measurement): ~3.0 cm in front of the palm (+X_palm) and 9.5 cm distal along
+# the fingers (-Z_palm).
 INSPIRE_GRASP_POCKET_XYZ = (0.030, 0.0, -0.095)
 LEFT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 0.0, 1.0, 0.0, 0.0)
 RIGHT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 1.0, 0.0, 0.0, 0.0)
 
 INSPIRE_FINGER_LENGTH_M = 0.085
-INSPIRE_FINGERTIP_OVERHANG_M = 0.0455
-# Radial capsule radius across palm/fingers (~9 cm diameter; 10 cm length is already
-# represented by the palm_link -> tcp_offset capsule segment).
+# Estimated radial capsule radius across palm/fingers (~9 cm width, pending caliper
+# measurement; finger length is represented by the palm_link -> tcp_offset segment).
 INSPIRE_ENVELOPE_RADIUS_M = 0.045
 INSPIRE_DEFAULT_STANDOFF_M = 0.12
 INSPIRE_DEFAULT_INSERT_M = 0.10
@@ -120,7 +120,9 @@ def build_inspire_eef_profile(
         "envelope_radius_m": INSPIRE_ENVELOPE_RADIUS_M,
         "finger_length_m": INSPIRE_FINGER_LENGTH_M,
         "orientation_mode": "full_6d",
-        "source": "urdf",
+        # Palm link orientation comes from URDF; grasp pocket offset and envelope radius
+        # are conservative estimates pending direct hand measurement.
+        "source": "estimated",
         "arms": {
             "arm_l": {
                 "name": "tianyi_inspire_rh56_left",
@@ -474,6 +476,22 @@ class TianyiEefGraspPlugin:
         except (TypeError, ValueError):
             wait_s = 0.35
         self._feedback_wait_s = max(0.0, min(2.5, wait_s)) if math.isfinite(wait_s) else 0.35
+
+        def _cfg_float(key: str, default: float, lo: float, hi: float) -> float:
+            raw = self._cfg.get(key, default)
+            if type(raw) is bool:
+                return default
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                return default
+            return max(lo, min(hi, val)) if math.isfinite(val) else default
+
+        raw_mode = str(self._cfg.get("approach_mode") or "side").strip().lower()
+        self._approach_mode = raw_mode if raw_mode in ("side", "top", "front") else "side"
+        self._standoff_m = _cfg_float("standoff_m", INSPIRE_DEFAULT_STANDOFF_M, 0.0, 0.5)
+        self._insert_depth_m = _cfg_float("insert_depth_m", INSPIRE_DEFAULT_INSERT_M, 0.0, 0.5)
+        self._retreat_m = _cfg_float("retreat_m", INSPIRE_DEFAULT_RETREAT_M, 0.0, 0.5)
         self._io_lock = threading.RLock()
         self._state_lock = threading.Lock()
         self._hand_feedback: dict[str, dict] = {}
@@ -853,10 +871,10 @@ class TianyiEefGraspPlugin:
 
     def _eef_profile(self) -> dict:
         return build_inspire_eef_profile(
-            approach_mode=str(self._cfg.get("approach_mode") or "side"),
-            standoff_m=float(self._cfg.get("standoff_m", INSPIRE_DEFAULT_STANDOFF_M)),
-            insert_depth_m=float(self._cfg.get("insert_depth_m", INSPIRE_DEFAULT_INSERT_M)),
-            retreat_m=float(self._cfg.get("retreat_m", INSPIRE_DEFAULT_RETREAT_M)),
+            approach_mode=self._approach_mode,
+            standoff_m=self._standoff_m,
+            insert_depth_m=self._insert_depth_m,
+            retreat_m=self._retreat_m,
         )
 
     def is_holding(self, side: str = "both") -> bool:
@@ -1024,8 +1042,14 @@ class TianyiEefGraspPlugin:
             if not self._started:
                 self.start()
             handoff = args.get("handoff") if isinstance(args.get("handoff"), dict) else None
+            raw_side = args.get("side")
+            if (not raw_side or str(raw_side).strip().lower() == "auto") and handoff is None:
+                with self._state_lock:
+                    held = sorted(self._holding_sides)
+                if len(held) == 1:
+                    raw_side = held[0]
             try:
-                side = normalize_side(args.get("side"), handoff=handoff)
+                side = normalize_side(raw_side, handoff=handoff)
             except ValueError as exc:
                 return {"state": "error", "error": str(exc)}
             stage_res = self._send_angles(side, [0, 0, 0, 0, 0, 60])
