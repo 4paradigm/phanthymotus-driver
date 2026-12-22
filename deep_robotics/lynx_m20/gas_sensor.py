@@ -136,17 +136,15 @@ class GasSensorPlugin:
             }
             blocked = self.cfg.get("enabled") is True and not self.exclusive_authorized
             state = (
-                "error"
-                if blocked or self.error or self._stop_pending
-                else ("running" if running else "ready")
+                "error" if self.error or self._stop_pending else ("running" if running else "ready")
             )
             result = {**values, "state": state, "fresh": fresh, "age_s": age}
-            if blocked:
+            if self.error:
+                result["error"] = self.error
+            elif blocked:
                 result["error"] = (
                     "Exclusive relay registration requires on-site confirmation and M20_GAS_RELAY_EXCLUSIVE=true"
                 )
-            elif self.error:
-                result["error"] = self.error
             return result
 
     def _info(self):
@@ -158,6 +156,8 @@ class GasSensorPlugin:
         message = String()
         # Canvas renders each field; keep MCP topic metadata out of samples.
         sample = self._telemetry()
+        if not self.exclusive_authorized:
+            sample["state"] = "error"
         if stopped:
             sample["state"] = "idle"
             sample.pop("error", None)
@@ -238,13 +238,18 @@ class GasSensorPlugin:
             blocked = not self.exclusive_authorized
         if blocked:
             # The bundle has already prepared the lane; report why it has no readings.
+            self._clear_sample()
             if self.publisher is not None:
                 try:
                     self._publish()
                 except Exception:
                     with self.lock:
                         self.error = "gas blocked status publication failed"
-            return self._info()
+                    return self._info()
+            # Accept the lifecycle without claiming that acquisition is running.
+            result = self._info()
+            result.pop("error", None)
+            return result
 
         # Resource acquisition and publisher creation happen outside the state lock.
         self.prepare_publisher()

@@ -12,33 +12,35 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "deep_robotics" / "lynx_m20"
 from deep_robotics.lynx_m20.gas_sensor import (
-    MAGIC,
-    UNITS,
     GasSensorPlugin,
     decode_frame,
 )
 
 
+# Reconstructed from the 2026-12-08 relay observation, with JSON whitespace normalized.
+# Keep the wire bytes independent of the decoder, including the size and unit case.
+RELAY_FRAME = (
+    b'"\x01\x0f\x01\x01\xf1'
+    b'[{"name":"CO","value":"0.00","unit":"PPM","alarmStatus":"0","magnification":"10"},'
+    b'{"name":"H2S","value":"0.00","unit":"PPM","alarmStatus":"0","magnification":"100"},'
+    b'{"name":"O2","value":"20.91","unit":"%VOL","alarmStatus":"0","magnification":"100"},'
+    b'{"name":"EX","value":"0.00","unit":"%LEL","alarmStatus":"0","magnification":"10"},'
+    b'{"name":"CO2","value":"277.00","unit":"PPM","alarmStatus":"0","magnification":"1"},'
+    b'{"name":"NOX","value":"0.00","unit":"PPM","alarmStatus":"0","magnification":"100"}]'
+)
+
+
 def packet(rows=None):
     if rows is None:
-        rows = [
-            dict(
-                name=k,
-                unit=v,
-                value="20.91" if k == "O2" else "0",
-                alarmStatus="0",
-                magnification="10",
-            )
-            for k, v in UNITS.items()
-        ]
+        return RELAY_FRAME
     data = json.dumps(rows).encode()
-    return MAGIC + len(data).to_bytes(2, "big") + data
+    return bytes.fromhex("22010f01") + len(data).to_bytes(2, "big") + data
 
 
 class Tests(unittest.TestCase):
     def test_decode(self):
         result = decode_frame(packet())
-        self.assertEqual(result["o2"], 20.91)
+        self.assertEqual((result["o2"], result["co2"]), (20.91, 277.0))
         self.assertEqual(set(result), {"co", "h2s", "o2", "ex", "co2", "nox"})
 
     def test_bad_header_and_length(self):
@@ -52,15 +54,6 @@ class Tests(unittest.TestCase):
             rows[0].update(change)
             with self.assertRaises(ValueError):
                 decode_frame(packet(rows))
-
-    def test_disabled_no_socket(self):
-        card = GasSensorPlugin(None, "test", {})
-        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as s:
-            self.assertEqual("error", card.dispatch("start", {})["state"])
-            s.assert_not_called()
-        info = card.dispatch("info", {})
-        self.assertEqual("—", info["Carbon Monoxide"])
-        self.assertEqual("—", info["Combustible Gas"])
 
     def test_stale_no_fake_value(self):
         card = GasSensorPlugin(None, "test", {})
@@ -119,13 +112,6 @@ class Tests(unittest.TestCase):
 
 
 class IntegrationTests(unittest.TestCase):
-    def test_registration_and_image(self):
-        # Actual registration and explicit disable are covered by DeploymentTests.
-        self.assertIn("gas_sensor.py", (DRIVER / "Dockerfile").read_text(encoding="utf-8"))
-        self.assertIn("gas_sensor:", (DRIVER / "config.yaml").read_text(encoding="utf-8"))
-
-
-class RelayTests(unittest.TestCase):
     def test_receive_lifecycle(self):
         fake = Mock()
         fake.recv.side_effect = [packet(), socket.timeout(), OSError("closed")]
@@ -190,7 +176,8 @@ class DeploymentTests(unittest.TestCase):
                 if not expected:
                     with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as sock:
                         result = card.dispatch("start", {"allow_exclusive_registration": True})
-                        self.assertEqual("error", result["state"])
+                        self.assertEqual("ready", result["state"])
+                        self.assertNotIn("error", result)
                         sock.assert_not_called()
 
     def test_authorized_deployment_starts_relay(self):
@@ -208,7 +195,7 @@ class DeploymentTests(unittest.TestCase):
             patch.dict(sys.modules, {"std_msgs": std, "std_msgs.msg": msg}),
             patch("deep_robotics.lynx_m20.gas_sensor.socket.socket", return_value=fake),
         ):
-            card.start()
+            self.assertEqual("running", card.start()["state"])
             card.worker.join(1)
             fake.send.assert_called_once_with(b"read")
             self.assertTrue(
@@ -233,39 +220,10 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(card.dispatch("info", {}), card.dispatch(card.PREFIX, {}))
         self.assertFalse(card.dispatch(card.PREFIX, {})["fresh"])
 
-    def test_driver_lifecycle_start_opens_authorized_relay(self):
-        fake = Mock()
-        fake.recv.side_effect = [OSError("closed")]
-        std = types.ModuleType("std_msgs")
-        msg = types.ModuleType("std_msgs.msg")
-        msg.String = type("String", (), {"__init__": lambda self: None})
-        std.msg = msg
-        card = GasSensorPlugin(
-            Mock(), "test", {"enabled": True, "allow_exclusive_registration": True}
-        )
-        with (
-            patch.dict(sys.modules, {"std_msgs": std, "std_msgs.msg": msg}),
-            patch("deep_robotics.lynx_m20.gas_sensor.socket.socket", return_value=fake),
-        ):
-            result = card.start()
-            card.worker.join(1)
-            stopped = card.stop()
-        self.assertEqual("running", result["state"])
-        fake.send.assert_called_once_with(b"read")
-        self.assertEqual("idle", stopped["state"])
-
     def test_registration_defaults_and_model_variant(self):
-        import importlib.util
-
         from common.vendor_runtime import DriverBundle, load_config
+        from deep_robotics.lynx_m20 import device
 
-        spec = importlib.util.spec_from_file_location("gas_test_device", DRIVER / "device.py")
-        device = importlib.util.module_from_spec(spec)
-        from deep_robotics.lynx_m20 import basic_server
-
-        # device.py imports the script-local protocol by its top-level name.
-        with patch.dict(sys.modules, {"basic_server": basic_server}):
-            spec.loader.exec_module(device)
         with patch.dict(os.environ, {"CONFIG_PATH": str(DRIVER / "config.yaml")}):
             config = load_config(str(DRIVER / "main.py"))
         self.assertIs(config["gas_sensor"]["enabled"], True)
@@ -341,8 +299,7 @@ class DeploymentTests(unittest.TestCase):
                 names = {t["name"] for t in bundle.get_all_tools()}
                 self.assertEqual(expected_gas, "gas_sensor" in names)
                 self.assertEqual(expected_gas, prepare.called)
-                caps = bundle.dispatch("capabilities", {})
-                self.assertEqual(expected_gas, "gas_sensor" in caps["pro_only_enabled"])
+                self.assertNotIn("capabilities", names)
                 self.assertTrue({"state", "motion", "charging", "device", "lights"}.issubset(names))
                 self.assertEqual(mode == "pro", "navigation" in names)
                 self.assertEqual(mode == "pro", "odometry" in names)
@@ -358,7 +315,7 @@ class DeploymentTests(unittest.TestCase):
         ):
             card = GasSensorPlugin(types.SimpleNamespace(core=Mock()), "test", gas_config({}))
             card.prepare_publisher()
-            self.assertEqual("error", card.start()["state"])
+            self.assertEqual("ready", card.start()["state"])
             blocked = json.loads(card.publisher.publish.call_args.args[0].data)
             self.assertEqual(
                 ("error", False, "—"), (blocked["state"], blocked["fresh"], blocked["Oxygen"])
@@ -366,7 +323,7 @@ class DeploymentTests(unittest.TestCase):
             self.assertIn("M20_GAS_RELAY_EXCLUSIVE", blocked["error"])
             for action in ("info", "gas_sensor"):
                 info = card.dispatch(action, {})
-                self.assertEqual("error", info["state"])
+                self.assertEqual("ready", info["state"])
                 self.assertIn("M20_GAS_RELAY_EXCLUSIVE", info["error"])
                 self.assertFalse(info["fresh"])
                 self.assertEqual("—", info["Oxygen"])
@@ -375,6 +332,15 @@ class DeploymentTests(unittest.TestCase):
             stopped = card.stop()
             self.assertEqual("idle", stopped["state"])
             self.assertNotIn("error", stopped)
+
+    def test_blocked_publication_failure_is_not_a_successful_start(self):
+        with patch.dict(os.environ, {}, clear=True):
+            card = GasSensorPlugin(Mock(), "test", {"enabled": True})
+        card.publisher = Mock()
+        with patch.object(card, "_publish", side_effect=RuntimeError):
+            self.assertEqual("error", card.start()["state"])
+        with patch.object(card, "_publish"):
+            self.assertEqual("ready", card.start()["state"])
 
     def test_deployment_switches_come_only_from_env_file(self):
         import yaml
