@@ -426,7 +426,6 @@ class ArmControlPlugin(BuiltinSkillPlugin):
             'x-resource': ['arm_l', 'arm_r'],
             'x-is-dangerous': True,
             'x-completion': {'actions': list(self.MOTION_ACTIONS), 'timeout': completion_timeout},
-            'x-hooks': {'on_interrupt_motion': {'action': 'cancel'}, 'on_interrupt_all': {'action': 'cancel'}},
         })
         return tool(self.NAME, 'actuator', self.DESCRIPTION, schema)
 

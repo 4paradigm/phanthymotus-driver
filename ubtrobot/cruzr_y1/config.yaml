@@ -27,6 +27,8 @@ plugins:
     enabled: true
   arm_control:
     enabled: false
+    # To enable, also add { name: arm_control, type: actuator } to driver.yaml
+    # cards, right after arm_gesture.
     # Conservative estimates, not hardware-measured thresholds.
     # The step cap is kept small because large-angle moves have not been
     # validated on hardware and the factory planner sets the motion speed;

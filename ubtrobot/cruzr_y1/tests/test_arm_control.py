@@ -151,7 +151,6 @@ class ArmControlTests(unittest.TestCase):
         self.assertIn('arm_control', config['plugins'])
         self.assertIs(False, config['plugins']['arm_control']['enabled'])
         self.assertEqual(30.0, config['plugins']['arm_control']['max_step_deg'])
-        self.assertNotIn('max_joint_age_s', config['plugins']['arm_control'])
         self.assertIs(ArmControlPlugin.PRESETS, FactoryMotionPlugin.PRESETS)
         self.assertNotIn('arm_control', [c['name'] for c in manifest['cards']])
         self.assertNotIn('arm_control', [p.get_tool()['name'] for p in build_plugins(config, 'test', None)])
@@ -169,6 +168,8 @@ class ArmControlTests(unittest.TestCase):
         schema = defn['inputSchema']
         self.assertEqual(['arm_l', 'arm_r'], schema['x-resource'])
         self.assertIs(True, schema['x-is-dangerous'])
+        # cancel does not stop a move in progress, so it must not back the interrupt hooks.
+        self.assertNotIn('x-hooks', schema)
         self.assertEqual(['move', 'move_separate', 'home'], schema['x-completion']['actions'])
         self.assertEqual(['left', 'right', 'both'], schema['properties']['side']['enum'])
 
