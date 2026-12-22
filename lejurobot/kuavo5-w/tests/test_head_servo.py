@@ -72,16 +72,19 @@ class HeadServoTests(unittest.TestCase):
         self.start()
         # Keep measured joints fresh at 0 deg while commanding positive wz (left) and wy (down).
         self.ros.raw()
-        self.send(values=(0.0, 0.0, 0.0, 0.0, 0.5, 0.7))
+        self.send(values=(0.0, 0.0, 0.0, 0.0, 0.3, 0.4))
         self.assertTrue(wait_until(lambda: self.servo._applied == 1))
         cmds = self.head_cmds()
         self.assertTrue(cmds)
         yaw_deg_s, pitch_deg_s = cmds[-1]
         self.assertGreater(yaw_deg_s, 0.0)
         self.assertGreater(pitch_deg_s, 0.0)
+        # Scaled by CMD_HEAD_VEL_SCALE (0.4) to compensate WBC dt_min=0.005s.
+        self.assertAlmostEqual(yaw_deg_s, math.degrees(0.4) * 0.4, places=3)
+        self.assertAlmostEqual(pitch_deg_s, math.degrees(0.3) * 0.4, places=3)
         # At +yaw soft limit (+28 deg), outward (+wz) is zeroed while inward (-wz) is allowed.
         self.ros.raw(q=[0.0] * 18 + [math.radians(28.0), 0.0])
-        self.send(values=(0.0, 0.0, 0.0, 0.0, 0.3, 0.5))
+        self.send(values=(0.0, 0.0, 0.0, 0.0, 0.25, 0.35))
         self.assertTrue(wait_until(lambda: self.servo._applied == 2))
         self.assertEqual(self.head_cmds()[-1][0], 0.0)
         self.assertGreater(self.head_cmds()[-1][1], 0.0)
