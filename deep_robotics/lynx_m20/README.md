@@ -97,9 +97,9 @@ Discovery never acquires the relay. The vendor relay keeps only its last
 receiver, so the operator must confirm on site that nothing else consumes it
 before setting `M20_GAS_RELAY_EXCLUSIVE=true` in the host's persistent
 `/opt/phanthy-motus/.env`. Without that authorization, the registered card
-accepts start as `ready` without opening a socket. The status frame shows
-`error` with unavailable readings. An `info` query reports `ready` with the
-authorization reason and `fresh=false`. Publishing failures still fail start.
+accepts start as `ready` without opening a socket. The status frame and `info` both
+report `ready` with the authorization reason, unavailable readings and
+`fresh=false`. Stopping clears the reason in the final `idle` frame. Publishing failures still fail start.
 
 The observed relay supplies decimal `value` in the stated engineering unit.
 Treat `magnification` as metadata and do not rescale the value again. The

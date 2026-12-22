@@ -318,7 +318,7 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual("ready", card.start()["state"])
             blocked = json.loads(card.publisher.publish.call_args.args[0].data)
             self.assertEqual(
-                ("error", False, "—"), (blocked["state"], blocked["fresh"], blocked["Oxygen"])
+                ("ready", False, "—"), (blocked["state"], blocked["fresh"], blocked["Oxygen"])
             )
             self.assertIn("M20_GAS_RELAY_EXCLUSIVE", blocked["error"])
             for action in ("info", "gas_sensor"):
@@ -332,6 +332,27 @@ class DeploymentTests(unittest.TestCase):
             stopped = card.stop()
             self.assertEqual("idle", stopped["state"])
             self.assertNotIn("error", stopped)
+
+            final = json.loads(card.publisher.publish.call_args.args[0].data)
+            self.assertEqual("idle", final["state"])
+            self.assertNotIn("error", final)
+            card.stop()
+            self.assertEqual(2, card.publisher.publish.call_count)
+
+    def test_publisher_setup_failure_is_a_card_error_without_relay_registration(self):
+        for exc in (ValueError, RuntimeError, ImportError):
+            with self.subTest(exc=exc), patch.dict(os.environ, {"M20_GAS_RELAY_EXCLUSIVE": "true"}):
+                card = GasSensorPlugin(Mock(), "test", {"enabled": True})
+                with (
+                    patch.object(card, "prepare_publisher", side_effect=exc("internal detail")),
+                    patch("socket.socket") as sock,
+                ):
+                    self.assertEqual(
+                        {"state": "error", "error": "gas publisher unavailable"},
+                        card.dispatch("start", {}),
+                    )
+                    sock.assert_not_called()
+                    self.assertIsNone(card.worker)
 
     def test_blocked_publication_failure_is_not_a_successful_start(self):
         with patch.dict(os.environ, {}, clear=True):

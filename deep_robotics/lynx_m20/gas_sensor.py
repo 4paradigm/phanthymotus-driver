@@ -113,9 +113,9 @@ class GasSensorPlugin:
         )
 
     def prepare_publisher(self):
-        from std_msgs.msg import String
-
         if self.publisher is None:
+            from std_msgs.msg import String
+
             self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
 
     def start(self):
@@ -156,8 +156,6 @@ class GasSensorPlugin:
         message = String()
         # Canvas renders each field; keep MCP topic metadata out of samples.
         sample = self._telemetry()
-        if not self.exclusive_authorized:
-            sample["state"] = "error"
         if stopped:
             sample["state"] = "idle"
             sample.pop("error", None)
@@ -232,8 +230,6 @@ class GasSensorPlugin:
             if self.cfg.get("enabled") is not True:
                 return {"state": "error", "error": "disabled"}
             if self.worker is not None and self.worker.is_alive():
-                if self.cancel.is_set():
-                    return {"state": "error", "error": "gas worker still stopping"}
                 return self._info()
             blocked = not self.exclusive_authorized
         if blocked:
@@ -242,6 +238,8 @@ class GasSensorPlugin:
             if self.publisher is not None:
                 try:
                     self._publish()
+                    with self.lock:
+                        self._stop_needs_publish = True
                 except Exception:
                     with self.lock:
                         self.error = "gas blocked status publication failed"
@@ -252,7 +250,11 @@ class GasSensorPlugin:
             return result
 
         # Resource acquisition and publisher creation happen outside the state lock.
-        self.prepare_publisher()
+        try:
+            self.prepare_publisher()
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+            self._clear_sample("gas publisher unavailable")
+            return {"state": "error", "error": "gas publisher unavailable"}
         self._clear_sample()
         self.cancel.clear()
         sock = None
@@ -268,8 +270,6 @@ class GasSensorPlugin:
             worker = threading.Thread(
                 target=self._loop, args=(sock,), name="m20-gas_sensor-receiver", daemon=True
             )
-            if self.cancel.is_set():
-                return {"state": "error", "error": "gas start cancelled"}
             with self.lock:
                 self.worker = worker
                 start_result = self._info()

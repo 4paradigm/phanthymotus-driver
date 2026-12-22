@@ -114,7 +114,7 @@ class M20Nodes:
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
         # Core domain 42 is published from a spawned process (see main.py):
         # one FastDDS profile per process, and this one is robot-facing.
-        from domain_bridge import CoreBridge
+        from deep_robotics.lynx_m20.domain_bridge import CoreBridge
         self.core = CoreBridge(os.environ.get("M20_CORE_FASTDDS_PROFILE", "/opt/phanthy-motus/dds-local.xml"))
         topics = config.get("topics", {})
         self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)

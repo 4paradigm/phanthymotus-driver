@@ -1,0 +1,35 @@
+qarmbot-armcafe:
+  container_name: embodied-qarmbot-armcafe
+  image: __IMAGE__
+  network_mode: host
+  extra_hosts:
+    - "${QARMBOT_AGENT_CORE_HOSTNAME:-phanthy-motus}:${QARMBOT_AGENT_CORE_ADDRESS:-127.0.0.1}"
+  volumes:
+    - ${ARMCAFE_PRICES_HOST_DIR:-/opt/phanthy-motus/data/prices}:/opt/phanthy-motus/data/prices
+    - ${ARMCAFE_UPLOAD_HOST_DIR:-/opt/phanthy-motus/data/armcafe_uploads}:${ARMCAFE_UPLOAD_DIR:-/opt/phanthy-motus/data/armcafe_uploads}:ro
+    - ${QARMBOT_CA_DIR:-/opt/phanthy-motus/data/certs}/cert.pem:/opt/phanthy-motus/data/certs/cert.pem:ro
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+  environment:
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+    - PYTHONUNBUFFERED=1
+    - RCUTILS_COLORIZED_OUTPUT=0
+    - AGENT_CORE_URL=${QARMBOT_AGENT_CORE_URL:-https://phanthy-motus:15678}
+    - AGENT_CORE_CA_CERT=${QARMBOT_AGENT_CORE_CA_CERT:-/opt/phanthy-motus/data/certs/cert.pem}
+    - ARMCAFE_API_BASE_URL=${ARMCAFE_API_BASE_URL:-https://coffee.qarmbot.cn/api}
+    - ARMCAFE_ACCOUNT=${ARMCAFE_ACCOUNT:-}
+    - ARMCAFE_PASSWORD=${ARMCAFE_PASSWORD:-}
+    - ARMCAFE_CORP_UUID=${ARMCAFE_CORP_UUID:-}
+    - ARMCAFE_WXMINI_ADMIN_TOKEN=${ARMCAFE_WXMINI_ADMIN_TOKEN:-}
+    - ARMCAFE_EQUIPMENT_ID=${ARMCAFE_EQUIPMENT_ID:-0}
+    - ARMCAFE_PRICES_DIR=/opt/phanthy-motus/data/prices
+    - ARMCAFE_PRICE_OVERRIDES_JSON=${ARMCAFE_PRICE_OVERRIDES_JSON:-}
+    - ARMCAFE_OPS_PASSWORD=${ARMCAFE_OPS_PASSWORD:-}
+    - ARMCAFE_UPLOAD_DIR=${ARMCAFE_UPLOAD_DIR:-/opt/phanthy-motus/data/armcafe_uploads}
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  restart: always
