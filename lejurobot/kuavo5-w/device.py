@@ -785,7 +785,7 @@ class BaseDrivePlugin(_KuavoPlugin):
         }, {"move": (["vx", "vy", "vyaw", "duration"], "0.1–10 s或-1持续至stop_move；本体速度运动，到时发零速度并等待1s停止窗口"),
             "move_relative": (["x", "y", "yaw", "speed"], "≤5 m；到位2cm/1°；稳定残差≤10cm/5°可近似完成并报告误差；相对机身位移/转角，米/度，无避障"),
             "stop_move": ([], "发零速并请求全身软件暂停；下一次新动作自动准备控制")},
-            resource="base", async_actions=("move", "move_relative"),
+            "base", ("move", "move_relative"),
             required={"move": ["duration"], "move_relative": ["x", "y", "yaw"]})
         return tool
 
@@ -959,8 +959,7 @@ class ArmPlugin(_KuavoPlugin):
         return self.schema('Kuavo 5-W 双臂绝对角度rad；关节1/4/7使用卡片方向，原始joint_state不变。',
             fields, {'set': (list(fields), '同时设置双臂关节；未填保持当前实测角度'),
                      'zero': ([], '全部14个手臂关节归零'),
-                     'stop_move': ([], '请求全身软件暂停')},
-            resource=['arm_l', 'arm_r'], async_actions=('set', 'zero'))
+                     'stop_move': ([], '请求全身软件暂停')}, ['arm_l', 'arm_r'], ('set', 'zero'))
 
     def _dispatch(self, action, args):
         if action in ('set', 'zero'):
@@ -1039,8 +1038,7 @@ class LowerBodyPlugin(_KuavoPlugin):
                 'set': (list(self.FIELDS), '按名称设置部分/全部下肢关节绝对角度，度；至少填写一个'),
                 'zero': ([], '四个下肢关节归零，包含腰部；需现场核验限位'),
                 "move_joints": (["positions"], "设置四个下肢关节角度，需配置现场核验的关节限位"),
-                "stop_move": ([], "请求全身软件暂停")},
-                resource="lower_body", async_actions=('set', 'zero', 'set_height', "move_joints"),
+                "stop_move": ([], "请求全身软件暂停")}, "lower_body", ('set', 'zero', 'set_height', "move_joints"),
                 required={"move_joints": ["positions"], "set_height": ["height"]})
     def _dispatch(self, action, args):
         if self.PREFIX == 'leg' and action == 'get_height':
@@ -1092,8 +1090,7 @@ class HeadPlugin(_KuavoPlugin):
             'pitch': {'type': 'number', 'minimum': -25, 'maximum': 25, 'description': '[-25,25]°；俯仰绝对角度，正值向上，不填保持当前实测角度'},
         }, {'move_pos': (['yaw', 'pitch'], 'yaw[-30,30]°、pitch[-25,25]°；设置绝对角度，至少填一个，未填保持当前角度'),
             'zero': ([], '头部yaw/pitch绝对角度归零'),
-            'stop_move': ([], '请求全身软件暂停')},
-            resource='head', async_actions=('move_pos', 'zero'))
+            'stop_move': ([], '请求全身软件暂停')}, 'head', ('move_pos', 'zero'))
 
     def _dispatch(self, action, args):
         if action not in ('move_pos', 'zero'):

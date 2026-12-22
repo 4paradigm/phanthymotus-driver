@@ -33,8 +33,8 @@ RUN set -eu; \
     python3 -c 'import yaml, websocket'
 # vision_capture only needs the executable. The self-contained ARM64 wheel
 # avoids installing Ubuntu's graphics stack on a headless robot.
-# Always install the shared lock, matching A3 even
-# when a newer ros-base already has an ffmpeg executable.
+# The validated ARM64 ros-base digest (see README) has no FFmpeg/libx264.
+# Share A3's pinned standalone encoder to keep versions and build features aligned.
 COPY common/requirements.media.lock /tmp/kuavo-requirements.media.lock
 RUN set -eu; \
     pip3 install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \

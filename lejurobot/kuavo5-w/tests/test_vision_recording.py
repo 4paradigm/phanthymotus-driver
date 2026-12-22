@@ -131,6 +131,7 @@ class RecordingTests(unittest.TestCase):
             usage.return_value.free = 0
             aid = self.admit()
             self.assertTrue(wait_until(lambda: self.call('info')['last_recording']))
+            self.assertEqual(self.call('info')['active_recording']['action_id'], aid)
             busy = self.call('record_video')
             self.assertEqual(busy['code'], 'RECORD_IN_PROGRESS')
             self.assertNotIn('action_id', busy)
@@ -138,6 +139,30 @@ class RecordingTests(unittest.TestCase):
             self.assertFalse(self.events)
             self.bundle.action_response_sent(aid)
             self.assertEqual(self.event(aid, 'error')['code'], 'INSUFFICIENT_STORAGE')
+
+    def test_recording_stays_active_until_acp_notification_returns(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def notify(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+
+        with patch.object(vision.archive, 'acp_notify', notify), patch('shutil.disk_usage') as usage:
+            usage.return_value.free = 0
+            aid = self.admit()
+            self.bundle.action_response_sent(aid)
+            try:
+                self.assertTrue(entered.wait(1))
+                info = self.call('info')
+                self.assertEqual(info['last_recording']['action_id'], aid)
+                self.assertEqual(info['active_recording']['action_id'], aid)
+                self.assertEqual(self.call('record_video')['code'], 'RECORD_IN_PROGRESS')
+            finally:
+                release.set()
+            self.assertTrue(wait_until(lambda: self.call('info')['active_recording'] is None))
+        next_aid = self.admit()
+        self.bundle.action_response_sent(next_aid)
+        self.assertEqual(self.call('cancel')['state'], 'idle')
 
     def test_five_minute_disk_budget_matches_ffmpeg_limit(self):
         limit = vision._video_limit(300)
@@ -203,6 +228,9 @@ class RecordingTests(unittest.TestCase):
                 if outcome == 'completed':
                     self.assertEqual(result['size'], size)
                     self.assertEqual(Path(result['file_path']).stat().st_size, size)
+                    channel_path = f"/channel/kuavo5w/videos/{result['filename']}"
+                    self.assertEqual(result['channel_reply_path'], channel_path)
+                    self.assertEqual(self.call('list')['files'][0]['channel_reply_path'], channel_path)
                 else:
                     self.assertEqual(result['code'], 'RECORD_FAILED')
                     self.assertFalse(list(self.videos.iterdir()))

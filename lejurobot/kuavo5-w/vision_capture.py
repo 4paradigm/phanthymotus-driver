@@ -172,12 +172,16 @@ class VisionCapturePlugin:
         return [_Frames(self._peripherals, camera, self._stopped).frame_info()
                 for camera in self._cameras]
 
+    def _channel_path(self, path):
+        # Archives live under kuavo5w; the shared channel mount starts above it.
+        return archive.build_channel_path(path, self._root)
+
     def _info(self):
         with self._recorder.lock:
             capture = self._last_capture
-            last, active = self._recorder.last, self._recording
-            if last and active and last['action_id'] == active['action_id']:
-                active = None
+            last = self._recorder.last
+            # The terminal result can precede ACP delivery and slot release.
+            active = self._recording if self._recorder.active_action_id is not None else None
         result = archive.ok('idle' if self._stopped.is_set() else 'ready',
                           camera=self._cameras[0], cameras=self._sources(),
                           output_dir=str(self._output), encoder_available=bool(self._encoder_executable),
@@ -230,7 +234,7 @@ class VisionCapturePlugin:
         files = archive.list_all(self._output)['files']
         files = [item for item in files if not Path(item['path']).is_symlink()]
         for item in files:
-            item['channel_reply_path'] = archive.build_channel_path(item['path'], self._root)
+            item['channel_reply_path'] = self._channel_path(item['path'])
         return archive.ok('listed', files=files)
 
     def _capture(self, camera, args):
@@ -253,9 +257,7 @@ class VisionCapturePlugin:
             if result['ok']:
                 result['camera'] = camera
                 result['image_width'], result['image_height'] = source.dimensions
-                # Keep existing archives under kuavo5w, relative to the shared
-                # vision_capture mount. No shared API or environment mutation.
-                result['channel_reply_path'] = archive.build_channel_path(result['file_path'], self._root)
+                result['channel_reply_path'] = self._channel_path(result['file_path'])
             elif self._stopped.is_set():
                 result = archive.error('STOPPED', '拍摄已停止，请先启动 vision_capture')
             # Publish the snapshot without making info wait for a new frame.
@@ -320,8 +322,7 @@ class VisionCapturePlugin:
             archive.publish_file(tmp.name, path)
             session.set_final_output(path)
             return archive.ok('recorded', media_type='video', camera=camera, filename=path.name,
-                              file_path=str(path), channel_reply_path=archive.build_channel_path(
-                                  path, self._root),
+                              file_path=str(path), channel_reply_path=self._channel_path(path),
                               mime='video/mp4', size=size, recorded_duration_s=session.duration_s,
                               frames=session.duration_s * FPS, fps=FPS, include_audio=False)
 

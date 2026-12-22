@@ -533,6 +533,12 @@ class RecordingSlot:
         self._join_timeout_s = join_timeout_s
         self._active = None
 
+    @property
+    def active_action_id(self):
+        """Return the action holding the slot through ACP delivery, or None."""
+        with self.lock:
+            return self._active.action_id if self._active is not None else None
+
     def start(self, run, **fields):
         """Admit one recording; the adapter's ``run`` receives a session."""
         duration_s = fields.pop("duration_s", None)
