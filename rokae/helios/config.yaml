@@ -12,6 +12,10 @@ odometry_sdk_port: 9003
 # loco_relative_move cruise caps; the chassis applies its own physical limits too.
 relative_max_linear_m_s: 0.3
 relative_max_angular_deg_s: 30
+# loco_relative_move completes once the settled pose is this close to the target
+# (0.003-0.05 m, 0.2-5 deg). Tighter needs more corrections; each costs a few seconds.
+relative_position_tolerance_m: 0.01
+relative_heading_tolerance_deg: 0.5
 publish_hz: 10
 stale_timeout_s: 1.0
 connect_timeout_s: 3.0

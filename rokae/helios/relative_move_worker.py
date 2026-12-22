@@ -1,7 +1,8 @@
 """One relative chassis move, run with the vendor SDK's CPython 3.12 (see relative_move.py).
 
 argv: host port x_m y_m yaw_deg max_linear_m_s max_angular_deg_s timeout_s result_fd [stop_only].
-Writes one JSON result line to result_fd (a pipe from relative_move.py) and exits; SIGTERM cancels
+The card passes the completion tolerances and the coast lead times earlier moves measured in
+HELIOS_RELATIVE_TUNING (JSON; see carried_tuning). Writes one JSON result line to result_fd (a pipe from relative_move.py) and exits; SIGTERM cancels
 the move. stdout and stderr are left as inherited: the vendor SDK's native diagnostics go to the
 container log, and Python output is made line-atomic with common.logsafe.
 """
@@ -10,12 +11,17 @@ import json
 import math
 import os
 import signal
+import statistics
 import sys
 import threading
 import time
 
-POS_TOL = 0.03
-YAW_TOL = math.radians(1.5)
+# Completion tolerances. The card passes the deployment's values (config.yaml) in TUNING_ENV;
+# these are the defaults and the bounds it accepts.
+POS_TOL = 0.01
+YAW_TOL = math.radians(0.5)
+POS_TOL_BOUNDS = (0.003, 0.05)
+YAW_TOL_BOUNDS = (math.radians(0.2), math.radians(5))
 FRESH_S = 0.3              # a pose older than this stops the move
 JUMP_M, JUMP_RAD = 0.2, math.radians(10)  # larger steps between samples are rejected
 CONFIDENCE_MIN = 0.5
@@ -32,16 +38,30 @@ START_LINEAR, START_ANGULAR = 0.06, math.radians(6)
 HEADING_GAIN = 0.5
 CROSS_GAIN = 0.5           # 1/s, pulls the base back onto the line from start to target
 SETTLE_WINDOW_S, SETTLE_LIMIT_S = 0.3, 3.0
-SETTLE_M, SETTLE_RAD = 0.005, math.radians(0.4)
+# Quiet-window bounds, inside the tolerances. At rest on the robot localization x/y/yaw did not
+# change at all for 30 s; the margin is for jitter while it converges after a stop.
+SETTLE_M, SETTLE_RAD = 0.003, math.radians(0.2)
 STALL_S = 5.0              # covers motor wake-up and wheel steering before the base moves
 CORRECTIONS = 5
 RELEASE_ZERO_S = 1.0       # stop sending zeros after this, then release control
 RELEASE_RESERVE_S = 5.0    # left of the budget for release (zeros + one 3 s close call)
 VELOCITY_WINDOW_S = 0.2   # average pose differences over several quantized odometry samples
-STOP_LEAD_S = 0.8         # choose when to zero only AFTER feedback enters the goal tolerance
-# Translation aims well inside POS_TOL: on the robot (8ab1500) zeroing anywhere up to 3 cm left
-# the base 2-2.5 cm short, at the edge of the tolerance. At the 2 cm/s creep it coasts ~2 mm.
-POS_AIM = 0.01
+# Zero point, after primebot/q1's loco_relative_move: zero where the coast will carry the base
+# onto the target. Previously translation zeroed a fixed 1 cm short and turns anywhere inside the
+# 1.5° tolerance; on the robot (154ecbd) 1 m moves ended 0.2-1.1 cm short and turns up to 1.25°
+# off. The coast is a lead time x the commanded speed at the zero. The lead time per direction is
+# the median of the last COAST_KEEP settled approaches (the card carries them from move to move),
+# DEFAULT_LEAD_S until one is measured. The latest pose is up to one sample old (localization is
+# 10 Hz), so the travel since it arrived is added too (Q1's unseen travel).
+DEFAULT_LEAD_S = {"linear": 0.15, "angular": 0.25}
+LEAD_MAX_S = 1.5
+COAST_KEEP = 3
+AXES = {"forward": "linear", "backward": "linear", "left": "linear", "right": "linear",
+        "ccw": "angular", "cw": "angular"}
+AIM_FRACTION = 0.2        # zero at least this fraction of the tolerance before the target
+LEARN_RUN_S = 1.0         # learn only from approaches that moved this long before their zero
+UNSEEN_MAX_S = 0.25       # extrapolate from a pose at most this old
+TUNING_ENV = "HELIOS_RELATIVE_TUNING"
 PROGRESS_LOG_S = 0.5
 RATE_HZ = 50               # the vendor wants more than 20 Hz
 ACQUIRE_ATTEMPTS = 3       # set_third_speed_ctrl times out while idle motors wake
@@ -130,10 +150,15 @@ class Feedback:
             self.poses[source] = self.last[source] = (x, y, theta, stamp, self.clock())
 
     def pose(self, source):
+        sample = self.sample(source)
+        return sample and sample[:3]
+
+    def sample(self, source):
+        """The current fresh sample (x, y, theta, stamp, arrival), or None."""
         with self.lock:
             pose = self.poses.get(source)
         if pose and self.clock() - pose[4] <= FRESH_S:
-            return pose[:3]
+            return pose
         return None
 
     def has_jumped(self, source):
@@ -145,15 +170,19 @@ class Controller:
     """Translate holding the heading, turn, settle, then correct the residual."""
 
     def __init__(self, feedback, send, blocked, stop, max_linear, max_angular,
-                 clock=time.monotonic, sleep=time.sleep):
+                 clock=time.monotonic, sleep=time.sleep, tuning=None):
         self.feedback, self.send, self.blocked, self.stop = feedback, send, blocked, stop
         self.max_linear, self.max_angular = max_linear, max_angular
         self.clock, self.sleep, self.period = clock, sleep, 1.0 / RATE_HZ
-        self.source = self.start = self.target = self.pose = None
+        self.source = self.start = self.target = self.pose = self.pose_at = None
         self.corrections = 0
         self.delay_s = None
-        self.linear_coast = 0.0   # travel after the last translation zeroed, measured once settled
-        self._zeroed = None
+        # (position tolerance, heading tolerance, {axis: [lead_s]}); by default from the card.
+        self.pos_tol, self.yaw_tol, coast = carried_tuning() if tuning is None else tuning
+        self.coast = {axis: list(values) for axis, values in coast.items()}
+        self.brakes = []          # one entry per settled approach, reported in the result
+        self._brake = None        # the last zero, measured once the base settles
+        self.recent = {}          # kind -> lead time of this move's last settled approach
         self.last_command_at = None
         self.command_gap_s = self.send_s = self.max_command_gap_s = 0.0
 
@@ -172,26 +201,22 @@ class Controller:
             # the position tolerance is the position corrected again afterwards.
             heading, nominal = self.start[2], 0
             self.corrections = 0
-            nominal += self._error()[0] > POS_TOL
-            nominal += abs(self._error()[1]) > YAW_TOL
+            nominal += self._error()[0] > self.pos_tol
+            nominal += abs(self._error()[1]) > self.yaw_tol
             for phase in range(nominal + CORRECTIONS):
                 distance, yaw_error = self._error()
-                if distance > POS_TOL:
+                if distance > self.pos_tol:
                     self._translate(heading)
-                elif abs(yaw_error) > YAW_TOL:
+                elif abs(yaw_error) > self.yaw_tol:
                     self._rotate()
                     heading = self.target[2]
                 else:
                     return "completed", self.result("target_reached")
                 self._settle()
-                if self._zeroed is not None:
-                    tx, ty, ux, uy, left_at_zero = self._zeroed
-                    self.linear_coast = max(0.0, left_at_zero - ((tx - self.pose[0]) * ux
-                                                                 + (ty - self.pose[1]) * uy))
-                    self._zeroed = None
+                self._measure_coast()
                 self.corrections = max(0, phase + 1 - nominal)
             distance, yaw_error = self._error()
-            if distance <= POS_TOL and abs(yaw_error) <= YAW_TOL:
+            if distance <= self.pos_tol and abs(yaw_error) <= self.yaw_tol:
                 return "completed", self.result("target_reached")
             return "error", self.result("tolerance_not_reached")
         except Stopped as reason:
@@ -212,7 +237,45 @@ class Controller:
                 "response_delay_s": None if self.delay_s is None else round(self.delay_s, 2),
                 "startup_time_s": None if self.delay_s is None else round(self.delay_s, 2),
                 "max_command_gap_s": round(self.max_command_gap_s, 4),
-                "start_pose": record(self.start), "final_pose": record(self.pose), "error": error}
+                "start_pose": record(self.start), "final_pose": record(self.pose), "error": error,
+                "tolerance": {"position_m": round(self.pos_tol, 4),
+                              "heading_deg": round(math.degrees(self.yaw_tol), 2)},
+                "brakes": self.brakes,
+                "coast_lead_s": {axis: round(self.lead_s(axis), 3) for axis in AXES if self.coast.get(axis)}}
+
+    def lead_s(self, axis):
+        """Coast per unit of commanded speed for this direction: the median of its recent settled
+        approaches; else of the other directions of the same kind (the delay is mostly the
+        chassis' own); else the default."""
+        values = self.coast.get(axis) or [v for other, kind in AXES.items() if kind == AXES[axis]
+                                          for v in self.coast.get(other, ())]
+        return statistics.median(values) if values else DEFAULT_LEAD_S[AXES[axis]]
+
+    def _measure_coast(self):
+        """After settling: how far the base went after the last zero, beyond the travel already
+        assumed unseen, as a lead time; kept for later approaches and reported for the card."""
+        brake, self._brake = self._brake, None
+        if brake is None:
+            return
+        speed = brake["speed"]
+        coast = brake["left"] - brake["remaining"]() - brake["unseen"]
+        lead = min(LEAD_MAX_S, max(0.0, coast / speed)) if speed > 0 else None
+        # A short correction may zero before the base reaches the commanded speed; its coast says
+        # little about the next approach.
+        learned = lead is not None and brake["run_s"] >= LEARN_RUN_S
+        if lead is not None:
+            self.recent[AXES[brake["axis"]]] = lead
+        if learned:
+            values = self.coast.setdefault(brake["axis"], [])
+            values.append(lead)
+            del values[:-COAST_KEEP]
+        unit = math.degrees if AXES[brake["axis"]] == "angular" else float
+        entry = {"axis": brake["axis"], "speed": round(unit(speed), 4),
+                 "zero_left": round(unit(brake["left"]), 4), "unseen": round(unit(brake["unseen"]), 4),
+                 "predicted_coast": round(unit(brake["predicted"]), 4), "coast": round(unit(coast), 4),
+                 "lead_s": None if lead is None else round(lead, 3), "learned": learned}
+        self.brakes.append(entry)
+        log("brake " + " ".join(f"{key}={value}" for key, value in entry.items()))
 
     def _read(self):
         if self.stop.is_set():
@@ -223,12 +286,12 @@ class Controller:
             raise Stopped(why)
         if self.clock() > self.deadline:
             raise Stopped("timeout")
-        pose = self.feedback.pose(self.source)
-        if pose is None:
+        sample = self.feedback.sample(self.source)
+        if sample is None:
             raise Stopped("feedback_jump" if self.feedback.has_jumped(self.source)
                           else "feedback_unavailable")
-        self.pose = pose
-        return pose
+        self.pose, self.pose_at = sample[:3], sample[4]
+        return self.pose
 
     def _error(self):
         return (math.hypot(self.target[0] - self.pose[0], self.target[1] - self.pose[1]),
@@ -246,7 +309,7 @@ class Controller:
         # The RPC itself takes time: sleeping a full period afterwards lowers the send rate.
         self.sleep(max(0.0, self.period - self.send_s))
 
-    def _drive(self, remaining, command, tolerance, accel, decel, cap, floor, aim=None):
+    def _drive(self, remaining, command, tolerance, accel, decel, cap, floor, axis):
         """One continuous, fixed-direction approach using actual pose for arrival.
 
         The first-motion time is diagnostic and a conservative settling window only. Wheel
@@ -255,13 +318,17 @@ class Controller:
         avoid stop/restart cycles driven by delayed velocity feedback.
         """
         speed, best, progress_at, began = 0.0, math.inf, self.clock(), self.clock()
-        first, commanded_at, measured = None, None, False
+        first, commanded_at, measured, moving_since = None, None, False, None
         samples, next_log = [], began
-        kind = "translate" if tolerance == POS_TOL else "rotate"
+        linear = AXES[axis] == "linear"
+        kind = "translate" if linear else "rotate"
         self.delay_s = None  # do not inherit translation startup time into a turn/correction
-        startup_cap = START_LINEAR if tolerance == POS_TOL else START_ANGULAR
+        startup_cap = START_LINEAR if linear else START_ANGULAR
         creep = min(floor, cap)
         progress_step = min(tolerance / 4, cap * STALL_S / 4)
+        # A correction follows an approach of this move: its measured lead, short or not, is the
+        # best guess (corrections are short too, and never learned from).
+        aim, lead = AIM_FRACTION * tolerance, self.recent.get(AXES[axis], self.lead_s(axis))
         while True:
             self._read()
             left, now = remaining(), self.clock()
@@ -270,18 +337,25 @@ class Controller:
                 self.delay_s = now - commanded_at
                 measured = True
                 self.moved = True
+                moving_since = now
             samples.append((now, left))
             while len(samples) > 2 and now - samples[1][0] >= VELOCITY_WINDOW_S:
                 samples.pop(0)
             elapsed = now - samples[0][0]
             velocity = max(0.0, (samples[0][1] - left) / elapsed) if elapsed > 0 else 0.0
-            # A sustained creep must allow for coast, especially in small turns. Speed may
-            # choose the zero point ONLY inside the actual tolerance; never stop far away on
-            # a prediction. run() still checks the settled pose before reporting success.
-            aim_at = tolerance if aim is None else aim
-            stop_distance = max(aim_at / 2, min(aim_at, velocity * STOP_LEAD_S))
-            if left <= stop_distance:
+            # Travel since the latest pose arrived, at no more than the commanded speed, and the
+            # coast still to come after a zero at the current command. The coast decides the zero
+            # only once the base is seen moving: before that the commands may be spent waking it,
+            # and a zero would end the approach before it starts. For a correction shorter than
+            # the coast this zeroes at first motion and lets the commands already sent finish it.
+            # run() still checks the settled pose before reporting success.
+            unseen = min(velocity, speed) * min(UNSEEN_MAX_S, max(0.0, now - self.pose_at))
+            coast = lead * speed
+            if left - unseen <= aim or (measured and left - unseen <= coast):
                 if commanded_at is not None:
+                    self._brake = {"axis": axis, "remaining": remaining, "speed": speed, "left": left,
+                                   "unseen": unseen, "predicted": coast,
+                                   "run_s": 0.0 if moving_since is None else now - moving_since}
                     self._log_phase(first, left, began)
                 return left
             if best - left > progress_step:
@@ -327,33 +401,49 @@ class Controller:
                             scale * (uy * speed + ux * lateral), -self.pose[2])
             hold = HEADING_GAIN * (heading - self.pose[2])
             return vx, vy, max(-self.max_angular, min(self.max_angular, hold))
-        # Zero about POS_AIM from the target, or earlier by the coast measured after the last
-        # translation: a base that slides further than POS_AIM would otherwise overshoot every
-        # correction by the same amount.
-        aim = min(POS_TOL, max(POS_AIM, self.linear_coast))
-        left = self._drive(remaining, command, POS_TOL, LINEAR_ACCEL, LINEAR_DECEL,
-                           self.max_linear, MIN_LINEAR, aim=aim)
-        self._zeroed = (tx, ty, ux, uy, left)
+        # Coast differs by direction, so it is learned per body-frame direction of this approach.
+        bx, by = rotate(ux, uy, -self.pose[2])
+        axis = ("forward" if bx > 0 else "backward") if abs(bx) >= abs(by) else ("left" if by > 0 else "right")
+        self._drive(remaining, command, self.pos_tol, LINEAR_ACCEL, LINEAR_DECEL,
+                    self.max_linear, MIN_LINEAR, axis)
 
     def _rotate(self):
         sign = math.copysign(1, self._error()[1])
         self._drive(lambda: sign * self._error()[1], lambda speed: (0.0, 0.0, sign * speed),
-                    YAW_TOL, ANGULAR_ACCEL, ANGULAR_DECEL, self.max_angular, MIN_ANGULAR)
+                    self.yaw_tol, ANGULAR_ACCEL, ANGULAR_DECEL, self.max_angular, MIN_ANGULAR,
+                    "ccw" if sign > 0 else "cw")
 
     def _settle(self):
+        """Send zero until the base is still: over a window as long as the startup time (at least
+        SETTLE_WINDOW_S), the mean poses of its older and newer halves agree within SETTLE_M and
+        SETTLE_RAD. Means, not single samples, so localization jitter does not hold the base
+        'moving'; the newer half's mean then stands for the settled pose (completion check,
+        coast)."""
         since = self.clock()
-        anchor, anchor_at = self._read(), since
         delay = min(self.delay_s or DEFAULT_DELAY_S, DELAY_MAX_S)
+        window = max(SETTLE_WINDOW_S, delay)
+        samples = []
         while self.clock() - since < SETTLE_LIMIT_S + 2 * delay:
             self._command(0.0, 0.0, 0.0)
-            pose = self._read()
-            if (math.hypot(pose[0] - anchor[0], pose[1] - anchor[1]) > SETTLE_M
-                    or abs(pose[2] - anchor[2]) > SETTLE_RAD):
-                anchor, anchor_at = pose, self.clock()
-            elif self.clock() - anchor_at >= max(SETTLE_WINDOW_S, delay):
-                # Require a quiet window as well as time for the base to respond to zero speed.
-                return
+            pose, now = self._read(), self.clock()
+            samples.append((now, pose))
+            while samples[0][0] < now - window:
+                samples.pop(0)
+            if now - since < window:
+                continue  # also gives the base time to respond to zero speed
+            older = [p for t, p in samples if t < now - window / 2]
+            newer = [p for t, p in samples if t >= now - window / 2]
+            if older and newer:
+                a, b = _mean_pose(older), _mean_pose(newer)
+                if math.hypot(a[0] - b[0], a[1] - b[1]) <= SETTLE_M and abs(a[2] - b[2]) <= SETTLE_RAD:
+                    self.pose = b  # the newer half: the older one may hold the end of the coast
+                    return
         raise Stopped("not_settled")
+
+
+def _mean_pose(poses):
+    """Mean of (x, y, theta) poses; theta is already unwrapped by Feedback."""
+    return tuple(sum(p[i] for p in poses) / len(poses) for i in range(3))
 
 
 class Exceptions:
@@ -397,6 +487,31 @@ def wait_for_rest(exceptions, stop, clock=time.monotonic, sleep=time.sleep):
     while (exceptions.blocked(waking=True) and exceptions.state[0] == 1 and clock() < until
            and not stop.is_set()):
         sleep(0.05)
+
+
+def _number(value):
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def carried_tuning(environ=os.environ):
+    """(position tolerance m, heading tolerance rad, {axis: [lead_s]}) the card passed in
+    TUNING_ENV; the default for anything missing or out of range."""
+    try:
+        raw = json.loads(environ.get(TUNING_ENV) or "{}")
+    except ValueError:
+        raw = {}
+    raw = raw if isinstance(raw, dict) else {}
+    pos_tol, yaw_tol = raw.get("position_tolerance_m"), raw.get("heading_tolerance_deg")
+    pos_tol = float(pos_tol) if _number(pos_tol) and POS_TOL_BOUNDS[0] <= pos_tol <= POS_TOL_BOUNDS[1] else POS_TOL
+    yaw_tol = (math.radians(yaw_tol) if _number(yaw_tol)
+               and YAW_TOL_BOUNDS[0] <= math.radians(yaw_tol) <= YAW_TOL_BOUNDS[1] else YAW_TOL)
+    coast, leads = {}, raw.get("coast_lead_s")
+    for axis, values in (leads.items() if isinstance(leads, dict) else ()):
+        if axis in AXES and isinstance(values, list):
+            kept = [float(v) for v in values if _number(v) and 0 <= v <= LEAD_MAX_S][-COAST_KEEP:]
+            if kept:
+                coast[axis] = kept
+    return pos_tol, yaw_tol, coast
 
 
 def carried_resting(environ=os.environ):

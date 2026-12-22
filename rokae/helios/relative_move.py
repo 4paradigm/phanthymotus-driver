@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from collections import deque
 from pathlib import Path
 from uuid import uuid4
 
@@ -22,8 +23,18 @@ COMPLETION_TIMEOUT_S = 300
 RESPONSE_WAIT_S = 5.0  # longest wait for response_sent before posting a completion anyway
 MAX_DISTANCE_M = 5.0
 MAX_YAW_DEG = 360.0
-# Connecting, settling and up to five corrections, beyond the cruise time.
-OVERHEAD_S = 40.0
+# Connecting, settling and up to five corrections, beyond the cruise time. A correction is a few
+# seconds of wake-up, creep and settling, so the tighter tolerances get more room than the 40 s
+# the former 3 cm / 1.5° needed.
+OVERHEAD_S = 60.0
+# Completion tolerances (config.yaml), within the bounds relative_move_worker.py accepts.
+POSITION_TOLERANCE_M = (0.003, 0.05)
+HEADING_TOLERANCE_DEG = (0.2, 5.0)
+# Coast lead times the workers measured, per direction (relative_move_worker.AXES); the worker
+# zeroes by the median of the last COAST_KEEP. In memory only: a driver restart starts over.
+COAST_AXES = ("forward", "backward", "left", "right", "ccw", "cw")
+COAST_KEEP = 3
+LEAD_MAX_S = 1.5
 # Allow one in-flight SDK call, one zero-speed call and one release (3 s each).
 STOP_GRACE_S = 10.0
 DRIVER_ROOT = Path(__file__).resolve().parents[2]  # holds common/ (logsafe) for the worker
@@ -34,6 +45,13 @@ def _positive(config, key, default):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{key} must be a finite number greater than zero, got {value!r}")
     return float(value)
+
+
+def _bounded(config, key, default, bounds):
+    value = _positive(config, key, default)
+    if not bounds[0] <= value <= bounds[1]:
+        raise ValueError(f"{key} must be between {bounds[0]:g} and {bounds[1]:g}, got {value!r}")
+    return value
 
 
 class ActionId(str):
@@ -80,6 +98,9 @@ class HeliosRelativeMove:
         self._port = int(config.get("odometry_sdk_port", 9003))
         self._max_linear = _positive(config, "relative_max_linear_m_s", 0.3)
         self._max_angular = _positive(config, "relative_max_angular_deg_s", 30)
+        self._pos_tol = _bounded(config, "relative_position_tolerance_m", 0.01, POSITION_TOLERANCE_M)
+        self._yaw_tol = _bounded(config, "relative_heading_tolerance_deg", 0.5, HEADING_TOLERANCE_DEG)
+        self._coast = {axis: deque(maxlen=COAST_KEEP) for axis in COAST_AXES}
         self._popen, self._notify = popen, notify
         self._lock = threading.Lock()
         self._proc = None
@@ -111,7 +132,7 @@ class HeliosRelativeMove:
                          "description": "Move the base relative to where it stands now: x_m metres forward and "
                                         "y_m metres left in the starting body frame, then turn yaw_deg degrees "
                                         "(counterclockwise positive). Position first, then heading; completes "
-                                        "once the settled pose is within 3 cm and 1.5° of the target."},
+                                        f"once the settled pose is within {self._tolerance()} of the target."},
                 "stop_move": {"params": [],
                               "description": "Stop the current relative move: zero the speed and release "
                                              "speed control. Completes once the stop is confirmed; also retries "
@@ -124,7 +145,25 @@ class HeliosRelativeMove:
         }
         return [tool("loco_relative_move", "actuator",
                      "Move the base by x_m forward and y_m left, then turn yaw_deg; completes once "
-                     "the settled pose is within 3 cm and 1.5° of the target.", schema)]
+                     f"the settled pose is within {self._tolerance()} of the target.", schema)]
+
+    def _tolerance(self):
+        return f"{self._pos_tol * 100:g} cm and {self._yaw_tol:g}°"
+
+    def _tuning(self):
+        """Called under _lock: what the next worker needs to stop on target (TUNING_ENV)."""
+        return {"position_tolerance_m": self._pos_tol, "heading_tolerance_deg": self._yaw_tol,
+                "coast_lead_s": {axis: list(values) for axis, values in self._coast.items() if values}}
+
+    def _learn(self, result):
+        """Called under _lock: keep the lead times of the worker's settled approaches."""
+        for brake in result.get("brakes") or ():
+            if not isinstance(brake, dict) or brake.get("learned") is not True:
+                continue
+            axis, lead = brake.get("axis"), brake.get("lead_s")
+            if (axis in self._coast and not isinstance(lead, bool) and isinstance(lead, (int, float))
+                    and math.isfinite(lead) and 0 <= lead <= LEAD_MAX_S):
+                self._coast[axis].append(float(lead))
 
     def start(self):
         pass
@@ -201,7 +240,8 @@ class HeliosRelativeMove:
                 argv, env={**os.environ,
                            "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
                            "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib",
-                           "HELIOS_RESTING_CODES": json.dumps(self._resting)}, pass_fds=(result_w,))
+                           "HELIOS_RESTING_CODES": json.dumps(self._resting),
+                           "HELIOS_RELATIVE_TUNING": json.dumps(self._tuning())}, pass_fds=(result_w,))
         except BaseException:
             os.close(result_r)
             raise
@@ -243,6 +283,7 @@ class HeliosRelativeMove:
         with self._lock:
             if resting is not None:
                 self._resting = resting
+            self._learn(result)
             # Publish the confirmation BEFORE clearing _proc. A simultaneous stop sees either
             # the pending event or this retained result; process exit alone is never sufficient.
             self._stop_fault = None if result.get("stop_confirmed") is True else result

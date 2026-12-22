@@ -19,6 +19,22 @@ spec = importlib.util.spec_from_file_location("relative_move_worker", DRIVER / "
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
 
+# The former 3 cm / 1.5° tolerances, for chassis models that put a long dead time on EVERY command:
+# at the 2 cm/s, 2°/s creep they coast 2-4 cm or 2-3° after any zero, so no zero point reaches the
+# 1 cm / 0.5° defaults. Those tests cover oscillation, pauses and phase order, not the tolerance.
+# On the robot the slow start is wake-up; a running base coasted 0-6 mm after zero.
+LOOSE = (0.03, math.radians(1.5), {})
+
+
+def learned(*results):
+    """The lead times the card would carry to the next worker, from workers' results."""
+    coast = {}
+    for result in results:
+        for brake in result["brakes"]:
+            if brake["learned"]:
+                coast.setdefault(brake["axis"], []).append(brake["lead_s"])
+    return {axis: values[-worker.COAST_KEEP:] for axis, values in coast.items()}
+
 
 class Base:
     """Kinematic chassis with a first-order speed lag, publishing odometry at 50 Hz."""
@@ -52,9 +68,10 @@ class Base:
         self.now += dt
         self.publish()
 
-    def run(self, x, y, yaw_deg, blocked=lambda waking=False: None, stop=None):
+    def run(self, x, y, yaw_deg, blocked=lambda waking=False: None, stop=None, tuning=None):
         controller = worker.Controller(self.feedback, self.send, blocked, stop or threading.Event(),
-                                       0.3, math.radians(30), clock=lambda: self.now, sleep=self.sleep)
+                                       0.3, math.radians(30), clock=lambda: self.now, sleep=self.sleep,
+                                       tuning=tuning)
         return controller.run(x, y, yaw_deg, 120)
 
 
@@ -93,15 +110,31 @@ def test_delayed_base_converges_instead_of_oscillating(dead_s, x, y, yaw):
     # On the robot, y=-0.5 went right, past the target, left, and kept swinging: the controller
     # reversed as soon as it passed the target while the base was still answering older commands.
     base = DelayedBase(dead_s, lag_s=0.5)
-    status, result = base.run(x, y, yaw)
+    status, result = base.run(x, y, yaw, tuning=LOOSE)
     assert status == "completed", result
     assert result["corrections"] <= 2 and result["response_delay_s"] >= dead_s
     if yaw == 0:
-        # Prefer one continuous approach over the former 7 s sprint/early predictive stop.
-        assert result["corrections"] == 0
-        assert base.now <= 15.0, base.now
+        # Prefer one continuous approach over the former 7 s sprint/early predictive stop. At 1 s
+        # the 3.6 cm coast exceeds even 3 cm before any coast is learned: one correction.
+        assert result["corrections"] <= (1 if dead_s >= 1 else 0)
+        assert base.now <= (20.0 if dead_s >= 1 else 15.0), base.now
+    forward, left = worker.rotate(base.x, base.y, -0.3)
+    assert math.hypot(forward - x, left - y) <= LOOSE[0]
+
+
+@pytest.mark.parametrize("x,y,yaw", [(0, -0.5, 0), (0.5, 0, 0), (0, 0.5, 90)])
+def test_delayed_base_reaches_the_default_tolerance_once_its_coast_is_learned(x, y, yaw):
+    # 0.5 s dead time and lag: a 2 cm coast at the creep, twice the 1 cm tolerance. The first move
+    # needs a correction; the next one zeroes by the learned coast and needs none.
+    first = DelayedBase(0.5, lag_s=0.5)
+    status, calibration = first.run(x, y, yaw)
+    assert status == "completed", calibration
+    base = DelayedBase(0.5, lag_s=0.5)
+    status, result = base.run(x, y, yaw, tuning=(worker.POS_TOL, worker.YAW_TOL, learned(calibration)))
+    assert status == "completed" and result["corrections"] == 0, result
     forward, left = worker.rotate(base.x, base.y, -0.3)
     assert math.hypot(forward - x, left - y) <= worker.POS_TOL
+    assert abs(math.degrees(base.yaw - 0.3) - yaw) <= math.degrees(worker.YAW_TOL)
 
 
 class FastBase(DelayedBase):
@@ -123,7 +156,7 @@ def test_position_is_reached_before_turning(dead_s, scale):
     base = FastBase(dead_s, scale, lag_s=0.5)
     controller = worker.Controller(base.feedback, base.send, lambda waking=False: None,
                                    threading.Event(), 0.3, math.radians(30),
-                                   clock=lambda: base.now, sleep=base.sleep)
+                                   clock=lambda: base.now, sleep=base.sleep, tuning=LOOSE)
     phases = []
     for name in ("_translate", "_rotate"):
         original = getattr(controller, name)
@@ -713,8 +746,11 @@ class ColdStartBase(DelayedBase):
 @pytest.mark.parametrize("goal", [(0.5, 0, 0), (-0.5, 0, 0), (0, -0.5, 0), (0.5, 0.5, 0),
                                   (0, 0, 2), (0, 0, -2), (0, 0, 5), (0, 0, -10), (0, 0, 90)])
 def test_cold_start_does_not_end_a_phase_on_fictional_distance(goal):
+    # One earlier move in the same direction teaches the coast, as the card does on the robot.
+    status, calibration = ColdStartBase(lag_s=0.3, yaw=0).run(*goal)
+    assert status == "completed", calibration
     base = ColdStartBase(lag_s=0.3, yaw=0)
-    status, result = base.run(*goal)
+    status, result = base.run(*goal, tuning=(worker.POS_TOL, worker.YAW_TOL, learned(calibration)))
     assert status == "completed", result
     assert result["corrections"] == 0, result
     commands = base.commands
@@ -722,11 +758,15 @@ def test_cold_start_does_not_end_a_phase_on_fictional_distance(goal):
               (i == 0 or not any(commands[i - 1][1:4]))]
     assert len(bursts) == 1  # one continuous approach, no stop/restart before arrival
     first_stop = next(cmd for cmd in commands[bursts[0]:] if not any(cmd[1:4]))
+    # The zero comes no earlier than the learned coast (plus one pose sample) before the target.
+    brake = result["brakes"][0]
     if goal[0] or goal[1]:
-        assert math.hypot(goal[0] - first_stop[4], goal[1] - first_stop[5]) <= worker.POS_TOL + 0.001
+        left = math.hypot(goal[0] - first_stop[4], goal[1] - first_stop[5])
+        assert left <= brake["predicted_coast"] + 0.2 * worker.POS_TOL + 0.003
         assert max(math.hypot(c[1], c[2]) for c in commands if c[0] < base.wake_s) <= 0.06
     else:
-        assert abs(math.radians(goal[2]) - first_stop[6]) <= worker.YAW_TOL + 0.0001
+        left = abs(math.radians(goal[2]) - first_stop[6])
+        assert left <= math.radians(brake["predicted_coast"]) + 0.2 * worker.YAW_TOL + math.radians(0.3)
         assert max(abs(c[3]) for c in commands if c[0] < base.wake_s) <= math.radians(6)
     # Let all delayed commands and the physical coast finish before checking the endpoint.
     for _ in range(150):
@@ -1095,13 +1135,13 @@ class DeadbandBase(DelayedBase):
                                   (1, 1, 0), (0, 0, 90), (0, 0, -2)])
 def test_no_physical_pause_or_speed_rebound_inside_an_approach(dead_s, deadband, goal):
     base = DeadbandBase(dead_s, deadband, lag_s=0.3, yaw=0)
-    status, result = base.run(*goal)
+    status, result = base.run(*goal, tuning=LOOSE)
     assert status == "completed", result
     translating = bool(goal[0] or goal[1])
     floor = worker.MIN_LINEAR if translating else worker.MIN_ANGULAR
     accel = worker.LINEAR_ACCEL if translating else worker.ANGULAR_ACCEL
     decel = worker.LINEAR_DECEL if translating else worker.ANGULAR_DECEL
-    tolerance = worker.POS_TOL if translating else worker.YAW_TOL
+    tolerance = LOOSE[0] if translating else LOOSE[1]
     # End at the first commanded settle, so an allowed final correction is not a false pause.
     end = next(i for i, c in enumerate(base.commands) if not any(c[1:]))
     approach = base.commands[:end]
@@ -1133,8 +1173,8 @@ def test_no_physical_pause_or_speed_rebound_inside_an_approach(dead_s, deadband,
     for _ in range(150):
         base.send(0, 0, 0)
         base.sleep(0.02)
-    assert math.hypot(goal[0] - base.x, goal[1] - base.y) <= worker.POS_TOL
-    assert abs(math.radians(goal[2]) - base.yaw) <= worker.YAW_TOL
+    assert math.hypot(goal[0] - base.x, goal[1] - base.y) <= LOOSE[0]
+    assert abs(math.radians(goal[2]) - base.yaw) <= LOOSE[1]
     assert base.now < 40  # includes 2 s wake-up, final settling and the extra 3 s coast above
 
 
@@ -1166,18 +1206,26 @@ def test_progress_logs_expose_command_and_feedback_without_flooding(capsys):
     assert result["max_command_gap_s"] == pytest.approx(0.02)
 
 
-@pytest.mark.parametrize("dead_s", [0.3, 0.6, 1.0])
+# Not 1 s: its 3.6 cm coast is beyond LEAD_MAX_S at the creep, so the zero is not at the coast.
+@pytest.mark.parametrize("dead_s", [0.3, 0.6])
 @pytest.mark.parametrize("goal", [(1, 0, 0), (0, 1, 0), (-0.5, 0, 0), (0, -0.3, 0)])
-def test_translation_zeroes_about_one_centimetre_from_the_target(dead_s, goal):
-    # On the robot (8ab1500) the base coasted only 0-6 mm after zero, but the approach zeroed
-    # with 2-2.5 cm left whenever noisy feedback reported a higher speed, so every move ended
-    # at the edge of the 3 cm tolerance. The zero point is now within POS_AIM of the target.
+def test_translation_zeroes_by_the_learned_coast(dead_s, goal):
+    # Formerly the zero came a fixed 1 cm short of the target; on the robot (154ecbd) 1 m moves
+    # ended 0.2-1.1 cm short. Now it comes where the coast measured on an earlier move carries the
+    # base: here a 2 cm/s creep with dead_s + 0.3 s of response, so 1-2.6 cm before the target.
+    status, calibration = DeadbandBase(dead_s, 0.01, lag_s=0.3, yaw=0).run(*goal)
+    assert calibration["brakes"][0]["learned"], calibration
     base = DeadbandBase(dead_s, 0.01, lag_s=0.3, yaw=0)
-    status, result = base.run(*goal)
+    status, result = base.run(*goal, tuning=(worker.POS_TOL, worker.YAW_TOL, learned(calibration)))
     assert status == "completed" and result["corrections"] == 0, result
-    zero_at = next(c[0] for c in base.commands if not any(c[1:]))
+    zero_at = next(c[0] for c in base.commands if c[0] > 2.0 and not any(c[1:]))
     x, y = next((x, y) for now, x, y, *_ in base.trace if now >= zero_at)
-    assert math.hypot(goal[0] - x, goal[1] - y) <= worker.POS_AIM + 0.002
+    coast = 0.02 * (dead_s + 0.3)
+    assert abs(math.hypot(goal[0] - x, goal[1] - y) - coast) <= 0.006
+    for _ in range(150):
+        base.send(0, 0, 0)
+        base.sleep(0.02)
+    assert math.hypot(goal[0] - base.x, goal[1] - base.y) <= 0.005
 
 
 class WakingBase(Base):
@@ -1505,3 +1553,200 @@ def test_stop_move_returns_at_once_and_completes_through_acp(monkeypatch):
     assert move.dispatch("move", {"x_m": 0.1})["error"]  # the base stays busy while stopping
     assert wait_for(lambda: any(n[0] == reply["action_id"] for n in notified))
     assert procs[0].killed
+
+
+class RestingBase(Base):
+    """Robot-like base (see the 154ecbd field results): it brakes once at rest, discards commands
+    for `wake_s` when started again, then follows them after a short dead time and lag. Localization
+    arrives at 10 Hz, millimetre-quantized, optionally with Gaussian jitter."""
+
+    def __init__(self, wake_s=2.0, dead_s=0.05, lag_s=0.08, jitter_m=0.0, seed=1, **kwargs):
+        import random
+        self.wake_s, self.dead_s, self.jitter = wake_s, dead_s, jitter_m
+        self.rng = random.Random(seed)
+        self.queue, self.asleep, self.wake_until, self.rest_since = [], True, None, None
+        self.next_loc = 0.0
+        super().__init__(lag_s=lag_s, **kwargs)
+
+    def publish(self):
+        super().publish()
+        if self.now + 1e-9 >= self.next_loc:
+            self.next_loc = self.now + 0.1
+            j = self.jitter
+            self.feedback.on_loc(SimpleNamespace(
+                x=round(self.x + self.rng.gauss(0, j), 3), y=round(self.y + self.rng.gauss(0, j), 3),
+                theta=round(math.remainder(self.yaw, math.tau), 4), timestamp_ns=self.stamp,
+                status=0, confidence=1.0))
+
+    def send(self, vx, vy, wz):
+        if any((vx, vy, wz)) and self.asleep and self.wake_until is None:
+            self.wake_until = self.now + self.wake_s
+        if self.wake_until is not None:
+            if self.now < self.wake_until:
+                return True  # discarded while waking
+            self.asleep, self.wake_until = False, None
+        if self.asleep:
+            return True
+        if any((vx, vy, wz)):
+            self.rest_since = None
+        self.queue.append((self.now + self.dead_s, (vx, vy, wz)))
+        return True
+
+    def sleep(self, dt):
+        while self.queue and self.queue[0][0] <= self.now:
+            self.command = self.queue.pop(0)[1]
+        super().sleep(dt)
+        if not any(any(c) for _, c in self.queue) and not any(self.command) and max(map(abs, self.v)) < 1e-4:
+            self.rest_since = self.now if self.rest_since is None else self.rest_since
+            self.asleep = self.asleep or self.now - self.rest_since > 0.5
+        else:
+            self.rest_since = None
+
+    def move(self, goal, coast=None):
+        """One worker's move from where the base stands; returns status, result and the TRUE
+        endpoint error (metres, degrees) once everything has come to rest."""
+        self.feedback, self.next_loc = worker.Feedback(clock=lambda: self.now), 0.0
+        self.publish()
+        start = (self.x, self.y, self.yaw)
+        status, result = self.run(*goal, tuning=(worker.POS_TOL, worker.YAW_TOL, coast or {}))
+        for _ in range(150):
+            self.send(0, 0, 0)
+            self.sleep(0.02)
+        forward, left = worker.rotate(self.x - start[0], self.y - start[1], -start[2])
+        turned = math.degrees(math.remainder(self.yaw - start[2] - math.radians(goal[2]), math.tau))
+        return status, result, math.hypot(forward - goal[0], left - goal[1]), turned
+
+
+@pytest.mark.parametrize("calibration,goal", [
+    ((1, 0, 0), (1, 0, 0)), ((-1, 0, 0), (-1, 0, 0)), ((0, 1, 0), (0, 1, 0)), ((0, -0.5, 0), (0, -0.5, 0)),
+    ((0, 0, 90), (0, 0, 90)), ((0, 0, -90), (0, 0, -90)), ((1, 1, 90), (1, 1, 90)),
+    # A turn this small never runs the LEARN_RUN_S a coast is learned from: calibrate on a larger one.
+    ((0, 0, 30), (0, 0, 5)), ((0, 0, -30), (0, 0, -2))])
+def test_the_next_move_zeroes_by_the_coast_the_last_one_measured(calibration, goal):
+    # Previously translation zeroed 1 cm short and turns anywhere inside 1.5°: on a base that
+    # coasts a few millimetres (154ecbd: 1 m ended 0.2-1.1 cm short, turns up to 1.25° off).
+    base = RestingBase()
+    status, first, *_ = base.move(calibration)
+    assert status == "completed", first
+    assert first["tolerance"] == {"position_m": worker.POS_TOL,
+                                  "heading_deg": round(math.degrees(worker.YAW_TOL), 2)}
+    assert first["pose_source"] == "localization"
+    assert any(b["learned"] for b in first["brakes"]) and first["coast_lead_s"]
+    status, second, position, heading = base.move(goal, learned(first))
+    assert status == "completed" and second["corrections"] == 0, second
+    assert second["startup_time_s"] >= 2.0  # the base had braked and woke again
+    assert position <= 0.003 and abs(heading) <= 0.15, (position, heading)
+
+
+def test_zero_allows_for_travel_since_the_last_localization_sample():
+    base, coast, unseen = RestingBase(), {}, []
+    for goal in [(1, 0, 0), (0.5, 0, 0), (0.3, 0, 0), (0, 0, 90), (0, 0, 45), (0, 0, 30)]:
+        status, result, position, heading = base.move(goal, coast)
+        assert status == "completed", result
+        coast = learned(result) | coast
+        unseen += [b["unseen"] / b["speed"] for b in result["brakes"]]
+    # 10 Hz samples: up to one period (plus a loop) of travel at the commanded speed.
+    assert any(u > 0 for u in unseen) and max(unseen) <= 0.1 + 2 / worker.RATE_HZ + 1e-9
+
+
+def test_short_corrections_steer_this_move_but_are_not_learned():
+    base = DelayedBase(0.5, lag_s=0.5)
+    status, result = base.run(0.5, 0, 0)
+    assert status == "completed" and result["corrections"] >= 1, result
+    main, *corrections = result["brakes"]
+    assert main["learned"] and not any(b["learned"] for b in corrections)
+    # The correction zeroed by the coast measured on the main approach, not the 0.15 s default.
+    assert corrections[0]["predicted_coast"] > 0.01
+    assert result["coast_lead_s"] == {"forward": main["lead_s"]}
+
+
+@pytest.mark.parametrize("goal", [(1, 0, 0), (0, -1, 0), (0, 0, 90), (0, 0, -2), (1, 1, 90)])
+def test_jittery_localization_still_settles(goal):
+    # Single-sample stillness checks never saw a 2 mm-jitter base as settled; window means do.
+    base = RestingBase(jitter_m=0.002)
+    status, result, position, heading = base.move(goal)
+    assert status == "completed", result
+    assert position <= worker.POS_TOL and abs(heading) <= math.degrees(worker.YAW_TOL)
+
+
+def test_lead_time_falls_back_to_the_same_kind_then_the_default():
+    base = Base()
+    controller = worker.Controller(base.feedback, base.send, lambda waking=False: None,
+                                   threading.Event(), 0.3, 1.0, tuning=(0.01, 0.01, {
+                                       "forward": [0.2, 0.9, 0.3], "left": [0.5], "ccw": [0.4]}))
+    assert controller.lead_s("forward") == 0.3          # median of its own
+    assert controller.lead_s("left") == 0.5
+    assert controller.lead_s("backward") == pytest.approx(0.4)  # median of all linear samples
+    assert controller.lead_s("cw") == 0.4
+    empty = worker.Controller(base.feedback, base.send, lambda waking=False: None,
+                              threading.Event(), 0.3, 1.0, tuning=(0.01, 0.01, {}))
+    assert empty.lead_s("right") == worker.DEFAULT_LEAD_S["linear"]
+    assert empty.lead_s("cw") == worker.DEFAULT_LEAD_S["angular"]
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (None, (worker.POS_TOL, worker.YAW_TOL, {})),
+    ("not json", (worker.POS_TOL, worker.YAW_TOL, {})),
+    ('[1, 2]', (worker.POS_TOL, worker.YAW_TOL, {})),
+    ('{"position_tolerance_m": 0.02, "heading_tolerance_deg": 1}', (0.02, math.radians(1), {})),
+    ('{"position_tolerance_m": 0.001, "heading_tolerance_deg": 10}', (worker.POS_TOL, worker.YAW_TOL, {})),
+    ('{"position_tolerance_m": true, "heading_tolerance_deg": "1"}', (worker.POS_TOL, worker.YAW_TOL, {})),
+    ('{"coast_lead_s": {"forward": [0.1, 0.2, 0.3, 0.4], "cw": [0.2, -1, 2, true, "x"], '
+     '"up": [0.1], "left": 0.2, "right": []}}',
+     (worker.POS_TOL, worker.YAW_TOL, {"forward": [0.2, 0.3, 0.4], "cw": [0.2]})),
+])
+def test_tuning_from_the_card_is_validated(raw, expected):
+    environ = {} if raw is None else {worker.TUNING_ENV: raw}
+    assert worker.carried_tuning(environ) == expected
+
+
+def test_card_hands_tolerances_and_learned_coast_to_the_next_worker():
+    envs, procs = [], []
+    brakes = [{"axis": "forward", "lead_s": 0.31, "learned": True},
+              {"axis": "backward", "lead_s": 0.9, "learned": False},     # a short correction
+              {"axis": "ccw", "lead_s": 0.27, "learned": True},
+              {"axis": "up", "lead_s": 0.2, "learned": True},            # unknown axis
+              {"axis": "cw", "lead_s": 9.0, "learned": True},            # out of range
+              {"axis": "left", "lead_s": True, "learned": True}, "junk"]
+    replies = iter([{"status": "completed", "result": {"stop_confirmed": True, "brakes": brakes}}]
+                   + [{"status": "completed", "result": {"stop_confirmed": True, "brakes": [
+                       {"axis": "forward", "lead_s": v, "learned": True}]}} for v in (0.1, 0.2, 0.3)]
+                   + [{"status": "completed", "result": {"stop_confirmed": True}}])
+
+    def popen(argv, **kwargs):
+        envs.append(json.loads(kwargs["env"]["HELIOS_RELATIVE_TUNING"]))
+        procs.append(FakeProc(json.dumps(next(replies)) + "\n", int(argv[11])))
+        procs[-1].done.set()
+        return procs[-1]
+
+    move = served(HeliosRelativeMove({"relative_position_tolerance_m": 0.015,
+                                      "relative_heading_tolerance_deg": 0.8},
+                                     popen=popen, notify=lambda *a: None))
+    for _ in range(5):
+        assert move.dispatch("move", {"x_m": 0.1})["state"] == "running"
+        assert wait_for(lambda: move._proc is None)
+    assert envs[0] == {"position_tolerance_m": 0.015, "heading_tolerance_deg": 0.8, "coast_lead_s": {}}
+    assert envs[1]["coast_lead_s"] == {"forward": [0.31], "ccw": [0.27]}
+    assert envs[4]["coast_lead_s"] == {"forward": [0.1, 0.2, 0.3], "ccw": [0.27]}  # the last three
+
+
+@pytest.mark.parametrize("key,value", [("relative_position_tolerance_m", 0.001),
+                                       ("relative_position_tolerance_m", 0.2),
+                                       ("relative_heading_tolerance_deg", 0.1),
+                                       ("relative_heading_tolerance_deg", 10),
+                                       ("relative_heading_tolerance_deg", float("nan")),
+                                       ("relative_position_tolerance_m", True)])
+def test_rejects_tolerances_outside_what_the_worker_accepts(key, value):
+    with pytest.raises(ValueError, match=key):
+        HeliosRelativeMove({key: value})
+
+
+def test_tool_description_states_the_configured_tolerances():
+    tool = HeliosRelativeMove({"relative_position_tolerance_m": 0.02,
+                               "relative_heading_tolerance_deg": 1}).get_tools()[0]
+    assert "2 cm and 1°" in tool["description"]
+    assert "2 cm and 1°" in tool["inputSchema"]["x-action-params"]["move"]["description"]
+    assert "1 cm and 0.5°" in HeliosRelativeMove({}).get_tools()[0]["description"]
+    # The card's bounds are the worker's.
+    assert (worker.POS_TOL_BOUNDS[0], worker.POS_TOL_BOUNDS[1]) == (0.003, 0.05)
+    assert [round(math.degrees(v), 6) for v in worker.YAW_TOL_BOUNDS] == [0.2, 5.0]
