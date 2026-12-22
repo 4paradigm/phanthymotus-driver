@@ -76,11 +76,15 @@ class ExtMicTests(unittest.TestCase):
         self.node = Mock()
         self.messages = []
         self.node.return_value.create_publisher.return_value.publish.side_effect = self.messages.append
-        self.qos = object()
+        self.qos = Mock()
         stack.enter_context(patch.dict(sys.modules, {
             "audio_msgs.msg": SimpleNamespace(AudioChunk=lambda: SimpleNamespace(
                 header=SimpleNamespace(stamp=SimpleNamespace()))),
-            "device": SimpleNamespace(_BEST_EFFORT=self.qos),
+            "rclpy.qos": SimpleNamespace(
+                QoSProfile=self.qos, HistoryPolicy=SimpleNamespace(KEEP_LAST="keep_last"),
+                ReliabilityPolicy=SimpleNamespace(BEST_EFFORT="best_effort"),
+                DurabilityPolicy=SimpleNamespace(VOLATILE="volatile"),
+            ),
             "rclpy.node": SimpleNamespace(Node=self.node),
         }))
         self.ros = SimpleNamespace(ctx_core=object())
@@ -162,16 +166,60 @@ class ExtMicTests(unittest.TestCase):
         self.assertFalse(self.call()["auto_unmute"])
         self.assertEqual([], changes)
 
-    def test_auto_unmute_cannot_change_midstream_and_restores_on_shutdown(self):
+    def test_save_while_running_defers_mute_change_and_restores_on_shutdown(self):
         changes = self.fake_mute()
         self.call("config", device_index=DJI, auto_unmute=True)
         self.assertTrue(self.call()["auto_unmute"])
-        with self.assertRaisesRegex(ValueError, "Stop this instance"):
-            self.call("config", auto_unmute=False)
-        self.assertFalse(self.call("info")["available_devices"][0]["muted"])
+        self.assertTrue(self.call("config", auto_unmute=False)["pending_restart"])
+        info = self.call("info")
+        self.assertTrue(info["auto_unmute"])
+        self.assertTrue(info["pending_restart"])
+        self.assertFalse(info["available_devices"][0]["muted"])
+        self.assertEqual(["0"], changes)
         self.plugin.stop()
         self.assertEqual(["0", "1"], changes)
         self.assertEqual(0, self.call("status")["chunks_published"])
+        self.plugin.start()
+        self.assertFalse(self.call()["auto_unmute"])
+        self.assertEqual(["0", "1"], changes)
+
+    def test_config_only_unmutes_after_restart_and_can_be_reverted(self):
+        changes = self.fake_mute()
+        self.assertFalse(self.call()["auto_unmute"])
+        self.assertTrue(self.call("config", auto_unmute=True)["pending_restart"])
+        self.assertFalse(self.call("config", auto_unmute=False)["pending_restart"])
+        self.assertFalse(self.call("info")["pending_restart"])
+        self.call("config", auto_unmute=True)
+        self.assertFalse(self.call()["auto_unmute"])
+        self.assertEqual([], changes)
+        self.call("stop")
+        self.assertFalse(self.call("info")["pending_restart"])
+        self.assertTrue(self.call()["auto_unmute"])
+        self.assertEqual(["0"], changes)
+        self.call("stop")
+        self.assertEqual(["0", "1"], changes)
+
+    def test_config_during_discovery_survives_first_device_claim(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        probing, release = threading.Event(), threading.Event()
+
+        def discover(**kwargs):
+            probing.set()
+            self.assertTrue(release.wait(timeout=2))
+            return ext_mic._usb_inputs(TWO)
+
+        with patch.object(ext_mic, "_discover", side_effect=discover), ThreadPoolExecutor(1) as pool:
+            started = pool.submit(self.call, device_index=DJI)
+            try:
+                self.assertTrue(probing.wait(timeout=2))
+                self.assertTrue(self.call("config", device_index=SECOND)["pending_restart"])
+                self.assertTrue(self.call("config", auto_unmute=False)["pending_restart"])
+            finally:
+                release.set()
+            self.assertEqual(DJI, started.result()["device_index"])
+            self.call("stop")
+            self.assertEqual(SECOND, self.call()["device_index"])
 
     def test_auto_unmute_restores_on_first_frame_timeout(self):
         changes = self.fake_mute()
@@ -179,6 +227,23 @@ class ExtMicTests(unittest.TestCase):
         with patch.object(ext_mic, "_FIRST_FRAME_SEC", 0.05):
             self.assertEqual("error", self.call(device_index=DJI, auto_unmute=True)["state"])
         self.assertEqual(["0", "1"], changes)
+
+    def test_switch_while_running_restores_original_and_does_not_transfer_unmute(self):
+        changes = self.fake_mute()
+        self.sources = TWO
+        self.call("config", device_index=DJI, auto_unmute=True)
+        self.assertTrue(self.call()["auto_unmute"])
+        self.assertTrue(self.call("config", device_index=SECOND)["pending_restart"])
+        self.assertEqual(["0"], changes)
+        self.assertEqual("idle", self.call("stop")["state"])
+        self.assertEqual(["0", "1"], changes)
+        started = self.call()
+        self.assertEqual(SECOND, started["device_index"])
+        self.assertFalse(started["auto_unmute"])
+        self.assertEqual(["0", "1"], changes)
+        self.assertTrue(self.call("config", device_index="")["pending_restart"])
+        self.call("stop")
+        self.assertIn("Select a USB microphone", self.call()["error"])
 
     def test_auto_unmute_restores_on_capture_failure(self):
         changes = self.fake_mute()
@@ -196,7 +261,9 @@ class ExtMicTests(unittest.TestCase):
         changes = self.fake_mute(fail_restore=True)
         self.assertEqual("running", self.call(device_index=DJI, auto_unmute=True)["state"])
         with self.assertLogs(ext_mic.__name__, level="ERROR"):
-            self.assertTrue(self.call("stop")["isError"])
+            result = self.call("stop")
+            self.assertEqual("error", result["state"])
+            self.assertIn("Could not restore", result["error"])
         self.assertEqual(["0", "1"], changes)
 
     def test_auto_unmute_does_not_restore_on_replacement_source(self):
@@ -204,7 +271,9 @@ class ExtMicTests(unittest.TestCase):
         self.assertEqual("running", self.call(device_index=DJI, auto_unmute=True)["state"])
         self.sources = SOURCES.replace("Source #12", "Source #22")
         with self.assertLogs(ext_mic.__name__, level="ERROR"):
-            self.assertTrue(self.call("stop")["isError"])
+            result = self.call("stop")
+            self.assertEqual("error", result["state"])
+            self.assertIn("replaced", result["error"])
         self.assertEqual(["0"], changes)
 
     def test_auto_unmute_requires_known_mute_state(self):
@@ -275,7 +344,10 @@ class ExtMicTests(unittest.TestCase):
 """
         self.run.return_value.stdout = onboard
         self.assertEqual([], self.call("info")["available_devices"])
-        self.assertTrue(self.call()["isError"])
+        failed = self.call()
+        self.assertEqual("error", failed["state"])
+        self.assertEqual("No USB microphone detected", failed["error"])
+        self.assertNotIn("isError", failed)
         self.spawn.assert_not_called()
         self.run.return_value.stdout = onboard + SOURCES
         started = self.call()
@@ -296,7 +368,9 @@ class ExtMicTests(unittest.TestCase):
         for flag in ("--raw", "--channels=1", "--format=s16le", "--rate=16000", f"--device={DJI}"):
             self.assertIn(flag, audio.command)
         self.node.assert_called_once_with("t800_ext_mic_card_a", context=self.ros.ctx_core)
-        self.assertEqual(("/t800/ext_mic/card_a/audio", self.qos),
+        self.qos.assert_called_once_with(depth=3, history="keep_last", reliability="best_effort",
+                                         durability="volatile")
+        self.assertEqual(("/t800/ext_mic/card_a/audio", self.qos.return_value),
                          self.node.return_value.create_publisher.call_args.args[1:])
         for message in self.messages:
             self.assertEqual(FRAME, bytes(message.data))
@@ -305,12 +379,19 @@ class ExtMicTests(unittest.TestCase):
             self.assertGreaterEqual(stamp.sec * 10**9 + stamp.nanosec, before - 32_000_000)
         self.assertEqual(2, self.call()["chunks_published"])
         self.assertEqual(2, len(self.processes))
+        result = self.call("config", device_index=SECOND)
+        self.assertTrue(result["configured"])
+        self.assertTrue(result["pending_restart"])
+        self.assertEqual(DJI, self.call("info")["device_index"])
+        self.assertEqual(DJI, self.call()["device_index"])
         with self.assertRaisesRegex(ValueError, "Stop this instance"):
-            self.call("config", device_index=SECOND)
+            self.call("start", device_index=SECOND)
         self.assertEqual("idle", self.call("stop")["state"])
         self.assertTrue(all(p.stdout.closed and p.writer.closed for p in self.processes))
         self.node.return_value.destroy_node.assert_called_once()
-        self.assertEqual(DJI, self.call()["device_index"])
+        self.assertEqual(SECOND, self.call()["device_index"])
+        self.assertFalse(self.call("status")["pending_restart"])
+        self.assertIn(f"--device={SECOND}", self.processes[-1].command)
         self.assertEqual("idle", self.call("stop")["state"])
         self.assertEqual("idle", self.call("stop")["state"])
 
@@ -352,7 +433,7 @@ class ExtMicTests(unittest.TestCase):
             results = list(pool.map(lambda key: self.call(instance_id=key), ["card-a", "card-b"]))
         self.assertCountEqual(["running", "error"], [r["state"] for r in results])
         failed, = [r for r in results if r["state"] == "error"]
-        self.assertTrue(failed["isError"])
+        self.assertNotIn("isError", failed)
         self.assertIn("in use", failed["error"])
         self.assertEqual(["pactl", "parec"], [proc.command[0] for proc in self.processes])
 
