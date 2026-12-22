@@ -30,9 +30,10 @@ HEAD_STATUS_TOPIC = "/head/status"
 POWER_STATUS_TOPIC = "/power/board/key_status"
 
 # Safety & timing thresholds (explicit provenance):
-# - WATCHDOG_MS / MAX_OBS_AGE_MS: match Tianyi loco_servo.py (500 ms / 600 ms);
-#   MAX_OBS_AGE_MS > WATCHDOG_MS allows one camera+VOP pipeline latency (~150-300 ms)
-#   on a fresh command while watchdog still stops the head if commands cease for 500 ms.
+# - WATCHDOG_MS / MAX_OBS_AGE_MS: estimated for head (carried over from Tianyi
+#   loco_servo.py, 500 ms / 600 ms); MAX_OBS_AGE_MS > WATCHDOG_MS allows one
+#   camera+VOP pipeline latency (~150-300 ms) on a fresh command while watchdog
+#   still stops the head if commands cease for 500 ms.
 # - STATUS_MAX_AGE_S: conservative 1.0 s freshness gate for /head/status and
 #   /power/board/key_status (both publish >=10 Hz on Tianyi domain 0).
 WATCHDOG_MS = 500
@@ -749,6 +750,7 @@ class HeadServoPlugin:
                         "speed": float(motor.speed),
                         "current": float(motor.current),
                         "error": int(motor.error),
+                        "at": now,
                     }
                     valid = True
             if valid:
@@ -838,6 +840,8 @@ class HeadServoPlugin:
             st = self._head_status.get(mid)
             if st is None:
                 return f"head_servo missing motor {mid} in /head/status"
+            if require_fresh and (now - st.get("at", 0.0)) > STATUS_MAX_AGE_S:
+                return f"head_servo waiting for fresh motor {mid} in /head/status"
             if st["error"] != 0:
                 return f"head_servo motor {mid} fault (error={st['error']})"
         return None

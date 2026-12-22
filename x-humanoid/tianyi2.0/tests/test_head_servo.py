@@ -1680,3 +1680,31 @@ def test_process_facade_wired_in_main_and_dockerfile():
     assert "from head_servo_process import HeadServoPlugin" in main_text
     assert "head_servo_process.py" in dockerfile_text
     assert "servo_ipc.py" in dockerfile_text
+
+
+def test_safety_blocks_when_single_motor_goes_stale_while_others_update(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [1700.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub = pub
+    plugin._on_power_status(_power_msg())
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
+
+    # Advance past STATUS_MAX_AGE_S while only roll (1) and yaw (3) keep updating;
+    # motor 2 (pitch) stops appearing in MotorStatusMsg.
+    now[0] += HS.STATUS_MAX_AGE_S + 0.2
+    plugin._on_power_status(_power_msg())
+    partial = types.SimpleNamespace(
+        status=[
+            types.SimpleNamespace(name=1, pos=0.0, speed=0.0, current=0.0, error=0),
+            types.SimpleNamespace(name=3, pos=0.1, speed=0.0, current=0.0, error=0),
+        ]
+    )
+    plugin._on_head_status(partial)
+
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert "motor 2" in plugin._last["reason"]

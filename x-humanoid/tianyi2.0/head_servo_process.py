@@ -48,7 +48,9 @@ import uuid
 from head_servo import HeadServoPlugin as _Core
 
 _RPC_TIMEOUT_S = 5.0
+_INIT_TIMEOUT_S = 10.0
 _STOP_WAIT_S = 2.0
+_FAULT_GRACE_S = 0.5
 _CONFIG_KEYS = (
     "dry_run",
     "max_wy",
@@ -260,7 +262,7 @@ class HeadServoPlugin:
 
     def _spawn(self) -> None:
         parent_control, child_control = socket.socketpair()
-        parent_control.settimeout(_RPC_TIMEOUT_S)
+        parent_control.settimeout(_INIT_TIMEOUT_S)
         self._session = uuid.uuid4().hex
         try:
             self._process = subprocess.Popen(
@@ -283,6 +285,7 @@ class HeadServoPlugin:
             child_control.close()
         self._control_socket = parent_control
         self._rpc("init", config=self._config, namespace=self._namespace)
+        parent_control.settimeout(_RPC_TIMEOUT_S)
 
     def _rpc(self, op: str, **extra):
         self._request_id += 1
@@ -308,13 +311,22 @@ class HeadServoPlugin:
             if self._fault or self._stopping:
                 return
             self._fault = str(reason)
-        self._terminate_group()
+        # Wake the child via EOF first so its `finally: core.stop()` can publish
+        # a feedback-anchored brake hold before we resort to SIGKILL.
         sock = self._control_socket
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+        process = self._process
+        if process is not None and process.poll() is None:
+            try:
+                process.wait(timeout=_FAULT_GRACE_S)
+            except Exception:
+                pass
+            if process.poll() is None:
+                self._terminate_group()
 
     def _decorate(self, result, *, is_info: bool = False):
         if not isinstance(result, dict):
