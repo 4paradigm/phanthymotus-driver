@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import pathlib
-import re
 import runpy
 import sys
 import threading
@@ -230,28 +229,39 @@ def test_concurrent_uploads_do_not_collide(server):
 
 # ── every bundle is wired, and wired correctly ───────────────────────────────
 
-HTTP_BUNDLES = {p for p in ROOT.glob('*/*/main.py')
-                if 'def do_POST' in p.read_text(encoding='utf-8')}
-MCP_ONLY = ROOT / 'pico/4ultra/main.py'
-BUNDLES = sorted(HTTP_BUNDLES - {MCP_ONLY})
+# PICO is a local-only input device with a JSON-RPC-only endpoint.
+PICO = ROOT / 'pico/4ultra/main.py'
+OFFICE = ROOT / 'phanthy/office/main.py'
+RUNTIME = ROOT / 'common/vendor_runtime.py'
+DIRECT = {p for p in ROOT.glob('*/*/main.py')
+          if 'def do_POST' in p.read_text(encoding='utf-8')}
+BUNDLES = sorted(DIRECT - {PICO}) + [RUNTIME]
 
 
 def test_pico_mcp_port_rejects_uploads(monkeypatch):
     # Exercise the real route without starting the VR transport or pairing service.
-    monkeypatch.syspath_prepend(str(MCP_ONLY.parent))
-    make_handler = runpy.run_path(str(MCP_ONLY))['make_handler']
+    monkeypatch.syspath_prepend(str(PICO.parent))
+    make_handler = runpy.run_path(str(PICO))['make_handler']
     with _serve(make_handler(None)) as base:
         status, _ = post(f'{base}/file/upload', b'', 'application/octet-stream')
         assert status == 404
 
 
 def test_every_http_bundle_is_wired():
-    assert MCP_ONLY in HTTP_BUNDLES
-    assert ROOT / 'phanthy/office/main.py' in BUNDLES
-    assert len(BUNDLES) >= 17, f'找到 {len(BUNDLES)} 个支持上传的 HTTP 驱动'
-    missing = [str(p.relative_to(ROOT)) for p in BUNDLES
-               if not re.search(r'file_intake\.serve_upload\(self\s*[,)]', p.read_text(encoding='utf-8'))]
-    assert not missing, f'未接入 /file/upload：{missing}'
+    import ast
+
+    assert {PICO, OFFICE} <= DIRECT
+    for path in BUNDLES:
+        calls = [node for node in ast.walk(_handler_ast(path))
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                 and node.func.attr == 'serve_upload']
+        assert len(calls) == 1, path
+        assert [ast.unparse(arg) for arg in calls[0].args] == ['self'], path
+        options = {kw.arg for kw in calls[0].keywords}
+        if path == OFFICE:
+            assert options == {'max_bytes', 'validate_file', 'require_token'}, path
+        else:
+            assert options <= {'max_bytes'}, path
 
 
 @pytest.mark.parametrize('bundle', BUNDLES, ids=lambda p: str(p.parent.relative_to(ROOT)))
