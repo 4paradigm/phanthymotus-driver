@@ -11,6 +11,7 @@ import copy
 import json
 import math
 import re
+from pathlib import Path
 
 COMMAND_SCHEMA = "motus.teleop.command/1"
 FEEDBACK_SCHEMA = "motus.teleop.feedback/1"
@@ -257,3 +258,10 @@ def validate_feedback(value, *, instance_id, clock_id, now_ns,
         if receipt.get("error") is not None:
             _text(receipt["error"], "receipt_error", maximum=1024)
     return copy.deepcopy(value)
+
+
+def host_clock_id() -> str:
+    boot_id = Path("/proc/sys/kernel/random/boot_id")
+    if boot_id.exists():
+        return boot_id.read_text(encoding="utf-8").strip()
+    return "unknown-boot"
