@@ -236,3 +236,19 @@ behavior, firmware limits and hardware acceptance remain documented in
 Earlier ten-card menus, Set position and Parameters instructions are preserved
 in [LEGACY_OPERATIONS.md](LEGACY_OPERATIONS.md). They are not the current public
 interface. Existing legacy code and its regression coverage are retained.
+
+## Four-colour scene inspection
+
+Connect the fixed overhead RGB camera's `image/jpeg` output to
+`scene_inspect`. Start the canvas and call `inspect` to read one recent
+frame. The tool returns a timestamp, image dimensions and detected red,
+yellow, green and blue blocks. Each object ID is scoped to that observation.
+The text summary is published once per inspection on
+`/<namespace>/piper/scene_inspect/text` (ROS2 `std_msgs/msg/String`,
+canvas format `text/plain`) for diagnostics or a compatible Decision Core
+input. Starting the card and receiving camera frames do not emit prompts.
+
+Positions, bounding boxes and angles describe the image. This card is
+read-only. Verify the classifier with the installed lighting before relying
+on its detections. Metric localisation and pick-and-drop need calibrated
+camera geometry and a separate execution step.

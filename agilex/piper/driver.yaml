@@ -13,6 +13,7 @@ cards:
   - { name: arm_control, type: actuator }
   - { name: joints, type: sensor }
   - { name: eef_feedback, type: sensor }
+  - { name: scene_inspect, type: processor }
   - { name: piper_camera_live, type: sensor }
   - { name: piper_camera_depth, type: sensor }
   - { name: piper_three_view, type: sensor }
