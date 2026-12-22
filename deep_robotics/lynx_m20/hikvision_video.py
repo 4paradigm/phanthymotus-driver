@@ -13,8 +13,8 @@ from hikvision_client import positive_id
 MAX_FRAME = 8 * 1024 * 1024
 
 
-def video_settings(cfg):
-    if cfg.get("allow_insecure_rtsp") is not True:
+def video_settings(cfg, *, require_transport=True):
+    if require_transport and cfg.get("allow_insecure_rtsp") is not True:
         raise ValueError("plaintext RTSP requires explicit allow_insecure_rtsp approval")
     settings = {}
     for key, default, maximum in (("preview_width", 704, 2688), ("preview_height", 576, 1520),
@@ -42,7 +42,7 @@ class Video:
         settings, host, port, channel = video_settings(cfg)
         # libav opens the URL inside the child. Neither ps nor a subprocess
         # error can expose authentication. The child has no inherited stderr.
-        command = [sys.executable, __file__, "--decode"]
+        command = [sys.executable, __file__]
         manifest = json.dumps({"settings": settings, "host": host, "port": port,
                                "channel": channel, "credentials": credentials})
         self.pending = queue.Queue(maxsize=1)
