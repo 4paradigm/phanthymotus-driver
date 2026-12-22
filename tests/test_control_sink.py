@@ -678,31 +678,57 @@ def test_velocity_limit_rejects():
     assert len(apply.calls) == 1
 
 
-def test_velocity_limit_tolerates_single_burst_jitter_but_rejects_sustained_overspeed():
-    """Cross-container transport jitter (delay + 14 ms burst at 30 Hz nominal step) passes
-    at the declared max_velocity, while sustained faster-than-limit stepping is rejected."""
-    clock, apply = FakeClock(), Recorder()
+def test_velocity_limit_tolerates_single_burst_jitter_when_opted_in_only():
+    """Default ControlSink strictly enforces wall-clock dt (unchanged for existing drivers).
+    With `burst_velocity_window=True`, single-frame bridge jitter passes at the declared
+    max_velocity while sustained faster-than-limit stepping (including past the 16-entry
+    history cap) is still rejected."""
     raw = descriptor_dict()
     del raw["limits"]["max_delta_per_step"]
     raw["limits"]["max_velocity"] = [0.5, 0.5]  # rad/s at expected_hz=30 (nom_dt=33.3 ms)
-    sink = make_sink(clock, apply, raw)
+
+    # 1. Default (opt-in off): 14 ms burst at 0.014 rad = 1.0 rad/s > 0.5 -> REJECTED!
+    clock_strict, apply_strict = FakeClock(), Recorder()
+    strict_sink = ControlSink(parse_descriptor(raw), apply_strict, clock=clock_strict, wall_clock=clock_strict)
+    assert strict_sink.submit(message(clock_strict, [0.0, 0.0], seq=1)).verdict is Verdict.APPLIED
+    clock_strict.advance(52)
+    assert strict_sink.submit(message(clock_strict, [0.014, 0.0], seq=2)).verdict is Verdict.APPLIED
+    clock_strict.advance(14)
+    assert strict_sink.submit(message(clock_strict, [0.028, 0.0], seq=3)).verdict is Verdict.REJECTED
+
+    # 2. Opt-in `burst_velocity_window=True`: single bridge burst passes, sustained overspeed rejected!
+    clock, apply = FakeClock(), Recorder()
+    sink = ControlSink(
+        parse_descriptor(raw), apply, clock=clock, wall_clock=clock, burst_velocity_window=True
+    )
     assert sink.has_baseline is False
 
     # Frame 1 at t=0
     assert sink.submit(message(clock, [0.0, 0.0], seq=1)).verdict is Verdict.APPLIED
     assert sink.has_baseline is True
-    # Frame 2 delayed to t=52 ms (+0.014 rad <= 0.5 * 0.0333)
-    clock.advance(52)
-    assert sink.submit(message(clock, [0.014, 0.0], seq=2)).verdict is Verdict.APPLIED
-    # Frame 3 arrives 14 ms later in a bridge burst (t=66 ms, total 0.028 rad / 0.066 s = 0.424 <= 0.5)
-    clock.advance(14)
-    assert sink.submit(message(clock, [0.028, 0.0], seq=3)).verdict is Verdict.APPLIED
+    # Advance >16 normal frames to exercise the 16-entry history cap cleanly
+    pos = 0.0
+    for seq in range(2, 22):
+        clock.advance(34)
+        pos += 0.010  # ~0.294 rad/s <= 0.5
+        assert sink.submit(message(clock, [pos, 0.0], seq=seq)).verdict is Verdict.APPLIED
+    assert len(sink._apply_history) <= 16
 
-    # Now a buggy upstream blasts +0.014 rad every 10 ms -> sustained 1.4 rad/s MUST be rejected!
-    clock.advance(10)  # t=76 ms
-    sink.submit(message(clock, [0.042, 0.0], seq=4))
-    clock.advance(10)  # t=86 ms: 0.056 - 0.014 = 0.042 rad in 34 ms = 1.235 rad/s > 0.5!
-    burst_over = sink.submit(message(clock, [0.056, 0.0], seq=5))
+    # Delayed frame + 14 ms bridge burst at nominal step (+0.014 rad) -> ACCEPTED
+    clock.advance(52)
+    pos += 0.014
+    assert sink.submit(message(clock, [pos, 0.0], seq=22)).verdict is Verdict.APPLIED
+    clock.advance(14)
+    pos += 0.014
+    assert sink.submit(message(clock, [pos, 0.0], seq=23)).verdict is Verdict.APPLIED
+
+    # Buggy upstream blasts +0.014 rad every 10 ms -> sustained 1.4 rad/s MUST be rejected!
+    clock.advance(10)
+    pos += 0.014
+    sink.submit(message(clock, [pos, 0.0], seq=24))
+    clock.advance(10)
+    pos += 0.014
+    burst_over = sink.submit(message(clock, [pos, 0.0], seq=25))
     assert burst_over.verdict is Verdict.REJECTED
     assert "would move at" in burst_over.reason
 

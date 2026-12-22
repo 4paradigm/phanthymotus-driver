@@ -498,6 +498,7 @@ class TianyiEefGraspPlugin:
         self._retreat_m = _cfg_float("retreat_m", INSPIRE_DEFAULT_RETREAT_M, 0.0, 0.5)
         self._io_lock = threading.RLock()
         self._state_lock = threading.Lock()
+        self._cmd_exec_lock = threading.Lock()
         self._hand_feedback: dict[str, dict] = {}
         self._last_grasp_plan: dict[str, dict] = {}
         self._holding_sides: set[str] = set()
@@ -785,13 +786,16 @@ class TianyiEefGraspPlugin:
             for k in ("side", "grasp_type", "force_level", "object_width_m", "handoff", "wait_s")
             if k in payload and payload[k] is not None
         }
-        try:
-            if self._command_executor is not None:
-                res = self._command_executor(op, cmd_args)
-            else:
-                res = self.dispatch(op, cmd_args)
-        except Exception as exc:
-            res = {"state": "error", "error": str(exc)}
+        # Serialize concurrent `control/grasp` commands so back-to-back grasp/release
+        # messages never interleave `/inspire_hand/ctrl/*` writes or race on `_holding_sides`.
+        with self._cmd_exec_lock:
+            try:
+                if self._command_executor is not None:
+                    res = self._command_executor(op, cmd_args)
+                else:
+                    res = self.dispatch(op, cmd_args)
+            except Exception as exc:
+                res = {"state": "error", "error": str(exc)}
         is_err = isinstance(res, dict) and (res.get("state") == "error" or "error" in res)
         ack = {
             "schema": "motus.grasp/1",
@@ -1065,6 +1069,8 @@ class TianyiEefGraspPlugin:
                     held = sorted(self._holding_sides)
                 if len(held) == 1:
                     raw_side = held[0]
+                elif len(held) == 2:
+                    raw_side = "both"
             try:
                 side = normalize_side(raw_side, handoff=handoff)
             except ValueError as exc:

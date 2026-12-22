@@ -198,6 +198,7 @@ class ControlSink:
         require_observation: bool = False,
         min_stamp_ms: float | None = None,
         require_live_lease: bool = False,
+        burst_velocity_window: bool = False,
     ):
         self.descriptor: Descriptor = (
             descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
@@ -234,6 +235,7 @@ class ControlSink:
         self._require_observation = require_observation
         self._min_stamp_ms = min_stamp_ms
         self._require_live_lease = require_live_lease
+        self._burst_velocity_window = bool(burst_velocity_window)
 
         # Last command actually applied — the baseline for step clamping and
         # for the velocity check. `_apply_history` keeps recent `(now_ms, values)`
@@ -737,7 +739,7 @@ class ControlSink:
         if wall_dt <= 0:
             return None
         expected_hz = self.descriptor.expected_hz
-        nom_dt = (1.0 / expected_hz) if expected_hz and expected_hz > 0 else 0.0
+        nom_dt = (1.0 / expected_hz) if (self._burst_velocity_window and expected_hz and expected_hz > 0) else 0.0
         if nom_dt > 0.0 and wall_dt < nom_dt:
             # Transport jitter (e.g. cross-container socket bridge) can deliver two
             # consecutive nominal-rate frames closer than `1 / expected_hz`. Checking

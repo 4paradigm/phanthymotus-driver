@@ -943,10 +943,18 @@ def test_latched_urdf_publisher_republishes_when_stale(ros_stubs):
 
 
 def test_arm_servo_descriptor_matches_enforced_sink_max_velocity(ros_stubs):
-    """ControlSink enforces the exact max_velocity declared in build_descriptor()."""
+    """ControlSink enforces the exact max_velocity declared in build_descriptor(), including
+    when `start` passes a new `arm_speed` while idle."""
     ros2 = _fake_ros2()
     plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "dry_run": True}, "tianyi", ros2)
     declared = plugin.dispatch("info", {})["control_interface"]["limits"]["max_velocity"]
     assert declared == [0.5] * 14
     assert list(plugin._descriptor.max_velocity) == declared
+
+    # Start while idle with an explicit arm_speed override (regression for removed helper NameError)
+    started = plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd", "arm_speed": 0.4, "dry_run": True})
+    assert started["state"] == "running"
+    assert started["arm_speed"] == pytest.approx(0.4)
+    assert list(plugin._descriptor.max_velocity) == [0.4] * 14
+    assert plugin._sink._burst_velocity_window is True
     plugin.stop()

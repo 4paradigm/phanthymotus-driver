@@ -532,9 +532,14 @@ class TianyiArmServoPlugin:
                         arm_speed=self._arm_speed,
                         urdf_topic=self._urdf_topic,
                     )
-                    self._descriptor = _build_sink_descriptor(self._descriptor_raw, arm_speed=self._arm_speed)
+                    self._descriptor = parse_descriptor(self._descriptor_raw)
 
-                self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold)
+                self._sink = ControlSink(
+                    self._descriptor,
+                    self._apply,
+                    on_watchdog=self._hold,
+                    burst_velocity_window=True,
+                )
                 measured = self._fresh_measured_arm_pose()
                 if measured is not None:
                     self._sink.rebase(measured[0] + measured[1])
