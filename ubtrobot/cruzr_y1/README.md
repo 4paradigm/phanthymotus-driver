@@ -47,7 +47,7 @@
 
 在 container 模式下复用 `BuiltinSkillPlugin` / `native_skills.py` 工作流执行器，经原厂 `Motion` 技能 `move_components_json`（`mode=1`，`goals` 弧度、`durations` 秒）控制左右各 7 关节，共用 `MotionGate` 与 `confirm_motion=true`；`start`/`stop` 通过 `FactorySensors` 按 owner 引用计数订阅和释放关节反馈。
 
-- **对称坐标**：画布输入（`move` / `move_separate`）、`info.current_deg` 与返回 `target_deg` 均为度且采用对称坐标——左臂等于 URDF 原始角度，右臂等于原始角度乘驱动加载的 URDF 推导的矢状面镜像符号 `(-1, 1, -1, 1, -1, 1, -1)`，同一数值在左右臂产生对称动作。字段名沿用 Panther `arm_control`，但 Panther 的 `side=right` 与 `r_*` 是原始 URDF 角度、仅 `both` 镜像；Y1 对 `right`、`r_*`、`both` 都镜像，两者数值不能直接互用。URDF 缺失时 fail-closed 拒绝；镜像推导失败时拒绝 `right`/`both`/`r_*`，仅保留左臂。
+- **对称坐标**：画布输入（`move` / `move_separate`）、`info.current_deg` 与返回 `target_deg` 均为度且采用对称坐标——左臂等于 URDF 原始角度，右臂等于原始角度乘驱动加载的 URDF 推导的矢状面镜像符号 `(-1, 1, -1, 1, -1, 1, -1)`，同一数值在左右臂产生对称动作。动作、`side`、`duration_s` 与 `l_*`/`r_*` 前缀沿用 Panther `arm_control`，但关节字段名不同，且 Panther 的 `side=right` 与 `r_*` 是原始 URDF 角度、仅 `both` 镜像；Y1 对 `right`、`r_*`、`both` 都镜像，两者数值不能直接互用。URDF 缺失时 fail-closed 拒绝；镜像推导失败时拒绝 `right`/`both`/`r_*`，仅保留左臂。
 - **安全限制与启用方式**：`move` / `move_separate` 按驱动加载的 URDF 限位、单步转角上限 `max_step_deg`（默认 30°）与限速 `max_speed_deg_s`（默认 30°/s；未填时长按 20°/s 估算，超出 `max_duration_s` 拒绝）校验，后两项默认值为保守估计，非实测；`home` 执行原厂预设，速度与幅度由原厂决定，不受这两项上限约束（与 `arm_gesture` 同一预设一致）；关节新鲜度由 worker 按 1 s 判定。默认关闭；启用需在 `config.yaml` 设 `enabled: true`，并在 `driver.yaml` 的 `cards` 中紧跟 `arm_gesture` 之后添加 `{ name: arm_control, type: actuator }`（位置必须紧跟，测试按 `build_plugins` 的顺序比较）。
 - **实机状态**：2026-12-21 早期版本（`1eb12908`）验证 `mode=1`、7 关节命名与运动方式、`side=both` 镜像、`move_separate`、`max_step_deg` 拦截；2026-12-22 用 PR 镜像 `01cfe82` 验证英文文案、左右臂 `wrist_pitch` 对称动作、`home` 预设（画布默认 `side=left`）。未验证：右臂改为对称坐标后的 `move_separate`、长时间/大角度运动、运动中途取消、URDF 限位边界与各关节正负方向未在实机上逐一核对。
 

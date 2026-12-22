@@ -32,7 +32,8 @@ plugins:
     # Default speed and step caps are kept far below vendor limits because
     # large-angle and long-duration moves have not been validated on hardware;
     # hold_limit_tolerance_deg is an estimated margin for stationary joints
-    # reading slightly past a URDF limit.
+    # reading slightly past a URDF limit. The worker's 1 s joint-feedback age
+    # limit (factory_ros.py) is an estimate too.
     # With default max_step_deg, max_duration_s only bounds user-provided
     # duration_s; it constrains large-angle moves once max_step_deg is raised.
     speed_deg_s: 20.0

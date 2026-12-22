@@ -11,13 +11,11 @@ raw URDF angle * mirror_signs[i] so identical numbers produce mirrored motion.
 from __future__ import annotations
 
 import math
-from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from cards import BuiltinSkillPlugin, FactoryMotionPlugin
 from common.vendor_runtime import action_schema, tool
 from device import _finite_number, _motion_schema, _require_confirmation, WorkerError
-from joint_contract import model_path
 
 LEFT_ARM_JOINTS = (
     'L_shoulder_pitch_joint',
@@ -65,8 +63,6 @@ DEFAULT_MIN_DURATION_S = 1.0
 DEFAULT_MAX_DURATION_S = 20.0
 DEFAULT_HOLD_LIMIT_TOLERANCE_DEG = 0.5
 MOVE_COMPONENTS_ACTION = 'move_components_json'
-
-_USE_DEFAULT_URDF = object()
 
 
 def _rot_x(angle: float):
@@ -240,7 +236,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
     MOTION_ACTIONS = ('move', 'move_separate', 'home')
     PRESETS = FactoryMotionPlugin.PRESETS
 
-    def __init__(self, config, worker, gate, urdf=_USE_DEFAULT_URDF, notify=None):
+    def __init__(self, config, worker, gate, urdf, notify=None):
         cfg = dict(config or {})
         super().__init__(cfg, worker, self.NAME, 'Motion', gate=gate, notify=notify)
         self.speed_deg_s = _finite_number(cfg.get('speed_deg_s', DEFAULT_SPEED_DEG_S), 'speed_deg_s')
@@ -267,9 +263,8 @@ class ArmControlPlugin(BuiltinSkillPlugin):
         self.mirror_error = ''
         self.urdf_error = ''
         try:
-            source = Path(model_path()).read_text(encoding='utf-8') if urdf is _USE_DEFAULT_URDF else urdf
-            self.limits_rad, self.mirror_signs, self.mirror_error = parse_arm_urdf(source)
-        except (OSError, ValueError, KeyError, ET.ParseError) as exc:
+            self.limits_rad, self.mirror_signs, self.mirror_error = parse_arm_urdf(urdf)
+        except (ValueError, KeyError, ET.ParseError) as exc:
             self.urdf_error = str(exc)
 
     @classmethod
@@ -601,6 +596,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
                 raise ValueError(self.home_preset_error)
             if not self.home_preset:
                 raise ValueError('arm_control_home_not_configured')
+            # Freshness gate only: raises when joint feedback is missing or stale.
             self._read_current_joints(ALL_ARM_JOINTS)
             instruction = {
                 'actionId': 'avatar/' + self.home_preset,
