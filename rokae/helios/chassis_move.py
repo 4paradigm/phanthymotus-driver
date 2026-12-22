@@ -41,16 +41,16 @@ MOVE_MAX_DURATION_S = MOVE_COMPLETION_TIMEOUT_S - 2 * STOP_GRACE_S - OVERHEAD_S 
 # Per direction: scale = actual / commanded cruise speed, accel and decel in m/s^2 or deg/s^2,
 # lag_s = delay from the zero command to braking, fitted together to 41 moves traced on
 # 2026-12-21 (0.2, 0.5 and 1 m/s to about 1 m; 2 to 10, 30, 90 and 180 deg/s), judged by localization.
-# The braking curves give the 1.35 m/s^2. Turns: scale and error were refitted to 16 turns of
+# The braking curves give the 1.35 m/s^2. Turns were refitted to 25 turns of
 # 2026-12-22, judged by wheel odometry x 1.081, the ratio to the chassis's three gyros (which
-# agree within 1.2 % over four turns); left and right came out alike, single 90 deg turns scatter by 2 deg (sd).
+# agree within 1.2 % over four turns); left and right came out alike and no error entry is needed: the means
+# fit within 2 % from 30 to 180 deg/s and from 90 to 360 deg, single turns scatter by 2 to 3 deg (sd).
 # error = [[speed, error], ...]: measured minus requested travel (m or deg) at a commanded speed,
 # ascending; it is compensated. Not covered yet: 1 m/s held at full speed, 0.2 and 0.5 m/s sideways
 # (taken from forward and backward), anything faster than 1 m/s.
 _TRANSLATE = {"scale": 1.0, "accel": 0.29, "decel": 1.35, "lag_s": 0.42,
               "error": [[0.2, -0.01], [0.5, 0.03], [1.0, 0.0]]}
-_TURN = {"scale": 1.09, "accel": 55.0, "decel": 110.0, "lag_s": 0.18,
-         "error": [[90.0, 0.0], [180.0, 7.5]]}
+_TURN = {"scale": 1.09, "accel": 56.0, "decel": 110.0, "lag_s": 0.165, "error": []}
 CALIBRATION = {**{direction: _TRANSLATE for direction in ("forward", "backward", "left", "right")},
                "turn_left": _TURN, "turn_right": _TURN}
 CALIBRATION_ENV = "HELIOS_BASE_DRIVE_CALIBRATION"

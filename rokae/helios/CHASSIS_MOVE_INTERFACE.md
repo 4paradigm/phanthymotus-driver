@@ -43,11 +43,11 @@ The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the work
 | Direction | `scale` | `accel` | `decel` | `lag_s` |
 |---|---|---|---|---|
 | `forward`, `backward`, `left`, `right` | 1.0 | 0.29 m/s² | 1.35 m/s² | 0.42 |
-| `turn_left`, `turn_right` | 1.09 | 55°/s² | 110°/s² | 0.18 |
+| `turn_left`, `turn_right` | 1.09 | 56°/s² | 110°/s² | 0.165 |
 
-They are fitted to the traces of 41 robot moves of 2026-12-21 (`release.261222.7f2f2f6` and `77b88b2`) together with the start detection below; the braking curves give the 1.35 m/s². The remaining differences per speed are the default `error` entries: −1 cm at 0.2 m/s, 3 cm at 0.5 m/s, and 7.5° at 180°/s.
+They are fitted to the traces of 41 robot moves of 2026-12-21 (`release.261222.7f2f2f6` and `77b88b2`) together with the start detection below; the braking curves give the 1.35 m/s². The remaining differences per speed are the default `error` entries: −1 cm at 0.2 m/s and 3 cm at 0.5 m/s; turns need none.
 
-The turning `scale` and `error` were refitted to 16 turns of 2026-12-22 (`release.261222.3362ad1`). Their reference is wheel odometry × 1.081: over four 90° turns the three gyros in the chassis agree within 1.5° per turn and the wheels read 0.922 to 0.927 of them every time, while localization drifted by up to 3° per turn and jumped by 3.7° at rest. Left and right need the same values; the separate ones of the previous revision had followed the scatter.
+The turning values were refitted to 25 turns of 2026-12-22 (`release.261222.3362ad1`). Their reference is wheel odometry × 1.081: over four 90° turns the three gyros in the chassis agree within 1.5° per turn and the wheels read 0.922 to 0.927 of them (0.921 to 0.939 over all 14 turns with a gyro recording), while localization drifted by up to 3° per turn and jumped by 3.7° at rest. Left and right need the same values; the separate ones of the previous revision had followed the scatter.
 
 End points of the robot moves, recomputed for the command times of this calibration (straight: localization; turns of 2026-12-22: wheel odometry × 1.081):
 
@@ -58,11 +58,12 @@ End points of the robot moves, recomputed for the command times of this calibrat
 | 1 m/s × 1 s forward, backward, right | 11 | 97–102 cm |
 | 1 m/s × 1 s left | 3 | 92, 99, 106 cm |
 | 30°/s × 3 s both ways, 6 s left | 3 | 90, 90, 180° |
-| 90°/s × 1 s left | 7 | 86–92°, mean 89° |
-| 90°/s × 1 s right | 3 | 88–93°, mean 90° |
-| 180°/s × 2 s both ways | 3 | 358–362° |
+| 90°/s × 1 s both ways | 12 | 86–94°, mean 90° |
+| 90°/s × 4 s left | 2 | 361, 361° |
+| 180°/s × 1 s left, right | 5 | 174–179°, 182° |
+| 180°/s × 2 s both ways | 3 | 361–364° |
 
-These runs are also the ones the calibration was fitted to, so new runs will scatter a little more. The same 90° command ends 2° apart (standard deviation), up to 4° from the mean: open loop cannot remove that, use `loco_relative_move` where the angle matters. Two further left moves braked at once after the zero command, rolled back 8 cm and ended at 59 and 74 cm; they are left out of the fit. Two backward moves of 2026-12-22 braked the same way and ended at 65 and 75 cm while the chassis reported `122/2` (see Still open). Not covered: 1 m/s held at full speed (the one 3 m run was cut short while braking), sideways at 0.2 and 0.5 m/s (taken from forward and backward) and anything above 1 m/s.
+These runs are also the ones the calibration was fitted to, so new runs will scatter a little more. The same 90 or 180°/s command ends 2 to 3° apart (standard deviation), and most of the turn is then ramp and coast: a start dated 0.1 s wrong costs 3° at 30°/s, 13° at 90°/s and 25° at 180°/s. Open loop cannot remove that: turn at 30°/s, where six repeats stayed within 1.1°, or use `loco_relative_move` where the angle matters. Two further left moves braked at once after the zero command, rolled back 8 cm and ended at 59 and 74 cm; they are left out of the fit. Two backward moves of 2026-12-22 braked the same way and ended at 65 and 75 cm while the chassis reported `122/2` (see Still open). Not covered: 1 m/s held at full speed (the one 3 m run was cut short while braking), sideways at 0.2 and 0.5 m/s (taken from forward and backward) and anything above 1 m/s.
 
 **Measured error.** `error: [[speed, error], ...]` per direction holds what was measured on the floor at a commanded speed: measured minus requested travel, in m or degrees, positive when the base went too far. It is taken off the travel before the time is computed: interpolated between speeds, proportional to the speed below the first point, constant above the last, and never more than half the travel. If a repeat still shows an error, add it to the entry.
 

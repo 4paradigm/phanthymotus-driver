@@ -204,8 +204,9 @@ def replayed(move):
 
 # Turns of 2026-12-22 (release.261222.3362ad1): (vyaw, duration), command time, mean end point in
 # degrees by the chassis's gyros or wheel odometry x 1.081 (its ratio to them), runs.
-ROBOT_TURNS = [((90, 1), 1.286, 88.0, 7), ((-90, 1), 1.311, 92.1, 3), ((30, 3), 2.663, 87.9, 1),
-               ((-30, 3), 2.663, 87.7, 1), ((30, 6), 5.353, 176.1, 1), ((180, 2), 2.704, 350.6, 2),
+ROBOT_TURNS = [((90, 1), 1.286, 88.8, 9), ((-90, 1), 1.311, 92.1, 3), ((30, 3), 2.663, 87.9, 1),
+               ((-30, 3), 2.663, 87.7, 1), ((30, 6), 5.353, 176.1, 1), ((90, 4), 3.850, 352.5, 2),
+               ((180, 1), 1.808, 160.8, 4), ((-180, 1), 1.932, 187.8, 1), ((180, 2), 2.704, 350.6, 2),
                ((-180, 2), 2.791, 371.6, 1)]
 
 
@@ -215,7 +216,7 @@ def test_the_default_calibration_centres_the_robot_turns(turn):
     plan = bd.plan(0.0, 0.0, vyaw, duration, CALIBRATION)
     c = CALIBRATION[plan.direction]
     model = [travelled(t, abs(vyaw) * c["scale"], c["accel"], c["decel"], c["lag_s"]) for t in (sent, plan.command_s)]
-    assert measured + model[1] - model[0] == pytest.approx(abs(vyaw) * duration, rel=0.01)
+    assert measured + model[1] - model[0] == pytest.approx(abs(vyaw) * duration, rel=0.025)
 
 
 @pytest.mark.parametrize("move", ROBOT_MOVES, ids=lambda move: f"{move[0]}-{move[1]}")
