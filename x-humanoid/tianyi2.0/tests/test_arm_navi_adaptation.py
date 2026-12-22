@@ -143,6 +143,7 @@ def _make_ros_stubs():
     bodyctrl_msgs = types.ModuleType("bodyctrl_msgs")
     bodyctrl_msgs_msg = types.ModuleType("bodyctrl_msgs.msg")
     bodyctrl_msgs_msg.MotorStatusMsg = type("MotorStatusMsg", (), {})
+    bodyctrl_msgs_msg.PowerBoardKeyStatus = type("PowerBoardKeyStatus", (), {})
     bodyctrl_msgs_msg.CmdSetMotorPosition = type("CmdSetMotorPosition", (), {"__init__": lambda self: setattr(self, "cmds", [])})
     bodyctrl_msgs_msg.SetMotorPosition = type("SetMotorPosition", (), {})
     bodyctrl_msgs_srv = types.ModuleType("bodyctrl_msgs.srv")
@@ -278,12 +279,25 @@ def test_wrist_camera_extrinsics_optional_and_fail_closed():
     assert good["mount"] == "eye_in_hand"
     assert good["parent_frame"] == "left_palm_link"
 
-    # Malformed non-unit quaternion -> fail closed
+    # Default source is 'manual' when omitted (never claims unmeasured numbers as 'measured')
+    manual = wc_mod._validated_wrist_extrinsics(
+        {"translation": [0.02, 0.0, -0.04], "quaternion": [0.0, 0.0, 0.0, 1.0]},
+        "right",
+    )
+    assert manual["source"] == "manual"
+
+    # Malformed non-unit quaternion -> fail closed in helper, and never crashes WristCameraPlugin.__init__
     with pytest.raises(ValueError):
         wc_mod._validated_wrist_extrinsics(
             {"translation": [0.0, 0.0, 0.0], "quaternion": [1.0, 1.0, 1.0, 1.0]},
             "right",
         )
+    plugin_bad = wc_mod.WristCameraPlugin(
+        {"extrinsics": {"left": {"translation": [0.0, 0.0], "quaternion": [1.0, 1.0, 1.0, 1.0]}}},
+        "tianyi",
+    )
+    assert "left" in plugin_bad._extrinsics_errors
+    assert "extrinsics_errors" in plugin_bad.dispatch("info", {})
 
 
 # ── 3. Inspire eef_grasp planner & standalone TianyiEefGraspPlugin tests ────
@@ -452,6 +466,16 @@ def test_closed_loop_tianyi_urdf_armnavi_ik_arm_servo_and_eef_grasp(
     servo_desc = arm_servo.dispatch("info", {})["control_interface"]
     arm_servo.dispatch("start", {"input_topic": "/actucore/ik/cmd"})
     arm_pub = arm_servo._arm_pub
+    # Feed fresh healthy domain-0 safety telemetry (fail-closed safety gate requires live status)
+    arm_servo._on_arm_status(SimpleNamespace(status=[
+        SimpleNamespace(name=mid, pos=0.0, error=0)
+        for mid in list(range(11, 18)) + list(range(21, 28))
+    ]))
+    arm_servo._on_power_status(SimpleNamespace(
+        is_estop=SimpleNamespace(data=False),
+        is_remote_estop=SimpleNamespace(data=False),
+        is_power_on=SimpleNamespace(data=True),
+    ))
     # Deterministic simulated monotonic clock for fast closed-loop stepping (67 ms per 15 Hz tick)
     sim_mono_ms = [100_000]
     arm_servo._sink._clock = lambda: sim_mono_ms[0]
@@ -570,6 +594,16 @@ def test_closed_loop_tianyi_urdf_armnavi_ik_arm_servo_and_eef_grasp(
 
     def _push_observations():
         now_ms = int(time.time() * 1000)
+        # Keep domain-0 safety telemetry fresh on every loop tick (mirrors 100 Hz hardware)
+        arm_servo._on_arm_status(SimpleNamespace(status=[
+            SimpleNamespace(name=mid, pos=qv, error=0)
+            for mid, qv in zip(list(range(11, 18)) + list(range(21, 28)), sim_q)
+        ]))
+        arm_servo._on_power_status(SimpleNamespace(
+            is_estop=SimpleNamespace(data=False),
+            is_remote_estop=SimpleNamespace(data=False),
+            is_power_on=SimpleNamespace(data=True),
+        ))
         # Feed Tianyi StatePlugin sensor/skeleton format (exact URDF joint names + timestamp_ms)
         skel_payload = {
             "joints": [
@@ -721,6 +755,16 @@ def test_live_resting_posture_auto_arm_pixel_bbox_and_jitter_headroom(
     servo_desc = arm_servo.dispatch("info", {})["control_interface"]
     arm_servo.dispatch("start", {"input_topic": "/actucore/ik/cmd"})
     arm_pub = arm_servo._arm_pub
+    # Feed fresh healthy domain-0 safety telemetry (fail-closed safety gate requires live status)
+    arm_servo._on_arm_status(SimpleNamespace(status=[
+        SimpleNamespace(name=mid, pos=0.0, error=0)
+        for mid in list(range(11, 18)) + list(range(21, 28))
+    ]))
+    arm_servo._on_power_status(SimpleNamespace(
+        is_estop=SimpleNamespace(data=False),
+        is_remote_estop=SimpleNamespace(data=False),
+        is_power_on=SimpleNamespace(data=True),
+    ))
     arm_servo._sink._clock = lambda: sim_ms[0]
 
     ik = IKPlugin({"rate_hz": 30.0}, executor=None)
@@ -774,6 +818,15 @@ def test_live_resting_posture_auto_arm_pixel_bbox_and_jitter_headroom(
 
     def _push_fk():
         now_ms = sim_ms[0]
+        arm_servo._on_arm_status(SimpleNamespace(status=[
+            SimpleNamespace(name=mid, pos=qv, error=0)
+            for mid, qv in zip(list(range(11, 18)) + list(range(21, 28)), sim_q)
+        ]))
+        arm_servo._on_power_status(SimpleNamespace(
+            is_estop=SimpleNamespace(data=False),
+            is_remote_estop=SimpleNamespace(data=False),
+            is_power_on=SimpleNamespace(data=True),
+        ))
         ik._on_json_input(SimpleNamespace(data=json.dumps({
             "joints": [{"name": jn, "q": qv} for jn, qv in zip(arm_servo_mod.ARM_JOINT_NAMES, sim_q)],
             "timestamp_ms": now_ms,

@@ -244,7 +244,7 @@ def _validated_wrist_extrinsics(raw, side: str) -> dict | None:
         "schema": "motus.camera_extrinsics/1",
         "mount": str(raw.get("mount") or "eye_in_hand").strip().lower(),
         "parent_frame": parent_frame,
-        "source": str(raw.get("source") or "measured").strip() or "measured",
+        "source": str(raw.get("source") or "manual").strip() or "manual",
     }
     if out["mount"] not in ("eye_in_hand", "eye_to_hand"):
         raise ValueError(f"wrist_camera extrinsics.mount invalid: {out['mount']!r}")
@@ -424,10 +424,16 @@ class WristCameraPlugin:
         self._quality = max(1, min(100, int(plugin_cfg.get('jpeg_quality', 85))))
         self._state_file = str(plugin_cfg.get('state_file', '/opt/phanthy-motus/data/wrist-camera.json'))
         self._extrinsics_by_side = {}
+        self._extrinsics_errors = {}
         raw_extr = plugin_cfg.get('extrinsics')
         if isinstance(raw_extr, dict):
             for side in ('left', 'right'):
-                validated = _validated_wrist_extrinsics(raw_extr.get(side), side)
+                try:
+                    validated = _validated_wrist_extrinsics(raw_extr.get(side), side)
+                except ValueError as exc:
+                    self._extrinsics_errors[side] = str(exc)
+                    print(f"[wrist_camera] WARNING: invalid {side} extrinsics ignored: {exc}")
+                    continue
                 if validated is not None:
                     self._extrinsics_by_side[side] = validated
         self._configs, self._sessions, self._bindings, self._errors = {}, {}, {}, {}
@@ -626,6 +632,11 @@ class WristCameraPlugin:
                       discovery_errors=self._discovery_errors, topic_in=[],
                       topic_out=[{'topic': camera_topic(self._namespace, instance_id, c, cfg['side'] if cfg else None),
                                   'format': FORMATS[c], 'desc': c.upper()} for c in CHANNELS] if instance_id else [])
+        if self._extrinsics_errors:
+            result['extrinsics_errors'] = dict(self._extrinsics_errors)
+            side = cfg['side'] if cfg else None
+            if side in self._extrinsics_errors and not result.get('error'):
+                result['error'] = f"invalid {side} extrinsics: {self._extrinsics_errors[side]}"
         if not instance_id:
             # Core heartbeats discover topics without a canvas instance_id.
             result['topic_out'] = [port for key, saved in self._configs.items() if saved['enabled']

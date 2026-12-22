@@ -143,6 +143,8 @@ def _ros_stub_modules() -> dict[str, types.ModuleType]:
     bodyctrl_msgs_msg = types.ModuleType("bodyctrl_msgs.msg")
     bodyctrl_msgs_msg.CmdSetMotorPosition = _FakeCmdSetMotorPosition
     bodyctrl_msgs_msg.SetMotorPosition = _FakeSetMotorPosition
+    bodyctrl_msgs_msg.MotorStatusMsg = type("MotorStatusMsg", (), {})
+    bodyctrl_msgs_msg.PowerBoardKeyStatus = type("PowerBoardKeyStatus", (), {})
 
     return {
         "rclpy": rclpy,
@@ -309,6 +311,7 @@ def test_info_publishes_latched_urdf_once_on_domain_42(ros_stubs):
     assert len(pub.sent) == 1
     plugin.stop()
     assert urdf_nodes[0].destroyed is True
+    assert plugin._urdf_pub.published is False
 
 
 def test_dual_domain_stream_publishes_arms_only_and_enforces_limits(ros_stubs):
@@ -334,6 +337,16 @@ def test_dual_domain_stream_publishes_arms_only_and_enforces_limits(ros_stubs):
     arm_pub = pub_node.publishers[0]
     sim_mono_ms = [50_000]
     plugin._sink._clock = lambda: sim_mono_ms[0]
+    # Feed fresh healthy domain-0 safety telemetry (fail-closed gate blocks until received)
+    plugin._on_arm_status(SimpleNamespace(status=[
+        SimpleNamespace(name=mid, pos=0.0, error=0)
+        for mid in list(range(11, 18)) + list(range(21, 28))
+    ]))
+    plugin._on_power_status(SimpleNamespace(
+        is_estop=SimpleNamespace(data=False),
+        is_remote_estop=SimpleNamespace(data=False),
+        is_power_on=SimpleNamespace(data=True),
+    ))
 
     # Out-of-range asymmetric right shoulder roll (+25 deg > +15 deg upper limit) -> REJECTED!
     bad_vals = [0.0] * 14
@@ -373,13 +386,15 @@ def test_dual_domain_stream_publishes_arms_only_and_enforces_limits(ros_stubs):
     assert plugin.dispatch("info", {})["last_outcome"]["verdict"] == Verdict.CLAMPED.value
     assert arm_pub.sent[-1].cmds[0].pos < 0.05
 
-    # Pause drops incoming frames; resume restores delivery
+    # Pause sends a feedback-anchored hold command and drops incoming frames; resume restores delivery
     assert plugin.dispatch("pause", {})["state"] == "paused"
+    after_pause = len(arm_pub.sent)
+    assert after_pause == 3
     sim_mono_ms[0] += 35
     paused_msg = _FakeString()
     paused_msg.data = json.dumps(_control_msg([0.0] * 14, seq=4))
     on_msg(paused_msg)
-    assert len(arm_pub.sent) == 2
+    assert len(arm_pub.sent) == after_pause
 
     assert plugin.dispatch("resume", {})["state"] == "running"
     plugin._sink._clock = lambda: sim_mono_ms[0]
@@ -387,7 +402,7 @@ def test_dual_domain_stream_publishes_arms_only_and_enforces_limits(ros_stubs):
     resumed_msg = _FakeString()
     resumed_msg.data = json.dumps(_control_msg([0.0] * 14, seq=5))
     on_msg(resumed_msg)
-    assert len(arm_pub.sent) == 3
+    assert len(arm_pub.sent) == after_pause + 1
 
     # Stop tears down both streaming nodes cleanly
     assert plugin.dispatch("stop", {})["state"] == "idle"
@@ -520,6 +535,24 @@ def test_safety_preflight_blocks_estop_poweroff_faults_and_hold_anchors_feedback
 
     plugin._on_arm_status(_arm_status(0.05))
     plugin._on_power_status(_power(estop=True))
+
+    # Active e-stop also blocks pre-start when dry_run=False
+    estop_plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6}, "tianyi", ros2)
+    estop_plugin._on_power_status(_power(estop=True))
+    pre_res = estop_plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd"})
+    assert pre_res["state"] == "error" and "急停" in pre_res["error"]
+
+    # Missing/stale telemetry fails closed before first status arrives
+    cold_plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6}, "tianyi", ros2)
+    assert cold_plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd"})["state"] == "running"
+    cold_sub = next(n for n in reversed(_FakeNode.instances) if n.name == "tianyi2_arm_servo_sub")
+    cold_pub = next(n for n in reversed(_FakeNode.instances) if n.name == "tianyi2_arm_servo_pub")
+    cold_msg = _FakeString()
+    cold_msg.data = json.dumps(_control_msg([0.0] * 14, seq=1))
+    cold_sub.subscriptions[0][2](cold_msg)
+    assert len(cold_pub.publishers[0].sent) == 0
+    assert cold_plugin.dispatch("info", {})["safety_blocked"] == 1
+    cold_plugin.stop()
 
     # E-stop active -> blocked, never publishes to /arm/cmd_pos
     m1 = _FakeString()

@@ -401,9 +401,11 @@ class TianyiDeviceBundle:
                 plugins_cfg["head_gesture"], namespace, ros2))
             print("[bundle] HeadGesturePlugin loaded")
 
+        self._arm = None
         if plugins_cfg.get("arm", {}).get("enabled", False):
             from device import ArmPlugin
-            self._plugins.append(ArmPlugin(plugins_cfg["arm"], namespace, ros2))
+            self._arm = ArmPlugin(plugins_cfg["arm"], namespace, ros2)
+            self._plugins.append(self._arm)
             print("[bundle] ArmPlugin loaded")
 
         self._arm_gesture = None
@@ -439,6 +441,7 @@ class TianyiDeviceBundle:
 
         import threading as _arm_threading
         self._arm_command_lock = _arm_threading.RLock()
+        self._arm_owner = ""
         self._arm_servo = None
         if plugins_cfg.get("arm_servo", {}).get("enabled", False):
             from arm_servo import TianyiArmServoPlugin
@@ -624,10 +627,16 @@ class TianyiDeviceBundle:
             "arm": {"move_pos", "move_ctrl", "move_traj"},
             "arm_gesture": {"salute", "welcome", "raise", "shake_hands", "high_five", "clarify", "reset"},
         }
+        arm_releases = {
+            "arm": {"cancel"},
+            "arm_gesture": {"cancel"},
+        }
         arm_motion_action = action in arm_motions.get(tool_name, set())
+        arm_release_action = action in arm_releases.get(tool_name, set())
         if arm_servo is not None and (
                 (tool_name == "arm_servo" and action != "info")
-                or arm_motion_action):
+                or arm_motion_action
+                or arm_release_action):
             with self._arm_command_lock:
                 if arm_motion_action and arm_servo.reserves_arms():
                     return {
@@ -638,20 +647,34 @@ class TianyiDeviceBundle:
                             f"pause/stop arm_servo before {tool_name}.{action}"
                         ),
                     }
-                return self._dispatch(tool_name, args)
+                if tool_name == "arm" and action == "move_ctrl":
+                    self._arm_owner = "arm.move_ctrl"
+                elif tool_name == "arm" and action == "move_pos":
+                    # Returning motors to position control clears a prior force_position latch
+                    if self._arm_owner == "arm.move_ctrl":
+                        self._arm_owner = ""
+                result = self._dispatch(tool_name, args)
+                if arm_release_action and self._arm_owner.startswith(tool_name):
+                    self._arm_owner = ""
+                return result
         return self._dispatch(tool_name, args)
 
     def _arm_motion_problem(self) -> str:
-        gesture = self._arm_gesture
-        seq = getattr(gesture, "_sequence", None) if gesture is not None else None
-        if seq is not None:
-            with seq._lock:
-                active = seq._thread is not None and seq._thread.is_alive()
-            if active:
-                return (
-                    "arm_gesture sequence is active; call arm_gesture.cancel "
-                    "before starting/resuming arm_servo"
-                )
+        if self._arm_gesture is not None and self._arm_gesture.is_active():
+            return (
+                "arm_gesture sequence is active; call arm_gesture.cancel "
+                "before starting/resuming arm_servo"
+            )
+        if self._arm is not None and self._arm.is_active():
+            return (
+                "arm trajectory sequence is active; call arm.cancel "
+                "before starting/resuming arm_servo"
+            )
+        if self._arm_owner:
+            return (
+                f"{self._arm_owner} owns the arms; call arm.cancel or arm.move_pos "
+                "before starting/resuming arm_servo"
+            )
         return ""
 
     def _base_motion_problem(self) -> str:

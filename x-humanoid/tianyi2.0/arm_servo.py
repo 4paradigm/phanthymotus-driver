@@ -67,6 +67,7 @@ POWER_STATUS_TOPIC = "/power/board/key_status"
 STATUS_MAX_AGE_S = 1.0
 ALL_ARM_MOTOR_IDS = tuple(range(11, 18)) + tuple(range(21, 28))
 
+# Thresholds inherited from servo.py (estimated, pending real-machine arm-stream characterization).
 # Vendor allowed arm speed range on /arm/cmd_pos (rad/s), shared with ArmPlugin & servo.py.
 ARM_SPEED_RANGE = (0.2, 1.5)
 DEFAULT_ARM_SPEED = 0.5
@@ -202,6 +203,7 @@ class TianyiArmServoPlugin:
         self._descriptor = parse_descriptor(self._descriptor_raw)
 
         self._lock = threading.RLock()
+        self._sink_lock = threading.RLock()
         self._running = False
         self._paused = False
         self._input_topic = ""
@@ -209,6 +211,7 @@ class TianyiArmServoPlugin:
         self._sub_node = None
         self._pub_node = None
         self._arm_pub = None
+        self._safety_sub_error: str = ""
 
         self._urdf_node = None
         self._urdf_pub = LatchedUrdfPublisher(
@@ -304,8 +307,8 @@ class TianyiArmServoPlugin:
                 "properties": {
                     "dry_run": {
                         "type": "boolean",
-                        "default": False,
-                        "description": "演练模式（校验指令但不驱动真机电机）",
+                        "default": True,
+                        "description": "演练模式（校验指令但不驱动真机电机，默认 true）",
                         "scope": "instance",
                     },
                     "arm_speed": {
@@ -344,6 +347,7 @@ class TianyiArmServoPlugin:
                 urdf_node.destroy_node()
             except Exception:
                 pass
+        self._urdf_pub.reset()
 
     def _ensure_urdf_published(self) -> bool:
         """Lazily create a persistent domain-42 node and publish latched URDF once."""
@@ -416,8 +420,12 @@ class TianyiArmServoPlugin:
                     urdf_topic=self._urdf_topic,
                 )
                 self._descriptor = parse_descriptor(self._descriptor_raw)
-                if self._sink is not None:
-                    self._sink.reconfigure(self._descriptor)
+                sink = self._sink
+            else:
+                sink = None
+        if sink is not None:
+            with self._sink_lock:
+                sink.reconfigure(self._descriptor)
         return {"status": "ok", "updated": updated, **self._info()}
 
     def _start_stream(self, args: dict) -> dict:
@@ -442,6 +450,12 @@ class TianyiArmServoPlugin:
             problem = self._conflict()
             if problem:
                 return {"state": "error", "error": str(problem)}
+
+        effective_dry_run = args["dry_run"] if ("dry_run" in args and type(args["dry_run"]) is bool) else self._dry_run
+        if not effective_dry_run:
+            pre_safety = self._safety_problem(require_fresh=False)
+            if pre_safety:
+                return {"state": "error", "error": pre_safety}
 
         with self._lock:
             if self._running:
@@ -489,7 +503,8 @@ class TianyiArmServoPlugin:
             self._paused = True
             sink = self._sink
         if sink is not None:
-            sink.reset()
+            with self._sink_lock:
+                sink.reset()
         self._hold()
         return self._info()
 
@@ -498,11 +513,17 @@ class TianyiArmServoPlugin:
             problem = self._conflict()
             if problem:
                 return {"state": "error", "error": str(problem)}
+        if not self._dry_run:
+            pre_safety = self._safety_problem(require_fresh=False)
+            if pre_safety:
+                return {"state": "error", "error": pre_safety}
         with self._lock:
             if not self._running:
                 return {"state": "error", "error": "arm_servo 未启动，请先在画布启动后再 resume"}
             self._paused = False
-            self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold)
+            new_sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold)
+            with self._sink_lock:
+                self._sink = new_sink
         return self._info()
 
     def _stop_stream(self) -> dict:
@@ -520,7 +541,8 @@ class TianyiArmServoPlugin:
             self._arm_pub = None
 
         if sink is not None:
-            sink.reset()
+            with self._sink_lock:
+                sink.reset()
 
         for node, executor in (
             (sub_node, getattr(self._ros2, "executor_core", None)),
@@ -601,21 +623,33 @@ class TianyiArmServoPlugin:
         # ... and arm commands go to the body controller on domain 0 (arms ONLY, no hand publishers).
         pub_node = Node("tianyi2_arm_servo_pub", context=self._ros2.ctx_tianyi)
         arm_pub = pub_node.create_publisher(CmdSetMotorPosition, "/arm/cmd_pos", _RELIABLE_QOS)
-        # Optional safety & feedback subscriptions on domain 0 (e-stop, power, motor faults, hold anchor).
+        # Domain-0 safety & feedback subscriptions (e-stop, power, motor faults, hold anchor).
+        # Fail closed if safety topics cannot be subscribed in real-hardware mode.
+        sub_errors: list[str] = []
         try:
             from bodyctrl_msgs.msg import MotorStatusMsg
             pub_node.create_subscription(
                 MotorStatusMsg, ARM_STATUS_TOPIC, self._on_arm_status, _RELIABLE_QOS
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            sub_errors.append(f"无法订阅 {ARM_STATUS_TOPIC} ({exc})")
         try:
             from bodyctrl_msgs.msg import PowerBoardKeyStatus
             pub_node.create_subscription(
                 PowerBoardKeyStatus, POWER_STATUS_TOPIC, self._on_power_status, _RELIABLE_QOS
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            sub_errors.append(f"无法订阅 {POWER_STATUS_TOPIC} ({exc})")
+        with self._fb_lock:
+            self._safety_sub_error = "; ".join(sub_errors)
+        if sub_errors and not self._dry_run:
+            pub_node.destroy_node()
+            try:
+                self._ros2.executor_core.remove_node(sub_node)
+            except Exception:
+                pass
+            sub_node.destroy_node()
+            raise RuntimeError(f"安全状态订阅初始化失败（fail-closed）：{'; '.join(sub_errors)}")
         self._ros2.executor_tianyi.add_node(pub_node)
 
         with self._lock:
@@ -641,7 +675,8 @@ class TianyiArmServoPlugin:
         if not isinstance(payload, dict):
             self._record(Verdict.REJECTED.value, "载荷必须为 JSON 对象")
             return
-        outcome = sink.submit(payload)
+        with self._sink_lock:
+            outcome = sink.submit(payload)
         self._record(outcome.verdict.value, outcome.reason, outcome.warnings)
 
     def _tick(self):
@@ -649,7 +684,8 @@ class TianyiArmServoPlugin:
             sink = self._sink
         if sink is None:
             return
-        outcome = sink.tick()
+        with self._sink_lock:
+            outcome = sink.tick()
         if outcome is not None:
             self._record(outcome.verdict.value, outcome.reason)
 
@@ -692,21 +728,33 @@ class TianyiArmServoPlugin:
             }
             self._power_status_mono = now
 
-    def _safety_problem(self) -> str:
-        """Fail-closed check against live e-stop, power-off, and arm motor faults."""
+    def _safety_problem(self, *, require_fresh: bool = True) -> str:
+        """Fail-closed check against live e-stop, power-off, stale telemetry, and arm motor faults."""
         now = time.monotonic()
         with self._fb_lock:
+            sub_error = self._safety_sub_error
             power = dict(self._power_status) if self._power_status is not None else None
             power_mono = self._power_status_mono
             arm_errors = dict(self._arm_errors)
             arm_mono = self._arm_status_mono
 
-        if power is not None and (now - power_mono) <= STATUS_MAX_AGE_S:
+        if sub_error:
+            return f"安全状态订阅不可用（{sub_error}），拒绝下发双臂伺服指令"
+
+        power_fresh = power is not None and (now - power_mono) <= STATUS_MAX_AGE_S
+        arm_fresh = bool(arm_mono) and (now - arm_mono) <= STATUS_MAX_AGE_S
+
+        if require_fresh and not power_fresh:
+            return f"等待新鲜的本体电源/急停状态（{POWER_STATUS_TOPIC} 超时或未收到），拒绝下发双臂伺服指令"
+        if require_fresh and not arm_fresh:
+            return f"等待新鲜的双臂电机状态（{ARM_STATUS_TOPIC} 超时或未收到），拒绝下发双臂伺服指令"
+
+        if power_fresh:
             if power.get("is_estop") or power.get("is_remote_estop"):
                 return "急停已触发，拒绝下发双臂伺服指令"
             if not power.get("is_power_on", True):
                 return "本体未上电，拒绝下发双臂伺服指令"
-        if arm_errors and (now - arm_mono) <= STATUS_MAX_AGE_S:
+        if arm_fresh and arm_errors:
             faulted = sorted(mid for mid, err in arm_errors.items() if err != 0)
             if faulted:
                 return f"双臂电机存在故障码（motor_ids={faulted}），拒绝下发指令"

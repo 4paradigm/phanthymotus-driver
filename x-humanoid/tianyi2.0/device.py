@@ -309,6 +309,10 @@ class _ActionSequence:
             self._thread = thread
         thread.start()
 
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
     def cancel(self) -> bool:
         with self._lock:
             cancel_event = self._cancel_event
@@ -3397,6 +3401,10 @@ class HeadGesturePlugin:
     def stop(self):
         self._sequence.cancel()
 
+    def is_active(self) -> bool:
+        """True while a discrete arm trajectory sequence is running."""
+        return self._sequence.is_active()
+
     def dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "info"):
             return {
@@ -4437,6 +4445,10 @@ class ArmGesturePlugin:
 
     def stop(self):
         self._sequence.cancel()
+
+    def is_active(self) -> bool:
+        """True while a discrete arm trajectory sequence is running."""
+        return self._sequence.is_active()
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "info"):

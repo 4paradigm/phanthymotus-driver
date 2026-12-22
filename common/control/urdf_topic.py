@@ -12,12 +12,20 @@ on machines without a ROS 2 installation.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Callable
 
+log = logging.getLogger(__name__)
+
 
 def qos_latched():
-    """Standard ROS 2 latched QoS profile for URDF (/robot_description convention)."""
+    """Standard ROS 2 latched QoS profile for URDF (/robot_description convention).
+
+    Raises RuntimeError if rclpy.qos cannot construct a TRANSIENT_LOCAL profile
+    so callers never silently degrade to a volatile depth-1 publisher that
+    late-joining subscribers (e.g. ActuCore `ik`) cannot receive.
+    """
     try:
         from rclpy.qos import (
             DurabilityPolicy,
@@ -31,8 +39,8 @@ def qos_latched():
             depth=1,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
-    except Exception:
-        return 1
+    except Exception as exc:
+        raise RuntimeError(f"无法构建 ROS 2 TRANSIENT_LOCAL 持久化 QoS：{exc}") from exc
 
 
 class LatchedUrdfPublisher:
@@ -54,6 +62,11 @@ class LatchedUrdfPublisher:
     @property
     def published(self) -> bool:
         return self._published
+
+    def reset(self) -> None:
+        """Clear latched publisher state after the owning ROS node is destroyed."""
+        self._publisher = None
+        self._published = False
 
     def read_urdf(self) -> str:
         """Read URDF XML from the runtime getter first, falling back to `urdf_path`."""
@@ -90,5 +103,6 @@ class LatchedUrdfPublisher:
             self._publisher.publish(msg)
             self._published = True
             return True
-        except Exception:
+        except Exception as exc:
+            log.warning("LatchedUrdfPublisher failed on %s: %s", self.topic, exc)
             return False

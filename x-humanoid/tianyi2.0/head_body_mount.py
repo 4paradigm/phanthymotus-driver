@@ -37,6 +37,10 @@ _HEAD_PITCH_OFFSET_RAD = math.radians(29.35)
 #   torso_link -> head_yaw_joint: (0, 0, 0.15) m (resource/tianyi2_model.urdf)
 #   head_roll_link -> head_tip_link: (0, 0, 0.12) m, with calibrated forward/lateral
 #   camera offsets (_CAM_X_M = 0.070, _CAM_Y_M = 0.007) and pitch (_HEAD_PITCH_OFFSET_RAD).
+# Note: rotating (_CAM_X_M, _CAM_Y_M) inside head_roll_link introduces an expected
+# few-cm translation difference relative to compute_body_from_camera() when the head
+# yaws/pitches away from zero (0.4 deg live check validated orientation only); hence
+# `torso_accuracy_validated` defaults to False until full-pose hand-eye calibration.
 _TORSO_TO_HEAD_Z_M = 0.150
 _HEAD_TO_CAM_XYZ_M = (_CAM_X_M, _CAM_Y_M, 0.120)
 

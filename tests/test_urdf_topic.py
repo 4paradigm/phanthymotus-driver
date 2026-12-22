@@ -5,12 +5,25 @@ from __future__ import annotations
 import sys
 import types
 
+import pytest
+
 from common.control import LatchedUrdfPublisher, qos_latched
 
 
 class _FakeString:
     def __init__(self):
         self.data = ""
+
+
+class _FakePolicy:
+    RELIABLE = "reliable"
+    KEEP_LAST = "keep_last"
+    TRANSIENT_LOCAL = "transient_local"
+
+
+class _FakeQoS:
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
 
 
 class _FakePublisher:
@@ -33,17 +46,26 @@ class _FakeNode:
         return pub
 
 
-def _install_fake_std_msgs(monkeypatch):
+def _install_fake_ros(monkeypatch):
     std_msgs = types.ModuleType("std_msgs")
     std_msgs_msg = types.ModuleType("std_msgs.msg")
     std_msgs_msg.String = _FakeString
     std_msgs.msg = std_msgs_msg
+    rclpy = types.ModuleType("rclpy")
+    rclpy_qos = types.ModuleType("rclpy.qos")
+    rclpy_qos.QoSProfile = _FakeQoS
+    rclpy_qos.ReliabilityPolicy = _FakePolicy
+    rclpy_qos.HistoryPolicy = _FakePolicy
+    rclpy_qos.DurabilityPolicy = _FakePolicy
+    rclpy.qos = rclpy_qos
     monkeypatch.setitem(sys.modules, "std_msgs", std_msgs)
     monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msgs_msg)
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", rclpy_qos)
 
 
 def test_latched_urdf_publisher_prefers_getter_and_publishes_once(monkeypatch, tmp_path):
-    _install_fake_std_msgs(monkeypatch)
+    _install_fake_ros(monkeypatch)
     urdf_file = tmp_path / "fallback.urdf"
     urdf_file.write_text("<robot name='fallback'/>", encoding="utf-8")
 
@@ -57,15 +79,23 @@ def test_latched_urdf_publisher_prefers_getter_and_publishes_once(monkeypatch, t
     assert pub.published is True
     assert len(node.publishers) == 1
     assert node.publishers[0].topic == "/demo/arm_servo/urdf"
+    assert node.publishers[0].qos.durability == _FakePolicy.TRANSIENT_LOCAL
     assert node.publishers[0].messages == ["<robot name='runtime'/>"]
 
     # Calling again is idempotent (no duplicate publish)
     assert pub.ensure_published(node) is True
     assert len(node.publishers[0].messages) == 1
 
+    # reset() clears published state so a subsequent node republishes cleanly
+    pub.reset()
+    assert pub.published is False
+    node2 = _FakeNode()
+    assert pub.ensure_published(node2) is True
+    assert len(node2.publishers) == 1
+
 
 def test_latched_urdf_publisher_falls_back_to_file(monkeypatch, tmp_path):
-    _install_fake_std_msgs(monkeypatch)
+    _install_fake_ros(monkeypatch)
     urdf_file = tmp_path / "robot.urdf"
     urdf_file.write_text("<robot name='file_model'/>", encoding="utf-8")
 
@@ -79,9 +109,18 @@ def test_latched_urdf_publisher_falls_back_to_file(monkeypatch, tmp_path):
     assert node.publishers[0].messages == ["<robot name='file_model'/>"]
 
 
-def test_latched_urdf_publisher_handles_missing_node_or_urdf():
+def test_latched_urdf_publisher_fails_closed_without_latched_qos(monkeypatch, tmp_path):
+    urdf_file = tmp_path / "robot.urdf"
+    urdf_file.write_text("<robot name='file_model'/>", encoding="utf-8")
     pub = LatchedUrdfPublisher("/demo/servo/urdf", urdf_getter=lambda: "")
     assert pub.ensure_published(None) is False
     assert pub.ensure_published(_FakeNode()) is False
     assert pub.published is False
-    assert qos_latched() is not None
+
+    # Missing rclpy.qos must raise rather than silently degrading to volatile depth-1
+    monkeypatch.setitem(sys.modules, "rclpy.qos", None)
+    with pytest.raises(RuntimeError):
+        qos_latched()
+    pub2 = LatchedUrdfPublisher("/demo/servo/urdf", urdf_path=urdf_file)
+    assert pub2.ensure_published(_FakeNode()) is False
+    assert pub2.published is False

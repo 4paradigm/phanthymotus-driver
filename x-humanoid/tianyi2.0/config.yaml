@@ -112,7 +112,8 @@ plugins:
   eef_grasp:
     # 独立末端抓取卡（Inspire 6-DoF 灵巧手），配合 ActuCore armnavi + ik + arm_servo：
     # - 在 info() 中声明 motus.eef_profile/1（左右手镜像 TCP 偏移 + 包络半径）；
-    # - 负责抵近后的 prepare_grasp / grasp / hold / release，原 hand 卡保持纯手势/控指。
+    # - 负责抵近后的 prepare_grasp / grasp / hold / release，原 hand 卡保持纯手势/控指；
+    # - 注意：与 hand 卡共享 x-resource: ["hand_l", "hand_r"]，同画布请二选一避免资源冲突。
     enabled: true
     stage_delay_s: 0.25
     feedback_wait_s: 0.35
@@ -138,11 +139,12 @@ plugins:
     # 双臂 14-DoF 连续位置伺服（motus.control/1 joint_position），专供 ActuCore ik + armnavi：
     # - 仅占用 arm_l / arm_r，不锁 hand_l / hand_r，与 Inspire 灵巧手抓取无资源冲突；
     # - 使用 URDF 规范关节名、torso_link 参考系并自动发布 latched URDF 话题（urdf_topic）；
-    # - 首次真机联调可将 dry_run 设为 true（或通过 config 动作切换）先观察指令流。
+    # - 阈值（expected_hz=30, arm_speed=0.5, watchdog=200ms, max_obs_age=300ms）沿用 servo.py 估算值，
+    #   真机实测验证前默认 dry_run: true（fail-closed），实机核验后再通过画布 config 切 false。
     enabled: true
     expected_hz: 30
     arm_speed: 0.5
-    dry_run: false
+    dry_run: true
   tts:
     enabled: true
   voice_play:

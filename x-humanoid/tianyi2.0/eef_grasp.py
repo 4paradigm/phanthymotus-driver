@@ -512,6 +512,10 @@ class TianyiEefGraspPlugin:
                         "params": ["side", "handoff"],
                         "description": "先张开四指再复位拇指，平滑安全松开手中物体",
                     },
+                    "info": {
+                        "params": [],
+                        "description": "查询当前灵巧手就绪状态、实时反馈与 motus.eef_profile/1",
+                    },
                 },
             },
         }
@@ -700,9 +704,12 @@ class TianyiEefGraspPlugin:
             wait_s = self._feedback_wait_s
             if args.get("wait_s") is not None:
                 try:
-                    wait_s = max(0.0, min(3.0, float(args["wait_s"])))
+                    wait_s = float(args["wait_s"])
                 except (TypeError, ValueError):
                     return {"error": f"wait_s must be a number, got {args.get('wait_s')!r}"}
+            # Keep total blocking duration (stage_delay_s + wait_s) strictly below 3 s x-completion budget.
+            max_wait_s = max(0.0, 2.5 - (self._stage_delay_s if staged else 0.0))
+            wait_s = max(0.0, min(max_wait_s, wait_s))
             if wait_s > 0.0:
                 time.sleep(wait_s)
 
@@ -755,6 +762,7 @@ class TianyiEefGraspPlugin:
             return {"state": "ready", "eef_profile": self._eef_profile()}
 
         if action == "stop":
+            self.stop()
             return {"state": "idle"}
 
         return {"error": f"unknown action: {action}"}
