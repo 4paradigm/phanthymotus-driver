@@ -5,7 +5,7 @@ from array import array
 
 from common.vendor_runtime import action_schema, tool
 from hikvision_client import Client, positive_id
-from hikvision_video import Video, video_settings
+from hikvision_video import CAMERA_INPUTS, Video, video_settings
 
 MAX_FRAME = 8 * 1024 * 1024
 SOF = {0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf}
@@ -104,7 +104,7 @@ class Camera:
 
     def _read(self):
         channel = positive_id(self.cfg.get("snapshot_channel_id"))
-        if self.name != "inspection_camera" or channel // 100 != 1:
+        if CAMERA_INPUTS.get(self.name) != channel // 100:
             raise ValueError("snapshot channel does not belong to this physical camera")
         frame = self.client.request(f"/ISAPI/Streaming/channels/{channel}/picture", max_bytes=MAX_FRAME)
         return frame, jpeg_dimensions(frame)
@@ -321,10 +321,6 @@ class Camera:
             return self.info()
         with self.lifecycle_lock:
             if action == "start":
-                if any(key in args for key in self.PREVIEW_SCHEMA):
-                    result = self._configure(args)
-                    if result["state"] == "error":
-                        return result
                 return self._open()
             if action == "config":
                 return self._configure(args)
