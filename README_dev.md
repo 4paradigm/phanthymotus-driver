@@ -1292,16 +1292,17 @@ def do_POST(self):
     ...the bundle's existing JSON-RPC handling...
 ```
 
-All 15 HTTP bundles carry exactly this. Four properties of that snippet are
-load-bearing, and `tests/test_file_upload_endpoint.py` asserts each one across
-every bundle:
+Use this wiring for HTTP bundles that accept files. PICO's loopback-only
+teleoperation server accepts only `POST /mcp` and returns 404 for uploads.
+`tests/test_file_upload_endpoint.py` checks the following properties for
+each upload handler:
 
 | Property | Why |
 | --- | --- |
 | **Before `self.rfile.read(...)`** | that read consumes the stream the upload needs, and the upload then sees an empty body |
 | **Before any `self.path not in ("/mcp", ...)` check** | five bundles check the path first and would 404 the upload before recognising it |
 | **Imported inside `do_POST`, not at module level** | several tests lift `make_handler` out of `main.py` by AST and exec only the selected definitions, so a module global is undefined there — and the symptom is a `NameError` on *every* POST, ordinary JSON-RPC included |
-| **`serve_upload` writes its own response** | the 15 bundles spell "send a response" three different ways (`_send`, `_send_json`, raw `send_response`); the glue must not know which |
+| **`serve_upload` writes its own response** | the shared handler works with bundles using `_send`, `_send_json`, or raw `send_response` |
 
 `serve_upload` is also inert rather than fatal on a handler that has no `.path`:
 this repo's tests construct handlers with `cls.__new__(cls)` and set only the
@@ -1329,10 +1330,14 @@ Defaults: 64 MiB per upload, landing under `/work/uploads` (override with
 it is sanitised and confined — it decides nothing about *where* the file goes.
 
 `ACCESS_TOKEN` is read from the environment, else from `/opt/phanthy-motus/.env`
-or `/work/.env`. Empty disables the check, mirroring agent-core's own behaviour,
-so a development deployment works untouched. A write-anything endpoint on a
-host-network container is worth gating even though the `tools/call` next to it is
-not: an MCP call is bounded by the tool schema, an upload only by the disk.
+or `/work/.env`. Configured tokens are checked before reading the body.
+By default an empty token permits uploads. Pass `require_token=True` to
+`serve_upload` to reject requests when no token is configured. Office does
+this for remote clients and requests with an `Origin` header.
+
+Drivers using `vendor_runtime.make_handler` can override `dispatch_tool` to
+authorize `tools/call` before dispatch. This hook does not cover uploads.
+See `phanthy/office/main.py` for both checks.
 
 ### Why not the alternatives
 

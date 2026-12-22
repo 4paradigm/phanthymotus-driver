@@ -520,34 +520,6 @@ class OfficeMCPTestCase(unittest.TestCase):
         return json.loads(json.loads(raw)["result"]["content"][0]["text"])
 
 
-class UploadAccessTests(OfficeMCPTestCase):
-    def test_upload_checks_access_before_handling_the_body(self):
-        from common import file_intake
-
-        cases = (
-            (self.off_host(), "", {}, 401),
-            (self.off_host(), "", {"X-Access-Token": "unused"}, 401),
-            (self.off_host(), "token", {"X-Access-Token": "wrong"}, 401),
-            (nullcontext(), "", {"Origin": ""}, 401),
-            (nullcontext(), "token", {}, 401),
-            (self.off_host(), "token", {"X-Access-Token": "token"}, 200),
-            (nullcontext(), "", {}, 200),
-        )
-        for peer, token, headers, expected in cases:
-            with self.subTest(expected=expected, headers=headers), peer, \
-                    patch.object(file_intake, "access_token", return_value=token), \
-                    patch.object(file_intake, "handle_upload", return_value=(200, {"ok": True})) as handle:
-                # For a denied request send only headers: reading the body would time out.
-                body = b"x" if expected == 200 else b""
-                status, _ = self.http("POST", "/file/upload?source=canvas", body,
-                                      headers={**headers, "Content-Length": "1"})
-                self.assertEqual(status, expected)
-                if expected == 200:
-                    handle.assert_called_once()
-                else:
-                    handle.assert_not_called()
-
-
 class VisitorAccessTests(OfficeMCPTestCase):
     def test_denied_calls_never_reach_the_bundle(self):
         from common import file_intake
@@ -644,64 +616,60 @@ class SendOnlyAccessTests(OfficeMCPTestCase):
                 post.assert_called_once()
 
 
-class OfficeUploadTests(unittest.TestCase):
+class OfficeUploadTests(OfficeMCPTestCase):
     def setUp(self):
         from common import file_intake
-        self.intake = file_intake
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.stack = ExitStack()
-        self.addCleanup(self.stack.close)
-        self.stack.enter_context(patch.dict(sys.modules, {"fanshi_message_send": card}))
-        self.stack.enter_context(patch.object(file_intake, "DEFAULT_BASE_DIR", self.tmp.name))
-        # Exercise the default deployment without ACCESS_TOKEN too.
-        self.stack.enter_context(patch.object(file_intake, "access_token", return_value=""))
-        self.store = self.stack.enter_context(patch.object(
+
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.object(file_intake, "DEFAULT_BASE_DIR", str(self.root)))
+        self.token = stack.enter_context(patch.object(file_intake, "access_token", return_value=""))
+        self.store = stack.enter_context(patch.object(
             file_intake, "store_stream", wraps=file_intake.store_stream))
-        main, device, _ = load_office()
-        bundle = main.DriverBundle(device.build_plugins({}))
-        self.sender = next(p for p in bundle.plugins if isinstance(p, card.FanshiMessageSendPlugin))
-        self.sender._image_roots = (self.root,)
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), main.make_office_handler(lambda: bundle))
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.close_server)
+        super().setUp()
+        self.plugin._image_roots = (self.root,)
 
-    def close_server(self):
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        self.thread.join(3)
-
-    def upload(self, filename, payload, mime="image/png"):
+    def upload(self, filename, payload, mime="image/png", headers=None):
         boundary = "----office-size-test"
         body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
                 f'filename="{filename}"\r\nContent-Type: {mime}\r\n\r\n').encode()
         body += payload + f"\r\n--{boundary}--\r\n".encode()
-        connection = HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=3)
-        try:
-            connection.request("POST", "/file/upload", body=body, headers={
-                "Content-Type": f"multipart/form-data; boundary={boundary}"})
-            response = connection.getresponse()
-            return response.status, json.loads(response.read())
-        finally:
-            connection.close()
+        status, raw = self.http("POST", "/file/upload", body, f"multipart/form-data; boundary={boundary}", headers)
+        return status, json.loads(raw)
 
-    def test_oversized_declared_body_is_rejected_before_read_or_storage(self):
-        # Send headers only. Waiting for any body byte would cause a timeout.
-        connection = HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=3)
-        try:
-            connection.putrequest("POST", "/file/upload")
-            connection.putheader("Content-Type", "multipart/form-data; boundary=test")
-            connection.putheader("Content-Length", str(64 * 1024 * 1024))
-            connection.endheaders()
-            response = connection.getresponse()
-            self.assertEqual(response.status, 413)
-            self.assertFalse(json.loads(response.read())["ok"])
-        finally:
-            connection.close()
+    def test_rejected_uploads_do_not_read_or_store_the_body(self):
+        cases = (
+            (self.off_host(), "", {}, 401),
+            (self.off_host(), "", {"X-Access-Token": "unused"}, 401),
+            (self.off_host(), "token", {"X-Access-Token": "wrong"}, 401),
+            (self.off_host(), "token", {"X-Access-Token": "é"}, 401),
+            (nullcontext(), "", {"Origin": ""}, 401),
+            (nullcontext(), "token", {}, 401),
+            (nullcontext(), "", {"Content-Length": str(64 * 1024 * 1024)}, 413),
+        )
+        for peer, token, headers, expected in cases:
+            with self.subTest(expected=expected, headers=headers), peer:
+                self.token.return_value = token
+                # Only send headers. A body read would time out.
+                status, raw = self.http("POST", "/file/upload?source=canvas", b"",
+                                        headers={"Content-Length": "1", **headers})
+                self.assertEqual(status, expected)
+                self.assertFalse(json.loads(raw)["ok"])
         self.store.assert_not_called()
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_authenticated_remote_upload_still_validates_before_storage(self):
+        self.token.return_value = "token"
+        headers = {"X-Access-Token": "token"}
+        with self.off_host():
+            status, _ = self.upload("fake.png", b"invalid", headers=headers)
+            self.assertEqual(status, 415)
+            self.store.assert_not_called()
+            status, result = self.upload("photo.png", PNG, headers=headers)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(Path(result["path"]).read_bytes(), PNG)
+        self.store.assert_called_once()
 
     def test_file_one_byte_over_limit_is_rejected_before_storage(self):
         payload = PNG + b"\0" * (card.MAX_IMAGE_BYTES + 1 - len(PNG))
@@ -733,7 +701,7 @@ class OfficeUploadTests(unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertEqual(result["bytes"], card.MAX_IMAGE_BYTES)
         self.assertEqual(Path(result["path"]).read_bytes(), payload)
-        encoded = self.sender._image_base64(result["path"])
+        encoded = self.plugin._image_base64(result["path"])
         self.assertLess(len(encoded), 1_000_000)
         self.assertEqual(base64.b64decode(encoded), payload)
         self.store.assert_called_once()
@@ -742,7 +710,7 @@ class OfficeUploadTests(unittest.TestCase):
         status, result = self.upload("photo.png", PNG)
         self.assertEqual(status, 200, result)
         self.assertEqual(Path(result["path"]).read_bytes(), PNG)
-        self.assertEqual(base64.b64decode(self.sender._image_base64(result["path"])), PNG)
+        self.assertEqual(base64.b64decode(self.plugin._image_base64(result["path"])), PNG)
 
 
 if __name__ == "__main__":

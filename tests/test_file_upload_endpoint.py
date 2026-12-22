@@ -10,16 +10,16 @@ Run: python3 -m pytest tests/test_file_upload_endpoint.py -q
 """
 from __future__ import annotations
 
-import io
 import json
 import pathlib
 import re
-import socket
 import sys
 import threading
 import urllib.error
 import urllib.request
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -139,23 +139,34 @@ def test_a_bad_token_is_refused(server, token):
     assert not list(uploads.rglob('*.bin')), '被拒的上传不该留下文件'
 
 
-def test_a_declared_length_over_the_limit_is_refused_before_reading(server, monkeypatch):
-    """Rejected on Content-Length, before a byte enters memory: a driver shares
-    a 7.4 GB robot with everything else on it."""
-    base, _ = server
-    body, ctype = multipart({}, 'big.bin', b'x' * 1024)
-    request = urllib.request.Request(f'{base}/file/upload', data=body, method='POST')
-    request.add_header('Content-Type', ctype)
-    request.add_header('X-Access-Token', TOKEN)
+def test_file_limit_applies_even_within_multipart_slack(server, monkeypatch):
+    base, uploads = server
     monkeypatch.setattr(file_intake, 'DEFAULT_MAX_BYTES', 8)
-    # serve_upload reads its default at call time, so patching the module is
-    # enough -- no need to restart the server.
+    body, ctype = multipart({}, 'big.bin', b'x' * 9)
+    status, payload = post(f'{base}/file/upload', body, ctype)
+    assert status == 413 and not payload['ok']
+    assert not list(uploads.rglob('*.bin'))
+
+
+@pytest.mark.parametrize('length, token, expected', [
+    (1, 'wrong', 401),
+    (1024 * 1024, TOKEN, 413),
+])
+def test_pre_read_rejection_closes_the_connection(server, monkeypatch, length, token, expected):
+    base, uploads = server
+    monkeypatch.setattr(file_intake, 'DEFAULT_MAX_BYTES', 8)
+    connection = HTTPConnection(urlsplit(base).netloc, timeout=3)
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            status = response.status
-    except urllib.error.HTTPError as error:
-        status = error.code
-    assert status == 413
+        # Send only headers. Unread body bytes must never become another request.
+        connection.request('POST', '/file/upload', headers={
+            'X-Access-Token': token, 'Content-Length': str(length)})
+        response = connection.getresponse()
+        assert response.status == expected
+        assert response.will_close
+        assert not json.loads(response.read())['ok']
+        assert not uploads.exists()
+    finally:
+        connection.close()
 
 
 @pytest.mark.parametrize('name', [
@@ -209,17 +220,17 @@ def test_concurrent_uploads_do_not_collide(server):
 
 # ── every bundle is wired, and wired correctly ───────────────────────────────
 
-# PICO's loopback teleop MCP port only serves /mcp. Its separate pairing
-# service is not a driver file-intake endpoint.
+HTTP_BUNDLES = {p for p in ROOT.glob('*/*/main.py')
+                if 'def do_POST' in p.read_text(encoding='utf-8')}
+# test_pico_lifecycle.py verifies that PICO's loopback MCP port rejects uploads.
 MCP_ONLY = ROOT / 'pico/4ultra/main.py'
-BUNDLES = sorted(p for p in ROOT.glob('*/*/main.py')
-                 if p != MCP_ONLY and 'def do_POST' in p.read_text(encoding='utf-8'))
+BUNDLES = sorted(HTTP_BUNDLES - {MCP_ONLY})
 
 
 def test_every_http_bundle_is_wired():
-    # Keep coverage of the original 15 upload handlers and the Office sender.
+    assert MCP_ONLY in HTTP_BUNDLES
     assert ROOT / 'phanthy/office/main.py' in BUNDLES
-    assert len(BUNDLES) >= 16, f'找到 {len(BUNDLES)} 份有 do_POST 的 main.py'
+    assert len(BUNDLES) >= 17, f'找到 {len(BUNDLES)} 个支持上传的 HTTP 驱动'
     missing = [str(p.relative_to(ROOT)) for p in BUNDLES
                if not re.search(r'file_intake\.serve_upload\(self\s*[,)]', p.read_text(encoding='utf-8'))]
     assert not missing, f'未接入 /file/upload：{missing}'
