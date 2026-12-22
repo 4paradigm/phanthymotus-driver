@@ -72,6 +72,36 @@ def controller_odom_owner(publishers, own_name):
     return set(dict(publishers).get('/odom',[])) <= {own_name}
 
 
+def laser_mount_packet(x, y, z, qx, qy, qz, qw, *, child_frame='laser', max_tilt_rad=0.05):
+    """Build a verified `motus.scan_mount/1` packet from a chassis `base_link -> laser` TF."""
+    vals = [x, y, z, qx, qy, qz, qw]
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in vals):
+        raise ValueError('non-finite laser transform')
+    x, y, z, qx, qy, qz, qw = (float(v) for v in vals)
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if abs(norm - 1.0) > 1e-3:
+        raise ValueError('non-unit laser transform quaternion')
+    qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    sinr_cosp = 2.0 * (qw * qx + qy * qz)
+    cosr_cosp = 1.0 - 2.0 * (qx * qx + qy * qy)
+    roll = math.atan2(sinr_cosp, cosr_cosp)
+    sinp = max(-1.0, min(1.0, 2.0 * (qw * qy - qz * qx)))
+    pitch = math.asin(sinp)
+    if abs(roll) > max_tilt_rad or abs(pitch) > max_tilt_rad:
+        raise ValueError('laser transform is not planar')
+    siny_cosp = 2.0 * (qw * qz + qx * qy)
+    cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz)
+    yaw = math.atan2(siny_cosp, cosy_cosp)
+    return {
+        'schema': 'motus.scan_mount/1',
+        'parent_frame': 'base_link',
+        'child_frame': child_frame,
+        'status': 'available',
+        'reason': None,
+        'mount_to_base': {'x': x, 'y': y, 'yaw': yaw, 'source': 'chassis_sdk'},
+    }
+
+
 def reader_resolver(master, resolve):
     # Factory nodes advertise this LAN-only hostname. Limit the alias to this
     # telemetry reader instead of rewriting host-wide DNS or the ROS graph.
@@ -135,6 +165,9 @@ def collect(master, output, stopping, frames=None):
 
     subscribers = [rospy.Subscriber(topic, rospy.AnyMsg, lambda msg, t=topic: receive(t, msg), queue_size=1)
                    for topic in SCHEMAS]
+    tf_buffer = None
+    tf_listener = None
+    laser_mount_sent_at = float('-inf')
     if frames is not None:
         types=telemetry_types();previous={}
         def forward(spec,message):
@@ -144,6 +177,12 @@ def collect(master, output, stopping, frames=None):
                 except queue.Full:pass  # No unbounded image backlog.
         subscribers += [rospy.Subscriber(spec[0],types[spec[2]],lambda m,s=spec:forward(s,m),
                             queue_size=1,tcp_nodelay=True,buff_size=2_000_000) for spec in TELEMETRY]
+        try:
+            import tf2_ros
+            tf_buffer = tf2_ros.Buffer()
+            tf_listener = tf2_ros.TransformListener(tf_buffer)
+        except Exception:
+            tf_buffer = None
     while not stopping.is_set() and not rospy.is_shutdown():
         with lock:
             now = int(time.time() * 1000)
@@ -155,6 +194,18 @@ def collect(master, output, stopping, frames=None):
             except queue.Empty:pass
             try:output.put_nowait(sources)
             except queue.Full:pass
+        if tf_buffer is not None and frames is not None and time.monotonic() - laser_mount_sent_at >= 2.:
+            try:
+                tf_msg = tf_buffer.lookup_transform('base_link', 'laser', rospy.Time(0), rospy.Duration(0))
+                t = tf_msg.transform
+                pkt = laser_mount_packet(
+                    t.translation.x, t.translation.y, t.translation.z,
+                    t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w,
+                )
+                frames.put_nowait(('__laser_mount__', time.monotonic(), json.dumps(pkt, allow_nan=False).encode('utf-8')))
+                laser_mount_sent_at = time.monotonic()
+            except Exception:
+                pass
         stopping.wait(1.)
     for subscriber in subscribers:
         subscriber.unregister()
@@ -175,6 +226,7 @@ def main():
     from std_msgs.msg import String
     rospy.init_node('motus_kuavo5w_battery_relay', disable_signals=False)
     publisher = rospy.Publisher('/motus/kuavo5w/battery', String, queue_size=1)
+    laser_mount_pub = rospy.Publisher('/motus/kuavo5w/laser_mount', String, queue_size=2, latch=True)
     types=telemetry_types()
     specs={s[0]:s for s in TELEMETRY}
     publishers={s[0]:rospy.Publisher(s[1],types[s[2]],queue_size=1) for s in TELEMETRY}
@@ -210,6 +262,9 @@ def main():
             for _ in range(16):
                 try:source,received,data=frames.get_nowait()
                 except queue.Empty:break
+                if source == '__laser_mount__' and 0 <= time.monotonic()-received <= 5. and len(data) <= 4096:
+                    laser_mount_pub.publish(String(data=data.decode('utf-8')))
+                    continue
                 spec=specs.get(source)
                 if spec and 0 <= time.monotonic()-received <= .5 and len(data)<=spec[5]:
                     message=types[spec[2]]().deserialize(data)

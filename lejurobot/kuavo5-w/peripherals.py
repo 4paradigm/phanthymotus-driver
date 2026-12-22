@@ -144,6 +144,7 @@ class Peripherals:
         self._image_pubs = {card: node.create_publisher(CompressedImage, self.topics[card], latest_qos()) for card in CAMERAS}
         self._legacy_depth_pub = node.create_publisher(CompressedImage, self._legacy_depth_topic, latest_qos())
         ros1.subscribe('/motus/kuavo5w/battery', 'std_msgs/String', self._on_battery)
+        ros1.subscribe('/motus/kuavo5w/chassis/scan', 'sensor_msgs/LaserScan', self._on_scan, throttle_ms=200)
         ros1.subscribe('/scan', 'sensor_msgs/LaserScan', self._on_scan, throttle_ms=200)
         ros1.subscribe('/motus/kuavo5w/body_mount', 'std_msgs/String', self._on_mount)
         ros1.subscribe('/motus/kuavo5w/laser_mount', 'std_msgs/String', self._on_laser_mount)
@@ -215,7 +216,12 @@ class Peripherals:
             with self._lock:
                 if self._closed:
                     return
-                self._laser_mount_status, self._laser_mount_at = packet, time.monotonic()
+                now = time.monotonic()
+                if (packet.get('status') != 'available'
+                        and self._laser_mount_status.get('status') == 'available'
+                        and now - self._laser_mount_at <= 10.0):
+                    return
+                self._laser_mount_status, self._laser_mount_at = packet, now
         except (KeyError, ValueError, TypeError):
             with self._lock:
                 self._laser_mount_status, self._laser_mount_at = {}, 0.

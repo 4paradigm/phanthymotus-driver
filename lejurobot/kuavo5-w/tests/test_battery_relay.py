@@ -78,7 +78,8 @@ class BatteryRelayTests(unittest.TestCase):
             self.assertEqual(relay.os.environ['ROS_MASTER_URI'],'http://upper:11311')
         self.assertEqual(context.Process.call_args.kwargs['args'][0],'http://chassis:11311')
         self.assertEqual(publisher.publish.call_args.args[0],{'data':'{"sources": {}}'})
-        self.assertEqual(ros.Publisher.call_args.args[:2],('/motus/kuavo5w/battery',modules['std_msgs.msg'].String))
+        self.assertIn(('/motus/kuavo5w/battery',modules['std_msgs.msg'].String),[c.args[:2] for c in ros.Publisher.call_args_list])
+        self.assertIn(('/motus/kuavo5w/laser_mount',modules['std_msgs.msg'].String),[c.args[:2] for c in ros.Publisher.call_args_list])
         process.start.assert_called_once();output.close.assert_called_once()
 
     def test_controller_feedback_requires_exclusive_source_and_fresh_valid_odometry(self):
@@ -117,3 +118,16 @@ class BatteryRelayTests(unittest.TestCase):
         message._connection_header={'callerid':'/free_lidar_node'}
         message.serialize=lambda stream:stream.write(b'x'*(spec[5]+1))
         self.assertIsNone(relay.telemetry_frame(spec,message,12.,previous))
+
+    def test_laser_mount_packet_extracts_verified_planar_transform_and_rejects_tilt(self):
+        import math
+        yaw = 0.017
+        pkt = relay.laser_mount_packet(0.255, -0.018, 0.410, 0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0))
+        self.assertEqual(pkt['schema'], 'motus.scan_mount/1')
+        self.assertEqual(pkt['status'], 'available')
+        self.assertEqual(pkt['mount_to_base']['source'], 'chassis_sdk')
+        self.assertAlmostEqual(pkt['mount_to_base']['x'], 0.255, places=6)
+        self.assertAlmostEqual(pkt['mount_to_base']['y'], -0.018, places=6)
+        self.assertAlmostEqual(pkt['mount_to_base']['yaw'], yaw, places=6)
+        with self.assertRaises(ValueError):
+            relay.laser_mount_packet(0.255, -0.018, 0.410, 0.5, 0.0, 0.0, math.sqrt(0.75))
