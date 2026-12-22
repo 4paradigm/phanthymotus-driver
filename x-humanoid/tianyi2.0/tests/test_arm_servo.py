@@ -263,6 +263,7 @@ def test_descriptor_matches_tianyi_urdf_links_joints_and_limits():
 
 def test_tool_schema_claims_arms_only_and_never_locks_hands():
     plugin = arm_servo_mod.TianyiArmServoPlugin({}, "tianyi", _fake_ros2())
+    assert plugin._dry_run is True
     tool = plugin.get_tool()
 
     assert tool["name"] == "arm_servo"
@@ -316,7 +317,7 @@ def test_info_publishes_latched_urdf_once_on_domain_42(ros_stubs):
 
 def test_dual_domain_stream_publishes_arms_only_and_enforces_limits(ros_stubs):
     ros2 = _fake_ros2()
-    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6}, "tianyi", ros2)
+    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6, "dry_run": False}, "tianyi", ros2)
 
     # Start validation
     assert plugin.dispatch("start", {})["state"] == "error"
@@ -508,7 +509,7 @@ def test_socket_bridge_routes_and_preserves_latched_urdf_qos(monkeypatch):
 
 def test_safety_preflight_blocks_estop_poweroff_faults_and_hold_anchors_feedback(ros_stubs):
     ros2 = _fake_ros2()
-    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6}, "tianyi", ros2)
+    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6, "dry_run": False}, "tianyi", ros2)
     assert plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd"})["state"] == "running"
     assert plugin.reserves_arms() is True
 
@@ -537,13 +538,13 @@ def test_safety_preflight_blocks_estop_poweroff_faults_and_hold_anchors_feedback
     plugin._on_power_status(_power(estop=True))
 
     # Active e-stop also blocks pre-start when dry_run=False
-    estop_plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6}, "tianyi", ros2)
+    estop_plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6, "dry_run": False}, "tianyi", ros2)
     estop_plugin._on_power_status(_power(estop=True))
     pre_res = estop_plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd"})
     assert pre_res["state"] == "error" and "急停" in pre_res["error"]
 
     # Missing/stale telemetry fails closed before first status arrives
-    cold_plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6}, "tianyi", ros2)
+    cold_plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6, "dry_run": False}, "tianyi", ros2)
     assert cold_plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd"})["state"] == "running"
     cold_sub = next(n for n in reversed(_FakeNode.instances) if n.name == "tianyi2_arm_servo_sub")
     cold_pub = next(n for n in reversed(_FakeNode.instances) if n.name == "tianyi2_arm_servo_pub")

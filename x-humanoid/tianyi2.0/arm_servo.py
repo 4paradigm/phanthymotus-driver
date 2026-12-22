@@ -185,7 +185,7 @@ class TianyiArmServoPlugin:
                 f"arm_servo.arm_speed must be in [{ARM_SPEED_RANGE[0]}, {ARM_SPEED_RANGE[1]}] rad/s, "
                 f"got {arm_speed!r}"
             )
-        dry_run = cfg.get("dry_run", False)
+        dry_run = cfg.get("dry_run", True)
         if type(dry_run) is not bool:
             raise ValueError("arm_servo.dry_run must be boolean")
 
@@ -400,6 +400,10 @@ class TianyiArmServoPlugin:
                 val = args["dry_run"]
                 if type(val) is not bool:
                     return {"state": "error", "error": "dry_run must be boolean"}
+                if val is False and self._running:
+                    pre_safety = self._safety_problem(require_fresh=False)
+                    if pre_safety:
+                        return {"state": "error", "error": pre_safety}
                 self._dry_run = val
                 updated["dry_run"] = val
             if "arm_speed" in args and args["arm_speed"] is not None:

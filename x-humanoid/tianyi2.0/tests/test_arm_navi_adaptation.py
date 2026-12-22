@@ -462,7 +462,7 @@ def test_closed_loop_tianyi_urdf_armnavi_ik_arm_servo_and_eef_grasp(
     eef_profile = eef_grasp.dispatch("info", {})["eef_profile"]
 
     # 2. Instantiate Tianyi arm_servo -> descriptor + real ControlSink
-    arm_servo = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 1.2, "expected_hz": 30.0}, "tianyi", ros2)
+    arm_servo = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 1.2, "expected_hz": 30.0, "dry_run": False}, "tianyi", ros2)
     servo_desc = arm_servo.dispatch("info", {})["control_interface"]
     arm_servo.dispatch("start", {"input_topic": "/actucore/ik/cmd"})
     arm_pub = arm_servo._arm_pub
@@ -751,7 +751,7 @@ def test_live_resting_posture_auto_arm_pixel_bbox_and_jitter_headroom(
     eef_profile = eef_grasp.dispatch("info", {})["eef_profile"]
     assert eef_profile["envelope_radius_m"] == pytest.approx(0.045)
 
-    arm_servo = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "expected_hz": 30.0}, "tianyi", ros2)
+    arm_servo = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "expected_hz": 30.0, "dry_run": False}, "tianyi", ros2)
     servo_desc = arm_servo.dispatch("info", {})["control_interface"]
     arm_servo.dispatch("start", {"input_topic": "/actucore/ik/cmd"})
     arm_pub = arm_servo._arm_pub

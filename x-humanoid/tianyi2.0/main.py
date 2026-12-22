@@ -628,7 +628,6 @@ class TianyiDeviceBundle:
             "arm_gesture": {"salute", "welcome", "raise", "shake_hands", "high_five", "clarify", "reset"},
         }
         arm_releases = {
-            "arm": {"cancel"},
             "arm_gesture": {"cancel"},
         }
         arm_motion_action = action in arm_motions.get(tool_name, set())
@@ -647,14 +646,15 @@ class TianyiDeviceBundle:
                             f"pause/stop arm_servo before {tool_name}.{action}"
                         ),
                     }
-                if tool_name == "arm" and action == "move_ctrl":
+                result = self._dispatch(tool_name, args)
+                ok = isinstance(result, dict) and not result.get("error") and result.get("state") != "error"
+                if tool_name == "arm" and action == "move_ctrl" and ok:
                     self._arm_owner = "arm.move_ctrl"
-                elif tool_name == "arm" and action == "move_pos":
+                elif tool_name == "arm" and action == "move_pos" and ok:
                     # Returning motors to position control clears a prior force_position latch
                     if self._arm_owner == "arm.move_ctrl":
                         self._arm_owner = ""
-                result = self._dispatch(tool_name, args)
-                if arm_release_action and self._arm_owner.startswith(tool_name):
+                elif arm_release_action and ok and self._arm_owner.startswith(tool_name):
                     self._arm_owner = ""
                 return result
         return self._dispatch(tool_name, args)
@@ -667,12 +667,12 @@ class TianyiDeviceBundle:
             )
         if self._arm is not None and self._arm.is_active():
             return (
-                "arm trajectory sequence is active; call arm.cancel "
-                "before starting/resuming arm_servo"
+                "arm.move_traj sequence is active; wait for it to finish or call "
+                "arm.move_pos before starting/resuming arm_servo"
             )
         if self._arm_owner:
             return (
-                f"{self._arm_owner} owns the arms; call arm.cancel or arm.move_pos "
+                f"{self._arm_owner} owns the arms; call arm.move_pos "
                 "before starting/resuming arm_servo"
             )
         return ""
