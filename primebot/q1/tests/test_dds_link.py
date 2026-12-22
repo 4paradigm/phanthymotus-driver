@@ -318,6 +318,7 @@ class DdsLinkTest(unittest.TestCase):
             profile = Path(directory) / "loopback.xml"
             write_wired_profile(default_profile, "127.0.0.1", profile)
             os.environ.pop("Q1_ROBOT_IP", None)
+            os.environ.pop("Q1_SCREEN_MODE", None)
             os.environ["Q1_FASTDDS_PROFILE"] = str(profile)
             os.environ["ROS_LOCALHOST_ONLY"] = "1"
             os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
@@ -380,6 +381,21 @@ class DdsLinkTest(unittest.TestCase):
                         time.sleep(.05)
                     self.assertEqual(len(calls), 6)
                     self.assertEqual(calls[-1], ("emotion", [3001], [], 0, 1))
+
+                    # Exercise the opt-in path on that same live DDS worker.
+                    # Stub the codec and transfer so this fixture cannot contact a board.
+                    legacy = ScreenMediaCard(screen, {"mode": "mp4"})
+                    path = "/home/user/motus_screen/fixture.mp4"
+                    try:
+                        with patch("screen_media.encode_mp4", return_value=b"fixture"), \
+                                patch.object(legacy.transfer, "publish", return_value=path):
+                            reply = legacy.dispatch("draw", {"drawing": "[]", "duration_sec": 1})
+                        self.assertTrue(reply["accepted"], reply)
+                        self.assertEqual(calls[6:], [("file", [], [path], 0, 1)])
+                        last = legacy.dispatch("info", {})["last_request"]
+                        self.assertEqual((last["action"], last["request_id"]), ("draw", reply["request_id"]))
+                    finally:
+                        legacy.stop()
                 finally:
                     media.stop()
                     screen.stop()

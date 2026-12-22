@@ -3,21 +3,42 @@
 <meta charset="utf-8">
 <style>
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 18px; background: #f3f5f7; color: #1f2937; font: 14px system-ui, sans-serif; }
-  main { max-width: 840px; margin: auto; }
-  .tools, .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  [hidden] { display: none !important; }
+  body { margin: 0; padding: 14px; background: #f6f8fb; color: #1f2937; font: 14px system-ui, sans-serif; }
+  main { max-width: 800px; margin: auto; }
+  header, .tools, .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  header { justify-content: space-between; }
+  .switch { display: inline-flex; background: #e3e8ef; border-radius: 8px; padding: 3px; }
+  .switch button { border: none; background: none; padding: 6px 14px; }
+  .switch [aria-pressed=true] { background: white; color: #075985; font-weight: 600; box-shadow: 0 1px 3px #18355326; }
+  .muted { color: #52637a; font-size: 13px; }
   label { display: inline-flex; gap: 6px; align-items: center; }
   select, button, input { font: inherit; }
-  button, select { padding: 8px 12px; background: white; border: 1px solid #cbd5e1; border-radius: 6px; }
+  button, select, #duration { padding: 6px 10px; background: white; color: inherit; border: 1px solid #cbd5e1; border-radius: 6px; }
+  #duration { width: 4.5em; }
+  #file { max-width: 100%; }
+  #file-hint { flex: 1 1 250px; overflow-wrap: anywhere; }
+  #file-hint.error { color: #a1341a; }
+  input { accent-color: #075985; }
   button { cursor: pointer; }
   button:disabled { opacity: .55; cursor: default; }
   #send { background: #075985; border-color: #075985; color: white; }
-  canvas { display: block; width: 100%; height: auto; background: black; border-radius: 7px; touch-action: none; cursor: crosshair; }
-  .actions { margin: 12px 0; }
-  #status { margin: 0; min-height: 40px; color: #475569; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #board, #preview { display: block; width: min(100%, max(360px, (100vh - 222px) * 5 / 3)); max-width: 100%; height: auto; aspect-ratio: 5/3; margin: auto; background: black; border-radius: 7px; }
+  #board { touch-action: none; cursor: crosshair; }
+  #preview { display: grid; place-items: center; color: #ccd7e5; }
+  #preview img { width: 100%; height: 100%; border-radius: inherit; object-fit: contain; }
+  .actions { margin: 10px 0; }
+  #status { margin: 0; color: #475569; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 <main>
-  <div class="tools">
+  <header>
+    <div class="switch" role="group" aria-label="画面来源">
+      <button id="draw-tab" aria-pressed="true">手绘画板</button>
+      <button id="image-tab" aria-pressed="false">本地图片</button>
+    </div>
+    <span class="muted">Q1 &nbsp;·&nbsp; 800 × 480<span id="video-label" hidden> &nbsp;·&nbsp; MP4 兼容模式</span></span>
+  </header>
+  <div id="draw-tools" class="tools">
     <label>工具 <select id="mode"><option value="polyline">自由笔</option><option value="line">直线</option><option value="rectangle">矩形</option><option value="circle">圆形</option><option value="arrow">箭头</option></select></label>
     <label>笔色 <input id="color" type="color" value="#ffffff"></label>
     <label>线宽 <input id="width" type="range" min="1" max="40" value="5"><output id="size">5</output></label>
@@ -25,8 +46,18 @@
     <button id="undo">撤销</button><button id="clear">清空画板</button>
   </div>
   <canvas id="board" width="800" height="480" aria-label="800×480 临时手绘板"></canvas>
+  <div id="image-tools" class="tools" hidden>
+    <input id="file" type="file" accept="image/png,image/jpeg,image/webp,image/bmp" aria-label="选择本地图片" aria-describedby="file-hint">
+    <span class="muted" id="file-hint" role="status">PNG、JPEG、WebP 或 BMP，最多 2 MiB、400 万像素。</span>
+  </div>
+  <div id="preview" hidden>
+    <span id="empty">选择图片后在这里预览</span>
+    <img id="picture" alt="即将发送至 Q1 的图片" hidden>
+  </div>
   <div class="actions">
     <button id="send" disabled>显示到 Q1</button>
+    <label id="timing" hidden>显示 <input id="duration" type="number" min="1" max="10" step="1" value="5" required> 秒</label>
+    <label id="animation" hidden><input id="animate" type="checkbox">逐笔绘制</label>
     <button id="reset" disabled>恢复平静表情</button>
     <button id="info" disabled>查询请求</button>
   </div>
@@ -35,6 +66,9 @@
 <script>
   const $ = id => document.getElementById(id);
   const board = $('board'), ctx = board.getContext('2d');
+  const video = '__Q1_SCREEN_MODE__' === 'mp4';
+  $('timing').hidden = $('animation').hidden = $('video-label').hidden = !video;
+  let imageMode = false, imageData = '';
   const shapes = [];
   let draft = null, port = null, serial = 0, busy = false;
   let pointer = null;
@@ -133,10 +167,94 @@
   $('undo').onclick = () => { shapes.pop(); redraw(); };
   $('clear').onclick = () => { if (pointer === null) { shapes.length = 0; redraw(); } };
 
+  function updateButtons() {
+    $('send').disabled = !port || busy || (imageMode && !imageData);
+    $('reset').disabled = $('info').disabled = !port || busy;
+    $('file').disabled = busy;
+  }
+
+  function selectImage(enabled) {
+    if (pointer !== null) return;
+    imageMode = enabled;
+    $('image-tab').setAttribute('aria-pressed', String(enabled));
+    $('draw-tab').setAttribute('aria-pressed', String(!enabled));
+    $('image-tools').hidden = $('preview').hidden = !enabled;
+    $('draw-tools').hidden = board.hidden = enabled;
+    $('animation').hidden = !video || enabled;
+    $('send').textContent = enabled ? '发送图片到 Q1' : '显示到 Q1';
+    updateButtons();
+  }
+  $('image-tab').onclick = () => selectImage(true);
+  $('draw-tab').onclick = () => selectImage(false);
+
+  async function prepareImage(file) {
+    if (file.size > 2 * 1024 * 1024) throw new Error('图片文件不能超过 2 MiB。');
+    const header = String.fromCharCode(...new Uint8Array(await file.slice(0, 12).arrayBuffer()));
+    if (!/^(?:\x89PNG\r\n\x1a\n|\xff\xd8\xff|BM|RIFF[\s\S]{4}WEBP)/.test(header))
+      throw new Error('请选择 PNG、JPEG、WebP 或 BMP 图片。');
+    // Preview only the frame that will be sent. Keep metadata and the original file local.
+    const source = new Image();
+    const url = URL.createObjectURL(file);
+    try {
+      await new Promise((resolve, reject) => {
+        source.onload = resolve;
+        source.onerror = () => reject(new Error('无法读取图片，请检查文件内容。'));
+        source.src = url;
+      });
+      const w = source.naturalWidth, h = source.naturalHeight;
+      if (!w || !h || w * h > 4000000) throw new Error('图片不能超过 400 万像素。');
+      const frame = document.createElement('canvas');
+      // Core limits the entire JSON message to 40,000 characters. Preserve
+      // sharp text as PNG whenever possible, otherwise fit the preview as JPEG.
+      for (const width of [800, 600, 400, 200]) {
+        const height = width * 3 / 5;
+        const scale = Math.min(width / w, height / h);
+        frame.width = width; frame.height = height;
+        const paint = frame.getContext('2d', {alpha:false});
+        paint.drawImage(source, (width-w*scale)/2, (height-h*scale)/2, w*scale, h*scale);
+        const qualities = width === 800 ? [null, .9, .72, .52] : [.7, .5];
+        for (const q of qualities) {
+          const data = q === null ? frame.toDataURL() : frame.toDataURL('image/jpeg', q);
+          if (data.startsWith('data:image/') && data.length < 39000)
+            return {data, note: (q === null ? 'PNG 预览' : '已压缩为 JPEG') + ' · ' + width + ' × ' + height + ' · 点击发送后上传'};
+        }
+      }
+      throw new Error('图片仍超过工作台消息限制，请选择更简单的图片。');
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  $('file').onchange = async () => {
+    const file = $('file').files[0], hint = $('file-hint');
+    imageData = '';
+    $('picture').hidden = true;
+    $('picture').removeAttribute('src');
+    $('empty').hidden = false;
+    hint.classList.remove('error');
+    hint.textContent = file ? '正在本地处理图片…' : '请选择图片。';
+    updateButtons();
+    if (!file) return;
+    try {
+      const {data, note} = await prepareImage(file);
+      if ($('file').files[0] !== file) return;
+      imageData = data.split(',')[1];
+      $('picture').src = data;
+      $('picture').hidden = false;
+      $('empty').hidden = true;
+      hint.textContent = note;
+    } catch (error) {
+      if ($('file').files[0] !== file) return;
+      hint.textContent = error.message;
+      hint.classList.add('error');
+    }
+    updateButtons();
+  };
+
   function call(action, args={}) {
     return new Promise((resolve,reject) => {
       const id = String(++serial);
-      const timeout = setTimeout(() => { pending.delete(id); reject(new Error('响应超时，请查询请求状态。')); }, 25000);
+      const timeout = setTimeout(() => { pending.delete(id); reject(new Error('响应超时，未自动重发，请查询请求状态。')); }, 25000);
       pending.set(id,{resolve,reject,timeout});
       port.postMessage({id,method:'call',args:{action,...args}});
     });
@@ -145,30 +263,51 @@
   async function run(action,args) {
     if (!port || busy) return;
     busy = true;
-    for (const id of ['send','reset','info']) $(id).disabled = true;
+    updateButtons();
     $('status').textContent = '请求处理中…';
     try {
       const result = await call(action,args);
       const last = result.last_request;
       $('status').textContent = result.message || result.state || '已返回';
-      if (last) $('status').textContent += '\n最近请求：'+last.card+' / '+last.action+' / '+last.state;
+      if (last) {
+        $('status').textContent += '\n最近请求 ' + last.card + ' / ' + last.action + ' / ' + last.state;
+        if (last.message) $('status').textContent += '\n' + last.message;
+      }
+      const reply = last || result;
+      const fields = [];
+      if (reply.request_id != null) fields.push('请求 #' + reply.request_id);
+      for (const field of ['code', 'status', 'reason']) {
+        const value = reply['response_' + field];
+        if (value != null) fields.push(field + '=' + value);
+      }
+      if (fields.length) $('status').textContent += '\n' + fields.join(' · ');
       if (result.accepted === true) $('status').textContent += '\n请目视确认 Q1 屏幕效果。';
     } catch (error) {
       $('status').textContent = error.message;
     } finally {
       busy = false;
-      for (const id of ['send','reset','info']) $(id).disabled = false;
+      updateButtons();
     }
   }
 
   $('send').onclick = () => {
     if (pointer !== null) return;
+    const timing = {};
+    if (video) {
+      if (!$('duration').reportValidity()) return;
+      timing.duration_sec = $('duration').valueAsNumber;
+    }
+    if (imageMode) {
+      if (imageData) run('show_drawing',{image_base64:imageData, background:'#000000', ...timing});
+      return;
+    }
+    if (video) timing.animate = $('animate').checked;
     const drawing = JSON.stringify(shapes);
     // Leave room for JSON escaping and arguments within Core's 40000-character workbench limit.
-    if (new TextEncoder().encode(drawing).length > 33000) {
+    if (new TextEncoder().encode(drawing).length > 33000 || JSON.stringify(drawing).length > 39000) {
       $('status').textContent = '画板内容过多，请撤销一些笔画。'; return;
     }
-    run('draw',{drawing,background:$('background').value});
+    run('draw',{drawing,background:$('background').value,...timing});
   };
   $('reset').onclick = () => run('reset');
   $('info').onclick = () => run('info');

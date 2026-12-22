@@ -98,11 +98,12 @@ def speaking_requests(config):
     playback_spec(*idle)
     return speaking, idle
 
-def interpret_response(code, status, message, spec):
+def interpret_response(code, status, message, spec, *, reason=None):
     accepted = code == 0 and status == 1
     result = {"state": "accepted" if accepted else "rejected", "accepted": accepted,
               "playback_completed": None, "request_sent": True,
               "response_code": code, "response_status": status,
+              "response_reason": reason,
               "message": message or ("服务已接受播放请求；未确认屏幕播放完成" if accepted else "屏幕请求被拒绝")}
     if spec["type"] == "emotion":
         result.update(emotion=spec["emotion"], emotion_id=spec["emotion_ids"][0])
@@ -164,7 +165,7 @@ def expression_worker(domain, channel, stopping):
                             raise RuntimeError("表情服务返回空响应，播放结果未知")
                         common = response.header
                         result = interpret_response(common.header.code, common.status.value,
-                                                    common.message, spec)
+                                                    common.message, spec, reason=common.status.reason)
             except Exception as exc:
                 result = {"state": "error" if sent is False else "unknown", "request_sent": sent,
                           "accepted": False if sent is False else None,
@@ -341,10 +342,24 @@ class ExpressionCard:
                     "playback_completed": None, "message": "正在处理另一个屏幕请求"}
         try:
             if prepare is not None:
-                args = prepare()
-                spec = playback_spec(action, args)
+                try:
+                    args = prepare()
+                    spec = playback_spec(action, args)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    # The caller owns the lock here. An info query must not show
+                    # a previous success as the result of a failed transfer.
+                    failure = {"state": "error", "message": str(exc), "accepted": False,
+                               "request_sent": False, "playback_completed": None}
+                    self.last_request = {"card": origin, "action": requested_action or action, **failure}
+                    return failure
             stop_info = self.speech_effect.stop_status() if stop_query else None
-            result = ({**stop_info, "request_sent": False} if stop_info is not None else self._request(action, args))
+            if stop_info is not None:
+                result = {**stop_info, "request_sent": False}
+            elif prepare is not None and action == "play_video":
+                # Leave room in Core's 20 s workbench call for the 10 s preparation budget.
+                result = self._request(action, args, reply_timeout=CALL_TIMEOUT + 2)
+            else:
+                result = self._request(action, args)
             if action != "info":
                 self.last_request = {"card": origin, "action": requested_action or action, **result}
                 if self.speech_effect is not None:

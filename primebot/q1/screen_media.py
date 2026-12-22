@@ -1,4 +1,4 @@
-"""Render Q1 screen media and hand off temporary images to the robot over HTTP."""
+"""Render Q1 screen media for native image playback or a short local video."""
 import base64
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,9 +9,19 @@ import math
 import os
 from pathlib import Path
 import threading
+import time
 import uuid
 
 from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
+
+if __package__:
+    from .screen_fetch import fetch_picture
+    from .screen_transfer import ScreenTransfer
+    from .screen_video import FPS, encode_mp4
+else:
+    from screen_fetch import fetch_picture
+    from screen_transfer import ScreenTransfer
+    from screen_video import FPS, encode_mp4
 
 WIDTH, HEIGHT = 800, 480
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
@@ -85,14 +95,20 @@ def render_text(args, font_path):
     return png(image)
 
 
-def render_drawing(args, font_path):
+def drawing_shapes(args):
     raw = args.get("drawing")
     if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_DRAWING_BYTES:
         raise ValueError("drawing 须为不超过 36 KB 的 JSON 数组字符串")
-    shapes = json.loads(raw)
+    try:
+        shapes = json.loads(raw)
+    except RecursionError:
+        raise ValueError("drawing 嵌套层级过多") from None
     if not isinstance(shapes, list) or len(shapes) > 200:
         raise ValueError("drawing 须包含 0 至 200 个图元")
-    image = Image.new("RGB", (WIDTH, HEIGHT), color(args.get("background", "#000000")))
+    return shapes
+
+
+def paint_shapes(image, shapes, font_path):
     draw = ImageDraw.Draw(image)
     for shape in shapes:
         if not isinstance(shape, dict):
@@ -140,7 +156,58 @@ def render_drawing(args, font_path):
                       font=font(shape.get("font_size", 32), font_path), fill=ink)
         else:
             raise ValueError("图元类型须为 line、polyline、arrow、rectangle、circle 或 text")
+
+
+def render_drawing(args, font_path):
+    image = Image.new("RGB", (WIDTH, HEIGHT), color(args.get("background", "#000000")))
+    paint_shapes(image, drawing_shapes(args), font_path)
     return png(image)
+
+
+def partial_shape(shape, progress):
+    """Reveal a single validated primitive. Keep completed strokes on the canvas."""
+    def between(a, b, fraction):
+        return [round(x + (y - x) * fraction) for x, y in zip(a, b)]
+
+    kind = shape["type"]
+    if kind in ("line", "polyline", "arrow"):
+        points = shape["points"]
+        position = progress * (len(points) - 1)
+        i = min(int(position), len(points) - 2)
+        end = between(points[i], points[i + 1], position - i)
+        if kind == "arrow" and end == points[0]:
+            return None
+        return dict(shape, points=points[:i + 1] + [end])
+    if kind == "rectangle":
+        return dict(shape, end=between(shape["start"], shape["end"], progress))
+    if kind == "circle":
+        return dict(shape, radius=max(1, round(shape["radius"] * progress)))
+    return shape
+
+
+def drawing_frames(args, font_path, seconds):
+    shapes = drawing_shapes(args)
+    canvas = Image.new("RGB", (WIDTH, HEIGHT), color(args.get("background", "#000000")))
+    # Validate the entire scene before encoding. Hold the exact final frame.
+    final = canvas.copy()
+    paint_shapes(final, shapes, font_path)
+    finished = png(final)
+    count = FPS * seconds
+    moving = min(2 * count // 3, 100) if shapes else 0
+    painted = 0
+    for frame in range(moving):
+        progress = frame * len(shapes) / moving
+        index = int(progress)
+        if painted < index:
+            paint_shapes(canvas, shapes[painted:index], font_path)
+            painted = index
+        layer = canvas.copy()
+        stroke = partial_shape(shapes[index], progress - index)
+        if stroke:
+            paint_shapes(layer, [stroke], font_path)
+        yield png(layer)
+    for _ in range(count - moving):
+        yield finished
 
 
 def render_image(args):
@@ -148,15 +215,22 @@ def render_image(args):
     if not isinstance(raw, str) or len(raw) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
         raise ValueError("请输入不超过 2 MiB 的图片 Base64 数据")
     data = base64.b64decode(raw, validate=True)
+    return render_image_bytes(data, args)
+
+
+def render_image_bytes(data, args):
     if len(data) > MAX_IMAGE_BYTES:
         raise ValueError("图片不得超过 2 MiB")
-    with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP", "BMP"]) as src:
-        if src.width * src.height > MAX_IMAGE_PIXELS:
-            raise ValueError("图片不得超过 400 万像素")
-        image = ImageOps.contain(ImageOps.exif_transpose(src).convert("RGBA"), (WIDTH, HEIGHT))
-        background = Image.new("RGB", (WIDTH, HEIGHT), color(args.get("background", "#000000")))
-        background.paste(image, ((WIDTH - image.width) // 2, (HEIGHT - image.height) // 2), image)
-        return png(background)
+    try:
+        with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP", "BMP"]) as src:
+            if src.width * src.height > MAX_IMAGE_PIXELS:
+                raise ValueError("图片不得超过 400 万像素")
+            image = ImageOps.contain(ImageOps.exif_transpose(src).convert("RGBA"), (WIDTH, HEIGHT))
+    except (Image.DecompressionBombError, OSError, SyntaxError):
+        raise ValueError("无法读取图片，请检查格式、尺寸和文件是否完整") from None
+    background = Image.new("RGB", (WIDTH, HEIGHT), color(args.get("background", "#000000")))
+    background.paste(image, ((WIDTH - image.width) // 2, (HEIGHT - image.height) // 2), image)
+    return png(background)
 
 
 class TemporaryImages:
@@ -277,7 +351,7 @@ class TemporaryImages:
 
 
 class ScreenMediaCard:
-    """Media rendering and temporary PNGs atop the shared ExpressionCard screen service."""
+    """Prepare the media under the same screen lock as manual and speaking effects."""
 
     PREFIX = "screen_media"
 
@@ -286,6 +360,8 @@ class ScreenMediaCard:
         self.screen = screen
         self.images = TemporaryImages(config)
         self.font_path = config.get("font_path", FONT_PATH)
+        self.mode = os.environ.get("Q1_SCREEN_MODE") or config.get("mode", "image")
+        self.transfer = ScreenTransfer() if self.mode == "mp4" else None
 
     def get_tool(self):
         from common.vendor_runtime import action_schema, tool
@@ -320,9 +396,20 @@ class ScreenMediaCard:
                 '最多 200 个图元，[] 表示清空为背景色。')},
             "image_base64": {"type": "string", "description": "图片原始 Base64（不含 data: 前缀，解码后不超过 2 MiB）"},
         })
+        if self.transfer:
+            schema["properties"]["duration_sec"] = {
+                "type": "integer", "minimum": 1, "maximum": 10, "default": 5,
+                "description": "生成的视频时长（秒），只播放一次"}
+            schema["properties"]["animate"] = {
+                "type": "boolean", "default": False, "description": "按绘制顺序逐笔播放图元"}
+            schema["properties"]["path"]["description"] = (
+                "视频使用 Q1 本机 MP4 绝对路径。图片使用 /home/user/motus_screen/ 下的图片或允许来源的 URL")
+            for name in ("show_text", "draw", "show_drawing", "show_image"):
+                schema["x-action-params"][name]["params"].append("duration_sec")
+            schema["x-action-params"]["draw"]["params"].append("animate")
         schema["x-workbench"] = {"protocol": PROTOCOL, "kind": "screen-drawing",
                                  "title": "Q1 临时画板", "entry": "ui",
-                                 "actions": ["info", "draw", "reset", "stop"]}
+                                 "actions": ["info", "draw", "show_drawing", "reset", "stop"]}
         for internal in ("ui", "stop"):
             schema["x-action-params"].pop(internal)
         for action, key in (("show_image", "path"), ("play_video", "path"), ("show_text", "text"),
@@ -336,28 +423,57 @@ class ScreenMediaCard:
 
     def stop(self):
         self.images.stop()
+        if self.transfer:
+            self.transfer.stop()
+
+    def _prepare(self, action, args):
+        deadline = time.monotonic() + 10
+        if self.mode not in ("image", "mp4"):
+            raise ValueError("Q1_SCREEN_MODE 须为 image 或 mp4")
+        seconds = integer(args.get("duration_sec", 5), 1, 10, "duration_sec") if self.transfer else None
+        frames = None
+        if action == "show_text":
+            data = render_text(args, self.font_path)
+        elif action == "draw":
+            animate = args.get("animate", False) if self.transfer else False
+            if not isinstance(animate, bool):
+                raise ValueError("animate 必须是布尔值")
+            if animate and self.transfer:
+                frames = drawing_frames(args, self.font_path, seconds)
+                data = None
+            else:
+                data = render_drawing(args, self.font_path)
+        elif action == "show_image":
+            path = args.get("path")
+            if not isinstance(path, str) or not 1 <= len(path) <= 4096:
+                raise ValueError("请输入有效的图片路径")
+            raw = (self.transfer.read_picture(path, MAX_IMAGE_BYTES, deadline)
+                   if path.startswith("/") else fetch_picture(path, MAX_IMAGE_BYTES, deadline))
+            data = render_image_bytes(raw, args)
+        else:
+            data = render_image(args)
+        if not self.transfer:
+            return {"path": self.images.publish(data)}
+        clip = encode_mp4(data, seconds, frames=frames, deadline=deadline)
+        remote = self.transfer.publish(clip, deadline)
+        if time.monotonic() >= deadline:
+            raise RuntimeError("屏幕视频准备超时，未发送播放请求")
+        return {"path": remote, "loop_count": 1}
 
     def dispatch(self, action, args):
         if action in ("start", "stop"):
             return {"state": "ready" if action == "start" else "idle", "request_sent": False}
         if action == "ui":
-            return {"protocol": PROTOCOL, "html": Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")}
+            html = Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")
+            return {"protocol": PROTOCOL, "html": html.replace("__Q1_SCREEN_MODE__", "mp4" if self.transfer else "image")}
         try:
-            if action in ("info", "show_image", "play_video", "reset"):
+            if action in ("info", "play_video", "reset") or (action == "show_image" and self.mode == "image"):
                 return self.screen.submit(action, args, self.PREFIX)
-            if action not in ("show_text", "draw", "show_drawing"):
+            if action not in ("show_text", "draw", "show_drawing", "show_image"):
                 return None
 
-            def prepare():
-                if action == "show_text":
-                    data = render_text(args, self.font_path)
-                elif action == "draw":
-                    data = render_drawing(args, self.font_path)
-                else:
-                    data = render_image(args)
-                return {"path": self.images.publish(data)}
-
-            result = self.screen.submit("show_image", {}, self.PREFIX, requested_action=action, prepare=prepare)
+            result = self.screen.submit("play_video" if self.transfer else "show_image", {}, self.PREFIX,
+                                        requested_action=action, prepare=lambda: self._prepare(action, args))
             return {**result, "requested_action": action}
         except (ValueError, OSError, RuntimeError, Image.DecompressionBombError) as exc:
             return {"state": "error", "accepted": False, "request_sent": False,

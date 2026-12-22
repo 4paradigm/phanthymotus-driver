@@ -1,0 +1,16 @@
+# Optional overlay for Q1 firmware without native image mode.
+# The base service remains unchanged when this file is omitted.
+services:
+  primebot-q1:
+    environment:
+      Q1_SCREEN_MODE: mp4
+      Q1_SCREEN_SFTP_USER: "${Q1_SCREEN_SFTP_USER:-motus_screen}"
+      Q1_SCREEN_SFTP_DIR: "${Q1_SCREEN_SFTP_DIR:-/home/user/motus_screen}"
+      Q1_SCREEN_IMAGE_ORIGINS: "${Q1_SCREEN_IMAGE_ORIGINS:-}"
+    volumes:
+      - type: bind
+        source: "${Q1_SCREEN_AUTH_DIR:?Set the absolute path to the dedicated media identity directory}"
+        target: /run/q1-screen
+        read_only: true
+        bind:
+          create_host_path: false

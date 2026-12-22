@@ -50,6 +50,25 @@ class DeployContract(unittest.TestCase):
         self.assertNotIn('pid: host', service)
         self.assertNotIn('/tmp:/tmp', service)
 
+    def test_video_overlay_is_opt_in_and_mounts_only_a_read_only_identity_directory(self):
+        import yaml
+        doc = yaml.safe_load((HERE / "deploy" / "compose.screen-mp4.yaml").read_text())
+        service = doc["services"]["primebot-q1"]
+        self.assertEqual(service["environment"]["Q1_SCREEN_MODE"], "mp4")
+        mount, = service["volumes"]
+        self.assertTrue(mount["read_only"])
+        self.assertFalse(mount["bind"]["create_host_path"])
+        self.assertIn("Q1_SCREEN_AUTH_DIR:?", mount["source"])
+        self.assertEqual(mount["target"], "/run/q1-screen")
+        for fragment in ("service.yml", "compose.jetson.yaml"):
+            base = (HERE / "deploy" / fragment).read_text()
+            self.assertNotIn("Q1_SCREEN_AUTH_DIR", base)
+            self.assertNotIn("Q1_SCREEN_MODE", base)
+        dockerfile = (HERE / "Dockerfile").read_text()
+        self.assertIn("COPY deploy/compose.screen-mp4.yaml /deploy/", dockerfile)
+        for name in ("openssh-client", "prlimit", "libx264"):
+            self.assertIn(name, dockerfile)
+
     def test_dockerfile_keeps_asserting_the_microphone_dependency(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         self.assertIn('from audio_msgs.msg import AudioChunk', dockerfile)
@@ -58,7 +77,8 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / 'Dockerfile').read_text().replace('\\\n', ' ')
         copy_lines = ' '.join(line for line in dockerfile.splitlines() if line.startswith('COPY '))
         for module in ('main.py', 'deploy/jetson_main.py', 'speech_face.py',
-                       'expression.py', 'screen_media.py', 'screen_media.html', 'tts.py'):
+                       'expression.py', 'screen_media.py', 'screen_media.html',
+                       'screen_video.py', 'screen_transfer.py', 'screen_fetch.py', 'tts.py'):
             self.assertIn(module, copy_lines.split())
         import_check = next(line for line in dockerfile.splitlines()
                             if 'import main, jetson_main' in line)

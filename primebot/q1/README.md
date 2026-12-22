@@ -662,14 +662,21 @@ The [official Q1 SDK service definition](https://github.com/PrimebotTech/primebo
 documents the three playback modes, device-local file paths, HTTP(S) image
 URLs and nonpositive repeat counts for continuous playback. Its
 [Python example](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/examples/python/play_emotion.py)
-also uses the `image` and `file` modes. Actual firmware behavior on the Q1
-Explorer still needs the physical display checks below.
+also uses the `image` and `file` modes. Check the installed firmware's
+`PlayEmotion.srv`. The v1.0.0.4 definition inspected on a Q1 Explorer lists
+only `emotion` and `file`. Use the [MP4 option](#mp4-compatibility-mode)
+on these devices. The driver never probes the screen or retries a rejected
+image as a video automatically.
 
 For every play request, `accepted=true` means the vendor service admitted the
 request. The SDK has no screen readback or playback-completion notification.
 `playback_completed` remains null; a lost response gives unknown status without
 automatic retry. The local `request_id`, when available, links a reply to
-`info.last_request`. Both cards query service readiness through the shared
+`info.last_request`. When PlayEmotion replies, `response_code` is the framework
+code, `response_status` is the vendor's `status.value`, and `response_reason`
+is its separate `status.reason`. Only use the SDK reason table for that last
+field. A zero reason does not override a failure code or status.
+Both cards query service readiness through the shared
 worker and return its busy/status snapshot; the query leaves screen contents
 in place. Invalid inputs to the existing expression actions retain their
 MCP validation error contract, while screen_media reports errors in its
@@ -703,9 +710,12 @@ and 4 million source pixels. The image is fitted with preserved aspect ratio.
 
 In a Core version supporting `motus.workbench/1`, select `ui` on the card and
 execute to open the 800×480 drawing board. Use a mouse or touch to draw freehand
-or add shapes, then click **显示到 Q1**. Each explicit display action renders a
-new PNG. The board also provides undo, clearing, reset and request status. Drawing
-locally does not send requests until **显示到 Q1** is clicked.
+or add shapes, then click **显示到 Q1**. You can also choose a local picture
+and inspect its preview before sending. The browser fits the image to the
+display and may reduce resolution or use JPEG to fit Core's 40,000-character
+message limit. The preview shows the version sent. Switching back preserves
+the drawing. The board also provides undo, clearing, reset and request status.
+Editing a drawing or choosing a picture never starts playback.
 The workbench declares `info` and `stop` alongside the drawing actions. The
 `ui` response contains the `motus.workbench/1` protocol and HTML, and `info`
 reports a Boolean `busy` field for Core's close check.
@@ -713,9 +723,9 @@ reports a Boolean `busy` field for Core's close check.
 Use a direct MCP call with a string for multiline text or the literal strings
 `true` and `false` if the generic canvas field trims or coerces those values.
 
-### Image delivery
+### Native image delivery
 
-The original PlayEmotion protocol accepts image URLs but only local video paths.
+The default `image` mode needs firmware with native image support.
 A container path is valid only if the Q1 firmware process can see that same
 path. For generated text, vector drawings and supplied images, the driver renders
 PNG in memory and lazily starts a small HTTP server bound to the local IPv4
@@ -734,15 +744,80 @@ address reachable over its network. User-supplied image URLs are fetched by
 the Q1 firmware; use image URLs intended for the robot to access.
 When an explicit `Q1_FASTDDS_PROFILE` bypasses the SDK's wired-link discovery,
 configure `screen_media.image_host` if automatic image-address detection fails.
-The service does not transfer MP4
-files: prepare video on a path available to the vendor firmware.
+In either mode, `play_video` passes a prepared Q1-local path and the specified
+loop count directly to the player. It never uploads or removes that file.
+
+### MP4 compatibility mode
+
+Set `Q1_SCREEN_MODE=mp4` at deployment or set `screen_media.mode` to `mp4` in
+the driver configuration. A nonempty environment value takes precedence.
+For `show_text`, `draw`, `show_drawing` and `show_image`, the driver renders
+the content, encodes a silent H.264 clip at 800×480 and 25 fps, transfers it
+over SFTP and requests `PlayEmotion(type="file", loop_count=1)`. The driver
+does not open the PNG listener in this mode.
+
+These actions accept an integer `duration_sec` of 1–10 seconds (default 5).
+Set `animate=true` on `draw` or select **逐笔绘制** on the board to reveal
+the strokes in order and hold the final picture. This plays a rendered
+recording after submission. It does not stream live pen coordinates.
+
+```json
+{"action":"draw","duration_sec":4,"animate":true,"drawing":"[{\"type\":\"arrow\",\"points\":[[140,240],[660,240]],\"width\":18,\"color\":\"#50fad8\"}]"}
+```
+
+The device administrator provisions an SFTP-only identity for the driver.
+The player must be able to read the media directory on the Q1. A successful
+manual SSH transfer alone does not establish SFTP availability.
+
+| Deployment setting | Meaning |
+| --- | --- |
+| `Q1_ROBOT_IP` | Q1 board IPv4 on the driver's network. The same address identifies the SFTP host on port 22. |
+| `Q1_SCREEN_SFTP_USER` | Dedicated account, default `motus_screen`. Restrict access on the server to the media directory. Disable shell access and forwarding. |
+| `Q1_SCREEN_SFTP_DIR` | Existing directory as seen by SFTP, default `/home/user/motus_screen`. A chroot may expose it as `/media`. Both must map to the player's `/home/user/motus_screen`. |
+| `Q1_SCREEN_AUTH_DIR` | Absolute host directory mounted read-only at `/run/q1-screen` by the Compose overlay. Provide only `id_ed25519` and `known_hosts`. |
+| `Q1_SCREEN_IMAGE_ORIGINS` | Comma-separated trusted origins, e.g. `https://media.example.org`. Defaults to no network fetches. Match scheme, host and explicit port exactly. Redirects are refused. |
+
+Use a private key readable only by the driver account (mode 0600) and a
+verified host key for the numeric board address. Keep personal keys out of
+the container. Keep credentials out of source, images, canvas data and logs.
+Restrict writers to trusted provisioning and the driver. The account needs
+directory listing, read, write, chmod, rename and removal within this area.
+See the OpenSSH [SFTP commands](https://man.openbsd.org/sftp.1) and
+[server restrictions](https://man.openbsd.org/sshd_config.5#ForceCommand).
+
+Apply [compose.screen-mp4.yaml](deploy/compose.screen-mp4.yaml) to the
+existing Compose project for `primebot-q1`. The image also includes it at
+`/deploy/compose.screen-mp4.yaml`. Dashboard `service.yml` is a fragment
+and needs the generated project's top-level `services` mapping. For the
+standalone Jetson configuration, validate the merged settings offline with
+`Q1_IMAGE`, `Q1_MODEL_DIR` and `Q1_SCREEN_AUTH_DIR` set.
+
+```bash
+docker compose -f deploy/compose.jetson.yaml -f deploy/compose.screen-mp4.yaml config --quiet
+```
+
+For `show_image`, use a regular picture directly in `/home/user/motus_screen/`
+with a simple ASCII filename, or an approved HTTP(S) image URL. Both use the
+2 MiB and 4-million-pixel limits. Network downloads have a 4-second limit.
+Workbench uploads require no external image server.
+
+Preparation has a 10-second budget. Each generated clip is limited to 4 MiB.
+The driver uploads a unique `.part`, compares its contents byte-for-byte,
+then renames it to `.mp4`. Failed preparation leaves `request_sent=false`.
+A lost reply after submission remains `unknown` and never triggers a retry.
+Query `info.last_request` and check the display before sending another request.
+Reserve filenames matching `motus-<10-digit timestamp>-<32 lowercase hex digits>.part`
+or `.mp4` for the driver. It keeps at most 16 such files, removing regular
+files at least 120 seconds old before uploads and after 135 seconds of idle
+time. Shutdown cancels the idle timer. The next upload cleans up old files
+after a restart. User media should use other filenames.
 
 ### Offline and hardware verification
 
 From the driver repository root, run:
 
 ```bash
-python -m unittest discover -s primebot/q1/tests -p 'test_screen_media.py' -v
+python -m unittest discover -s primebot/q1/tests -p 'test_screen*.py' -v
 python -m unittest discover -s primebot/q1/tests -p 'test_expression.py' -v
 python -m unittest discover -s primebot/q1/tests -p 'test_speech_face.py' -v
 python -m unittest discover -s primebot/q1/tests -p 'test_integration.py' -v
@@ -759,6 +834,10 @@ The screen tests render actual PNGs, fetch them over local HTTP, verify shared
 request serialization, exercise error paths, and inspect the vendor request
 using a simulated ROS service. They do not confirm the firmware's physical output.
 For Linux tests install `fonts-wqy-microhei` so the configured font is available.
+Optional local tests use FFmpeg with libx264, ffprobe, prlimit and OpenSSH.
+Set `Q1_TEST_SFTP_SERVER` to the absolute path to the local `sftp-server`
+executable to test transfer over local pipes without credentials or a device.
+Set `CHROME_BINARY` to a local Chromium executable for the workbench test.
 The speaking arbiter and native TTS hook delivery tests use simulated events
 and mocked transport. They can check stale traces, duplicate events, terminal
 cleanup and manual ownership without starting the robot or Agent Core.
@@ -781,7 +860,10 @@ for each case:
 3. Chinese/English text and a second text update, then every vector type in a
    single drawing. Confirm position, color, text, dimensions and replacing content.
 4. A supplied Base64 drawing and mouse/touch workbench drawing, including clear
-   and redraw. Check that the vendor actually fetches the unique PNG URLs.
+   and redraw. In native mode, check that the vendor fetches the unique PNG URLs.
+   In MP4 mode, verify a local picture preview, a static greeting, a progressive
+   drawing and automatic cleanup on the board. Confirm both the visible clip
+   and the screen behavior after it ends.
 5. Switch between both cards during playback and submit concurrent requests.
    Confirm busy handling, no duplicate vendor requests, and visible calm reset.
 6. Invalid input, unreachable image URL, unreadable Q1-local MP4, and service

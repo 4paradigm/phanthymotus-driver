@@ -39,7 +39,7 @@ class ScreenMediaTests(unittest.TestCase):
         environment = patch.dict(os.environ)
         environment.start()
         self.addCleanup(environment.stop)
-        for name in ("Q1_ROBOT_IP", "Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT"):
+        for name in ("Q1_ROBOT_IP", "Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT", "Q1_SCREEN_MODE"):
             os.environ.pop(name, None)
         self.screen = ExpressionCard.__new__(ExpressionCard)
         self.screen.lock = threading.Lock()
@@ -233,9 +233,9 @@ class ScreenMediaTests(unittest.TestCase):
         for name in ("screen_media.py", "screen_media.html", "python3-pil", "fonts-wqy-microhei"):
             self.assertIn(name,docker)
 
-    def run_worker(self, future):
-        spec_args = {"path":"/opt/demo.mp4","loop_count":3}
-        command = {"id": 123, "action": "play_video", "spec": playback_spec("play_video", spec_args)}
+    def run_worker(self, future, action="play_video", path="/opt/demo.mp4"):
+        spec_args = {"path": path, "loop_count": 3}
+        command = {"id": 123, "action": action, "spec": playback_spec(action, spec_args)}
         stopping = threading.Event()
         channel = Mock()
         channel.poll.return_value = True
@@ -259,7 +259,7 @@ class ScreenMediaTests(unittest.TestCase):
     def test_worker_populates_vendor_request(self):
         future = Mock()
         future.done.return_value = True
-        future.result.return_value = NS(header=NS(header=NS(code=0),status=NS(value=1),message=""))
+        future.result.return_value = NS(header=NS(header=NS(code=0),status=NS(value=1, reason=0),message=""))
         request, response, client = self.run_worker(future)
         self.assertEqual(request.type,"file")
         self.assertEqual(request.file_paths,["/opt/demo.mp4"])
@@ -268,6 +268,21 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertEqual(request.loop_count,3)
         self.assertEqual(response["id"],123)
         self.assertTrue(response["accepted"])
+        self.assertEqual(response["response_reason"], 0)
+        client.call_async.assert_called_once_with(request)
+
+    def test_image_rejection_keeps_vendor_reason_separate_from_code(self):
+        future = Mock()
+        future.done.return_value = True
+        future.result.return_value = NS(header=NS(header=NS(code=5), status=NS(value=2, reason=26), message=""))
+        request, response, client = self.run_worker(future, "show_image", "http://127.0.0.1/test.png")
+        self.assertEqual(request.type, "image")
+        self.assertEqual(response["state"], "rejected")
+        self.assertEqual(response["response_code"], 5)
+        self.assertEqual(response["response_status"], 2)
+        self.assertEqual(response["response_reason"], 26)
+        self.assertFalse(response["accepted"])
+        self.assertIsNone(response["playback_completed"])
         client.call_async.assert_called_once_with(request)
 
     def test_worker_timeout_is_unknown_and_not_retried(self):
