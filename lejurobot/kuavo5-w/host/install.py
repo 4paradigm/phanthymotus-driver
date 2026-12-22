@@ -46,9 +46,14 @@ def main():
             for path in package.rglob('*.py'))
         shutil.copytree(package, root / 'ros1_messages/kuavo_msgs', dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    here = Path(__file__).resolve()
+    repo_logsafe = here.parents[3] / 'common' / 'logsafe.py' if len(here.parents) > 3 else None
     for name in ('rosbridge_loopback.py', 'rosbridge.launch', 'battery_relay.py', 'logsafe.py', 'runtime_manager.py',
                  'head_camera.launch', 'head_jpeg.py', 'head_depth.py', 'rgbd_geometry.py', 'head_imu.py', 'head_rgbd.py', 'body_mount.py'):
-        shutil.copyfile(Path(__file__).parent / name, root / name)
+        src = here.parent / name
+        if not src.is_file() and name == 'logsafe.py' and repo_logsafe and repo_logsafe.is_file():
+            src = repo_logsafe
+        shutil.copyfile(src, root / name)
         (root / name).chmod(0o644)
     config = Path('/opt/phanthy-motus/drivers/lejurobot-kuavo5-w/config.yaml')
     config.parent.mkdir(parents=True, exist_ok=True)

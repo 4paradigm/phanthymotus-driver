@@ -110,29 +110,6 @@ def interpolate(samples, stamp_ns):
     raise ValueError('capture has no bracketing measured joints within 50ms')
 
 
-def planar_mount_from_transform(x, y, z, qx, qy, qz, qw, max_tilt_rad=0.05):
-    """Extract a verified 2D planar `(x, y, yaw)` mount from a 3D rigid transform."""
-    vals = [x, y, z, qx, qy, qz, qw]
-    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in vals):
-        raise ValueError('non-finite laser transform')
-    x, y, z, qx, qy, qz, qw = (float(v) for v in vals)
-    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-    if abs(norm - 1.0) > 1e-3:
-        raise ValueError('non-unit laser transform quaternion')
-    qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
-    sinr_cosp = 2.0 * (qw * qx + qy * qz)
-    cosr_cosp = 1.0 - 2.0 * (qx * qx + qy * qy)
-    roll = math.atan2(sinr_cosp, cosr_cosp)
-    sinp = max(-1.0, min(1.0, 2.0 * (qw * qy - qz * qx)))
-    pitch = math.asin(sinp)
-    if abs(roll) > max_tilt_rad or abs(pitch) > max_tilt_rad:
-        raise ValueError('laser transform is not planar')
-    siny_cosp = 2.0 * (qw * qz + qx * qy)
-    cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz)
-    yaw = math.atan2(siny_cosp, cosy_cosp)
-    return {'x': x, 'y': y, 'yaw': yaw}
-
-
 class BodyMount:
     def __init__(self):
         import rospy
@@ -150,11 +127,8 @@ class BodyMount:
         self.conflict = False
         self.epoch = uuid.uuid4().hex
         self.last_tf = 0
-        self.buffer = tf2_ros.Buffer()
-        self.listener = tf2_ros.TransformListener(self.buffer)
         self.broadcaster = tf2_ros.TransformBroadcaster()
         self.publisher = rospy.Publisher('/motus/kuavo5w/body_mount', String, queue_size=4)
-        self.laser_publisher = rospy.Publisher('/motus/kuavo5w/laser_mount', String, queue_size=2, latch=True)
         self.subs = [rospy.Subscriber('/tf', TFMessage, self.check_authority, queue_size=20),
                      rospy.Subscriber('/tf_static', TFMessage, self.check_authority, queue_size=20)]
         self.joint_sub = None
@@ -186,27 +160,6 @@ class BodyMount:
         except Exception as e:
             with self.lock:
                 self.model, self.reason = None, str(e)[:250]
-        self.publish_laser_mount()
-
-    def publish_laser_mount(self):
-        r = self.rospy
-        packet = dict(schema='motus.scan_mount/1', parent_frame='base_link', child_frame='laser',
-                      status='unavailable', reason='missing_laser_tf')
-        try:
-            tf = self.buffer.lookup_transform('base_link', 'laser', r.Time(0), r.Duration(0))
-            t = tf.transform
-            planar = planar_mount_from_transform(
-                t.translation.x, t.translation.y, t.translation.z,
-                t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w,
-            )
-            packet.update(
-                status='available',
-                reason=None,
-                mount_to_base={**planar, 'source': 'chassis_sdk'},
-            )
-        except Exception as e:
-            packet.update(status='unavailable', reason=str(e)[:250])
-        self.laser_publisher.publish(self.String(data=json.dumps(packet, allow_nan=False)))
 
     def check_authority(self, msg):
         if getattr(msg, '_connection_header', {}).get('callerid') == self.rospy.get_name():

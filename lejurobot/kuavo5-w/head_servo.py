@@ -103,7 +103,6 @@ def build_descriptor(
         'limits': {
             'lower': [0.0, 0.0, 0.0, 0.0, -max_wy, -max_wz],
             'upper': [0.0, 0.0, 0.0, 0.0, max_wy, max_wz],
-            'min_magnitude': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             'max_delta_per_step': [step, step, step, step, step, step],
             'zero_immediate': True,
         },
