@@ -480,9 +480,15 @@ class HeadBodyMountSource:
                 and leg is not None
                 and waist is not None
             ):
-                fk_torso_pitch = math.asin(max(-1.0, min(1.0, -matrix[2][2])))
+                # Rotate camera optical +Z (column 2 of T_torso_cam) into gravity-aligned world
+                # frame via R_y(torso_pitch) so combined torso pitch + head yaw projects accurately
+                # onto camera roll vs pitch instead of adding torso_pitch as a scalar.
                 torso_pitch = waist[32] + leg[51]
-                expected_gravity_pitch = fk_torso_pitch + torso_pitch
+                z_world_z = (
+                    -math.sin(torso_pitch) * matrix[0][2]
+                    + math.cos(torso_pitch) * matrix[2][2]
+                )
+                expected_gravity_pitch = math.asin(max(-1.0, min(1.0, -z_world_z)))
                 if abs(expected_gravity_pitch - imu_pitch) > _MAX_IMU_PITCH_DIFF_RAD:
                     reason = (
                         f"torso FK pitch ({math.degrees(expected_gravity_pitch):.1f} deg) disagrees with "

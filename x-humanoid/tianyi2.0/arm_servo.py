@@ -102,8 +102,11 @@ def build_descriptor(
     """Build and validate Tianyi 2.0's 14-DoF arms-only `motus.control/1` descriptor."""
     lower, upper = _arm_limits_rad()
     max_vel = [float(arm_speed)] * DOF
-    period = 1.0 / float(expected_hz)
-    max_delta = [round(v * period, 6) for v in max_vel]
+    # Size max_delta_per_step from MAX_HZ (floored to 1e-6) so step-clamped frames
+    # never violate max_velocity under integer-ms timer jitter (e.g. 33 ms at 30 Hz)
+    # or up to MAX_HZ (50 Hz).
+    step_period = 1.0 / float(max(MAX_HZ, expected_hz))
+    max_delta = [math.floor((v * step_period) * 1e6) / 1e6 for v in max_vel]
 
     raw = {
         "control_interface": "motus.control/1",
@@ -337,6 +340,7 @@ class TianyiArmServoPlugin:
         with self._lock:
             urdf_node = self._urdf_node
             self._urdf_node = None
+            self._urdf_pub.reset()
         if urdf_node is not None:
             try:
                 if self._ros2 is not None and getattr(self._ros2, "executor_core", None) is not None:
@@ -347,7 +351,6 @@ class TianyiArmServoPlugin:
                 urdf_node.destroy_node()
             except Exception:
                 pass
-        self._urdf_pub.reset()
 
     def _ensure_urdf_published(self) -> bool:
         """Lazily create a persistent domain-42 node and publish latched URDF once."""
@@ -394,42 +397,74 @@ class TianyiArmServoPlugin:
         return {"state": "error", "error": f"Unknown action: {action}"}
 
     def _config(self, args: dict) -> dict:
+        # 1. Validate ALL arguments up front before mutating any state.
+        new_dry_run: bool | None = None
+        if "dry_run" in args and args["dry_run"] is not None:
+            val = args["dry_run"]
+            if type(val) is not bool:
+                return {"state": "error", "error": "dry_run must be boolean"}
+            new_dry_run = val
+
+        new_speed: float | None = None
+        if "arm_speed" in args and args["arm_speed"] is not None:
+            try:
+                if type(args["arm_speed"]) is bool:
+                    raise TypeError("bool")
+                spd = float(args["arm_speed"])
+            except (TypeError, ValueError):
+                return {"state": "error", "error": f"invalid arm_speed: {args['arm_speed']!r}"}
+            if not math.isfinite(spd) or not ARM_SPEED_RANGE[0] <= spd <= ARM_SPEED_RANGE[1]:
+                return {
+                    "state": "error",
+                    "error": f"arm_speed must be in [{ARM_SPEED_RANGE[0]}, {ARM_SPEED_RANGE[1]}] rad/s",
+                }
+            new_speed = spd
+
+        # 2. Enforce lock order `_sink_lock -> _lock` (never acquire `_sink_lock` inside `_lock`).
         updated = {}
-        with self._lock:
-            if "dry_run" in args and args["dry_run"] is not None:
-                val = args["dry_run"]
-                if type(val) is not bool:
-                    return {"state": "error", "error": "dry_run must be boolean"}
-                if val is False and self._running:
-                    pre_safety = self._safety_problem(require_fresh=False)
-                    if pre_safety:
-                        return {"state": "error", "error": pre_safety}
-                self._dry_run = val
-                updated["dry_run"] = val
-            if "arm_speed" in args and args["arm_speed"] is not None:
-                try:
-                    spd = float(args["arm_speed"])
-                except (TypeError, ValueError):
-                    return {"state": "error", "error": f"invalid arm_speed: {args['arm_speed']!r}"}
-                if not math.isfinite(spd) or not ARM_SPEED_RANGE[0] <= spd <= ARM_SPEED_RANGE[1]:
-                    return {
-                        "state": "error",
-                        "error": f"arm_speed must be in [{ARM_SPEED_RANGE[0]}, {ARM_SPEED_RANGE[1]}] rad/s",
-                    }
-                self._arm_speed = spd
-                updated["arm_speed"] = spd
-                self._descriptor_raw = build_descriptor(
+        with self._sink_lock:
+            with self._lock:
+                running = self._running
+                was_dry_run = self._dry_run
+                sink = self._sink
+
+            # Transitioning dry_run True -> False while running must pass safety check and
+            # re-anchor ControlSink to fresh measured arm joints so dry-run commands cannot
+            # walk the slew baseline away from the stationary physical arm.
+            if new_dry_run is False and running:
+                pre_safety = self._safety_problem(require_fresh=False)
+                if pre_safety:
+                    return {"state": "error", "error": pre_safety}
+                if was_dry_run and sink is not None:
+                    measured = self._fresh_measured_arm_pose()
+                    if measured is not None:
+                        sink.rebase(measured[0] + measured[1])
+                    else:
+                        # No live arm pose yet: clear dry-run baseline so first live frame
+                        # waits for fresh telemetry and rebases before applying.
+                        sink.reset()
+
+            new_desc_raw = None
+            new_desc = None
+            if new_speed is not None:
+                new_desc_raw = build_descriptor(
                     expected_hz=self._expected_hz,
-                    arm_speed=self._arm_speed,
+                    arm_speed=new_speed,
                     urdf_topic=self._urdf_topic,
                 )
-                self._descriptor = parse_descriptor(self._descriptor_raw)
-                sink = self._sink
-            else:
-                sink = None
-        if sink is not None:
-            with self._sink_lock:
-                sink.reconfigure(self._descriptor)
+                new_desc = parse_descriptor(new_desc_raw)
+                if sink is not None:
+                    sink.reconfigure(new_desc)
+
+            with self._lock:
+                if new_dry_run is not None:
+                    self._dry_run = new_dry_run
+                    updated["dry_run"] = new_dry_run
+                if new_speed is not None:
+                    self._arm_speed = new_speed
+                    self._descriptor_raw = new_desc_raw
+                    self._descriptor = new_desc
+                    updated["arm_speed"] = new_speed
         return {"status": "ok", "updated": updated, **self._info()}
 
     def _start_stream(self, args: dict) -> dict:
@@ -448,6 +483,27 @@ class TianyiArmServoPlugin:
                 "error": f"input_topic 必须是绝对 ROS 话题路径（以 '/' 开头），收到 {topic!r}",
             }
 
+        # Validate optional dry_run & arm_speed BEFORE any state mutation.
+        arg_dry_run: bool | None = None
+        if "dry_run" in args and args["dry_run"] is not None:
+            if type(args["dry_run"]) is not bool:
+                return {"state": "error", "error": "dry_run must be boolean"}
+            arg_dry_run = args["dry_run"]
+        arg_speed: float | None = None
+        if "arm_speed" in args and args["arm_speed"] is not None:
+            try:
+                if type(args["arm_speed"]) is bool:
+                    raise TypeError("bool")
+                spd = float(args["arm_speed"])
+            except (TypeError, ValueError):
+                return {"state": "error", "error": f"invalid arm_speed: {args['arm_speed']!r}"}
+            if not math.isfinite(spd) or not ARM_SPEED_RANGE[0] <= spd <= ARM_SPEED_RANGE[1]:
+                return {
+                    "state": "error",
+                    "error": f"arm_speed must be in [{ARM_SPEED_RANGE[0]}, {ARM_SPEED_RANGE[1]}] rad/s",
+                }
+            arg_speed = spd
+
         self._ensure_urdf_published()
 
         if self._conflict is not None:
@@ -455,34 +511,49 @@ class TianyiArmServoPlugin:
             if problem:
                 return {"state": "error", "error": str(problem)}
 
-        effective_dry_run = args["dry_run"] if ("dry_run" in args and type(args["dry_run"]) is bool) else self._dry_run
+        effective_dry_run = arg_dry_run if arg_dry_run is not None else self._dry_run
         if not effective_dry_run:
             pre_safety = self._safety_problem(require_fresh=False)
             if pre_safety:
                 return {"state": "error", "error": pre_safety}
 
+        delegate_config = False
+        delegate_info = False
         with self._lock:
             if self._running:
                 if topic == self._input_topic:
-                    # Idempotent same-topic start may apply live dry_run / arm_speed updates
-                    # in place via ControlSink.reconfigure() (matching PR #790 head_servo).
-                    if any(k in args for k in ("dry_run", "arm_speed")):
-                        return self._config(args)
-                    return self._info()
-                return {"state": "error", "error": "arm_servo 正在运行，切换 input_topic 前请先 stop"}
+                    if arg_dry_run is not None or arg_speed is not None:
+                        delegate_config = True
+                    else:
+                        delegate_info = True
+                else:
+                    return {"state": "error", "error": "arm_servo 正在运行，切换 input_topic 前请先 stop"}
+            else:
+                if arg_dry_run is not None:
+                    self._dry_run = arg_dry_run
+                if arg_speed is not None:
+                    self._arm_speed = arg_speed
+                    self._descriptor_raw = build_descriptor(
+                        expected_hz=self._expected_hz,
+                        arm_speed=self._arm_speed,
+                        urdf_topic=self._urdf_topic,
+                    )
+                    self._descriptor = parse_descriptor(self._descriptor_raw)
 
-            if "dry_run" in args and type(args["dry_run"]) is bool:
-                self._dry_run = args["dry_run"]
-            if "arm_speed" in args and args["arm_speed"] is not None:
-                cfg_res = self._config({"arm_speed": args["arm_speed"]})
-                if cfg_res.get("state") == "error":
-                    return cfg_res
+                self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold)
+                measured = self._fresh_measured_arm_pose()
+                if measured is not None:
+                    self._sink.rebase(measured[0] + measured[1])
+                self._input_topic = topic
+                self._last_outcome = None
+                self._rejects.clear()
+                self._paused = False
 
-            self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold)
-            self._input_topic = topic
-            self._last_outcome = None
-            self._rejects.clear()
-            self._paused = False
+        # Delegate outside `self._lock` so lock order `_sink_lock -> _lock` is never inverted.
+        if delegate_config:
+            return self._config(args)
+        if delegate_info:
+            return self._info()
 
         try:
             self._open(topic)
@@ -501,15 +572,14 @@ class TianyiArmServoPlugin:
         return self._info()
 
     def _pause(self) -> dict:
-        with self._lock:
-            if not self._running:
-                return {"state": "idle"}
-            self._paused = True
-            sink = self._sink
-        if sink is not None:
-            with self._sink_lock:
-                sink.reset()
-        self._hold()
+        with self._sink_lock:
+            with self._lock:
+                if not self._running:
+                    return {"state": "idle"}
+                self._paused = True
+            # Hold inside `_sink_lock` so an in-flight `_on_message` cannot publish
+            # a target command AFTER the feedback-anchored hold command.
+            self._hold()
         return self._info()
 
     def _resume(self) -> dict:
@@ -521,32 +591,42 @@ class TianyiArmServoPlugin:
             pre_safety = self._safety_problem(require_fresh=False)
             if pre_safety:
                 return {"state": "error", "error": pre_safety}
-        with self._lock:
-            if not self._running:
-                return {"state": "error", "error": "arm_servo 未启动，请先在画布启动后再 resume"}
-            self._paused = False
-            new_sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold)
-            with self._sink_lock:
-                self._sink = new_sink
+        with self._sink_lock:
+            with self._lock:
+                if not self._running:
+                    return {"state": "error", "error": "arm_servo 未启动，请先在画布启动后再 resume"}
+                sink = self._sink
+                if sink is None:
+                    sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold)
+                    self._sink = sink
+            # Re-anchor slew baseline BEFORE clearing `_paused` so no command slips in
+            # against a stale pre-pause baseline.
+            measured = self._fresh_measured_arm_pose()
+            if measured is not None:
+                sink.rebase(measured[0] + measured[1])
+            with self._lock:
+                self._paused = False
         return self._info()
 
     def _stop_stream(self) -> dict:
-        self._hold()
-        with self._lock:
-            was_running = self._running
-            topic = self._input_topic
-            self._running = False
-            self._paused = False
-            self._input_topic = ""
-            sink = self._sink
-            self._sink = None
-            sub_node, self._sub_node = self._sub_node, None
-            pub_node, self._pub_node = self._pub_node, None
-            self._arm_pub = None
-
-        if sink is not None:
-            with self._sink_lock:
+        with self._sink_lock:
+            with self._lock:
+                was_running = self._running
+                topic = self._input_topic
+                self._running = False
+                self._paused = False
+            self._hold()
+            with self._lock:
+                self._input_topic = ""
+                sink = self._sink
+                self._sink = None
+                sub_node, self._sub_node = self._sub_node, None
+                pub_node, self._pub_node = self._pub_node, None
+                self._arm_pub = None
+            if sink is not None:
                 sink.reset()
+        with self._fb_lock:
+            self._safety_sub_error = ""
 
         for node, executor in (
             (sub_node, getattr(self._ros2, "executor_core", None)),
@@ -570,19 +650,21 @@ class TianyiArmServoPlugin:
 
     def _info(self) -> dict:
         self._ensure_urdf_published()
-        with self._lock:
-            sink = self._sink
-            running = self._running
-            paused = self._paused
-            topic = self._input_topic
-            last = dict(self._last_outcome) if self._last_outcome else None
-            rejects = list(self._rejects)
-            applied = self._applied
-            dry_applied = self._dry_run_applied
-            safety_blocked = self._safety_blocked
-            hold_commands = self._hold_commands
-            safety_error = self._last_safety_error
-            last_vals = list(self._last_values) if self._last_values is not None else None
+        with self._sink_lock:
+            with self._lock:
+                sink = self._sink
+                running = self._running
+                paused = self._paused
+                topic = self._input_topic
+                last = dict(self._last_outcome) if self._last_outcome else None
+                rejects = list(self._rejects)
+                applied = self._applied
+                dry_applied = self._dry_run_applied
+                safety_blocked = self._safety_blocked
+                hold_commands = self._hold_commands
+                safety_error = self._last_safety_error
+                last_vals = list(self._last_values) if self._last_values is not None else None
+            sink_stats = sink.stats() if sink is not None else None
         return {
             "state": ("paused" if paused else "running") if running else "idle",
             "input": topic,
@@ -598,7 +680,7 @@ class TianyiArmServoPlugin:
             "hold_commands": hold_commands,
             "last_safety_error": safety_error,
             "last_values": last_vals,
-            "sink": sink.stats() if sink is not None else None,
+            "sink": sink_stats,
             "last_outcome": last,
             "recent_rejects": rejects,
         }
@@ -618,55 +700,73 @@ class TianyiArmServoPlugin:
             durability=DurabilityPolicy.VOLATILE,
         )
 
-        # Commands arrive from ActuCore (`ik`) on domain 42 ...
-        sub_node = Node("tianyi2_arm_servo_sub", context=self._ros2.ctx_core)
-        sub_node.create_subscription(String, topic, self._on_message, qos)
-        sub_node.create_timer(WATCHDOG_MS / 2000.0, self._tick)
-        self._ros2.executor_core.add_node(sub_node)
-
-        # ... and arm commands go to the body controller on domain 0 (arms ONLY, no hand publishers).
-        pub_node = Node("tianyi2_arm_servo_pub", context=self._ros2.ctx_tianyi)
-        arm_pub = pub_node.create_publisher(CmdSetMotorPosition, "/arm/cmd_pos", _RELIABLE_QOS)
-        # Domain-0 safety & feedback subscriptions (e-stop, power, motor faults, hold anchor).
-        # Fail closed if safety topics cannot be subscribed in real-hardware mode.
-        sub_errors: list[str] = []
+        # Build domain-0 publisher & safety subscriptions FIRST so `_arm_pub` is ready
+        # before any domain-42 command callback can fire, and clean up locals on any failure.
+        pub_node = None
+        sub_node = None
+        pub_added = False
+        sub_added = False
         try:
-            from bodyctrl_msgs.msg import MotorStatusMsg
-            pub_node.create_subscription(
-                MotorStatusMsg, ARM_STATUS_TOPIC, self._on_arm_status, _RELIABLE_QOS
-            )
-        except Exception as exc:
-            sub_errors.append(f"无法订阅 {ARM_STATUS_TOPIC} ({exc})")
-        try:
-            from bodyctrl_msgs.msg import PowerBoardKeyStatus
-            pub_node.create_subscription(
-                PowerBoardKeyStatus, POWER_STATUS_TOPIC, self._on_power_status, _RELIABLE_QOS
-            )
-        except Exception as exc:
-            sub_errors.append(f"无法订阅 {POWER_STATUS_TOPIC} ({exc})")
-        with self._fb_lock:
-            self._safety_sub_error = "; ".join(sub_errors)
-        if sub_errors and not self._dry_run:
-            pub_node.destroy_node()
+            pub_node = Node("tianyi2_arm_servo_pub", context=self._ros2.ctx_tianyi)
+            arm_pub = pub_node.create_publisher(CmdSetMotorPosition, "/arm/cmd_pos", _RELIABLE_QOS)
+            sub_errors: list[str] = []
             try:
-                self._ros2.executor_core.remove_node(sub_node)
-            except Exception:
-                pass
-            sub_node.destroy_node()
-            raise RuntimeError(f"安全状态订阅初始化失败（fail-closed）：{'; '.join(sub_errors)}")
-        self._ros2.executor_tianyi.add_node(pub_node)
+                from bodyctrl_msgs.msg import MotorStatusMsg
+                pub_node.create_subscription(
+                    MotorStatusMsg, ARM_STATUS_TOPIC, self._on_arm_status, _RELIABLE_QOS
+                )
+            except Exception as exc:
+                sub_errors.append(f"无法订阅 {ARM_STATUS_TOPIC} ({exc})")
+            try:
+                from bodyctrl_msgs.msg import PowerBoardKeyStatus
+                pub_node.create_subscription(
+                    PowerBoardKeyStatus, POWER_STATUS_TOPIC, self._on_power_status, _RELIABLE_QOS
+                )
+            except Exception as exc:
+                sub_errors.append(f"无法订阅 {POWER_STATUS_TOPIC} ({exc})")
+            with self._fb_lock:
+                self._safety_sub_error = "; ".join(sub_errors)
+            if sub_errors and not self._dry_run:
+                raise RuntimeError(f"安全状态订阅初始化失败（fail-closed）：{'; '.join(sub_errors)}")
 
-        with self._lock:
-            self._sub_node = sub_node
-            self._pub_node = pub_node
-            self._arm_pub = arm_pub
+            with self._lock:
+                self._pub_node = pub_node
+                self._arm_pub = arm_pub
+            self._ros2.executor_tianyi.add_node(pub_node)
+            pub_added = True
+
+            sub_node = Node("tianyi2_arm_servo_sub", context=self._ros2.ctx_core)
+            sub_node.create_subscription(String, topic, self._on_message, qos)
+            sub_node.create_timer(WATCHDOG_MS / 2000.0, self._tick)
+            with self._lock:
+                self._sub_node = sub_node
+            self._ros2.executor_core.add_node(sub_node)
+            sub_added = True
+        except Exception:
+            with self._lock:
+                if self._sub_node is sub_node:
+                    self._sub_node = None
+                if self._pub_node is pub_node:
+                    self._pub_node = None
+                    self._arm_pub = None
+            for node, added, executor in (
+                (sub_node, sub_added, getattr(self._ros2, "executor_core", None)),
+                (pub_node, pub_added, getattr(self._ros2, "executor_tianyi", None)),
+            ):
+                if node is None:
+                    continue
+                if added and executor is not None:
+                    try:
+                        executor.remove_node(node)
+                    except Exception:
+                        pass
+                try:
+                    node.destroy_node()
+                except Exception:
+                    pass
+            raise
 
     def _on_message(self, message):
-        with self._lock:
-            sink = self._sink
-            paused = self._paused
-        if sink is None or paused:
-            return
         try:
             raw_data = getattr(message, "data", "")
             if not isinstance(raw_data, str) or len(raw_data) > 16384:
@@ -679,16 +779,47 @@ class TianyiArmServoPlugin:
         if not isinstance(payload, dict):
             self._record(Verdict.REJECTED.value, "载荷必须为 JSON 对象")
             return
+
         with self._sink_lock:
+            with self._lock:
+                sink = self._sink
+                paused = self._paused
+                dry_run = self._dry_run
+            if sink is None or paused:
+                return
+            # Check safety gate BEFORE sink.submit() so blocked commands NEVER advance
+            # ControlSink._last_values or overwrite _last_outcome to APPLIED.
+            if not dry_run:
+                problem = self._safety_problem()
+                if problem:
+                    with self._lock:
+                        self._safety_blocked += 1
+                        self._last_safety_error = problem
+                    self._record(Verdict.ABORTED.value, problem)
+                    return
+                # On cold-start first live frame (once /arm/status has arrived), rebase
+                # ControlSink onto the physical measured arm joints so the very first
+                # command is step-clamped against reality.
+                if sink._last_values is None:
+                    measured = self._fresh_measured_arm_pose()
+                    if measured is None:
+                        msg = "等待完整的 14-DoF 双臂实测关节角（/arm/status），拒绝无基线首帧下发"
+                        with self._lock:
+                            self._safety_blocked += 1
+                            self._last_safety_error = msg
+                        self._record(Verdict.ABORTED.value, msg)
+                        return
+                    sink.rebase(measured[0] + measured[1])
             outcome = sink.submit(payload)
         self._record(outcome.verdict.value, outcome.reason, outcome.warnings)
 
     def _tick(self):
-        with self._lock:
-            sink = self._sink
-        if sink is None:
-            return
         with self._sink_lock:
+            with self._lock:
+                sink = self._sink
+                paused = self._paused
+            if sink is None or paused:
+                return
             outcome = sink.tick()
         if outcome is not None:
             self._record(outcome.verdict.value, outcome.reason)
@@ -707,18 +838,27 @@ class TianyiArmServoPlugin:
 
     def _on_arm_status(self, message) -> None:
         now = time.monotonic()
+        saw_arm_motor = False
         with self._fb_lock:
             for s in getattr(message, "status", ()) or ():
                 try:
                     mid = int(s.name)
-                    pos = float(s.pos)
                     err = int(getattr(s, "error", 0) or 0)
                 except (TypeError, ValueError):
                     continue
-                if mid in ALL_ARM_MOTOR_IDS and math.isfinite(pos):
+                if mid not in ALL_ARM_MOTOR_IDS:
+                    continue
+                saw_arm_motor = True
+                # Always record motor fault code even if `pos` is non-finite.
+                self._arm_errors[mid] = err
+                try:
+                    pos = float(s.pos)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(pos):
                     self._arm_pos[mid] = pos
-                    self._arm_errors[mid] = err
-            self._arm_status_mono = now
+            if saw_arm_motor:
+                self._arm_status_mono = now
 
     def _on_power_status(self, message) -> None:
         now = time.monotonic()
@@ -781,10 +921,12 @@ class TianyiArmServoPlugin:
         """Invoked only for commands that passed every check in `ControlSink`."""
         del gripper  # Arms-only card; hands are owned by HandPlugin.
         with self._lock:
+            if self._paused or not self._running:
+                return
             dry_run = self._dry_run
             arm_speed = self._arm_speed
-            self._last_values = [float(v) for v in values]
             if dry_run:
+                self._last_values = [float(v) for v in values]
                 self._dry_run_applied += 1
                 return
         problem = self._safety_problem()
@@ -795,6 +937,7 @@ class TianyiArmServoPlugin:
             self._record(Verdict.ABORTED.value, problem)
             return
         with self._lock:
+            self._last_values = [float(v) for v in values]
             self._applied += 1
             self._last_safety_error = ""
         self._publish_arms(values[LEFT_ARM], values[RIGHT_ARM], arm_speed=arm_speed)

@@ -255,7 +255,24 @@ def _validated_wrist_extrinsics(raw, side: str) -> dict | None:
                 or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and _math.isfinite(float(v))
                            for row in mat for v in row)):
             raise ValueError("wrist_camera extrinsics.matrix must be a finite 4x4 matrix")
-        out["matrix"] = [[float(v) for v in row] for row in mat]
+        m = [[float(v) for v in row] for row in mat]
+        if any(abs(m[3][c] - (1.0 if c == 3 else 0.0)) > 1e-4 for c in range(4)):
+            raise ValueError("wrist_camera extrinsics.matrix bottom row must be [0, 0, 0, 1]")
+        # Verify upper-left 3x3 is a right-handed orthonormal rotation matrix (SO(3)).
+        for i in range(3):
+            for j in range(3):
+                dot = sum(m[k][i] * m[k][j] for k in range(3))
+                target = 1.0 if i == j else 0.0
+                if abs(dot - target) > 1e-2:
+                    raise ValueError("wrist_camera extrinsics.matrix rotation block must be orthonormal")
+        det = (
+            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+        )
+        if abs(det - 1.0) > 1e-2:
+            raise ValueError(f"wrist_camera extrinsics.matrix rotation must have det=+1 (got {det:.4f})")
+        out["matrix"] = m
     else:
         tr = raw.get("translation")
         qt = raw.get("quaternion")
@@ -635,7 +652,11 @@ class WristCameraPlugin:
         if self._extrinsics_errors:
             result['extrinsics_errors'] = dict(self._extrinsics_errors)
             side = cfg['side'] if cfg else None
-            if side in self._extrinsics_errors and not result.get('error'):
+            if (
+                result.get('state') != 'idle'
+                and side in self._extrinsics_errors
+                and not result.get('error')
+            ):
                 result['error'] = f"invalid {side} extrinsics: {self._extrinsics_errors[side]}"
         if not instance_id:
             # Core heartbeats discover topics without a canvas instance_id.

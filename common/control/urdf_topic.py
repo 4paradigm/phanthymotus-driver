@@ -100,7 +100,13 @@ class LatchedUrdfPublisher:
                 self._publisher = node.create_publisher(String, self.topic, qos_latched())
             msg = String()
             msg.data = xml
-            self._publisher.publish(msg)
+            result = self._publisher.publish(msg)
+            if result is False:
+                log.warning(
+                    "LatchedUrdfPublisher publish returned False on %s; will retry",
+                    self.topic,
+                )
+                return False
             self._published = True
             return True
         except Exception as exc:

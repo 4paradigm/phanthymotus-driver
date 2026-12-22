@@ -2437,9 +2437,20 @@ usually a tape measure and some trigonometry.
    "source": "measured",
    "measured_on": "r1_sz, 2026-09-23",
    "pipeline": ["unitree/r1/camera_main"],
+   "extrinsics": null,
    "vendor": {"note": "约 102 度全视场（超广角）"}}
 ]
 ```
+
+Optional **`extrinsics`** (`motus.camera_extrinsics/1`, static or mount-relative transform)
+and **`vendor.mounts`** (list of dynamic mount-topic declarations, e.g. Tianyi 2.0
+`head_body_mount` publishing both `base_link` and `torso_link` mounts, and
+`wrist_cameras.py` emitting optional config-validated `vendor.extrinsics`) travel
+alongside intrinsics and are forwarded untouched by Perception's `camera_info.py`
+so 3D manipulation consumers such as ActuCore `armnavi` can project pixels into
+the arm's base frame without per-robot hand-typed configs. Drivers without calibrated
+extrinsics omit `extrinsics` (or leave it `null`) so consumers fail closed or degrade
+explicitly.
 
 It is a **list**, one entry per output port, each naming its own `topic`. A card
 may publish several ports and a consumer may have several inputs, so neither side

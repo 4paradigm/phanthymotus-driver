@@ -421,25 +421,33 @@ class TianyiDeviceBundle:
             self._plugins.append(WaistPlugin(plugins_cfg["waist"], namespace, ros2))
             print("[bundle] WaistPlugin loaded")
 
+        self._hand = None
         if plugins_cfg.get("hand", {}).get("enabled", False):
             from device import HandPlugin
-            self._plugins.append(HandPlugin(plugins_cfg["hand"], namespace, ros2))
+            self._hand = HandPlugin(plugins_cfg["hand"], namespace, ros2)
+            self._plugins.append(self._hand)
             print("[bundle] HandPlugin loaded")
 
+        self._eef_grasp = None
         if plugins_cfg.get("eef_grasp", {}).get("enabled", False):
             from eef_grasp import TianyiEefGraspPlugin
-            self._plugins.append(TianyiEefGraspPlugin(plugins_cfg["eef_grasp"], namespace, ros2))
+            self._eef_grasp = TianyiEefGraspPlugin(plugins_cfg["eef_grasp"], namespace, ros2)
+            self._plugins.append(self._eef_grasp)
             print("[bundle] TianyiEefGraspPlugin loaded")
 
+        import threading as _arm_threading
+        self._hand_command_lock = _arm_threading.RLock()
+
+        self._servo = None
         if plugins_cfg.get("servo", {}).get("enabled", False):
             from servo import TianyiServoPlugin
             # Stream-shaped control of both arms and both hands (motus.control/1).
             # Present but inert: it subscribes to nothing until someone wires it
             # on the canvas and confirms.
-            self._plugins.append(TianyiServoPlugin(plugins_cfg["servo"], namespace, ros2))
+            self._servo = TianyiServoPlugin(plugins_cfg["servo"], namespace, ros2)
+            self._plugins.append(self._servo)
             print("[bundle] TianyiServoPlugin loaded")
 
-        import threading as _arm_threading
         self._arm_command_lock = _arm_threading.RLock()
         self._arm_owner = ""
         self._arm_servo = None
@@ -634,9 +642,25 @@ class TianyiDeviceBundle:
         arm_release_action = action in arm_releases.get(tool_name, set())
         if arm_servo is not None and (
                 (tool_name == "arm_servo" and action != "info")
+                or (tool_name == "servo" and action in ("start", "resume"))
                 or arm_motion_action
                 or arm_release_action):
             with self._arm_command_lock:
+                if tool_name == "servo" and arm_servo.reserves_arms():
+                    return {
+                        "state": "error",
+                        "owner": "arm_servo",
+                        "error": (
+                            "arm_servo reserves both arms for continuous IK control; "
+                            f"pause/stop arm_servo before servo.{action}"
+                        ),
+                    }
+                if tool_name == "servo" and self._hand_motion_problem("both"):
+                    return {
+                        "state": "error",
+                        "owner": "eef_grasp",
+                        "error": f"{self._hand_motion_problem('both')} (blocked servo.{action})",
+                    }
                 if arm_motion_action and arm_servo.reserves_arms():
                     return {
                         "state": "error",
@@ -646,9 +670,22 @@ class TianyiDeviceBundle:
                             f"pause/stop arm_servo before {tool_name}.{action}"
                         ),
                     }
+                if tool_name == "arm_gesture" and arm_motion_action:
+                    # arm_gesture opens the palms before/after gestures; block while eef_grasp holds.
+                    side = str(args.get("side") or "both")
+                    hand_problem = self._hand_motion_problem(side)
+                    if hand_problem:
+                        return {
+                            "state": "error",
+                            "owner": "eef_grasp",
+                            "error": f"{hand_problem} (blocked arm_gesture.{action})",
+                        }
                 result = self._dispatch(tool_name, args)
                 ok = isinstance(result, dict) and not result.get("error") and result.get("state") != "error"
-                if tool_name == "arm" and action == "move_ctrl" and ok:
+                code = result.get("code") if isinstance(result, dict) else None
+                if tool_name == "arm" and action == "move_ctrl" and (
+                    ok or code in ("arm_no_motion", "arm_feedback_timeout")
+                ):
                     self._arm_owner = "arm.move_ctrl"
                 elif tool_name == "arm" and action == "move_pos" and ok:
                     # Returning motors to position control clears a prior force_position latch
@@ -657,9 +694,52 @@ class TianyiDeviceBundle:
                 elif arm_release_action and ok and self._arm_owner.startswith(tool_name):
                     self._arm_owner = ""
                 return result
+        if tool_name in ("hand", "eef_grasp") and action not in ("info", "start", "stop"):
+            with self._hand_command_lock:
+                if self._servo_active():
+                    return {
+                        "state": "error",
+                        "owner": "servo",
+                        "error": (
+                            "servo (26-DoF) reserves arms and hands; "
+                            f"pause/stop servo before {tool_name}.{action}"
+                        ),
+                    }
+                if tool_name == "hand":
+                    side = str(args.get("side") or "both")
+                    problem = self._hand_motion_problem(side)
+                    if problem:
+                        return {
+                            "state": "error",
+                            "owner": "eef_grasp",
+                            "error": f"{problem} (blocked hand.{action})",
+                        }
+                return self._dispatch(tool_name, args)
         return self._dispatch(tool_name, args)
 
+    def _servo_active(self) -> bool:
+        servo = getattr(self, "_servo", None)
+        if servo is None:
+            return False
+        try:
+            return servo.dispatch("info", {}).get("state") == "running"
+        except Exception:
+            return False
+
+    def _hand_motion_problem(self, side: str = "both") -> str:
+        if self._eef_grasp is not None and self._eef_grasp.is_holding(side):
+            return (
+                f"eef_grasp is currently holding an object on {self._eef_grasp.held_sides()}; "
+                "call eef_grasp.release before commanding hand"
+            )
+        return ""
+
     def _arm_motion_problem(self) -> str:
+        if self._servo_active():
+            return (
+                "servo (26-DoF) is actively streaming; pause/stop servo "
+                "before starting/resuming arm_servo"
+            )
         if self._arm_gesture is not None and self._arm_gesture.is_active():
             return (
                 "arm_gesture sequence is active; call arm_gesture.cancel "

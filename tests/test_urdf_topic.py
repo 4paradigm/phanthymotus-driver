@@ -124,3 +124,42 @@ def test_latched_urdf_publisher_fails_closed_without_latched_qos(monkeypatch, tm
     pub2 = LatchedUrdfPublisher("/demo/servo/urdf", urdf_path=urdf_file)
     assert pub2.ensure_published(_FakeNode()) is False
     assert pub2.published is False
+
+
+def test_latched_urdf_publisher_retries_when_bridged_publish_returns_false(monkeypatch, tmp_path):
+    _install_fake_ros(monkeypatch)
+    urdf_file = tmp_path / "robot.urdf"
+    urdf_file.write_text("<robot name='bridge_retry'/>", encoding="utf-8")
+
+    class _FlakyBridgedPub(_FakePublisher):
+        def __init__(self, topic, qos):
+            super().__init__(topic, qos)
+            self.fail_next = True
+
+        def publish(self, msg):
+            if self.fail_next:
+                self.fail_next = False
+                return False
+            self.messages.append(msg.data)
+            return True
+
+    class _FlakyNode:
+        def __init__(self):
+            self.pub = None
+
+        def create_publisher(self, msg_type, topic, qos):
+            self.pub = _FlakyBridgedPub(topic, qos)
+            return self.pub
+
+    node = _FlakyNode()
+    pub = LatchedUrdfPublisher("/demo/arm_servo/urdf", urdf_path=urdf_file)
+
+    # First attempt: bridge socket not ready -> returns False, MUST NOT latch published=True
+    assert pub.ensure_published(node) is False
+    assert pub.published is False
+    assert node.pub.messages == []
+
+    # Second attempt: bridge socket connected -> retries and latches published=True
+    assert pub.ensure_published(node) is True
+    assert pub.published is True
+    assert node.pub.messages == ["<robot name='bridge_retry'/>"]

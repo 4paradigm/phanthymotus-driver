@@ -852,6 +852,10 @@ def test_live_resting_posture_auto_arm_pixel_bbox_and_jitter_headroom(
     dec = None
     for step in range(220):
         if step % 3 == 0:
+            # Refresh dynamic torso_mount packet at camera rate (15 Hz on live robot)
+            t_cur_ns = sim_ms[0] * 1_000_000
+            fresh_pkt = dict(torso_pkt, stamp_ns=t_cur_ns)
+            armnavi._on_mount_msg(SimpleNamespace(data=json.dumps(fresh_pkt)))
             armnavi._on_depth_msg(depth_msg)
             armnavi._on_json_msg(SimpleNamespace(data=json.dumps(vop_payload)))
         _push_fk()

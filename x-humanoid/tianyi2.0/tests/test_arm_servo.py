@@ -349,17 +349,25 @@ def test_dual_domain_stream_publishes_arms_only_and_enforces_limits(ros_stubs):
         is_power_on=SimpleNamespace(data=True),
     ))
 
-    # Out-of-range asymmetric right shoulder roll (+25 deg > +15 deg upper limit) -> REJECTED!
+    # Cold-start first frame is rebased onto measured 0.0 rad -> sudden +25 deg request is
+    # step-clamped safely to <= max_delta_per_step rather than jumping unclamped!
+    # Also test hard-limit rejection when the arm is already near +15 deg (within 1 step of limit).
+    near_limit_vals = [0.0] * 14
+    near_limit_vals[8] = math.radians(14.9)
+    plugin._sink.rebase(near_limit_vals)
     bad_vals = [0.0] * 14
-    bad_vals[8] = math.radians(25.0)
+    bad_vals[8] = math.radians(15.5)  # +15.5 deg > +15 deg asymmetric right shoulder roll limit
     bad_msg = _FakeString()
     bad_msg.data = json.dumps(_control_msg(bad_vals, seq=1))
     on_msg(bad_msg)
     assert len(arm_pub.sent) == 0
     assert plugin.dispatch("info", {})["last_outcome"]["verdict"] == Verdict.REJECTED.value
 
+    # Rebase back to 0.0 rad for valid command & step-clamp checks
+    plugin._sink.rebase([0.0] * 14)
+
     # Valid command -> reaches /arm/cmd_pos with exact motor IDs 11..17 & 21..27
-    sim_mono_ms[0] += 35
+    sim_mono_ms[0] += 33  # exact 30 Hz integer-ms tick (33 ms)
     cmd_vals = [0.0] * 14
     cmd_vals[0] = 0.01
     cmd_vals[7] = -0.01
@@ -376,8 +384,8 @@ def test_dual_domain_stream_publishes_arms_only_and_enforces_limits(ros_stubs):
     assert sent_cmds[0].cur == device_mod._RATED_MOTOR_CURRENT_A[11]
     assert plugin.dispatch("info", {})["applied"] == 1
 
-    # Sudden jump beyond max_delta_per_step -> CLAMPED safely by ControlSink!
-    sim_mono_ms[0] += 35
+    # Sudden jump beyond max_delta_per_step at 33 ms (30 Hz) -> CLAMPED safely (NOT falsely REJECTED!)
+    sim_mono_ms[0] += 33
     jump_vals = [0.0] * 14
     jump_vals[0] = 0.5
     jump_msg = _FakeString()
@@ -398,12 +406,16 @@ def test_dual_domain_stream_publishes_arms_only_and_enforces_limits(ros_stubs):
     assert len(arm_pub.sent) == after_pause
 
     assert plugin.dispatch("resume", {})["state"] == "running"
-    plugin._sink._clock = lambda: sim_mono_ms[0]
     sim_mono_ms[0] += 35
+    # A sudden 1.0 rad jump immediately after resume MUST remain step-clamped (never bypass ControlSink)!
+    post_resume_jump = [0.0] * 14
+    post_resume_jump[0] = 1.0
     resumed_msg = _FakeString()
-    resumed_msg.data = json.dumps(_control_msg([0.0] * 14, seq=5))
+    resumed_msg.data = json.dumps(_control_msg(post_resume_jump, seq=5))
     on_msg(resumed_msg)
     assert len(arm_pub.sent) == after_pause + 1
+    assert plugin.dispatch("info", {})["last_outcome"]["verdict"] == Verdict.CLAMPED.value
+    assert arm_pub.sent[-1].cmds[0].pos < 0.08
 
     # Stop tears down both streaming nodes cleanly
     assert plugin.dispatch("stop", {})["state"] == "idle"
@@ -590,4 +602,176 @@ def test_safety_preflight_blocks_estop_poweroff_faults_and_hold_anchors_feedback
     # Idempotent same-topic start applies dry_run update in place
     upd = plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd", "dry_run": True})
     assert upd["dry_run"] is True
+    plugin.stop()
+
+
+def test_bundle_arm_and_hand_arbitration_with_real_plugins(ros_stubs, monkeypatch):
+    """Verify Tianyi20Bundle._arm_motion_problem works against real ArmPlugin/ArmGesturePlugin
+    and that hand <-> eef_grasp arbitration blocks conflicting hand commands while holding."""
+    import threading
+
+    if "cv2" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "cv2", types.ModuleType("cv2"))
+    ext_stub = types.ModuleType("ext_devices")
+    ext_stub.DEFAULT_SENDER_PATH = ""
+    ext_stub.DEFAULT_SENDER_PORT = 0
+    ext_stub.probe_remote_host = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "ext_devices", ext_stub)
+    if "mcp" not in sys.modules:
+        mcp_mod = types.ModuleType("mcp")
+        mcp_server = types.ModuleType("mcp.server")
+        mcp_fast = types.ModuleType("mcp.server.fastmcp")
+        mcp_fast.FastMCP = object
+        monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
+        monkeypatch.setitem(sys.modules, "mcp.server", mcp_server)
+        monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", mcp_fast)
+    sys.modules["rclpy"].Context = object
+    exec_mod = types.ModuleType("rclpy.executors")
+    exec_mod.MultiThreadedExecutor = object
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+    bridge_stub = types.ModuleType("bridge_integration")
+    bridge_stub.enable = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "bridge_integration", bridge_stub)
+    slam_stub = types.ModuleType("slamtec_client")
+    slam_stub.SlamtecClient = object
+    monkeypatch.setitem(sys.modules, "slamtec_client", slam_stub)
+    for mod_name in ("fastapi", "uvicorn", "starlette", "starlette.applications", "starlette.routing", "starlette.responses"):
+        if mod_name not in sys.modules:
+            m = types.ModuleType(mod_name)
+            m.FastAPI = object
+            m.Starlette = object
+            m.Route = object
+            m.JSONResponse = object
+            monkeypatch.setitem(sys.modules, mod_name, m)
+
+    main_spec = importlib.util.spec_from_file_location(
+        "tianyi_main_under_test", TIANYI_DIR / "main.py"
+    )
+    main_mod = importlib.util.module_from_spec(main_spec)
+    main_spec.loader.exec_module(main_mod)
+
+    eef_spec = importlib.util.spec_from_file_location(
+        "tianyi_eef_for_bundle_test", TIANYI_DIR / "eef_grasp.py"
+    )
+    eef_mod = importlib.util.module_from_spec(eef_spec)
+    eef_spec.loader.exec_module(eef_mod)
+
+    # Construct real ArmPlugin & ArmGesturePlugin instances (no ROS required beyond stubs)
+    ros2 = _fake_ros2()
+    bundle = object.__new__(main_mod.TianyiDeviceBundle)
+    bundle._arm = device_mod.ArmPlugin({}, "tianyi", ros2)
+    bundle._arm_gesture = device_mod.ArmGesturePlugin({}, "tianyi", ros2)
+    bundle._arm_owner = ""
+    bundle._arm_command_lock = threading.RLock()
+    bundle._arm_servo = arm_servo_mod.TianyiArmServoPlugin(
+        {"dry_run": True}, "tianyi", ros2, conflict=bundle._arm_motion_problem
+    )
+    bundle._eef_grasp = eef_mod.TianyiEefGraspPlugin(
+        {"stage_delay_s": 0.0, "feedback_wait_s": 0.0}, "tianyi", ros2
+    )
+    bundle._hand = device_mod.HandPlugin({}, "tianyi", ros2)
+    bundle._hand_command_lock = threading.RLock()
+    bundle._loco_servo = None
+    bundle._plugins = [bundle._arm, bundle._arm_gesture, bundle._arm_servo, bundle._hand, bundle._eef_grasp]
+    bundle._started_plugins = set(bundle._plugins)
+
+    # 1. Idle bundle: _arm_motion_problem() succeeds without AttributeError on real ArmPlugin
+    assert bundle._arm_motion_problem() == ""
+    assert hasattr(bundle._arm, "is_active") and bundle._arm.is_active() is False
+    assert not hasattr(device_mod.HeadGesturePlugin, "is_active")
+    assert not hasattr(device_mod.HeadPlugin, "is_active")
+
+    # 2. Active ArmPlugin._sequence blocks arm_servo.start
+    release_seq = threading.Event()
+    entered_seq = threading.Event()
+
+    def _hold_seq(cancel):
+        entered_seq.set()
+        while not cancel.is_set() and not release_seq.is_set():
+            release_seq.wait(0.01)
+
+    bundle._arm._sequence.start(_hold_seq)
+    assert entered_seq.wait(1.0)
+    try:
+        problem = bundle._arm_motion_problem()
+        assert "arm.move_traj" in problem
+        blocked = bundle._arm_servo.dispatch("start", {"input_topic": "/actucore/ik/cmd"})
+        assert blocked["state"] == "error" and "arm.move_traj" in blocked["error"]
+    finally:
+        release_seq.set()
+        bundle._arm._sequence.cancel()
+
+    # 3. arm.move_ctrl owner latch blocks arm_servo until cleared
+    bundle._arm_owner = "arm.move_ctrl"
+    assert "arm.move_ctrl" in bundle._arm_motion_problem()
+    bundle._arm_owner = ""
+    assert bundle._arm_motion_problem() == ""
+
+    # 4. hand <-> eef_grasp arbitration: holding on right blocks hand & arm_gesture on right/both,
+    # allows left and allows hand.stop!
+    bundle._eef_grasp._holding_sides.add("right")
+    blocked_right = bundle.dispatch("hand", {"action": "open_palm", "side": "right"})
+    assert blocked_right["state"] == "error" and blocked_right["owner"] == "eef_grasp"
+    blocked_both = bundle.dispatch("hand", {"action": "open_palm", "side": "both"})
+    assert blocked_both["state"] == "error" and blocked_both["owner"] == "eef_grasp"
+    blocked_gest = bundle.dispatch("arm_gesture", {"action": "reset", "side": "right"})
+    assert blocked_gest["state"] == "error" and blocked_gest["owner"] == "eef_grasp"
+    assert bundle._hand_motion_problem("left") == ""
+    # hand.stop must NOT be blocked while eef_grasp holds
+    stop_hand = bundle.dispatch("hand", {"action": "stop"})
+    assert not (isinstance(stop_hand, dict) and stop_hand.get("state") == "error")
+
+    bundle._eef_grasp._holding_sides.clear()
+    assert bundle._hand_motion_problem("right") == ""
+    bundle._arm_servo.stop()
+
+
+def test_safety_blocked_commands_do_not_advance_sink_baseline(ros_stubs):
+    """When e-stop blocks commands, ControlSink._last_values must NOT advance so clearing
+    e-stop cannot jump unclamped straight to a distant phantom target."""
+    ros2 = _fake_ros2()
+    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6, "dry_run": False}, "tianyi", ros2)
+    assert plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd"})["state"] == "running"
+    sub_node = next(n for n in reversed(_FakeNode.instances) if n.name == "tianyi2_arm_servo_sub")
+    pub_node = next(n for n in reversed(_FakeNode.instances) if n.name == "tianyi2_arm_servo_pub")
+    _, _, on_msg, _ = sub_node.subscriptions[0]
+    arm_pub = pub_node.publishers[0]
+    sim_mono_ms = [10_000]
+    plugin._sink._clock = lambda: sim_mono_ms[0]
+
+    def _arm_st(val):
+        return SimpleNamespace(status=[
+            SimpleNamespace(name=mid, pos=val, error=0)
+            for mid in list(range(11, 18)) + list(range(21, 28))
+        ])
+
+    def _pwr(estop=False):
+        return SimpleNamespace(
+            is_estop=SimpleNamespace(data=estop),
+            is_remote_estop=SimpleNamespace(data=False),
+            is_power_on=SimpleNamespace(data=True),
+        )
+
+    plugin._on_arm_status(_arm_st(0.0))
+    plugin._on_power_status(_pwr(estop=True))
+
+    # Send 5 commands walking toward 0.5 rad while e-stop is active -> ALL aborted, baseline stays None
+    for i in range(1, 6):
+        sim_mono_ms[0] += 33
+        m = _FakeString()
+        m.data = json.dumps(_control_msg([0.1 * i] + [0.0] * 13, seq=i))
+        on_msg(m)
+    assert len(arm_pub.sent) == 0
+    assert plugin.dispatch("info", {})["last_outcome"]["verdict"] == Verdict.ABORTED.value
+    assert plugin._sink._last_values is None
+
+    # Clear e-stop -> next command to 0.5 rad MUST be clamped against physical 0.0 rad (<= 0.02 rad)!
+    plugin._on_power_status(_pwr(estop=False))
+    sim_mono_ms[0] += 33
+    m_live = _FakeString()
+    m_live.data = json.dumps(_control_msg([0.5] + [0.0] * 13, seq=6))
+    on_msg(m_live)
+    assert len(arm_pub.sent) == 1
+    assert arm_pub.sent[0].cmds[0].pos < 0.02
+    assert plugin.dispatch("info", {})["last_outcome"]["verdict"] == Verdict.CLAMPED.value
     plugin.stop()

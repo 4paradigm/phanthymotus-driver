@@ -1972,8 +1972,28 @@ class DepthCameraPlugin:
         self._body_frame = _os.environ.get("CAMERA_BODY_FRAME", "base_link")
         self._body_mount_topic = f"/{namespace}/camera/head/depth/body_mount"
         self._torso_mount_topic = f"/{namespace}/camera/head/depth/torso_mount"
-        self._torso_cam_xyz = plugin_config.get("torso_cam_xyz")
-        self._torso_cam_pitch_deg = plugin_config.get("torso_cam_pitch_deg")
+        raw_xyz = plugin_config.get("torso_cam_xyz")
+        if raw_xyz is not None:
+            if (
+                isinstance(raw_xyz, (list, tuple))
+                and len(raw_xyz) == 3
+                and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in raw_xyz)
+            ):
+                self._torso_cam_xyz = tuple(float(v) for v in raw_xyz)
+            else:
+                print(f"[CameraDepthPlugin] WARNING: ignoring malformed torso_cam_xyz={raw_xyz!r}", flush=True)
+                self._torso_cam_xyz = None
+        else:
+            self._torso_cam_xyz = None
+        raw_pitch = plugin_config.get("torso_cam_pitch_deg")
+        if raw_pitch is not None:
+            if isinstance(raw_pitch, (int, float)) and not isinstance(raw_pitch, bool) and math.isfinite(float(raw_pitch)):
+                self._torso_cam_pitch_deg = float(raw_pitch)
+            else:
+                print(f"[CameraDepthPlugin] WARNING: ignoring malformed torso_cam_pitch_deg={raw_pitch!r}", flush=True)
+                self._torso_cam_pitch_deg = None
+        else:
+            self._torso_cam_pitch_deg = None
         self._torso_accuracy_validated = bool(plugin_config.get("torso_accuracy_validated", False))
         self._body_mount = None
         self._last_published_at = 0.0
@@ -3401,10 +3421,6 @@ class HeadGesturePlugin:
     def stop(self):
         self._sequence.cancel()
 
-    def is_active(self) -> bool:
-        """True while a discrete arm trajectory sequence is running."""
-        return self._sequence.is_active()
-
     def dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "info"):
             return {
@@ -3887,10 +3903,15 @@ class ArmPlugin:
             print(f"[ArmPlugin] WARNING: msg import failed ({e})")
 
     def stop(self):
-        pass
+        self._sequence.cancel()
+
+    def is_active(self) -> bool:
+        """True while a discrete arm.move_traj sequence is running."""
+        return self._sequence.is_active()
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "move_pos":
+            self._sequence.cancel()
             poses = self._requested_poses(args)
             speed = args.get("speed", 0.5)
             validated = self._validate_command(poses, speed=speed)
@@ -3916,6 +3937,7 @@ class ArmPlugin:
         elif action == "move_traj":
             return self._handle_move_traj(args)
         elif action == "move_ctrl":
+            self._sequence.cancel()
             poses = self._requested_poses(args)
             kp = args.get("kp", [self._DEFAULT_KP] * 7)
             kd = args.get("kd", [self._DEFAULT_KD] * 7)

@@ -140,9 +140,9 @@ def normalize_side(side: str | None, *, handoff: dict | None = None) -> str:
         low = str(side).strip().lower()
         if low in ("", "auto"):
             low = ""
-        elif low in ("left", "l", "arm_l", "left_arm", "左", "左手"):
+        elif low in ("left", "l", "arm_l", "left_arm", "左", "左手", "左臂"):
             return "left"
-        elif low in ("right", "r", "arm_r", "right_arm", "右", "右手"):
+        elif low in ("right", "r", "arm_r", "right_arm", "右", "右手", "右臂"):
             return "right"
         elif low == "both":
             return "both"
@@ -363,10 +363,31 @@ def evaluate_grasp_feedback(
             "status": "no_feedback",
             "closure_pct": None,
         }
+    ratios: list[float] = []
+    for r in measured_open_ratios[:6]:
+        try:
+            fv = float(r)
+        except (TypeError, ValueError):
+            return {
+                "feedback_available": False,
+                "held": None,
+                "object_detected": None,
+                "status": "no_feedback",
+                "closure_pct": None,
+            }
+        if not math.isfinite(fv):
+            return {
+                "feedback_available": False,
+                "held": None,
+                "object_detected": None,
+                "status": "no_feedback",
+                "closure_pct": None,
+            }
+        ratios.append(fv)
 
     closure_pct = [
-        round((1.0 - max(0.0, min(1.0, float(r)))) * 100.0, 1)
-        for r in measured_open_ratios[:6]
+        round((1.0 - max(0.0, min(1.0, r))) * 100.0, 1)
+        for r in ratios
     ]
     active_idx = (2, 3, 4) if grasp_type == "pinch" else (0, 1, 2, 3, 4)
     gaps = [float(commanded_angles[i]) - closure_pct[i] for i in active_idx]
@@ -375,7 +396,14 @@ def evaluate_grasp_feedback(
 
     effort_hit = False
     if measured_efforts is not None and len(measured_efforts) >= 6:
-        effort_hit = any(abs(float(measured_efforts[i])) >= 0.15 for i in active_idx)
+        for i in active_idx:
+            try:
+                ef = float(measured_efforts[i])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(ef) and abs(ef) >= 0.15:
+                effort_hit = True
+                break
 
     if mean_closure >= 18.0 and (max_gap >= 8.0 or effort_hit):
         status = "held"
@@ -431,15 +459,28 @@ class TianyiEefGraspPlugin:
         self._cfg = dict(plugin_config or {})
         self._ns = namespace
         self._ros2 = ros2
-        self._stage_delay_s = float(self._cfg.get("stage_delay_s", 0.25))
-        self._feedback_wait_s = float(self._cfg.get("feedback_wait_s", 0.35))
+        raw_stage = self._cfg.get("stage_delay_s", 0.25)
+        try:
+            stage_s = float(raw_stage) if type(raw_stage) is not bool else 0.25
+        except (TypeError, ValueError):
+            stage_s = 0.25
+        self._stage_delay_s = max(0.0, min(2.0, stage_s)) if math.isfinite(stage_s) else 0.25
+        raw_wait = self._cfg.get("feedback_wait_s", 0.35)
+        try:
+            wait_s = float(raw_wait) if type(raw_wait) is not bool else 0.35
+        except (TypeError, ValueError):
+            wait_s = 0.35
+        self._feedback_wait_s = max(0.0, min(2.5, wait_s)) if math.isfinite(wait_s) else 0.35
+        self._io_lock = threading.RLock()
         self._state_lock = threading.Lock()
         self._hand_feedback: dict[str, dict] = {}
         self._last_grasp_plan: dict[str, dict] = {}
+        self._holding_sides: set[str] = set()
         self._pub_node = None
         self._left_pub = None
         self._right_pub = None
         self._started = False
+        self._start_error = ""
 
     def get_tool(self) -> dict:
         return {
@@ -494,6 +535,7 @@ class TianyiEefGraspPlugin:
                     },
                 },
                 "required": ["action"],
+                "x-is-dangerous": True,
                 "x-resource": ["hand_l", "hand_r"],
                 "x-action-params": {
                     "prepare_grasp": {
@@ -521,78 +563,114 @@ class TianyiEefGraspPlugin:
         }
 
     def start(self):
-        if self._started:
-            return
-        if self._ros2 is None or getattr(self._ros2, "ctx_tianyi", None) is None:
-            return
-        try:
-            from rclpy.node import Node
-            from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
-            from sensor_msgs.msg import JointState
+        with self._io_lock:
+            if self._started:
+                return
+            if self._ros2 is None or getattr(self._ros2, "ctx_tianyi", None) is None:
+                return
+            node = None
+            added = False
+            try:
+                from rclpy.node import Node
+                from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+                from sensor_msgs.msg import JointState
 
-            reliable_qos = QoSProfile(
-                reliability=ReliabilityPolicy.RELIABLE,
-                history=HistoryPolicy.KEEP_LAST,
-                depth=5,
-            )
-            low_lat_qos = QoSProfile(
-                reliability=ReliabilityPolicy.BEST_EFFORT,
-                history=HistoryPolicy.KEEP_LAST,
-                depth=1,
-            )
-            self._pub_node = Node("tianyi2_eef_grasp", context=self._ros2.ctx_tianyi)
-            if getattr(self._ros2, "executor_tianyi", None) is not None:
-                self._ros2.executor_tianyi.add_node(self._pub_node)
-
-            self._left_pub = self._pub_node.create_publisher(
-                JointState, "/inspire_hand/ctrl/left_hand", reliable_qos
-            )
-            self._right_pub = self._pub_node.create_publisher(
-                JointState, "/inspire_hand/ctrl/right_hand", reliable_qos
-            )
-            self._pub_node.create_subscription(
-                JointState,
-                "/inspire_hand/state/left_hand",
-                lambda msg: self._on_hand_feedback("left", msg),
-                low_lat_qos,
-            )
-            self._pub_node.create_subscription(
-                JointState,
-                "/inspire_hand/state/right_hand",
-                lambda msg: self._on_hand_feedback("right", msg),
-                low_lat_qos,
-            )
-            self._started = True
-            print("[TianyiEefGraspPlugin] publishers & feedback subscriptions ready")
-        except Exception as exc:
-            print(f"[TianyiEefGraspPlugin] WARNING: ROS init failed ({exc})")
+                reliable_qos = QoSProfile(
+                    reliability=ReliabilityPolicy.RELIABLE,
+                    history=HistoryPolicy.KEEP_LAST,
+                    depth=5,
+                )
+                low_lat_qos = QoSProfile(
+                    reliability=ReliabilityPolicy.BEST_EFFORT,
+                    history=HistoryPolicy.KEEP_LAST,
+                    depth=1,
+                )
+                node = Node("tianyi2_eef_grasp", context=self._ros2.ctx_tianyi)
+                left_pub = node.create_publisher(
+                    JointState, "/inspire_hand/ctrl/left_hand", reliable_qos
+                )
+                right_pub = node.create_publisher(
+                    JointState, "/inspire_hand/ctrl/right_hand", reliable_qos
+                )
+                node.create_subscription(
+                    JointState,
+                    "/inspire_hand/state/left_hand",
+                    lambda msg: self._on_hand_feedback("left", msg),
+                    low_lat_qos,
+                )
+                node.create_subscription(
+                    JointState,
+                    "/inspire_hand/state/right_hand",
+                    lambda msg: self._on_hand_feedback("right", msg),
+                    low_lat_qos,
+                )
+                if getattr(self._ros2, "executor_tianyi", None) is not None:
+                    self._ros2.executor_tianyi.add_node(node)
+                    added = True
+                self._pub_node = node
+                self._left_pub = left_pub
+                self._right_pub = right_pub
+                self._started = True
+                self._start_error = ""
+                print("[TianyiEefGraspPlugin] publishers & feedback subscriptions ready")
+            except Exception as exc:
+                self._start_error = str(exc)
+                if node is not None:
+                    if added and getattr(self._ros2, "executor_tianyi", None) is not None:
+                        try:
+                            self._ros2.executor_tianyi.remove_node(node)
+                        except Exception:
+                            pass
+                    try:
+                        node.destroy_node()
+                    except Exception:
+                        pass
+                print(f"[TianyiEefGraspPlugin] WARNING: ROS init failed ({exc})")
 
     def stop(self):
-        node = self._pub_node
-        self._pub_node = None
-        self._left_pub = None
-        self._right_pub = None
-        self._started = False
-        if node is not None:
-            try:
-                if self._ros2 is not None and getattr(self._ros2, "executor_tianyi", None) is not None:
-                    self._ros2.executor_tianyi.remove_node(node)
-            except Exception:
-                pass
-            try:
-                node.destroy_node()
-            except Exception:
-                pass
+        with self._io_lock:
+            with self._state_lock:
+                self._holding_sides.clear()
+            node = self._pub_node
+            self._pub_node = None
+            self._left_pub = None
+            self._right_pub = None
+            self._started = False
+            self._start_error = ""
+            if node is not None:
+                try:
+                    if self._ros2 is not None and getattr(self._ros2, "executor_tianyi", None) is not None:
+                        self._ros2.executor_tianyi.remove_node(node)
+                except Exception:
+                    pass
+                try:
+                    node.destroy_node()
+                except Exception:
+                    pass
 
     def _on_hand_feedback(self, side: str, msg) -> None:
         positions = list(getattr(msg, "position", []) or [])
         efforts = list(getattr(msg, "effort", []) or [])
         if len(positions) < 6:
             return
+        try:
+            pos_vals = [float(v) for v in positions[:6]]
+        except (TypeError, ValueError):
+            return
+        if not all(math.isfinite(v) for v in pos_vals):
+            return
+        eff_vals = None
+        if len(efforts) >= 6:
+            try:
+                cand = [float(v) for v in efforts[:6]]
+                if all(math.isfinite(v) for v in cand):
+                    eff_vals = cand
+            except (TypeError, ValueError):
+                eff_vals = None
         with self._state_lock:
             self._hand_feedback[side] = {
-                "positions": [float(v) for v in positions[:6]],
-                "efforts": [float(v) for v in efforts[:6]] if len(efforts) >= 6 else None,
+                "positions": pos_vals,
+                "efforts": eff_vals,
                 "at_monotonic": time.monotonic(),
             }
 
@@ -613,20 +691,31 @@ class TianyiEefGraspPlugin:
             retreat_m=float(self._cfg.get("retreat_m", INSPIRE_DEFAULT_RETREAT_M)),
         )
 
+    def is_holding(self, side: str = "both") -> bool:
+        """True if `eef_grasp` currently holds an object on `side` ('left'/'right'/'both')."""
+        want = {"left", "right"} if side == "both" else {side}
+        with self._state_lock:
+            return bool(self._holding_sides & want)
+
+    def held_sides(self) -> list[str]:
+        with self._state_lock:
+            return sorted(self._holding_sides)
+
     def _send_angles(self, side: str, angles: Sequence[int]) -> dict:
-        if not self._left_pub or not self._right_pub:
-            return {"error": "eef_grasp publishers not initialized"}
-        try:
-            pubs = []
-            if side in ("left", "both"):
-                pubs.append(self._left_pub)
-            if side in ("right", "both"):
-                pubs.append(self._right_pub)
-            for pub in pubs:
-                pub.publish(_inspire_hand_command(angles))
-            return {"state": "moving", "side": side, "angles": list(angles)}
-        except Exception as exc:
-            return {"error": str(exc)}
+        with self._io_lock:
+            if not self._left_pub or not self._right_pub:
+                return {"state": "error", "error": "eef_grasp publishers not initialized"}
+            try:
+                pubs = []
+                if side in ("left", "both"):
+                    pubs.append(self._left_pub)
+                if side in ("right", "both"):
+                    pubs.append(self._right_pub)
+                for pub in pubs:
+                    pub.publish(_inspire_hand_command(angles))
+                return {"state": "moving", "side": side, "angles": list(angles)}
+            except Exception as exc:
+                return {"state": "error", "error": str(exc)}
 
     def dispatch(self, action: str, args: dict) -> dict:
         args = args or {}
@@ -644,7 +733,7 @@ class TianyiEefGraspPlugin:
                     force_level=args.get("force_level", "medium"),
                 )
             except ValueError as exc:
-                return {"error": str(exc)}
+                return {"state": "error", "error": str(exc)}
             side = plan["side"]
             result = self._send_angles(side, plan["preshape_angles"])
             if "error" in result:
@@ -677,7 +766,19 @@ class TianyiEefGraspPlugin:
                     force_level=args.get("force_level", "medium"),
                 )
             except ValueError as exc:
-                return {"error": str(exc)}
+                return {"state": "error", "error": str(exc)}
+            # Validate wait_s BEFORE commanding hardware so bad arguments never move the hand.
+            wait_s = self._feedback_wait_s
+            if args.get("wait_s") is not None:
+                if type(args["wait_s"]) is bool:
+                    return {"state": "error", "error": f"wait_s must be a number, got {args.get('wait_s')!r}"}
+                try:
+                    wait_s = float(args["wait_s"])
+                except (TypeError, ValueError):
+                    return {"state": "error", "error": f"wait_s must be a number, got {args.get('wait_s')!r}"}
+                if not math.isfinite(wait_s):
+                    return {"state": "error", "error": f"wait_s must be finite, got {args.get('wait_s')!r}"}
+
             side = plan["side"]
             target_angles = plan["grasp_angles"]
             sides = ["left", "right"] if side == "both" else [side]
@@ -701,12 +802,6 @@ class TianyiEefGraspPlugin:
             if "error" in result:
                 return result
 
-            wait_s = self._feedback_wait_s
-            if args.get("wait_s") is not None:
-                try:
-                    wait_s = float(args["wait_s"])
-                except (TypeError, ValueError):
-                    return {"error": f"wait_s must be a number, got {args.get('wait_s')!r}"}
             # Keep total blocking duration (stage_delay_s + wait_s) strictly below 3 s x-completion budget.
             max_wait_s = max(0.0, 2.5 - (self._stage_delay_s if staged else 0.0))
             wait_s = max(0.0, min(max_wait_s, wait_s))
@@ -723,15 +818,32 @@ class TianyiEefGraspPlugin:
                     measured_efforts=fb["efforts"] if fb else None,
                 )
             primary_fb = feedback_by_side[sides[0]]
+            if len(sides) == 1:
+                agg_held = primary_fb["held"]
+                agg_detected = primary_fb["object_detected"]
+                agg_status = primary_fb["status"]
+            else:
+                all_fbs = [feedback_by_side[s] for s in sides]
+                if any(fb["status"] == "closed_empty" for fb in all_fbs):
+                    agg_held, agg_detected, agg_status = False, False, "closed_empty"
+                elif all(fb["held"] is True for fb in all_fbs):
+                    agg_held, agg_detected, agg_status = True, True, "held"
+                elif all(fb["status"] == "no_feedback" for fb in all_fbs):
+                    agg_held, agg_detected, agg_status = None, None, "no_feedback"
+                else:
+                    agg_held, agg_detected, agg_status = None, None, "uncertain"
+            with self._state_lock:
+                for s in sides:
+                    self._holding_sides.add(s)
             return {
                 **result,
                 "mode": action,
                 "grasp_type": plan["grasp_type"],
                 "force_level": plan["force_level"],
                 "staged_thumb_opposition": staged,
-                "held": primary_fb["held"],
-                "object_detected": primary_fb["object_detected"],
-                "grasp_status": primary_fb["status"],
+                "held": agg_held,
+                "object_detected": agg_detected,
+                "grasp_status": agg_status,
                 "feedback": feedback_by_side if len(sides) > 1 else primary_fb,
                 "warnings": plan["warnings"],
             }
@@ -743,7 +855,7 @@ class TianyiEefGraspPlugin:
             try:
                 side = normalize_side(args.get("side"), handoff=handoff)
             except ValueError as exc:
-                return {"error": str(exc)}
+                return {"state": "error", "error": str(exc)}
             stage_res = self._send_angles(side, [0, 0, 0, 0, 0, 60])
             if "error" in stage_res:
                 return stage_res
@@ -752,17 +864,27 @@ class TianyiEefGraspPlugin:
             final_res = self._send_angles(side, [0, 0, 0, 0, 0, 0])
             if "error" in final_res:
                 return final_res
+            sides = ["left", "right"] if side == "both" else [side]
+            with self._state_lock:
+                for s in sides:
+                    self._holding_sides.discard(s)
             return {**final_res, "mode": "release", "released": True}
 
         if action == "start":
             self.start()
-            return {"state": "ready", "eef_profile": self._eef_profile()}
+            if self._ros2 is not None and getattr(self._ros2, "ctx_tianyi", None) is not None and not self._started:
+                return {
+                    "state": "error",
+                    "error": f"eef_grasp ROS 初始化失败：{self._start_error or 'unknown error'}",
+                    "eef_profile": self._eef_profile(),
+                }
+            return {"state": "ready", "eef_profile": self._eef_profile(), "held_sides": self.held_sides()}
 
         if action == "info":
-            return {"state": "ready", "eef_profile": self._eef_profile()}
+            return {"state": "ready", "eef_profile": self._eef_profile(), "held_sides": self.held_sides()}
 
         if action == "stop":
             self.stop()
             return {"state": "idle"}
 
-        return {"error": f"unknown action: {action}"}
+        return {"state": "error", "error": f"unknown action: {action}"}
