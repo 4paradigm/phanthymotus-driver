@@ -441,7 +441,7 @@ class VideoTests(unittest.TestCase):
                 nodes = SimpleNamespace(
                     core=core, core_bridge=core, streams={}, is_pro=True, robot=Mock(), close=Mock()
                 )
-                cfg = {**defaults, "gas_sensor": {"enabled": False}}
+                cfg = {**defaults}
                 cfg["battery"] = {"enabled": False}
                 cfg["inspection_camera"] = {**cfg["inspection_camera"], "enabled": enabled}
                 image = SimpleNamespace(CompressedImage=type("CompressedImage", (), {}))

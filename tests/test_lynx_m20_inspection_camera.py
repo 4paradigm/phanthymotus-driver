@@ -83,7 +83,7 @@ class CardTest(unittest.TestCase):
                 ),
             ):
                 plugins = device.build_plugins(
-                    {**image, "battery": {"enabled": False}, "gas_sensor": {"enabled": False}},
+                    {**image, "battery": {"enabled": False}},
                     "test",
                     Mock(),
                 )
