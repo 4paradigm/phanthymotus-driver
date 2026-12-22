@@ -406,10 +406,12 @@ class TianyiDeviceBundle:
             self._plugins.append(ArmPlugin(plugins_cfg["arm"], namespace, ros2))
             print("[bundle] ArmPlugin loaded")
 
+        self._arm_gesture = None
         if plugins_cfg.get("arm_gesture", {}).get("enabled", False):
             from device import ArmGesturePlugin
-            self._plugins.append(ArmGesturePlugin(
-                plugins_cfg["arm_gesture"], namespace, ros2))
+            self._arm_gesture = ArmGesturePlugin(
+                plugins_cfg["arm_gesture"], namespace, ros2)
+            self._plugins.append(self._arm_gesture)
             print("[bundle] ArmGesturePlugin loaded")
 
         if plugins_cfg.get("waist", {}).get("enabled", False):
@@ -429,6 +431,19 @@ class TianyiDeviceBundle:
             # on the canvas and confirms.
             self._plugins.append(TianyiServoPlugin(plugins_cfg["servo"], namespace, ros2))
             print("[bundle] TianyiServoPlugin loaded")
+
+        import threading as _arm_threading
+        self._arm_command_lock = _arm_threading.RLock()
+        self._arm_servo = None
+        if plugins_cfg.get("arm_servo", {}).get("enabled", False):
+            from arm_servo import TianyiArmServoPlugin
+            # 14-DoF arms-only streaming control card for ActuCore ik / armnavi
+            # (leaves hand_l / hand_r free for HandPlugin grasp/hold).
+            self._arm_servo = TianyiArmServoPlugin(
+                plugins_cfg["arm_servo"], namespace, ros2,
+                conflict=self._arm_motion_problem)
+            self._plugins.append(self._arm_servo)
+            print("[bundle] TianyiArmServoPlugin loaded")
 
         if plugins_cfg.get("tts", {}).get("enabled", False):
             from device import TtsPlugin
@@ -599,7 +614,40 @@ class TianyiDeviceBundle:
                             and isinstance(api, dict) and not api.get("error")):
                         self._base_owner = ""
                 return result
+        arm_servo = self._arm_servo
+        arm_motions = {
+            "arm": {"move_pos", "move_ctrl", "move_traj"},
+            "arm_gesture": {"salute", "welcome", "raise", "shake_hands", "high_five", "clarify", "reset"},
+        }
+        arm_motion_action = action in arm_motions.get(tool_name, set())
+        if arm_servo is not None and (
+                (tool_name == "arm_servo" and action != "info")
+                or arm_motion_action):
+            with self._arm_command_lock:
+                if arm_motion_action and arm_servo.reserves_arms():
+                    return {
+                        "state": "error",
+                        "owner": "arm_servo",
+                        "error": (
+                            "arm_servo reserves both arms for continuous IK control; "
+                            f"pause/stop arm_servo before {tool_name}.{action}"
+                        ),
+                    }
+                return self._dispatch(tool_name, args)
         return self._dispatch(tool_name, args)
+
+    def _arm_motion_problem(self) -> str:
+        gesture = self._arm_gesture
+        seq = getattr(gesture, "_sequence", None) if gesture is not None else None
+        if seq is not None:
+            with seq._lock:
+                active = seq._thread is not None and seq._thread.is_alive()
+            if active:
+                return (
+                    "arm_gesture sequence is active; call arm_gesture.cancel "
+                    "before starting/resuming arm_servo"
+                )
+        return ""
 
     def _base_motion_problem(self) -> str:
         if self._base_owner:

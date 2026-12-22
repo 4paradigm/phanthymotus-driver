@@ -1,0 +1,559 @@
+"""Offline tests for Tianyi 2.0 `arm_servo` (14-DoF arms-only IK servo card).
+
+Follows the same strict `sys.modules` / `sys.path` isolation pattern as
+`test_servo.py` so ROS stubs never leak into sibling driver test modules.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import sys
+import time
+import types
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+TIANYI_DIR = Path(__file__).resolve().parents[1]
+URDF_PATH = TIANYI_DIR / "resource" / "tianyi2_model.urdf"
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from common.control import ControlSink, Verdict, parse_descriptor  # noqa: E402
+
+
+# ── Isolated ROS stubs (cleaned up immediately after loading) ────────────────
+
+
+class _FakeQoS:
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+class _FakePolicy:
+    BEST_EFFORT = "best_effort"
+    RELIABLE = "reliable"
+    KEEP_LAST = "keep_last"
+    VOLATILE = "volatile"
+    TRANSIENT_LOCAL = "transient_local"
+
+
+class _FakeString:
+    def __init__(self):
+        self.data = ""
+
+
+class _FakeCmdSetMotorPosition:
+    def __init__(self):
+        self.cmds = []
+
+
+class _FakeSetMotorPosition:
+    def __init__(self):
+        self.name = 0
+        self.pos = 0.0
+        self.spd = 0.0
+        self.cur = 0.0
+
+
+class _FakePublisher:
+    def __init__(self, msg_type, topic: str, qos):
+        self.msg_type = msg_type
+        self.topic = topic
+        self.qos = qos
+        self.sent = []
+
+    def publish(self, message):
+        self.sent.append(message)
+
+
+class _FakeNode:
+    instances: list["_FakeNode"] = []
+
+    def __init__(self, name: str, context=None):
+        self.name = name
+        self.context = context
+        self.publishers: list[_FakePublisher] = []
+        self.subscriptions: list[tuple] = []
+        self.timers: list[tuple] = []
+        self.destroyed = False
+        _FakeNode.instances.append(self)
+
+    def create_publisher(self, msg_type, topic: str, qos):
+        pub = _FakePublisher(msg_type, topic, qos)
+        self.publishers.append(pub)
+        return pub
+
+    def create_subscription(self, msg_type, topic: str, callback, qos):
+        self.subscriptions.append((msg_type, topic, callback, qos))
+        return SimpleNamespace(topic=topic)
+
+    def create_timer(self, period: float, callback):
+        self.timers.append((period, callback))
+        return SimpleNamespace(period=period)
+
+    def destroy_node(self):
+        self.destroyed = True
+
+
+class _FakeExecutor:
+    def __init__(self):
+        self.nodes: list[_FakeNode] = []
+
+    def add_node(self, node):
+        self.nodes.append(node)
+
+    def remove_node(self, node):
+        if node in self.nodes:
+            self.nodes.remove(node)
+
+
+def _ros_stub_modules() -> dict[str, types.ModuleType]:
+    rclpy = types.ModuleType("rclpy")
+    rclpy_node = types.ModuleType("rclpy.node")
+    rclpy_node.Node = _FakeNode
+    rclpy_qos = types.ModuleType("rclpy.qos")
+    rclpy_qos.QoSProfile = _FakeQoS
+    rclpy_qos.ReliabilityPolicy = _FakePolicy
+    rclpy_qos.HistoryPolicy = _FakePolicy
+    rclpy_qos.DurabilityPolicy = _FakePolicy
+    rclpy_pub = types.ModuleType("rclpy.publisher")
+    rclpy_pub.Publisher = _FakePublisher
+    rclpy_ser = types.ModuleType("rclpy.serialization")
+    rclpy_ser.serialize_message = lambda m: b""
+    rclpy_ser.deserialize_message = lambda b, t: t()
+
+    std_msgs = types.ModuleType("std_msgs")
+    std_msgs_msg = types.ModuleType("std_msgs.msg")
+    std_msgs_msg.String = _FakeString
+    std_msgs_msg.Bool = type("Bool", (), {})
+    std_msgs_msg.UInt32MultiArray = type("UInt32MultiArray", (), {})
+
+    sensor_msgs = types.ModuleType("sensor_msgs")
+    sensor_msgs_msg = types.ModuleType("sensor_msgs.msg")
+    sensor_msgs_msg.JointState = type("JointState", (), {})
+
+    bodyctrl_msgs = types.ModuleType("bodyctrl_msgs")
+    bodyctrl_msgs_msg = types.ModuleType("bodyctrl_msgs.msg")
+    bodyctrl_msgs_msg.CmdSetMotorPosition = _FakeCmdSetMotorPosition
+    bodyctrl_msgs_msg.SetMotorPosition = _FakeSetMotorPosition
+
+    return {
+        "rclpy": rclpy,
+        "rclpy.node": rclpy_node,
+        "rclpy.qos": rclpy_qos,
+        "rclpy.publisher": rclpy_pub,
+        "rclpy.serialization": rclpy_ser,
+        "std_msgs": std_msgs,
+        "std_msgs.msg": std_msgs_msg,
+        "sensor_msgs": sensor_msgs,
+        "sensor_msgs.msg": sensor_msgs_msg,
+        "bodyctrl_msgs": bodyctrl_msgs,
+        "bodyctrl_msgs.msg": bodyctrl_msgs_msg,
+    }
+
+
+def _load_arm_servo_module():
+    stubs = _ros_stub_modules()
+    saved_modules = {k: sys.modules.get(k) for k in (*stubs, "device")}
+    saved_path = list(sys.path)
+    try:
+        sys.modules.update(stubs)
+        sys.path.insert(0, str(TIANYI_DIR))
+
+        dev_spec = importlib.util.spec_from_file_location("device", TIANYI_DIR / "device.py")
+        device_mod = importlib.util.module_from_spec(dev_spec)
+        sys.modules["device"] = device_mod
+        dev_spec.loader.exec_module(device_mod)
+
+        spec = importlib.util.spec_from_file_location(
+            "tianyi_arm_servo_under_test", TIANYI_DIR / "arm_servo.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod, device_mod
+    finally:
+        sys.path[:] = saved_path
+        for k, prev in saved_modules.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+
+arm_servo_mod, device_mod = _load_arm_servo_module()
+
+
+@pytest.fixture
+def ros_stubs(monkeypatch):
+    _FakeNode.instances.clear()
+    for name, mod in _ros_stub_modules().items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    yield
+    _FakeNode.instances.clear()
+
+
+def _fake_ros2():
+    return SimpleNamespace(
+        ctx_core=object(),
+        ctx_tianyi=object(),
+        executor_core=_FakeExecutor(),
+        executor_tianyi=_FakeExecutor(),
+    )
+
+
+def _control_msg(values, *, seq=1, stamp_ms=None, ttl_ms=100, priority=50):
+    now = int(time.time() * 1000) if stamp_ms is None else int(stamp_ms)
+    return {
+        "schema": "motus.control/1",
+        "seq": seq,
+        "stamp_ms": now,
+        "obs_stamp_ms": now,
+        "ttl_ms": ttl_ms,
+        "source": "actucore:ik",
+        "priority": priority,
+        "mode": "joint_position",
+        "dof": 14,
+        "values": [float(v) for v in values],
+    }
+
+
+# ── Descriptor & URDF contract tests ─────────────────────────────────────────
+
+
+def test_descriptor_matches_tianyi_urdf_links_joints_and_limits():
+    raw = arm_servo_mod.build_descriptor(urdf_topic="/tianyi/arm_servo/urdf")
+    desc = parse_descriptor(raw)
+
+    assert desc.mode == "joint_position"
+    assert desc.dof == 14
+    assert desc.frame == "torso_link"
+    assert desc.force_torque is None
+    assert raw["urdf_topic"] == "/tianyi/arm_servo/urdf"
+    assert raw["urdf_ref"] == "model"
+    assert [g.name for g in desc.groups] == ["arm_l", "arm_r"]
+    assert desc.resources == ("arm_l", "arm_r")
+    assert raw["groups"][0]["tip_link"] == "left_palm_link"
+    assert raw["groups"][1]["tip_link"] == "right_palm_link"
+
+    # Cross-check against the real Tianyi 2.0 URDF file on disk
+    root = ET.parse(URDF_PATH).getroot()
+    urdf_links = {el.attrib["name"] for el in root.findall("link")}
+    urdf_joints = {el.attrib["name"]: el for el in root.findall("joint")}
+
+    assert desc.frame in urdf_links
+    assert raw["groups"][0]["tip_link"] in urdf_links
+    assert raw["groups"][1]["tip_link"] in urdf_links
+
+    for idx, jname in enumerate(desc.joint_names):
+        assert jname in urdf_joints, f"{jname} missing from tianyi2_model.urdf"
+        lim = urdf_joints[jname].find("limit")
+        assert lim is not None
+        assert math.isclose(desc.lower[idx], float(lim.attrib["lower"]), abs_tol=2e-3)
+        assert math.isclose(desc.upper[idx], float(lim.attrib["upper"]), abs_tol=2e-3)
+
+
+def test_tool_schema_claims_arms_only_and_never_locks_hands():
+    plugin = arm_servo_mod.TianyiArmServoPlugin({}, "tianyi", _fake_ros2())
+    tool = plugin.get_tool()
+
+    assert tool["name"] == "arm_servo"
+    assert tool["type"] == "actuator"
+    assert tool["inputSchema"]["x-resource"] == ["arm_l", "arm_r"]
+    assert "hand_l" not in tool["inputSchema"]["x-resource"]
+    assert "hand_r" not in tool["inputSchema"]["x-resource"]
+    assert tool["inputSchema"]["x-is-dangerous"] is True
+    assert tool["inputSchema"]["x-hooks"]["on_interrupt_all"] == {"action": "pause"}
+    assert tool["inputSchema"]["x-hooks"]["on_interrupt_motion"] == {"action": "pause"}
+    # Matches PR #790 head_servo: omit start/stop/config from LLM x-action-params so
+    # an agent cannot remotely disable dry_run.
+    action_params = tool["inputSchema"]["x-action-params"]
+    assert "start" not in action_params
+    assert "stop" not in action_params
+    assert "config" not in action_params
+    assert [t["format"] for t in tool["topic_in"]] == ["control/joint"]
+    # Reuses joints sensor card (no redundant state/joint topic_out cycle)
+    assert "topic_out" not in tool
+
+
+def test_info_publishes_latched_urdf_once_on_domain_42(ros_stubs):
+    ros2 = _fake_ros2()
+    plugin = arm_servo_mod.TianyiArmServoPlugin({}, "tianyi", ros2)
+
+    info1 = plugin.dispatch("info", {})
+    assert info1["state"] == "idle"
+    assert info1["urdf_topic"] == "/tianyi/arm_servo/urdf"
+    assert info1["urdf_published"] is True
+    assert info1["control_interface"]["urdf_topic"] == "/tianyi/arm_servo/urdf"
+
+    urdf_nodes = [n for n in _FakeNode.instances if n.name == "tianyi2_arm_servo_urdf"]
+    assert len(urdf_nodes) == 1
+    assert urdf_nodes[0].context is ros2.ctx_core
+    assert len(urdf_nodes[0].publishers) == 1
+    pub = urdf_nodes[0].publishers[0]
+    assert pub.topic == "/tianyi/arm_servo/urdf"
+    assert pub.qos.reliability == _FakePolicy.RELIABLE
+    assert pub.qos.durability == _FakePolicy.TRANSIENT_LOCAL
+    assert len(pub.sent) == 1
+    assert "<robot" in pub.sent[0].data
+    assert "torso_link" in pub.sent[0].data
+
+    # Idempotent: second info() does not republish
+    plugin.dispatch("info", {})
+    assert len(pub.sent) == 1
+    plugin.stop()
+    assert urdf_nodes[0].destroyed is True
+
+
+def test_dual_domain_stream_publishes_arms_only_and_enforces_limits(ros_stubs):
+    ros2 = _fake_ros2()
+    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6}, "tianyi", ros2)
+
+    # Start validation
+    assert plugin.dispatch("start", {})["state"] == "error"
+    assert plugin.dispatch("start", {"input_topic": "relative/topic"})["state"] == "error"
+
+    started = plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd"})
+    assert started["state"] == "running"
+    assert started["input"] == "/actucore/ik/cmd"
+
+    sub_node = next(n for n in _FakeNode.instances if n.name == "tianyi2_arm_servo_sub")
+    pub_node = next(n for n in _FakeNode.instances if n.name == "tianyi2_arm_servo_pub")
+    assert sub_node.context is ros2.ctx_core
+    assert pub_node.context is ros2.ctx_tianyi
+    assert [t for _, t, _, _ in sub_node.subscriptions] == ["/actucore/ik/cmd"]
+    assert [p.topic for p in pub_node.publishers] == ["/arm/cmd_pos"]
+
+    _, _, on_msg, _ = sub_node.subscriptions[0]
+    arm_pub = pub_node.publishers[0]
+    sim_mono_ms = [50_000]
+    plugin._sink._clock = lambda: sim_mono_ms[0]
+
+    # Out-of-range asymmetric right shoulder roll (+25 deg > +15 deg upper limit) -> REJECTED!
+    bad_vals = [0.0] * 14
+    bad_vals[8] = math.radians(25.0)
+    bad_msg = _FakeString()
+    bad_msg.data = json.dumps(_control_msg(bad_vals, seq=1))
+    on_msg(bad_msg)
+    assert len(arm_pub.sent) == 0
+    assert plugin.dispatch("info", {})["last_outcome"]["verdict"] == Verdict.REJECTED.value
+
+    # Valid command -> reaches /arm/cmd_pos with exact motor IDs 11..17 & 21..27
+    sim_mono_ms[0] += 35
+    cmd_vals = [0.0] * 14
+    cmd_vals[0] = 0.01
+    cmd_vals[7] = -0.01
+    msg = _FakeString()
+    msg.data = json.dumps(_control_msg(cmd_vals, seq=2))
+    on_msg(msg)
+
+    assert len(arm_pub.sent) == 1
+    sent_cmds = arm_pub.sent[0].cmds
+    assert [c.name for c in sent_cmds] == list(range(11, 18)) + list(range(21, 28))
+    assert math.isclose(sent_cmds[0].pos, 0.01, abs_tol=1e-6)
+    assert math.isclose(sent_cmds[7].pos, -0.01, abs_tol=1e-6)
+    assert all(math.isclose(c.spd, 0.6) for c in sent_cmds)
+    assert sent_cmds[0].cur == device_mod._RATED_MOTOR_CURRENT_A[11]
+    assert plugin.dispatch("info", {})["applied"] == 1
+
+    # Sudden jump beyond max_delta_per_step -> CLAMPED safely by ControlSink!
+    sim_mono_ms[0] += 35
+    jump_vals = [0.0] * 14
+    jump_vals[0] = 0.5
+    jump_msg = _FakeString()
+    jump_msg.data = json.dumps(_control_msg(jump_vals, seq=3))
+    on_msg(jump_msg)
+    assert len(arm_pub.sent) == 2
+    assert plugin.dispatch("info", {})["last_outcome"]["verdict"] == Verdict.CLAMPED.value
+    assert arm_pub.sent[-1].cmds[0].pos < 0.05
+
+    # Pause drops incoming frames; resume restores delivery
+    assert plugin.dispatch("pause", {})["state"] == "paused"
+    sim_mono_ms[0] += 35
+    paused_msg = _FakeString()
+    paused_msg.data = json.dumps(_control_msg([0.0] * 14, seq=4))
+    on_msg(paused_msg)
+    assert len(arm_pub.sent) == 2
+
+    assert plugin.dispatch("resume", {})["state"] == "running"
+    plugin._sink._clock = lambda: sim_mono_ms[0]
+    sim_mono_ms[0] += 35
+    resumed_msg = _FakeString()
+    resumed_msg.data = json.dumps(_control_msg([0.0] * 14, seq=5))
+    on_msg(resumed_msg)
+    assert len(arm_pub.sent) == 3
+
+    # Stop tears down both streaming nodes cleanly
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+    assert sub_node.destroyed is True
+    assert pub_node.destroyed is True
+
+
+def test_dry_run_and_config_actions(ros_stubs):
+    ros2 = _fake_ros2()
+    plugin = arm_servo_mod.TianyiArmServoPlugin({"dry_run": True}, "tianyi", ros2)
+    plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd"})
+
+    sub_node = next(n for n in _FakeNode.instances if n.name == "tianyi2_arm_servo_sub")
+    pub_node = next(n for n in _FakeNode.instances if n.name == "tianyi2_arm_servo_pub")
+    _, _, on_msg, _ = sub_node.subscriptions[0]
+    arm_pub = pub_node.publishers[0]
+
+    msg = _FakeString()
+    msg.data = json.dumps(_control_msg([0.0] * 14, seq=1))
+    on_msg(msg)
+
+    assert len(arm_pub.sent) == 0
+    info = plugin.dispatch("info", {})
+    assert info["dry_run"] is True
+    assert info["applied"] == 0
+    assert info["dry_run_applied"] == 1
+    assert info["last_values"] == [0.0] * 14
+
+    # Config rejects out-of-range arm_speed, accepts valid updates
+    assert plugin.dispatch("config", {"arm_speed": 3.0})["state"] == "error"
+    cfg = plugin.dispatch("config", {"dry_run": False, "arm_speed": 0.8})
+    assert cfg["status"] == "ok"
+    assert cfg["dry_run"] is False
+    assert cfg["arm_speed"] == 0.8
+    assert cfg["control_interface"]["limits"]["max_velocity"][0] == 0.8
+
+    plugin.stop()
+
+
+def test_socket_bridge_routes_and_preserves_latched_urdf_qos(monkeypatch):
+    stubs = _ros_stub_modules()
+    stubs["rosidl_runtime_py"] = types.ModuleType("rosidl_runtime_py")
+    utilities = types.ModuleType("rosidl_runtime_py.utilities")
+    utilities.get_message = lambda name: _FakeString
+    stubs["rosidl_runtime_py.utilities"] = utilities
+    stubs["rclpy.context"] = types.ModuleType("rclpy.context")
+    stubs["rclpy.context"].Context = object
+    for name, mod in stubs.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    bp_spec = importlib.util.spec_from_file_location(
+        "tianyi_bridged_pub_under_test", TIANYI_DIR / "bridged_publisher.py"
+    )
+    bp_mod = importlib.util.module_from_spec(bp_spec)
+    bp_spec.loader.exec_module(bp_mod)
+
+    sb_spec = importlib.util.spec_from_file_location(
+        "tianyi_socket_bridge_under_test", TIANYI_DIR / "socket_bridge.py"
+    )
+    sb_mod = importlib.util.module_from_spec(sb_spec)
+    sb_spec.loader.exec_module(sb_mod)
+
+    assert bp_mod.should_use_bridge("/tianyi/arm_servo/urdf") is True
+    assert bp_mod.should_use_bridge("/tianyi/camera/head/depth/torso_mount") is True
+
+    latched = _FakeQoS(
+        reliability=_FakePolicy.RELIABLE,
+        history=_FakePolicy.KEEP_LAST,
+        depth=1,
+        durability=_FakePolicy.TRANSIENT_LOCAL,
+    )
+    meta = bp_mod._qos_metadata(latched)
+    assert meta["reliability"] == "reliable"
+    assert meta["durability"] == "transient_local"
+    assert meta["depth"] == 1
+
+    out_qos = sb_mod._outbound_qos("/tianyi/arm_servo/urdf", meta)
+    assert out_qos.reliability == _FakePolicy.RELIABLE
+    assert out_qos.durability == _FakePolicy.TRANSIENT_LOCAL
+    assert out_qos.depth == 1
+
+    # Ordinary volatile topics still get BEST_EFFORT_QOS
+    volatile_qos = sb_mod._outbound_qos("/tianyi/state/joints", {"durability": "volatile"})
+    assert volatile_qos.reliability == _FakePolicy.BEST_EFFORT
+    assert volatile_qos.durability == _FakePolicy.VOLATILE
+
+    # Verify Linux socket unblock fix from PR #790: shutdown(SHUT_RDWR) before close()
+    calls = []
+
+    class _FakeSock:
+        def shutdown(self, how):
+            calls.append(("shutdown", how))
+
+        def close(self):
+            calls.append(("close",))
+
+    sub = object.__new__(bp_mod.BridgedSubscription)
+    sub._socket = _FakeSock()
+    sub._close_socket()
+    assert calls[0][0] == "shutdown" and calls[1] == ("close",)
+    assert sub._socket is None
+
+
+def test_safety_preflight_blocks_estop_poweroff_faults_and_hold_anchors_feedback(ros_stubs):
+    ros2 = _fake_ros2()
+    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.6}, "tianyi", ros2)
+    assert plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd"})["state"] == "running"
+    assert plugin.reserves_arms() is True
+
+    sub_node = next(n for n in _FakeNode.instances if n.name == "tianyi2_arm_servo_sub")
+    pub_node = next(n for n in _FakeNode.instances if n.name == "tianyi2_arm_servo_pub")
+    _, _, on_msg, _ = sub_node.subscriptions[0]
+    arm_pub = pub_node.publishers[0]
+    sim_mono_ms = [10_000]
+    plugin._sink._clock = lambda: sim_mono_ms[0]
+
+    # Healthy feedback for all 14 motors
+    def _arm_status(pos_val=0.05, fault_id=None):
+        items = []
+        for mid in list(range(11, 18)) + list(range(21, 28)):
+            items.append(SimpleNamespace(name=mid, pos=pos_val, error=(1 if mid == fault_id else 0)))
+        return SimpleNamespace(status=items)
+
+    def _power(estop=False, remote=False, power_on=True):
+        return SimpleNamespace(
+            is_estop=SimpleNamespace(data=estop),
+            is_remote_estop=SimpleNamespace(data=remote),
+            is_power_on=SimpleNamespace(data=power_on),
+        )
+
+    plugin._on_arm_status(_arm_status(0.05))
+    plugin._on_power_status(_power(estop=True))
+
+    # E-stop active -> blocked, never publishes to /arm/cmd_pos
+    m1 = _FakeString()
+    m1.data = json.dumps(_control_msg([0.0] * 14, seq=1))
+    on_msg(m1)
+    assert len(arm_pub.sent) == 0
+    assert plugin.dispatch("info", {})["safety_blocked"] == 1
+
+    # Motor fault active -> blocked
+    plugin._on_power_status(_power(estop=False, power_on=True))
+    plugin._on_arm_status(_arm_status(0.05, fault_id=14))
+    sim_mono_ms[0] += 35
+    m2 = _FakeString()
+    m2.data = json.dumps(_control_msg([0.0] * 14, seq=2))
+    on_msg(m2)
+    assert len(arm_pub.sent) == 0
+    assert plugin.dispatch("info", {})["safety_blocked"] == 2
+
+    # Clear fault -> normal command goes through; then pause sends feedback-anchored hold!
+    plugin._on_arm_status(_arm_status(0.04))
+    sim_mono_ms[0] += 35
+    m3 = _FakeString()
+    m3.data = json.dumps(_control_msg([0.01] * 14, seq=3))
+    on_msg(m3)
+    assert len(arm_pub.sent) == 1
+
+    plugin.dispatch("pause", {})
+    assert plugin.reserves_arms() is False
+    # Pause publishes a single hold command anchored at measured 0.04 rad!
+    assert len(arm_pub.sent) == 2
+    assert all(math.isclose(c.pos, 0.04, abs_tol=1e-6) for c in arm_pub.sent[-1].cmds)
+    assert plugin.dispatch("info", {})["hold_commands"] == 1
+
+    # Idempotent same-topic start applies dry_run update in place
+    upd = plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd", "dry_run": True})
+    assert upd["dry_run"] is True
+    plugin.stop()

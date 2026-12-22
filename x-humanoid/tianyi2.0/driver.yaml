@@ -36,6 +36,7 @@ cards:
   - { name: head,               type: actuator }
   - { name: head_gesture,       type: actuator }
   - { name: arm,                type: actuator }
+  - { name: arm_servo,          type: actuator }
   - { name: arm_gesture,        type: actuator }
   - { name: waist,              type: actuator }
   - { name: hand,               type: actuator }

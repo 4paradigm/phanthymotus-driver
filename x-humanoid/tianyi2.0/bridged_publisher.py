@@ -25,20 +25,30 @@ import threading
 from typing import Type, Any
 from rclpy.node import Node
 from rclpy.publisher import Publisher
-from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import deserialize_message, serialize_message
 
 
 def _qos_metadata(qos) -> dict:
     """Normalize rclpy's QoSProfile-or-depth shorthand for the bridge."""
     if isinstance(qos, int):
-        return {"reliability": "best_effort", "depth": max(1, qos)}
+        return {
+            "reliability": "best_effort",
+            "durability": "volatile",
+            "depth": max(1, qos),
+        }
     reliability = getattr(qos, "reliability", ReliabilityPolicy.BEST_EFFORT)
+    durability = getattr(qos, "durability", DurabilityPolicy.VOLATILE)
     return {
         "reliability": (
             "reliable"
             if reliability == ReliabilityPolicy.RELIABLE
             else "best_effort"
+        ),
+        "durability": (
+            "transient_local"
+            if durability == DurabilityPolicy.TRANSIENT_LOCAL
+            else "volatile"
         ),
         "depth": max(1, int(getattr(qos, "depth", 1) or 1)),
     }
@@ -321,12 +331,18 @@ class BridgedSubscription:
                       flush=True)
 
     def _close_socket(self):
-        if self._socket is not None:
+        sock, self._socket = self._socket, None
+        if sock is not None:
+            # On Linux, close() alone from another thread does not unblock a
+            # reader stuck in recv(); shutdown(SHUT_RDWR) wakes it immediately.
             try:
-                self._socket.close()
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
             except Exception:       # noqa: BLE001
                 pass
-            self._socket = None
 
     # ── rclpy.Subscription-shaped surface ────────────────────────────────────
 
@@ -400,6 +416,7 @@ def should_use_bridge(topic: str) -> bool:
     bridge_patterns = [
         "/state/",
         "/servo/",
+        "/arm_servo/",
         "/camera/",
         "/asr/",
         "/nav/",

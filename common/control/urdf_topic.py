@@ -1,0 +1,94 @@
+"""Latched ROS 2 URDF topic publisher for motus.control/1 servo drivers.
+
+Provides a standard, ROS-optional helper so any `joint_position` servo driver
+can advertise its URDF over a `TRANSIENT_LOCAL` ROS 2 `std_msgs/String` topic
+and declare `urdf_topic` inside its `motus.control/1` descriptor. Downstream
+generic processors such as ActuCore `ik` then fetch the robot model over DDS
+with zero per-robot path configuration.
+
+`rclpy` and `std_msgs` are imported lazily so `common.control` remains testable
+on machines without a ROS 2 installation.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable
+
+
+def qos_latched():
+    """Standard ROS 2 latched QoS profile for URDF (/robot_description convention)."""
+    try:
+        from rclpy.qos import (
+            DurabilityPolicy,
+            HistoryPolicy,
+            QoSProfile,
+            ReliabilityPolicy,
+        )
+        return QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+    except Exception:
+        return 1
+
+
+class LatchedUrdfPublisher:
+    """Publishes a robot's URDF XML once on a latched ROS 2 `std_msgs/String` topic."""
+
+    def __init__(
+        self,
+        topic: str,
+        *,
+        urdf_path: str | Path | None = None,
+        urdf_getter: Callable[[], str | None] | None = None,
+    ):
+        self.topic = str(topic or "")
+        self._urdf_path = Path(urdf_path) if urdf_path is not None else None
+        self._urdf_getter = urdf_getter
+        self._publisher = None
+        self._published = False
+
+    @property
+    def published(self) -> bool:
+        return self._published
+
+    def read_urdf(self) -> str:
+        """Read URDF XML from the runtime getter first, falling back to `urdf_path`."""
+        if self._urdf_getter is not None:
+            try:
+                xml = self._urdf_getter()
+            except Exception:
+                xml = None
+            if isinstance(xml, str) and xml.strip():
+                return xml
+        if self._urdf_path is not None:
+            try:
+                if self._urdf_path.is_file():
+                    return self._urdf_path.read_text(encoding="utf-8")
+            except OSError:
+                pass
+        return ""
+
+    def ensure_published(self, node) -> bool:
+        """Idempotently publish the URDF XML on `node` once. Returns True if published."""
+        if self._published:
+            return True
+        if not self.topic or node is None or not hasattr(node, "create_publisher"):
+            return False
+        xml = self.read_urdf()
+        if not xml:
+            return False
+        try:
+            from std_msgs.msg import String
+            if self._publisher is None:
+                self._publisher = node.create_publisher(String, self.topic, qos_latched())
+            msg = String()
+            msg.data = xml
+            self._publisher.publish(msg)
+            self._published = True
+            return True
+        except Exception:
+            return False

@@ -127,6 +127,15 @@ plugins:
     # 指令断流时是否张开双手。默认否：松手会把正在搬的东西摔到下面的东西上，
     # 而"继续攥着"和"松开"哪个更糟取决于机器人在干什么。见 servo.py 的 _hold。
     release_hands_on_watchdog: false
+  arm_servo:
+    # 双臂 14-DoF 连续位置伺服（motus.control/1 joint_position），专供 ActuCore ik + armnavi：
+    # - 仅占用 arm_l / arm_r，不锁 hand_l / hand_r，与 Inspire 灵巧手抓取无资源冲突；
+    # - 使用 URDF 规范关节名、torso_link 参考系并自动发布 latched URDF 话题（urdf_topic）；
+    # - 首次真机联调可将 dry_run 设为 true（或通过 config 动作切换）先观察指令流。
+    enabled: true
+    expected_hz: 30
+    arm_speed: 0.5
+    dry_run: false
   tts:
     enabled: true
   voice_play:

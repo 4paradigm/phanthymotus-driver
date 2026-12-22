@@ -33,6 +33,13 @@ _CAM_X_M = 0.070
 _CAM_Y_M = 0.007
 _HEAD_PITCH_OFFSET_RAD = math.radians(29.35)
 
+# URDF torso_link -> head_yaw_joint -> head_roll_link -> head camera mount:
+#   torso_link -> head_yaw_joint: (0, 0, 0.15) m (resource/tianyi2_model.urdf)
+#   head_roll_link -> head_tip_link: (0, 0, 0.12) m, with calibrated forward/lateral
+#   camera offsets (_CAM_X_M = 0.070, _CAM_Y_M = 0.007) and pitch (_HEAD_PITCH_OFFSET_RAD).
+_TORSO_TO_HEAD_Z_M = 0.150
+_HEAD_TO_CAM_XYZ_M = (_CAM_X_M, _CAM_Y_M, 0.120)
+
 # Maximum timing tolerance when matching motor status to depth capture stamps.
 _MAX_BRACKET_GAP_NS = 200_000_000    # 200 ms between bracketing motor samples
 _MAX_HOLD_AGE_NS = 100_000_000       # 100 ms bounded hold at the stream head
@@ -107,6 +114,43 @@ def compute_body_from_camera(
     ]
 
 
+def compute_torso_from_camera(
+    *,
+    head_roll: float,
+    head_pitch: float,
+    head_yaw: float,
+    cam_xyz_in_head: tuple[float, float, float] = _HEAD_TO_CAM_XYZ_M,
+    pitch_offset_rad: float = _HEAD_PITCH_OFFSET_RAD,
+) -> list[list[float]]:
+    """Compute 4x4 `torso_link <- camera_optical` from live head joints (rad).
+
+    Follows Tianyi 2.0's URDF head chain (`torso_link` -> `head_yaw_joint` at
+    `z = +0.15 m` -> `head_pitch_joint` -> `head_roll_joint` -> camera mount
+    offset `cam_xyz_in_head` with downward pitch `pitch_offset_rad`).
+    Independent of leg lift and waist joints, matching `arm_servo`'s `torso_link`.
+    """
+    vals = (head_roll, head_pitch, head_yaw, pitch_offset_rad, *cam_xyz_in_head)
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vals):
+        raise ValueError("non-finite value in torso camera mount FK")
+
+    # Head kinematic chain: R_torso_head = R_z(head_yaw) @ R_y(head_pitch) @ R_x(head_roll)
+    r_head = _matmul3(_matmul3(_rot_z(head_yaw), _rot_y(head_pitch)), _rot_x(head_roll))
+    cx, cy, cz = float(cam_xyz_in_head[0]), float(cam_xyz_in_head[1]), float(cam_xyz_in_head[2])
+    tx = r_head[0][0] * cx + r_head[0][1] * cy + r_head[0][2] * cz
+    ty = r_head[1][0] * cx + r_head[1][1] * cy + r_head[1][2] * cz
+    tz = _TORSO_TO_HEAD_Z_M + r_head[2][0] * cx + r_head[2][1] * cy + r_head[2][2] * cz
+
+    # Camera optical orientation in head frame: R_y(pitch_offset_rad) @ _OPTICAL_TO_BODY
+    r_cam_in_head = _matmul3(_rot_y(pitch_offset_rad), _OPTICAL_TO_BODY)
+    rot = _matmul3(r_head, r_cam_in_head)
+    return [
+        [rot[0][0], rot[0][1], rot[0][2], tx],
+        [rot[1][0], rot[1][1], rot[1][2], ty],
+        [rot[2][0], rot[2][1], rot[2][2], tz],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
 class _MotorBuffer:
     """Timestamped ring buffer for one motor-status group."""
 
@@ -154,11 +198,29 @@ class HeadBodyMountSource:
         topic: str,
         *,
         body_frame: str = "base_link",
+        torso_topic: str = "",
+        torso_frame: str = "torso_link",
+        torso_cam_xyz: tuple[float, float, float] | None = None,
+        torso_pitch_offset_rad: float | None = None,
+        torso_accuracy_validated: bool = False,
         clock_id: str = "host_realtime",
         clock_fn=None,
     ):
         self.topic = topic
         self.body_frame = body_frame
+        self.torso_topic = str(torso_topic or "").strip()
+        self.torso_frame = str(torso_frame or "torso_link").strip() or "torso_link"
+        self._torso_accuracy_validated = bool(torso_accuracy_validated)
+        self._torso_cam_xyz = (
+            (float(torso_cam_xyz[0]), float(torso_cam_xyz[1]), float(torso_cam_xyz[2]))
+            if torso_cam_xyz is not None and len(torso_cam_xyz) == 3
+            else _HEAD_TO_CAM_XYZ_M
+        )
+        self._torso_pitch_offset_rad = (
+            float(torso_pitch_offset_rad)
+            if torso_pitch_offset_rad is not None
+            else _HEAD_PITCH_OFFSET_RAD
+        )
         self.clock_id = clock_id
         self._clock_fn = clock_fn or time.time_ns
         self.epoch = uuid.uuid4().hex
@@ -170,7 +232,10 @@ class HeadBodyMountSource:
         self._imu_stamp_ns: int = 0
         self._last_status: str = "unavailable"
         self._last_reason: str | None = "waiting for leg/waist/head joint states"
+        self._last_torso_status: str = "unavailable"
+        self._last_torso_reason: str | None = "waiting for head joint states"
         self._pub = None
+        self._torso_pub = None
         self._subs = []
         self._attach(sub_node, pub_node)
 
@@ -180,6 +245,10 @@ class HeadBodyMountSource:
                 from std_msgs.msg import String
                 from rclpy.qos import qos_profile_sensor_data
                 self._pub = pub_node.create_publisher(String, self.topic, qos_profile_sensor_data)
+                if self.torso_topic:
+                    self._torso_pub = pub_node.create_publisher(
+                        String, self.torso_topic, qos_profile_sensor_data
+                    )
             except Exception as exc:
                 self._last_reason = f"body mount publisher unavailable: {exc}"
         if sub_node is not None:
@@ -259,9 +328,27 @@ class HeadBodyMountSource:
             decl["origin"] = "ground_projected"
         return decl
 
+    def torso_declaration(self, child_frame: str) -> dict | None:
+        """Declare dynamic `motus.camera_mount/1` in `torso_link` for arm manipulation."""
+        if not self.torso_topic:
+            return None
+        return {
+            "schema": "motus.camera_mount/1",
+            "topic": self.torso_topic,
+            "parent_frame": self.torso_frame,
+            "child_frame": child_frame,
+            "mode": "dynamic",
+            "length_unit": "m",
+            "transform_direction": "body_from_camera",
+            "source": "measured" if self._torso_accuracy_validated else "urdf_plus_calibrated_head_pitch",
+            "version": "tianyi_torso_head_fk_v1",
+            "epoch": self.epoch,
+            "accuracy_validated": self._torso_accuracy_validated,
+        }
+
     def status(self) -> dict:
         with self._lock:
-            return {
+            out = {
                 "topic": self.topic,
                 "mode": "dynamic",
                 "parent_frame": self.body_frame,
@@ -269,6 +356,16 @@ class HeadBodyMountSource:
                 "reason": self._last_reason,
                 "accuracy_validated": False,
             }
+            if self.torso_topic:
+                out["torso_mount"] = {
+                    "topic": self.torso_topic,
+                    "mode": "dynamic",
+                    "parent_frame": self.torso_frame,
+                    "status": self._last_torso_status,
+                    "reason": self._last_torso_reason,
+                    "accuracy_validated": self._torso_accuracy_validated,
+                }
+            return out
 
     def compute_packet(self, stamp_ns: int, child_frame: str) -> dict:
         """Build a `motus.camera_mount/1` packet at `stamp_ns` without publishing."""
@@ -332,6 +429,75 @@ class HeadBodyMountSource:
                 self._last_status, self._last_reason = "unavailable", reason
         return packet
 
+    def compute_torso_packet(self, stamp_ns: int, child_frame: str) -> dict | None:
+        """Build a `motus.camera_mount/1` packet in `torso_link` using only live head joints."""
+        decl = self.torso_declaration(child_frame)
+        if decl is None:
+            return None
+        packet = dict(decl)
+        packet.pop("topic", None)
+        packet.update(
+            stamp_ns=stamp_ns,
+            stamp_source="measurement",
+            clock_id=self.clock_id,
+        )
+        if type(stamp_ns) is not int or stamp_ns <= 0 or not child_frame:
+            packet.update(status="unavailable", reason="invalid capture stamp or child frame")
+            with self._lock:
+                self._last_torso_status, self._last_torso_reason = "unavailable", packet["reason"]
+            return packet
+
+        with self._lock:
+            head = self._head.sample_at(stamp_ns)
+            leg = self._leg.sample_at(stamp_ns)
+            waist = self._waist.sample_at(stamp_ns)
+            imu_pitch = self._imu_pitch_down
+            imu_stamp = self._imu_stamp_ns
+        if head is None:
+            reason = "missing or stale joint status for head"
+            packet.update(status="unavailable", reason=reason)
+            with self._lock:
+                self._last_torso_status, self._last_torso_reason = "unavailable", reason
+            return packet
+
+        try:
+            matrix = compute_torso_from_camera(
+                head_roll=head[1],
+                head_pitch=head[2],
+                head_yaw=head[3],
+                cam_xyz_in_head=self._torso_cam_xyz,
+                pitch_offset_rad=self._torso_pitch_offset_rad,
+            )
+            # Cross-check against fresh camera IMU gravity vector when torso pitch
+            # relative to gravity is known from leg/waist encoders (same guard as PR #780).
+            if (
+                imu_pitch is not None
+                and abs(stamp_ns - imu_stamp) <= 500_000_000
+                and leg is not None
+                and waist is not None
+            ):
+                fk_torso_pitch = math.asin(max(-1.0, min(1.0, -matrix[2][2])))
+                torso_pitch = waist[32] + leg[51]
+                expected_gravity_pitch = fk_torso_pitch + torso_pitch
+                if abs(expected_gravity_pitch - imu_pitch) > _MAX_IMU_PITCH_DIFF_RAD:
+                    reason = (
+                        f"torso FK pitch ({math.degrees(expected_gravity_pitch):.1f} deg) disagrees with "
+                        f"camera IMU ({math.degrees(imu_pitch):.1f} deg)"
+                    )
+                    packet.update(status="unavailable", reason=reason)
+                    with self._lock:
+                        self._last_torso_status, self._last_torso_reason = "unavailable", reason
+                    return packet
+            packet.update(matrix=matrix, status="available", reason=None)
+            with self._lock:
+                self._last_torso_status, self._last_torso_reason = "available", None
+        except Exception as exc:
+            reason = str(exc)
+            packet.update(status="unavailable", reason=reason)
+            with self._lock:
+                self._last_torso_status, self._last_torso_reason = "unavailable", reason
+        return packet
+
     def publish(self, stamp_ns: int, child_frame: str) -> dict:
         packet = self.compute_packet(stamp_ns, child_frame)
         if self._pub is not None:
@@ -344,4 +510,16 @@ class HeadBodyMountSource:
                 packet.update(status="unavailable", reason=f"body mount publish failed: {exc}")
                 with self._lock:
                     self._last_status, self._last_reason = "unavailable", packet["reason"]
+        if self.torso_topic:
+            torso_packet = self.compute_torso_packet(stamp_ns, child_frame)
+            if torso_packet is not None and self._torso_pub is not None:
+                try:
+                    from std_msgs.msg import String
+                    out = String()
+                    out.data = json.dumps(torso_packet, allow_nan=False)
+                    self._torso_pub.publish(out)
+                except Exception as exc:
+                    with self._lock:
+                        self._last_torso_status = "unavailable"
+                        self._last_torso_reason = f"torso mount publish failed: {exc}"
         return packet

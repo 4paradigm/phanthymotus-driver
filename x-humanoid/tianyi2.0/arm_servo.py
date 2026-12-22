@@ -1,0 +1,790 @@
+"""Tianyi 2.0 arms-only `motus.control/1` (`joint_position`) servo card for IK / armnavi.
+
+Why a dedicated `arm_servo` card alongside the existing 26-DoF `servo` card:
+- `servo` (`servo.py`) is a 26-DoF whole-upper-body VLA card (14 arm + 12 Inspire
+  finger channels) that claims `x-resource: ["arm_l", "arm_r", "hand_l", "hand_r"]`
+  and writes `/inspire_hand/ctrl/*` on every tick, uses shortened non-URDF joint
+  names, and declares `frame: "base_link"`.
+- `arm_servo` follows the same pattern as `lejurobot/kuavo5-w/arm_servo.py`:
+  * **14-DoF arms only** (`x-resource: ["arm_l", "arm_r"]`) — never claims or
+    writes `hand_l` / `hand_r`, so `HandPlugin` stays completely free to pre-shape,
+    grasp, hold, and release while `armnavi -> ik -> arm_servo` controls the arms.
+  * **Exact URDF joint names** (`left_shoulder_pitch_joint..right_wrist_roll_joint`),
+    matching `resource/tianyi2_model.urdf` and `StatePlugin` (`joints` card).
+  * **`frame: "torso_link"`** and explicit per-arm `tip_link` (`left_palm_link`,
+    `right_palm_link`) so `ik` chains contain zero non-active leg/waist joints.
+  * **Latched URDF topic** (`/{ns}/arm_servo/urdf`) published via
+    `common.control.LatchedUrdfPublisher` (RELIABLE + TRANSIENT_LOCAL), so ActuCore
+    `ik` fetches Tianyi's URDF over DDS with zero path configuration.
+  * **Dual-domain isolation**: subscribes `control/joint` on domain 42 (`ctx_core`)
+    and publishes `/arm/cmd_pos` (`CmdSetMotorPosition`, rad) on domain 0
+    (`ctx_tianyi`), gated by `common.control.ControlSink` + optional `dry_run`.
+  * **Reuses `joints` card (`sensor/skeleton`)** for real-time joint feedback,
+    avoiding canvas cycles (matching Kuavo 5-W `arm_servo`).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from pathlib import Path
+
+from common.control import ControlSink, LatchedUrdfPublisher, Verdict, parse_descriptor
+from device import ArmPlugin, _RATED_MOTOR_CURRENT_A, _RELIABLE_QOS
+
+# ── Action space (exact URDF joint names) ────────────────────────────────────
+
+LEFT_ARM_JOINTS = (
+    "left_shoulder_pitch_joint",
+    "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint",
+    "left_elbow_pitch_joint",
+    "left_wrist_yaw_joint",
+    "left_wrist_pitch_joint",
+    "left_wrist_roll_joint",
+)
+RIGHT_ARM_JOINTS = (
+    "right_shoulder_pitch_joint",
+    "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint",
+    "right_elbow_pitch_joint",
+    "right_wrist_yaw_joint",
+    "right_wrist_pitch_joint",
+    "right_wrist_roll_joint",
+)
+ARM_JOINT_NAMES = LEFT_ARM_JOINTS + RIGHT_ARM_JOINTS
+DOF = len(ARM_JOINT_NAMES)  # 14
+
+LEFT_ARM = slice(0, 7)
+RIGHT_ARM = slice(7, 14)
+
+ARM_MOTOR_BASE = {"left": 11, "right": 21}
+
+ARM_STATUS_TOPIC = "/arm/status"
+POWER_STATUS_TOPIC = "/power/board/key_status"
+STATUS_MAX_AGE_S = 1.0
+ALL_ARM_MOTOR_IDS = tuple(range(11, 18)) + tuple(range(21, 28))
+
+# Vendor allowed arm speed range on /arm/cmd_pos (rad/s), shared with ArmPlugin & servo.py.
+ARM_SPEED_RANGE = (0.2, 1.5)
+DEFAULT_ARM_SPEED = 0.5
+DEFAULT_EXPECTED_HZ = 30.0
+MAX_HZ = 50.0
+WATCHDOG_MS = 200
+MAX_OBS_AGE_MS = 300
+
+FRAME = "torso_link"
+LEFT_TIP_LINK = "left_palm_link"
+RIGHT_TIP_LINK = "right_palm_link"
+
+_URDF_PATH = Path(__file__).resolve().parent / "resource" / "tianyi2_model.urdf"
+
+
+def _arm_limits_rad() -> tuple[list[float], list[float]]:
+    """Single source of truth for joint limits (ArmPlugin deg -> rad, matching URDF)."""
+    lower, upper = [], []
+    for table in (ArmPlugin._LEFT_POSE_LIMITS, ArmPlugin._RIGHT_POSE_LIMITS):
+        for lo_deg, hi_deg in table:
+            lower.append(round(math.radians(lo_deg), 6))
+            upper.append(round(math.radians(hi_deg), 6))
+    return lower, upper
+
+
+def build_descriptor(
+    *,
+    expected_hz: float = DEFAULT_EXPECTED_HZ,
+    arm_speed: float = DEFAULT_ARM_SPEED,
+    urdf_topic: str = "",
+) -> dict:
+    """Build and validate Tianyi 2.0's 14-DoF arms-only `motus.control/1` descriptor."""
+    lower, upper = _arm_limits_rad()
+    max_vel = [float(arm_speed)] * DOF
+    period = 1.0 / float(expected_hz)
+    max_delta = [round(v * period, 6) for v in max_vel]
+
+    raw = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": DOF,
+        "joint_names": list(ARM_JOINT_NAMES),
+        "units": {"angle": "rad", "time": "s"},
+        "frame": FRAME,
+        "limits": {
+            "lower": lower,
+            "upper": upper,
+            "max_velocity": max_vel,
+            "max_delta_per_step": max_delta,
+        },
+        "groups": [
+            {
+                "name": "arm_l",
+                "offset": 0,
+                "count": 7,
+                "unit": "rad",
+                "resource": "arm_l",
+                "tip_link": LEFT_TIP_LINK,
+            },
+            {
+                "name": "arm_r",
+                "offset": 7,
+                "count": 7,
+                "unit": "rad",
+                "resource": "arm_r",
+                "tip_link": RIGHT_TIP_LINK,
+            },
+        ],
+        "rate": {
+            "expected_hz": float(expected_hz),
+            "max_hz": MAX_HZ,
+            "watchdog_ms": WATCHDOG_MS,
+            "max_obs_age_ms": MAX_OBS_AGE_MS,
+        },
+        # Wrist FT sensors are not yet wired into this card's sink; report null honestly.
+        "force_torque": None,
+        "urdf_ref": "model",
+    }
+    if urdf_topic:
+        raw["urdf_topic"] = str(urdf_topic)
+    parse_descriptor(raw)
+    return raw
+
+
+class TianyiArmServoPlugin:
+    """14-DoF dual-arm streaming control card for ActuCore `ik` + `armnavi`.
+
+    Deliberately inert at bundle startup (`start()` is a no-op except ensuring
+    the latched URDF topic is ready when queried). Motion only starts when
+    wired to a `control/joint` source on the canvas and started via MCP.
+    """
+
+    PREFIX = "arm_servo"
+
+    def __init__(
+        self,
+        plugin_config: dict,
+        namespace: str,
+        ros2,
+        *,
+        urdf_path: Path | None = None,
+        conflict=None,
+    ):
+        cfg = dict(plugin_config or {})
+        self._ns = (namespace or "tianyi2").strip("/")
+        self._ros2 = ros2
+        self._conflict = conflict
+
+        expected_hz = float(cfg.get("expected_hz", DEFAULT_EXPECTED_HZ))
+        if not math.isfinite(expected_hz) or not 0.0 < expected_hz <= MAX_HZ:
+            raise ValueError(f"arm_servo.expected_hz must be in (0, {MAX_HZ}], got {expected_hz!r}")
+        arm_speed = float(cfg.get("arm_speed", DEFAULT_ARM_SPEED))
+        if not math.isfinite(arm_speed) or not ARM_SPEED_RANGE[0] <= arm_speed <= ARM_SPEED_RANGE[1]:
+            raise ValueError(
+                f"arm_servo.arm_speed must be in [{ARM_SPEED_RANGE[0]}, {ARM_SPEED_RANGE[1]}] rad/s, "
+                f"got {arm_speed!r}"
+            )
+        dry_run = cfg.get("dry_run", False)
+        if type(dry_run) is not bool:
+            raise ValueError("arm_servo.dry_run must be boolean")
+
+        self._expected_hz = expected_hz
+        self._arm_speed = arm_speed
+        self._dry_run = dry_run
+        self._urdf_topic = f"/{self._ns}/arm_servo/urdf"
+        self._urdf_path = Path(urdf_path) if urdf_path is not None else _URDF_PATH
+
+        self._descriptor_raw = build_descriptor(
+            expected_hz=self._expected_hz,
+            arm_speed=self._arm_speed,
+            urdf_topic=self._urdf_topic,
+        )
+        self._descriptor = parse_descriptor(self._descriptor_raw)
+
+        self._lock = threading.RLock()
+        self._running = False
+        self._paused = False
+        self._input_topic = ""
+        self._sink: ControlSink | None = None
+        self._sub_node = None
+        self._pub_node = None
+        self._arm_pub = None
+
+        self._urdf_node = None
+        self._urdf_pub = LatchedUrdfPublisher(
+            self._urdf_topic,
+            urdf_path=self._urdf_path,
+        )
+
+        self._applied = 0
+        self._dry_run_applied = 0
+        self._safety_blocked = 0
+        self._hold_commands = 0
+        self._last_values: list[float] | None = None
+        self._last_outcome: dict | None = None
+        self._last_safety_error: str = ""
+        self._rejects: list[str] = []
+
+        # Live domain-0 safety & feedback state (aligned with PR #790 head_servo).
+        self._fb_lock = threading.Lock()
+        self._arm_pos: dict[int, float] = {}
+        self._arm_errors: dict[int, int] = {}
+        self._arm_status_mono: float = 0.0
+        self._power_status: dict | None = None
+        self._power_status_mono: float = 0.0
+
+    # ── Tool schema ──────────────────────────────────────────────────────────
+
+    def get_tool(self) -> dict:
+        return {
+            "name": self.PREFIX,
+            "type": "actuator",
+            "multiInstance": False,
+            "description": (
+                "天轶2.0 双臂 14-DoF 连续位置伺服（motus.control/1 joint_position）："
+                "仅控制双臂关节，不占用灵巧手通道，可直接连接 ActuCore ik 与 armnavi 卡片；"
+                "自带 URDF 话题广播（urdf_topic）与 ControlSink 限位/看门狗安全门禁。"
+            ),
+            "topic_in": [
+                {
+                    "format": "control/joint",
+                    "desc": (
+                        "14维双臂目标关节角 "
+                        "[left_shoulder_pitch_joint..left_wrist_roll_joint, "
+                        "right_shoulder_pitch_joint..right_wrist_roll_joint] (rad)"
+                    ),
+                },
+            ],
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "pause", "resume", "stop", "info", "config"],
+                        "default": "info",
+                    },
+                    "input_topic": {
+                        "type": "string",
+                        "description": "上游 control/joint 话题（必须以 '/' 开头）",
+                    },
+                    "input_topics": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "画布自动传入的输入话题列表",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "演练模式：通过全部安全校验但不向真机电机下发指令",
+                    },
+                    "arm_speed": {
+                        "type": "number",
+                        "minimum": ARM_SPEED_RANGE[0],
+                        "maximum": ARM_SPEED_RANGE[1],
+                        "description": "关节角速度上限 (rad/s，范围 [0.2, 1.5])",
+                    },
+                },
+                "required": ["action"],
+                "x-is-dangerous": True,
+                # Arms only — leaves hand_l / hand_r free for HandPlugin grasp/hold!
+                "x-resource": list(self._descriptor.resources),
+                "x-hooks": {
+                    "on_interrupt_all": {"action": "pause"},
+                    "on_interrupt_motion": {"action": "pause"},
+                },
+                # Omit start/stop/config from x-action-params (matching PR #790 head_servo &
+                # loco_servo) so an LLM agent cannot remotely disable dry_run.
+                "x-action-params": {
+                    "pause": {"params": [], "description": "暂停消费指令流并发送当前实测位置保持指令"},
+                    "resume": {"params": [], "description": "恢复消费指令流"},
+                    "info": {"params": [], "description": "查询状态、descriptor 与安全门禁统计"},
+                },
+            },
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "演练模式（校验指令但不驱动真机电机）",
+                        "scope": "instance",
+                    },
+                    "arm_speed": {
+                        "type": "number",
+                        "default": DEFAULT_ARM_SPEED,
+                        "minimum": ARM_SPEED_RANGE[0],
+                        "maximum": ARM_SPEED_RANGE[1],
+                        "description": "关节角速度上限 (rad/s)",
+                        "scope": "instance",
+                    },
+                },
+                "required": [],
+            },
+        }
+
+    # ── Bundle lifecycle ─────────────────────────────────────────────────────
+
+    def start(self):
+        """Bundle lifecycle — inert until MCP start; publish latched URDF if ROS is ready."""
+        self._ensure_urdf_published()
+
+    def stop(self):
+        """Shutdown hook: stop streaming and tear down the latched URDF node."""
+        self._stop_stream()
+        urdf_node = None
+        with self._lock:
+            urdf_node = self._urdf_node
+            self._urdf_node = None
+        if urdf_node is not None:
+            try:
+                if self._ros2 is not None and getattr(self._ros2, "executor_core", None) is not None:
+                    self._ros2.executor_core.remove_node(urdf_node)
+            except Exception:
+                pass
+            try:
+                urdf_node.destroy_node()
+            except Exception:
+                pass
+
+    def _ensure_urdf_published(self) -> bool:
+        """Lazily create a persistent domain-42 node and publish latched URDF once."""
+        if self._urdf_pub.published:
+            return True
+        if self._ros2 is None or getattr(self._ros2, "ctx_core", None) is None:
+            return False
+        with self._lock:
+            if self._urdf_pub.published:
+                return True
+            if self._urdf_node is None:
+                try:
+                    from rclpy.node import Node
+
+                    node = Node("tianyi2_arm_servo_urdf", context=self._ros2.ctx_core)
+                    if getattr(self._ros2, "executor_core", None) is not None:
+                        self._ros2.executor_core.add_node(node)
+                    self._urdf_node = node
+                except Exception:
+                    return False
+            return self._urdf_pub.ensure_published(self._urdf_node)
+
+    def reserves_arms(self) -> bool:
+        """True while actively subscribed and unpaused (blocks discrete arm/arm_gesture races)."""
+        with self._lock:
+            return self._running and not self._paused
+
+    # ── MCP dispatch ─────────────────────────────────────────────────────────
+
+    def dispatch(self, action: str, args: dict) -> dict:
+        args = args or {}
+        if action == "start":
+            return self._start_stream(args)
+        if action == "stop":
+            return self._stop_stream()
+        if action == "pause":
+            return self._pause()
+        if action == "resume":
+            return self._resume()
+        if action == "info":
+            return self._info()
+        if action == "config":
+            return self._config(args)
+        return {"state": "error", "error": f"Unknown action: {action}"}
+
+    def _config(self, args: dict) -> dict:
+        updated = {}
+        with self._lock:
+            if "dry_run" in args and args["dry_run"] is not None:
+                val = args["dry_run"]
+                if type(val) is not bool:
+                    return {"state": "error", "error": "dry_run must be boolean"}
+                self._dry_run = val
+                updated["dry_run"] = val
+            if "arm_speed" in args and args["arm_speed"] is not None:
+                try:
+                    spd = float(args["arm_speed"])
+                except (TypeError, ValueError):
+                    return {"state": "error", "error": f"invalid arm_speed: {args['arm_speed']!r}"}
+                if not math.isfinite(spd) or not ARM_SPEED_RANGE[0] <= spd <= ARM_SPEED_RANGE[1]:
+                    return {
+                        "state": "error",
+                        "error": f"arm_speed must be in [{ARM_SPEED_RANGE[0]}, {ARM_SPEED_RANGE[1]}] rad/s",
+                    }
+                self._arm_speed = spd
+                updated["arm_speed"] = spd
+                self._descriptor_raw = build_descriptor(
+                    expected_hz=self._expected_hz,
+                    arm_speed=self._arm_speed,
+                    urdf_topic=self._urdf_topic,
+                )
+                self._descriptor = parse_descriptor(self._descriptor_raw)
+                if self._sink is not None:
+                    self._sink.reconfigure(self._descriptor)
+        return {"status": "ok", "updated": updated, **self._info()}
+
+    def _start_stream(self, args: dict) -> dict:
+        topic = args.get("input_topic") or ""
+        if not topic and isinstance(args.get("input_topics"), (list, tuple)) and args["input_topics"]:
+            topic = args["input_topics"][0]
+        topic = str(topic).strip()
+        if not topic:
+            return {
+                "state": "error",
+                "error": "未指定 input_topic：请在画布上将 ik 卡片的 control/joint 输出连到 arm_servo",
+            }
+        if not topic.startswith("/"):
+            return {
+                "state": "error",
+                "error": f"input_topic 必须是绝对 ROS 话题路径（以 '/' 开头），收到 {topic!r}",
+            }
+
+        self._ensure_urdf_published()
+
+        if self._conflict is not None:
+            problem = self._conflict()
+            if problem:
+                return {"state": "error", "error": str(problem)}
+
+        with self._lock:
+            if self._running:
+                if topic == self._input_topic:
+                    # Idempotent same-topic start may apply live dry_run / arm_speed updates
+                    # in place via ControlSink.reconfigure() (matching PR #790 head_servo).
+                    if any(k in args for k in ("dry_run", "arm_speed")):
+                        return self._config(args)
+                    return self._info()
+                return {"state": "error", "error": "arm_servo 正在运行，切换 input_topic 前请先 stop"}
+
+            if "dry_run" in args and type(args["dry_run"]) is bool:
+                self._dry_run = args["dry_run"]
+            if "arm_speed" in args and args["arm_speed"] is not None:
+                cfg_res = self._config({"arm_speed": args["arm_speed"]})
+                if cfg_res.get("state") == "error":
+                    return cfg_res
+
+            self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold)
+            self._input_topic = topic
+            self._last_outcome = None
+            self._rejects.clear()
+            self._paused = False
+
+        try:
+            self._open(topic)
+        except Exception as exc:
+            self._stop_stream()
+            return {"state": "error", "error": f"启动 arm_servo 失败：{exc}"}
+
+        with self._lock:
+            self._running = True
+
+        print(
+            f"[arm_servo] streaming {topic} -> /arm/cmd_pos "
+            f"(14-DoF, frame={FRAME}, dry_run={self._dry_run})",
+            flush=True,
+        )
+        return self._info()
+
+    def _pause(self) -> dict:
+        with self._lock:
+            if not self._running:
+                return {"state": "idle"}
+            self._paused = True
+            sink = self._sink
+        if sink is not None:
+            sink.reset()
+        self._hold()
+        return self._info()
+
+    def _resume(self) -> dict:
+        if self._conflict is not None:
+            problem = self._conflict()
+            if problem:
+                return {"state": "error", "error": str(problem)}
+        with self._lock:
+            if not self._running:
+                return {"state": "error", "error": "arm_servo 未启动，请先在画布启动后再 resume"}
+            self._paused = False
+            self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold)
+        return self._info()
+
+    def _stop_stream(self) -> dict:
+        self._hold()
+        with self._lock:
+            was_running = self._running
+            topic = self._input_topic
+            self._running = False
+            self._paused = False
+            self._input_topic = ""
+            sink = self._sink
+            self._sink = None
+            sub_node, self._sub_node = self._sub_node, None
+            pub_node, self._pub_node = self._pub_node, None
+            self._arm_pub = None
+
+        if sink is not None:
+            sink.reset()
+
+        for node, executor in (
+            (sub_node, getattr(self._ros2, "executor_core", None)),
+            (pub_node, getattr(self._ros2, "executor_tianyi", None)),
+        ):
+            if node is None:
+                continue
+            try:
+                if executor is not None:
+                    executor.remove_node(node)
+            except Exception:
+                pass
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+
+        if was_running:
+            print(f"[arm_servo] stopped ({topic})", flush=True)
+        return {"state": "idle"}
+
+    def _info(self) -> dict:
+        self._ensure_urdf_published()
+        with self._lock:
+            sink = self._sink
+            running = self._running
+            paused = self._paused
+            topic = self._input_topic
+            last = dict(self._last_outcome) if self._last_outcome else None
+            rejects = list(self._rejects)
+            applied = self._applied
+            dry_applied = self._dry_run_applied
+            safety_blocked = self._safety_blocked
+            hold_commands = self._hold_commands
+            safety_error = self._last_safety_error
+            last_vals = list(self._last_values) if self._last_values is not None else None
+        return {
+            "state": ("paused" if paused else "running") if running else "idle",
+            "input": topic,
+            "urdf_topic": self._urdf_topic,
+            "urdf_published": self._urdf_pub.published,
+            "dry_run": self._dry_run,
+            "arm_speed": self._arm_speed,
+            "control_interface": self._descriptor_raw,
+            "committed_window_ms": int(1000.0 / self._expected_hz),
+            "applied": applied,
+            "dry_run_applied": dry_applied,
+            "safety_blocked": safety_blocked,
+            "hold_commands": hold_commands,
+            "last_safety_error": safety_error,
+            "last_values": last_vals,
+            "sink": sink.stats() if sink is not None else None,
+            "last_outcome": last,
+            "recent_rejects": rejects,
+        }
+
+    # ── Dual-domain ROS plumbing ─────────────────────────────────────────────
+
+    def _open(self, topic: str):
+        from rclpy.node import Node
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+        from std_msgs.msg import String
+        from bodyctrl_msgs.msg import CmdSetMotorPosition
+
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+
+        # Commands arrive from ActuCore (`ik`) on domain 42 ...
+        sub_node = Node("tianyi2_arm_servo_sub", context=self._ros2.ctx_core)
+        sub_node.create_subscription(String, topic, self._on_message, qos)
+        sub_node.create_timer(WATCHDOG_MS / 2000.0, self._tick)
+        self._ros2.executor_core.add_node(sub_node)
+
+        # ... and arm commands go to the body controller on domain 0 (arms ONLY, no hand publishers).
+        pub_node = Node("tianyi2_arm_servo_pub", context=self._ros2.ctx_tianyi)
+        arm_pub = pub_node.create_publisher(CmdSetMotorPosition, "/arm/cmd_pos", _RELIABLE_QOS)
+        # Optional safety & feedback subscriptions on domain 0 (e-stop, power, motor faults, hold anchor).
+        try:
+            from bodyctrl_msgs.msg import MotorStatusMsg
+            pub_node.create_subscription(
+                MotorStatusMsg, ARM_STATUS_TOPIC, self._on_arm_status, _RELIABLE_QOS
+            )
+        except Exception:
+            pass
+        try:
+            from bodyctrl_msgs.msg import PowerBoardKeyStatus
+            pub_node.create_subscription(
+                PowerBoardKeyStatus, POWER_STATUS_TOPIC, self._on_power_status, _RELIABLE_QOS
+            )
+        except Exception:
+            pass
+        self._ros2.executor_tianyi.add_node(pub_node)
+
+        with self._lock:
+            self._sub_node = sub_node
+            self._pub_node = pub_node
+            self._arm_pub = arm_pub
+
+    def _on_message(self, message):
+        with self._lock:
+            sink = self._sink
+            paused = self._paused
+        if sink is None or paused:
+            return
+        try:
+            raw_data = getattr(message, "data", "")
+            if not isinstance(raw_data, str) or len(raw_data) > 16384:
+                self._record(Verdict.REJECTED.value, "载荷过长或非字符串")
+                return
+            payload = json.loads(raw_data)
+        except Exception as exc:
+            self._record(Verdict.REJECTED.value, f"无法解析的载荷: {exc}")
+            return
+        if not isinstance(payload, dict):
+            self._record(Verdict.REJECTED.value, "载荷必须为 JSON 对象")
+            return
+        outcome = sink.submit(payload)
+        self._record(outcome.verdict.value, outcome.reason, outcome.warnings)
+
+    def _tick(self):
+        with self._lock:
+            sink = self._sink
+        if sink is None:
+            return
+        outcome = sink.tick()
+        if outcome is not None:
+            self._record(outcome.verdict.value, outcome.reason)
+
+    def _record(self, verdict: str, reason: str = "", warnings=None):
+        entry = {"verdict": verdict, "reason": reason, "at_ms": int(time.time() * 1000)}
+        if warnings:
+            entry["warnings"] = list(warnings)
+        with self._lock:
+            self._last_outcome = entry
+            if verdict in (Verdict.REJECTED.value, Verdict.ABORTED.value):
+                self._rejects.append(f"{verdict}: {reason}")
+                del self._rejects[:-10]
+
+    # ── Domain-0 safety & feedback callbacks ─────────────────────────────────
+
+    def _on_arm_status(self, message) -> None:
+        now = time.monotonic()
+        with self._fb_lock:
+            for s in getattr(message, "status", ()) or ():
+                try:
+                    mid = int(s.name)
+                    pos = float(s.pos)
+                    err = int(getattr(s, "error", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if mid in ALL_ARM_MOTOR_IDS and math.isfinite(pos):
+                    self._arm_pos[mid] = pos
+                    self._arm_errors[mid] = err
+            self._arm_status_mono = now
+
+    def _on_power_status(self, message) -> None:
+        now = time.monotonic()
+        def _flag(obj):
+            return bool(getattr(obj, "data", obj))
+        with self._fb_lock:
+            self._power_status = {
+                "is_estop": _flag(getattr(message, "is_estop", False)),
+                "is_remote_estop": _flag(getattr(message, "is_remote_estop", False)),
+                "is_power_on": _flag(getattr(message, "is_power_on", True)),
+            }
+            self._power_status_mono = now
+
+    def _safety_problem(self) -> str:
+        """Fail-closed check against live e-stop, power-off, and arm motor faults."""
+        now = time.monotonic()
+        with self._fb_lock:
+            power = dict(self._power_status) if self._power_status is not None else None
+            power_mono = self._power_status_mono
+            arm_errors = dict(self._arm_errors)
+            arm_mono = self._arm_status_mono
+
+        if power is not None and (now - power_mono) <= STATUS_MAX_AGE_S:
+            if power.get("is_estop") or power.get("is_remote_estop"):
+                return "急停已触发，拒绝下发双臂伺服指令"
+            if not power.get("is_power_on", True):
+                return "本体未上电，拒绝下发双臂伺服指令"
+        if arm_errors and (now - arm_mono) <= STATUS_MAX_AGE_S:
+            faulted = sorted(mid for mid, err in arm_errors.items() if err != 0)
+            if faulted:
+                return f"双臂电机存在故障码（motor_ids={faulted}），拒绝下发指令"
+        return ""
+
+    def _fresh_measured_arm_pose(self) -> tuple[list[float], list[float]] | None:
+        now = time.monotonic()
+        with self._fb_lock:
+            if not self._arm_status_mono or (now - self._arm_status_mono) > STATUS_MAX_AGE_S:
+                return None
+            if not all(mid in self._arm_pos for mid in ALL_ARM_MOTOR_IDS):
+                return None
+            left = [self._arm_pos[11 + i] for i in range(7)]
+            right = [self._arm_pos[21 + i] for i in range(7)]
+            return left, right
+
+    # ── Hardware command output ──────────────────────────────────────────────
+
+    def _apply(self, values, gripper):
+        """Invoked only for commands that passed every check in `ControlSink`."""
+        del gripper  # Arms-only card; hands are owned by HandPlugin.
+        with self._lock:
+            dry_run = self._dry_run
+            arm_speed = self._arm_speed
+            self._last_values = [float(v) for v in values]
+            if dry_run:
+                self._dry_run_applied += 1
+                return
+        problem = self._safety_problem()
+        if problem:
+            with self._lock:
+                self._safety_blocked += 1
+                self._last_safety_error = problem
+            self._record(Verdict.ABORTED.value, problem)
+            return
+        with self._lock:
+            self._applied += 1
+            self._last_safety_error = ""
+        self._publish_arms(values[LEFT_ARM], values[RIGHT_ARM], arm_speed=arm_speed)
+
+    def _publish_arms(self, left, right, *, arm_speed: float | None = None):
+        publisher = self._arm_pub
+        if publisher is None:
+            return
+        from bodyctrl_msgs.msg import CmdSetMotorPosition, SetMotorPosition
+
+        spd = float(self._arm_speed if arm_speed is None else arm_speed)
+        message = CmdSetMotorPosition()
+        commands = []
+        for base_id, pose in ((ARM_MOTOR_BASE["left"], left), (ARM_MOTOR_BASE["right"], right)):
+            for i, radians in enumerate(pose):
+                cmd = SetMotorPosition()
+                motor_id = base_id + i
+                cmd.name = motor_id
+                cmd.pos = float(radians)
+                cmd.spd = spd
+                cmd.cur = _RATED_MOTOR_CURRENT_A[motor_id]
+                commands.append(cmd)
+        message.cmds = commands
+        publisher.publish(message)
+
+    def _hold(self):
+        """Hold current pose on pause / watchdog expiry / stop.
+
+        Following PR #790 (`head_servo`), when fresh `/arm/status` feedback is
+        available (and not in dry_run or fault/estop), publish a single
+        feedback-anchored position command at the measured joint angles so the
+        controller halts immediately instead of coasting to a prior lookahead target.
+        """
+        with self._lock:
+            if self._dry_run or self._arm_pub is None:
+                return
+        if self._safety_problem():
+            return
+        measured = self._fresh_measured_arm_pose()
+        if measured is None:
+            return
+        left, right = measured
+        self._publish_arms(left, right, arm_speed=ARM_SPEED_RANGE[0])
+        with self._lock:
+            self._hold_commands += 1
