@@ -48,7 +48,7 @@ class EefFeedbackTests(unittest.TestCase):
             feedback.instances[''].monitor.publisher_factory = Transport
             bundle = DriverBundle(plugins)
             started = bundle.dispatch('eef_feedback', {'action': 'start'})
-            self.assertEqual(started['state'], 'running')
+            self.assertEqual(started['state'], 'loading')
             transport = feedback.instances[''].monitor.transport
             self.assertEqual(transport.period, .1)
             stamp = time.time()
@@ -80,6 +80,7 @@ class EefFeedbackTests(unittest.TestCase):
             transport.callback()
             self.assertEqual(len(transport.messages), 1)
             self.assertIn('stale', feedback.dispatch('info', {})['publish_error'])
+            self.assertEqual(feedback.dispatch('info', {})['state'], 'error')
             stamp = time.time()
             sdk.pose = (float('nan'), 0, 0, 0, 0, 0)
             transport.callback()
@@ -89,6 +90,7 @@ class EefFeedbackTests(unittest.TestCase):
             transport.callback()
             self.assertEqual(len(transport.messages), 2)
             self.assertIsNone(feedback.dispatch('info', {})['publish_error'])
+            self.assertEqual(feedback.dispatch('info', {})['state'], 'running')
             sdk.frame_lock = threading.Lock()
             sdk.frame_counts = {}
             sdk._arm_can = None
@@ -170,6 +172,8 @@ class EefFeedbackTests(unittest.TestCase):
                 self.assertEqual(call('info', 'left')['connection_error'],
                                  'The CAN connection is unavailable.')
             self.assertIsNone(call('info', 'right')['publish_error'])
+            self.assertEqual(call('info', 'left')['state'], 'error')
+            self.assertEqual(call('info', 'right')['state'], 'running')
 
             left_can_available.set()
             left._connection_thread.join(timeout=4)
@@ -202,7 +206,7 @@ class EefFeedbackTests(unittest.TestCase):
             bundle.dispatch('eef_feedback', {'action': 'start', **duplicate})
             call('stop', 'left')
             self.assertIs(left.runtime.driver.arm, left_sdk)
-            self.assertEqual(call('info', 'right')['state'], 'running')
+            self.assertEqual(call('info', 'right')['state'], 'error')
             bundle.dispatch('eef_feedback', {'action': 'stop', **duplicate})
             self.assertIsNone(left.runtime.driver)
             self.assertIs(runtime.driver.arm, right_sdk)
@@ -236,3 +240,21 @@ class EefFeedbackTests(unittest.TestCase):
             with self.subTest(mapping=mapping), self.assertRaisesRegex(
                     ValueError, 'distinct left and right'):
                 build_plugins({'eef_feedback_can_interfaces': mapping}, 'dual', None)
+
+    def test_driver_restart_reopens_dispatch_without_starting_an_instance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plugins = build_plugins({'data_dir': directory}, 'restart', None)
+            runtime, *_, feedback = plugins
+            runtime.factory = IntentDriver
+            bundle = DriverBundle([feedback])
+            self.addCleanup(bundle.stop_all)
+            args = {'instance_id': 'pose'}
+
+            bundle.start_all()
+            bundle.dispatch('eef_feedback', {**args, 'action': 'start'})
+            bundle.stop_all()
+            with self.assertRaisesRegex(RuntimeError, 'shutting down'):
+                bundle.dispatch('eef_feedback', {**args, 'action': 'info'})
+            bundle.start_all()
+            self.assertEqual(bundle.dispatch('eef_feedback', {**args, 'action': 'info'})['state'], 'idle')
+            self.assertEqual(bundle.dispatch('eef_feedback', {**args, 'action': 'start'})['state'], 'loading')

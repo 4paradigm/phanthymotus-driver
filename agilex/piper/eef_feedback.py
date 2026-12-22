@@ -76,7 +76,10 @@ class EndPoseStream:
 
     def info(self):
         with self.lock:
-            return {'state': 'running' if self.running else 'idle',
+            state = 'idle'
+            if self.running:
+                state = 'error' if self.error else 'loading' if self.last_timestamp is None else 'running'
+            return {'state': state,
                     'topic_out': self.topics, 'publish_hz': 10,
                     'publishing': self.transport is not None, 'read_only': True,
                     'last_timestamp': self.last_timestamp,
@@ -92,7 +95,9 @@ class EndPoseStream:
                 return
             try:
                 if self.runtime.closed or self.runtime.driver is None:
-                    raise RuntimeError('Waiting for the shared PiPER receiver.')
+                    self.last_timestamp = None
+                    self.error = None
+                    return
                 sample = pose_sample(self.runtime.driver)
                 if self.side is not None:
                     sample['arm'] = self.side
@@ -114,7 +119,6 @@ class EefFeedback:
         self.runtime = runtime
         self.ros2 = ros2
         self.instances = {}
-        self.default_side = None
         self.closed = False
         config = runtime.config
         interfaces = config.get('eef_feedback_can_interfaces')
@@ -154,7 +158,9 @@ class EefFeedback:
         return [definition]
 
     def start(self):
-        """Defer publication until Core starts a card instance."""
+        """Reopen dispatch and defer publication until Core starts an instance."""
+        with self.lock:
+            self.closed = False
 
     def _stop_instance(self, receiver):
         receiver.stop()
@@ -177,7 +183,10 @@ class EefFeedback:
                 raise errors[0]
 
     def _info(self, instance, instance_id):
-        return {**instance.info(), 'instance_id': instance_id,
+        info = instance.info()
+        if instance.monitor.running and info['connection_error']:
+            info['state'] = 'error'
+        return {**info, 'instance_id': instance_id,
                 'arm': instance.monitor.side, 'can_interface': instance.runtime.config.get('can_interface', 'can0')}
 
     def dispatch(self, action, args):
@@ -196,9 +205,6 @@ class EefFeedback:
                 raise RuntimeError('Driver is shutting down')
             if 'arm' in args and (not isinstance(args['arm'], str) or args['arm'] not in self.receivers):
                 raise ValueError('Select a configured left or right arm')
-            if action == 'config' and topic_id is None and None not in self.receivers:
-                self.default_side = args.get('arm', self.default_side)
-                return {'state': 'configured', 'read_only': True}
             if topic_id is None and None not in self.receivers:
                 if action in {'info', 'eef_feedback'}:
                     return {**self.get_tools()[0], 'state': 'idle', 'read_only': True}
@@ -209,7 +215,7 @@ class EefFeedback:
             if action == 'stop' and instance is not None:
                 self._stop_instance(instance)
                 return self._info(instance, instance_id)
-            side = args.get('arm', instance.monitor.side if instance else self.default_side)
+            side = args.get('arm', instance.monitor.side if instance else None)
             if action in {'info', 'eef_feedback', 'stop'} and instance is None:
                 stream = EndPoseStream(self.runtime, self.ros2, instance_id=topic_id)
                 return {**stream.info(), 'instance_id': instance_id, 'arm': side}
