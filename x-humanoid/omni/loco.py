@@ -465,8 +465,9 @@ class LocoPlugin:
                 "Omni 安全状态机切换标准流程："
                 "PASSIVE(零力矩, MANUAL) --[enter_fixed_pose, 需密码]--> FIXEDPOSE(站立回零) "
                 "--[enable_auto, 需密码]--> AUTO 权限 --[enter_loco, 需直立]--> LOCOMODE(平衡行走)。\n"
-                "日常停步用 loco.stop_move；可恢复退回保护态用 return_passive（需密码）；"
-                "紧急制动用 emergency_stop（免密、无条件立即执行，但会单向锁死需重启 rl_control）。"
+                "日常停步用 loco.stop_move（或在运动中优先调用 smart_motion.interrupt_motion 免 barrier 立即打断）；"
+                "可恢复退回保护态用 return_passive（需密码）；"
+                "紧急制动用 emergency_stop（驱动侧免密同步下发、单向锁死需重启 rl_control；注意：经大模型调用时受全身 ACP barrier 约束，实时停机请先 interrupt_motion 或使用遥控器 C 键/物理急停）。"
             ),
             "configSchema": {
                 "type": "object",
@@ -503,8 +504,13 @@ class LocoPlugin:
                     },
                 },
                 "required": ["mode"],
-                # Deliberately no x-resource (matches G1): whole-body mode transition
-                # is exclusive against every other actuator.
+                # Deliberately no x-resource (matches G1 & R1): whole-body FSM transitions move
+                # all 21 joints and must remain exclusive against every other actuator.
+                # Note on ACP barrier: because switch_mode is undeclared (whole-body exclusive),
+                # LLM-originated calls to switch_mode(mode="emergency_stop") still wait behind
+                # pending async actions (e.g. a timed loco.move or speak). To interrupt an in-flight
+                # move immediately, call smart_motion(action="interrupt_motion") first (exempt from
+                # the barrier via x-hooks: on_interrupt_motion) or use physical RC C / physical e-stop.
                 # No "actions" filter because parameter is named "mode" (same reason as R1):
                 # only enter_fixed_pose and enter_loco return an action_id.
                 "x-completion": {
@@ -541,7 +547,7 @@ class LocoPlugin:
                     },
                     "emergency_stop": {
                         "params": [],
-                        "description": "无条件紧急阻尼锁死（免密、高风险：立即断平衡且单向锁死需重启 rl_control，仅紧急情况使用）",
+                        "description": "紧急阻尼锁死（驱动侧免密无前置校验、单向锁死需重启 rl_control；经 LLM 调用时受全身 ACP barrier 约束，有在途定时运动请先 smart_motion.interrupt_motion 或直接用遥控器 C/物理急停）",
                     },
                 },
             },
@@ -577,7 +583,11 @@ class LocoPlugin:
             if hasattr(self._hub, "is_env_stopped_latched")
             else False
         )
-        balanced = (fsm_state == FSM_LOCO_MODE) or (walk_mode in LOCO_BALANCED_MODES)
+        balanced = (
+            (fsm_state == FSM_LOCO_MODE)
+            if hasattr(self._hub, "resolve_fsm_state")
+            else (fresh and walk_mode in LOCO_BALANCED_MODES)
+        )
         fsm_desc_map = {
             FSM_PASSIVE: "PASSIVE 保护态（无动态平衡；需在 MANUAL 权限且有人扶机/吊架下执行 enter_fixed_pose）",
             FSM_FIXED_POSE: "FIXEDPOSE 回零站姿保持（尚无动态平衡；切 AUTO 且直立 <= 20° 后执行 enter_loco）",
@@ -631,6 +641,13 @@ class LocoPlugin:
                 snap["recommended_next_action"] = f"⚠ {actuation_diag['error']} {actuation_diag['solution']}"
         else:
             snap["recommended_next_action"] = self._recommend_next_action(snap)
+        hs_res = (
+            self._hub.get_host_services_result()
+            if hasattr(self._hub, "get_host_services_result")
+            else None
+        )
+        if isinstance(hs_res, dict) and hs_res.get("shm_warning"):
+            snap["host_services_warning"] = hs_res["shm_warning"]
         return snap
 
     @staticmethod
@@ -1425,7 +1442,7 @@ class LocoPlugin:
                     result["walk_mode"] = snap["walk_mode"]
                     return
 
-                entered_loco = (snap["walk_mode"] in LOCO_BALANCED_MODES) or (snap["fsm_state"] == FSM_LOCO_MODE)
+                entered_loco = snap["fsm_state"] == FSM_LOCO_MODE
                 # On omni-87 where libcommunication.so leaves walk_mode==0 for all 4 policies,
                 # confirm LOCOMODE entry once live /body/cmd_ctrl leaves static FixedPose angles.
                 if not entered_loco and snap["walk_mode"] == WalkMode.STOP and self._cmd_ctrl_left_static_fixed_pose():
@@ -1945,6 +1962,10 @@ class SmartMotionPlugin:
                     },
                 },
                 "required": ["action"],
+                # Deliberately no x-resource (matches G1 & R1): interrupt_motion / interrupt_speak /
+                # interrupt_all are already barrier-exempt via x-hooks: on_interrupt_* (Agent Core
+                # hooks.is_interrupt_binding), while omitting x-resource prevents hooks.notify_resources
+                # from cross-cancelling mouth on on_interrupt_motion or base on on_interrupt_speak.
                 "x-action-params": {
                     "interrupt_motion": {"params": [], "description": "安全停止当前行走并暂停 loco_servo"},
                     "interrupt_speak":  {"params": [], "description": "打断当前扬声器播报"},

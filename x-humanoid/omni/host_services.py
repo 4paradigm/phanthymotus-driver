@@ -275,9 +275,17 @@ def ensure_host_services(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Ensure allowlisted Omni host systemd units are running (idempotent)."""
+    def _record(result: dict[str, Any]) -> dict[str, Any]:
+        if hub is not None and hasattr(hub, "set_host_services_result"):
+            try:
+                hub.set_host_services_result(result)
+            except Exception:
+                pass
+        return result
+
     cfg = dict(host_cfg or {})
     if not _env_enabled(cfg):
-        return {"enabled": False, "results": {}}
+        return _record({"enabled": False, "results": {}})
 
     wait_s = max(0.0, float(cfg.get("startup_wait_s", 1.5)))
     if wait_s > 0.0:
@@ -288,17 +296,17 @@ def ensure_host_services(
             f"[host_services] D-Bus socket {socket_path} not mounted; skipping host auto-start",
             flush=True,
         )
-        return {"enabled": True, "skipped": "dbus_socket_missing", "results": {}}
+        return _record({"enabled": True, "skipped": "dbus_socket_missing", "results": {}})
 
     client = _SystemdDBusClient(socket_path, runner=runner, which=which)
     if client.backend is None:
         print("[host_services] neither busctl nor dbus-send found; skipping host auto-start", flush=True)
-        return {"enabled": True, "skipped": "dbus_cli_missing", "results": {}}
+        return _record({"enabled": True, "skipped": "dbus_cli_missing", "results": {}})
 
     raw_units = cfg.get("units")
     units = list(raw_units) if isinstance(raw_units, list) else []
     if not units:
-        return {"enabled": True, "skipped": "no_units_configured", "results": {}}
+        return _record({"enabled": True, "skipped": "no_units_configured", "results": {}})
 
     cfg_gid = cfg.get("shm_group_gid")
     effective_gid = shm_group_gid if shm_group_gid is not None else (int(cfg_gid) if cfg_gid is not None else None)
@@ -397,7 +405,16 @@ def ensure_host_services(
         )
         print(f"[host_services] WARNING: {warn}", flush=True)
         out["shm_warning"] = warn
-    return out
+    unit_summary = ", ".join(
+        f"{u}={r.get('action')}({r.get('reason') or r.get('previous_state') or 'ok'})"
+        for u, r in results.items()
+    )
+    print(
+        f"[host_services] summary: backend={client.backend} shm_adjusted={total_adjusted} "
+        f"warning={'yes' if 'shm_warning' in out else 'no'} units=[{unit_summary}]",
+        flush=True,
+    )
+    return _record(out)
 
 
 def start_host_services_async(host_cfg: dict | None, *, hub: Any = None) -> threading.Thread | None:
@@ -405,10 +422,15 @@ def start_host_services_async(host_cfg: dict | None, *, hub: Any = None) -> thre
     cfg = dict(host_cfg or {})
     if not _env_enabled(cfg):
         return None
+
+    def _worker() -> None:
+        try:
+            ensure_host_services(cfg, hub=hub)
+        except Exception as exc:
+            print(f"[host_services] unexpected bootstrap error: {exc}", flush=True)
+
     t = threading.Thread(
-        target=ensure_host_services,
-        args=(cfg,),
-        kwargs={"hub": hub},
+        target=_worker,
         daemon=True,
         name="omni_host_services",
     )

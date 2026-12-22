@@ -36,6 +36,7 @@ from joints_spec import (
     FSM_LOCO_MODE,
     FSM_PASSIVE,
     FSM_RUN_MODE,
+    FSM_UNKNOWN,
     OMNI_JOINTS,
     SbusKeyEvent,
     SetModeRequest,
@@ -289,13 +290,14 @@ def test_battery_13s_voltage_soc_fallback_for_racing_pack():
         "little_battery": {"voltage": 0.0, "current": 0.0, "soc_pct": 0.0},
         "estop": {"active": False, "is_estop": False, "is_remote_estop": False, "estop_sta": 0},
         "is_power_on": True,
-        "bus": {"voltage": 48.8, "current": 0.0},
+        "bus": {"voltage": 48.8, "current": -2.4},
     })
     bat = state.build_battery_payload()
     assert bat["soc_source"] == "voltage_est_13s"
     assert bat["soc_bms_raw_pct"] == 0.0
     assert bat["soc_pct"] == pytest.approx(51.1, abs=0.5)
     assert bat["soc_est_pct"] == bat["soc_pct"]
+    assert bat["bus_current_a"] == pytest.approx(-2.4)
 
 
 # ── 2. motus.odom/1 Contract (LocoStatePlugin) ───────────────────────────────
@@ -366,6 +368,24 @@ def test_switch_mode_refuses_passive_manual_estop_tilted_stale_and_forbidden():
     for bad in ("damp", "zero_torque", "passive", "run", "run_mode", "lie2standup", "standup2lie"):
         r = loco.dispatch("switch_mode", {"mode": bad})
         assert "error" in r and not backend.mode_calls
+
+    # Stale motion_status with old walk_mode=STAND must NEVER report balanced=True
+    hub.ingest_motion_dict(
+        {
+            "vendor_stamp_ms": 1_750_000_000_000,
+            "received_ms": 1_750_000_000_000,
+            "walk_mode": WalkMode.STAND,
+            "is_console_control": True,
+            "is_swing_arm": False,
+            "error_code": 0,
+            "vx": 0.0, "vy": 0.0, "vz": 0.0, "wx": 0.0, "wy": 0.0, "wz": 0.0,
+        },
+        now_mono=time.monotonic() - 10.0,
+    )
+    stale_snap = loco.dispatch("switch_mode", {"mode": "get_current_mode"})
+    assert stale_snap["motion_available"] is False
+    assert stale_snap["fsm_state"] == FSM_UNKNOWN
+    assert stale_snap["balanced"] is False
 
     # 7) Already in LOCOMODE -> idempotent no-op, no service call, no action_id
     _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
@@ -1310,7 +1330,12 @@ def test_loco_servo_descriptor_dry_run_and_live_gates():
         clock=lambda: now_ms_box[0],
         wall_clock=lambda: now_ms_box[0],
     )
-    assert servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["dry_run"] is True
+    # Starting without input_topic MUST refuse (never fall back to a hard-coded foreign topic)
+    missing_topic_r = servo.dispatch("start", {})
+    assert missing_topic_r["state"] == "error"
+    assert "input_topic" in missing_topic_r["error"]
+
+    assert servo.dispatch("start", {"input_topic": "/test/navi/cmd"})["dry_run"] is True
 
     now_ms = now_ms_box[0]
     cmd = {
@@ -1746,6 +1771,12 @@ def test_host_services_warns_when_stale_sem_relaxed_while_rl_control_already_run
     assert "systemctl stop rl_control.service" in res["shm_warning"]
     captured_out = capsys.readouterr().out
     assert "sem.fastrtps_port7004_mutex" in captured_out
+    assert "[host_services] summary:" in captured_out
+    # Warning MUST also be recorded on hub and surfaced by loco.info() / switch_mode(get_current_mode)
+    assert hub.get_host_services_result()["shm_warning"] == res["shm_warning"]
+    loco = LocoPlugin({}, "omni_test", hub, FakeMotionBackend())
+    assert loco.dispatch("info", {})["host_services_warning"] == res["shm_warning"]
+    assert loco.dispatch("switch_mode", {"mode": "get_current_mode"})["host_services_warning"] == res["shm_warning"]
 
 
 def test_remote_event_prefers_sbus_and_does_not_flicker_against_body_status(tmp_path):

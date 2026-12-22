@@ -32,9 +32,9 @@ Verified against Omni's onboard `rl_control` (`deploy_omni_sim_real/main.py` + `
    - Every invalid transition is refused fail-closed with an explicit `error` and `next_action` guiding the caller to the exact prerequisite step.
    - Because `omni-87`'s `libcommunication.so` leaves `MotionStatus.walk_mode == 0` for all four policies, `OmniTelemetryHub.resolve_fsm_state()` combines live `/body/cmd_ctrl` target signatures with observed SBUS/service state transitions whenever `walk_mode == 0`.
 3. **Safe Stopping vs. Recoverable `return_passive` vs. Irreversible `emergency_stop`**:
-   - **`loco.stop_move`** / **`smart_motion.interrupt_motion`**: zero `TwistStamped(0, 0, 0)`, stays balanced in `LOCOMODE`.
+   - **`loco.stop_move`** / **`smart_motion.interrupt_motion`**: zero `TwistStamped(0, 0, 0)`, stays balanced in `LOCOMODE` (`smart_motion.interrupt_motion` is registered in `x-hooks: on_interrupt_motion` and therefore bypasses Agent Core's ACP barrier immediately).
    - **`switch_mode(mode="return_passive", password=...)`** (RC `C`): recoverable return to `PASSIVE` damping protection and `MANUAL` authority (drops balance — requires human/gantry support; does NOT latch `env_stopped=True`).
-   - **`switch_mode(mode="emergency_stop")`** (`SetMotionMode(1)`): **password-free, unconditional** one-way damping latch (`env_stopped=True`); drops balance immediately and requires restarting `rl_control.service` to recover. NEVER called by routine stop/interrupt hooks.
+   - **`switch_mode(mode="emergency_stop")`** (`SetMotionMode(1)`): **driver-side password-free, unconditional** one-way damping latch (`env_stopped=True`); drops balance immediately and requires restarting `rl_control.service` to recover. NEVER called by routine stop/interrupt hooks. Note that because `switch_mode` deliberately omits `x-resource` (matching `unitree/g1` & `unitree/r1`) so whole-body FSM transitions stay exclusive against other actuators, an LLM-originated `switch_mode(mode="emergency_stop")` passes through Agent Core's ACP barrier (waits behind pending timed `loco.move`/`speak`); to stop an in-flight motion immediately, call `smart_motion(action="interrupt_motion")` first or use physical RC `C` / the physical e-stop button.
    - `RUN_MODE` (8–10.5 m/s) is intentionally not exposed to the Agent.
 
 ## One-Click Host Service Bootstrap & RC Cheat Sheet

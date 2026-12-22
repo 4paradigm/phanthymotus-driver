@@ -244,6 +244,7 @@ class OmniTelemetryHub:
         self._cmd_ctrl_last_sample: float = 0.0
         self._tracked_fsm_state: str | None = None
         self._env_stopped_latched: bool = False
+        self._host_services_result: dict | None = None
 
         # Listeners for event-driven consumers (e.g. LocoStatePlugin 10Hz mean_twist window)
         self._motion_listeners: list[Any] = []
@@ -663,6 +664,14 @@ class OmniTelemetryHub:
         })
 
     # ── Read-only snapshot accessors ─────────────────────────────────────────
+
+    def set_host_services_result(self, result: dict) -> None:
+        with self._lock:
+            self._host_services_result = dict(result)
+
+    def get_host_services_result(self) -> dict | None:
+        with self._lock:
+            return dict(self._host_services_result) if self._host_services_result is not None else None
 
     def get_body(self) -> tuple[dict | None, float | None]:
         with self._lock:
@@ -1158,6 +1167,7 @@ class StatePlugin:
             "battery_working": power.get("battery_working"),
             "voltage_v": voltage_v,
             "current_a": master.get("current"),
+            "bus_current_a": bus.get("current"),
             "soc_pct": soc_pct,
             "soc_source": soc_source,
             "soc_bms_raw_pct": round(bms_soc, 1),
@@ -1391,7 +1401,7 @@ class LocoStatePlugin:
         # Verified in libcommunication.so: is_console_control == (device_type == NAV_CTRL)
         is_console = bool(sample["is_console_control"])
         fsm_state, fsm_source = self._hub.resolve_fsm_state(max_age_s=self._stale_timeout_s)
-        balanced = (fsm_state == FSM_LOCO_MODE) or (walk_mode in LOCO_BALANCED_MODES)
+        balanced = fsm_state == FSM_LOCO_MODE
 
         odom_msg = build_sample(
             stamp_ms=stamp_ms,

@@ -301,7 +301,7 @@ class OmniLocoServoPlugin:
             if hasattr(self._hub, "resolve_fsm_state")
             else (FSM_LOCO_MODE if motion.get("walk_mode") in LOCO_BALANCED_MODES else walk_mode_name(motion.get("walk_mode")), "motion_status")
         )
-        if fsm_state != FSM_LOCO_MODE and motion.get("walk_mode") not in LOCO_BALANCED_MODES:
+        if fsm_state != FSM_LOCO_MODE:
             return f"not_in_loco_mode({fsm_state})"
         return None
 
@@ -489,12 +489,14 @@ class OmniLocoServoPlugin:
             with self._lock:
                 self._apply_config_args(args)
             topic = (
-                args.get("input_topic")
-                or (args.get("input_topics") or [None])[0]
-                or self._input_topic
-                or "/actucore/navi/cmd"
+                str(args.get("input_topic") or "").strip()
+                or str((args.get("input_topics") or [""])[0] or "").strip()
+                or str(self._input_topic or "").strip()
             )
-            return self._start_session(str(topic))
+            if not topic:
+                msg = "缺少 input_topic —— 请在画布上把一路 control/velocity 源连到这张卡片"
+                return {"state": "error", "error": msg, "message": msg}
+            return self._start_session(topic)
 
         if action == "stop":
             self._stop_session()
