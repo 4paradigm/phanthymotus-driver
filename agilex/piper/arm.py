@@ -590,6 +590,21 @@ class PiperDriver:
             self._gripper_command(grip.width_mm, torque)
         return self.get_gripper()
 
+    def command_gripper(self, width, torque=.5, *, require_enabled=True, require_permission=None):
+        """Submit one non-blocking gripper target under the send lock for streaming loops."""
+        from agilex.piper.monitor import fresh_gripper
+        with self._send_lock:
+            self._check_cancelled()
+            if require_permission is not None:
+                require_permission()
+            grip = self.get_gripper()
+            fresh_gripper(grip)
+            if require_enabled and not grip.enabled:
+                raise RuntimeError("Gripper must be enabled before hardware gripper control.")
+            low, high = self.gripper_range()
+            target_width = min(high, max(low, float(width)))
+            self._gripper_command(target_width, torque)
+
     def move_gripper(self, width, torque=.5):
         self._gripper_command(width, torque)
         deadline = time.monotonic() + 5

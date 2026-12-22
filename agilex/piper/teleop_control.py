@@ -24,29 +24,37 @@ AXES = ('lx', 'ly', 'rx', 'ry', 'dpad_x', 'dpad_y')
 BUTTONS = tuple('cross circle triangle square l1 r1 l3 r3 options create ps'.split())
 MAX_AGE = getattr(contract, 'MAX_GAMEPAD_AGE_NS', 150_000_000)
 
-# Speed and slew defaults aligned with PR #937 (conservative software ceilings;
-# real-hardware bounds and physical workspace still require site calibration).
+# Speed and slew defaults aligned with PR #937 desktop fine-positioning rates
+# (150 ms watchdog = 7.5 missed frames at 50 Hz DualSense publish rate; real-PiPER
+# dynamic response and physical workspace still require supervised site calibration).
 DEFAULT_LIN_SPEED = 0.08     # m/s
 DEFAULT_ANG_SPEED = 0.35     # rad/s
 DEFAULT_BOOST_LIN = 0.16     # m/s
 DEFAULT_BOOST_ANG = 0.65     # rad/s
 MAX_LIN_SPEED = 0.20         # m/s
 MAX_ANG_SPEED = 0.75         # rad/s
-DEFAULT_LIN_ACCEL = 0.60     # m/s^2 slew limiter
-DEFAULT_ANG_ACCEL = 2.00     # rad/s^2 slew limiter
+DEFAULT_LIN_ACCEL = 0.60     # m/s^2 slew limiter (<=270 ms ramp-down from boost)
+DEFAULT_ANG_ACCEL = 2.00     # rad/s^2 slew limiter (<=325 ms ramp-down from boost)
 
-# Conservative URDF-derived workspace guard defaults (configurable per site).
-DEFAULT_Z_MIN_M = 0.05       # 50 mm virtual tabletop floor
-DEFAULT_R_MIN_M = 0.15       # 150 mm horizontal base keep-out cylinder
-DEFAULT_R_MAX_M = 0.54       # 540 mm spherical reach from shoulder (0, 0, 0.123)
+# URDF-derived workspace guard defaults evaluated on the FK tip (configurable per site):
+# - piper_description.urdf shoulder origin Z = 0.123 m; link2 + link3 + wrist + tip ~= 0.68 m
+# - r_max_m = 0.54 m keeps ~20% margin inside full kinematic extension
+# - r_min_m = 0.15 m keeps FK tip clear of the base column radius
+# - z_min_m = 0.05 m provides a virtual tabletop clearance above base Z = 0
+DEFAULT_Z_MIN_M = 0.05
+DEFAULT_R_MIN_M = 0.15
+DEFAULT_R_MAX_M = 0.54
 DEFAULT_JOINT_MARGIN_DEG = 2.0
 SINGULARITY_SIGMA_MIN = 0.035
 
-# Hardware execution defaults (conservative; active only after explicit `arm`).
+# Hardware execution defaults (active only after explicit `arm`, pending on-robot calibration):
+# - 20 Hz * 1.5 deg/tick caps per-joint command slew at <=30 deg/s
+# - max_tracking_error_deg = 3.0 deg (2 ticks of 1.5 deg step) allows 20 Hz CAN servo lag,
+#   distinct from user_motion.py's stationary 0.5 deg arrival check; verify lag on hardware.
 DEFAULT_HW_RATE_HZ = 20.0
 DEFAULT_SPEED_PERCENT = 5
 DEFAULT_MAX_HW_STEP_DEG = 1.5
-DEFAULT_MAX_TRACKING_ERR_DEG = 5.0
+DEFAULT_MAX_TRACKING_ERR_DEG = 3.0
 DEFAULT_GRIPPER_TORQUE_NM = 0.5
 
 DAMPING = 0.025              # Base DLS damping; increases adaptively near singularities
@@ -411,7 +419,8 @@ class TeleopControl:
     def _reset(self, *, reset_gripper=False):
         self.topic = self.source = self.stamp = None
         self.seq = -1
-        self.state = 'idle'
+        self.input_state = 'idle'
+        self.input_error = None
         self.released = False
         self.boost_toggled = False
         self.boost_active = False
@@ -478,7 +487,7 @@ class TeleopControl:
         except Exception:
             node.destroy_node()
             raise
-        self.node, self.topic, self.state = node, topic, 'waiting'
+        self.node, self.topic, self.input_state, self.input_error = node, topic, 'waiting', None
 
     def _check_hw_active(self):
         if self._hw_cancel.is_set() or (self.runtime is not None and self.runtime.cancel.is_set()):
@@ -505,7 +514,7 @@ class TeleopControl:
             if self.runtime.gate.locked():
                 raise RuntimeError(f'Arm is currently busy with {self.runtime.active_card or "another operation"}.')
             with self.lock:
-                if self.state == 'preview':
+                if self.input_state == 'preview':
                     self._block('release_required')
                 self._hw_cancel.clear()
                 self._hw_state = 'arming'
@@ -584,7 +593,7 @@ class TeleopControl:
                     now_ns = monotonic_ns()
                     if self.stamp is not None and (now_ns - self.stamp) > MAX_AGE:
                         self._block('stale')
-                    card_state = self.state
+                    card_state = self.input_state
                     target_twist = self._hw_target_twist
                     pending_grip = self._hw_pending_gripper
                     self._hw_pending_gripper = None
@@ -602,7 +611,7 @@ class TeleopControl:
                             self.joints = list(measured.joints_deg)
                             self._sync_target()
                             self.twist = (0.0,) * 6
-                        last_target = tuple(measured.joints_deg)
+                        last_target = tuple(round(float(v), 3) for v in measured.joints_deg)
                     else:
                         if any(abs(t - m) > self.max_tracking_err_deg
                                for t, m in zip(last_target, measured.joints_deg)):
@@ -631,16 +640,23 @@ class TeleopControl:
                         self.joints = list(clamped)
                         self.pose = [round(float(v) * 1000.0, 2) for v in pos] + [round(v, 2) for v in _mat_to_rpy_deg(rot)]
 
-                    send_target(driver, clamped, self.speed_percent, 'joints', self._check_hw_active,
-                                on_submission=mark_attempted, on_target_submission=self._check_hw_active)
-                    last_target = clamped
-                    needs_release_hold = True
-                    with self.lock:
-                        self._hw_applied += 1
-                        self._hw_state = 'streaming'
+                    if clamped != last_target:
+                        send_target(driver, clamped, self.speed_percent, 'joints', self._check_hw_active,
+                                    on_submission=mark_attempted, on_target_submission=self._check_hw_active)
+                        last_target = clamped
+                        needs_release_hold = True
+                        with self.lock:
+                            self._hw_applied += 1
+                            self._hw_state = 'streaming'
+                    else:
+                        with self.lock:
+                            self._hw_state = 'streaming'
 
                     if pending_grip is not None and self.hardware_gripper_enabled:
-                        self._send_hw_gripper(driver, pending_grip)
+                        driver.command_gripper(
+                            pending_grip, self.gripper_torque_nm,
+                            require_enabled=True, require_permission=self._check_hw_active,
+                        )
                 else:
                     if needs_release_hold:
                         send_target(driver, measured.joints_deg, self.speed_percent, 'joints',
@@ -675,18 +691,6 @@ class TeleopControl:
                 return {'state': 'stop_unconfirmed', 'reason': reason, 'hold_submitted': False, 'hold_error': str(exc)}
         return {'state': 'disarmed', 'reason': reason, 'hold_submitted': attempted, 'hold_error': None}
 
-    def _send_hw_gripper(self, driver, width_mm):
-        from agilex.piper.monitor import fresh_gripper
-        with driver._send_lock:
-            self._check_hw_active()
-            grip = driver.get_gripper()
-            fresh_gripper(grip)
-            if not grip.enabled or grip.error_code:
-                raise RuntimeError('Gripper must be enabled and fault-free before hardware gripper control.')
-            low, high = driver.gripper_range()
-            target_width = min(high, max(low, float(width_mm)))
-            driver._gripper_command(target_width, self.gripper_torque_nm)
-
     def stop(self):
         with self.lock:
             was_unconfirmed = self._hw_state == 'stop_unconfirmed'
@@ -703,8 +707,9 @@ class TeleopControl:
             finally:
                 node.destroy_node()
 
-    def _block(self, reason):
-        self.state = reason
+    def _block(self, reason, *, error=None):
+        self.input_state = reason
+        self.input_error = None if error is None else str(error)[:160]
         self.released = False
         self.boost_active = False
         self.twist = (0.0,) * 6
@@ -731,8 +736,8 @@ class TeleopControl:
                 if not isinstance(raw, str) or len(raw.encode('utf-8')) > contract.MAX_WIRE_BYTES:
                     raise ValueError('oversize')
                 frame = _validate(json.loads(raw), self.clock, now)
-            except (ValueError, TypeError, OverflowError, RecursionError):
-                return self._block('invalid_input')
+            except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+                return self._block('invalid_input', error=exc)
             source = tuple(frame[k] for k in ('instance_id', 'device_id', 'connection_epoch', 'space_epoch'))
             if self.source is not None and source != self.source:
                 return self._block('source_changed')
@@ -743,6 +748,7 @@ class TeleopControl:
                 self._block('stale')
             previous = self.stamp
             self.source, self.seq, self.stamp = source, frame['sequence'], stamp
+            self.input_error = None
             if not frame['connected']:
                 return self._block('disconnected')
             curr_buttons = {k: b['pressed'] for k, b in frame['controls']['buttons'].items()}
@@ -752,13 +758,13 @@ class TeleopControl:
                 return self._block('ps_stop')
             held = self._deadman_held(frame)
             if not held and not frame['active']:
-                self.state, self.released, self.twist, self._hw_target_twist = 'ready', True, (0.0,) * 6, (0.0,) * 6
+                self.input_state, self.released, self.twist, self._hw_target_twist = 'ready', True, (0.0,) * 6, (0.0,) * 6
                 self.guards, self.limited_joints, self.boost_active = [], [], False
                 if self._hw_state not in ('armed', 'streaming', 'disarming'):
                     self._sync_target()
                 return
             if not held:
-                self.state, self.twist, self._hw_target_twist = 'ready', (0.0,) * 6, (0.0,) * 6
+                self.input_state, self.twist, self._hw_target_twist = 'ready', (0.0,) * 6, (0.0,) * 6
                 self.guards, self.limited_joints, self.boost_active = [], [], False
                 if self._hw_state not in ('armed', 'streaming', 'disarming'):
                     self._sync_target()
@@ -800,11 +806,11 @@ class TeleopControl:
                 self._hw_target_twist = target_twist
                 if gripper_changed and self.hardware_gripper_enabled:
                     self._hw_pending_gripper = self.width
-                self.state = 'preview'
+                self.input_state = 'preview'
                 return
 
             # Dry-run simulation mode: integrate locally without any hardware access.
-            dt = min((stamp - previous) / 1e9, MAX_AGE / 1e9) if self.state == 'preview' else 0.0
+            dt = min((stamp - previous) / 1e9, MAX_AGE / 1e9) if self.input_state == 'preview' else 0.0
             slewed = _slew_twist(self.twist, target_twist, dt, self.lin_accel, self.ang_accel)
             q_next, pos, rot, tgt_pos, tgt_rot, applied, guards, limited, sigma_min = self._kin.step(
                 np.radians(self.joints), self._target_pos, self._target_rot, slewed, dt,
@@ -818,16 +824,18 @@ class TeleopControl:
             self.manipulability = sigma_min
             self.joints = [float(v) for v in np.degrees(q_next)]
             self.pose = [round(float(v) * 1000.0, 2) for v in pos] + [round(v, 2) for v in _mat_to_rpy_deg(rot)]
-            self.state = 'preview'
+            self.input_state = 'preview'
 
     def _snapshot_info(self):
         with self.lock:
             age = None if self.stamp is None else monotonic_ns() - self.stamp
-            if age is not None and age > MAX_AGE:
-                self._block('stale')
+            stale = age is not None and age > MAX_AGE and self.node is not None
+            input_state = 'stale' if stale else self.input_state
             hw_live = self._hw_state in ('arming', 'armed', 'streaming', 'disarming')
             return {
-                'state': self.state,
+                'state': 'ready' if self.node is not None else 'idle',
+                'input_state': input_state,
+                'input_error': self.input_error,
                 'dry_run': not hw_live,
                 'hardware_state': self._hw_state,
                 'hardware_reason': self._hw_reason,
@@ -840,9 +848,9 @@ class TeleopControl:
                 'age_ms': None if age is None else age / 1e6,
                 'boost_active': self.boost_active,
                 'gripper_closed': self.gripper_closed,
-                'twist': [round(v, 4) for v in self.twist],
-                'guards': list(self.guards),
-                'limited_joints': list(self.limited_joints),
+                'twist': [0.0] * 6 if stale else [round(v, 4) for v in self.twist],
+                'guards': [] if stale else list(self.guards),
+                'limited_joints': [] if stale else list(self.limited_joints),
                 'manipulability': round(self.manipulability, 4),
                 'workspace': {'z_min_mm': round(self.z_min_m * 1000, 1),
                               'r_min_mm': round(self.r_min_m * 1000, 1),
@@ -868,8 +876,8 @@ class TeleopControl:
         if action == 'stop':
             self.stop()
             with self.lock:
-                return {'state': 'idle', 'dry_run': True, 'hardware_state': self._hw_state,
-                        'hold_error': self._hw_hold_error}
+                return {'state': 'idle', 'input_state': 'idle', 'dry_run': True,
+                        'hardware_state': self._hw_state, 'hold_error': self._hw_hold_error}
         if action == 'arm':
             return self._arm(args)
         if action == 'disarm':

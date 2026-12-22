@@ -33,7 +33,8 @@ def _make_preview(monkeypatch, extra_teleop=None):
     with pytest.raises(ValueError):
         bundle.dispatch(pad.NAME, {'action': 'start'})
     args = {'action': 'start', 'input_topic': '/teleop/gamepad'}
-    assert bundle.dispatch(pad.NAME, args)['state'] == 'waiting'
+    started = bundle.dispatch(pad.NAME, args)
+    assert started['state'] == 'ready' and started['input_state'] == 'waiting'
     bundle.dispatch(pad.NAME, args)
     node.create_subscription.assert_called_once()
     callback = node.create_subscription.call_args.args[2]
@@ -79,14 +80,15 @@ def preview(monkeypatch):
 
 def test_cartesian_translation_slew_boost_and_gripper(preview):
     bundle, feed, _ = preview
-    assert feed()['state'] == 'release_required'
+    first_active = feed()
+    assert first_active['state'] == 'ready' and first_active['input_state'] == 'release_required'
     ready = feed(False)
-    assert ready['state'] == 'ready' and ready['mode'] == 'cartesian'
+    assert ready['state'] == 'ready' and ready['input_state'] == 'ready' and ready['mode'] == 'cartesian'
     pose0 = ready['simulated_pose_mm_deg']
 
     # First active frame enters preview at zero twist; second frame ramps smoothly via slew limiter.
     first = feed(True, {'ly': 1.0, 'r2': 1.0})
-    assert first['state'] == 'preview' and first['twist'][0] == 0.0
+    assert first['input_state'] == 'preview' and first['twist'][0] == 0.0
     second = feed(True, {'ly': 1.0, 'r2': 1.0})
     assert 0.0 < second['twist'][0] < pad.DEFAULT_LIN_SPEED
     for _ in range(18):
@@ -113,8 +115,10 @@ def test_cartesian_translation_slew_boost_and_gripper(preview):
     frozen = feed(False)
     assert frozen['simulated_joints_deg'] == toggled['simulated_joints_deg']
     assert frozen['twist'] == [0.0] * 6
-    bundle.dispatch(pad.NAME, {'action': 'stop'})
-    assert feed()['state'] == 'idle'
+    stopped = bundle.dispatch(pad.NAME, {'action': 'stop'})
+    assert stopped['state'] == 'idle' and stopped['input_state'] == 'idle'
+    after_stop = feed()
+    assert after_stop['state'] == 'idle' and after_stop['input_state'] == 'idle'
 
 
 def test_clik_vertical_precision_and_position_priority_limit_yield(preview):
@@ -173,10 +177,10 @@ def test_clik_vertical_precision_and_position_priority_limit_yield(preview):
 def test_deadman_side_left_only(monkeypatch):
     bundle, feed, _, node, ros = _make_preview(monkeypatch, {'deadman_side': 'left'})
     try:
-        assert feed(False)['state'] == 'ready'
+        assert feed(False)['input_state'] == 'ready'
         r1_only = feed(True, {'ly': 1.0}, {'l1': False, 'r1': True}, deadman_left=False, deadman_right=True)
-        assert r1_only['state'] == 'ready' and r1_only['twist'] == [0.0] * 6
-        assert feed(True, {'ly': 1.0}, {'l1': True, 'r1': False})['state'] == 'preview'
+        assert r1_only['input_state'] == 'ready' and r1_only['twist'] == [0.0] * 6
+        assert feed(True, {'ly': 1.0}, {'l1': True, 'r1': False})['input_state'] == 'preview'
     finally:
         bundle.stop_all()
         node.destroy_node.assert_called_once()
@@ -197,21 +201,30 @@ def test_invalid_input_freezes_preview(preview, change, buttons_override, reason
     _, feed, _ = preview
     home = feed(False)['simulated_joints_deg']
     feed()
-    assert feed(True, buttons_override=buttons_override, **change)['state'] == reason
-    assert feed()['state'] == 'release_required'
-    assert feed(False)['simulated_joints_deg'] == home
+    bad = feed(True, buttons_override=buttons_override, **change)
+    assert bad['input_state'] == reason
+    if reason == 'invalid_input':
+        assert bad['input_error']
+    assert feed()['input_state'] == 'release_required'
+    recovered = feed(False)
+    assert recovered['simulated_joints_deg'] == home
+    assert recovered['input_error'] is None
 
 
 def test_timeout_without_polling_and_with_info(preview):
     bundle, feed, clock = preview
+    card = next(iter(bundle.plugins))
     feed(False)
     feed()
     clock.return_value += pad.MAX_AGE + 1
-    assert feed()['state'] == 'release_required'
+    assert feed()['input_state'] == 'release_required'
     feed(False)
     feed()
     clock.return_value += pad.MAX_AGE + 1
-    assert bundle.dispatch(pad.NAME, {'action': 'info'})['state'] == 'stale'
+    stale_info = bundle.dispatch(pad.NAME, {'action': 'info'})
+    assert stale_info['state'] == 'ready' and stale_info['input_state'] == 'stale'
+    # Read-only info must not mutate internal state machine.
+    assert card.input_state == 'preview'
     assert feed()['simulated_gripper_mm'] == 0.0
 
 
@@ -316,7 +329,7 @@ def test_hardware_arm_requires_confirmations_permission_and_idle_gate(monkeypatc
         env.sdk.reached = False
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
         info = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'])
-        assert 'idle' in info['hardware_reason'].lower() or 'motion' in info['hardware_reason'].lower() or info['hardware_reason']
+        assert 'still reports motion' in info['hardware_reason'].lower()
         assert [c for c in env.sdk.calls if c[0] == 'joints'] == []
     finally:
         env.cleanup()
@@ -485,7 +498,8 @@ def test_hardware_stop_unconfirmed_when_hold_fails(monkeypatch):
 
 
 def test_hardware_gripper_default_off_and_gated_when_enabled(monkeypatch):
-    # Default: hardware_gripper_enabled is False -> no gripper CAN commands sent.
+    # Default: hardware_gripper_enabled is False -> no gripper CAN commands sent;
+    # zero stick deflection also skips redundant JointCtrl writes.
     env = _make_hw_env(monkeypatch)
     try:
         env.sdk.gripper_enabled = True
@@ -493,12 +507,14 @@ def test_hardware_gripper_default_off_and_gated_when_enabled(monkeypatch):
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
         _wait_info(env, lambda s: s['hardware_state'] == 'armed')
         env.feed(True, buttons_override={'circle': True})
-        _wait_info(env, lambda s: s['applied_frames'] >= 2)
+        _wait_info(env, lambda s: s['hardware_state'] == 'streaming')
+        time.sleep(0.06)
         assert [c for c in env.sdk.calls if c[0] == 'gripper'] == []
+        assert [c for c in env.sdk.calls if c[0] == 'joints'] == []
     finally:
         env.cleanup()
 
-    # Enabled + gripper ready: sends gripper command and preserves grasp on disarm.
+    # Enabled + gripper ready: sends gripper command via public command_gripper and preserves grasp on disarm.
     env2 = _make_hw_env(monkeypatch, extra_teleop={'hardware_gripper_enabled': True})
     try:
         env2.sdk.gripper_enabled = True
@@ -516,14 +532,14 @@ def test_hardware_gripper_default_off_and_gated_when_enabled(monkeypatch):
     finally:
         env2.cleanup()
 
-    # Enabled + gripper NOT enabled: refuses gripper command, aborts streaming, submits arm hold.
+    # Enabled + gripper NOT enabled: refuses gripper command, aborts streaming, submits arm hold after motion.
     env3 = _make_hw_env(monkeypatch, extra_teleop={'hardware_gripper_enabled': True})
     try:
         env3.sdk.gripper_enabled = False
         env3.feed(False)
         env3.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
         _wait_info(env3, lambda s: s['hardware_state'] == 'armed')
-        env3.feed(True, buttons_override={'circle': True})
+        env3.feed(True, {'ly': 0.5}, buttons_override={'circle': True})
         aborted = _wait_info(env3, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'])
         assert 'gripper' in aborted['hardware_reason'].lower()
         assert aborted['hold_submitted'] is True
@@ -591,10 +607,10 @@ def test_hardware_arm_requires_deadman_release_if_already_held_and_rejects_busy_
 
         # Enter active dry-run preview with deadman held, then arm.
         env.feed(False)
-        assert env.feed(True, {'ly': 1.0})['state'] == 'preview'
+        assert env.feed(True, {'ly': 1.0})['input_state'] == 'preview'
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
         armed = _wait_info(env, lambda s: s['hardware_state'] == 'armed')
-        assert armed['state'] == 'release_required'
+        assert armed['state'] == 'ready' and armed['input_state'] == 'release_required'
 
         # Continuing to hold deadman without releasing must NOT move hardware.
         env.feed(True, {'ly': 1.0})
@@ -602,7 +618,7 @@ def test_hardware_arm_requires_deadman_release_if_already_held_and_rejects_busy_
         assert [c for c in env.sdk.calls if c[0] == 'joints'] == []
 
         # Releasing once then pressing deadman resumes streaming cleanly.
-        assert env.feed(False)['state'] == 'ready'
+        assert env.feed(False)['input_state'] == 'ready'
         env.feed(True, {'ly': 1.0})
         streamed = _wait_info(env, lambda s: s['hardware_state'] == 'streaming' and s['applied_frames'] >= 2)
         assert streamed['applied_frames'] >= 2
@@ -639,7 +655,7 @@ def test_hardware_gripper_rejects_stale_feedback(monkeypatch):
         env.feed(False)
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
         _wait_info(env, lambda s: s['hardware_state'] == 'armed')
-        env.feed(True, buttons_override={'circle': True})
+        env.feed(True, {'ly': 0.5}, buttons_override={'circle': True})
         aborted = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'])
         assert 'stale' in aborted['hardware_reason'].lower() or '0.5' in aborted['hardware_reason']
         assert aborted['hold_submitted'] is True
@@ -663,7 +679,7 @@ def test_receive_blocks_dry_run_while_disarming_and_dispatch_rejects_extra_args(
             card._hw_state = 'disarming'
         out = feed(True, {'ly': 1.0})
         assert out['simulated_joints_deg'] == joints_before
-        assert out['state'] != 'preview'
+        assert out['input_state'] != 'preview'
         with card.lock:
             card._hw_state = 'disarmed'
     finally:

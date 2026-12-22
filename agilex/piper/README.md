@@ -18,20 +18,23 @@ default; set `0.0` for the Joint 6 flange):
 Explicit `arm(workspace_clear=true, take_control=true)` engages guarded 20 Hz
 CAN joint streaming on the shared `PiperRuntime` (same CAN handle, `operation`
 mutex, `motion_enabled` permission gate, `checked_state(ready=True)`, and
-`send_target` with `max_hardware_step_deg: 1.5`, `max_tracking_error_deg: 5.0`,
-and `speed_percent: 5`). `hardware_gripper_enabled` defaults to `false` so
-initial real-arm trials stay six-axis only. Releasing the deadman, 150 ms input
-timeout, PS stop, permission revocation, stale feedback (>0.5 s), tracking
-divergence, `disarm`, or `stop` submits a measured-pose hold (`hold=True`)
-retaining motor torque; a failed hold enters `stop_unconfirmed` and blocks
-re-arming until inspected and cleared via `stop`.
+`send_target` with `max_hardware_step_deg: 1.5`, `max_tracking_error_deg: 3.0`,
+and `speed_percent: 5`; unchanged joint targets are not re-sent).
+`hardware_gripper_enabled` defaults to `false` so initial real-arm trials stay
+six-axis only. Releasing the deadman, 150 ms input timeout, PS stop, permission
+revocation, stale feedback (>0.5 s), tracking divergence, `disarm`, or `stop`
+submits a measured-pose hold (`hold=True`) retaining motor torque; a failed hold
+enters `stop_unconfirmed` and blocks re-arming until inspected and cleared via
+`stop`.
 
-`info` reports joints, Cartesian pose (`mm`, `deg`), active workspace/singularity
-guards, `limited_joints`, `manipulability`, `hardware_state`, `hold_submitted`,
-gripper opening, slew-limited twist, and input age. Optional `teleop_control.workspace`
-defaults (`z_min_m: 0.05`, `r_min_m: 0.15`, `r_max_m: 0.54`, `joint_margin_deg: 2.0`)
-are conservative URDF-derived software pre-guards; real-hardware workspace bounds
-and physical acceptance still require supervised on-robot verification.
+`start` returns lifecycle `state: "ready"` (`stop` returns `"idle"`); `info`
+reports `state`, `input_state`, `input_error`, joints, Cartesian pose (`mm`,
+`deg`), active workspace/singularity guards, `limited_joints`, `manipulability`,
+`hardware_state`, `hold_submitted`, gripper opening, slew-limited twist, and
+input age. Optional `teleop_control.workspace` defaults (`z_min_m: 0.05`,
+`r_min_m: 0.15`, `r_max_m: 0.54`, `joint_margin_deg: 2.0`) are URDF-derived
+software pre-guards; real-hardware workspace bounds, tracking lag, and physical
+acceptance still require supervised on-robot verification.
 
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).
