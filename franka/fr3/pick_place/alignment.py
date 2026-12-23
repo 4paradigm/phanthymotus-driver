@@ -1,5 +1,19 @@
 """RealSense alignment of received frames; never opens a physical device."""
 
+# =============================================================================
+# 文件：franka/fr3/pick_place/alignment.py
+# 作用：接收帧的对齐与解码（不打开任何设备）：把 zlib(uint16) 深度解成数组，
+#       并按标定把深度对齐到彩色坐标系；同时校验标定元数据完整性。
+#
+# 主要定义：
+#   validate_calibration(metadata) -> dict        校验标定字段（内参/外参/会话身份）
+#   decode_depth(payload, width, height) -> np.ndarray   zlib 解压成 uint16 毫米深度
+#   align_depth(payload, metadata) -> np.ndarray          解码 + 对齐到彩色
+#
+# 上游调用本文件的：pick_place/__init__.py（decode_depth）、scene.py、geometry.py、inputs.py。
+# 本文件调用的：numpy / zlib（可选 pyrealsense2 做对齐）。
+# =============================================================================
+
 import math
 import zlib
 

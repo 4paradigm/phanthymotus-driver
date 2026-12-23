@@ -1,4 +1,14 @@
 """Publish a single coherent status snapshot for the remote card."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/execution_status.py
+# 作用：为远端卡片写一份原子、完整的运行状态快照（阶段、时间戳、错误），
+#       供宿主机侧读取，避免"读到写了一半的状态"。
+# 主要定义：report(stage, **details)、snapshot(path=None)、report_failure(exc)、
+#           run_checked(main)、age_snapshot(current)
+# 上游：pnp-card-ctl / run_*.py 脚本；下游：状态 JSON 文件。
+# =============================================================================
+
 import json
 import os
 from pathlib import Path

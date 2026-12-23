@@ -1,4 +1,13 @@
 """Start the PNP arm scripts under the existing systemd service."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/run_vendor.py
+# 作用：在既有 systemd 服务下启动厂商 PNP 臂脚本，等待就绪并监管子进程。
+# 主要定义：stop_vendor(children)、vendor_environment(arm)、run_vendor(arm)、
+#           start/check_children/wait_ready/node_ready（内联）
+# 上游：run_right.py；下游：detect_paths.py、vendor_alignment.py。
+# =============================================================================
+
 import json
 import os
 from pathlib import Path

@@ -1,5 +1,23 @@
 """Read PNP arm addresses using a verified controller SSH connection."""
 
+# =============================================================================
+# 文件：franka/fr3/arm_ip_sync.py
+# 作用：通过已校验的 PNP 控制器 SSH 连接读取左右臂的真实 IP，并在运行期热更新
+#       （ControllerConfiguration 卡片）。它同时是"是否信任 config.yaml 里的左右手 IP"的判据来源。
+#
+# 主要定义：
+#   access_configured() -> bool                 本机是否已有可信 controller host key
+#   hardware_ip(value) -> str                   校验控制器侧读到的 IP
+#   ControllerConfiguration(arm_ips)
+#       start() / stop()                        启动/停止后台同步
+#       snapshot() -> (host, addresses, username, password)   给抓放卡取控制器连接信息
+#       dispatch(action, args) -> dict          卡片动作（refresh/persist 等）
+#       discover() / find_binding() / candidates() / read_controller()   发现与读取实现
+#
+# 上游调用本文件的：device.py:build_plugins、pick_place/__init__.py（snapshot/apply_arm_mapping）。
+# 本文件调用的：arm_ips.py、pnp_discovery.py、pnp_initialize.py、hardware.py。
+# =============================================================================
+
 import ipaddress
 import json
 import os

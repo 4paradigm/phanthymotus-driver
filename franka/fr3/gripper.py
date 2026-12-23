@@ -1,5 +1,25 @@
 """IP-bound Franka Hand card using the existing lifecycle and ACP machinery."""
 
+# =============================================================================
+# 文件：franka/fr3/gripper.py
+# 作用：Franka Hand 卡片（GripperPlugin）。复用关节卡的 lifecycle/ACP 机制，把 home / move /
+#       grasp / release / stop 暴露为 MCP 动作；并给视觉卡提供 acquire_for_vision()：
+#       在把手爪连接交给抓放流程前，必须确认"手爪空闲、未被夹持、反馈新鲜"。
+#
+# 主要定义：
+#   GripperPlugin(JointControlPlugin)
+#       acquire_for_vision(address, owner) -> GripperSession   把空闲手爪会话转交视觉动作
+#       _validate(cfg) -> dict            校验 speed_mm_s[0.1,100]、force_n[30,70]
+#       _grasp_options(args) -> dict      由 width/min_width/max_width 换算 SDK 的内外公差
+#       get_tools() -> list[dict]         卡片描述（homing/grasp/release/move/stop）
+#       _dispatch(action, args) -> dict   动作分发
+#
+# 上游调用本文件的：device.py:build_plugins（build_plugins 传 acquire_gripper=...）、
+#                   pick_place/__init__.py:acquire_hand。
+# 本文件调用的：gripper_hardware.py:GripperSession、device.py:JointControlPlugin（基类）、
+#               hardware.py:SessionManager。
+# =============================================================================
+
 from __future__ import annotations
 
 import threading

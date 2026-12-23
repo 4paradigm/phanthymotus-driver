@@ -1,4 +1,24 @@
 """Bounded, stationary RGB-D/VOP snapshots; never opens a camera device."""
+
+# =============================================================================
+# 文件：franka/fr3/pick_place/inputs.py
+# 作用：观察输入的三路同步（RGB / 深度 / VOP 物体检测）。只订阅 ROS 话题并做时间对齐，
+#       从不打开相机设备；对外提供"一帧稳定的 RGB-D + objects"快照。
+#
+# 主要定义：
+#   resolve_topics(args) -> list[str]             从 input_topics 解析三路话题
+#   detection(value) -> dict                      校验 VOP 检测报文
+#   ObservationInputs(ros2, camera, serial)
+#       prepare() / binding()                     等待源就绪 / 取当前绑定标识
+#       start(args) / stop() / info()             生命周期与状态
+#       receive(kind, msg)                        话题回调（入有界缓冲）
+#       snapshot(after, cancel, check) -> dict    功能：等图像稳定后取时间最近的一帧三元组
+#                                                 输出：jpeg/depth_zlib/objects/captured_at/calibration...
+#
+# 上游调用本文件的：pick_place/__init__.py；spline 无关。
+# 本文件调用的：alignment.py（align_depth）、camera.py（话题信息）。
+# =============================================================================
+
 from collections import deque
 import copy
 import json

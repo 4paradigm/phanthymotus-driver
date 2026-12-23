@@ -4,6 +4,25 @@ Finger boxes: franka_description 7aeeddc449edf8d62b594f9e36a81da53e7796f9,
 end_effectors/common/franka_hand.xacro. Housing uses its collision-mesh AABB.
 All parallel-jaw widths between 0 and 80 mm are covered by the endpoint hull.
 """
+
+# =============================================================================
+# 文件：franka/fr3/pick_place/hand_collision.py
+# 作用：手爪（Hand V2）几何与桌面间隙检查。把手指/外壳建成点集，用于
+#       "下降目标点是否撞桌面"、"整条路径是否擦桌面"、"下降曲线是否穿桌面"三类判定。
+#
+# 主要定义：
+#   frame(profile, measured=None) -> 4x4              测量得到的手爪坐标系
+#   vertices(ee_to_hand) -> np.ndarray                手爪点集
+#   table_clearance(ee, points, table, normal) -> float 末端到桌面的最小间隙（米）
+#   TableClearanceError(ValueError)                   间隙不足
+#   check_table(ee, points, table, normal, stage, *, minimum_gap=.005)      单点检查
+#   check_path_table(model, q, points, table, normal, stage, profile)       路径检查
+#   check_descent_curve(model, curve, points, planes, check, *, minimum_gap=.005)  曲线检查
+#
+# 上游调用本文件的：remote_execution.py、spline_worker.py、pick_place/__init__.py、kinematics.py。
+# 本文件调用的：numpy；几何常数来自 franka_description。
+# =============================================================================
+
 import itertools
 import math
 import numpy as np

@@ -1,4 +1,12 @@
 """Enumerate master USB devices and resolve roles from vendor launchers."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/read_vendor_masters.py
+# 作用：枚举 USB master 设备，并解析厂商启动脚本推断每个 master 的角色（左/右）。
+# 主要定义：read_vendor_masters(home=None, serial_dir=None) -> dict
+# 上游：arm_config.py；下游：标准库（ast/json/os）。
+# =============================================================================
+
 import ast
 import json
 import os

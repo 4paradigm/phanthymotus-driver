@@ -1,4 +1,12 @@
 """USB identities and ports from the installed PNP vendor configuration."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/arm_config.py（部署到 PNP 工作站上运行）
+# 作用：从厂商已安装的 PNP 配置里读出两台 USB master 的身份与端口，映射成 left/right 机械臂。
+# 主要定义：Arm（master(serial_dir)）、detect(serial_dir) -> dict
+# 上游：run_right.py / run_vendor.py；下游：read_vendor_masters.py
+# =============================================================================
+
 from dataclasses import dataclass
 from read_vendor_masters import read_vendor_masters
 import ipaddress

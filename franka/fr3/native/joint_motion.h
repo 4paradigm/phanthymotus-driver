@@ -1,3 +1,20 @@
+// ============================================================================
+// 文件：franka/fr3/native/joint_motion.h
+// 作用：native 层的命令解析与轨迹插值类型定义（header-only）：把一行文本解析成 Command，
+//       并提供 MOVE / PATH / TIMED 三种轨迹的时间参数化实现。
+//
+// 主要定义：
+//   struct TimedSegment        一段五次曲线的终点时间 + 6×7 控制点
+//   struct Command             action/id/速度/容差/目标关节/timed 段列表
+//   parse_command(line)        -> Command（非法输入抛异常，由调用方回 rejected）
+//   class Trajectory           关节空间轨迹基类
+//   class TimedTrajectory      由 TIMED 段构造，按时间求关节位置
+//   class PathTrajectory       由 PATH 控制点构造三次样条
+//
+// 上游：read_state.cpp（解析与执行）。
+// 下游：无（仅依赖标准库与 fr3::Joints 定义）。
+// ============================================================================
+
 #pragma once
 
 #include <algorithm>

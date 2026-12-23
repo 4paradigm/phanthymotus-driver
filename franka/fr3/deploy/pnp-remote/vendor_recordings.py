@@ -1,4 +1,13 @@
 """Store Teach sessions using the vendor frame writer."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/vendor_recordings.py
+# 作用：用厂商的帧写入器保存示教会话（帧级 observation/action + 时间戳）。
+# 主要定义：start_recording(env, data_dir)、record_frame(path, timestamp, observation, action,
+#           writer, *, observed_ns)、main(args)
+# 上游：run_right.py / 示教卡片；下游：录制文件。
+# =============================================================================
+
 from datetime import datetime
 import json
 from pathlib import Path

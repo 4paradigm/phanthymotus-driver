@@ -23,6 +23,22 @@ vision_pick_and_drop:
   default_arm: left
   observation_joints_deg: "-35.06,20.81,23.42,-144.09,114.94,132.07,-121.36"
   camera_serial: "262922070633"
+  # Default grasp force for the vision card; can be overridden in card settings.
+  force_n: 30
+  # Guarded placement: stop descending when the table carries alpha of the
+  # measured object weight, then open slowly. Start in shadow mode.
+  place_pre_mm: 30            # carry stops this far above the planned land
+  place_search_mm: 8          # maximum guarded search below the planned land
+  place_speed_deg_s: 2        # guarded descent joint speed
+  place_support_alpha: 0.9    # 90% of object weight must be on the table
+  place_contact_min_n: 2      # below this, use the contact/following-error path
+  place_weight_default_n: 5   # only if |F_loaded - F_empty| is unusable
+  place_open_speed_mm_s: 8    # slow release to limit the drop
+  place_debounce: 4           # consecutive 30 Hz samples
+  place_following_error_deg: 0.2
+  place_force_sign: 1         # flip if O_F_ext_hat_K points away from the table
+  place_shadow: false          # log only; no support stop until calibrated
+  on_no_contact: error        # error: keep holding; open: release at search bottom
   planning:
     grasp_depth_offset_mm: -5
     # Pick correction in observation-aligned table X/Y and upward table normal.

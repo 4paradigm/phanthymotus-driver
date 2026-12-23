@@ -1,5 +1,25 @@
 """Franka Hand commands on a shared, independent gripper SDK connection."""
 
+# =============================================================================
+# 文件：franka/fr3/gripper_hardware.py
+# 作用：Franka Hand 的 native 会话（继承 RobotSession），对接 /usr/local/bin/franka-gripper。
+#       把 Python 调用编码成 `GRASP/HOME/SET_POSITION/STOP` 行，并把 native 事件解码成状态字典。
+#
+# 主要定义：
+#   GripperSession(RobotSession)
+#       command(owner, action, *, width_m=None, speed_m_s=0.02, force_n=None,
+#               epsilon_inner_m=None, epsilon_outer_m=None, timeout_s=15) -> str
+#           功能：提交一条手爪命令；输入为动作名与几何/力参数；输出为 command_id
+#       stop_gripper(owner) -> dict     停止本 owner 的手爪动作
+#       _accept_event(event)           解析 native 事件（宽度、is_grasped、sdk 时间戳）
+#       _accept(line)                  解析状态行
+#   _number(value, name, low, high, *, positive=False) -> float   范围校验
+#
+# 上游调用本文件的：device.py / gripper.py（GripperPlugin 用它建会话）、
+#                   pick_place/remote_execution.py（通过 session.command 开爪/夹取）。
+# 本文件调用的：hardware.py:RobotSession（父类）、native/gripper.cpp（子进程）。
+# =============================================================================
+
 from __future__ import annotations
 
 import json

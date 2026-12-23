@@ -1,5 +1,22 @@
 """Read the PNP control server's existing slave joint stream over SSH."""
 
+# =============================================================================
+# 文件：franka/fr3/joint_monitor.py
+# 作用：只读地读 PNP 控制服务器上"从臂"的关节流（SSH + 远端脚本），用于示教/监控面板显示，
+#       不参与抓放闭环。空闲时会主动让远端停发，避免占带宽。
+#
+# 主要定义：
+#   PnpJointStream(host, user, password, side, address, *, idle=True)
+#       snapshot() -> dict       最近一帧关节/位姿
+#       set_idle(enabled)        通知远端停/发
+#       close()                  关闭流
+#   JointStreams()               多路管理：open / close / pause / resume / paused
+#   display_quaternion(up)       把"朝上向量"换算成显示用四元数
+#
+# 上游调用本文件的：device.py（PnpJointStatesPlugin / 远程示教卡）、pnp_remote_teleop.py。
+# 本文件调用的：ssh 子进程（远端 python 脚本）。
+# =============================================================================
+
 from contextlib import contextmanager
 import json
 import math

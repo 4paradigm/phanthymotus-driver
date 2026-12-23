@@ -1,4 +1,25 @@
 """Canvas interface for the dedicated arm service on the PNP workstation."""
+
+# =============================================================================
+# 文件：franka/fr3/pnp_remote_teleop.py
+# 作用：面向画布的"PNP 工作站远程示教/回放"卡片：起停专用臂服务、录制/对齐/回放轨迹、
+#       上报主机与对齐状态。与视觉抓放是两条独立链路（互不调用）。
+#
+# 主要定义：
+#   PnpRemoteTeleopPlugin(acp_callback=None, controller_configuration=None, joint_streams=None)
+#       get_tools() / dispatch(action, args) -> dict      卡片描述与动作分发
+#       _configure / _initialize                          配置与初始化
+#       _start_recording / _finish_recording / _watch_alignment
+#                                                         录制与标定对齐
+#       _saved_trajectories / _playback_selection / _watch_playback
+#                                                         轨迹选择与回放
+#       _host_status(side) / _batch(sides, operation)      主机状态与批量操作
+#       _post_completion(action_id, status, result)        ACP 完成回传
+#
+# 上游调用本文件的：device.py:build_plugins。
+# 本文件调用的：arm_ip_sync.py、joint_monitor.py、ssh 子进程、pnp-card-ctl 等远程脚本。
+# =============================================================================
+
 from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json

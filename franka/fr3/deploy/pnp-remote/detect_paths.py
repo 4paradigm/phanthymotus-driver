@@ -1,4 +1,12 @@
 """Locate the manufacturer's installed runtime without a login shell."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/detect_paths.py
+# 作用：不依赖登录 shell，定位厂商已安装的运行时（vendor 目录、conda 环境）。
+# 主要定义：select_existing(candidates, valid, label)、discover_paths(home=None) -> dict
+# 上游：run_vendor.py / run_right.py；下游：仅标准库。
+# =============================================================================
+
 import os
 from pathlib import Path
 

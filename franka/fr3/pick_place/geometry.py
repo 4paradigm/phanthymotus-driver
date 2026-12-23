@@ -1,4 +1,21 @@
 """Image-centred targets to FR3 base coordinates using the captured EE pose."""
+
+# =============================================================================
+# 文件：franka/fr3/pick_place/geometry.py
+# 作用：像素 + 深度 -> 基座坐标的换算，并在此处校验"手眼/机器人/相机快照"身份一致
+#       （不一致直接报错，避免用错标定做运动）。
+#
+# 主要定义：
+#   transform(value, name) -> np.ndarray        校验并转成 4x4 齐次矩阵
+#   locate(observation, position, handeye, *, depth=None) -> dict
+#       功能：取目标像素邻域的中值深度，反投影并用 O_T_EE @ EE_T_camera 变换到基座系
+#       输入：观察（含 metadata/calibration）、归一化 XY∈[-1,1]、手眼参数、可选深度
+#       输出：dict(pixel, depth_mm, base_xyz_mm)
+#
+# 上游调用本文件的：scene.py、transfer.py。
+# 本文件调用的：alignment.py（decode_depth）、pyrealsense2（仅畸变模型时）。
+# =============================================================================
+
 import math
 import numpy as np
 from .alignment import decode_depth

@@ -1,4 +1,12 @@
 """Hold the vendor impedance target until the card explicitly enables follow."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/vendor_alignment.py
+# 作用：保持厂商阻抗目标不变，直到卡片显式开启 follow（对齐握手），防止未对齐就开始跟随。
+# 主要定义：wait_for_follow(env, agent)
+# 上游：run_vendor.py / pnp-card-ctl；下游：状态文件。
+# =============================================================================
+
 import json
 import os
 from pathlib import Path

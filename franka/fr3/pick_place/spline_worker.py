@@ -1,5 +1,23 @@
 """Run the driver spline implementation in the existing PNP planning worker."""
 
+# =============================================================================
+# 文件：franka/fr3/pick_place/spline_worker.py
+# 作用：把本仓库的重定时/碰撞校验代码"注入"到 PNP 控制器上的规划 worker 里执行，
+#       这样轨迹时间缩放和间隙校验都在 MoveIt 同一台机器上完成，只回传控制点。
+#       新版额外透传 place_speed_deg_s，保证守护下降段的重定时与 native 限速一致。
+#
+# 主要定义：
+#   load(session)                          把 planning/arm_collision/execution/hand_collision/
+#                                          kinematics/remote_execution 源码 exec 进 worker
+#   initialize(execution, state)           在 worker 内构造 RemoteExecution 影子对象（含 place_speed）
+#   checked_spline(execution, stage, target, plan, cartesian, joint) -> (plan, end)
+#                                          在 worker 内跑 build_trajectory，回传轨迹与末端关节角
+#   check()（worker 侧内联）               预算超时检查
+#
+# 上游调用本文件的：remote_execution.py（__init__ 调 initialize，prepare_trajectory 调 checked_spline）。
+# 本文件调用的：controller_session.py:ControllerSession.call（SSH 远端执行）、hand_collision.py。
+# =============================================================================
+
 from inspect import getsource
 from pathlib import Path
 import time
@@ -37,7 +55,8 @@ execution.profile, execution.scene = request['profile'], request['scene']
 execution.hand_points = np.asarray(request['hand_points'])
 surface = request['visible_surface']
 execution.visible_surface = np.asarray(surface) if surface is not None else None
-execution.options = {'speed_deg_s': request['speed']}
+execution.options = {'speed_deg_s': request['speed'],
+                     'place_speed_deg_s': request.get('place_speed', request['speed'])}
 execution.active = {'action_id': request['action_id']}
 worker_state['execution'] = execution
 print('FR3_RESULT {}')
@@ -89,10 +108,15 @@ def initialize(execution, state):
                ('table_plane', 'tool_frame', 'descent_clearance_allowance_mm',
                 'descent_min_clearance_mm') if key in execution.profile}
     surface = execution.visible_surface
+    # The worker retimes the guarded descent, so it needs the same speed that
+    # move_remote passes to the native TIMED command.
+    place_speed = execution.options.get('place_speed_deg_s',
+                                        execution.options['speed_deg_s'])
     execution.arm.call(_INITIALIZE, dict(
         q=execution.q, actual=state['O_T_EE'], profile=profile, scene=scene,
         hand_points=execution.hand_points.tolist(), visible_surface=None if surface is None else surface.tolist(),
-        speed=execution.options['speed_deg_s'], action_id=execution.active.get('action_id')), 15)
+        speed=execution.options['speed_deg_s'], place_speed=place_speed,
+        action_id=execution.active.get('action_id')), 15)
 
 
 def checked_spline(execution, stage, target, plan, cartesian, joint):

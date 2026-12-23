@@ -1,5 +1,23 @@
 """Franka camera cards, reusing the existing RealSense capture backend."""
 
+# =============================================================================
+# 文件：franka/fr3/camera.py
+# 作用：外置相机卡片（ExtCameraPlugin）。按 instance_id 管理多个 RealSense 视图，
+#       负责 device_path/channel 的选择、启停与状态上报；真正的采集在 realsense.py。
+#
+# 主要定义：
+#   ExtCameraPlugin(plugin_cfg, namespace="franka", executor=None)
+#       get_tools() -> list[dict]                 卡片描述
+#       dispatch(action, args) -> dict            处理 config/start/stop/info
+#       _validate(cfg) -> (cfg, device)           校验 device_path/channel
+#       _make_node(instance_id, cfg, device)      构造采集节点
+#       _topic(instance_id, channel) -> str       ROS 话题名
+#       _info(instance_id) -> dict                状态
+#
+# 上游调用本文件的：device.py:build_plugins。
+# 本文件调用的：camera_backend.py（_RealSenseCameraNode）、realsense.py、camera_contract.py。
+# =============================================================================
+
 import threading
 import re
 

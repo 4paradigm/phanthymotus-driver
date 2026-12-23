@@ -6,6 +6,22 @@ exposes dynamically enumerated video/USB nodes; cards select stable serials.
 RGB, depth and infrared instances share one SDK session per camera.
 """
 
+# =============================================================================
+# 文件：franka/fr3/camera_backend.py
+# 作用：RealSense 设备枚举 + 采集节点适配层。供 camera.py 的卡片调用，把"某台相机的某一路图像"
+#       包装成可 start/stop 的节点对象。
+#
+# 主要定义：
+#   _enumerate_ext_cameras() -> list[dict]        枚举外置相机（型号/序列号/路径）
+#   _device_info(device, field, default="")       安全取设备字段
+#   _RealSenseCameraNode(session, instance_id, channel)
+#       start() / stop()                          启动/停止该路采集
+#       _status_dict() -> dict                    采集状态
+#
+# 上游调用本文件的：camera.py。
+# 本文件调用的：realsense.py（RealSenseSession）、camera_contract.py。
+# =============================================================================
+
 import logging
 
 log = logging.getLogger(__name__)

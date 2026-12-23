@@ -1,5 +1,21 @@
 """Bounded, read-only FR3 discovery on directly connected wired networks."""
 
+# =============================================================================
+# 文件：franka/fr3/discovery.py
+# 作用：在直连有线网段上做只读的 FR3 发现（不写任何配置、不发运动指令），
+#       用于在未知安装现场判断"哪个 IP 上是 FR3"。
+#
+# 主要定义：
+#   wired_networks() -> list                              枚举有线网段
+#   identify(ip, payload) -> dict|None                    判定某 IP 是否是 FR3 并抽取标识
+#   Discovery()                                           后台轮询器
+#       refresh() / snapshot() -> list                    刷新 / 取当前发现结果
+#       _run() / close()                                  线程主体 / 关闭
+#
+# 上游调用本文件的：device.py（状态卡/运动卡构造时传入 discovery）。
+# 本文件调用的：socket/网络探测，无硬件 SDK。
+# =============================================================================
+
 from __future__ import annotations
 
 import asyncio

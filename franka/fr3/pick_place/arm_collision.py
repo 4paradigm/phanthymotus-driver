@@ -1,4 +1,16 @@
 """FR3 arm capsules and allowed pairs from the Franka description model."""
+
+# =============================================================================
+# 文件：franka/fr3/pick_place/arm_collision.py
+# 作用：FR3 各连杆的胶囊（capsule）参数与允许自碰撞的连杆对，数据来自 franka_description，
+#       供 kinematics.py 做自碰撞距离计算。
+#
+# 主要定义：模块级常量（胶囊半径/端点、允许对）。
+#
+# 上游调用本文件的：kinematics.py。
+# 本文件调用的：无（纯数据）。
+# =============================================================================
+
 # Source: franka_description 7aeeddc449edf8d62b594f9e36a81da53e7796f9.
 
 CAPSULES = [
