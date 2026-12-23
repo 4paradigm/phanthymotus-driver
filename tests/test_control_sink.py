@@ -83,6 +83,29 @@ class Recorder:
         return self.calls[-1][0]
 
 
+def test_strict_position_bounds_are_checked_before_step_clamping():
+    clock, apply = FakeClock(), Recorder()
+    sink = ControlSink(descriptor_dict(), apply, clock=clock, wall_clock=clock,
+                       reject_out_of_range_targets=True)
+    sink.rebase((.5, 0.))
+    outcome = sink.submit(message(clock, [2., 0.]))
+    assert outcome.verdict is Verdict.REJECTED
+    assert not apply.calls
+    assert sink.submit(message(clock, [.9, 0.])).verdict is Verdict.CLAMPED
+    assert apply.last == (.6, 0.)
+
+
+def test_all_zero_joint_target_expires_at_its_command_lease():
+    clock, apply = FakeClock(), Recorder()
+    sink = ControlSink(descriptor_dict(), apply, clock=clock, wall_clock=clock,
+                       hold_on_command_expiry=True)
+    assert sink.submit(message(clock, [0., 0.], ttl_ms=30)).applied
+    clock.advance(29)
+    assert sink.tick() is None
+    clock.advance(1)
+    assert 'expired' in sink.tick().reason
+
+
 def message(clock: FakeClock, values, *, seq=1, source="vla", priority=50,
             ttl_ms=100, **overrides):
     msg = {

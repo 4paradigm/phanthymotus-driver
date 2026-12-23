@@ -5,7 +5,7 @@ import time
 
 from agilex.piper.cards import TITLES, build_tools
 from agilex.piper.control import healthy, mode_name, ready_to_move, teaching_stopped
-from agilex.piper.runtime import PiperRuntime, confirm, number
+from agilex.piper.runtime import CONTROL, PiperRuntime, confirm, number
 
 
 class PiperPlugin(PiperRuntime):
@@ -213,14 +213,13 @@ class PiperPlugin(PiperRuntime):
         with self.lifecycle:
             self.previews.invalidate()
             active = self.active_card
-            in_scope = active in affected_cards
+            in_scope = active in affected_cards or (
+                target in {'arm', 'all'} and self.has_active_stop_peer(CONTROL))
             if active in {'piper_enable', 'piper_disable'} and target != 'all':
                 in_scope = self.active_object == ('arm' if target == 'arm' else 'gripper')
             affected = self.gate.locked() and in_scope
             if affected:
-                self.cancel.set()
-                if self.driver is not None and active != 'piper_photo':
-                    self.driver.cancel_motion()
+                self._cancel_active_locked()
         return {'state': 'stopping' if affected else 'idle', 'operation_stopping': affected,
                 'active_card': active, 'motor_torque_released': False,
                 'message': '已请求取消并尽力保持；请读取反馈和完成结果' if affected else '本驱动当前没有所选范围内的动作',
@@ -241,4 +240,12 @@ def build_plugins(config, namespace, ros2):
         from agilex.piper.three_view_card import ThreeViewLive
 
         plugins.append(ThreeViewLive(namespace, ros2, three_view))
+    servo_config = config.get('servo', {})
+    if not isinstance(servo_config, dict) or type(servo_config.get('enabled', False)) is not bool:
+        raise ValueError('servo.enabled must be a boolean.')
+    if servo_config.get('enabled', False):
+        from agilex.piper.servo import NAME, PiperServo
+
+        runtime.stop_peers[CONTROL] = (NAME,)
+        plugins.append(PiperServo(runtime, namespace))
     return plugins

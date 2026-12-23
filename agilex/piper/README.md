@@ -42,6 +42,54 @@ limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
 
+## Single-arm joint servo
+
+Set `servo.enabled: true` in the driver configuration to expose `piper_servo`.
+The card takes six absolute joint positions in radians, ordered `joint1` through
+`joint6`, on a `control/joint` ROS 2 topic in the Core domain. The wire format
+is [motus.control/1](../../README_dev.md#continuous-control-motuscontrol1).
+Connect the card's `state/joint` output to the VLA state input. The
+`/<namespace>/piper_servo/state` topic publishes the same six measured joints
+in radians with their original feedback timestamp. Fresh feedback is available
+before arming and remains available after a canvas stop.
+Before CAN connects, `info` advertises the configured `joint_limits_deg`.
+After connection, it reports the SDK/deployment intersection, which also
+governs command execution. Gripper commands are rejected.
+
+`start` binds the topic. To accept targets the arm must already be in CAN
+control, with all six motors enabled, healthy fresh feedback and a stationary
+controller report. The existing motion permission must be on. Use `arm` with
+`workspace_clear` and `take_control` confirmed once the source is ready. While
+armed the servo holds the same operation reservation used by Arm control.
+
+The worker uses the SDK joint position path at 1% speed, up to 20 targets per
+second. Each target stays within 0.1° per axis of both the previous target and
+fresh measured angles. If the last target and feedback differ by more than
+two steps (0.2° at the current limit), the two ranges cannot overlap. The
+worker stops and attempts a measured hold if it previously attempted a command.
+The send path also aborts if feedback moves more than 0.5° from the proposed
+target during submission. The step size and rate imply at most 2°/s of target
+change. Actual joint speed at the 1% SDK setting needs a hardware measurement.
+
+The first valid frame must arrive within ten seconds to give VLA time to
+produce its first chunk. At 20 Hz, the 250 ms command/watchdog budget and
+300 ms observation age correspond to five and six nominal periods. These
+are initial limits for supervised validation. An expired lease, stream loss,
+interruption or device fault ends the session. `disarm` keeps the topic bound.
+`stop` revokes manual motion permission and removes the command subscription.
+Wait for supervised acceptance to be completed and recorded before enabling the
+card on hardware.
+
+After a command write is attempted, the active session may replace its last target
+with a fresh measured hold when stopping, including after motion permission is
+revoked. The hold still requires session ownership and healthy, ready CAN feedback.
+A submitted hold does not confirm standstill. If it cannot
+be submitted, `info` reports `stop_unconfirmed`. The card requires explicit
+arming for each session. After rearming, the previous hold failure remains
+visible as `previous_hold_error` until the new session submits a successful
+hold. These rates and stopping behavior still need supervised validation on
+the installed firmware and CAN setup.
+
 ## Three-view live video on ALOHA
 
 Set `enabled` to `true` under `three_view` in the PiPER driver configuration
