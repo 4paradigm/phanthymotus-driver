@@ -20,7 +20,7 @@ def panther_handler(bundle):
 
     return make_handler(
         lambda: bundle, "unixai-panther", "unixai-panther-driver",
-        local_only_tools=("teleop_control", "panther_teaching"),
+        local_only_tools=("arm_servo", "teleop_control", "panther_teaching"),
         upload_max_bytes=MAX_ARCHIVE,
     )
 

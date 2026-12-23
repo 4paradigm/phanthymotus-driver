@@ -364,6 +364,10 @@ def build_plugins(config, namespace, device):
             True,
         )
         plugins.append(ActuatorPlugin(device, "base_drive", "Finite-duration omnidirectional Panther base drive", schema, device.drive))
+    if on("arm_servo"):
+        from arm_servo import ArmServoPlugin
+        device._arm_servo = ArmServoPlugin(device, enabled["arm_servo"])
+        plugins.append(device._arm_servo)
     if on("arm_control"):
         joint_limits = device.schema_joint_limits_deg() or {}
 

@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, and `head`.
+- Actuators: `base_drive`, `base_servo`, `arm_control`, `arm_servo`, `gripper`, `lifting`, and `head`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
@@ -203,6 +203,52 @@ stream first and refuses handover if zero output is unconfirmed. Once paused,
 old queued commands cannot resume the stream. A Nav2 cancellation retains
 ownership until its terminal result. This arbitration covers this driver's
 cards; external vendor/remote-control publishers remain separate authorities.
+
+## Continuous arm control: arm_servo
+
+Connect ActuCore VLA `control/joint` → `arm_servo` (default
+`/actucore/vla/cmd`) and `arm_servo` → VLA `state/joint`
+(`/<namespace>/panther/arm_servo/state`). Both are JSON strings on the
+isolated Agent Core domain. Only the driver writes robot-domain commands.
+Use a `motus.control/1` `joint_position` policy with this **exact** layout:
+
+| `side` | DOF | Action and feedback order |
+|---|---:|---|
+| `right` (default) | 9 | `joint_ra0..7`, `joint_rf` |
+| `left` | 9 | `joint_la0..7`, `joint_lf` |
+| `both` | 18 | left nine, then right nine |
+
+Arm angles are absolute radians; grippers are normalized (0 open, 1 closed).
+Choose `side` while stopped and reconnect the matching model before starting.
+The bundle starts **feedback only**. `state/joint` contains `names`, `values`
+and the oldest local Unix receipt `stamp_ms`, not a new timestamp on old data.
+It runs at 20 Hz during tracking and 5 Hz on standby or pause. Missing, invalid
+or stale (>300 ms) selected feedback skips publication; see `info.feedback`.
+OmniPicker readings in [-0.1, 1.1] are clipped to [0, 1]. The -32.767 sentinel
+holds the previous sample without extending its lifetime (initially open).
+
+The card defaults to `dry_run: true`. Explicit `start(input_topic)` attaches the
+receiver. A dry run validates the stream but never switches controllers or
+writes motors. Changing `dry_run` pauses an active session; only `resume`
+re-arms it. Hardware start/resume requires verified live ∩ bundled URDF limits,
+motion readiness, fresh feedback for all 16 arm joints and selected grippers,
+and active controllers. An unverified descriptor is for inspection only.
+The opposite arm holds the pose measured at each takeover, not zeros.
+A live teleop takeover, an explicit arm move or a selected gripper command
+pauses the stream. Pause/stop restores any JTCs switched by this card; stop
+also tears down the input. No home motion is generated. Like teleop, MCP calls
+are limited to loopback without an Origin header.
+
+Send timestamped commands with `obs_stamp_ms`, `stamp_ms`, `ttl_ms`, `source`
+and increasing `seq` (15 Hz nominal, 30 Hz max). `max_obs_age_ms` defaults to
+1500 (configurable 300–5000). TTL, observation expiry or 300 ms silence holds
+the last position with zero target velocity. Fresh commands can resume after a
+watchdog hold, not after explicit pause. Raw out-of-bounds poses are rejected;
+the sink clamps large arm target changes to 30° per policy step. A separate
+50 Hz tracker limits actual writes to 20°/s (at most the 30°/s arm ceiling)
+and 1.5 rad/s². Grippers slew at ≤2/s, with 0.02 deadband and ≥50 ms spacing.
+This is not collision protection or a hardware e-stop. Physical hold, controller
+handover and VLA timing still require supervised commissioning.
 
 ## Controlled mapping and navigation
 
@@ -558,7 +604,6 @@ Session counters reset at the next successful input session start.
 
 ## Deliberately deferred
 
-- Continuous 50 Hz dual-arm servo: watchdog/hold behavior needs a hardware test.
 - Emergency-stop card: no trustworthy ROS emergency-stop state or command was
   identified. Driver `stop` actions are not represented as hardware e-stop.
 
@@ -567,7 +612,8 @@ Session counters reset at the next successful input session start.
 ```bash
 python3 scripts/check_service_yml.py unixai/panther
 python3 tests/test_panther_driver.py -v
-python3 -m pytest unixai/panther/test_panther_vision_capture.py
+python3 -m pytest unixai/panther/tests unixai/panther/test_panther_vision_capture.py
+python3 -m pytest tests/test_dockerfile_copies.py -k panther
 ```
 
 Deployment uses the image's `/deploy/service.yml` fragment. The repository

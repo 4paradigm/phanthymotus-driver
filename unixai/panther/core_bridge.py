@@ -14,6 +14,7 @@ from array import array
 
 TOPIC_SUFFIXES = {
     "joints": ("joints", "sensor/skeleton"),
+    "arm_servo_state": ("arm_servo/state", "state/joint"),
     "robot_state": ("robot_state", "data/json"),
     "battery": ("battery", "data/json"),
     "imu": ("imu", "data/json"),
