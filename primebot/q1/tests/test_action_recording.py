@@ -2,6 +2,7 @@
 from pathlib import Path
 import sys
 from threading import Event, Thread
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -29,7 +30,11 @@ class Vendor:
 
     def start_recording(self, name=""):
         self.writes.append("record")
-        return {"accepted": True, "_baseline": frozenset()}
+        return {"accepted": True, "code": 0, "status": 1, "_baseline": frozenset()}
+
+    def abort_capture(self):
+        self.writes.append("abort_capture")
+        return {"accepted": True, "code": 0, "status": 1}
 
     def finish_recording(self, baseline):
         self.writes.append("save")
@@ -107,7 +112,7 @@ class RecordingCardTests(unittest.TestCase):
         self.assertEqual(schema["properties"]["confirm_delete"]["enum"], [False, True])
         self.assertNotIn("confirm", tool["configSchema"]["properties"])
         self.assertNotIn("confirm", schema["required"])
-        starts = {"start_recording", "play_recording", "play_replay", "switch_replay_mode"}
+        starts = {"start_recording", "play_recording", "play_replay", "capture_replay", "switch_replay_mode"}
         for action, spec in schema["x-action-params"].items():
             self.assertEqual("confirm" in spec["params"], action in starts)
             if action == "switch_replay_mode":
@@ -121,7 +126,7 @@ class RecordingCardTests(unittest.TestCase):
     def test_unconfirmed_starts_never_contact_the_worker(self):
         self.card.robot = Mock(wraps=self.vendor)
         self.call("config", resource_key="demo-1", confirm=True)
-        for action in ("start_recording", "play_recording", "play_replay", "switch_replay_mode"):
+        for action in ("start_recording", "play_recording", "play_replay", "capture_replay", "switch_replay_mode"):
             for args in ({}, {"confirm": False}, {"confirm": None}, {"confirm": "true"},
                          {"confirm": 1}, {"confirm": []}, {"confirm": {}}, {"confirm_delete": True}):
                 with self.subTest(action=action, args=args):
@@ -743,6 +748,7 @@ class FakeReplayLink:
     def __init__(self, responses=None):
         self.calls = []
         self.state = "idle"
+        self.output_enabled = True
         self.responses = dict(responses or {})
 
     def request(self, channel, payload, timeout=1):
@@ -753,7 +759,7 @@ class FakeReplayLink:
             return value(args) if callable(value) else dict(value)
         if action == "info":
             return {"state": self.state, "frames": 10 if self.state != "idle" else 0,
-                    "execution_confirmed": False}
+                    "output_enabled": self.output_enabled, "execution_confirmed": False}
         if action == "capture":
             self.state = "capturing"
             return {"state": "capturing", "execution_confirmed": False}
@@ -786,6 +792,7 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
         self.replay = ReplayController(self.replay_link)
         self.replay._poll = 0.01
         self.card = ActionRecordingCard(0, motion_link=self.link, robot=self.vendor, replay=self.replay)
+        self.card._capture_poll = 0.01
         self.notified = Event()
         self.card._notify = Mock(side_effect=lambda *args, **kwargs: self.notified.set())
         self.bundle = DriverBundle([self.card])
@@ -799,7 +806,7 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
         bundle = DriverBundle([card])
         self.addCleanup(bundle.stop_all)
         for action, extra in (
-            ("capture_replay", {}),
+            ("capture_replay", {"confirm": True}),
             ("finish_replay_capture", {}),
             ("list_replays", {}),
             ("play_replay", {"confirm": True}),
@@ -814,8 +821,15 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
         self.assertNotIn("replay", bundle.dispatch("action_recording", {"action": "info"}))
 
     def test_replay_lifecycle_and_completion_notification_use_action_recording_prefix(self):
-        self.assertEqual(self.call("capture_replay")["state"], "capturing")
-        self.assertEqual(self.call("finish_replay_capture")["state"], "ready")
+        started = self.call("capture_replay", confirm=True)
+        self.assertEqual(started["state"], "capturing")
+        self.assertEqual(started["teaching"], "vendor_upper")
+        self.assertEqual(self.vendor.writes, ["record"])
+        finished = self.call("finish_replay_capture")
+        self.assertEqual(finished["state"], "ready")
+        self.assertEqual(finished["teaching"], "ended")
+        self.assertEqual(self.vendor.writes, ["record", "abort_capture"])
+        self.link.release_teaching.assert_called_once()
         played = self.call("play_replay", confirm=True, speed_scale=1.5)
         self.assertEqual(played["state"], "playing")
         play_calls = [item for item in self.replay_link.calls if item[1] == "play"]
@@ -861,7 +875,7 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
         self.assertTrue(self.call("start_recording", confirm=True)["accepted"])
         self.replay_link.calls.clear()
         for action, extra in (
-            ("capture_replay", {}),
+            ("capture_replay", {"confirm": True}),
             ("finish_replay_capture", {}),
             ("play_replay", {"confirm": True}),
         ):
@@ -932,7 +946,7 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
         self.vendor.close.assert_called_once()
 
     def test_named_replay_list_play_and_delete_forward_clip_name(self):
-        self.assertEqual(self.call("capture_replay", clip_name="Wave-1")["state"], "capturing")
+        self.assertEqual(self.call("capture_replay", clip_name="Wave-1", confirm=True)["state"], "capturing")
         self.assertEqual(self.call("finish_replay_capture", clip_name="Wave-1")["state"], "ready")
         listed = self.call("list_replays")
         self.assertEqual(listed["count"], 1)
@@ -960,6 +974,85 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
         self.assertTrue(self.call("start_recording", confirm=True)["accepted"])
         self.assertEqual(self.call("switch_replay_mode", replay_mode="custom_upper", confirm=True)["state"], "rejected")
         self.assertTrue(self.call("finish_and_save_recording")["save_confirmed"])
+
+    def test_capture_replay_rejects_when_output_disabled_without_starting_vendor(self):
+        self.replay_link.output_enabled = False
+        result = self.call("capture_replay", confirm=True)
+        self.assertEqual(result["state"], "rejected")
+        self.assertIs(result["accepted"], False)
+        self.assertEqual(self.vendor.writes, [])
+        self.link.reserve_teaching.assert_not_called()
+
+    def test_capture_replay_invalid_finish_clip_name_keeps_capture_active(self):
+        self.assertEqual(self.call("capture_replay", confirm=True)["state"], "capturing")
+        bad = self.call("finish_replay_capture", clip_name="../bad")
+        self.assertEqual(bad["error"], "invalid_clip_name")
+        self.assertIs(bad["accepted"], False)
+        self.assertEqual(self.vendor.writes, ["record"])
+        self.assertEqual(self.call("info")["session"], "capture")
+        self.assertEqual(self.call("finish_replay_capture", clip_name="Good-1")["teaching"], "ended")
+        self.assertEqual(self.vendor.writes, ["record", "abort_capture"])
+
+    def test_capture_replay_stop_variants_and_card_stop_exit_vendor_teaching(self):
+        for stop_action, instance, start_instance in (
+            ("stop_replay", "test", "test"),
+            ("stop", "proj", ""),
+            ("stop_playback", "test", "test"),
+        ):
+            with self.subTest(stop_action=stop_action):
+                self.vendor.writes.clear()
+                self.link.release_teaching.reset_mock()
+                self.assertEqual(self.call("capture_replay", instance=start_instance, confirm=True)["state"], "capturing")
+                stopped = self.call(stop_action, instance=instance)
+                self.assertEqual(stopped["teaching"], "ended")
+                self.assertEqual(self.vendor.writes, ["record", "abort_capture"])
+                self.assertIsNone(self.call("info")["session"])
+                self.link.release_teaching.assert_called_once()
+        self.vendor.writes.clear()
+        self.vendor.close = Mock()
+        self.assertEqual(self.call("capture_replay", confirm=True)["state"], "capturing")
+        self.card.stop()
+        self.assertEqual(self.vendor.writes, ["record", "abort_capture"])
+        self.vendor.close.assert_called_once()
+
+    def test_capture_replay_auto_finish_exits_vendor_teaching_and_allows_late_name(self):
+        self.assertEqual(self.call("capture_replay", confirm=True)["state"], "capturing")
+        self.replay_link.state = "ready"
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and "abort_capture" not in self.vendor.writes:
+            time.sleep(0.01)
+        self.assertEqual(self.vendor.writes, ["record", "abort_capture"])
+        self.assertIsNone(self.call("info")["session"])
+        self.assertEqual(self.call("finish_replay_capture", clip_name="LateName")["state"], "ready")
+
+    def test_capture_replay_abort_failure_or_exception_marks_unknown_until_confirmed(self):
+        for outcome in ({"accepted": False, "code": 1, "status": 2}, RuntimeError("pipe lost")):
+            with self.subTest(outcome=outcome):
+                self.vendor.writes.clear()
+                self.card._session = None
+                self.replay_link.state = "idle"
+                self.vendor.abort_capture = Mock(side_effect=outcome) if isinstance(outcome, Exception) else Mock(return_value=outcome)
+                self.assertEqual(self.call("capture_replay", confirm=True)["state"], "capturing")
+                ended = self.call("finish_replay_capture")
+                self.assertEqual(ended["state"], "unknown")
+                self.assertEqual(ended["error"], "upper_teaching_unconfirmed")
+                self.assertEqual(self.call("status")["state"], "unknown")
+                info = self.call("info")
+                self.assertEqual(info["state"], "unknown")
+                self.assertTrue(info["body_control_reserved"])
+                self.assertEqual(self.call("play_replay", confirm=True)["state"], "rejected")
+                self.assertEqual(self.call("confirm_session_ended")["state"], "idle")
+                self.assertIsNone(self.call("info")["session"])
+
+    def test_active_capture_blocks_mode_switch_library_recording_and_replay(self):
+        self.link.request = Mock(return_value={"state": "ready", "accepted": True, "mode_value": 1002})
+        self.assertEqual(self.call("capture_replay", confirm=True)["state"], "capturing")
+        self.assertEqual(self.call("switch_replay_mode", replay_mode="custom_upper", confirm=True)["state"], "rejected")
+        self.link.request.assert_not_called()
+        self.assertEqual(self.call("start_recording", confirm=True)["state"], "rejected")
+        self.assertEqual(self.call("play_replay", confirm=True)["state"], "rejected")
+        self.assertEqual(self.call("confirm_session_ended")["state"], "rejected")
+        self.assertEqual(self.call("finish_replay_capture")["teaching"], "ended")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import time
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
@@ -52,18 +53,26 @@ class ReplayBridgeTest(unittest.TestCase):
         self.assertEqual(period, .01)
         self.assertEqual(self.node.create_publisher.call_args.args[1], "/aima/mc/custom/joint/command")
         replies = []
+        link_lock = Lock()
         session = LinkSession(Mock(), replies.append, self.motion)
         session.replay = replay
 
         def request(kind, payload, timeout):
-            session.handle(kind, "id", payload, time.monotonic() + timeout)
-            return replies.pop()[2]
+            with link_lock:
+                session.handle(kind, "id", payload, time.monotonic() + timeout)
+                return replies.pop()[2]
 
-        link = NS(request=request)
-        self.teaching = ActionRecordingCard(0, motion_link=link, robot=Mock(), replay=ReplayController(link))
+        link = NS(request=request, reserve_teaching=Mock(return_value=True), release_teaching=Mock())
+        robot = Mock()
+        robot.start_recording.return_value = {"accepted": True, "code": 0, "status": 1, "_baseline": frozenset()}
+        robot.abort_capture.return_value = {"accepted": True, "code": 0, "status": 1}
+        self.teaching = ActionRecordingCard(0, motion_link=link, robot=robot, replay=ReplayController(link))
+        self.teaching._capture_poll = 0.05
         self.bundle = DriverBundle([self.teaching, PlaybackSpeedCard(link)])
+        self.addCleanup(self.bundle.stop_all)
         self.feed(STAND)
         self.call("capture")
+        robot.start_recording.assert_called_once()
         for i in range(101):
             self.now += 20_000_000
             pose = list(STAND)
@@ -71,9 +80,12 @@ class ReplayBridgeTest(unittest.TestCase):
             self.feed(pose)
         self.assertEqual(self.call("info")["captured_frames"], 101)
         self.assertEqual(self.call("finish")["duration_s"], 2.)
+        robot.abort_capture.assert_called_once()
         self.assertEqual(self.call("play", confirm=True)["state"], "playing")
 
     def call(self, action, **args):
+        if action == "capture":
+            args.setdefault("confirm", True)
         mapped = {"capture": "capture_replay", "finish": "finish_replay_capture",
                   "play": "play_replay", "stop": "stop_replay"}.get(action, action)
         result = self.bundle.dispatch("action_recording", dict(action=mapped, **args))

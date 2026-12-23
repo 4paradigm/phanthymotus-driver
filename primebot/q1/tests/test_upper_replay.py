@@ -160,22 +160,26 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(schema["properties"]["confirm"]["enum"], [False, True])
         self.assertEqual(schema["properties"]["confirm_delete"]["enum"], [False, True])
         self.assertEqual(schema["x-action-params"]["play_replay"]["required"], ["confirm"])
+        self.assertEqual(schema["x-action-params"]["capture_replay"]["required"], ["confirm"])
         self.assertEqual(schema["x-action-params"]["switch_replay_mode"]["required"], ["replay_mode", "confirm"])
         self.assertIn("play_replay", schema["x-completion"]["actions"])
+        self.assertNotIn("capture_replay", schema["x-completion"]["actions"])
         self.assertNotIn("switch_replay_mode", schema["x-completion"]["actions"])
         self.assertGreater(schema["x-completion"]["timeout"], 75)
         self.assertIn("allOf", schema)
         for value in (False, 1, "true", None):
             self.assertEqual(card.dispatch("play_replay", {"confirm": value})["code"], "CONFIRM_REQUIRED")
+            self.assertEqual(card.dispatch("capture_replay", {"confirm": value})["code"], "CONFIRM_REQUIRED")
         speed_schema = self.speed.get_tool()["inputSchema"]
         self.assertIn("status", speed_schema["properties"]["action"]["enum"])
         self.assertIn("status", speed_schema["x-action-params"])
         if Draft202012Validator is not None:
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema)
-            for action in ("capture_replay", "finish_replay_capture", "list_replays", "info", "stop_replay"):
+            for action in ("finish_replay_capture", "list_replays", "info", "stop_replay"):
                 self.assertTrue(validator.is_valid({"action": action}))
-            self.assertTrue(validator.is_valid({"action": "capture_replay", "clip_name": "Wave-1"}))
+            self.assertFalse(validator.is_valid({"action": "capture_replay", "clip_name": "Wave-1"}))
+            self.assertTrue(validator.is_valid({"action": "capture_replay", "clip_name": "Wave-1", "confirm": True}))
             self.assertFalse(validator.is_valid({"action": "delete_replay", "clip_name": "Wave-1"}))
             self.assertTrue(validator.is_valid({"action": "delete_replay", "clip_name": "Wave-1", "confirm_delete": True}))
             self.assertFalse(validator.is_valid({"action": "play_replay"}))
@@ -650,10 +654,11 @@ class ReplayTest(unittest.TestCase):
         self.replay.tick()
         self.assertEqual(self.replay.failure, "stale_joint_feedback")
 
-    def test_waist_yaw_and_roll_capture_replay_and_velocity_caps(self):
+    def test_10_joint_clip_persists_full_telemetry_but_replays_with_locked_waist(self):
         import json, tempfile
         with tempfile.TemporaryDirectory() as tmp:
             commands = []
+            waist_ff = []
             replay = UpperReplay(self.check, commands.append, lambda: self.now, storage_dir=tmp)
             link = Mock()
             link.request.side_effect = lambda kind, payload, timeout: replay.handle(*payload)
@@ -675,8 +680,11 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(saved["version"], 2)
             self.assertEqual(saved["joints"], list(UPPER))
             self.assertEqual(len(saved["frames"][0][1]), 10)
+            # Clip speed ceiling is computed over the 8 driven arm joints, not waist movement.
+            self.assertEqual(saved["max_speed_scale"], 2.)
 
             reloaded = UpperReplay(self.check, commands.append, lambda: self.now, storage_dir=tmp)
+            self.assertEqual(reloaded.clips["WaistTurn"]["max_speed_scale"], 2.)
             reloaded.observe(self.now, STAND)
             started = reloaded.handle("play", {"confirm": True, "clip_name": "WaistTurn", "speed_scale": 2.})
             self.assertEqual(started["state"], "playing")
@@ -685,6 +693,7 @@ class ReplayTest(unittest.TestCase):
                 self.now += 10_000_000
                 reloaded.observe(self.now, commands[-1] if commands else STAND)
                 reloaded.tick()
+                waist_ff.append(reloaded.last_velocity[:2])
                 if step == 80:
                     reply = PlaybackSpeedCard(Mock(request=Mock(side_effect=lambda k, p, t: reloaded.handle(*p)))).dispatch(
                         "preset", {"preset": "0.5x"})
@@ -694,27 +703,24 @@ class ReplayTest(unittest.TestCase):
                     break
             self.assertTrue(speed_changed)
             self.assertEqual(reloaded.state, "commands_sent")
-            self.assertAlmostEqual(max(q[0] for q in commands), STAND[0] + .18, delta=.01)
-            self.assertAlmostEqual(max(q[1] for q in commands), STAND[1] + .60, delta=.01)
+            self.assertTrue(all(q[:2] == STAND[:2] for q in commands))
+            self.assertTrue(all(v == (0., 0.) for v in waist_ff))
             self.assertAlmostEqual(max(q[2] for q in commands), STAND[2] + .20, delta=.01)
-            self.assertLessEqual(max(abs(b[0] - a[0]) for a, b in zip([STAND] + commands, commands)),
-                                 WAIST_ROLL_VELOCITY * .01 + 1e-9)
-            self.assertLessEqual(max(abs(b[1] - a[1]) for a, b in zip([STAND] + commands, commands)),
-                                 WAIST_YAW_VELOCITY * .01 + 1e-9)
 
-    def test_waist_approach_aligns_smoothly_without_jump(self):
+    def test_live_waist_offset_stays_locked_without_swinging_to_recorded_waist(self):
         live = STAND[:1] + (STAND[1] + .30,) + STAND[2:]
         self.now += 10_000_000
         self.replay.observe(self.now, live)
         started = self.play()
-        self.assertEqual(started["phase"], "approach")
-        self.now += 10_000_000
-        self.replay.observe(self.now, live)
-        self.replay.tick()
-        self.assertLessEqual(abs(self.commands[0][1] - live[1]), APPROACH_VELOCITY * .01 + 1e-9)
-        self.advance(500)
+        self.assertEqual(started["phase"], "trajectory")
+        for _ in range(250):
+            self.now += 10_000_000
+            self.replay.observe(self.now, self.commands[-1] if self.commands else live)
+            self.replay.tick()
+            if not self.replay.playing:
+                break
         self.assertEqual(self.replay.state, "commands_sent")
-        self.assertEqual(self.commands[-1][:2], STAND[:2])
+        self.assertTrue(all(q[:2] == live[:2] for q in self.commands))
         self.assertIsNone(self.replay.failure)
 
     def test_oversized_persisted_clip_is_skipped_on_load(self):
@@ -1106,3 +1112,35 @@ class ReplayCompletionTest(unittest.TestCase):
         self.assertFalse(args[2]["execution_confirmed"])
         self.assertIn("stop", link.calls)
         self.assertTrue(card.is_unconfirmed())
+
+    def test_replay_controller_rpc_does_not_block_is_pending_or_stop(self):
+        from types import SimpleNamespace
+        for action, extra in (("play", {"confirm": True}), ("capture", {})):
+            with self.subTest(action=action):
+                entered, release = threading.Event(), threading.Event()
+
+                def request(kind, payload, timeout):
+                    op, args = payload
+                    if op == action:
+                        entered.set()
+                        release.wait(2)
+                        return {"state": "playing", "action_id": args.get("_action_id")} if op == "play" else {"state": "capturing"}
+                    if op == "stop":
+                        return {"state": "stopped"}
+                    return {"state": "idle"}
+
+                card = ReplayController(SimpleNamespace(request=request))
+                result = {}
+                caller = threading.Thread(target=lambda: result.setdefault("reply", card.dispatch(action, extra)))
+                caller.start()
+                try:
+                    self.assertTrue(entered.wait(1))
+                    # Must not deadlock or block on _lock while the write RPC is in flight.
+                    self.assertFalse(card.is_pending())
+                    self.assertFalse(card.is_unconfirmed())
+                    self.assertEqual(card.stop()["state"], "idle")
+                finally:
+                    release.set()
+                    caller.join(2)
+                self.assertFalse(caller.is_alive())
+                self.assertIn(result["reply"]["state"], ("playing", "capturing"))

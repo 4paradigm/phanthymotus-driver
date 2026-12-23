@@ -549,8 +549,11 @@ walking, or a live teleoperation stream. The `action_recording` card holds the
 `BODY` resource while a library session or local replay is active. No mode
 transition, file import or robot-side save is performed.
 
-1. `action_recording.capture_replay` samples measured arms during a separately
-   supervised demonstration (optionally with `clip_name`). Replay requires
+1. `action_recording.capture_replay` requires `confirm=true` (and
+   `output_enabled=true`) because it locks `BODY`, starts Q1 factory upper-body
+   teaching via `RecordMotion(RECORD_AREA_UPPER, RECORD_OP_START=1)` from steady
+   standing (keeping the legs steady while the arms can be guided freely), and
+   samples measured feedback locally for up to 30 s. Replay requires
    `/upper_body_joint_states` (ROS 2 `sensor_msgs/msg/JointState`) with both
    waist and all eight arm joints identified by name, equal name/position
    lengths and advancing timestamps. On Shanghai Q1 028 this stream delivered
@@ -560,12 +563,17 @@ transition, file import or robot-side save is performed.
    `action_recording.finish_replay_capture` validates and saves named clips
    under `replay_storage_dir` (default `/opt/phanthy-motus/data/q1_replays`,
    mounted in `deploy/service.yml`) so they survive restarts, and keeps an
-   unnamed clip in memory. Use `list_replays` to view saved clip names and
-   `delete_replay` to remove one. A rejected finish can be cancelled with
-   `stop_replay`. This is measured feedback, not the original command
-   trajectory. Check `info.replay.output_enabled` before recording. With output
-   disabled, capture and validation still work but `ready` only means a valid
-   clip.
+   unnamed clip in memory. Finishing, auto-finishing at 30 s, calling
+   `stop_replay` / `stop` / `stop_playback`, or shutting down the card exits
+   factory teaching via `RecordMotion(RECORD_AREA_UPPER, RECORD_OP_ABORT=3)`
+   without creating an `unnamed` entry in the firmware library. If teaching exit
+   cannot be confirmed (`code != 0` or `status != 1`), the card stays in
+   `unknown` state with `BODY` reserved until an operator verifies the robot on
+   site and calls `confirm_session_ended`. Use `list_replays` to view saved clip
+   names and `delete_replay` to remove one. This is measured feedback, not the
+   original command trajectory. Check `info.replay.output_enabled` before
+   recording. With output disabled, `capture_replay` refuses to send factory
+   teaching commands to the robot.
 2. Hardware output defaults off (`upper_replay_enabled: false`). Commission
    the [Q1 custom upper interface](https://github.com/PrimebotTech/primebot-q1-sdk/blob/bd4899a5851ec0614db4daca36850bc8d792313e/docs/zh/接口说明.md)
    and verify clock behaviour (local feedback age 0–200 ms, capture gaps at most 200 ms),
@@ -599,20 +607,24 @@ transition, file import or robot-side save is performed.
    default value so callers must explicitly confirm hazardous actions.
 3. `action_recording.play_replay` requires `confirm=true`, defaults to 1x and accepts
    `speed_scale` from 0.5 to 2 and an optional `clip_name` to select a saved
-   clip (or omit `clip_name` to replay the latest clip). The 100 Hz MC command
-   replays all ten upper-body joints (`waist_roll_joint`, `waist_yaw_joint` and
-   eight arm joints). Legacy v1 eight-joint JSON clips remain readable and hold
-   their measured starting waist pose. Note that the 22-DOF Q1 has no dedicated
-   head/neck motor joint; head yaw and tilt are driven by the two waist joints.
-   Clips must last 1–30 s, stay within the SDK joint limits,
-   and pass feedback validation. At 30 s of sample time, capture automatically
-   validates the last in-range frame and the preceding trajectory. Named clips
+   clip (or omit `clip_name` to replay the latest clip). Captures persist all
+   ten upper-body joints (`version=2`), while playback defaults to locking both
+   waist joints (`waist_roll_joint`, `waist_yaw_joint`) at the live standing
+   pose measured at play start (`initial[:2]`, clamped to SDK limits) and
+   driving only the eight arm joints (waist velocity feedforward stays `0.0`).
+   This eliminates balance-induced waist wobble recorded during arm teaching and
+   keeps arm retiming from being throttled by waist velocity caps. Legacy v1
+   eight-joint JSON clips remain readable under the same waist-locked behavior.
+   Clips must last 1–30 s, stay within the SDK joint limits across all stored
+   joints, and pass feedback validation. At 30 s of sample time, capture
+   automatically validates the last in-range frame and the preceding trajectory,
+   and the card watcher exits factory teaching via `RECORD_OP_ABORT`. Named clips
    are saved (check persisted), unnamed clips stay in memory. A late finish
    returns the result and can supply a missing name. During capture, info reports
    captured_s, remaining_s and captured_frames for this take only.
-   Playback limits each interval between samples separately per joint:
-   `waist_roll_joint` at 0.8 rad/s, `waist_yaw_joint` at 1.0 rad/s and the
-   eight arm joints at 1.5 rad/s.
+   Clip `max_speed_scale` and per-segment playback caps are computed over the
+   eight driven arm joints at 1.5 rad/s (waist caps remain in `JOINT_VELOCITIES`
+   for feedforward bounds and 10-joint safety checks).
    A fast interval can play below 0.5x without slowing the whole clip.
    The driver emits recorded direction reversals before advancing further.
    It checks the sum of the limited intervals at the slowest preset plus

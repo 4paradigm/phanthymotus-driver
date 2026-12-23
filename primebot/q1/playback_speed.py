@@ -98,6 +98,7 @@ class ReplayController:
         if notify is not None:
             self._notify = notify
         self._lock = threading.Lock()
+        self._op_lock = threading.Lock()
         self._active = None
         # Leave room for the final stop RPC and ACP before Core's deadline.
         # Allow two seconds beyond the preflight budget for polling and final ticks.
@@ -165,27 +166,31 @@ class ReplayController:
         if action not in ('capture', 'finish', 'play', 'info', 'list_clips', 'delete_clip'):
             return {'error': 'unknown_action'}
         if action == 'play':
-            with self._lock:
-                if self._active is not None and self._active.pending:
-                    return self._pending()
-                action_id = f'q1_replay_{uuid4().hex}'
+            with self._op_lock:
+                with self._lock:
+                    if self._active is not None and self._active.pending:
+                        return self._pending()
+                    action_id = f'q1_replay_{uuid4().hex}'
                 result = self.link.request('replay', (action, {**args, '_action_id': action_id}), 1)
                 if result.get('state') == 'unknown':
                     # The child may have started despite a lost play reply.
                     # Never replay a write to discover its outcome.
                     stopped = self._request_stop()
                     if stopped['state'] != 'idle':
-                        self._active = _ReplayRun(action_id)
-                        self._active.timed_out = True
+                        with self._lock:
+                            self._active = _ReplayRun(action_id)
+                            self._active.timed_out = True
                     return {**self._unknown('play_unconfirmed'), 'stop_state': stopped['state']}
                 if result.get('error') or result.get('state') != 'playing':
                     return result
-                self._active = _ReplayRun(action_id)
+                with self._lock:
+                    self._active = _ReplayRun(action_id)
                 return {**result, 'action_id': UpperReplayAction(action_id)}
         if action in ('capture', 'finish', 'delete_clip'):
-            with self._lock:
-                if self._active is not None and self._active.pending:
-                    return self._pending()
+            with self._op_lock:
+                with self._lock:
+                    if self._active is not None and self._active.pending:
+                        return self._pending()
                 return self.link.request('replay', (action, args), 1)
         return self.link.request('replay', (action, args), 1)
 

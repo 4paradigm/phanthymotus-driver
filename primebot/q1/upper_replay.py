@@ -118,7 +118,8 @@ def _validate_frames(frames):
         raise ValueError("capture_gap_or_timeout")
     base_t = normalized[0][0]
     rel_frames = [(t - base_t, q) for t, q in normalized]
-    maximum = min(segment_caps(rel_frames))
+    arm_frames = [(t, q[-8:]) for t, q in rel_frames]
+    maximum = min(segment_caps(arm_frames))
     return rel_frames, maximum
 
 
@@ -480,8 +481,8 @@ class UpperReplay:
                 pose = self.feedback(now)
                 check_limits(UPPER, pose, FEEDBACK_LIMIT_MARGIN)
                 initial = _clamp_to_limits(UPPER, pose)
-                play_frames = (frames if len(frames[0][1]) == len(UPPER)
-                               else [(t, initial[:2] + q) for t, q in frames])
+                # Lock both waist joints to the live standing pose; drive only the 8 arm joints.
+                play_frames = [(t, initial[:2] + q[-8:]) for t, q in frames]
                 approach_ns = math.ceil(distance(initial, play_frames[0][1]) * NS / APPROACH_VELOCITY)
                 caps = segment_caps(play_frames)
                 required_s = approach_ns / NS + sum(
