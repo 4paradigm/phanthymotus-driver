@@ -392,10 +392,11 @@ def _spin_forever(executor, ok, recoverable, on_fault, sleep=time.sleep):
             if type(exc) is not last_logged_type or errors % 100 == 0:
                 print(f"[bundle] spin_once error #{errors}:\n{traceback.format_exc()}", end="", flush=True)
                 last_logged_type = type(exc)
-            if not isinstance(exc, recoverable) or consecutive >= _SPIN_ERROR_LIMIT:
+            broken = consecutive >= _SPIN_ERROR_LIMIT
+            if broken or not isinstance(exc, recoverable):
                 # Retry an unconfirmed StopMove even if the ROS timer cannot run.
                 try:
-                    on_fault(f"ROS 收消息线程异常：{type(exc).__name__}: {exc}")
+                    on_fault(f"ROS 收消息线程异常：{type(exc).__name__}: {exc}", broken)
                 except Exception:
                     print(f"[bundle] on_fault failed:\n{traceback.format_exc()}", end="", flush=True)
             sleep(0.05)
@@ -458,9 +459,9 @@ def main():
     _bundle = Go2DeviceBundle(cfg, namespace, executor, rpc_proxy, network_iface=rpc_iface)
     _bundle.start_all()
 
-    def _on_fault(reason):
+    def _on_fault(reason, broken):
         if _bundle.loco_servo is not None:
-            _bundle.loco_servo.receive_fault(reason)
+            _bundle.loco_servo.receive_fault(reason, broken)
 
     def _spin():
         _spin_forever(executor, rclpy.ok, rclpy.exceptions.InvalidHandle, _on_fault)

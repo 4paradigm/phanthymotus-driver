@@ -13,14 +13,16 @@ import ast
 from pathlib import Path
 import threading
 import time
+from unittest.mock import Mock
 
 import pytest
 
 from go2_loco_servo_fakes import (AGILE, DAMPING, STAND_LOCK, FakeLoco, FakeProxy, FakeState,
-                                  Msg, card, command, device_classes, loco_servo, send, started)
+                                  Msg, card, command, device_classes, loco_servo, send, started,
+                                  walk_then_lock)
 from common.control import parse_descriptor
 
-STEP = 0.3 / 10          # default linear_acceleration / expected_hz
+STEP = 0.25              # default min_vx exceeds linear_acceleration / expected_hz
 YAW_STEP = 2.0 / 10
 
 
@@ -50,8 +52,8 @@ def test_rate_and_footprint_use_the_go2_measurements():
     assert d["rate"]["watchdog_ms"] == 500
     assert d["rate"]["max_command_ttl_ms"] == 500
     assert d["rate"]["max_obs_age_ms"] == 500
-    assert d["footprint"] == {"half_width": pytest.approx(0.205),
-                              "half_length": pytest.approx(0.35), "source": "estimate"}
+    assert d["footprint"] == {"half_width": pytest.approx(0.155),
+                              "half_length": pytest.approx(0.35), "source": "vendor-spec"}
     assert d["force_torque"] is None
     assert "max_velocity" not in d["limits"]
 
@@ -88,11 +90,20 @@ def test_the_first_command_is_step_limited_from_zero():
     assert vx == pytest.approx(STEP) and wz == pytest.approx(YAW_STEP)
 
 
+def test_forward_step_limits_the_change_between_commands():
+    proxy = FakeProxy()
+    c = started(proxy=proxy)
+    for seq in (1, 2):
+        send(c, [0.45, 0, 0, 0, 0, 0], seq=seq)
+    assert proxy.moves == [(0.25, 0., 0.), (0.45, 0., 0.)]
+
+
 def test_a_zero_command_stops_at_once_not_at_the_step_rate():
     proxy = FakeProxy()
     c = started(proxy=proxy)
     for seq in range(1, 12):
         send(c, [0.3, 0, 0, 0, 0, 0], seq=seq)
+    assert proxy.moves[-1][0] > STEP
     send(c, [0, 0, 0, 0, 0, 0], seq=12)
     assert proxy.moves[-1][0] == 0.0
 
@@ -165,11 +176,11 @@ def test_receive_fault_stops_once_and_requires_a_new_start():
     velocity = [0.02, 0, 0, 0, 0, 0]
     send(c, velocity)
     reason = "ROS 收消息线程异常：RuntimeError: callback failed"
-    c.receive_fault(reason)
+    c.receive_fault(reason, broken=True)
     info = c.dispatch("info", {})
     assert info["state"] == "error" and reason in info["message"]
     assert proxy.stops == 1 and not info["stop_pending"]
-    c.receive_fault("another fault")
+    c.receive_fault("another fault", broken=True)
     send(c, velocity, seq=2)
     assert c.dispatch("resume", {}) == {"state": "error", "message": info["message"]}
     send(c, velocity, seq=3)
@@ -183,28 +194,30 @@ def test_receive_fault_stops_once_and_requires_a_new_start():
 def test_receive_fault_retries_an_unconfirmed_stop_without_a_tick():
     proxy = FakeProxy(stop_ret=3104)
     c = started(proxy=proxy)
-    c.receive_fault("spin failed")
+    c.receive_fault("spin failed", broken=True)
     assert proxy.stops == 1 and c.dispatch("info", {})["stop_pending"]
     proxy.stop_ret = 0
-    c.receive_fault("still failing")
+    c.receive_fault("still failing", broken=True)
     info = c.dispatch("info", {})
     assert proxy.stops == 2 and not info["stop_pending"]
-    assert info["state"] == "error" and "still failing" in info["message"]
-    c.receive_fault("again")
+    assert info["state"] == "error" and "spin failed" in info["message"]
+    assert info["receive_error"] == "still failing"
+    c.receive_fault("again", broken=True)
     assert proxy.stops == 2
 
 
 def test_receive_fault_leaves_an_idle_card_alone():
     proxy = FakeProxy()
     c = card(proxy=proxy)
-    c.receive_fault("spin failed")
+    assert c.dispatch("info", {})["receive_error"] is None
+    c.receive_fault("spin failed", broken=True)
     assert proxy.stops == 0 and c.dispatch("info", {})["state"] == "idle"
 
 
 def test_receive_fault_disarms_without_stopping_a_stand_locked_dog():
     proxy = FakeProxy()
     c = started(proxy=proxy, state=FakeState(code=STAND_LOCK))
-    c.receive_fault("spin failed")
+    c.receive_fault("spin failed", broken=True)
     assert proxy.stops == 0 and c.dispatch("info", {})["state"] == "error"
 
 
@@ -215,9 +228,49 @@ def test_receive_fault_leaves_a_loco_move_alone():
     loco.dispatch("move", {"vx": 0.1})
     assert c.dispatch("info", {})["state"] == "paused" and loco.is_moving()
     stops = proxy.stops
-    c.receive_fault("spin failed")
+    c.receive_fault("spin failed", broken=True)
     assert proxy.stops == stops and loco.is_moving()
     assert c.dispatch("info", {})["state"] == "error"
+
+
+@pytest.mark.parametrize("callback,reason", [
+    ("tick", "loco_servo 定时器异常"), ("submit", "处理速度指令异常"),
+])
+def test_unexpected_servo_callback_error_stops_once_and_disarms(callback, reason):
+    proxy = FakeProxy()
+    c = started(proxy=proxy)
+    velocity = [0.3, 0, 0, 0, 0, 0]
+    send(c, velocity)
+    setattr(c._sink, callback, Mock(side_effect=RuntimeError("boom")))
+    if callback == "tick":
+        c._tick()
+    else:
+        send(c, velocity, seq=2)
+    info = c.dispatch("info", {})
+    assert info["state"] == "error" and f"{reason}：RuntimeError: boom" in info["message"]
+    c._tick()
+    send(c, velocity, seq=3)
+    assert proxy.stops == 1 and len(proxy.moves) == 1
+
+
+def test_ended_timer_error_propagates_without_losing_the_deferred_stop():
+    c, proxy, state = walk_then_lock()
+    owed = c.dispatch("stop", {})
+    state.standing_problem = Mock(side_effect=RuntimeError("state failed"))
+    with pytest.raises(RuntimeError, match="state failed"):
+        c._tick()
+    assert c.dispatch("resume", {}) == owed and proxy.stops == 0
+
+
+def test_malformed_messages_count_as_refusals_and_do_not_disarm():
+    proxy = FakeProxy()
+    c = started(proxy=proxy)
+    for data in (None, "{", "[" * 100000):
+        c._on_message(Mock(data=data))
+    info = c.dispatch("info", {})
+    assert info["refused"] == 3 and info["state"] == "running"
+    send(c, [0.3, 0, 0, 0, 0, 0])
+    assert len(proxy.moves) == 1 and proxy.stops == 0
 
 
 def test_a_move_timeout_stops_the_chassis_and_disarms_the_stream():
@@ -364,8 +417,11 @@ def test_an_unconfirmed_stop_is_retried_until_confirmed(capsys):
 def test_stop_stops_the_chassis_before_tearing_down():
     proxy = FakeProxy()
     c = started(proxy=proxy)
-    assert c.dispatch("stop", {})["state"] == "idle"
-    assert proxy.stops == 1
+    pair = c._node, c._ticker
+    c._close = Mock()
+    assert c.dispatch("stop", {}) == {"state": "idle"}
+    assert proxy.stops == 1 and c._node is c._ticker is None
+    c._close.assert_called_once_with(*pair)
 
 
 def test_stop_keeps_the_stream_paused_when_the_stop_is_unconfirmed():
@@ -453,6 +509,139 @@ def test_driving_then_locked_defers_one_stop_until_walkable_even_while_paused(co
     assert proxy.stops == 1
     c._tick()
     assert proxy.stops == 1
+
+
+@pytest.mark.parametrize("before_stop", ["direct", "pause", "refusals_and_watchdog"])
+def test_stop_while_locked_keeps_one_stop_for_unlock(before_stop):
+    c, proxy, state = walk_then_lock()
+    pair = c._node, c._ticker
+    assert all(pair)
+    c._close = Mock()
+    if before_stop == "pause":
+        assert c.dispatch("pause", {})["state"] == "paused"
+    elif before_stop == "refusals_and_watchdog":
+        now = c._barrier_ms + 10
+        c._sink._clock = c._sink._wall_clock = lambda: now
+        for seq in (2, 3):
+            send(c, [0.3, 0, 0, 0, 0, 0], seq=seq, stamp_ms=now)
+        assert c.dispatch("info", {})["refused"] == 2
+        now += loco_servo.WATCHDOG_MS + 1
+        c._tick()
+        assert c._sink.holding
+
+    owed = {"state": "idle", "message": "腿已锁定，解锁后会补发一次停车"}
+    assert c.dispatch("stop", {}) == owed
+    info = c.dispatch("info", {})
+    assert info["stop_deferred"] and not info["stop_pending"]
+    assert info["state"] == "idle" and info["message"] == owed["message"]
+    assert info["input"] == "" and c._sink is None
+    assert (c._node, c._ticker) == pair
+    c._close.assert_not_called()
+    c._tick()
+    assert proxy.stops == 0
+    state.code = AGILE
+    send(c, [0.3, 0, 0, 0, 0, 0], seq=4)
+    assert len(proxy.moves) == 1
+    c._tick()
+    c._tick()
+    info = c.dispatch("info", {})
+    assert proxy.stops == 1 and not info["stop_deferred"]
+    assert info["state"] == "idle" and "message" not in info
+    assert c.dispatch("stop", {}) == {"state": "idle"}
+    c._close.assert_called_once_with(*pair)
+    assert c._node is c._ticker is None and proxy.stops == 1
+
+
+def test_unconfirmed_deferred_stop_reports_error_then_idle_without_resuming():
+    c, proxy, state = walk_then_lock()
+    owed = c.dispatch("stop", {})
+    for action in ("resume", "pause"):
+        assert c.dispatch(action, {}) == owed
+    assert c.dispatch("config", {"speed_preset": "slow"})["state"] == "idle"
+    state.code = AGILE
+    proxy.stop_ret = 3104
+    c._tick()
+    info = c.dispatch("info", {})
+    assert proxy.stops == 1 and info["stop_pending"] and info["stop_deferred"]
+    assert info["state"] == "error" and info["message"] == "StopMove returned 3104，仍在重试停车"
+    assert c.dispatch("stop", {}) == {"state": "error", "message": info["message"]}
+    assert proxy.stops == 2
+    proxy.stop_ret = 0
+    c._tick()
+    info = c.dispatch("info", {})
+    assert proxy.stops == 3 and not info["stop_pending"] and not info["stop_deferred"]
+    assert info["state"] == "idle" and "message" not in info
+    for action in ("resume", "pause"):
+        assert c.dispatch(action, {}) == {"state": "idle"}
+    assert c.dispatch("config", {"speed_preset": "fast"})["state"] == "idle"
+    send(c, [0.3, 0, 0, 0, 0, 0], seq=2)
+    c._tick()
+    assert len(proxy.moves) == 1 and proxy.stops == 3
+
+
+def test_an_unconfirmed_stop_keeps_retrying_even_if_loco_claims_the_chassis():
+    loco = FakeLoco()
+    c, proxy, state = walk_then_lock(loco=loco)
+    c.dispatch("stop", {})
+    state.code = AGILE
+    proxy.stop_ret = 3104
+    c._tick()
+    loco.moving = True
+    proxy.stop_ret = 0
+    c._tick()
+    assert proxy.stops == 2 and not c.dispatch("info", {})["stop_pending"]
+
+
+def test_ended_stream_waits_for_loco_before_paying_the_deferred_stop():
+    loco = FakeLoco()
+    c, proxy, state = walk_then_lock(loco=loco)
+    c.dispatch("stop", {})
+    state.code = AGILE
+    loco.moving = True
+    c._tick()
+    assert proxy.stops == 0 and c.dispatch("info", {})["stop_deferred"]
+    loco.moving = False
+    c._tick()
+    c._tick()
+    assert proxy.stops == 1 and not c.dispatch("info", {})["stop_deferred"]
+
+
+@pytest.mark.parametrize("failure", ["topic", "owner", "settings", "open"])
+def test_failed_restart_keeps_the_deferred_stop_and_timer(failure):
+    loco = FakeLoco()
+    c, proxy, state = walk_then_lock(loco=loco)
+    c.dispatch("stop", {})
+    pair = c._node, c._ticker
+    c._close = Mock()
+    args = {} if failure == "topic" else {"input_topic": "/new"}
+    loco.moving = failure == "owner"
+    if failure == "settings":
+        args["min_vx"] = -1
+    if failure == "open":
+        c._open = Mock(side_effect=RuntimeError("subscription failed"))
+    assert c.dispatch("start", args)["state"] == "error"
+    assert (c._node, c._ticker) == pair and all(pair)
+    c._close.assert_not_called()
+    assert c.dispatch("info", {})["stop_deferred"]
+    loco.moving = False
+    state.code = AGILE
+    c._tick()
+    assert proxy.stops == 1 and not c.dispatch("info", {})["stop_deferred"]
+
+
+def test_successful_restart_replaces_the_timer_and_keeps_the_deferred_stop():
+    c, proxy, state = walk_then_lock()
+    c.dispatch("stop", {})
+    pair = c._node, c._ticker
+    c._close = Mock()
+    assert c.dispatch("start", {"input_topic": "/new"})["state"] == "ready"
+    c._close.assert_called_once_with(*pair)
+    assert c._node is not pair[0] and c._ticker is not pair[1]
+    info = c.dispatch("info", {})
+    assert info["state"] == "running" and info["stop_deferred"]
+    state.code = AGILE
+    c._tick()
+    assert proxy.stops == 1 and not c.dispatch("info", {})["stop_deferred"]
 
 
 def test_deferred_stop_survives_switching_to_dry_run_and_watchdog_resumes():

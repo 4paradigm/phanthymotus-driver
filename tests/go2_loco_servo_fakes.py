@@ -109,7 +109,7 @@ class Running(loco_servo.LocoServoPlugin):
 
     def _open(self, topic):
         self._node = object()
-        self._ticker = None
+        self._ticker = object()
 
     def _close(self, node, ticker):
         pass
@@ -143,3 +143,11 @@ def send(c, values, seq=1, **kw):
     # Commands are stamped after the start/resume barrier, as navi's are.
     time.sleep(0.002)
     c._on_message(Msg(command(values, seq=seq, **kw)))
+
+
+def walk_then_lock(**kw):
+    proxy, state = FakeProxy(), FakeState()
+    c = started(proxy=proxy, state=state, **kw)
+    send(c, [0.3, 0, 0, 0, 0, 0])
+    state.code = STAND_LOCK
+    return c, proxy, state

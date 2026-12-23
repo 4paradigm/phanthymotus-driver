@@ -10,7 +10,8 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
-from go2_loco_servo_fakes import BUNDLE, card, loco_servo
+from go2_loco_servo_fakes import (AGILE, BUNDLE, FakeProxy, card, loco_servo, send,
+                                  started, walk_then_lock)
 from common.config_errors import ConfigErrorAdapter
 
 
@@ -62,13 +63,62 @@ def test_spin_reports_the_tenth_and_each_further_consecutive_error():
     on_fault = Mock()
     run_spins([InvalidHandle(f"stale {i}") for i in range(1, 13)], on_fault)
     assert on_fault.call_args_list == [
-        call(f"ROS 收消息线程异常：InvalidHandle: stale {i}") for i in (10, 11, 12)]
+        call(f"ROS 收消息线程异常：InvalidHandle: stale {i}", True) for i in (10, 11, 12)]
 
 
 def test_spin_continues_after_callback_error():
     on_fault = Mock()
     run_spins([None, RuntimeError("callback failed")], on_fault)
-    on_fault.assert_called_once_with("ROS 收消息线程异常：RuntimeError: callback failed")
+    on_fault.assert_called_once_with("ROS 收消息线程异常：RuntimeError: callback failed", False)
+
+
+def test_one_foreign_error_is_visible_until_a_successful_restart():
+    proxy = FakeProxy()
+    c = started(proxy=proxy)
+    assert c.dispatch("info", {})["receive_error"] is None
+    run_spins([RuntimeError("camera failed")], c.receive_fault)
+    info = c.dispatch("info", {})
+    reason = "ROS 收消息线程异常：RuntimeError: camera failed"
+    assert info["state"] == "running" and info["receive_error"] == reason
+    send(c, [0.3, 0, 0, 0, 0, 0])
+    assert len(proxy.moves) == 1 and proxy.stops == 0
+    c.dispatch("stop", {})
+    assert c.dispatch("start", {})["state"] == "error"
+    assert c.dispatch("info", {})["receive_error"] == reason
+    assert c.dispatch("start", {"input_topic": "/t"})["state"] == "ready"
+    assert c.dispatch("info", {})["receive_error"] is None
+
+
+def test_ten_consecutive_errors_disarm_and_the_next_retries_the_stop():
+    proxy = FakeProxy()
+    proxy.StopMove = Mock(side_effect=[3104, 0])
+    c = started(proxy=proxy)
+    run_spins([RuntimeError(f"failure {i}") for i in range(1, 12)], c.receive_fault)
+    info = c.dispatch("info", {})
+    assert info["state"] == "error" and "failure 10" in info["message"]
+    assert info["receive_error"].endswith("failure 11")
+    assert proxy.StopMove.call_count == 2 and not info["stop_pending"]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_broken_spin_services_an_ended_stream_without_disarming_it(pending):
+    c, proxy, state = walk_then_lock()
+    c.dispatch("stop", {})
+    state.code = AGILE
+    if pending:
+        proxy.stop_ret = 3104
+        c._tick()
+        assert c.dispatch("info", {})["stop_pending"]
+        proxy.stop_ret = 0
+    stops = proxy.stops
+    run_spins([RuntimeError("camera")], c.receive_fault)
+    assert proxy.stops == stops and c.dispatch("info", {})["stop_deferred"]
+    run_spins([InvalidHandle("gone") for _ in range(10)], c.receive_fault)
+    info = c.dispatch("info", {})
+    assert proxy.stops == stops + 1
+    assert not info["stop_pending"] and not info["stop_deferred"]
+    assert info["state"] == "idle" and "message" not in info
+    assert info["receive_error"].endswith("InvalidHandle: gone")
 
 
 def test_spin_logs_a_failed_fault_handler_and_keeps_retrying(capsys):
@@ -142,10 +192,11 @@ def test_main_passes_invalid_handle_and_forwards_faults_when_servo_is_loaded():
     executor, ok, recoverable, on_fault = spin.call_args.args
     assert executor is ros.executors.MultiThreadedExecutor.return_value
     assert ok is ros.ok and recoverable is InvalidHandle
-    on_fault("spin failed")
-    bundle.loco_servo.receive_fault.assert_called_once_with("spin failed")
+    on_fault("first", False)
+    on_fault("spin failed", True)
+    assert bundle.loco_servo.receive_fault.call_args_list == [call("first", False), call("spin failed", True)]
     bundle.loco_servo = None
-    on_fault("no servo")
+    on_fault("no servo", True)
 
 
 def test_close_cancels_ticker_before_removing_and_destroying_node():

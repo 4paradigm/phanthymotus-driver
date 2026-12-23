@@ -27,7 +27,7 @@ AXES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 VX_LIMIT, WZ_LIMIT = 1.0, 1.0
 SPEED_PRESETS = {"slow": .30, "normal": .60, "fast": 1.00}
 # min_vx: at 0.20 m/s for 3 s one Go2 moved only 0.09 m (2026-12-21). Declared
-# to the planner only; slower commands are not boosted.
+# to the planner; slower commands are not boosted.
 DEFAULT_SETTINGS = {"dry_run": True, "rotate_only": False, "require_standing": True,
                     "speed_preset": "normal", "min_vx": 0.25, "min_wz": 0.,
                     "linear_acceleration": .3, "angular_acceleration": 2.,
@@ -51,13 +51,14 @@ MAX_HZ = 20.0
 WATCHDOG_MS = 500
 MAX_COMMAND_TTL_MS = 500
 MAX_OBS_AGE_MS = 500
-# Unitree's Go2 specification: 700 x 310 mm standing (length x width). The
-# half-width adds a 0.05 m gait margin, as the S10 Pro servo does.
-FOOTPRINT_HALF_WIDTH = 0.310 / 2.0 + 0.05
+# Unitree's Go2 specification gives a static standing envelope of 700 x 310 mm
+# (length x width). navi adds its own margin.
+FOOTPRINT_HALF_WIDTH = 0.310 / 2.0
 FOOTPRINT_HALF_LENGTH = 0.700 / 2.0
 TICK_S = 0.05
 MOVE_TIMEOUT_S = 0.5
 STOP_TIMEOUT_S = 0.5
+STOP_DEFERRED_MESSAGE = "腿已锁定，解锁后会补发一次停车"
 IGNORED_ARGS = {"config", "instance_id", "_tool_name", "input_topic", "input_topics"}
 
 
@@ -94,6 +95,8 @@ def _validated_settings(values):
 def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ, settings=None):
     settings = _validated_settings(settings or {})
     vx = 0. if settings["rotate_only"] else min(SPEED_PRESETS[settings["speed_preset"]], VX_LIMIT)
+    # Cross the gait deadband in one step (README_dev.md, limits.min_magnitude).
+    vx_floor = min(vx, settings["min_vx"])
     linear_step = settings["linear_acceleration"] / expected_hz
     angular_step = settings["angular_acceleration"] / expected_hz
     return {
@@ -102,12 +105,13 @@ def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ, settings=None):
         # vy is pinned like the S10 Pro and Tianyi servos: navi drives vx/wz.
         "limits": {"lower": [-vx, 0, 0, 0, 0, -settings["wz_limit"]],
                    "upper": [vx, 0, 0, 0, 0, settings["wz_limit"]],
-                   "min_magnitude": [min(vx, settings["min_vx"]), 0, 0, 0, 0, settings["min_wz"]],
+                   "min_magnitude": [vx_floor, 0, 0, 0, 0, settings["min_wz"]],
                    "zero_immediate": True,
-                   "max_delta_per_step": [linear_step, linear_step, 1e-6, 1e-6, 1e-6, angular_step]},
+                   "max_delta_per_step": [max(linear_step, vx_floor), linear_step, 1e-6, 1e-6, 1e-6,
+                                          max(angular_step, settings["min_wz"])]},
         "frame": "base_link",
         "footprint": {"half_width": FOOTPRINT_HALF_WIDTH, "half_length": FOOTPRINT_HALF_LENGTH,
-                      "source": "estimate"},
+                      "source": "vendor-spec"},
         "rate": {"max_hz": MAX_HZ, "expected_hz": float(expected_hz), "watchdog_ms": WATCHDOG_MS,
                  "max_command_ttl_ms": MAX_COMMAND_TTL_MS, "max_obs_age_ms": MAX_OBS_AGE_MS},
         "force_torque": None,
@@ -142,6 +146,7 @@ class LocoServoPlugin:
         self._running = False
         self._paused = False
         self._disarm_message = None
+        self._receive_error = None
         self._topic = ""
         self._dry_run = self._settings["dry_run"]
         self._barrier_ms = 0
@@ -168,13 +173,13 @@ class LocoServoPlugin:
             "speed_preset": {"type": "string", "enum": list(SPEED_PRESETS),
                              "description": "前后速度上限：slow=0.30、normal=0.60、fast=1.00 m/s，远低于 loco 的 3.8 m/s；非实测最低速度，不放大指令。修改后重启 navi 读取新上限。"},
             "min_vx": {"type": "number", "minimum": 0, "maximum": SPEED_PRESETS[self._settings["speed_preset"]],
-                       "description": "实测最小稳定前后速度，仅向规划器声明，不抬高执行速度；0 表示不声明。"},
+                       "description": "实测最小稳定前后速度，向规划器声明，不抬高执行速度；0 表示不声明。"},
             "min_wz": {"type": "number", "minimum": 0, "maximum": WZ_LIMIT,
                        "description": "最小稳定转向角速度（rad/s），左右共用。0 表示不声明；须小于或等于 wz_limit。修改后重启 navi 读取规划下限。"},
             "linear_acceleration": {"type": "number", "exclusiveMinimum": 0,
-                                    "description": "平移标称加速度（m/s²），按指令频率换算每帧步长；零速度立即停车。"},
+                                    "description": "平移加速度（m/s²），每帧速度变化上限不低于 min_vx。默认 0.25 m/s、10 Hz 下，设为 2.5 及以下效果相同。零速立即停车。"},
             "angular_acceleration": {"type": "number", "exclusiveMinimum": 0,
-                                     "description": "转向标称加速度（rad/s²），按指令频率换算每帧步长。"},
+                                     "description": "转向加速度（rad/s²），每帧角速度变化上限不低于 min_wz。"},
             "wz_limit": {"type": "number", "exclusiveMinimum": 0, "maximum": WZ_LIMIT,
                          "description": "转向速度上限（rad/s）；同步用于规划器声明和执行限幅，修改后重启 navi 读取新上限。"},
         }
@@ -224,13 +229,20 @@ class LocoServoPlugin:
                         "sdk_errors": self._sdk_errors, "last_ret": self._last_ret,
                         "last_command": copy.deepcopy(self._last),
                         "stop_pending": self._stop_pending, "stop_error": self._stop_error,
+                        "stop_deferred": self._stop_deferred, "receive_error": self._receive_error,
                         "control_interface": self._interface()}
         return None
 
     def _status(self):
         if self._disarm_message:
             return {"state": "error", "message": self._disarm_message}
-        return {"state": "paused" if self._paused else "running" if self._running else "idle"}
+        if self._running:
+            return {"state": "paused" if self._paused else "running"}
+        if self._stop_pending:
+            return {"state": "error", "message": f"{self._stop_error}，仍在重试停车"}
+        if self._stop_deferred:
+            return {"state": "idle", "message": STOP_DEFERRED_MESSAGE}
+        return {"state": "idle"}
 
     def _interface(self):
         # dry_run rides along so navi can say its commands are being swallowed.
@@ -267,7 +279,7 @@ class LocoServoPlugin:
                     # Same twist layout. The hold rebased velocity.
                     self._sink.reconfigure(parsed)
                 self._barrier_ms = int(time.time() * 1000)
-                state = "paused" if self._paused else "running" if self._running else "idle"
+                state = "idle" if not self._running else "paused" if self._paused else "running"
             print("[loco_servo] config: " + ", ".join(f"{k}={v}" for k, v in changed.items()),
                   flush=True)
             return {"ok": True, **candidate, "state": state}
@@ -303,7 +315,7 @@ class LocoServoPlugin:
             if self._running:
                 return {"state": "error", "message": "loco_servo 已在运行"}
             if self._node is not None:
-                # A stream disarmed by a failed send: tear it down first.
+                # Tear down the previous stream unless its timer still owes a stop.
                 stopped = self._stop(restarting=True)
                 if stopped["state"] == "error":
                     return stopped
@@ -327,6 +339,7 @@ class LocoServoPlugin:
                 self._sdk_errors = self._dry_run_commands = 0
                 self._last_ret, self._last = 0, None
                 self._last_refusal_reason = None
+                old = (self._node, self._ticker)
                 try:
                     self._open(topic)
                 except Exception as exc:                      # noqa: BLE001
@@ -335,7 +348,9 @@ class LocoServoPlugin:
                 self._barrier_ms = int(time.time() * 1000)
                 self._running, self._paused = True, False
                 self._disarm_message = None
+                self._receive_error = None
                 self._topic = topic
+            self._close(*old)
         print(f"[loco_servo] streaming from {topic} (dry_run={self._dry_run})", flush=True)
         return {"state": "ready", "input": topic, "control_interface": self._interface()}
 
@@ -345,12 +360,16 @@ class LocoServoPlugin:
                 self._paused = True
                 if self._disarm_message:
                     return {"state": "error", "message": f"{self._stop_error}，仍在重试停车。{self._disarm_message}"}
+                if not self._running:
+                    return self._status()
                 return {"state": "error", "message": "StopMove unconfirmed; stream remains paused"}
             self._running = self._paused = False
             if not restarting:
                 self._disarm_message = None
             self._sink = None
             self._topic = ""
+            if self._stop_deferred:
+                return {"state": "idle", "message": STOP_DEFERRED_MESSAGE}
             node, ticker = self._node, self._ticker
             self._node = self._ticker = None
         self._close(node, ticker)
@@ -421,11 +440,13 @@ class LocoServoPlugin:
             if self._running and not self._paused and self._sink:
                 try:
                     self._submit(json.loads(message.data))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, RecursionError):
                     self._refused += 1
                 except Exception as exc:                      # noqa: BLE001
                     # A failed send has already disarmed the stream.
                     self._last = {"verdict": "ERROR", "reason": str(exc)}
+                    if self._running:
+                        self._disarm(f"处理速度指令异常：{type(exc).__name__}: {exc}")
 
     def _submit(self, command):
         if isinstance(command, dict):
@@ -452,10 +473,15 @@ class LocoServoPlugin:
 
     def _tick(self):
         with self._lock:
-            if self._stop_pending or (self._stop_deferred and self._standing_problem() is None):
-                self._hold()
-            elif self._running and not self._paused and self._sink:
-                self._sink.tick()
+            try:
+                if self._stop_pending or (self._stop_deferred and self._standing_problem() is None):
+                    self._hold()
+                elif self._running and not self._paused and self._sink:
+                    self._sink.tick()
+            except Exception as exc:                          # noqa: BLE001
+                if not self._running:
+                    raise
+                self._disarm(f"loco_servo 定时器异常：{type(exc).__name__}: {exc}")
 
     def _apply(self, values, _gripper=None):
         values = [0.0 if value == 0 else value for value in values]
@@ -499,10 +525,14 @@ class LocoServoPlugin:
         self._disarm(reason)
         raise RuntimeError(reason)
 
-    def receive_fault(self, reason):
+    def receive_fault(self, reason, broken):
         with self._lock:
-            if self._running or self._stop_pending:
-                self._disarm(reason)
+            self._receive_error = reason
+            if broken:
+                if self._running:
+                    self._disarm(reason)
+                else:
+                    self._tick()
 
     def _disarm(self, reason):
         with self._lock:
@@ -513,8 +543,8 @@ class LocoServoPlugin:
             self._sink = None
 
     def _hold(self, *_args):
-        if self._paused and not self._stop_pending and self._other_chassis_owner():
-            # A paused stream no longer owns the chassis; leave loco's move be.
+        if (self._paused or not self._running) and not self._stop_pending and self._other_chassis_owner():
+            # A paused or ended stream no longer owns the chassis; leave loco's move be.
             return True
         stop_due = not self._dry_run or self._stop_pending or self._stop_deferred
         if stop_due and self._legs_locked():

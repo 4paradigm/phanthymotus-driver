@@ -44,10 +44,20 @@ def test_speed_preset_changes_the_declared_limit():
     assert c.dispatch("info", {})["vx_limit"] == pytest.approx(0.30)
 
 
-def test_acceleration_sets_the_step_per_command():
-    d = loco_servo.build_descriptor(10.0, {"linear_acceleration": 1.0, "angular_acceleration": 4.0})
-    assert d["limits"]["max_delta_per_step"][0] == pytest.approx(0.1)
+@pytest.mark.parametrize("acceleration,step", [(1.0, 0.25), (2.5, 0.25), (3.0, 0.3)])
+def test_acceleration_sets_the_step_per_command(acceleration, step):
+    d = loco_servo.build_descriptor(10.0, {"linear_acceleration": acceleration, "angular_acceleration": 4.0})
+    assert d["limits"]["max_delta_per_step"][0] == pytest.approx(step)
     assert d["limits"]["max_delta_per_step"][5] == pytest.approx(0.4)
+
+
+@pytest.mark.parametrize("preset", loco_servo.SPEED_PRESETS)
+@pytest.mark.parametrize("min_wz", [0., 0.4])
+def test_step_covers_the_deadband_on_both_driven_axes(preset, min_wz):
+    limits = loco_servo.build_descriptor(settings={"speed_preset": preset, "min_wz": min_wz})["limits"]
+    for axis in (0, 5):
+        assert limits["max_delta_per_step"][axis] >= limits["min_magnitude"][axis]
+    assert limits["max_delta_per_step"][1] == pytest.approx(0.03)
 
 
 def test_min_magnitude_is_declared_only_as_configured():
@@ -58,10 +68,15 @@ def test_min_magnitude_is_declared_only_as_configured():
 
 def test_min_vx_zero_remains_an_explicitly_valid_override():
     assert loco_servo._validated_settings({"min_vx": 0})["min_vx"] == 0.0
+    limits = loco_servo.build_descriptor(settings={"min_vx": 0})["limits"]
+    assert limits["min_magnitude"][0] == 0
+    assert limits["max_delta_per_step"][0] == pytest.approx(0.03)
 
 
 def test_rotate_only_declares_no_forward_speed():
-    assert loco_servo.build_descriptor(10.0, {"rotate_only": True})["limits"]["upper"][0] == 0
+    limits = loco_servo.build_descriptor(10.0, {"rotate_only": True})["limits"]
+    assert limits["upper"][0] == limits["min_magnitude"][0] == 0
+    assert limits["max_delta_per_step"][0] == pytest.approx(0.03)
 
 
 def test_switching_dry_run_on_mid_stream_stops_the_chassis():
