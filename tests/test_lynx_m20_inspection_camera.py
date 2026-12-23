@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 
 DRIVER = pathlib.Path(__file__).resolve().parents[1] / "deep_robotics" / "lynx_m20"
 from deep_robotics.lynx_m20 import device
-from deep_robotics.lynx_m20.hikvision_camera import Camera, camera_config
+from deep_robotics.lynx_m20.hikvision_camera import Camera
+from deep_robotics.lynx_m20.hikvision_config import camera_config
 
 
 class CardTest(unittest.TestCase):
@@ -60,6 +61,28 @@ class CardTest(unittest.TestCase):
             self.assertEqual("device-cert-name", camera_config(image)["tls_server_name"])
         self.assertEqual({}, camera_config({}))
         self.assertIs(False, image["inspection_camera"]["enabled"])
+
+    def test_bad_optional_camera_keeps_pro_driver_available(self):
+        for section in (True, {"enabled": True}):
+            nodes = Mock(is_pro=True, streams={})
+            nodes.core.create_publisher.side_effect = RuntimeError("duplicate lane")
+            with (
+                self.subTest(section=section),
+                patch.object(device, "M20Nodes", return_value=nodes),
+                patch.dict(
+                    os.environ,
+                    {"M20_MODEL_VARIANT": "pro", "M20_GAS_SENSOR_ENABLED": "false"},
+                    clear=True,
+                ),
+                patch.dict(sys.modules, {"sensor_msgs.msg": N(CompressedImage=Mock())}),
+            ):
+                plugins = device.build_plugins(
+                    {"inspection_camera": section, "battery": {"enabled": False}}, "test", Mock()
+                )
+                self.assertFalse(any(isinstance(p, Camera) for p in plugins))
+                self.assertTrue(any(isinstance(p, device.M20ProNavigationPlugin) for p in plugins))
+                nodes.core.start.assert_called_once()
+                nodes.close.assert_not_called()
 
     def test_standard_flow_registration_matrix(self):
         import yaml

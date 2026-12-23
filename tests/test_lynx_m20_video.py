@@ -215,6 +215,13 @@ class VideoTests(unittest.TestCase):
                 self.assertEqual(payload, video.next_frame()[0])
                 video.close()
 
+    def test_cancel_during_reconnect_credentials_does_not_create_decoder(self):
+        card = self.card()
+        card.client.credentials.side_effect = lambda: card.cancel.set()
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video") as spawn:
+            card._loop()
+            spawn.assert_not_called()
+
     def test_stop_during_open_retains_failed_close_for_retry(self):
         card = self.card()
         opening = threading.Event()
@@ -378,6 +385,64 @@ class VideoTests(unittest.TestCase):
             finally:
                 card.stop()
         card.client.request.assert_not_called()
+
+    def test_failed_live_config_preserves_previous_settings_and_stream(self):
+        card = self.card()
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video", Stream):
+            try:
+                card.dispatch("start", {})
+                before = dict(card.cfg)
+                card.client.credentials.side_effect = OSError("cannot read")
+                with self.assertRaisesRegex(ValueError, "credentials"):
+                    card.dispatch("config", {"target_fps": 12})
+                self.assertEqual(before, card.cfg)
+                self.assertEqual("running", card.info()["state"])
+            finally:
+                card.stop()
+
+    def test_config_rejects_failed_restart_and_rolls_back(self):
+        card = self.card()
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video", Stream):
+            try:
+                card.dispatch("start", {})
+                before = dict(card.cfg)
+                with patch.object(threading.Thread, "start", side_effect=RuntimeError):
+                    with self.assertRaisesRegex(ValueError, "could not start"):
+                        card.dispatch("config", {"target_fps": 13})
+                self.assertEqual(before, card.cfg)
+                self.assertEqual("error", card.info()["state"])
+                self.assertEqual("running", card.dispatch("start", {})["state"])
+            finally:
+                card.stop()
+
+    def test_stop_cancels_pending_credentials_before_decoder_creation(self):
+        card = self.card()
+        entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
+
+        def read():
+            entered.set()
+            release.wait(3)
+            return ("test", "test")
+
+        def stop():
+            card.dispatch("stop", {})
+            stopped.set()
+
+        card.client.credentials.side_effect = read
+        with patch("deep_robotics.lynx_m20.hikvision_camera.Video", wraps=Stream) as spawn:
+            start = threading.Thread(target=card.dispatch, args=("start", {}))
+            start.start()
+            self.assertTrue(entered.wait(1))
+            cancel = threading.Thread(target=stop)
+            cancel.start()
+            try:
+                self.assertTrue(stopped.wait(1))
+            finally:
+                release.set()
+                start.join(2)
+                cancel.join(2)
+                card.stop()
+            spawn.assert_not_called()
 
     def test_core_config_call_applies_only_valid_preview_settings(self):
         card = self.card()

@@ -111,8 +111,11 @@ visible-light RTSP channel 102 as one `image/jpeg` output on
 `preview_height` bound the output without cropping or upscaling, `target_fps`
 caps the rate using monotonic arrival time even when stream timestamps are missing.
 The ready flag requires a frame in the last 3 seconds (an operational threshold).
-Stop waits up to 4 seconds for the worker to release the decoder and reports a
-failure if the worker remains alive. Defaults are 704 × 576 at up to 25 fps. Core can update these
+Stop cancels any pending credential read and waits up to 2.5 seconds for the
+worker to release the decoder. If cleanup fails, inspect info and retry stop.
+A live config change validates settings and reads credentials before stopping
+preview. A failed preflight keeps the stream. A failed worker restart restores
+the old settings and reports an error; explicitly start again after recovery. Defaults are 704 × 576 at up to 25 fps. Core can update these
 and `jpeg_quality` (MJPEG quantizer 1–31, default 5, lower is higher quality)
 through `config`. `jpeg_fallback` is off
 by default. When enabled it reports a degraded state. Camera metadata uses the
@@ -120,6 +123,8 @@ last published JPEG dimensions, unknown until the first frame.
 
 The card is disabled in `config.yaml` and is not listed in `driver.yaml`'s
 static catalogue; when enabled it appears through the live MCP tool list.
+Invalid card configuration, missing camera modules and publisher setup errors
+are logged at registration and leave the other Pro tools available.
 
 ### Standard deployment
 
@@ -162,7 +167,8 @@ Dashboard's job. The clock burned into the picture (OSD) is the camera's own
 time and time-zone setting and is not changed by this driver.
 
 PyAV 15.1.0 is pinned in `requirements.txt` because the RTSP decoder needs
-libav; this adds one binary wheel to the M20 image. Dependencies are installed
+libav. The CPython 3.10 Linux ARM64 wheel is 35.83 MiB compressed and
+104.46 MiB unpacked. These are wheel sizes, not the final image delta. Dependencies are installed
 before source copies with the pip cache disabled; no second decoder, model or
 archive is included.
 

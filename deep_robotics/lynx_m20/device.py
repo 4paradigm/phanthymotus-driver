@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import struct
@@ -13,7 +14,6 @@ from array import array
 
 from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
-from deep_robotics.lynx_m20.hikvision_config import camera_config
 from deep_robotics.lynx_m20.m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
 
 
@@ -892,13 +892,21 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
-        camera_cfg = camera_config(config)
-        if nodes.is_pro and camera_cfg.get("enabled") is True:
-            from deep_robotics.lynx_m20.hikvision_camera import Camera
+        if nodes.is_pro:
+            try:
+                from deep_robotics.lynx_m20.hikvision_config import camera_config
 
-            camera = Camera(nodes, namespace, Camera.PREFIX, camera_cfg)
-            camera.prepare_core()
-            plugins.append(camera)
+                camera_cfg = camera_config(config)
+                if camera_cfg.get("enabled") is True:
+                    from deep_robotics.lynx_m20.hikvision_camera import Camera
+
+                    camera = Camera(nodes, namespace, Camera.PREFIX, camera_cfg)
+                    camera.prepare_core()
+                    plugins.append(camera)
+            except (ImportError, SyntaxError, OSError, RuntimeError, ValueError, TypeError) as exc:
+                logging.getLogger(__name__).warning(
+                    "Skipping inspection_camera during registration (%s)", type(exc).__name__
+                )
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

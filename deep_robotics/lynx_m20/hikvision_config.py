@@ -12,7 +12,10 @@ ENV_TLS_SERVER_NAME = "M20_HIKVISION_TLS_SERVER_NAME"
 
 def camera_config(config: dict) -> dict:
     """Overlay camera deployment switches without importing video dependencies."""
-    cfg = dict(config.get("inspection_camera") or {})
+    section = config.get("inspection_camera")
+    if section is not None and not isinstance(section, dict):
+        raise ValueError("invalid inspection_camera section")
+    cfg = dict(section or {})
     for key, name in ENV_FLAGS.items():
         if (value := os.environ.get(name)) is not None:
             cfg[key] = value.strip().lower() == "true"

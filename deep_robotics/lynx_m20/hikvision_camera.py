@@ -6,7 +6,6 @@ from array import array
 
 from common.vendor_runtime import action_schema, tool
 from deep_robotics.lynx_m20.hikvision_client import Client, positive_id, tls_settings
-from deep_robotics.lynx_m20.hikvision_config import camera_config
 from deep_robotics.lynx_m20.hikvision_video import (
     CAMERA_INPUTS,
     MAX_FRAME,
@@ -64,9 +63,11 @@ class Camera:
         self.cfg = {**cfg, "camera_name": name}
         self.client = client or Client(cfg)
         self.topic = f"/{namespace}/lynx_m20/{name}"
+        self.topic_out = [{"topic": self.topic, "format": "image/jpeg"}]
         self.lock = threading.RLock()
         self.lifecycle_lock = threading.RLock()
         self.cancel = threading.Event()
+        self.opening = None
         self.worker = self.pub = None
         self.count = 0
         self.last = self.dimensions = self.error = None
@@ -76,10 +77,10 @@ class Camera:
         self.started_at = None
         self.first_frame_s = None
         self.output_bytes = self.decoded = self.dropped = 0
-        self.publish_seconds = self.max_publish_seconds = self.max_queue_age = 0.0
-        self.metrics_start = self.metrics_last = None
+        self.metrics_start = None
+        self.max_queue_age = 0.0
 
-    def get_tool(self):
+    def get_tool(self) -> dict:
         definition = tool(
             self.name,
             "sensor",
@@ -93,18 +94,18 @@ class Camera:
                 },
                 PREVIEW_SCHEMA,
             ),
-            topic_out=[{"topic": self.topic, "format": "image/jpeg"}],
+            topic_out=self.topic_out,
         )
         definition["configSchema"] = {"type": "object", "properties": PREVIEW_SCHEMA}
         return definition
 
-    def prepare_core(self):
+    def prepare_core(self) -> None:
         from sensor_msgs.msg import CompressedImage
 
         if self.pub is None:
             self.pub = self.nodes.core.create_publisher(CompressedImage, self.topic, 2)
 
-    def start(self):
+    def start(self) -> None:
         pass
 
     @staticmethod
@@ -119,29 +120,24 @@ class Camera:
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(time.time_ns(), 1_000_000_000)
         return msg
 
-    def _read(self):
+    def _read(self) -> bytes:
         channel = positive_id(self.cfg.get("snapshot_channel_id"))
         if CAMERA_INPUTS.get(self.name) != channel // 100:
             raise ValueError("snapshot channel does not belong to this physical camera")
-        frame = self.client.request(
+        return self.client.request(
             f"/ISAPI/Streaming/channels/{channel}/picture", max_bytes=MAX_FRAME
         )
-        return frame
 
-    def info(self):
+    def info(self) -> dict:
         with self.lock:
             running = (
                 self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
             )
             age = time.monotonic() - self.last if self.last is not None else None
-            duration = (
-                self.metrics_last - self.metrics_start
-                if self.metrics_start is not None and self.metrics_last is not None
-                else 0
-            )
+            duration = self.last - self.metrics_start if self.last and self.metrics_start else 0
             if running:
                 state = "running"
-            elif self.video is not None or (self.worker is not None and self.worker.is_alive()):
+            elif self.error or self.video is not None or (self.worker and self.worker.is_alive()):
                 state = "error"
             elif not self.cancel.is_set():
                 # A worker that exited without stop left a decoder it could not close.
@@ -164,12 +160,9 @@ class Camera:
                 "output_fps": (self.count - 1) / duration if duration > 0 else None,
                 "decoded_frames": self.decoded + (self.video.frames if self.video else 0),
                 "dropped_frames": self.dropped + (self.video.overwritten if self.video else 0),
-                "buffer_capacity": 1,
                 "max_queue_age_s": self.max_queue_age,
-                "mean_publish_s": self.publish_seconds / self.count if self.count else None,
-                "max_publish_s": self.max_publish_seconds,
                 "camera_info": [self._camera_info()],
-                "topic_out": self.get_tool()["topic_out"],
+                "topic_out": self.topic_out,
             }
 
     def _channel_for_info(self, key):
@@ -191,11 +184,11 @@ class Camera:
             vendor={"note": "HIKMICRO visible-light preview"},
         )
 
-    def _publish(self, frame, captured, source):
+    def _publish(self, frame: bytes, captured: float, source: str) -> None:
         dimensions = jpeg_dimensions(frame)
         if self.cancel.is_set():
             return
-        before = time.monotonic()
+        queue_age = time.monotonic() - captured
         self.pub.publish(self._message(frame))
         now = time.monotonic()
         with self.lock:
@@ -207,15 +200,12 @@ class Camera:
                 "RTSP unavailable; low-rate JPEG fallback" if source == "jpeg_fallback" else None
             )
             self.output_bytes += len(frame)
-            self.publish_seconds += now - before
-            self.max_publish_seconds = max(self.max_publish_seconds, now - before)
-            self.max_queue_age = max(self.max_queue_age, before - captured)
+            self.max_queue_age = max(self.max_queue_age, queue_age)
             if self.metrics_start is None:
                 self.metrics_start = now
                 self.first_frame_s = now - self.started_at
-            self.metrics_last = now
 
-    def _loop(self):
+    def _loop(self, credentials=None) -> None:
         failures = 0
         while not self.cancel.is_set():
             video = None
@@ -226,7 +216,14 @@ class Camera:
                     cfg = dict(self.cfg)
                 # Credential file I/O and child-process creation must not hold
                 # the state lock. stop() can therefore cancel a slow open.
-                video = Video(cfg, self.client.credentials())
+                if credentials is None:
+                    credentials = self.client.credentials()
+                if self.cancel.is_set():
+                    break
+                try:
+                    video = Video(cfg, credentials)
+                finally:
+                    credentials = None
                 with self.lock:
                     # Retain ownership even if stop raced with a slow open.
                     # The finally block closes it or preserves it for a retry.
@@ -276,49 +273,57 @@ class Camera:
             if self.cancel.wait(min(2 ** min(failures - 1, 3), 8)):
                 break
 
-    def _open(self):
-        if self.info()["state"] == "running":
-            return self.info()
-        if self.cfg.get("enabled") is not True:
-            return {"state": "error", "error": "disabled"}
+    def _validate_start(self, cfg: dict) -> None:
+        if cfg.get("enabled") is not True:
+            raise ValueError("disabled")
         if self.pub is None:
-            return {"state": "error", "error": "preview publisher not registered"}
-        stopped = self.stop()
-        if stopped["state"] == "error":
-            return stopped
-        if self.cfg.get("allow_insecure_rtsp") is not True:
-            return {"state": "error", "error": "RTSP not authorized"}
+            raise ValueError("preview publisher not registered")
+        if cfg.get("allow_insecure_rtsp") is not True:
+            raise ValueError("RTSP not authorized")
         reason = "invalid preview settings"
         try:
-            video_settings(self.cfg)
-            if self.cfg.get("jpeg_fallback") is True:
-                channel = positive_id(self.cfg.get("snapshot_channel_id"))
+            video_settings(cfg)
+            if cfg.get("jpeg_fallback") is True:
+                reason = "invalid fallback channel"
+                channel = positive_id(cfg.get("snapshot_channel_id"))
                 if CAMERA_INPUTS.get(self.name) != channel // 100:
-                    return {"state": "error", "error": "invalid fallback channel"}
-                if self.cfg.get("scheme", "https") == "https":
+                    raise ValueError(reason)
+                if cfg.get("scheme", "https") == "https":
                     reason = "invalid fallback TLS settings"
-                    tls_settings(self.cfg)
-            reason = "camera credentials unavailable"
-            self.client.credentials()
-        except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError):
-            return {"state": "error", "error": reason}
+                    tls_settings(cfg)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError(reason) from exc
+
+    def _launch(self, cfg: dict, credentials) -> dict:
+        # Only replace an active stream after the candidate passed preflight.
+        stopped = self.stop()
+        if stopped["state"] == "error":
+            raise ValueError(stopped.get("error") or "preview did not stop")
         with self.lock:
+            previous = self.cfg
+            self.cfg = cfg
             self.cancel.clear()
             self.count = self.retries = 0
-            self.last = self.dimensions = self.error = None
-            self.source = None
             self.started_at = time.monotonic()
-            self.first_frame_s = self.metrics_start = self.metrics_last = None
+            self.first_frame_s = self.metrics_start = None
+            self.max_queue_age = 0.0
             self.output_bytes = self.decoded = self.dropped = 0
-            self.publish_seconds = self.max_publish_seconds = self.max_queue_age = 0.0
-            self.worker = threading.Thread(
-                target=self._loop, daemon=True, name=self.name + "-video"
-            )
-            self.worker.start()
-        return self.info()
+            try:
+                self.worker = threading.Thread(
+                    target=self._loop, args=(credentials,), daemon=True, name=self.name + "-video"
+                )
+                self.worker.start()
+            except (OSError, RuntimeError) as exc:
+                self.worker = None
+                self.cfg = previous
+                self.cancel.set()
+                self.error = "preview worker could not start"
+                raise ValueError(self.error) from exc
+            return self.info()
 
-    def stop(self):
+    def stop(self) -> dict:
         with self.lifecycle_lock:
+            self.opening = None
             self.cancel.set()
             # The live worker closes its own decoder in finally. Do not stack
             # process/reader waits on top of the Core stop deadline.
@@ -344,46 +349,70 @@ class Camera:
                 self.source = self.dimensions = None
             return self.info()
 
-    def _stop_error(self, message):
+    def _stop_error(self, message: str) -> dict:
         with self.lock:
             self.error = message
         return self.info()
 
-    def _configure(self, args: dict) -> dict:
-        changes = {key: args[key] for key in PREVIEW_SCHEMA if key in args}
-        candidate = {**self.cfg, **changes}
-        try:
-            video_settings(candidate, require_transport=False)
-        except (ValueError, KeyError, TypeError) as exc:
-            raise ValueError("invalid preview configuration") from exc
-        if candidate != self.cfg:
+    def _apply(self, args: dict | None) -> dict:
+        # None denotes start. Config without an active stream needs no transport.
+        with self.lifecycle_lock:
+            if self.opening is not None:
+                raise ValueError("preview start in progress")
             running = self.info()["state"] == "running"
-            if running:
-                result = self.stop()
-                if result["state"] == "error":
-                    return result
-            self.cfg = candidate
-            if running:
-                result = self._open()
-                if result["state"] == "error":
-                    return result
-        return {
-            "state": "configured",
-            "config": {
-                key: self.cfg.get(key, schema["default"]) for key, schema in PREVIEW_SCHEMA.items()
-            },
-        }
+            candidate = dict(self.cfg)
+            if args is not None:
+                candidate.update({key: args[key] for key in PREVIEW_SCHEMA if key in args})
+                try:
+                    video_settings(candidate, require_transport=False)
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise ValueError("invalid preview configuration") from exc
+                configured = {
+                    "state": "configured",
+                    "config": {
+                        key: candidate.get(key, rule["default"])
+                        for key, rule in PREVIEW_SCHEMA.items()
+                    },
+                }
+                if candidate == self.cfg:
+                    return configured
+                if not running:
+                    if self.video is not None or (self.worker and self.worker.is_alive()):
+                        raise ValueError("retry stop before configuring preview")
+                    with self.lock:
+                        self.cfg = candidate
+                    return configured
+            elif running:
+                return self.info()
+            self._validate_start(candidate)
+            ticket = self.opening = object()
+
+        # No lock across disk I/O. Stop invalidates this specific attempt even
+        # if another start has already cleared the worker cancellation event.
+        try:
+            credentials = self.client.credentials()
+        except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError) as exc:
+            with self.lifecycle_lock:
+                if self.opening is ticket:
+                    self.opening = None
+            raise ValueError("camera credentials unavailable") from exc
+        with self.lifecycle_lock:
+            if self.opening is not ticket:
+                raise ValueError("preview start cancelled")
+            self.opening = None
+            result = self._launch(candidate, credentials)
+            return result if args is None else configured
 
     def dispatch(self, action: str, args: dict) -> dict:
-        if action == "info":
+        if action in ("info", self.name, self.PREFIX):
             return self.info()
-        with self.lifecycle_lock:
-            if action == "start":
-                return self._open()
-            if action == "config":
-                return self._configure(args)
-            if action == "stop":
-                return self.stop()
-            if action in (self.name, self.PREFIX):
-                return self.info()
-            raise ValueError(f"Unsupported {self.name} action: {action}")
+        if action == "stop":
+            return self.stop()
+        if action == "config":
+            return self._apply(args)
+        if action == "start":
+            try:
+                return self._apply(None)
+            except ValueError as exc:
+                return {"state": "error", "error": str(exc)}
+        raise ValueError(f"Unsupported {self.name} action: {action}")

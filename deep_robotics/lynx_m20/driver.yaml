@@ -7,11 +7,10 @@ image_name: deep-robotics-lynx-m20
 port: 15716
 mcp_url: "http://localhost:15716/mcp"
 description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, native basic_server TCP/UDP control, and Standard/Pro capability isolation"
-# inspection_camera is intentionally absent from the static list: Pro opt-in only.
 build_context_extras:
   - ../../common
-# The marketplace lists the default Standard configuration. Pro-only tools
-# and optional payloads are discovered at runtime via tools/list.
+# Keep this marketplace list in sync with config.yaml's default Standard model.
+# Pro-only odometry, navigation and optional payloads are discovered via tools/list.
 cards:
   - { name: state,                 type: sensor }
   - { name: imu,                   type: sensor }

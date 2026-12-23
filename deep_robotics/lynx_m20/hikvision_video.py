@@ -152,19 +152,19 @@ class Video:
                 except ProcessLookupError:
                     pass
                 try:
-                    self.process.wait(timeout=1)
+                    self.process.wait(timeout=0.75)
                 except subprocess.TimeoutExpired:
                     try:
                         self.process.kill()
                     except ProcessLookupError:
                         pass
                     try:
-                        self.process.wait(timeout=1)
+                        self.process.wait(timeout=0.75)
                     except subprocess.TimeoutExpired:
                         raise RuntimeError("RTSP decoder did not stop") from None
             reader = getattr(self, "reader", None)
             if reader and reader.ident is not None:
-                reader.join(timeout=1)
+                reader.join(timeout=0.75)
                 if reader.is_alive():
                     raise RuntimeError("RTSP reader did not stop")
         finally:

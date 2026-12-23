@@ -8,6 +8,9 @@ DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
 
 
 def test_service_has_explicit_hikvision_secrets():
+    dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
+    for module in ("camera", "client", "config", "video"):
+        assert f"hikvision_{module}.py" in dockerfile
     service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))[
         "deep-robotics-lynx-m20"
     ]
