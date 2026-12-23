@@ -171,6 +171,8 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 
 ## 配置
 
+侧栏切换 `state_url` 只更新关节反馈、模型和急停读数。关节运动和示教仍使用驱动启动时的部署地址。切换到其他控制器后，请核对读数来源与实际控制对象，切勿依据另一台设备的急停读数操作当前设备。新订阅启动失败时保留原地址。若旧连接清理失败，驱动上报错误并保留已切换的新地址。
+
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`joints`、`model` 和 `estop` 共用 `state_url`（在 `joints` 共享配置中留空或传入 `null` 保留当前地址，输入 `default` 恢复部署默认地址，切换后 `estop` 在收到新数据前显示为 `null`），`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
 `config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。传感器通过 WebSocket 只读订阅。示教卡通过 iNex 执行单臂模式切换与回放。里程计位姿与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。

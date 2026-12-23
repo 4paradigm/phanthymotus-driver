@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+from contextlib import ExitStack
 
 from common.vendor_runtime import tool
 from .feedback import FeedbackClient, ScopeFeedbackClient, positive_number, validate_url
@@ -117,7 +118,7 @@ class HeliosJoints:
                 msg.data = json.dumps(self.payload(), ensure_ascii=False, allow_nan=False)
                 publisher.publish(msg)
 
-    def _configure_state_url(self, value):
+    def _configure_state_url(self, value, staged, retired, *, start):
         if value is None:
             return
         if not isinstance(value, str):
@@ -128,15 +129,20 @@ class HeliosJoints:
         url = validate_url(self._default_url if value == "default" else value)
         if url == self.client.url:
             return
-        replacement = self._new_client(url)
-        scope_replacement = self._new_client(url, scope=True)
-        if self._on_state_url_change is not None:
-            self._on_state_url_change(url)
-        running = self._running
-        self._stop_feedback()
-        self.client, self.scope_client = replacement, scope_replacement
+        replacement = (self._new_client(url), self._new_client(url, scope=True))
+        running = self._running or start
         if running:
-            self._start_feedback()
+            for client in replacement:
+                staged.callback(client.stop)
+                client.start()
+        previous = (self.client, self.scope_client)
+        if self._on_state_url_change is not None:
+            previous += tuple(self._on_state_url_change(url, staged))
+        self.client, self.scope_client = replacement
+        self._running = running
+        staged.pop_all()
+        for client in reversed(previous):
+            retired.callback(client.stop)
 
     def dispatch(self, action, args):
         name = args.get("_tool_name", action)
@@ -153,15 +159,18 @@ class HeliosJoints:
                 return {"urdf": self._urdf, "display_name": "珞石 Helios-2.1"}
         if name != "joints":
             return None
+        if action in ("start", "config"):
+            # Join workers only after releasing both publishers' locks. ExitStack
+            # runs every stop even if a client fails, then propagates the failure.
+            with ExitStack() as retired, ExitStack() as staged, self._lock:
+                starting = action == "start"
+                self._configure_state_url(args.get("state_url"), staged, retired, start=starting)
+                if starting and not self._running:
+                    self._start_feedback()
+                return {"state": "running" if starting else "configured", "topic_out": self._topics}
         with self._lock:
             if action in ("info", "joints"):
                 return self.get_tools()[0]
-            if action in ("start", "config"):
-                if "state_url" in args:
-                    self._configure_state_url(args["state_url"])
-                if action == "start" and not self._running:
-                    self._start_feedback()
-                return {"state": "running" if action == "start" else "configured", "topic_out": self._topics}
             if action == "stop":
                 self._stop_feedback()
                 self._publish()  # Explicit idle + empty joints, never an invented zero pose.

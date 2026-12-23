@@ -137,23 +137,33 @@ def test_estop_canvas_stop_releases_ros_resources_and_can_restart(monkeypatch):
     second_node.destroy_node.assert_called_once_with()
 
 
-def test_estop_timer_can_publish_while_old_endpoint_stops():
+@pytest.mark.parametrize("slow_index", [0, 2])
+def test_shared_timers_can_publish_while_old_endpoint_stops(slow_index):
     stopping, release = threading.Event(), threading.Event()
-    old = Mock()
+    config = {"state_url": "ws://localhost/old"}
+    old = [Mock(url=config["state_url"]) for _ in range(5)]
 
     def slow_stop():
         stopping.set()
         release.wait(5)
 
-    old.stop.side_effect = slow_stop
-    card = HeliosEstop({}, clients=(old, Mock(), Mock()))
+    old[slow_index].stop.side_effect = slow_stop
+    card = HeliosEstop(config, clients=old[2:])
     card._publisher = Mock()
     card._message_type = SimpleNamespace
-    switch = threading.Thread(target=card.configure_state_url, args=("ws://localhost/next",))
+    joints = HeliosJoints(config, client=old[0], scope_client=old[1], on_state_url_change=card.configure_state_url)
+    bundle = DriverBundle([joints, card])
+    args = {"action": "config", "state_url": "ws://localhost/next"}
+    switch = threading.Thread(target=bundle.dispatch, args=("joints", args))
     switch.start()
     try:
         assert stopping.wait(2)
-        timer = threading.Thread(target=card._publish)
+        # The ROS executor runs both callbacks on one thread, in either order.
+        def tick():
+            joints._publish()
+            card._publish()
+
+        timer = threading.Thread(target=tick)
         timer.start()
         timer.join(1)
         assert not timer.is_alive()
@@ -162,6 +172,47 @@ def test_estop_timer_can_publish_while_old_endpoint_stops():
     finally:
         release.set()
         switch.join(2)
+    assert not switch.is_alive()
+    for client in old:
+        client.stop.assert_called_once()
+
+
+@pytest.mark.parametrize("failed_index", [0, 2])
+def test_cleanup_failure_keeps_shared_endpoint_and_attempts_every_stop(failed_index):
+    config = {"state_url": "ws://localhost/old"}
+    new = "ws://localhost/new"
+    old = [Mock(url=config["state_url"]) for _ in range(5)]
+    old[failed_index].stop.side_effect = RuntimeError("feedback worker did not stop")
+    card = HeliosEstop(config, clients=tuple(old[2:]))
+    joints = HeliosJoints(config, client=old[0], scope_client=old[1], on_state_url_change=card.configure_state_url)
+    with pytest.raises(RuntimeError, match="worker did not stop"):
+        joints.dispatch("config", {"_tool_name": "joints", "state_url": new})
+    assert joints.client.url == joints.scope_client.url == card._state_url == new
+    assert all(client.url == new for client in card._clients)
+    for client in old:
+        client.stop.assert_called_once()
+
+
+def test_failed_start_rolls_back_both_sources(monkeypatch):
+    config = {"state_url": "ws://localhost/old"}
+    old = [Mock(url=config["state_url"]) for _ in range(5)]
+    card = HeliosEstop(config, clients=tuple(old[2:]))
+    joints = HeliosJoints(config, client=old[0], scope_client=old[1], on_state_url_change=card.configure_state_url)
+    joints.start()
+    card.start()
+    replacements = [Mock() for _ in range(5)]
+    monkeypatch.setattr(joints, "_new_client", Mock(side_effect=replacements[:2]))
+    monkeypatch.setattr(card, "_new_clients", lambda url: tuple(replacements[2:]))
+    replacements[3].start.side_effect = RuntimeError("cannot start subscriber")
+    with pytest.raises(RuntimeError, match="cannot start subscriber"):
+        joints.dispatch("config", {"_tool_name": "joints", "state_url": "ws://localhost/new"})
+    assert [joints.client, joints.scope_client, *card._clients] == old
+    assert card._state_url == config["state_url"]
+    for client in old:
+        client.stop.assert_not_called()
+    for client in replacements[:4]:
+        client.stop.assert_called_once()
+    replacements[4].start.assert_not_called()
 
 
 @pytest.mark.parametrize("use_env_override", [False, True])

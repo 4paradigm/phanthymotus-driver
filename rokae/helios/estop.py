@@ -113,20 +113,20 @@ class HeliosEstop:
             stale_timeout_s=self._stale_timeout, **self._connection,
         )
 
-    def configure_state_url(self, url):
+    def configure_state_url(self, url, staged):
+        """Join the joints switch and return old clients for cleanup outside both locks."""
         with self._lock:
             if url == self._state_url:
-                return
-            previous = self._clients
-            self._clients = self._new_clients(url)
-            self._state_url = url
+                return ()
+            replacement = self._new_clients(url)
             if self._running:
-                for client in self._clients:
+                for client in replacement:
+                    staged.callback(client.stop)
                     client.start()
-                self._publish(force=True)
-        # The ROS executor must be able to publish while old sockets shut down.
-        for client in previous:
-            client.stop()
+            previous, self._clients = self._clients, replacement
+            self._state_url = url
+            self._last_state = None  # Publish the new source on the next timer tick.
+            return previous
 
     def get_tools(self):
         return [tool(
