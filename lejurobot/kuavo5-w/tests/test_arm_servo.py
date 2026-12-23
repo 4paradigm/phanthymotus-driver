@@ -376,6 +376,7 @@ def test_arm_card_preempts_arm_servo_via_bundle_dispatch(monkeypatch):
     bundle.spatial = types.SimpleNamespace(PREFIX='controlled_spatial')
     bundle.spatial_map = types.SimpleNamespace(PREFIX='spatial_map')
     bundle.ensure_live_discovery = lambda: None
+    bundle.boot_remote = types.SimpleNamespace(cancel=lambda reason: None)
     bundle._enabled = {'arm', 'arm_servo'}
     bundle._closing = False
 

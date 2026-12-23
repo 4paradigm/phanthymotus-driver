@@ -33,14 +33,15 @@ CARD_CONTROL_MODE = 3
 #   targets directly without inter-frame spline interpolation; 50 Hz (20 ms steps) cuts per-step delta
 #   from 0.05 rad (20 Hz) to 0.02 rad at 1.0 rad/s, while MAX_HZ=100 Hz leaves headroom for visual servoing.
 # - WATCHDOG_MS (400 ms, estimated): ~20 missed frames at 50 Hz before holding measured pose on stream stall.
-# - MAX_OBS_AGE_MS (600 ms, estimated): absorbs brief ROS 1/2 bridge scheduling jitter while rejecting stale sensors.
+# - MAX_OBS_AGE_MS (1000 ms): matches base_servo/head_servo (Orbbec Gemini 335L software D2C registration adds
+#   ~500 ms capture-to-publish latency on Kuavo 5-W, so upstream armnavi -> ik -> arm_servo reaches ~700-800 ms).
 # - MAX_COMMAND_TTL_MS (400 ms, estimated): caps upstream `ttl_ms` in both ControlSink and post-enable `_fresh()`.
 # - DEFAULT_MAX_SPEED_RAD_S (1.0 rad/s, estimated): nominal slew cap (~57 deg/s, well below vendor joint peak);
 #   `max_delta_per_step = max_speed_rad_s / expected_hz` enforces per-step rate, and `max_velocity = max_delta * MAX_HZ`.
 DEFAULT_EXPECTED_HZ = 50.0
 MAX_HZ = 100.0
 WATCHDOG_MS = 400
-MAX_OBS_AGE_MS = 600
+MAX_OBS_AGE_MS = 1000
 MAX_COMMAND_TTL_MS = 400
 DEFAULT_MAX_SPEED_RAD_S = 1.0
 BOUNDS_CACHE_TTL_S = 0.5
