@@ -82,9 +82,9 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 | `home_leg_lift` | `speed`、`confirm_move=true` | 升降回高度 0 |
 | `rotate_waist_absolute` / `rotate_waist_relative` | `angle`、`speed`、`confirm_move=true` | j4 绝对角度或相对偏移 |
 | `home_waist_yaw` | `speed`、`confirm_move=true` | j4 回 0° |
-| `request_stop` | 无 | 中断当前运动；终态由原动作的 ACP 回执报告 |
+| `request_stop` | 无 | 中断当前运动；终态由原动作的 ACP 回执报告。打断（`on_interrupt_all` / `on_interrupt_motion`）也调用它，没有在动时返回 `idle` |
 
-所有动作共用一个 `speed`，整数 5–30%，默认 10%。单次位移上限：`move_waist_*` 20°，其余预设 180°；按行程计算，例如偏航从 −150° 到 +60° 行程 210°，即使两端都在软限位内也会拒绝。每次运动都读取控制器 `robot/get_soft_limits(part=BODY)` 校验目标。运动超时按行程估算：`10 s + 2 × 行程 / (nominal_speed_deg_s × speed%)`，上限 `max_motion_timeout_s`（默认 300 s）；`nominal_speed_deg_s` 默认 20，需在真机实测 j4 速度后校准。以上参数都在 `config.yaml` 的 `waist` 段。
+所有动作共用一个 `speed`，整数 5–30%，默认 10%。单次位移上限：`move_waist_*` 20°，其余预设 180°；按行程计算，例如偏航从 −150° 到 +60° 行程 210°，即使两端都在软限位内也会拒绝。每次运动都读取控制器 `robot/get_soft_limits(part=BODY)` 校验目标。运动超时按行程估算：`10 s + 2 × 行程 / (nominal_speed_deg_s × speed%)`，上限 `max_motion_timeout_s`（默认 300 s）；`nominal_speed_deg_s` 默认 10（保守估计值，偏低只会让超时更宽松），需在真机实测 j4 速度后校准。以上参数都在 `config.yaml` 的 `waist` 段。
 
 腰部和 `arm_control` 使用同一个 `InexJointController`，进程内同一时间只持有一个 iNex 会话：手臂运动期间请求腰部动作会立即失败并说明会话被哪个部件占用，反之亦然。卡片同时声明 `x-resource: [arm, waist, leg]`，让 ACP 在排队层面就串行化两者。外部 HMI 客户端持有控制权时动作同样被拒绝，不抢占。
 

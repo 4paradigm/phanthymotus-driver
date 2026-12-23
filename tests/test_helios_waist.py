@@ -140,7 +140,12 @@ def test_schema_declares_shared_resources_speed_range_and_interrupt_hook(rig):
     speed = schema["properties"]["speed"]
     assert (speed["minimum"], speed["maximum"], speed["default"]) == (5, 30, 10)
     assert "preset_speed" not in schema["properties"]
+    # A barge-in fires only on_interrupt_all: without it the pending action is
+    # marked cancelled while the body keeps moving.
     assert schema["x-hooks"]["on_interrupt_motion"]["action"] == "request_stop"
+    assert schema["x-hooks"]["on_interrupt_all"]["action"] == "request_stop"
+    # motion budget + acquire + stop + lease release must fit Agent Core's wait.
+    assert schema["x-completion"]["timeout"] == rig.card.max_timeout + 100
     assert set(schema["x-completion"]["actions"]) == {
         "move_waist_absolute", "move_waist_relative", "set_leg_height", "home_leg_lift",
         "rotate_waist_absolute", "rotate_waist_relative", "home_waist_yaw", "power_on", "power_off"}
@@ -164,8 +169,9 @@ def test_targets_move_only_the_axes_each_action_owns(action, args, expected):
 
 def test_motion_timeout_scales_with_travel_and_speed_and_is_capped(rig):
     card = rig.card
-    assert card.motion_timeout(20, 10) == pytest.approx(10 + 2 * 20 / 2)
-    assert card.motion_timeout(180, 30) == pytest.approx(10 + 2 * 180 / 6)
+    # nominal_speed_deg_s defaults to a conservative 10 deg/s until measured.
+    assert card.motion_timeout(20, 10) == pytest.approx(10 + 2 * 20 / 1)
+    assert card.motion_timeout(180, 30) == pytest.approx(10 + 2 * 180 / 3)
     assert card.motion_timeout(180, 5) == card.max_timeout
 
 
@@ -193,6 +199,18 @@ def test_unacknowledged_release_after_success_keeps_the_action_completed(rig, ac
     assert status == "completed"
     assert "session/release" in payload["release_warning"]
     assert rig.control.calls[-1] == ("release", "body")
+
+
+def test_motion_that_settles_short_of_the_target_halts_and_is_an_error(rig, monkeypatch):
+    # The controller reports idle and still, with a motion id, but the body never
+    # reached the target: a motion that silently did not happen must not pass.
+    monkeypatch.setattr("rokae.helios.waist.SETTLE_S", 0.1)
+    rig.control.completion_feedback = lambda side: feedback(HOME, motion_id="m")
+    rig.call("rotate_waist_relative", angle=15, confirm_move=True)
+    status, payload = rig.result()
+    assert status == "error"
+    assert "stopped 15.00 deg from target" in payload["reason"]
+    assert ("stop",) in rig.control.calls and rig.control.calls[-1] == ("release", "body")
 
 
 def test_unconfirmed_release_of_a_lease_still_held_is_an_error(rig):

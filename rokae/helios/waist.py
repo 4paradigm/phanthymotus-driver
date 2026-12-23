@@ -15,8 +15,8 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 
-from .joint_move import (STATIONARY_SPEED_DEG_S, LeaseReleaseUnconfirmed, MotionNotSubmitted, completion_context,
-                         finite, post_completion)
+from .joint_move import (STATIONARY_SPEED_DEG_S, ActionId, LeaseReleaseUnconfirmed, MotionNotSubmitted,
+                         completion_context, finite, post_completion)
 
 
 TOOL_NAME = "waist"
@@ -38,13 +38,6 @@ MOTIONS = {
     "home_waist_yaw": ((), "preset", "腰部偏航 j4 回到 0°"),
 }
 POWER = {"power_on": True, "power_off": False}
-
-
-class WaistActionId(str):
-    """Opt in to the MCP handler's response_sent hook while serializing as a string."""
-
-    __slots__ = ()
-    response_mark = "helios_waist_action"
 
 
 class _Cancelled(RuntimeError):
@@ -91,7 +84,7 @@ class HeliosWaist:
         self.max_delta = {"joint": float(settings.get("max_delta_deg", 20)),
                           "preset": float(settings.get("preset_max_delta_deg", 180))}
         self.tolerance = float(settings.get("target_tolerance_deg", 1.0))
-        self.nominal_speed = float(settings.get("nominal_speed_deg_s", 20))
+        self.nominal_speed = float(settings.get("nominal_speed_deg_s", 10))
         self.max_timeout = float(settings.get("max_motion_timeout_s", 300))
         self.leg_zero = tuple(map(float, settings.get("leg_height_zero_deg", (-65.0, 130.0, -65.0))))
         self.leg_max = tuple(map(float, settings.get("leg_height_max_deg", (0.0, 0.0, 0.0))))
@@ -134,8 +127,15 @@ class HeliosWaist:
         # The body shares one iNex lease with the arm: ACP must serialise both.
         schema["x-resource"] = ["arm", "waist", "leg"]
         schema["x-is-dangerous"] = True
-        schema["x-completion"] = {"actions": [*MOTIONS, *POWER], "timeout": self.max_timeout + 60}
-        schema["x-hooks"] = {"on_interrupt_motion": {"action": "request_stop", "params": {}}}
+        # Worst case after the motion budget: acquire (~17 s) + stop (~30 s) +
+        # lease release (RELEASE_WAIT_S, 20 s). 100 s keeps the completion
+        # inside the window Agent Core waits for.
+        schema["x-completion"] = {"actions": [*MOTIONS, *POWER], "timeout": self.max_timeout + 100}
+        # A user barge-in fires only on_interrupt_all; on_interrupt_motion alone
+        # would mark the pending action cancelled while the body kept moving.
+        # request_stop is a no-op ({"state": "idle"}) when nothing is running.
+        stop = {"action": "request_stop", "params": {}}
+        schema["x-hooks"] = {"on_interrupt_motion": stop, "on_interrupt_all": dict(stop)}
         description = (f"Helios 四轴腰部：升降 j1–j3 与偏航 j4 的关节运动、升降高度、偏航旋转、回零、停止、上下电与只读状态。"
                        f"速度 {MIN_SPEED}–{self.max_speed}%（默认 {self.default_speed}%）；move_waist_* 单次最多 "
                        f"{self.max_delta['joint']:g}°，其余预设单次最多 {self.max_delta['preset']:g}°；目标须在控制器实时软限位内")
@@ -227,7 +227,7 @@ class HeliosWaist:
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-waist")
             job = {"action": action, "args": args, "cancel": threading.Event(), "sent": threading.Event(),
-                   "action_id": WaistActionId(f"rokae_helios_waist_{action}_{uuid4().hex}")}
+                   "action_id": ActionId(f"rokae_helios_waist_{action}_{uuid4().hex}")}
             self._job = job
             self._pool.submit(self._run, job, context)
         return {"state": "running", "action_id": job["action_id"]}

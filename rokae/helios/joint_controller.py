@@ -527,7 +527,7 @@ class InexSession:
             await self._native_command("cancel", (), lease=False)
             plan = await self._native_command("query", (), lease=False)
             if plan.get("queue_is_cleared") is not True:
-                raise RuntimeError("native iNex cancel accepted but selected arm queue was not confirmed empty")
+                raise RuntimeError(f"native iNex cancel accepted but the {self.side} queue was not confirmed empty")
         self.phase = self.task = None
         self.observed_running = False
 

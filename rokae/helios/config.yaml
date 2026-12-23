@@ -19,7 +19,10 @@ waist:
   max_delta_deg: 20             # move_waist_absolute / move_waist_relative, per request
   preset_max_delta_deg: 180     # leg height, yaw rotation and homing, per request
   target_tolerance_deg: 1.0
-  nominal_speed_deg_s: 20       # joint speed at 100%; motion timeout = 10 s + 2 x travel time
+  # Joint speed at 100%, an ESTIMATE until measured on the robot. It only sizes
+  # the motion timeout (10 s + 2 x travel time, capped below): too high and a
+  # legitimate slow move is halted mid-way, so err low.
+  nominal_speed_deg_s: 10
   max_motion_timeout_s: 300
   leg_height_zero_deg: [-65.0, 130.0, -65.0]   # height 0, j1..j3
   leg_height_max_deg: [0.0, 0.0, 0.0]          # height 100, j1..j3
