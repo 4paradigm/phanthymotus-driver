@@ -145,6 +145,103 @@ class ExistingCardExecutorTests(unittest.TestCase):
         self.assertEqual([action for action, _ in self.arm.calls], ["send", "stop"])
         self.assertEqual(len(self.hand.calls), 1)
 
+    def test_keypoints_adapt_to_size_and_preserve_stage_events(self):
+        executor = self.executor()
+        def path(distance):
+            start = dict.fromkeys(RIGHT_ARM, 0.)
+            frames = [{"phase":"approach", "q": {n:distance*i/100 for n in RIGHT_ARM}}
+                      for i in range(1,101)]
+            frames[-1]["event"] = "close"
+            return {"start":start,"frames":frames}
+        small=executor._selected(path(.05))
+        large=executor._selected(path(.5))
+        self.assertEqual(len(small),1)
+        self.assertEqual(len(large), 2)
+        slow = path(.5)
+        slow["speed_rad_s"] = .1
+        self.assertEqual(len(executor._selected(slow)), 3)
+        self.assertEqual(large[-1][1]["event"],"close")
+        self.assertEqual(large[-1][0],99)
+
+    def test_path_bend_and_shortcut_collision_preserve_intermediate_goal(self):
+        from types import SimpleNamespace
+        start=dict.fromkeys(RIGHT_ARM,0.)
+        mid=dict(start); mid[RIGHT_ARM[1]]=.04
+        end=dict(start); end[RIGHT_ARM[0]]=.05
+        frames=[{"phase":"approach","q":mid},{"phase":"approach","q":end}]
+        executor=self.executor()
+        self.assertEqual(len(executor._selected({"start":start,"frames":frames})),2)
+        mid[RIGHT_ARM[1]]=.005
+        executor.checker=SimpleNamespace(path=lambda a,b,**kw: {"clear": not (a==start and b==end)})
+        self.assertEqual(len(executor._selected({"start":start,"frames":frames})),2)
+
+    def test_keypoints_preserve_joint_reversal_and_waypoint_boundary(self):
+        executor = self.executor()
+        start = dict.fromkeys(RIGHT_ARM, 0.)
+        frames = []
+        for position, waypoint in ((.08, "entry"), (.02, "entry"),
+                                   (.09, "entry"), (.10, "exit")):
+            q = dict(start)
+            q[RIGHT_ARM[0]] = position
+            frames.append({"phase": "approach", "waypoint": waypoint, "q": q})
+        selected = executor._selected({"start": start, "frames": frames})
+        self.assertEqual([index for index, _ in selected], [0, 1, 2, 3])
+
+    def test_motion_windows_scale_with_distance_and_wait_for_feedback(self):
+        executor = self.executor()
+        start = dict.fromkeys(RIGHT_ARM, 0.)
+        frames = []
+        for distance in (.025, .20):
+            frames.append({"phase": "approach", "q": dict.fromkeys(RIGHT_ARM, distance)})
+        plan = {"start": start, "frames": frames, "speed_rad_s": .25}
+        # Keep both points mandatory while testing the dispatch contract.
+        frames[0]["waypoint"] = "entry"
+        frames[1]["waypoint"] = "approach"
+        pending = []
+        def dispatch(action, args):
+            self.arm.calls.append((action, deepcopy(args)))
+            if action == "stop":
+                return {"state": "idle"}
+            pending[:] = args["left"] + args["right"]
+            return {"state": "published"}
+        def wait(cancel, seconds):
+            self.feedback["position"] = list(pending)
+            return cancel.is_set()
+        self.arm.dispatch = dispatch
+        executor.wait = wait
+        result = executor.run(plan, threading.Event())
+        self.assertEqual(result["state"], "execution_completed")
+        self.assertEqual(result["reached_keypoints"], 2)
+        durations = [args["duration_ms"] for _, args in self.arm.calls]
+        self.assertEqual(durations[:2], [200, 100])
+        self.assertTrue(700 <= durations[2] <= 701)
+
+    def test_stalled_intermediate_keypoint_blocks_next_target(self):
+        self.config["keypoint_max_delta_rad"] = .2
+        executor = self.executor()
+        time_s = [0.]
+        executor.clock = lambda: time_s[0]
+        def wait(cancel, seconds):
+            time_s[0] += seconds
+            return cancel.is_set()
+        executor.wait = wait
+        def dispatch(action, args):
+            self.arm.calls.append((action, deepcopy(args)))
+            return {"state": "idle" if action == "stop" else "published"}
+        self.arm.dispatch = dispatch
+        plan = trajectory()
+        plan["frames"][0]["q"] = dict.fromkeys(RIGHT_ARM, .1)
+        plan["frames"][1]["phase"] = "approach"
+        plan["frames"][1]["q"] = dict.fromkeys(RIGHT_ARM, .35)
+        plan["frames"][1]["event"] = None
+        plan["frames"].insert(1, {"phase": "approach", "q": dict.fromkeys(RIGHT_ARM, .2)})
+        result = executor.run(plan, threading.Event())
+        self.assertEqual(result["state"], "execution_failed")
+        self.assertEqual(result["reached_keypoints"], 0)
+        self.assertTrue(result["software_stop_confirmed"])
+        self.assertTrue(all(args["right"][0] <= .2 for action, args in self.arm.calls if action == "send"))
+        self.assertEqual(len(self.hand.calls), 1)
+
     def test_mode_and_measured_hand_profiles_gate_execution(self):
         with self.assertRaisesRegex(RuntimeError, "mc_mode"):
             self.executor(mode=FakeMode(False)).run(trajectory(), threading.Event())

@@ -30,15 +30,15 @@ class StagedTests(unittest.TestCase):
                                       clock=lambda:self.now,wait=wait)
         self.args={"left":[0.]*7,"right":[.05]+[0.]*6,"duration_ms":200}
 
-    def test_stages_are_bounded_and_left_targets_stay_fixed(self):
+    def test_small_move_sends_one_target_and_left_stays_fixed(self):
         result=self.output.dispatch("send",self.args)
         self.assertEqual(result["state"],"published")
-        self.assertGreater(len(self.calls),2)
+        self.assertEqual(len(self.calls),1)
         previous=0.
         for action,args in self.calls:
             self.assertEqual(action,"send")
             self.assertEqual(args["left"],[0.]*7)
-            self.assertLessEqual(abs(args["right"][0]-previous),.010001)
+            self.assertLessEqual(abs(args["right"][0]-previous),.100001)
             previous=args["right"][0]
         self.assertAlmostEqual(previous,.05)
         self.assertEqual(self.output.status()["completed_stages"],len(self.calls))

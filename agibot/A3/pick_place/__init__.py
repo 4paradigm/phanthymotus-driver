@@ -56,7 +56,7 @@ class PickPlacePlugin:
             "arm_test_preview": ([], "Read-only current pose or optional right-joint delta preview; no commands"),
             "arm_test_hold": (["confirm"], "Supervised 200 ms current-pose send; physical motion interface"),
             "arm_test_move": (["confirm", "test_joint", "delta_rad"], "Supervised bounded right joint increment, max 0.1 rad"),
-            "arm_test_smooth": (["confirm", "test_joint", "delta_rad"], "Staged joint goals through existing arm_control; hardware action"),
+            "arm_test_smooth": (["confirm", "test_joint", "delta_rad"], "Single joint target through arm_control with feedback check; hardware action"),
             "arm_test_status": ([], "Read empty-hand test receipt; not physical completion"),
             "arm_test_stop": ([], "Stop the stream owned by this card"),
             "arm_test_reset": ([], "Reset stopped test state without motion"),
@@ -435,7 +435,8 @@ class PickPlacePlugin:
                 from .composed import ExistingCardExecutor
                 executor = ExistingCardExecutor(
                     self.arm_control, self.hand_control, self.mode_control,
-                    self._joint_feedback, config=self.config)
+                    self._joint_feedback, config=self.config,
+                    checker=self.offline_session.runner.checker)
                 self.cancel_event = threading.Event()
                 self.task = {"ok": True, "state": "executing", "result": "accepted",
                              "control_state": "starting", "phase": "accepted",

@@ -35,9 +35,9 @@ class StagedArmOutput:
         stage_ms = args["duration_ms"]
         if type(stage_ms) is not int or not 100 <= stage_ms <= 1000:
             raise ValueError("DURATION_100_TO_1000_MS")
-        # Quintic easing sampled at stage boundaries. Bound each goal increment
-        # to 0.01 rad; actual card-call latency is measured, not assumed zero.
-        count = max(2, math.ceil(1.875 * distance / .01))
+        # Small arm tests send a single target. ArmCardProbe limits the
+        # interval between separate attempts using a monotonic clock.
+        count = 1
         with self.lock:
             self.receipt = {"state": "running", "stages": count,
                             "completed_stages": 0, "arm_calls": 0, "attempted_arm_calls": 0,
@@ -55,9 +55,7 @@ class StagedArmOutput:
                 error = max(abs(measured[n] - previous[n]) for n in ARM_NAMES)
                 if error > .03:
                     raise ValueError("TRACKING_ERROR")
-                u = index / count
-                fraction = 10*u**3 - 15*u**4 + 6*u**5
-                goal = {n: start[n] + (target[n]-start[n])*fraction for n in ARM_NAMES}
+                goal = dict(target)
                 started = self.clock()
                 if last_call is not None:
                     self.receipt["max_call_start_gap_s"] = max(
