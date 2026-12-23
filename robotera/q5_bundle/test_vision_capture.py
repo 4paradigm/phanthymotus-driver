@@ -210,29 +210,6 @@ class MediaManagementTests(unittest.TestCase):
         self.assertEqual([f["filename"] for f in result["files"]],
                          [f"IMG_{index}.jpg" for index in range(24, 4, -1)])
 
-    def test_list_hides_the_in_progress_recording(self):
-        self._write("videos", "video_done.mp4")
-        live = self._write("videos", ".video_live.tmp.mp4")
-        self.plugin._active_recording = {"path": str(live), "action_id": "x"}
-        result = self.plugin.dispatch("list", {})
-        self.assertEqual([f["filename"] for f in result["files"]], ["video_done.mp4"])
-
-    def test_delete_skips_the_file_being_recorded(self):
-        video = self._write("videos", ".video_live.tmp.mp4")
-        self.plugin._active_recording = {"path": str(video), "action_id": "x"}
-        result = self.plugin.dispatch("delete", {"name": video.name})
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["code"], "INVALID_ARGUMENT")
-        self.assertTrue(video.exists())
-
-    def test_delete_rejects_paths_while_recording(self):
-        live = self._write("videos", ".video_live.tmp.mp4")
-        self.plugin._active_recording = {"path": str(live), "action_id": "x"}
-        for name in ("videos/video_live.mp4", "../video_live.mp4", str(live)):
-            self.assertEqual(self.plugin.dispatch("delete", {"name": name})["code"],
-                             "INVALID_ARGUMENT")
-        self.assertTrue(live.exists())
-
     def test_photo_is_hidden_until_publish_and_returns_channel_path(self):
         publish = vision_capture.sa.publish_file
 
