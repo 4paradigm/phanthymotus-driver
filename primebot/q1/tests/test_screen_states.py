@@ -1,5 +1,7 @@
 """A3-style state events on screen_media, with a fake clock and no robot."""
+import os
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from . import test_speech_face as speech
@@ -25,6 +27,41 @@ class ScreenStatesTest(unittest.TestCase):
 
     def fixture(self, **overrides):
         return speech.SpeechFaceTest.fixture(self, {"effects": {**EFFECTS, **overrides}})
+
+    def test_builtin_defaults_loop_for_speech_and_error_without_repeat(self):
+        config = {"effects": {"on_speaking": {}, "on_error": {}}}
+        with patch.dict(os.environ, Q1_SCREEN_EFFECTS="builtin", Q1_SCREEN_MODE=""):
+            media = speech.ScreenMediaCard.from_config(93, config)
+        self.addCleanup(media.stop)
+        self.assertIsNone(media.screen.speech_error)
+        self.assertEqual(set(media.get_tool()["inputSchema"]["x-hooks"]), {*EFFECTS, "on_idle"})
+        for name in ("on_speaking", "on_error"):
+            binding = media.screen.speech_effect.effects[name]
+            self.assert_emotion(speech.playback_spec(*binding), EFFECTS[name]["emotion"], 0)
+
+    def test_builtin_preset_never_replaces_invalid_explicit_repeats(self):
+        config = {"effects": {"on_speaking": {"repeat": "0"}, "on_error": {"repeat": 1}}}
+        with patch.dict(os.environ, Q1_SCREEN_EFFECTS="builtin", Q1_SCREEN_MODE=""), patch("builtins.print") as log:
+            media = speech.ScreenMediaCard.from_config(93, config)
+        self.addCleanup(media.stop)
+        self.assertEqual(set(media.screen.speech_effect.effects), {"on_kws_wakeup", "on_hearing", "on_thinking"})
+        for name in ("on_speaking", "on_error"):
+            self.assertIn(f"{name}.repeat", media.screen.speech_error)
+            self.assertIn(f"{name}.repeat", str(log.call_args_list))
+
+    def test_bad_repeat_reports_at_startup_without_disabling_other_visuals(self):
+        for name, repeat in (("on_error", 1), ("on_speaking", 2), ("on_hearing", False)):
+            with self.subTest(name=name), patch("builtins.print") as log:
+                f = self.fixture(**{name: {"e_path": "/private/face.mp4", "repeat": repeat}})
+                warning = f.info()["config_error"]
+                self.assertIn(f"screen_media.effects.{name}.repeat", warning)
+                self.assertNotIn("/private/", warning)
+                self.assertIn(warning, str(log.call_args_list))
+                self.assertIn("on_thinking", f.media.get_tool()["inputSchema"]["x-hooks"])
+                self.assertFalse(hook(f, name)["request_sent"])
+                self.assertTrue(hook(f, "on_thinking")["accepted"])
+                self.assert_emotion(f.playbacks[-1], "thinking", 0)
+                self.assertTrue(f.media.dispatch("play_video", {"path": "/opt/test.mp4"})["accepted"])
 
     def test_invalid_hooks_return_errors_without_changing_the_display(self):
         f = self.fixture()

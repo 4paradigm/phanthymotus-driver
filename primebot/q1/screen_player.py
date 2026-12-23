@@ -61,8 +61,8 @@ BUILTIN_EFFECTS = {
 }
 
 
-def effect_requests(config):
-    """Compile A3-style bindings to Q1 built-ins or robot-local MP4s."""
+def effect_requests(config, *, repeat_errors=None):
+    """Validate strictly, or collect bad repeat settings and omit those visuals."""
     config = {} if config is None else config
     if not isinstance(config, dict):
         raise ValueError("screen_media 配置必须为字典")
@@ -87,11 +87,17 @@ def effect_requests(config):
             if not preset:
                 continue
             emotion = default_emotion
-        repeat = loop_count(repeat)
-        if hook == "on_speaking" and repeat != 0:
-            raise ValueError("说话表情 repeat 必须为 0（持续循环至语音结束）")
-        if hook == "on_error" and repeat != 0:
-            raise ValueError("on_error 的 repeat 必须为 0（循环播放，由三秒定时器结束）")
+        try:
+            if hook in ("on_speaking", "on_error") and (type(repeat) is not int or repeat != 0):
+                end = "语音结束" if hook == "on_speaking" else "三秒报错定时器结束"
+                raise ValueError(f"必须为整数 0（循环播放至{end}）")
+            repeat = loop_count(repeat)
+        except ValueError as exc:
+            message = f"screen_media.effects.{hook}.repeat {exc}"
+            if repeat_errors is None:
+                raise ValueError(message) from exc
+            repeat_errors.append(f"{message}，已禁用该状态的画面")
+            continue
         binding = ("play_video", {"path": path, "loop_count": repeat}) if path else (
             "play_effect", {"emotion": emotion, "loop_count": repeat})
         playback_spec(*binding)
@@ -220,15 +226,22 @@ class ScreenPlayer:
         self.speech_error = None
         ctx = multiprocessing.get_context("spawn")
         active_since = None
+        repeat_errors = []
         try:
-            requests = effect_requests(config)
+            requests = effect_requests(config, repeat_errors=repeat_errors)
         except ValueError as exc:
+            # URL parsing errors can contain user-supplied media addresses.
+            print("[screen_media] 自动表情配置无效，已停用。请查看 info.speech_effect.config_error", flush=True)
             self.speech_error = str(exc)
         else:
             if requests is not None:
                 active_since = ctx.Value("d", 0.0)
                 self.speech_effect = SpeakingArbiter(self.lock, self.closed, self._hook_request, *requests,
                                                      active_since=active_since)
+        if repeat_errors:
+            warning = "；".join(repeat_errors)
+            print(f"[screen_media] {warning}", flush=True)
+            self.speech_error = f"{warning}；{self.speech_error}" if self.speech_error else warning
 
         self.channel, self.child = ctx.Pipe()
         self.stopping = ctx.Event()
@@ -264,15 +277,17 @@ class ScreenPlayer:
                                        received_at=stamp)
 
     def stop(self):
-        if self.speech_effect is not None:
-            # As on A3, try to release our loop before tearing down the link.
-            # Do not wait for another screen operation or the usual reply timeout.
-            try:
-                self.speech_effect.stop_canvas(blocking=False, close=True,
-                                               reply_timeout=STOP_REPLY_TIMEOUT)
-            except Exception as exc:
-                print(f"[screen_media] speech release during shutdown failed: {type(exc).__name__}", flush=True)
         with self._boot_lock:
+            # Either plugin can be stopped first. Release the automatic loop
+            # once while the worker can still handle a reset request.
+            if self.stopping.is_set():
+                return
+            if self.speech_effect is not None:
+                try:
+                    self.speech_effect.stop_canvas(blocking=False, close=True,
+                                                   reply_timeout=STOP_REPLY_TIMEOUT)
+                except Exception as exc:
+                    print(f"[screen_media] speech release during shutdown failed: {type(exc).__name__}", flush=True)
             self.closed.set()
             self.stopping.set()
         if self.listener is not None:
@@ -396,7 +411,7 @@ class ScreenPlayer:
                         if field in live:
                             result[field] = live[field]
             elif prepare is not None and action == "play_video":
-                # Leave room in Core's 20 s workbench call for the 10 s preparation budget.
+                # Bound the vendor reply separately from the 10 s MP4 preparation budget.
                 result = self._request(action, args, reply_timeout=CALL_TIMEOUT + 2)
             else:
                 result = self._request(action, args)

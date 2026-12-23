@@ -59,8 +59,10 @@ class ExpressionCard:
         self.screen.start()
 
     def stop(self):
-        # ScreenMediaCard owns the worker and releases active effects before shutdown.
+        # Bundle shutdown also runs when only expression is loaded. Canvas
+        # stop goes through dispatch() and leaves the shared worker running.
         self.closed.set()
+        self.screen.stop()
 
     def dispatch(self, action, args):
         if action in ("start", "stop"):

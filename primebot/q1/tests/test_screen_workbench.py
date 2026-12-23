@@ -13,10 +13,25 @@ PAGE = Path(__file__).resolve().parents[1] / "screen_media.html"
 HOST = """
 <meta charset="utf-8"><title>RUNNING</title>
 <script>
+  const trace = [];
+  let fixture = '';
   onload = () => {
     const channel = new MessageChannel();
     channel.port1.onmessage = ({data}) => {
       if (JSON.stringify(data).length > 40000) throw Error('request too large');
+      const {action, action_id} = data.args;
+      trace.push({action, action_id, time:performance.now()});
+      if (fixture) {
+        const reply = result => channel.port1.postMessage({id:data.id, result});
+        const queued = {state:'pending', action_id:'screen-22'};
+        if (action !== 'info') reply(queued);
+        else if (fixture === 'stall') return;
+        else if (fixture === 'mismatch') reply({state:'accepted', action_id:'other', request_id:77});
+        else if (trace.length === 2) reply(queued);
+        else if (fixture === 'failed') reply({state:'rejected', message:'Fixture rejected',response_code:5});
+        else reply({state:'accepted', accepted:true, action_id:'screen-22', request_id:88, response_code:0});
+        return;
+      }
       if (data.args.action==='reset') {
         const last_request = {card:'screen_media',action:'draw',state:'rejected',
           request_id:66,response_code:5,response_status:2,response_reason:38,message:'Fixture rejection'};
@@ -36,15 +51,21 @@ CHECK = """
 <script>
 (async () => {
   function check(ok, detail) { if (!ok) throw Error(detail); }
-  async function result() {
+  async function finished() {
     while ($('info').disabled) await new Promise(resolve => setTimeout(resolve, 20));
-    return JSON.parse($('status').textContent);
+    return $('status').textContent;
+  }
+  async function result() {
+    return JSON.parse(await finished());
   }
   async function select(blob) {
     const dt = new DataTransfer();
     dt.items.add(new File([blob], 'local.jpg', {type:'image/jpeg'}));
     $('file').files = dt.files;
-    await $('file').onchange();
+    // Blob decoding runs outside Chrome's virtual clock. Keep it from
+    // jumping straight to the budget deadline while waiting for onload.
+    const tick = setInterval(() => {}, 50);
+    try { await $('file').onchange(); } finally { clearInterval(tick); }
   }
   function sample(width, height, noisy=false) {
     const canvas = document.createElement('canvas');
@@ -81,7 +102,20 @@ CHECK = """
   $('send').click();
   const image = await result();
   check(image.action==='show_drawing' && image.image_base64===$('picture').src.split(',')[1], 'preview');
+  check(image._screen_poll===true, 'manual image submission');
   check(image.duration_sec===(expected?7:undefined) && !('animate' in image), 'image args');
+  if (expected) {
+    trace.length = 0;
+    fixture = 'accepted';
+    $('send').click();
+    $('send').click();
+    const reply = await finished();
+    check(reply.includes('#88') && reply.includes('code=0') && reply.includes('请目视确认'), 'final receipt');
+    check(trace.length===3 && trace[0].action==='show_drawing' &&
+      trace.slice(1).every((v,i) => v.action==='info' && v.action_id==='screen-22' &&
+                                    v.time-trace[i].time>=395), 'image poll sequence');
+    fixture = '';
+  }
   for (const bad of ['not an image',new Uint8Array(2097153),sample(2001,2000)]) {
     await select(bad);
     check($('send').disabled && $('picture').hidden, 'invalid image retained');
@@ -90,17 +124,43 @@ CHECK = """
   if (expected) {
     for (const seconds of [0,1.5,11]) {
       $('duration').value = seconds;
+      const count = trace.length;
       $('send').click();
-      check((await result()).action==='show_drawing', 'invalid duration sent');
+      check(!$('info').disabled && trace.length===count, 'invalid duration sent');
     }
     $('duration').value = 7;
   }
   $('send').click();
   const draw = await result();
   check(draw.action==='draw' && draw.drawing===draft, 'drawing changed');
+  check(draw._screen_poll===true, 'manual drawing submission');
   check(draw.duration_sec===(expected?7:undefined) && draw.animate===(expected?true:undefined), 'draw args');
+  if (expected) {
+    trace.length = 0;
+    fixture = 'failed';
+    $('send').click();
+    const failure = await finished();
+    check(failure.includes('Fixture rejected') && failure.includes('code=5'), 'terminal error');
+    check(trace.length===3 && trace[0].action==='draw' &&
+      trace.slice(1).every(v => v.action==='info' && v.action_id==='screen-22'), 'draw poll sequence');
+    fixture = 'mismatch';
+    $('send').click();
+    check((await finished()).includes('编号不匹配'), 'unrelated receipt');
+    trace.length = 0;
+    fixture = 'stall';
+    $('send').click();
+    const timeout = await finished();
+    check(timeout.includes('结果未知') && timeout.includes('未自动重发'), 'unknown outcome');
+    const elapsed = performance.now()-trace[0].time;
+    check(elapsed>=29900 && elapsed<=30100 && trace.length===2, 'bounded poll deadline');
+    fixture = 'accepted';
+    $('info').click();
+    check((await finished()).includes('#88') && trace[2].action==='info' &&
+      trace[2].action_id==='screen-22', 'manual lookup after timeout');
+    fixture = '';
+  }
   $('reset').click();
-  while ($('info').disabled) await new Promise(resolve => setTimeout(resolve, 20));
+  await finished();
   for (const text of ['Fixture rejection','#66','code=5','status=2','reason=38','当前状态为思考',
                       '唤醒、聆听、思考、说话、报错、空闲']) {
     check($('status').textContent.includes(text), 'missing reply details');

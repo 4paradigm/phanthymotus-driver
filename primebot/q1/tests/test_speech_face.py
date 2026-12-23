@@ -115,7 +115,7 @@ class SpeechFaceTest(unittest.TestCase):
             self.assertNotIn(internal, schema["x-action-params"])
         self.assertNotIn("effect", schema["properties"]["action"]["enum"])
         self.assertNotIn("effect", schema["x-action-params"])
-        self.assertNotIn("x-completion", schema)
+        self.assertTrue({"start", "stop", "effect", "info"}.isdisjoint(schema["x-completion"]["actions"]))
         self.assertEqual(schema["x-hooks"], {
             hook: {"action": "effect", "params": {"hook_id": hook}}
             for hook in ("on_speaking", "on_idle")

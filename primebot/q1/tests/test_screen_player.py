@@ -26,6 +26,7 @@ class ScreenPlayerContracts(unittest.TestCase):
         self.addCleanup(media.stop)
         process = Mock(pid=None)
         process.start.side_effect = lambda: setattr(process, "pid", 17)
+        process.is_alive.return_value = False
         with patch.object(player, "worker", process):
             expression.start()
             media.start()
@@ -33,9 +34,34 @@ class ScreenPlayerContracts(unittest.TestCase):
                 card.dispatch("start", {})
                 card.dispatch("stop", {})
             process.start.assert_called_once_with()
-            expression.stop()
             self.assertFalse(player.closed.is_set())
             process.join.assert_not_called()
+            expression.stop()
+            media.stop()
+            self.assertTrue(player.closed.is_set())
+            process.join.assert_called_once_with(timeout=3)
+            process.terminate.assert_not_called()
+
+    def test_either_plugin_can_release_a_loop_before_shared_shutdown(self):
+        from expression import ExpressionCard
+        from screen_media import ScreenMediaCard
+
+        for media_first in (True, False):
+            with self.subTest(media_first=media_first), patch.dict(os.environ, {}, clear=True):
+                config = {"effects": {"on_thinking": {"emotion": "thinking"}}}
+                media = ScreenMediaCard.from_config(93, config)
+                self.addCleanup(media.stop)
+                player = media.screen
+                expression = ExpressionCard(player)
+                player._request = Mock(return_value={"state": "accepted", "accepted": True})
+                media.dispatch("start", {})
+                media.dispatch("effect", {"hook_id": "on_thinking"})
+                player._request.reset_mock()
+                first, second = (media, expression) if media_first else (expression, media)
+                first.stop()
+                self.assertTrue(player.closed.is_set())
+                second.stop()
+                player._request.assert_called_once_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
 
     def test_builtin_preset_allows_individual_yaml_overrides(self):
         config = {"effects": {"on_kws_wakeup": {"emotion": "happy"},

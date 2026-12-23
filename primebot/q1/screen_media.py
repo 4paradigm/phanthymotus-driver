@@ -1,6 +1,7 @@
 """Render Q1 screen media for native image playback or a short local video."""
 import base64
 from collections import OrderedDict
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from ipaddress import IPv4Address
@@ -31,6 +32,13 @@ MAX_IMAGE_PIXELS = 4_000_000
 MAX_DRAWING_BYTES = 36_000
 FONT_PATH = "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"
 PROTOCOL = "motus.workbench/1"
+PREPARED_ACTIONS = ("show_text", "draw", "show_drawing", "show_image")
+SYNC_WAIT = 1.0
+HISTORY_SIZE = 16
+# Up to 10 s for preparation and 15 s for the native worker. Declare this
+# explicitly so Core does not estimate show_text as speech from its length.
+SUBMISSION_SECONDS = 25
+ACP_GRACE = 5
 
 
 def integer(value, lower, upper, label):
@@ -360,6 +368,17 @@ class TemporaryImages:
             thread.join()
 
 
+class ScreenAction(str):
+    """Only the first MCP reply carries this mark. Status queries use plain strings."""
+
+    response_mark = "q1_screen_submission"
+
+    def __new__(cls, future):
+        token = super().__new__(cls, "q1_screen_" + uuid.uuid4().hex)
+        token.future = future
+        return token
+
+
 class ScreenMediaCard:
     """Prepare the media under the same screen lock as manual and speaking effects."""
 
@@ -376,12 +395,14 @@ class ScreenMediaCard:
         self.font_path = config.get("font_path", FONT_PATH)
         self.mode = os.environ.get("Q1_SCREEN_MODE") or config.get("mode", "image")
         self.transfer = ScreenTransfer() if self.mode == "mp4" else None
+        self._history = OrderedDict()
+        self._history_lock = threading.Lock()
 
     def get_tool(self):
         from common.vendor_runtime import action_schema, tool
 
         actions = {
-            "info": ([], "查询屏幕服务、状态联动与本卡最近一次请求"),
+            "info": (["action_id"], "查询屏幕和联动状态，或按 action_id 查询一次提交"),
             "show_image": (["path"], "显示 Q1 本机图片或允许来源的 HTTP(S) 图片"),
             "play_video": (["path", "loop_count"], "播放 Q1 本机 MP4"),
             "show_text": (["text", "font_size", "color", "background"], "渲染并显示文字"),
@@ -393,6 +414,7 @@ class ScreenMediaCard:
             "stop": ([], "画布停止时关闭状态联动，保留手动显示内容"),
         }
         schema = action_schema(actions, {
+            "action_id": {"type": "string", "description": "可选，慢请求返回的提交编号"},
             "path": {"type": "string", "description": "Q1 本机绝对路径，图片也可使用已配置来源的 HTTP(S) URL"},
             "loop_count": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 1,
                            "description": "循环次数，0 为无限循环"},
@@ -411,6 +433,9 @@ class ScreenMediaCard:
                 '最多 200 个图元，[] 表示清空为背景色。')},
             "image_base64": {"type": "string", "description": "图片原始 Base64（不含 data: 前缀，解码后不超过 2 MiB）"},
         })
+        # ACP finishes when PlayEmotion answers, never on an assumed playback timer.
+        schema["x-completion"] = {"actions": list(PREPARED_ACTIONS), "timeout": SUBMISSION_SECONDS + ACP_GRACE,
+                                  "grace": ACP_GRACE}
         if self.transfer:
             schema["properties"]["duration_sec"] = {
                 "type": "integer", "minimum": 1, "maximum": 10, "default": 5,
@@ -419,7 +444,7 @@ class ScreenMediaCard:
                 "type": "boolean", "default": False, "description": "按绘制顺序逐笔播放图元"}
             schema["properties"]["path"]["description"] = (
                 "视频使用 Q1 本机 MP4 绝对路径。图片使用 /home/user/motus_screen/ 下的图片或允许来源的 URL")
-            for name in ("show_text", "draw", "show_drawing", "show_image"):
+            for name in PREPARED_ACTIONS:
                 schema["x-action-params"][name]["params"].append("duration_sec")
             schema["x-action-params"]["draw"]["params"].append("animate")
         # Core requires stop in the workbench contract. It releases hooks, not a drawing.
@@ -489,6 +514,71 @@ class ScreenMediaCard:
             raise RuntimeError("屏幕视频准备超时，未发送播放请求")
         return {"path": remote, "loop_count": 1}
 
+    @staticmethod
+    def _pending(token, action):
+        return {"state": "pending", "action_id": token, "requested_action": action, "busy": True,
+                "expected_duration_s": SUBMISSION_SECONDS,
+                "accepted": None, "request_sent": None, "playback_completed": None,
+                "message": "正在处理屏幕请求，请用 action_id 查询结果，勿重复提交"}
+
+    def _status(self, token):
+        with self._history_lock:
+            entry = self._history.get(token) if isinstance(token, str) else None
+        if entry is None:
+            raise ValueError("提交编号不存在或已过期")
+        action, future = entry
+        if not future.done():
+            return self._pending(str(token), action)
+        return {**future.result(), "action_id": str(token)}
+
+    def response_sent(self, token):
+        """Register the ACP callback only after the runtime writes the initial reply."""
+        if not isinstance(token, ScreenAction):
+            return
+        with self._history_lock:
+            future, token.future = token.future, None
+        if future is None:
+            return
+
+        def notify(done):
+            from common.snapshot_archive import acp_notify
+
+            result = done.result()
+            status = "completed" if result.get("accepted") is True else "error"
+            acp_notify(str(token), status, result, self.PREFIX, verify_ack=True)
+
+        future.add_done_callback(notify)
+
+    def _submit_media(self, action, args):
+        future = Future()
+
+        def submit():
+            # The existing nonblocking screen lock covers preparation and the
+            # single vendor request. A competing action returns busy, never queues.
+            try:
+                result = self.screen.submit("play_video" if self.transfer else "show_image", {}, self.PREFIX,
+                                            requested_action=action, prepare=lambda: self._prepare(action, args))
+            except Image.DecompressionBombError as exc:
+                result = {"state": "error", "accepted": False, "request_sent": False,
+                          "playback_completed": None, "message": str(exc)}
+            except Exception as exc:
+                print(f"[screen_media] submission failed: {type(exc).__name__}", flush=True)
+                result = {"state": "unknown", "accepted": None, "request_sent": None,
+                          "playback_completed": None, "message": "屏幕请求异常，结果未知，请勿重复提交"}
+            future.set_result({**result, "requested_action": action})
+
+        threading.Thread(target=submit, name="q1-screen-submit", daemon=False).start()
+        try:
+            return future.result(timeout=SYNC_WAIT)
+        except FutureTimeout:
+            token = ScreenAction(future)
+            with self._history_lock:
+                self._history[str(token)] = (action, future)
+                if len(self._history) > HISTORY_SIZE:
+                    self._history.popitem(last=False)
+            # The workbench calls MCP directly and never registers an ACP waiter.
+            return self._pending(str(token) if args.get("_screen_poll") is True else token, action)
+
     def dispatch(self, action, args):
         try:
             if action in ("start", "stop", "effect"):
@@ -496,14 +586,13 @@ class ScreenMediaCard:
             if action == "ui":
                 html = Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")
                 return {"protocol": PROTOCOL, "html": html.replace("__Q1_SCREEN_MODE__", "mp4" if self.transfer else "image")}
+            if action == "info" and args.get("action_id") not in (None, ""):
+                return self._status(args["action_id"])
             if action in ("info", "play_video", "reset"):
                 return self.screen.submit(action, args, self.PREFIX)
-            if action not in ("show_text", "draw", "show_drawing", "show_image"):
-                return None
-
-            result = self.screen.submit("play_video" if self.transfer else "show_image", {}, self.PREFIX,
-                                        requested_action=action, prepare=lambda: self._prepare(action, args))
-            return {**result, "requested_action": action}
+            if action in PREPARED_ACTIONS:
+                return self._submit_media(action, args)
+            return None
         except (ValueError, OSError, RuntimeError, Image.DecompressionBombError) as exc:
             return {"state": "error", "accepted": False, "request_sent": False,
                     "playback_completed": None, "message": str(exc)}

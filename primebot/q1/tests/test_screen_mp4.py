@@ -49,6 +49,8 @@ class ScreenMp4Tests(unittest.TestCase):
     def test_schema_workbench_and_direct_actions(self):
         schema = self.card.get_tool()["inputSchema"]
         actions = schema["x-action-params"]
+        self.assertEqual(set(schema["x-completion"]["actions"]), {"draw", "show_image", "show_drawing", "show_text"})
+        self.assertGreaterEqual(schema["x-completion"]["timeout"], 18)
         for name in ("draw", "show_image", "show_drawing", "show_text"):
             self.assertIn("duration_sec", actions[name]["params"])
         self.assertIn("animate", actions["draw"]["params"])
@@ -131,6 +133,69 @@ class ScreenMp4Tests(unittest.TestCase):
             self.screen._request.assert_not_called()
             start.assert_not_called()
 
+    def test_failed_submission_waits_for_mcp_reply_and_never_replays(self):
+        from common.vendor_runtime import DriverBundle, marked_strings
+        bundle = DriverBundle([self.card])
+        for outcome in ("error", "rejected", "unknown"):
+            release = threading.Event()
+
+            def prepare(*_):
+                release.wait(4)
+                if outcome == "error":
+                    raise RuntimeError("上传失败")
+                return {"path": "/home/user/motus_screen/demo.mp4", "loop_count": 1}
+
+            self.screen._request.reset_mock()
+            self.screen._request.return_value = {"state": outcome, "request_sent": True,
+                                                 "accepted": False if outcome == "rejected" else None,
+                                                 "playback_completed": None}
+            with self.subTest(outcome=outcome), patch.object(media, "SYNC_WAIT", .03), \
+                    patch.object(self.card, "_prepare", side_effect=prepare), \
+                    patch("common.snapshot_archive.acp_notify") as notify:
+                try:
+                    pending = bundle.dispatch("screen_media", {"action": "show_text", "text": "Q1"})
+                    spec = self.card.get_tool()["inputSchema"]["x-completion"]
+                    self.assertEqual(pending["expected_duration_s"] + spec["grace"], 30)
+                    token, = marked_strings(pending)
+                finally:
+                    release.set()
+                result = token.future.result(timeout=2)
+                self.assertEqual((result["state"], result["requested_action"]), (outcome, "show_text"))
+                self.assertIsNone(result["playback_completed"])
+                notify.assert_not_called()
+                bundle.action_response_sent(token)
+                bundle.action_response_sent(token)
+                notify.assert_called_once_with(str(token), "error", result, "screen_media", verify_ack=True)
+                self.assertEqual(self.screen._request.call_count, 0 if outcome == "error" else 1)
+
+    def test_workbench_polls_bounded_history_without_posting_acp(self):
+        from common.vendor_runtime import marked_strings
+        tokens = []
+        with patch.object(media, "HISTORY_SIZE", 1), patch.object(media, "SYNC_WAIT", .03):
+            for _ in range(2):
+                release = threading.Event()
+                with patch.object(self.card, "_prepare", side_effect=lambda *_: (
+                        release.wait(4) and {"path": "/opt/fixture.mp4"})):
+                    try:
+                        pending = self.card.dispatch("draw", {"drawing": "[]", "_screen_poll": True})
+                        tokens.append(pending["action_id"])
+                        self.assertFalse(marked_strings(pending))
+                        self.assertEqual(self.card.dispatch("info", pending)["state"], "pending")
+                    finally:
+                        release.set()
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        result = self.card.dispatch("info", pending)
+                        if result["state"] != "pending":
+                            break
+                        time.sleep(.01)
+                    self.assertTrue(result["accepted"])
+                    self.assertFalse(marked_strings(result))
+        self.assertNotEqual(*tokens)
+        for token in (tokens[0], "missing", []):
+            self.assertEqual(self.card.dispatch("info", {"action_id": token})["state"], "error")
+        self.assertEqual(self.screen._request.call_count, 2)
+
     def test_image_origin_and_size_limits(self):
         picture = media.render_drawing(DRAW, FONT)
         seen = []
@@ -198,6 +263,10 @@ class ScreenMp4Tests(unittest.TestCase):
                 (auth / name).touch()
             with patch.object(transfer, "AUTH", auth), patch.object(subprocess, "run", local_run):
                 reply = self.card.dispatch("draw", DRAW)
+                deadline = time.monotonic() + 12
+                while reply["state"] == "pending" and time.monotonic() < deadline:
+                    time.sleep(.05)
+                    reply = self.card.dispatch("info", {"action_id": reply["action_id"]})
                 self.card.stop()
             self.assertTrue(reply["accepted"], reply)
             self.screen._request.assert_called_once()

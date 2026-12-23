@@ -1,7 +1,7 @@
 """Offline screen-media contracts; no robot or vendor ROS installation required."""
 import base64
 from contextlib import nullcontext
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 import os
@@ -236,28 +236,36 @@ class ScreenMediaTests(unittest.TestCase):
             self.assertIsNone(result["playback_completed"])
             self.assertEqual(result["loop_count"],3)
 
-    def test_card_registration_and_workbench_contract(self):
-        from common.vendor_runtime import DriverBundle, make_handler
-        bundle = DriverBundle([self.expression, self.media])
-        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(lambda: bundle, "fixture", "fixture"))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
+    def _serve(self, handler):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, args=(.05,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def _mcp(self):
+        from common.vendor_runtime import DriverBundle, make_handler
+        bundle = DriverBundle([self.expression, self.media])
+        url = self._serve(make_handler(lambda: bundle, "fixture", "fixture"))
 
         def mcp(method, params):
             data = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
-            with urlopen(f"http://127.0.0.1:{server.server_port}/mcp", data=data, timeout=2) as response:
+            with urlopen(url + "/mcp", data=data, timeout=2) as response:
                 return json.load(response)["result"]
 
         def call(arguments):
             result = mcp("tools/call", {"name": "screen_media", "arguments": arguments})
             return json.loads(result["content"][0]["text"])
 
+        return mcp, call
+
+    def test_card_registration_and_workbench_contract(self):
+        mcp, call = self._mcp()
         definitions = {tool["name"]: tool for tool in mcp("tools/list", {})["tools"]}
         self.assertEqual(set(definitions), {"expression", "screen_media"})
         schema = definitions["screen_media"]["inputSchema"]
-        self.assertNotIn("x-completion", schema)
+        self.assertEqual(set(schema["x-completion"]["actions"]), {"show_text", "draw", "show_image", "show_drawing"})
+        self.assertIn("action_id", schema["x-action-params"]["info"]["params"])
         self.assertIn('points', schema['properties']['drawing']['description'])
         self.assertIn('radius', schema['properties']['drawing']['description'])
         spec = schema["x-workbench"]
@@ -274,6 +282,44 @@ class ScreenMediaTests(unittest.TestCase):
         docker = (Q1/"Dockerfile").read_text()
         for name in ("screen_media.py", "screen_media.html", "python3-pil", "fonts-wqy-microhei"):
             self.assertIn(name,docker)
+
+    def test_slow_submission_over_mcp_posts_one_correlated_acp_receipt(self):
+        posts, posted, release = [], threading.Event(), threading.Event()
+
+        class Core(BaseHTTPRequestHandler):
+            def do_POST(self):
+                event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                posts.append((self.path, event))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "action_id": event["action_id"]}).encode())
+                posted.set()
+
+        os.environ["AGENT_CORE_URL"] = self._serve(Core)
+        _, call = self._mcp()
+        reply = dict(self.screen._request.return_value, request_id=18)
+        self.screen._request.side_effect = lambda *_: reply if release.wait(5) else {}
+        try:
+            with patch("screen_media.SYNC_WAIT", .05):
+                pending = call({"action": "show_image", "path": "/opt/demo.png"})
+            token = pending["action_id"]
+            self.assertEqual(pending["state"], "pending")
+            self.assertIsNone(pending["accepted"])
+            self.assertEqual(call({"action": "info", "action_id": token}), pending)
+            self.assertEqual(call({"action": "reset"})["state"], "busy")
+            self.assertFalse(posts)
+        finally:
+            release.set()
+        self.assertTrue(posted.wait(4))
+        self.screen.last_request = {"action": "on_idle"}
+        self.assertEqual(call({"action": "info", "action_id": token}),
+                         dict(reply, action_id=token, requested_action="show_image"))
+        (path, event), = posts
+        self.assertEqual(path, "/api/acp/complete")
+        self.assertEqual((event["tool"], event["action_id"], event["status"]),
+                         ("screen_media", token, "completed"))
+        self.assertEqual(event["result"], dict(reply, requested_action="show_image"))
+        self.screen._request.assert_called_once()
 
     def run_worker(self, future, action="play_video", path="/opt/demo.mp4", events=None):
         spec_args = {"path": path, "loop_count": 3}

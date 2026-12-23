@@ -570,7 +570,7 @@ failure. The optional native speech subscriber uses the same DDS node.
 | `draw` | `drawing`, `background` | Render a JSON array string of graphical primitives |
 | `show_drawing` | `image_base64`, `background` | Decode a PNG/JPEG/WEBP/BMP image and fit it onto the display |
 | `reset` | — | Request calm, replacing the previous media |
-| `info` | — | Query service readiness, effect state and the last `screen_media` request |
+| `info` | optional `action_id` | Query a specific submission or, without an ID, service readiness, effects and the last request |
 | `ui` | — | Open the built-in Motus drawing workbench |
 
 The [official Q1 SDK service definition](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs/interaction/srv/PlayEmotion.srv)
@@ -595,6 +595,19 @@ The `info` action leaves the screen unchanged. `screen_media` tracks its own
 manual requests and automatic transitions. The original `expression` card
 retains its own status and input validation.
 
+For `show_text`, `draw`, `show_drawing` and `show_image`, the driver returns
+the service reply directly if it arrives within one second. Otherwise it
+returns `state: pending` with an `action_id`. Agent Core waits up to 30 seconds
+for an ACP event. `completed` means PlayEmotion accepted the request.
+Preparation failure, rejection or an unknown outcome reports `error` with the
+original result. No timeout replays the request.
+
+The drawing workbench polls `info` with that ID instead of using ACP. Other
+clients can do the same. The driver keeps the last 16 asynchronous submissions
+in memory so a later expression cannot overwrite their results. These IDs
+expire on driver restart. They are separate from the numeric `request_id`
+assigned when sending a request to the screen worker.
+
 ### Conversation effects (opt-in)
 
 Both deployments leave automatic expressions off by default. To try all six
@@ -605,8 +618,9 @@ configuration. Starting the container alone triggers no effect.
 Use `info.speech_effect` to check `enabled`, `active` (canvas started), `hooks`
 (bound events), `speaking` and `native_speech`. The `showing` field tracks the
 current request, including accepted and unknown results. Verify the physical
-screen separately. Invalid settings disable automatic effects and report
-`config_error`. Manual media controls remain available.
+screen separately. Invalid settings produce a startup warning and appear in
+`config_error`. A bad `repeat` disables just that visual. Other configuration
+errors can disable all automatic effects. Manual media controls remain available.
 
 | Core event | Typical source | Q1 builtin preset |
 | --- | --- | --- |
@@ -646,8 +660,8 @@ screen_media:
 - Choose one of `emotion` and `e_path` per enabled effect. A nonempty YAML
   selection overrides the preset for that event. The preset fills in empty
   entries, so leave `Q1_SCREEN_EFFECTS` unset to enable only selected events.
-- `repeat: 0` loops the animation and is required for `on_speaking` and
-  `on_error`. The error animation has its own three-second timer. For a
+- `repeat: 0` loops the animation. Both `on_speaking` and `on_error` default
+  to 0 and accept only that integer. The error animation has its own three-second timer. For a
   finite effect, set `duration_s` to the measured seconds per play, greater
   than 0 and at most 3600. The card schedules a return to idle at the later of half the total
   duration and 0.3 s before its estimated end. For the example this is 2.1 s.

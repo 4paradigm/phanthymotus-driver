@@ -252,13 +252,43 @@
     updateButtons();
   };
 
-  function call(action, args={}) {
+  const timeoutMessage = '响应超时，结果未知。未自动重发，请查询请求状态。';
+  let unresolvedId = null;
+
+  function call(action, args={}, timeoutMs=25000) {
     return new Promise((resolve,reject) => {
       const id = String(++serial);
-      const timeout = setTimeout(() => { pending.delete(id); reject(new Error('响应超时，未自动重发，请查询请求状态。')); }, 25000);
+      const request = {id,method:'call',args:{action,...args}};
+      if (JSON.stringify(request).length > 40000) throw new Error('工作台请求过大，请简化画面。');
+      const timeout = setTimeout(() => { pending.delete(id); reject(new Error(timeoutMessage)); }, timeoutMs);
       pending.set(id,{resolve,reject,timeout});
-      port.postMessage({id,method:'call',args:{action,...args}});
+      port.postMessage(request);
     });
+  }
+
+  async function submit(action, args) {
+    // The workbench receives one reply per call. Poll only this submission,
+    // never the most recent screen request (a speech hook can replace it).
+    if (action !== 'info') unresolvedId = null;
+    const drawing = action === 'draw' || action === 'show_drawing';
+    if (drawing) args = {...args, _screen_poll:true};
+    if (unresolvedId) args = {action_id:unresolvedId};
+    const deadline = performance.now() + 30000;
+    let result = await call(action, args);
+    if (drawing && result.state === 'pending') {
+      if (!result.action_id) throw new Error('缺少请求编号，结果未知。未自动重发。');
+      unresolvedId = result.action_id;
+    }
+    while (unresolvedId) {
+      if (result.action_id && result.action_id !== unresolvedId)
+        throw new Error('请求编号不匹配，结果未知。未自动重发。');
+      if (result.state !== 'pending') { unresolvedId = null; break; }
+      await new Promise(resolve => setTimeout(resolve, Math.min(400, deadline - performance.now())));
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new Error(timeoutMessage);
+      result = await call('info', {action_id:unresolvedId}, remaining);
+    }
+    return result;
   }
 
   async function run(action,args) {
@@ -267,7 +297,7 @@
     updateButtons();
     $('status').textContent = '请求处理中…';
     try {
-      const result = await call(action,args);
+      const result = await submit(action,args);
       const last = result.last_request;
       $('status').textContent = result.message || result.state || '已返回';
       const speech = result.speech_effect;

@@ -52,6 +52,27 @@ class ExpressionContracts(unittest.TestCase):
             self.assertFalse(card.dispatch(action, {})["request_sent"])
         card.screen._request.assert_not_called()
 
+    def test_expression_only_bundle_stops_its_worker_once(self):
+        from common.vendor_runtime import DriverBundle
+
+        card = self.card()
+        bundle = DriverBundle([card])
+        with patch.object(card.screen, "worker", pid=None) as worker:
+            worker.start.side_effect = lambda: setattr(worker, "pid", 17)
+            worker.is_alive.return_value = False
+            bundle.start_all()
+            card.dispatch("stop", {})
+            worker.join.assert_not_called()
+            bundle.stop_all()
+            bundle.stop_all()
+            worker.start.assert_called_once_with()
+            worker.join.assert_called_once_with(timeout=3)
+            worker.terminate.assert_not_called()
+        self.assertTrue(card.screen.stopping.is_set())
+        self.assertTrue(card.screen.channel.closed)
+        self.assertTrue(card.screen.child.closed)
+        card.screen._request.assert_not_called()
+
     def test_no_false_async_completion(self):
         card = self.card()
         schema = card.get_tool()["inputSchema"]
