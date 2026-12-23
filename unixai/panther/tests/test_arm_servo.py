@@ -61,6 +61,7 @@ class Rig:
                    dof=len(values), values=values, stamp_ms=self.ms(), obs_stamp_ms=self.ms(), ttl_ms=500)
         cmd.update(changes)
         self.card._inbox.put_nowait((cmd, self.now))
+        return cmd
 
     def tick(self, dt=.02):
         self.now += dt
@@ -134,7 +135,8 @@ def test_descriptor_and_measured_state_order(rig, side, lanes):
         assert (arm.name, arm.resource, arm.offset, arm.count, arm.unit) == (
             f"arm_{lane}", f"arm_{lane}", 9 * i, 8, "rad")
         assert (grip.name, grip.resource, grip.offset, grip.count, grip.unit) == (
-            f"gripper_{lane}", f"gripper_{lane}", 9 * i + 8, 1, "normalized")
+            f"gripper_{lane}", f"hand_{lane}", 9 * i + 8, 1, "normalized")
+        assert grip.resource in tool["inputSchema"]["x-resource"]
         assert (desc.lower[grip.offset], desc.upper[grip.offset]) == (0., 1.)
     assert list(desc.joint_names) == names
     if "r" in lanes:
@@ -238,6 +240,33 @@ def test_measured_takeover_chunk_smoothing_and_gripper_rate(rig, side):
     assert 1 < pub.publish.call_count < 10
 
 
+@pytest.mark.parametrize("raw,expected", [(1.12, 1.), (-.05, 0.), (1.25, 1.), (-.25, 0.)])
+def test_gripper_overshoot_is_clipped_without_mutating_input(rig, raw, expected):
+    rig.start()
+    cmd = rig.send(RIGHT + [raw])
+    rig.tick()
+    assert rig.card.info()["last_command"]["verdict"] == "applied"
+    assert rig.card._target == (*RIGHT, expected)
+    assert cmd["values"] == RIGHT + [raw]
+
+
+def test_both_grippers_are_clipped_independently(rig):
+    rig.start("both")
+    rig.send([*LEFT, -.05, *RIGHT, 1.12])
+    rig.tick()
+    assert rig.card._target == (*LEFT, 0., *RIGHT, 1.)
+
+
+@pytest.mark.parametrize("raw", [1.5, 1.251, -.251, float("nan")])
+def test_invalid_gripper_rejects_entire_command(rig, raw):
+    rig.start()
+    rig.send(RIGHT + [raw])
+    rig.tick()
+    assert rig.card.info()["last_command"]["verdict"] == "rejected"
+    assert rig.card._target is None
+    rig.dev._dual_arm_pub.publish.assert_not_called()
+
+
 def test_step_clamp_cannot_mask_raw_limit_and_old_observations(rig):
     rig.start()
     for i, (value, changes, verdict) in enumerate([
@@ -273,10 +302,25 @@ def test_expiry_freezes_even_an_all_zero_target(rig, kind):
     assert rig.dev._dual_arm_pub.publish.call_count == 2
 
 
-def test_clean_overflow_preserves_last_valid_stamp_and_never_fakes_stale_state(rig):
+def test_continuous_open_sentinel_keeps_feedback_fresh(rig):
+    rig.feedback(rf=.14)
+    rig.start()
+    for _ in range(32):  # 100 Hz for longer than the 300 ms freshness window.
+        rig.now += .01
+        rig.feedback(rf=-32.767)
+    stamp = rig.ms()
+    rig.tick()
+    rig.card._publish_state()
+    payload = rig.dev._bridge.publish.call_args.args[1]
+    assert payload["values"] == RIGHT + [0.]
+    assert payload["stamp_ms"] == stamp
+
+
+@pytest.mark.parametrize("closed", [.15, .6])
+def test_overflow_during_grasp_never_renews_closed_sample(rig, closed):
     card, pub = rig.card, rig.dev._bridge.publish
     card._samples.clear()
-    for rf, expected in [(-32.767, 0.), (-.1, 0.), (1.1, 1.), (.6, .6)]:
+    for rf, expected in [(-32.767, 0.), (-.1, 0.), (1.1, 1.), (closed, closed)]:
         rig.feedback(rf=rf)
         card._publish_state()
         assert pub.call_args.args[1]["values"][-1] == expected
@@ -284,7 +328,7 @@ def test_clean_overflow_preserves_last_valid_stamp_and_never_fakes_stale_state(r
     rig.now += .1
     rig.feedback(rf=-32.767)
     card._publish_state()
-    assert pub.call_args.args[1]["values"][-1] == .6
+    assert pub.call_args.args[1]["values"][-1] == closed
     assert pub.call_args.args[1]["stamp_ms"] == stamp
     pub.reset_mock()
     rig.now += .21
@@ -353,6 +397,13 @@ def test_explicit_commands_pause_only_on_conflicting_ownership(rig):
         assert dev.arm({"action": "move", "side": "right", "j0_deg": 5})["state"] == "queued"
     assert card.info()["state"] == "paused"
     assert "arm_control" in card.dispatch("resume", {})["error"]
+
+
+@pytest.mark.parametrize("topic", [None, ""])
+def test_blank_input_uses_default_vla_topic(rig, topic):
+    result = rig.card.dispatch("start", {"input_topic": topic})
+    assert result["state"] == "ready"
+    assert result["input_topic"] == rig.ctx.Process.call_args.kwargs["args"][0] == "/actucore/vla/cmd"
 
 
 def test_bundle_does_not_arm_and_input_is_isolated(rig, monkeypatch):

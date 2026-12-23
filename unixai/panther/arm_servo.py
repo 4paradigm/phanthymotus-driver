@@ -115,8 +115,9 @@ class ArmServoPlugin:
             for kind, axes, unit in (("arm", ARMS[side], "rad"),
                                      ("gripper", AXES[side][-1:], "normalized")):
                 name = f"{kind}_{side[0]}"
+                resource = f"hand_{side[0]}" if kind == "gripper" else name
                 groups.append({"name": name, "offset": len(names), "count": len(axes),
-                               "unit": unit, "resource": name})
+                               "unit": unit, "resource": resource})
                 names.extend(axes)
             bounds.extend(limits[j] for j in ARMS[side])
             bounds.append((0., 1.))
@@ -179,9 +180,11 @@ class ArmServoPlugin:
         index = msg.name.index(name) if name in msg.name else 0 if len(msg.position) == 1 else -1
         value = json_float(msg.position[index]) if 0 <= index < len(msg.position) else None
         if value is not None and math.isclose(value, -32.767, abs_tol=.001):
-            if side in self._samples:
-                return  # Do not renew an old measurement with another overflow.
-            value = 0.  # OmniPicker open-end sentinel at cold start.
+            prev = self._samples.get(side)
+            prev_val = prev[0] if prev is not None else None
+            if prev_val is not None and prev_val >= .15:
+                return  # A possible grasp must age out, not be reported as open.
+            value = 0.  # OmniPicker continuously emits this sentinel at full opening.
         if value is None or not -.1 <= value <= 1.1:
             value = None
         else:
@@ -356,14 +359,20 @@ class ArmServoPlugin:
             deadline = received + self._rate["watchdog_ms"] / 1000
             if deadline <= time.monotonic():
                 raise ValueError("input expired in receiver queue")
-            # ControlSink clamps *before* its hard-limit test. Never let a raw
-            # out-of-range request become legal merely because it was a big step.
+            # ControlSink clamps steps before checking limits. Reject raw URDF violations,
+            # but saturate small policy overshoots on the normalized gripper axes.
             d = self._sink.descriptor
             values = command.get("values") if isinstance(command, dict) else None
             if isinstance(values, (list, tuple)) and len(values) == d.dof:
-                for name, v, lo, hi in zip(d.joint_names, values, d.lower, d.upper):
-                    if not lo <= finite_number(v, name) <= hi:
+                command = {**command, "values": list(values)}
+                for i, name in enumerate(d.joint_names):
+                    value = finite_number(values[i], name)
+                    is_gripper = i % 9 == 8
+                    lo, hi = (-.25, 1.25) if is_gripper else (d.lower[i], d.upper[i])
+                    if not lo <= value <= hi:
                         raise ValueError(f"{name} outside [{lo}, {hi}]")
+                    if is_gripper:
+                        command["values"][i] = _clamp(value, 0., 1.)
             outcome = self._sink.submit(command)
             self._last_command = {"verdict": outcome.verdict.value, "reason": outcome.reason}
             if outcome.applied:
@@ -514,7 +523,7 @@ class ArmServoPlugin:
     def dispatch(self, action, args):
         try:
             if action == "start":
-                return self._start(args.get("input_topic", INPUT_TOPIC))
+                return self._start(args.get("input_topic") or INPUT_TOPIC)
             if action == "stop":
                 return self._stop()
             with self._lock:

@@ -210,6 +210,7 @@ Connect ActuCore VLA `control/joint` → `arm_servo` (default
 `/actucore/vla/cmd`) and `arm_servo` → VLA `state/joint`
 (`/<namespace>/panther/arm_servo/state`). Both are JSON strings on the
 isolated Agent Core domain. Only the driver writes robot-domain commands.
+`start` uses the default VLA topic if `input_topic` is omitted, null or empty.
 Use a `motus.control/1` `joint_position` policy with this **exact** layout:
 
 | `side` | DOF | Action and feedback order |
@@ -219,13 +220,17 @@ Use a `motus.control/1` `joint_position` policy with this **exact** layout:
 | `both` | 18 | left nine, then right nine |
 
 Arm angles are absolute radians; grippers are normalized (0 open, 1 closed).
+The `gripper_l` and `gripper_r` groups reserve `hand_l` and `hand_r`, respectively,
+matching the standalone gripper card.
 Choose `side` while stopped and reconnect the matching model before starting.
 The bundle starts **feedback only**. `state/joint` contains `names`, `values`
 and the oldest local Unix receipt `stamp_ms`, not a new timestamp on old data.
 It runs at 20 Hz during tracking and 5 Hz on standby or pause. Missing, invalid
 or stale (>300 ms) selected feedback skips publication; see `info.feedback`.
-OmniPicker readings in [-0.1, 1.1] are clipped to [0, 1]. The -32.767 sentinel
-holds the previous sample without extending its lifetime (initially open).
+OmniPicker readings in [-0.1, 1.1] are clipped to [0, 1]. At full opening the
+firmware continuously sends `-32.767`. Each such sample counts as a fresh 0
+if the previous value is missing or below 0.15. Otherwise the last reading
+keeps its original timestamp and expires after 300 ms.
 
 The card defaults to `dry_run: true`. Explicit `start(input_topic)` attaches the
 receiver. A dry run validates the stream but never switches controllers or
@@ -243,8 +248,10 @@ Send timestamped commands with `obs_stamp_ms`, `stamp_ms`, `ttl_ms`, `source`
 and increasing `seq` (15 Hz nominal, 30 Hz max). `max_obs_age_ms` defaults to
 1500 (configurable 300–5000). TTL, observation expiry or 300 ms silence holds
 the last position with zero target velocity. Fresh commands can resume after a
-watchdog hold, not after explicit pause. Raw out-of-bounds poses are rejected;
-the sink clamps large arm target changes to 30° per policy step. A separate
+watchdog hold, not after explicit pause. Raw arm targets must respect URDF limits.
+Only gripper targets may overshoot: values in [-0.25, 1.25] are clipped to [0, 1]
+before `ControlSink`; larger excursions or non-finite values reject the entire
+command. The sink limits arm target changes to 30° per policy step. A separate
 50 Hz tracker limits actual writes to 20°/s (at most the 30°/s arm ceiling)
 and 1.5 rad/s². Grippers slew at ≤2/s, with 0.02 deadband and ≥50 ms spacing.
 This is not collision protection or a hardware e-stop. Physical hold, controller
