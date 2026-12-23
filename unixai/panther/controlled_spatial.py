@@ -119,11 +119,17 @@ class ControlledSpatialPlugin:
         'start_mapping': ['map_name'], 'stop_mapping': [],
         'list_maps': [], 'load_map': ['map_name'], 'unload_map': [], 'delete_map': ['map_name'],
         'tag_place': ['name', 'description'], 'untag_place': ['name'], 'list_tags': [],
-        'navigate_to_tag': ['tag_name'], 'navigate_to_pose': ['x', 'y', 'yaw'],
+        'navigate_to_tag': ['tag_name', 'speed'], 'navigate_to_pose': ['x', 'y', 'yaw', 'speed'],
         'stop_nav': [], 'get_pose': [],
     }
 
     def __init__(self, config, namespace, executor):
+        self.max_speed = float(config.get('navigation_max_speed_mps', 0.4))
+        self.approach_speed = float(config.get('approach_speed_mps', 0.15))
+        self.approach_distance = float(config.get('approach_distance_m', 1.0))
+        if (not all(math.isfinite(v) for v in (self.max_speed, self.approach_speed, self.approach_distance))
+                or not 0.1 <= self.approach_speed <= self.max_speed or self.approach_distance < 0):
+            raise ValueError('Invalid navigation speed settings')
         self.config = config
         self.namespace = namespace
         self.executor = executor
@@ -167,11 +173,15 @@ class ControlledSpatialPlugin:
         self.last_error = ''
         self.stop_generation = 0
         self.base_device = None
+        self.speed_limit_pub = None
 
     def get_tool(self):
         props = {'action': {'type': 'string', 'enum': list(self.ACTION_PARAMS)},
                  **{key: {'type': 'string'} for key in ('map_name', 'name', 'tag_name', 'description')},
-                 **{key: {'type': 'number'} for key in ('x', 'y', 'yaw')}}
+                 **{key: {'type': 'number'} for key in ('x', 'y', 'yaw')},
+                 'speed': {'type': 'number', 'minimum': 0.1, 'maximum': self.max_speed,
+                           'description': (f'Optional speed in m/s (defaults to {self.max_speed:g}; '
+                                           'slows when approaching the goal)')}}
         return {'name': 'controlled_spatial', 'type': 'actuator', 'multiInstance': False,
                 'description': 'Panther controlled SLAM: map manually and tag places. Load a map by name from its saved mapping start position and heading, then unload it before deleting it. Navigation yaw is in radians.',
                 'inputSchema': {'type': 'object', 'properties': props, 'required': ['action'],
@@ -199,6 +209,7 @@ class ControlledSpatialPlugin:
         from nav_msgs.msg import OccupancyGrid
         from sensor_msgs.msg import LaserScan
         from nav2_msgs.action import NavigateToPose
+        from nav2_msgs.msg import SpeedLimit
         from tf2_ros import Buffer, TransformListener
         from std_srvs.srv import Trigger, SetBool
         from unix_msgs.srv import SaveMap, LoadMap, DeleteMap, GetMapList
@@ -252,6 +263,8 @@ class ControlledSpatialPlugin:
             self.services['navigator_state'] = self.node.create_client(
                 GetState, navigator_state_service, callback_group=group)
         self.node.create_timer(0.5, while_active(self._watchdog), callback_group=group)
+        self.speed_limit_pub = self.node.create_publisher(SpeedLimit, '/speed_limit', 10)
+        self.node.create_timer(0.2, while_active(self._publish_speed_limit), callback_group=group)
         self.node.create_timer(0.1, while_active(self._tf_pose), callback_group=group)
         self.executor.add_node(self.node)
 
@@ -295,7 +308,7 @@ class ControlledSpatialPlugin:
                 self.client.destroy()
         finally:
             node.destroy_node()
-            self.client = self.scan_relay = self.initial_pose_pub = None
+            self.client = self.scan_relay = self.initial_pose_pub = self.speed_limit_pub = None
             self.tf_listener = self.tf_buffer = None
             self.services = {}
         # The map display and later starts still share the persistent store.
@@ -814,19 +827,22 @@ class ControlledSpatialPlugin:
                 target = {key: float(args[key]) for key in ('x', 'y', 'yaw')}
             if not all(math.isfinite(target[key]) for key in ('x', 'y', 'yaw')):
                 raise ValueError('Pose values must be finite')
-            return self._navigate(target)
+            speed = self.max_speed if args.get('speed') is None else float(args['speed'])
+            if not math.isfinite(speed) or not 0.1 <= speed <= self.max_speed:
+                raise ValueError(f'speed must be in [0.1, {self.max_speed:g}] m/s')
+            return self._navigate(target, speed)
         raise ValueError('Unknown action: ' + action)
 
-    def _navigate(self, target):
+    def _navigate(self, target, speed):
         device = self.base_device
         with device._base_gate if device is not None else nullcontext():
             if device is not None:
                 if device._base_servo is not None:
                     device._base_servo.pause_for_explicit_command()
                 device.base_check_available("controlled_spatial")
-            return self._navigate_owned(target)
+            return self._navigate_owned(target, speed)
 
-    def _navigate_owned(self, target):
+    def _navigate_owned(self, target, speed):
         from nav2_msgs.action import NavigateToPose
         with self.lock:
             if self.nav:
@@ -849,7 +865,7 @@ class ControlledSpatialPlugin:
         goal.pose.pose.orientation.w = math.cos(target['yaw'] / 2)
         action_id = str(uuid.uuid4())
         nav = {'action_id': action_id, 'target': target, 'state': 'accepting',
-               'started': time.monotonic(), 'handle': None}
+               'speed': speed, 'started': time.monotonic(), 'handle': None}
         with self.lock:
             if generation != self.stop_generation:
                 raise RuntimeError('Navigation canceled before sending the goal')
@@ -887,6 +903,27 @@ class ControlledSpatialPlugin:
         except Exception as exc:
             self._finish(nav, 'error', str(exc))
 
+    def _send_speed_limit(self, percent):
+        if self.speed_limit_pub is None:
+            return
+        from nav2_msgs.msg import SpeedLimit
+        msg = SpeedLimit()
+        msg.percentage, msg.speed_limit = True, float(percent)
+        self.speed_limit_pub.publish(msg)
+
+    def _publish_speed_limit(self):
+        with self.lock:
+            nav = self.nav
+            if nav is None or nav.get('state') != 'navigating':
+                return
+            speed, target = nav['speed'], nav['target']
+            try:
+                pose = self.current_pose()
+                far = math.hypot(pose['x'] - target['x'], pose['y'] - target['y']) > self.approach_distance
+            except RuntimeError:
+                far = False
+            self._send_speed_limit(100.0 * (speed if far else min(speed, self.approach_speed)) / self.max_speed)
+
     def _finish(self, nav, status, message):
         with self.lock:
             if self.nav is not nav:
@@ -896,6 +933,10 @@ class ControlledSpatialPlugin:
             self.nav = None
             result = {'status': status, 'message': message, 'target': nav['target']}
             self.last_navigation = {'action_id': nav['action_id'], **result}
+            try:
+                self._send_speed_limit(0.0)
+            except Exception as exc:
+                print(f'[controlled_spatial] failed to clear speed limit: {exc}', flush=True)
         threading.Thread(target=self._notify, args=(nav['action_id'], status, result), daemon=True).start()
 
     @staticmethod

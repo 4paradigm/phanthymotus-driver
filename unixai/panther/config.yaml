@@ -186,4 +186,8 @@ plugins:
     vendor_map_dir: "/home/unix_ai/map_dir"
     service_timeout_s: 20
     navigation_timeout_s: 180
+    # Must match Nav2 vx_max on the robot; if Nav2 is lower, motion is slower, never faster.
+    navigation_max_speed_mps: 0.4
+    approach_speed_mps: 0.15
+    approach_distance_m: 1.0
   spatial_map: {enabled: true}

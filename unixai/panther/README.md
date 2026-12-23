@@ -222,10 +222,14 @@ another navigation stack or change controller parameters.
 - `list_maps`, `load_map(map_name)`, `unload_map()`, `delete_map(map_name)`: unload the active chassis map before deleting it, while preserving map-scoped
   tags, wait for a fresh pose after loading, and reject deletion of the active
   map or a map not managed by this card.
-- `navigate_to_tag(tag_name)`, `navigate_to_pose(x, y, yaw)`: require a loaded
-  map, fresh localization and live scans. Tag names match exactly. Nav2 terminal
-  results determine completion; timeout requests cancellation and retains
-  ownership until Nav2 confirms termination.
+- `navigate_to_tag(tag_name, speed?)`, `navigate_to_pose(x, y, yaw, speed?)`:
+  require a loaded map, fresh localization and live scans. Tag names match
+  exactly. Optional `speed` (m/s, default `navigation_max_speed_mps`) sets the
+  Nav2 `/speed_limit` percentage and slows to `approach_speed_mps` within
+  `approach_distance_m` of the goal; the navigation timeout remains 180 s, so
+  low speed over a long distance may time out. Nav2 terminal results determine
+  completion; timeout requests cancellation and retains ownership until Nav2
+  confirms termination.
 - `stop_nav`: cancel the owned navigation goal, including a goal still being
   accepted. Interrupt hooks share the existing `base` resource.
 - `stop`: release the card's ROS node and scan relay once Nav2 has confirmed
