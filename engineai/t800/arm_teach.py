@@ -16,19 +16,28 @@ if __package__:
     from .control import action_schema
     from .teach_dynamics import (
         ARM_DOF,
+        DEFAULT_APPROACH_TOLERANCE_DEG,
+        DEFAULT_CONTROL_RATE_HZ,
         DEFAULT_DRAG_DAMPING,
+        DEFAULT_ENTRY_BLEND_SEC,
+        DEFAULT_FEEDBACK_TIMEOUT_SEC,
         DEFAULT_GRAVITY_SCALE,
         DEFAULT_HEAD_DRAG_DAMPING,
         DEFAULT_HEAD_MAX_GRAVITY_TORQUE_NM,
         DEFAULT_HEAD_PLAYBACK_DAMPING,
         DEFAULT_HEAD_PLAYBACK_STIFFNESS,
         DEFAULT_HEAD_VELOCITY_LIMIT_DEG_S,
+        DEFAULT_IMU_TIMEOUT_SEC,
         DEFAULT_LIMIT_MARGIN_RAD,
         DEFAULT_MAX_DRAG_SPEED_RAD_S,
         DEFAULT_MAX_GRAVITY_TORQUE_NM,
         DEFAULT_MAX_TILT_RAD,
+        DEFAULT_MAX_TRACKING_ERROR_DEG,
         DEFAULT_PLAYBACK_DAMPING,
         DEFAULT_PLAYBACK_STIFFNESS,
+        DEFAULT_RECORD_HZ,
+        DEFAULT_RELEASE_RAMP_SEC,
+        DEFAULT_RETURN_SPEED_PCT,
         DEFAULT_SOFT_LIMIT_MARGIN_RAD,
         DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S,
         DEFAULT_TORSO_DRAG_DAMPING,
@@ -61,19 +70,28 @@ else:
     from control import action_schema
     from teach_dynamics import (
         ARM_DOF,
+        DEFAULT_APPROACH_TOLERANCE_DEG,
+        DEFAULT_CONTROL_RATE_HZ,
         DEFAULT_DRAG_DAMPING,
+        DEFAULT_ENTRY_BLEND_SEC,
+        DEFAULT_FEEDBACK_TIMEOUT_SEC,
         DEFAULT_GRAVITY_SCALE,
         DEFAULT_HEAD_DRAG_DAMPING,
         DEFAULT_HEAD_MAX_GRAVITY_TORQUE_NM,
         DEFAULT_HEAD_PLAYBACK_DAMPING,
         DEFAULT_HEAD_PLAYBACK_STIFFNESS,
         DEFAULT_HEAD_VELOCITY_LIMIT_DEG_S,
+        DEFAULT_IMU_TIMEOUT_SEC,
         DEFAULT_LIMIT_MARGIN_RAD,
         DEFAULT_MAX_DRAG_SPEED_RAD_S,
         DEFAULT_MAX_GRAVITY_TORQUE_NM,
         DEFAULT_MAX_TILT_RAD,
+        DEFAULT_MAX_TRACKING_ERROR_DEG,
         DEFAULT_PLAYBACK_DAMPING,
         DEFAULT_PLAYBACK_STIFFNESS,
+        DEFAULT_RECORD_HZ,
+        DEFAULT_RELEASE_RAMP_SEC,
+        DEFAULT_RETURN_SPEED_PCT,
         DEFAULT_SOFT_LIMIT_MARGIN_RAD,
         DEFAULT_TEACH_VELOCITY_LIMIT_DEG_S,
         DEFAULT_TORSO_DRAG_DAMPING,
@@ -181,22 +199,12 @@ class T800ArmTeachController:
     # [estimated] 0.5 s cosine ramp-in for gravity compensation at drag entry and release-ramp
     # entry so torque never jumps abruptly under the operator's hand (matches motion_recorder).
     _RAMP_SEC = 0.5
-    # [estimated] 0.5 s cosine entry blend in recorded playback to smoothly absorb residual
-    # approach error (up to _approach_tolerance_deg) without a tick-0 PD position step.
-    _ENTRY_BLEND_SEC = 0.5
-    # [estimated] Default cosine weight fade-out duration at normal playback completion
-    # (verified on Shanghai 008 T800 US1 to eliminate hand-back snap; configurable).
-    _RELEASE_RAMP_SEC = 1.2
     # [estimated] Post-playback settle hold (20 ticks at 100 Hz) before measuring end_error_deg
     # and starting smooth weight release.
     _END_SETTLE_SEC = 0.2
     # [estimated] Extended settle before checking approach arrival so low-stiffness (kp=15)
     # T800 shoulder/elbow yaw joints finish settling against planetary-gear stiction.
     _APPROACH_SETTLE_SEC = 0.4
-    # [measured] Approach arrival tolerance cap for low-stiffness (kp=15) T800 yaw joints
-    # (Shanghai 008 T800 d5 approach stalled > 5.0 deg due to planetary-gear stiction).
-    # Resume drift checks remain capped at Trajectory.tolerance()'s strict 5.0 deg default.
-    _APPROACH_TOLERANCE_DEG = 8.0
     # [measured] Shanghai 008 T800 straight-down mechanical elbow stops sit at +15.87 deg
     # (2.57 deg above URDF soft limit +13.29 deg); clamp tiny mechanical-stop overshoots
     # during live capture back inside URDF soft limits and report clamped_joints explicitly.
@@ -253,37 +261,43 @@ class T800ArmTeachController:
             maximum=1.2,
         )
         self._record_hz = _finite_number(
-            teach_cfg.get("record_hz", 50.0),
+            teach_cfg.get("record_hz", DEFAULT_RECORD_HZ),
             "arm_teach.record_hz",
             minimum=10.0,
             maximum=200.0,
         )
         self._control_rate_hz = _finite_number(
-            teach_cfg.get("control_rate_hz", 100.0),
+            teach_cfg.get("control_rate_hz", DEFAULT_CONTROL_RATE_HZ),
             "arm_teach.control_rate_hz",
             minimum=50.0,
             maximum=200.0,
         )
         self._return_speed_pct = _finite_number(
-            teach_cfg.get("return_speed_pct", 15.0),
+            teach_cfg.get("return_speed_pct", DEFAULT_RETURN_SPEED_PCT),
             "arm_teach.return_speed_pct",
             minimum=1.0,
             maximum=100.0,
         )
+        self._entry_blend_sec = _finite_number(
+            teach_cfg.get("entry_blend_sec", DEFAULT_ENTRY_BLEND_SEC),
+            "arm_teach.entry_blend_sec",
+            minimum=0.0,
+            maximum=2.0,
+        )
         self._release_ramp_sec = _finite_number(
-            teach_cfg.get("release_ramp_sec", self._RELEASE_RAMP_SEC),
+            teach_cfg.get("release_ramp_sec", DEFAULT_RELEASE_RAMP_SEC),
             "arm_teach.release_ramp_sec",
             minimum=0.0,
             maximum=3.0,
         )
         self._approach_tolerance_deg = _finite_number(
-            teach_cfg.get("approach_tolerance_deg", self._APPROACH_TOLERANCE_DEG),
+            teach_cfg.get("approach_tolerance_deg", DEFAULT_APPROACH_TOLERANCE_DEG),
             "arm_teach.approach_tolerance_deg",
             minimum=0.2,
             maximum=15.0,
         )
         self._max_tracking_error_deg = _finite_number(
-            teach_cfg.get("max_tracking_error_deg", 15.0),
+            teach_cfg.get("max_tracking_error_deg", DEFAULT_MAX_TRACKING_ERROR_DEG),
             "arm_teach.max_tracking_error_deg",
             minimum=2.0,
             maximum=90.0,
@@ -313,13 +327,13 @@ class T800ArmTeachController:
             maximum=0.5,
         )
         self._feedback_timeout_sec = _finite_number(
-            teach_cfg.get("feedback_timeout_sec", 0.50),
+            teach_cfg.get("feedback_timeout_sec", DEFAULT_FEEDBACK_TIMEOUT_SEC),
             "arm_teach.feedback_timeout_sec",
             minimum=0.05,
             maximum=2.0,
         )
         self._imu_timeout_sec = _finite_number(
-            teach_cfg.get("imu_timeout_sec", 1.0),
+            teach_cfg.get("imu_timeout_sec", DEFAULT_IMU_TIMEOUT_SEC),
             "arm_teach.imu_timeout_sec",
             minimum=0.05,
             maximum=2.0,
@@ -674,8 +688,7 @@ class T800ArmTeachController:
             self._cancel.set()
             self._resume_event.set()
             self._pause_event.set()
-            self._health_cache_stamp = None
-            self._health_cache_side = None
+            self._invalidate_health_cache()
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=3.0)
         with self._lock:
@@ -838,6 +851,11 @@ class T800ArmTeachController:
             raise RuntimeError(f"机身倾角过大 (roll={roll:.3f}, pitch={pitch:.3f} rad)")
         return q_group, dq_group, torso_yaw, roll, pitch
 
+    def _invalidate_health_cache(self) -> None:
+        with self._telemetry_lock:
+            self._health_cache_stamp = None
+            self._health_cache_side = None
+
     def _check_ready(
         self,
         side: str,
@@ -852,12 +870,13 @@ class T800ArmTeachController:
             raise RuntimeError("关节覆盖发布器未初始化")
         if self._state is not None:
             now = self._clock()
-            cache_valid = (
-                not force_state_check
-                and self._health_cache_side == side
-                and self._health_cache_stamp is not None
-                and 0.0 <= now - self._health_cache_stamp < self._HEALTH_CACHE_TTL_SEC
-            )
+            with self._telemetry_lock:
+                cache_valid = (
+                    not force_state_check
+                    and self._health_cache_side == side
+                    and self._health_cache_stamp is not None
+                    and 0.0 <= now - self._health_cache_stamp < self._HEALTH_CACHE_TTL_SEC
+                )
             if not cache_valid:
                 try:
                     motion, _available = self._state.current_motion()
@@ -886,11 +905,11 @@ class T800ArmTeachController:
                                 raise RuntimeError("电机健康反馈维度不足")
                             if offline[idx] or not enabled[idx] or int(error_code[idx]) != 0:
                                 raise RuntimeError(f"关节 J{idx} 电机离线、未使能或故障")
-                    self._health_cache_stamp = now
-                    self._health_cache_side = side
+                    with self._telemetry_lock:
+                        self._health_cache_stamp = now
+                        self._health_cache_side = side
                 except Exception:
-                    self._health_cache_stamp = None
-                    self._health_cache_side = None
+                    self._invalidate_health_cache()
                     raise
         return self._read_control_feedback(side)
 
@@ -1079,8 +1098,7 @@ class T800ArmTeachController:
                     self._owner = None
                     self._active_operation = None
                     self._active_side = None
-                    self._health_cache_stamp = None
-                    self._health_cache_side = None
+                    self._invalidate_health_cache()
                 self._release_head_owner()
                 self._pause_event.set()
                 ready_ev.set()
@@ -1604,19 +1622,23 @@ class T800ArmTeachController:
             period = 1.0 / self._control_rate_hz
             peak_err_deg = 0.0
 
-            # Smoothly blend out any residual approach offset (up to _approach_tolerance_deg)
-            # over _ENTRY_BLEND_SEC so tick 0 never applies an abrupt PD position step.
-            q_entry_start, _ = self._clamp_measured_to_soft_limits(side, self._snapshot_arm(side)["joints_deg"])
-            entry_delta = [tgt - cur for cur, tgt in zip(q_entry_start, trace.angles[0])]
-            if max((abs(d) for d in entry_delta), default=0.0) > 0.1 and self._ENTRY_BLEND_SEC > 0.0:
+            # Optionally blend out residual approach offset (up to _approach_tolerance_deg)
+            # over _entry_blend_sec when enabled in config.yaml (defaults to 0.0 / disabled).
+            if self._entry_blend_sec > 0.0:
+                q_entry_start, _ = self._clamp_measured_to_soft_limits(side, self._snapshot_arm(side)["joints_deg"])
+                entry_delta = [tgt - cur for cur, tgt in zip(q_entry_start, trace.angles[0])]
+            else:
+                q_entry_start = []
+                entry_delta = []
+            if max((abs(d) for d in entry_delta), default=0.0) > 0.1 and self._entry_blend_sec > 0.0:
                 blend_t0 = self._clock()
                 blend_next = blend_t0
                 while not self._cancel.is_set():
                     q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
                     elapsed = self._clock() - blend_t0
-                    u = min(1.0, max(0.0, elapsed / self._ENTRY_BLEND_SEC))
+                    u = min(1.0, max(0.0, elapsed / self._entry_blend_sec))
                     s = 0.5 * (1.0 - math.cos(math.pi * u))
-                    ds_dt = (0.5 * math.pi / self._ENTRY_BLEND_SEC) * math.sin(math.pi * u) if u < 1.0 else 0.0
+                    ds_dt = (0.5 * math.pi / self._entry_blend_sec) * math.sin(math.pi * u) if u < 1.0 else 0.0
                     blend_pos = [q0 + s * d for q0, d in zip(q_entry_start, entry_delta)]
                     blend_vel = [ds_dt * d for d in entry_delta]
                     tick_err = self._publish_position_hold(
@@ -2226,7 +2248,7 @@ class Point2PointTeachPlugin:
 
     def get_tool(self) -> dict:
         actions = {
-            "start": ([], "启动点位示教卡片"),
+            "start": (["dry_run"], "启动点位示教卡片，可附带 dry_run 配置"),
             "stop": ([], "停用卡片并停止当前拖动或回放"),
             "config": (["dry_run"], "更新本卡安全空跑开关（dry_run=true 禁止下发关节指令，false 允许真机示教）"),
             "info": ([], "返回点位示教能力与状态"),
@@ -2288,7 +2310,7 @@ class Point2PointTeachPlugin:
                 "properties": {
                     "dry_run": {
                         "type": "boolean",
-                        "default": self._controller.dry_run(self.PREFIX),
+                        "default": True,
                         "scope": "instance",
                         "title": "安全空跑模式（true 禁止下发关节控制 / false 允许真机示教）",
                         "description": "默认 true（安全空跑，不下发关节覆盖指令）；确认周围安全并准备真机示教前切换为 false。",
@@ -2334,7 +2356,7 @@ class TrajectoryTeachPlugin:
 
     def get_tool(self) -> dict:
         actions = {
-            "start": ([], "启动轨迹示教卡片"),
+            "start": (["dry_run"], "启动轨迹示教卡片，可附带 dry_run 配置"),
             "stop": ([], "停用卡片并停止当前录制或回放"),
             "config": (["dry_run"], "更新本卡安全空跑开关（dry_run=true 禁止下发关节指令，false 允许真机示教）"),
             "info": ([], "返回轨迹示教能力与状态"),
@@ -2413,7 +2435,7 @@ class TrajectoryTeachPlugin:
                 "properties": {
                     "dry_run": {
                         "type": "boolean",
-                        "default": self._controller.dry_run(self.PREFIX),
+                        "default": True,
                         "scope": "instance",
                         "title": "安全空跑模式（true 禁止下发关节控制 / false 允许真机示教）",
                         "description": "默认 true（安全空跑，不下发关节覆盖指令）；确认周围安全并准备真机示教前切换为 false。",

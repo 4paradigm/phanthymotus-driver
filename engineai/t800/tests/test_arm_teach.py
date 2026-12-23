@@ -716,16 +716,22 @@ def test_p2p_tool_schema_and_confirm_gates(tmp_path: Path) -> None:
     assert schema["x-is-dangerous"] is True
     assert schema["properties"]["confirm"]["default"] is False
     assert schema["x-completion"]["actions"] == ["play"]
+    assert "dry_run" in schema["x-action-params"]["start"]["params"]
+    assert "dry_run" not in schema["x-action-params"]["start"]["required"]
     assert "kind" not in schema["x-action-params"]["play"]["required"]
     assert "kind" not in schema["x-action-params"]["preview"]["required"]
     assert "kind" not in schema["x-action-params"]["delete"]["required"]
     assert tool["configSchema"]["properties"]["dry_run"]["scope"] == "instance"
+    assert tool["configSchema"]["properties"]["dry_run"]["default"] is True
 
     traj_tool = env.traj.get_tool()
     traj_schema = traj_tool["inputSchema"]
     assert "x-resource" not in traj_schema
+    assert "dry_run" in traj_schema["x-action-params"]["start"]["params"]
+    assert "dry_run" not in traj_schema["x-action-params"]["start"]["required"]
     assert traj_schema["properties"]["side"]["enum"] == ["left", "right", "arms", "upper_body"]
     assert traj_tool["configSchema"]["properties"]["dry_run"]["scope"] == "instance"
+    assert traj_tool["configSchema"]["properties"]["dry_run"]["default"] is True
 
     no_confirm = env.p2p.dispatch("begin_drag", {"side": "right"})
     assert no_confirm["state"] == "error" and no_confirm["code"] == "confirm_required"
@@ -1454,6 +1460,22 @@ def test_t800_package_wiring_and_metadata_contracts(tmp_path: Path) -> None:
     assert ctrl.dry_run("trajectory_teach") is True
     assert list(ctrl._playback_stiffness["upper_body"]) == plugins["motion_recorder"]["playback_stiffness"]
     assert list(ctrl._playback_damping_by_group["upper_body"]) == plugins["motion_recorder"]["playback_damping"]
+    # Single-source-of-truth contract: config.yaml defaults match teach_dynamics DEFAULT_* constants.
+    arm_cfg = plugins["arm_teach"]
+    assert arm_cfg["gravity_scale"] == TD.DEFAULT_GRAVITY_SCALE
+    assert arm_cfg["record_hz"] == TD.DEFAULT_RECORD_HZ
+    assert arm_cfg["control_rate_hz"] == TD.DEFAULT_CONTROL_RATE_HZ
+    assert arm_cfg["return_speed_pct"] == TD.DEFAULT_RETURN_SPEED_PCT
+    assert arm_cfg["approach_tolerance_deg"] == TD.DEFAULT_APPROACH_TOLERANCE_DEG
+    assert arm_cfg["entry_blend_sec"] == TD.DEFAULT_ENTRY_BLEND_SEC == 0.0
+    assert arm_cfg["release_ramp_sec"] == TD.DEFAULT_RELEASE_RAMP_SEC
+    assert arm_cfg["max_tracking_error_deg"] == TD.DEFAULT_MAX_TRACKING_ERROR_DEG
+    assert arm_cfg["max_drag_speed_rad_s"] == TD.DEFAULT_MAX_DRAG_SPEED_RAD_S
+    assert arm_cfg["max_tilt_rad"] == TD.DEFAULT_MAX_TILT_RAD
+    assert arm_cfg["soft_limit_margin_rad"] == TD.DEFAULT_SOFT_LIMIT_MARGIN_RAD
+    assert arm_cfg["limit_margin_rad"] == TD.DEFAULT_LIMIT_MARGIN_RAD
+    assert arm_cfg["feedback_timeout_sec"] == TD.DEFAULT_FEEDBACK_TIMEOUT_SEC
+    assert arm_cfg["imu_timeout_sec"] == TD.DEFAULT_IMU_TIMEOUT_SEC
 
     driver_meta = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
     card_names = [card["name"] for card in driver_meta["cards"]]
@@ -1467,7 +1489,12 @@ def test_t800_package_wiring_and_metadata_contracts(tmp_path: Path) -> None:
 
 
 def test_recorded_playback_entry_blend_eliminates_initial_step_after_stiction_approach(tmp_path: Path) -> None:
-    env = _TeachHarness(tmp_path)
+    # Default config keeps entry_blend_sec disabled (0.0) until verified on hardware.
+    default_env = _TeachHarness(tmp_path / "default_off")
+    assert default_env.controller._entry_blend_sec == 0.0
+
+    # Opt-in entry_blend_sec=0.5 smoothly absorbs a 7.0 deg residual without a tick-0 PD step.
+    env = _TeachHarness(tmp_path / "opt_in", config_overrides={"entry_blend_sec": 0.5})
     # 40 deg elbow excursion -> trace.tolerance(max_tol_deg=8.0) == 8.0 deg.
     samples = [
         (i * 0.02, [0.0, 0.0, 0.0, -20.0 - 40.0 * (i / 50.0), 0.0])

@@ -91,6 +91,25 @@ DEFAULT_TORSO_VELOCITY_LIMIT_DEG_S = 60.0
 DEFAULT_HEAD_VELOCITY_LIMIT_DEG_S = (60.0, 90.0)
 DEFAULT_MAX_DRAG_SPEED_RAD_S = 3.0
 DEFAULT_MAX_TILT_RAD = 0.25
+# [estimated] 20 ms trajectory sampling period for C1 PCHIP interpolation.
+DEFAULT_RECORD_HZ = 50.0
+# [vendor_baseline] Matches motion_recorder playback_rate_hz and control.override_rate_hz.
+DEFAULT_CONTROL_RATE_HZ = 100.0
+# [estimated] Low-speed fraction of teach velocity limits when approaching trajectory start.
+DEFAULT_RETURN_SPEED_PCT = 15.0
+# [measured] Approach arrival cap for kp=15 T800 yaw stiction (Shanghai 008 d5 stalled > 5 deg).
+DEFAULT_APPROACH_TOLERANCE_DEG = 8.0
+# [estimated] Optional cosine entry blend for recorded playback residual; defaults off (0.0)
+# until verified on T800 hardware (opt-in via plugins.arm_teach.entry_blend_sec).
+DEFAULT_ENTRY_BLEND_SEC = 0.0
+# [estimated] Cosine weight fade-out (1->0) verified snap-free on Shanghai 008 T800 US1 handback.
+DEFAULT_RELEASE_RAMP_SEC = 1.2
+# [estimated] Stall/obstruction abort guard (~3.4x worst 4.41 deg measured 13-DOF error on US1).
+DEFAULT_MAX_TRACKING_ERROR_DEG = 15.0
+# [estimated] 500 Hz joint_state watchdog (fails closed within 0.5 s).
+DEFAULT_FEEDBACK_TIMEOUT_SEC = 0.50
+# [vendor_baseline] Aligned with ros.source_timeout_sec (1.0 s) with StatePlugin imu fallback.
+DEFAULT_IMU_TIMEOUT_SEC = 1.0
 
 DEFAULT_URDF_PATH = Path(__file__).resolve().parent / "resource" / "serial_t800.urdf"
 _WORLD_GRAVITY = np.array([0.0, 0.0, -9.81], dtype=np.float64)

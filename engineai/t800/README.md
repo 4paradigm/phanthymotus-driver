@@ -360,6 +360,7 @@ Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环�
 | `record_hz` | `50.0` | 工程估计 | 20 ms 采样周期，满足 C1 PCHIP 平滑插值 |
 | `return_speed_pct` | `15.0` | 工程估计 | 自动回起点的低速比例 |
 | `approach_tolerance_deg` | `8.0` | 实测标定 | 自动回起点到位容差上限（上海 008 `d5` 实测 `kp=15` 的 `J15_SHOULDER_YAW_L` 静摩擦死区 `> 5°`），`preview` 会透出本次生效值；`resume` 暂停防漂移校验仍维持严格 `≤ 5.0°` |
+| `entry_blend_sec` | `0.0` | 工程估计 | `recorded` 模式回起点残余偏差的可选余弦入口平滑时长；默认关闭（`0.0`）保持与真机已验路径一致，后续真机标定后可按需开启（如 `0.5`） |
 | `release_ramp_sec` | `1.2` | 工程估计 | 正常回放结束余弦权重淡出时长，已在 008 号 `US1` 验证消除交权回弹 |
 | `max_tracking_error_deg` | `15.0` | 工程估计 | 卡死/受阻中止阈值（约 008 号 6 轮实测最大误差 `1.27°–4.41°` 的 3.4 倍、约 `kp=15` 静摩擦 `~6°` 的 2.5 倍） |
 | `max_drag_speed_rad_s` | `3.0` | 工程估计 | 手掰拖动超速保护（约 `172°/s`，远低于 URDF `23–35 rad/s` 电机上限） |
@@ -379,7 +380,7 @@ Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环�
 
 1. 调用 `start_recording(side, name, confirm=true)` 开启拖动并以 50 Hz 实时写入缓冲帧（单段上限 5 分钟）；调用 `stop_recording` 平滑退出拖动，按单轴变化 `> 0.1°` 裁掉首尾静止段并写入完整轨迹表；异常中断或 `stop_motion` 会保留不完整采样并拒绝回放。
 2. 调用 `preview(side, name)` 检查起终点、时长、软限位余量与允许倍率档位（按示教安全速度上限校验：腰 `60 °/s`、双臂 `[90, 90, 120, 90, 120] °/s`、头 `[60, 90] °/s`）。
-3. 确认运动空间后调用 `play(side, name, timing, rate, speed_pct, confirm=true)`：若偏离起点先以 `15%` 速度平滑回起点；进入 `timing="recorded"`（100 Hz C1 PCHIP 连续插值保留示范节奏，支持 `0.25x`～`2x`）前若存在静摩擦残余偏差（`> 0.1°` 且 `≤ 8.0°`），先执行 `0.5 s` 余弦平滑过渡（entry blend）消除首帧位置阶跃；`timing="path"` 从当前实测姿态出发对抽稀路径做 C1 连续无停顿重新定速回放。
+3. 确认运动空间后调用 `play(side, name, timing, rate, speed_pct, confirm=true)`：若偏离起点先以 `15%` 速度平滑回起点，再按 `timing="recorded"`（100 Hz C1 PCHIP 连续插值保留示范节奏，支持 `0.25x`～`2x`；可选通过 `plugins.arm_teach.entry_blend_sec` 开启入口平滑过渡，默认 `0.0` 关闭）或 `timing="path"`（从当前实测姿态出发对抽稀路径做 C1 连续无停顿重新定速）回放一次。
 4. `recorded` 模式回放期间支持 `pause`（减速并在暂停点保持主动位置+重力前馈悬停，原 `action_id` 上报 ACP `cancelled/paused`）、`set_rate(rate, confirm=true)`（播放中或暂停态动态改速）及 `resume(confirm=true)`（核对未偏离暂停点后以新 `action_id` 续播），也可随时调用 `stop_motion` 释放控制权。
 
 ## 运行

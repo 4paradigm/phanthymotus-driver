@@ -72,6 +72,8 @@ RUN echo "[t800] checking ROS interface build dependencies" && \
     python3 -c "from interface_protocol.msg import BodyVelCmd, Heartbeat, LinkInfo, MotionStateRequest; from nav_msgs.msg import Odometry; from sensor_msgs.msg import CompressedImage, Image, PointCloud2; print('T800 ROS imports ok')"
 
 COPY common/ /work/common/
+# Keep the four teach modules (teach_dynamics, teach_store, trajectory_data, arm_teach) in sync
+# with the build-time `from arm_teach import T800ArmTeachController` smoke check below.
 COPY main.py device.py ext_mic.py control.py head_servo.py native_sdk.py virtual_gamepad.py teleop_kinematics.py teleop_control.py teach_dynamics.py teach_store.py trajectory_data.py arm_teach.py config.yaml driver.yaml controlled_spatial_map.py /work/
 # 与 unitree/g1 一致：开机音作为小型规范资源随 driver 构建上下文打包，
 # 不依赖运行时或镜像构建时的外部网络。
