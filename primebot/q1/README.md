@@ -426,6 +426,22 @@ after one second if the stream fails. Set `camera_rgb.max_width` to limit output
 Onboard deployments can override `camera_rgb.isp_fps` and `camera_rgb.isp_jpeg_quality` via
 `Q1_CAMERA_ISP_FPS` and `Q1_CAMERA_ISP_JPEG_QUALITY`. DDS uses `BEST_EFFORT` with publisher depth one.
 
+## Camera and sound speaker turning
+
+`speaker_turn` combines the live head-camera stream with the `sound_direction` microphone
+observation. It uses OpenCV Haar face detection, chooses a visible face on the calibrated
+acoustic side, and turns the base in 5-degree steps until the face is near the image center.
+If a fresh voice is detected but its face is outside the frame, it searches in 10-degree steps,
+up to the configured `speaker_turn.max_search_deg` limit. Visual centering is also bounded by
+`speaker_turn.max_face_turn_deg`. It never moves forward or sideways. Use `start`, `info`, and
+`stop` on the `speaker_turn` card. `stop` cancels an active base turn.
+
+The feature refuses to start until `sound_direction.positive_lag_side` is set to `left` or
+`right` after checking the physical microphone mapping with speech from both sides. It also
+requires the camera to be available. The two-channel array only gives coarse left/right
+information; the camera resolves the visible face position. Multiple ambiguous faces do not
+trigger a visual turn. A face detector and sound event must both be recent.
+
 ## Onboard microphone
 
 Set `Q1_MIC_PULSE_SERVER=tcp:<Q1 address>:4713` in the driver deployment environment,
@@ -538,3 +554,12 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+## 声源方向
+
+`PrimeBot Q1 Explorer Bundle → sound_direction` 使用 Q1 本体 AW89403 八声道麦克风的第 5、6 声道，在容器内以短时互相关估计声源相对这对声道的延迟方向。默认未确认物理声道朝向，因此 `side` 和 `angle_deg` 均为 `null`，只输出相对延迟（`delay_samples`、`delay_us`）和置信度；只有在实机确认后显式设置 `sound_direction.positive_lag_side` 为 `left` 或 `right`，才输出左右/中心标签。卡片输出 `data/json`，包含 `angle_convention`、`reader_window_start_us`、`reader_window_end_us`、`reader_timestamp_ms` 等时间/约定字段，不会保存或发布原始音频。使用时单独启动 `sound_direction`；它与 `mic` 共享 PulseAudio 服务和输入源，但各自管理独立的 8 声道录音连接，因此会增加一份解码/重采样开销，且两路音频样本不保证对齐。时间字段是在 `parec` 读取完整 PCM 块后由本机时钟记录的接收时间估计；窗口起始时间按采样数回推，不代表 PulseAudio 源端实际采样时刻，不能用于精确跨传感器对时。
+
+双通道基线只能判断左右，不能区分前后，也不能在没有阵列间距和实机标定的情况下提供可信的绝对角度。默认不对正负延迟赋予物理方向。部署验收时应在机器人左右两侧分别播放测试音，确认声道映射后，再将 `sound_direction.positive_lag_side` 显式设为 `left` 或 `right`。`min_rms`、`min_confidence` 和 `max_lag_samples` 可按机器人现场噪声调节。原始 PCM 只保留在内存窗口中参与互相关计算。
+
+```bash
+python -m unittest discover -s primebot/q1/tests -p test_sound_direction.py -v
+```

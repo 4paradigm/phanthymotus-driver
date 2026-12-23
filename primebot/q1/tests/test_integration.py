@@ -16,11 +16,13 @@ class IntegratedEntryContract(unittest.TestCase):
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
                  "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
-                 "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard")
+                 "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard",
+                 "SoundDirectionCard", "SpeakerTurnCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         # Cards whose attributes are read need named objects instead of strings.
         scope['MicCard'].from_ros = Mock(
             return_value=type('MicCard', (), {'pulse_server': None, 'source': None})())
+        scope['SoundDirectionCard'].from_ros = Mock(return_value='SoundDirectionCard')
         scope['LocoStateCard'] = Mock(
             return_value=type('LocoStateCard', (), {'samples': 'samples'})())
         scope['ImuCard'] = Mock(
@@ -40,8 +42,9 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertIs(vendor_target.keywords["imu_output"], imu.samples)
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
-                          "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "JointsCard", "ExpressionCard",
-                          "CameraRgbCard", "VisionCaptureCard"])
+                          "ActionRecordingCard", "NativeTtsCard", "MicCard", "SoundDirectionCard",
+                          "LocoCard", "JointsCard", "ExpressionCard", "CameraRgbCard", "SpeakerTurnCard",
+                          "VisionCaptureCard"])
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=constructors["VendorLink"].return_value)
         constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)
 

@@ -12,6 +12,19 @@ light:
 mic:
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
+sound_direction:
+  # Set to left/right only after verifying the physical channel orientation.
+  # Unset means the card reports relative delay without a physical side label.
+  max_lag_samples: 16
+  # Raw s16le PCM RMS counts before mic.py's 10x playback mix gain.
+  min_rms: 80
+  min_confidence: 0.12
+  center_lag_samples: 1
+  stale_after_s: 1.0
+speaker_turn:
+  # Audio-guided search and visual centering are bounded to avoid open-ended motion.
+  max_search_deg: 90
+  max_face_turn_deg: 90
 vision_capture:
   rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
 camera_rgb:
