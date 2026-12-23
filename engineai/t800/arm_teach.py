@@ -178,8 +178,17 @@ class _TelemetryFrame:
 class T800ArmTeachController:
     """Shared hardware owner for T800 single-arm gravity-compensated drag and playback."""
 
+    # [estimated] 0.5 s cosine ramp-in for gravity compensation at drag entry and release-ramp
+    # entry so torque never jumps abruptly under the operator's hand (matches motion_recorder).
     _RAMP_SEC = 0.5
+    # [estimated] 0.5 s cosine entry blend in recorded playback to smoothly absorb residual
+    # approach error (up to _approach_tolerance_deg) without a tick-0 PD position step.
+    _ENTRY_BLEND_SEC = 0.5
+    # [estimated] Default cosine weight fade-out duration at normal playback completion
+    # (verified on Shanghai 008 T800 US1 to eliminate hand-back snap; configurable).
     _RELEASE_RAMP_SEC = 1.2
+    # [estimated] Post-playback settle hold (20 ticks at 100 Hz) before measuring end_error_deg
+    # and starting smooth weight release.
     _END_SETTLE_SEC = 0.2
     # [estimated] Extended settle before checking approach arrival so low-stiffness (kp=15)
     # T800 shoulder/elbow yaw joints finish settling against planetary-gear stiction.
@@ -192,10 +201,13 @@ class T800ArmTeachController:
     # (2.57 deg above URDF soft limit +13.29 deg); clamp tiny mechanical-stop overshoots
     # during live capture back inside URDF soft limits and report clamped_joints explicitly.
     _MEASURED_CLAMP_TOL_DEG = 3.5
-    # Burst 5 zero-weight release frames to guard against single-packet UDP/CycloneDDS drop.
+    # [estimated] Burst 5 zero-weight release frames (50 ms at 100 Hz) to guard against
+    # single-packet UDP/CycloneDDS drop.
     _RELEASE_FRAMES = 5
-    # 10 Hz cache window for slow-changing StatePlugin health snapshots during 100 Hz ticks.
+    # [estimated] 10 Hz cache window for slow-changing StatePlugin health snapshots
+    # (motion_state, battery, motor_health) inside 100 Hz control loops.
     _HEALTH_CACHE_TTL_SEC = 0.1
+    # [estimated] Playback rate slew slope (2.0x/s -> 1x to 0x pause decelerates in 0.5 s).
     _RATE_SLEW_PER_SEC = 2.0
 
     def __init__(
@@ -597,6 +609,11 @@ class T800ArmTeachController:
             started = self._started
         return {"state": "ready" if started else "idle", "dry_run": cur_dry_run}
 
+    def can_halt(self, owner: str) -> bool:
+        """Return whether `owner` currently owns hardware or must clear a sticky release failure."""
+        with self._lock:
+            return self._owner == owner or self._release_failed
+
     def stop_session(self, owner: str) -> dict:
         """Halt any active session for `owner` without tearing down the shared ROS node.
 
@@ -604,10 +621,8 @@ class T800ArmTeachController:
         the shared node attached so ``MultiThreadedExecutor`` never races against
         ``destroy_node()`` and telemetry remains live for subsequent canvas actions.
         """
-        with self._lock:
-            should_halt = self._owner == owner or self._release_failed
         halt_res: dict = {}
-        if should_halt:
+        if self.can_halt(owner):
             halt_res = self.halt()
         if halt_res.get("state") == "stopping":
             return dict(halt_res)
@@ -1520,11 +1535,13 @@ class T800ArmTeachController:
         speed_pct: float,
         report,
         initial_action_id: str | None,
+        *,
+        simplified_path: list[list[float]] | None = None,
     ) -> dict:
         dof = group_dof(side)
         v_limits = self._velocity_limits_by_group[side]
         snapshot = self._snapshot_arm(side)
-        preview = trace.preview(snapshot, v_limits)
+        preview = trace.preview(snapshot, v_limits, approach_max_tol_deg=self._approach_tolerance_deg)
         if not preview["within_limits"]:
             detail = self._format_limit_violations(side, preview["limit_margin_deg"])
             raise ValueError(f"轨迹超出所选部位当前软限位{detail}，请预览并重新示教")
@@ -1535,7 +1552,7 @@ class T800ArmTeachController:
                 if not self._approach_start(side, trace, report, name):
                     self._publish_release(side)
                     return {"state": "cancelled", "name": name}
-                simplified = trace.path()[1:]
+                simplified = list(simplified_path) if simplified_path is not None else trace.path()[1:]
                 if not simplified:
                     self._publish_release(side)
                     return {"state": "completed", "name": name, "max_error_deg": 0.0, "end_error_deg": 0.0}
@@ -1579,10 +1596,45 @@ class T800ArmTeachController:
             speed_mult = RATES[rate]
             tolerance = trace.tolerance()
             period = 1.0 / self._control_rate_hz
-            prev_t = self._clock()
-            next_tick = prev_t
-            last_report = prev_t
             peak_err_deg = 0.0
+
+            # Smoothly blend out any residual approach offset (up to _approach_tolerance_deg)
+            # over _ENTRY_BLEND_SEC so tick 0 never applies an abrupt PD position step.
+            q_entry_start, _ = self._clamp_measured_to_soft_limits(side, self._snapshot_arm(side)["joints_deg"])
+            entry_delta = [tgt - cur for cur, tgt in zip(q_entry_start, trace.angles[0])]
+            if max((abs(d) for d in entry_delta), default=0.0) > 0.1 and self._ENTRY_BLEND_SEC > 0.0:
+                blend_t0 = self._clock()
+                blend_next = blend_t0
+                while not self._cancel.is_set():
+                    q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
+                    elapsed = self._clock() - blend_t0
+                    u = min(1.0, max(0.0, elapsed / self._ENTRY_BLEND_SEC))
+                    s = 0.5 * (1.0 - math.cos(math.pi * u))
+                    ds_dt = (0.5 * math.pi / self._ENTRY_BLEND_SEC) * math.sin(math.pi * u) if u < 1.0 else 0.0
+                    blend_pos = [q0 + s * d for q0, d in zip(q_entry_start, entry_delta)]
+                    blend_vel = [ds_dt * d for d in entry_delta]
+                    tick_err = self._publish_position_hold(
+                        side, blend_pos, blend_vel, q_arm, torso_yaw, roll, pitch, weight=1.0
+                    )
+                    peak_err_deg = max(peak_err_deg, tick_err)
+                    if u >= 1.0:
+                        break
+                    blend_next += period
+                    sleep_for = blend_next - self._clock()
+                    if sleep_for > 0.0:
+                        if self._wait_step(sleep_for):
+                            return {"state": "cancelled", "name": name}
+                    elif self._clock() - blend_next > 0.05:
+                        blend_next = self._clock()
+                if self._cancel.is_set():
+                    return {"state": "cancelled", "name": name}
+                prev_t = self._clock()
+                if self._wait_step(period):
+                    return {"state": "cancelled", "name": name}
+            else:
+                prev_t = self._clock()
+            next_tick = self._clock()
+            last_report = next_tick
 
             while not self._cancel.is_set():
                 q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
@@ -2069,6 +2121,7 @@ class T800ArmTeachController:
                 raise ValueError(
                     f"按 {rate} 倍速回放超出关节示教速度上限 {list(v_limits)}°/s"
                 )
+            simplified_path: list[list[float]] | None = None
             if timing == "path":
                 start_deg, _ = self._clamp_measured_to_soft_limits(side, snapshot["joints_deg"])
                 approach_s = self._estimate_approach_duration_s(
@@ -2077,10 +2130,12 @@ class T800ArmTeachController:
                     trace.angles[0],
                     trace.tolerance(max_tol_deg=self._approach_tolerance_deg),
                 )
-                simplified = trace.path()[1:]
+                simplified_path = trace.path()[1:]
                 path_s = (
-                    build_smooth_path_trajectory(trace.angles[0], simplified, v_limits, speed_pct=speed_pct).duration
-                    if simplified
+                    build_smooth_path_trajectory(
+                        trace.angles[0], simplified_path, v_limits, speed_pct=speed_pct
+                    ).duration
+                    if simplified_path
                     else 0.0
                 )
                 est_total_s = approach_s + path_s + self._END_SETTLE_SEC + self._release_ramp_sec + 30.0
@@ -2098,7 +2153,15 @@ class T800ArmTeachController:
             "play",
             side,
             lambda report, aid: self._run_trajectory_play(
-                side, name, trace, str(timing), str(rate), speed_pct, report, aid
+                side,
+                name,
+                trace,
+                str(timing),
+                str(rate),
+                speed_pct,
+                report,
+                aid,
+                simplified_path=simplified_path,
             ),
             async_action=True,
             meta={"name": name, "timing": str(timing), "rate": str(rate)},
@@ -2123,7 +2186,6 @@ class Point2PointTeachPlugin:
     """Single-arm, dual-arm, and upper-body gravity-compensated drag point & sequence teaching card."""
 
     PREFIX = "point2point_teach"
-    SELF_ARBITRATED_ACTIONS = ("config", "end_drag", "record_point", "save_sequence", "preview", "delete")
 
     def __init__(self, controller: T800ArmTeachController):
         self._controller = controller
@@ -2136,9 +2198,6 @@ class Point2PointTeachPlugin:
     def needs_exclusive_output(action: str, _args: dict) -> bool:
         return action in ("begin_drag", "play")
 
-    def set_interrupt_group(self, group) -> None:
-        self._controller.set_interrupt_group(group)
-
     def motion_active(self) -> bool:
         return self._controller.motion_active(self.PREFIX)
 
@@ -2149,9 +2208,7 @@ class Point2PointTeachPlugin:
         self._controller.stop(self.PREFIX)
 
     def halt(self) -> dict:
-        with self._controller._lock:
-            can_halt = self._controller._owner == self.PREFIX or self._controller._release_failed
-        if can_halt:
+        if self._controller.can_halt(self.PREFIX):
             return self._controller.halt()
         return {"state": "idle"}
 
@@ -2203,7 +2260,6 @@ class Point2PointTeachPlugin:
         optional = {"dry_run", "speed_pct", "blend_deg"}
         for act_name, (params, _desc) in actions.items():
             schema["x-action-params"][act_name]["required"] = [p for p in params if p not in optional]
-        schema["x-resource"] = ["waist", "arm_l", "arm_r", "head"]
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_motion"},
@@ -2238,7 +2294,6 @@ class TrajectoryTeachPlugin:
     """Single-arm, dual-arm, and upper-body gravity-compensated continuous trajectory teaching card."""
 
     PREFIX = "trajectory_teach"
-    SELF_ARBITRATED_ACTIONS = ("config", "stop_recording", "pause", "set_rate", "preview", "delete")
 
     def __init__(self, controller: T800ArmTeachController):
         self._controller = controller
@@ -2251,9 +2306,6 @@ class TrajectoryTeachPlugin:
     def needs_exclusive_output(action: str, _args: dict) -> bool:
         return action in ("start_recording", "play", "resume")
 
-    def set_interrupt_group(self, group) -> None:
-        self._controller.set_interrupt_group(group)
-
     def motion_active(self) -> bool:
         return self._controller.motion_active(self.PREFIX)
 
@@ -2264,9 +2316,7 @@ class TrajectoryTeachPlugin:
         self._controller.stop(self.PREFIX)
 
     def halt(self) -> dict:
-        with self._controller._lock:
-            can_halt = self._controller._owner == self.PREFIX or self._controller._release_failed
-        if can_halt:
+        if self._controller.can_halt(self.PREFIX):
             return self._controller.halt()
         return {"state": "idle"}
 
@@ -2335,7 +2385,6 @@ class TrajectoryTeachPlugin:
         for act_name, (params, _desc) in actions.items():
             schema["x-action-params"][act_name]["required"] = [p for p in params if p not in optional]
         schema["x-action-params"]["set_rate"]["required"] = ["rate", "confirm"]
-        schema["x-resource"] = ["waist", "arm_l", "arm_r", "head"]
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_motion"},

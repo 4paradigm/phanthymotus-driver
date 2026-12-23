@@ -358,30 +358,36 @@ class T800DeviceBundle:
         p2p_enabled = plugins.get("point2point_teach", {}).get("enabled", False)
         traj_enabled = plugins.get("trajectory_teach", {}).get("enabled", False)
         if p2p_enabled or traj_enabled:
-            from arm_teach import (
-                Point2PointTeachPlugin,
-                T800ArmTeachController,
-                TrajectoryTeachPlugin,
-            )
+            try:
+                from arm_teach import (
+                    Point2PointTeachPlugin,
+                    T800ArmTeachController,
+                    TrajectoryTeachPlugin,
+                )
 
-            teach_controller = T800ArmTeachController(config, ros2, state)
-            teach_controller.set_interrupt_group(motion_interrupt_group)
-            if "joint_plan" in instances:
-                teach_controller.set_joint_plan(instances["joint_plan"])
-            if p2p_enabled:
-                instance = Point2PointTeachPlugin(teach_controller)
-                motion_interrupt_group.register(
-                    "point2point_teach", instance.halt, instance.motion_active
+                teach_controller = T800ArmTeachController(config, ros2, state)
+                teach_controller.set_interrupt_group(motion_interrupt_group)
+                if "joint_plan" in instances:
+                    teach_controller.set_joint_plan(instances["joint_plan"])
+                if p2p_enabled:
+                    instance = Point2PointTeachPlugin(teach_controller)
+                    motion_interrupt_group.register(
+                        "point2point_teach", instance.halt, instance.motion_active
+                    )
+                    instances["point2point_teach"] = instance
+                    self._plugins.append(instance)
+                if traj_enabled:
+                    instance = TrajectoryTeachPlugin(teach_controller)
+                    motion_interrupt_group.register(
+                        "trajectory_teach", instance.halt, instance.motion_active
+                    )
+                    instances["trajectory_teach"] = instance
+                    self._plugins.append(instance)
+            except Exception as exc:
+                print(
+                    f"[bundle] T800ArmTeachController init failed, teaching cards disabled: {exc}",
+                    flush=True,
                 )
-                instances["point2point_teach"] = instance
-                self._plugins.append(instance)
-            if traj_enabled:
-                instance = TrajectoryTeachPlugin(teach_controller)
-                motion_interrupt_group.register(
-                    "trajectory_teach", instance.halt, instance.motion_active
-                )
-                instances["trajectory_teach"] = instance
-                self._plugins.append(instance)
 
         controlled_spatial_config = plugins.get("controlled_spatial", {})
         if controlled_spatial_config.get("enabled", False):

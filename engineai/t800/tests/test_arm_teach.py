@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import itertools
 import math
 import sys
 import threading
@@ -43,8 +44,21 @@ def _with_ros_stubs():
 
     try:
         rclpy = _pkg("rclpy")
+        class _StubNode:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def create_subscription(self, *_args, **_kwargs):
+                return object()
+
+            def create_publisher(self, *_args, **_kwargs):
+                return object()
+
+            def destroy_node(self) -> None:
+                pass
+
         rclpy_node = types.ModuleType("rclpy.node")
-        rclpy_node.Node = object
+        rclpy_node.Node = _StubNode
         rclpy_qos = types.ModuleType("rclpy.qos")
         rclpy_qos.QoSProfile = lambda **kwargs: types.SimpleNamespace(**kwargs)
         rclpy_qos.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1, RELIABLE=2)
@@ -686,7 +700,7 @@ def test_p2p_tool_schema_and_confirm_gates(tmp_path: Path) -> None:
     assert tool["name"] == "point2point_teach"
     assert tool["type"] == "actuator"
     schema = tool["inputSchema"]
-    assert schema["x-resource"] == ["waist", "arm_l", "arm_r", "head"]
+    assert "x-resource" not in schema
     assert schema["properties"]["side"]["enum"] == ["left", "right", "arms", "upper_body"]
     assert schema["x-is-dangerous"] is True
     assert schema["properties"]["confirm"]["default"] is False
@@ -695,7 +709,7 @@ def test_p2p_tool_schema_and_confirm_gates(tmp_path: Path) -> None:
 
     traj_tool = env.traj.get_tool()
     traj_schema = traj_tool["inputSchema"]
-    assert traj_schema["x-resource"] == ["waist", "arm_l", "arm_r", "head"]
+    assert "x-resource" not in traj_schema
     assert traj_schema["properties"]["side"]["enum"] == ["left", "right", "arms", "upper_body"]
     assert traj_tool["configSchema"]["properties"]["dry_run"]["scope"] == "instance"
 
@@ -1093,8 +1107,7 @@ def test_cross_card_exclusivity_and_bundle_arbitration(tmp_path: Path) -> None:
         group.register("motion_recorder", other.halt, other.motion_active)
         group.register("point2point_teach", env.p2p.halt, env.p2p.motion_active)
         group.register("trajectory_teach", env.traj.halt, env.traj.motion_active)
-        env.p2p.set_interrupt_group(group)
-        env.traj.set_interrupt_group(group)
+        env.controller.set_interrupt_group(group)
 
         blocked = env.p2p.dispatch("begin_drag", {"side": "left", "confirm": True})
         assert blocked["code"] == "motion_busy" and "motion_recorder" in blocked["blocking_outputs"]
@@ -1102,6 +1115,8 @@ def test_cross_card_exclusivity_and_bundle_arbitration(tmp_path: Path) -> None:
         other.active = False
         assert env.p2p.dispatch("begin_drag", {"side": "left", "confirm": True})["state"] == "dragging"
         _wait_until(lambda: env.p2p.motion_active())
+        assert env.controller.can_halt("point2point_teach") is True
+        assert env.controller.can_halt("trajectory_teach") is False
 
         # Duplicate call on the same card reports busy (not self-blocked motion_busy).
         dup = env.p2p.dispatch("begin_drag", {"side": "left", "confirm": True})
@@ -1434,3 +1449,65 @@ def test_t800_package_wiring_and_metadata_contracts(tmp_path: Path) -> None:
     dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
     for mod in ("teach_dynamics.py", "teach_store.py", "trajectory_data.py", "arm_teach.py"):
         assert mod in dockerfile
+
+
+def test_recorded_playback_entry_blend_eliminates_initial_step_after_stiction_approach(tmp_path: Path) -> None:
+    env = _TeachHarness(tmp_path)
+    # 40 deg elbow excursion -> trace.tolerance(max_tol_deg=8.0) == 8.0 deg.
+    samples = [
+        (i * 0.02, [0.0, 0.0, 0.0, -20.0 - 40.0 * (i / 50.0), 0.0])
+        for i in range(51)
+    ]
+    env.controller.store.save_trajectory("left", "stiction_entry", samples)
+
+    # Start 7.0 deg away on J15_SHOULDER_YAW_L (inside the 8.0 deg approach tolerance)
+    # so _approach_start accepts immediately and recorded entry blend must absorb the residual.
+    env.set_arm_deg("left", [0.0, 0.0, 7.0, -20.0, 0.0])
+    env.pub.messages.clear()
+
+    res = env.traj.dispatch(
+        "play",
+        {"side": "left", "name": "stiction_entry", "timing": "recorded", "rate": "1x", "confirm": True},
+    )
+    assert res["state"] == "starting"
+    aid = res["action_id"]
+    _wait_until(lambda: any(e[0] == aid and e[1] == "completed" for e in env.acp_events), timeout_s=10.0)
+
+    pos_msgs = [m for m in env.pub.snapshot() if m.weight == 1.0 and m.stiffness and max(m.stiffness) > 0.0]
+    # 50 entry-blend ticks (0.5 s) + 100 playback ticks (1.0 s) + 20 settle ticks (0.2 s).
+    assert len(pos_msgs) >= 150
+    yaw_cmd_deg = [math.degrees(m.position[2]) for m in pos_msgs]
+    elbow_cmd_deg = [math.degrees(m.position[3]) for m in pos_msgs]
+    # Tick 0 begins smoothly at the measured 7.0 deg pose (no abrupt step to 0.0 deg).
+    assert abs(yaw_cmd_deg[0] - 7.0) < 0.1
+    # Every consecutive tick changes smoothly (<= 0.35 deg/tick at 100 Hz during 0.5 s cosine blend).
+    assert max(abs(b - a) for a, b in itertools.pairwise(yaw_cmd_deg)) < 0.35
+    # Final target reaches recorded trajectory end pose cleanly.
+    assert abs(yaw_cmd_deg[-1] - 0.0) < 0.2
+    assert abs(elbow_cmd_deg[-1] - (-60.0)) < 0.2
+
+
+def test_t800_bundle_degrades_gracefully_when_arm_teach_init_fails() -> None:
+    base_cfg = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+    with _with_ros_stubs() as (_device_mod, t800_main):
+        bad_cfg = {
+            "topics": dict(base_cfg["topics"]),
+            "ros": dict(base_cfg.get("ros", {})),
+            "plugins": {
+                "state": {"enabled": True},
+                "arm_teach": {"gravity_scale": -1.0},
+                "point2point_teach": {"enabled": True},
+                "trajectory_teach": {"enabled": True},
+            },
+        }
+        fake_ros2 = types.SimpleNamespace(
+            ctx_robot=object(),
+            ctx_core=object(),
+            executor_robot=types.SimpleNamespace(add_node=lambda _n: None, remove_node=lambda _n: None),
+            executor_core=types.SimpleNamespace(add_node=lambda _n: None, remove_node=lambda _n: None),
+        )
+        bundle = t800_main.T800DeviceBundle(bad_cfg, "", fake_ros2)
+        plugin_names = [type(p).__name__ for p in bundle._plugins]
+        assert "StatePlugin" in plugin_names
+        assert "Point2PointTeachPlugin" not in plugin_names
+        assert "TrajectoryTeachPlugin" not in plugin_names
