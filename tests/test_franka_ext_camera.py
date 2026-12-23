@@ -13,6 +13,7 @@ from common.camera_info import parse
 from common.vendor_runtime import DriverBundle
 from franka.fr3.camera import ExtCameraPlugin
 from franka.fr3 import camera_backend as shared_camera
+from franka.fr3.vision_capture import VisionCapturePlugin
 
 
 def camera_device(serial):
@@ -160,11 +161,56 @@ class FrankaExtCameraTests(unittest.TestCase):
         self.start("rgb-b", serial="5678")
         result = self.call("stop", "rgb-a")
         self.assertEqual(result["state"], "idle")
-        self.assertEqual(self.plugin.configured_rgb_instances(), ["rgb-a", "rgb-b"])
+        self.assertEqual(result["device_path"], "realsense://1234")
         self.assertEqual(list(self.plugin.rgb_sources()), ["rgb-b"])
         self.assertEqual(self.session().routes, {"depth-a": "depth"})
         self.assertEqual(self.session("5678").routes, {"rgb-b": "rgb"})
         self.assertEqual(self.call(instance_id="depth-a")["state"], "running")
+
+    def test_capture_menu_tracks_live_rgb_routes_without_starting_cameras(self):
+        card = VisionCapturePlugin({"camera_labels": {"5678": "top", "1234": "left"}},
+                                   None, self.plugin)
+        card.start()
+
+        def menu():
+            schema = card.get_tools()[0]["inputSchema"]
+            selector = schema["properties"]["external_instance_id"]
+            choices = selector.get("oneOf", [])
+            ids = [choice["const"] for choice in choices]
+            self.assertEqual(ids, selector.get("enum", []))
+            self.assertCountEqual(ids, [item["external_instance_id"]
+                                        for item in card.dispatch("list_cameras", {})["cameras"]])
+            for action in ("capture_photo", "record_video"):
+                params = schema["x-action-params"][action]["params"]
+                self.assertEqual("external_instance_id" in params, bool(choices))
+            return [(choice["const"], choice["title"]) for choice in choices]
+
+        self.call("config", "saved", device_path="realsense://1234", channel="rgb")
+        self.assertEqual(menu(), [])
+        self.assertFalse(FakeSession.instances)
+        self.start("old")
+        self.call("stop", "old")
+        self.start("live")
+        self.start("other", "5678")
+        self.start("depth", channel="depth")
+        self.start("ir", channel="infrared")
+        self.assertEqual(menu(), [("other", "top"), ("live", "left")])
+        FakeSession.offline.add("5678")
+        self.assertEqual(menu(), [("live", "left")])
+        for instance in ("saved", "old", "other", "depth", "ir"):
+            self.assertEqual(card.dispatch("capture_photo", {"external_instance_id": instance})["code"],
+                             "CAPTURE_FAILED")
+        with mock.patch.object(card, "_encoder_available", return_value=True):
+            rejected = card.dispatch("record_video", {"external_instance_id": "other"})
+        self.assertEqual(rejected["code"], "RECORD_FAILED")
+        self.assertIn("list_cameras", rejected["message"])
+        FakeSession.offline.clear()
+        self.call("stop", "live")
+        self.assertEqual(menu(), [("other", "top")])
+        self.call("config", "other", device_path="realsense://1234")
+        self.assertEqual(menu(), [("other", "left")])
+        self.call("stop", "other")
+        self.assertEqual(menu(), [])
 
     def test_rgb_binding_changes_only_when_the_route_is_replaced(self):
         self.start()

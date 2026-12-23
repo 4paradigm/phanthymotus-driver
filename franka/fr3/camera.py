@@ -129,12 +129,6 @@ class ExtCameraPlugin:
         )]
         return result
 
-    def configured_rgb_instances(self):
-        """RGB instances available for configuration, including stopped routes."""
-        with self._lock:
-            return sorted(instance for instance, cfg in self._instance_configs.items()
-                          if cfg["channel"] == "rgb")
-
     def rgb_sources(self):
         """Read the existing RGB routes without starting or reconfiguring a camera."""
         with self._lock:
@@ -148,6 +142,7 @@ class ExtCameraPlugin:
                     continue
                 serial = cfg["device_path"].removeprefix("realsense://")
                 sources[instance_id] = {
+                    "serial": serial,
                     "name": status.get("device_name") or instance_id,
                     "topic": self._topic(instance_id, "rgb")[0]["topic"],
                     "frame_id": stream_semantics(self._namespace, serial, "rgb")["frame_id"],

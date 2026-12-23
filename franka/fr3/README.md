@@ -15,11 +15,21 @@ external RealSense cameras over USB. It registers with Agent Core as
 
 ## Photo and video capture
 
-Add `vision_capture` to the canvas and choose the RGB camera in the photo or
-record action. The menu lists configured RGB `ext_camera` instances. Start the
-selected instance before capturing. Direct calls may omit the instance when
-exactly one fresh RGB source is available. Stopping the capture card leaves the
-camera stream running. With multiple fresh RGB sources, `info` reports
+Start the RGB `ext_camera` streams, then choose a camera in the photo or
+record action on `vision_capture`. The menu lists only running RGB streams
+with fresh frames when Core reads the tool schema. If the streams change,
+use `list_cameras` to check availability and refresh the canvas after Core
+updates the schema. Capture rechecks the selection and rejects a stale ID.
+
+`vision_capture.camera_labels` maps full RealSense serials to menu titles in
+display order (`top`, `left`, `right` for this installation). Update the map
+when moving a camera. Unmapped cameras show their instance IDs. Routes that
+share a title include their IDs to distinguish them. The value sent as
+`external_instance_id` is always the instance ID.
+
+Direct calls may omit the instance when exactly one fresh RGB source is
+available. Stopping the capture card leaves the camera stream running.
+With multiple fresh RGB sources, `info` reports
 `ready` and asks for an explicit `external_instance_id`. An enabled card
 reports `waiting_for_camera` only when no RGB source is fresh.
 

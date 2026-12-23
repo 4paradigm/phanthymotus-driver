@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
 from franka.fr3 import capture_encoder, core_acp
 from franka.fr3 import vision_capture as media
@@ -29,10 +30,7 @@ def route(instance):
 
 @pytest.fixture
 def capture(tmp_path, monkeypatch):
-    camera = SimpleNamespace(
-        rgb_sources=Mock(return_value={"wrist": route("wrist")}),
-        configured_rgb_instances=Mock(return_value=["overhead", "wrist"]),
-    )
+    camera = SimpleNamespace(rgb_sources=Mock(return_value={"wrist": route("wrist")}))
     notify = Mock()
     monkeypatch.setattr(media.VisionCapturePlugin, "_notify_core", notify)
     card = media.VisionCapturePlugin({"output_dir": str(tmp_path)}, None, camera)
@@ -90,8 +88,33 @@ def wait_terminal(card, notify, result, *, acknowledged=False):
     return status, payload
 
 
+def test_camera_titles_follow_physical_cameras_not_instance_names():
+    config = yaml.safe_load(Path(media.__file__).with_name("config.yaml").read_text())
+    sources = {
+        "vla_wrist_rgb": {"serial": "263022071451"},
+        "preview_rgb_0633": {"serial": "262922070633"},
+        "preview_rgb_5182": {"serial": "263022075182"},
+        "spare": {"serial": "999999995182"},
+    }
+    camera = SimpleNamespace(rgb_sources=lambda: sources)
+    card = media.VisionCapturePlugin(config["vision_capture"], None, camera)
+
+    def menu():
+        selector = card.get_tools()[0]["inputSchema"]["properties"]["external_instance_id"]
+        return [(o["const"], o["title"]) for o in selector["oneOf"]]
+
+    assert menu() == [("preview_rgb_5182", "top"), ("preview_rgb_0633", "left"),
+                      ("vla_wrist_rgb", "right"), ("spare", "spare")]
+    sources["other"] = sources["vla_wrist_rgb"]
+    assert ("other", "right (other)") in menu()
+    assert ("vla_wrist_rgb", "right (vla_wrist_rgb)") in menu()
+    del sources["vla_wrist_rgb"]
+    assert ("other", "right") in menu()
+
+
 def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     card, camera, _ = capture
+    camera.rgb_sources.return_value = {"wrist": route("wrist"), "overhead": route("overhead")}
     tool, = card.get_tools()
     assert tool["inputSchema"]["x-completion"]["actions"] == ["record_video"]
     assert "configSchema" not in tool
@@ -99,12 +122,12 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     assert "default" not in instance
     assert instance["enum"] == ["overhead", "wrist"]
     assert [option["const"] for option in instance["oneOf"]] == ["overhead", "wrist"]
+    assert [option["title"] for option in instance["oneOf"]] == ["overhead", "wrist"]
     assert set(tool["inputSchema"]["properties"]) == {"action", "external_instance_id", "duration_s"}
     params = tool["inputSchema"]["x-action-params"]
     assert params["capture_photo"]["params"] == ["external_instance_id"]
     assert params["record_video"]["params"] == ["duration_s", "external_instance_id"]
     install_frames(card, jpeg, monkeypatch)
-    camera.rgb_sources.return_value = {"wrist": route("wrist"), "overhead": route("overhead")}
     assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
     rejected = card.dispatch("capture_photo", {"external_instance_id": "depth"})
     assert rejected["ok"] is False and rejected["state"] == "error"

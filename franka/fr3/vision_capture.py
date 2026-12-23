@@ -1,5 +1,6 @@
 """Archive JPEG and silent H.264 MP4 from an existing FR3 RGB route."""
 
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -120,6 +121,11 @@ class VisionCapturePlugin:
     def __init__(self, config, executor, camera):
         self._executor = executor
         self._camera = camera
+        labels = config.get("camera_labels") or {}
+        self._camera_labels = {}
+        for serial, title in labels.items():
+            if isinstance(title, str) and title.strip():
+                self._camera_labels[str(serial)] = (len(self._camera_labels), title.strip())
         self._output = Path(config.get("output_dir", DEFAULT_OUTPUT))
         self._fps = max(1, min(15, int(config.get("fps", 15))))
         self._max_duration = max(1, min(30, int(config.get("max_duration_s", 30))))
@@ -130,18 +136,32 @@ class VisionCapturePlugin:
         self._enabled = False
         self._photo = None
 
+    def _camera_choices(self):
+        """Label fresh RGB routes by physical camera, keeping their instance IDs."""
+        routes = []
+        for key, route in self._camera.rgb_sources().items():
+            rank, title = self._camera_labels.get(route.get("serial"), (len(self._camera_labels), key))
+            routes.append((rank, key, title))
+        counts = Counter(title for _, _, title in routes)
+        choices = []
+        for _, key, title in sorted(routes):
+            if counts[title] > 1:
+                title = f"{title} ({key})"
+            choices.append({"const": key, "title": title})
+        return choices
+
     def get_tools(self):
+        choices = self._camera_choices()
+        camera_params = ["external_instance_id"] if choices else []
         actions = {
             "start": ([], "启用拍照和录像卡"),
-            "capture_photo": (["external_instance_id"], "把所选相机的新鲜 RGB 帧保存为 JPG，无新帧时最多等待 5 秒"),
-            "record_video": (["duration_s", "external_instance_id"], "录制无声 H.264 MP4，受理后等待完成"),
+            "capture_photo": (camera_params, "把所选相机的新鲜 RGB 帧保存为 JPG，无新帧时最多等待 5 秒"),
+            "record_video": (["duration_s", *camera_params], "录制无声 H.264 MP4，受理后等待完成"),
             "list_cameras": ([], "列出已运行且有新帧的 RGB 相机实例"),
             "info": ([], "查看当前选源、文件目录及录像状态"),
             "cancel": ([], "取消当前录像并清理该次未完成文件"),
             "stop": ([], "停止本卡并取消未完成的拍摄，保留原相机流"),
         }
-        choices = [{"const": instance, "title": instance}
-                   for instance in self._camera.configured_rgb_instances()]
         instance = {"type": "string", "title": "RGB 相机",
                     "description": "请选择拍摄机位。只有一路 RGB 可用时可省略。"}
         if choices:
@@ -173,7 +193,7 @@ class VisionCapturePlugin:
         if not instance:
             instance = next(iter(sources), "")
         if instance not in sources:
-            raise ValueError("Select a running, fresh RGB ext_camera instance; depth and infrared are unsupported")
+            raise ValueError("No fresh RGB stream for this selection. Check list_cameras and refresh the camera menu.")
         return instance
 
     def _select(self, args):

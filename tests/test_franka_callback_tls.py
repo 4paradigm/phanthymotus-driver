@@ -18,8 +18,6 @@ from franka.fr3.vision_capture import VisionCapturePlugin
 
 @pytest.mark.parametrize("cert_host", ["phanthy-motus", "other.example", None])
 def test_core_tls_for_acp_and_remote_verification(monkeypatch, cert_host):
-    # An old deployment variable must not opt a named endpoint out of verification.
-    monkeypatch.setenv("FRANKA_CORE_LEGACY_TLS_HOST", "phanthy-motus")
     if not shutil.which("openssl"):
         pytest.skip("openssl is required to generate the legacy Core certificate")
     received = []

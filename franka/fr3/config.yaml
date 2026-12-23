@@ -7,6 +7,11 @@ vision_capture:
   fps: 15
   max_duration_s: 30
   output_dir: /opt/phanthy-motus/data/vision_capture/franka/fr3
+  # Display order and labels by full RealSense serial. Instance IDs remain the API values.
+  camera_labels:
+    "263022075182": top
+    "262922070633": left
+    "263022071451": right
 
 # Vision profiles bind each wrist camera and calibration to its robot IP.
 # The native libfranka reader uses TCP/UDP, independently of ROS interfaces.
