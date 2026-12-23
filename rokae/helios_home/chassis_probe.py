@@ -47,21 +47,22 @@ TICK = 0.05
 # started.  +x = forward (away from the dock), +y = left, +z = CCW.
 SEQUENCE = [
     ("idle", [(0, 0, 0, 1.0)]),
-    ("x_fwd", [(0.05, 0, 0, 1.5), (0, 0, 0, 2.5)]),
-    ("x_back", [(-0.05, 0, 0, 1.5), (0, 0, 0, 2.5)]),
-    ("y_left", [(0, 0.03, 0, 1.5), (0, 0, 0, 2.5)]),
-    ("y_right", [(0, -0.03, 0, 1.5), (0, 0, 0, 2.5)]),
-    ("z_ccw", [(0, 0, 0.10, 1.5), (0, 0, 0, 2.5)]),
-    ("z_cw", [(0, 0, -0.10, 1.5), (0, 0, 0, 2.5)]),
-    # Minimum nudges used by the alignment (vslot_align_min_*).
-    ("y_min_left", [(0, 0.01, 0, 2.0), (0, 0, 0, 2.0)]),
-    ("y_min_right", [(0, -0.01, 0, 2.0), (0, 0, 0, 2.0)]),
-    ("z_min_ccw", [(0, 0, 0.02, 2.0), (0, 0, 0, 2.0)]),
-    ("z_min_cw", [(0, 0, -0.02, 2.0), (0, 0, 0, 2.0)]),
-    # The dock's transition: drive along x, then switch straight to a pure
-    # strafe+rotate (x=0) without a stop in between.
-    ("x_then_yz", [(0.08, 0, 0, 1.5), (0, -0.03, 0.07, 1.5), (0, 0, 0, 2.5)]),
-    ("x_then_yz_back", [(-0.08, 0, 0, 1.5), (0, 0.03, -0.07, 1.5), (0, 0, 0, 2.5)]),
+    # 3 s per direction: separate "slow to start" from "not executed".
+    ("y_left", [(0, 0.04, 0, 3.0), (0, 0, 0, 3.0)]),
+    ("y_right", [(0, -0.04, 0, 3.0), (0, 0, 0, 3.0)]),
+    ("z_ccw", [(0, 0, 0.10, 3.0), (0, 0, 0, 3.0)]),
+    ("z_cw", [(0, 0, -0.10, 3.0), (0, 0, 0, 3.0)]),
+    ("x_back", [(-0.05, 0, 0, 2.0), (0, 0, 0, 3.0)]),
+    ("x_fwd", [(0.05, 0, 0, 2.0), (0, 0, 0, 3.0)]),
+]
+
+# VMR closed-loop steps used by the step alignment: (label, kind, value).
+# rotate: degrees (+ = left/CCW); move: (metres, direction deg, +90 = left?).
+NAV_STEPS = [
+    ("rot_left_5", "rotate", 5.0),
+    ("rot_right_5", "rotate", -5.0),
+    ("move_dir_+90", "move", (0.04, 90.0)),
+    ("move_dir_-90", "move", (0.04, -90.0)),
 ]
 
 
@@ -189,7 +190,7 @@ async def run(args):
     if err:
         raise SystemExit(err)
 
-    samples, segments = [], []
+    samples, segments, nav_results = [], [], []
     t_origin = time.monotonic()
     abort = None
 
@@ -200,8 +201,43 @@ async def run(args):
         tw.angular.z = max(-MAX_Z, min(MAX_Z, float(z)))
         return _task_error(await nav.async_send_third_expected_speed(tw), "speed")
 
+    async def nav_step(kind, value):
+        await nav.async_close_third_speed_ctrl()
+        try:
+            if kind == "rotate":
+                handle = nav.async_RotateInPlace(float(value))
+            else:
+                mv = nav.MoveRelativeInfo()
+                mv.move_dist, mv.move_angle = float(value[0]), float(value[1])
+                handle = nav.async_moveRelative(mv)
+            try:
+                res = await asyncio.wait_for(handle.future, 15)
+            except asyncio.TimeoutError:
+                handle.cancel()
+                return "timeout"
+            return _task_error(res, kind)
+        finally:
+            await nav.async_set_third_speed_ctrl()
+
     try:
-        for label, steps in SEQUENCE:
+        for label, kind, value in ([] if args.skip_nav else NAV_STEPS):
+            print(f"[probe] {label}", flush=True)
+            before = poses.latest()
+            t_a = time.monotonic()
+            e = await nav_step(kind, value)
+            await asyncio.sleep(1.5)
+            after = poses.latest()
+            if before and after:
+                f, l, y = _in_frame(before, after)
+                nav_results.append({"label": label, "kind": kind, "value": value,
+                                    "err": e, "took_s": round(time.monotonic() - t_a, 2),
+                                    "disp_fwd_m": round(f, 4), "disp_left_m": round(l, 4),
+                                    "dyaw_deg": round(y, 2)})
+            if after is not None and (
+                    math.hypot(after[1] - start[1], after[2] - start[2]) > MAX_SHIFT_M):
+                abort = "safety: nav step moved too far"
+                break
+        for label, steps in ([] if abort else SEQUENCE):
             print(f"[probe] {label}", flush=True)
             for x, y, z, dur in steps:
                 seg = {"label": label, "cmd": [x, y, z],
@@ -248,7 +284,7 @@ async def run(args):
             pass
 
     # Analyse each step plus the zero step after it (coasting).
-    result = {"start_pose": list(start[1:4]), "abort": abort,
+    result = {"start_pose": list(start[1:4]), "abort": abort, "nav_steps": nav_results,
               "segments": analyse(samples, segments), "samples": samples}
     os.makedirs(args.out_dir, exist_ok=True)
     path = os.path.join(args.out_dir, time.strftime("probe-%Y%m%d-%H%M%S.json"))
@@ -261,6 +297,10 @@ async def run(args):
         print(f"{s['label']:16s} {str(s['cmd']):>20s} {str(s['first_motion_s']):>10s} "
               f"{str(s['end_vel_xyz']):>26s} {s['disp_fwd_m']:7.3f} "
               f"{s['disp_left_m']:7.3f} {s['dyaw_deg']:7.2f} {s['still_after_s']:7.2f}")
+    for r in nav_results:
+        print(f"{r['label']:16s} {r['kind']:6s} {str(r['value']):14s} err={r['err']} "
+              f"took={r['took_s']}s fwd={r['disp_fwd_m']:+.3f} left={r['disp_left_m']:+.3f} "
+              f"yaw={r['dyaw_deg']:+.2f}")
     print(f"[probe] saved {path}", flush=True)
     return 0 if not abort else 2
 
@@ -275,6 +315,8 @@ def main():
         "HELIOS_DOCK_VISION_PATH", "/tmp/helios-dock-vision.json"))
     ap.add_argument("--out-dir", default=os.environ.get(
         "HELIOS_DOCK_TRACE_DIR", "/var/lib/helios-home/traces"))
+    ap.add_argument("--skip-nav", action="store_true",
+                    help="skip the VMR RotateInPlace/moveRelative steps")
     args = ap.parse_args()
     if not args.confirm:
         print("Refusing to move the base without --confirm (see module docstring).")

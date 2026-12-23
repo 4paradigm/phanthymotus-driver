@@ -86,6 +86,24 @@ judged only once the base answers the alignment commands
 (`vslot_diverge_grace_s`).  A missed V-slot dock ends the action with its real
 reason; the VMR charge task is not started (`vslot_charge_on_miss: false`).
 
+**Step alignment** (`vslot_align_mode: step`, default).  The chassis answers
+raw speed commands with 0.4-2 s dead time, coasts ~1 s and ignores small or
+short commands in some directions (chassis probe), so a 20 Hz servo overshoots
+or stalls.  The base now measures while still, rotates in place
+(`RotateInPlace`) and strafes (`moveRelative`, direction +/-90 deg) by the
+measured errors with VMR's own closed loop, stops, and measures again (up to
+`vslot_max_align_steps`).  A step that makes the error clearly worse stops the
+dock (`align_diverging`); the first strafe is capped at 0.15 m.
+
+**Seat safety.**  With the seat calibrated, reversing ends at the measured seat
+(`vslot_seat_overtravel_m: 0`; on the robot contacts closed ~1.3 cm before it
+thanks to the springs).  Arriving there without `charge_arrive` ends the dock
+for good with `at_seat_no_contact` (pile off or contacts open) -- it never
+pushes on or retries.  After `charge_arrive` the VMR charge task is not
+started (`vslot_charge_task_when_docked: false`); success is confirmed from
+the charger current (`charging_current_negative: true` on this chassis), and
+"seated but no current" is reported as an unpowered pile.
+
 Every dock run is logged to `dock_trace_dir` (default
 `/var/lib/helios-home/traces/dock-<time>.jsonl`, newest 40 kept): each speed
 command with phase, localization pose, dock features and errors, settle

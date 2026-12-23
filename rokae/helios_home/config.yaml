@@ -11,7 +11,7 @@ require_charge_confirmation: true
 charger_state_url: ws://192.168.0.100/ws/AGVInfo
 charger_stale_timeout_s: 3
 charging_current_min_ma: 500
-charging_current_negative: false
+charging_current_negative: true  # 实测：在桩充电时 current_ma=-8200，离桩放电时为 +1800
 require_on_dock: true
 min_localization_confidence: 0.5
 max_localization_age_ms: 2000
@@ -42,8 +42,14 @@ vslot_align_from_m: 0.50      # 距安全上限剩余小于此值开始对准（
 vslot_y_ref: -0.0388          # 对准基准：V槽顶点横向 apex_y（米，实测）
 vslot_angle_ref: 92.1         # 对准基准：角平分线角 bis（度，实测）
 vslot_seat_apex_x: -0.7383    # 贴桩时实测 apex_x（米）；用于视觉测距决定倒车距离、限速和防过冲
-vslot_vision_max_distance_m: 1.0  # 视觉测距入桩的绝对倒车上限（米）；桩被挪远时可超过 vslot_max_distance_m
-vslot_seat_overtravel_m: 0.02 # 视觉测距超过贴桩位置此值立即停（仅 seat_apex_x 已填时）
+vslot_vision_max_distance_m: 1.3  # 视觉测距入桩的绝对倒车上限（米）；1.0 时桩挪远后差约 5 cm 就被截停（07:34 日志）
+vslot_at_seat_m: 0.03         # 到达视觉贴桩点（剩余 < 此值）仍无 charge_arrive → 判桩未上电/触点不通，停止不再重试
+vslot_charge_task_when_docked: false  # charge_arrive 后不再下发 VMR 充电任务（实测返回 result=1 把成功变失败）
+vslot_align_mode: step        # step: 静止测量→VMR 闭环原地转/定距平移→停稳再测；servo: 旧的 20Hz 速度伺服
+vslot_step_lateral_sign: 1    # step 模式横移方向（moveRelative 方向角 +90°=左）；首步限 15 cm，方向错会判发散停止
+vslot_max_align_steps: 6      # step 模式最多测量-移动轮数
+vslot_stall_start_s: 3.0      # 从静止起步的倒车段额外容忍时间（秒），底盘起步延迟可达 2 s
+vslot_seat_overtravel_m: 0.0  # 视觉测距入桩的最远停止点 = 贴桩基准 + 此值（米）。实测上电点在基准前约 1.3 cm（弹簧），故不再超出基准
 vslot_decouple: true          # 横向误差用"车体到桩轴线的距离"，与朝向解耦（全向底盘）
 vslot_k_lat: 0.0              # 横向偏差→yaw（差速底盘用；全向底盘用 linear.y，置 0 解耦）
 vslot_k_ang: 0.02             # 角度纠偏增益（bis偏差→yaw，度→rad/s）

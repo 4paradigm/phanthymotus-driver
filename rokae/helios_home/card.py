@@ -130,6 +130,15 @@ class HomeCard:
             "diverge_grace_s": float(config.get("vslot_diverge_grace_s", 1.5)),
             # Start the VMR charge task even when the V-slot dock missed.
             "charge_on_miss": bool(config.get("vslot_charge_on_miss", False)),
+            # Run the VMR charge task even after charge_arrive (old behaviour).
+            "charge_task_when_docked": bool(config.get("vslot_charge_task_when_docked", False)),
+            # Measure-step-measure alignment with VMR closed-loop motions
+            # ("step") or the continuous 20 Hz speed servo ("servo").
+            "align_mode": str(config.get("vslot_align_mode", "step")),
+            "step_lateral_sign": float(config.get("vslot_step_lateral_sign", 1.0)),
+            "max_align_steps": int(config.get("vslot_max_align_steps", 6)),
+            "stall_start_s": float(config.get("vslot_stall_start_s", 3.0)),
+            "at_seat_m": float(config.get("vslot_at_seat_m", 0.03)),
         }
         # Auto re-dock after the base is knocked / pushed off a dock it had
         # successfully docked on.  Opt-in: it starts motion without a new
@@ -597,6 +606,10 @@ class HomeCard:
                 result = dict(result or {})
                 result["charger"] = charger_state
                 if not charger_state.get("charge_confirmed"):
+                    if charger_state.get("on_dock"):
+                        raise RuntimeError(
+                            "seated on the dock (charge_arrive) but no charging current; "
+                            "check that the charging pile is powered on")
                     raise RuntimeError(
                         "VMR charge task finished but no charging current was confirmed")
             status = "completed"

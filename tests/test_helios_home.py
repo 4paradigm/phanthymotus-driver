@@ -1477,6 +1477,7 @@ def _sim_worker(sim, vision=True):
     w._dock_vision_features = sim.features if vision else (lambda: None)
     w._odom_pose = sim.pose
     w.vision_state_path = "/nonexistent/helios-dock-vision.json"
+    w.jobs_lock = threading.Lock()
     if isinstance(sim, NoisySim) and vision:
         del w._dock_vision_features           # use the real fused path
         w._dock_vision_raw = sim.raw
@@ -1490,7 +1491,8 @@ _FAST = dict(max_distance=0.6, fast_speed=0.3, slow_speed=0.1,
              k_y=2.0, max_lateral_speed=0.1, max_yaw_rate=0.3,
              align_from_m=0.5, align_hold_s=0.05, align_timeout_s=3.0,
              bad_duration_s=0.15, seat_wait_s=0.3, stall_s=0.5,
-             backoff_m=0.15, vision_wait_s=0.3)
+             backoff_m=0.15, vision_wait_s=0.3, stall_start_s=0.2,
+             settle_s=0.5, align_mode="servo")
 
 
 def _run_dock(sim, timeout=20.0, vision=True, **kw):
@@ -2134,3 +2136,145 @@ def test_chassis_probe_analysis_measures_latency_speed_and_coast():
     for _, steps in cp.SEQUENCE:
         for x, y, z, _dur in steps:
             assert abs(x) <= cp.MAX_X and abs(y) <= cp.MAX_Y and abs(z) <= cp.MAX_Z
+
+
+class _Fut:
+    def __init__(self, coro_fn):
+        self.coro_fn = coro_fn
+
+    @property
+    def future(self):
+        return asyncio.ensure_future(self.coro_fn())
+
+    def cancel(self):
+        pass
+
+
+class StepSim(LaggySim):
+    """Laggy omni base that also offers VMR closed-loop motions
+    (RotateInPlace / moveRelative), executed exactly but with dead time."""
+
+    def __init__(self, step_err=0.0, **kw):
+        super().__init__(**kw)
+        self.steps = []
+        self.step_err = step_err
+        self.bound = True
+        self.binds = 0
+
+    def MoveRelativeInfo(self):
+        return SimpleNamespace(move_dist=0.0, move_angle=0.0)
+
+    async def async_set_third_speed_ctrl(self):
+        self.bound = True
+        self.binds += 1
+        return True
+
+    async def async_close_third_speed_ctrl(self):
+        self.bound = False
+        self.closed = True
+        return True
+
+    def async_RotateInPlace(self, deg):
+        import math as _m
+
+        async def run():
+            assert not self.bound
+            await asyncio.sleep(0.02)
+            self.steps.append(("rot", deg))
+            self.yaw += _m.radians(deg) * (1 + self.step_err)
+            return 0
+        return _Fut(run)
+
+    def async_moveRelative(self, move):
+        import math as _m
+
+        async def run():
+            assert not self.bound
+            await asyncio.sleep(0.02)
+            self.steps.append(("move", move.move_dist, move.move_angle))
+            a = self.yaw + _m.radians(move.move_angle)
+            d = move.move_dist * (1 + self.step_err)
+            self.x += d * _m.cos(a)
+            self.y += d * _m.sin(a)
+            return 0
+        return _Fut(run)
+
+
+@pytest.mark.parametrize("y,yaw_deg", [(0.10, 5), (-0.25, -8), (0.30, 12)])
+def test_step_align_uses_vmr_motions_and_docks(y, yaw_deg):
+    import math as _m
+    sim = StepSim(x=1.45, y=y, yaw=_m.radians(yaw_deg), step_err=0.15)
+    r = _run_dock(sim, timeout=40.0, align_mode="step", settle_s=0.6, **_SEAT)
+    assert r["docked"] is True, (r["reason"], r["history"])
+    kinds = {s[0] for s in sim.steps}
+    assert "rot" in kinds and "move" in kinds
+    # initial bind + one re-bind after every VMR step; released at the end
+    assert sim.binds == 1 + len(sim.steps)
+    assert sim.bound is False
+
+
+def test_step_align_wrong_lateral_sign_stops():
+    sim = StepSim(x=1.45, y=0.10)
+    r = _run_dock(sim, timeout=30.0, align_mode="step", settle_s=0.4,
+                  step_lateral_sign=-1.0, **_SEAT)
+    assert r["docked"] is False and r["reason"] == "align_diverging", r
+    assert r["attempts"] == 1
+
+
+def test_unpowered_pile_stops_at_seat_without_retry():
+    """No charge_arrive at the measured seat (pile off): stop there, never
+    push on or retry."""
+    sim = SimBase(x=1.35, arrive_delay=99.0)
+    start = sim.x
+    r = _run_dock(sim, max_attempts=3, at_seat_m=0.03, seat_overtravel_m=0.0,
+                  seat_apex_x=-0.75, vision_max_distance=1.3)
+    assert r["reason"] == "at_seat_no_contact", r
+    assert r["attempts"] == 1
+    assert start - sim.min_x <= (1.35 - 0.75) + 0.005
+
+
+def test_stall_window_allows_slow_chassis_start():
+    """The chassis may need ~2 s before it moves from standstill."""
+    sim = LaggySim(delay=0.6, x=1.2)
+    r = _run_dock(sim, stall_s=0.3, stall_start_s=0.8, **_SEAT)
+    assert r["docked"] is True, (r["reason"], r["history"])
+    assert not any(h["outcome"] == "stalled" for h in r["history"])
+
+
+def test_docked_vslot_skips_vmr_charge_task():
+    from rokae.helios_home.vmr_worker import Worker
+
+    w = object.__new__(Worker)
+    w.nav = object()
+    w.jobs_lock = threading.Lock()
+    w.jobs = {"j": {"cancel": threading.Event()}}
+    started = []
+    w.robot_task = SimpleNamespace(async_charge_task=lambda pose: started.append(pose))
+
+    async def ok(job, budget, **kw):
+        return {"state": "docked", "docked": True, "reason": "on_dock"}
+
+    w._vslot_dock = ok
+    res = asyncio.run(w._charge_async("j", SimpleNamespace(x=0, y=0, theta=0), 5.0,
+                                      navigate=False, dock_opts={"align": False}))
+    assert started == [] and res["charge_task"] == "skipped_on_dock"
+
+
+def test_on_dock_without_current_reports_unpowered_pile(home):
+    plugin, fake, received, done = home
+    plugin.charger.state = {"available": True, "on_dock": True, "charging": False,
+                            "charge_confirmed": False}
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+    assert done.wait(5)
+    status, result = received[-1][1], received[-1][2]
+    assert status == "error" and "powered on" in result["error"]
+
+
+def test_default_config_reads_negative_charging_current():
+    import yaml
+    from pathlib import Path
+    cfg = yaml.safe_load(Path("rokae/helios_home/config.yaml").read_text())
+    assert cfg["charging_current_negative"] is True
+    assert cfg["vslot_seat_overtravel_m"] <= 0.0
+    assert cfg["vslot_align_mode"] == "step"
