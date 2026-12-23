@@ -191,7 +191,7 @@ plugins:
     record_hz: 50.0                # [estimated] 20 ms trajectory sampling period for C1 PCHIP interpolation
     control_rate_hz: 100.0         # [vendor_baseline] matches motion_recorder playback_rate_hz and control.override_rate_hz
     return_speed_pct: 15.0         # [estimated] low-speed fraction of teach velocity limits when approaching trajectory start
-    approach_tolerance_deg: 8.0    # [measured] approach arrival cap for kp=15 T800 yaw stiction (d5 on Shanghai 008 stalled >5 deg); surfaced in preview, resume stays 5.0 deg
+    approach_tolerance_deg: 8.0    # [measured] approach arrival cap for kp=15 T800 yaw stiction (d5 on Shanghai 008 stalled >5 deg); surfaced in preview, resume stays 5.0 deg; 0.5 s cosine entry blend peaks at ~25 deg/s for 8 deg (well below 60-120 deg/s velocity_limits_deg_s)
     release_ramp_sec: 1.2          # [estimated] cosine weight fade-out (1->0) verified snap-free on Shanghai 008 T800 13-DOF US1 handback (not duration-swept)
     max_tracking_error_deg: 15.0   # [estimated] stall/obstruction abort guard (~3.4x worst 4.41 deg measured 13-DOF error on US1 and ~2.5x ~6 deg kp=15 stiction)
     max_drag_speed_rad_s: 3.0      # [estimated] hand-drag overspeed cutoff (~172 deg/s, well below 23-35 rad/s URDF motor limits)

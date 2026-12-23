@@ -90,7 +90,7 @@ RUN . /opt/ros/humble/setup.sh && \
     command -v parec >/dev/null && \
     ros2 pkg prefix rmw_cyclonedds_cpp >/dev/null && \
     ros2 pkg prefix rmw_fastrtps_cpp >/dev/null && \
-    python3 -c "import main; from ext_mic import ExtMicPlugin; from audio_msgs.msg import AudioChunk; import lcm, numpy, yaml; print('T800 runtime imports ok')"
+    python3 -c "import main; from arm_teach import T800ArmTeachController; from ext_mic import ExtMicPlugin; from audio_msgs.msg import AudioChunk; import lcm, numpy, yaml; print('T800 runtime imports ok')"
 
 ENV T800_PREFERRED_RMW=rmw_cyclonedds_cpp
 ENV ROS_LOCALHOST_ONLY=0

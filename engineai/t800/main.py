@@ -191,6 +191,7 @@ class T800DeviceBundle:
 
         self._plugins: list = []
         self._active_plugins: list = []
+        self._init_errors: dict[str, str] = {}
         self._startup_errors: dict[str, str] = {}
         self._started = False
         self._acp_status = _t800_acp_status
@@ -358,13 +359,13 @@ class T800DeviceBundle:
         p2p_enabled = plugins.get("point2point_teach", {}).get("enabled", False)
         traj_enabled = plugins.get("trajectory_teach", {}).get("enabled", False)
         if p2p_enabled or traj_enabled:
-            try:
-                from arm_teach import (
-                    Point2PointTeachPlugin,
-                    T800ArmTeachController,
-                    TrajectoryTeachPlugin,
-                )
+            from arm_teach import (
+                Point2PointTeachPlugin,
+                T800ArmTeachController,
+                TrajectoryTeachPlugin,
+            )
 
+            try:
                 teach_controller = T800ArmTeachController(config, ros2, state)
                 teach_controller.set_interrupt_group(motion_interrupt_group)
                 if "joint_plan" in instances:
@@ -384,6 +385,8 @@ class T800DeviceBundle:
                     instances["trajectory_teach"] = instance
                     self._plugins.append(instance)
             except Exception as exc:
+                self._init_errors["arm_teach"] = str(exc)
+                self._startup_errors["arm_teach"] = str(exc)
                 print(
                     f"[bundle] T800ArmTeachController init failed, teaching cards disabled: {exc}",
                     flush=True,
@@ -429,7 +432,7 @@ class T800DeviceBundle:
         if self._started:
             return
         self._active_plugins = []
-        self._startup_errors = {}
+        self._startup_errors = dict(getattr(self, "_init_errors", {}))
         for plugin in self._plugins:
             try:
                 plugin.start()

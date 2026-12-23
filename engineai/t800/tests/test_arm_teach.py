@@ -54,6 +54,15 @@ def _with_ros_stubs():
             def create_publisher(self, *_args, **_kwargs):
                 return object()
 
+            def create_timer(self, *_args, **_kwargs):
+                return types.SimpleNamespace(cancel=lambda: None)
+
+            def destroy_subscription(self, *_args, **_kwargs) -> None:
+                pass
+
+            def destroy_timer(self, *_args, **_kwargs) -> None:
+                pass
+
             def destroy_node(self) -> None:
                 pass
 
@@ -90,8 +99,10 @@ def _with_ros_stubs():
             "JointOverrideCommand",
             "JointState",
             "MotionState",
+            "MotorDebug",
             "MotorState",
             "BatteryInfo",
+            "PowerInfo",
             "ParallelParserType",
             "Tts",
             "JointMotionPlanRequest",
@@ -705,6 +716,9 @@ def test_p2p_tool_schema_and_confirm_gates(tmp_path: Path) -> None:
     assert schema["x-is-dangerous"] is True
     assert schema["properties"]["confirm"]["default"] is False
     assert schema["x-completion"]["actions"] == ["play"]
+    assert "kind" not in schema["x-action-params"]["play"]["required"]
+    assert "kind" not in schema["x-action-params"]["preview"]["required"]
+    assert "kind" not in schema["x-action-params"]["delete"]["required"]
     assert tool["configSchema"]["properties"]["dry_run"]["scope"] == "instance"
 
     traj_tool = env.traj.get_tool()
@@ -1449,6 +1463,7 @@ def test_t800_package_wiring_and_metadata_contracts(tmp_path: Path) -> None:
     dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
     for mod in ("teach_dynamics.py", "teach_store.py", "trajectory_data.py", "arm_teach.py"):
         assert mod in dockerfile
+    assert "from arm_teach import T800ArmTeachController" in dockerfile
 
 
 def test_recorded_playback_entry_blend_eliminates_initial_step_after_stiction_approach(tmp_path: Path) -> None:
@@ -1511,3 +1526,50 @@ def test_t800_bundle_degrades_gracefully_when_arm_teach_init_fails() -> None:
         assert "StatePlugin" in plugin_names
         assert "Point2PointTeachPlugin" not in plugin_names
         assert "TrajectoryTeachPlugin" not in plugin_names
+        bundle.start_all()
+        health = bundle.health()
+        assert health["state"] == "degraded"
+        assert list(health["startup_errors"]) == ["arm_teach"]
+        bundle.stop_all()
+
+
+def test_halt_interrupts_graceful_drag_ramp_immediately(tmp_path: Path) -> None:
+    env = _TeachHarness(tmp_path)
+    env.controller._clock = time.monotonic
+    env.controller._custom_sleeper = None
+    env.controller._RAMP_SEC = 4.0
+    env.push_telemetry()
+
+    ramp_entered = threading.Event()
+    orig_on_pub = env.pub._on_publish
+
+    def _watch_ramp(msg: AT._SimpleOverrideMsg) -> None:
+        if orig_on_pub is not None:
+            orig_on_pub(msg)
+        if env.controller._graceful_stop and msg.weight > 0.0:
+            ramp_entered.set()
+
+    env.pub._on_publish = _watch_ramp
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["state"] == "dragging"
+    _wait_until(lambda: env.p2p.motion_active())
+
+    end_result: dict = {}
+    end_thread = threading.Thread(
+        target=lambda: end_result.update(env.p2p.dispatch("end_drag", {})),
+        daemon=True,
+    )
+    end_thread.start()
+    assert ramp_entered.wait(timeout=2.0), "worker never entered graceful drag exit ramp"
+
+    t0 = time.monotonic()
+    halt_res = env.controller.halt()
+    elapsed = time.monotonic() - t0
+    end_thread.join(timeout=2.0)
+
+    assert elapsed < 0.5
+    assert halt_res["state"] == "stopped"
+    assert env.p2p.motion_active() is False
+    assert end_result.get("state") == "cancelled"
+    tail = env.pub.snapshot()[-AT.T800ArmTeachController._RELEASE_FRAMES :]
+    assert len(tail) == AT.T800ArmTeachController._RELEASE_FRAMES
+    assert all(m.weight == 0.0 for m in tail)

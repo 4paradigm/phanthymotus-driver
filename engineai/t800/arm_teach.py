@@ -434,7 +434,6 @@ class T800ArmTeachController:
             )
             for group in TEACH_GROUPS
         }
-        self._playback_damping = arm_kd
         self._playback_damping_by_group = {
             group: compose_group_vector(
                 group,
@@ -478,8 +477,10 @@ class T800ArmTeachController:
         self._health_cache_side: str | None = None
 
         self._owner: str | None = None
+        self._active_operation: str | None = None
         self._worker: threading.Thread | None = None
         self._cancel = threading.Event()
+        self._hard_stop = threading.Event()
         self._graceful_stop = False
         self._save_recording = False
         self._release_failed = False
@@ -669,6 +670,7 @@ class T800ArmTeachController:
             self._graceful_stop = False
             self._save_recording = False
             self._pause_requested = False
+            self._hard_stop.set()
             self._cancel.set()
             self._resume_event.set()
             self._pause_event.set()
@@ -685,6 +687,7 @@ class T800ArmTeachController:
                 self._pause_checkpoint = None
                 self._allowed_rates = ()
                 self._owner = None
+                self._active_operation = None
                 self._active_side = None
                 if owner:
                     self._status_by_owner[owner] = {"state": "cancelled", "operation": owner}
@@ -1019,8 +1022,10 @@ class T800ArmTeachController:
                     self._head_owned_by = owner
 
             self._owner = owner
+            self._active_operation = operation
             self._active_side = side
             self._cancel = threading.Event()
+            self._hard_stop = threading.Event()
             self._graceful_stop = False
             self._save_recording = False
             self._acp_already_sent = False
@@ -1072,6 +1077,7 @@ class T800ArmTeachController:
                     self._pause_checkpoint = None
                     self._allowed_rates = ()
                     self._owner = None
+                    self._active_operation = None
                     self._active_side = None
                     self._health_cache_stamp = None
                     self._health_cache_side = None
@@ -1194,7 +1200,7 @@ class T800ArmTeachController:
                 if self._graceful_stop and self._RAMP_SEC > 0:
                     ramp_t0 = self._clock()
                     ramp_next = ramp_t0
-                    while True:
+                    while self._graceful_stop and not self._hard_stop.is_set():
                         dt = self._clock() - ramp_t0
                         if dt >= self._RAMP_SEC:
                             break
@@ -1208,8 +1214,8 @@ class T800ArmTeachController:
                         if rem > 0.0:
                             if self._custom_sleeper is not None:
                                 self._custom_sleeper(rem)
-                            else:
-                                time.sleep(rem)
+                            elif self._hard_stop.wait(rem):
+                                break
             except Exception as exc:
                 aborted_reason = str(exc) or type(exc).__name__
                 raise
@@ -1803,6 +1809,17 @@ class T800ArmTeachController:
 
     # ── Card-Specific Dispatch Helpers ────────────────────────────────────────
 
+    def _can_record_point_locked(self, side: str) -> bool:
+        active = (self._owner is not None and self._worker is not None and self._worker.is_alive()) or self._paused
+        if not active:
+            return True
+        return (
+            self._owner == "point2point_teach"
+            and self._active_operation == "begin_drag"
+            and self._active_side == side
+            and not self._cancel.is_set()
+        )
+
     def p2p_dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "point2point_teach"):
             if "dry_run" in args and args["dry_run"] is not None:
@@ -1860,13 +1877,8 @@ class T800ArmTeachController:
 
         if action == "record_point":
             with self._lock:
-                active_other = self._owner is not None and self._worker is not None and self._worker.is_alive()
-                if self._paused:
-                    active_other = True
-                if active_other:
-                    st = self._status_by_owner.get(self._owner, {})
-                    if self._owner != "point2point_teach" or st.get("state") != "dragging" or st.get("side") != side:
-                        return _error_reply("busy", "只能在观察或所选部位拖动期间记录点位")
+                if not self._can_record_point_locked(side):
+                    return _error_reply("busy", "只能在观察或所选部位拖动期间记录点位")
                 session_marker = self._worker
             try:
                 angles_deg, clamped = self._clamp_measured_to_soft_limits(side, self._snapshot_arm(side)["joints_deg"])
@@ -2257,7 +2269,7 @@ class Point2PointTeachPlugin:
             "T800 点位示教动作",
             completion=(["play"], POINT2POINT_TIMEOUT_S),
         )
-        optional = {"dry_run", "speed_pct", "blend_deg"}
+        optional = {"dry_run", "kind", "speed_pct", "blend_deg"}
         for act_name, (params, _desc) in actions.items():
             schema["x-action-params"][act_name]["required"] = [p for p in params if p not in optional]
         schema["x-is-dangerous"] = True
