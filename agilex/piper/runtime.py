@@ -27,6 +27,17 @@ from agilex.piper.arm import PiperDriver
 from agilex.piper.monitor import fresh_gripper
 from agilex.piper.control import Previews, healthy, mode_name, mode_plan, ready_to_move, signature, summary, teaching_stopped
 
+_REVOKE_PERMISSION_CARDS = frozenset({
+    "arm_control", "force_interact", "piper_arm", "piper_joint", "piper_permission",
+})
+_FAULT_CANCEL_CARDS = frozenset({
+    "arm_control", "force_interact", "piper_arm", "piper_joint",
+    "piper_gripper", "piper_enable", "piper_disable",
+})
+_BLOCK_MOTION_CARDS = _FAULT_CANCEL_CARDS | frozenset({
+    "piper_mode", "piper_standby", "piper_can",
+})
+
 
 def number(args, key, default, low, high, integer=False):
     value = args.get(key, default)
@@ -187,14 +198,17 @@ class PiperRuntime:
             else:
                 self.stopped_cards.discard(name)
 
-    def request_stop(self, name=None):
+    def request_stop(self, name=None, *, interrupt_only=False):
         with self.lifecycle:
-            if name is None:
+            if not interrupt_only and (name is None or name in _REVOKE_PERMISSION_CARDS):
+                self.revoke_manual_permission()
+            if interrupt_only:
+                if not name or name != self.active_card:
+                    return {"operation_stopping": False}
+            elif name is None:
                 self.closed = True
             else:
                 self.stopped_cards.add(name)
-            if name is None or name in {"arm_control", "piper_arm", "piper_joint", "piper_permission"}:
-                self.revoke_manual_permission()
             if name not in {"piper_photo", "piper_status"}:
                 self.previews.invalidate()
             affected = self.gate.locked() and (name is None or name == self.active_card)
@@ -293,13 +307,13 @@ class PiperRuntime:
                 state = self.connected().get_state()
             except Exception:
                 self.previews.invalidate()
-                if self.driver is not None and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_enable", "piper_disable"}:
+                if self.driver is not None and self.active_card in _FAULT_CANCEL_CARDS:
                     self.driver.cancel_motion()
                 raise
             observed = signature(state)
             if self.last_signature is not None and self.last_signature != observed:
                 self.previews.invalidate()
-                if (monitor and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_enable", "piper_disable"}
+                if (monitor and self.active_card in _FAULT_CANCEL_CARDS
                         and self.active_action not in {"prepare", "enable", "disable", "switch_mode"}):
                     self.driver.cancel_motion()
             self.last_signature = observed
@@ -398,7 +412,7 @@ class PiperRuntime:
             with self.lifecycle:
                 self.motion_enabled = self.manual_motion_permission = False
                 self.previews.invalidate()
-                affected = self.gate.locked() and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_mode", "piper_enable", "piper_disable", "piper_standby", "piper_can"}
+                affected = self.gate.locked() and self.active_card in _BLOCK_MOTION_CARDS
                 if affected:
                     self.cancel.set()
                     if self.driver is not None:

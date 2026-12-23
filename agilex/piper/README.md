@@ -44,6 +44,28 @@ limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
 
+## Optional Force interact card
+
+Enable `force_interact.enabled` only for supervised acceptance until hardware
+validation is recorded. The card defaults to disabled. `read_effort` uses the
+existing CAN connection. Joint and gripper effort are estimates from motor
+feedback, not wrist force measurements. Verify SDK units, idle noise, a
+deliberate pull and stop behavior on the installed firmware before deployment.
+
+Start the card with the arm pre-positioned. Each `handover_give` (open) or
+`handover_receive` (close) requires manual motion permission and explicit
+`workspace_clear=true`. Confirm that fingers are clear of the gripper.
+The card samples a baseline and waits for consecutive fresh effort changes.
+For receive, sustained torque at a stable opening more than 0.5 mm above
+target triggers a measured-width hold attempt and an error. Firmware may
+echo the commanded limit. Only reaching the target returns `target_width`,
+which does not verify object retention.
+Stale feedback aborts the attempt. The shared PiPER completion path reports
+fast outcomes directly and delivers longer tasks via ACP with a 120 s timeout
+to cover up to 90 s waiting plus gripper travel and delivery.
+`stopmotion` interrupts the active handover. `stop` also closes the card
+and revokes manual permission. Check actual standstill after cancellation.
+
 ## Three-view live video on ALOHA
 
 Set `enabled` to `true` under `three_view` in the PiPER driver configuration

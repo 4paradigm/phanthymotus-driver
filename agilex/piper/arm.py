@@ -569,7 +569,7 @@ class PiperDriver:
         return self._wait_confirmation(lambda s: s.control_mode == state.control_mode and teaching_stopped(s),
                                        sent_at, "已停止示教活动；未接管电脑控制。")
 
-    def _gripper_command(self, width, torque, enabled=True):
+    def _gripper_command(self, width, torque, enabled=True, *, require_permission=None):
         from agilex.piper.control import ready_to_move
         with self._send_lock:
             self._check_cancelled()
@@ -582,6 +582,10 @@ class PiperDriver:
                     or not math.isfinite(torque) or not 0 < torque <= 1):
                 raise ValueError("夹爪开度或力矩超过限位")
             self._check_cancelled()
+            if require_permission is not None:
+                if not grip.enabled:
+                    raise RuntimeError("Gripper disabled during handover")
+                require_permission()
             self.arm.GripperCtrl(round(width*1000), round(torque*1000), 1 if enabled else 0, 0)
 
     def hold_gripper(self, torque=.5):
@@ -590,15 +594,35 @@ class PiperDriver:
             self._gripper_command(grip.width_mm, torque)
         return self.get_gripper()
 
-    def move_gripper(self, width, torque=.5):
-        self._gripper_command(width, torque)
+    def move_gripper(self, width, torque=.5, *, require_permission=None, contact_samples=0):
+        self._gripper_command(width, torque, require_permission=require_permission)
+        last_stamp = time.time()
+        contact_count = 0
+        contact_width = None
         deadline = time.monotonic() + 5
         near_since = None
         try:
             while time.monotonic() < deadline:
                 self._check_cancelled()
                 grip = self.get_gripper()
-                self._gripper_command(width, torque)
+                if contact_samples and grip.feedback_time > last_stamp:
+                    last_stamp = grip.feedback_time
+                    # Count only distinct post-command frames at the requested
+                    # torque with an opening stable within the arrival tolerance.
+                    if (grip.enabled and not grip.error_code and grip.width_mm > width + .5
+                            and math.isfinite(grip.effort_nm) and abs(grip.effort_nm) >= torque):
+                        if contact_width is None or abs(grip.width_mm - contact_width) > .5:
+                            contact_width = grip.width_mm
+                            contact_count = 0
+                        contact_count += 1
+                        if contact_count >= contact_samples:
+                            # Firmware may echo the requested torque. Stop via the
+                            # measured-width hold below, never infer a successful grasp.
+                            raise RuntimeError("Gripper stopped short of target; contact unverified")
+                    else:
+                        contact_width = None
+                        contact_count = 0
+                self._gripper_command(width, torque, require_permission=require_permission)
                 if grip.enabled and abs(grip.width_mm-width) <= .5:
                     if near_since is None:
                         near_since = time.monotonic()
@@ -611,8 +635,10 @@ class PiperDriver:
         except BaseException:
             try:
                 with self._send_lock:
-                    # One measured-width hold may follow cancellation.
-                    permission = getattr(self, 'require_control_permission', None)
+                    # The handover still owns the operation gate. Revocation
+                    # blocks new targets but permits one measured-width hold.
+                    permission = (None if require_permission is not None else
+                                  getattr(self, 'require_control_permission', None))
                     if permission is not None:
                         permission()
                     from agilex.piper.control import ready_to_move
