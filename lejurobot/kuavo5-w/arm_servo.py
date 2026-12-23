@@ -261,7 +261,10 @@ class ArmServo:
             self._apply,
             on_watchdog=self._hold,
             on_abort=self._hold,
-            hold_on_command_expiry=True,
+            # joint_position sink: holding the last target across a single delayed frame is safe;
+            # firing _hold() on 50ms command TTL expiry yanks the arm backward to lagging measured pose
+            # and drops the lease mid-trajectory. Stream loss is protected by watchdog_ms (250ms).
+            hold_on_command_expiry=False,
         )
         measured = self._measured_arm_rad()
         if measured is not None:
@@ -551,6 +554,7 @@ class ArmServo:
         # Re-confirm runtime arm bounds remain verified (hard-limit enforcement itself lives in ControlSink).
         self._ensure_bounds_verified(now_mono)
 
+        lease_just_acquired = False
         if self._lease is None:
             self.bundle.state.require_motion((CARD_CONTROL_MODE,))
             # Read measured pose BEFORE start_motion so a stale sensor read fails cleanly
@@ -573,11 +577,12 @@ class ArmServo:
                 self._last_applied_rad = list(measured)
                 self._last_applied_mono = 0.0
                 self._last_vel_rad_s = [0.0] * DOF
+            lease_just_acquired = True
 
         with self._lock:
             self._current()
             self.bundle.state.require_motion((CARD_CONTROL_MODE,))
-            if not self._fresh():
+            if lease_just_acquired and not self._fresh():
                 self._hold()
                 return
             aid, _, generation, *_ = self._lease
