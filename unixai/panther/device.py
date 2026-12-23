@@ -171,6 +171,7 @@ class PantherDevice:
 
     _teleop_active = False
     _teleop_grippers_owned = False
+    _loco_relative_move = None
 
     def __init__(self, config: dict, namespace: str, executor):
         import rclpy
@@ -193,6 +194,7 @@ class PantherDevice:
         self._lock = threading.RLock()
         self._base_gate = threading.RLock()
         self._base_servo = None
+        self._loco_relative_move = None
         self._controlled_spatial = None
         self._cache: dict[str, tuple[object, float]] = {}
         self._last_card_publish: dict[str, float] = {}
@@ -224,6 +226,7 @@ class PantherDevice:
         self._odom_window: list[list] = []
         self._odom_vendor_ms = None
         self._odom_vendor_meta: dict = {}
+        self._odom_latest: dict | None = None
         self._odom_segment = uuid4().hex
         self._odom_last_stamp = 0
         self._odom_frames = None
@@ -393,6 +396,8 @@ class PantherDevice:
             return
         if self._base_servo is not None:
             self._base_servo.stop()
+        if self._loco_relative_move is not None:
+            self._loco_relative_move.close()
         base_cfg = self._cfg.get("plugins", {}).get("base_drive", {})
         stop_wait = (float(base_cfg.get("stop_match_timeout_s", 3.0))
                      + float(base_cfg.get("stop_publish_duration_s", 1.0)))
@@ -544,7 +549,7 @@ class PantherDevice:
 
     def _on_odom(self, msg) -> None:
         received_ms = time.time_ns() // 1_000_000
-        self._put("odom", msg)
+        received = self._put("odom", msg)
         twist = msg.twist.twist
         header = msg.header.stamp
         vendor_ms = int(header.sec) * 1000 + int(header.nanosec) // 1_000_000
@@ -556,9 +561,12 @@ class PantherDevice:
             self._odom_last_stamp = source_stamp
             self._odom_frames = frames
             pose, quality = odom_pose(msg, self._odom_segment)
+            vx = json_float(twist.linear.x)
+            vy = json_float(twist.linear.y)
+            wz = json_float(twist.angular.z)
             self._odom_window.append([
-                json_float(twist.linear.x), json_float(twist.linear.y), None,
-                None, None, json_float(twist.angular.z),
+                vx, vy, None,
+                None, None, wz,
             ])
             self._odom_vendor_ms = vendor_ms
             self._odom_vendor_meta = {
@@ -566,6 +574,15 @@ class PantherDevice:
                 "frame_id": msg.header.frame_id,
                 "child_frame_id": msg.child_frame_id,
                 "pose": pose, "motus_slam": quality,
+            }
+            self._odom_latest = {
+                "received": received,
+                "segment": self._odom_segment,
+                "stamp_ns": source_stamp,
+                "pose": pose,
+                "vx": vx,
+                "vy": vy,
+                "wz": wz,
             }
 
     def _subscribe_laser(self, message_type, qos) -> None:
@@ -1149,16 +1166,51 @@ class PantherDevice:
                 _notify_completion(action_id, status, completion, "base_drive")
             return
 
+    def odom_snapshot(self) -> dict | None:
+        """Return the latest domain-0 /odom pose, segment, and twist snapshot."""
+        with self._lock:
+            latest = getattr(self, "_odom_latest", None)
+            return dict(latest) if latest is not None else None
+
     def base_check_available(self, owner):
         """Called under _base_gate: a resource label alone is not a motor lock."""
         if self._closed:
             raise RuntimeError("Panther device is closing")
         if owner != "base_servo" and self._base_servo is not None and self._base_servo._reserved:
             raise RuntimeError("base_servo owns the chassis; confirm its stop first")
+        rel = getattr(self, "_loco_relative_move", None)
+        if owner != "loco_relative_move" and rel is not None and rel.is_active():
+            raise RuntimeError("loco_relative_move owns the chassis; stop it and confirm zero velocity first")
         if owner != "controlled_spatial" and self._controlled_spatial is not None and self._controlled_spatial.nav:
             raise RuntimeError("Nav2 owns the chassis; stop navigation and await its terminal result")
         if self._drive_stop_request is not None or (owner != "base_drive" and self._drive_action_id is not None):
             raise RuntimeError("base_drive motion or its zero-output stop is still active")
+
+    def relative_move_prepare(self) -> tuple[str, dict[str, int]]:
+        """Verify base motion readiness, active drive controller, and matched /cmd_vel topic."""
+        self._ensure_motion_ready()
+        self._require_controller("movebase3_drive_controller")
+        return self._select_drive_topic()
+
+    def relative_move_publish(self, vx: float, vy: float, wz: float) -> bool:
+        """Publish one body-frame Twist on the existing matched Panther base command route."""
+        moving = any((vx, vy, wz))
+        if moving:
+            self._ensure_motion_ready()
+            states, received = self._get("controllers")
+            if not fresh(received, 3.0) or not states or states.get("movebase3_drive_controller") != "active":
+                raise RuntimeError("base controller state is stale or inactive")
+        with self._drive_lock:
+            matched = self._drive_publisher_matched(self._drive_pub)
+            if moving and (not matched or self._closed):
+                raise RuntimeError("base command subscriber disappeared or device is closing")
+            if self._drive_pub is not None:
+                msg = self._twist_type()
+                msg.linear.x = float(vx)
+                msg.linear.y = float(vy)
+                msg.angular.z = float(wz)
+                self._drive_pub.publish(msg)
+            return matched
 
     def servo_prepare(self, dry_run=False):
         if not dry_run:
@@ -1206,8 +1258,12 @@ class PantherDevice:
             if action in ("move", "stop", "cancel"):
                 if self._base_servo is not None:
                     self._base_servo.pause_for_explicit_command()
-                if action in ("stop", "cancel") and self._controlled_spatial is not None and self._controlled_spatial.nav:
-                    return self._controlled_spatial.stop_nav()
+                if action in ("stop", "cancel"):
+                    if self._controlled_spatial is not None and self._controlled_spatial.nav:
+                        return self._controlled_spatial.stop_nav()
+                    rel = getattr(self, "_loco_relative_move", None)
+                    if rel is not None and rel.is_active():
+                        return rel.dispatch("stop", {})
                 if action == "move":
                     self.base_check_available("base_drive")
             return self._drive_impl(args)
