@@ -1,8 +1,11 @@
 #include <franka/rate_limiting.h>
 // One connection per robot: idle state reads and joint control never overlap.
-// stdin: MOVE id speed_rad_s tolerance_rad timeout_s q1..q7 | STOP id | QUIT
+// stdin: MOVE/PATH/TIMED ... | STOP id | QUIT
+// FORCE id mode tool axis timeout_s
 // stdout: newline-delimited state JSON and asynchronous motion/stop events.
 #include "joint_motion.h"
+#include "force_control.h"
+#include <franka/model.h>
 
 #include <franka/control_tools.h>
 #include <franka/exception.h>
@@ -140,6 +143,8 @@ struct Sample {
   Clock::time_point captured{};
   std::array<double, 16> O_T_EE{};
   std::array<double, 16> F_T_EE{};
+  fr3::Wrench O_F_ext_hat_K{};
+  std::optional<fr3::ForceFeedback> force;
 };
 
 // Single SDK producer, single stdout consumer. A full queue drops telemetry;
@@ -196,16 +201,34 @@ class Session {
   }
 
  private:
-  void sample(const franka::RobotState& state) {
+  void sample(const franka::RobotState& state,
+              std::optional<fr3::ForceFeedback> force = std::nullopt) {
     const auto now = Clock::now();
     if (now < next_sample_) return;
-    samples_.push({state.q, state.q_d, state.dq, state.tau_J, static_cast<int>(state.robot_mode), now, state.O_T_EE, state.F_T_EE});
+    samples_.push({state.q, state.q_d, state.dq, state.tau_J, static_cast<int>(state.robot_mode),
+                   now, state.O_T_EE, state.F_T_EE, state.O_F_ext_hat_K, force});
     next_sample_ = now + std::chrono::microseconds(33333);
+  }
+
+  static void write_force(std::ostream& out, const fr3::ForceFeedback& f) {
+    auto finite = [](double value) {
+      if (!std::isfinite(value)) throw std::runtime_error("Non-finite force feedback");
+      return value;
+    };
+    out << ",\"force\":{\"phase\":" << quoted(f.phase)
+        << ",\"normal_n\":" << finite(f.normal) << ",\"peak_n\":" << finite(f.peak)
+        << ",\"elapsed_s\":" << finite(f.elapsed) << ',';
+    if (f.trigger_ns) out << "\"trigger_ns\":" << f.trigger_ns << ',';
+    write_array(out, "baseline_n", f.baseline);
+    out << ',';
+    write_array(out, "axis_base", f.direction);
+    out << '}';
   }
 
   void event(const std::string& kind, const std::string& id, const std::string& status,
              const std::string& error = "", const fr3::Joints* target = nullptr,
-             std::optional<double> maximum_error = std::nullopt) {
+             std::optional<double> maximum_error = std::nullopt,
+             const fr3::ForceFeedback* force = nullptr) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(17) << "{\"event\":" << quoted(kind)
@@ -213,6 +236,7 @@ class Session {
     if (!error.empty()) out << ",\"error\":" << quoted(error.substr(0, 2048));
     if (target) { out << ','; write_array(out, "target", *target); }
     if (maximum_error) out << ",\"max_error\":" << *maximum_error;
+    if (force) write_force(out, *force);
     out << '}';
     std::lock_guard<std::mutex> lock(event_mutex_);
     if (events_.size() >= 512) { quitting_ = true; cancelled_ = true; return; }
@@ -234,13 +258,16 @@ class Session {
           write_array(std::cout, "O_T_EE", current.O_T_EE);
           std::cout << ',';
           write_array(std::cout, "F_T_EE", current.F_T_EE);
+          std::cout << ',';
+          write_array(std::cout, "O_F_ext_hat_K", current.O_F_ext_hat_K);
+          if (current.force) write_force(std::cout, *current.force);
           const auto ns = [](Clock::time_point t) {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
           };
           std::cout << ",\"captured_ns\":" << ns(current.captured)
                     << ",\"published_ns\":" << ns(Clock::now())
                     << ",\"robot_mode\":" << current.mode
-                    << ",\"capabilities\":[\"joint_position\"],";
+                    << ",\"capabilities\":[\"joint_position\",\"force_interact\"],";
           write_realtime(std::cout, rt_);
           std::cout << "}\n";
         }
@@ -293,7 +320,8 @@ class Session {
     cancelled_ = false;
     stop_called_ = false;
     stop_error_.clear();
-    event("motion", command_.id, "accepted", "", &command_.target);
+    event("motion", command_.id, "accepted", "",
+          command_.action == "FORCE" ? nullptr : &command_.target);
     pending_ = true;
   }
 
@@ -367,7 +395,47 @@ class Session {
            });
   }
 
+  void execute_force(const fr3::Command& command, const franka::RobotState& initial,
+                     fr3::ForceFeedback& result, bool& has_feedback) {
+    if (!model_) model_.emplace(robot_.loadModel());
+    auto& model = *model_;
+    const auto frame = franka::Frame::kStiffness;
+    fr3::ForceControl control(command.force, model.pose(frame, initial), initial.O_T_EE);
+    result = control.feedback;
+    has_feedback = true;
+    event("motion", command.id, "running");
+    auto stopped = [&] { return cancelled_ || quitting_ || interrupted || abort_control_; };
+    if (stopped()) return;
+    // An idle arm needs no torque command or StopMove. Sample every FCI tick.
+    double previous = -1;
+    robot_.read([&](const franka::RobotState& state) {
+      if (stopped()) return false;
+      const double now = state.time.toSec();
+      const double dt = previous < 0 ? 0 : now - previous;
+      previous = now;
+      if (static_cast<bool>(state.current_errors) ||
+          state.robot_mode != franka::RobotMode::kIdle) {
+        control.fault = "Robot not ready for force interaction";
+      } else {
+        control.step(dt, model.pose(frame, state), state.O_F_ext_hat_K,
+                     model.zeroJacobian(frame, state), state.q, state.dq);
+      }
+      result = control.feedback;
+      if (control.done) {
+        result.trigger_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()).count();
+      }
+      sample(state, result);
+      return !control.done && !control.fault;
+    });
+    if (control.fault) throw std::runtime_error(control.fault);
+    if (!control.done && !cancelled_) throw std::runtime_error("Force interaction interrupted");
+  }
+
   void execute(const fr3::Command& command) {
+    const bool force = command.action == "FORCE";
+    fr3::ForceFeedback feedback;
+    bool has_force_feedback = false;
     std::string failure;
     std::optional<double> error;
     try {
@@ -375,45 +443,49 @@ class Session {
         auto initial = robot_.readOnce();
         sample(initial);
         if (!stationary(initial)) throw std::runtime_error("Robot must be idle and stationary before motion");
-        // A start based on desired positions avoids the discontinuity caused by
-        // commanding a measured position that differs from the SDK's q_d.
-        std::optional<fr3::PathTrajectory> path;
-        std::optional<fr3::TimedTrajectory> timed;
-        if (command.timed.empty()) {
-          path.emplace(initial.q_d, command, franka::computeUpperLimitsJointVelocity,
-                       franka::computeLowerLimitsJointVelocity);
+        if (force) {
+          execute_force(command, initial, feedback, has_force_feedback);
         } else {
-          timed.emplace(initial.q_d, command, franka::computeUpperLimitsJointVelocity,
-                        franka::computeLowerLimitsJointVelocity);
-        }
-        const double duration = timed ? timed->duration() : path->duration();
-        double elapsed = 0.0;
-        bool first = true;
-        event("motion", command.id, "running", "", &command.target);
-        robot_.control([&](const franka::RobotState& state, franka::Duration period) {
-          sample(state);
-          if (abort_control_)
-            throw std::runtime_error("Control aborted because its command/stop channel failed");
-          if (first) {
-            first = false;
-            // The robot may have changed between readOnce and control startup.
-            if (!stationary(state) && state.robot_mode != franka::RobotMode::kMove)
-              throw std::runtime_error("Robot changed mode before control startup");
-            if (fr3::max_error(state.q_d, initial.q_d) > 0.001)
-              throw std::runtime_error("Robot position changed before control startup");
-            if (cancelled_ || quitting_ || interrupted)
-              return franka::MotionFinished(franka::JointPositions(state.q_d));
+          // A start based on desired positions avoids the discontinuity caused by
+          // commanding a measured position that differs from the SDK's q_d.
+          std::optional<fr3::PathTrajectory> path;
+          std::optional<fr3::TimedTrajectory> timed;
+          if (command.timed.empty()) {
+            path.emplace(initial.q_d, command, franka::computeUpperLimitsJointVelocity,
+                         franka::computeLowerLimitsJointVelocity);
+          } else {
+            timed.emplace(initial.q_d, command, franka::computeUpperLimitsJointVelocity,
+                          franka::computeLowerLimitsJointVelocity);
           }
-          in_control_ = true;
-          elapsed += period.toSec();
-          if (elapsed > command.timeout) throw std::runtime_error("Motion execution timed out");
-          franka::JointPositions positions(timed ? timed->at(elapsed) : path->at(elapsed));
-          // Continue the smooth trajectory while the non-RT StopMove request
-          // performs the manufacturer's controlled stop. Do not jump to q_d.
-          if (elapsed >= duration + 0.25)
-            return franka::MotionFinished(positions);
-          return positions;
-        }, franka::ControllerMode::kJointImpedance, true);
+          const double duration = timed ? timed->duration() : path->duration();
+          double elapsed = 0.0;
+          bool first = true;
+          event("motion", command.id, "running", "", &command.target);
+          robot_.control([&](const franka::RobotState& state, franka::Duration period) {
+            sample(state);
+            if (abort_control_)
+              throw std::runtime_error("Control aborted because its command/stop channel failed");
+            if (first) {
+              first = false;
+              // The robot may have changed between readOnce and control startup.
+              if (!stationary(state) && state.robot_mode != franka::RobotMode::kMove)
+                throw std::runtime_error("Robot changed mode before control startup");
+              if (fr3::max_error(state.q_d, initial.q_d) > 0.001)
+                throw std::runtime_error("Robot position changed before control startup");
+              if (cancelled_ || quitting_ || interrupted)
+                return franka::MotionFinished(franka::JointPositions(state.q_d));
+            }
+            in_control_ = true;
+            elapsed += period.toSec();
+            if (elapsed > command.timeout) throw std::runtime_error("Motion execution timed out");
+            franka::JointPositions positions(timed ? timed->at(elapsed) : path->at(elapsed));
+            // Continue the smooth trajectory while the non-RT StopMove request
+            // performs the manufacturer's controlled stop. Do not jump to q_d.
+            if (elapsed >= duration + 0.25)
+              return franka::MotionFinished(positions);
+            return positions;
+          }, franka::ControllerMode::kJointImpedance, true);
+        }
       }
     } catch (const franka::ControlException& exception) {
       if (!cancelled_) failure = exception.what();
@@ -422,12 +494,12 @@ class Session {
     } catch (const std::exception& exception) {
       failure = exception.what();
     }
-    in_control_ = false;
-    if (abort_control_ && failure.empty())
-      failure = "Control aborted because its command/stop channel failed";
     {
-      // Join any StopMove call before reading again or releasing ownership.
+      // Join any StopMove call before clearing in_control_, reading again, or releasing ownership.
       std::lock_guard<std::mutex> lock(command_mutex_);
+      in_control_ = false;
+      if (abort_control_ && failure.empty())
+        failure = "Control aborted because its command/stop channel failed";
       if (!stop_error_.empty()) failure = "Backend stop failed: " + stop_error_;
     }
     try {
@@ -436,9 +508,9 @@ class Session {
       do {
         const auto state = robot_.readOnce();
         sample(state);
-        error = fr3::max_error(state.q, command.target);
+        if (!force) error = fr3::max_error(state.q, command.target);
         settled = stationary(state);
-        if (settled && (cancelled_ || *error <= command.tolerance)) break;
+        if (settled && (force || cancelled_ || *error <= command.tolerance)) break;
         if (static_cast<bool>(state.current_errors)) {
           std::ostringstream details;
           details << state.current_errors;
@@ -448,15 +520,14 @@ class Session {
         }
       } while (Clock::now() < deadline);
       if (!settled && failure.empty()) failure = "Robot did not confirm an idle, stationary state";
-      if (!cancelled_ && failure.empty() && (!error || *error > command.tolerance))
+      if (!force && !cancelled_ && failure.empty() && (!error || *error > command.tolerance))
         failure = "Actual joint angles did not reach target tolerance";
     } catch (const std::exception& exception) { failure = exception.what(); }
     std::lock_guard<std::mutex> lock(command_mutex_);
-    if (!failure.empty()) event("motion", command.id, "failed", failure, &command.target, error);
-    else if (cancelled_) {
-      event("motion", command.id, "cancelled", "", &command.target, error);
-      event("stop", command.id, "stopped");
-    } else event("motion", command.id, "succeeded", "", &command.target, error);
+    const auto status = !failure.empty() ? "failed" : cancelled_ ? "cancelled" : "succeeded";
+    event("motion", command.id, status, failure, force ? nullptr : &command.target,
+          error, has_force_feedback ? &feedback : nullptr);
+    if (failure.empty() && cancelled_) event("stop", command.id, "stopped");
     busy_ = false;
   }
 
@@ -470,6 +541,7 @@ class Session {
   }
 
   franka::Robot& robot_;
+  std::optional<franka::Model> model_;
   RealtimeStatus rt_;
   Samples samples_;
   Clock::time_point next_sample_{};

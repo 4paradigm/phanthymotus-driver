@@ -178,6 +178,80 @@ feedback before submitting motion. Offline or unsafe states still reject motion.
 The width limit is the smaller of 80 mm and the measured maximum opening.
 Speed must be supplied for each opening/grasp action (range 0.1–100 mm/s). Grasp requires force (30–70 N). The `info` action reports the current and maximum opening.
 
+## Force interaction (experimental, disabled by default)
+
+`force_interact` is a single-instance actuator. It acts at an already aligned,
+stationary pose. It neither plans a collision-free path nor identifies a person,
+a secure grip, a button click or a clear jaw gap. Keep `force_interact.enabled`
+off until the station, tool, payload, gravity, stiffness frame, work envelope
+and independent stop have been checked. Auto-close additionally requires
+`force_interact.allow_receive` and a fixture that physically excludes fingers.
+Both switches are deployment settings in `config.yaml` (overridable via
+`FRANKA_FORCE_INTERACT_ENABLED` and `FRANKA_FORCE_INTERACT_ALLOW_RECEIVE`
+environment variables, accepting `true`/`false` or `1`/`0`). They cannot be enabled
+by a tool call. Do not test auto-close with a hand in reach of the jaws.
+
+Use `arm` with the controller configuration or `robot_ip` without it. Specify
+`frame` (base or tool, frozen at admission to native control), `axis`
+(+x, -x, +y, -y, +z, -z, the direction in which the person applies force to the
+arm) and `timeout_s` (1–60 for the native detection phase). Allow time for
+connection, settling and the separate Hand command (10 s timeout). ACP timeout
+is 110 s.
+
+| Action | Additional inputs | Completion condition |
+| --- | --- | --- |
+| `handover_give` | None | A homed Hand holding an object opens by up to 12 mm at 10 mm/s. |
+| `handover_receive` | `width_mm` 5–75, expected object width | A homed empty Hand grasps at 30 N, 10 mm/s with ±3 mm tolerance. |
+
+Example action arguments for a supervised handover pose whose clearance is
+already verified in the selected frame. The installed arm base need not be
+upright.
+
+```json
+{"action":"handover_give","arm":"right","frame":"tool","axis":"+x","timeout_s":15}
+```
+
+Read-only `handover_give` and `handover_receive` detection runs in the idle
+FCI read loop and accepts a standard kernel (no `PREEMPT_RT` or external scale
+required) as long as FIFO and `control_ready` are available. Both actions
+reserve the arm and the Hand at the selected address and require fresh Hand
+feedback. Explicit stop requests remain available and may release a held
+object. Readers keep their existing connections. Physical actions are never
+automatically retried.
+
+- The native detector uses the base-frame `O_F_ext_hat_K` at K. The
+  [SDK definition](https://github.com/frankarobotics/libfranka/blob/0.18.1/include/franka/robot_state.h#L276-L284)
+  takes robot-on-environment force as positive. External wrench estimates
+  can vanish near a singularity. A Jacobian conditioning check rejects
+  ill-conditioned poses. The 200 ms baseline requires a stationary arm and
+  steady payload bias up to 12 N (always within 1 N jitter).
+- Transfers use the idle FCI read loop (tolerating jitter up to 50 ms without
+  aborting; gaps over 10 ms reset the 120 ms stability window). A directional
+  change of at least 3 N, total change at most 8 N, transverse change at most 2 N
+  and axial variation within 1 N must persist for 120 ms. A new idle sample must
+  confirm the pull within 200 ms before the Hand moves. During the separate Hand
+  command the driver monitors arm telemetry at its published rate (about 30 Hz).
+  The trigger thresholds do not limit gripping force. Hand feedback confirms
+  jaw state only. Provide support to catch anything released or dropped.
+- `info` reports the current phase, external wrench and progress, then the
+  last ACP result. `force.normal_n` is baseline-corrected and `peak_n` includes
+  the raw magnitude. `stopmotion` and interrupt hooks target the active
+  command without commanding an extra release. A stopping receipt is pending
+  until termination. Software STOP and estimate thresholds provide no
+  safety-rated stop or guaranteed peak force. Keep independent safeguards.
+
+Hardware-free tests from the repository root:
+
+```bash
+python3 -m pytest -q tests/test_franka_force_interact.py
+c++ -std=c++17 -Wall -Wextra -Wpedantic franka/fr3/native/test_force_control.cpp -o fr3-force-test
+./fr3-force-test
+```
+
+The synthetic test checks baseline, debounce, jitter, payload bias and fault
+transitions. A real station requires supervised handover checks with supported
+test objects, timing evidence and stopping verification before operation.
+
 ## Action feedback
 
 Motion calls return `state=running` and a unique `action_id`. On termination,
