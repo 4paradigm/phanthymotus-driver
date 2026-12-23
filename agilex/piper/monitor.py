@@ -522,7 +522,7 @@ class PiperMonitorPlugin:
         name = args.get("_tool_name", "model" if action == "model" else "piper_monitor")
         if name == "model":
             return {"urdf": self._model}
-        if name != "piper_monitor" or set(args) - {"_tool_name", "action", "instance_id"}:
+        if name != "piper_monitor" or set(args) - {"_tool_name", "action", "instance_id", "_trace_id"}:
             raise ValueError("监控卡仅接受只读监控操作")
         if action in {"start", "stop", "info", "read"}:
             return getattr(self, action)()

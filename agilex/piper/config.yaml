@@ -1,9 +1,22 @@
 mcp_port: 15741
 name: "PiPER 单臂与 D435"
 ros_namespace: ""
-can_interface: can0
+# The bundled planner enumerates the USB-CAN devices mapped at deployment.
+# Other control and monitoring cards keep their own fixed receiver.
 data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
+# One local planner serves one selected USB port at a time.
+# Set backend: external and supply the group/link/joint mappings for a
+# separately calibrated single- or dual-arm MoveIt installation.
+motion_planner:
+  enabled: true
+  backend: bundled
+  planning_time: 15
+  # Bench arms must reach targets far from the start pose. The conservative
+  # repo default is 12; larger values are checked against the same limits,
+  # follow-error and hold monitoring as every other trajectory.
+  max_path_radius_deg: 180
+  execution_timeout: 120
 # Deployment may narrow these limits; SDK limits always apply as well.
 joint_limits_deg:
   - [-150, 150]

@@ -65,7 +65,7 @@ class IntentMonitor(PiperStatusCard):
         if args.get('_tool_name') == 'model':
             return self.monitor.dispatch(action, args)
         # Generic Core sensor Info adds an unused empty input_topic.
-        allowed = {'action', 'instance_id', '_tool_name'}
+        allowed = {'action', 'instance_id', '_tool_name', '_trace_id'}
         if args.get('input_topic') == '':
             allowed.add('input_topic')
         if set(args) - allowed:

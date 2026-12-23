@@ -1,6 +1,8 @@
 """Ten focused cards on one shared PiPER runtime and CAN connection."""
 from dataclasses import asdict
 import math
+import os
+from pathlib import Path
 import time
 
 from agilex.piper.cards import TITLES, build_tools
@@ -20,7 +22,7 @@ class PiperPlugin(PiperRuntime):
         if action not in properties['action']['enum']:
             raise ValueError(f'「{TITLES[name]}」不支持此操作；请使用对应功能卡片')
         for key, value in args.items():
-            if key in {'_tool_name', 'action', 'instance_id'}:
+            if key in {'_tool_name', 'action', 'instance_id', '_trace_id'}:
                 continue
             if key not in properties:
                 raise ValueError(f'「{TITLES[name]}」不使用参数 {key}')
@@ -205,7 +207,7 @@ class PiperPlugin(PiperRuntime):
                     'message': '已确认失能；相应电机保持力已释放'}
 
     def halt(self, target):
-        affected_cards = {'piper_joint', 'piper_enable', 'piper_disable', 'piper_standby', 'piper_can'}
+        affected_cards = {'motion_planner', 'piper_joint', 'piper_enable', 'piper_disable', 'piper_standby', 'piper_can'}
         if target == 'gripper':
             affected_cards = {'piper_gripper'}
         elif target == 'all':
@@ -218,9 +220,7 @@ class PiperPlugin(PiperRuntime):
                 in_scope = self.active_object == ('arm' if target == 'arm' else 'gripper')
             affected = self.gate.locked() and in_scope
             if affected:
-                self.cancel.set()
-                if self.driver is not None and active != 'piper_photo':
-                    self.driver.cancel_motion()
+                self._cancel_active()
         return {'state': 'stopping' if affected else 'idle', 'operation_stopping': affected,
                 'active_card': active, 'motor_torque_released': False,
                 'message': '已请求取消并尽力保持；请读取反馈和完成结果' if affected else '本驱动当前没有所选范围内的动作',
@@ -232,10 +232,30 @@ def build_plugins(config, namespace, ros2):
     from agilex.piper.intent_monitor import add_intent_monitor
     from agilex.piper.camera_live import add_camera_live
     from agilex.piper.camera_depth import PiperCameraDepth
+    from agilex.piper.motion_planner import PiperMotionPlanner
 
+    config = {**config}
+    can_interface = os.environ.get('PIPER_CAN_INTERFACE')
+    usb_serial = os.environ.get('PIPER_USB_CAN_SERIAL')
+    if can_interface and usb_serial:
+        raise ValueError('只能指定 PIPER_CAN_INTERFACE 或 PIPER_USB_CAN_SERIAL 其中之一')
+    if can_interface:
+        config.update(can_transport='socketcan', can_interface=can_interface)
+    if usb_serial:
+        config.update(can_transport='gs_usb', usb_serial=usb_serial, can_interface=f'usb:{usb_serial}')
+    # Hold every candleLight adapter open from process start: arms stream
+    # feedback only while the bus has an ACK receiver, and open/close cycles
+    # on these adapters can hang their firmware. PIPER_USB_KEEPER=0 or an
+    # explicit SocketCAN deployment disables it.
+    if (os.environ.get('PIPER_USB_KEEPER', '1') != '0'
+            and not can_interface and Path('/sys/bus/usb/devices').is_dir()):
+        from agilex.piper import usb_keeper
+
+        usb_keeper.start()
     runtime = UnifiedControlPlugin(config, namespace, ros2)
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
-    plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2)]
+    plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2),
+               PiperMotionPlanner(runtime, ros2)]
     three_view = config.get('three_view') or {}
     if three_view.get('enabled', False):
         from agilex.piper.three_view_card import ThreeViewLive

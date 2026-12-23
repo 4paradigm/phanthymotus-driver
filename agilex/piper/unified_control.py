@@ -186,7 +186,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                 raise RuntimeError('Gripper-tip rotation requires TCP calibration. Use rotation_deg=[0,0,0] for uncalibrated translation.')
         allowed = set(schema['x-action-params'].get(action, {}).get('params', []))
         declared = set(schema['properties']) | {'rotation_deg', 'pose_mm_deg', 'motion_mode'}
-        unknown = set(args) - declared - {'action', '_tool_name', 'instance_id'}
+        unknown = set(args) - declared - {'action', '_tool_name', 'instance_id', '_trace_id'}
         if action in {'info', 'get_status', 'read_feedback'} and args.get('input_topic') == '':
             unknown.discard('input_topic')
         if unknown:

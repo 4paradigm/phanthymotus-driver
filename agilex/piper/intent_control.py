@@ -144,8 +144,9 @@ class IntentControlPlugin(PiperPlugin):
         if action not in schema['properties']['action']['enum']:
             raise ValueError('This action has been replaced; refresh Arm control and choose a user action.')
         allowed = set(schema['x-action-params'].get(action, {}).get('params', []))
-        supplied = set(args) - {'_tool_name', 'instance_id', 'action'}
-        result = dict(args)
+        provided = {key: value for key, value in args.items() if key != '_trace_id'}
+        supplied = set(provided) - {'_tool_name', 'instance_id', 'action'}
+        result = dict(provided)
         # Older Core submits hidden fields retained from previous actions.
         # Width has no meaning outside Set gripper opening: discard only this
         # declared field, preserving strict rejection of all unknown inputs.
@@ -373,12 +374,12 @@ class IntentControlPlugin(PiperPlugin):
         with self.lifecycle:
             with self.task_lock:
                 terminal = self.task['state'] in {'completed', 'cancelled', 'failed'}
-            affected = self.gate.locked() and self.active_card == CONTROL and not terminal
+            affected = self.gate.locked() and (self.active_card == 'motion_planner'
+                                               or self.active_card == CONTROL and not terminal)
             if affected:
-                self.cancel.set()
-                if self.driver is not None:
-                    self.driver.cancel_motion()
-                self._phase('stopping')
+                self._cancel_active()
+                if self.active_card == CONTROL:
+                    self._phase('stopping')
         return {'state': 'stopping' if affected else 'stopped', 'operation_stopping': affected,
                 'motor_torque_released': False}
 

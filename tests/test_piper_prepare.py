@@ -9,7 +9,7 @@ from agilex.piper.arm import ArmState, PiperDriver
 class FakeArm:
     def __init__(self):
         self.calls = []
-        self.raw = (1000, -2000, -1000, 0, 30600, 0)
+        self.raw = (1000, -1000, -1000, 0, 30600, 0)
         self.target = self.raw
         self.mode = 'STANDBY(0x0)'
         self.enabled = (False,) * 6
@@ -63,7 +63,10 @@ class PrepareTests(unittest.TestCase):
 
     def test_preview_is_readonly_and_discloses_boundary_adjustment(self):
         plan = self.d.prepare_control()
-        self.assertEqual(plan['boundary_adjustment_deg'], (0, 2, 0, 0, 0, 0))
+        # Boundary-exact targets are nudged 1.5 deg inside the effective
+        # limits so control noise cannot straddle the limit after enabling
+        # (bench 2026-12-16: ±0.25 deg was not enough).
+        self.assertEqual(plan['boundary_adjustment_deg'], (0, 2.5, 0, 0, 0, 0))
         self.assertFalse(plan['executed'])
         self.assertEqual(self.d.arm.calls, [])
 
