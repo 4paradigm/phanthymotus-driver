@@ -13,8 +13,7 @@ from playback_speed import PlaybackSpeedCard, ReplayController, SPEED_PRESETS
 from preset_postures import BODY
 from upper_replay import (APPROACH_VELOCITY, FEEDBACK_LIMIT_MARGIN, HOLD_ENTER, HOLD_RELEASE, HOLD_TIMEOUT_NS,
                           JOINT_VELOCITIES, LIMITS, MAX_CLIP_FILE_BYTES, NS, TRACKING_LIMIT, UPPER,
-                          VELOCITY_FEEDFORWARD_GAIN, WAIST_ROLL_TRACKING_LIMIT, WAIST_ROLL_VELOCITY,
-                          WAIST_YAW_VELOCITY, UpperReplay)
+                          VELOCITY_FEEDFORWARD_GAIN, WAIST_ROLL_TRACKING_LIMIT, UpperReplay)
 
 # SDK custom-upper example stand pose, radians (2 waist + 8 arm joints).
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)

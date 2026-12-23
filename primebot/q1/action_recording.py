@@ -11,7 +11,7 @@ from upper_replay import CAPTURE_SECONDS, valid_clip_name
 from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, tool
 from playback_speed import UpperReplayAction
-from preset_postures import BODY
+from preset_postures import BODY, MODE_BY_NAME
 from recording_robot import DEFAULT_KEY, RecordingRobot
 
 
@@ -23,7 +23,8 @@ FAILED_END = 3
 NATURAL_END = 4  # Q1 task engine's MC playback-ended result
 SESSION_START_ACTIONS = ("start_recording", "play_recording", "play_replay")
 CONFIRM_ACTIONS = (*SESSION_START_ACTIONS, "capture_replay", "switch_replay_mode")
-REPLAY_MODES = {"custom_upper": 1014, "walk_run": 1002}
+REPLAY_MODES = {"custom_upper": MODE_BY_NAME["BIPED_CUSTOM_UPPER"],
+                "walk_run": MODE_BY_NAME["BIPED_WALK_RUN"]}
 REPLAY_ACTIONS = ("capture_replay", "finish_replay_capture", "play_replay", "delete_replay")
 REPLAY_BUSY_STATES = ("capturing", "playing", "unknown")
 

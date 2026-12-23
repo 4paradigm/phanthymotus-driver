@@ -632,8 +632,9 @@ transition, file import or robot-side save is performed.
    returns the result and can supply a missing name. During capture, info reports
    captured_s, remaining_s and captured_frames for this take only.
    Clip `max_speed_scale` and per-segment playback caps are computed over the
-   eight driven arm joints at 1.5 rad/s (waist caps remain in `JOINT_VELOCITIES`
-   for feedforward bounds and 10-joint safety checks).
+   eight driven arm joints at 1.5 rad/s (both waist joints are held at frame-0
+   neutral during trajectory playback and only align at up to 0.40 rad/s during
+   approach).
    A fast interval can play below 0.5x without slowing the whole clip.
    The driver emits recorded direction reversals before advancing further.
    It checks the sum of the limited intervals at the slowest preset plus
@@ -716,10 +717,10 @@ The replay guards are provisional commissioning constraints. Captured, loaded
 and commanded positions across all ten upper-body joints must stay within the
 Q1 SDK joint table (`LIMITS`), while live sensor feedback during playback
 allows a `0.05 rad` overshoot/calibration margin. Joint-limit checks are not
-collision clearance. The trial velocity caps are
-0.8 rad/s on `waist_roll_joint` (conservative lateral balance bound), 1.0 rad/s
-on `waist_yaw_joint` and 1.5 rad/s on the eight arm joints (below the SDK arm
-maximum of 22 rad/s). Approach across all ten joints is limited to 0.40 rad/s.
+collision clearance. The trial arm velocity cap is 1.5 rad/s on the eight driven arm joints (below
+the SDK arm maximum of 22 rad/s). Both waist joints are held at frame-0 neutral
+during trajectory playback rather than driven as trajectory axes, moving only
+during initial approach at up to 0.40 rad/s.
 With the Q1 SDK default pure-position PD gains (`stiffness=20.0`,
 `damping=3.0`, `velocity=0`), steady damping lag at joint speed `v` is at
 least `(kd/kp) * v = 0.15 * v` rad before feedback delay or gravity sag.

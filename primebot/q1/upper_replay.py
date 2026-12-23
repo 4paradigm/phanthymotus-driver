@@ -25,10 +25,10 @@ CAPTURE_MAX_GAP_NS = 200_000_000
 TICK_TIMEOUT_NS = 100_000_000
 FEEDBACK_LIMIT_MARGIN = .05  # rad, dynamic overshoot/calibration margin for live sensor feedback
 VELOCITY = 1.5  # Maximum retimed arm joint speed, rad/s
-WAIST_ROLL_VELOCITY = .8  # rad/s, lateral balance cap for waist_roll_joint
-WAIST_YAW_VELOCITY = 1.0  # rad/s, torso rotation cap for waist_yaw_joint
-APPROACH_VELOCITY = .40  # rad/s, smooth alignment speed to the first recorded frame
-JOINT_VELOCITIES = (WAIST_ROLL_VELOCITY, WAIST_YAW_VELOCITY) + (VELOCITY,) * 8
+APPROACH_VELOCITY = .40  # rad/s, smooth alignment speed to the first recorded frame (incl. waist neutral)
+# Waist joints are held at frame-0 neutral during trajectory playback and only
+# align during initial approach (<= APPROACH_VELOCITY); arms are capped at VELOCITY.
+JOINT_VELOCITIES = (APPROACH_VELOCITY, APPROACH_VELOCITY) + (VELOCITY,) * 8
 VELOCITY_FEEDFORWARD_GAIN = .8  # Compensate ~80% of pure-position PD damping lag while keeping 20% margin
 VELOCITY_SMOOTH_ALPHA = .35  # First-order low-pass factor at 100 Hz to damp segment slope steps
 DEFAULT_REPLAY_DIR = "/opt/phanthy-motus/data/q1_replays"
