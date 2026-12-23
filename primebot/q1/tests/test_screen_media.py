@@ -275,6 +275,11 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertIn("draw",spec["actions"])
         self.assertIn("info",spec["actions"])
         self.assertIn("stop",spec["actions"])
+        self.assertNotIn("start", spec["actions"])
+        self.assertTrue({"start", "stop"}.isdisjoint(schema["x-action-params"]))
+        self.assertTrue(set(spec["actions"]).issubset(schema["properties"]["action"]["enum"]))
+        self.assertEqual(call({"action": "stop"})["state"], "idle")
+        self.screen._request.assert_not_called()
         self.assertTrue(call({"action": "show_image", "path": "/opt/demo.png"})["accepted"])
         self.screen._request.assert_called_with("show_image", {"path":"/opt/demo.png","_tool_name":"screen_media"})
         registered = yaml.safe_load((Q1/"driver.yaml").read_text(encoding="utf-8"))["cards"]

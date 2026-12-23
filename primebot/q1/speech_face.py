@@ -1,4 +1,12 @@
-"""The screen_media card's Q1 adaptation of A3 FaceArbiter (PR #716)."""
+"""Port the six A3 FaceArbiter conversation hooks (PR #716) to Q1.
+
+Manual playback deliberately differs from agibot/A3/face_play.py. A3 adds
+transition lead_s and can schedule handback for a clip of known duration.
+Q1 PlayEmotion reports neither a transition nor actual playback completion.
+The 10 s per repeat (120 s cap) only suppresses ordinary hooks. Expiry
+does not schedule an idle request that could interrupt a long video.
+An infinite manual loop keeps protection until replaced or reset.
+"""
 import threading
 import time
 from collections import deque
@@ -13,7 +21,7 @@ def _start_timer(delay, callback):
 
 
 class SpeakingArbiter:
-    """Keep the speech rules in sync with agibot/A3/face_play.py and device.py.
+    """Arbitrate manual playback and conversation effects on the shared Q1 screen.
 
     Advance speech_seq before throttling or yielding to a manual display.
     After the end grace period, only the current utterance may release its

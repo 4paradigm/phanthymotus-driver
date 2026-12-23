@@ -447,6 +447,35 @@ class SpeechFaceTest(unittest.TestCase):
         self.assertEqual(len(f.playbacks), 3)
         self.assert_emotion(f.playbacks[-1], "speaking", 0)
 
+    def test_manual_hold_expiry_allows_takeover_without_forcing_idle(self):
+        idle_clip = "/opt/face/idle.mp4"
+        for path, hold in (("", False), (idle_clip, False), (idle_clip, True)):
+            with self.subTest(idle=path, loop=hold):
+                f = self.fixture({**BUILTIN, "idle_e_path": path, "idle_hold": hold})
+                reply = f.media.dispatch("play_video", {"path": "/opt/long.mp4", "loop_count": 2})
+                self.assertTrue(reply["accepted"])
+                f.now += 19.9
+                self.assertEqual(f.idle()["state"], "skipped")
+                f.now += .1
+                f.run_timers()
+                self.assertEqual(f.idle()["state"], "skipped")
+                self.assertEqual(f.info()["showing"], "manual")
+                self.assertEqual(len(f.playbacks), 1)
+
+                # Only releasing a subsequent automatic effect uses the idle binding.
+                self.assertTrue(f.start("next")["accepted"])
+                self.assert_emotion(f.playbacks[-1], "speaking", 0)
+                f.idle("next", True)
+                f.now += .3
+                f.run_timers()
+                self.assertIsNone(f.info()["showing"])
+                self.assertEqual(len(f.playbacks), 3)
+                if path:
+                    self.assertEqual(f.playbacks[-1]["file_paths"], [path])
+                    self.assertEqual(f.playbacks[-1]["loop_count"], 0 if hold else 1)
+                else:
+                    self.assert_emotion(f.playbacks[-1], "calm", 1)
+
     def test_infinite_manual_video_blocks_automatic_hooks_until_reset(self):
         f = self.fixture()
         f.start("first")

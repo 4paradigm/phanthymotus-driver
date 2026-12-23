@@ -771,15 +771,14 @@ errors can disable all automatic effects. Manual media controls remain available
 | `on_error` | Agent Core signals an error | `confused` (3005) on a three-second loop timer |
 | `on_idle` | Turn or speech ends | Request `calm` (3001) once when releasing the effect |
 
-The [Q1 arbiter](speech_face.py) follows the [A3 rules](../../agibot/A3/face_play.py)
-for event priority, throttling and timed release. A3's arbiter owns its lock
-and uses a standing check, clip durations and a firmware watchdog. Q1 shares
-the screen lock with `expression`, defers events while it is busy and matches
-native speech traces to the current canvas session. A shared playback callback
-alone cannot handle those differences. Q1 has no heartbeat-based replay if the
-firmware replaces an animation. The [Q1 behavior tests](tests/test_screen_states.py)
-exercise priority, throttling, manual takeover, error recovery and timed
-handback with a simulated clock. They run from a Q1-only checkout.
+The [Q1 arbiter](speech_face.py) ports the six [A3 conversation hooks](../../agibot/A3/face_play.py).
+It shares the screen lock with `expression`, defers events while it is busy
+and matches native speech traces to the current canvas session. A3 can account
+for a transition clip (`lead_s`) and schedule a handback for a manual clip
+of known duration. Q1 has no transition or completion feedback from
+PlayEmotion and no heartbeat-based replay. The [effect tests](tests/test_screen_states.py)
+and [manual playback tests](tests/test_speech_face.py) exercise these rules
+with a simulated clock.
 
 #### Selecting media
 
@@ -834,8 +833,14 @@ The original `tts` card can be used without any changes.
   thinking animations stay up until their own release. A busy screen defers
   hook processing. Automatic requests have a one-second reply budget.
 - Accepted or unknown manual playback from either card suppresses ordinary
-  effects for 10 s per repetition, up to 120 s. An infinite video
-  (`loop_count: 0`) holds until replaced or reset. `reset` requests calm.
+  effects for 10 s per repetition, up to 120 s. An infinite manual video
+  (`loop_count: 0`) keeps this protection until replaced or reset.
+- When protection expires, the next eligible effect can take over.
+  Neither expiry nor a bare `on_idle` cuts off a manual clip.
+  The driver keeps `info.speech_effect.showing` set to `manual` until
+  a replacement or `reset`. Firmware may already have restored its eyes.
+  `idle_e_path` and `idle_hold` apply when an automatic effect is released.
+  An explicit `reset` always requests calm.
 - A configured `on_error` can override even a manual hold. An `on_speaking`
   event marked `error=true` also selects this effect when configured. It loops
   for three seconds. If the error still owns the screen at expiry, the driver

@@ -450,7 +450,9 @@ class ScreenMediaCard:
             for name in PREPARED_ACTIONS:
                 schema["x-action-params"][name]["params"].append("duration_sec")
             schema["x-action-params"]["draw"]["params"].append("animate")
-        # Core requires stop in the workbench contract. It releases hooks, not a drawing.
+        # Core requires info and stop in the page's allowlist. Only the project
+        # starts effects. Keep lifecycle calls out of the actuator's LLM tools
+        # (x-action-params). The canvas also filters system actions from its menu.
         schema["x-workbench"] = {"protocol": PROTOCOL, "kind": "screen-drawing",
                                  "title": "Q1 临时画板", "entry": "ui",
                                  "actions": ["info", "draw", "show_drawing", "reset", "stop"]}
