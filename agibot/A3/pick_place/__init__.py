@@ -56,6 +56,7 @@ class PickPlacePlugin:
             "arm_test_preview": ([], "Read-only current pose or optional right-joint delta preview; no commands"),
             "arm_test_hold": (["confirm"], "Supervised 200 ms current-pose send; physical motion interface"),
             "arm_test_move": (["confirm", "test_joint", "delta_rad"], "Supervised bounded right joint increment, max 0.1 rad"),
+            "arm_test_smooth": (["confirm", "test_joint", "delta_rad"], "Staged joint goals through existing arm_control; hardware action"),
             "arm_test_status": ([], "Read empty-hand test receipt; not physical completion"),
             "arm_test_stop": ([], "Stop the stream owned by this card"),
             "arm_test_reset": ([], "Reset stopped test state without motion"),
@@ -114,7 +115,7 @@ class PickPlacePlugin:
                           root_frame={"type": "string"}, tip_link={"type": "string"},
                           backend={"type": "string", "enum": ["numpy_reference", "common"], "default": "numpy_reference"})
         schema = action_schema(actions, properties)
-        for action in ("arm_test_hold", "arm_test_move"):
+        for action in ("arm_test_hold", "arm_test_move", "arm_test_smooth"):
             schema["x-action-params"][action]["params"].append("test_duration_ms")
         schema["x-action-params"]["arm_test_preview"]["params"] += ["test_joint", "delta_rad", "test_duration_ms"]
         schema["x-action-params"]["stream_observe"]["params"].append("target_id")
@@ -207,13 +208,24 @@ class PickPlacePlugin:
                     if self.arm_test.owned:
                         return {"ok": False, "code": "STOP_REQUIRED"}
                     self.arm_test.cancelled.clear()
+                    self.arm_test.smooth_output = None
                     self.arm_test.result.update(ok=True, state="idle", code=None)
                     return self.arm_test.status()
-                if action not in ("arm_test_hold", "arm_test_move"):
+                if action not in ("arm_test_hold", "arm_test_move", "arm_test_smooth"):
                     raise ValueError("unknown arm test action")
                 if (self.live_arm_servo is not None and self.live_arm_servo.state in ("ready", "tracking")) or (self.task and self.task["state"] in ("executing", "simulating")):
                     return {"ok": False, "code": "BUSY"}
-                return self.arm_test.run(action, args.get("confirm"), args.get("test_joint"), args.get("delta_rad", 0.), args.get("test_duration_ms", 200))
+                transport = None
+                if action == "arm_test_smooth":
+                    if self.arm_control is None:
+                        return {"ok": False, "code": "HARDWARE_DEPENDENCIES_UNAVAILABLE"}
+                    from .smooth_arm import StagedArmOutput
+                    self.arm_test.smooth_output = StagedArmOutput(
+                        self.arm_control, self.arm_test.current,
+                        cancelled=self.arm_test.cancelled)
+                    transport = self.arm_test.smooth_output
+                    action = "arm_test_move"
+                return self.arm_test.run(action, args.get("confirm"), args.get("test_joint"), args.get("delta_rad", 0.), args.get("test_duration_ms", 200), transport=transport)
             if self.arm_test is not None and self.arm_test.owned and action not in (
                     "cancel", "inspect", "info", "status", "stream_frame", "stream_observe", "stream_status", "stream_joint"):
                 return {"ok": False, "code": "ARM_TEST_STOP_REQUIRED"}

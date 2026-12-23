@@ -16,11 +16,17 @@ class ArmCardProbe:
         self.lock = threading.RLock()
         self.last_attempt = None
         self.owned = False
+        self.smooth_output = None
         self.result = {"ok": True, "state": "idle", "hardware_commands_sent": 0,
                        "software_stop_confirmed": None, "physical_stop_confirmed": None}
 
     def status(self):
-        return deepcopy(self.result)
+        result = deepcopy(self.result)
+        if self.smooth_output is not None:
+            result["staged_output"] = self.smooth_output.status()
+            if result["staged_output"].get("state") == "fault":
+                result.update(ok=False, state="fault", code=result["staged_output"]["error"])
+        return result
 
     def current(self):
         packet = self.feedback()
@@ -68,8 +74,9 @@ class ArmCardProbe:
                 return {"ok": False, "state": "preview_rejected", "code": str(error),
                         "hardware_commands_sent": 0, "motion_ready": False}
 
-    def run(self, action, confirm, joint=None, delta=0., duration_ms=200):
+    def run(self, action, confirm, joint=None, delta=0., duration_ms=200, transport=None):
         with self.lock:
+            base_count = self.result["hardware_commands_sent"]
             if self.cancelled.is_set():
                 return self.status()
             try:
@@ -92,16 +99,21 @@ class ArmCardProbe:
                 if self.cancelled.is_set():
                     return self.status()
                 self.owned = True
-                reply = self.arm.dispatch("send", command)
+                self.smooth_output = transport
+                self.result["software_stop_confirmed"] = None
+                reply = (transport or self.arm).dispatch("send", command)
                 if not isinstance(reply, dict) or reply.get("state") != "published" or reply.get("ok") is False:
                     raise ValueError("ARM_SEND_REJECTED")
                 self.result.update(ok=True, state="bounded_command_accepted", code=None,
-                    target_rad=q, duration_ms=duration_ms, hardware_commands_sent=self.result["hardware_commands_sent"]+1,
+                    target_rad=q, duration_ms=duration_ms, hardware_commands_sent=base_count + (transport.status()["arm_calls"] if transport else 1),
                     meaning="command accepted; physical hold and completion unconfirmed")
                 if self.cancelled.is_set():
                     return self.stop()
             except Exception as error:
-                self.result.update(ok=False, state="fault", code=str(error))
+                if transport is not None:
+                    self.result["hardware_commands_sent"] = base_count + transport.status().get("arm_calls", 0)
+                cancelled = isinstance(error, InterruptedError)
+                self.result.update(ok=cancelled, state="cancelled" if cancelled else "fault", code=None if cancelled else str(error))
                 if self.owned:
                     self.stop()
             return self.status()
