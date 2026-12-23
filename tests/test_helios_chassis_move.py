@@ -771,6 +771,42 @@ def test_only_one_card_drives_the_base():
     relative._proc.done.set()
 
 
+UNCONFIRMED = {"status": "error", "result": {"stop_reason": "stop_unconfirmed", "stop_confirmed": False}}
+
+
+@pytest.mark.parametrize("faulted", ["base_drive", "loco_relative_move"])
+def test_an_unconfirmed_stop_of_one_card_blocks_the_other_until_it_is_cleared(faulted):
+    # The base may still move and speed control may still be held, whichever card commanded it.
+    procs = {}
+
+    def popen(name):
+        def start(argv, **kwargs):
+            procs[name] = FakeProc(json.dumps(UNCONFIRMED) if name == faulted else completed(), int(argv[11]))
+            if argv[-1] == "stop_only":  # the recovery confirms the stop
+                procs[name].reply = completed()
+                procs[name].done.set()
+            return procs[name]
+        return start
+
+    cards = {"base_drive": HeliosChassisMove(ENABLED, popen=popen("base_drive"), notify=lambda *a: None),
+             "loco_relative_move": HeliosRelativeMove({}, popen=popen("loco_relative_move"), notify=lambda *a: None)}
+    moves = {"base_drive": {"vx": 0.5, "duration_s": 2}, "loco_relative_move": {"x_m": 0.5}}
+    HeliosRelativeMove.share_base(*cards.values())
+    other = next(name for name in cards if name != faulted)
+    reply = cards[faulted].dispatch("move", moves[faulted])
+    cards[faulted].response_sent(reply["action_id"])
+    procs[faulted].done.set()
+    assert wait_for(lambda: cards[faulted]._stop_fault is not None)
+
+    refused = cards[other].dispatch("move", moves[other])
+    assert refused["state"] == "error" and f"last stop of {faulted} is unconfirmed" in refused["error"]
+    assert other not in procs and not cards[other].busy()
+
+    assert cards[faulted].dispatch("stop", {}) == {"state": "idle", "stopped": True}
+    assert cards[other].dispatch("move", moves[other])["state"] == "running"
+    procs[other].done.set()
+
+
 def test_unknown_actions_take_the_unsupported_path():
     assert HeliosChassisMove(ENABLED).dispatch("dance", {}) is None
 

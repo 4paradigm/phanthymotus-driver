@@ -108,8 +108,16 @@ class HeliosRelativeMove:
             return bool(self._stopping or self._stops_pending or self._proc is not None)
 
     def _base_taken(self):
-        """Called under _base_lock: another base card is moving or stopping the base."""
-        return any(card.busy() for card in self._peers)
+        """Called under _base_lock: why another base card keeps this one from moving, or None.
+
+        busy() first: a worker that ends in between leaves its stop fault behind."""
+        for card in self._peers:
+            if card.busy():
+                return {"error": "another card is moving or stopping the base; stop it first"}
+            if card._stop_fault is not None:
+                return {"state": "error", "error": f"the last stop of {card.PREFIX} is unconfirmed; send its "
+                        "stop_move to retry zero speed and release before moving", "result": card._stop_fault}
+        return None
 
     def get_tools(self):
         distance = {"type": "number", "minimum": -MAX_DISTANCE_M, "maximum": MAX_DISTANCE_M, "default": 0}
@@ -200,8 +208,9 @@ class HeliosRelativeMove:
             if self._stop_fault is not None:
                 return {"state": "error", "error": "previous stop is unconfirmed; send stop_move to retry "
                         "zero speed and release before moving", "result": self._stop_fault}
-            if self._base_taken():
-                return {"error": "another card is moving or stopping the base; stop it first"}
+            taken = self._base_taken()
+            if taken:
+                return taken
             self._responses[action_id] = threading.Event()
             try:
                 launch(action_id)

@@ -17,7 +17,7 @@ Movement is off by default: `HELIOS_CHASSIS_MOTION_ENABLED=1` (or `chassis_motio
 curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo HELIOS_CHASSIS_MOTION_ENABLED=1 HELIOS_CHASSIS_ALLOW_LATERAL=1 bash -s -- <image>
 ```
 
-The `move` reply carries `action_id`, `applied_duration_s` (the calibrated command time), `expected_duration_s` (the worker budget plus 10 s; Core uses it as the dynamic completion wait) and `nominal_velocity_target` (speed × duration per axis). The static `x-completion.timeout` is `chassis_max_duration_s` + 75 s (87 s by default): the worker overhead (40 s), 15 s by which the applied duration may exceed the requested one, and the stop grace. Core caps every wait at 3600 s, which gives the 3525 s.
+The `move` reply carries `action_id`, `applied_duration_s` (the calibrated command time) and `expected_duration_s` (the worker budget plus 10 s; Core uses it as the dynamic completion wait). The static `x-completion.timeout` is `chassis_max_duration_s` + 75 s (87 s by default): the worker overhead (40 s), 15 s by which the applied duration may exceed the requested one, and the stop grace. Core caps every wait at 3600 s, which gives the 3525 s.
 
 ## Execution
 
@@ -29,7 +29,7 @@ Each move runs `base_drive_worker.py` under the SDK's CPython 3.12 (`/opt/sdk-py
 - zero speed and release on every exit; if the SDK rejects them, a still base (≤ 5 mm / 0.5° for 1 s) confirms the stop;
 - the result on a dedicated pipe, stdout left to the container log with `[base_drive pid=…]` lines; the worker exits right after writing it.
 
-The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the worker lifecycle: asynchronous `stop_move` confirmed by the worker (its reply carries an `expected_duration_s` of 45 s, so a stop does not get the longest move's static timeout), an unconfirmed-stop latch cleared only by a confirmed `stop_move` recovery, completions posted after the reply that carries the `action_id`. `base_drive` and `loco_relative_move` are linked in `main.py`: while one has a worker running or stopping, the other refuses `move`.
+The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the worker lifecycle: asynchronous `stop_move` confirmed by the worker (its reply carries an `expected_duration_s` of 45 s, so a stop does not get the longest move's static timeout), an unconfirmed-stop latch cleared only by a confirmed `stop_move` recovery, completions posted after the reply that carries the `action_id`. `base_drive` and `loco_relative_move` are linked in `main.py`: while one has a worker running or stopping, or could not confirm its last stop, the other refuses `move`. An unconfirmed stop is cleared by `stop_move` of the card that reported it.
 
 ## Open loop with calibration
 
@@ -48,6 +48,8 @@ The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the work
 The straight values are fitted, together with the start detection below, to 41 robot moves of 2026-12-21 and 2026-12-22 (`release.261222.7f2f2f6`, `77b88b2`, `3362ad1`, `831cecd`): 0.2 to 3 m/s commanded, 1 to 7 m long, up to 1.5 m/s reached. 39 of them end within 4.5 % of the model and no `error` entry is needed. The previous 1.35 m/s² and 0.42 s came from moves of about 1 m only, which never got faster than 0.6 m/s; with them, moves of 3 to 6 m ended 10 to 19 % too far.
 
 **Stopping distance.** After the zero command the base rolled 0.4 m from 0.6 m/s, 1.1 m from 1 m/s, 1.4 m from 1.1 m/s and 2.3 m (3 s) from 1.5 m/s. This also applies to `stop_move`.
+
+**Long moves.** Driven on the robot so far: 12 s for a turn (90°/s, 1080°), 5 s and 7.1 m for a straight move. A straight move of 12 s (18 m at 1.5 m/s) has not been driven, and nothing longer than 12 s has. What ends a longer move early: `stop_move` and the interrupt hooks, a chassis exception of level 1 or higher, and the worker budget (the move plus 40 s). What does not: the pose is never used to stop it, the chassis's own obstacle slow-down (`122/2`, level 0) only slows the base, and there is no charging interlock. The heading is not corrected either: over 3 m it changed by up to 5° and the base drifted up to 20 cm sideways, and both grow with the distance. So raise `chassis_max_duration_s` only for a clear path that is supervised for the whole move, after driving a move of that length once; for a distance use `loco_relative_move` or navigation.
 
 The turning values were refitted to 25 turns of 2026-12-22 (`release.261222.3362ad1`). Their reference is wheel odometry × 1.081: over four 90° turns the three gyros in the chassis agree within 1.5° per turn and the wheels read 0.922 to 0.927 of them (0.921 to 0.939 over all 14 turns with a gyro recording), while localization drifted by up to 3° per turn and jumped by 3.7° at rest. Left and right need the same values; the separate ones of the previous revision had followed the scatter.
 
@@ -104,7 +106,7 @@ Terminal ACP results and `info.last_move` include:
 - `requested_duration_s`, `applied_duration_s` (from the first motion), `published_duration_s` (including the wake-up), `start_delay_s`, `start_reason` (`moving`, `grace`, `no_feedback`), `calibration` (the direction used);
 - `target`, `moved` and `error` (`forward_m`, `left_m`, `yaw_deg` in the starting body frame) with `pose_source`: localization when healthy, otherwise wheel odometry, which reads turns in place 7 to 11 % short;
 - the container log has `trace <source> time:progress …` lines per pose source and move (20 Hz at most, first and last 8 s; seconds since the first command, metres or degrees along the move), written after the base has been released, and `trace exceptions time:level:codes …` with every change of the chassis exceptions; a long trace continues on further lines with the same start, because the log cuts a record at about 4 KB;
-- `settled` (still within 3 mm / 0.3° for 0.4 s, at most 9 s) and `settle_end` (`still`, `timeout`, `stopped`, `speed_command_failed`, `no_pose`): unless it is `still`, `moved` was taken before the base stood still;
+- `settled` (still within 3 mm / 0.3° for 0.4 s, at most 9 s) and `settle_end` (`still`, `timeout`, `stopped`, `speed_command_failed`, `no_pose`, or null for a move that ended early and did not settle): unless it is `still`, `moved` was taken before the base stood still;
 - `expected_peak_speed`, `peak_speed` and `coast` along the move (m, m/s or degrees, degrees/s), `commands_sent`, `max_command_gap_s`, `stop_confirmed`.
 
 A tape measurement remains the acceptance reference for travel; judge angles by localization or an instrument, not by eye.
