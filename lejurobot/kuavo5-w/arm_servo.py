@@ -29,14 +29,16 @@ ARM_JOINT_OFFSET = 4
 CARD_CONTROL_MODE = 3
 
 # Safety & streaming thresholds (initial conservative estimates aligned with sibling arm servo cards):
-# - DEFAULT_EXPECTED_HZ (20 Hz) / MAX_HZ (50 Hz): estimated to match `/kuavo_arm_traj` ROS1 bridge rate
-#   and keep per-step interpolation smooth without saturating rosbridge.
-# - WATCHDOG_MS (250 ms): ~5 missed frames at 20 Hz before holding measured pose on stream stall.
+# - DEFAULT_EXPECTED_HZ (50 Hz) / MAX_HZ (50 Hz): Kuavo `/kuavo_arm_traj` tracks single-point JointState
+#   targets directly without inter-frame spline interpolation; 20 Hz (50 ms steps) showed visible stepping
+#   during Kuavo 5-W #026 dual-arm circle+square tests, whereas 50 Hz (20 ms steps) cuts per-step delta
+#   from 0.05 rad to 0.02 rad at 1.0 rad/s.
+# - WATCHDOG_MS (250 ms): ~12 missed frames at 50 Hz before holding measured pose on stream stall.
 # - MAX_OBS_AGE_MS (300 ms): aligned with sibling arm servos (rm75/tianyi2.0) to cap observation staleness.
 # - MAX_COMMAND_TTL_MS (300 ms): caps upstream `ttl_ms` in both ControlSink and post-enable `_fresh()`.
 # - DEFAULT_MAX_SPEED_RAD_S (1.0 rad/s): conservative estimated cap (~57 deg/s, well below vendor joint peak);
 #   `max_delta_per_step = max_speed_rad_s / expected_hz` is derived directly from this cap.
-DEFAULT_EXPECTED_HZ = 20.0
+DEFAULT_EXPECTED_HZ = 50.0
 MAX_HZ = 50.0
 WATCHDOG_MS = 250
 MAX_OBS_AGE_MS = 300
