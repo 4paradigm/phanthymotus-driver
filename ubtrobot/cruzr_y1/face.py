@@ -85,6 +85,8 @@ def inspect_mp4(data):
                 table = next(((s, e) for k, s, e in boxes(start, end) if k == b'stbl'), None)
         if header is None or table is None:
             continue
+        if header >= header_end:
+            raise ValueError('face_file_not_mp4')
         fields = {0: ((12, 16), (16, 20)), 1: ((20, 24), (24, 32))}.get(data[header])
         if fields is None:
             continue

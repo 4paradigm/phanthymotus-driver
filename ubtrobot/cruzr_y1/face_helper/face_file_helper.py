@@ -14,9 +14,11 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SCREEN = 'f353c153b92a4e98'
+# The screen's adb serial: this board's value, overridable per robot.
+SCREEN = os.environ.get('FACE_HELPER_SCREEN', 'f353c153b92a4e98')
 RESOURCE = '/oem/resource'
 BUILTIN = {'abnormal', 'black', 'blue', 'boot', 'charging', 'color', 'default', 'e_stop', 'fault',
            'full_battery', 'gray', 'green', 'low_battery', 'red', 'task_normal', 'task_paused', 'white'}
@@ -27,31 +29,42 @@ TOKEN_FILE = os.path.join(STATE_DIR, 'token')
 INSTALLED_FILE = os.path.join(STATE_DIR, 'installed.json')
 PORT = 18760
 LOCK = threading.Lock()
+# One adb call may not hang, and a whole request must finish before the driver
+# gives up waiting (its timeout is 30 s).
+ADB_TIMEOUT = 10
+REQUEST_BUDGET_S = 25
+TIMEOUT_RC = 124
 
 
-def adb(*args, timeout=30):
-    return subprocess.run(['adb', '-s', SCREEN, *args], stdin=subprocess.DEVNULL, capture_output=True,
-                          timeout=timeout)
+def adb(*args, timeout=ADB_TIMEOUT):
+    """Run adb, answering a failure instead of raising when adb hangs or dies."""
+    try:
+        return subprocess.run(['adb', '-s', SCREEN, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess((), TIMEOUT_RC, b'', b'adb timeout')
+    except OSError as exc:
+        return subprocess.CompletedProcess((), 125, b'', str(exc).encode('utf-8', 'replace')[:200])
 
 
 def screen_path(name):
     return RESOURCE + '/' + name + '.mp4'
 
 
-def screen_sha256(name):
-    result = adb('shell', 'sha256sum ' + screen_path(name))
+def screen_sha256(name, timeout=ADB_TIMEOUT):
+    result = adb('shell', 'sha256sum ' + screen_path(name), timeout=timeout)
     if result.returncode != 0:
         return None
     text = result.stdout.decode('utf-8', 'replace').strip().split()
     return text[0] if text and re.fullmatch(r'[0-9a-f]{64}', text[0]) else None
 
 
-def screen_files():
+def screen_files(timeout=ADB_TIMEOUT):
     """Names of the mp4 files on the screen, or None when the screen cannot be read.
 
     Only a listing that came back can say a file is absent; a failed adb call
     must never pass for "not there"."""
-    result = adb('shell', 'ls ' + RESOURCE)
+    result = adb('shell', 'ls ' + RESOURCE, timeout=timeout)
     files = result.stdout.decode('utf-8', 'replace').split() if result.returncode == 0 else []
     # The screen always holds the vendor's 17 animations, so an empty answer
     # means the screen was not read.
@@ -113,6 +126,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    @staticmethod
+    def remaining(deadline):
+        """Seconds left of a request's budget, so a hung screen cannot stall the driver."""
+        return max(1.0, deadline - time.monotonic())
+
+    def failure(self, result, error):
+        if result.returncode == TIMEOUT_RC:
+            return self.reply(504, {'ok': False, 'error': 'screen_timeout'})
+        return self.reply(502, {'ok': False, 'error': error})
+
     def authorized(self):
         try:
             with open(TOKEN_FILE) as handle:
@@ -126,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {'ok': False, 'error': 'unauthorized'})
         if self.path != '/face/files':
             return self.reply(404, {'ok': False, 'error': 'not_found'})
-        files = screen_files()
+        files = screen_files(timeout=REQUEST_BUDGET_S)
         if files is None:
             return self.reply(503, {'ok': False, 'error': 'screen_unavailable'})
         return self.reply(200, {'ok': True, 'files': files, 'installed': installed()})
@@ -154,16 +177,17 @@ class Handler(BaseHTTPRequestHandler):
         digest = hashlib.sha256(data).hexdigest()
         os.makedirs(STATE_DIR, exist_ok=True)
         # One file per request: two uploads at once must not overwrite each other.
+        deadline = time.monotonic() + REQUEST_BUDGET_S
         with tempfile.NamedTemporaryFile(dir=STATE_DIR, prefix='.incoming-', suffix='.mp4') as handle:
             handle.write(data)
             handle.flush()
-            pushed = adb('push', handle.name, screen_path(name))
+            pushed = adb('push', handle.name, screen_path(name), timeout=self.remaining(deadline))
         if pushed.returncode != 0:
-            return self.reply(502, {'ok': False, 'error': 'screen_push_failed'})
-        if screen_sha256(name) != digest:
+            return self.failure(pushed, 'screen_push_failed')
+        if screen_sha256(name, timeout=self.remaining(deadline)) != digest:
             # Take the file back off, then say whether the screen could be read.
-            adb('shell', 'rm -f ' + screen_path(name))
-            error = 'screen_verify_failed' if screen_files() is not None else 'screen_unavailable'
+            adb('shell', 'rm -f ' + screen_path(name), timeout=self.remaining(deadline))
+            error = 'screen_verify_failed' if screen_files(timeout=self.remaining(deadline)) is not None else 'screen_unavailable'
             return self.reply(502, {'ok': False, 'error': error})
         update_installed(add=name)
         return self.reply(200, {'ok': True, 'name': name, 'sha256': digest, 'bytes': length})
@@ -176,8 +200,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {'ok': False, 'error': 'invalid_name'})
         if name in BUILTIN or name not in installed():
             return self.reply(409, {'ok': False, 'error': 'not_installed_by_helper'})
-        adb('shell', 'rm -f ' + screen_path(name))
-        files = screen_files()
+        deadline = time.monotonic() + REQUEST_BUDGET_S
+        removed = adb('shell', 'rm -f ' + screen_path(name), timeout=self.remaining(deadline))
+        if removed.returncode == TIMEOUT_RC:
+            return self.reply(504, {'ok': False, 'error': 'screen_timeout'})
+        files = screen_files(timeout=self.remaining(deadline))
         if files is None:
             # Whether the file is gone is not known: keep the name so that the
             # request can be repeated.

@@ -141,6 +141,15 @@ class Mp4InspectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'face_file_size_invalid'):
             inspect_mp4(b'')
 
+    def test_an_empty_mdhd_box_is_rejected_instead_of_reading_the_next_box(self):
+        sample = box(b'avc1', bytes(8) + bytes(16) + (480).to_bytes(2, 'big') + (480).to_bytes(2, 'big') + bytes(20))
+        stsd = box(b'stsd', bytes(4) + b'\x00\x00\x00\x01' + sample)
+        minf = box(b'minf', box(b'stbl', stsd))
+        mdia = box(b'mdia', box(b'mdhd', b'') + minf)
+        data = box(b'ftyp', b'isom' + bytes(4)) + box(b'moov', box(b'trak', mdia)) + box(b'mdat', bytes(16))
+        with self.assertRaisesRegex(ValueError, 'face_file_not_mp4'):
+            inspect_mp4(data)
+
 
 class FaceCardTests(FaceCase):
     def test_list_info_and_start_report_vendor_configured_and_uploaded_expressions(self):

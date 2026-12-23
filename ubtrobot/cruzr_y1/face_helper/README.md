@@ -32,12 +32,17 @@ It runs as the unprivileged maintenance user, listens on port 18760, and only
 acts when called. It does not change any vendor program or configuration. By
 default it listens on every interface; a robot can narrow that with the
 environment variable `FACE_HELPER_BIND` (for example `192.168.1.112`) without
-editing the service.
+editing the service. The screen's adb serial comes from `FACE_HELPER_SCREEN`
+and defaults to this board's screen, so another robot only has to set that one
+variable.
 
 The token is sent as a plaintext bearer header over the robot's internal
 network, the same protection the vendor's own services on that network rely on.
 Each request has its own temporary file and a 30 s limit, so two uploads at
 once do not interfere and a stalled client does not hold a server thread.
+Each adb call is bounded (10 s) and a whole request is capped at 25 s, below
+the driver's 30 s wait; a screen that hangs is answered as `screen_timeout`
+(504) or a 502 error instead of the connection being dropped.
 
 Install (once, on the motion board): `sudo bash install.sh`, then copy
 `~3rbadm/face-helper/token` to the external host as

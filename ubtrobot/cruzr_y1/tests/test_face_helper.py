@@ -259,6 +259,45 @@ class HelperTests(HelperCase):
         with open(token) as handle:
             self.assertEqual(64, len(handle.read()))
 
+    def test_the_adb_serial_can_be_overridden_by_an_environment_variable(self):
+        with patch.dict(os.environ, {'FACE_HELPER_SCREEN': 'abc123'}):
+            board = load_helper()
+        seen = []
+
+        def run(cmd, **kwargs):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, b'ok', b'')
+        self.assertEqual('abc123', board.SCREEN)
+        with patch.object(board.subprocess, 'run', side_effect=run):
+            board.adb('shell', 'ls')
+        self.assertEqual(['adb', '-s', 'abc123', 'shell', 'ls'], seen[0])
+
+    def test_an_adb_call_that_hangs_or_dies_is_answered_instead_of_raised(self):
+        board = load_helper()
+        with patch.object(board.subprocess, 'run', side_effect=subprocess.TimeoutExpired('adb', 10)):
+            result = board.adb('shell', 'ls')
+        self.assertEqual(board.TIMEOUT_RC, result.returncode)
+        with patch.object(board.subprocess, 'run', side_effect=OSError('adb missing')):
+            result = board.adb('shell', 'ls')
+        self.assertEqual(125, result.returncode)
+
+    def test_a_hung_screen_produces_a_timeout_reply_not_a_dropped_connection(self):
+        def hang(*args, **kwargs):
+            return subprocess.CompletedProcess((), self.helper.TIMEOUT_RC, b'', b'')
+        with patch.object(self.helper, 'adb', side_effect=hang):
+            status, payload = self.call('PUT', 'zz_demo', b'mp4-bytes')
+            self.assertEqual((504, 'screen_timeout'), (status, payload['error']))
+        with open(self.helper.INSTALLED_FILE, 'w') as handle:
+            json.dump(['zz_demo'], handle)
+        with patch.object(self.helper, 'adb', side_effect=hang):
+            status, payload = self.call('DELETE', 'zz_demo')
+            self.assertEqual((504, 'screen_timeout'), (status, payload['error']))
+        self.assertEqual(['zz_demo'], self.installed())
+
+    def test_request_time_budgets_stay_below_the_drivers_own_timeout(self):
+        self.assertLess(self.helper.REQUEST_BUDGET_S, 30)
+        self.assertLessEqual(self.helper.ADB_TIMEOUT, 10)
+
 
 if __name__ == '__main__':
     unittest.main()
