@@ -205,3 +205,54 @@ Notes on health, counters, and preview settings:
 
 Open items to check on the robot: native resolutions (see `source_sizes.json`)
 and FOV measurement with `phanthymotus/actucore/tools/measure_fov.py`.
+
+## obstacle_monitor 只读空间预检
+
+传感卡按请求短时订阅，不调用运动、起卧、导航或服务切换接口。所有检查均返回
+`motion_allowed=false`。结果只供提示，不能作为起卧放行条件。低于采样分辨率的物体、
+透明或反光表面、动态人员、姿态变化和自身遮挡均可能造成漏检。
+
+| action | 输入与返回 |
+| --- | --- |
+| `scan` | 站立时检查半径 2 m、高 0–2.5 m 的八个方向。各方向给出最近疑似障碍格中心 `nearest_xyz_m` 和水平距离 `nearest_m`，空值表示未获得回波证据。 |
+| `check_ground` | 相对站立双踝中点的矩形，X 向前、Y 向左，单位 m。默认中心 `x=0.6,y=0`，前后 `length=0.5`、左右 `width=0.5`。区域必须在 ±3 m 网格内。检查地面高度偏差及地面以上 25 cm 空间内的障碍。 |
+| `check_lie_down` | 从迈步前站姿对齐，分七阶段检查躺下的三维扫掠空间。 |
+| `check_stand_up` | 要求平躺起始姿态。由历史起始骨盆位姿映射到最终站立坐标系，独立检查站起的七个阶段。 |
+
+`coverage` 为有证据的格数占 `required` 的比例。任一所需格未观测或输入失效即
+`unknown`。即使为 `unknown` 也请检查 `hazard_cells`（疑似危险格数，可能包含自身回波）。
+完整覆盖时，存在危险格返回 `blocked`，否则返回 `clear`。三维阶段中的 `ground` 单列
+该阶段触及 0–5 cm 层的格子，包含所有身体部位。射线穿过一格只能说明部分空间被观测。
+
+### 数据与限制
+
+- 使用机器人 ROS 上下文直接订阅原始 D415、D457、Livox 点云、TF、骨盆 IMU 和四组关节反馈。
+  即使启用预览 Relay 也需要原始话题可见。部署文件只读挂载 ADU 的
+  `/agibot/data/param/{hal,calibration}`。缺少原始话题、标定、关节速度或坐标链时返回
+  `unknown`。采集最多等 2.5 s，要求时间戳跨度 ≤150 ms、最旧样本年龄 ≤450 ms，
+  结果生成时年龄 ≤1 s，要求消息和系统使用相同时间基准。
+- 当前采用历史起始姿态附近的静止门限，31 个关节偏差各小于 0.12 rad、速度各小于
+  0.08 rad/s，IMU 竖直方向向量差小于 0.05、角速度模小于 0.05 rad/s。
+  站立时用骨盆下约 1.077 m 的雷达点拟合参考面。平躺时只能估算配准，缺少独立平躺标定。
+- 2026-12-22 的 A3 Ultra T3D0 重建数据包含两段历史反馈、每段七阶段、六种支撑假设的并集，
+  网格 5 cm。排除初始身体占位，手部为代理外形。根部位移、滑移和实际动作差异仍有不确定性。
+  25 mm 是近地分类阈值。在线保留原始高度，站立深度在历史拟合范围内与偏差模型比较，
+  分类有歧义时撤销对应近地空闲证据。未将鱼眼彩色图像当作距离证据。
+
+### 用 Conda 离线复核
+
+在仓库根目录、已激活含 NumPy、SciPy、PyYAML 和 pytest 的 Conda 环境下运行。
+历史文件留在本地，`DATA` 指向含 `history.json`、`body0.npz`、`body1.npz`、
+`calibration.csv` 和 `scan1.json` 至 `scan3.json` 的目录。第一条仅在重新生成资源时需要。
+
+```sh
+python agibot/A3/tools/build_obstacle_model.py "$DATA"
+python -m agibot.A3.tools.replay_obstacles "$DATA" > obstacle-replay.json
+python -m pytest -q agibot/A3/tests/test_obstacle_monitor.py
+```
+
+历史采样使用稳定深度和雷达频次格，回放中至少两轮观测才计空闲，任一轮疑似危险均保留。
+在线采集使用单组同步数据，回放无法验证 ROS 传输、实时延迟和现场误差。
+`conservative` 使用在线几何规则，`sensitivity` 额外对历史近地深度作高度补偿，仅用于比较。
+三轮静态站立采样得到躺下三维覆盖率分别约 61.5% 和 73.6%，均为 `unknown`。
+没有同步平躺采样，站起回放使用空观测，返回 `unknown/no_supine_scan`。

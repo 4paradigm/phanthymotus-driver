@@ -7353,6 +7353,9 @@ def build_plugins(config, namespace, ros2):
     if enabled("ext_camera"):
         plugins["ext_camera"] = ExtCameraPlugin(
             nodes, state_file=plugins_cfg["ext_camera"].get("state_file", EXT_CAMERA_STATE_FILE))
+    if enabled("obstacle_monitor"):
+        from agibot.A3.obstacle_monitor import ObstacleMonitorPlugin
+        plugins["obstacle_monitor"] = ObstacleMonitorPlugin(nodes)
     if enabled("lidar_cloud"):
         plugins["lidar_cloud"] = LidarCloudPlugin(nodes)
     if enabled("battery"):
