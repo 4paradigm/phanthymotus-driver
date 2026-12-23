@@ -72,12 +72,15 @@ class UnifiedTests(unittest.TestCase):
     def test_three_card_schema_topics_and_legacy_request_rejection(self):
         self.config['camera'] = {'live': {'enabled': True}}
         tools = {t['name']: t for t in self.bundle.get_all_tools()}
-        self.assertEqual(set(tools), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth'})
+        self.assertEqual(set(tools), {'arm_control', 'piper_direction_step', 'joints', 'model', 'piper_photo',
+                                      'piper_camera_live', 'piper_camera_depth'})
         arm = tools['arm_control']
         self.assertEqual(arm['title'], 'Arm control')
         schema = arm['inputSchema']
-        self.assertEqual(schema['x-completion']['actions'], sorted(self.runtime.task_actions))
-        self.assertNotRegex(json.dumps(tools, ensure_ascii=False), r'[\u3400-\u9fff]')
+        original_tools = {name: tool for name, tool in tools.items() if name != 'piper_direction_step'}
+        step_actions = tools['piper_direction_step']['inputSchema']['x-completion']['actions']
+        self.assertEqual(schema['x-completion']['actions'], sorted(self.runtime.task_actions - set(step_actions)))
+        self.assertNotRegex(json.dumps(original_tools, ensure_ascii=False), r'[\u3400-\u9fff]')
         self.assertEqual(arm['topic_out'], [])
         self.assertEqual(tools['piper_camera_live']['type'], 'sensor')
         self.assertEqual(tools['piper_camera_live']['title'], 'On camera')
@@ -94,6 +97,67 @@ class UnifiedTests(unittest.TestCase):
             with self.subTest(old=old), self.assertRaisesRegex(ValueError, 'replaced'):
                 self.call(old)
         self.assertEqual(self.sdk.calls, [])
+
+    def test_direction_step_schema_requires_only_a_click_selection(self):
+        tool = next(t for t in self.bundle.get_all_tools() if t['name'] == 'piper_direction_step')
+        schema = tool['inputSchema']
+        self.assertTrue(schema['x-manual-execution'])
+        self.assertEqual(set(schema['properties']), {'action'})
+        action = schema['properties']['action']
+        self.assertEqual(action['default'], 'select_action')
+        self.assertEqual([choice['title'] for choice in action['oneOf']
+                          if choice['const'] in schema['x-completion']['actions']],
+                         ['前', '后', '左', '右', '上', '下'])
+        self.assertFalse(self.bundle.dispatch(tool['name'], {'action': 'select_action'})['executed'])
+        with self.assertRaisesRegex(ValueError, 'Unexpected parameters'):
+            self.bundle.dispatch(tool['name'], {'action': 'move_up', 'distance_mm': 20})
+        self.assertEqual(self.sdk.calls, [])
+
+    def test_direction_step_moves_ten_mm_in_base_axes_with_orientation_held(self):
+        directions = {'forward': (10000, 0, 0), 'backward': (-10000, 0, 0),
+                      'left': (0, 10000, 0), 'right': (0, -10000, 0),
+                      'up': (0, 0, 10000), 'down': (0, 0, -10000)}
+        for direction, delta in directions.items():
+            with self.subTest(direction=direction):
+                before = self.sdk.pose
+                count = len(self.targets())
+                self.bundle.dispatch('piper_direction_step', {'action': 'start'})
+                result = self.bundle.dispatch('piper_direction_step', {'action': 'move_' + direction})
+                target = (*[value + increment for value, increment in zip(before[:3], delta)], *before[3:])
+                self.assertEqual(self.targets()[count:], [target])
+                self.assertEqual(result['state'], 'completed')
+                self.assertEqual(result['reference_frame'], 'robot_base')
+                self.assertEqual(result['direction'], direction)
+        self.assertFalse(any(call[0] == 'gripper' for call in self.sdk.calls))
+
+    def test_direction_step_shares_motion_reservation_and_reports_its_own_completion(self):
+        self.config['async_actions'] = True
+        entered, release = threading.Event(), threading.Event()
+
+        def wait_before_execute(*args, **kwargs):
+            entered.set()
+            if not release.wait(3):
+                raise AssertionError('Direction step was not released by the test')
+            return fast_execute(*args, **kwargs)
+
+        with patch('agilex.piper.unified_control.execute_target', side_effect=wait_before_execute):
+            try:
+                pending = self.bundle.dispatch('piper_direction_step', {'action': 'move_up'})
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(pending['state'], 'running')
+                self.assertEqual(self.runtime.active_card, 'piper_direction_step')
+                with self.assertRaisesRegex(RuntimeError, 'busy'):
+                    self.call('move', translation_mm=[1, 0, 0])
+                self.assertEqual(self.targets(), [])
+            finally:
+                release.set()
+            self.runtime.completions.wait(4)
+
+        self.assertEqual(len(self.targets()), 1)
+        action_id, status, result, tool_name = self.runtime.acp_complete.call_args.args
+        self.assertEqual((action_id, status, tool_name),
+                         (pending['action_id'], 'completed', 'piper_direction_step'))
+        self.assertEqual(result['direction'], 'up')
 
     def test_driver_catalog_matches_runtime_tools(self):
         import yaml

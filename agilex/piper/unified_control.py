@@ -7,18 +7,22 @@ from copy import deepcopy
 from dataclasses import asdict
 import time
 
-from common.vendor_runtime import action_schema
-from agilex.piper.intent_control import CONTROL, IntentControlPlugin, public_error
+from common.vendor_runtime import action_schema, tool
+from agilex.piper.intent_control import CONTROL, DIRECTION_ACTIONS, IntentControlPlugin, public_error
 from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, cartesian_start_check,
                                        end_pose, JOG_SPEED_PERCENT)
 from agilex.piper.intent_teaching import exit_teaching_and_hold
 from agilex.piper.path_capability import path_capability, adapter_serial
 from agilex.piper.completion import ActionCompletions, run_async
 from agilex.piper.user_motion import (vector, target_pose, joint_target, execute_target,
-                                     tcp_transform, Transform, failure_feedback, require_controller_idle)
+                                     tcp_transform, Transform, failure_feedback, require_controller_idle,
+                                     base_step_target)
 
 
 USER_TASKS = {'move', 'pose', 'set_joints', 'reset', 'set_gripper_opening'}
+STEP_CARD = 'piper_direction_step'
+STEP_LABELS = {'move_forward': '前', 'move_backward': '后', 'move_left': '左',
+               'move_right': '右', 'move_up': '上', 'move_down': '下'}
 OFFICIAL_ZERO_JOINTS = (0., 0., 0., 0., 0., 0.)
 
 
@@ -34,7 +38,8 @@ def array_property(title, description, size, default=None, *, allow_null=False):
 
 
 class UnifiedControlPlugin(IntentControlPlugin):
-    task_actions = USER_TASKS
+    task_actions = USER_TASKS | DIRECTION_ACTIONS.keys()
+    motion_cards = IntentControlPlugin.motion_cards | {STEP_CARD}
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -165,7 +170,35 @@ class UnifiedControlPlugin(IntentControlPlugin):
                               + 'Read feedback returns one fresh gripper sample (opening, signed torque) without control commands; '
                               + 'use it to check a grasp after Set gripper. '
                               + 'Keep the workspace clear; a numeric target may still be unreachable.')
-        return tools
+        return [*tools, self._direction_step_tool()]
+
+    def _direction_step_tool(self):
+        actions = {
+            'select_action': ([], 'Select a direction'),
+            **{action: ([], f'Step {direction} in the robot base frame')
+               for action, direction in DIRECTION_ACTIONS.items()},
+            'start': ([], 'Ready the card'),
+            'stop': ([], 'Stop this card and cancel its task'),
+            'info': ([], 'Read the current result'),
+        }
+        schema = action_schema(actions, {})
+        labels = {'select_action': '请选择方向', **STEP_LABELS}
+        schema['properties']['action'].update(title='方向', default='select_action',
+            oneOf=[{'const': action, 'title': labels.get(action, action)} for action in actions])
+        schema['x-action-params'].pop('select_action')
+        schema.update({
+            'additionalProperties': False,
+            'x-manual-execution': True,
+            'x-resource': 'arm',
+            'x-is-dangerous': True,
+            'x-hooks': {hook: {'action': 'stop'} for hook in ('on_interrupt_motion', 'on_interrupt_all')},
+            'x-completion': {'actions': list(DIRECTION_ACTIONS), 'timeout': 90},
+        })
+        step = tool(STEP_CARD, 'actuator',
+                    'Move the PiPER end effector one step in the selected base-frame direction.',
+                    schema)
+        step['title'] = 'PiPER 六向步进'
+        return step
 
     def _args(self, name, action, args):
         if name != CONTROL:
@@ -227,7 +260,10 @@ class UnifiedControlPlugin(IntentControlPlugin):
         return result
 
     def dispatch_sync(self, action, args):
-        if args.get('_tool_name', CONTROL) == CONTROL:
+        name = args.get('_tool_name', CONTROL)
+        if name == STEP_CARD and action == 'stop':
+            return self.request_stop(name)
+        if name == CONTROL:
             if action == 'get_status':
                 return super().dispatch_sync('info', args)
             if action == 'read_feedback':
@@ -265,7 +301,10 @@ class UnifiedControlPlugin(IntentControlPlugin):
         return state
 
     def _execute_task(self, action, args):
-        with self.operation(CONTROL, action):
+        name = args.get('_tool_name', CONTROL)
+        direction = DIRECTION_ACTIONS.get(action)
+        cartesian = action in {'move', 'pose'} or direction is not None
+        with self.operation(name, action):
             setup_control_attempted = False
             self._phase('preparing', action=action, started_at=time.time(), result=None, error=None,
                         diagnostics=None, outcome=None, diagnostic_warning=None, preparation=None,
@@ -289,7 +328,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                 # A capability refusal must not first take over teaching,
                 # switch modes, enable motors, or create a controller fault.
                 initial = checked_state(driver, allow_teaching=True)
-                if action in {'move', 'pose'}:
+                if cartesian:
                     cartesian_start_check(driver, initial)
                 if initial.control_mode.startswith('CAN_CTRL'):
                     require_controller_idle(driver)
@@ -309,9 +348,12 @@ class UnifiedControlPlugin(IntentControlPlugin):
                     state = self._enter_action_control(driver)
                     target = tip_goal = None
                     width = None
-                    if action in {'move', 'pose'}:
+                    if cartesian:
                         cartesian_start_check(driver, state)
-                        target, tip_goal = target_pose(driver, action, args, self.config)
+                        if direction is not None:
+                            target = base_step_target(driver, direction)
+                        else:
+                            target, tip_goal = target_pose(driver, action, args, self.config)
                     elif action in {'set_joints', 'reset'}:
                         config = self.config
                         if action == 'reset':
@@ -336,13 +378,14 @@ class UnifiedControlPlugin(IntentControlPlugin):
                     # recomputed after preparation or a mode change.
                     if max(abs(q-b) for q, b in zip(ready.joints_deg, state.joints_deg)) > .5:
                         raise RuntimeError('The arm moved during preparation; the original target was cancelled.')
-                    if action in {'move', 'pose'}:
+                    if cartesian:
                         cartesian_start_check(driver, ready)
                     driver._check_cancelled()
                     self._phase('moving')
-                    if action in {'move', 'pose', 'set_joints', 'reset'}:
-                        result = execute_target(driver, target, args['speed_percent'],
-                            'pose' if action in {'move', 'pose'} else 'joints',
+                    if cartesian or action in {'set_joints', 'reset'}:
+                        speed = JOG_SPEED_PERCENT if direction is not None else args['speed_percent']
+                        result = execute_target(driver, target, speed,
+                            'pose' if cartesian else 'joints',
                             require_permission=self.require_motion_permission, report=self._motion_report,
                             tcp_offset=tcp_transform(self.config) if tip_goal is not None else None,
                             tip_goal=tip_goal, motion_mode=args.get('motion_mode', 'linear'),
@@ -352,7 +395,9 @@ class UnifiedControlPlugin(IntentControlPlugin):
                             result['reference_frame'] = 'joint_angles'
                         if action == 'reset':
                             result['return_position'] = self.return_preset()
-                        if tip_goal is not None:
+                        if direction is not None:
+                            result.update(reference_frame='robot_base', direction=direction)
+                        elif tip_goal is not None:
                             result['tip_target_mm_deg'] = tip_goal
                             result['reference_frame'] = 'calibrated_gripper_tip'
                         elif action == 'move':
@@ -382,7 +427,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                     if isinstance(exc, DirectionUnavailable):
                         code = 'controller_report_already_active'
                         label = {'set_joints': 'Set joints', 'reset': 'Reset', 'move': 'Move',
-                                 'pose': 'Move to pose', 'set_gripper_opening': 'Set gripper'}[action]
+                                 'pose': 'Move to pose', 'set_gripper_opening': 'Set gripper'}.get(action, 'Direction step')
                         exc.args = (f'{label} target was not submitted. {exc}',)
                     setup_control_attempted = setup_control_attempted or (existing or {}).get('stage') == 'exiting_teaching'
                     detail = {**(existing or {}), 'stage': 'rejected_before_submission', 'failure_code': code,

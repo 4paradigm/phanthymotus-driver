@@ -115,10 +115,10 @@ def run_async(runtime, name, action, args, *, error_text=str):
         completions.reserve(action_id, name, action)
     except BaseException:
         reservation.__exit__(None, None, None)
-        if name == 'arm_control':
+        if name in runtime.motion_cards:
             runtime._phase('failed', error='Completion delivery is busy; no action was started.')
         raise
-    if name == 'arm_control':
+    if name in runtime.motion_cards:
         runtime._phase('preparing', task_id=action_id)
     finished, published = threading.Event(), threading.Event()
     outcome = {}
@@ -164,7 +164,7 @@ def run_async(runtime, name, action, args, *, error_text=str):
         completions.update(action_id, status='error', delivery='not_required',
                            result={'error': 'The action worker could not start.'})
         reservation.__exit__(None, None, None)
-        if name == 'arm_control':
+        if name in runtime.motion_cards:
             runtime._phase('failed', error='The action worker could not start.')
         raise
     if finished.wait(.05):

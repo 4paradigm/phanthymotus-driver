@@ -8,11 +8,12 @@ import json
 import math
 import time
 
-from agilex.piper.intent_motion import (EndPose, DirectionUnavailable, JointLimitViolation,
+from agilex.piper.intent_motion import (DIRECTIONS, EndPose, DirectionUnavailable, JointLimitViolation,
                                        checked_state, cartesian_start_check, end_pose, fresh)
 
 
 MOVEMENT_TIMEOUT_SECONDS = 60
+DIRECTION_STEP_MM = 10
 JOINT_ARRIVAL_TOLERANCE_DEG = .5
 BOUNDARY_SETTLE_SECONDS = .5
 
@@ -150,6 +151,15 @@ def tcp_transform(config):
     if math.dist(values[:3], (0, 0, 0)) > 300 or any(abs(v) > 180 for v in values[3:]):
         raise ValueError('The configured TCP offset exceeds 300 mm or 180 degrees.')
     return Transform.from_pose(values)
+
+
+def base_step_target(driver, direction):
+    measured = end_pose(driver)
+    axis = DIRECTIONS[direction]
+    position = tuple(value + DIRECTION_STEP_MM * component
+                     for value, component in zip(measured.position_mm, axis))
+    validate_numeric_pose((*position, *measured.orientation_deg))
+    return EndPose(position, measured.orientation_deg, measured.feedback_time)
 
 
 def target_pose(driver, action, args, config):
