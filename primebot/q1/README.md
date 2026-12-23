@@ -589,11 +589,15 @@ and `test_speaker.py` (MCP, `AudioChunk` playback and volume services on domains
 ```bash
 docker run --rm --network none --platform linux/arm64 \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
-  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash &&
-    /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
+  <driver image> bash -ec '/usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py &&
     /usr/bin/python3 -B -m unittest /work/primebot/q1/tests/test_speaker.py'
 ```
+
+The image registers its ROS and overlay paths both through environment variables and a
+`.pth` file, so plain `python3` finds `rclpy`, `aimdk_msgs` and `audio_msgs` without
+sourcing `setup.bash` — including when a runner replaces `PYTHONPATH`, as the review
+runner does.
 
 ## joints card
 
