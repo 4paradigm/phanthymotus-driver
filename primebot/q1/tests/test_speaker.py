@@ -23,7 +23,7 @@ from common.vendor_runtime import DualDomainROS2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pulse_playback import PulsePlayback
-from speaker import LIVE_BLOCK_S, LIVE_PULSE_PREROLL_S, LiveQueue, SpeakerCard, Stream
+from speaker import LIVE_BLOCK_S, LIVE_PULSE_PREROLL_S, LiveQueue, Resample, SpeakerCard, Stream
 
 try:
     from aimdk_msgs.msg import CommonState
@@ -53,6 +53,13 @@ def _make_chunk(pcm, stamp_sec=0):
 
 
 class SpeakerTest(unittest.TestCase):
+    def test_interleaved_streams_preserve_only_their_own_sample_history(self):
+        first, second = Resample(), Resample()
+        self.assertEqual(first.convert(struct.pack("<h", 300)), struct.pack("<3h", 300, 300, 300))
+        self.assertEqual(second.convert(struct.pack("<h", -300)), struct.pack("<3h", -300, -300, -300))
+        self.assertEqual(first.convert(bytes(2)), struct.pack("<3h", 200, 100, 0))
+        self.assertEqual(second.convert(bytes(2)), struct.pack("<3h", -200, -100, 0))
+
     def test_only_shorten_a_pause_when_queued_audio_covers_the_next_packet(self):
         frames = LiveQueue()
         quiet = struct.pack("<h", 9) * 512

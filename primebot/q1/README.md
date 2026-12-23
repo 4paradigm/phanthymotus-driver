@@ -689,7 +689,9 @@ Provision access once per robot. Browser clients need no SSH credentials.
 
 - On Jetson, the dashboard mounts `Q1_SPEAKER_SSH_DIR` (default
   `/opt/phanthy-motus/q1-speaker-ssh`) read-only at `/run/q1-speaker-ssh`.
-  Create this directory before starting Compose. If keys are already in
+  Create this directory before starting Compose. Compose may create an empty
+  directory as root if it is missing. An empty directory cannot authorize
+  automatic setup. If keys are already in
   `/home/nvidia/.ssh/q1-driver-access`, set `Q1_SPEAKER_SSH_DIR` to that
   directory in the host Compose environment to reuse them.
   Use a dedicated directory containing a restricted `id_ed25519` for the board's

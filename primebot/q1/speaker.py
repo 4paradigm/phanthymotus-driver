@@ -37,7 +37,8 @@ AUDIO_INPUT = {"format": FORMAT, "message_type": "audio_msgs/msg/AudioChunk"}
 class Resample:
     """Interpolate each 16 kHz sample into three 48 kHz samples across chunks."""
 
-    previous = None
+    def __init__(self):
+        self.previous = None
 
     def convert(self, pcm):
         incoming = array("h")
