@@ -3,7 +3,8 @@
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`), **Depth camera** (`piper_camera_depth`),
 and **External RealSense** (`ext_camera`).
-The three sensors are read-only. They share the existing driver lifecycle and
+The four sensors (`joints`, `piper_camera_live`, `piper_camera_depth`,
+`ext_camera`) are read-only. They share the existing driver lifecycle and
 keep monitoring when the control card stops. No Parameters or
 `state/parameters` stream is published; **Get status** returns feedback, limits,
 motor state, faults, capabilities and actual task outcomes.
@@ -166,7 +167,9 @@ PIPER_CAMERA_DEVICE=/dev/piper-camera-2 docker compose \
 
 This command only renders the configuration. Apply the reviewed configuration
 through the site's normal deployment process. Keep the color serial/interface
-binding; generic `video-index0` may select a depth interface.
+binding; generic `video-index0` may select a depth interface. These overrides
+map exact device nodes, so after re-enumeration to a new device number,
+recreate only the PiPER service to refresh the mapping.
 
 ### External RealSense (`ext_camera`) and legacy `piper_camera_depth`
 

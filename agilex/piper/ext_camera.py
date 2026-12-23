@@ -3,7 +3,7 @@
 Isolates librealsense in a spawned child process per USB serial (matching
 franka/fr3, realman/rm75_6f_v, and agilex/piper/camera_worker.py) so a USB
 stall or SDK abort can never take down the PiPER CAN arm driver. Reuses
-agilex.piper.camera_contract and agilex.piper.camera_depth's depth encoder and
+common.camera_contract and agilex.piper.camera_depth's depth encoder and
 factory intrinsics extractor.
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ from agilex.piper.camera_depth import (
     encode_depth,
     intrinsics as extract_intrinsics,
 )
-from agilex.piper.camera_contract import optical_frame_id, stream_semantics
+from common.camera_contract import optical_frame_id, stream_semantics
 from common.camera_info import build as build_camera_info
 
 log = logging.getLogger(__name__)
@@ -80,8 +80,13 @@ def _enumerate_in_child(result_queue: Any) -> None:
         result_queue.put({"devices": [], "error": str(exc)})
 
 
-def enumerate_realsense_devices(timeout_s: float = 3.0) -> list[dict[str, str]]:
-    """Return connected Intel RealSense devices via a spawned child so libusb never runs in the CAN process."""
+def enumerate_realsense_devices(timeout_s: float = 5.0) -> list[dict[str, str]]:
+    """Return connected Intel RealSense devices via a spawned child so libusb never runs in the CAN process.
+
+    The budget covers a fresh interpreter, `import numpy` + `import pyrealsense2`
+    and the libusb scan. It runs on a background thread (`_trigger_async_enum`),
+    so a generous value costs no request latency; 3 s was tight on a loaded ARM64.
+    """
     global _last_enum_error
     ctx = mp.get_context("spawn")
     q = ctx.Queue(maxsize=1)
@@ -712,12 +717,12 @@ class PiperExtCameraPlugin:
 
         threading.Thread(target=_scan, name="piper-realsense-enum-bg", daemon=True).start()
 
-    def _refresh_devices(self, *, force: bool = False) -> list[dict[str, str]]:
+    def _refresh_devices(self) -> list[dict[str, str]]:
         now = time.monotonic()
         with self._lock:
             cached = list(self._available_devices)
             ttl = self._enum_cache_ttl_s * (1 if cached else 2)
-            stale = force or (now - self._last_enum_mono) >= ttl
+            stale = (now - self._last_enum_mono) >= ttl
             should_scan = self._started and stale and not self._enum_inflight and not self._closed
         if should_scan:
             # Refresh asynchronously so DriverBundle.dispatch / tools/list never blocks on a spawned child.

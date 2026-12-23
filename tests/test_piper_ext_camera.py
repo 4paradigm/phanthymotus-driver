@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from agilex.piper.camera_contract import optical_frame_id, stream_semantics
+from common.camera_contract import optical_frame_id, stream_semantics
 from agilex.piper import ext_camera as camera
 from agilex.piper.ext_camera import (
     DEPTH_ENCODING,
