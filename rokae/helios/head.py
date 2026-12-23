@@ -1,6 +1,7 @@
 """Head-only position control via the Helios iNex HMI protocol."""
 
 import asyncio
+import logging
 import math
 import os
 import ssl
@@ -34,7 +35,9 @@ HEAD_PTP_MIN_SPEED_DEG_S = HEAD_PTP_MAX_SPEED_DEG_S / 100  # iNex HMI minimum: 1
 MAX_SEQUENCE_SECONDS = 52.0
 MCP_RESPONSE_TIMEOUT_SECONDS = 10.0
 LOCAL_HEAD_CONTROL_URL = "ws://127.0.0.1:8888/ws"
-DEFAULT_HEAD_CONTROL_ENABLED = True
+DEFAULT_HEAD_CONTROL_ENABLED = False
+LEASE_INTERVAL_S = 0.15
+logger = logging.getLogger(__name__)
 AMPLITUDES = {
     "nod": ("nod_amplitude", 12, HEAD_MODEL_LIMITS_DEG[1][1], "Nod pitch (°)"),
     "shake": ("shake_amplitude", 25, HEAD_YAW_AMPLITUDE_MAX_DEG, "Shake yaw per side (°)"),
@@ -132,40 +135,82 @@ class InexHeadSession:
         self.cancelled = cancelled
         self.serial = 0
         self.state = {}
+        self.owned = False
+        self.next_beat = 0.0
+        self.pending = {}
         self.motion_requested = False
 
-    async def receive(self, timeout):
-        message = await self.socket.receive_json(timeout=timeout)
-        if message.get("method") in TOPICS:
-            self.state[message["method"]] = (time.monotonic(), message["params"])
-        return message
+    def control_transferred(self):
+        self.owned = False
+        raise RuntimeError("iNex 控制权已转移，请在 HMI 核对头部状态")
+
+    async def receive(self, timeout, *, renew=True):
+        # One socket reader, even while a slow power-on RPC is in flight.
+        if renew and self.owned and time.monotonic() >= self.next_beat:
+            await self.renew_lease()
+            return
+        try:
+            message = await self.socket.receive_json(timeout=min(timeout, 0.1))
+        except asyncio.TimeoutError:
+            return
+        method = message.get("method")
+        if method == "session/control" and self.owned:
+            control = message.get("params")
+            if not isinstance(control, dict) or control.get("mine") is not True:
+                self.control_transferred()
+        if method in TOPICS:
+            self.state[method] = (time.monotonic(), message["params"])
+        # A command reply may arrive while we are waiting for its heartbeat.
+        request_id = message.get("id")
+        if type(request_id) is int and request_id in self.pending:
+            self.pending[request_id] = message
 
     async def rpc(self, method, params, timeout=0.45, *, check_feedback=None):
         self.serial += 1
         request_id = self.serial
-        await self.socket.send_json({"jsonrpc": "2.0", "id": request_id,
-                                     "method": method, "params": params})
         deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"iNex timeout during {method}")
-            try:
-                response = await self.receive(min(remaining, 0.2) if check_feedback else remaining)
-            except asyncio.TimeoutError:
-                if check_feedback is None:
-                    raise
-                check_feedback()
-                continue
-            if check_feedback is not None:
-                check_feedback()
-            if response.get("id") == request_id:
-                if "error" in response:
-                    error = response["error"]
-                    code = error.get("code") if isinstance(error, dict) else None
-                    suffix = f" (code {code})" if type(code) is int else ""
-                    raise InexRpcError(f"iNex rejected {method}{suffix}")
-                return response.get("result")
+        await asyncio.wait_for(self.socket.send_json({"jsonrpc": "2.0", "id": request_id,
+                                                      "method": method, "params": params}), timeout)
+        self.pending[request_id] = None
+        renew = not method.startswith("session/") and method != "robot/halt"
+        try:
+            while self.pending[request_id] is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"iNex timeout during {method}")
+                await self.receive(remaining, renew=renew)
+                if check_feedback is not None:
+                    check_feedback()
+            response = self.pending[request_id]
+        finally:
+            del self.pending[request_id]
+        error = response.get("error")
+        if error is not None:
+            code = error.get("code") if isinstance(error, dict) else None
+            suffix = f" (code {code})" if type(code) is int else ""
+            raise InexRpcError(f"iNex rejected {method}{suffix}")
+        result = response.get("result")
+        if not isinstance(result, dict):
+            raise InexRpcError(f"Invalid iNex reply to {method}")
+        for field in ("status", "error_code", "reject_reason"):
+            if field in result and (type(result[field]) is not int or result[field] != 0):
+                raise InexRpcError(f"iNex rejected {method} ({field})")
+        return result
+
+    async def renew_lease(self):
+        reply = await self.rpc("session/heartbeat", {})
+        if reply.get("mine") is False:
+            self.control_transferred()
+        if reply.get("ok", True) is not True:
+            raise RuntimeError("iNex 控制权续期失败")
+        # Some HMI versions only acknowledge the heartbeat with ok.
+        if "mine" not in reply and reply.get("ok") is True:
+            reply = await self.rpc("session/status", {})
+        if reply.get("mine") is False:
+            self.control_transferred()
+        if reply.get("mine") is not True:
+            raise RuntimeError("无法确认 iNex 头部控制权")
+        self.next_beat = time.monotonic() + LEASE_INTERVAL_S
 
     async def require_available_control(self):
         status = await self.rpc("session/status", {}, timeout=2)
@@ -182,7 +227,7 @@ class InexHeadSession:
         await self.require_available_control()
         try:
             reply = await self.rpc("session/acquire",
-                                   {"force": False, "name": "Motus Helios Head", "lease": ""},
+                                   {"force": False, "name": "Motus Helios Head"},
                                    timeout=2)
         except InexRpcError:
             # Another client may have acquired control since our status query.
@@ -191,6 +236,8 @@ class InexHeadSession:
         if not isinstance(reply, dict) or reply.get("mine") is not True:
             await self.require_available_control()
             raise RuntimeError("iNex 未确认授予控制权")
+        self.owned = True
+        self.next_beat = time.monotonic() + LEASE_INTERVAL_S
 
     def check(self, *, require_power=True):
         if self.cancelled.is_set():
@@ -254,6 +301,11 @@ class InexHeadSession:
         check_idle()
         if self.state[TOPICS[1]][1]["powered_mask"] & HEAD_POWER_MASK:
             return
+        await self.renew_lease()
+        check_idle()
+        self.positions()
+        if self.state[TOPICS[1]][1]["powered_mask"] & HEAD_POWER_MASK:
+            return
         requested_at = time.monotonic()
         deadline = min(deadline, requested_at + 30)
         if deadline <= requested_at:
@@ -271,10 +323,7 @@ class InexHeadSession:
             if (stamp >= requested_at and status["powered_mask"] & HEAD_POWER_MASK
                     and status["state"] == CONTROLLER_READY):
                 return
-            try:
-                await self.receive(min(0.15, max(0.001, deadline - time.monotonic())))
-            except asyncio.TimeoutError:
-                pass
+            await self.receive(min(0.1, max(0.001, deadline - time.monotonic())))
         raise TimeoutError("未收到 iNex 头部上电确认")
 
     def positions(self):
@@ -296,7 +345,7 @@ class InexHeadSession:
         travel_deg = max(abs(a - b) for a, b in zip(current, target))
         if travel_deg <= HEAD_TARGET_TOLERANCE_DEG:
             return
-        await self.rpc("session/heartbeat", {"hold": True})
+        await self.renew_lease()
         if self.check():
             raise RuntimeError("iNex planner became busy")
         positions = self.positions()
@@ -309,20 +358,13 @@ class InexHeadSession:
             raise RuntimeError("iNex did not start head motion")
         wait_seconds = max(8.0, 4.0 + 2 * travel_deg / (speed * HEAD_PTP_MAX_SPEED_DEG_S))
         deadline = time.monotonic() + wait_seconds
-        next_beat = 0
         while time.monotonic() < deadline:
-            if time.monotonic() >= next_beat:
-                await self.rpc("session/heartbeat", {"hold": True})
-                next_beat = time.monotonic() + 0.15
             moving = self.check()
             if not moving and all(abs(a - b) <= HEAD_TARGET_TOLERANCE_DEG
                                   for a, b in zip(self.positions()["head"], target)):
                 self.motion_requested = False
                 return
-            try:
-                await self.receive(0.08)
-            except asyncio.TimeoutError:
-                pass
+            await self.receive(0.08)
         actual = [round(angle, 2) for angle in self.positions()["head"]]
         raise TimeoutError(
             f"头部在 {wait_seconds:.1f} 秒内未到位。目标 {target}°，实测 {actual}°。"
@@ -333,10 +375,43 @@ class InexHeadSession:
         while (remaining := end - time.monotonic()) > 0:
             if self.check():
                 raise RuntimeError("左右观察停留期间 iNex 规划器启动了其他运动")
-            try:
-                await self.receive(min(0.1, remaining))
-            except asyncio.TimeoutError:
-                pass
+            await self.receive(remaining)
+
+    async def halt(self):
+        reply = await self.rpc("robot/halt", {"part": HEAD_MOTION_PART, "brake_level": 0})
+        if not ({"status", "error_code"} & reply.keys()) or reply.get("ok", True) is not True:
+            raise InexRpcError("iNex did not acknowledge robot/halt")
+        # Ignore idle feedback cached before the stop acknowledgement.
+        self.state.pop("plan/status", None)
+        self.state.pop("joint/state", None)
+        deadline = time.monotonic() + 2
+        while (remaining := deadline - time.monotonic()) > 0:
+            await self.receive(remaining)
+            if "plan/status" in self.state and "joint/state" in self.state:
+                plan = self.state["plan/status"][1]
+                active = plan.get("global_active")
+                planner = plan["head"].get("planner_state") if "head" in plan else 0
+                if type(active) is int and active == 0 and type(planner) is int and planner in (0, 3):
+                    self.positions()
+                    return
+        raise TimeoutError("未确认头部规划器停止")
+
+    async def close(self):
+        if not self.owned:
+            return
+        try:
+            if self.motion_requested:
+                await self.halt()
+        except Exception as exc:
+            logger.error("Head robot/halt failed: %s", scrub(str(exc)) or type(exc).__name__)
+            raise RuntimeError("未确认头部停止，请立即在 HMI 核对头部状态") from exc
+        finally:
+            if self.owned:
+                try:
+                    await self.rpc("session/release", {})
+                    self.owned = False
+                except Exception as exc:
+                    logger.warning("Head control release failed: %s", scrub(str(exc)) or type(exc).__name__)
 
 
 class _AdmittedHeadAction(str):
@@ -535,10 +610,8 @@ class HeliosHead:
             socket = await asyncio.wait_for(client.ws_connect(self.url), 5)
             async with socket:
                 session = InexHeadSession(socket, cancelled)
-                owned = False
                 try:
                     await session.acquire_control()
-                    owned = True
                     await socket.send_json({"jsonrpc": "2.0", "method": "subscribe",
                                             "params": list(TOPICS)})
                     deadline = time.monotonic() + 2
@@ -583,7 +656,6 @@ class HeliosHead:
                         for target, hold in waypoints:
                             await session.move(list(target), speed=speed_scale)
                             if hold:
-                                await session.rpc("session/heartbeat", {"hold": False})
                                 await session.dwell(hold)
 
                     # Leave time for stop and release before the normal Core call deadline.
@@ -594,21 +666,4 @@ class HeliosHead:
                             raise
                         raise TimeoutError("头部动作等待超时，已终止本次序列") from exc
                 finally:
-                    if owned:
-                        if session.motion_requested:
-                            try:
-                                await session.rpc("robot/stop_motion", {})
-                            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError,
-                                    RuntimeError, TypeError):
-                                pass  # The server hold watchdog remains the fallback.
-                        try:
-                            await session.rpc("session/heartbeat", {"hold": False})
-                        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError,
-                                RuntimeError, TypeError):
-                            pass
-                        finally:
-                            try:
-                                await session.rpc("session/release", {})
-                            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError,
-                                    RuntimeError, TypeError):
-                                pass
+                    await session.close()

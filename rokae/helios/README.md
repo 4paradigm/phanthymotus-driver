@@ -163,9 +163,9 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 
 ## 头部动作
 
-将 `head_gesture` 拖到画布，选择动作并确认后执行。卡片默认使用本机 iNex WebSocket `ws://127.0.0.1:8888/ws`。部署时也可显式设置 `HELIOS_HEAD_CONTROL_URL`，直接运行 Driver 时可设置 `config.yaml` 的 `head_control_url`。将卡片的 **Head Control** 设为 **Disabled** 会禁止新的头部动作并请求取消正在执行的动作。
+`head_gesture` 的 **Head Control** 默认为 **Disabled**。现场确认允许上电和运动后，在卡片设置中选择 **Enabled** 并保存。每次运动仍需单独确认。卡片默认使用本机 iNex WebSocket `ws://127.0.0.1:8888/ws`。部署时也可显式设置 `HELIOS_HEAD_CONTROL_URL`，直接运行 Driver 时可设置 `config.yaml` 的 `head_control_url`。将卡片的 **Head Control** 设为 **Disabled** 会禁止新的头部动作并请求取消正在执行的动作。
 
-头部动作与单臂示教、回放互斥，忙时直接拒绝请求。执行时，卡片申请空闲的 iNex 控制权，检查急停、位置控制模式、规划器状态及软限位。动作需要移动且头部未上电时，卡片通过 iNex 只给头部上电，等待上电反馈后开始动作。动作结束时释放控制权，头部保持上电。控制权由其他会话持有时，先由当前操作员释放。
+头部动作与单臂示教、回放互斥，忙时直接拒绝请求。执行时，卡片申请空闲的 iNex 控制权，检查急停、位置控制模式、规划器状态及软限位。动作需要移动且头部未上电时，卡片通过 iNex 只给头部上电，等待上电反馈后开始动作。上电、移动和观察停留期间持续续约。控制权转移后终止序列，不抢回控制权。动作结束时释放控制权，头部保持上电。控制权由其他会话持有时，先由当前操作员释放。
 
 | 参数 | 范围 | 默认值 |
 |---|---|---|
@@ -179,7 +179,7 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 
 执行 `nod`、`shake`、`scan` 或 `reset` 前，请确认头部周围安全并允许上电，在画布的 `CONFIRM_MOTION` 字段输入 `true`。通过 MCP 调用时传入布尔值 `confirm_motion: true`。`cancel` 可直接执行。
 
-`reset` 将头部回到中位。`cancel` 请求取消当前动作。动作受理后返回 `action_id`、按偏航和俯仰排列的 `targets_deg` 及 `speed_deg_s`。完成、失败或取消时，驱动按该 ID 向 Core 回报最终状态。
+`reset` 将头部回到中位。`cancel` 请求取消当前动作。运动中取消或超时会请求停止头部并检查新的规划器和关节反馈。若未能确认停止，驱动记录错误并回报 `error`，请立即在 HMI 核对实际状态。动作受理后返回 `action_id`、按偏航和俯仰排列的 `targets_deg` 及 `speed_deg_s`。完成、失败或取消时，驱动按该 ID 向 Core 回报最终状态。
 
 ## RGB 相机
 
