@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 
 try:
     from rclpy.node import Node
@@ -100,8 +102,11 @@ class EStopPlugin:
         self._state = None
         self._received_at_ms = None
         self._poll_started = None
+        self._servo_since = None
+        self._poll_durations = deque(maxlen=256)
+        self._poll_count = self._incomplete = 0
+        self._max_duration_ms = self._max_refresh_age_ms = None
         self._active = False
-        self.servo_active = False
         self._lock = threading.Lock()
         self._node = None
         self._pub = None
@@ -117,6 +122,21 @@ class EStopPlugin:
                 print(f"[estop] ROS2 publisher unavailable: {exc}", flush=True)
                 self._node = None
                 self._pub = None
+
+    @property
+    def servo_active(self):
+        return self._servo_since is not None
+
+    @servo_active.setter
+    def servo_active(self, active):
+        with self._lock:
+            if active and self._servo_since is None:
+                self._servo_since = time.monotonic()
+                self._poll_durations.clear()
+                self._poll_count = self._incomplete = 0
+                self._max_duration_ms = self._max_refresh_age_ms = None
+            elif not active:
+                self._servo_since = None  # Retain the last session's statistics.
 
     def _get_json(self, path: str) -> dict:
         request = urllib.request.Request(
@@ -172,6 +192,17 @@ class EStopPlugin:
             # A concurrent info query may have completed a newer poll.
             if self._poll_started is not None and started < self._poll_started:
                 return
+            if self._servo_since is not None and started >= self._servo_since:
+                now = time.monotonic()
+                duration = round((now - started) * 1000, 3)
+                # A fast read can still arrive late if the timer was delayed.
+                if self._poll_count and self._received_at_ms is not None:
+                    age = round((now - self._poll_started) * 1000, 3)
+                    self._max_refresh_age_ms = max(self._max_refresh_age_ms or 0, age)
+                self._poll_count += 1
+                self._incomplete += int(not complete_sample)
+                self._poll_durations.append(duration)
+                self._max_duration_ms = max(self._max_duration_ms or 0, duration)
             self._poll_started = started
             self._state = state
             # Freshness denotes a complete physical sample, not merely that a
@@ -184,18 +215,29 @@ class EStopPlugin:
     def _data(self, *, refresh: bool = False):
         if refresh:
             self._refresh()
-        with self._lock:
-            state = self._state
-            received_at_ms = self._received_at_ms
-        return build(state, received_at_ms, stale_after_ms=self._stale_after_ms)
+        return self.cached_status()
 
-    def cached_status(self):
+    def cached_status(self, *, include_stats=False):
         """For the writer, include blocking PAC and FSM reads in sample age."""
         with self._lock:
             state, received, started = self._state, self._received_at_ms, self._poll_started
+            pending = self._servo_since is not None and self._poll_count == 0
+            if include_stats:
+                durations = tuple(self._poll_durations)
+                stats = {"count": self._poll_count, "incomplete": self._incomplete,
+                         "window": len(durations), "max_ms": self._max_duration_ms,
+                         "max_refresh_age_ms": self._max_refresh_age_ms}
         data = build(state, received, stale_after_ms=self._stale_after_ms)
+        data["first_poll_pending"] = pending
         data["poll_age_ms"] = (None if started is None or received is None
                                else int((time.monotonic() - started) * 1000))
+        if include_stats:
+            # Only info requests need quantiles. Never sort on the writer path.
+            ordered = sorted(durations)
+            stats["last_ms"] = durations[-1] if durations else None
+            for p in (95, 99):
+                stats[f"p{p}_ms"] = ordered[math.ceil(len(ordered) * p / 100) - 1] if ordered else None
+            data["poll_stats"] = stats
         return data
 
     def _tick(self):

@@ -269,6 +269,10 @@ class HeadServoPlugin:
         with self.arm.target_lock:
             if token is not self.session or self.session is None or self.paused:
                 return
+            # Snapshot readiness at receipt. The first poll may finish before
+            # the next writer tick, which must never revive an earlier command.
+            waiting = (self.writes == 0 and not self.arm.lowcmd_active
+                       and self.power.cached_status().get("first_poll_pending"))
             self._tick()
             try:
                 outcome = self.sink.submit(frame)
@@ -276,6 +280,11 @@ class HeadServoPlugin:
                 self.reason = str(exc)
                 return
             self.reason = "" if outcome.applied else outcome.reason
+            if waiting and outcome.applied:
+                # Keep the sink's sequence checks, but discard the velocity.
+                self._hold()
+                self.sink.rebase([0.] * 6)
+                self.reason = "waiting for a fresh head_cmd after PAC startup"
 
     def _sample(self, *, takeover=False):
         state, stamp = self.feedback.servo_feedback()
@@ -367,7 +376,11 @@ class HeadServoPlugin:
             return None if pair is None else dict(zip(AXES, map(math.degrees, pair)))
         # Show fresh physical angles even before the first velocity frame.
         # Info never polls a device or takes ownership.
-        power = self.power.cached_status() if self.power else {}
+        power = self.power.cached_status(include_stats=True) if self.power else {}
+        pending = self.session is not None and power.get("first_poll_pending", False)
+        estop = power.get("emergency_stop")
+        if pending and estop is False:
+            estop = None  # A previous session cannot confirm current power.
         actual = age = None
         if self.feedback:
             sample, stamp = self.feedback.servo_feedback()
@@ -389,8 +402,11 @@ class HeadServoPlugin:
             "topic_in": [{"format": FORMAT, **({"topic": self.topic} if self.topic else {})}],
             "input_topic": self.topic, "actual_deg": degrees(actual),
             "feedback_age_ms": None if age is None else round(age * 1000, 1),
-            "emergency_stop": power.get("emergency_stop"),
+            "emergency_stop": estop,
             "estop_age_ms": power.get("poll_age_ms"),
+            "pac_pending": pending,
+            "pac_limit_ms": MAX_PAC_AGE_MS,
+            "pac_stats": power.get("poll_stats"),
             "fsm_state": power.get("fsm_state"),
             "target_deg": degrees(self.target), "rate_rad_s": dict(zip(AXES, self.rate)),
             "limits_deg": degrees(LIMITS), "reason": self.reason,

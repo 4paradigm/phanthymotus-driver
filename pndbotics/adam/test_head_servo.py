@@ -490,6 +490,85 @@ class HeadTests(unittest.TestCase):
         self.servo.dispatch("config", {"allow_full_body_hold": False})
         self.assertIsNone(self.arm.target_provider)
 
+    def test_first_poll_discards_input_even_if_poll_finishes_before_writer_tick(self):
+        reader = Mock(return_value={"actuator_status": True, "rcu_power_enabled": True})
+        self.servo.power = power = device.EStopPlugin({}, "adam", None, None, status_reader=reader)
+        self.assertTrue(self.start()["pac_pending"])
+        self.send(.5, 0.)
+        self.assertIsNone(self.tick())
+        self.send(.5, 0.)
+        info = self.servo.dispatch("info", {})
+        self.assertEqual("running", info["state"])
+        self.assertIn("waiting", info["reason"])
+        self.assertFalse(info["fault"])
+        self.assertFalse(info["lowcmd_active"])
+        reader.assert_not_called()
+        power._refresh()
+        self.assertFalse(self.servo.dispatch("info", {})["pac_pending"])
+        self.assertIsNone(self.tick())
+        self.send(.5, 0., seq=self.seq)  # replay of the last discarded frame
+        self.assertIsNone(self.tick())
+        self.pub.Write.assert_not_called()
+        self.send(.5, 0.)
+        self.assertAlmostEqual(self.tick()[16], self.motors[16].q + .002)
+        reader.assert_called_once()
+
+    def test_restart_waits_for_current_poll_and_can_stop_without_writing(self):
+        self.servo.power = power = device.EStopPlugin({}, "adam", None, None,
+            status_reader=lambda: {"actuator_status": True, "rcu_power_enabled": True})
+        self.start()
+        power._refresh()
+        self.assertEqual(1, self.servo.stop()["pac_stats"]["count"])
+        self.now += .01
+        info = self.start()
+        self.assertTrue(info["pac_pending"])
+        self.assertIsNone(info["emergency_stop"])
+        self.assertEqual(0, info["pac_stats"]["count"])
+        self.send()
+        self.assertIsNone(self.tick())
+        self.assertFalse(self.servo.stop()["reserved"])
+        self.pub.Write.assert_not_called()
+
+    def test_first_completed_unsafe_or_incomplete_poll_is_not_warmup(self):
+        for result in ({"actuator_status": False, "rcu_power_enabled": True},
+                       {"actuator_status": True}, {"error": "PAC timeout"}):
+            with self.subTest(result=result):
+                self.servo.power = power = device.EStopPlugin({}, "adam", None, None,
+                    status_reader=Mock(return_value=result))
+                self.start()
+                power._refresh()
+                self.send()
+                self.assertIsNone(self.tick())
+                info = self.servo.dispatch("info", {})
+                self.assertFalse(info["pac_pending"])
+                self.assertTrue(info["fault"])
+                self.assertEqual("paused", info["state"])
+                self.assertFalse(self.servo.stop()["reserved"])
+        self.pub.Write.assert_not_called()
+
+    def test_pac_stats_separate_reader_duration_from_age_at_refresh(self):
+        def read():
+            self.now += .01
+            return {"actuator_status": True, "rcu_power_enabled": True}
+
+        self.servo.power = power = device.EStopPlugin({}, "adam", None, None, status_reader=read)
+        self.start()
+        for _ in range(100):
+            power._refresh()
+            self.now += .49
+        power._status_reader = Mock(side_effect=TimeoutError("offline"))
+        power._refresh()
+        info = self.servo.dispatch("info", {})
+        stats = info["pac_stats"]
+        self.assertEqual(101, stats["count"])
+        self.assertEqual(1, stats["incomplete"])
+        self.assertEqual(10., stats["p95_ms"])
+        self.assertEqual(10., stats["p99_ms"])
+        self.assertEqual(510., stats["max_refresh_age_ms"])
+        self.assertIsNone(info["estop_age_ms"])
+        self.assertNotIn("poll_stats", power.cached_status())
+        self.assertEqual(stats, self.servo.stop()["pac_stats"])
+
     def test_pac_age_includes_slow_poll_and_blocks_takeover(self):
         def read():
             self.now += 1.1
@@ -498,10 +577,33 @@ class HeadTests(unittest.TestCase):
         self.servo.power = device.EStopPlugin({}, "adam", None, None, status_reader=read)
         self.start()
         self.servo.power._refresh()
-        self.assertGreater(self.servo.dispatch("info", {})["estop_age_ms"], 1000)
+        info = self.servo.dispatch("info", {})
+        self.assertGreater(info["estop_age_ms"], 1000)
+        self.assertEqual(1100., info["pac_stats"]["max_ms"])
+        self.assertEqual(1100., info["pac_stats"]["last_ms"])
+        self.assertEqual(info["estop_age_ms"], self.servo.power._data()["poll_age_ms"])
         self.send()
         self.assertIsNone(self.tick())
         self.assertIn("PAC age", self.servo.fault)
+
+    def test_active_poll_timeout_still_requires_resume_and_new_input(self):
+        self.servo.power = power = device.EStopPlugin({}, "adam", None, None,
+            status_reader=lambda: {"actuator_status": True, "rcu_power_enabled": True})
+        self.start()
+        power._refresh()
+        self.send()
+        self.assertIsNotNone(self.tick())
+        self.now += 1.01
+        self.send()
+        self.assertIsNone(self.tick())
+        self.assertIn("PAC age", self.servo.fault)
+        power._refresh()
+        self.send()
+        self.assertIsNone(self.tick())
+        self.assertEqual("running", self.servo.dispatch("resume", {})["state"])
+        self.assertIsNone(self.tick())
+        self.send()
+        self.assertIsNotNone(self.tick())
 
     def test_late_pac_reply_cannot_replace_newer_stop(self):
         def slow_read():
