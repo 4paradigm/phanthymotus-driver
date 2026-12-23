@@ -15,22 +15,34 @@ from screen_player import STOP_REPLY_TIMEOUT, ScreenPlayer, playback_spec, effec
 
 
 class ScreenPlayerContracts(unittest.TestCase):
-    def test_no_extra_dds_worker_for_a_bundle_without_an_active_screen_or_effects(self):
-        with patch.dict(os.environ, {}, clear=True):
-            player = ScreenPlayer(93)
-        self.addCleanup(player.stop)
-        with patch.object(player.worker, "start") as launch:
-            player.start()
-            player.dispatch("stop", {})
-            launch.assert_not_called()
-            player.dispatch("start", {})
-            launch.assert_called_once_with()
+    def test_bundle_warms_one_client_and_canvas_lifecycle_never_spawns_another(self):
+        from expression import ExpressionCard
+        from screen_media import ScreenMediaCard
 
-    def test_presets_allow_specific_overrides_and_keep_speech_environment(self):
+        with patch.dict(os.environ, {}, clear=True):
+            media = ScreenMediaCard.from_config(93, {})
+        player = media.screen
+        expression = ExpressionCard(player)
+        self.addCleanup(media.stop)
+        process = Mock(pid=None)
+        process.start.side_effect = lambda: setattr(process, "pid", 17)
+        with patch.object(player, "worker", process):
+            expression.start()
+            media.start()
+            for card in (expression, media):
+                card.dispatch("start", {})
+                card.dispatch("stop", {})
+            process.start.assert_called_once_with()
+            expression.stop()
+            self.assertFalse(player.closed.is_set())
+            process.join.assert_not_called()
+
+    def test_builtin_preset_allows_individual_yaml_overrides(self):
         config = {"effects": {"on_kws_wakeup": {"emotion": "happy"},
                               "on_hearing": {"e_path": "/opt/hear.mp4", "duration_s": 2.5, "repeat": 2},
+                              "on_speaking": {"emotion": "cool"},
                               "on_error": {"e_path": "/opt/error.mp4", "repeat": 4}}}
-        with patch.dict(os.environ, {"Q1_SCREEN_EFFECTS": "builtin", "Q1_SPEAKING_EMOTION": "cool"}, clear=True):
+        with patch.dict(os.environ, {"Q1_SCREEN_EFFECTS": "builtin"}, clear=True):
             effects, idle, durations = effect_requests(config)
         self.assertEqual(playback_spec(*effects["on_kws_wakeup"])["emotion_ids"], [3003])
         self.assertEqual(playback_spec(*effects["on_hearing"])["file_paths"], ["/opt/hear.mp4"])
@@ -79,31 +91,27 @@ class ScreenPlayerContracts(unittest.TestCase):
                 )
                 subprocess.run([sys.executable.strip(), "-ESB", "-c", code], cwd=cwd, check=True, timeout=10)
 
-    def test_deployment_can_enable_speaking_without_rebuilding_config(self):
-        with patch.dict(os.environ, {"Q1_SPEAKING_EMOTION": "speaking"}, clear=True):
-            effects, idle, _ = effect_requests({})
-            speaking = effects["on_speaking"]
+    def test_speaking_only_without_builtin_preset(self):
+        with patch.dict(os.environ, {}, clear=True):
+            effects, idle, _ = effect_requests({"effects": {"on_speaking": {"emotion": "speaking"}}})
+        self.assertEqual(set(effects), {"on_speaking"})
+        speaking = effects["on_speaking"]
         self.assertEqual(playback_spec(*speaking)["emotion_ids"], [3027])
         self.assertEqual(playback_spec(*speaking)["loop_count"], 0)
         self.assertEqual(playback_spec(*idle)["emotion_ids"], [3001])
 
-    def test_deployment_custom_assets_and_strict_value_validation(self):
-        config = {"effects": {"on_speaking": {"emotion": "speaking"}}}
-        env = {"Q1_SPEAKING_E_PATH": "/opt/face/speaking.mp4", "Q1_SPEAKING_REPEAT": "0",
-               "Q1_SPEAKING_IDLE_E_PATH": "/opt/face/idle.mp4", "Q1_SPEAKING_IDLE_HOLD": "true"}
-        with patch.dict(os.environ, env, clear=True):
+    def test_custom_speaking_and_idle_use_typed_yaml_settings(self):
+        config = {"effects": {"on_speaking": {"e_path": "/opt/face/speaking.mp4", "repeat": 0}},
+                  "idle_e_path": "/opt/face/idle.mp4", "idle_hold": True}
+        with patch.dict(os.environ, {}, clear=True):
             effects, idle, _ = effect_requests(config)
-            speaking = effects["on_speaking"]
-        self.assertEqual(playback_spec(*speaking)["file_paths"], ["/opt/face/speaking.mp4"])
-        self.assertEqual(playback_spec(*speaking)["loop_count"], 0)
-        self.assertEqual(playback_spec(*idle)["loop_count"], 0)
-        for invalid in ({"Q1_SPEAKING_EMOTION": "speaking", "Q1_SPEAKING_REPEAT": "invalid"},
-                        {"Q1_SPEAKING_EMOTION": "speaking", "Q1_SPEAKING_REPEAT": "3"},
-                        {"Q1_SPEAKING_EMOTION": "speaking", "Q1_SPEAKING_E_PATH": "/opt/a.mp4"},
-                        {"Q1_SPEAKING_EMOTION": "speaking", "Q1_SPEAKING_IDLE_HOLD": "1"}):
-            with self.subTest(env=invalid), patch.dict(os.environ, invalid, clear=True):
-                with self.assertRaises(ValueError):
-                    effect_requests({})
+            self.assertEqual(effects["on_speaking"],
+                             ("play_video", {"path": "/opt/face/speaking.mp4", "loop_count": 0}))
+            self.assertEqual(idle, ("play_video", {"path": "/opt/face/idle.mp4", "loop_count": 0}))
+            with self.assertRaises(ValueError):
+                effect_requests({**config, "idle_hold": "true"})
+            with self.assertRaises(ValueError):
+                effect_requests({"effects": {"on_speaking": {"emotion": "speaking", "repeat": "0"}}})
 
     def test_shutdown_reply_budget_includes_send_and_caps_poll(self):
         for timeout, expected in ((None, .3 + REPLY_TIMEOUT),

@@ -1,4 +1,4 @@
-"""Private PlayEmotion client for screen_media. The existing cards keep their own workers."""
+"""Shared PlayEmotion transport for Q1 expression and screen_media."""
 import multiprocessing
 import os
 import queue
@@ -81,15 +81,6 @@ def effect_requests(config):
             raise ValueError(f"screen_media.effects.{hook} 必须为字典")
         emotion, path = effect.get("emotion", ""), effect.get("e_path", "")
         repeat = effect.get("repeat", default_repeat)
-        if hook == "on_speaking":
-            # Preserve the original speech-only deployment settings.
-            env_emotion = os.environ.get("Q1_SPEAKING_EMOTION", "")
-            env_path = os.environ.get("Q1_SPEAKING_E_PATH", "")
-            if env_emotion or env_path:
-                emotion, path = env_emotion, env_path
-            env_repeat = os.environ.get("Q1_SPEAKING_REPEAT")
-            if env_repeat:
-                repeat = int(env_repeat)
         if not isinstance(emotion, str) or not isinstance(path, str) or (emotion and path):
             raise ValueError(f"{hook} 的 emotion 和 e_path 须为字符串，且只能选择一种")
         if not emotion and not path:
@@ -116,12 +107,6 @@ def effect_requests(config):
     if not bindings:
         return None
     idle_path, idle_hold = config.get("idle_e_path", ""), config.get("idle_hold", False)
-    idle_path = os.environ.get("Q1_SPEAKING_IDLE_E_PATH") or idle_path
-    env_idle_hold = os.environ.get("Q1_SPEAKING_IDLE_HOLD")
-    if env_idle_hold:
-        if env_idle_hold.lower() not in ("true", "false"):
-            raise ValueError("Q1_SPEAKING_IDLE_HOLD 须为 true 或 false")
-        idle_hold = env_idle_hold.lower() == "true"
     if not isinstance(idle_path, str) or type(idle_hold) is not bool or (idle_hold and not idle_path):
         raise ValueError("idle_e_path 须为字符串，idle_hold 须为布尔值且开启时需要 idle_e_path")
     idle = ("play_video", {"path": idle_path, "loop_count": 0 if idle_hold else 1}) if idle_path else ("reset", {})
@@ -155,15 +140,21 @@ def screen_worker(domain, channel, stopping, events, active_since=None):
     from aimdk_msgs.srv import PlayEmotion
 
     with closing(channel), vendor_node("q1_screen_media", domain) as node:
+        client = node.create_client(PlayEmotion, expression.SERVICE)
+        observer_error = None
         if events is not None:
-            if __package__:
-                from .screen_speech import NativeSpeech
-            else:
-                from screen_speech import NativeSpeech
             # The driver may be shutting down with undelivered speech events.
             events.cancel_join_thread()
-            NativeSpeech(node, events, active_since)
-        client = node.create_client(PlayEmotion, expression.SERVICE)
+            try:
+                if __package__:
+                    from .screen_speech import NativeSpeech
+                else:
+                    from screen_speech import NativeSpeech
+                NativeSpeech(node, events, active_since)
+            except Exception as exc:
+                # An optional TTS subscriber must not take both screen cards offline.
+                observer_error = type(exc).__name__
+                print(f"[screen_media] native TTS observer unavailable: {observer_error}", flush=True)
         while not stopping.is_set():
             rclpy.spin_once(node, timeout_sec=.1)
             if not channel.poll():
@@ -178,6 +169,8 @@ def screen_worker(domain, channel, stopping, events, active_since=None):
                     result = {"state": "ready" if ready else "warming",
                               "service_ready": ready, "service": expression.SERVICE,
                               "request_sent": False, "message": "查询服务，不改变屏幕"}
+                    if observer_error:
+                        result["native_speech_error"] = observer_error
                 elif not client.service_is_ready():
                     result = {"state": "unavailable", "accepted": False, "request_sent": False,
                               "service_ready": False, "message": expression.WARMING}
@@ -218,10 +211,8 @@ def screen_worker(domain, channel, stopping, events, active_since=None):
 
 
 class ScreenPlayer:
-    def __init__(self, robot_domain, config=None, *, lock=None):
-        # The original expression card already takes this lock around its
-        # dispatch. Sharing only the lock keeps its API and process unchanged.
-        self.lock = lock if lock is not None else threading.Lock()
+    def __init__(self, robot_domain, config=None):
+        self.lock = threading.Lock()
         self.closed = threading.Event()
         self.counter = 0
         self.last_request = None
@@ -244,21 +235,15 @@ class ScreenPlayer:
         observe_speech = self.speech_effect is not None and "on_speaking" in self.speech_effect.hooks
         self.events = ctx.Queue(maxsize=64) if observe_speech else None
         self.listener = None
-        self._loaded = False
         self._boot_lock = threading.Lock()
         self.worker = ctx.Process(target=screen_worker,
                                   args=(robot_domain, self.child, self.stopping, self.events, active_since))
 
     def start(self):
-        self._loaded = True
-        # A bundle loads every plugin, even on canvases without a screen.
-        # Only configured hooks need DDS discovery before the first event.
-        if self.speech_effect is not None:
-            self._connect()
-
-    def _connect(self):
+        # Both plugins are loaded at bundle startup. Warm DDS exactly once,
+        # without activating the screen_media canvas or playing anything.
         with self._boot_lock:
-            if not self._loaded or self.closed.is_set() or self.worker.pid:
+            if self.closed.is_set() or self.worker.pid:
                 return
             self.worker.start()
             self.child.close()
@@ -304,8 +289,6 @@ class ScreenPlayer:
 
     def _request(self, action, args, *, reply_timeout=None):
         """Send one worker request while the caller owns the shared screen lock."""
-        if not self.worker.pid:
-            self._connect()
         if self.closed.is_set() or not self.worker.is_alive():
             return {"state": "error", "request_sent": False, "accepted": False,
                     "playback_completed": None,
@@ -348,8 +331,6 @@ class ScreenPlayer:
 
     def dispatch(self, action, args):
         if action in ("start", "stop"):
-            if action == "start":
-                self._connect()
             if self.speech_effect is not None:
                 if action == "stop":
                     return self.speech_effect.stop_canvas(blocking=False, reply_timeout=STOP_REPLY_TIMEOUT)
@@ -378,7 +359,8 @@ class ScreenPlayer:
         if self.closed.is_set():
             return {"state": "error", "request_sent": False, "accepted": False,
                     "playback_completed": None, "message": "表情驱动已关闭"}
-        stop_query = action == "info" and self.speech_effect is not None
+        media = origin == "screen_media"
+        stop_query = media and action == "info" and self.speech_effect is not None
         if stop_query:
             stop_info = self.speech_effect.stop_status()
             if stop_info is not None and stop_info["speech_stop_pending"]:
@@ -411,10 +393,11 @@ class ScreenPlayer:
             else:
                 result = self._request(action, args)
             if action != "info":
-                self.last_request = {"card": origin, "action": requested_action or action, **result}
+                if media:
+                    self.last_request = {"card": origin, "action": requested_action or action, **result}
                 if self.speech_effect is not None:
                     self.speech_effect.note_manual(action, spec["loop_count"], result)
-            else:
+            elif media:
                 speech_info = self.speech_effect.info() if self.speech_effect is not None else {"enabled": False, "active": False}
                 if self.speech_error is not None:
                     speech_info["config_error"] = self.speech_error

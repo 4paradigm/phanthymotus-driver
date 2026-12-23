@@ -37,6 +37,15 @@ class NativeSpeechTest(unittest.TestCase):
     def status(self, trace, value, domain=DOMAIN):
         self.speech.observe(NS(trace_id=trace, domain=domain, tts_status=NS(value=value)))
 
+    def test_timer_failure_removes_the_partial_subscription(self):
+        node = Mock()
+        node.create_timer.side_effect = RuntimeError("no timer")
+        with patch.dict(sys.modules, {"aimdk_msgs.msg": NS(TtsStatus=object),
+                                      "rclpy.qos": NS(qos_profile_sensor_data=object())}):
+            with self.assertRaises(RuntimeError):
+                NativeSpeech(node, self.events, self.active_since)
+        node.destroy_subscription.assert_called_once_with(node.create_subscription.return_value)
+
     def drain(self):
         return [self.events.get_nowait() for _ in range(self.events.qsize())]
 

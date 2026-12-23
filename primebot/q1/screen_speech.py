@@ -21,8 +21,13 @@ class NativeSpeech:
         self.finished = deque(maxlen=64)
         self.announced = None  # Last speaking trace delivered to the parent arbiter.
         self.pending = None
-        node.create_subscription(TtsStatus, "/interaction/tts_status", self.observe, qos_profile_sensor_data)
-        node.create_timer(.25, self.tick)
+        subscription = node.create_subscription(TtsStatus, "/interaction/tts_status", self.observe,
+                                                qos_profile_sensor_data)
+        try:
+            node.create_timer(.25, self.tick)
+        except Exception:
+            node.destroy_subscription(subscription)
+            raise
 
     def _sync_canvas(self):
         # An unterminated trace from a previous project must never hold the

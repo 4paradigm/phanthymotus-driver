@@ -41,13 +41,12 @@ class ScreenMediaTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         for name in ("Q1_ROBOT_IP", "Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT", "Q1_SCREEN_MODE",
-                     "Q1_SPEAKING_EMOTION", "Q1_SPEAKING_E_PATH"):
+                     "Q1_SCREEN_EFFECTS"):
             os.environ.pop(name, None)
-        self.expression = ExpressionCard(93)
-        self.addCleanup(self.expression.stop)
-        self.expression._request = Mock(return_value={"state": "accepted", "accepted": True})
         config = {"image_host": "127.0.0.1", "image_port": 0, "font_path": FONT}
-        self.media = ScreenMediaCard.from_config(93, config, self.expression.lock)
+        self.media = ScreenMediaCard.from_config(93, config)
+        self.expression = ExpressionCard(self.media.screen)
+        self.addCleanup(self.expression.stop)
         self.addCleanup(self.media.stop)
         self.screen = self.media.screen
         self.screen._request = Mock(return_value={"state": "accepted", "accepted": True,
@@ -187,8 +186,8 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertEqual(self.media.dispatch("info", {})["last_request"]["action"],"show_text")
 
     def test_screen_cards_share_lock_but_keep_independent_request_histories(self):
-        self.assertIs(self.screen.lock, self.expression.lock)
-        with self.expression.lock:
+        self.assertIs(self.screen, self.expression.screen)
+        with self.expression.screen.lock:
             for result in (self.media.dispatch("reset", {}), self.media.dispatch("draw", {"drawing":"[]"}),
                            self.media.dispatch("info", {})):
                 self.assertEqual(result["state"], "busy")
@@ -205,9 +204,10 @@ class ScreenMediaTests(unittest.TestCase):
 
         self.media.images.publish = while_media_is_preparing
         self.assertTrue(self.media.dispatch("draw", {"drawing": "[]"})["accepted"])
-        self.expression._request.assert_not_called()
+        self.screen._request.assert_called_once()
+        self.screen._request.reset_mock()
         self.assertTrue(self.expression.dispatch("play", {"emotion": "happy"})["accepted"])
-        self.expression._request.assert_called_once_with("play", {"emotion": "happy"})
+        self.screen._request.assert_called_once_with("play", {"emotion": "happy"})
         last = self.media.dispatch("info", {})["last_request"]
         self.assertEqual((last["card"], last["action"]), ("screen_media", "draw"))
         self.media.dispatch("reset", {})
@@ -227,7 +227,6 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertEqual(self.media.dispatch("info", {})["last_request"], last_request)
         self.assertEqual(self.screen.last_request, last_request)
         self.screen._request.assert_called_once_with("info", {})
-        self.expression._request.assert_not_called()
 
     def test_admission_vs_playback_completion(self):
         spec = playback_spec("play_video", {"path":"/opt/demo.mp4","loop_count":3})
@@ -276,9 +275,9 @@ class ScreenMediaTests(unittest.TestCase):
         for name in ("screen_media.py", "screen_media.html", "python3-pil", "fonts-wqy-microhei"):
             self.assertIn(name,docker)
 
-    def run_worker(self, future, action="play_video", path="/opt/demo.mp4"):
+    def run_worker(self, future, action="play_video", path="/opt/demo.mp4", events=None):
         spec_args = {"path": path, "loop_count": 3}
-        command = {"id": 123, "action": action, "spec": playback_spec(action, spec_args)}
+        command = {"id": 123, "action": action, "spec": None if action == "info" else playback_spec(action, spec_args)}
         stopping = threading.Event()
         channel = MagicMock()
         channel.poll.return_value = True
@@ -295,8 +294,22 @@ class ScreenMediaTests(unittest.TestCase):
         with patch.dict(sys.modules, {"rclpy":fake_rclpy,
                                      "sdk_network":NS(vendor_node=lambda *args, **kwargs: nullcontext(node)),
                                      "aimdk_msgs.srv":NS(PlayEmotion=play_emotion)}):
-            screen_worker(93, channel, stopping, None)
+            screen_worker(93, channel, stopping, events)
         return request, channel.send.call_args.args[0], client
+
+    def test_broken_optional_speech_observer_does_not_disable_expression(self):
+        future = Mock()
+        future.done.return_value = True
+        future.result.return_value = NS(header=NS(header=NS(code=0), status=NS(value=1, reason=0), message=""))
+        with patch("screen_speech.NativeSpeech", side_effect=RuntimeError("sensitive")), patch("builtins.print") as log:
+            request, result, client = self.run_worker(future, "reset", events=Mock())
+            _, info, _ = self.run_worker(future, "info", events=Mock())
+        self.assertEqual(request.emotion_ids, [3001])
+        self.assertTrue(result["accepted"])
+        self.assertTrue(info["service_ready"])
+        self.assertEqual(info["native_speech_error"], "RuntimeError")
+        self.assertNotIn("sensitive", str(log.call_args_list))
+        client.call_async.assert_called_once_with(request)
 
     def test_worker_populates_vendor_request(self):
         future = Mock()

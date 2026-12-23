@@ -1,9 +1,6 @@
 """Q1 built-in screen expressions; replies confirm admission only."""
-import multiprocessing
 import os
-from contextlib import ExitStack
 import threading
-import time
 
 EMOTIONS = {
     "calm": 3001, "cool": 3002, "happy": 3003, "curious": 3004, "confused": 3005,
@@ -37,88 +34,14 @@ def interpret_response(code, status, message, spec):
             "response_code": code, "response_status": status,
             "message": message or ("服务已接受播放请求；未确认屏幕播放完成" if accepted else "表情请求被拒绝")}
 
-def expression_worker(domain, channel, stopping):
-    from common import logsafe
-    logsafe.install(check_fd=False)
-    import rclpy
-    from sdk_network import configure_robot_dds
-    from aimdk_msgs.srv import PlayEmotion
-
-    node = None
-    stack = ExitStack()
-    try:
-        stack.enter_context(configure_robot_dds())
-        rclpy.init(domain_id=domain)
-        node = rclpy.create_node("q1_expression_warm", start_parameter_services=False)
-        client = node.create_client(PlayEmotion, SERVICE)
-        while not stopping.is_set():
-            rclpy.spin_once(node, timeout_sec=.1)
-            if not channel.poll():
-                continue
-            command = channel.recv()
-            action = command.get("action")
-            try:
-                spec = playback_spec(action, command.get("args") or {}) if action != "info" else None
-                if action == "info":
-                    ready = client.service_is_ready()
-                    result = {"state": "ready" if ready else "warming",
-                              "service_ready": ready, "service": SERVICE,
-                              "request_sent": False, "message": "查询服务，不改变屏幕",
-                              "emotions": EMOTIONS}
-                elif not client.service_is_ready():
-                    result = {"state": "unavailable", "accepted": False, "request_sent": False,
-                              "service_ready": False, "message": WARMING}
-                else:
-                    request = PlayEmotion.Request()
-                    request.header.header.stamp = node.get_clock().now().to_msg()
-                    for name in ("type", "emotion_ids", "file_paths", "priority", "loop_count"):
-                        setattr(request, name, spec[name])
-                    future = client.call_async(request)
-                    deadline = time.monotonic() + CALL_TIMEOUT
-                    while not future.done() and time.monotonic() < deadline and not stopping.is_set():
-                        rclpy.spin_once(node, timeout_sec=.05)
-                    if not future.done():
-                        future.cancel()
-                        client.remove_pending_request(future)
-                        result = {"state": "unknown", "request_sent": True, "accepted": None,
-                                  "message": "表情请求已发送但响应超时，播放结果未知；不自动重试"}
-                    else:
-                        response = future.result()
-                        if response is None:
-                            raise RuntimeError("表情服务返回空响应，播放结果未知")
-                        common = response.header
-                        result = interpret_response(common.header.code, common.status.value,
-                                                    common.message, spec)
-            except Exception as exc:
-                result = {"state": "error", "request_sent": False, "accepted": False,
-                          "message": str(exc)}
-            result["id"] = command.get("id")
-            try:
-                channel.send(result)
-            except (BrokenPipeError, OSError):
-                break
-    finally:
-        if node is not None:
-            node.destroy_node()
-        if rclpy.ok():
-            rclpy.try_shutdown()
-        stack.close()
-        channel.close()
-
 class ExpressionCard:
+    """Expose the built-in catalog on the bundle's single screen transport."""
+
     PREFIX = "expression"
 
-    def __init__(self, robot_domain):
-        ctx = multiprocessing.get_context("spawn")
-        self.channel, child = ctx.Pipe()
-        self.child = child
-        self.stopping = ctx.Event()
-        self.worker = ctx.Process(target=expression_worker,
-                                  args=(robot_domain, child, self.stopping))
-        self.lock = threading.Lock()
-        self.io_lock = threading.Lock()
+    def __init__(self, screen):
+        self.screen = screen
         self.closed = threading.Event()
-        self.counter = 0
 
     def get_tool(self):
         from common.vendor_runtime import action_schema, tool
@@ -133,49 +56,11 @@ class ExpressionCard:
                                                "description": "内置表情名称；状态类表情仅改变显示，不启动对应功能"}}))
 
     def start(self):
-        self.worker.start()
-        self.child.close()
+        self.screen.start()
 
     def stop(self):
+        # ScreenMediaCard owns the worker and releases active effects before shutdown.
         self.closed.set()
-        self.stopping.set()
-        if self.worker.pid:
-            self.worker.join(timeout=3)
-            if self.worker.is_alive():
-                self.worker.terminate()
-                self.worker.join(timeout=1)
-        self.channel.close()
-        self.child.close()
-
-    def _request(self, action, args):
-        if self.closed.is_set() or not self.worker.is_alive():
-            return {"state": "error", "request_sent": False, "accepted": False,
-                    "message": "表情驱动未启动或已关闭"}
-        self.counter += 1
-        request_id = self.counter
-        with self.io_lock:
-            try:
-                self.channel.send({"id": request_id, "action": action, "args": dict(args)})
-            except (BrokenPipeError, OSError) as exc:
-                return {"state": "error", "request_sent": False, "accepted": False,
-                        "message": f"表情进程通道不可用：{exc}"}
-            deadline = time.monotonic() + REPLY_TIMEOUT
-            while time.monotonic() < deadline:
-                try:
-                    has_reply = self.channel.poll(.05)
-                except (OSError, EOFError):
-                    break
-                if not has_reply:
-                    continue
-                try:
-                    reply = self.channel.recv()
-                except (EOFError, OSError):
-                    break
-                if isinstance(reply, dict) and reply.get("id") == request_id:
-                    reply.pop("id", None)
-                    return reply
-        return {"state": "error", "request_sent": False, "accepted": False,
-                "message": "表情进程未在预期时间内响应；未确认是否已发送"}
 
     def dispatch(self, action, args):
         if action in ("start", "stop"):
@@ -184,13 +69,9 @@ class ExpressionCard:
                     "message": "画布生命周期不播放、不清空表情；需要恢复平静时选择 reset"}
         if action not in ("info", "play", "reset"):
             return None
-        if action != "info":
-            playback_spec(action, args)
         if self.closed.is_set():
             return {"state": "error", "request_sent": False, "message": "表情驱动已关闭"}
-        if not self.lock.acquire(blocking=False):
-            return {"state": "busy", "request_sent": False, "message": "正在处理另一个表情请求"}
-        try:
-            return self._request(action, args)
-        finally:
-            self.lock.release()
+        result = self.screen.submit(action, args, self.PREFIX)
+        if action == "info" and "service_ready" in result:
+            return {**result, "emotions": EMOTIONS}
+        return result

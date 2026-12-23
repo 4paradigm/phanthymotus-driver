@@ -29,11 +29,9 @@ UNKNOWN = {"state": "unknown", "accepted": None, "request_sent": None,
 
 class ScreenFixture:
     def __init__(self, config, *, active):
-        keys = ("Q1_SCREEN_EFFECTS", "Q1_SCREEN_MODE", "Q1_SPEAKING_EMOTION", "Q1_SPEAKING_E_PATH", "Q1_SPEAKING_REPEAT",
-                "Q1_SPEAKING_IDLE_E_PATH", "Q1_SPEAKING_IDLE_HOLD")
-        with patch.dict(os.environ, {key: "" for key in keys}):
-            self.expression = ExpressionCard(93)
-            self.media = ScreenMediaCard.from_config(93, config, self.expression.lock)
+        with patch.dict(os.environ, Q1_SCREEN_EFFECTS="", Q1_SCREEN_MODE=""):
+            self.media = ScreenMediaCard.from_config(93, config)
+            self.expression = ExpressionCard(self.media.screen)
         self.player = self.media.screen
         self.playbacks = []
         self.responses = deque()
@@ -169,6 +167,22 @@ class SpeechFaceTest(unittest.TestCase):
         self.assertTrue(f.start()["accepted"])
         self.assertEqual(len(f.playbacks), 3)
 
+    def test_explicit_expression_replaces_speech_without_becoming_a_media_request(self):
+        f = self.fixture()
+        self.assertTrue(f.start("speaking")["accepted"])
+        previous = f.media.dispatch("info", {})["last_request"]
+        self.assertTrue(f.expression.dispatch("play", {"emotion": "happy"})["accepted"])
+        f.idle("speaking", True)
+        f.run_timers()
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[-1], "happy", 1)
+        self.assertEqual(f.media.dispatch("info", {})["last_request"], previous)
+        self.assertTrue(f.expression.dispatch("reset", {})["accepted"])
+        self.assert_emotion(f.playbacks[-1], "calm", 1)
+        # Advance beyond the repeated-speaking throttle, well inside the manual hold.
+        f.now += 1.0
+        self.assertTrue(f.start("next")["accepted"])
+
     def test_native_listener_discards_events_queued_before_current_canvas(self):
         f = self.fixture()
         f.media.dispatch("stop", {})
@@ -257,8 +271,11 @@ class SpeechFaceTest(unittest.TestCase):
         self.assertNotIn("finished-0", arbiter.terminal_traces)
         self.assertEqual(f.start(trace)["state"], "skipped")
         for invalid in ("", "x" * 129, 5):
-            with self.assertRaises(ValueError):
-                f.idle(invalid, True)
+            result = f.idle(invalid, True)
+            self.assertEqual(result["state"], "error")
+            self.assertIn("q1_native_trace", result["message"])
+            self.assertFalse(result["request_sent"])
+            self.assertFalse(result["accepted"])
         self.assertFalse(f.playbacks)
 
     def test_switching_speech_source_during_the_grace_window_keeps_face(self):

@@ -21,11 +21,6 @@ services:
       Q1_SCREEN_SFTP_DIR: "${Q1_SCREEN_SFTP_DIR:-}"
       Q1_SCREEN_IMAGE_ORIGINS: "${Q1_SCREEN_IMAGE_ORIGINS:-}"
       Q1_SCREEN_EFFECTS: "${Q1_SCREEN_EFFECTS:-}"
-      Q1_SPEAKING_EMOTION: "${Q1_SPEAKING_EMOTION:-}"
-      Q1_SPEAKING_E_PATH: "${Q1_SPEAKING_E_PATH:-}"
-      Q1_SPEAKING_REPEAT: "${Q1_SPEAKING_REPEAT:-}"
-      Q1_SPEAKING_IDLE_E_PATH: "${Q1_SPEAKING_IDLE_E_PATH:-}"
-      Q1_SPEAKING_IDLE_HOLD: "${Q1_SPEAKING_IDLE_HOLD:-}"
       Q1_JOINT_TOPIC: ${Q1_JOINT_TOPIC:-/aima/hal/joint/state}
       Q1_IMU_TOPIC: ${Q1_IMU_TOPIC:-/aima/hal/imu/state}
       Q1_EXPRESSION_SERVICE: ${Q1_EXPRESSION_SERVICE:-/aimdk_5Fmsgs/srv/PlayEmotion}
@@ -35,6 +30,7 @@ services:
       - ./config.jetson.yaml:/cfg/jetson.yaml:ro
       - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
       - ${Q1_MODEL_DIR:?Set local official URDF directory}:/models/q1:ro
+      - "${Q1_SCREEN_AUTH_DIR:-/etc/phanthy-motus/q1-screen}:/run/q1-screen:ro"
     logging:
       driver: local
       options: {max-size: 10m, max-file: '3'}

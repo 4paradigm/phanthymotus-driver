@@ -348,13 +348,10 @@ class DdsLinkTest(unittest.TestCase):
                         rclpy.spin_once(node, timeout_sec=.05)
 
                 spinner = threading.Thread(target=spin)
-                screen = ExpressionCard(93)
                 os.environ["Q1_SCREEN_EFFECTS"] = "builtin"
-                for name in list(os.environ):
-                    if name.startswith("Q1_SPEAKING_"):
-                        del os.environ[name]
                 config = {"image_host": "127.0.0.1", "image_port": 0}
-                media = ScreenMediaCard.from_config(93, config, screen.lock)
+                media = ScreenMediaCard.from_config(93, config)
+                screen = ExpressionCard(media.screen)
 
                 def fire(hook):
                     spec = media.get_tool()["inputSchema"]["x-hooks"][hook]
@@ -363,7 +360,10 @@ class DdsLinkTest(unittest.TestCase):
                 spinner.start()
                 try:
                     screen.start()
+                    pid = screen.screen.worker.pid
                     media.start()
+                    self.assertIsNotNone(pid)
+                    self.assertEqual(media.screen.worker.pid, pid)
                     wait(lambda: screen.dispatch("info", {}).get("service_ready"), "expression discovery")
                     wait(lambda: media.dispatch("info", {}).get("service_ready"), "screen_media discovery")
                     wait(publisher.get_subscription_count, "native speech discovery")
@@ -377,8 +377,12 @@ class DdsLinkTest(unittest.TestCase):
                     self.assertEqual(calls, [])
                     self.assertEqual(media.dispatch("start", {})["state"], "ready")
                     publish("a", PLAYING)
-                    self.assertTrue(screen.dispatch("play", {"emotion": "happy"})["accepted"])
-                    self.assertTrue(media.dispatch("play_video", {"path": "/fixture.mp4", "loop_count": 3})["accepted"])
+                    built_in = screen.dispatch("play", {"emotion": "happy"})
+                    self.assertTrue(built_in["accepted"])
+                    self.assertEqual(built_in["response_reason"], 0)
+                    video = media.dispatch("play_video", {"path": "/fixture.mp4", "loop_count": 3})
+                    self.assertTrue(video["accepted"])
+                    self.assertEqual(video["request_id"], built_in["request_id"] + 1)
                     self.assertTrue(media.dispatch("draw", {"drawing": "[]"})["accepted"])
                     self.assertTrue(media.dispatch("reset", {})["accepted"])
                     self.assertEqual(calls[0], ("emotion", [3003], [], 0, 1))

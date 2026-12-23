@@ -26,6 +26,19 @@ class ScreenStatesTest(unittest.TestCase):
     def fixture(self, **overrides):
         return speech.SpeechFaceTest.fixture(self, {"effects": {**EFFECTS, **overrides}})
 
+    def test_invalid_hooks_return_errors_without_changing_the_display(self):
+        f = self.fixture()
+        self.assertTrue(hook(f, "on_thinking")["accepted"])
+        for args in ({}, {"hook_id": "invalid"}, {"hook_id": []}):
+            with self.subTest(args=args):
+                result = f.media.dispatch("effect", args)
+                self.assertEqual(result["state"], "error")
+                self.assertIs(result["request_sent"], False)
+                self.assertIs(result["accepted"], False)
+                self.assertIsNone(result["playback_completed"])
+        self.assertEqual(len(f.playbacks), 1)
+        self.assertEqual(f.info()["showing"], "on_thinking")
+
     def test_registered_states_and_turn_end(self):
         f = self.fixture()
         schema = f.media.get_tool()["inputSchema"]

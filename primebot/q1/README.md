@@ -3,6 +3,9 @@
 See [JETSON.md](JETSON.md) for the standalone Jetson entry with `joints`,
 `expression` and `screen_media`.
 
+The bundle uses TCP 15748 for MCP. Reserve TCP 15848 for the camera relay
+and TCP 15849 for the temporary PNG server in native image mode.
+
 `battery` is a read-only sensor card. Add **PrimeBot Q1 Explorer Bundle → battery** on the
 canvas and open its data stream to see live battery readings. From driver startup the card
 publishes JSON on `/primebot_q1/battery` (`data/json`) every 0.5 s.
@@ -548,18 +551,16 @@ Add `screen_media` to the canvas in either the full Q1 bundle or the standalone
 Jetson entry. It handles media, drawing and optional conversation effects without an
 `expression` card on the canvas. Use `expression` separately for built-in faces.
 
-Each card has its own PlayEmotion client. A shared lock serializes their requests
-within this driver. A concurrent manual request returns `state=busy` and can be
-retried. Once a request finishes, either card can replace the content. All
-requests use priority 0. The firmware or other clients can also change the screen.
+The two cards share one [screen worker](screen_player.py), DDS node and
+PlayEmotion client. The bundle warms the client at startup. Only an active,
+configured `screen_media` canvas can trigger automatic effects. A shared lock
+covers media preparation and playback requests. A concurrent manual request
+returns `state=busy`. All requests use priority 0.
 
-`screen_media` reuses the service name, timeouts and built-in expression helpers
-(`playback_spec` and `interpret_response`) from [expression.py](expression.py).
-The expression worker only accepts built-in playback and reset commands.
-The [screen worker](screen_player.py) owns a separate DDS node for media and
-optional speech status updates. This preserves the existing card's command and
-reply formats while letting `screen_media` report `response_reason` and distinguish
-an uncertain send from a local failure.
+[expression.py](expression.py) defines the built-in catalog and validates
+emotion names. Both cards send only validated playback fields to the worker,
+report `response_reason` and distinguish an uncertain send from a local
+failure. The optional native speech subscriber uses the same DDS node.
 
 | Action | Parameters | Effect |
 | --- | --- | --- |
@@ -598,8 +599,9 @@ retains its own status and input validation.
 
 Both deployments leave automatic expressions off by default. To try all six
 events, set `Q1_SCREEN_EFFECTS=builtin` in the deployment environment and start
-`screen_media` on the canvas. For speech alone, leave the preset unset and use
-`Q1_SPEAKING_EMOTION=speaking`. Starting the container alone triggers no effect.
+`screen_media` on the canvas. For speech alone, leave the preset unset and set
+only `screen_media.effects.on_speaking.emotion` to `speaking` in the YAML
+configuration. Starting the container alone triggers no effect.
 Use `info.speech_effect` to check `enabled`, `active` (canvas started), `hooks`
 (bound events), `speaking` and `native_speech`. The `showing` field tracks the
 current request, including accepted and unknown results. Verify the physical
@@ -621,7 +623,9 @@ and uses a standing check, clip durations and a firmware watchdog. Q1 shares
 the screen lock with `expression`, defers events while it is busy and matches
 native speech traces to the current canvas session. A shared playback callback
 alone cannot handle those differences. Q1 has no heartbeat-based replay if the
-firmware replaces an animation.
+firmware replaces an animation. The [policy test](tests/test_screen_a3_contract.py)
+compares the shared hook names, busy states and timing constants with A3 when
+both drivers are present in the checkout.
 
 #### Selecting media
 
@@ -651,9 +655,6 @@ screen_media:
   `repeat` or duration.
 - Configure idle separately with `idle_e_path` to play a Q1-local MP4 once on
   release, or loop that MP4 with `idle_hold: true`. Startup plays no idle media.
-- Nonempty `Q1_SPEAKING_EMOTION` or `Q1_SPEAKING_E_PATH` overrides the speaking
-  selection. Set only one. `Q1_SPEAKING_REPEAT` (0), `Q1_SPEAKING_IDLE_E_PATH`
-  and `Q1_SPEAKING_IDLE_HOLD` (true/false) override their YAML counterparts.
 
 #### Event handling and priority
 
@@ -664,17 +665,19 @@ BEGIN or PLAYING for a recognized Motus trace marks native speech as active.
 END, STOP, failure or timeout retires the trace. Earlier terminal events and
 unmarked Core idle events cannot end a newer native sentence. The full bundle
 supplies the `tts` card. The standalone Jetson entry can observe native speech
-on the same robot domain.
+on the same robot domain. If the optional subscriber fails to initialize,
+`info` reports the exception type in `native_speech_error`. Manual playback
+and configured Core hooks remain available.
 
 Use one speech source per utterance. Avoid triggering both native and
-Perception TTS or sending duplicate hooks for the same audio. Neither `tts` nor
-`expression` needs changes. The arbitration applies only to `screen_media`.
+Perception TTS or sending duplicate hooks for the same audio. Only `screen_media` advertises the hooks.
+The original `tts` card can be used without any changes.
 
 - The same event is throttled for 0.5 s. Hearing events cannot interrupt
   thinking, speaking or error animations. A 0.3 s grace period lets a new
   sentence cancel a pending speech release. A busy screen defers hook
   processing. Automatic requests have a one-second reply budget.
-- Accepted or unknown manual `screen_media` playback suppresses ordinary
+- Accepted or unknown manual playback from either card suppresses ordinary
   effects for 10 s per repetition, up to 120 s. An infinite video
   (`loop_count: 0`) holds until replaced or reset. `reset` requests calm.
 - A configured `on_error` can override even a manual hold. An `on_speaking`
@@ -683,8 +686,8 @@ Perception TTS or sending duplicate hooks for the same audio. Neither `tts` nor
   requests the speaking effect if configured and speech continues. Otherwise
   it requests idle. An older timer cannot clear newer content. The driver
   does not replay displaced manual media.
-- The shared request lock cannot protect a later `expression` action or external
-  client from a new event. Avoid mixing independent display controllers while
+- The shared lock only covers this driver. External clients or firmware can
+  still change the screen. Avoid mixing independent display controllers while
   automatic effects are active.
 
 Stopping `screen_media` on the canvas leaves manual content in place and tries
@@ -797,16 +800,16 @@ recording after submission. It does not stream live pen coordinates.
 {"action":"draw","duration_sec":4,"animate":true,"drawing":"[{\"type\":\"arrow\",\"points\":[[140,240],[660,240]],\"width\":18,\"color\":\"#50fad8\"}]"}
 ```
 
-The device administrator provisions an SFTP-only identity for the driver.
+Use an authorized device identity. A dedicated SFTP-only identity limits access.
 The player must be able to read the media directory on the Q1. A successful
 manual SSH transfer alone does not establish SFTP availability.
 
 | Deployment setting | Meaning |
 | --- | --- |
 | `Q1_ROBOT_IP` | Q1 board IPv4 on the driver's network. The same address identifies the SFTP host on port 22. |
-| `Q1_SCREEN_SFTP_USER` | Dedicated account, default `motus_screen`. Restrict access on the server to the media directory. Disable shell access and forwarding. |
+| `Q1_SCREEN_SFTP_USER` | Authorized account, default `motus_screen`. Prefer restricting it to the media directory with shell access and forwarding disabled. |
 | `Q1_SCREEN_SFTP_DIR` | Existing directory as seen by SFTP, default `/home/user/motus_screen`. A chroot may expose it as `/media`. Both must map to the player's `/home/user/motus_screen`. |
-| `Q1_SCREEN_AUTH_DIR` | Absolute host directory mounted read-only at `/run/q1-screen` by the Compose overlay. Provide only `id_ed25519` and `known_hosts`. |
+| `Q1_SCREEN_AUTH_DIR` | Absolute directory on the Jetson, default `/etc/phanthy-motus/q1-screen`. Store only `id_ed25519` and `known_hosts` here. |
 
 Use a private key readable only by the driver account (mode 0600) and a
 verified host key for the numeric board address. Keep personal keys out of
@@ -816,25 +819,23 @@ directory listing, read, write, chmod, rename and removal within this area.
 See the OpenSSH [SFTP commands](https://man.openbsd.org/sftp.1) and
 [server restrictions](https://man.openbsd.org/sshd_config.5#ForceCommand).
 
-Both base services forward the mode, SFTP account, SFTP directory and
-allowed image origins. Persist these in the project's environment file.
-Apply [compose.screen-mp4.yaml](deploy/compose.screen-mp4.yaml) to add only
-the read-only identity mount. The image includes the overlay at
-`/deploy/compose.screen-mp4.yaml`. Dashboard `service.yml` is a fragment
-and needs the generated project's top-level `services` mapping.
+Keep the identity directory outside AgentCore's shared working directory
+(`/opt/phanthy-motus`). Both [Dashboard](deploy/service.yml) and
+[standalone Jetson](deploy/compose.jetson.yaml) mount it read-only at
+`/run/q1-screen`. Dashboard recreates the mount when it replaces the service
+on redeploy. Persist the mode, SFTP settings, allowed image origins and any
+host directory override in the Compose project's `.env`.
 
-**Known Dashboard limitation.** Dashboard applies only `/deploy/service.yml`
-and replaces the service entry on each redeploy, dropping the identity mount.
-With `Q1_SCREEN_MODE=mp4` persisted, a missing identity causes a local transfer
-error with `request_sent=false`. The driver never falls back to native images.
-After each redeploy, reapply the overlay to the current Compose project and
-verify the read-only mount at `/run/q1-screen` before testing.
+Compose creates an empty directory if the host path is missing. The driver
+can start with that directory empty. In MP4 mode, missing credentials stop
+the transfer locally with `request_sent=false` and no fallback to native
+images. Playback of a video already on the Q1 requires no transfer.
 
-For standalone Jetson, put `Q1_IMAGE`, `Q1_MODEL_DIR`, `Q1_SCREEN_MODE=mp4`
-and `Q1_SCREEN_AUTH_DIR` in `deploy/.env`. Validate the merged settings offline.
+For standalone Jetson, set `Q1_IMAGE`, `Q1_MODEL_DIR` and `Q1_SCREEN_MODE=mp4`
+in `deploy/.env`. Validate the settings offline.
 
 ```bash
-docker compose --env-file deploy/.env -f deploy/compose.jetson.yaml -f deploy/compose.screen-mp4.yaml config --quiet
+docker compose --env-file deploy/.env -f deploy/compose.jetson.yaml config --quiet
 ```
 
 Preparation has a 10-second budget. Each generated clip is limited to 4 MiB.

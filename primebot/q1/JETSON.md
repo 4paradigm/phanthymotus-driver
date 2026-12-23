@@ -33,7 +33,7 @@ screen_media 的临时 PNG 服务默认使用 SDK 直连 Q1 的本机 IPv4 和�
 
 ### 对话状态联动
 
-自动表情默认关闭。要试用整套预设，在部署用的 `.env` 中设置 `Q1_SCREEN_EFFECTS=builtin`，再启动容器和画布上的 `screen_media` 卡。只需说话联动时，保持该预设为空，设置 `Q1_SPEAKING_EMOTION=speaking`。只启动容器不会触发表情。
+自动表情默认关闭。要试用整套预设，在部署用的 `.env` 中设置 `Q1_SCREEN_EFFECTS=builtin`，再启动容器和画布上的 `screen_media` 卡。只需说话联动时，留空预设，在 `deploy/config.jetson.yaml` 中仅将 `screen_media.effects.on_speaking.emotion` 设为 `speaking`。只启动容器不会触发表情。
 
 在卡片上执行 `info`，查看 `speech_effect` 中的 `enabled` 和 `active` 是否均为 `true`。`hooks` 列出已绑定的事件。`showing` 记录驱动跟踪的内容，包括请求已受理或结果未知的动画。实际画面需要现场核对。
 
@@ -57,7 +57,7 @@ screen_media:
   idle_hold: false
 ```
 
-- 每项选择内置 `emotion` 或本体可读的 MP4 绝对路径 `e_path`。启用整套预设时，YAML 中选好媒体的条目优先，空条目沿用预设。非空 `Q1_SPEAKING_*` 环境变量继续覆盖对应配置。
+- 每项选择内置 `emotion` 或本体可读的 MP4 绝对路径 `e_path`。启用整套预设时，YAML 中选好媒体的条目优先，空条目沿用预设。
 - `repeat: 0` 表示循环，说话表情必须使用此值。有限动画如已知单遍秒数，可填写 `duration_s`，数值须大于 0 且不超过 3600。驱动按总时长提前 0.3 秒请求切回空闲，定时至少等待总时长的一半。未知时长时省略此字段，驱动不推测结束时间。报错使用独立的三秒计时，忽略配置遍数。
 - 空闲动画单独用 `idle_e_path` 指定。默认播放一次，配合 `idle_hold: true` 可循环播放。启动时不会自动播放空闲动画。
 
@@ -69,7 +69,9 @@ screen_media:
 
 可通过 `Q1_SCREEN_IMAGE_HOST` 和 `Q1_SCREEN_IMAGE_PORT` 覆盖图片服务地址与端口。
 
-默认图片模式使用下列命令。使用 MP4 兼容模式时，在项目 `.env` 中保存 `Q1_SCREEN_MODE=mp4` 和专用身份目录 `Q1_SCREEN_AUTH_DIR`，并在两条命令的 `-f compose.jetson.yaml` 后追加 `-f compose.screen-mp4.yaml`。覆盖文件只负责只读挂载。Dashboard 重新部署会替换服务条目，需要重新应用该挂载。部署细节见 [MP4 兼容模式](README.md#mp4-compatibility-mode)。
+默认图片模式和 MP4 兼容模式使用相同的启动命令。使用 MP4 兼容模式时，在项目 `.env` 中保存 `Q1_SCREEN_MODE=mp4`，将 `id_ed25519` 和已核对的 `known_hosts` 放在 Jetson 专用目录 `/etc/phanthy-motus/q1-screen`。可用 `Q1_SCREEN_AUTH_DIR` 指定其他绝对路径，目录应位于 AgentCore 共享工作目录 `/opt/phanthy-motus` 之外。
+
+独立部署和 Dashboard 重新部署都会将该目录只读挂载到 `/run/q1-screen`。目录不存在时 Compose 会创建空目录，驱动仍可启动。缺少凭证时，需要 SFTP 传输的操作会返回 `request_sent=false`。详见 [MP4 兼容模式](README.md#mp4-compatibility-mode)。
 
 ```bash
 docker compose --env-file .env -f compose.jetson.yaml config
@@ -82,7 +84,7 @@ SDK profile 由 `Q1_ROBOT_IP` 自动生成，并验证路由走直连有线接�
 
 确认 joints 为 live、22 关节随动，断流后不继续标 live，model 来自实际 Q1 官方模型。expression 确认请求被接受并人工核对屏幕；厂商没有动画完成信号，不宣称播放完成。离线测试不能代替新集成镜像的真机验收。
 
-`screen_media` 和 `expression` 分别使用自己的 PlayEmotion 客户端，在同一驱动内共用一把锁，防止同时发起屏幕请求。请在真机上检查图片、视频、动态文字、绘图和两张卡的切换与恢复。
+`screen_media` 和 `expression` 共用一个进程、一个 DDS 节点和一个 PlayEmotion 客户端。驱动启动时预热连接，只有画布启用了配置好钩子的 `screen_media` 才会自动切换表情。请在真机上检查图片、视频、动态文字、绘图和两张卡的切换与恢复。
 
 | 本体 PlayEmotion 能力 | 工作台模式 | 验收重点 |
 | --- | --- | --- |
@@ -97,6 +99,6 @@ SDK profile 由 `Q1_ROBOT_IP` 自动生成，并验证路由走直连有线接�
 
 已配置的 `on_error` 可以覆盖手动内容。带 `error=true` 的 `on_speaking` 也会优先触发报错动画。若三秒后仍在显示报错动画，驱动会在仍有语音时切换到已配置的说话动画，其他情况回到空闲。旧定时器不得覆盖新内容。
 
-独立的 `expression` 操作不受这项保护，联动期间请避免同时用其他卡片控制屏幕。停止 `screen_media` 时应尝试释放自动动画，保留手动内容，之后的事件应不再触发联动。如果服务繁忙或不可用，重新连接后检查画面，必要时执行 `reset`。
+用 `expression` 手动播放内置表情也享受相同的保护。两张卡的 `reset` 都会请求平静表情并解除手动占屏。停止 `screen_media` 时应尝试释放自动动画，保留手动内容，之后的事件应不再触发联动。如果服务繁忙或不可用，重新连接后检查画面，必要时执行 `reset`。
 
 离线命令、具体用例和原始媒体替换方法见 [Q1 screen media](README.md#q1-screen-media)。

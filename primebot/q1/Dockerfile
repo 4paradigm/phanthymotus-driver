@@ -28,7 +28,6 @@ RUN if ! command -v sftp >/dev/null || ! command -v ssh >/dev/null; then \
     fi && command -v sftp >/dev/null && command -v ssh >/dev/null && command -v prlimit >/dev/null && ffmpeg -hide_banner -encoders | grep -qw libx264
 WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
-COPY deploy/compose.screen-mp4.yaml /deploy/
 COPY common/ common/
 COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
 COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py acp.py action_recording.py recording_robot.py \

@@ -73,9 +73,7 @@ class DeployContract(unittest.TestCase):
             service = document.get("services", document)["primebot-q1"]
             for name in ("Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT", "Q1_SCREEN_MODE",
                          "Q1_SCREEN_SFTP_USER", "Q1_SCREEN_SFTP_DIR", "Q1_SCREEN_IMAGE_ORIGINS",
-                         "Q1_SCREEN_EFFECTS", "Q1_SPEAKING_EMOTION",
-                         "Q1_SPEAKING_E_PATH", "Q1_SPEAKING_REPEAT", "Q1_SPEAKING_IDLE_E_PATH",
-                         "Q1_SPEAKING_IDLE_HOLD"):
+                         "Q1_SCREEN_EFFECTS"):
                 self.assertEqual(service["environment"][name], "${" + name + ":-}")
 
     def test_reader_and_deployment_are_ros2_only(self):
@@ -88,22 +86,18 @@ class DeployContract(unittest.TestCase):
         self.assertNotIn('pid: host', service)
         self.assertNotIn('/tmp:/tmp', service)
 
-    def test_video_overlay_is_opt_in_and_mounts_only_a_read_only_identity_directory(self):
+    def test_both_deployment_templates_include_the_read_only_screen_identity_mount(self):
         import yaml
-        doc = yaml.safe_load((HERE / "deploy" / "compose.screen-mp4.yaml").read_text())
-        service = doc["services"]["primebot-q1"]
-        self.assertEqual(set(service), {"volumes"})
-        mount, = service["volumes"]
-        self.assertTrue(mount["read_only"])
-        self.assertFalse(mount["bind"]["create_host_path"])
-        self.assertIn("Q1_SCREEN_AUTH_DIR:?", mount["source"])
-        self.assertEqual(mount["target"], "/run/q1-screen")
         for fragment in ("service.yml", "compose.jetson.yaml"):
-            base = (HERE / "deploy" / fragment).read_text()
-            self.assertNotIn("Q1_SCREEN_AUTH_DIR", base)
-            self.assertNotIn("/run/q1-screen", base)
+            with self.subTest(fragment=fragment):
+                doc = yaml.safe_load((HERE / "deploy" / fragment).read_text())
+                service = doc.get("services", doc)["primebot-q1"]
+                mounts = [m for m in service["volumes"] if "/run/q1-screen" in m]
+                self.assertEqual(mounts, ["${Q1_SCREEN_AUTH_DIR:-/etc/phanthy-motus/q1-screen}:/run/q1-screen:ro"])
+                self.assertNotIn("Q1_SCREEN_AUTH_DIR", service["environment"])
+
+    def test_mp4_dependencies_are_in_the_driver_image(self):
         dockerfile = (HERE / "Dockerfile").read_text()
-        self.assertIn("COPY deploy/compose.screen-mp4.yaml /deploy/", dockerfile)
         for name in ("openssh-client", "prlimit", "libx264"):
             self.assertIn(name, dockerfile)
 

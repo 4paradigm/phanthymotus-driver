@@ -366,8 +366,8 @@ class ScreenMediaCard:
     PREFIX = "screen_media"
 
     @classmethod
-    def from_config(cls, domain, config, lock):
-        return cls(ScreenPlayer(domain, config, lock=lock), config)
+    def from_config(cls, domain, config):
+        return cls(ScreenPlayer(domain, config), config)
 
     def __init__(self, screen, config):
         config = {} if config is None else config
@@ -422,6 +422,7 @@ class ScreenMediaCard:
             for name in ("show_text", "draw", "show_drawing", "show_image"):
                 schema["x-action-params"][name]["params"].append("duration_sec")
             schema["x-action-params"]["draw"]["params"].append("animate")
+        # Core requires stop in the workbench contract. It releases hooks, not a drawing.
         schema["x-workbench"] = {"protocol": PROTOCOL, "kind": "screen-drawing",
                                  "title": "Q1 临时画板", "entry": "ui",
                                  "actions": ["info", "draw", "show_drawing", "reset", "stop"]}
@@ -489,12 +490,12 @@ class ScreenMediaCard:
         return {"path": remote, "loop_count": 1}
 
     def dispatch(self, action, args):
-        if action in ("start", "stop", "effect"):
-            return self.screen.dispatch(action, args)
-        if action == "ui":
-            html = Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")
-            return {"protocol": PROTOCOL, "html": html.replace("__Q1_SCREEN_MODE__", "mp4" if self.transfer else "image")}
         try:
+            if action in ("start", "stop", "effect"):
+                return self.screen.dispatch(action, args)
+            if action == "ui":
+                html = Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")
+                return {"protocol": PROTOCOL, "html": html.replace("__Q1_SCREEN_MODE__", "mp4" if self.transfer else "image")}
             if action in ("info", "play_video", "reset"):
                 return self.screen.submit(action, args, self.PREFIX)
             if action not in ("show_text", "draw", "show_drawing", "show_image"):

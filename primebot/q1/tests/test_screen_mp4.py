@@ -37,7 +37,7 @@ class ScreenMp4Tests(unittest.TestCase):
     def setUp(self):
         env = patch.dict(os.environ, Q1_SCREEN_MODE="mp4", Q1_SCREEN_IMAGE_ORIGINS="",
                          Q1_ROBOT_IP="192.0.2.1", Q1_SCREEN_SFTP_USER="screen",
-                         Q1_SPEAKING_EMOTION="", Q1_SPEAKING_E_PATH="")
+                         Q1_SCREEN_EFFECTS="")
         env.start()
         self.addCleanup(env.stop)
         screen = self.screen = ScreenPlayer(93)
@@ -114,13 +114,19 @@ class ScreenMp4Tests(unittest.TestCase):
             last = self.card.dispatch("info", {})["last_request"]
             self.assertEqual((last["action"], last["state"]), ("show_text", "error"))
 
-    def test_dashboard_redeploy_without_mount_does_not_fall_back_to_image(self):
-        with tempfile.TemporaryDirectory() as empty, patch.object(transfer, "AUTH", Path(empty)), \
+    def test_missing_sftp_credentials_block_upload_without_falling_back_to_image(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(transfer, "AUTH", Path(directory)), \
                 patch.object(media, "encode_mp4", return_value=b"clip"), \
                 patch.object(subprocess, "run") as start:
-            result = self.card.dispatch("draw", {"drawing": "[]"})
-            self.assertFalse(result["request_sent"])
-            self.assertIn("compose.screen-mp4.yaml", result["message"])
+            for present in (None, "id_ed25519", "known_hosts"):
+                with self.subTest(present=present):
+                    if present:
+                        (transfer.AUTH / present).touch()
+                    result = self.card.dispatch("draw", {"drawing": "[]"})
+                    self.assertFalse(result["request_sent"])
+                    self.assertIn("Q1_SCREEN_AUTH_DIR", result["message"])
+                    if present:
+                        (transfer.AUTH / present).unlink()
             self.assertIsNone(self.card.images.server)
             self.screen._request.assert_not_called()
             start.assert_not_called()

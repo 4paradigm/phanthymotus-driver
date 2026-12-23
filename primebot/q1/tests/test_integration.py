@@ -24,8 +24,7 @@ class IntegratedEntryContract(unittest.TestCase):
             return_value=type('LocoStateCard', (), {'samples': 'samples'})())
         scope['ImuCard'] = Mock(
             return_value=type('ImuCard', (), {'samples': object()})())
-        scope['ExpressionCard'].return_value = type('ExpressionCard', (), {'lock': object()})()
-        scope['ScreenMediaCard'].from_config.return_value = 'ScreenMediaCard'
+        scope['ScreenMediaCard'].from_config.return_value = type('ScreenMediaCard', (), {'screen': object()})()
         scope['partial'] = partial
         scope['run_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
@@ -43,29 +42,31 @@ class IntegratedEntryContract(unittest.TestCase):
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
                           "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "JointsCard", "ExpressionCard",
                           "ScreenMediaCard", "CameraRgbCard", "VisionCaptureCard"])
-        constructors["ExpressionCard"].assert_called_once_with(17)
-        constructors["ScreenMediaCard"].from_config.assert_called_once_with(
-            17, {}, constructors["ExpressionCard"].return_value.lock)
+        media = constructors["ScreenMediaCard"].from_config.return_value
+        constructors["ScreenMediaCard"].from_config.assert_called_once_with(17, {})
+        constructors["ExpressionCard"].assert_called_once_with(media.screen)
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=constructors["VendorLink"].return_value)
         constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)
 
     def test_jetson_serves_both_screen_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")
         expression = constructors["ExpressionCard"].return_value
-        self.assertEqual(result, ["JointsCard", expression, "ScreenMediaCard"])
+        media = constructors["ScreenMediaCard"].from_config.return_value
+        self.assertEqual(result, ["JointsCard", expression, media])
         constructors["BatteryCard"].assert_not_called()
-        constructors["ExpressionCard"].assert_called_once_with(17)
-        constructors["ScreenMediaCard"].from_config.assert_called_once_with(17, {}, expression.lock)
+        constructors["ExpressionCard"].assert_called_once_with(media.screen)
+        constructors["ScreenMediaCard"].from_config.assert_called_once_with(17, {})
 
     def test_only_screen_media_receives_the_speaking_settings(self):
         settings = {"effects": {"on_speaking": {"emotion": "speaking"}}}
         for path, name in (("main.py", "build_plugins"), ("deploy/jetson_main.py", "plugins")):
             with self.subTest(path=path):
                 result, constructors = self.build(Q1 / path, name, screen_media=settings)
-                constructors["ExpressionCard"].assert_called_once_with(17)
+                media = constructors["ScreenMediaCard"].from_config.return_value
+                constructors["ExpressionCard"].assert_called_once_with(media.screen)
                 expression = constructors["ExpressionCard"].return_value
                 self.assertIn(expression, result)
-                constructors["ScreenMediaCard"].from_config.assert_called_once_with(17, settings, expression.lock)
+                constructors["ScreenMediaCard"].from_config.assert_called_once_with(17, settings)
 
 
 if __name__ == "__main__":

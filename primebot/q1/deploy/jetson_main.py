@@ -6,11 +6,11 @@ from screen_media import ScreenMediaCard
 
 def plugins(config, namespace, ros):
     domain = config["ros"]["robot_domain_id"]
-    expression = ExpressionCard(domain)
+    media = ScreenMediaCard.from_config(domain, config.get("screen_media", {}))
     return [
         JointsCard(namespace, ros, domain),
-        expression,
-        ScreenMediaCard.from_config(domain, config.get("screen_media", {}), expression.lock),
+        ExpressionCard(media.screen),
+        media,
     ]
 
 if __name__ == "__main__":
