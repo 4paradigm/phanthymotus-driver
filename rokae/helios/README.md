@@ -1,6 +1,6 @@
 # ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。空间卡通过底盘 VMR SDK 建图、打点与导航。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
@@ -12,11 +12,35 @@
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
+| `controlled_spatial` | actuator | 手动建图、地图管理、打点和导航 |
+| `controlled_spatial_map` | sensor | 地图点云、标签、位姿；话题为 `/<namespace>/controlled_spatial/map` |
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
 | `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
 | `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |
 | `point2point_teach` | actuator | 单臂拖动示教、点位管理和有序回放 |
 | `trajectory_teach` | actuator | 手把手录制单臂连续轨迹，自动回起点并回放 |
+
+## 建图与导航
+
+在画布绑定这两张卡。用 `start_mapping(map_name)` 开始手动建图，沿途用 `tag_place(name)` 记录位置，`stop_mapping` 保存地图。用 `list_maps` 查看机载目录，`load_map(map_name)` 加载并定位。控制卡只允许删除本卡创建且底盘当前未使用的地图。
+
+`navigate_to_tag(tag_name)` 和 `navigate_to_pose(x, y, yaw)` 使用原厂自由导航。按坐标导航须传齐三个数值，位置单位为米，朝向为弧度。底盘自动规划绕障，`mode` 可省略或设为 0。指定绝对速度 `speed` 或遇障停车模式会返回错误。
+
+两个导航动作都接受速度倍率 `speed_factor`（0～1，默认 0.2）。每次发起导航或从暂停恢复时，Driver 先调用 `ctrl_speed_factor` 设置该任务的倍率，成功后才调用 `async_NavigateTo`。倍率 0.2 表示 20%，实际速度由底盘规划。
+
+导航回执带有 `action_id` 和 `speed_factor`，Core 通过 ACP 等待终态。单次导航总时限为 600 秒，含暂停时间。ACP 等待 630 秒，预留取消确认和终态回调的时间。连续无位移超时由 `stall_timeout` 单独控制，默认 90 秒。`pause_nav` 取消当前原厂任务并保留目标，`resume_nav` 向同一目标重新规划，沿用原 `action_id`。`stop_nav` 请求取消整次导航。
+
+断连或取消未获确认时，卡片将导航结果标为未知，阻止新导航。画布停止控制卡后，`state=idle` 仅表示卡片已释放。`outcome_unknown=true` 表示仍需现场确认底盘停稳，重新启动卡片也会保留此限制。原任务句柄仍在时，`stop_nav` 和连接恢复都会尝试通过该句柄取消。子进程退出后，SDK 无法通过新连接找回原句柄。此时软件中断无法确认停车，请在现场确保底盘停止，核对原厂界面中的旧任务已结束，再执行 `stop_nav(confirm_inactive=true)` 解除阻塞。
+
+地图卡用 `select_map` 预览已存地图，选择预览图不切换底盘地图。监控页按 `sensor/mapping` v2 显示原厂 PCD 或按地图坐标转换的二维占据栅格。帧头携带车身位姿，XYZ 点集包含标签位置和朝向标记。地图目录和各图标签通过地图卡的 `list_maps` 获取，控制卡的 `list_tags` 查询当前地图的点位。建图时预览跟随新图。监控帧最多发送 16,000 个点，包含标签标记。点云、位姿和标签没有变化时跳过定时重发。选图、刷新或订阅数量改变时重新发送。
+
+`record_cloud(map_name)` 开始录制本地预览点云，已有同名缓存时需要显式传入 `overwrite=true`。`stop_record_cloud` 结束录制并保存，`save_cloud` 可单独保存当前预览。若返回 `state=loading`、`saved=false`，待点云加载完成后再次保存。仅在本地录制的点云可以选择和显示；底盘定位使用通过建图流程创建的原厂地图。
+
+底盘停稳且导航空闲时，在运行中的画布选择地图卡的「重定位」并执行。工作台会打开底盘当前加载的原厂地图。从车身所在位置拖向车头方向，再点击确认。导航执行、暂停或重定位期间，地图卡的 `info` 返回 `busy=true`，工作台等待操作结束后再关闭。
+
+空间卡使用与车载控制器匹配的完整 VMR SDK。将主机的 `HELIOS_VMR_SDK_DIR` 指向厂商对应版本的目录（默认 `/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk`），部署清单将它只读挂载到 `/opt/helios-spatial-sdk`。其 `lib/` 下须有适用于 Linux arm64、CPython 3.12 的 `map_manager`、`point_cloud`、`nav`、`localization` 和 `py_client_common`。镜像内的里程计运行库不含前两个模块。空间卡与里程计共用 `odometry_sdk_host` 和 `odometry_sdk_port`，默认为 `192.168.0.100:9003`。标签库由 `spatial_db` 指定，点云缓存在同一目录。
+
+导航与手臂控制共用 Core 的只读证书挂载。部署前确认 `HELIOS_CORE_CA_FILE`（默认 `/opt/phanthy-motus/data/certs/cert.pem`）指向 Core 公共证书。导航通过回环地址回调时，按官方 Core 证书中的 `phanthy-motus` 校验服务器名称。使用非回环地址时，证书须匹配 URL 中的主机名。
 
 ## 手臂控制 `arm_control`
 
@@ -52,7 +76,7 @@ iNex 后端默认启用，备齐宿主机文件时单卡 `start` 返回 `ready`�
 
 ### 禁用手臂运动
 
-需要静态查看表单，或宿主机缺少手臂 SDK、机身标识或 Core 回执证书时，将 [deploy/compose.no-arm-motion.yml](deploy/compose.no-arm-motion.yml) 加在基础 Compose 后面。覆盖文件要求 Docker Compose v2.24.4 或以上，强制 `HELIOS_JOINT_MOVE_ENABLED=0`，只保留相机、udev 和 DDS 使用的挂载。标准部署文件中的三个手臂专用挂载在容器创建前被替换。单独设置环境变量只能关闭卡片运动，Compose 仍会检查基础文件中的挂载。
+需要静态查看表单，或宿主机缺少手臂 SDK、机身标识或 Core 回执证书时，将 [deploy/compose.no-arm-motion.yml](deploy/compose.no-arm-motion.yml) 加在基础 Compose 后面。覆盖文件要求 Docker Compose v2.24.4 或以上，强制 `HELIOS_JOINT_MOVE_ENABLED=0`，保留相机、udev、DDS、示教数据和地图卡的挂载。覆盖文件移除 iNex 运动挂载和 Core 证书，缺少证书时无法发起需要 ACP 回执的导航。单独设置环境变量只能关闭卡片运动，Compose 仍会检查基础文件中的挂载。
 
 已有 Compose 项目在原来的 `docker compose` 命令中追加这份覆盖文件，并用原项目名更新 `rokae-helios` 服务。首次部署到缺少这些文件的机器时，从对应 PR 的仓库根目录执行，先把 `image` 换成 Bot 构建结果里的镜像完整名称。
 
