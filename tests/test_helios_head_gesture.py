@@ -6,7 +6,7 @@ import ssl
 import subprocess
 import threading
 import time
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -67,6 +67,99 @@ def test_head_gesture_defaults(monkeypatch, configured_core, action, waypoints):
     assert receipt["speed_deg_s"] == 25
     execute.assert_awaited_once()
     assert execute.await_args.args[:2] == (waypoints, 25)
+
+
+@pytest.fixture
+def timed_session(monkeypatch):
+    client = MagicMock()
+    client.__aenter__.return_value = client
+    socket = MagicMock(send_json=AsyncMock())
+    client.ws_connect = AsyncMock(return_value=socket)
+    monkeypatch.setattr(head.aiohttp, "ClientSession", lambda: client)
+    session = Mock(spec=InexHeadSession)
+    session.state = feedback()
+    session.check.return_value = False
+    session.positions.return_value = {"head": [0, 0]}
+    session.head_limits.return_value = head.HEAD_MODEL_LIMITS_DEG
+    monkeypatch.setattr(head, "InexHeadSession", lambda *args: session)
+    return session
+
+
+@pytest.mark.parametrize("action, args, expected_seconds", [
+    ("nod", {}, 4 * 2.35 + (12 + 3 * 12.5) / 25),
+    ("scan", {}, 8 * 2.35 + (25 + 7 * 25.5) / 25 + 4 * 1.9),
+    ("shake", {"cycles": 5}, 3.35 + 9 * (1.35 + 1.5 * 50.5 / 25) + 3.37),
+])
+def test_preflight_reserves_exact_execution_timeouts(monkeypatch, timed_session, action, args, expected_seconds):
+    driver = enabled_driver()
+    waypoints = driver.build_waypoints(action, head._motion_values(action, args))
+    clock = Mock()
+    clock.monotonic.return_value = 100
+    monkeypatch.setattr(head, "time", clock)
+    wait_for = AsyncMock(wraps=asyncio.wait_for)
+    monkeypatch.setattr(head.asyncio, "wait_for", wait_for)
+
+    asyncio.run(driver.execute(waypoints, 25, threading.Event()))
+
+    # Exclude ws_connect. Every remaining timeout belongs to a move or dwell.
+    limits = [call.args[1] for call in wait_for.await_args_list[1:]]
+    assert len(limits) == len(waypoints) + sum(bool(hold) for _, hold in waypoints)
+    assert sum(limits) == pytest.approx(expected_seconds)
+    deadline = timed_session.ensure_head_power.await_args.args[0]
+    assert deadline + sum(limits) == pytest.approx(100 + head.MAX_SEQUENCE_SECONDS)
+    assert timed_session.move.await_count == len(waypoints)
+
+
+@pytest.mark.parametrize("action, args", [
+    ("shake", {"cycles": 5, "shake_amplitude": 45}),
+    ("scan", {"cycles": 3, "scan_hold": 3}),
+    ("nod", {"cycles": 1, "speed": 0.7}),
+])
+def test_over_budget_gestures_never_power_or_move(timed_session, action, args):
+    driver = enabled_driver()
+    values = head._motion_values(action, args)
+    waypoints = driver.build_waypoints(action, values)
+    with pytest.raises(ValueError, match="预计动作时间过长"):
+        asyncio.run(driver.execute(waypoints, values["speed"], threading.Event()))
+    timed_session.ensure_head_power.assert_not_awaited()
+    timed_session.move.assert_not_awaited()
+    timed_session.close.assert_awaited_once()
+
+
+def test_no_motion_and_late_power_do_not_start_a_waypoint(monkeypatch, timed_session):
+    driver = enabled_driver()
+    asyncio.run(driver.execute([((0, 0), 0)], 25, threading.Event()))
+    timed_session.ensure_head_power.assert_not_awaited()
+    clock = Mock()
+    clock.monotonic.return_value = 0
+    monkeypatch.setattr(head, "time", clock)
+
+    async def late_power(deadline):
+        clock.monotonic.return_value = deadline + 0.01
+
+    timed_session.ensure_head_power.side_effect = late_power
+    with pytest.raises(ValueError, match="上电后剩余时间不足"):
+        asyncio.run(driver.execute([((25, 0), 0)], 25, threading.Event()))
+    timed_session.move.assert_not_awaited()
+
+
+def test_waypoint_timeout_prevents_later_motion_and_runs_cleanup(monkeypatch, timed_session):
+    driver = enabled_driver()
+    monkeypatch.setattr(head, "_move_timeout", lambda *args: 0.01)
+    cancelled = threading.Event()
+
+    async def stalled(*args):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    timed_session.move.side_effect = stalled
+    with pytest.raises(TimeoutError, match="头部动作超时"):
+        asyncio.run(driver.execute([((25, 0), 0), ((0, 0), 0)], 25, threading.Event()))
+    assert cancelled.is_set()
+    timed_session.move.assert_awaited_once()
+    timed_session.close.assert_awaited_once()
 
 
 def test_head_gesture_schema_requires_confirmation_only_for_motion():

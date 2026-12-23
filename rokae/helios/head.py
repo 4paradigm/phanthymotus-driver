@@ -96,6 +96,14 @@ PARAMETERS = {
 }
 
 
+def _move_timeout(distance_deg, speed_deg_s):
+    # One software budget from lease renewal through arrival. Allow a
+    # heartbeat, optional ownership check and start RPC, plus 50% of travel
+    # for acceleration and settling (at least one feedback freshness window).
+    travel = distance_deg / speed_deg_s
+    return 3 * RPC_TIMEOUT_S + travel + max(FEEDBACK_MAX_AGE_S, travel / 2)
+
+
 def _motion_values(action, args):
     values = {}
     for name in MOTION_ACTION_PARAMS[action]:
@@ -315,22 +323,14 @@ class InexHeadSession(InexSocketSession):
         active = reply.get("motion_active") if isinstance(reply, dict) else None
         if type(active) is not int or active != 1:
             raise RuntimeError("iNex did not start head motion")
-        # Estimate twice constant-speed travel for acceleration/deceleration
-        # plus 4 s for dispatch and settling. Keep an 8 s floor for short
-        # moves. The outer sequence deadline can expire sooner.
-        wait_seconds = max(8.0, 4.0 + 2 * travel_deg / speed_deg_s)
-        deadline = time.monotonic() + wait_seconds
-        while time.monotonic() < deadline:
+        # The caller bounds the entire move, including the RPCs above.
+        while True:
             moving = self.check()
             if not moving and all(abs(a - b) <= HEAD_TARGET_TOLERANCE_DEG
                                   for a, b in zip(self.positions()["head"], target)):
                 self.motion_requested = False
                 return
             await self.receive(0.08)
-        actual = [round(angle, 2) for angle in self.positions()["head"]]
-        raise TimeoutError(
-            f"头部在 {wait_seconds:.1f} 秒内未到位。目标 {target}°，实测 {actual}°。"
-        )
 
     async def dwell(self, seconds):
         end = time.monotonic() + seconds
@@ -620,19 +620,25 @@ class HeliosHead:
                     if any(not low - HEAD_TARGET_TOLERANCE_DEG <= value <= high + HEAD_TARGET_TOLERANCE_DEG
                            for value, (low, high) in zip(current, bounds)):
                         raise RuntimeError("Current head pose is outside the allowed start range")
-                    planned_seconds = 0.0
+                    plan = []
                     needs_motion = False
                     for target, hold in waypoints:
                         if any(not low <= value <= high for value, (low, high) in zip(target, bounds)):
                             raise ValueError(f"头部目标 {target} 超出 iNex 允许范围")
                         distance = max(abs(a - b) for a, b in zip(current, target))
                         needs_motion |= distance > HEAD_TARGET_TOLERANCE_DEG
-                        # Estimate 0.8 s per point for heartbeat and start
-                        # round trips plus settling, separate from dwell.
-                        planned_seconds += distance / speed_deg_s + 0.8 + hold
+                        # A previous waypoint can finish anywhere inside its tolerance.
+                        if plan:
+                            distance += HEAD_TARGET_TOLERANCE_DEG
+                        move_s = _move_timeout(distance, speed_deg_s)
+                        # A renewal already in flight at the end of dwell may
+                        # need both heartbeat and status before returning.
+                        dwell_s = hold + 2 * RPC_TIMEOUT_S if hold else 0
+                        plan.append((target, hold, move_s, dwell_s))
                         current = target
                     if not needs_motion:
                         return
+                    planned_seconds = sum(move_s + dwell_s for _, _, move_s, dwell_s in plan)
                     if planned_seconds > sequence_deadline - time.monotonic():
                         raise ValueError("预计动作时间过长，请减少次数、幅度或停留时间")
                     await session.ensure_head_power(sequence_deadline - planned_seconds)
@@ -640,19 +646,25 @@ class HeliosHead:
                     if planned_seconds > remaining:
                         raise ValueError("等待头部上电后剩余时间不足，请缩短动作")
 
-                    async def run_waypoints():
-                        for target, hold in waypoints:
-                            await session.move(list(target), speed_deg_s)
-                            if hold:
-                                await session.dwell(hold)
-
-                    # Leave time for stop and release before the normal Core call deadline.
-                    try:
-                        await asyncio.wait_for(run_waypoints(), remaining)
-                    except asyncio.TimeoutError as exc:
-                        if str(exc):
-                            raise
-                        raise TimeoutError("头部动作等待超时，已终止本次序列") from exc
+                    for target, hold, move_s, dwell_s in plan:
+                        # Use the exact preflight limits. Never let a slow point
+                        # spend the next point's allowance or the cleanup reserve.
+                        remaining = sequence_deadline - time.monotonic()
+                        if remaining < move_s + dwell_s:
+                            raise TimeoutError("剩余时间不足，未下发下一个头部动作")
+                        try:
+                            await asyncio.wait_for(session.move(list(target), speed_deg_s), move_s)
+                        except asyncio.TimeoutError as exc:
+                            actual = [round(angle, 2) for angle in session.positions()["head"]]
+                            raise TimeoutError(
+                                f"头部动作超时（时限 {move_s:.2f} 秒）。目标 {target}°，实测 {actual}°。{exc}"
+                            ) from exc
+                        if hold:
+                            remaining = sequence_deadline - time.monotonic()
+                            try:
+                                await asyncio.wait_for(session.dwell(hold), min(dwell_s, remaining))
+                            except asyncio.TimeoutError as exc:
+                                raise TimeoutError(f"头部观察停留超时。{exc}") from exc
                 except Exception as exc:
                     failure = str(exc) or type(exc).__name__
                     raise
