@@ -382,7 +382,7 @@ class ScreenMediaCard:
 
         actions = {
             "info": ([], "查询屏幕服务、状态联动与本卡最近一次请求"),
-            "show_image": (["path"], "显示 Q1 本机图片或 HTTP(S) 图片"),
+            "show_image": (["path"], "显示 Q1 本机图片或允许来源的 HTTP(S) 图片"),
             "play_video": (["path", "loop_count"], "播放 Q1 本机 MP4"),
             "show_text": (["text", "font_size", "color", "background"], "渲染并显示文字"),
             "draw": (["drawing", "background"], "渲染并显示 JSON 图元"),
@@ -393,7 +393,7 @@ class ScreenMediaCard:
             "stop": ([], "画布停止时关闭状态联动，保留手动显示内容"),
         }
         schema = action_schema(actions, {
-            "path": {"type": "string", "description": "Q1 本机绝对路径；图片可使用 HTTP(S) URL"},
+            "path": {"type": "string", "description": "Q1 本机绝对路径，图片也可使用已配置来源的 HTTP(S) URL"},
             "loop_count": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 1,
                            "description": "循环次数，0 为无限循环"},
             "text": {"type": "string", "description": "1 至 500 字符的待显示文字，支持换行"},
@@ -470,8 +470,13 @@ class ScreenMediaCard:
             path = args.get("path")
             if not isinstance(path, str) or not 1 <= len(path) <= 4096:
                 raise ValueError("请输入有效的图片路径")
-            raw = (self.transfer.read_picture(path, MAX_IMAGE_BYTES, deadline)
-                   if path.startswith("/") else fetch_picture(path, MAX_IMAGE_BYTES, deadline))
+            if path.startswith("/") and not path.startswith("//"):
+                if not self.transfer:
+                    return args  # The native player can read a Q1-local file directly.
+                raw = self.transfer.read_picture(path, MAX_IMAGE_BYTES, deadline)
+            else:
+                # Keep redirects and origin checks under driver control in both modes.
+                raw = fetch_picture(path, MAX_IMAGE_BYTES, deadline)
             data = render_image_bytes(raw, args)
         else:
             data = render_image(args)
@@ -490,7 +495,7 @@ class ScreenMediaCard:
             html = Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")
             return {"protocol": PROTOCOL, "html": html.replace("__Q1_SCREEN_MODE__", "mp4" if self.transfer else "image")}
         try:
-            if action in ("info", "play_video", "reset") or (action == "show_image" and self.mode == "image"):
+            if action in ("info", "play_video", "reset"):
                 return self.screen.submit(action, args, self.PREFIX)
             if action not in ("show_text", "draw", "show_drawing", "show_image"):
                 return None

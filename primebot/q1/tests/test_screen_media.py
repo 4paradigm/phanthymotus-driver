@@ -86,6 +86,43 @@ class ScreenMediaTests(unittest.TestCase):
                 self.assertEqual(self.media.dispatch(action,args)["state"], "error")
         self.screen._request.assert_not_called()
 
+    def test_native_image_rejects_untrusted_sources_before_download_or_playback(self):
+        self.media.dispatch("show_image", {"path": "/opt/demo.png"})
+        self.screen._request.reset_mock()
+        with patch("screen_fetch.subprocess.run") as download:
+            for allowed, path in (
+                ("", "https://media.example.test/a.png"),
+                ("https://media.example.test", "https://media.example.test:8443/a.png"),
+                ("https://media.example.test", "http://media.example.test/a.png"),
+                ("", "//media.example.test/a.png"),
+            ):
+                with self.subTest(path=path), patch.dict(os.environ, Q1_SCREEN_IMAGE_ORIGINS=allowed):
+                    result = self.media.dispatch("show_image", {"path": path})
+                    self.assertFalse(result["request_sent"])
+                    self.assertFalse(result["accepted"])
+            download.assert_not_called()
+        self.assertIsNone(self.media.images.server)
+        self.screen._request.assert_not_called()
+        last = self.media.dispatch("info", {})["last_request"]
+        self.assertEqual((last["action"], last["state"]), ("show_image", "error"))
+
+    def test_native_image_serves_only_rendered_png_for_allowed_url(self):
+        source = TemporaryImages({"image_host": "127.0.0.1", "image_port": 0})
+        self.addCleanup(source.stop)
+        raw = BytesIO()
+        Image.new("RGB", (20, 20), "red").save(raw, format="PNG")
+        url = source.publish(raw.getvalue())
+        with patch.dict(os.environ, Q1_SCREEN_IMAGE_ORIGINS=url.rsplit("/", 1)[0]):
+            result = self.media.dispatch("show_image", {"path": url})
+        self.assertTrue(result["accepted"])
+        action, args = self.screen._request.call_args.args
+        self.assertEqual(action, "show_image")
+        self.assertNotEqual(args["path"], url)
+        with urlopen(args["path"], timeout=2) as response:
+            image = as_image(response.read())
+            self.assertEqual((image.format, image.size), ("PNG", (800, 480)))
+            self.assertEqual(image.getpixel((400, 240)), (255, 0, 0))
+
     def test_all_shapes_and_text_render(self):
         items = [
             {"type":"line","points":[[10,10],[100,10]],"color":"red"},

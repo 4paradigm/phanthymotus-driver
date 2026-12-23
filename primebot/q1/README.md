@@ -553,9 +553,17 @@ within this driver. A concurrent manual request returns `state=busy` and can be
 retried. Once a request finishes, either card can replace the content. All
 requests use priority 0. The firmware or other clients can also change the screen.
 
+`screen_media` reuses the service name, timeouts and built-in expression helpers
+(`playback_spec` and `interpret_response`) from [expression.py](expression.py).
+The expression worker only accepts built-in playback and reset commands.
+The [screen worker](screen_player.py) owns a separate DDS node for media and
+optional speech status updates. This preserves the existing card's command and
+reply formats while letting `screen_media` report `response_reason` and distinguish
+an uncertain send from a local failure.
+
 | Action | Parameters | Effect |
 | --- | --- | --- |
-| `show_image` | `path` | Q1-local absolute JPG/PNG/WEBP/BMP path, or HTTP(S) image URL |
+| `show_image` | `path` | Q1-local absolute image path or [approved HTTP(S) image URL](#image-sources) |
 | `play_video` | `path`, `loop_count` (default 1) | Q1-local absolute MP4 path; 0 requests infinite looping |
 | `show_text` | `text`, `font_size` (48), `color`, `background` | Wrapped, centered text, including Chinese |
 | `draw` | `drawing`, `background` | Render a JSON array string of graphical primitives |
@@ -607,10 +615,13 @@ screen separately. Invalid settings disable automatic effects and report
 | `on_error` | Agent Core signals an error | `confused` (3005) on a three-second loop timer |
 | `on_idle` | Turn or speech ends | Request `calm` (3001) once when releasing the effect |
 
-The card follows the [A3 conversation rules](../../agibot/A3/face_play.py)
-with Q1 media. The original A3 clips and firmware heartbeat are unavailable
-here. There is no heartbeat-based detection or replay if the firmware replaces
-an animation. The Q1 mappings and timing still need physical verification.
+The [Q1 arbiter](speech_face.py) follows the [A3 rules](../../agibot/A3/face_play.py)
+for event priority, throttling and timed release. A3's arbiter owns its lock
+and uses a standing check, clip durations and a firmware watchdog. Q1 shares
+the screen lock with `expression`, defers events while it is busy and matches
+native speech traces to the current canvas session. A shared playback callback
+alone cannot handle those differences. Q1 has no heartbeat-based replay if the
+firmware replaces an animation.
 
 #### Selecting media
 
@@ -722,11 +733,29 @@ reports a Boolean `busy` field for Core's close check.
 Use a direct MCP call with a string for multiline text or the literal strings
 `true` and `false` if the generic canvas field trims or coerces those values.
 
+### Image sources
+
+Both modes disable external image downloads by default. To allow `show_image`
+to fetch a URL, set `Q1_SCREEN_IMAGE_ORIGINS` to a comma-separated list such as
+`https://media.example.org,https://static.example.org:8443`. The scheme, host
+and explicit port must match. The driver downloads the picture without following
+redirects and checks its format (JPEG, PNG, WEBP or BMP), size (up to 2 MiB)
+and pixel count (up to 4 million). Downloads have a four-second limit.
+The driver sends only a temporary PNG URL or a local MP4 path to PlayEmotion.
+
+For a Q1-local image, use an absolute path. Native mode passes the path directly
+to the firmware and accepts `.jpg`, `.png`, `.webp` and `.bmp`. MP4 mode reads a
+regular picture directly under `/home/user/motus_screen/` via SFTP. Use a simple
+ASCII filename. The same size and pixel limits apply to this transfer.
+
 ### Native image delivery
 
-The default `image` mode needs firmware with native image support.
+The default `image` mode needs firmware with native image support. Successful
+native image playback remains unverified on hardware. The Q1 Explorer running
+v1.0.0.4 rejected it with code 5 and reason 38.
+
 A container path is valid only if the Q1 firmware process can see that same
-path. For generated text, vector drawings and supplied images, the driver renders
+path. For text, drawings, uploads and downloaded images, the driver renders
 PNG in memory and lazily starts a small HTTP server bound to the local IPv4
 selected by the SDK's direct wired link to `Q1_ROBOT_IP`. The default port is 15849. Set
 `screen_media.image_host` to an explicit local IPv4 reachable by the Q1 if needed,
@@ -739,8 +768,7 @@ for the driver process's lifetime. Canvas stop leaves the displayed media and
 its temporary URL available to the firmware until the driver shuts down.
 The robot must be able to fetch this address. The loopback address is usable
 for a verified host-local Q1 or a local fixture, while a remote Q1 needs an
-address reachable over its network. User-supplied image URLs are fetched by
-the Q1 firmware; use image URLs intended for the robot to access.
+address reachable over its network.
 When an explicit `Q1_FASTDDS_PROFILE` bypasses the SDK's wired-link discovery,
 configure `screen_media.image_host` if automatic image-address detection fails.
 In either mode, `play_video` passes a prepared Q1-local path and the specified
@@ -751,8 +779,10 @@ loop count directly to the player. It never uploads or removes that file.
 Persist `Q1_SCREEN_MODE=mp4` in the Compose project's `.env` or set
 `screen_media.mode` to `mp4` in the driver configuration. A nonempty environment
 value takes precedence. The workbench shows the active delivery mode.
-One image supports both firmware versions so the operator can select the mode
-at deployment. The OpenSSH client has a separately measurable image layer.
+Only MP4 mode needs the OpenSSH client. Keeping it in a separate layer of
+the same driver image lets operators switch firmware modes at deployment
+without building or distributing a second image. The build skips installation
+when both `ssh` and `sftp` are present.
 For `show_text`, `draw`, `show_drawing` and `show_image`, the driver renders
 the content, encodes a silent H.264 clip at 800×480 and 25 fps, transfers it
 over SFTP and requests `PlayEmotion(type="file", loop_count=1)`. The driver
@@ -777,7 +807,6 @@ manual SSH transfer alone does not establish SFTP availability.
 | `Q1_SCREEN_SFTP_USER` | Dedicated account, default `motus_screen`. Restrict access on the server to the media directory. Disable shell access and forwarding. |
 | `Q1_SCREEN_SFTP_DIR` | Existing directory as seen by SFTP, default `/home/user/motus_screen`. A chroot may expose it as `/media`. Both must map to the player's `/home/user/motus_screen`. |
 | `Q1_SCREEN_AUTH_DIR` | Absolute host directory mounted read-only at `/run/q1-screen` by the Compose overlay. Provide only `id_ed25519` and `known_hosts`. |
-| `Q1_SCREEN_IMAGE_ORIGINS` | Comma-separated trusted origins, e.g. `https://media.example.org`. Defaults to no network fetches. Match scheme, host and explicit port exactly. Redirects are refused. |
 
 Use a private key readable only by the driver account (mode 0600) and a
 verified host key for the numeric board address. Keep personal keys out of
@@ -794,11 +823,12 @@ the read-only identity mount. The image includes the overlay at
 `/deploy/compose.screen-mp4.yaml`. Dashboard `service.yml` is a fragment
 and needs the generated project's top-level `services` mapping.
 
-**After a Dashboard redeploy**, reapply the mount overlay to the current
-Compose project. Dashboard replaces the service entry and drops manual
-mounts. With `Q1_SCREEN_MODE=mp4` persisted, a missing identity causes a
-local error with `request_sent=false`. It never falls back to a native image
-request. Check the mode on the board before testing.
+**Known Dashboard limitation.** Dashboard applies only `/deploy/service.yml`
+and replaces the service entry on each redeploy, dropping the identity mount.
+With `Q1_SCREEN_MODE=mp4` persisted, a missing identity causes a local transfer
+error with `request_sent=false`. The driver never falls back to native images.
+After each redeploy, reapply the overlay to the current Compose project and
+verify the read-only mount at `/run/q1-screen` before testing.
 
 For standalone Jetson, put `Q1_IMAGE`, `Q1_MODEL_DIR`, `Q1_SCREEN_MODE=mp4`
 and `Q1_SCREEN_AUTH_DIR` in `deploy/.env`. Validate the merged settings offline.
@@ -806,11 +836,6 @@ and `Q1_SCREEN_AUTH_DIR` in `deploy/.env`. Validate the merged settings offline.
 ```bash
 docker compose --env-file deploy/.env -f deploy/compose.jetson.yaml -f deploy/compose.screen-mp4.yaml config --quiet
 ```
-
-For `show_image`, use a regular picture directly in `/home/user/motus_screen/`
-with a simple ASCII filename, or an approved HTTP(S) image URL. Both use the
-2 MiB and 4-million-pixel limits. Network downloads have a 4-second limit.
-Workbench uploads require no external image server.
 
 Preparation has a 10-second budget. Each generated clip is limited to 4 MiB.
 The driver uploads a unique `.part`, compares its contents byte-for-byte,
@@ -866,7 +891,9 @@ After the normal driver build and robot access are approved, use Q1 Explorer
 with the current image and Core, record the service response and actual screen
 for each case:
 
-1. Existing expression happy and reset, followed by a Q1-local PNG and a robot-reachable HTTP image.
+1. Existing expression happy and reset, followed by a Q1-local PNG and an
+   approved HTTP(S) image reachable from the driver. Verify rejection of an
+   unlisted origin before playback in both modes.
 2. A prepared 800×480 short MP4 on the Q1: play once, three times, then infinite
    looping followed by reset. Record actual repetitions and interruption.
 3. Chinese/English text and a second text update, then every vector type in a
@@ -904,8 +931,8 @@ for each case:
     With a known-duration Q1-local clip, verify the scheduled return to idle
     and the `idle_e_path` and `idle_hold` settings. Restore the agreed setup.
 
-On the Q1 Explorer with v1.0.0.4, standalone tests displayed text and a drawing
-from two manually staged MP4 files. The first drawing request timed out and the
-screen did not change. A separate request displayed the drawing. The integrated
-driver still needs hardware verification for automatic transfer, display,
-looping, priority and speech synchronization.
+On Q1 Explorer v1.0.0.4, MP4 trials in [PR #962](https://github.com/4paradigm/phanthymotus-driver/pull/962)
+showed text, drawings and workbench uploads. The [six-hook trial](https://github.com/4paradigm/phanthymotus-driver/pull/962#issuecomment-7977361850)
+confirmed the six simulated events on screen, speech interruption, manual
+priority and video loops. Those trials did not verify every live conversation
+transition, remote image downloads, Q1-local image reads or timed cleanup.

@@ -1,4 +1,4 @@
-"""Bounded HTTP(S) image downloads for Q1's opt-in MP4 path."""
+"""Bounded HTTP(S) image downloads for both Q1 screen modes."""
 import http.client
 import json
 import os
