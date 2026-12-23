@@ -384,12 +384,13 @@ def test_eef_grasp_plugin_exposes_eef_profile_and_keeps_hand_plugin_clean(monkey
     assert tool["inputSchema"]["x-resource"] == ["hand_l", "hand_r"]
     eef.start()
 
-    # 1. info() declares motus.eef_profile/1
+    # 1. info() declares motus.eef_profile/1 with default `lateral` approach mode (enabling armnavi auto selection)
     info = eef.dispatch("info", {})
     assert info["state"] == "ready"
     assert info["eef_profile"]["schema"] == "motus.eef_profile/1"
-    assert "arm_l" in info["eef_profile"]["arms"]
-    assert "arm_r" in info["eef_profile"]["arms"]
+    assert info["eef_profile"]["approach_mode"] == "lateral"
+    assert info["eef_profile"]["arms"]["arm_l"]["approach_mode"] == "lateral"
+    assert info["eef_profile"]["arms"]["arm_r"]["approach_mode"] == "lateral"
 
     # 2. prepare_grasp sends pre-shape with inverted wire polarity (1.0 - angle/100)
     handoff = {"arm": "arm_r", "standoff_m": 0.12, "target_extent_m": [0.065, 0.10]}

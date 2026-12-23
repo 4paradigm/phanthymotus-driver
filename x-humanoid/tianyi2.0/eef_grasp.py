@@ -99,12 +99,17 @@ _FORCE_BIAS = {
     "firm": 10,
 }
 
-# Pre-shape poses (0=open, 100=closed): fingers straight open and thumb rotated into open
-# C-opposition (bend=0) so an object glides straight between thumb and fingers during lateral insert.
+# Pre-shape poses (0=open, 100=closed):
+# - For `power` / `wide` wrap grasps, keep the thumb tucked flat in the palm plane
+#   (`thumb_rot = 15 / 10`, `thumb_bend = 0`) during `align_and_insert` so the ~9 cm
+#   thumb never protrudes perpendicular to the palm and knocks upright objects over
+#   before the palm pocket seats around them.
+# - For `pinch` (small/flat/top-down objects), pre-oppose the thumb (`thumb_rot = 90`)
+#   to form an open two-jaw clamp that straddles the object from above.
 _PRESHAPE_ANGLES: dict[str, tuple[int, ...]] = {
-    "power": (5, 5, 5, 5, 0, 70),
+    "power": (5, 5, 5, 5, 0, 15),
     "pinch": (85, 85, 20, 15, 25, 90),
-    "wide": (0, 0, 0, 0, 0, 60),
+    "wide": (0, 0, 0, 0, 0, 10),
     "support": (45, 45, 45, 45, 10, 25),
 }
 
@@ -214,6 +219,21 @@ def infer_object_width_m(
         return w
 
     if isinstance(handoff, dict):
+        # Prefer 3D foreground depth PCA `object_geometry.extents_3d` (true physical width,
+        # unaffected by loose 2D VOP bounding-box padding observed on Tianyi 2.0: 6.2 cm 3D
+        # vs 11.15 cm 2D bbox on a 500 ml bottle). Fall back to 2D `target_extent_m[0]`.
+        geom = handoff.get("object_geometry")
+        if isinstance(geom, dict):
+            ext3 = geom.get("extents_3d")
+            if isinstance(ext3, (list, tuple)) and len(ext3) >= 2:
+                try:
+                    dx, dy = float(ext3[0]), float(ext3[1])
+                    if math.isfinite(dx) and math.isfinite(dy) and dx > 0.005 and dy > 0.005:
+                        if bool(geom.get("lying_flat")):
+                            return min(dx, dy)
+                        return 0.5 * (dx + dy)
+                except (TypeError, ValueError):
+                    pass
         extent = handoff.get("target_extent_m")
         if isinstance(extent, (list, tuple)) and len(extent) >= 1:
             try:
@@ -259,6 +279,7 @@ def select_grasp_type(
     object_width_m: float | None,
     *,
     object_height_m: float | None = None,
+    lying_flat: bool = False,
     approach_mode: str | None = None,
     approach_tilt_rad: float = 0.0,
 ) -> str:
@@ -270,7 +291,8 @@ def select_grasp_type(
         return req
     mode_l = str(approach_mode or "").strip().lower()
     low_or_angled = (
-        (object_height_m is not None and object_height_m < 0.068)
+        bool(lying_flat)
+        or (object_height_m is not None and object_height_m < 0.068)
         or mode_l == "top_down"
         or float(approach_tilt_rad) >= 0.40
     )
@@ -366,10 +388,16 @@ def plan_grasp_alignment(
                 approach_tilt = t_val
         except (TypeError, ValueError):
             pass
+    lying_flat = bool(
+        isinstance(handoff, dict)
+        and isinstance(handoff.get("object_geometry"), dict)
+        and handoff["object_geometry"].get("lying_flat")
+    )
     gtype = select_grasp_type(
         grasp_type,
         width_m,
         object_height_m=height_m,
+        lying_flat=lying_flat,
         approach_mode=approach_mode,
         approach_tilt_rad=approach_tilt,
     )
@@ -463,6 +491,26 @@ def plan_grasp_alignment(
         },
         "warnings": warnings,
     }
+
+
+def compute_stage1_opposition_angles(
+    preshape_angles: Sequence[int],
+    target_angles: Sequence[int],
+    *,
+    grasp_type: str = "power",
+) -> list[int]:
+    """Build Stage-1 grasp angles: rotate thumb into opposition while lightly cradling
+    the four fingers in proportion to `target_angles` so the object stays seated in the palm."""
+    pre = [int(v) for v in preshape_angles[:6]]
+    if len(pre) < 6 or len(target_angles) < 6:
+        return list(target_angles[:6])
+    if grasp_type in ("power", "wide"):
+        for i in range(4):
+            # Width-proportional gentle cradle (~40% for slim bottles, ~28% for wide boxes/mugs)
+            pre[i] = max(pre[i], min(45, int(round(int(target_angles[i]) * 0.50))))
+        pre[4] = 0  # keep thumb tip unbent while rotating into opposition
+    pre[5] = int(target_angles[5])
+    return pre
 
 
 def needs_staged_thumb_opposition(
@@ -640,9 +688,9 @@ class TianyiEefGraspPlugin:
                 return default
             return max(lo, min(hi, val)) if math.isfinite(val) else default
 
-        raw_mode = str(self._cfg.get("approach_mode") or "custom").strip().lower()
+        raw_mode = str(self._cfg.get("approach_mode") or "lateral").strip().lower()
         self._approach_mode = (
-            raw_mode if raw_mode in ("custom", "side", "top_down", "front") else "custom"
+            raw_mode if raw_mode in ("lateral", "custom", "side", "top_down", "front") else "lateral"
         )
         self._standoff_m = _cfg_float("standoff_m", INSPIRE_DEFAULT_STANDOFF_M, 0.0, 0.5)
         self._insert_depth_m = _cfg_float("insert_depth_m", INSPIRE_DEFAULT_INSERT_M, 0.0, 0.5)
@@ -1177,8 +1225,11 @@ class TianyiEefGraspPlugin:
                 if needs_staged_thumb_opposition(
                     target_angles, fb["positions"] if fb else None
                 ):
-                    pre = list(plan["preshape_angles"])
-                    pre[5] = target_angles[5]
+                    pre = compute_stage1_opposition_angles(
+                        plan["preshape_angles"],
+                        target_angles,
+                        grasp_type=plan["grasp_type"],
+                    )
                     stage_res = self._send_angles(s, pre)
                     if "error" in stage_res:
                         return stage_res
