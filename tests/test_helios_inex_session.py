@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from rokae.helios import inex_session, joint_controller
 from rokae.helios.head import InexHeadSession
 from rokae.helios.inex_session import JOINT, PLAN, InexRpcError
 from rokae.helios.teach_inex import TeachSession
@@ -54,6 +55,45 @@ def test_release_matches_ids_and_requires_fresh_status(session):
         "session/release", "session/status",
     ]
     assert not session.owned
+
+
+def test_head_release_and_status_can_outlast_motion_rpc(monkeypatch):
+    clock = Mock()
+    clock.monotonic.return_value = 0
+    monkeypatch.setattr(inex_session, "time", clock)
+    socket = Mock(send_json=AsyncMock())
+    client = InexHeadSession(socket, threading.Event())
+    client.owned = True
+    received = []
+
+    async def delayed_reply(timeout):
+        request = socket.send_json.await_args.args[0]
+        method = request["method"]
+        received.append((method, timeout))
+        # A feedback frame arrives one second into each RPC. Its reply
+        # must still be read even though a normal head RPC would expire.
+        if len(received) in (1, 3):
+            clock.monotonic.return_value += 1
+            return {"method": JOINT, "params": {}}
+        return {"id": request["id"], "result": {"mine": False} if method == "session/status" else {}}
+
+    socket.receive_json = delayed_reply
+    asyncio.run(client.release_lease())
+    release = joint_controller.LEASE_RELEASE_TIMEOUT_S
+    status = joint_controller.RPC_REPLY_TIMEOUT_S
+    assert release > status > client.rpc_timeout
+    assert received == [("session/release", release), ("session/release", release - 1),
+                        ("session/status", status), ("session/status", status - 1)]
+    assert not client.owned and not client.pending
+
+
+def test_halt_does_not_queue_a_heartbeat_before_its_reply():
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(return_value={"id": 1, "result": {"status": 0}}))
+    client = InexHeadSession(socket, threading.Event())
+    client.owned = True
+    asyncio.run(client.request_halt())
+    socket.send_json.assert_awaited_once()
+    assert socket.send_json.await_args.args[0]["method"] == "robot/halt"
 
 
 def test_cancel_during_heartbeat_send_still_stops_the_reader(session):

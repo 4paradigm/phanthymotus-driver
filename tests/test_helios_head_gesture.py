@@ -169,6 +169,7 @@ def test_head_gesture_schema_requires_confirmation_only_for_motion():
     schema = HeliosHead(TEST_CONFIG).get_tool()["inputSchema"]
     motion_actions = ["nod", "shake", "scan", "reset"]
     assert schema["x-is-dangerous"] is True
+    assert schema["x-resource"] == ["head", "arm", "waist", "leg"]
     confirmation = schema["properties"]["confirm_motion"]
     assert confirmation["type"] == "boolean" and confirmation["const"] is True
     assert schema["required"] == ["action"]
@@ -548,7 +549,7 @@ def test_scan_dwell_renews_lease_until_operator_takes_over(monkeypatch):
 
 def test_halt_cannot_use_cached_idle_feedback(monkeypatch, caplog):
     clock = Mock()
-    clock.monotonic.side_effect = [0, 0.1, 2.1]
+    clock.monotonic.side_effect = [0, 0.1, 2.1, 4.1]
     monkeypatch.setattr(head, "time", clock)
     session = InexHeadSession(None, threading.Event())
     session.owned = session.motion_requested = True
@@ -557,6 +558,7 @@ def test_halt_cannot_use_cached_idle_feedback(monkeypatch, caplog):
     session.receive = AsyncMock()
     with pytest.raises(RuntimeError, match="未确认头部停止"):
         asyncio.run(session.close())
+    assert session.receive.await_count == 2
     assert "未确认头部规划器停止" in caplog.text
     assert [call.args for call in session.rpc.await_args_list] == [
         ("robot/halt", {"part": 3, "brake_level": 0}), ("session/release", {}), ("session/status", {}),
@@ -927,13 +929,25 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
     assert "failed for head_gesture_test" in log and reason in log
 
     assert "回执未获 Core 确认" in driver.dispatch("nod", {"confirm_motion": True})["error"]
-    assert driver.dispatch("info", {}) == {
-        "state": "ready", "motion_enabled": True, "completion_failed": True,
-    }
     assert driver.dispatch("stop", {}) == {"state": "idle"}
-    assert driver.dispatch("start", {}) == {"state": "ready", "motion_enabled": True}
-    assert driver.dispatch("info", {})["completion_failed"] is False
+    for mode in ("disabled", "enabled"):
+        driver.dispatch("config", {"head_control": mode})
+        for action in ("start", "info"):
+            reply = driver.dispatch(action, {})
+            assert reply["state"] == "error" and reply["completion_failed"]
+            assert "重启驱动" in reply["error"]
+    assert "回执未获 Core 确认" in driver.dispatch("reset", {"confirm_motion": True})["error"]
+    assert enabled_driver().dispatch("info", {})["completion_failed"] is False
     execute.assert_awaited_once()
+
+
+def test_lost_completion_does_not_hide_unconfirmed_stop():
+    driver = enabled_driver()
+    driver.completion_failed = True
+    driver.last_error = "未确认头部停止"
+    for action in ("start", "info"):
+        reply = driver.dispatch(action, {})
+        assert driver.last_error in reply["error"] and "重启驱动" in reply["error"]
 
 
 def test_long_motion_does_not_add_another_mcp_timeout(monkeypatch):
@@ -948,6 +962,8 @@ def test_long_motion_does_not_add_another_mcp_timeout(monkeypatch):
     action_id.response_written.wait.assert_called_once_with(0)
     schema = driver.get_tool()["inputSchema"]
     assert head.MAX_SEQUENCE_SECONDS == 52
+    assert head.HALT_CONFIRM_S == 4
+    assert head.CLEANUP_RESERVE_S == 39  # halt, confirmation, release/status, socket close, ACP
     assert schema["x-completion"]["timeout"] == head.MAX_SEQUENCE_SECONDS + head.CLEANUP_RESERVE_S
 
 

@@ -16,6 +16,7 @@ from common.vendor_runtime import action_schema, tool
 from .arm_teach import core_tls_context
 from .feedback import validate_url
 from .inex_session import ESTOP, JOINT, PLAN, SYSTEM, TOPICS, InexRpcError, InexSocketSession
+from .joint_controller import LEASE_RELEASE_TIMEOUT_S, RPC_REPLY_TIMEOUT_S
 
 
 GROUPS = {"waist": ("body", 4), "head": ("head", 2),
@@ -38,19 +39,22 @@ HEAD_YAW_AMPLITUDE_MAX_DEG = min(-HEAD_MODEL_LIMITS_DEG[0][0], HEAD_MODEL_LIMITS
 # head_joint_max_vel_deg_s in the Helios-2.1 iNex motion configuration.
 HEAD_PTP_MAX_SPEED_DEG_S = 25.0
 HEAD_PTP_MIN_SPEED_DEG_S = HEAD_PTP_MAX_SPEED_DEG_S / 100  # iNex HMI minimum: 1%.
-# Driver scheduling estimates, not measured firmware deadlines. Keep 13 s
-# of Core's 65 s for halt, release, status, planner confirmation
-# and ACP retries. Socket close and scheduling delays are not guaranteed.
-ACP_TIMEOUT_SECONDS = 65
+# Keep the motion budget independent of the time needed to clean up.
+MAX_SEQUENCE_SECONDS = 52
 RPC_TIMEOUT_S = 0.45
-HALT_CONFIRM_S = 2.0  # Same observation window as joint_controller.START_READY_TIMEOUT_S.
+# Match the post-halt observation window in joint_controller.InexSession._stop.
+# The head checks fresh planner and joint feedback. Physical stop time is unverified.
+HALT_CONFIRM_S = 4.0
+SOCKET_CLOSE_RESERVE_S = 10  # aiohttp default WebSocket close timeout
 ACP_ATTEMPTS = 3
 ACP_REQUEST_S = 3
 ACP_BACKOFF_S = 0.3
-# 3 * 0.45 + 2.0 + 3 * 3 + 2 * 0.3 = 12.95 s, rounded up to 13 s.
-CLEANUP_RESERVE_S = math.ceil(3 * RPC_TIMEOUT_S + HALT_CONFIRM_S
-                              + ACP_ATTEMPTS * ACP_REQUEST_S + (ACP_ATTEMPTS - 1) * ACP_BACKOFF_S)
-MAX_SEQUENCE_SECONDS = ACP_TIMEOUT_SECONDS - CLEANUP_RESERVE_S
+CLEANUP_RESERVE_S = math.ceil(
+    RPC_TIMEOUT_S + HALT_CONFIRM_S + LEASE_RELEASE_TIMEOUT_S + RPC_REPLY_TIMEOUT_S
+    + SOCKET_CLOSE_RESERVE_S + ACP_ATTEMPTS * ACP_REQUEST_S + (ACP_ATTEMPTS - 1) * ACP_BACKOFF_S
+)
+ACP_TIMEOUT_SECONDS = MAX_SEQUENCE_SECONDS + CLEANUP_RESERVE_S
+COMPLETION_ERROR = "上次动作回执未获 Core 确认，请检查 Core 连接并重启驱动"
 # Give a delayed MCP write about one ACP retry window (9.6 s rounded
 # up) from worker start. It must not add 10 s after a full sequence.
 MCP_RESPONSE_TIMEOUT_SECONDS = 10.0
@@ -161,6 +165,8 @@ async def notify_completion(action_id, status, result, *, core_url, context):
 
 class InexHeadSession(InexSocketSession):
     rpc_timeout = RPC_TIMEOUT_S
+    release_timeout = LEASE_RELEASE_TIMEOUT_S
+    release_status_timeout = RPC_REPLY_TIMEOUT_S
 
     def __init__(self, socket, cancelled):
         super().__init__(socket, HEAD_MOTION_PART)
@@ -174,9 +180,9 @@ class InexHeadSession(InexSocketSession):
             raise RuntimeError("iNex 控制权已转移，未确认头部停止，请立即在 HMI 核对头部状态")
         raise RuntimeError("iNex 控制权已转移，请在 HMI 核对头部状态")
 
-    async def receive(self, timeout, *, renew=True):
+    async def receive(self, timeout):
         # One socket reader, even while a slow power-on RPC is in flight.
-        if renew and self.owned and time.monotonic() >= self.next_beat:
+        if self.owned and time.monotonic() >= self.next_beat:
             await self.renew_lease()
             return
         try:
@@ -437,7 +443,8 @@ class HeliosHead:
             "x-is-dangerous": True,
             "x-completion": {"actions": motion_actions, "timeout": ACP_TIMEOUT_SECONDS},
             "x-hooks": {"on_interrupt_motion": {"action": "cancel"}, "on_interrupt_all": {"action": "cancel"}},
-            "x-resource": "head",
+            # The HMI grants a single lease across head, arms and waist.
+            "x-resource": ["head", "arm", "waist", "leg"],
         })
         definition = tool(self.PREFIX, "actuator", "Nod, shake, scan, recenter or cancel a head gesture.", schema)
         definition["configSchema"] = {"type": "object", "properties": {
@@ -449,15 +456,16 @@ class HeliosHead:
         return definition
 
     def dispatch(self, action, args):
-        if action == "start":
+        if action in ("start", "info"):
             with self.lock:
-                if self.cancelled is None:
-                    self.completion_failed = False
-                return {"state": "ready", "motion_enabled": self.motion_enabled}
-        if action == "info":
-            with self.lock:
-                info = {"state": "ready", "motion_enabled": self.motion_enabled,
-                        "completion_failed": self.completion_failed}
+                if self.completion_failed:
+                    error = f"{self.last_error}。{COMPLETION_ERROR}" if self.last_error else COMPLETION_ERROR
+                    return {"state": "error", "motion_enabled": self.motion_enabled,
+                            "completion_failed": True, "error": error}
+                info = {"state": "ready", "motion_enabled": self.motion_enabled}
+                if action == "start":
+                    return info
+                info["completion_failed"] = False
                 if self.cancelled is not None:
                     info.update(state="stopping" if self.cancelled.is_set() else "running",
                                 action_id=self.active_id)
@@ -506,7 +514,7 @@ class HeliosHead:
             if not self.motion_enabled:
                 return {"error": "请在 Motus 卡片设置中启用 iNex 头部控制"}
             if self.completion_failed:
-                return {"error": "上次动作回执未获 Core 确认，请检查 Core 连接并重启驱动"}
+                return {"error": COMPLETION_ERROR}
             if self.cancelled is not None:
                 return {"error": "Head action already running"}
             try:

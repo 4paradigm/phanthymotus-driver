@@ -43,6 +43,9 @@ class InexSocketSession:
     """Subclasses own socket lifetime, renewal cadence and motion-specific checks."""
 
     rpc_timeout = 3.0
+    # None keeps the teaching client's normal RPC deadline.
+    release_timeout = None
+    release_status_timeout = None
 
     def __init__(self, socket, part):
         self.socket = socket
@@ -65,7 +68,11 @@ class InexSocketSession:
     def fresh(self, topics, since):
         return all(topic in self.state and self.state[topic][0] >= since for topic in topics)
 
-    async def receive(self, timeout, *, renew=True):
+    async def receive(self, timeout):
+        """Poll feedback, allowing a subclass to renew control between frames."""
+        await self._receive_frame(timeout)
+
+    async def _receive_frame(self, timeout):
         if timeout <= 0:
             raise TimeoutError("waiting for iNex reply or feedback")
         message = await self.socket.receive_json(timeout=timeout)
@@ -111,13 +118,15 @@ class InexSocketSession:
             await asyncio.gather(writer, return_exceptions=True)
             raise
         self.pending[request_id] = None
-        renew = not method.startswith("session/") and method != "robot/halt"
+        # Session RPCs cannot recursively renew the lease. Never delay a
+        # halt reply behind a heartbeat either.
+        receive = self._receive_frame if method.startswith("session/") or method == "robot/halt" else self.receive
         try:
             while self.pending[request_id] is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(f"iNex timeout during {method}")
-                await self.receive(remaining, renew=renew)
+                await receive(remaining)
                 if check_feedback is not None:
                     check_feedback()
             return checked_result(method, self.pending[request_id])
@@ -152,8 +161,8 @@ class InexSocketSession:
         # An expected control notification may precede the release reply.
         # Disconnect alone can leave an orphaned lease on the HMI.
         self.owned = False
-        await self.rpc("session/release", {})
-        status = await self.rpc("session/status", {})
+        await self.rpc("session/release", {}, timeout=self.release_timeout)
+        status = await self.rpc("session/status", {}, timeout=self.release_status_timeout)
         if status.get("mine") is not False:
             raise RuntimeError("cannot confirm iNex control lease was released")
 
