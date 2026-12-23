@@ -490,12 +490,19 @@ class M20Nodes:
     def motion_summary(self):
         with self.lock:
             info = self.values.get("motion_info", {})
+            received_at = self._received_at.get("motion_info")
         data = info.get("data", {}) if isinstance(info, dict) else {}
+        age_s = None if received_at is None else max(0.0, time.monotonic() - received_at)
         return {
             "state": data.get("motion_state", {}).get("state"),
             "gait": data.get("gait_state", {}).get("gait"),
             "vel_x": data.get("vel_x"), "vel_y": data.get("vel_y"), "vel_yaw": data.get("vel_yaw"),
+            "age_s": age_s,
         }
+
+    def motion_active(self):
+        with self._motion_condition:
+            return self._motion_command is not None
 
     def snapshot(self):
         errors = self.core.errors()
@@ -739,7 +746,7 @@ class M20ChargePlugin:
 LIGHT_SWITCHES = {"off": False, "on": True}
 
 
-def _light_reply(reply: object) -> dict:
+def _native_reply(reply: object) -> dict:
     """Preserve the native envelope. Only explicit zero ErrorCode acknowledges."""
     if not isinstance(reply, dict):
         return {"state": "invalid_reply"}
@@ -765,17 +772,20 @@ def _light_reply(reply: object) -> dict:
     return {**result, "state": "acknowledged"}
 
 
-def _send_lights(native, front: bool, rear: bool) -> dict:
+def _send_native_command(native, message_type: int, command: int, items: dict | None = None) -> dict:
     try:
-        reply = native.request(1101, 2, {"Front": int(front), "Back": int(rear)})
+        reply = native.request(message_type, command, items)
     except TimeoutError:
-        result = {"state": "unconfirmed", "reason": "reply_timeout"}
+        return {"state": "unconfirmed", "reason": "reply_timeout"}
     except OSError:
-        result = {"state": "unconfirmed", "reason": "transport_error"}
+        return {"state": "unconfirmed", "reason": "transport_error"}
     except ValueError:
-        result = {"state": "invalid_reply"}
-    else:
-        result = _light_reply(reply)
+        return {"state": "invalid_reply"}
+    return _native_reply(reply)
+
+
+def _send_lights(native, front: bool, rear: bool) -> dict:
+    result = _send_native_command(native, 1101, 2, {"Front": int(front), "Back": int(rear)})
     return {
         **result,
         "requested_front": front,
@@ -825,36 +835,105 @@ class M20LightsPlugin:
         return _send_lights(self.nodes.native, LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear])
 
 
-class M20DevicePlugin:
-    def __init__(self, nodes): self.nodes = nodes
+class M20HibernatePlugin:
+    ACTIONS = {
+        "hibernate": ([], "进入休眠（机器人须已静止趴下并退出导航模式）"),
+        "wake": ([], "唤醒机器人"),
+    }
+
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self._command_lock = threading.Lock()
+
     def get_tool(self):
-        return tool("device", "actuator", "山猫 M20 使用模式和休眠管理", action_schema(
-            {
-                "mode": (["mode"], "切换常规、导航或辅助模式"),
-                "sleep": ([], "进入休眠；仅趴下且处于常规/辅助模式时允许"),
-                "wake": ([], "退出休眠"),
-                "auto_sleep": (["enabled"], "配置 5 到 30 分钟自动休眠"),
-                "sleep_status": ([], "查询休眠状态"),
-            },
-            {
-                "mode": {"type": "string", "enum": ["normal", "navigation", "assist"]},
-                "enabled": {"type": "boolean"}, "minutes": {"type": "integer", "minimum": 5, "maximum": 30},
-            },
-        ))
+        schema = action_schema(self.ACTIONS, {})
+        schema["x-is-dangerous"] = True
+        schema["x-resource"] = "base"
+        return tool("hibernation", "actuator", "山猫 M20 休眠和唤醒", schema)
+
     def start(self): pass
     def stop(self): pass
+
+    def _hibernate_blocker(self):
+        if self.nodes.motion_active():
+            return "chassis_motion_active", "请先停止底盘运动。"
+        motion = self.nodes.motion_summary()
+        age = motion.get("age_s")
+        if (motion.get("state") != MOTION_STATES["lie"] or type(age) not in (int, float)
+                or not 0 <= age <= STREAM_STALE_AFTER_S):
+            return "fresh_lying_feedback_required", "请确认机器人已趴下，并等待最新运动反馈。"
+        speeds = [motion.get(key) for key in ("vel_x", "vel_y", "vel_yaw")]
+        if not all(type(speed) in (int, float) and math.isfinite(speed) for speed in speeds):
+            return "invalid_velocity", "运动速度反馈不完整，无法确认静止。"
+        if any(abs(speed) > 0.05 for speed in speeds):
+            return "robot_moving", "请等待机器人完全静止。"
+        return None
+
+    def _navigation_idle(self):
+        result = _send_native_command(self.nodes.native, 1007, 1)
+        if result["state"] == "rejected":
+            code = result["vendor_error_code"]
+            if code not in (0x2300, 0x2302, "8960", "8962", "0x2300", "0x2302"):
+                return False
+        elif result["state"] != "acknowledged":
+            return False
+        items = result["PatrolDevice"].get("Items")
+        status = items.get("Status") if isinstance(items, dict) else None
+        return type(status) is int and status in (0, 4)
+
+    def _read_sleep(self):
+        status = _send_native_command(self.nodes.native, 1101, 7)
+        if status["state"] != "acknowledged" and not (
+            status["state"] == "unconfirmed" and status.get("reason") == "missing_result"
+        ):
+            return None
+        items = status["PatrolDevice"].get("Items")
+        if not isinstance(items, dict):
+            return None
+        code = items.get("Code", 0)
+        if type(code) not in (int, str) or code not in (0, "0", "0x0000"):
+            return None
+        sleep = items.get("Sleep")
+        if type(sleep) is bool or (type(sleep) is int and sleep in (0, 1)):
+            return bool(sleep)
+        return None
+
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
-        if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
-        if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
-        if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
-        if action == "sleep_status": return self.nodes.native.request(1101, 7)
-        if action != "auto_sleep":
-            raise ValueError(f"Unsupported device action: {action}")
-        items = {"Auto": bool(args["enabled"])}
-        if items["Auto"]: items.update({"Sleep": False, "Time": int(args.get("minutes", 5))})
-        return self.nodes.native.request(1101, 6, items)
+        if action not in self.ACTIONS:
+            raise ValueError(f"Unsupported hibernation action: {action}")
+        sleep = action == "hibernate"
+        with self._command_lock:
+            if self.nodes.native.enabled is False:
+                return {"state": "disabled", "physical_state_confirmed": False}
+            if sleep:
+                blocker = self._hibernate_blocker()
+                if blocker is None and self.nodes.is_pro:
+                    if not self._navigation_idle():
+                        blocker = ("navigation_not_idle", "请先确认导航任务已经结束。")
+                    else:
+                        blocker = self._hibernate_blocker()
+                if blocker:
+                    reason, message = blocker
+                    return {"state": "precondition_failed", "reason": reason, "message": message,
+                            "physical_state_confirmed": False}
+
+            result = _send_native_command(self.nodes.native, 1101, 6, {"Sleep": sleep})
+            if result["state"] in ("disabled", "rejected"):
+                return {**result, "requested_sleep": sleep, "physical_state_confirmed": False}
+
+            # The write acknowledgement does not establish the physical state.
+            observed = self._read_sleep()
+            confirmed = observed is sleep
+            return {
+                **result,
+                "state": "confirmed" if confirmed else result["state"],
+                "write_state": result["state"],
+                "requested_sleep": sleep,
+                "sleep": observed,
+                "physical_state_confirmed": confirmed,
+            }
 
 
 class M20ProNavigationPlugin:
@@ -882,7 +961,7 @@ def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
+    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20HibernatePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
         if config.get("battery", {}).get("enabled", True) is True:

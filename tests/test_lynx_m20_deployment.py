@@ -124,8 +124,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
-        removed = {"motion_info", "errors", "capabilities", "ros_graph"}
+        removed = {"motion_info", "errors", "capabilities", "ros_graph", "device", "loco"}
         self.assertTrue(expected.isdisjoint(removed))
+        self.assertIn("hibernation", expected)
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),

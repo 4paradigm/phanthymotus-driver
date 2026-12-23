@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -348,15 +348,121 @@ class LynxM20ContractTests(unittest.TestCase):
         worker.join(1)
         self.assertEqual(1, len(client._udp.sent))
 
-    def test_device_commands_use_documented_native_protocol(self):
+    def test_light_commands_use_documented_native_protocol(self):
         nodes = FakeNodes()
         lights = m20.M20LightsPlugin(nodes).dispatch("lights", {"front": "on", "rear": "off"})
         self.assertEqual((1101, 2, {"Front": 1, "Back": 0}), (lights["type"], lights["command"], lights["items"]))
-        plugin = m20.M20DevicePlugin(nodes)
-        mode = plugin.dispatch("mode", {"mode": "assist"})
-        self.assertEqual({"Mode": 2}, mode["items"])
-        sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10})
-        self.assertEqual({"Auto": True, "Sleep": False, "Time": 10}, sleep["items"])
+
+    def test_hibernation_only_exposes_two_explicit_actions(self):
+        from common.vendor_runtime import DriverBundle
+
+        nodes = Mock(is_pro=False)
+        nodes.native.enabled = True
+        nodes.motion_active.return_value = False
+        nodes.motion_summary.return_value = {"state": 4, "age_s": 0.1, "vel_x": 0., "vel_y": 0., "vel_yaw": 0.}
+        bundle = DriverBundle([m20.M20HibernatePlugin(nodes)])
+        definition, = bundle.get_all_tools()
+        self.assertEqual(("hibernation", "actuator"), (definition["name"], definition["type"]))
+        schema = definition["inputSchema"]
+        self.assertEqual(["action"], list(schema["properties"]))
+        self.assertEqual(["action"], schema["required"])
+        self.assertEqual(["hibernate", "wake"], schema["properties"]["action"]["enum"])
+        self.assertEqual({"hibernate", "wake"}, set(schema["x-action-params"]))
+        self.assertTrue(all(not item["params"] for item in schema["x-action-params"].values()))
+        self.assertIs(True, schema["x-is-dangerous"])
+        self.assertEqual("base", schema["x-resource"])
+
+        with self.assertRaises(ValueError):
+            bundle.dispatch("hibernation", {})
+        for action in ("sleep", "mode", "auto_sleep", "sleep_status", "check"):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                bundle.dispatch("hibernation", {"action": action})
+        nodes.native.request.assert_not_called()
+
+        for action, sleep in (("hibernate", True), ("wake", False)):
+            with self.subTest(action=action):
+                nodes.native.request.reset_mock()
+                nodes.native.request.side_effect = [
+                    {"PatrolDevice": {"Items": {"ErrorCode": 0}}},
+                    {"PatrolDevice": {"Items": {"Sleep": int(sleep), "Code": "0x0000"}}},
+                ]
+                result = bundle.dispatch("hibernation", {"action": action})
+                self.assertEqual([call(1101, 6, {"Sleep": sleep}), call(1101, 7, None)], nodes.native.request.call_args_list)
+                self.assertEqual(("confirmed", "acknowledged", sleep, True),
+                                 (result["state"], result["write_state"], result["sleep"], result["physical_state_confirmed"]))
+
+    def test_hibernate_rejects_unsafe_motion_and_pro_navigation(self):
+        nodes = Mock(is_pro=False)
+        nodes.native.enabled = True
+        motion = {"state": 4, "age_s": 0.1, "vel_x": 0., "vel_y": 0., "vel_yaw": 0.}
+        nodes.motion_summary.return_value = motion
+        plugin = m20.M20HibernatePlugin(nodes)
+
+        nodes.motion_active.return_value = True
+        self.assertEqual("chassis_motion_active", plugin.dispatch("hibernate", {})["reason"])
+        nodes.motion_active.return_value = False
+        for changes, reason in (
+            ({"age_s": 4}, "fresh_lying_feedback_required"),
+            ({"state": 17}, "fresh_lying_feedback_required"),
+            ({"vel_x": 0.2}, "robot_moving"),
+            ({"vel_yaw": None}, "invalid_velocity"),
+        ):
+            with self.subTest(changes=changes):
+                nodes.motion_summary.return_value = {**motion, **changes}
+                result = plugin.dispatch("hibernate", {})
+                self.assertEqual(("precondition_failed", reason), (result["state"], result["reason"]))
+        nodes.native.request.assert_not_called()
+
+        nodes.is_pro = True
+        nodes.motion_summary.return_value = motion
+        nodes.native.request.return_value = {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 1}}}
+        self.assertEqual("navigation_not_idle", plugin.dispatch("hibernate", {})["reason"])
+        nodes.native.request.assert_called_once_with(1007, 1, None)
+
+        nodes.native.request.reset_mock()
+        nodes.native.request.side_effect = [
+            {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 0}}},
+            {"PatrolDevice": {"Items": {"ErrorCode": 0}}},
+            {"PatrolDevice": {"Items": {"Sleep": True}}},
+        ]
+        self.assertEqual("confirmed", plugin.dispatch("hibernate", {})["state"])
+        self.assertEqual([call(1007, 1, None), call(1101, 6, {"Sleep": True}), call(1101, 7, None)],
+                         nodes.native.request.call_args_list)
+
+    def test_wake_reports_write_errors_and_incomplete_readback(self):
+        nodes = Mock(is_pro=True)
+        nodes.native.enabled = True
+        plugin = m20.M20HibernatePlugin(nodes)
+        ack = {"PatrolDevice": {"Items": {"ErrorCode": 0}}}
+        for readback in (
+            {"PatrolDevice": {"Items": {"Sleep": True}}},
+            {"PatrolDevice": {"Items": {"Sleep": False, "Code": 1}}},
+            {"PatrolDevice": {"Items": {"Sleep": "false"}}},
+            TimeoutError(),
+        ):
+            with self.subTest(readback=readback):
+                nodes.native.request.side_effect = [ack, readback]
+                result = plugin.dispatch("wake", {})
+                self.assertEqual("acknowledged", result["state"])
+                self.assertFalse(result["physical_state_confirmed"])
+        nodes.motion_active.assert_not_called()
+        nodes.motion_summary.assert_not_called()
+
+        nodes.native.request.side_effect = [TimeoutError(), {"PatrolDevice": {"Items": {"Sleep": False}}}]
+        result = plugin.dispatch("wake", {})
+        self.assertEqual(("confirmed", "unconfirmed", True),
+                         (result["state"], result["write_state"], result["physical_state_confirmed"]))
+
+        nodes.native.request.reset_mock()
+        nodes.native.request.side_effect = [{"PatrolDevice": {"Items": {"ErrorCode": 7}}}]
+        result = plugin.dispatch("wake", {})
+        self.assertEqual(("rejected", 7, False), (result["state"], result["vendor_error_code"], result["physical_state_confirmed"]))
+        nodes.native.request.assert_called_once_with(1101, 6, {"Sleep": False})
+
+        nodes.native.request.reset_mock()
+        nodes.native.enabled = False
+        self.assertEqual("disabled", plugin.dispatch("wake", {})["state"])
+        nodes.native.request.assert_not_called()
 
     def test_all_card_lifecycle_dispatch_is_separate_from_business_commands(self):
         from unittest.mock import Mock
@@ -370,7 +476,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
                    m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
-                   m20.M20DevicePlugin(nodes), m20.M20LightsPlugin(nodes),
+                   m20.M20HibernatePlugin(nodes), m20.M20LightsPlugin(nodes),
                    m20.M20ProNavigationPlugin(nodes)]
         bundle = DriverBundle(plugins)
         for definition in bundle.get_all_tools():
@@ -407,9 +513,9 @@ class LynxM20ContractTests(unittest.TestCase):
             plugin.dispatch("unknown", {})
         nodes.native.request.assert_not_called()
 
-    def test_unknown_device_and_navigation_actions_fail_without_commands(self):
+    def test_unknown_hibernation_and_navigation_actions_fail_without_commands(self):
         from unittest.mock import Mock
-        for cls in (m20.M20DevicePlugin, m20.M20LightsPlugin, m20.M20ProNavigationPlugin):
+        for cls in (m20.M20HibernatePlugin, m20.M20LightsPlugin, m20.M20ProNavigationPlugin):
             nodes = Mock()
             plugin = cls(nodes)
             with self.assertRaises(ValueError):

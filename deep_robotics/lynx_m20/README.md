@@ -43,7 +43,8 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
-- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池和温度（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
+- 休眠：独立 `hibernation` Actuator 卡片（Standard / Pro 均注册），提供 `hibernate` 与 `wake` 两项操作，详见下文 [休眠](#休眠)。
+- 设备状态：16 关节反馈、双电池和温度。
 - `imu` 将 `/IMU` 的姿态、角速度和线加速度等字段以 `data/json` 发布到 `/<ns>/lynx_m20/imu`。
 - **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
@@ -121,9 +122,19 @@ missing result), `invalid_reply`, or `disabled` (when `basic_server.enabled` is
 calls (`start`, `info`, `stop`) return `ready`/`idle` without transmitting lamp
 commands.
 
-**Breaking change:** the `device` card no longer exposes or dispatches `lights`,
-`front`, or `rear`, and the switch values changed from booleans to `"off"`/`"on"`.
-A canvas or Solution that switched lamps through `device` fails with
-`Unsupported device action: lights` after upgrading; replace that step with the
-standalone `lights` card. See
+For a canvas or Solution that previously switched lamps through `device`, use
+the standalone `lights` card with `"off"`/`"on"` switch values. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## 休眠
+
+在 Standard / Pro 的画布中添加 `hibernation` 执行卡，无需连线或配置额外参数。
+通过 `config.yaml` 的 `basic_server` 连接机器人控制服务。
+
+- `hibernate`：先通过运动卡停止底盘、执行趴下，退出导航模式，确认现场安全后执行。驱动使用新鲜的 `/MOTION_INFO`、实测速度和速度流检查静止趴下条件；Pro 还检查导航任务空闲。通过后发送 `1101/6` 的 `{"Sleep": true}`。
+- `wake`：执行唤醒，发送 `1101/6` 的 `{"Sleep": false}`。
+
+发送休眠或唤醒指令后，驱动使用 `1101/7` 回读休眠状态，明确被拒绝的指令直接返回错误。只有回读与目标一致时才返回 `state: confirmed` 及 `physical_state_confirmed: true`；如果回读不可用或与目标不符，结果保留原始指令回执及未确认状态，需在现场核实。`start`、`stop` 和 `info` 仅用于生命周期。
+休眠与唤醒的实际效果尚待真机验证。
+
+升级后，原 `device` 卡的 `sleep` 和 `wake` 操作分别迁移为 `hibernation` 卡的 `hibernate` 和 `wake`；模式切换、自动休眠和独立休眠查询从原设备卡移除。
