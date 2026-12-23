@@ -60,6 +60,43 @@ def test_release_matches_ids_and_requires_fresh_status(session):
     assert not session.owned
 
 
+def test_cancel_during_heartbeat_send_still_stops_the_reader(session):
+    async def run():
+        reader = asyncio.current_task()
+
+        async def send(request):
+            # Cancel the reader on the same loop turn that send finishes.
+            asyncio.get_running_loop().call_soon(reader.cancel)
+
+        async def receive(timeout):
+            await asyncio.sleep(0)
+            return {"id": 1, "result": {"mine": True}}
+
+        session.socket.send_json.side_effect = send
+        session.socket.receive_json.side_effect = receive
+        await session.rpc("session/heartbeat", {})
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(run())
+    assert not session.pending
+
+
+def test_send_timeout_cleans_up_the_writer(session):
+    stopped = asyncio.Event()
+
+    async def blocked(request):
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    session.socket.send_json.side_effect = blocked
+    with pytest.raises(TimeoutError, match="send timeout during session/heartbeat"):
+        asyncio.run(session.rpc("session/heartbeat", {}, timeout=0.01))
+    assert stopped.is_set() and not session.pending
+    session.socket.receive_json.assert_not_called()
+
+
 def test_takeover_blocks_halt_and_release(session):
     session.socket.receive_json.return_value = {"method": "session/control", "params": {"mine": False}}
     with pytest.raises(RuntimeError):

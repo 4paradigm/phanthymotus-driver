@@ -98,10 +98,18 @@ class InexSocketSession:
         request_id = self.serial
         deadline = time.monotonic() + timeout
         request = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        # On Python 3.10 wait_for can swallow cancellation if the send
+        # finishes in the same turn. The servo reader must exit before halt.
+        writer = asyncio.create_task(self.socket.send_json(request))
         try:
-            await asyncio.wait_for(self.socket.send_json(request), min(timeout, 1.0))
-        except asyncio.TimeoutError as exc:
-            raise TimeoutError(f"iNex send timeout during {method}") from exc
+            done, _ = await asyncio.wait({writer}, timeout=min(timeout, 1.0))
+            if not done:
+                raise TimeoutError(f"iNex send timeout during {method}")
+            writer.result()
+        except (asyncio.CancelledError, TimeoutError):
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
+            raise
         self.pending[request_id] = None
         renew = not method.startswith("session/") and method != "robot/halt"
         try:
