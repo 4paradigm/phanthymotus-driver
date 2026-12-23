@@ -82,7 +82,7 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 | `work_time` | iNex 控制服务连续运行时间，单位为秒。每 10 秒只读查询 `system/uptime`，按整数请求 ID 匹配回复，读取 `result.system_uptime_s`。两次查询间按接收后经过的时间递增。回复无效、断连或连续 30 秒无有效回复时返回 `null` |
 | `state` | `online` 表示有有效急停状态且未触发。`estop_active` 表示 iNex 报告整体急停，包含未归入前两个来源的触发。其他值表示等待、失联、数据过期、无效或停止 |
 
-急停和上电状态流各自检查数据新鲜度。超过 `config.yaml` 中的 `estop_stale_timeout_s`（默认 3 秒）未收到有效消息时，清空对应值并重连。`state` 只反映急停流，`work_time` 为 `null` 表示运行时间不可用。硬件与软件来源位来自 iNex 组件，非零掩码尚未实机对照，详见[验证记录](VALIDATION.md#estop)。底盘控制器状态由其独立接口提供。
+急停和上电状态流各自检查数据新鲜度。超过 `config.yaml` 中的 `estop_stale_timeout_s`（默认 1 秒，约 10 个实测平均周期）未收到有效消息时，清空对应值并重连。`state` 只反映急停流，`work_time` 为 `null` 表示运行时间不可用。硬件与软件来源位来自 iNex 组件，非零掩码尚未实机对照，详见[验证记录](VALIDATION.md#estop)。底盘控制器状态由其独立接口提供。
 
 ### 里程计
 

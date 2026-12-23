@@ -79,7 +79,7 @@ class HeliosEstop:
             "connect_timeout_s": config.get("connect_timeout_s", 3),
             "reconnect_delay_s": config.get("reconnect_delay_s", 1),
         }
-        self._stale_timeout = config.get("estop_stale_timeout_s", 3)
+        self._stale_timeout = config.get("estop_stale_timeout_s", 1.0)
         self._ros2 = ros2
         self._lock = threading.RLock()
         self._running = False
@@ -92,7 +92,8 @@ class HeliosEstop:
         self._clients = clients or self._new_clients(self._state_url)
 
     def _new_clients(self, url):
-        # Each source must expire and reconnect even if the others keep sending.
+        # SharedStreamFeedback expires each view, but any healthy topic keeps
+        # its socket alive. A silent estop subscription must reconnect on its own.
         return (
             self._new_subscription(url, SOURCE_TOPIC, parse_estop, "estop"),
             self._new_subscription(url, POWER_TOPIC, parse_power, "power"),
@@ -116,15 +117,16 @@ class HeliosEstop:
         with self._lock:
             if url == self._state_url:
                 return
-            replacements = self._new_clients(url)
-            for client in self._clients:
-                client.stop()
-            self._clients = replacements
+            previous = self._clients
+            self._clients = self._new_clients(url)
             self._state_url = url
             if self._running:
                 for client in self._clients:
                     client.start()
                 self._publish(force=True)
+        # The ROS executor must be able to publish while old sockets shut down.
+        for client in previous:
+            client.stop()
 
     def get_tools(self):
         return [tool(
@@ -212,7 +214,7 @@ class HeliosEstop:
         if action in ("estop", "read"):
             return {"data": self.payload(), "topic_out": self._topics}
         if action in ("start", "config"):
-            if "state_url" in args:
+            if args.get("state_url") not in (None, ""):
                 raise ValueError("Configure the shared state_url on the joints card")
             if action == "start":
                 self.start()

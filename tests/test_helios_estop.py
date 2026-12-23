@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -133,6 +134,33 @@ def test_estop_canvas_stop_releases_ros_resources_and_can_restart(monkeypatch):
     second_node.destroy_node.assert_called_once_with()
 
 
+def test_estop_timer_can_publish_while_old_endpoint_stops():
+    stopping, release = threading.Event(), threading.Event()
+    old = Mock()
+
+    def slow_stop():
+        stopping.set()
+        release.wait(5)
+
+    old.stop.side_effect = slow_stop
+    card = HeliosEstop({}, clients=(old, Mock(), Mock()))
+    card._publisher = Mock()
+    card._message_type = SimpleNamespace
+    switch = threading.Thread(target=card.configure_state_url, args=("ws://localhost/next",))
+    switch.start()
+    try:
+        assert stopping.wait(2)
+        timer = threading.Thread(target=card._publish)
+        timer.start()
+        timer.join(1)
+        assert not timer.is_alive()
+        payload = json.loads(card._publisher.publish.call_args.args[0].data)
+        assert payload["is_estop"] is None
+    finally:
+        release.set()
+        switch.join(2)
+
+
 @pytest.mark.parametrize("use_env_override", [False, True])
 def test_estop_shared_state_url_switches_all_sources(monkeypatch, use_env_override):
     async def scenario():
@@ -210,6 +238,8 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch, use_env_overri
             await expect_source("primary", "alternate", False, 120)
 
             for action in ("start", "config"):
+                for empty in (None, ""):
+                    await dispatch(action, state_url=empty)
                 with pytest.raises(ValueError, match="shared state_url on the joints card"):
                     await dispatch(action, state_url=alternate)
             await expect_source("primary", "alternate", False, 120)
@@ -340,8 +370,17 @@ def test_estop_stream_clears_state_until_new_valid_sample_after_reconnect(monkey
             assert read()["is_remote_estop"] is None
             await send(ws, 0)
             await wait_for(lambda: read()["is_remote_estop"] is False)
-            await asyncio.wait_for(estop_sockets.get(), 3)
+            # A healthy power stream must not prevent a silent estop subscription
+            # from reconnecting, or be dropped when that connection is renewed.
+            async def wait_for_estop_reconnect():
+                while estop_sockets.empty():
+                    await power_socket.send_json({"method": "robot/system_status",
+                                                  "params": {"powered_mask": 1}})
+                    await asyncio.sleep(0.1)
+
+            await asyncio.wait_for(wait_for_estop_reconnect(), 3)
             assert read()["is_remote_estop"] is None
+            assert read()["is_power_on"] is True
         finally:
             await asyncio.to_thread(card.stop)
             await runner.cleanup()
