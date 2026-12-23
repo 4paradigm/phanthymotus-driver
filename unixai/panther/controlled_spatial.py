@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import threading
 import time
@@ -118,11 +119,17 @@ class ControlledSpatialPlugin:
         'start_mapping': ['map_name'], 'stop_mapping': [],
         'list_maps': [], 'load_map': ['map_name'], 'unload_map': [], 'delete_map': ['map_name'],
         'tag_place': ['name', 'description'], 'untag_place': ['name'], 'list_tags': [],
-        'navigate_to_tag': ['tag_name'], 'navigate_to_pose': ['x', 'y', 'yaw'],
+        'navigate_to_tag': ['tag_name', 'speed'], 'navigate_to_pose': ['x', 'y', 'yaw', 'speed'],
         'stop_nav': [], 'get_pose': [],
     }
 
     def __init__(self, config, namespace, executor):
+        self.max_speed = float(config.get('navigation_max_speed_mps', 0.4))
+        self.approach_speed = float(config.get('approach_speed_mps', 0.15))
+        self.approach_distance = float(config.get('approach_distance_m', 1.0))
+        if (not all(math.isfinite(v) for v in (self.max_speed, self.approach_speed, self.approach_distance))
+                or not 0.1 <= self.approach_speed <= self.max_speed or self.approach_distance < 0):
+            raise ValueError('Invalid navigation speed settings')
         self.config = config
         self.namespace = namespace
         self.executor = executor
@@ -130,6 +137,9 @@ class ControlledSpatialPlugin:
         self.root.mkdir(parents=True, exist_ok=True)
         self.store = SpatialStore(config.get('native_slam_db_path', '/opt/phanthy-motus/data/controlled_spatial.db'))
         self.vendor_dir = Path(config.get('vendor_map_dir', '/home/unix_ai/map_dir'))
+        self.host_socket = Path(config.get(
+            'localization_manager_socket',
+            '/opt/phanthy-motus/data/localization_control/control.sock'))
         self.lock = threading.RLock()
         self.operations = threading.Lock()
         self.node = None
@@ -163,11 +173,15 @@ class ControlledSpatialPlugin:
         self.last_error = ''
         self.stop_generation = 0
         self.base_device = None
+        self.speed_limit_pub = None
 
     def get_tool(self):
         props = {'action': {'type': 'string', 'enum': list(self.ACTION_PARAMS)},
                  **{key: {'type': 'string'} for key in ('map_name', 'name', 'tag_name', 'description')},
-                 **{key: {'type': 'number'} for key in ('x', 'y', 'yaw')}}
+                 **{key: {'type': 'number'} for key in ('x', 'y', 'yaw')},
+                 'speed': {'type': 'number', 'minimum': 0.1, 'maximum': self.max_speed,
+                           'description': (f'Optional speed in m/s (defaults to {self.max_speed:g}; '
+                                           'slows when approaching the goal)')}}
         return {'name': 'controlled_spatial', 'type': 'actuator', 'multiInstance': False,
                 'description': 'Panther controlled SLAM: map manually and tag places. Load a map by name from its saved mapping start position and heading, then unload it before deleting it. Navigation yaw is in radians.',
                 'inputSchema': {'type': 'object', 'properties': props, 'required': ['action'],
@@ -195,6 +209,7 @@ class ControlledSpatialPlugin:
         from nav_msgs.msg import OccupancyGrid
         from sensor_msgs.msg import LaserScan
         from nav2_msgs.action import NavigateToPose
+        from nav2_msgs.msg import SpeedLimit
         from tf2_ros import Buffer, TransformListener
         from std_srvs.srv import Trigger, SetBool
         from unix_msgs.srv import SaveMap, LoadMap, DeleteMap, GetMapList
@@ -248,6 +263,8 @@ class ControlledSpatialPlugin:
             self.services['navigator_state'] = self.node.create_client(
                 GetState, navigator_state_service, callback_group=group)
         self.node.create_timer(0.5, while_active(self._watchdog), callback_group=group)
+        self.speed_limit_pub = self.node.create_publisher(SpeedLimit, '/speed_limit', 10)
+        self.node.create_timer(0.2, while_active(self._publish_speed_limit), callback_group=group)
         self.node.create_timer(0.1, while_active(self._tf_pose), callback_group=group)
         self.executor.add_node(self.node)
 
@@ -291,7 +308,7 @@ class ControlledSpatialPlugin:
                 self.client.destroy()
         finally:
             node.destroy_node()
-            self.client = self.scan_relay = self.initial_pose_pub = None
+            self.client = self.scan_relay = self.initial_pose_pub = self.speed_limit_pub = None
             self.tf_listener = self.tf_buffer = None
             self.services = {}
         # The map display and later starts still share the persistent store.
@@ -412,6 +429,37 @@ class ControlledSpatialPlugin:
             raise RuntimeError(response.message or name + ' failed')
         return response
 
+    def _host_managed(self):
+        return self.host_socket.is_socket()
+
+    def _host_mode(self, action, map_name=None):
+        request = {'action': action} if map_name is None else {'action': action, 'map_name': map_name}
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(45)
+                client.connect(str(self.host_socket))
+                client.sendall((json.dumps(request) + '\n').encode('utf-8'))
+                with client.makefile('rb') as stream:
+                    response = stream.readline()
+        except OSError as exc:
+            raise RuntimeError(f'Host localization manager unavailable: {exc}') from exc
+        if not response:
+            raise RuntimeError('Host localization manager returned an empty response')
+        try:
+            result = json.loads(response.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError(f'Host localization manager returned invalid JSON: {exc}') from exc
+        if not isinstance(result, dict) or result.get('ok') is not True:
+            detail = result.get('error') if isinstance(result, dict) else None
+            raise RuntimeError(detail or f'Host localization mode {action!r} failed')
+        return result
+
+    def _vendor_files(self, name):
+        if not self.vendor_dir.is_dir():
+            return []
+        return [p for p in self.vendor_dir.glob(name + '*')
+                if p.name == name or p.name.startswith(name + '.')]
+
     def current_pose(self):
         with self.lock:
             if (self.pose is None or time.monotonic() - self.pose_received > 3
@@ -468,8 +516,8 @@ class ControlledSpatialPlugin:
         with self.lock:
             if self.nav:
                 raise RuntimeError('Stop navigation before setting the pose')
-        if not self.initial_pose_pub.get_subscription_count():
-            raise RuntimeError('No SLAM subscriber on /initialpose')
+        if not self._wait_until(lambda: self.initial_pose_pub.get_subscription_count() > 0, timeout=15):
+            raise RuntimeError('No localization subscriber on /initialpose')
         message = self.initial_pose_type()
         stamp = self.node.get_clock().now()
         message.header.frame_id = 'map'
@@ -490,7 +538,7 @@ class ControlledSpatialPlugin:
 
         # Check the live base-frame TF after the seed, allowing for SLAM's
         # scan-matching period. A cached /pose message cannot confirm the seed.
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 10
         stable_since = None
         last_stamp = stamp_s
         while time.monotonic() < deadline:
@@ -525,8 +573,7 @@ class ControlledSpatialPlugin:
         """Mirror native artifacts into the same persistent map root as G1/Tianyi."""
         target = self.root / safe_name(name)
         target.mkdir(parents=True, exist_ok=True)
-        files = [p for p in self.vendor_dir.glob(name + '*')
-                 if p.name == name or p.name.startswith(name + '.')]
+        files = self._vendor_files(name)
         if not files:
             raise RuntimeError('Vendor reported save success but no native map files found in ' + str(self.vendor_dir))
         for path in files:
@@ -534,6 +581,16 @@ class ControlledSpatialPlugin:
                 shutil.copytree(path, target / path.name, dirs_exist_ok=True)
             else:
                 shutil.copy2(path, target / path.name)
+        yaml_path = target / f'{name}.yaml'
+        if yaml_path.is_file():
+            # Unknown 205 pixels have occupancy probability 0.196; vendor 0.25 treats them as free.
+            content = yaml_path.read_text(encoding='utf-8')
+            updated = re.sub(
+                r'(?m)^(free_thresh:\s*)([\d.]+)',
+                lambda m: m.group(0) if float(m.group(2)) <= 0.196 else f'{m.group(1)}0.196',
+                content)
+            if updated != content:
+                yaml_path.write_text(updated, encoding='utf-8')
         with self.lock:
             grid = self.grid
         if grid is not None:
@@ -570,19 +627,49 @@ class ControlledSpatialPlugin:
 
     def _dispatch(self, action, args):
         if action == 'list_maps':
+            if self._host_managed():
+                vendor_maps = sorted(
+                    p.name for p in self.root.iterdir()
+                    if p.is_dir() and (p / f'{p.name}.yaml').is_file())
+                return {'maps': self.store.maps(), 'vendor_maps': vendor_maps}
             response = self._call('get_map_list')
             return {'maps': self.store.maps(), 'vendor_maps': list(response.map_names)}
         if action == 'start_mapping':
             if self.mapping:
                 raise RuntimeError('Mapping already active; save it before starting another map')
             name = safe_name(args.get('map_name', ''))
-            names = self._call('get_map_list').map_names
-            if name in names or any(m['name'] == name for m in self.store.maps()):
+            host = self._host_managed()
+            if host and not name.isascii():
+                raise ValueError('Map name must use ASCII letters, numbers, underscores or hyphens')
+            if host:
+                exists = (any(m['name'] == name for m in self.store.maps())
+                          or (self.root / name).exists()
+                          or bool(self._vendor_files(name)))
+            else:
+                exists = (name in self._call('get_map_list').map_names
+                          or any(m['name'] == name for m in self.store.maps()))
+            if exists:
                 raise ValueError('Map already exists; use a new map name')
             self._require_scan()
+            previous_map = self.active_map
             self._transition()
-            self._call('reset')
-            self._call('set_localization_mode', data=False)
+            if host:
+                self._host_mode('mapping')
+            try:
+                if host and not self._wait_until(lambda: self.services['reset'].service_is_ready(), timeout=30):
+                    raise RuntimeError('/unix_slam/reset is unavailable')
+                self._call('reset')
+                self._call('set_localization_mode', data=False)
+            except Exception as exc:
+                if host:
+                    try:
+                        if previous_map:
+                            self._host_mode('static', previous_map)
+                        else:
+                            self._host_mode('idle')
+                    except Exception as rb_exc:
+                        raise RuntimeError(f'{exc}; rollback failed: {rb_exc}') from exc
+                raise
             with self.lock:
                 self.active_map = name
                 self.mapping = True
@@ -603,17 +690,40 @@ class ControlledSpatialPlugin:
                 raise RuntimeError('Wait for the mapping start pose before saving')
             self._call('save_map', map_name=name)
             target = self._archive(name)
-            self._call('set_localization_mode', data=True)
+            host = self._host_managed()
+            if host:
+                if not (target / f'{name}.yaml').is_file():
+                    raise RuntimeError(f'Archived map {name} is missing {name}.yaml')
+                try:
+                    self._host_mode('static', name)
+                except Exception as exc:
+                    with self.lock:
+                        self.mapping = False
+                        self.active_map = None
+                        self.localization_verified = False
+                    raise RuntimeError(
+                        f'Map {name} was saved to {target}, but switching to static '
+                        f'localization failed: {exc}. Retry with load_map.') from exc
+            else:
+                self._call('set_localization_mode', data=True)
             with self.lock:
                 self.mapping = False
                 self.localization_verified = False
-            return {'state': 'saved', 'map_name': name, 'path': str(target)}
+            result = {'state': 'saved', 'map_name': name, 'path': str(target)}
+            if host:
+                result['message'] = (
+                    'Map saved. Run load_map from the mapping start position '
+                    'and heading before navigating.')
+            return result
         if action == 'load_map':
             if self.mapping:
                 raise RuntimeError('Save the active mapping session first')
             name = safe_name(args.get('map_name', ''))
             seed = self.store.map_start_pose(name)
-            if name not in self._call('get_map_list').map_names:
+            host = self._host_managed()
+            if host and not (self.root / name / f'{name}.yaml').is_file():
+                raise ValueError('Unknown map')
+            if not host and name not in self._call('get_map_list').map_names:
                 # Restore only this card's archived artifacts; never overwrite a native map.
                 source = self.root / name
                 if not source.is_dir():
@@ -628,8 +738,11 @@ class ControlledSpatialPlugin:
                         else:
                             shutil.copy2(path, dest)
             self._transition()
-            self._call('load_map', map_name=name)
-            self._call('set_localization_mode', data=True)
+            if host:
+                self._host_mode('static', name)
+            else:
+                self._call('load_map', map_name=name)
+                self._call('set_localization_mode', data=True)
             with self.lock:
                 self.active_map = name
                 self.localized_after = time.monotonic()
@@ -640,7 +753,7 @@ class ControlledSpatialPlugin:
                 return {**result, 'message': 'This map has no saved start pose. Build and save a new map to use verified navigation.'}
             result['seed_source'] = 'mapping_start_pose'
             try:
-                if not self._wait_until(lambda: self.grid is not None):
+                if not self._wait_until(lambda: self.grid is not None, timeout=30 if host else 8):
                     raise RuntimeError('No fresh occupancy grid after loading the map')
                 pose = self._localize(seed)
             except RuntimeError as exc:
@@ -661,8 +774,9 @@ class ControlledSpatialPlugin:
             # The vendor API has no separate unload call. Disabling localization
             # and resetting SLAM clears the chassis-side map while leaving the
             # archived map and its tags available for a later load_map.
-            self._call('set_localization_mode', data=False)
-            self._call('reset')
+            if not self._host_managed():
+                self._call('set_localization_mode', data=False)
+                self._call('reset')
             with self.lock:
                 self.localized_after = time.monotonic()
                 self.pose_stamp_after = self.node.get_clock().now().nanoseconds / 1e9 if self.node else 0.0
@@ -713,19 +827,22 @@ class ControlledSpatialPlugin:
                 target = {key: float(args[key]) for key in ('x', 'y', 'yaw')}
             if not all(math.isfinite(target[key]) for key in ('x', 'y', 'yaw')):
                 raise ValueError('Pose values must be finite')
-            return self._navigate(target)
+            speed = self.max_speed if args.get('speed') is None else float(args['speed'])
+            if not math.isfinite(speed) or not 0.1 <= speed <= self.max_speed:
+                raise ValueError(f'speed must be in [0.1, {self.max_speed:g}] m/s')
+            return self._navigate(target, speed)
         raise ValueError('Unknown action: ' + action)
 
-    def _navigate(self, target):
+    def _navigate(self, target, speed):
         device = self.base_device
         with device._base_gate if device is not None else nullcontext():
             if device is not None:
                 if device._base_servo is not None:
                     device._base_servo.pause_for_explicit_command()
                 device.base_check_available("controlled_spatial")
-            return self._navigate_owned(target)
+            return self._navigate_owned(target, speed)
 
-    def _navigate_owned(self, target):
+    def _navigate_owned(self, target, speed):
         from nav2_msgs.action import NavigateToPose
         with self.lock:
             if self.nav:
@@ -748,7 +865,7 @@ class ControlledSpatialPlugin:
         goal.pose.pose.orientation.w = math.cos(target['yaw'] / 2)
         action_id = str(uuid.uuid4())
         nav = {'action_id': action_id, 'target': target, 'state': 'accepting',
-               'started': time.monotonic(), 'handle': None}
+               'speed': speed, 'started': time.monotonic(), 'handle': None}
         with self.lock:
             if generation != self.stop_generation:
                 raise RuntimeError('Navigation canceled before sending the goal')
@@ -786,6 +903,27 @@ class ControlledSpatialPlugin:
         except Exception as exc:
             self._finish(nav, 'error', str(exc))
 
+    def _send_speed_limit(self, percent):
+        if self.speed_limit_pub is None:
+            return
+        from nav2_msgs.msg import SpeedLimit
+        msg = SpeedLimit()
+        msg.percentage, msg.speed_limit = True, float(percent)
+        self.speed_limit_pub.publish(msg)
+
+    def _publish_speed_limit(self):
+        with self.lock:
+            nav = self.nav
+            if nav is None or nav.get('state') != 'navigating':
+                return
+            speed, target = nav['speed'], nav['target']
+            try:
+                pose = self.current_pose()
+                far = math.hypot(pose['x'] - target['x'], pose['y'] - target['y']) > self.approach_distance
+            except RuntimeError:
+                far = False
+            self._send_speed_limit(100.0 * (speed if far else min(speed, self.approach_speed)) / self.max_speed)
+
     def _finish(self, nav, status, message):
         with self.lock:
             if self.nav is not nav:
@@ -795,6 +933,10 @@ class ControlledSpatialPlugin:
             self.nav = None
             result = {'status': status, 'message': message, 'target': nav['target']}
             self.last_navigation = {'action_id': nav['action_id'], **result}
+            try:
+                self._send_speed_limit(0.0)
+            except Exception as exc:
+                print(f'[controlled_spatial] failed to clear speed limit: {exc}', flush=True)
         threading.Thread(target=self._notify, args=(nav['action_id'], status, result), daemon=True).start()
 
     @staticmethod

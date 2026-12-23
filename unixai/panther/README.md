@@ -222,10 +222,14 @@ another navigation stack or change controller parameters.
 - `list_maps`, `load_map(map_name)`, `unload_map()`, `delete_map(map_name)`: unload the active chassis map before deleting it, while preserving map-scoped
   tags, wait for a fresh pose after loading, and reject deletion of the active
   map or a map not managed by this card.
-- `navigate_to_tag(tag_name)`, `navigate_to_pose(x, y, yaw)`: require a loaded
-  map, fresh localization and live scans. Tag names match exactly. Nav2 terminal
-  results determine completion; timeout requests cancellation and retains
-  ownership until Nav2 confirms termination.
+- `navigate_to_tag(tag_name, speed?)`, `navigate_to_pose(x, y, yaw, speed?)`:
+  require a loaded map, fresh localization and live scans. Tag names match
+  exactly. Optional `speed` (m/s, default `navigation_max_speed_mps`) sets the
+  Nav2 `/speed_limit` percentage and slows to `approach_speed_mps` within
+  `approach_distance_m` of the goal; the navigation timeout remains 180 s, so
+  low speed over a long distance may time out. Nav2 terminal results determine
+  completion; timeout requests cancellation and retains ownership until Nav2
+  confirms termination.
 - `stop_nav`: cancel the owned navigation goal, including a goal still being
   accepted. Interrupt hooks share the existing `base` resource.
 - `stop`: release the card's ROS node and scan relay once Nav2 has confirmed
@@ -282,6 +286,21 @@ The driver requires fresh TF within 0.25 m and 20 degrees of the seed for one
 second before enabling navigation and tagging on a loaded map. `get_pose`
 reports `localization_verified`. The driver also checks
 `/bt_navigator/get_state` before sending a goal.
+
+When the host localization manager socket
+(`/opt/phanthy-motus/data/localization_control/control.sock`, overridable via
+`controlled_spatial.localization_manager_socket`) is present, `controlled_spatial`
+coordinates host static localization (EKF + `map_server` + AMCL) through it
+instead of calling `/unix_slam/*` for localization: `list_maps` scans archived
+`<map>/<map>.yaml` directories, `load_map` switches the host to static mode and
+seeds `/initialpose` from the saved `mapping_start_pose`, `start_mapping` switches
+to mapping mode and rolls back on setup failure, `stop_mapping` archives the map
+(clamping archived `free_thresh` to at most `0.196`) before switching back to
+static mode, and `unload_map` clears card state without calling `/unix_slam/*`.
+Because AMCL accepts the initial-pose seed without proving the robot physically
+stands there, run `load_map` only when the robot is at the original mapping start
+position and heading. `delete_map` still requires the vendor `/unix_slam/delete_map`
+service.
 
 `model` and `joints` use the same bundled articulated display model throughout
 the session. The live `/robot_description` can encode the lift and fingers as
