@@ -1,8 +1,9 @@
 # PiPER arm control and monitoring
 
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
-**On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).
-The three sensors are read-only. They share the existing driver lifecycle and
+**End-effector feedback** (`eef_feedback`), **On camera** (`piper_camera_live`),
+and **Depth camera** (`piper_camera_depth`).
+The four sensors are read-only. They share the existing driver lifecycle and
 keep monitoring when the control card stops. No Parameters or
 `state/parameters` stream is published; **Get status** returns feedback, limits,
 motor state, faults, capabilities and actual task outcomes.
@@ -64,6 +65,55 @@ clock shows up there instead of as a silently empty feed.
 Joints publishes the official PiPER chain at 10 Hz, with measured radians and
 stale-feedback freezing. `model` returns `{"urdf":"..."}`. Finger translation is
 not animated by the current Core; real opening width is available in Get status.
+End-effector feedback publishes the measured SDK pose at up to 10 Hz using
+ROS2 `std_msgs/msg/String` and the `data/json` format. Named instances publish
+on `/<namespace>/piper/<instance_id>/state/eef_feedback`. Legacy single-arm
+calls without an instance ID use `/<namespace>/piper/state/eef_feedback`.
+
+```json
+{"timestamp": 1797858000.123, "timestamp_ms": 1797858000123, "frame_id": "base_link", "reference": "sdk_end_pose", "position_m": [0.2, 0.0, 0.25], "orientation_xyzw": [0.0, 0.0, 0.0, 1.0]}
+```
+
+`timestamp` is the SDK feedback time in Unix seconds (the oldest constituent
+CAN frame where available). `timestamp_ms` carries the same measurement time
+in Unix milliseconds, matching FR3 and CRA sensor timestamp conventions.
+Position is in metres and orientation is a unit
+XYZW quaternion using the SDK roll/pitch/yaw convention Rz Ry Rx. The pose
+reference is the SDK end pose; a calibrated gripper-tip TCP is a separate
+reference. The sensor shares the existing CAN listener and can be started or
+stopped independently through its sensor lifecycle. Invalid, stale (>0.5 s)
+and duplicate samples are suppressed; inspect sensor Info for the latest
+publication or connection error.
+
+### Dual-arm end-effector feedback
+
+Configure both physical CAN interfaces in the deployment YAML. For example,
+if `can_a` is wired to the left arm and `can_b` to the right:
+
+```yaml
+can_interface: can_a
+eef_feedback_can_interfaces:
+  left: can_a
+  right: can_b
+```
+
+`can_interface` selects the arm used by the existing Arm control and Joints
+cards. End-effector feedback shares that CAN receiver when its interface matches
+one side and opens independent read-only receivers for other configured sides.
+The deployment uses one driver and one `eef_feedback` instance per selected arm.
+To monitor both arms, add two cards and select **Left** on one and **Right**
+on the other. Each instance exposes one output at
+`/<namespace>/piper/<instance_id>/state/eef_feedback` (hyphens in the instance
+ID become underscores). The pose payload includes `arm: left` or `arm: right`.
+Configure the arm before starting the card. Stop the instance before changing
+its arm. Restarting the same instance retains its topic.
+
+Each side publishes at up to 10 Hz using its own feedback timestamp. Each
+instance's Info reports its arm, CAN interface, data age and errors. A missing
+or stale side leaves the other running. Consumers can pair samples by
+`timestamp_ms`. With `eef_feedback_can_interfaces: null`, instances use the
+single configured CAN interface and the arm selector is hidden.
+
 On camera publishes the existing JPEG topic when its configured live stream and
 camera permission are enabled. Optional photo capture/import remains available.
 Depth camera publishes `image/depth-zlib` on the sibling `/camera/depth` topic:
