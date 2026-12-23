@@ -78,6 +78,16 @@ def render(camera, boxes=(BOX,), table_z=TABLE_Z):
     t[t <= 0] = np.inf
     for box in boxes:
         cx, cy = box["centre"]
+        if "radius" in box:  # an upright cylinder
+            offset = origin[:2] - [cx, cy]
+            a = (directions[..., :2] ** 2).sum(axis=-1)
+            b = directions[..., :2] @ offset
+            root = np.sqrt(np.maximum(b ** 2 - a * (offset @ offset - box["radius"] ** 2), 0))
+            top = (table_z + box["height"] - origin[2]) / directions[..., 2]
+            enter, leave = np.maximum((-b - root) / a, top), (-b + root) / a
+            hit = (root > 0) & (enter < leave) & (enter > 0)
+            t = np.where(hit & (enter < t), enter, t)
+            continue
         length, width, height = box["size"]
         cos, sin = math.cos(box["yaw"]), math.sin(box["yaw"])
         rotation = np.array([[cos, -sin, 0], [sin, cos, 0], [0, 0, 1]])
@@ -509,6 +519,48 @@ class SidePlanTests(unittest.TestCase):
         self.assertTrue(clear[y - 3:y + 4, x - 3:x + 4].all())
         return depth, (x, y), middle(on_bottle & (heights > 0.03) & (heights < 0.05))
 
+    def test_round_object_is_centred_from_its_near_side(self):
+        for centre in ((0.58, -0.22), (0.62, 0.02), (0.55, -0.05)):
+            with self.subTest(centre=centre):
+                can = {"centre": centre, "radius": 0.030, "height": 0.150}
+                x, y = normalized(self.camera, [*centre, SIDE_TABLE_Z + 0.15])
+                scene = estimate_object(render(self.camera, (can,), SIDE_TABLE_Z), K, self.camera,
+                                        [round((x + 1) * WIDTH / 2), round((y + 1) * HEIGHT / 2)])
+                self.assertTrue(scene["round"])
+                np.testing.assert_allclose(scene["centre"][:2], centre, atol=0.005)
+
+    def test_box_is_never_taken_for_round(self):
+        # 30 x 60 mm turned 54 and 108 deg passed for round while a nearer corner was allowed.
+        for size in ((0.065, 0.065, 0.150), (0.030, 0.060, 0.120)):
+            for yaw in (0, 27, 45, 54, 108):
+                with self.subTest(size=size, yaw=yaw):
+                    box = {"centre": BOTTLE["centre"], "size": size, "yaw": math.radians(yaw)}
+                    x, y = normalized(self.camera, [*BOTTLE["centre"], SIDE_TABLE_Z + size[2]])
+                    scene = estimate_object(render(self.camera, (box,), SIDE_TABLE_Z), K, self.camera,
+                                            [round((x + 1) * WIDTH / 2), round((y + 1) * HEIGHT / 2)])
+                    self.assertFalse(scene["round"])
+
+    def test_uneven_fingers_meet_at_the_object(self):
+        # The tool point stays short of the object by as much as the fingers' middle is off at the grip.
+        tips = []
+        for shift in (0.0, 0.35):
+            planned = self.make(grip_shift=shift)
+            tips.append(chain().fk(planned["segments"]["pick_lift"]["waypoints"][-1]))
+        offset = tips[1][:3, :3].T @ (tips[1][:3, 3] - tips[0][:3, 3])
+        self.assertAlmostEqual(offset[1] * 1000, -0.35 * planned["close_width_mm"], delta=2)
+
+    def test_quicker_way_up_wins_whichever_is_tried_first(self):
+        # The fingers are alike, so either way up grips the same; one of them would turn the wrist half round.
+        import pick_place.transfer as transfer
+        upright = transfer.side_rotation
+        for turn_over in (1, -1):
+            with self.subTest(turn_over=turn_over), mock.patch.object(
+                    transfer, "side_rotation",
+                    side_effect=lambda direction, closing, sign=turn_over: upright(direction, sign * closing)):
+                planned = self.make()
+                for segment in planned["segments"].values():
+                    self.assertLess(abs(segment["waypoints"][-1][5] - side_ready()[5]), math.radians(90))
+
     def test_cap_floating_over_the_label_belongs_to_the_bottle(self):
         depth, _, label_pixel = self.clear_bottle()
         scene = estimate_object(depth, K, self.camera, label_pixel)
@@ -688,6 +740,7 @@ class FakeDevice:
         self.stop_position = GripperCurve().position(stop_width_mm) if stop_width_mm else None
         self.soft_position = None  # where a soft object starts to push back without stopping the fingers
         self.trajectory_gate = None
+        self.lagging_reads = 0
         self.release_error = None
         self.feedback_lost_after = None  # gripper feedback goes stale after this many gripper commands
         self.lift_fresh = True
@@ -705,7 +758,7 @@ class FakeDevice:
         return {name: LIMITS[name] for name in RIGHT_ARM_JOINTS}
 
     def joint_positions(self, max_age_s=0.5):
-        return dict(self.joints)
+        return {**self.joints, "joint_ra0": self.joints["joint_ra0"] + self.joint_lag()}
 
     def lifting_state(self):
         return {"fresh": self.lift_fresh, "position": [self.lift_position]}
@@ -734,6 +787,13 @@ class FakeDevice:
         self.calls.append(("release",))
         if self.release_error is not None:
             raise RuntimeError(self.release_error)
+
+    def joint_lag(self):
+        """Joint readings trail the finished trajectory for ``lagging_reads`` reads."""
+        if self.lagging_reads:
+            self.lagging_reads -= 1
+            return math.radians(2)
+        return 0.0
 
     def follow_arm_trajectory(self, claim, waypoints, times, cancel):
         assert claim is self.claimed
@@ -1085,6 +1145,25 @@ class PluginTests(unittest.TestCase):
                 self.assertNotIn("gripper", [call[0] for call in self.device.calls])
                 self.assertEqual(self.device.calls[-1], ("release",))
                 self.assertTrue(result["controllers_restored"])
+
+    def test_arm_may_catch_up_after_the_trajectory_but_must_arrive(self):
+        for reads, expected in ((5, "completed"), (10 ** 6, "error")):
+            with self.subTest(reads=reads):
+                self.device.lagging_reads = 0
+                self.observe()
+
+                def lag(_cancel, reads=reads):
+                    self.device.lagging_reads = reads
+
+                self.device.trajectory_gate = lag
+                self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                                 "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                                 "confirm_motion": True})
+                _, status, result, _ = self.wait()
+                self.device.trajectory_gate = None
+                self.assertEqual(status, expected, result)
+                if expected == "error":
+                    self.assertIn("deg from the", result["message"])
 
     def test_no_gripper_feedback_stops_before_touching_the_object(self):
         self.device.feedback_lost_after = 0

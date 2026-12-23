@@ -208,7 +208,8 @@ def solve_first(chain, pose, limits, seeds, ready_q):
 
 def plan(observation, config, chain, limits, current_q, ready_q, curve: GripperCurve, *,
          selected, displacement_mm=None, rotation_deg=0.0, side="right", fingers_m=DEFAULT_FINGER_M,
-         finger_length_m=DEFAULT_FINGER_LENGTH_M):
+         finger_length_m=DEFAULT_FINGER_LENGTH_M, grip_shift=0.0):
+    """``grip_shift``: how far the middle between the fingers moves along tool y per metre of opening."""
     mode = config["grasp_mode"]
     if mode not in GRASP_MODES:
         raise TransferRejected(f"grasp_mode must be one of {', '.join(GRASP_MODES)}")
@@ -216,14 +217,15 @@ def plan(observation, config, chain, limits, current_q, ready_q, curve: GripperC
     turn = -math.radians(rotation_deg)  # Positive request = clockwise from above.
     planner = plan_side if mode == "side" else plan_top
     planned = planner(scene, place_centre, config, chain, limits, current_q, ready_q, curve,
-                      turn=turn, side=side, fingers_m=fingers_m, finger_length_m=finger_length_m)
+                      turn=turn, side=side, fingers_m=fingers_m, finger_length_m=finger_length_m,
+                      grip_shift=grip_shift)
     planned.update({"grasp_mode": mode, "scene": scene, "pick_pixel": pick_pixel, "place_pixel": place_pixel,
                     "object_length_mm": scene["length_m"] * 1000, "object_height_mm": scene["height_m"] * 1000})
     return planned
 
 
 def plan_top(scene, place_centre, config, chain, limits, current_q, ready_q, curve, *,
-             turn, side, fingers_m, finger_length_m):
+             turn, side, fingers_m, finger_length_m, grip_shift):
     width_mm = scene["width_m"] * 1000
     height_m = scene["height_m"]
     open_width, close_width = widths(config, curve, width_mm)
@@ -243,8 +245,11 @@ def plan_top(scene, place_centre, config, chain, limits, current_q, ready_q, cur
             rotated = turned(scene["closing_axis"], np.array([0.0, 0.0, 1.0]), math.radians(degrees))
             axes += [rotated, -rotated]
     # Fingers descend open at the pick; at the placement they arrive closed and open there.
-    pick_opening = (open_width / 1000, open_width / 1000)
-    place_opening = (close_width / 1000, open_width / 1000)
+    # The object sits where the fingers meet it; while open, their middle is off to one side.
+    chain = chain.shifted(grip_shift * close_width / 1000)
+    widest = (open_width + 2 * abs(grip_shift) * (open_width - close_width)) / 1000
+    pick_opening = (open_width / 1000, widest)
+    place_opening = (close_width / 1000, widest)
     place_tip = grasp_above + config["place_release_height_mm"] / 1000
     segment = segment_builder(config)
     failures, blocked = [], []
@@ -331,7 +336,7 @@ def side_directions(scene, shoulder):
 
 
 def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, curve, *,
-              turn, side, fingers_m, finger_length_m):
+              turn, side, fingers_m, finger_length_m, grip_shift):
     """Fingers level and pointing away from the robot, closing horizontally at half the object height.
 
     Sequence: above the stand-off point in front of the object (joint space),
@@ -352,7 +357,7 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
     release = config["place_release_height_mm"] / 1000
     approach = config["approach_height_mm"] / 1000
     up = normal * approach
-    footprint = scene["points"][scene["object_mask"]] - scene["centre"]
+    footprint = scene["outline"] - scene["centre"]
     footprint = footprint - np.outer(footprint @ normal, normal)
     shoulder = chain.frames(ready_q)[2][0]
     candidates = []
@@ -360,11 +365,15 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
         closing = np.cross(normal, direction)
         along, across = footprint @ direction, footprint @ closing
         candidates.append((round(float(np.ptp(across)) * 200), len(candidates), direction, closing, along, across))
-    # Narrowest grip first; equal widths (a round object) keep the shoulder-first order.
+    # Narrowest grip first. Among equal widths (a round object from any side, or the hand turned over,
+    # its two fingers being alike) the quickest wins, which also spares the wrist a half turn.
     candidates.sort(key=lambda item: item[:2])
     segment = segment_builder(config)
     failures, blocked, unfit = [], [], []
-    for _, _, direction, closing, along, across in candidates:
+    best = None
+    for grip, _, direction, closing, along, across in candidates:
+        if best is not None and grip != best[0]:
+            break
         width_mm = float(np.ptp(across)) * 1000
         try:
             open_width, close_width = widths(config, curve, width_mm)
@@ -386,22 +395,27 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
         pick = middle + normal * grasp_height + direction * insert
         place = place_centre + normal * (grasp_height + release) + place_direction * insert
         half_span = open_width / 2000 + thickness
+        # The object sits where the fingers meet it; while open, their middle is this far to one side.
+        aside = grip_shift * (open_width - close_width) / 1000
+        arm = chain.shifted(grip_shift * close_width / 1000)
         sweep = (-(standoff + finger_length_m + SIDE_PALM_M), SIDE_CLEARANCE_M)
-        obstacle = None
-        for where, tip, forward, floor in (("in front of the object", pick, direction, grasp_height),
-                                           ("at the placement", place, place_direction, grasp_height + release)):
-            _, height = swept_obstacles(scene, tip, forward, sweep, half_span, floor - finger_width / 2)
-            if height is not None:
-                obstacle = (height, where)
-                break
-        if obstacle is not None:
-            blocked.append(obstacle)
-            continue
         positions = {"front_above": pick - direction * standoff + up, "front": pick - direction * standoff,
                      "pick": pick, "pick_above": pick + up, "place_above": place + up, "place": place,
                      "place_back": place - place_direction * standoff,
                      "place_back_above": place - place_direction * standoff + up}
         for roll in (closing, -closing):
+            obstacle = None
+            for where, tip, forward, floor in (
+                    ("in front of the object", pick + roll * aside, direction, grasp_height),
+                    ("at the placement", place + turned(roll, normal, turn) * aside, place_direction,
+                     grasp_height + release)):
+                _, height = swept_obstacles(scene, tip, forward, sweep, half_span, floor - finger_width / 2)
+                if height is not None:
+                    obstacle = (height, where)
+                    break
+            if obstacle is not None:
+                blocked.append(obstacle)
+                continue
             poses = {}
             for name, position in positions.items():
                 pose = np.eye(4)
@@ -411,18 +425,18 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
                 pose[:3, 3] = position
                 poses[name] = pose
             try:
-                above = solve_first(chain, poses["front_above"], limits,
+                above = solve_first(arm, poses["front_above"], limits,
                                     grasp_seeds(side, ready_q, SIDE_GRASP_SEEDS_DEG), ready_q)
-                check_clear_joint_move(chain, ready_q, above, scene)
-                down = straight_path(chain, above, poses["front_above"], poses["front"], limits)
-                push = straight_path(chain, down[-1], poses["front"], poses["pick"], limits)
-                lift = straight_path(chain, push[-1], poses["pick"], poses["pick_above"], limits)
-                transit = straight_path(chain, lift[-1], poses["pick_above"], poses["place_above"], limits,
+                check_clear_joint_move(arm, ready_q, above, scene)
+                down = straight_path(arm, above, poses["front_above"], poses["front"], limits)
+                push = straight_path(arm, down[-1], poses["front"], poses["pick"], limits)
+                lift = straight_path(arm, push[-1], poses["pick"], poses["pick_above"], limits)
+                transit = straight_path(arm, lift[-1], poses["pick_above"], poses["place_above"], limits,
                                         step_m=0.02)
-                place_down = straight_path(chain, transit[-1], poses["place_above"], poses["place"], limits)
-                back = straight_path(chain, place_down[-1], poses["place"], poses["place_back"], limits)
-                back_up = straight_path(chain, back[-1], poses["place_back"], poses["place_back_above"], limits)
-                check_clear_joint_move(chain, back_up[-1], ready_q, scene)
+                place_down = straight_path(arm, transit[-1], poses["place_above"], poses["place"], limits)
+                back = straight_path(arm, place_down[-1], poses["place"], poses["place_back"], limits)
+                back_up = straight_path(arm, back[-1], poses["place_back"], poses["place_back_above"], limits)
+                check_clear_joint_move(arm, back_up[-1], ready_q, scene)
             except IKError as exc:
                 failures.append(str(exc))
                 continue
@@ -437,7 +451,10 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
                 "place_lift": segment(place_down[-1], back + back_up, standoff + approach),
                 "return_ready": segment(back_up[-1], [ready_q]),
             }
-            return {
+            duration = sum(item["times"][-1] for item in segments.values())
+            if best is not None and duration >= best[1]:
+                continue
+            best = grip, duration, {
                 "segments": segments, "pick_mm": (pick * 1000).tolist(), "place_mm": (place * 1000).tolist(),
                 "object_width_mm": width_mm,
                 "open_position": curve.position(open_width), "close_position": curve.position(close_width),
@@ -446,6 +463,8 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
                 "closing_axis": closing.tolist(), "place_closing_axis": place_closing.tolist(),
                 "approach_axis": direction.tolist(), "grasp_height_mm": grasp_height * 1000,
             }
+    if best is not None:
+        return best[2]
     if not failures and not blocked:
         raise TransferRejected("No side grasp fits the selected object: " + unfit[0])
     if not failures:
@@ -456,6 +475,11 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
     if blocked:
         reason += " (other approach directions would hit a neighbouring object)"
     raise TransferRejected(reason)
+
+
+# Up to one second for the arm to come to rest after a trajectory.
+SETTLE_POLLS, SETTLE_POLL_S = 20, 0.05
+ARRIVED_RAD = math.radians(0.3)
 
 
 class Transfer:
@@ -488,15 +512,26 @@ class Transfer:
     def move(self, name):
         self.check_cancel()
         segment = self.plan["segments"][name]
+        if name == "to_ready" and self.offset(segment["waypoints"][-1]) < ARRIVED_RAD:
+            return
         self.device.follow_arm_trajectory(self.claim, segment["waypoints"], segment["times"], self.cancel)
-        target = segment["waypoints"][-1]
-        names = self.claim_names()
-        actual = self.device.joint_positions()
-        error = max(abs(actual[joint] - value) for joint, value in zip(names, target))
+        # The controller reports success on time, with the arm still about 0.1 s behind
+        # (1.6 deg at 15 deg/s on 2026-12-23): let it catch up before judging where it stopped.
+        for _ in range(SETTLE_POLLS):
+            error = self.offset(segment["waypoints"][-1])
+            if error < ARRIVED_RAD:
+                break
+            self.cancel.wait(SETTLE_POLL_S)
+            self.check_cancel()
         # Estimate, to be checked on the first low-speed run: 1.5 deg of joint
         # error is about 15 mm at the fingertips at full reach.
         if error > math.radians(1.5):
             raise RuntimeError(f"Arm stopped {math.degrees(error):.1f} deg from the {name} target")
+
+    def offset(self, target):
+        """Largest joint distance from ``target`` (rad)."""
+        actual = self.device.joint_positions()
+        return max(abs(actual[joint] - value) for joint, value in zip(self.claim_names(), target))
 
     def claim_names(self):
         return tuple(f"joint_{'la' if self.side == 'left' else 'ra'}{i}" for i in range(8))

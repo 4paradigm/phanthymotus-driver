@@ -8,6 +8,7 @@ link both the head camera and the arms are mounted on.
 
 from __future__ import annotations
 
+import copy
 import math
 import xml.etree.ElementTree as ET
 
@@ -163,6 +164,13 @@ class Chain:
         self.joint_zero = np.zeros(len(self.joints)) if joint_zero is None else np.asarray(joint_zero, dtype=float)
         if self.joint_zero.shape != (len(self.joints),) or not np.isfinite(self.joint_zero).all():
             raise ValueError(f"joint_zero needs {len(self.joints)} finite values")
+
+    def shifted(self, across_m):
+        """The same chain with the tool point moved along the closing axis (tool y)."""
+        moved = copy.copy(self)
+        moved.tool = self.tool.copy()
+        moved.tool[1, 3] += across_m
+        return moved
 
     def frames(self, q):
         """Base-frame tip pose plus each movable joint's axis and origin."""

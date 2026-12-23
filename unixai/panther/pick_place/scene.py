@@ -25,6 +25,9 @@ LINK_M = 0.012
 # selected one belongs to the same object up to this distance.
 STACKED_LINK_M = 0.020
 MIN_PATCH_POINTS = 20
+# The camera loses the grazing edge of a round object: a bottle the fingers touched
+# before 54 mm measured 48 to 54 mm wide (2026-12-23).
+EDGE_LOSS_M = 0.004
 # A point this far below the table (its fit takes points within 4 mm) was read
 # through a clear object.
 SEEN_THROUGH_M = 0.005
@@ -166,6 +169,70 @@ def seen_through(depth, k, camera, pixel_xy, points, grid, max_tilt_deg):
     return tuple(int(value) * SAMPLE_STEP for value in middle)
 
 
+def fit_round(points, heights, height, view):
+    """Centre and radius of an upright round object from its near side, or ``None``.
+
+    ``points`` are the object's points seen from above, ``view`` the horizontal
+    unit vector away from the camera. Only the near side of a round object is
+    seen, so the middle of the visible points lies too near; depth read through a
+    clear part lies too far. A band near the foot, where a bottle has its label,
+    gives the middle between both edges and the front, and the centre one radius
+    behind it. (Fitting the radius as well put it 5 to 13 mm too far, because the
+    camera flattens the arc.) ``None`` when the outline looks like a box.
+    """
+    band = (heights > min(0.015, 0.3 * height)) & (heights < min(0.065, 0.7 * height))
+    if band.sum() < MIN_PATCH_POINTS:
+        return None
+    side = np.array([-view[1], view[0]])
+    along, across = points[band] @ view, points[band] @ side
+    near = along < np.percentile(along, 3) + 0.030
+    along, across = along[near], across[near]
+    left, right = np.percentile(across, [1, 99])
+    half, middle = (right - left) / 2, (left + right) / 2
+    if not 0.010 < half < 0.045:
+        return None
+    strips = [np.abs((across - middle) / half - place) < 0.1 for place in OUTLINE_PLACES]
+    if any(strip.sum() < 3 for strip in strips):
+        return None
+    outline = np.array([np.median(along[strip]) for strip in strips]) / half
+    arc = 1 - np.sqrt(1 - OUTLINE_PLACES ** 2)
+    if misfit(outline - arc) > ROUND_MISFIT_RATIO * misfit(outline - BOX_OUTLINES).min():
+        return None
+    front = float(np.mean(outline - arc)) * half
+    return (front + half) * view + middle * side, half
+
+
+def misfit(difference):
+    """How much two outlines differ in shape, whatever their distance (rms)."""
+    return np.std(difference, axis=-1)
+
+
+def box_outlines(places):
+    """Near outlines of a box turned 0 to 87 degrees with its corner anywhere, in half widths."""
+    slopes = np.tan(np.radians(np.arange(0, 90, 3)))[:, None, None]
+    corners = np.linspace(-1, 1, 21)[None, :, None]
+    faces = np.where(places < corners, (corners - places) * slopes,
+                     (places - corners) / np.maximum(slopes, 1e-3))
+    return np.minimum(faces, 1.5)
+
+
+# Where across a round or square object its near outline is compared, in half widths.
+OUTLINE_PLACES = np.linspace(-0.8, 0.8, 9)
+BOX_OUTLINES = box_outlines(OUTLINE_PLACES)
+# An arc may fit this many times worse than the best box and still count as round:
+# 0.5 to 1.8 on 11 recordings of a bottle (its label is not smooth), 3.1 and more on
+# 720 rendered boxes (2026-12-23).
+ROUND_MISFIT_RATIO = 2.4
+
+
+def behind_round(offsets, heights, eye, eye_height, centre, radius, top):
+    """Points on, or seen through, an upright cylinder standing on the table."""
+    rays = offsets - eye
+    share = np.clip(((centre - eye) * rays).sum(axis=1) / np.maximum((rays ** 2).sum(axis=1), 1e-12), 0.0, 1.0)
+    passing = np.linalg.norm(eye + share[:, None] * rays - centre, axis=1)
+    return (passing < radius + 0.003) & (eye_height + share * (heights - eye_height) < top + 0.005)
+
+
 def estimate_object(depth, k, camera, pixel_xy, *, max_radius_m=0.075, max_tilt_deg=10.0):
     """Footprint, height and narrowest closing direction of the selected object."""
     points, grid = point_cloud(depth, k, camera)
@@ -218,6 +285,28 @@ def _estimate_at(depth, k, camera, pixel_xy, points, grid, *, max_radius_m, max_
             if rest.size:
                 apart.append(rest)
         separate = apart
+    height = float(np.quantile(heights[selected], 0.98))
+    eye = (camera[:3, 3] - target) @ basis
+    view = -eye / np.linalg.norm(eye)
+    round_shape = fit_round(offsets[selected], heights[selected], height, view)
+    target_on_table = target - normal * target_height
+    if round_shape is not None:
+        centre_2d, radius = round_shape
+        radius += EDGE_LOSS_M
+        inside = selected[np.linalg.norm(offsets[selected] - centre_2d, axis=1) < radius + LINK_M]
+        height = float(np.quantile(heights[inside], 0.98))
+        # What shows through the object is no obstacle; anything beside it still is.
+        through = behind_round(offsets, heights, eye, float((camera[:3, 3] - table) @ normal),
+                               centre_2d, radius, height)
+        angles = np.radians(np.arange(0, 360, 5))
+        outline = centre_2d + radius * np.column_stack((np.cos(angles), np.sin(angles)))
+        return {
+            "centre": target_on_table + basis @ centre_2d, "closing_axis": basis[:, 0],
+            "width_m": 2 * radius, "length_m": 2 * radius, "height_m": height, "round": True,
+            "table_point": table, "table_normal": normal, "point_count": int(inside.size),
+            "object_mask": np.union1d(inside, np.flatnonzero(through & (heights > 0.006))),
+            "outline": target_on_table + outline @ basis.T, "points": points, "heights": heights,
+        }
     footprint = offsets[selected]
     if np.max(np.linalg.norm(footprint, axis=1)) > 0.95 * max_radius_m:
         raise SceneError("The selected object is too large or touches a neighbouring object")
@@ -232,15 +321,14 @@ def _estimate_at(depth, k, camera, pixel_xy, points, grid, *, max_radius_m, max_
                     (across.min() + across.max()) / 2, float(np.ptp(across)))
     width, direction, along_centre, across_centre, length = best
     centre_2d = direction * along_centre + np.array([-direction[1], direction[0]]) * across_centre
-    target_on_table = target - normal * target_height
     centre = target_on_table + basis @ centre_2d
     closing = basis @ direction
-    height = float(np.quantile(heights[selected], 0.98))
     return {
         "centre": centre, "closing_axis": closing / np.linalg.norm(closing),
-        "width_m": width, "length_m": length, "height_m": height,
+        "width_m": width, "length_m": length, "height_m": height, "round": False,
         "table_point": table, "table_normal": normal, "point_count": int(selected.size),
-        "object_mask": selected, "points": points, "heights": heights,
+        "object_mask": selected, "outline": target_on_table + footprint @ basis.T,
+        "points": points, "heights": heights,
     }
 
 

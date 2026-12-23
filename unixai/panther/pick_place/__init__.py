@@ -20,7 +20,8 @@ from .geometry import displacement, positions, rotation_degrees
 from .gripper import GripperCurve
 from .inputs import ObservationInputs, ObservationTimeout, new_diagnostics
 from .kinematics import Chain, timed
-from .transfer import (GraspMissed, Transfer, TransferRejected, check_unchanged, joints_from_text, plan,
+from .planning import plan_apart as plan
+from .transfer import (GraspMissed, Transfer, TransferRejected, check_unchanged, joints_from_text,
                        require_body_state)
 
 
@@ -73,7 +74,7 @@ CONFIG_PROPERTIES = {
         "description": "下降前张开宽度比物体宽多少（mm），不超过全开宽度。",
     },
     "place_release_height_mm": {
-        "type": "number", "minimum": 0, "maximum": 50, "default": 10,
+        "type": "number", "minimum": 0, "maximum": 50, "default": 3,
         "description": "放置时物体底面离桌面的高度（mm），到位后张爪。",
     },
     "abort_on_missed_grasp": {
@@ -123,6 +124,9 @@ class PickPlacePlugin:
         self._fingers_m = (float(driver_config.get("finger_thickness_mm", 15)) / 1000,
                            float(driver_config.get("finger_width_mm", 30)) / 1000)
         self._finger_length_m = float(driver_config.get("finger_length_mm", 40)) / 1000
+        self._grip_shift = float(driver_config.get("grip_shift_ratio", 0.0))
+        if not abs(self._grip_shift) <= 0.5:
+            raise ValueError("vision_pick_and_drop.grip_shift_ratio must be within -0.5 to 0.5")
         if not all(0 < value <= 0.1 for value in (*self._fingers_m, self._finger_length_m)):
             raise ValueError("vision_pick_and_drop finger size must be between 0 and 100 mm")
         topics = device.topics
@@ -442,7 +446,7 @@ class PickPlacePlugin:
             planned = plan(observation, config, chain, limits, self._arm_vector(), ready, self._curve,
                            selected=active["positions"], displacement_mm=active.get("displacement_mm"),
                            rotation_deg=active["rotation_deg"], side=self._side, fingers_m=self._fingers_m,
-                           finger_length_m=self._finger_length_m)
+                           finger_length_m=self._finger_length_m, grip_shift=self._grip_shift)
             claim = self.device.claim_arm(self._side, self.PREFIX)
             # Planning and the controller switch take time: the plan is in the photograph's body
             # frame, so check again that the base and lift have not moved since.

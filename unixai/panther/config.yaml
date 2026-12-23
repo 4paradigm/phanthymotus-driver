@@ -206,6 +206,11 @@ plugins:
     # Fingertip to the gripper palm, the deepest a side grasp can push in.
     # Measured a little over 70 mm on the robot (2026-12-17).
     finger_length_mm: 70
+    # The fingers do not close evenly: with W mm between them their middle is
+    # W * this ratio along tool y (left when the arm reaches forward) from
+    # tool_offset_m. 17-28 mm on 58 mm bottles on 2026-12-23, only that width
+    # was measured; without it the right finger shoves the object aside.
+    grip_shift_ratio: 0.35
     # side: fingers level, pushed in at half the object height (most of the
     # desk is reachable this way); top: vertical grasp from above (Panther's
     # shoulders are too close to the desk for most positions).
