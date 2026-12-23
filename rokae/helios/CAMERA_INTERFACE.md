@@ -14,6 +14,12 @@ Both `camera_rgb` and `vision_capture` use the five native V4L2 colour channels.
 
 The driver selects the device by kernel name and device number via sysfs. The chassis S10 depth cameras are outside this selector. Calibrated intrinsics and extrinsics are unavailable. The preview reports unknown optics and driver receive timestamps.
 
+## On-robot verification evidence
+
+Five upper-body colour channels were independently captured and then read concurrently on the robot using this capture module. Every channel produced multiple JPEGs, increasing Driver receive timestamps and a decoded three-channel colour image. Workers were stopped and all child processes reaped. This sensor-only check did not register a development Driver, modify the canvas, change the running containers, or constitute bot-image acceptance.
+
+Measured on the robot with bot image `release.261125.145d4d8` on 2026-11-25, one card reached 15.5–15.8 fps on the G300 cameras. The SHW3H fisheyes, at 1920×1536 and 60 fps input, reached about 9 fps with single-threaded scaling. Using four scaling and conversion threads reached 15.5 fps. With all five cameras open at once the Orin was CPU-bound, since each stream also has a kernel `vi-output` capture thread near one core, so not every stream holds 15 fps.
+
 ## Media capture actuator
 
 Start or stop `vision_capture` with the canvas card's `instance_id`. Starting a card prepares it without opening a camera. The actions `capture_image`, `record_video`, `start_recording` and `stop_recording` require an explicit `camera` from the table above. The physical camera identifies the recording. A tool-level `info` query supports Core discovery, and `info(camera=...)` reports recording status and the last completed result. The `list` and `delete` actions address the shared media directory. A recording started with an instance ID is cancelled when that instance stops. Camera-scoped recordings without an ID are released when the last started instance stops.
