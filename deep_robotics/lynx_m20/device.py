@@ -897,7 +897,7 @@ def build_plugins(config, namespace, ros2):
                     gas.prepare_publisher()
             except (ImportError, SyntaxError, OSError, RuntimeError, ValueError, TypeError) as exc:
                 logging.getLogger(__name__).warning(
-                    "gas_sensor registration failed (%s)", type(exc).__name__
+                    "Skipping gas_sensor during registration (%s)", type(exc).__name__
                 )
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin

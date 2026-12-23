@@ -231,16 +231,15 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 clear=True,
             ),
             patch.object(device, "M20Nodes", return_value=nodes),
-            patch(
-                "deep_robotics.lynx_m20.gas_sensor.GasSensorPlugin.prepare_publisher",
-                side_effect=RuntimeError("duplicate gas lane"),
-            ),
+            patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=Mock())}),
+            patch.object(nodes.core, "create_publisher", side_effect=RuntimeError("duplicate gas lane")),
         ):
             plugins = device.build_plugins(
                 {"battery": {"enabled": False}}, "lynx_m20", Mock()
             )
             gas = next(plugin for plugin in plugins if type(plugin).__name__ == "GasSensorPlugin")
             self.assertIsNone(gas.publisher)
+            self.assertEqual("gas publisher unavailable", gas.dispatch("info", {})["error"])
             with patch("socket.socket") as sock:
                 for authorized in (False, True):
                     gas.exclusive_authorized = authorized

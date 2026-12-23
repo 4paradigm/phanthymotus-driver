@@ -6,7 +6,7 @@ import math
 import os
 import socket
 import threading
-import time
+from time import monotonic
 
 from common.vendor_runtime import tool
 
@@ -115,9 +115,12 @@ class GasSensorPlugin:
                 from std_msgs.msg import String
 
                 self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
-            except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+            except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
                 self._clear_sample("gas publisher unavailable")
-                raise
+                logging.getLogger(__name__).warning(
+                    "gas_sensor registered without a publisher (%s); start will report error",
+                    type(exc).__name__,
+                )
 
     def start(self) -> dict:
         # DriverBundle.start_all() does not acquire the dispatch lock.
@@ -129,7 +132,7 @@ class GasSensorPlugin:
             running = (
                 self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
             )
-            age = None if self.received_mono is None else time.monotonic() - self.received_mono
+            age = None if self.received_mono is None else monotonic() - self.received_mono
             fresh = running and not self.error and age is not None and age <= self.STALE_AFTER_S
             values = {
                 label: _format_display_value(self.sample.get(key), unit) if fresh else "—"
@@ -179,7 +182,7 @@ class GasSensorPlugin:
 
     def _loop(self, sock: socket.socket) -> None:
         last_fresh = False
-        last_activity = time.monotonic()
+        last_activity = monotonic()
         try:
             while not self.cancel.is_set():
                 try:
@@ -192,8 +195,8 @@ class GasSensorPlugin:
                         break
                     if last_fresh and not self._telemetry()["fresh"]:
                         last_fresh = not self._publish_sample()
-                    if time.monotonic() - last_activity >= self.RESEND_INTERVAL_S:
-                        last_activity = time.monotonic()
+                    if monotonic() - last_activity >= self.RESEND_INTERVAL_S:
+                        last_activity = monotonic()
                         try:
                             sock.send(b"read")
                         except (ConnectionRefusedError, ConnectionResetError):
@@ -215,7 +218,7 @@ class GasSensorPlugin:
                         last_fresh = not self._publish_sample()
                     continue
 
-                last_activity = time.monotonic()
+                last_activity = monotonic()
                 with self.lock:
                     self.sample, self.received_mono = sample, last_activity
                     self.error = None
@@ -279,7 +282,13 @@ class GasSensorPlugin:
         except (OSError, RuntimeError, ValueError, OverflowError, TypeError):
             with self.lock:
                 self.worker = None
-            return {"state": "error", "error": "gas relay unavailable"}
+                self._clear_sample("gas relay unavailable")
+                self._stop_needs_publish = True
+            try:
+                self._publish()
+            except Exception:
+                logging.getLogger(__name__).warning("Could not publish gas relay failure")
+            return self._info()
         finally:
             if sock is not None:
                 sock.close()
@@ -314,7 +323,7 @@ class GasSensorPlugin:
                 except Exception:
                     with self.lock:
                         self.error = "gas stopped state publication failed"
-                        self._stop_needs_publish = True
+                        self._stop_pending = True
                     return {**self._info(), "error": self.error}
 
             with self.lock:

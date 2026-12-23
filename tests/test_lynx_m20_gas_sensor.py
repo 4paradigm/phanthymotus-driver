@@ -472,6 +472,7 @@ class RecoveryTests(unittest.TestCase):
         )
         card.prepare_publisher()
         self.addCleanup(card.stop)
+        card.STALE_AFTER_S = 0.5
         self.assertEqual("running", card.dispatch("start", {})["state"])
         command, peer = relay.recvfrom(64)
         self.assertEqual(b"read", command)
@@ -480,7 +481,7 @@ class RecoveryTests(unittest.TestCase):
         relay.sendto(packet(), peer)
         wait_frame(lambda frame: frame["fresh"])
         self.assertEqual("20.910 %VOL", card.dispatch("info", {})["Oxygen"])
-        wait_frame(lambda frame: not frame["fresh"], timeout=4.5)
+        wait_frame(lambda frame: not frame["fresh"])
         self.assertEqual("—", card.dispatch("info", {})["Oxygen"])
         relay.sendto(packet(), peer)
         wait_frame(lambda frame: frame["fresh"])
@@ -638,9 +639,18 @@ class RecoveryTests(unittest.TestCase):
         with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket", return_value=relay):
             self.assertEqual("error", card.dispatch("start", {})["state"])
         self.assertIsNone(card.worker)
-        self.assertFalse(card.dispatch("info", {})["fresh"])
+        info = card.dispatch("info", {})
+        self.assertEqual("error", info["state"])
+        self.assertEqual("gas relay unavailable", info["error"])
+        self.assertFalse(info["fresh"])
+        self.assertEqual("—", info["Oxygen"])
+        frame = json.loads(card.publisher.publish.call_args.args[0].data)
+        self.assertEqual(info["error"], frame["error"])
+        self.assertFalse(frame["fresh"])
         relay.close.assert_called_once()
         relay.recv.assert_not_called()
+        self.assertEqual("idle", card.stop()["state"])
+        self.assertNotIn("error", card.dispatch("info", {}))
 
     def test_exceptional_worker_exit_attempts_final_invalidation(self):
         self._patch_modules({"std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
@@ -674,7 +684,7 @@ class RecoveryTests(unittest.TestCase):
                 relay.send.side_effect = PermissionError("registration failed")
                 card.publisher.publish.side_effect = publish
                 with patch(
-                    "deep_robotics.lynx_m20.gas_sensor.time.monotonic", side_effect=lambda: now[0]
+                    "deep_robotics.lynx_m20.gas_sensor.monotonic", side_effect=lambda: now[0]
                 ):
                     card._loop(relay)
                 relay.close.assert_called_once()
