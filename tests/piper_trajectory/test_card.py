@@ -109,3 +109,20 @@ class Tests(unittest.TestCase):
         def timeout():
             raise TimeoutError
         self.assertEqual(card.Card('fixture',timeout).dispatch('get_status',{})['reason'],'driver_unavailable')
+
+    def test_demo_defaults_for_current_shanghai_pose(self):
+        def snapshot():
+            return dict(feedback(), joints_deg=[-3.187,86.937,-94.92,2.583,23.924,2.007])
+        adapter = card.Card('fixture', snapshot, arm_side='left')
+        schema = adapter.get_tool()['inputSchema']['properties']
+        self.assertEqual(schema['width_mm']['default'],100)
+        self.assertEqual(schema['height_mm']['default'],150)
+        self.assertEqual(schema['height_mm']['maximum'],200)
+        result = adapter.dispatch('preview',{})
+        self.assertEqual(result['state'],'preview_only',result)
+        self.assertEqual(result['arm'],'left')
+        self.assertGreater(result['offline_servo_timing']['proposed_ms'],10000)
+        self.assertFalse(result['motion_output'])
+        result = adapter.dispatch('preview',{'width_mm':100,'height_mm':200})
+        self.assertEqual(result['state'],'blocked')
+        self.assertEqual(result['reason'],'ik_discontinuity')

@@ -9,6 +9,7 @@ from .path import plan, FIELDS
 from .executor import sampled_envelope
 
 NAME = 'piper_trajectory'
+CARD_DEFAULTS = {'width_mm': 100, 'height_mm': 150, 'duration_s': 10}
 
 
 def numeric(x):
@@ -101,7 +102,8 @@ class Card:
                    'preview':(list(FIELDS),'按已配置机械臂当前姿态预览 XZ 平面 8 字，禁止宣称已运动'),
                    'start':([], '初始化本卡，不启动驱动'), 'stop':([], '结束本卡调用，不控制机械臂'),
                    'info':([], '查看能力')}
-        props = {k:dict(type='integer',default=d,minimum=l,maximum=h) for k,(d,l,h) in FIELDS.items()}
+        props = {k:dict(type='integer',default=CARD_DEFAULTS[k],minimum=l,maximum=h)
+                 for k,(_,l,h) in FIELDS.items()}
         if self.executor:
             actions.update(execute=(list(FIELDS)+['accepted_ms','confirm_motion'],
                                     '执行经过现场确认的轨迹。先 preview，并核对建议时长。'),
@@ -133,7 +135,7 @@ class Card:
                 if any(k not in FIELDS or type(v)!=int or not FIELDS[k][1]<=v<=FIELDS[k][2]
                        for k,v in args.items()):
                     raise ValueError('invalid_parameters')
-                return dict(result,**self.executor.launch(args,accepted,confirm))
+                return dict(result,**self.executor.launch(dict(CARD_DEFAULTS,**args),accepted,confirm))
             if action not in ('get_status','preview','execution_readiness') or (
                     action=='execution_readiness' and (not self.executor or args)):
                 raise ValueError('motion_or_unknown_action_denied')
@@ -157,7 +159,7 @@ class Card:
             if action == 'get_status':
                 return dict(result,state='feedback_available',
                             modeled_xyz_mm=list(arm.tip(arm.fk(q)[-1])))
-            path, gap = preview(q,limits,**args)
+            path, gap = preview(q,limits,**dict(CARD_DEFAULTS,**args))
             frames, timing = servo_adapter.schedule(path)
             result['sampled_model_envelope'] = sampled_envelope(frames)
             if self.executor:

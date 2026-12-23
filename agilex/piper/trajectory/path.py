@@ -1,7 +1,7 @@
 from bisect import bisect_left
 from math import dist, sin, tau
 
-FIELDS = {'width_mm': (80,10,140), 'height_mm': (120,10,180), 'duration_s': (10,3,30)}
+FIELDS = {'width_mm': (80,10,140), 'height_mm': (120,10,200), 'duration_s': (10,3,30)}
 
 
 def plan(width_mm=80, height_mm=120, duration_s=10):
