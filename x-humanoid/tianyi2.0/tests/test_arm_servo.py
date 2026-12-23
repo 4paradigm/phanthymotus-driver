@@ -1097,3 +1097,61 @@ def test_arm_move_ctrl_owner_latched_and_released_by_arm_stop(monkeypatch, ros_s
     started = bundle.dispatch("arm_servo", {"action": "start", "input_topic": "/actucore/ik/cmd"})
     assert started["state"] == "running"
     bundle._arm_servo.stop()
+
+
+def test_eef_grasp_palm_pocket_calibration_and_height_aware_selection():
+    """Verify calibrated -5.0 cm palm-pocket TCP, 0.5 cm width-adaptive lateral clearance,
+    and height/angled-aware auto grasp_type selection in eef_grasp."""
+    eef_spec = importlib.util.spec_from_file_location("tianyi_eef_geom_test", TIANYI_DIR / "eef_grasp.py")
+    eef_mod = importlib.util.module_from_spec(eef_spec)
+    eef_spec.loader.exec_module(eef_mod)
+
+    prof = eef_mod.build_inspire_eef_profile()
+    assert prof["tcp_offset"][:3] == pytest.approx([0.032, 0.0, -0.050])
+    assert prof["finger_length_m"] == pytest.approx(0.090)
+
+    # 1. Upright 6.5 cm bottle -> power grasp with ~2.28 cm surface-to-center and ~1.45 cm extra lateral clear
+    upright_handoff = {
+        "arm": "arm_l",
+        "standoff_m": 0.16,
+        "target_extent_m": [0.065, 0.20],
+        "approach_mode": "side",
+        "approach_tilt_rad": 0.0,
+    }
+    plan_bottle = eef_mod.plan_grasp_alignment("auto", grasp_type="auto", handoff=upright_handoff)
+    assert plan_bottle["side"] == "left"
+    assert plan_bottle["grasp_type"] == "power"
+    assert plan_bottle["align_and_insert"]["insert_depth_m"] == pytest.approx(0.1828, abs=0.001)
+    assert plan_bottle["align_and_insert"]["offset_tcp"][0] == pytest.approx(0.0145, abs=0.001)
+
+    # 2. Wider 9.2 cm mug -> wide grasp with larger dynamic lateral clearance
+    wide_plan = eef_mod.plan_grasp_alignment("left", grasp_type="auto", object_width_m=0.092)
+    assert wide_plan["grasp_type"] == "wide"
+    assert wide_plan["align_and_insert"]["offset_tcp"][0] > plan_bottle["align_and_insert"]["offset_tcp"][0]
+
+    # 3. Low/flat tabletop object (remote/mouse/pen, height 3.5 cm, angled approach) -> auto pinch!
+    flat_handoff = {
+        "arm": "arm_r",
+        "standoff_m": 0.16,
+        "target_extent_m": [0.055, 0.035],
+        "approach_mode": "side",
+        "approach_tilt_rad": 0.55,
+        "object_geometry": {"height_above_table_m": 0.035, "lying_flat": True},
+    }
+    plan_flat = eef_mod.plan_grasp_alignment("auto", grasp_type="auto", handoff=flat_handoff)
+    assert plan_flat["side"] == "right"
+    assert plan_flat["grasp_type"] == "pinch"
+    assert plan_flat["align_and_insert"]["insert_depth_m"] == pytest.approx(0.110, abs=0.001)
+    assert plan_flat["align_and_insert"]["offset_tcp"][1] == pytest.approx(0.0)
+
+    # 4. Wide flat object (8.5 cm wide, 3.5 cm tall) -> wide instead of pinch
+    wide_flat_handoff = {
+        "arm": "arm_r",
+        "standoff_m": 0.16,
+        "target_extent_m": [0.085, 0.035],
+        "approach_mode": "side",
+        "approach_tilt_rad": 0.55,
+    }
+    plan_wide_flat = eef_mod.plan_grasp_alignment("auto", grasp_type="auto", handoff=wide_flat_handoff)
+    assert plan_wide_flat["grasp_type"] == "wide"
+

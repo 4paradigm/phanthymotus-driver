@@ -50,35 +50,40 @@ FORCE_LEVELS = ("gentle", "medium", "firm")
 #
 # Functional grasp pocket relative to `{left,right}_palm_link` (which is already
 # 8.48 cm distal from `wrist_roll_link` per `resource/tianyi2_model.urdf`):
-#   - URDF distances from `left_palm_link`: thumb base at -1.5 cm, MCP knuckles
-#     (palm grasp pocket center) at -6.55 cm, PIP at -10.3 cm, extended fingertips
-#     at -14.05 cm;
-#   - verified on Tianyi 2.0 (10.100.129.72, 2026-12-23):
-#       * -11.5 cm placed extended fingertips on the bottle front surface while
-#         stopping the palm pocket 6.4 cm short; -6.8 cm aligns TCP with MCP.
+#   - URDF distances from `left_palm_link`: thumb base at -1.5 cm, palm/thumb-web
+#     grasp pocket center at -5.0 cm, MCP knuckles at -6.55 cm, PIP at -10.3 cm,
+#     extended fingertips at -14.05 cm;
+#   - calibrated on Tianyi 2.0 (10.100.129.72, 2026-12-23):
+#       * -11.5 cm stopped the palm pocket 6.4 cm short (extended fingertips hit front);
+#       * -6.8 cm placed MCP knuckles behind the bottle center and left the palm/thumb
+#         web ~2.5 cm short; -5.0 cm places the true palm/thumb-web pocket at TCP so
+#         MCP knuckles sit ~1.5 cm forward of the object center for clean 90° finger wrap.
 #       * +3.2 cm is the Inspire hand's own fixed palm-pocket normal offset
 #         (independent of object size); object-size-dependent lateral clearance
 #         during insertion is computed dynamically from measured `width_m` in
 #         `plan_grasp_alignment()` using `_INSPIRE_FINGER_HALF_THICKNESS_M` +
 #         `_INSERT_LATERAL_AIR_GAP_M`.
-INSPIRE_GRASP_POCKET_XYZ = (0.032, 0.0, -0.068)
+INSPIRE_GRASP_POCKET_XYZ = (0.032, 0.0, -0.050)
 LEFT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 0.0, 1.0, 0.0, 0.0)
 RIGHT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 1.0, 0.0, 0.0, 0.0)
 
-INSPIRE_FINGER_LENGTH_M = 0.073
-# Physical half-thickness of Inspire RH56 fingers/palm pad (~1.0 cm) plus target
-# non-contact air gap (~1.5 cm) used by `plan_grasp_alignment()` to derive
-# object-width-adaptive lateral insertion clearance (`0.5 * width_m + 1.0 + 1.5 cm`).
-_INSPIRE_FINGER_HALF_THICKNESS_M = 0.010
-_INSERT_LATERAL_AIR_GAP_M = 0.015
+# Extended fingertip overhang distal to the -5.0 cm palm-pocket TCP (14.05 - 5.0 = 9.05 cm).
+INSPIRE_FINGER_LENGTH_M = 0.090
+# Physical half-thickness of Inspire RH56 fingers/palm pad (~0.9 cm) plus target
+# non-contact air gap (~0.5 cm) used by `plan_grasp_alignment()` to derive
+# object-width-adaptive lateral insertion clearance (`0.5 * width_m + 0.9 + 0.5 cm`):
+# keeps a 5 mm non-contact margin during straight insertion while staying well within
+# Inspire curled-finger wrap reach so the object seats cleanly into the palm pocket.
+_INSPIRE_FINGER_HALF_THICKNESS_M = 0.009
+_INSERT_LATERAL_AIR_GAP_M = 0.005
 # Estimated radial capsule radius across palm/fingers (~9 cm width, pending caliper
 # measurement; finger length is represented by the palm_link -> tcp_offset segment).
 INSPIRE_ENVELOPE_RADIUS_M = 0.045
-# 16 cm standoff leaves ~8.7 cm clear air gap in front of extended fingertips (~7.3 cm overhang)
+# 16 cm standoff leaves ~7.0 cm clear air gap in front of extended fingertips (~9.0 cm overhang)
 # so wrist reorientation and transparent-object depth jitter during `approach` never brush the object.
 INSPIRE_DEFAULT_STANDOFF_M = 0.16
-# Default insert carries palm pocket across standoff (16 cm) + ~1.5 cm median-depth-to-center offset.
-INSPIRE_DEFAULT_INSERT_M = 0.175
+# Default insert carries palm pocket across standoff (16 cm) + ~2.2 cm median-depth-to-center offset.
+INSPIRE_DEFAULT_INSERT_M = 0.182
 INSPIRE_DEFAULT_RETREAT_M = 0.14
 # Maximum comfortable span between opposed thumb tip and curled fingers (~11 cm).
 INSPIRE_MAX_GRASP_WIDTH_M = 0.11
@@ -204,13 +209,59 @@ def infer_object_width_m(
     return None
 
 
-def select_grasp_type(grasp_type: str | None, object_width_m: float | None) -> str:
-    """Pick the best Inspire grasp taxonomy for the object width."""
+def infer_object_height_m(*, handoff: dict | None = None) -> float | None:
+    """Extract estimated object height (metres) from `handoff` 3D geometry or 2D extent."""
+    if not isinstance(handoff, dict):
+        return None
+    geom = handoff.get("object_geometry")
+    if isinstance(geom, dict):
+        for key in ("height_above_table_m",):
+            raw = geom.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)) and float(raw) > 0.005:
+                return float(raw)
+        ext3 = geom.get("extents_3d")
+        if isinstance(ext3, (list, tuple)) and len(ext3) >= 3:
+            try:
+                dz = float(ext3[2])
+                if math.isfinite(dz) and dz > 0.005:
+                    return dz
+            except (TypeError, ValueError):
+                pass
+    extent = handoff.get("target_extent_m")
+    if isinstance(extent, (list, tuple)) and len(extent) >= 2:
+        try:
+            h = float(extent[1])
+            if math.isfinite(h) and h > 0.005:
+                return h
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def select_grasp_type(
+    grasp_type: str | None,
+    object_width_m: float | None,
+    *,
+    object_height_m: float | None = None,
+    approach_mode: str | None = None,
+    approach_tilt_rad: float = 0.0,
+) -> str:
+    """Pick the best Inspire grasp taxonomy for the object width, height, and approach geometry."""
     req = str(grasp_type or "auto").strip().lower()
     if req not in GRASP_TYPES:
         raise ValueError(f"grasp_type must be one of {', '.join(GRASP_TYPES)}, got {grasp_type!r}")
     if req != "auto":
         return req
+    mode_l = str(approach_mode or "").strip().lower()
+    low_or_angled = (
+        (object_height_m is not None and object_height_m < 0.068)
+        or mode_l == "top_down"
+        or float(approach_tilt_rad) >= 0.40
+    )
+    if low_or_angled:
+        if object_width_m is not None and object_width_m > 0.075:
+            return "wide"
+        return "pinch"
     if object_width_m is None:
         return "power"
     if object_width_m < 0.042:
@@ -289,7 +340,23 @@ def plan_grasp_alignment(
     """
     resolved_side = normalize_side(side, handoff=handoff)
     width_m = infer_object_width_m(object_width_m=object_width_m, handoff=handoff)
-    gtype = select_grasp_type(grasp_type, width_m)
+    height_m = infer_object_height_m(handoff=handoff)
+    approach_mode = str(handoff.get("approach_mode") or "").strip().lower() if isinstance(handoff, dict) else ""
+    approach_tilt = 0.0
+    if isinstance(handoff, dict) and handoff.get("approach_tilt_rad") is not None:
+        try:
+            t_val = float(handoff["approach_tilt_rad"])
+            if math.isfinite(t_val):
+                approach_tilt = t_val
+        except (TypeError, ValueError):
+            pass
+    gtype = select_grasp_type(
+        grasp_type,
+        width_m,
+        object_height_m=height_m,
+        approach_mode=approach_mode,
+        approach_tilt_rad=approach_tilt,
+    )
     preshape = compute_preshape_angles(gtype, object_width_m=width_m)
     grasp_angles = compute_grasp_angles(gtype, object_width_m=width_m, force_level=force_level)
 
@@ -302,34 +369,37 @@ def plan_grasp_alignment(
         except (TypeError, ValueError):
             pass
 
-    # Median depth over a cylindrical object already sits ~1-1.5 cm behind the front
-    # tangent, so add ~0.25 * width (clamped [1.0, 2.0] cm, default 1.5 cm) rather
-    # than a full radius; verified on Tianyi 2.0 opaque-bottle video (2026-12-23)
-    # where +3.5 cm over-inserted the wrist base ~2 cm past the bottle center.
+    # Median depth over a front surface sits ~0.15*W behind the frontmost tangent,
+    # so add ~0.35 * width (clamped [1.2, 2.8] cm, default 2.2 cm) to align the
+    # -5.0 cm palm/thumb-web pocket with the object's geometric center while placing
+    # the MCP knuckles ~1.5 cm forward for clean 90° finger wrap.
     surface_to_center_m = (
-        max(0.010, min(0.020, 0.25 * float(width_m)))
+        max(0.012, min(0.028, 0.35 * float(width_m)))
         if width_m is not None
-        else 0.015
+        else 0.022
     )
     if gtype == "pinch":
-        insert_depth_m = max(0.0, standoff_m - 0.025)
+        # Opposed thumb + index pinch zone sits ~3.5-5.0 cm forward of the -5.0 cm palm TCP;
+        # keep slightly more margin on angled/top_down approaches so fingertips clear the tabletop.
+        pinch_back = 0.050 if (approach_mode == "top_down" or approach_tilt >= 0.35) else 0.035
+        insert_depth_m = max(0.0, standoff_m - pinch_back)
     elif gtype == "wide":
-        insert_depth_m = max(0.0, standoff_m + min(0.018, surface_to_center_m))
+        insert_depth_m = max(0.0, standoff_m + min(0.026, surface_to_center_m))
     elif gtype == "support":
-        insert_depth_m = max(0.0, standoff_m + 0.015)
+        insert_depth_m = max(0.0, standoff_m + 0.018)
     else:
         insert_depth_m = max(0.0, standoff_m + surface_to_center_m)
 
     dx_tcp = 0.0
     dy_tcp = 0.0
     if gtype == "pinch":
-        dy_tcp = -0.012
+        dy_tcp = 0.0 if (approach_mode == "top_down" or approach_tilt >= 0.35) else -0.012
     elif gtype in ("power", "wide"):
         # Compute lateral palm clearance dynamically from the measured object width
         # rather than assuming one fixed bottle radius:
         #   desired palm-plane offset = object half-width + finger half-thickness + air gap
         # Subtract the hand's static tcp_offset.x so narrow bottles, standard 7 cm
-        # bottles, and 9.5 cm mugs all get the same ~1.5 cm non-contact air gap
+        # bottles, and 9.5 cm mugs all get the same ~0.5 cm non-contact air gap
         # during straight insertion while remaining within Inspire finger wrap reach.
         obj_half_w = 0.5 * float(width_m) if width_m is not None else 0.0325
         desired_lateral_m = (
