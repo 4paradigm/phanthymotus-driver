@@ -45,6 +45,7 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / "Dockerfile").read_text()
         self.assertIn("tcp_playback.py", dockerfile)
         self.assertNotIn("openssh-client", dockerfile)
+        self.assertIn("deploy/compose.pulse.yaml", dockerfile)
 
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()

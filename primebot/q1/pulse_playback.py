@@ -157,6 +157,7 @@ class PulsePlayback:
         pa = self._pa
         deadline = time.monotonic() + self._write_timeout
         sent = 0
+        size = 0
         while sent < len(data):
             with self._locked():
                 if pa.pa_stream_get_state(self._stream) != _STREAM_READY:
