@@ -608,6 +608,16 @@ def test_rejects_invalid_moves(args):
         HeliosChassisMove(ENABLED).dispatch("move", args)
 
 
+@pytest.mark.parametrize("args", [{"vx": 0.001, "duration_s": 0.05}, {"vx": -0.05, "duration_s": 0.05},
+                                  {"vyaw": 5, "duration_s": 0.05}])
+def test_a_move_too_small_to_reach_the_base_is_refused_not_completed(args):
+    move, calls, _, _ = card()
+    with pytest.raises(ValueError, match="too small"):
+        move.dispatch("move", args)
+    assert not calls and not move.busy()
+    assert move.dispatch("move", {"vx": 0.02, "duration_s": 0.5})["state"] == "running"
+
+
 def test_lateral_needs_its_own_opt_in(monkeypatch):
     monkeypatch.delenv("HELIOS_CHASSIS_ALLOW_LATERAL", raising=False)
     with pytest.raises(ValueError, match="lateral"):

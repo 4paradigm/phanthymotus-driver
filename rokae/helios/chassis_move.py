@@ -28,6 +28,7 @@ from .base_drive_worker import plan
 from .relative_move import STOP_GRACE_S, HeliosRelativeMove, _positive, acp_notify as _acp
 
 MOVE_MIN_DURATION_S = 0.05
+MIN_COMMAND_S = 0.02  # one period of the 50 Hz stream; a shorter command never reaches the base
 MOVE_COMPLETION_TIMEOUT_S = 3600
 MOVE_COMPLETION_GRACE_S = 10.0
 # A stop takes up to 2 x STOP_GRACE_S and may queue behind another one; posting it takes up to 5 s.
@@ -199,6 +200,9 @@ class HeliosChassisMove(HeliosRelativeMove):
         move = plan(vx, vy, vyaw, duration, self._calibration)
         if move.command_s > MOVE_MAX_DURATION_S + 5:
             raise ValueError(f"the calibrated command time {move.command_s:.0f} s is too long; shorten duration_s")
+        if move.command_s < MIN_COMMAND_S:
+            raise ValueError("the move is too small: the base would not start before it has to stop; "
+                             "raise the speed or duration_s")
         timeout = OVERHEAD_S + max(duration, move.command_s)
         target = {"forward_m": round(vx * duration, 6), "left_m": round(vy * duration, 6),
                   "yaw_deg": round(vyaw * duration, 6)}

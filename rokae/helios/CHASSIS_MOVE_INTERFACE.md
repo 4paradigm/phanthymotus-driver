@@ -9,9 +9,9 @@ Same card contract as `agilex/bunker-mini` `base_drive`: `move` drives at a cons
 | `vx` | m/s | forward positive; `vx` and `vy` together stay within `chassis_max_linear_m_s` (default 1.5, the fastest speed tested on the robot; at most 3.0) |
 | `vy` | m/s | left positive; shown and accepted only with `HELIOS_CHASSIS_ALLOW_LATERAL=1` |
 | `vyaw` | °/s | counter-clockwise positive, `≤ chassis_max_angular_deg_s` (default 180) |
-| `duration_s` | s | 0.05 to 3525 |
+| `duration_s` | s | 0.05 to 3525; a move so small that its calibrated command time is below 0.02 s is refused |
 
-Movement is off by default: `HELIOS_CHASSIS_MOTION_ENABLED=1` (or `chassis_motion_enabled: true`) enables it; an empty variable falls back to `config.yaml`. With the bot's quick-test script the variables are passed through `sudo`:
+Movement is off by default: `HELIOS_CHASSIS_MOTION_ENABLED=1` (or `chassis_motion_enabled: true`) enables it; an empty variable falls back to `config.yaml`, and any other value than `1` (also `true`) keeps it off. With the bot's quick-test script the variables are passed through `sudo`:
 
 ```bash
 curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo HELIOS_CHASSIS_MOTION_ENABLED=1 HELIOS_CHASSIS_ALLOW_LATERAL=1 bash -s -- <image>
