@@ -8,6 +8,8 @@ agibot-a3:
   pid: host
   privileged: true
   volumes:
+    - /agibot/data/param/hal:/agibot/data/param/hal:ro
+    - /agibot/data/param/calibration:/agibot/data/param/calibration:ro
     - /dev:/dev
     - /opt/phanthy-motus/data:/opt/phanthy-motus/data
     # AimDK development package: retains host-side runtime files and the
