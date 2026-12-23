@@ -187,7 +187,7 @@ class TeachSession:
                 raise RuntimeError("操控权已转移，请在 HMI 确认已退出拖动")
             await self.profile(1)
 
-    async def move_path(self, points, speed, blend, cancelled, report, phase="playing"):
+    async def move_path(self, points, speed, blend, cancelled, report, phase="playing", *, timeout=PLAY_TIMEOUT):
         checked = preview(await self.snapshot(), points)
         if not all(p["within_limits"] for p in checked["points"]):
             raise ValueError("目标超出当前软限位，请预览并重新示教")
@@ -212,7 +212,7 @@ class TeachSession:
         try:
             await self.rpc("robot/start_joint_waypoint_path", {"part": self.part, "loop": 0})
             report(phase)
-            result = await self.monitor_path(points, cancelled, report, started, phase)
+            result = await self.monitor_path(points, cancelled, report, started, phase, timeout)
             finished = result["state"] == "completed"
             return result
         finally:
@@ -221,7 +221,7 @@ class TeachSession:
                     raise RuntimeError("操控权已转移，请在 HMI 确认轨迹已停止")
                 await self.halt()
 
-    async def monitor_path(self, points, cancelled, report, started, phase):
+    async def monitor_path(self, points, cancelled, report, started, phase, timeout):
         target = points[-1]["joints_deg"]
         while not cancelled.is_set():
             await self.refresh()
@@ -241,7 +241,7 @@ class TeachSession:
                     return {"state": "completed", "max_error_deg": error}
                 if seen_running or time.monotonic() - started > 3:
                     raise RuntimeError(f"未确认完整轨迹到点，末点最大误差 {error:.3f}°")
-            if time.monotonic() - started > PLAY_TIMEOUT:
+            if time.monotonic() - started > timeout:
                 raise TimeoutError("单臂轨迹超时")
             await asyncio.sleep(0.08)
         return {"state": "cancelled"}
