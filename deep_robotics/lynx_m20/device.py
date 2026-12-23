@@ -498,7 +498,6 @@ class M20Nodes:
             "gait": data.get("gait_state", {}).get("gait"),
             "vel_x": data.get("vel_x"), "vel_y": data.get("vel_y"), "vel_yaw": data.get("vel_yaw"),
             "age_s": age_s,
-            "fresh": age_s is not None and age_s <= STREAM_STALE_AFTER_S,
         }
 
     def motion_active(self):
@@ -652,14 +651,29 @@ class M20MotionPlugin:
     def dispatch(self, action, args):
         try:
             if self.hibernation is not None and action in ("stand", "lie", "gait", "axis", "velocity"):
-                return self.hibernation.run_motion(self._dispatch, action, args)
-            return self._dispatch(action, args)
+                result = self.hibernation.run_motion(self._dispatch, action, args)
+            else:
+                result = self._dispatch(action, args)
+            if action == "stand" and args.get("transport", "native") != "native" and "transition" in result:
+                threading.Thread(target=self._enter_rl, daemon=True).start()
+            return result
         except Exception as exc:
             self.nodes.publish_motion_event(
                 "motion_command_failed", action=action,
                 transport=args.get("transport", "native"), error=str(exc),
             )
             raise
+
+    def _enter_rl(self):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.nodes.motion_summary()["state"] == 1:
+                if self.hibernation is None:
+                    self.nodes.publish_motion_state(17)
+                else:
+                    self.hibernation.run_motion(self.nodes.publish_motion_state, 17)
+                return
+            time.sleep(0.1)
 
     def _dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
@@ -676,17 +690,6 @@ class M20MotionPlugin:
                 return result
             result = self.nodes.publish_motion_state(target)
             if action == "stand":
-                def enter_rl():
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline:
-                        if self.nodes.motion_summary()["state"] == 1:
-                            if self.hibernation is None:
-                                self.nodes.publish_motion_state(17)
-                            else:
-                                self.hibernation.run_motion(self.nodes.publish_motion_state, 17)
-                            return
-                        time.sleep(0.1)
-                threading.Thread(target=enter_rl, daemon=True).start()
                 result["transition"] = [1, 17]
             return result
         if action == "gait":
@@ -848,151 +851,65 @@ AUTO_SLEEP_MAX_MINUTES = 30
 SLEEP_CONFIRM_MAX_WAIT_S = 15
 STATIONARY_SPEED_LIMIT = 0.05
 MODE_NAMES = {0: "normal", 1: "navigation", 2: "assist"}
-MOTION_STATE_NAMES = {code: name for name, code in MOTION_STATES.items()}
-
-
-MODE_LABELS = {"normal": "常规模式", "navigation": "导航模式", "assist": "辅助模式"}
 HIBERNATION_ACTIONS = {
-    "check": ([], "检查休眠条件（只读）"),
-    "sleep_status": (["clear_pending"], "查询休眠状态"),
+    "check": ([], "检查休眠条件"),
     "hibernate": (["confirm", "wait_confirm_s"], "进入休眠"),
     "wake": (["confirm", "wait_confirm_s"], "唤醒机器人"),
     "auto_sleep": (["enabled", "minutes", "confirm", "wait_confirm_s"], "设置自动休眠"),
 }
 
 
-def _hibernation_choices(labels: dict, description: str) -> dict:
-    # Canvas uses the first option initially and submits the original enum value.
-    default = next(iter(labels))
-    return {
-        "type": "boolean" if isinstance(default, bool) else "string",
-        "description": description,
-        "enum": list(labels),
-        "default": default,
-        "oneOf": [{"const": key, "title": title} for key, title in labels.items()],
-    }
+def _status_items(reply: dict) -> dict:
+    """Read-only replies may carry data without an ErrorCode."""
+    state = reply["state"]
+    if state == "acknowledged" or (state == "unconfirmed" and reply.get("reason") == "missing_result"):
+        items = reply["PatrolDevice"].get("Items")
+        if isinstance(items, dict):
+            return items
+    return {}
 
 
-def _reply_message(label: str, result: dict) -> str:
-    state = result["state"]
-    if state == "acknowledged":
-        return f"控制服务已应答「{label}」。"
-    if state == "rejected":
-        return f"控制服务拒绝了「{label}」，错误码 {result['vendor_error_code']}。"
-    if state == "disabled":
-        return f"未启用 basic_server，未发送「{label}」。"
-    reason = {
-        "reply_timeout": "应答超时",
-        "transport_error": "通信异常",
-        "missing_result": "未返回执行结果",
-    }.get(result.get("reason") if state == "unconfirmed" else None, "应答格式异常")
-    return f"「{label}」{reason}，请先核实状态，避免重复操作。"
-
-
-def _valid_auto_sleep_minutes(value: object, *, enabled: bool | None = True) -> bool:
-    return type(value) is int and (
-        AUTO_SLEEP_MIN_MINUTES <= value <= AUTO_SLEEP_MAX_MINUTES or (enabled is False and value == 0)
-    )
-
-
-def _sleep_summary(
-    sleep: bool | None, auto_sleep: bool | None, minutes: int | None
-) -> str:
-    posture = {True: "休眠中", False: "已唤醒", None: "休眠状态未知"}[sleep]
-    setting = {True: "已开启", False: "已关闭", None: "状态未知"}[auto_sleep]
-    if auto_sleep and minutes is not None:
-        setting = f"已开启（{minutes} 分钟）"
-    return f"{posture}，自动休眠{setting}。"
-
-
-def _sleep_write_reply(result: dict, message: str, *, action: str, pending_action: str | None) -> dict:
-    # Keep the operator summary above the native envelope in the Canvas result.
-    response = {
-        "state": result["state"],
-        "message": message,
-        "action": action,
-        "pending_action": pending_action,
-        "physical_state_confirmed": False,
-    }
-    for key, value in result.items():
-        response.setdefault(key, value)
-    return response
-
-
-def _status_items(result: dict) -> dict | None:
-    """Status reads may omit ErrorCode. Writes still require an explicit acknowledgement."""
-    state = result["state"]
-    if state == "acknowledged" or (state == "unconfirmed" and result["reason"] == "missing_result"):
-        items = result["PatrolDevice"].get("Items")
-        return items if isinstance(items, dict) else {}
+def _reported_mode(report: dict | None) -> str | None:
+    items = _status_items(_native_reply(report))
+    basic = items.get("BasicStatus", items)
+    mode = basic.get("ControlUsageMode") if isinstance(basic, dict) else None
+    outer_mode = items.get("ControlUsageMode", mode)
+    if type(mode) is int and type(outer_mode) is int and mode == outer_mode:
+        return MODE_NAMES.get(mode)
     return None
 
 
-def _reported_mode(report: object) -> str | None:
-    items = _status_items(_native_reply(report))
-    if not items:
-        return None
-    basic = items.get("BasicStatus", items)
-    value = basic.get("ControlUsageMode") if isinstance(basic, dict) else None
-    outer = items.get("ControlUsageMode", value)
-    if type(value) is not int or type(outer) is not int or outer != value:
-        return None
-    return MODE_NAMES.get(value)
-
-
-def _parse_flag(value: object) -> bool | None:
-    if isinstance(value, bool):
-        return value
-    if type(value) is int and value in (0, 1):
+def _sleep_flag(value: object) -> bool | None:
+    if type(value) is bool or (type(value) is int and value in (0, 1)):
         return bool(value)
     return None
 
 
 class M20HibernatePlugin:
-    CONFIRM_POLL_INTERVAL_S = 0.25
+    POLL_INTERVAL_S = 0.25
 
     def __init__(self, nodes):
         self.nodes = nodes
         self._command_lock = threading.Lock()
-        self._pending_sleep = None
-        self._sleeping = None
+        self._motion_blocked = False
         self._woke_at = 0.0
 
     def get_tool(self):
-        schema = action_schema(
-            HIBERNATION_ACTIONS,
-            {
-                "enabled": _hibernation_choices(
-                    {True: "开启自动休眠", False: "关闭自动休眠"}, "自动休眠开关"
-                ),
-                "minutes": {
-                    "type": "integer",
-                    "minimum": AUTO_SLEEP_MIN_MINUTES,
-                    "maximum": AUTO_SLEEP_MAX_MINUTES,
-                    "default": AUTO_SLEEP_MIN_MINUTES,
-                    "description": "空闲时长（5–30 分钟），留空为 5 分钟。关闭时忽略。",
-                },
-                "confirm": _hibernation_choices(
-                    {False: "暂不执行", True: "确认执行所选操作"},
-                    "请先确认现场安全，再休眠、唤醒或设置自动休眠",
-                ),
-                "wait_confirm_s": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": SLEEP_CONFIRM_MAX_WAIT_S,
-                    "default": 0,
-                    "examples": [0, 3, 5],
-                    "description": "自动轮询确认等待时长（0–15 秒）；0 或留空表示立即返回，大于 0 时自动查询 1101/7 直到核实或超时。",
-                },
-                "clear_pending": _hibernation_choices(
-                    {False: "仅查询", True: "核实后解除待确认限制"},
-                    "仅在已核实上次指令未生效时选择解除。不会撤销设备指令。",
-                ),
+        schema = action_schema(HIBERNATION_ACTIONS, {
+            "confirm": {"type": "boolean", "default": False, "description": "确认现场安全后执行"},
+            "wait_confirm_s": {
+                "type": "number", "minimum": 0, "maximum": SLEEP_CONFIRM_MAX_WAIT_S, "default": 0,
+                "description": "回读重试时间。0 秒时只回读一次。",
             },
-        )
-        schema["properties"]["action"] = _hibernation_choices(
-            {key: title for key, (_, title) in HIBERNATION_ACTIONS.items()},
-            "选择要执行的操作",
+            "enabled": {"type": "boolean", "default": True, "description": "自动休眠开关"},
+            "minutes": {
+                "type": "integer", "minimum": AUTO_SLEEP_MIN_MINUTES, "maximum": AUTO_SLEEP_MAX_MINUTES,
+                "default": AUTO_SLEEP_MIN_MINUTES, "description": "自动休眠空闲时间（分钟）",
+            },
+        })
+        schema["properties"]["action"].update(
+            default="check",
+            oneOf=[{"const": action, "title": title} for action, (_, title) in HIBERNATION_ACTIONS.items()],
         )
         schema["x-is-dangerous"] = True
         schema["x-resource"] = "base"
@@ -1005,319 +922,173 @@ class M20HibernatePlugin:
         pass
 
     def run_motion(self, command, *args):
-        # Never queue a new movement behind a slow query or a subsequent stop.
+        # A new motion request must never queue behind sleep or wake.
         if not self._command_lock.acquire(blocking=False):
-            return {"state": "precondition_failed", "reason": "chassis_busy",
-                    "message": "底盘正在处理其他请求，本次未执行。"}
+            return {"state": "precondition_failed", "reason": "chassis_busy", "message": "底盘正在处理其他请求。"}
         try:
-            if self._pending_sleep or self._sleeping:
+            if self._motion_blocked:
                 return {"state": "precondition_failed", "reason": "sleep_not_cleared",
-                        "message": "请查询休眠状态，确认已唤醒后再操作。"}
+                        "message": "请先执行唤醒并确认回读成功。"}
             return command(*args)
         finally:
             self._command_lock.release()
 
-    def _read_mode(self) -> str | None:
-        report = self.nodes.native.read_report(
-            "1002:6", since=self._woke_at, max_age=STREAM_STALE_AFTER_S,
-        )
-        return _reported_mode(report)
-
-    def _readiness_locked(self) -> dict:
+    def _check(self) -> dict:
         motion = self.nodes.motion_summary()
-        state = motion.get("state")
-        name = (
-            MOTION_STATE_NAMES.get(state, "unknown")
-            if type(state) is int
-            else "unknown"
-        )
         age = motion.get("age_s")
-        fresh = (motion.get("fresh") is True and type(age) in (int, float)
-                 and 0 <= age <= STREAM_STALE_AFTER_S)
-        speeds = {key: motion.get(key) for key in ("vel_x", "vel_y", "vel_yaw")}
-        valid = all(type(v) in (int, float) and math.isfinite(v) for v in speeds.values())
-        measured_moving = fresh and valid and any(abs(v) > STATIONARY_SPEED_LIMIT for v in speeds.values())
-        motion_active = self.nodes.motion_active()
-        pending = self._pending_sleep
+        fresh = type(age) in (int, float) and 0 <= age <= STREAM_STALE_AFTER_S
+        speeds = [motion.get(key) for key in ("vel_x", "vel_y", "vel_yaw")]
+        valid = all(type(speed) in (int, float) and math.isfinite(speed) for speed in speeds)
+        moving = fresh and valid and any(abs(speed) > STATIONARY_SPEED_LIMIT for speed in speeds)
+        active = self.nodes.motion_active()
+        mode = _reported_mode(self.nodes.native.read_report(
+            "1002:6", since=self._woke_at, max_age=STREAM_STALE_AFTER_S,
+        ))
         blockers = {}
-        if pending:
-            blockers[f"pending_action:{pending['action']}"] = (
-                f"请先查询休眠状态，核对「{pending['label']}」的结果。"
-            )
         if self.nodes.native.enabled is False:
             blockers["disabled"] = "请先启用 basic_server。"
-        if motion_active:
-            blockers["chassis_motion_active"] = "底盘仍在接收速度指令，请先停止运动。"
-        if not fresh:
-            blockers["fresh_lying_feedback_required"] = "运动反馈缺失或已过期，请等待 /MOTION_INFO 更新后重试。"
+        if self._motion_blocked:
+            blockers["sleep_not_cleared"] = "请先执行唤醒并确认回读成功。"
+        if active:
+            blockers["chassis_motion_active"] = "请先停止底盘运动。"
+        if not fresh or motion.get("state") != MOTION_STATES["lie"]:
+            blockers["fresh_lying_feedback_required"] = "请确认机器人已趴下并等待最新 /MOTION_INFO。"
         elif not valid:
-            blockers["invalid_velocity"] = "速度反馈不完整，无法确认静止，请检查 /MOTION_INFO。"
-        elif measured_moving:
-            blockers["robot_moving"] = "检测到机器人仍有实测运动速度，请等待完全静止后再操作。"
-        if self._sleeping:
-            blockers["sleeping"] = "机器人处于休眠状态，请先唤醒并核实。"
-        actual_mode = self._read_mode()
-        uncertain = bool(self._woke_at and actual_mode is None)
-        if uncertain:
-            blockers["mode_unconfirmed"] = "请等待唤醒后的新模式上报。"
-        elif actual_mode == "navigation":
-            blockers["navigation_mode_active"] = "请先退出导航，切换至常规或辅助模式。"
-        if fresh and name != "lie":
-            blockers["fresh_lying_feedback_required"] = (
-                "尚未确认趴下，请在现场确认机器人安全趴下后再检查。"
-            )
-        message = (
-            "".join(blockers.values())
-            or "本地休眠条件检查通过。请确认现场安全后再选择进入休眠。"
-        )
-        if actual_mode:
-            message += f"当前上报为{MODE_LABELS[actual_mode]}。"
+            blockers["invalid_velocity"] = "运动速度反馈不完整。"
+        elif moving:
+            blockers["robot_moving"] = "请等待机器人静止。"
+        if mode == "navigation":
+            blockers["navigation_mode_active"] = "请先退出导航模式。"
+        elif self._woke_at and mode is None:
+            blockers["mode_unconfirmed"] = "请等待唤醒后的模式上报。"
         return {
-            "message": message,
-            "chassis_motion_active": motion_active,
-            "measured_moving": measured_moving,
             "sleep_ready": not blockers,
             "sleep_blockers": list(blockers),
-            "pending_action": pending["action"] if pending else None,
-            "actual_mode": actual_mode,
-            "mode_uncertain": uncertain,
-            "motion_state": state,
-            "motion_state_name": name,
-            "motion_fresh": fresh,
+            "message": "".join(blockers.values()) or "本地休眠条件通过，请确认现场安全。",
+            "actual_mode": mode,
+            "motion_state": motion.get("state"),
             "motion_age_s": _state_json_value(age),
+            "motion_fresh": fresh,
+            "chassis_motion_active": active,
+            "measured_moving": moving,
         }
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
-        if action in ("info", "check"):
-            with self._command_lock:
-                return {"state": "ready", **self._readiness_locked()}
         if action == "stop":
             return {"state": "idle"}
-        if action == "sleep_status":
-            return self._sleep_status(clear_pending=args.get("clear_pending", False))
+        if action in ("info", "check"):
+            return {"state": "ready", **self._check()}
         if action not in ("hibernate", "wake", "auto_sleep"):
             raise ValueError(f"Unsupported hibernation action: {action}")
         if args.get("confirm") is not True:
-            return {
-                "state": "confirmation_required",
-                "message": f"尚未发送「{HIBERNATION_ACTIONS[action][1]}」。请核对现场安全并选择「确认执行所选操作」。",
-                "action": action,
-                "physical_state_confirmed": False,
-            }
-        return self._sleep_command(action, args)
+            return {"state": "confirmation_required", "message": "请确认现场安全后执行。",
+                    "physical_state_confirmed": False}
+        wait_s = args.get("wait_confirm_s")
+        if wait_s in (None, ""):
+            wait_s = 0
+        if type(wait_s) not in (int, float) or not 0 <= wait_s <= SLEEP_CONFIRM_MAX_WAIT_S:
+            raise ValueError(f"确认等待时长须为 0 至 {SLEEP_CONFIRM_MAX_WAIT_S} 秒。")
+        if not self._command_lock.acquire(blocking=False):
+            return {"state": "precondition_failed", "reason": "chassis_busy"}
+        try:
+            return self._execute(action, args, wait_s)
+        finally:
+            self._command_lock.release()
 
-    def _navigation_idle(self):
-        result = _send_native_command(self.nodes.native, 1007, 1, None)
-        # 1007/1 may report completion or cancellation in ErrorCode.
+    def _execute(self, action: str, args: dict, wait_s: float) -> dict:
+        if action == "hibernate":
+            check = self._check()
+            if check["sleep_ready"] and self.nodes.is_pro:
+                if not self._navigation_idle():
+                    return {"state": "precondition_failed", "reason": "navigation_not_idle",
+                            "message": "请先确认导航任务已经结束。", "physical_state_confirmed": False}
+                check = self._check()
+            if not check["sleep_ready"]:
+                return {**check, "state": "precondition_failed", "reason": check["sleep_blockers"][0],
+                        "physical_state_confirmed": False}
+
+        target = self._target(action, args)
+        was_blocked = self._motion_blocked
+        self._motion_blocked = was_blocked or "Sleep" in target
+        reply = _send_native_command(self.nodes.native, 1101, 6, target)
+        if reply["state"] in ("disabled", "rejected"):
+            self._motion_blocked = was_blocked
+            return {**reply, "action": action, "physical_state_confirmed": False}
+
+        # A timed-out write may still take effect. Only a verified wake clears the interlock.
+        deadline = time.monotonic() + wait_s
+        while True:
+            observed = self._readback()
+            matched = all(observed[key] == value for key, value in target.items())
+            remaining = deadline - time.monotonic()
+            if matched or remaining <= 0:
+                break
+            time.sleep(min(self.POLL_INTERVAL_S, remaining))
+            if time.monotonic() >= deadline:
+                break
+
+        if target.get("Sleep") is False and observed["Sleep"] is False:
+            if action == "wake" or was_blocked:
+                self._woke_at = time.monotonic()
+            self._motion_blocked = False
+        elif observed["Sleep"] is True:
+            self._motion_blocked = True
+
+        return {
+            **reply,
+            "state": "confirmed" if matched else reply["state"],
+            "write_state": reply["state"],
+            "action": action,
+            "sleep": observed["Sleep"],
+            "auto_sleep": observed["Auto"],
+            "auto_sleep_minutes": observed["Time"],
+            "physical_state_confirmed": matched,
+            "confirmation_timed_out": wait_s > 0 and not matched,
+            "message": "已通过回读确认。" if matched else "回读尚未确认操作结果，请核实现场状态。",
+        }
+
+    @staticmethod
+    def _target(action: str, args: dict) -> dict:
+        if action != "auto_sleep":
+            return {"Sleep": action == "hibernate"}
+        enabled = args.get("enabled")
+        if type(enabled) is not bool:
+            raise ValueError("自动休眠开关必须为布尔值。")
+        if not enabled:
+            return {"Auto": False}
+        minutes = args.get("minutes")
+        if minutes in (None, ""):
+            minutes = AUTO_SLEEP_MIN_MINUTES
+        if type(minutes) is not int or not AUTO_SLEEP_MIN_MINUTES <= minutes <= AUTO_SLEEP_MAX_MINUTES:
+            raise ValueError("自动休眠时长须为 5 至 30 的整数分钟。")
+        return {"Sleep": False, "Auto": True, "Time": minutes}
+
+    def _readback(self) -> dict:
+        items = _status_items(_send_native_command(self.nodes.native, 1101, 7))
+        code = items.get("Code", 0)
+        if type(code) not in (int, str) or code not in (0, "0", "0x0000"):
+            items = {}
+        auto = _sleep_flag(items.get("Auto"))
+        minutes = items.get("Time")
+        if type(minutes) is not int or not (
+            AUTO_SLEEP_MIN_MINUTES <= minutes <= AUTO_SLEEP_MAX_MINUTES or (auto is False and minutes == 0)
+        ):
+            minutes = None
+        return {"Sleep": _sleep_flag(items.get("Sleep")), "Auto": auto, "Time": minutes}
+
+    def _navigation_idle(self) -> bool:
+        result = _send_native_command(self.nodes.native, 1007, 1)
         if result["state"] == "rejected":
-            code = result["vendor_error_code"]
-            if isinstance(code, str):
-                try:
-                    code = int(code, 0)
-                except ValueError:
-                    return False
-            if code not in (0x2300, 0x2302):
+            # Completion or cancellation may be returned in ErrorCode.
+            if result["vendor_error_code"] not in (0x2300, 0x2302, "8960", "8962", "0x2300", "0x2302"):
                 return False
         elif result["state"] != "acknowledged":
             return False
         items = result["PatrolDevice"].get("Items")
         status = items.get("Status") if isinstance(items, dict) else None
-        return type(status) is int and status in (0, 4)  # idle or completed
-
-    def _blocked_locked(self, action):
-        pending = self._pending_sleep
-        if pending:
-            return {"state": "command_unresolved", "action": action,
-                    "message": f"请先查询休眠状态，核对「{pending['label']}」的结果。",
-                    "pending_action": pending["action"], "physical_state_confirmed": False}
-        if action != "hibernate":
-            return None
-        check = self._readiness_locked()
-        if check["sleep_ready"] and self.nodes.is_pro:
-            if not self._navigation_idle():
-                return {"state": "precondition_failed", "action": action,
-                        "reason": "navigation_not_idle", "physical_state_confirmed": False,
-                        "message": "未确认导航空闲，请先查询导航任务状态。"}
-            check = self._readiness_locked()
-        if not check["sleep_ready"]:
-            return {**check, "state": "precondition_failed", "action": action,
-                    "reason": check["sleep_blockers"][0], "physical_state_confirmed": False}
-        return None
-
-    @staticmethod
-    def _parse_wait_confirm(args: dict) -> float:
-        raw = args.get("wait_confirm_s", 0)
-        if raw in (None, ""):
-            return 0.0
-        if type(raw) not in (int, float) or not 0 <= raw <= SLEEP_CONFIRM_MAX_WAIT_S:
-            raise ValueError(
-                f"确认等待时长须为 0 至 {int(SLEEP_CONFIRM_MAX_WAIT_S)} 之间的有限数值（秒）。"
-            )
-        return float(raw)
-
-    def _sleep_command(self, action, args):
-        label = HIBERNATION_ACTIONS[action][1]
-        wait_s = self._parse_wait_confirm(args)
-
-        if action == "auto_sleep":
-            enabled = args.get("enabled")
-            if not isinstance(enabled, bool):
-                raise ValueError("请选择开启或关闭自动休眠（enabled 必须为布尔值）。")
-            items, expected = {"Auto": enabled}, {"auto_sleep": enabled}
-            label = "关闭自动休眠"
-            if enabled:
-                minutes = args.get("minutes")
-                if minutes in (None, ""):
-                    minutes = AUTO_SLEEP_MIN_MINUTES
-                if not _valid_auto_sleep_minutes(minutes):
-                    raise ValueError("自动休眠时长须为 5 至 30 的整数，单位为分钟。")
-                items.update({"Sleep": False, "Time": minutes})
-                expected.update({"sleep": False, "minutes": minutes})
-                label = f"开启自动休眠（{minutes} 分钟）"
-        else:
-            sleep = action == "hibernate"
-            items, expected = {"Sleep": sleep}, {"sleep": sleep}
-
-        with self._command_lock:
-            blocked = self._blocked_locked(action)
-            if blocked:
-                return blocked
-            result = _send_native_command(self.nodes.native, 1101, 6, items)
-            message = _reply_message(label, result)
-            pending_token = None
-            if result["state"] not in ("disabled", "rejected"):
-                pending_token = {
-                    "action": action,
-                    "expected": expected,
-                    "label": label,
-                }
-                self._pending_sleep = pending_token
-                message += "请选择「查询休眠状态」核对结果。"
-            write_reply = _sleep_write_reply(
-                result,
-                message,
-                action=action,
-                pending_action=action if self._pending_sleep else None,
-            )
-
-        if wait_s <= 0 or pending_token is None:
-            return write_reply
-        return self._await_sleep_confirmation(pending_token, write_reply, wait_s)
-
-    def _await_sleep_confirmation(self, token: dict, write_reply: dict, wait_s: float) -> dict:
-        deadline = time.perf_counter() + wait_s
-        last_status = None
-        while True:
-            status = self._sleep_status(token=token, deadline=deadline)
-            if status is None:
-                return {
-                    **write_reply,
-                    "confirmation_timed_out": True,
-                    "last_status": last_status,
-                    "message": f"「{token['label']}」在 {wait_s:g} 秒内尚未核实完成，请继续查询休眠状态。",
-                }
-            if status["state"] in ("confirmed", "pending_cleared"):
-                return {**status, "action": token["action"], "write_state": write_reply["state"]}
-            last_status = status
-            remaining = deadline - time.perf_counter()
-            if remaining > 0:
-                time.sleep(min(self.CONFIRM_POLL_INTERVAL_S, remaining))
-
-    def _sleep_status(self, *, clear_pending=False, token=None, deadline=None):
-        if type(clear_pending) is not bool:
-            raise ValueError(
-                "请选择仅查询或核实后解除待确认限制（clear_pending 必须为布尔值）。"
-            )
-
-        with self._command_lock:
-            if token is not None:
-                if self._pending_sleep is not token:
-                    return token["resolution"]
-                if time.perf_counter() >= deadline:
-                    return None
-            result = _send_native_command(self.nodes.native, 1101, 7)
-            pending = self._pending_sleep
-            failure = {
-                "state": "status_unavailable",
-                "physical_state_confirmed": False,
-                "pending_action": pending["action"] if pending else None,
-            }
-            state = result["state"]
-            if state == "disabled":
-                return {**failure, "state": "disabled", "message": "未启用 basic_server，无法查询休眠状态。"}
-            if state == "rejected":
-                code = result["vendor_error_code"]
-                return {**failure, "vendor_error_code": code, "message": f"休眠状态查询被拒绝，错误码 {code}。"}
-
-            items = _status_items(result)
-            if items is None:
-                reason = result["reason"] if state == "unconfirmed" else "invalid_reply"
-                message = {
-                    "reply_timeout": "查询休眠状态超时，请在通信恢复后重新查询。",
-                    "transport_error": "查询失败，请检查与 basic_server 的连接。",
-                }.get(reason, "休眠状态应答格式异常，请重新查询。")
-                return {**failure, "reason": reason, "message": message}
-
-            # The 1101/7 reply may carry a hexadecimal Code instead of ErrorCode.
-            code = items.get("Code", 0)
-            if type(code) not in (int, str) or code not in (0, "0", "0x0000"):
-                return {**failure, "reason": "invalid_reply", "message": "休眠状态返回码异常，请重新查询。"}
-            auto = _parse_flag(items.get("Auto"))
-            minutes = items.get("Time")
-            observed = {
-                "sleep": _parse_flag(items.get("Sleep")),
-                "auto_sleep": auto,
-                "minutes": minutes if _valid_auto_sleep_minutes(minutes, enabled=auto) else None,
-            }
-            if not pending and observed["sleep"] is None and observed["auto_sleep"] is None:
-                return {**failure, "reason": "missing_status", "message": "未读到有效的休眠状态，请检查设备反馈。"}
-            return self._resolve_sleep_locked(observed, clear_pending)
-
-    def _resolve_sleep_locked(self, observed: dict, clear_pending: bool) -> dict:
-        pending = self._pending_sleep
-        if observed["sleep"] is False and (self._sleeping or (pending and pending["action"] == "wake")):
-            # Discard pre-wake mode reports until a new report arrives.
-            self._woke_at = time.monotonic()
-        if observed["sleep"] is not None:
-            self._sleeping = observed["sleep"]
-        response = {
-            "state": "status",
-            "message": _sleep_summary(**observed),
-            "sleep": observed["sleep"],
-            "auto_sleep": observed["auto_sleep"],
-            "auto_sleep_minutes": observed["minutes"],
-            "physical_state_confirmed": observed["sleep"] is not None,
-            "pending_action": None,
-        }
-        if not pending:
-            return response
-
-        target = pending["expected"]
-        label = pending["label"]
-        complete = all(observed[key] is not None for key in target)
-        matched = all(observed[key] == value for key, value in target.items())
-        response["physical_state_confirmed"] = matched
-        if matched:
-            response["state"] = "confirmed"
-            response["message"] = "已核实。" + response["message"]
-        elif clear_pending and complete:
-            response["state"] = "pending_cleared"
-            response["cleared_pending_action"] = pending["action"]
-            response["message"] += f"已解除「{label}」的待确认限制，未撤销原指令。"
-        else:
-            response["state"] = "pending_feedback"
-            response["pending_action"] = pending["action"]
-            if not complete:
-                response["message"] += f"「{label}」所需的反馈不完整，请重新查询。"
-            else:
-                response["message"] += f"与「{label}」不符，请稍后重新查询。"
-            return response
-
-        pending["resolution"] = response
-        self._pending_sleep = None
-        return response
+        return type(status) is int and status in (0, 4)
 
 
 class M20ProNavigationPlugin:

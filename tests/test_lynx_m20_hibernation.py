@@ -9,8 +9,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "deep_robotics/lynx_m20"
@@ -36,487 +35,225 @@ def _load_device():
 device = _load_device()
 
 
-def _ack(command: int, code: int | str = 0) -> dict:
-    return {"PatrolDevice": {"Type": 1101, "Command": command, "Items": {"ErrorCode": code}}}
-
-
-def _mode_report(mode):
-    return {"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": mode}}}
-
-
-def _sleep_reply(sleep=0, auto=0, minutes=5, error_code=None) -> dict:
-    items = {"Sleep": sleep, "Auto": auto, "Time": minutes}
-    if error_code is not None:
-        items["ErrorCode"] = error_code
-    return {"PatrolDevice": {"Type": 1101, "Command": 7, "Items": items}}
+def reply(items):
+    return {"PatrolDevice": {"Items": items}}
 
 
 class HibernateCardTests(unittest.TestCase):
     def setUp(self):
-        self.native = Mock()
+        self.native = Mock(enabled=True)
         self.native.read_report.return_value = None
-        self.motion = {"state": 4, "fresh": True, "age_s": 0.1, "vel_x": 0., "vel_y": 0., "vel_yaw": 0.}
-        self.nodes = SimpleNamespace(
-            native=self.native,
-            motion_active=Mock(return_value=False), is_pro=False,
-            motion_summary=lambda: dict(self.motion),
-        )
+        self.motion = {"state": 4, "age_s": 0.1, "vel_x": 0.0, "vel_y": 0.0, "vel_yaw": 0.0}
+        self.nodes = Mock(native=self.native, is_pro=False)
+        self.nodes.motion_active.return_value = False
+        self.nodes.motion_summary.side_effect = lambda: self.motion.copy()
         self.plugin = device.M20HibernatePlugin(self.nodes)
         self.bundle = DriverBundle([self.plugin])
 
-    def call(self, **arguments):
-        return self.bundle.dispatch("hibernation", arguments)
+    def call(self, action, **args):
+        return self.bundle.dispatch("hibernation", {"action": action, **args})
 
-    def test_schema_excludes_lights_and_lifecycle_never_writes(self):
-        tool_def, = self.bundle.get_all_tools()
-        self.assertEqual(("hibernation", "actuator"), (tool_def["name"], tool_def["type"]))
-        self.assertIsNone(self.bundle.dispatch("device", {"action": "check"}))
-        with self.assertRaises(ValueError):
-            self.call()
-        schema = tool_def["inputSchema"]
+    def test_canvas_contract_and_read_only_actions(self):
+        card, = self.bundle.get_all_tools()
+        schema = card["inputSchema"]
+        self.assertEqual(("hibernation", "actuator"), (card["name"], card["type"]))
+        self.assertEqual(["action"], schema["required"])
+        self.assertEqual(["check", "hibernate", "wake", "auto_sleep"], schema["properties"]["action"]["enum"])
+        self.assertEqual("check", schema["properties"]["action"]["default"])
+        self.assertEqual([], schema["x-action-params"]["check"]["params"])
+        self.assertEqual(["confirm", "wait_confirm_s"], schema["x-action-params"]["hibernate"]["params"])
+        self.assertEqual(["enabled", "minutes", "confirm", "wait_confirm_s"], schema["x-action-params"]["auto_sleep"]["params"])
+        self.assertNotIn("clear_pending", schema["properties"])
         self.assertIs(True, schema["x-is-dangerous"])
         self.assertEqual("base", schema["x-resource"])
-        actions = list(schema["x-action-params"])
-        self.assertEqual(
-            ["check", "sleep_status", "hibernate", "wake", "auto_sleep"], actions
-        )
-        self.assertEqual(
-            ["confirm", "wait_confirm_s"],
-            schema["x-action-params"]["hibernate"]["params"],
-        )
-        self.assertEqual(
-            ["confirm", "wait_confirm_s"],
-            schema["x-action-params"]["wake"]["params"],
-        )
-        self.assertEqual(
-            ["enabled", "minutes", "confirm", "wait_confirm_s"],
-            schema["x-action-params"]["auto_sleep"]["params"],
-        )
-        self.assertEqual(
-            ["clear_pending"], schema["x-action-params"]["sleep_status"]["params"]
-        )
-        self.assertIs(True, schema["properties"]["enabled"]["default"])
-        self.assertEqual(5, schema["properties"]["minutes"]["default"])
-        self.assertIs(False, schema["properties"]["confirm"]["default"])
-        self.assertEqual(0, schema["properties"]["wait_confirm_s"]["default"])
-        self.assertIs(False, schema["properties"]["clear_pending"]["default"])
-        for forbidden in ("lights", "lights_status", "front", "rear"):
-            self.assertNotIn(forbidden, actions)
-            self.assertNotIn(forbidden, schema["properties"])
-
-        self.assertEqual({"state": "ready"}, self.call(action="start"))
-        info = self.call(action="info")
-        self.assertEqual(
-            ("ready", True, [], "lie", True, None),
-            (
-                info["state"],
-                info["sleep_ready"],
-                info["sleep_blockers"],
-                info["motion_state_name"],
-                info["motion_fresh"],
-                info["pending_action"],
-            ),
-        )
-        self.assertEqual({"state": "idle"}, self.call(action="stop"))
-
-        for bad_action in ("lights", "lights_status", "unknown", "sleep", "mode"):
-            with self.subTest(bad_action=bad_action), self.assertRaises(ValueError):
-                self.call(action=bad_action, front=True, rear=False)
-        self.native.request.assert_not_called()
-
-    def test_canvas_defaults_and_typed_choices(self):
-        schema = self.plugin.get_tool()["inputSchema"]
-        props = schema["properties"]
-        defaults = {}
-        for key in ("action", "confirm", "enabled", "clear_pending"):
-            field = props[key]
-            choices = field["oneOf"]
-            self.assertEqual(field["enum"], [choice["const"] for choice in choices])
-            self.assertEqual(field["default"], choices[0]["const"])
-            self.assertTrue(all(choice["title"] for choice in choices))
-            defaults[key] = field["default"]
-        self.assertEqual("check", defaults["action"])
-        self.assertEqual([], schema["x-action-params"]["check"]["params"])
-        for key in ("confirm", "enabled", "clear_pending"):
-            self.assertTrue(all(type(option) is bool for option in props[key]["enum"]))
-        # Canvas sends values for hidden fields as well.
-        self.assertTrue(self.call(**defaults)["sleep_ready"])
-        for action in ("hibernate", "wake", "auto_sleep"):
-            response = self.call(**{**defaults, "action": action})
-            self.assertEqual("confirmation_required", response["state"])
-            self.assertIn("确认执行所选操作", response["message"])
-        self.native.request.assert_not_called()
-
-    def test_check_reports_all_blockers_and_never_sends_a_command(self):
-        self.motion.update(fresh=False, age_s=9)
-        self.nodes.motion_active.return_value = True
-        self.native.enabled = False
-        info = self.call(action="check", confirm=True, clear_pending=True)
-        self.assertEqual(self.call(action="info"), info)
-        self.assertFalse(info["sleep_ready"])
-        self.assertEqual(
-            ["disabled", "chassis_motion_active", "fresh_lying_feedback_required"],
-            info["sleep_blockers"],
-        )
-        for hint in ("basic_server", "停止运动", "MOTION_INFO"):
-            self.assertIn(hint, info["message"])
-        blocked = self.call(action="hibernate", confirm=True)
-        self.assertEqual(info["message"], blocked["message"])
-        self.native.request.assert_not_called()
-
-    def test_partial_status_cannot_clear_pending_and_shows_target(self):
-        self.native.request.return_value = _ack(6)
-        self.call(action="hibernate", confirm=True)
-        self.native.request.return_value = _sleep_reply(sleep=None, auto=0)
-        result = self.call(action="sleep_status", clear_pending=True)
-        self.assertEqual("pending_feedback", result["state"])
-        self.assertEqual("hibernate", result["pending_action"])
-        self.assertIn("反馈不完整", result["message"])
-        self.native.request.return_value = _sleep_reply(sleep=1)
-        self.assertEqual("confirmed", self.call(action="sleep_status")["state"])
-
-        self.native.request.return_value = _ack(6)
-        result = self.call(action="auto_sleep", enabled=True, minutes=15, confirm=True)
-        self.assertIn("15 分钟", result["message"])
-        self.assertIn("查询休眠状态", result["message"])
-        for minutes in (None, True, 4, 31):
-            with self.subTest(minutes=minutes):
-                self.native.request.return_value = _sleep_reply(auto=1, minutes=minutes)
-                result = self.call(action="sleep_status", clear_pending=True)
-                self.assertEqual("auto_sleep", result["pending_action"])
-        self.native.request.return_value = _sleep_reply(auto=1, minutes=10)
-        result = self.call(action="sleep_status")
-        self.assertIn("10 分钟", result["message"])
-        self.assertIn("15 分钟", result["message"])
-        self.assertFalse(result["physical_state_confirmed"])
-        self.native.request.return_value = _sleep_reply(auto=1, minutes=15)
-        self.assertEqual("confirmed", self.call(action="sleep_status")["state"])
-
-    def test_no_state_is_not_a_successful_query(self):
-        self.native.request.return_value = _sleep_reply(sleep=None, auto=None)
-        result = self.call(action="sleep_status")
-        self.assertEqual("status_unavailable", result["state"])
-        self.assertEqual("missing_status", result["reason"])
-        self.assertFalse(result["physical_state_confirmed"])
-
-    def test_sleep_preconditions_and_confirmation_gate(self):
-        # Missing or non-True confirm blocks writes.
-        for bad_confirm in (None, False, "true", 1):
-            with self.subTest(confirm=bad_confirm):
-                res = self.call(action="hibernate", confirm=bad_confirm)
-                self.assertEqual(("confirmation_required", False), (res["state"], res["physical_state_confirmed"]))
-        self.native.request.assert_not_called()
-
-        # Active chassis motion blocks sleep.
-        self.nodes.motion_active.return_value = True
-        res = self.call(action="hibernate", confirm=True)
-        self.assertEqual(("precondition_failed", "chassis_motion_active"), (res["state"], res["reason"]))
-        self.nodes.motion_active.return_value = False
-
-        # Non-lying or stale posture blocks sleep with named state and actionable guidance.
-        for motion, expected_name in (
-            ({"state": 1, "fresh": True, "age_s": 0.1}, "stand"),
-            ({"state": 4, "fresh": False, "age_s": 5.0}, "lie"),
-            ({"state": None, "fresh": False, "age_s": None}, "unknown"),
-        ):
-            with self.subTest(motion=motion):
-                self.motion.update(motion)
-                res = self.call(action="hibernate", confirm=True)
-                self.assertEqual(("precondition_failed", "fresh_lying_feedback_required", expected_name),
-                                 (res["state"], res["reason"], res["motion_state_name"]))
-                self.assertTrue(res["message"])
-                info = self.call(action="info")
-                self.assertFalse(info["sleep_ready"])
-                self.assertIn("fresh_lying_feedback_required", info["sleep_blockers"])
-        self.native.request.assert_not_called()
-
-        # A fresh navigation mode report blocks sleep.
-        self.motion = {"state": 4, "fresh": True, "age_s": 0.1, "vel_x": 0., "vel_y": 0., "vel_yaw": 0.}
-        self.native.read_report.return_value = _mode_report(1)
-        nav_blocked = self.call(action="hibernate", confirm=True)
-        self.assertEqual(("precondition_failed", "navigation_mode_active"), (nav_blocked["state"], nav_blocked["reason"]))
-
-        self.native.read_report.return_value = _mode_report(0)
-        self.native.request.return_value = _ack(6, 0)
-        acked = self.call(action="hibernate", confirm=True)
-        self.assertEqual(("acknowledged", "hibernate", False), (acked["state"], acked["pending_action"], acked["physical_state_confirmed"]))
-        self.native.request.assert_called_with(1101, 6, {"Sleep": True})
-
-        # Unresolved pending action blocks duplicate sleep/wake writes until sleep_status confirms.
-        self.assertEqual("command_unresolved", self.call(action="wake", confirm=True)["state"])
-
-        # Mismatched status keeps pending_feedback; matching status confirms and clears lock.
-        self.native.request.return_value = _sleep_reply(sleep=0, auto=0, minutes=5)
-        pending = self.call(action="sleep_status")
-        self.assertEqual(("pending_feedback", False, "hibernate"), (pending["state"], pending["physical_state_confirmed"], pending["pending_action"]))
-
-        self.native.request.return_value = _sleep_reply(sleep=1, auto=0, minutes=5)
-        confirmed = self.call(action="sleep_status")
-        self.assertEqual(("confirmed", True, True, None), (confirmed["state"], confirmed["sleep"], confirmed["physical_state_confirmed"], confirmed["pending_action"]))
-
-    def test_confirmed_wake_requires_new_mode_report_before_hibernating(self):
-        native = device.BasicServerClient({})
-        native.request = Mock(side_effect=[_ack(6), _sleep_reply(0)])
-        self.nodes.native = native
-        native._remember(_mode_report(1))
-        self.assertEqual("navigation", self.call(action="check")["actual_mode"])
-
-        self.assertEqual("confirmed", self.call(action="wake", confirm=True, wait_confirm_s=1)["state"])
-        native.request.reset_mock()
-        blocked = self.call(action="hibernate", confirm=True)
-        self.assertEqual(("mode_unconfirmed", None), (blocked["reason"], blocked["actual_mode"]))
-        native.request.assert_not_called()
-
-        native._remember(_mode_report(0))
-        info = self.call(action="check")
-        self.assertEqual((True, "normal"), (info["sleep_ready"], info["actual_mode"]))
-
-    def test_wake_auto_sleep_validation_and_status_errors(self):
-        self.assertEqual("confirmation_required", self.call(action="wake")["state"])
-        self.assertEqual("confirmation_required", self.call(action="auto_sleep", enabled=True)["state"])
-
-        for bad_args in (
-            {"enabled": "false", "confirm": True},
-            {"enabled": 1, "confirm": True},
-            {"enabled": True, "minutes": 4, "confirm": True},
-            {"enabled": True, "minutes": 31, "confirm": True},
-            {"enabled": True, "minutes": True, "confirm": True},
-            {"enabled": True, "minutes": "10", "confirm": True},
-        ):
-            with self.subTest(bad_args=bad_args), self.assertRaises(ValueError):
-                self.call(action="auto_sleep", **bad_args)
+        self.assertEqual({"state": "ready"}, self.call("start"))
+        self.assertEqual({"state": "idle"}, self.call("stop"))
+        self.assertTrue(self.call("check")["sleep_ready"])
+        self.assertEqual(self.call("check"), self.call("info"))
+        for action in ("sleep_status", "sleep", "mode", "lights"):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                self.call(action)
         with self.assertRaises(ValueError):
-            self.call(action="sleep_status", clear_pending="true")
+            self.bundle.dispatch("hibernation", {})
         self.native.request.assert_not_called()
 
-        # Blank minutes from Canvas defaults to 5 when enabled=True.
-        self.native.request.return_value = {"state": "disabled"}
-        for blank in (None, ""):
-            with self.subTest(blank_minutes=blank):
-                res = self.call(action="auto_sleep", enabled=True, minutes=blank, confirm=True)
-                self.assertEqual(("disabled", None), (res["state"], res["pending_action"]))
-                self.native.request.assert_called_with(1101, 6, {"Auto": True, "Sleep": False, "Time": 5})
+    def test_confirmation_and_argument_validation(self):
+        for action in ("hibernate", "wake", "auto_sleep"):
+            for confirm in (None, False, 1, "true"):
+                with self.subTest(action=action, confirm=confirm):
+                    self.assertEqual("confirmation_required", self.call(action, confirm=confirm)["state"])
+        for args in ({"enabled": "true"}, {"enabled": True, "minutes": 31},
+                     {"enabled": True, "minutes": 4}, {"enabled": True, "minutes": True},
+                     {"enabled": True, "minutes": "10"}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.call("auto_sleep", confirm=True, **args)
+        for value in (-1, 16, True, "3", float("nan")):
+            with self.subTest(wait_confirm_s=value), self.assertRaises(ValueError):
+                self.call("wake", confirm=True, wait_confirm_s=value)
+        self.native.request.assert_not_called()
 
-        # Rejected or disabled writes do not latch pending_action.
-        self.native.request.return_value = {"state": "disabled"}
-        dis = self.call(action="auto_sleep", enabled=False, minutes="", confirm=True)
-        self.assertEqual(("disabled", None), (dis["state"], dis["pending_action"]))
-        self.native.request.assert_called_with(1101, 6, {"Auto": False})
-
-        self.native.request.return_value = _ack(6, 12)
-        rej = self.call(action="wake", confirm=True)
-        self.assertEqual(("rejected", 12, None), (rej["state"], rej["vendor_error_code"], rej["pending_action"]))
-
-        # Timeout write latches pending_action so operator must verify via sleep_status before retry.
-        self.native.request.side_effect = TimeoutError("offline")
-        unconf = self.call(action="auto_sleep", enabled=True, minutes=15, confirm=True)
-        self.assertEqual(("unconfirmed", "reply_timeout", "auto_sleep"), (unconf["state"], unconf["reason"], unconf["pending_action"]))
-        self.assertEqual("command_unresolved", self.call(action="auto_sleep", enabled=False, confirm=True)["state"])
-
-        # Failed sleep_status never clears pending_action.
-        self.native.request.side_effect = None
-        for bad_status in (
-            _sleep_reply(sleep=0, auto=1, minutes=15, error_code=7),
-            _sleep_reply(sleep=0, auto=1, minutes=15, error_code=False),
-            {"PatrolDevice": {"Items": {"Sleep": 0, "Auto": 1, "Time": 15, "Code": "0x0001"}}},
-            {"PatrolDevice": "bad", "reason": "missing_result"},
-            {},
-            None,
+    def test_preflight_uses_measured_motion_feedback_and_reported_mode(self):
+        for key, value, reason in (
+            ("state", 17, "fresh_lying_feedback_required"),
+            ("age_s", 4, "fresh_lying_feedback_required"),
+            ("vel_x", 0.2, "robot_moving"),
+            ("vel_y", float("nan"), "invalid_velocity"),
         ):
-            with self.subTest(bad_status=bad_status):
-                self.native.request.return_value = bad_status
-                st = self.call(action="sleep_status")
-                self.assertEqual(("status_unavailable", False, "auto_sleep"), (st["state"], st["physical_state_confirmed"], st["pending_action"]))
+            with self.subTest(key=key, value=value), patch.dict(self.motion, {key: value}):
+                self.assertIn(reason, self.call("check")["sleep_blockers"])
+                self.assertEqual(reason, self.call("hibernate", confirm=True)["reason"])
+        self.nodes.motion_active.return_value = True
+        self.assertEqual("chassis_motion_active", self.call("hibernate", confirm=True)["reason"])
+        self.nodes.motion_active.return_value = False
+        self.native.read_report.return_value = reply({"BasicStatus": {"ControlUsageMode": 1}})
+        self.assertEqual("navigation_mode_active", self.call("hibernate", confirm=True)["reason"])
+        self.native.request.assert_not_called()
 
-        for exc, expected_reason in (
-            (TimeoutError("t"), "reply_timeout"),
-            (OSError("net"), "transport_error"),
-            (ValueError("bad"), "invalid_reply"),
-        ):
-            with self.subTest(status_exc=type(exc).__name__):
-                self.native.request.side_effect = exc
-                st = self.call(action="sleep_status")
-                self.assertEqual(("status_unavailable", expected_reason, False, "auto_sleep"),
-                                 (st["state"], st.get("reason"), st["physical_state_confirmed"], st["pending_action"]))
-        self.native.request.side_effect = None
-
-        self.native.request.return_value = {"state": "disabled"}
-        self.assertEqual(("disabled", "auto_sleep"), (self.call(action="sleep_status")["state"], self.call(action="sleep_status")["pending_action"]))
-
-        # Matching status clears pending_action cleanly.
-        self.native.request.return_value = _sleep_reply(sleep=0, auto=1, minutes=15)
-        ok = self.call(action="sleep_status")
-        self.assertEqual(("confirmed", False, True, 15, True, None),
-                         (ok["state"], ok["sleep"], ok["auto_sleep"], ok["auto_sleep_minutes"], ok["physical_state_confirmed"], ok["pending_action"]))
-        self.assertTrue(ok["message"])
-
-        # Clear-pending recovery: a timed-out write that never took effect can be released
-        # ONLY after a valid parsed 1101/7 reply with explicit clear_pending=True.
-        self.native.request.side_effect = TimeoutError("dropped")
-        self.assertEqual("unconfirmed", self.call(action="hibernate", confirm=True)["state"])
-        self.assertEqual("command_unresolved", self.call(action="hibernate", confirm=True)["state"])
-
-        # Failed status or empty Items never clears pending_action even with clear_pending=True.
-        self.assertEqual(("status_unavailable", "hibernate"),
-                         (self.call(action="sleep_status", clear_pending=True)["state"],
-                          self.call(action="sleep_status", clear_pending=True)["pending_action"]))
-        self.native.request.side_effect = None
-        self.native.request.return_value = {"PatrolDevice": {"Type": 1101, "Command": 7, "Items": {}}}
-        empty_st = self.call(action="sleep_status", clear_pending=True)
-        self.assertEqual(("pending_feedback", "hibernate", False),
-                         (empty_st["state"], empty_st["pending_action"], empty_st["physical_state_confirmed"]))
-
-        # Valid parsed mismatch + clear_pending=True releases the stuck lock cleanly.
-        self.native.request.return_value = _sleep_reply(auto=0, minutes=0)
-        cleared = self.call(action="sleep_status", clear_pending=True)
-        self.assertEqual(0, cleared["auto_sleep_minutes"])
-        self.assertEqual(("pending_cleared", "hibernate", None, False, False),
-                         (cleared["state"], cleared["cleared_pending_action"], cleared["pending_action"],
-                          cleared["sleep"], cleared["physical_state_confirmed"]))
-        self.assertTrue(cleared["message"])
-
-        # Subsequent write is now unblocked.
-        self.native.request.return_value = _ack(6, 0)
-        retried = self.call(action="hibernate", confirm=True)
-        self.assertEqual(("acknowledged", "hibernate"), (retried["state"], retried["pending_action"]))
-
-    def test_waiter_does_not_consume_another_commands_reply(self):
-        self.native.request.side_effect = [
-            _ack(6), _sleep_reply(0), _sleep_reply(1), _ack(6), _sleep_reply(0)
-        ]
-
-        def interleave(_):
-            self.assertEqual("confirmed", self.call(action="sleep_status")["state"])
-            self.call(action="wake", confirm=True)
-
-        with patch.object(device.time, "sleep", interleave):
-            result = self.call(action="hibernate", confirm=True, wait_confirm_s=2)
-        self.assertEqual(("confirmed", True), (result["state"], result["sleep"]))
-        self.assertEqual("wake", self.call(action="check")["pending_action"])
-        self.assertEqual("confirmed", self.call(action="sleep_status")["state"])
-
-    def test_pro_requires_idle_navigation_and_fresh_feedback_at_write(self):
+    def test_pro_checks_idle_navigation_and_rechecks_freshness(self):
         self.nodes.is_pro = True
-        for reply in (TimeoutError(), {}, {"ErrorCode": 0, "Status": 3},
-                      {"ErrorCode": 0, "Status": 255}, {"ErrorCode": 1, "Status": 0}):
-            with self.subTest(reply=reply):
-                self.native.request.side_effect = [
-                    reply if isinstance(reply, Exception) else {"PatrolDevice": {"Items": reply}}
-                ]
-                self.assertEqual("precondition_failed", self.call(action="hibernate", confirm=True)["state"])
-                self.native.request.assert_called_with(1007, 1, None)
-        idle = {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 0}}}
+        self.native.request.return_value = reply({"ErrorCode": 0, "Status": 1})
+        self.assertEqual("navigation_not_idle", self.call("hibernate", confirm=True)["reason"])
+        self.native.request.assert_called_once_with(1007, 1, None)
+        self.native.request.reset_mock()
 
-        def stale(*_):
+        def idle_after_motion_ages(*_):
             self.motion["age_s"] = 4
-            return idle
+            return reply({"ErrorCode": "0x2302", "Status": 4})
 
-        self.native.request.side_effect = stale
-        result = self.call(action="hibernate", confirm=True)
-        self.assertEqual("precondition_failed", result["state"])
-        self.motion["age_s"] = 0
-        terminal = {"PatrolDevice": {"Items": {"Status": 4, "ErrorCode": "0x2302"}}}
-        self.native.request.side_effect = [terminal, _ack(6)]
-        self.assertEqual("acknowledged", self.call(action="hibernate", confirm=True)["state"])
+        self.native.request.side_effect = idle_after_motion_ages
+        self.assertEqual("fresh_lying_feedback_required", self.call("hibernate", confirm=True)["reason"])
+        self.native.request.assert_called_once_with(1007, 1, None)
 
-    def test_pending_and_confirmed_sleep_guard_motion_but_not_stop_or_cancel(self):
-        self.nodes.is_pro = True
-        self.nodes.publish_motion_event = Mock()
-        self.nodes.stop_velocity = Mock()
-        self.nodes.set_native_velocity = Mock(return_value={"state": "streaming"})
+    def test_native_payloads_and_internal_readback(self):
+        for action, args, target, observed in (
+            ("hibernate", {}, {"Sleep": True}, {"Sleep": 1}),
+            ("wake", {}, {"Sleep": False}, {"Sleep": 0}),
+            ("auto_sleep", {"enabled": True}, {"Sleep": False, "Auto": True, "Time": 5},
+             {"Sleep": False, "Auto": 1, "Time": 5}),
+            ("auto_sleep", {"enabled": False, "minutes": 99}, {"Auto": False}, {"Auto": 0, "Time": 0}),
+        ):
+            with self.subTest(action=action, args=args):
+                self.native.request.reset_mock()
+                self.native.request.side_effect = [
+                    reply({"ErrorCode": 0}), reply({"Code": "0x0000", **observed}),
+                ]
+                result = self.call(action, confirm=True, **args)
+                self.assertEqual(("confirmed", "acknowledged", True),
+                                 (result["state"], result["write_state"], result["physical_state_confirmed"]))
+                self.assertEqual([call(1101, 6, target), call(1101, 7, None)], self.native.request.call_args_list)
+
+    def test_unconfirmed_hibernation_requires_verified_wake(self):
         motion = device.M20MotionPlugin(self.nodes, self.plugin)
         nav = device.M20ProNavigationPlugin(self.nodes, self.plugin)
         goal = {"x": 1, "y": 2, "yaw": 0}
-        idle = {"PatrolDevice": {"Items": {"ErrorCode": 0, "Status": 0}}}
-        self.native.request.side_effect = [idle, _ack(6)]
-        self.assertEqual("acknowledged", self.call(action="hibernate", confirm=True)["state"])
-        self.native.request.side_effect = None
-        for phase in ("pending", "asleep"):
-            with self.subTest(phase=phase):
-                self.native.request.reset_mock()
-                self.assertEqual("sleep_not_cleared", nav.dispatch("goal", goal)["reason"])
-                self.assertEqual("sleep_not_cleared", motion.dispatch("axis", {})["reason"])
-                self.native.request.assert_not_called()
-                self.nodes.set_native_velocity.assert_not_called()
-                motion.dispatch("stopmotion", {})
-                self.nodes.stop_velocity.assert_called_with(reason="command")
-                motion.dispatch("soft_estop", {})
-                self.native.request.assert_called_with(2, 22, {"MotionParam": 2})
-                nav.dispatch("cancel", {})
-                self.native.request.assert_called_with(1004, 1)
-                self.native.request.return_value = _sleep_reply(1)
-                self.call(action="sleep_status")
-        self.native.request.side_effect = [_ack(6), _sleep_reply(0), _ack(1)]
-        self.call(action="wake", confirm=True, wait_confirm_s=1)
-        nav.dispatch("goal", goal)
-        self.assertEqual(1003, self.native.request.call_args.args[0])
+        self.native.request.side_effect = [TimeoutError(), reply({"Sleep": False})]
+        result = self.call("hibernate", confirm=True)
+        self.assertEqual(("unconfirmed", False), (result["state"], result["physical_state_confirmed"]))
 
-    def test_motion_is_not_queued_behind_sleep_write(self):
-        motion = device.M20MotionPlugin(self.nodes, self.plugin)
+        for bad_status in (
+            reply({"Sleep": True}),
+            reply({"Sleep": False, "Code": 1}),
+            reply({"Sleep": False, "ErrorCode": 7}),
+            reply({"Sleep": "false"}),
+            {"PatrolDevice": "invalid", "reason": "missing_result"},
+            TimeoutError(),
+        ):
+            with self.subTest(status=bad_status):
+                self.native.request.side_effect = [reply({"ErrorCode": 0}), bad_status]
+                self.assertFalse(self.call("wake", confirm=True)["physical_state_confirmed"])
+                self.assertEqual("sleep_not_cleared", motion.dispatch("axis", {})["reason"])
+                self.assertEqual("sleep_not_cleared", nav.dispatch("goal", goal)["reason"])
+
+        self.native.request.side_effect = [reply({"ErrorCode": 0}), reply({"Auto": False, "Sleep": False})]
+        self.assertEqual("confirmed", self.call("auto_sleep", confirm=True, enabled=False)["state"])
+        self.assertEqual("sleep_not_cleared", motion.dispatch("axis", {})["reason"])
+
+        self.native.request.side_effect = None
+        self.native.request.return_value = reply({"ErrorCode": 0})
+        motion.dispatch("stopmotion", {})
+        self.nodes.stop_velocity.assert_called_once_with(reason="command")
+        motion.dispatch("soft_estop", {})
+        self.native.request.assert_called_with(2, 22, {"MotionParam": 2})
+        nav.dispatch("cancel", {})
+        self.native.request.assert_called_with(1004, 1)
+
+        self.native.request.side_effect = [reply({"ErrorCode": 0}), reply({"Sleep": False}), {}]
+        self.assertEqual("confirmed", self.call("wake", confirm=True)["state"])
+        nav.dispatch("goal", goal)
+        self.assertEqual((1003, 1), self.native.request.call_args.args[:2])
+
+    def test_wake_refreshes_mode_feedback_before_hibernating(self):
+        native = device.BasicServerClient({})
+        native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": 1}}})
+        native.request = Mock(side_effect=[reply({"ErrorCode": 0}), reply({"Sleep": False})])
+        self.nodes.native = native
+        self.assertEqual("navigation", self.call("check")["actual_mode"])
+        self.assertEqual("confirmed", self.call("wake", confirm=True)["state"])
+        self.assertEqual("mode_unconfirmed", self.call("hibernate", confirm=True)["reason"])
+        native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": 0}}})
+        self.assertTrue(self.call("check")["sleep_ready"])
+
+    def test_rejected_commands_do_not_start_readback_or_latch_motion(self):
+        self.native.request.return_value = reply({"ErrorCode": 9})
+        self.assertEqual("rejected", self.call("hibernate", confirm=True)["state"])
+        self.native.request.assert_called_once_with(1101, 6, {"Sleep": True})
+        self.assertEqual("moved", self.plugin.run_motion(lambda: "moved"))
+
+    def test_motion_and_sleep_writes_do_not_queue_during_a_write(self):
         entered, release = threading.Event(), threading.Event()
 
-        def write(*_):
-            entered.set()
-            self.assertTrue(release.wait(3))
-            return _ack(6)
+        def request(_, command, items=None):
+            if command == 6:
+                entered.set()
+                self.assertTrue(release.wait(2))
+                return reply({"ErrorCode": 0})
+            return reply({"Sleep": True})
 
-        self.native.request.side_effect = write
-        with ThreadPoolExecutor(1) as pool:
-            sleep = pool.submit(self.call, action="hibernate", confirm=True)
+        self.native.request.side_effect = request
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(self.call, "hibernate", confirm=True)
             try:
                 self.assertTrue(entered.wait(2))
-                self.assertEqual("chassis_busy", motion.dispatch("axis", {})["reason"])
+                self.assertEqual("chassis_busy", self.call("wake", confirm=True)["reason"])
+                self.assertEqual("chassis_busy", self.plugin.run_motion(Mock())["reason"])
+                self.assertEqual("idle", self.call("stop")["state"])
             finally:
                 release.set()
-            self.assertEqual("acknowledged", sleep.result()["state"])
+            self.assertEqual("confirmed", task.result()["state"])
 
-    def test_wait_confirm_s_polls_until_confirmed_or_times_out(self):
-        self.plugin.CONFIRM_POLL_INTERVAL_S = 0.001
-
-        for bad_wait in (-1, 16, True, "3", float("nan"), float("inf")):
-            with self.subTest(bad_wait=bad_wait), self.assertRaises(ValueError):
-                self.call(action="wake", confirm=True, wait_confirm_s=bad_wait)
-        self.native.request.assert_not_called()
-
-        # Blank wait_confirm_s behaves identically to 0 (single 1101/6 write, no polling).
-        self.native.request.return_value = _ack(6, 12)
-        rej = self.call(action="wake", confirm=True, wait_confirm_s="")
-        self.assertEqual("rejected", rej["state"])
-        self.assertEqual(1, self.native.request.call_count)
-
-        # Positive wait_confirm_s polls 1101/7 until observed state matches, then returns confirmed.
-        self.native.request.reset_mock()
+    def test_readback_retries_without_resending_write(self):
         self.native.request.side_effect = [
-            _ack(6, 0),
-            _sleep_reply(sleep=0, auto=0, minutes=5),
-            _sleep_reply(sleep=1, auto=0, minutes=5),
+            reply({"ErrorCode": 0}), reply({"Sleep": True}), reply({"Sleep": False}),
         ]
-        confirmed = self.call(action="hibernate", confirm=True, wait_confirm_s=1.0)
-        self.assertEqual(("confirmed", "hibernate", "acknowledged", True, True, None),
-                         (confirmed["state"], confirmed["action"], confirmed["write_state"],
-                          confirmed["sleep"], confirmed["physical_state_confirmed"], confirmed["pending_action"]))
-        self.assertEqual(3, self.native.request.call_count)
+        clock = [0.0]
 
-        # Timed-out wait_confirm_s keeps pending_action latched and returns last_status + hint.
-        self.native.request.side_effect = lambda t, c, items=None: _ack(6) if c == 6 else _sleep_reply(1)
-        timed_out = self.call(action="wake", confirm=True, wait_confirm_s=0.01)
-        self.assertEqual(("acknowledged", "wake", True, False),
-                         (timed_out["state"], timed_out["pending_action"],
-                          timed_out["confirmation_timed_out"], timed_out["physical_state_confirmed"]))
-        self.assertEqual("pending_feedback", timed_out["last_status"]["state"])
-        self.assertIn("尚未核实完成", timed_out["message"])
+        def advance(seconds):
+            clock[0] += seconds
 
-    def test_motion_summary_reports_freshness_from_received_at(self):
-        nodes = object.__new__(device.M20Nodes)
-        nodes.lock = threading.Lock()
-        nodes.values = {"motion_info": {"data": {"motion_state": {"state": 4}, "gait_state": {"gait": 1}}}}
-        nodes._received_at = {"motion_info": time.monotonic()}
-        fresh = nodes.motion_summary()
-        self.assertEqual((4, True), (fresh["state"], fresh["fresh"]))
+        with (patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(time, "sleep", side_effect=advance)):
+            self.assertEqual("confirmed", self.call("wake", confirm=True, wait_confirm_s=1)["state"])
+        self.assertEqual([call(1101, 6, {"Sleep": False}), call(1101, 7, None), call(1101, 7, None)],
+                         self.native.request.call_args_list)
 
-        nodes._received_at["motion_info"] = time.monotonic() - 5.0
-        stale = nodes.motion_summary()
-        self.assertEqual((4, False), (stale["state"], stale["fresh"]))
+        self.native.request.side_effect = lambda _, cmd, items: reply(
+            {"ErrorCode": 0} if cmd == 6 else {"Sleep": True}
+        )
+        with (patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(time, "sleep", side_effect=advance)):
+            result = self.call("wake", confirm=True, wait_confirm_s=1)
+        self.assertTrue(result["confirmation_timed_out"])
+        self.assertFalse(result["physical_state_confirmed"])
+        self.assertEqual("sleep_not_cleared", self.plugin.run_motion(Mock())["reason"])
+
+    def test_ros_stand_transition_starts_after_releasing_the_interlock(self):
+        self.nodes.motion_summary.return_value = {"state": 1}
+        self.nodes.motion_summary.side_effect = None
+        self.nodes.publish_motion_state.side_effect = lambda state: {"motion_state": state}
+        motion = device.M20MotionPlugin(self.nodes, self.plugin)
+        with patch.object(device.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)):
+            motion.dispatch("stand", {"transport": "ros2"})
+        self.assertEqual([call(1), call(17)], self.nodes.publish_motion_state.call_args_list)
 
 
 if __name__ == "__main__":
