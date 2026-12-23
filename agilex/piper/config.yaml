@@ -5,7 +5,7 @@ can_interface: can0
 data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
 trajectory:
-  enabled: false
+  enabled: ture
   right_can_interface: ""  # Set only after physical arm identification.
   execution_enabled: false
   workspace_mm: null  # Surveyed base-frame keep-in box, two XYZ corners.
