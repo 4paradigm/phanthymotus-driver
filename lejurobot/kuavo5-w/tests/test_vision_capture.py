@@ -76,7 +76,9 @@ class VisionCaptureTests(unittest.TestCase):
         camera = self.schema()['properties']['camera']
         self.assertEqual(camera['enum'], ['camera_right'])
         self.assertEqual(camera['default'], 'camera_right')
-        self.assertEqual([c['camera'] for c in self.call('info')['cameras']], ['camera_right'])
+        info = self.call('info')
+        self.assertNotIn('camera', info)
+        self.assertEqual([c['camera'] for c in info['cameras']], ['camera_right'])
         for unavailable in ('camera_head', 'camera_depth', 'external'):
             self.assertEqual(self.call('capture_photo', camera=unavailable)['state'], 'error')
         self.make_bundle(camera_depth={})

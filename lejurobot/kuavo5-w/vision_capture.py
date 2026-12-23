@@ -206,7 +206,7 @@ class VisionCapturePlugin:
             phase = self._recording_phase()
             active = dict(self._recording, phase=phase) if phase else None
         result = archive.ok('idle' if self._stopped.is_set() else 'ready',
-                          camera=self._cameras[0], cameras=self._sources(),
+                          cameras=self._sources(),
                           output_dir=str(self._output), encoder_available=bool(self._encoder_executable),
                           fps=FPS, max_duration_s=MAX_DURATION_S, active_recording=active,
                           last_capture=capture, last_recording=last)

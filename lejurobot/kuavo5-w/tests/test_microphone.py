@@ -209,8 +209,10 @@ class MicrophoneTests(unittest.TestCase):
             try:
                 # Keep startup alive until the recorder has published a PID.
                 def recorder_ready():
-                    process.stdin.write(b'h')
-                    process.stdin.flush()
+                    try:
+                        os.write(process.stdin.fileno(), b'h')
+                    except OSError as exc:
+                        self.fail(f'heartbeat pipe closed before recorder was ready (exit={process.poll()}): {exc}')
                     return pidfile.is_file() and pidfile.read_text().strip().isdigit()
                 self.assertTrue(wait(recorder_ready))
                 if close_input:process.stdin.close()
