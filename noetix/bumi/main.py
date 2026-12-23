@@ -122,19 +122,8 @@ class BumiDeviceBundle:
         self._plugins: list = []
         plugins_cfg = cfg.get("plugins", {})
         camera_plugin = None
+        state_plugin = None
         loco_plugin = None
-        # The camera subprocess reads this env var; set it before any plugin can
-        # start that subprocess, so the raw RGB-D branch is published only when
-        # the visual odometry card is enabled.
-        if plugins_cfg.get("visual_odometry", {}).get("enabled", False):
-            os.environ["BUMI_VISUAL_ODOMETRY"] = "1"
-            os.environ["BUMI_VISUAL_ODOMETRY_MAX_FPS"] = str(
-                plugins_cfg["visual_odometry"].get("max_rate_hz", 10))
-        else:
-            # A stale environment must not keep a configured-off raw branch
-            # publishing in the camera child.
-            os.environ.pop("BUMI_VISUAL_ODOMETRY", None)
-            os.environ.pop("BUMI_VISUAL_ODOMETRY_MAX_FPS", None)
         if plugins_cfg.get("state", {}).get("enabled", False) and high_ctrl is not None:
             from device import StatePlugin
             state_plugin = StatePlugin(plugins_cfg["state"], namespace, executor, high_ctrl)
@@ -177,19 +166,24 @@ class BumiDeviceBundle:
 
         if plugins_cfg.get("camera", {}).get("enabled", False):
             from device import CameraPlugin
-            camera_plugin = CameraPlugin(plugins_cfg["camera"], namespace, executor)
+            calibration = (plugins_cfg["camera"].get("calibration")
+                           or plugins_cfg.get("visual_odometry", {}).get("calibration"))
+            camera_config = dict(plugins_cfg["camera"], body_imu_calibration=calibration)
+            camera_plugin = CameraPlugin(camera_config, namespace, executor)
             self._plugins.append(camera_plugin)
+            if state_plugin is not None:
+                state_plugin._camera_plugin = camera_plugin
             print("[bundle] CameraPlugin loaded")
 
-        if plugins_cfg.get("visual_odometry", {}).get("enabled", False):
-            if camera_plugin is None:
-                print("[bundle] VisualOdometryPlugin needs plugins.camera.enabled; skipped")
+        # Independent leg kinematics: visual correction is a Perception concern.
+        if plugins_cfg.get("leg_odometry", {}).get("enabled", False):
+            if high_ctrl is None:
+                print("[bundle] LegOdometryPlugin needs HighController; skipped")
             else:
-                from visual_odometry import VisualOdometryPlugin
-                self._plugins.append(VisualOdometryPlugin(
-                    plugins_cfg["visual_odometry"], namespace, executor,
-                    high_ctrl=high_ctrl))
-                print("[bundle] VisualOdometryPlugin loaded")
+                from leg_odometry_sensor import LegOdometryPlugin
+                self._plugins.append(LegOdometryPlugin(
+                    plugins_cfg["leg_odometry"], namespace, executor, high_ctrl))
+                print("[bundle] LegOdometryPlugin loaded")
 
         if plugins_cfg.get("motion_state", {}).get("enabled", False) and high_ctrl is not None:
             from device import MotionStatePlugin
@@ -231,9 +225,17 @@ class BumiDeviceBundle:
 
     def stop_all(self) -> None:
         # Stop media consumers before tearing down the camera producer.
+        failed = 0
         for p in reversed(self._plugins):
-            p.stop()
-        print("[bundle] All plugins stopped")
+            try:
+                p.stop()
+            except Exception as error:
+                failed += 1
+                print(f"[bundle] Plugin {type(p).__name__} stop() FAILED: {error}", flush=True)
+        if failed:
+            print(f"[bundle] {len(self._plugins) - failed}/{len(self._plugins)} plugins stopped", flush=True)
+        else:
+            print("[bundle] All plugins stopped", flush=True)
 
     def get_all_tools(self) -> list:
         tools = []

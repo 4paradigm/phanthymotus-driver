@@ -43,23 +43,8 @@ RUN find /etc/apt \( -name '*.list' -o -name '*.sources' \) \
         libboost-dev && \
     rm -rf /var/lib/apt/lists/*
 
-# RTAB-Map RGB-D odometry, bundle-local (single container). The estimator runs as
-# one supervised child of main.py; no second image/container is deployed. Body
-# IMU orientation comes from the existing /state/imu topic, so the camera stays
-# on the normal pip pyrealsense2 path and no custom RealSense SDK is built here.
-#
-# The base image carries /opt/ros/humble but no ROS 2 apt source (only the Ubuntu
-# archive is configured), so `ros-humble-*` is invisible to apt until the ROS
-# repository and its signing key are added. Only rtabmap-odom is installed
-# explicitly: it declares tf2_ros and the message packages itself, so repeating
-# them here would not change the installed set. Measured ARM64 image size: the
-# Bumi image grows from ~2.1 GB (before RTAB-Map) to ~4.8 GB uncompressed
-# (~+2.7 GB), almost all of it the PCL/Qt/VTK transitive dependencies of the
-# official rtabmap-odom package. There is no smaller official package for the
-# estimator and the single-container design rules out a separate image; this is
-# the minimal viable package set. Try the configured mirror first and fall back
-# to the official archive; the key itself is tried from the same mirror and
-# GitHub over HTTPS only.
+# Install ros-humble-tf2-ros for optional dynamic TF fallback in camera_mount.py.
+# Visual odometry and SLAM run in Perception, not in the Bumi driver container.
 RUN set -eu; \
     if [ ! -s /usr/share/keyrings/ros-archive-keyring.gpg ]; then \
       for key in https://mirrors.tuna.tsinghua.edu.cn/rosdistro/ros.key \
@@ -70,8 +55,6 @@ RUN set -eu; \
     fi; \
     test -s /usr/share/keyrings/ros-archive-keyring.gpg; \
     . /etc/os-release; \
-    # Pin the ROS archive key instead of trusting any HTTPS response. This is
-    # the Open Robotics ROS 2 signing key (verified with gpg --show-keys).
     key_fpr="$(gpg --batch --show-keys --with-colons /usr/share/keyrings/ros-archive-keyring.gpg 2>/dev/null | awk -F: '$1 == "fpr" {print $10; exit}')"; \
     if [ "$key_fpr" != "C1CF6E31E6BADE8868B172B4F42ED6FBAB17C654" ]; then \
       echo "unexpected ROS archive key fingerprint: ${key_fpr:-<none>}" >&2; \
@@ -83,7 +66,7 @@ RUN set -eu; \
       echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] $src $UBUNTU_CODENAME main" \
         > /etc/apt/sources.list.d/ros2.list; \
       if apt-get update && apt-get install -y --no-install-recommends \
-           ros-humble-rtabmap-odom; then \
+           ros-humble-tf2-ros; then \
         installed=1; break; \
       fi; \
       rm -rf /var/lib/apt/lists/*; \
@@ -101,11 +84,8 @@ RUN apt-get update && \
 RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} \
     pyyaml netifaces numpy opencv-python-headless pyrealsense2 pybind11
 
-# The bundle image must be able to start the estimator child and this card's
-# Python imports; fail the build here rather than on a robot. Docker's default
-# shell is /bin/sh (dash), where `source` does not exist — use bash explicitly
-# like the rest of this Dockerfile.
-RUN /bin/bash -c "source /opt/ros/humble/setup.bash && python3 -c 'import rclpy, cv2, numpy, message_filters; from rtabmap_msgs.msg import OdomInfo; from nav_msgs.msg import Odometry; from geometry_msgs.msg import TransformStamped; from tf2_ros import StaticTransformBroadcaster' && test -x /opt/ros/humble/lib/rtabmap_odom/rgbd_odometry"
+# Verify required runtime Python imports at build time.
+RUN /bin/bash -c "source /opt/ros/humble/setup.bash && python3 -c 'import rclpy, cv2, numpy; from geometry_msgs.msg import TransformStamped; from tf2_ros import Buffer, TransformListener'"
 
 # Noetix Bumi SDK — copy source and download pre-built libs from COS
 COPY noetix_sdk_bumi/ /work/noetix_sdk_bumi/
@@ -146,11 +126,11 @@ COPY device.py bumi_av_recording.py /work/
 COPY loco_servo.py /work/loco_servo.py
 COPY imu_distance_control.py /work/imu_distance_control.py
 COPY leg_odometry.py /work/leg_odometry.py
-COPY camera_specs.py /work/camera_specs.py
-COPY visual_inputs.py /work/visual_inputs.py
-COPY visual_odometry.py /work/visual_odometry.py
-COPY visual_odometry_contract.py /work/visual_odometry_contract.py
-COPY visual_odometry_probe.py /work/visual_odometry_probe.py
+COPY leg_odometry_source.py /work/leg_odometry_source.py
+COPY leg_odometry_sensor.py /work/leg_odometry_sensor.py
+COPY camera_mount.py /work/camera_mount.py
+COPY rgbd_camera.py /work/rgbd_camera.py
+COPY body_imu.py /work/body_imu.py
 COPY odom_spec.py /work/odom_spec.py
 COPY sound_direction.py /work/sound_direction.py
 COPY direction_card.py /work/direction_card.py
