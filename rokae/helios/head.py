@@ -416,6 +416,8 @@ class HeliosHead:
         worker = self._request_cancel()
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=5.0)
+            if worker.is_alive():
+                raise RuntimeError("等待 5 秒后头部动作线程仍未退出，请在 iNex HMI 确认头部状态")
 
     def get_tool(self):
         motion_actions = list(MOTION_ACTION_PARAMS)

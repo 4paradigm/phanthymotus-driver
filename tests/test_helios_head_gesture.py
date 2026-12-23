@@ -951,6 +951,38 @@ def test_long_motion_does_not_add_another_mcp_timeout(monkeypatch):
     assert schema["x-completion"]["timeout"] == head.MAX_SEQUENCE_SECONDS + head.CLEANUP_RESERVE_S
 
 
+def test_shutdown_cancels_and_joins_head_worker():
+    driver = enabled_driver()
+    driver.stop()  # idle
+    driver.cancelled = threading.Event()
+    worker = driver.worker = threading.Thread(target=driver.cancelled.wait, daemon=True)
+    worker.start()
+    try:
+        driver.stop()
+        assert driver.cancelled.is_set()
+        assert not worker.is_alive()
+    finally:
+        driver.cancelled.set()
+        worker.join(timeout=1)
+
+
+def test_shutdown_reports_stuck_head_worker_and_continues_cleanup(capsys):
+    driver = enabled_driver()
+    driver.cancelled = threading.Event()
+    worker = driver.worker = Mock(spec=threading.Thread)
+    worker.is_alive.return_value = True
+    other = Mock()
+
+    DriverBundle([other, driver]).stop_all()
+
+    assert driver.cancelled.is_set()
+    worker.join.assert_called_once_with(timeout=5.0)
+    assert driver.worker is worker
+    output = capsys.readouterr().out
+    assert "HeliosHead stop failed" in output and "iNex HMI" in output
+    other.stop.assert_called_once_with()
+
+
 def test_head_and_teaching_share_motion_gate(monkeypatch, configured_core):
     gate = threading.Lock()
     driver = enabled_driver(motion_gate=gate)
