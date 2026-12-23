@@ -243,9 +243,13 @@ def test_descriptor_matches_tianyi_urdf_links_joints_and_limits():
     assert desc.resources == ("arm_l", "arm_r")
     assert "tip_link" not in raw["groups"][0]
     assert "tip_link" not in raw["groups"][1]
-    # Wrist pitch lower bound tightened from -45 deg to -20 deg (measured motor 16 stall at -22.3 deg)
-    assert math.degrees(desc.lower[5]) == pytest.approx(-20.0, abs=0.05)
-    assert math.degrees(desc.lower[12]) == pytest.approx(-20.0, abs=0.05)
+    # Wrist pitch restores the full URDF/device.py -45 deg lower bound (live encoder on
+    # 10.100.129.72 verified motor 16 reaches -45.7 deg cleanly with err=0).
+    assert math.degrees(desc.lower[5]) == pytest.approx(-45.0, abs=0.05)
+    assert math.degrees(desc.lower[12]) == pytest.approx(-45.0, abs=0.05)
+    # 20% timer-jitter headroom below arm_speed (0.5 * 0.033 * 0.80 = 0.0132 rad/step)
+    assert desc.max_delta_per_step[0] == pytest.approx(0.0132, abs=1e-6)
+    assert desc.max_delta_per_step[0] / 0.027 < desc.max_velocity[0]
 
     # Cross-check against the real Tianyi 2.0 URDF file on disk
     root = ET.parse(URDF_PATH).getroot()
@@ -271,9 +275,6 @@ def test_descriptor_matches_tianyi_urdf_links_joints_and_limits():
         elif jname == "right_shoulder_roll_joint":
             assert math.isclose(desc.lower[idx], urdf_lo, abs_tol=2e-3)
             assert math.isclose(desc.upper[idx], math.radians(2.0), abs_tol=1e-5)
-        elif jname in ("left_wrist_pitch_joint", "right_wrist_pitch_joint"):
-            assert math.isclose(desc.lower[idx], math.radians(-20.0), abs_tol=1e-5)
-            assert math.isclose(desc.upper[idx], urdf_hi, abs_tol=2e-3)
         else:
             assert math.isclose(desc.lower[idx], urdf_lo, abs_tol=2e-3)
             assert math.isclose(desc.upper[idx], urdf_hi, abs_tol=2e-3)
@@ -1121,34 +1122,35 @@ def test_arm_move_ctrl_owner_latched_and_released_by_arm_stop(monkeypatch, ros_s
 
 
 def test_eef_grasp_palm_pocket_calibration_and_height_aware_selection():
-    """Verify calibrated -5.0 cm palm-pocket TCP, 0.5 cm width-adaptive lateral clearance,
-    and height/angled-aware auto grasp_type selection in eef_grasp."""
+    """Verify official CAD -12.5 cm palm-pocket TCP, lateral palm-normal approach,
+    width-adaptive backoff, and height/angled-aware auto grasp_type selection in eef_grasp."""
     eef_spec = importlib.util.spec_from_file_location("tianyi_eef_geom_test", TIANYI_DIR / "eef_grasp.py")
     eef_mod = importlib.util.module_from_spec(eef_spec)
     eef_spec.loader.exec_module(eef_mod)
 
     prof = eef_mod.build_inspire_eef_profile()
-    assert prof["tcp_offset"][:3] == pytest.approx([0.032, 0.0, -0.050])
-    assert prof["finger_length_m"] == pytest.approx(0.090)
-    assert prof["approach_mode"] == "custom"
-    assert prof["arms"]["arm_l"]["approach_dir"] == [0.0, -1.0, 0.0]
-    assert prof["arms"]["arm_r"]["approach_dir"] == [0.0, 1.0, 0.0]
-    assert prof["arms"]["arm_l"]["roll_rad"] == pytest.approx(-0.26)
-    assert prof["arms"]["arm_r"]["roll_rad"] == pytest.approx(0.26)
+    assert prof["tcp_offset"][:3] == pytest.approx([0.036, 0.0, -0.125])
+    assert prof["finger_length_m"] == pytest.approx(0.075)
+    assert prof["standoff_m"] == pytest.approx(0.10)
+    assert prof["approach_mode"] == "lateral"
+    assert prof["arms"]["arm_l"]["approach_mode"] == "lateral"
+    assert prof["arms"]["arm_r"]["approach_mode"] == "lateral"
+    assert prof["arms"]["arm_l"]["roll_rad"] == pytest.approx(-0.17)
+    assert prof["arms"]["arm_r"]["roll_rad"] == pytest.approx(0.17)
 
-    # 1. Upright 6.5 cm bottle -> power grasp with lateral palm-normal insert (~11.35 cm out of 12 cm)
+    # 1. Upright 6.5 cm bottle -> power grasp with lateral palm-normal insert (~9.75 cm out of 10 cm)
     #    and forward +2.28 cm dx_tcp centering the palm pocket on the bottle's geometric center
     upright_handoff = {
         "arm": "arm_l",
-        "standoff_m": 0.12,
+        "standoff_m": 0.10,
         "target_extent_m": [0.065, 0.20],
-        "approach_mode": "custom",
+        "approach_mode": "lateral",
         "approach_tilt_rad": 0.0,
     }
     plan_bottle = eef_mod.plan_grasp_alignment("auto", grasp_type="auto", handoff=upright_handoff)
     assert plan_bottle["side"] == "left"
     assert plan_bottle["grasp_type"] == "power"
-    assert plan_bottle["align_and_insert"]["insert_depth_m"] == pytest.approx(0.1135, abs=0.001)
+    assert plan_bottle["align_and_insert"]["insert_depth_m"] == pytest.approx(0.0975, abs=0.001)
     assert plan_bottle["align_and_insert"]["offset_tcp"][0] == pytest.approx(0.0228, abs=0.001)
 
     # 2. Wider 9.2 cm mug -> wide grasp with shorter lateral insert (palm backs off to mug side wall)
@@ -1159,16 +1161,16 @@ def test_eef_grasp_palm_pocket_calibration_and_height_aware_selection():
     # 3. Low/flat tabletop object (remote/mouse/pen, height 3.5 cm, angled approach) -> auto pinch!
     flat_handoff = {
         "arm": "arm_r",
-        "standoff_m": 0.12,
+        "standoff_m": 0.10,
         "target_extent_m": [0.055, 0.035],
-        "approach_mode": "side",
+        "approach_mode": "lateral",
         "approach_tilt_rad": 0.55,
         "object_geometry": {"height_above_table_m": 0.035, "lying_flat": True},
     }
     plan_flat = eef_mod.plan_grasp_alignment("auto", grasp_type="auto", handoff=flat_handoff)
     assert plan_flat["side"] == "right"
     assert plan_flat["grasp_type"] == "pinch"
-    assert plan_flat["align_and_insert"]["insert_depth_m"] == pytest.approx(0.105, abs=0.001)
+    assert plan_flat["align_and_insert"]["insert_depth_m"] == pytest.approx(0.085, abs=0.001)
     assert plan_flat["align_and_insert"]["offset_tcp"][1] == pytest.approx(0.0)
 
     # 4. Wide flat object (8.5 cm wide, 3.5 cm tall) -> wide instead of pinch
@@ -1176,7 +1178,7 @@ def test_eef_grasp_palm_pocket_calibration_and_height_aware_selection():
         "arm": "arm_r",
         "standoff_m": 0.16,
         "target_extent_m": [0.085, 0.035],
-        "approach_mode": "side",
+        "approach_mode": "lateral",
         "approach_tilt_rad": 0.55,
     }
     plan_wide_flat = eef_mod.plan_grasp_alignment("auto", grasp_type="auto", handoff=wide_flat_handoff)

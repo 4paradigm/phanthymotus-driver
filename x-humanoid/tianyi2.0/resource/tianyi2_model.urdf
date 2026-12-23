@@ -252,88 +252,89 @@
 
   <link name="left_hand_little_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="left_hand_little_joint" type="revolute">
-    <origin xyz="0 -0.03 -0.050" rpy="0 0 0"/>
+    <!-- Official CAD (`tianyi2-official.urdf`) MCP knuckle relative to L_base_link/left_palm_link. -->
+    <origin xyz="0 -0.0374 -0.1345" rpy="0 0 0"/>
     <parent link="left_palm_link"/><child link="left_hand_little_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="left_hand_little_distal_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="left_hand_little_distal_joint" type="revolute">
-    <origin xyz="0 0 -0.030" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.0311" rpy="0 0 0"/>
     <parent link="left_hand_little_link"/><child link="left_hand_little_distal_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="left_hand_little_tip_link"><inertial><mass value="0.01"/></inertial></link>
   <joint name="left_hand_little_tip" type="fixed">
-    <origin xyz="0 0 -0.030" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.031" rpy="0 0 0"/>
     <parent link="left_hand_little_distal_link"/><child link="left_hand_little_tip_link"/>
   </joint>
 
   <link name="left_hand_ring_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="left_hand_ring_joint" type="revolute">
-    <origin xyz="0 -0.015 -0.060" rpy="0 0 0"/>
+    <origin xyz="0 -0.0183 -0.1363" rpy="0 0 0"/>
     <parent link="left_palm_link"/><child link="left_hand_ring_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="left_hand_ring_distal_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="left_hand_ring_distal_joint" type="revolute">
-    <origin xyz="0 0 -0.035" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.0311" rpy="0 0 0"/>
     <parent link="left_hand_ring_link"/><child link="left_hand_ring_distal_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="left_hand_ring_tip_link"><inertial><mass value="0.01"/></inertial></link>
   <joint name="left_hand_ring_tip" type="fixed">
-    <origin xyz="0 0 -0.035" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.032" rpy="0 0 0"/>
     <parent link="left_hand_ring_distal_link"/><child link="left_hand_ring_tip_link"/>
   </joint>
 
   <link name="left_hand_middle_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="left_hand_middle_joint" type="revolute">
-    <origin xyz="0 0 -0.0655" rpy="0 0 0"/>
+    <origin xyz="0 0.0009 -0.1371" rpy="0 0 0"/>
     <parent link="left_palm_link"/><child link="left_hand_middle_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="left_hand_middle_distal_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="left_hand_middle_distal_joint" type="revolute">
-    <origin xyz="0 0 -0.0375" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.0311" rpy="0 0 0"/>
     <parent link="left_hand_middle_link"/><child link="left_hand_middle_distal_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="left_hand_middle_tip_link"><inertial><mass value="0.01"/></inertial></link>
   <joint name="left_hand_middle_tip" type="fixed">
-    <origin xyz="0 0 -0.0375" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.032" rpy="0 0 0"/>
     <parent link="left_hand_middle_distal_link"/><child link="left_hand_middle_tip_link"/>
   </joint>
 
   <link name="left_hand_index_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="left_hand_index_joint" type="revolute">
-    <origin xyz="0 0.015 -0.060" rpy="0 0 0"/>
+    <origin xyz="0 0.0203 -0.1369" rpy="0 0 0"/>
     <parent link="left_palm_link"/><child link="left_hand_index_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="left_hand_index_distal_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="left_hand_index_distal_joint" type="revolute">
-    <origin xyz="0 0 -0.035" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.0311" rpy="0 0 0"/>
     <parent link="left_hand_index_link"/><child link="left_hand_index_distal_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="left_hand_index_tip_link"><inertial><mass value="0.01"/></inertial></link>
   <joint name="left_hand_index_tip" type="fixed">
-    <origin xyz="0 0 -0.035" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.032" rpy="0 0 0"/>
     <parent link="left_hand_index_distal_link"/><child link="left_hand_index_tip_link"/>
   </joint>
 
   <link name="left_hand_thumb_rotation_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="left_hand_thumb_rotation_joint" type="revolute">
-    <!-- Thumb sits on the index-finger side of the left palm. -->
-    <origin xyz="0 0.035 -0.015" rpy="0 0 -0.349066"/>
+    <!-- Official CAD thumb CMC base relative to L_base_link/left_palm_link. -->
+    <origin xyz="0.0170 0.0204 -0.0664" rpy="0 0 -0.349066"/>
     <parent link="left_palm_link"/><child link="left_hand_thumb_rotation_link"/>
     <!-- Mirror the right thumb so positive rotation moves toward centre. -->
     <axis xyz="0 0 -1"/>
@@ -341,7 +342,7 @@
   </joint>
   <link name="left_hand_thumb_bend_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="left_hand_thumb_bend_joint" type="revolute">
-    <origin xyz="0 0.025 -0.02" rpy="0 0 0"/>
+    <origin xyz="0.0107 0.0090 0.0065" rpy="0 0 0"/>
     <parent link="left_hand_thumb_rotation_link"/><child link="left_hand_thumb_bend_link"/>
     <!-- Mirror the right thumb's downward bend axis. -->
     <axis xyz="-1 0 0"/>
@@ -349,12 +350,12 @@
   </joint>
   <link name="left_hand_thumb_tip_link"><inertial><mass value="0.01"/></inertial></link>
   <joint name="left_hand_thumb_tip" type="fixed">
-    <!-- Mirrored right-thumb tip: forward, slightly inward, and downward. -->
-    <origin xyz="0.006 0.035 -0.020" rpy="0 0 0"/>
+    <!-- Official CAD thumb distal envelope (~[0.040, 0.081, -0.118] in left_palm_link). -->
+    <origin xyz="0.012 0.051 -0.058" rpy="0 0 0"/>
     <parent link="left_hand_thumb_bend_link"/><child link="left_hand_thumb_tip_link"/>
   </joint>
 
-  <!-- ═══ Right Inspire Hand (mirrored lightweight skeleton) ═══ -->
+  <!-- ═══ Right Inspire Hand (mirrored official CAD skeleton) ═══ -->
   <link name="right_palm_link"><inertial><mass value="0.15"/></inertial></link>
   <joint name="right_wrist_to_palm" type="fixed">
     <!-- Wrist flange to Inspire hand base (R_base_link, 8.48 cm distal per official CAD). -->
@@ -364,95 +365,95 @@
 
   <link name="right_hand_little_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="right_hand_little_joint" type="revolute">
-    <!-- The palm is already mirrored, so mirror only this lateral placement. -->
-    <origin xyz="0 0.030 -0.050" rpy="0 0 0"/>
+    <!-- Official CAD (`tianyi2-official.urdf`) MCP knuckle relative to R_base_link/right_palm_link. -->
+    <origin xyz="0 0.0374 -0.1345" rpy="0 0 0"/>
     <parent link="right_palm_link"/><child link="right_hand_little_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="right_hand_little_distal_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="right_hand_little_distal_joint" type="revolute">
-    <origin xyz="0 0 -0.030" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.0311" rpy="0 0 0"/>
     <parent link="right_hand_little_link"/><child link="right_hand_little_distal_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="right_hand_little_tip_link"><inertial><mass value="0.01"/></inertial></link>
   <joint name="right_hand_little_tip" type="fixed">
-    <origin xyz="0 0 -0.030" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.031" rpy="0 0 0"/>
     <parent link="right_hand_little_distal_link"/><child link="right_hand_little_tip_link"/>
   </joint>
 
   <link name="right_hand_ring_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="right_hand_ring_joint" type="revolute">
-    <origin xyz="0 0.015 -0.060" rpy="0 0 0"/>
+    <origin xyz="0 0.0183 -0.1363" rpy="0 0 0"/>
     <parent link="right_palm_link"/><child link="right_hand_ring_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="right_hand_ring_distal_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="right_hand_ring_distal_joint" type="revolute">
-    <origin xyz="0 0 -0.035" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.0311" rpy="0 0 0"/>
     <parent link="right_hand_ring_link"/><child link="right_hand_ring_distal_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="right_hand_ring_tip_link"><inertial><mass value="0.01"/></inertial></link>
   <joint name="right_hand_ring_tip" type="fixed">
-    <origin xyz="0 0 -0.035" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.032" rpy="0 0 0"/>
     <parent link="right_hand_ring_distal_link"/><child link="right_hand_ring_tip_link"/>
   </joint>
 
   <link name="right_hand_middle_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="right_hand_middle_joint" type="revolute">
-    <origin xyz="0 0 -0.0655" rpy="0 0 0"/>
+    <origin xyz="0 -0.0030 -0.1371" rpy="0 0 0"/>
     <parent link="right_palm_link"/><child link="right_hand_middle_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="right_hand_middle_distal_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="right_hand_middle_distal_joint" type="revolute">
-    <origin xyz="0 0 -0.0375" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.0311" rpy="0 0 0"/>
     <parent link="right_hand_middle_link"/><child link="right_hand_middle_distal_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="right_hand_middle_tip_link"><inertial><mass value="0.01"/></inertial></link>
   <joint name="right_hand_middle_tip" type="fixed">
-    <origin xyz="0 0 -0.0375" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.032" rpy="0 0 0"/>
     <parent link="right_hand_middle_distal_link"/><child link="right_hand_middle_tip_link"/>
   </joint>
 
   <link name="right_hand_index_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="right_hand_index_joint" type="revolute">
-    <origin xyz="0 -0.015 -0.060" rpy="0 0 0"/>
+    <origin xyz="0 -0.0203 -0.1369" rpy="0 0 0"/>
     <parent link="right_palm_link"/><child link="right_hand_index_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="right_hand_index_distal_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="right_hand_index_distal_joint" type="revolute">
-    <origin xyz="0 0 -0.035" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.0311" rpy="0 0 0"/>
     <parent link="right_hand_index_link"/><child link="right_hand_index_distal_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.571" upper="0" effort="2" velocity="4"/>
   </joint>
   <link name="right_hand_index_tip_link"><inertial><mass value="0.01"/></inertial></link>
   <joint name="right_hand_index_tip" type="fixed">
-    <origin xyz="0 0 -0.035" rpy="0 0 0"/>
+    <origin xyz="0 0 -0.032" rpy="0 0 0"/>
     <parent link="right_hand_index_distal_link"/><child link="right_hand_index_tip_link"/>
   </joint>
 
   <link name="right_hand_thumb_rotation_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="right_hand_thumb_rotation_joint" type="revolute">
-    <origin xyz="0 -0.035 -0.015" rpy="0 0 0.349066"/>
+    <origin xyz="0.0170 -0.0205 -0.0664" rpy="0 0 0.349066"/>
     <parent link="right_palm_link"/><child link="right_hand_thumb_rotation_link"/>
     <axis xyz="0 0 1"/>
     <limit lower="0" upper="1.571" effort="2" velocity="4"/>
   </joint>
   <link name="right_hand_thumb_bend_link"><inertial><mass value="0.02"/></inertial></link>
   <joint name="right_hand_thumb_bend_joint" type="revolute">
-    <origin xyz="0 -0.025 -0.02" rpy="0 0 0"/>
+    <origin xyz="0.0107 -0.0090 0.0065" rpy="0 0 0"/>
     <parent link="right_hand_thumb_rotation_link"/><child link="right_hand_thumb_bend_link"/>
     <!-- Bend the thumb downward: local X is the right-palm bend axis. -->
     <axis xyz="1 0 0"/>
@@ -460,10 +461,8 @@
   </joint>
   <link name="right_hand_thumb_tip_link"><inertial><mass value="0.01"/></inertial></link>
   <joint name="right_hand_thumb_tip" type="fixed">
-    <!-- Keep the thumb pointing toward +X (the robot front). -->
-    <!-- Add a small local +X component; after the palm mirror this points
-         toward the robot centre in both open and closed poses. -->
-    <origin xyz="0.006 -0.035 -0.020" rpy="0 0 0"/>
+    <!-- Official CAD thumb distal envelope (~[0.040, -0.081, -0.118] in right_palm_link). -->
+    <origin xyz="0.012 -0.051 -0.058" rpy="0 0 0"/>
     <parent link="right_hand_thumb_bend_link"/><child link="right_hand_thumb_tip_link"/>
   </joint>
 

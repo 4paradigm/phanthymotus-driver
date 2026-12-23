@@ -94,12 +94,16 @@ _URDF_PATH = Path(__file__).resolve().parent / "resource" / "tianyi2_model.urdf"
 # - shoulder_roll inward adduction: CAD URDF allows ±15 deg, but motor 12 physically
 #   stalls at -0.063 rad (-3.6 deg, err=5). Clamping to ±2.0 deg keeps encoder rest
 #   readings inside the envelope while preventing torso/stop interference.
-# - wrist_pitch downward/upward extension: CAD URDF allows -45 deg, but motor 16
-#   (left_wrist_pitch_joint) physically stalls at -22.29 deg (err=5, cur=+5.01 A).
-#   Clamping both arms' streaming wrist_pitch lower bound to -20.0 deg prevents stalls.
+# - wrist_pitch keeps the full URDF/device.py [-45 deg, +60 deg] range (live encoder on
+#   10.100.129.72 confirmed motor 16 reaches -45.7 deg cleanly with err=0).
 _LEFT_SHOULDER_ROLL_MIN_DEG = -2.0
 _RIGHT_SHOULDER_ROLL_MAX_DEG = 2.0
-_WRIST_PITCH_MIN_DEG = -20.0
+
+# Reserve 20% per-step velocity headroom below `arm_speed` so normal Jetson 30 Hz
+# timer jitter (27–33 ms between consecutive `stamp_ms` frames, observed on
+# 10.100.129.72 at 07:24:10 UTC) never trips ControlSink's `max_velocity` check
+# when IK saturates `max_delta_per_step`.
+_STEP_JITTER_HEADROOM = 0.80
 
 
 def _arm_limits_rad() -> tuple[list[float], list[float]]:
@@ -111,8 +115,6 @@ def _arm_limits_rad() -> tuple[list[float], list[float]]:
                 lo_deg = max(float(lo_deg), _LEFT_SHOULDER_ROLL_MIN_DEG)
             elif side_idx == 1 and j_idx == 1:
                 hi_deg = min(float(hi_deg), _RIGHT_SHOULDER_ROLL_MAX_DEG)
-            elif j_idx == 5:
-                lo_deg = max(float(lo_deg), _WRIST_PITCH_MIN_DEG)
             lower.append(round(math.radians(lo_deg), 6))
             upper.append(round(math.radians(hi_deg), 6))
     return lower, upper
@@ -127,11 +129,13 @@ def build_descriptor(
     """Build and validate Tianyi 2.0's 14-DoF arms-only `motus.control/1` descriptor."""
     lower, upper = _arm_limits_rad()
     max_vel = [float(arm_speed)] * DOF
-    # Use floored integer-ms period (e.g. 33 ms at 30 Hz) so a step clamped to
-    # `max_delta_per_step` always satisfies `max_delta / wall_dt <= max_vel` on an
-    # integer-millisecond clock.
+    # Floored integer-ms period * 0.80 jitter headroom guarantees `max_delta / dt <= max_vel`
+    # even when upstream 30 Hz sender ticks jitter down to ~26.5 ms on Jetson.
     period = max(1, math.floor(1000.0 / float(expected_hz))) / 1000.0
-    max_delta = [math.floor(v * period * 1_000_000.0) / 1_000_000.0 for v in max_vel]
+    max_delta = [
+        math.floor(v * period * _STEP_JITTER_HEADROOM * 1_000_000.0) / 1_000_000.0
+        for v in max_vel
+    ]
 
     raw = {
         "control_interface": "motus.control/1",
