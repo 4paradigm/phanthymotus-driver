@@ -25,6 +25,29 @@ links and moving links in base-frame millimetres. These envelopes describe
 the proposed model trajectory and are useful when surveying the actual cell;
 they do not establish safe workspace dimensions.
 
+## Robot-specific deployment profile
+
+The PiPER service accepts `PIPER_CONFIG_PATH` as a Compose environment
+override for the existing driver `CONFIG_PATH` loader. By default it uses the
+configuration baked into the image. A site-specific profile can be a complete
+copy of that YAML placed in the already mounted `/opt/phanthy-motus/data/piper`
+directory. Select the full path at deployment time and verify the active
+`CONFIG_PATH` through container inspection. Edits to the site profile take
+effect after a supervised driver restart, without rebuilding the image.
+
+For this Shanghai test, the profile must retain `target_arm: left` and
+`target_can_interface: can_b`, matching `can_interface: can_b`. Enter the actual
+measured `workspace_mm`, `obstacles_mm` and `table_z_mm` in that arm's base
+frame. Compare the sampled model envelope to the physical clearance, including
+the installed tool, cables and the parked other arm. Do not use the diagnostic
+model envelope as a substitute for the measured allowable workspace.
+
+The profile remains disabled for trajectory execution until the on-site
+operator has verified the configuration. The existing
+`PIPER_MOTION_ENABLED` deployment variable controls the shared driver
+permission separately. Both settings must be deliberately authorized for a
+supervised hardware test; leave the image defaults disabled.
+
 The execution path is opt-in through `trajectory.execution_enabled` and
 the existing driver motion permission. It uses the shared runtime operation
 gate, requires an already connected and enabled arm, and does not automatically

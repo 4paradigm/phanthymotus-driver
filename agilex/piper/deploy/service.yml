@@ -18,6 +18,9 @@ agilex-piper:
     - ROS_LOCALHOST_ONLY=0
     - PYTHONUNBUFFERED=1
     - AGENT_CORE_URL=https://localhost:15678
+    # Optional complete robot-specific YAML in the mounted data directory.
+    # Keep the image default when no deployment profile is selected.
+    - CONFIG_PATH=${PIPER_CONFIG_PATH:-/work/agilex/piper/config.yaml}
     - PIPER_MOTION_ENABLED=${PIPER_MOTION_ENABLED:-0}
     # Add camera.compose.yml only when an explicit color V4L2 device is selected.
     - PIPER_CAMERA_ENABLED=0
