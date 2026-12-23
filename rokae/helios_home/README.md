@@ -136,8 +136,8 @@ if the installed pile does not report that signal.
 
 Registration and ACP completion use the shared helpers
 (`common.vendor_runtime.start_registration`, `common.snapshot_archive.acp_notify`)
-with their CA-pinned option (`ca_cert`): the Core certificate and hostname are
-verified and plaintext URLs are refused.  The service maps `phanthy-motus` to
+with their CA options (`ca_cert` / `require_ca_cert`): the Core certificate is
+verified against `AGENT_CORE_CA_CERT` and plaintext URLs are refused.  The service maps `phanthy-motus` to
 loopback and uses `https://phanthy-motus:15678`, matching the certificate CN.
 
 Build and unit tests do not move the robot.  Motion was validated on the robot

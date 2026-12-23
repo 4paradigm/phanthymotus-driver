@@ -432,7 +432,7 @@ def test_shared_helpers_keep_default_behaviour_without_ca(monkeypatch):
     import inspect
     from common import snapshot_archive, vendor_runtime
     assert inspect.signature(vendor_runtime.start_registration).parameters["ca_cert"].default is None
-    assert inspect.signature(snapshot_archive.acp_notify).parameters["ca_cert"].default is None
+    assert inspect.signature(snapshot_archive.acp_notify).parameters["require_ca_cert"].default is False
 
 
 def test_deliver_refuses_http_core_url(monkeypatch):

@@ -957,5 +957,6 @@ class HomeCard:
         if not ca:
             print(f"[home] AGENT_CORE_CA_CERT missing; {action_id} not reported", flush=True)
             return
-        # Shared helper, CA-pinned: verifies Core and refuses http:// URLs.
-        acp_notify(action_id, status, result, "home", retries=2, ca_cert=ca)
+        # Shared helper, CA-verified: checks the Core certificate against
+        # AGENT_CORE_CA_CERT and refuses http:// URLs.
+        acp_notify(action_id, status, result, "home", retries=2, require_ca_cert=True)

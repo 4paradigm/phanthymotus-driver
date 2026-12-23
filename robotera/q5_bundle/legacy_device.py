@@ -32,6 +32,8 @@ from xbot_common_interfaces.srv import SetVolume
 # main.py resolves all card classes through this module. Keep the direct
 # control cards here as explicit exports while their implementation remains
 # consolidated in direct_control.py.
+import camera_specs
+import q5_ssh
 from legacy_direct_control import (
     ArmControlPlugin,
 )
@@ -65,19 +67,22 @@ _LATEST_QOS = QoSProfile(
     durability=DurabilityPolicy.VOLATILE,
 )
 
-def _q5_ssh_args(command: str):
-    return [
-        "sshpass", "-p", "developer", "ssh", "-p", "2222",
-        "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no",
-        "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null", "developer@192.168.8.100",
-        f"bash -lc {shlex.quote(command)}",
-    ]
+def _q5_ssh_command(command: str) -> tuple[list[str], dict[str, str]]:
+    return q5_ssh.build_ssh_command(
+        {
+            "ssh_host": "192.168.8.100",
+            "ssh_port": q5_ssh.DEFAULT_SSH_PORT,
+            "ssh_user": "developer",
+            "ssh_pass": "developer",
+        },
+        [f"bash -lc {shlex.quote(command)}"],
+    )
 
 
 def _q5_remote_command(command: str, timeout: float = 20.0, stdin=None):
     """Run a noninteractive command in Q5's documented developer container."""
-    return subprocess.run(_q5_ssh_args(command), input=stdin, capture_output=True, timeout=timeout)
+    ssh_cmd, ssh_env = _q5_ssh_command(command)
+    return subprocess.run(ssh_cmd, input=stdin, capture_output=True, timeout=timeout, env=ssh_env)
 
 
 _Q5_MIC_PIDFILE = "/tmp/phanthymotus-q5-mic-capture.pid"
@@ -86,6 +91,7 @@ _Q5_DEVELOPER_SUDO_PASSWORD = "developer"
 _Q5_XOS_CHAT_LOCK = threading.RLock()
 _Q5_SPEAKER_PLUGIN = None
 _Q5_MIC_PLUGIN = None
+_Q5_RGB_COLOR_PROFILE = ""
 
 
 def _stop_active_speaker_plugin() -> None:
@@ -461,9 +467,10 @@ class MicPlugin:
                 device = self._device if self._device is not None else _find_remote_mic_device()
                 command = _q5_alsa_mic_command(device, self._rate, self._channels)
                 _stop_remote_mic_capture()
+                ssh_cmd, ssh_env = _q5_ssh_command(_q5_mic_capture_shell(command))
                 self._process = subprocess.Popen(
-                    _q5_ssh_args(_q5_mic_capture_shell(command)), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    bufsize=0)
+                    ssh_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    bufsize=0, env=ssh_env)
                 _raise_if_remote_process_exited(self._process, "microphone")
                 self._running = True
                 self._frames_sent = 0
@@ -627,8 +634,9 @@ class SpeakerPlugin:
             command = _q5_alsa_speaker_command(self._device, self._output_rate, self._output_channels)
             # Use the exact tagged shell used by the live speaker. The bare
             # helper exited before SSH's stdin pipe was ready on Q5.
-            proc = subprocess.Popen(_q5_ssh_args(_q5_speaker_playback_shell(command)), stdin=subprocess.PIPE,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)
+            ssh_cmd, ssh_env = _q5_ssh_command(_q5_speaker_playback_shell(command))
+            proc = subprocess.Popen(ssh_cmd, stdin=subprocess.PIPE,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0, env=ssh_env)
             _raise_if_remote_process_exited(proc, "speaker self-check")
             # The remote ALSA helper accepts the public 16 kHz mono contract
             # and converts it at the hardware boundary.
@@ -701,9 +709,10 @@ class SpeakerPlugin:
             self._device, self._output_rate, self._output_channels)
         last_error = None
         for attempt in range(3):
+            ssh_cmd, ssh_env = _q5_ssh_command(_q5_speaker_playback_shell(command))
             self._process = subprocess.Popen(
-                _q5_ssh_args(_q5_speaker_playback_shell(command)), stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)
+                ssh_cmd, stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0, env=ssh_env)
             try:
                 _raise_if_remote_process_exited(self._process, "speaker")
                 break
@@ -847,6 +856,10 @@ class _Q5MediaPlugin:
     to the existing Domain-42 bridge worker.
     """
 
+    # Subclasses that publish a camera image set this to their SPECS key in
+    # camera_specs.py; None means the card declares no camera geometry.
+    _camera_spec_tool = None
+
     def __init__(self, plugin_config, namespace, executor, client):
         self._ns = namespace
         self._client = client
@@ -866,6 +879,32 @@ class _Q5MediaPlugin:
     def stop(self):
         self._running = False
 
+    def _on_camera_info(self, msg):
+        parsed = camera_specs.intrinsics_from_ros_camera_info(msg)
+        if not parsed:
+            return
+        with self._lock:
+            if parsed == self._camera_intrinsics:
+                return
+            self._camera_intrinsics = parsed
+        self._send_media({"kind": "camera_info", "intrinsics": dict(parsed)})
+
+    def _effective_color_profile(self):
+        return getattr(self, "_color_profile", "")
+
+    def _camera_info_declarations(self):
+        if not self._camera_spec_tool:
+            return []
+        with self._lock:
+            intrinsics = dict(self._camera_intrinsics) if self._camera_intrinsics else None
+        return camera_specs.safe_declare(
+            self._camera_spec_tool,
+            self._topic,
+            self._format,
+            intrinsics=intrinsics,
+            color_profile=self._effective_color_profile(),
+        )
+
     def dispatch(self, action, args):
         del args
         if action == "stop":
@@ -884,6 +923,9 @@ class _Q5MediaPlugin:
                     "frames_received": self._frames_received,
                     "frames_sent": self._frames_sent,
                 }
+            declarations = self._camera_info_declarations()
+            if declarations:
+                result["camera_info"] = declarations
             return result
         return None
 
@@ -893,17 +935,26 @@ class CameraRgbPlugin(_Q5MediaPlugin):
 
     _node_name = "q5_camera_rgb"
     _format = "image/jpeg"
+    _camera_spec_tool = "camera_rgb"
 
     def __init__(self, plugin_config, namespace, executor, client):
+        global _Q5_RGB_COLOR_PROFILE
         self._source_topic = str(plugin_config.get("source_topic", "/camera/camera/color/image_raw"))
+        self._info_topic = str(plugin_config.get("camera_info_topic", "/camera/camera/color/camera_info"))
         self._topic = f"/{namespace}/camera/rgb"
         self._jpeg_quality = max(20, min(95, int(plugin_config.get("jpeg_quality", 70))))
         self._latest = None
+        self._camera_intrinsics = None
         self._frames_received = 0
         self._frames_sent = 0
         self._lock = threading.Lock()
         self._encoder = None
-        self._remote_start = dict(plugin_config.get("remote_start") or {})
+        self._info_subscription = None
+        remote_start = plugin_config.get("remote_start")
+        self._remote_start = dict(remote_start) if isinstance(remote_start, dict) else {}
+        self._color_profile = str(self._remote_start.get("color_profile") or "")
+        if self._color_profile:
+            _Q5_RGB_COLOR_PROFILE = self._color_profile
         super().__init__(plugin_config, namespace, executor, client)
 
     def get_tool(self):
@@ -922,7 +973,7 @@ class CameraRgbPlugin(_Q5MediaPlugin):
             return
         import numpy as np
         from PIL import Image as PilImage
-        from sensor_msgs.msg import Image
+        from sensor_msgs.msg import CameraInfo, Image
 
         try:
             self._start_remote_realsense_if_configured()
@@ -936,6 +987,9 @@ class CameraRgbPlugin(_Q5MediaPlugin):
         if self._subscription is None:
             self._subscription = self._node.create_subscription(
                 Image, self._source_topic, self._on_image, _LATEST_QOS)
+        if self._info_subscription is None:
+            self._info_subscription = self._node.create_subscription(
+                CameraInfo, self._info_topic, self._on_camera_info, _RELIABLE_QOS)
         self._encoder = threading.Thread(target=self._encode_loop, daemon=True, name="q5_rgb_encoder")
         self._encoder.start()
         print(f"[CameraRgbPlugin] subscribed {self._source_topic} -> {self._topic} <= {self._max_hz:g}Hz", flush=True)
@@ -953,16 +1007,21 @@ class CameraRgbPlugin(_Q5MediaPlugin):
         user = str(self._remote_start.get("user", "developer"))
         password = str(self._remote_start.get("password", ""))
         try:
-            port = int(self._remote_start.get("port", 2222))
-        except (TypeError, ValueError):
-            raise ValueError("camera_rgb.remote_start.port must be an integer")
+            ssh_cfg = q5_ssh.validate_ssh_config(
+                host,
+                self._remote_start.get("port", q5_ssh.DEFAULT_SSH_PORT),
+                user,
+                password,
+            )
+            if not ssh_cfg["ssh_host"]:
+                raise ValueError("ssh_host is required")
+        except ValueError as exc:
+            raise ValueError(f"invalid camera_rgb.remote_start configuration: {exc}") from exc
         profiles = (
             str(self._remote_start.get("depth_profile", "848x480x30")),
             str(self._remote_start.get("color_profile", "848x480x30")),
         )
-        if (not password or not re.fullmatch(r"[A-Za-z0-9.-]+", host) or
-                not re.fullmatch(r"[A-Za-z0-9_-]+", user) or
-                any(not re.fullmatch(r"[0-9]+x[0-9]+x[0-9]+", value) for value in profiles)):
+        if any(not re.fullmatch(r"[0-9]+x[0-9]+x[0-9]+", value) for value in profiles):
             raise ValueError("invalid camera_rgb.remote_start configuration")
         # `nohup ... &` alone is not evidence that the remote launch survived
         # the SSH session. Keep a PID/log file and synchronously verify the
@@ -997,16 +1056,12 @@ fi
 echo 'RealSense process is running'
 cat /tmp/q5-realsense.pid 2>/dev/null || true
 '''
-        command = ["sshpass", "-p", password, "ssh", "-p", str(port),
-                   "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no",
-                   "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
-                   "-o", "UserKnownHostsFile=/dev/null",
-                   f"{user}@{host}", "bash", "-s"]
-        result = subprocess.run(command, input=remote, capture_output=True, text=True, timeout=20)
+        command, ssh_env = q5_ssh.build_ssh_command(ssh_cfg, ["bash", "-s"])
+        result = subprocess.run(command, input=remote, capture_output=True, text=True, timeout=20, env=ssh_env)
         if result.returncode:
             detail = (result.stderr or result.stdout).strip()
             raise RuntimeError(f"remote RealSense launch failed: {detail}")
-        print(f"[CameraRgbPlugin] remote D455 verified on {user}@{host}:{port}: "
+        print(f"[CameraRgbPlugin] remote D455 verified on {ssh_cfg['ssh_user']}@{ssh_cfg['ssh_host']}:{ssh_cfg['ssh_port']}: "
               f"{result.stdout.strip()}", flush=True)
 
     def _on_image(self, msg):
@@ -1053,9 +1108,11 @@ class CameraDepthPlugin(_Q5MediaPlugin):
 
     _node_name = "q5_camera_depth"
     _format = "image/jpeg"
+    _camera_spec_tool = "camera_depth"
 
     def __init__(self, plugin_config, namespace, executor, client):
         self._source_topic = str(plugin_config.get("source_topic", "/camera/camera/aligned_depth_to_color/image_raw"))
+        self._info_topic = str(plugin_config.get("camera_info_topic", "/camera/camera/color/camera_info"))
         # Preserve the canonical raw depth topic's ROS message type. The card
         # exposes a separate JPEG preview topic so Agent Core never sees two
         # incompatible message types on one DDS path.
@@ -1066,13 +1123,19 @@ class CameraDepthPlugin(_Q5MediaPlugin):
         self._depth_gamma = max(0.25, min(2.0, float(plugin_config.get("gamma", 0.70))))
         self._jpeg_quality = max(60, min(95, int(plugin_config.get("jpeg_quality", 88))))
         self._auto_contrast = bool(plugin_config.get("auto_contrast", True))
+        self._color_profile = str(plugin_config.get("color_profile") or "")
         self._display_range_mm = None
         self._frames_received = 0
         self._frames_sent = 0
         self._latest = None
+        self._camera_intrinsics = None
         self._lock = threading.Lock()
         self._encoder = None
+        self._info_subscription = None
         super().__init__(plugin_config, namespace, executor, client)
+
+    def _effective_color_profile(self):
+        return self._color_profile or _Q5_RGB_COLOR_PROFILE
 
     def get_tool(self):
         return {
@@ -1090,12 +1153,15 @@ class CameraDepthPlugin(_Q5MediaPlugin):
             return
         import numpy as np
         from PIL import Image as PilImage
-        from sensor_msgs.msg import Image
+        from sensor_msgs.msg import CameraInfo, Image
         self._pil_image, self._np = PilImage, np
         self._running = True
         if self._subscription is None:
             self._subscription = self._node.create_subscription(
                 Image, self._source_topic, self._on_depth, _LATEST_QOS)
+        if self._info_subscription is None:
+            self._info_subscription = self._node.create_subscription(
+                CameraInfo, self._info_topic, self._on_camera_info, _RELIABLE_QOS)
         self._encoder = threading.Thread(target=self._encode_loop, daemon=True, name="q5_depth_encoder")
         self._encoder.start()
         print(f"[CameraDepthPlugin] subscribed {self._source_topic} -> {self._topic} <= {self._max_hz:g}Hz", flush=True)
