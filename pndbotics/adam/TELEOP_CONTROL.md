@@ -1,0 +1,93 @@
+# Adam Pro 双臂 PICO 遥操
+
+本卡会通过 Adam 驱动下发完整的 **31 轴 LowCmd**。目前完成离线验证，尚未在真机闭环运行。只用于可靠悬挂、静止、开发者模式下的独占操作。参阅[厂商开发说明](https://wiki.pndbotics.com/robot/quick_development/)及[操作指南](https://wiki.pndbotics.com/robot/operations/)。
+
+## 现场前提
+
+- 双臂自然下垂，周围及下方净空，先空手测试。操作员戴头显时由另一人监护并掌握实体急停。卸力时双臂可能下落。没有动态平衡、全身碰撞规划、力控或负载保护。
+- 先关闭智能控制和自动启动，停止行走、轨迹、头部伺服、其他控制器及任何其他 LowCmd 发布者。软件互斥仅覆盖本驱动进程。已知 RL 活动、定时移动未结束或本进程请求过 RL 且未确认 STOP 时拒绝启动。开发者模式下 RL 服务可能离线，gRPC 无响应无法证明独占。必须另行现场核实。
+- 画布停止、握把、网络和软件急停监测均不能替代实体急停。异常运动、异响或急停状态异常时，按现场应急流程处理，不要仅等待画布响应。
+
+## 构建与部署（现场批准后）
+
+在新工作树根目录使用能访问 ROS 基础镜像的 ARM64 构建环境。只构建本地镜像。Dockerfile 需要仓库的 common 目录，运行环境已有 NumPy，无需安装 MuJoCo。
+
+```bash
+ctx=$(mktemp -d)
+cp -R pndbotics/adam/. "$ctx/"
+cp -R common "$ctx/common"
+docker buildx build --platform linux/arm64 --load -t local/pndbotics-adam:pico-v1 "$ctx"
+docker save -o "$ctx/adam-pico.tar" local/pndbotics-adam:pico-v1
+# ADAM_SSH 指向运控板，先确认远端空间足够并使用新的文件名
+scp "$ctx/adam-pico.tar" "$ADAM_SSH:~/adam-pico.tar"
+ssh -t "$ADAM_SSH" 'sudo docker load -i ~/adam-pico.tar'
+```
+
+最后一行仅导入镜像，按远端提示认证。记录原部署配置和镜像 ID。在现有部署管理器中只替换 `pndbotics-adam` 服务的镜像并重建该服务，保留 [service.yml](deploy/service.yml) 的 NVIDIA 运行时、host 网络、设备和挂载。确认仅一个 `embodied-pndbotics-adam`、MCP 端口 15722 正常，配置为 pro、state/estop/arm/teleop_control 启用。外置配置若覆盖镜像内 config.yaml 也需同步。启用扳机还需 hand 和新鲜手部反馈。回退前先停卡确认已释放，恢复原镜像和原配置。
+
+### 沿用双板配对
+
+PICO 和 Adam 驱动同在运控板，使用相同 Linux 启动时钟、ROS 2 域 42 和本机回环 DDS 配置。Adam SDK 使用独立的机器人网口和 DDS 域 1。Wi-Fi 板的 TCP 18443 转发到运控板的 18443，WebRTC 数据通道由 ICE 协商。保留原配对入口、TLS 身份、管理 PIN 和配对持久卷。
+
+先核对常驻 PICO 服务的挂载。若练习时使用独立卷，需经现场授权将相同版本的正式 PICO 驱动切换到该卷，保留原容器便于恢复。确保只有一个 PICO 服务。启动时配置 state_dir 指向卷挂载目录，public_host 指向原配对入口，bind_host 指向运控板。在使用独立卷的环境中检查 default.json、default.config.json、management-pin.json 和 tls 目录，切勿复制凭据到仓库或日志。
+
+练习程序可能使用计数器代替 ROS 发布。正式服务要通过驱动 main.py 启动 teleop_device，由 RosTransport 发布。WSS 重连、ICE completed 或 MCP 注册只能证明各自环节，必须在 Adam 卡确认 source_sequence 和 input_stats.intervals 持续增加。
+
+## 画布与操作
+
+仅连接 **PICO teleop_device → Adam teleop_control**。输入为 `/teleop/command`，状态回传到 `/teleop/state`。单实例支持 `config`、`start`、`info`、`pause`、`resume`、`stop`。启动前在齿轮保存配置，画布解析唯一的 input_topic 或单元素 input_topics。修改参数前先停卡。
+
+| 字段 | 默认 | 取值与用途 |
+| --- | --- | --- |
+| allow_full_body_hold | false | 满足现场前提后人工确认。stop 撤销授权 |
+| position_scale | 0.55 | 0.1–1.0，手柄相对位移倍率 |
+| wrist_scale | 0.4 | 0–0.6，手柄相对转角倍率。0 固定三个腕关节 |
+| max_grip_percent | 0 | 整数 0–30，0 禁用手指输出。百分比表示位置插值 |
+
+1. 首轮把腕倍率和握持上限设为 0。启动两卡，查看 info 中 source_sequence 持续增长、writes 为 0。若序号为空，核对连线、前台连接和 ROS 域。buttons_unavailable 表示缺少具名按键。
+2. 面向机器人期望的前方，双臂下垂。松开握把及扳机，同时长按左 X 和右 A 一秒。松键，保持两个握把都松开至少一帧。mapped 应为 true，此时尚未接管电机。
+3. 同时握住两侧握把。首次接通以当下全身反馈为起点，先分别小幅验证左右手前后、左右、上下和停住时的跟踪。确认映射方向、反馈与松握行为后再另开一轮测试手腕。
+4. 松任一握把进入 hold，继续发保持包，手指停止更新，机械臂仍可能追赶最后目标。松开两个握把及扳机，再双握，以当前手柄和保持目标重新取零。画布 pause 会卸力，等待结束再 resume 并重新 X+A。
+5. 单独空手验证扳机前，先确认两手已张开、反馈可靠、方向正确，再从小上限起步。首次接通允许的张开误差为一个常规手部步长。左右扳机独立，超过 5% 死区后按余下行程线性插值已有开合与拇指曲线，按原手部过渡时间限速。重新接通前放开扳机，未重新触发的一侧保持原目标。结束不会自动张手。
+6. 放下物体，把双臂带回自然下垂附近。松开两个握把，长按左 Y 和右 B 一秒。确认 last_release_reason 为 operator_finish，等待 releasing 结束、lowcmd_active 为 false。Y+B 结束本轮，仍占用软件资源。下一轮需重新标定。停止画布或 stop 后核对 reserved 和 release_uncertain 均为 false。
+
+## 输入间隔与断流验收
+
+先保持双握把松开，不按标定键。查询 info，确认 writes 和 hand_writes 都为 0。建议在目标场地保持正常网络负载并活动手柄至少 5 分钟，定期保存 input_stats，观察偶发长间隔。仅采集输入时不要触碰其他控制器。统计随新会话清零。
+
+| 统计项 | 含义 |
+| --- | --- |
+| intervals、window | 会话内有效间隔总数及滚动窗口样本数，窗口最多 1024 个 |
+| p95_ms、p99_ms、max_ms | 最近窗口的两个分位数及会话最大间隔。使用 PICO 驱动接收时间，排除重复帧、跨代、画布暂停及卸力间隔 |
+| over_limit、limit_ms | 有效间隔严格超过上限的次数，当前上限为 60 ms |
+| max_delivery_ms、stale_frames | 已接收帧从 PICO 驱动到 Adam 校验前的最大本机延迟，以及时间戳超出有效范围而被拒绝的帧数 |
+| timeouts | 已有输入超过时限的事件数，连续静默只计一次。即使没有下一帧也能检测，触发卸力后不把卸力时间计入帧间隔 |
+
+72 Hz 下平均每帧约 13.9 ms。连续缺 3 帧会出现约 55.6 ms 的间隔，再叠加本机转发和调度延迟就可能触发超时。连续缺 4 帧约为 69.4 ms。间隔还会受到最新帧合并的影响，不能直接换算成 Wi-Fi 丢包率。若出现反复超时，先区分输入间隔、DDS 延迟与写线程超时，暂停接通测试，保留统计再决定如何调整。
+
+## 模型与保护依据
+
+- 对照[关节表](https://wiki.pndbotics.com/robot/body_joint_motor/)、[厂商手臂例程](https://wiki.pndbotics.com/robot/arm_control/)和本机 arm_control_config.json，零基下标左 17–23、右 24–30，顺序均为 shoulderPitch、shoulderRoll、shoulderYaw、elbow、wristYaw、wristPitch、wristRoll。另 17 轴保持首次接管姿态，接管前校验 31 轴状态、限位和速度。
+- 可视化 URDF 缺腕滚转。采用 pndbotics/pnd_mujoco 的 adam_pro.xml（84873eb3）躯干至腕滚转轴的七轴变换，关节边界取控制器 adam_sp_pro URDF 和 joints_info 的交集。按标定时头显水平朝向对齐前、左、上坐标，双握锁定手柄和腕中心。手柄相对旋转变换到躯干坐标后作用于起始腕姿态。
+- 复用 adam-studio 的阻尼思路，位置与转角联合求解，正则项 0.00005，以 0.105 m 掌长加权姿态。肩偏航与肘屈曲作为软约束，在伸直处引导屈肘。目标按可达半径投影，关节饱和时重解。跟踪点是腕中心，未标定掌心 TCP。commanded_ik_error_mm 仅反映指令正解与目标之差。
+- 沿用 adam_follow 的单次局部位移范围 0.18 m。腕中心不越过同侧肩安装平面（距中线 0.165094 m）。单次采样跳过一掌长或腕滚转单侧限位 0.907 rad、累计相对转角超过 90° 时要求重握。最大腕倍率 0.6 在 90° 时接近单轴活动范围，仍受逐轴限位约束。以上为工程约束，不能保证防碰撞。
+- [#1001 的实测记录](https://github.com/4paradigm/phanthymotus-driver/pull/1001#issuecomment-7982819369)给出 306 个静止样本峰值 0.11042 rad/s、500 个 LowState 样本最大年龄 54.5 ms。采用静止门限 0.15 rad/s、反馈上限 150 ms，重复 tick 不刷新。PAC 以 2 Hz 轮询，最多接受两个轮询周期内的完整样本。现场仍需核验负载下的抖动和延迟。
+- 单一 LowCmd 线程按名义 50 Hz 运行，实际频率受调度和 DDS 影响。每关节上限 0.5 rad/s，每次最多积分 20 ms。误差上限 0.15 rad 取该速度乘公共输入时限 300 ms，与 A3 回放保护值一致。PICO 输入及写循环另设更短的 60 ms 时限，约三个输出周期、四个 72 Hz 输入周期。每帧最多推进一次。
+- 2026-12-21 手部预接触测试在约 40% 和 43% 出现右手异常，故上限收至前一档 30%，默认禁用。5% 扳机死区和 30% 上限需现场空载复核，不能据此认定夹持力安全。
+
+## 停止、故障与验收
+
+- 正常结束、输入断流、失跟踪、连接或空间切换、无效输入、手部链路失效均清除基准。已接管时按原驱动在约 1.5 秒内把腰、颈、双臂 Kp 降至 0，保留腿部增益及 Kd。末帧写入成功才结束发送。退出没有自动回原点动作。
+- 反馈无效、急停或供电不确定、严重跟踪偏差、写循环超时或 DDS 写失败时中止输出，保留故障和资源。release_uncertain 为 true 时不能假设已卸力。首次 stop 关闭输入并报告未确认。先按现场流程确保安全，查明原因，重新确认静止、供电和独占。**再次显式 stop 可能发送一帧真实 LowCmd**，仅使用新鲜实测姿态且上半身 Kp 为 0，不续发旧轨迹。条件仍不满足时继续保留故障。
+- info 的 writes、hand_writes 表示本地写成功。last_output 保存最后一次成功写出的 14 轴目标、对应实测值、时间、手部位置目标及暂停、重握、卸力标志。DDS 写成功不表示硬件到位，反馈中 physical_confirmed 保持 false。
+- 待验收项包括镜像与画布发现、真实 ROS 频率和延迟、真实 31 轴静止与接管、双臂方向和腕姿态、握把重接、接通期间双扳机、Y+B、断流与恢复、正常卸力和控制权归还。故障及急停测试先制定现场保护和恢复流程。
+
+## 离线复现
+
+在仓库根目录执行。常规测试使用模拟时钟、输入及写入器，PICO 端使用仓库实际编解码代码。厂商模型对照仅在传入 ADAM_PRO_MJCF 并安装 MuJoCo 时运行，左右臂各随机取 100 组关节角比对位置、姿态和雅可比。
+
+```bash
+python3 -m pytest -q pndbotics/adam tests/test_adam_driver.py tests/test_teleop_contract.py tests/test_common_lifecycle.py tests/test_control_rotation.py
+python3 -m pytest -q tests/test_dockerfile_copies.py -k adam
+ADAM_PRO_MJCF="$HOME/Desktop/adam-studio/vendor/adam_pro/adam_pro.xml" python3 -m pytest -q pndbotics/adam/test_adam_teleop.py
+```

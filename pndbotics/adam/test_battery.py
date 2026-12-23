@@ -96,6 +96,7 @@ class StateCleanupTests(unittest.TestCase):
         plugin._executor = mock.Mock()
         plugin._battery_receiver = mock.Mock()
         plugin._battery_receiver.stop.side_effect = RuntimeError('PAC failure')
+        plugin._servo_active = False
         plugin._poll_lifecycle_lock = threading.Lock()
         plugin._poll_stop_event = threading.Event()
         plugin._poll_thread = threading.Thread(target=plugin._poll_stop_event.wait)
@@ -103,6 +104,17 @@ class StateCleanupTests(unittest.TestCase):
         self.addCleanup(plugin._poll_thread.join, 2)
         self.addCleanup(plugin._poll_stop_event.set)
         return plugin
+
+    def test_stream_retains_polling_until_released(self):
+        plugin = self.make_plugin()
+        plugin._battery_receiver.stop.side_effect = None
+        plugin._lowstate_sub = mock.Mock()
+        plugin.set_servo_active(True)
+        worker = plugin._poll_thread
+        plugin.stop()
+        self.assertTrue(worker.is_alive())
+        plugin.set_servo_active(False)
+        self.assertFalse(worker.is_alive())
 
     def test_pac_failure_does_not_skip_dds_stop(self):
         plugin = self.make_plugin()
