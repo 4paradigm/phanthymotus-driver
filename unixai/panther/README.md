@@ -257,8 +257,9 @@ watchdog hold, not after explicit pause. Before `ControlSink`, arm predictions
 up to 0.12 rad beyond either limit are clipped to the URDF range and gripper
 targets in [-0.25, 1.25] to [0, 1]. Larger excursions or non-finite values reject
 the entire frame. The sink limits arm target changes to 30° per policy step. A separate
-50 Hz tracker limits actual writes to 20°/s (at most the 30°/s arm ceiling)
-and 1.5 rad/s². Grippers slew at ≤2/s, with 0.02 deadband and ≥50 ms spacing.
+50 Hz tracker defaults to 45°/s and 3.0 rad/s². Change `max_speed_deg_s` only
+while stopped (5–45°/s, capped by `teleop_control.max_joint_speed_deg_s` when
+teleop is enabled). Grippers slew at ≤2/s, with 0.02 deadband and ≥50 ms spacing.
 This is not collision protection or a hardware e-stop. Physical hold, controller
 handover and VLA timing still require supervised commissioning.
 

@@ -151,20 +151,69 @@ def test_descriptor_and_measured_state_order(rig, side, lanes):
         "names": names, "values": values, "stamp_ms": oldest}
 
 
-@pytest.mark.parametrize("key,bad", [("expected_hz", 0), ("expected_hz", 30.1), ("max_speed_deg_s", 31),
+@pytest.mark.parametrize("key,bad", [("expected_hz", 0), ("expected_hz", 30.1), ("max_accel_rad_s2", 3.01),
                                      ("dry_run", 0), ("max_accel_rad_s2", float("nan")), ("side", "wrong")])
 def test_invalid_settings(rig, key, bad):
     with pytest.raises(ValueError):
         servo.ArmServoPlugin(rig.dev, {key: bad})
 
 
-def test_configured_caps_and_observation_window(rig):
-    rig.dev._cfg["plugins"]["arm_control"]["max_speed_deg_s"] = 15.
-    with pytest.raises(ValueError):
-        servo.ArmServoPlugin(rig.dev, {"max_speed_deg_s": 16.})
-    default = servo.ArmServoPlugin(rig.dev, {"max_speed_deg_s": 15.})
+@pytest.mark.parametrize("teleop,cap", [
+    (None, 45.),
+    ({"enabled": False, "max_joint_speed_deg_s": 15.}, 45.),
+    ({"enabled": True, "max_joint_speed_deg_s": 60.}, 45.),
+    ({"enabled": True, "max_joint_speed_deg_s": 15.}, 15.),
+])
+def test_servo_speed_ceiling_follows_enabled_teleop(rig, teleop, cap):
+    plugins = rig.dev._cfg["plugins"]
+    if teleop is None:
+        del plugins["teleop_control"]
+    else:
+        plugins["teleop_control"] = teleop
+    card = servo.ArmServoPlugin(rig.dev, {})
+    assert card.info()["max_speed_deg_s"] == pytest.approx(cap)
+    assert card.info()["max_accel_rad_s2"] == 3.
+    assert card.get_tool()["configSchema"]["properties"]["max_speed_deg_s"]["maximum"] == cap
+    assert card.dispatch("config", {"max_speed_deg_s": cap + 1})["state"] == "error"
+    with pytest.raises(ValueError, match="max_speed_deg_s"):
+        servo.ArmServoPlugin(rig.dev, {"max_speed_deg_s": cap + 1})
+
+
+@pytest.mark.parametrize("bad", [True, float("nan"), float("inf"), 4.99, 45.01])
+def test_invalid_servo_speed_does_not_apply_other_settings(rig, bad):
+    result = rig.card.dispatch("config", {"max_speed_deg_s": bad, "dry_run": False})
+    assert result["state"] == "error" and "max_speed_deg_s" in result["error"]
+    assert rig.card.info()["dry_run"] and rig.card.info()["max_speed_deg_s"] == 45.
+
+
+def test_servo_speed_config_requires_stop(rig):
+    card = rig.card
+    tool = card.get_tool()
+    for schema in ("inputSchema", "configSchema"):
+        assert tool[schema]["properties"]["max_speed_deg_s"] == {
+            "type": "number", "minimum": 5., "maximum": 45., "default": 45.}
+    assert "max_speed_deg_s" in tool["inputSchema"]["x-action-params"]["config"]["params"]
+    assert rig.configure(max_speed_deg_s=5)["max_speed_deg_s"] == 5.
+    assert card.get_tool()["configSchema"]["properties"]["max_speed_deg_s"]["default"] == 5.
+    rig.start(dry_run=True)
+    rig.send(RIGHT + [.4])
+    rig.tick()
+    assert rig.configure(max_speed_deg_s=5)["state"] == "running"
+    for state in ("running", "paused"):
+        if state == "paused":
+            card.dispatch("pause", {})
+        result = card.dispatch("config", {"max_speed_deg_s": 45., "dry_run": False})
+        assert result == {"state": "error", "error": "stop before changing max_speed_deg_s"}
+        assert card.info()["state"] == state and card.info()["dry_run"]
+        assert card._limiter.speed == math.radians(5.)
+    card.dispatch("stop", {})
+    assert rig.configure(max_speed_deg_s=45.)["max_speed_deg_s"] == 45.
+
+
+def test_configured_observation_window(rig):
+    default = servo.ArmServoPlugin(rig.dev, {})
     assert default.info()["control_interface"]["rate"]["max_obs_age_ms"] == 5000
-    card = servo.ArmServoPlugin(rig.dev, {"max_speed_deg_s": 15., "max_obs_age_ms": 1500, "expected_hz": 30})
+    card = servo.ArmServoPlugin(rig.dev, {"max_obs_age_ms": 1500, "expected_hz": 30})
     assert card.info()["control_interface"]["rate"]["max_obs_age_ms"] == 1500
 
 
@@ -282,10 +331,11 @@ def test_large_elbow_offset_blocks_takeover_even_on_unselected_arm(rig, bad_side
 def test_measured_takeover_chunk_smoothing_and_gripper_rate(rig, side):
     rig.start(side)
     lane = 0 if side == "left" else 8
-    pose, speed = (LEFT + RIGHT)[lane], 0.
+    start = pose = (LEFT + RIGHT)[lane]
+    speed = 0.
     previous_grip, previous_at = (.3 if side == "left" else .4), rig.now
     pub = rig.dev._left_gripper_pub if side == "left" else rig.dev._right_gripper_pub
-    for i in range(35):
+    for i in range(50):
         if i % 3 == 0:
             # Subsequent encoder noise must not drift the other half of the controller.
             rig.feedback(left=[.11] + LEFT[1:], right=[-.11] + RIGHT[1:])
@@ -307,8 +357,8 @@ def test_measured_takeover_chunk_smoothing_and_gripper_rate(rig, side):
         else:
             assert q[0] > LEFT[0] and q[8] > RIGHT[0]
         v = (q[lane] - pose) / .02
-        assert 0 < v <= math.radians(20) + 1e-9
-        assert abs(v - speed) <= 1.5 * .02 + 1e-9
+        assert 0 < v <= math.radians(45) + 1e-9
+        assert abs(v - speed) <= 3. * .02 + 1e-9
         pose, speed = q[lane], v
         if pub.publish.call_count > count:
             msg = pub.publish.call_args.args[0]
@@ -317,6 +367,7 @@ def test_measured_takeover_chunk_smoothing_and_gripper_rate(rig, side):
             assert rig.now - previous_at >= .05
             assert .02 <= value - previous_grip <= 2 * (rig.now - previous_at) + 1e-9
             previous_grip, previous_at = value, rig.now
+    assert .95 * 25 <= math.degrees(pose - start) <= 25  # 95% of the step within one second.
     assert 1 < pub.publish.call_count < 10
 
 

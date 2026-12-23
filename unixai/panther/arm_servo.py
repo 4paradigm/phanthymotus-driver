@@ -12,7 +12,7 @@ import time
 
 from base_servo import _receive
 from common.control import ControlSink, parse_descriptor
-from contracts import (ARM_MAX_SPEED_DEG_S, LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS,
+from contracts import (LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS,
                        finite_number, fresh, intersect_joint_limits, json_float)
 
 INPUT_TOPIC = "/actucore/vla/cmd"
@@ -23,6 +23,9 @@ FORWARD = "dual_arm_forward_position_controller"
 JTC = tuple(f"{side}_arm_joint_trajectory_position_controller" for side in ARMS)
 OUTPUT_HZ = 50
 MAX_HZ = 30.0
+MIN_SPEED_DEG_S = 5.0
+MAX_SPEED_DEG_S = 45.0
+MAX_ACCEL_RAD_S2 = 3.0
 FEEDBACK_AGE_S = 0.3
 START_LIMIT_TOL_RAD = 0.12
 ARM_OVERSHOOT_TOL_RAD = 0.12
@@ -48,7 +51,7 @@ def _clamp(value, lo, hi):
 
 
 class Limiter:
-    """Critically damped tracking (omega=4/s), starting at measured q, not target #1."""
+    """Critically damped tracking (omega=6/s), starting at measured q, not target #1."""
 
     def __init__(self, measured, descriptor, speed, accel):
         self.q = list(measured)
@@ -67,7 +70,7 @@ class Limiter:
             if i % 9 == 8:
                 delta = _clamp(error, -GRIPPER_SPEED * dt, GRIPPER_SPEED * dt)
             else:
-                a = _clamp(16. * error - 8. * self.v[i], -self.accel, self.accel)
+                a = _clamp(36. * error - 12. * self.v[i], -self.accel, self.accel)
                 self.v[i] = _clamp(self.v[i] + a * dt, -self.speed, self.speed)
                 delta = self.v[i] * dt
             self.q[i] = _clamp(self.q[i] + delta, lo, hi)
@@ -90,10 +93,15 @@ class ArmServoPlugin:
                 raise ValueError(f"arm_servo.{key} outside configured bounds")
             return value
 
-        arm = device._cfg["plugins"]["arm_control"]
-        cap = finite_number(arm.get("max_speed_deg_s", ARM_MAX_SPEED_DEG_S), "arm_control.max_speed_deg_s")
-        self._speed = math.radians(setting("max_speed_deg_s", 20., 0., min(ARM_MAX_SPEED_DEG_S, cap)))
-        self._accel = setting("max_accel_rad_s2", 1.5, 0., 1.5)
+        # Streaming shares the teleop forward controller, not the arm_control trajectory planner.
+        teleop = device._cfg["plugins"].get("teleop_control")
+        self._speed_cap_deg_s = MAX_SPEED_DEG_S
+        if teleop and teleop.get("enabled", True):
+            cap = finite_number(teleop.get("max_joint_speed_deg_s", MAX_SPEED_DEG_S),
+                                "teleop_control.max_joint_speed_deg_s")
+            self._speed_cap_deg_s = min(MAX_SPEED_DEG_S, cap)
+        self._speed = self._speed_rad_s(config.get("max_speed_deg_s", self._speed_cap_deg_s))
+        self._accel = setting("max_accel_rad_s2", MAX_ACCEL_RAD_S2, 0., MAX_ACCEL_RAD_S2)
         self._rate = {"expected_hz": setting("expected_hz", 15., 0., MAX_HZ), "max_hz": MAX_HZ,
                       "watchdog_ms": int(setting("watchdog_ms", 300, 1, 300)),
                       "max_obs_age_ms": _obs_age_ms(config.get("max_obs_age_ms", MAX_OBS_AGE_MS))}
@@ -111,6 +119,12 @@ class ArmServoPlugin:
         self._error = ""
         self._last_command = None
         self._holds = 0
+
+    def _speed_rad_s(self, value):
+        speed = finite_number(value, "max_speed_deg_s")
+        if not MIN_SPEED_DEG_S <= speed <= self._speed_cap_deg_s:
+            raise ValueError(f"max_speed_deg_s must be in [{MIN_SPEED_DEG_S}, {self._speed_cap_deg_s}]")
+        return math.radians(speed)
 
     def _limits(self):
         model, live = self.device._model_joint_limits, self.device._joint_limits
@@ -145,6 +159,8 @@ class ArmServoPlugin:
         with self._lock:
             settings = {"dry_run": {"type": "boolean", "default": self._dry_run},
                         "side": {"type": "string", "enum": ["left", "right", "both"], "default": self._side},
+                        "max_speed_deg_s": {"type": "number", "minimum": MIN_SPEED_DEG_S,
+                                            "maximum": self._speed_cap_deg_s, "default": math.degrees(self._speed)},
                         "max_obs_age_ms": {"type": "integer", "minimum": MIN_OBS_AGE_MS,
                                            "maximum": MAX_OBS_AGE_MS, "default": self._rate["max_obs_age_ms"]}}
             actions = {"start": {"params": ["input_topic"]}, "config": {"params": list(settings)},
@@ -563,6 +579,11 @@ class ArmServoPlugin:
                     age = _obs_age_ms(args.get("max_obs_age_ms", current_age))
                     if age != current_age and self._process is not None:
                         raise RuntimeError("stop before changing max_obs_age_ms")
+                    speed = self._speed
+                    if "max_speed_deg_s" in args:
+                        speed = self._speed_rad_s(args["max_speed_deg_s"])
+                        if speed != self._speed and self._process is not None:
+                            raise RuntimeError("stop before changing max_speed_deg_s")
                     dry = args.get("dry_run", self._dry_run)
                     if type(dry) is not bool:
                         raise ValueError("dry_run must be boolean")
@@ -570,6 +591,7 @@ class ArmServoPlugin:
                         self._pause()
                     self._side, self._sides, self._dry_run = side, sides, dry
                     self._rate["max_obs_age_ms"] = age
+                    self._speed = speed
                 elif action != "info":
                     raise ValueError("unknown arm_servo action")
                 return self.info()
