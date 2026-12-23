@@ -11,6 +11,9 @@ RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 "$Q1_SDK_URL" -o /t
     python3 -m zipfile -e /tmp/q1-sdk.zip /tmp/q1-sdk && mkdir -p src && \
     mv /tmp/q1-sdk/q1-sdk-v1.1.8.0/aimdk_msgs src/ && rm -rf /tmp/q1-sdk /tmp/q1-sdk.zip
 COPY motion_msgs/*.msg src/aimdk_msgs/msg/
+# The pinned SDK above defines none of these names, so the copy adds and never overwrites.
+COPY recording_interfaces/msg/*.msg src/aimdk_msgs/msg/
+COPY recording_interfaces/srv/*.srv src/aimdk_msgs/srv/
 COPY tts_interfaces/msg/*.msg src/aimdk_msgs/msg/
 COPY tts_interfaces/srv/*.srv src/aimdk_msgs/srv/
 RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
@@ -21,12 +24,43 @@ WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
 COPY common/ common/
 COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
-COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py acp.py \
+COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py acp.py action_recording.py recording_robot.py \
      vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py tts.py \
      joints.py joints_reader.py skeleton_model.py expression.py vision_capture.py pulse_capture.py sound_direction.py speaker_turn.py config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+# The review runner starts Python directly with its own PYTHONPATH and does
+# not source the ROS setup scripts. Expose the overlays through env vars for
+# ament/DDS and through a .pth file so imports survive a PYTHONPATH override.
+ENV AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/ros_ws/install/audio_msgs:/ros_ws/install:/opt/ros/humble:$AMENT_PREFIX_PATH \
+    LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/audio_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib:$LD_LIBRARY_PATH \
+    ROS_DISTRO=humble
+RUN printf '%s\n' \
+      /work \
+      /q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages \
+      /q1_ws/install/aimdk_msgs/lib/python3.10/site-packages \
+      /ros_ws/install/audio_msgs/local/lib/python3.10/dist-packages \
+      /ros_ws/install/audio_msgs/lib/python3.10/site-packages \
+      /ros_ws/install/local/lib/python3.10/dist-packages \
+      /ros_ws/install/lib/python3.10/site-packages \
+      /opt/ros/humble/local/lib/python3.10/dist-packages \
+      /opt/ros/humble/lib/python3.10/site-packages \
+      > /usr/local/lib/python3.10/dist-packages/q1_ros_overlays.pth
+RUN PYTHONPATH=/work /usr/bin/python3 - <<'PY'
+from pathlib import Path
+from ament_index_python.packages import get_package_share_directory
+from aimdk_msgs.msg import Bms
+from rclpy.type_support import check_for_type_support
+
+check_for_type_support(Bms)
+if Path("/ros_ws/install").is_dir():
+    from audio_msgs.msg import AudioChunk
+    check_for_type_support(AudioChunk)
+profile = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
+if not profile.is_file():
+    raise FileNotFoundError(profile)
+PY
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
