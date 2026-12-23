@@ -88,9 +88,14 @@ class G1DeviceBundle:
         self._smart_motion = smart_motion
         plugins_cfg = cfg.get("plugins", {})
         self._low_state = None
-        if plugins_cfg.get('state', {}).get('enabled', False) or cfg.get('teleop_control', {}).get('enabled', False):
+        probe_enabled = plugins_cfg.get("arm_contact_probe", {}).get("enabled") is True
+        if (plugins_cfg.get('state', {}).get('enabled', False)
+                or cfg.get('teleop_control', {}).get('enabled', False) or probe_enabled):
             from low_state import LowStateSource
             self._low_state = LowStateSource()
+        if probe_enabled:
+            from arm_contact_probe import ArmContactProbe
+            self._plugins.append(ArmContactProbe(self._low_state))
         camera_plugin = None
 
         if plugins_cfg.get("mic", {}).get("enabled", False):

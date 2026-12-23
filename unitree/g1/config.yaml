@@ -47,6 +47,9 @@ plugins:
       angle_jump_slack_deg: 10
   arm:
     enabled: true
+  # G1_23 right-arm observation only. No motion or contact confirmation.
+  arm_contact_probe:
+    enabled: false
   # 双臂 + 双夹爪的连续控制（motus.control/1，16 维）。给执行模型用。
   #
   # **默认关闭。** 它走 rt/arm_sdk 直接写关节指令，与内置控制器通过混合权重共存

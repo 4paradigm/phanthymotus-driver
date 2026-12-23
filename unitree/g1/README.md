@@ -26,6 +26,34 @@
 
 旧 `slam` 插件默认关闭。独立 `motion_control` 卡片入口已移除；双臂遥操使用 `teleop_control`。旧配置显式启用 `motion_control` 时，驱动会报迁移错误。
 
+## 右臂接触探测预研（只读）
+
+`arm_contact_probe` 面向 G1_23 的右臂关节 22–26。默认关闭，不列入默认市场清单。
+仅当 `plugins.arm_contact_probe.enabled` 为 `true` 时注册。它与其他插件共用
+`LowStateSource`，无独立 DDS 读者、运动发布器或控制权。启动插件不会采集。
+
+| 调用参数 | 结果 |
+|---|---|
+| `{"action":"reference","seconds":10}` | 采集操作者确认的无接触参考，完成后替换内存中的旧参考 |
+| `{"action":"observe","seconds":10}` | 采集并与最近成功的参考比较，需相同机型、负载和动作 |
+| `{"action":"status"}` | 查询 run_id、reference_id、状态、窗口总数和匹配数 |
+| `{"action":"trace","run_id":2,"offset":0}` | 每页至多 20 窗，只读本次采集；下一次采集会替换这份明细 |
+| `{"action":"cancel"}` | 取消本次采集，不影响机械臂或原有参考 |
+
+采集时间为 1–60 整秒。首次响应 `recording` 仅表示已受理。约每 5 ms 读取最新快照，
+按设备 tick 去重，按采样时间聚合 100 ms。每窗至少 5 个样本；无效电机状态、非有限数、
+反馈过期、断流或采样不足时返回 `failed`。重启进程清空记录。明细含首个 tick、样本数、
+q（rad）、dq（rad/s）、tau（估算力矩，N·m）的均值。
+
+对照时，仅在每个关节角度差不超过 0.05 rad、速度差不超过 0.25 rad/s 时选取归一化距离
+最近的参考窗。匹配尺度仅用于筛除不同姿态。残差 `residual_nm` 为观测减参考；
+`peak_nm` 是已匹配窗口中最大绝对残差，`peak_tick` 对应该窗口首个 tick。
+任一窗口未匹配则整体为 `inconclusive`，未匹配窗口残差为 null。
+`completed` 只说明记录或比较完成。当前版本始终返回 `contact: null`，
+不能用于判定已接触、无接触、触发动作或保护停机。取消与停止仅影响采集。
+
+离线验证：`python -m pytest unitree/g1/tests/test_arm_contact_probe.py`。
+
 ## 实时动作调速
 
 主要入口是 `g1_teaching` 的「运行技能」表单：`SPEED_SCALE` 与资产 ID、执行确认等参数并列，范围 0.5～2，默认 1。通过 `preview` / `run` 传入相同的 `speed_scale`，便可从动作开始按所选倍速执行，无需使用实时调速。例如先用 `{"action":"preview","asset_id":"<资产ID>","speed_scale":0.5}` 预览，再按返回的 `execution_arguments` 完成原有确认后执行。修改倍速需重新预览，实际倍速受轨迹限速约束；移向起点和结束交权阶段使用原流程。
