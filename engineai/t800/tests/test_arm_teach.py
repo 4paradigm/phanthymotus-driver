@@ -717,7 +717,10 @@ def test_p2p_tool_schema_and_confirm_gates(tmp_path: Path) -> None:
     assert schema["properties"]["confirm"]["default"] is False
     assert schema["x-completion"]["actions"] == ["play"]
     assert "dry_run" in schema["x-action-params"]["start"]["params"]
-    assert "dry_run" not in schema["x-action-params"]["start"]["required"]
+    assert "confirm" in schema["x-action-params"]["start"]["params"]
+    assert schema["x-action-params"]["start"]["required"] == []
+    assert "confirm" in schema["x-action-params"]["config"]["params"]
+    assert schema["x-action-params"]["config"]["required"] == []
     assert "kind" not in schema["x-action-params"]["play"]["required"]
     assert "kind" not in schema["x-action-params"]["preview"]["required"]
     assert "kind" not in schema["x-action-params"]["delete"]["required"]
@@ -728,7 +731,10 @@ def test_p2p_tool_schema_and_confirm_gates(tmp_path: Path) -> None:
     traj_schema = traj_tool["inputSchema"]
     assert "x-resource" not in traj_schema
     assert "dry_run" in traj_schema["x-action-params"]["start"]["params"]
-    assert "dry_run" not in traj_schema["x-action-params"]["start"]["required"]
+    assert "confirm" in traj_schema["x-action-params"]["start"]["params"]
+    assert traj_schema["x-action-params"]["start"]["required"] == []
+    assert "confirm" in traj_schema["x-action-params"]["config"]["params"]
+    assert traj_schema["x-action-params"]["config"]["required"] == []
     assert traj_schema["properties"]["side"]["enum"] == ["left", "right", "arms", "upper_body"]
     assert traj_tool["configSchema"]["properties"]["dry_run"]["scope"] == "instance"
     assert traj_tool["configSchema"]["properties"]["dry_run"]["default"] is True
@@ -769,15 +775,19 @@ def test_default_dry_run_fails_closed_and_config_toggle_gates_hardware(tmp_path:
     assert env.traj.dispatch("play", {"side": "right", "name": "T1", "confirm": True})["code"] == "dry_run_active"
     assert env.pub.snapshot() == []
 
-    # Invalid dry_run type is rejected.
+    # Invalid dry_run type is rejected; clearing dry_run requires confirm=true (matching head_servo).
     assert env.p2p.dispatch("config", {"dry_run": "false"})["code"] == "invalid_argument"
+    assert env.p2p.dispatch("config", {"dry_run": False})["code"] == "confirm_required"
+    assert env.p2p.dispatch("start", {"dry_run": False})["code"] == "confirm_required"
+    assert env.traj.dispatch("config", {"dry_run": False})["code"] == "confirm_required"
+    assert env.p2p.dispatch("status", {})["dry_run"] is True
 
-    # Enabling live output on point2point_teach leaves trajectory_teach fail-closed.
-    assert env.p2p.dispatch("config", {"dry_run": False})["dry_run"] is False
+    # Enabling live output on point2point_teach with confirm=true leaves trajectory_teach fail-closed.
+    assert env.p2p.dispatch("config", {"dry_run": False, "confirm": True})["dry_run"] is False
     assert env.traj.dispatch("status", {})["dry_run"] is True
     assert env.traj.dispatch("start_recording", {"side": "right", "name": "R1", "confirm": True})["code"] == "dry_run_active"
 
-    # Switching dry_run back to True mid-drag immediately halts and releases hardware override.
+    # Switching dry_run back to True mid-drag needs no confirm and immediately halts/releases override.
     assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["state"] == "dragging"
     _wait_until(lambda: env.p2p.motion_active())
     assert env.p2p.dispatch("config", {"dry_run": True})["dry_run"] is True
@@ -1600,3 +1610,47 @@ def test_halt_interrupts_graceful_drag_ramp_immediately(tmp_path: Path) -> None:
     tail = env.pub.snapshot()[-AT.T800ArmTeachController._RELEASE_FRAMES :]
     assert len(tail) == AT.T800ArmTeachController._RELEASE_FRAMES
     assert all(m.weight == 0.0 for m in tail)
+
+
+def test_recorded_playback_final_release_failure_reports_override_release_failed(tmp_path: Path) -> None:
+    env = _TeachHarness(tmp_path)
+    samples = [
+        (i * 0.02, [0.0, 0.0, 0.0, -25.0 - 15.0 * (i / 25.0), 0.0])
+        for i in range(26)
+    ]
+    env.controller.store.save_trajectory("left", "rel_fail_rec", samples)
+    env.set_arm_deg("left", samples[0][1])
+
+    # Fail only the final zero-weight release burst after playback & smooth fade complete.
+    orig_pub = env.pub.publish
+
+    def _fail_zero_release(msg: AT._SimpleOverrideMsg) -> None:
+        if msg.weight == 0.0:
+            raise RuntimeError("simulated final release publish failure")
+        orig_pub(msg)
+
+    env.pub.publish = _fail_zero_release  # type: ignore[method-assign]
+
+    res = env.traj.dispatch(
+        "play",
+        {"side": "left", "name": "rel_fail_rec", "timing": "recorded", "rate": "1x", "confirm": True},
+    )
+    assert res["state"] == "starting"
+    aid = res["action_id"]
+    _wait_until(lambda: any(e[0] == aid for e in env.acp_events), timeout_s=10.0)
+
+    ev_aid, ev_status, ev_payload, _plugin = [e for e in env.acp_events if e[0] == aid][-1]
+    assert ev_aid == aid
+    assert ev_status == "error"
+    assert ev_payload["state"] == "error"
+    assert ev_payload["code"] == "override_release_failed"
+
+    st = env.traj.dispatch("status", {})
+    assert st["release_failed"] is True
+    assert st["last_operation"]["state"] == "error"
+    assert st["last_operation"]["code"] == "override_release_failed"
+
+    # Restore transport and verify stop_motion clears the sticky latch.
+    env.pub.publish = orig_pub  # type: ignore[method-assign]
+    assert env.traj.dispatch("stop_motion", {})["state"] == "idle"
+    assert env.traj.dispatch("status", {})["release_failed"] is False

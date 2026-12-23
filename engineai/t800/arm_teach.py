@@ -607,7 +607,16 @@ class T800ArmTeachController:
             new_dry_run = args["dry_run"]
             if not isinstance(new_dry_run, bool):
                 return _error_reply("invalid_argument", "dry_run 必须是布尔值")
-            if new_dry_run:
+            if not new_dry_run:
+                with self._lock:
+                    was_dry_run = bool(self._dry_run_by_owner.get(owner, True))
+                if was_dry_run and args.get("confirm") is not True:
+                    return _error_reply(
+                        "confirm_required",
+                        f"解除 {owner} 安全空跑模式 (dry_run=false) 需要显式确认 confirm=true",
+                        dry_run=True,
+                    )
+            else:
                 halt_res = self.stop_session(owner)
                 if halt_res.get("state") == "stopping":
                     return _error_reply("busy", "示教会话仍在停止中，暂无法切换安全空跑模式", **halt_res)
@@ -1611,6 +1620,7 @@ class T800ArmTeachController:
             self._pause_requested = False
 
         released = False
+        exc_propagating = False
         active_action_id = initial_action_id
         try:
             if not self._approach_start(side, trace, report, name):
@@ -1806,11 +1816,16 @@ class T800ArmTeachController:
                 "duration_s": trace.duration,
                 "action_id": active_action_id,
             }
+        except Exception:
+            exc_propagating = True
+            raise
         finally:
             released = self._publish_release(side)
             if not released:
                 with self._lock:
                     self._status_by_owner["trajectory_teach"]["release_failed"] = True
+                if not exc_propagating:
+                    raise RuntimeError("回放结束释放覆盖失败")
 
     def _interrupt_motion(self, owner: str) -> dict:
         if self._interrupt_group is not None:
@@ -2248,9 +2263,9 @@ class Point2PointTeachPlugin:
 
     def get_tool(self) -> dict:
         actions = {
-            "start": (["dry_run"], "启动点位示教卡片，可附带 dry_run 配置"),
+            "start": (["dry_run", "confirm"], "启动点位示教卡片；解除空跑（dry_run=false）需 confirm=true"),
             "stop": ([], "停用卡片并停止当前拖动或回放"),
-            "config": (["dry_run"], "更新本卡安全空跑开关（dry_run=true 禁止下发关节指令，false 允许真机示教）"),
+            "config": (["dry_run", "confirm"], "更新本卡安全空跑开关（dry_run=false 解除空跑需 confirm=true，true 切回空跑免确认）"),
             "info": ([], "返回点位示教能力与状态"),
             "status": ([], "查看拖动、回放进度和最近一次结果"),
             "list": (["side"], "列出所选部位的点位和序列"),
@@ -2294,6 +2309,8 @@ class Point2PointTeachPlugin:
         optional = {"dry_run", "kind", "speed_pct", "blend_deg"}
         for act_name, (params, _desc) in actions.items():
             schema["x-action-params"][act_name]["required"] = [p for p in params if p not in optional]
+        schema["x-action-params"]["start"]["required"] = []
+        schema["x-action-params"]["config"]["required"] = []
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_motion"},
@@ -2356,9 +2373,9 @@ class TrajectoryTeachPlugin:
 
     def get_tool(self) -> dict:
         actions = {
-            "start": (["dry_run"], "启动轨迹示教卡片，可附带 dry_run 配置"),
+            "start": (["dry_run", "confirm"], "启动轨迹示教卡片；解除空跑（dry_run=false）需 confirm=true"),
             "stop": ([], "停用卡片并停止当前录制或回放"),
-            "config": (["dry_run"], "更新本卡安全空跑开关（dry_run=true 禁止下发关节指令，false 允许真机示教）"),
+            "config": (["dry_run", "confirm"], "更新本卡安全空跑开关（dry_run=false 解除空跑需 confirm=true，true 切回空跑免确认）"),
             "info": ([], "返回轨迹示教能力与状态"),
             "status": ([], "查看录制、回起点、回放进度和最近结果"),
             "list": (["side"], "列出所选部位已保存的轨迹"),
@@ -2418,6 +2435,8 @@ class TrajectoryTeachPlugin:
         optional = {"dry_run", "timing", "rate", "speed_pct"}
         for act_name, (params, _desc) in actions.items():
             schema["x-action-params"][act_name]["required"] = [p for p in params if p not in optional]
+        schema["x-action-params"]["start"]["required"] = []
+        schema["x-action-params"]["config"]["required"] = []
         schema["x-action-params"]["set_rate"]["required"] = ["rate", "confirm"]
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {
