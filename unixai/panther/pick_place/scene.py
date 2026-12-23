@@ -223,6 +223,9 @@ BOX_OUTLINES = box_outlines(OUTLINE_PLACES)
 # 0.5 to 1.8 on 11 recordings of a bottle (its label is not smooth), 3.1 and more on
 # 720 rendered boxes (2026-12-23).
 ROUND_MISFIT_RATIO = 2.4
+# A glint on a clear bottle on 2026-12-23: 15 mm across, 115 mm above the table and
+# 8 to 16 mm in front of the bottle.
+GLINT_SIZE_M, GLINT_FLOAT_M, GLINT_GAP_M = 0.035, 0.050, 0.030
 
 
 def behind_round(offsets, heights, eye, eye_height, centre, radius, top):
@@ -231,6 +234,26 @@ def behind_round(offsets, heights, eye, eye_height, centre, radius, top):
     share = np.clip(((centre - eye) * rays).sum(axis=1) / np.maximum((rays ** 2).sum(axis=1), 1e-12), 0.0, 1.0)
     passing = np.linalg.norm(eye + share[:, None] * rays - centre, axis=1)
     return (passing < radius + 0.003) & (eye_height + share * (heights - eye_height) < top + 0.005)
+
+
+def reflections(points, grid, offsets, heights, taken, eye, centre, radius):
+    """Points of glints that seem to float just in front of a shiny round object.
+
+    A glint is a small patch on its own, clear of the table, close to the object
+    and on lines of sight that end on it. A finger or a tool there is part of
+    something larger, and what stands on the table reaches down to it.
+    """
+    others = np.setdiff1d(np.flatnonzero(heights > 0.01), taken)
+    found = [np.empty(0, dtype=int)]
+    for patch in patches(points, grid, others):
+        rays = offsets[patch] - eye
+        reach = ((centre - eye) * rays).sum(axis=1) / np.maximum((rays ** 2).sum(axis=1), 1e-12)
+        missing = np.linalg.norm(eye + reach[:, None] * rays - centre, axis=1)
+        away = np.linalg.norm(offsets[patch] - centre, axis=1) - radius
+        if (np.ptp(points[patch], axis=0).max() < GLINT_SIZE_M and heights[patch].min() > GLINT_FLOAT_M
+                and away.max() < GLINT_GAP_M and (missing < radius).all() and (reach > 1).all()):
+            found.append(patch)
+    return np.concatenate(found)
 
 
 def estimate_object(depth, k, camera, pixel_xy, *, max_radius_m=0.075, max_tilt_deg=10.0):
@@ -298,13 +321,14 @@ def _estimate_at(depth, k, camera, pixel_xy, points, grid, *, max_radius_m, max_
         # What shows through the object is no obstacle; anything beside it still is.
         through = behind_round(offsets, heights, eye, float((camera[:3, 3] - table) @ normal),
                                centre_2d, radius, height)
+        own = np.union1d(inside, np.flatnonzero(through & (heights > 0.006)))
         angles = np.radians(np.arange(0, 360, 5))
         outline = centre_2d + radius * np.column_stack((np.cos(angles), np.sin(angles)))
         return {
             "centre": target_on_table + basis @ centre_2d, "closing_axis": basis[:, 0],
             "width_m": 2 * radius, "length_m": 2 * radius, "height_m": height, "round": True,
             "table_point": table, "table_normal": normal, "point_count": int(inside.size),
-            "object_mask": np.union1d(inside, np.flatnonzero(through & (heights > 0.006))),
+            "object_mask": np.union1d(own, reflections(points, grid, offsets, heights, own, eye, centre_2d, radius)),
             "outline": target_on_table + outline @ basis.T, "points": points, "heights": heights,
         }
     footprint = offsets[selected]

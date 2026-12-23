@@ -93,7 +93,7 @@ def render(camera, boxes=(BOX,), table_z=TABLE_Z):
         rotation = np.array([[cos, -sin, 0], [sin, cos, 0], [0, 0, 1]])
         local_origin = rotation.T @ (origin - [cx, cy, table_z])
         local_dir = directions @ rotation
-        low = np.array([-length / 2, -width / 2, 0.0])
+        low = np.array([-length / 2, -width / 2, box.get("bottom", 0.0)])
         high = np.array([length / 2, width / 2, height])
         with np.errstate(divide="ignore", invalid="ignore"):
             t1 = (low - local_origin) / local_dir
@@ -413,6 +413,25 @@ class SweptObstacleTests(unittest.TestCase):
         behind = dict(cup, centre=(0.68, -0.22))
         for other in (low, aside, behind):
             self.assertIsNone(self.check(self.scene((BOTTLE, other)))[1], other)
+
+    def test_a_glint_floating_at_a_round_bottle_is_not_an_obstacle(self):
+        bottle = {"centre": BOTTLE["centre"], "radius": 0.030, "height": 0.176}
+        near = camera_pose()[:2, 3] - bottle["centre"]
+        near /= np.linalg.norm(near)
+
+        def patch(gap, size=(0.012, 0.012, 0.128), bottom=0.115):
+            centre = tuple(np.array(bottle["centre"]) + near * (bottle["radius"] + gap))
+            return {"centre": centre, "size": size, "yaw": math.atan2(near[1], near[0]), "bottom": bottom}
+
+        scene = self.scene((bottle, patch(0.014)))
+        self.assertTrue(scene["round"])
+        self.assertIsNone(self.check(scene)[1])
+        # Farther out, as large as a finger, or standing on the table: still in the way.
+        finger = patch(0.030, size=(0.050, 0.015, 0.128))
+        for other in (patch(0.050), finger, patch(0.022, bottom=0.0)):
+            obstacle = self.check(self.scene((bottle, other)))[1]
+            self.assertIsNotNone(obstacle, other)
+            self.assertAlmostEqual(obstacle, 0.128, delta=0.008)
 
 
 class SidePlanTests(unittest.TestCase):
