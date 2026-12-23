@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from agilex.piper import teleop_control as pad
+from agilex.piper.teleop_kinematics import SINGULARITY_SIGMA_MIN
 from agilex.piper.device import build_plugins
 from common.vendor_runtime import DriverBundle
 from test_piper_intent import IntentDriver
@@ -117,7 +118,7 @@ def test_preview_reports_soft_and_workspace_margins(preview):
     card._sync_target()
     limits = bundle.dispatch(pad.NAME, {'action': 'info'})['limits']
     assert limits['base_margin_mm'] == pytest.approx(-1.3, abs=.1)
-    assert limits['sigma_min'] < pad.SINGULARITY_SIGMA_MIN
+    assert limits['sigma_min'] < SINGULARITY_SIGMA_MIN
 
 
 def test_cartesian_translation_slew_boost_and_gripper(preview):
@@ -356,7 +357,12 @@ def _make_hw_env(monkeypatch, extra_teleop=None, motion_enabled=True):
     plugins = build_plugins(config, 'agilex', ros)
     runtime = plugins[0]
     runtime.factory = IntentDriver
-    card = next(p for p in plugins if isinstance(p, pad.TeleopControl))
+    card = plugins[-1]
+    if teleop_cfg.get('mode') == 'dual':
+        card.right.runtime.factory = IntentDriver
+        clock_id = card.left.clock
+    else:
+        clock_id = card.clock
     bundle = DriverBundle([runtime, card])
     bundle.start_all()
     driver = runtime.connected()
@@ -364,6 +370,7 @@ def _make_hw_env(monkeypatch, extra_teleop=None, motion_enabled=True):
     sdk.raw = (0, 65000, -55000, 0, 20000, 0)
 
     bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad'})
+    node.create_subscription.assert_called_once()
     callback = node.create_subscription.call_args.args[2]
     clock = Mock(return_value=1_000_000_000)
     monkeypatch.setattr(pad, 'monotonic_ns', clock)
@@ -379,7 +386,7 @@ def _make_hw_env(monkeypatch, extra_teleop=None, motion_enabled=True):
         if buttons_override:
             buttons.update(buttons_override)
         data = dict(
-            schema='motus.teleop.command/1', kind='gamepad', clock_id=card.clock,
+            schema='motus.teleop.command/1', kind='gamepad', clock_id=clock_id,
             instance_id='pad', device_id='fake', connection_epoch=1, space_epoch=0,
             sequence=t, received_monotonic_ns=t, last_event_monotonic_ns=t,
             connected=True, active=active, deadman_left=buttons['l1'], deadman_right=buttons['r1'],
@@ -401,6 +408,140 @@ def _make_hw_env(monkeypatch, extra_teleop=None, motion_enabled=True):
         bundle=bundle, runtime=runtime, card=card, driver=driver,
         sdk=sdk, feed=feed, clock=clock, cleanup=cleanup,
     )
+
+
+DUAL = {'mode': 'dual', 'arms': {'left': {'can_interface': 'can0'}, 'right': {'can_interface': 'can1'}}}
+
+
+def test_dual_rejects_ambiguous_interfaces(monkeypatch):
+    from agilex.piper.teleop_dual import DualTeleopControl
+
+    monkeypatch.delenv('PIPER_TELEOP_SIDE', raising=False)
+    for right in ('can0', '', None):
+        cfg = {'can_interface': 'can0', 'joint_limits_deg': [(-90, 90)] * 6, 'teleop_control': {
+            'arms': {'left': {'can_interface': 'can0'}, 'right': {'can_interface': right}}}}
+        with pytest.raises(ValueError, match='CAN'):
+            DualTeleopControl(None, cfg, None)
+
+
+def test_dual_one_card_one_subscription_and_separate_teaching_exit(monkeypatch):
+    env = _make_hw_env(monkeypatch, DUAL)
+    try:
+        tools = [t for t in env.bundle.get_all_tools() if t['name'] == pad.NAME]
+        assert len(tools) == 1
+        assert 'side' in tools[0]['inputSchema']['x-action-params']['arm']['params']
+        assert not env.card.right.runtime.driver
+        env.feed(False)
+        req = dict(action='exit_teaching_and_hold', workspace_clear=True, take_control=True)
+        with pytest.raises(ValueError, match='side'):
+            env.bundle.dispatch(pad.NAME, req)
+        right = env.card.right.runtime.connected().arm
+        right.mode, right.teach = 'TEACHING_MODE(0x2)', 'STOP_RECORDING(0x2)'
+        result = env.bundle.dispatch(pad.NAME, dict(req, side='right'))
+        assert result['side'] == 'right' and result['executed']
+        assert not env.sdk.calls
+        assert env.feed(False)['dry_run']
+    finally:
+        env.cleanup()
+
+
+def test_dual_alternates_after_confirmed_rest_and_cancels_peer_on_fault(monkeypatch):
+    env = _make_hw_env(monkeypatch, DUAL)
+    try:
+        env.feed(False)
+        right = env.card.right.runtime.connected().arm
+        right.raw = env.sdk.raw
+        for side in ('left', 'right'):
+            env.bundle.dispatch(pad.NAME, dict(action='arm', side=side, workspace_clear=True, take_control=True))
+            _wait_info(env, lambda s: s['arms'][side]['hardware_state'] == 'armed')
+        _wait_info(env, lambda s: s['ready_to_select'])
+        env.feed(True, {'ly': .5})
+        _wait_info(env, lambda s: s['arms']['left']['applied_frames'] >= 2)
+        assert not right.calls
+        env.feed(True, {'ly': .5}, {'r1': True})
+        env.feed(False)
+        assert env.feed(True, {'ly': .5}, {'l1': False, 'r1': True})['arms']['right']['input_state'] != 'preview'
+        env.feed(False)
+        _wait_info(env, lambda s: s['ready_to_select'])
+        assert not right.calls
+        before = env.sdk.raw
+        env.feed(True, {'ly': .5}, {'l1': False, 'r1': True})
+        _wait_info(env, lambda s: s['arms']['right']['applied_frames'] >= 2)
+        assert env.sdk.raw == before
+        env.sdk.frozen = True
+        end = _wait_info(env, lambda s: all(a['hardware_state'] in ('disarmed', 'stop_unconfirmed')
+                                            for a in s['arms'].values()))
+        assert end['arms']['right']['hold_submitted']
+        assert end['arms']['left']['hardware_reason']
+    finally:
+        env.cleanup()
+
+
+def test_single_arm_exits_armed_when_input_goes_stale_before_motion(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.clock.return_value += pad.MAX_AGE + 1
+        ended = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed')
+        assert ended['hardware_reason'] == 'stale'
+        assert ended['hold_submitted'] is False
+        assert [c for c in env.sdk.calls if c[0] == 'joints'] == []
+    finally:
+        env.cleanup()
+
+
+def test_dual_single_side_init_failure_cancels_armed_peer_and_stop_cleans_up(monkeypatch):
+    env = _make_hw_env(monkeypatch, DUAL)
+    try:
+        env.feed(False)
+        right = env.card.right.runtime.connected().arm
+        right.raw = env.sdk.raw
+        env.bundle.dispatch(pad.NAME, dict(action='arm', side='left', workspace_clear=True, take_control=True))
+        _wait_info(env, lambda s: s['arms']['left']['hardware_state'] == 'armed')
+
+        # Right side fails controller idle check during arming -> must cancel armed left peer.
+        right.reached = False
+        env.bundle.dispatch(pad.NAME, dict(action='arm', side='right', workspace_clear=True, take_control=True))
+        ended = _wait_info(env, lambda s: all(a['hardware_state'] == 'disarmed' for a in s['arms'].values()))
+        assert ended['arms']['right']['hardware_reason']
+        assert ended['arms']['left']['hardware_state'] == 'disarmed'
+        assert [c for c in env.sdk.calls if c[0] == 'joints'] == []
+
+        # Arm both, then verify stop disarms both and disconnects secondary runtime.
+        right.reached = True
+        env.feed(False)
+        for side in ('left', 'right'):
+            env.bundle.dispatch(pad.NAME, dict(action='arm', side=side, workspace_clear=True, take_control=True))
+            _wait_info(env, lambda s: s['arms'][side]['hardware_state'] == 'armed')
+        stopped = env.bundle.dispatch(pad.NAME, {'action': 'stop'})
+        assert stopped['state'] == 'idle'
+        assert all(a['hardware_state'] == 'disarmed' for a in stopped['arms'].values())
+        assert env.card.right.runtime.driver is None
+    finally:
+        env.cleanup()
+
+
+def test_dual_rejects_arm_when_permission_missing_or_peer_cancelling(monkeypatch):
+    env = _make_hw_env(monkeypatch, DUAL, motion_enabled=False)
+    try:
+        env.feed(False)
+        with pytest.raises(RuntimeError):
+            env.bundle.dispatch(pad.NAME, dict(action='arm', side='left', workspace_clear=True, take_control=True))
+
+        env.runtime.motion_enabled = True
+        env.card.right.runtime.motion_enabled = True
+        env.card.right.runtime.connected().arm.raw = env.sdk.raw
+        env.bundle.dispatch(pad.NAME, dict(action='arm', side='left', workspace_clear=True, take_control=True))
+        _wait_info(env, lambda s: s['arms']['left']['hardware_state'] == 'armed')
+
+        # If armed peer has a pending cancel, arming the other side must be refused.
+        env.card.left.request_cancel()
+        with pytest.raises(RuntimeError, match='Check both arm states'):
+            env.bundle.dispatch(pad.NAME, dict(action='arm', side='right', workspace_clear=True, take_control=True))
+    finally:
+        env.cleanup()
 
 
 def test_teaching_exit_is_explicit_and_only_on_teleop(monkeypatch):
@@ -516,6 +657,10 @@ def test_hardware_arm_requires_confirmations_permission_and_idle_gate(monkeypatc
             env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
 
         env.runtime.motion_enabled = True
+        with pytest.raises(RuntimeError, match='Release both deadman buttons'):
+            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+
+        env.feed(False)
         env.sdk.reached = False
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
         info = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'])
@@ -830,9 +975,24 @@ def test_hardware_arm_requires_deadman_release_if_already_held_and_rejects_busy_
             with pytest.raises(RuntimeError, match='busy'):
                 env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
 
-        # Enter active dry-run preview with deadman held, then arm.
+        # Active dry-run preview with deadman held must be rejected until released.
         env.feed(False)
         assert env.feed(True, {'ly': 1.0})['input_state'] == 'preview'
+        with pytest.raises(RuntimeError, match='Release both deadman buttons'):
+            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        assert [c for c in env.sdk.calls if c[0] == 'joints'] == []
+
+        # Arming with released deadman succeeds; pressing deadman while arming
+        # must still require a fresh release after armed is reached.
+        assert env.feed(False)['input_state'] == 'ready'
+        connected_orig = env.runtime.connected
+
+        def press_during_arming(*args, **kwargs):
+            drv = connected_orig(*args, **kwargs)
+            env.feed(True, {'ly': 1.0})
+            return drv
+
+        monkeypatch.setattr(env.runtime, 'connected', press_during_arming)
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
         armed = _wait_info(env, lambda s: s['hardware_state'] == 'armed')
         assert armed['state'] == 'ready' and armed['input_state'] == 'release_required'
@@ -990,18 +1150,21 @@ def test_lagged_xy_motion_does_not_alternate_between_clipping_and_path_stops(mon
             if len(ticks) == 40:
                 env.card._hw_cancel.set()
                 return
+            if not ticks:
+                env.feed(True, {'lx': -1})
+            else:
+                ticks.append(targets[-1])
+                env.feed(True, {'lx': -1})
+                return
             ticks.append(targets[-1])
-            env.feed(True, {'lx': -1})
 
         ticks = []
         monkeypatch.setattr(env.sdk, 'JointCtrl', lambda *target: targets.append(target))
         monkeypatch.setattr(env.card._hw_cancel, 'wait', tick)
         env.feed(False)
-        env.feed(True, {'lx': -1})
-        env.feed(True, {'lx': -1})
         env.card._hw_run()
         assert len(ticks) == 40
-        tips = np.array([env.card._kin.fk_and_jacobian(np.radians(np.array(q) / 1000))[0] for q in ticks])
+        tips = np.array([env.card._kin.fk_and_jacobian(np.radians(np.array(q) / 1000))[0] for q in ticks[1:]])
         assert np.all(np.diff(tips[:, 1]) > 0)
         assert np.max(np.linalg.norm((tips - tips[0])[:, [0, 2]], axis=1)) <= .0005
     finally:

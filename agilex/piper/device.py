@@ -244,5 +244,12 @@ def build_plugins(config, namespace, ros2):
     if (config.get('teleop_control') or {}).get('enabled') is True:
         from agilex.piper.teleop_control import TeleopControl
 
-        plugins.append(TeleopControl(ros2, config, runtime=runtime))
+        mode = config['teleop_control'].get('mode', 'single')
+        if mode == 'dual':
+            from agilex.piper.teleop_dual import DualTeleopControl
+            plugins.append(DualTeleopControl(ros2, config, runtime))
+        elif mode == 'single' and 'arms' not in config['teleop_control']:
+            plugins.append(TeleopControl(ros2, config, runtime=runtime))
+        else:
+            raise ValueError('Invalid teleop mode or arms configuration')
     return plugins

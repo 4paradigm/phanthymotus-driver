@@ -21,7 +21,42 @@ instance and space only with buttons released. A source change during hardware
 control ends the session. Stop and start to bind another device; reconnecting
 does not restore motion permission or arm the session automatically.
 
-**Two arms, one gamepad (alternating selection only).** Run one stock entry
+**Single-card dual mode (opt-in, alternating only).** One driver registers
+one `teleop_control` consuming one gamepad stream. The primary runtime and
+other existing cards still address the left interface. Example (verify actual
+wiring, tool geometry, joint limits and site boundaries before use):
+
+```yaml
+can_interface: can_a
+teleop_control:
+  enabled: true
+  mode: dual
+  arms:
+    left: {can_interface: can_a}
+    right: {can_interface: can_b}
+```
+
+Use distinct SocketCAN interfaces and remove single-side overrides. Optional
+per-arm `tip_offset_z_m` and `workspace` replace their shared settings. Only
+use matched arms with the same configured joint and gripper limits. The
+secondary runtime uses a separate lock under `data_dir/teleop-right`. These
+file locks do not exclude unrelated controllers using other data directories.
+Both interfaces must be exclusively assigned to this deployment.
+
+Start binds one subscription for both previews. With both sides disarmed,
+teaching exit accepts a required `side` (left or right) and the two existing
+confirmations. Arm each side separately with the same confirmations and
+released gamepad. Neither side accepts hardware movement until both sessions
+are armed and stable. L1 selects left, R1 right. Release both and wait for
+`info.ready_to_select` before switching. Pressing both inhibits both. After
+release, selection requires stable feedback for at least 0.5 s and controller
+idle; this is not an independent safety-rated stop. A streaming failure requests
+peer cancellation. Disarm and Stop apply to both sides. Inspect `info.arms`
+and `trace.arms` separately, particularly for unconfirmed stops. There is no
+inter-arm collision detection or synchronized motion. Use only isolated,
+non-overlapping workspaces; never use for common loads.
+
+**Alternative: separate single-arm instances.** Run one stock entry
 point per arm with separate `CONFIG_PATH` files, CAN interfaces, MCP ports,
 ROS namespaces and data directories. Enable teleop explicitly on both. Set
 `PIPER_TELEOP_SIDE=left` on one and `right` on the other, or use the
