@@ -28,16 +28,15 @@ DOF = len(ARM_JOINT_NAMES)
 ARM_JOINT_OFFSET = 4
 CARD_CONTROL_MODE = 3
 
-# Safety & streaming thresholds (verified on Kuavo 5-W #026 at 50 Hz):
+# Safety & streaming thresholds (conservative estimates; exercised on Kuavo 5-W #026 at 50 Hz):
 # - DEFAULT_EXPECTED_HZ (50 Hz) / MAX_HZ (100 Hz): Kuavo `/kuavo_arm_traj` tracks single-point JointState
 #   targets directly without inter-frame spline interpolation; 50 Hz (20 ms steps) cuts per-step delta
 #   from 0.05 rad (20 Hz) to 0.02 rad at 1.0 rad/s, while MAX_HZ=100 Hz leaves headroom for visual servoing.
-# - WATCHDOG_MS (400 ms): ~20 missed frames at 50 Hz before holding measured pose on stream stall.
-# - MAX_OBS_AGE_MS (600 ms): absorbs brief ROS 1/2 bridge scheduling jitter while still rejecting stale sensors.
-# - MAX_COMMAND_TTL_MS (400 ms): caps upstream `ttl_ms` in both ControlSink and post-enable `_fresh()`.
-# - DEFAULT_MAX_SPEED_RAD_S (1.0 rad/s): conservative nominal slew cap (~57 deg/s, well below vendor joint peak);
-#   `max_delta_per_step = max_speed_rad_s / expected_hz` enforces per-step rate, while `max_velocity` carries
-#   >=3x jitter headroom (>=3.0 rad/s) so two valid frames arriving a few ms apart are not falsely rejected.
+# - WATCHDOG_MS (400 ms, estimated): ~20 missed frames at 50 Hz before holding measured pose on stream stall.
+# - MAX_OBS_AGE_MS (600 ms, estimated): absorbs brief ROS 1/2 bridge scheduling jitter while rejecting stale sensors.
+# - MAX_COMMAND_TTL_MS (400 ms, estimated): caps upstream `ttl_ms` in both ControlSink and post-enable `_fresh()`.
+# - DEFAULT_MAX_SPEED_RAD_S (1.0 rad/s, estimated): nominal slew cap (~57 deg/s, well below vendor joint peak);
+#   `max_delta_per_step = max_speed_rad_s / expected_hz` enforces per-step rate, and `max_velocity = max_delta * MAX_HZ`.
 DEFAULT_EXPECTED_HZ = 50.0
 MAX_HZ = 100.0
 WATCHDOG_MS = 400
@@ -45,7 +44,26 @@ MAX_OBS_AGE_MS = 600
 MAX_COMMAND_TTL_MS = 400
 DEFAULT_MAX_SPEED_RAD_S = 1.0
 BOUNDS_CACHE_TTL_S = 0.5
-VELOCITY_EMA_ALPHA = 0.6
+# Kuavo 5-W dual-arm end-effector capability profile (motus.eef_profile/1) for upstream armnavi / Agent planning.
+DEFAULT_EEF_PROFILE = {
+    'schema': 'motus.eef_profile/1',
+    'arms': {
+        'arm_l': {
+            'type': 'palm_pad',
+            'max_aperture_m': 0.0,
+            'tcp_offset_m': [0.0, 0.0, 0.0],
+            'palm_normal': [0.0, -1.0, 0.0],
+            'supported_grasps': ['bimanual_squeeze', 'push'],
+        },
+        'arm_r': {
+            'type': 'palm_pad',
+            'max_aperture_m': 0.0,
+            'tcp_offset_m': [0.0, 0.0, 0.0],
+            'palm_normal': [0.0, 1.0, 0.0],
+            'supported_grasps': ['bimanual_squeeze', 'push'],
+        },
+    },
+}
 # Fallback bounds used only in dry_run mode when no live hardware model is attached;
 # live motion in _apply() and info()['control_interface'] require verified sensors.joint_bounds('arm').
 _FALLBACK_LOWER = tuple([-math.pi] * DOF)
@@ -86,11 +104,12 @@ def build_descriptor(
         upper = list(_FALLBACK_UPPER)
 
     # max_delta_per_step is the nominal per-frame rate guard (max_speed_rad_s / expected_hz = 0.02 rad at 50 Hz).
-    # max_velocity (3.0 rad/s, below vendor arm joint peak) is the hard ControlSink ceiling verified on
-    # Kuavo 5-W #026 (525 applied / 0 clamped / 0 rejected at 50 Hz over rosbridge).
+    # max_velocity is derived consistently as max_delta * MAX_HZ (2.0 rad/s at defaults), keeping the hard
+    # velocity ceiling aligned with the declared step cap and MAX_HZ.
     period = 1.0 / float(expected_hz)
-    max_delta = [float(max_speed_rad_s) * period] * DOF
-    max_vel = [max(3.0, float(max_speed_rad_s) * 3.0)] * DOF
+    step_cap = float(max_speed_rad_s) * period
+    max_delta = [step_cap] * DOF
+    max_vel = [max(float(max_speed_rad_s), step_cap * MAX_HZ)] * DOF
     return {
         'control_interface': 'motus.control/1',
         'mode': 'joint_position',
@@ -275,6 +294,7 @@ class ArmServo:
                 'urdf_published': self._urdf_pub.published,
                 'dry_run': self._dry_run,
                 'limits_verified': verified,
+                'eef_profile': DEFAULT_EEF_PROFILE,
                 'control_interface': (
                     build_descriptor(
                         bounds,
@@ -477,8 +497,9 @@ class ArmServo:
         cmd = self._active_command
         return bool(sink is not None and isinstance(cmd, dict) and sink.is_fresh(cmd))
 
-    def _publish_arm_deg(self, deg_values: list[float], vel_deg_s: list[float] | None = None):
-        # Vendor `/kuavo_arm_traj` expects names ['joint1'..'joint14'] (same convention as device.py:559).
+    def _publish_arm_deg(self, deg_values: list[float]):
+        # Vendor `/kuavo_arm_traj` expects names ['joint1'..'joint14'] and empty velocity/effort
+        # (matching device.py and kuavo_teleop publishers).
         self.bundle.ros1.publish(
             '/kuavo_arm_traj',
             'sensor_msgs/JointState',
@@ -486,34 +507,10 @@ class ArmServo:
                 'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
                 'name': [f'joint{i}' for i in range(1, DOF + 1)],
                 'position': deg_values,
-                'velocity': vel_deg_s if vel_deg_s is not None else [],
+                'velocity': [],
                 'effort': [],
             },
         )
-
-    def _compute_vel_deg_s(self, rad_values: list[float], now_mono: float) -> list[float]:
-        """Compute EMA-smoothed joint velocity feedforward (deg/s), clamped to ±max_speed."""
-        if self._last_applied_rad is None or self._last_applied_mono <= 0.0:
-            self._last_applied_rad = list(rad_values)
-            self._last_applied_mono = now_mono
-            self._last_vel_rad_s = [0.0] * DOF
-            return [0.0] * DOF
-        dt = now_mono - self._last_applied_mono
-        if dt <= 1e-4 or dt > 0.25:
-            self._last_applied_rad = list(rad_values)
-            self._last_applied_mono = now_mono
-            self._last_vel_rad_s = [0.0] * DOF
-            return [0.0] * DOF
-        cap = self._max_speed
-        prev_v = self._last_vel_rad_s or [0.0] * DOF
-        vel_rad = []
-        for cur, prev, pv in zip(rad_values, self._last_applied_rad, prev_v):
-            raw_v = max(-cap, min(cap, (cur - prev) / dt))
-            vel_rad.append(VELOCITY_EMA_ALPHA * raw_v + (1.0 - VELOCITY_EMA_ALPHA) * pv)
-        self._last_applied_rad = list(rad_values)
-        self._last_applied_mono = now_mono
-        self._last_vel_rad_s = vel_rad
-        return [math.degrees(v) for v in vel_rad]
 
     def _hold_current_pose(self, *, rebase: bool = True):
         # Let stale/unavailable sensor reads propagate so preempt() / _run() marks motion_send_uncertain
@@ -522,10 +519,7 @@ class ArmServo:
         if measured is None:
             raise RuntimeError('missing measured arm joint_positions during hold')
         deg_values = [math.degrees(v) for v in measured]
-        self._last_applied_rad = list(measured)
-        self._last_applied_mono = 0.0
-        self._last_vel_rad_s = [0.0] * DOF
-        self._publish_arm_deg(deg_values, vel_deg_s=[0.0] * DOF)
+        self._publish_arm_deg(deg_values)
         if rebase and self._sink is not None:
             try:
                 self._sink.rebase(measured)
@@ -565,16 +559,13 @@ class ArmServo:
                 'arms',
                 self.PREFIX,
                 (CARD_CONTROL_MODE,),
-                lambda: self._publish_arm_deg(hold_deg, vel_deg_s=[0.0] * DOF),
+                lambda: self._publish_arm_deg(hold_deg),
                 self._current,
                 request_epoch=self._epoch,
                 notify=False,
             )
             with self._lock:
                 self._lease = lease
-                self._last_applied_rad = list(measured)
-                self._last_applied_mono = 0.0
-                self._last_vel_rad_s = [0.0] * DOF
             lease_just_acquired = True
 
         with self._lock:
@@ -589,8 +580,7 @@ class ArmServo:
                 raise InterruptedError('arm servo ownership was cancelled')
             if self.bundle.ros1.connection != (True, generation):
                 raise ConnectionError('connection changed during arm servo')
-            vel_deg_s = self._compute_vel_deg_s(rad_values, time.monotonic())
-            self._publish_arm_deg(deg_values, vel_deg_s=vel_deg_s)
+            self._publish_arm_deg(deg_values)
             self._applied += 1
 
     def _hold(self, *, rebase: bool = True):

@@ -574,8 +574,8 @@ def test_event_driven_dispatch_preserves_50hz_stream(monkeypatch):
         servo.close()
 
 
-def test_velocity_feedforward_and_unverified_info_hides_fabricated_limits(monkeypatch):
-    """ArmServo computes EMA velocity feedforward on /kuavo_arm_traj and omits fabricated limits before verification."""
+def test_eef_profile_and_unverified_info_hides_fabricated_limits(monkeypatch):
+    """ArmServo exposes motus.eef_profile/1, publishes empty velocity on /kuavo_arm_traj, and omits fabricated limits before verification."""
     _String = _install_std_msgs(monkeypatch)
 
     # 1. Before runtime limits are verified (non-dry-run), info() must not expose fabricated [-pi, pi] limits
@@ -584,9 +584,11 @@ def test_velocity_feedforward_and_unverified_info_hides_fabricated_limits(monkey
     unverified_info = unverified_servo.info()
     assert unverified_info['limits_verified'] is False
     assert unverified_info['control_interface'] is None
+    assert unverified_info['eef_profile']['schema'] == 'motus.eef_profile/1'
+    assert set(unverified_info['eef_profile']['arms']) == {'arm_l', 'arm_r'}
     unverified_servo.close()
 
-    # 2. Verified ArmServo publishes EMA-smoothed velocity feedforward over rosbridge and uses sink.has_baseline
+    # 2. Verified ArmServo publishes position-only /kuavo_arm_traj (empty velocity matching device.py)
     bundle = _FakeBundle(verified_bounds=True)
     node = _FakeNode()
     servo = ArmServo(bundle, node, config={'expected_hz': 100.0, 'max_speed_rad_s': 2.0})
@@ -597,16 +599,9 @@ def test_velocity_feedforward_and_unverified_info_hides_fabricated_limits(monkey
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline and servo.info()['applied'] < 1:
             time.sleep(0.005)
-        time.sleep(0.015)
-        node.subscriptions[0].cb(_String(json.dumps(_cmd([0.02] * 14, seq=2))))
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and servo.info()['applied'] < 2:
-            time.sleep(0.005)
-
         traj_msgs = [msg for topic, _, msg in bundle.ros1.published if topic == '/kuavo_arm_traj']
-        assert len(traj_msgs) >= 2  # frame 1 + frame 2
-        # Final frame carries non-zero clamped velocity feedforward in deg/s
-        assert all(0.0 < v <= math.degrees(2.0) + 1e-6 for v in traj_msgs[-1]['velocity'])
+        assert len(traj_msgs) >= 1
+        assert traj_msgs[-1]['velocity'] == []
     finally:
         servo.close()
 

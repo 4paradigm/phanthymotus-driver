@@ -1337,3 +1337,21 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def test_has_baseline_and_is_fresh_helpers():
+    """has_baseline 反映 rebase/reset 状态，is_fresh 纯函数校验 TTL 与 obs_stamp_ms。"""
+    now = [1000]
+    desc = descriptor_dict()
+    desc["rate"]["max_command_ttl_ms"] = 200
+    desc["rate"]["max_obs_age_ms"] = 300
+    sink = ControlSink(desc, lambda *_: None, clock=lambda: now[0], wall_clock=lambda: now[0])
+    assert sink.has_baseline is False
+    sink.rebase([0.0] * desc["dof"])
+    assert sink.has_baseline is True
+    sink.reset()
+    assert sink.has_baseline is False
+
+    assert sink.is_fresh({"stamp_ms": 950, "ttl_ms": 100, "obs_stamp_ms": 800}) is True
+    assert sink.is_fresh({"stamp_ms": 700, "ttl_ms": 500, "obs_stamp_ms": 800}) is False  # capped at 200ms
+    assert sink.is_fresh({"stamp_ms": 950, "ttl_ms": 100, "obs_stamp_ms": 600}) is False  # obs age 400 > 300
