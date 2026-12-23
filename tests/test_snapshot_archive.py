@@ -447,6 +447,55 @@ def test_tls_is_relaxed_only_for_exact_local_hosts(monkeypatch, url, relaxed):
     assert (contexts[0].verify_mode == sa.ssl.CERT_NONE) is relaxed
 
 
+def test_acp_require_ca_cert_fails_closed_when_missing_or_nonexistent(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    assert sa.acp_notify("aid-no-ca", "completed", {}, "coffee_maker", require_ca_cert=True) is False
+
+    missing = tmp_path / "missing.pem"
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(missing))
+    assert sa.acp_notify("aid-bad-ca", "completed", {}, "coffee_maker", require_ca_cert=True) is False
+
+
+def test_acp_require_ca_cert_enforces_cert_required_without_hostname_check(monkeypatch, tmp_path):
+    dummy_ca = tmp_path / "ca.pem"
+    dummy_ca.write_text("dummy", encoding="utf-8")
+    monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(dummy_ca))
+
+    fake_ctx = sa.ssl.SSLContext(sa.ssl.PROTOCOL_TLS_CLIENT)
+    seen_cafile = []
+    contexts = []
+
+    def fake_create_default_context(*, cafile=None):
+        seen_cafile.append(cafile)
+        return fake_ctx
+
+    def capture(request, timeout, context):
+        contexts.append(context)
+        raise OSError("not sending")
+
+    monkeypatch.setattr(sa.ssl, "create_default_context", fake_create_default_context)
+    monkeypatch.setattr(sa.urllib.request, "urlopen", capture)
+
+    assert sa.acp_notify("aid-ca", "completed", {}, "coffee_maker", require_ca_cert=True) is False
+    assert seen_cafile == [str(dummy_ca)]
+    assert len(contexts) == 1
+    assert contexts[0].verify_mode == sa.ssl.CERT_REQUIRED
+    assert contexts[0].check_hostname is False
+
+
+def test_acp_require_ca_cert_rejects_non_https_url(monkeypatch, tmp_path):
+    dummy_ca = tmp_path / "ca.pem"
+    dummy_ca.write_text("dummy", encoding="utf-8")
+    monkeypatch.setenv("AGENT_CORE_URL", "http://phanthy-motus:15678")
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(dummy_ca))
+    called = []
+    monkeypatch.setattr(sa.urllib.request, "urlopen", lambda *a, **kw: called.append(a))
+    assert sa.acp_notify("aid-http", "completed", {}, "coffee_maker", require_ca_cert=True) is False
+    assert called == []
+
+
 # -- RecordingSlot ----------------------------------------------------------------
 
 class Events:
