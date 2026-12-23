@@ -381,7 +381,7 @@ class SpeakerCard:
         self.configured_host = (os.environ.get("Q1_SPEAKER_HOST") or config.get("host") or "").strip()
         self.port = int(config.get("port", 6001))
         self.timeout = float(config.get("timeout_s", 2))
-        self.live_by_instance = {}
+        self.live = False
         self.pulse_sink = (os.environ.get("Q1_PULSE_PLAYBACK_SINK") or config.get("pulse_sink") or "").strip()
         self.pulse_server = (os.environ.get("Q1_SPEAKER_PULSE_SERVER") or config.get("pulse_server")
                              or os.environ.get("PULSE_SERVER") or mic_server or "").strip()
@@ -425,7 +425,7 @@ class SpeakerCard:
         definition = tool(self.PREFIX, "actuator", "启元 Q1 扬声器：播放 PCM-16k 音频流并调节音量",
                           schema, topic_in=[AUDIO_INPUT])
         definition["configSchema"] = {"type": "object", "properties": {"live": {
-            "type": "boolean", "title": "实时播放", "scope": "instance", "default": False,
+            "type": "boolean", "title": "实时播放", "scope": "shared", "default": False,
             "description": "默认按原节奏播放。麦克风可开启以降低延迟，拥堵时会丢弃过期音频。下次启动生效。",
         }}}
         return definition
@@ -581,16 +581,13 @@ class SpeakerCard:
             return result
         try:
             if action in ("config", "start"):
-                owner = args.get("instance_id", "")
-                if not isinstance(owner, str):
-                    return {"state": "error", "adapter_ok": False, "error": "instance_id 必须是字符串"}
                 with self.lock:
                     if action == "config":
                         if type(args.get("live")) is not bool:
                             return {"state": "error", "adapter_ok": False, "error": "live 必须是布尔值"}
-                        self.live_by_instance[owner] = args["live"]
+                        self.live = args["live"]
                         return {"state": "ready", "adapter_ok": True}
-                    live = args.get("live", self.live_by_instance.get(owner, False))
+                    live = args.get("live", self.live)
                 return self._attach(args.get("input_topic"), live)
             with self.lock:
                 if action == "stop":

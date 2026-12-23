@@ -318,22 +318,22 @@ class SpeakerTest(unittest.TestCase):
             self.assertFalse(card.dispatch("start", {**topic, "live": False})["live"])
             self.assertIs(node.Node.return_value.create_subscription.call_args.args[3], qos.QoSProfile.return_value)
 
-    def test_canvas_playback_mode_is_per_instance_and_independent_of_topic(self):
+    def test_canvas_playback_mode_is_shared_and_independent_of_topic(self):
         with patch.dict(os.environ, {}, clear=True):
             card = SpeakerCard(Mock(), Mock(), {})
         prop = card.get_tool()["configSchema"]["properties"]["live"]
-        self.assertEqual((prop["scope"], prop["type"], prop["default"]), ("instance", "boolean", False))
+        self.assertEqual((prop["scope"], prop["type"], prop["default"]), ("shared", "boolean", False))
         card._attach = Mock(side_effect=lambda topic, live: live)
         args = {"input_topic": "/custom/audio", "instance_id": "a"}
         self.assertFalse(card.dispatch("start", args))
-        self.assertTrue(card.dispatch("config", {"instance_id": "a", "live": True})["adapter_ok"])
-        for invalid in ({"instance_id": "a", "live": "false"}, {"instance_id": []}, {"instance_id": "a"}):
+        self.assertTrue(card.dispatch("config", {"live": True})["adapter_ok"])
+        for invalid in ({"live": "false"}, {"instance_id": []}, {}):
             self.assertFalse(card.dispatch("config", invalid)["adapter_ok"])
         self.assertFalse(card.dispatch("start", {**args, "live": False}))
         self.assertTrue(card.dispatch("start", args))
         self.assertTrue(card.dispatch("start", {**args, "input_topic": "/remote_control/mic"}))
-        self.assertFalse(card.dispatch("start", {**args, "instance_id": "b"}))
-        self.assertFalse(card.dispatch("start", {"input_topic": "/remote_control/mic"}))
+        self.assertTrue(card.dispatch("start", {"input_topic": "/other/audio", "instance_id": "b"}))
+        self.assertTrue(card.dispatch("start", {"input_topic": "/remote_control/mic"}))
 
     def test_pulse_playback_and_volume_use_the_same_server(self):
         config = {"pulse_sink": "board", "pulse_server": "tcp:board"}
@@ -931,10 +931,10 @@ class SpeakerTest(unittest.TestCase):
                 self.assertEqual(call("start", input_topic="/bad topic")["state"], "error")
                 args = {"input_topic": topic, "instance_id": "canvas-speaker"}
                 self.assertFalse(call("start", **args)["live"])
-                self.assertTrue(call("config", instance_id=args["instance_id"], live=True)["adapter_ok"])
+                self.assertTrue(call("config", live=True)["adapter_ok"])
                 self.assertFalse(call("info")["live"])
                 self.assertTrue(call("start", **args)["live"])
-                self.assertTrue(call("config", instance_id=args["instance_id"], live=False)["adapter_ok"])
+                self.assertTrue(call("config", live=False)["adapter_ok"])
                 self.assertTrue(call("info")["live"])
                 started = call("start", **args)
                 self.assertEqual(started["state"], "ready")
