@@ -568,16 +568,9 @@ A full-range move checks 12 heights including both endpoints. The 5 cm
 sampling interval is distinct from the 5 mm pair clearance. A narrow overlap
 between samples can go undetected.
 
-Recorded observations (2026-12-16, UTC+8): Canvas accepted a 0.64 m target
-at 16:00:25. At 16:01:00 the lift was rejected while the right gripper was
-settling. At 18:25:50 measured
-lift was 0.620 m, gripper feedback was 0.926/0.034 and arm joints la3/la5
-were about -90°/+90°. Replaying this snapshot reported left finger/base
-overlap (lf03: 6.0 mm, lf13: 9.9 mm) and no floor violation. The floor
-reference was restored to 0.0 m after reported ground contact with -0.047 m.
-On Dec 18 the operator confirmed that 0.5 mm above the observed 1 mm
-resting span was sufficient. A 6 s stationary capture contained 595 samples:
-316 at 0.600 m and 279 at 0.601 m, all reporting zero velocity.
+See [Lift and collision observations](VALIDATION.md#lift-and-collision-observations)
+for the Beijing 3F Panther Pro machine ID, dated Canvas events, ROS readings,
+model replay and operator observations behind the thresholds below.
 Threshold basis:
 
 - `clearance_m: 0.005` and `floor_z_m: 0.0`: configured guard/reference values
