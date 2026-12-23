@@ -126,6 +126,7 @@ class KuavoSensors:
         self._vendor_arm_error = 'waiting_for_discovery'
         self._model_error = 'waiting_for_discovery'
         self._model_path = Path(__file__).resolve().parent / 'resource' / 'kuavo5w_model.urdf'
+        self._ref_model_names = None
         self._discovery_error = 'waiting_for_discovery'
         self._discovering = False
         self._retry_at = 0
@@ -231,9 +232,14 @@ class KuavoSensors:
             topic = '/sensors_data_raw_shm' if params['use_shm_communication'] else '/sensors_data_raw'
             try:
                 urdf = values['/humanoid_description']
-                names = model_names(urdf)
-                if names != model_names(self._model_path.read_text(encoding='utf-8')):
-                    raise ValueError('runtime joint names differ from resource/kuavo5w_model.urdf; update the reference model')
+                if self._ref_model_names is None:
+                    self._ref_model_names = model_names(self._model_path.read_text(encoding='utf-8'))
+                if isinstance(urdf, str) and urdf == self._urdf and self._names is not None:
+                    names = self._names
+                else:
+                    names = model_names(urdf)
+                    if names != self._ref_model_names:
+                        raise ValueError('runtime joint names differ from resource/kuavo5w_model.urdf; update the reference model')
                 model_error = None
             except Exception as exc:
                 urdf, names, model_error = None, None, str(exc)
@@ -292,7 +298,11 @@ class KuavoSensors:
                         self._data.pop(card, None)
                         self._seen.pop(card, None)
                         self._errors.pop(card, None)
-                model_sha256 = hashlib.sha256(urdf.encode('utf-8')).hexdigest() if urdf else None
+                model_sha256 = (
+                    self._model_sha256
+                    if (urdf and urdf == self._urdf and self._model_sha256 is not None)
+                    else (hashlib.sha256(urdf.encode('utf-8')).hexdigest() if urdf else None)
+                )
                 if self._names != names or self._model_sha256 != model_sha256 or self._profile != params:
                     self._data.pop('joints', None)
                     self._seen.pop('joints', None)

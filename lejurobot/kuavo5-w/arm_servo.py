@@ -301,6 +301,7 @@ class ArmServo:
                 ),
                 'applied': self._applied,
                 'last': self._last,
+                'sink_counters': dict(self._sink.counters) if self._sink is not None else {},
                 'error': self._error,
                 'control_ownership': self.bundle.control_ownership(),
             }
