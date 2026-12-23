@@ -48,23 +48,28 @@ FORCE_LEVELS = ("gentle", "medium", "firm")
 #   left_palm_link  -> TCP: R = diag(-1, +1, -1) = R_y(pi), quat = [0, 1, 0, 0]
 #   right_palm_link -> TCP: R = diag(+1, -1, -1) = R_x(pi), quat = [1, 0, 0, 0]
 #
-# Functional grasp pocket relative to `{left,right}_palm_link` (Inspire RH56 base `L/R_base_link`,
-# 8.48 cm distal from `wrist_roll_link` per official Tianyi 2.0 CAD URDF):
-#   - thumb base sits at 6.6 cm, MCP knuckles at 13.7 cm, extended fingertips at ~21.4 cm;
-#   - functional grasp pocket sits ~3.0 cm in front of the palm (+X_palm) and ~11.5 cm
-#     distal from hand base (-Z_palm), with ~9.5 cm fingertip overhang past TCP.
-INSPIRE_GRASP_POCKET_XYZ = (0.030, 0.0, -0.115)
+# Functional grasp pocket relative to `{left,right}_palm_link` (which is already
+# 8.48 cm distal from `wrist_roll_link` per `resource/tianyi2_model.urdf`):
+#   - URDF distances from `left_palm_link`: thumb base at -1.5 cm, MCP knuckles
+#     (palm grasp pocket center) at -6.55 cm, PIP at -10.3 cm, extended fingertips
+#     at -14.05 cm;
+#   - verified on Tianyi 2.0 (10.100.129.72, 2026-12-23): the previous -11.5 cm
+#     offset placed extended fingertips on the bottle front surface (+0.3 cm) while
+#     stopping the palm pocket 6.4 cm short; -6.8 cm aligns the TCP with the MCP
+#     palm pocket (+3.2 cm toward palm normal) with ~7.3 cm fingertip overhang.
+INSPIRE_GRASP_POCKET_XYZ = (0.032, 0.0, -0.068)
 LEFT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 0.0, 1.0, 0.0, 0.0)
 RIGHT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 1.0, 0.0, 0.0, 0.0)
 
-INSPIRE_FINGER_LENGTH_M = 0.095
+INSPIRE_FINGER_LENGTH_M = 0.073
 # Estimated radial capsule radius across palm/fingers (~9 cm width, pending caliper
 # measurement; finger length is represented by the palm_link -> tcp_offset segment).
 INSPIRE_ENVELOPE_RADIUS_M = 0.045
-# 16 cm standoff leaves ~6 cm clear air gap in front of extended fingertips (~9.5 cm overhang)
-# so wrist reorientation during `approach` never sweeps the bottle before `align_and_insert`.
-INSPIRE_DEFAULT_STANDOFF_M = 0.16
-INSPIRE_DEFAULT_INSERT_M = 0.14
+# 14 cm standoff leaves ~6.7 cm clear air gap in front of extended fingertips (~7.3 cm overhang)
+# so wrist reorientation during `approach` never sweeps the object before `align_and_insert`.
+INSPIRE_DEFAULT_STANDOFF_M = 0.14
+# Default insert carries palm pocket across standoff (14 cm) + ~3 cm front-surface-to-center depth.
+INSPIRE_DEFAULT_INSERT_M = 0.17
 INSPIRE_DEFAULT_RETREAT_M = 0.14
 # Maximum comfortable span between opposed thumb tip and curled fingers (~11 cm).
 INSPIRE_MAX_GRASP_WIDTH_M = 0.11
@@ -288,14 +293,23 @@ def plan_grasp_alignment(
         except (TypeError, ValueError):
             pass
 
+    # Depth-camera target_position_base lies on the object's front surface rather
+    # than its geometric center; for palm-enclosing grasps (power/wide/support),
+    # add half the object width so the palm pocket reaches the object axis and
+    # curling fingers wrap behind it instead of touching only the front surface.
+    surface_to_center_m = (
+        max(0.015, min(0.040, 0.5 * float(width_m)))
+        if width_m is not None
+        else 0.030
+    )
     if gtype == "pinch":
         insert_depth_m = max(0.0, standoff_m - 0.025)
     elif gtype == "wide":
-        insert_depth_m = max(0.0, standoff_m - 0.015)
+        insert_depth_m = max(0.0, standoff_m + min(0.030, surface_to_center_m))
     elif gtype == "support":
-        insert_depth_m = max(0.0, standoff_m)
+        insert_depth_m = max(0.0, standoff_m + 0.025)
     else:
-        insert_depth_m = max(0.0, standoff_m - 0.010)
+        insert_depth_m = max(0.0, standoff_m + surface_to_center_m)
 
     dx_tcp = 0.0
     dy_tcp = 0.0

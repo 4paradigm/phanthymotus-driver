@@ -328,7 +328,8 @@ def test_inspire_eef_profile_and_alignment_planner():
     assert pinch_plan["align_and_insert"]["insert_depth_m"] == pytest.approx(0.095, abs=1e-4)
     assert pinch_plan["align_and_insert"]["offset_tcp"][1] < 0.0
 
-    # Cup (6.5 cm) -> power grasp; mirrored lateral offset between left and right hand
+    # Cup (6.5 cm) -> power grasp; mirrored lateral offset between left and right hand,
+    # and insert_depth_m carries the palm pocket past the front surface to object center.
     plan_r = eef_grasp_mod.plan_grasp_alignment(
         "right", handoff={"standoff_m": 0.12, "target_extent_m": [0.065, 0.11]}
     )
@@ -336,7 +337,9 @@ def test_inspire_eef_profile_and_alignment_planner():
         "left", handoff={"standoff_m": 0.12, "target_extent_m": [0.065, 0.11]}
     )
     assert plan_r["grasp_type"] == "power"
+    assert plan_r["align_and_insert"]["insert_depth_m"] == pytest.approx(0.12 + 0.0325, abs=1e-4)
     assert plan_r["align_and_insert"]["offset_tcp"][0] == -plan_l["align_and_insert"]["offset_tcp"][0]
+    assert prof["arms"]["arm_l"]["tcp_offset"][:3] == pytest.approx([0.032, 0.0, -0.068], abs=1e-4)
 
     # Oversized object -> wide grasp + explicit warning
     wide_plan = eef_grasp_mod.plan_grasp_alignment("right", object_width_m=0.14)
