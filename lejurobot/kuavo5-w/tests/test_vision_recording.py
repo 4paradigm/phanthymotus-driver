@@ -167,6 +167,7 @@ class RecordingTests(unittest.TestCase):
                         self.assertEqual(marked_strings(result), [])
                         info = self.call('info')
                         self.assertEqual(info['state'], state)
+                        self.assertNotIn('stop_error', info)
                         self.assertEqual(info['last_recording']['action_id'], aid)
                         self.assertEqual(info['active_recording']['action_id'], aid)
                         self.assertEqual(info['active_recording']['phase'], 'notifying')
@@ -346,6 +347,7 @@ class RecordingTests(unittest.TestCase):
                 photo.result(timeout=2)
         self.event(aid, 'cancelled')
         self.assertEqual(self.call('start'), {'state': 'ready'})
+        self.assertNotIn('stop_error', self.call('info'))
         self.assertFalse(list(self.videos.iterdir()))
 
     def test_stop_timeout_blocks_restart_until_the_old_thread_exits(self):
@@ -365,12 +367,21 @@ class RecordingTests(unittest.TestCase):
                         aid = self.admit()
                         self.bundle.action_response_sent(aid)
                         self.assertTrue(entered.wait(1))
+                        before = self.call('info')
                         plugin._recorder._join_timeout_s = .02
                         result = self.call(action)
                         self.assertEqual(result['state'], 'error')
                         self.assertEqual(result['code'], 'RECORD_STOP_TIMEOUT')
-                        self.assertEqual(self.call('info')['state'], 'error')
-                        self.assertEqual(self.call('start')['code'], 'RECORD_STOP_TIMEOUT')
+                        info = self.call('info')
+                        self.assertIs(info['ok'], True)
+                        self.assertEqual(info['state'], 'idle')
+                        self.assertEqual(info['stop_error'], {'code': result['code'], 'message': result['message']})
+                        self.assertNotIn('code', info)
+                        self.assertNotIn('message', info)
+                        self.assertEqual(info['active_recording']['action_id'], aid)
+                        for key in ('cameras', 'output_dir', 'encoder_available', 'last_capture', 'last_recording'):
+                            self.assertEqual(info[key], before[key])
+                        self.assertEqual(self.call('start'), result)
                         self.assertEqual(self.call('capture_photo')['code'], 'STOPPED')
                         self.assertEqual(self.call('record_video')['code'], 'STOPPED')
                         plugin._recorder._join_timeout_s = join_timeout
@@ -382,6 +393,9 @@ class RecordingTests(unittest.TestCase):
                 self.event(aid, 'cancelled')
                 self.assertFalse(list(self.videos.iterdir()))
                 self.assertEqual(self.call('start'), {'state': 'ready'})
+                info = self.call('info')
+                self.assertEqual(info['state'], 'ready')
+                self.assertNotIn('stop_error', info)
                 self.events.clear()
 
     @unittest.skipUnless(vision.ffmpeg_executable(), 'needs ffmpeg with libx264')
@@ -404,7 +418,9 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
         self.assertEqual(result['channel_reply_path'], f'/channel/kuavo5w/videos/{path.name}')
         self.assertEqual(result['size'], path.stat().st_size)
-        self.assertEqual(self.call('info')['last_recording']['result'], result)
+        info = self.call('info')
+        self.assertNotIn('stop_error', info)
+        self.assertEqual(info['last_recording']['result'], result)
         self.assertEqual(self.call('list')['files'][0]['path'], str(path))
         self.assertEqual(self.call('list')['files'][0]['channel_reply_path'], result['channel_reply_path'])
         decoded = subprocess.check_output([

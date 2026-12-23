@@ -258,8 +258,8 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 |---|---|
 | `capture_photo` | 选择 `camera`，默认优先头部。`image_name` 留空自动命名，或填 `desk_01` 等不带后缀的名字。最多等 5 秒，收到请求后的新帧才保存，成功返回 `captured`、实际宽高和文件路径。同名照片不覆盖。 |
 | `record_video` | 选择机位和整数秒数 `duration_s`，默认 5 秒，范围 1–300 秒（最长 5 分钟）。`queued` 表示已受理。收到对应的 `completed` 后，核对 `info.last_recording.action_id`，从 `result` 获取 MP4 路径，也可查看 `list`。 |
-| `info` | 在 `cameras` 中确认目标机位 `running` 和 `valid` 都为 `true`。若已停用自动启动，先启动对应的 RGB 相机卡。查看 `active_recording`、`last_capture` 和 `last_recording`，完成后的文件路径在 `last_recording.result`。 |
-| `cancel` | 取消本次录像，清理未完成文件。保持卡片可用。 |
+| `info` | 在 `cameras` 中确认目标机位 `running` 和 `valid` 都为 `true`。若已停用自动启动，先启动对应的 RGB 相机卡。查看 `active_recording`、`last_capture` 和 `last_recording`，完成后的文件路径在 `last_recording.result`。停止超时的原因在 `stop_error`，不影响本次状态查询成功返回。 |
+| `cancel` | 取消本次录像并清理未完成文件。正常取消不改变卡片启用状态；收尾超时则返回 `RECORD_STOP_TIMEOUT` 并停用卡片，需 `start` 确认收尾后恢复。 |
 | `list` / `delete` | 按时间倒序列出照片和录像。删除时将 `filename` 原样填入 `name`，例如 `desk_01.jpg`。停止拍摄后仍可管理已保存的文件。 |
 | `stop` / `start` | 停止或重新启用本卡。停止时取消未完成的拍摄，其他卡仍可继续使用相机。 |
 
@@ -285,7 +285,10 @@ ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完
 `completion_pending: true`；`last_recording.status` 已为 `completed` 的视频保留，结果不会被改写为录制失败。
 此时 `active_recording.phase` 为 `notifying`，通知收尾前仍不接受新录像。
 只有编码或文件清理超出等待窗口时，才返回 `error` 与 `RECORD_STOP_TIMEOUT`，并保持卡片停止。
+该保护同样适用于显式 `cancel`，避免未完成的收尾与新的拍摄重叠。
 后续 `start` 会重新确认输出收尾，成功后恢复 `ready`；也可重试 `stop`。
+停用期间，`info` 仍返回 `ok: true`、`state: idle` 及已有诊断数据，
+停止错误单列为 `stop_error: {code, message}`。恢复成功后该字段清除。
 
 机器人上的文件默认保存在 `/opt/phanthy-motus/data/vision_capture/kuavo5w/` 下的
 `photos/` 和 `videos/`。拍摄结果的 `file_path` 是机器人路径，`channel_reply_path`

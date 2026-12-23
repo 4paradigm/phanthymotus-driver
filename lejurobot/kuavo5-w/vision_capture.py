@@ -212,7 +212,7 @@ class VisionCapturePlugin:
                           last_capture=capture, last_recording=last)
         stop_error = self._stop_error
         if stop_error is not None:
-            result.update(stop_error)
+            result['stop_error'] = {'code': stop_error['code'], 'message': stop_error['message']}
         return result
 
     def dispatch(self, action, args):
